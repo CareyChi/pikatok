@@ -13,10 +13,10 @@
 
 | 插件 id | Agent 客户端 | 格式 | 被动额度 | 批次 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| `claude-code` | Claude Code | jsonl | — | P1 | 待核实 |
-| `codex` | Codex CLI | jsonl（含 zstd） | 有 | P1 | 待核实 |
-| `gemini-cli` | Gemini CLI | json、jsonl | — | P1 | 待核实 |
-| `opencode` | OpenCode | sqlite | — | P1 | 待核实 |
+| `claude-code` | Claude Code | jsonl | — | P1 | 已核实（2026-12-07，2.1.316–2.1.337） |
+| `codex` | Codex CLI | jsonl（含 zstd） | 有 | P1 | 已核实（2026-12-07，0.166.0–0.172.0） |
+| `gemini-cli` | Gemini CLI | jsonl、json（旧版） | — | P1 | 部分核实（2026-12-07，无本机数据，依据上游源码） |
+| `opencode` | OpenCode | sqlite | — | P1 | 已核实（2026-12-07，2.2.6，仅新版表结构） |
 | `grok-build` | Grok Build | jsonl | — | P4 | 待核实 |
 | `pi` | Pi | jsonl | — | P4 | 待核实 |
 | `oh-my-pi` | Oh My Pi | jsonl | — | P4 | 待核实（目录未知） |
@@ -36,50 +36,52 @@
 
 - 根目录：`CLAUDE_CONFIG_DIR`（独占）；否则 `{home}/.claude`、`{home}/.config/claude`。
 - 文件：`projects/**/*.jsonl`（含 `<会话>/subagents/` 与其下 `workflows/` 中的子代理记录）。
-- 记录：`/type` = `assistant`，`/message/id` 与 `/message/usage` 存在，`/message/model` ≠ `<synthetic>`。
-- 映射：时间 `/timestamp`（rfc3339）；模型 `/message/model`；会话 `/sessionId`；工作目录 `/cwd`；子代理 `/isSidechain`；服务层级 `/message/usage/service_tier`。
-- token（输入不含缓存）：`input` = `/message/usage/input_tokens`；`cache_read` = `cache_read_input_tokens`；`cache_write_1h` = `cache_creation/ephemeral_1h_input_tokens`；`cache_write_5m` = `cache_creation/ephemeral_5m_input_tokens`，没有细分时为 `cache_creation_input_tokens − 1h 部分`；`output` = `output_tokens`。
-- 去重：`/message/id` + `/requestId`；同一消息拆成多行时各行用量可能是流式中途值，`on_duplicate = "max"`。
+- 记录：`/type` = `assistant`，`/message/id` 与 `/message/usage` 存在，`/message/model` ≠ `<synthetic>`。`<synthetic>` 记录没有 `/requestId` 且 token 全 0，必须由 `ne` 条件过滤，否则因去重键缺失计为解析失败。
+- 映射：时间 `/timestamp`（rfc3339，毫秒，UTC）；模型 `/message/model`；会话 `/sessionId`；工作目录 `/cwd`；子代理 `/isSidechain`（子代理文件均为 `true`）；服务层级 `/message/usage/service_tier`（实测只见 `standard`）。
+- token（输入不含缓存）：`input` = `/message/usage/input_tokens`；`cache_read` = `cache_read_input_tokens`；`cache_write_1h` = `cache_creation/ephemeral_1h_input_tokens`；`cache_write_5m` = `cache_creation/ephemeral_5m_input_tokens`，没有细分时为 `cache_creation_input_tokens − 1h 部分`；`output` = `output_tokens`（含推理）；`reasoning` = `output_tokens_details/thinking_tokens`（可选，实测恒不大于 `output_tokens`）。
+- 不得使用：`usage/iterations` 数组，其元素与顶层用量相同，求和会重复计数。
+- 去重：`/message/id` + `/requestId`；实测同一消息拆成多行时各行用量完全相同，`on_duplicate = "max"`（兼顾流式中途值的可能，对相同值与 `ignore` 结果一致）。
 - 备注：恢复与分叉会话会把旧记录复制进新文件，靠去重键合并。
+- 核实记录（2026-12-07）：约 2 GB、1500 余个文件的本机数据，其中子代理文件占大多数；39237 个不同消息 id 对应 88999 行；同一 id 跨文件 15 个，用量全部相同；未见 `.zst` 文件与 `workflows/` 目录。
 
 ### 2.2 `codex`
 
 - 根目录：`CODEX_HOME`（独占）；否则 `{home}/.codex`。
 - 文件：`sessions/**/rollout-*.jsonl`、`sessions/**/rollout-*.jsonl.zst`、`archived_sessions/*`（两个数据流）。
-- 记录结构：每行 `{timestamp, type, payload}`。
-  - `type = session_meta`：`set` 会话 `/payload/id`、工作目录 `/payload/cwd`。
+- 记录结构：每行 `{timestamp, type, payload}`（另有 `ordinal`、`metadata`，不使用）。时间戳为 rfc3339，毫秒，UTC。
+  - `type = session_meta`：`set` 会话 `/payload/id`、工作目录 `/payload/cwd`；子代理文件的 `/payload/source` 是含 `subagent` 的对象（普通会话为字符串），`/payload/parent_thread_id` 存在，可据此 `set` 子代理标志。
   - `type = turn_context`：`set` 模型 `/payload/model`。
+  - `type = event_msg` 且 `/payload/type = thread_settings_applied`：`set` 服务层级 `/payload/thread_settings/service_tier`（实测取值 `default`、`priority`，`default` 映射为 `standard`）；该事件的 `/payload/thread_settings/model` 也有模型，与 `turn_context` 择一为准。
   - `type = event_msg` 且 `/payload/type = token_count` 且 `/payload/info` 非空：`emit`。
-- token（输入**含**缓存）：优先单次值 `/payload/info/last_token_usage`，没有时对 `/payload/info/total_token_usage` 求 `delta`。`input` = `input_tokens − cached_input_tokens`（缓存字段缺失时回退 `cache_read_input_tokens`）；`cache_read` = 缓存命中；`output` = `output_tokens`；`reasoning` = `reasoning_output_tokens`。
-- 去重：会话 id + `total_token_usage/total_tokens`（累计值单调）；同值重复写出 `ignore`。
-- 被动额度：`quota_time` 取行 `/timestamp`；`/payload/rate_limits/primary` 与 `secondary`（`optional`，可能为 `null`）的 `used_percent`、`window_minutes`、`resets_at`（时间格式待核实）。
-- 待核实点：
-  - `output_tokens` 是否已含推理 token。
-  - `cache_write_input_tokens` 是否出现、是否计费；若出现且非零，价格表须提供 `cache_write_5m` 单价，否则这些请求会被标为缺少单价。
-  - 服务层级（作者使用优先层级）是否写入日志。
-  - 分叉会话是否重放父会话的 `token_count`，重放部分能否用去重键合并。
-  - 模型是否另见于 `thread_settings_applied` 事件。
+  - `type = token_usage_record` 与 token_count 同源，不得产出记录，否则重复计数。
+- token（输入**含**缓存）：优先单次值 `/payload/info/last_token_usage`，没有时对 `/payload/info/total_token_usage` 求 `delta`。`input` = `input_tokens − cached_input_tokens`；`cache_read` = 缓存命中；`output` = `output_tokens`（已含推理，`total_tokens` = `input_tokens + output_tokens`）；`reasoning` = `reasoning_output_tokens`。`cache_write_input_tokens` 字段存在但实测恒为 0，不映射。
+- 去重：会话 id + `total_token_usage/total_tokens`（文件内单调不降）；同值重复写出 `ignore`。实测同一会话 id 可出现在多个文件（分叉），完整重放（累计值与单次值都相同）未见，重复条目靠去重键合并。
+- 已知口径：约 0.1% 的条目累计值相同而单次值不同，按去重键只保留第一条；累计值是权威计数（核对 83 个文件均与累计增量一致）。
+- 被动额度：`quota_time` 取行 `/timestamp`；`/payload/rate_limits/primary` 与 `secondary`（`optional`，可能为 `null`）的 `used_percent`、`window_minutes`（实测 300 与 10080）、`resets_at`（unix 秒整数）。`rate_limits` 本身也可为 `null`，`info` 为空时 `rate_limits` 仍可能有值。
+- 核实记录（2026-12-07）：本机 620 个文件（含 298 个 `.zst`，无同名成对），`archived_sessions` 只见 1 个 `.zst`；两个数据流的文件匹配写法保持不变。
 
 ### 2.3 `gemini-cli`
 
 - 根目录：`{home}/.gemini`。
-- 文件：`tmp/*/chats/session-*.json`（`json`，`records = "/messages"`，`document_context` 取会话 `/sessionId`）与 `tmp/*/chats/session-*.jsonl`（`jsonl`，结构待核实）。
-- 记录：`/type` = `gemini` 且 `/tokens` 为对象，四项 token 全 0 跳过（`when` 中写 `any` 加四个 `gt = 0`）。
-- 映射：时间 `/timestamp`；模型 `/model`；消息 id `/id`。
-- token（输入**含**缓存）：`input` = `tokens/input − tokens/cached`；`cache_read` = `tokens/cached`；`output` = `tokens/output + tokens/thoughts`；`reasoning` = `tokens/thoughts`。
-- 去重：会话 id + 消息 id，`on_duplicate = "replace"`（文件整体改写）。
-- 备注：日志中没有工作目录，目录名是项目路径的哈希，项目归属为“未知项目”。
+- 核实范围：本机没有该客户端的会话数据，以下依据上游源码与官方文档（2026-12-07），未经真实样本验证；G03 的样本由此推断后虚构，汇报写“仅样本验证”。
+- 文件：当前版本写 `tmp/*/chats/session-*.jsonl`（只追加，每行一条记录；子代理会话在 `chats/<父会话 id>/` 下，本批不接入）；旧版 `tmp/*/chats/session-*.json`（`json`，`records = "/messages"`，`document_context` 取会话 `/sessionId`）保留为第二个数据流。
+- 记录：`/type` = `gemini` 且 `/tokens` 为对象，四项 token（`input`、`output`、`cached`、`thoughts`）全 0 跳过（`when` 中写 `any` 加四个 `gt = 0`）。`jsonl` 中以 `$set`、`$patch`、`$rewindTo` 为键的控制行不带 `/type`，不满足条件，被忽略。
+- 映射：时间 `/timestamp`（rfc3339，毫秒，UTC）；模型 `/model`；消息 id `/id`；`jsonl` 的会话 id 取文件内记录的 `/sessionId`（`set` 到上下文，待样本确认位置）。
+- token（输入**含**缓存）：`input` = `tokens/input − tokens/cached`；`cache_read` = `tokens/cached`；`output` = `tokens/output + tokens/thoughts`；`reasoning` = `tokens/thoughts`。`tokens/tool` 与 `tokens/total` 不映射。
+- 去重：会话 id + 消息 id，`on_duplicate = "replace"`。
+- 已知限制：上游把 token 附到“最后一条消息”，持久化形式是否经 `$patch` 控制行完成未核实；若如此，本插件对这类记录取不到 token。有样本后重新核实并补规则。
+- 备注：日志中没有工作目录，目录名是项目路径的哈希，项目归属为“未知项目”；上游默认只保留最近 30 天的会话文件。
 
 ### 2.4 `opencode`
 
 - 根目录：`OPENCODE_DB`（独占，`file = true`）；否则 `{env:XDG_DATA_HOME}/opencode/opencode.db`（独占，`file = true`），再否则 `{home}/.local/share/opencode/opencode.db`（全平台）。
-- 数据流：两套表结构各一个 `sqlite` 数据流。
-  - 旧版：表 `message`，`data` 列为 JSON，`/data/role` = `assistant` 且 `/data/time/completed` 存在。
-  - 新版：表 `session_message`，`type` 为 `assistant` 或 `compaction`，后者需状态为完成或失败。
-  - 游标：会话或消息的更新时间（列名待核实）。
-- token（输入不含缓存）：`input` = `tokens/input`；`output` = `tokens/output + tokens/reasoning`；`reasoning` = `tokens/reasoning`；`cache_read` = `tokens/cache/read`；`cache_write_5m` = `tokens/cache/write`。
-- 其他：模型 `modelID`（新版 `model/id`）、服务商 `providerID`；`reported_cost` = `cost`；时间 `time/completed`（unix_ms 待核实）。
-- 去重：会话 id + 消息 id，`replace`。
+- 数据流：只接入新版表 `session_message`（列 `id`、`session_id`、`type`、`seq`、`time_created`、`time_updated`、`data`，`data` 为 JSON）；用 `session_id` 关联 `session_v2` 取工作目录列 `directory`。旧版表 `message` 本机不存在、字段未核实，本批不接入，取得样本后另行添加。
+  - 记录：`type` = `assistant`，且 `/data/time/completed` 与 `/data/tokens` 同时存在（有完成时间但无 `tokens` 的中止记录不产出）；`type` = `compaction` 且状态为完成或失败的记录，`tokens` 位于 `data` 根下（状态字段路径由 G04 开工时核实）。其余 `type`（`user`、`idle`、`synthetic`、`system`、`model-switched`）没有 `tokens`，不产出。
+  - 游标：`session_message.time_updated`（unix 毫秒，行被更新时变大）。
+- token（输入不含缓存，输出不含推理）：`input` = `tokens/input`；`output` = `tokens/output + tokens/reasoning`；`reasoning` = `tokens/reasoning`；`cache_read` = `tokens/cache/read`；`cache_write_5m` = `tokens/cache/write`（本机恒为 0，未经非零样本验证）。
+- 其他：模型 `/data/model/id`、服务商 `/data/model/providerID`；时间 `/data/time/completed`（unix_ms，已核实），`compaction` 没有该字段时取 `/data/time/created`；工作目录取关联查询的 `directory` 列。`cost` 本机全为 0 且单位未核实，不映射 `reported_cost`。
+- 去重：会话 id + 消息 id（`session_message.id`），`replace`（行先插入、流式结束时再更新）。
+- 核实记录（2026-12-07，v2.2.6）：`opencode.db` 为 WAL 模式，约 70 MB；`session_message` 1341 行，其中 `assistant` 1267 行。
 
 ### 2.5 `grok-build`
 

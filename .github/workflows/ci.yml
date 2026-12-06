@@ -444,7 +444,7 @@ jobs:
         run: |
           set -euo pipefail
           asset="$RUNNER_TEMP/dist/$ASSET_NAME"
-          sha=$(sha256sum "$asset" | cut -d' ' -f1)
+          sha=$(sha256sum "$asset" | cut -d' ' -f1 | tr -d '\\')
           size=$(stat -c %s "$asset")
           gh release upload "$TAG" "$asset"
           assets=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '.assets[] | [.name, .state, .size, (.digest // "")] | @tsv' | tr -d '\r')
