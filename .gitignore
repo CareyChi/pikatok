@@ -1,0 +1,38 @@
+# 本机开发规则、过程记录与工具状态
+/AGENTS.md
+/AGENTS.local.md
+/CLAUDE.md
+/reference/
+/.claude/
+/.local/
+/docs/workflow.md
+/docs/quota.md
+/docs/trae.md
+/docs/review/
+
+# 构建输出
+target/
+dist/
+
+# 运行数据、样本与密钥
+/data/
+/samples/
+portable.flag
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.log
+
+# 本机界面工具目录
+/.trae/
+/.screenshots/

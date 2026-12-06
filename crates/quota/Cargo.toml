@@ -1,0 +1,11 @@
+[package]
+name = "quota"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+model = { path = "../model" }
+plugin = { path = "../plugin" }
+
+[lints]
+workspace = true

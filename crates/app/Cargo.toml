@@ -1,0 +1,25 @@
+[package]
+name = "app"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[dependencies]
+model = { path = "../model" }
+plugin = { path = "../plugin" }
+pricing = { path = "../pricing" }
+store = { path = "../store" }
+ingest = { path = "../ingest" }
+quota = { path = "../quota" }
+switch = { path = "../switch" }
+
+[[bin]]
+name = "pikatok"
+path = "src/main.rs"
+
+[[bin]]
+name = "pikatok-report"
+path = "src/report.rs"
+
+[lints]
+workspace = true

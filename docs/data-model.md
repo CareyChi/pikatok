@@ -1,0 +1,193 @@
+# 数据模型
+
+本文件规定数据库表、设置文件与迁移规则。文件位置见 [architecture.md](architecture.md) §5，价格表格式见 [pricing.md](pricing.md) §8，插件清单格式见 [plugin-spec.md](plugin-spec.md)。
+
+## 1. 迁移
+
+- 版本记在 `PRAGMA user_version`。迁移按序号内嵌在 store crate，每个迁移在一个事务中执行。
+- 只有升级迁移，没有降级迁移。执行迁移前用 `VACUUM INTO` 把数据库备份到 `backups/pikatok-v<旧版本>.db`（WAL 模式下不直接复制文件），保留最近 3 份；回退依靠该备份。
+- 程序遇到高于自身的数据库版本时拒绝打开并提示，不尝试读写。
+- 连接参数：`journal_mode=WAL`、`synchronous=NORMAL`、`foreign_keys=ON`、`busy_timeout=5000`。
+- 各批次新增的表在该批次以新迁移加入，不修改已发布的迁移。
+
+## 2. 数据表
+
+时间一律存 UTC Unix 毫秒（`INTEGER`）。金额存纳元（`INTEGER`），附币种。token 计数存 `INTEGER`。插件 id、数据流 id 为插件清单中的字符串。
+
+### `plugins`（P1）
+
+每个已发现插件（内置或用户）一行，记录用户侧状态。
+
+| 列 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | TEXT PK | 插件 id |
+| `enabled` | INTEGER | 0 / 1；内置插件缺省 1，用户插件批准后为 1 |
+| `approved_digest` | TEXT NULL | 用户批准时的访问声明摘要；内置插件为空 |
+| `extra_roots` | TEXT | 用户手动添加的根目录，JSON 数组 `[{ "id": 根目录 id 或 null, "path": 路径 }]` |
+| `usage_digest` | TEXT NULL | 插件用量部分（`[[root]]`、`[[stream]]`）的摘要；为空或与当前插件不同时按 I06 重读，重读完成后写入 |
+| `dedup_digest` | TEXT NULL | 决定去重键取值的部分的摘要：各数据流的 `dedup`、`on_duplicate`、`document_context` 与全部规则的 `set`；与当前插件不同时，重读同时删除该插件来自已消失文件的记录（这些记录的去重键无法按新组成重算，保留会与重读产生的记录重复计数） |
+
+插件版本、来源（内置或用户）、加载错误只在内存中，不入库。
+
+### `files`（P1）
+
+| 列 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | INTEGER PK | — |
+| `plugin_id` | TEXT | 插件 id |
+| `stream_id` | TEXT | 数据流 id |
+| `path` | TEXT | 绝对路径 |
+| `file_key` | TEXT | 文件标识（Windows 文件索引号 / Unix inode） |
+| `size`、`mtime` | INTEGER | 上次处理时的大小与修改时间 |
+| `offset` | INTEGER | `jsonl` 已处理字节偏移；其他格式为 0 |
+| `cursor` | TEXT NULL | `sqlite` 游标值 |
+| `context` | TEXT NULL | 该位置处的上下文变量与 `delta` 基准 JSON |
+| `bad_records` | INTEGER | 解析失败记录数 |
+| `last_error` | TEXT NULL | 最近一次失败的原因（不含记录原文） |
+| `inapplicable` | INTEGER | 1 表示 `sqlite` 数据流查询失败、记为“不适用” |
+| `read_at` | INTEGER | 最近一次读取时间 |
+
+`UNIQUE(plugin_id, stream_id, path)`。插件被删除后其行保留，重新出现时继续使用。
+
+### `projects`（P1）
+
+| 列 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | INTEGER PK | — |
+| `path` | TEXT UNIQUE | 工作目录 |
+
+项目名缺省取路径最后一级，同名时界面附上级目录区分。
+
+### `usage_events`（P1）
+
+| 列 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | INTEGER PK | — |
+| `plugin_id` | TEXT | 产出该记录的插件 |
+| `file_id` | INTEGER | → `files.id`，最近一次写入该记录的文件；用于按数据流统计与插件重读 |
+| `dedup` | BLOB | 去重键摘要（SHA-256，32 字节） |
+| `ts` | INTEGER | 请求时间 |
+| `model` | TEXT | 原始模型名 |
+| `provider` | TEXT NULL | — |
+| `service_tier` | TEXT | 缺省 `standard` |
+| `session` | TEXT NULL | — |
+| `project_id` | INTEGER NULL | → `projects.id` |
+| `subagent` | INTEGER | 0 / 1 |
+| `granularity` | INTEGER | 0 请求、1 汇总 |
+| `input`、`cache_read`、`cache_write_5m`、`cache_write_1h`、`output`、`reasoning` | INTEGER | 标准记录 token 字段 |
+| `reported_cost` | INTEGER NULL | 客户端自报费用，纳元 |
+| `reported_currency` | TEXT NULL | — |
+| `status` | INTEGER | 计价状态（[pricing.md](pricing.md) §6），枚举值在 model crate 固定，只增不改 |
+| `price_model` | TEXT NULL | 命中的价格表模型 `id` |
+| `price_from` | TEXT NULL | 命中价格组的 `from` |
+| `tier` | INTEGER NULL | 档位序号，从 0 起 |
+| `currency` | TEXT NULL | — |
+| `cost` | INTEGER NULL | 金额，纳元；仅 `priced` 时非空 |
+
+约束与索引：`UNIQUE(plugin_id, dedup)`；`(ts)`；`(plugin_id, ts)`；`(model, ts)`；`(project_id, ts)`；`(session, ts)`；`(file_id)`；`(provider, model, price_model)`；部分索引 `(status) WHERE status <> 0`、`(ts) WHERE tier >= 1`。
+
+### `daily_rollup`（P1）
+
+概览与图表读这张表，不扫描请求表。
+
+| 列 | 类型 | 说明 |
+| --- | --- | --- |
+| `day` | TEXT | 本地日期 `YYYY-MM-DD`，按写入时的系统时区 |
+| `plugin_id`、`model`、`project_id`、`status`、`tier`、`currency` | — | 维度；`project_id` 空记 0，`tier` 空记 -1，`currency` 空记空串 |
+| `requests` | INTEGER | 请求数 |
+| `input` … `reasoning` | INTEGER | 各 token 字段之和 |
+| `cost` | INTEGER | 金额之和 |
+
+主键为全部维度列。写线程在写入、替换、合并、重算请求的同一事务内增减；系统时区变化后按日期重建。
+
+### `pricing_state`（P2）
+
+`model_id` TEXT PK、`digest` TEXT：每个价格模型条目在上次重算完成时的摘要（[pricing.md](pricing.md) §9）。
+
+### `app_state`（P1）
+
+`key` TEXT PK、`value` TEXT。键 `rollup_tz`：`daily_rollup` 所依据的系统时区（IANA 名），由 `RebuildRollup` 在同一事务写入。键 `purge_before`（P2 起写入）：数据清理的截止日期（本地日期 `YYYY-MM-DD`，与 `daily_rollup.day` 同口径），此后入库的早于该日期的记录直接丢弃，避免整体重读的文件把已清理的记录恢复（K09）。
+
+### `quota_accounts`（P3）
+
+| 列 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | INTEGER PK | — |
+| `plugin_id` | TEXT | 提供该账户的插件 |
+| `auto` | INTEGER | 1 为插件自动生成的账户（`account = "auto"` 或被动额度） |
+| `label` | TEXT | 显示名；自动账户缺省为插件名 |
+| `inputs` | TEXT | 非密钥输入值 JSON |
+| `secret_refs` | TEXT | `{ 输入 id: 凭据管理器条目名 }` JSON；不存密钥本身 |
+| `refresh_secs` | INTEGER NULL | NULL 跟随插件建议值或设置缺省（[dev-core.md](dev-core.md) Q05）；0 表示仅手动 |
+| `enabled`、`sort` | INTEGER | — |
+
+自动账户每个插件至多一个：`UNIQUE(plugin_id) WHERE auto = 1`。
+
+### `quota_snapshots`（P3）
+
+| 列 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | INTEGER PK | — |
+| `account_id` | INTEGER | → `quota_accounts.id`，级联删除 |
+| `item` | TEXT | 窗口或余额的 `id`；余额加前缀 `balance:` |
+| `label` | TEXT NULL | — |
+| `ts` | INTEGER | 获取时间（被动额度为日志记录时间） |
+| `used_ppm` | INTEGER NULL | 已用比例，百万分比 |
+| `used`、`limit` | TEXT NULL | 来源给出绝对量时记录（十进制字符串） |
+| `unit` | TEXT | `percent`、`tokens`、`requests`、`credits`、`money` |
+| `window_minutes` | INTEGER NULL | — |
+| `resets_at` | INTEGER NULL | 回满时间 |
+| `amount`、`total` | TEXT NULL | 余额与总量（十进制字符串） |
+| `currency` | TEXT NULL | — |
+
+索引 `(account_id, item, ts)`。只在与同账户同项目的上一条不同时插入；同账户同项目时间早于已存最新一条的数据不插入（被动与主动来源合并时以较新为准）。保留 180 天，每日清理一次。
+
+### `quota_state`（P3）
+
+每个账户一行：`account_id` PK、`plan`、`fetched_at`、`error_kind`、`error_message`、`error_at`。
+
+### `alerts_sent`（P3）
+
+`account_id`、`item`、`threshold`、`period` 为主键。`period` 是窗口的 `resets_at`，同一周期内同一阈值只通知一次；窗口没有回满时间、以及余额阈值，`period` 记 0，已用比例回落到阈值以下（余额回升到阈值以上）时删除该行，阈值重新生效。
+
+### `profiles`（P5）
+
+| 列 | 类型 | 说明 |
+| --- | --- | --- |
+| `id` | INTEGER PK | — |
+| `target` | TEXT | `claude_code`、`codex` |
+| `name` | TEXT | — |
+| `base_url` | TEXT NULL | 空表示官方登录 |
+| `secret_ref` | TEXT NULL | — |
+| `models` | TEXT | 模型映射 JSON |
+| `extra` | TEXT | 额外环境变量或配置键 JSON |
+| `multiplier_ppm` | INTEGER | 计价倍率，百万分比；1 000 000 为原价 |
+| `sort` | INTEGER | — |
+
+### `switch_log`（P5）
+
+`id`、`target`、`profile_id`（NULL 为“外部修改，配置未知”）、`ts`、`hash_before`、`hash_after`。请求按时间归属配置依据此表。
+
+## 3. 设置文件 `settings.toml`
+
+人可读写；程序写回时保留未知键。插件启停与根目录在数据库 `plugins` 表，不在此文件。
+
+```toml
+[general]
+language = "zh-CN"          # zh-CN | en（P6）
+theme = "system"            # system | light | dark
+autostart = false
+
+[money]
+display = "USD"             # 展示币种：USD | CNY
+usd_cny = "7.20"            # 固定汇率，用户填写；不联网获取
+
+[quota]
+default_refresh_secs = 300  # 插件与账户都未设置刷新间隔时使用，最小 60
+
+[alerts]
+thresholds = [80, 95]       # 窗口已用百分比
+balance_below = []          # 余额阈值，如 [{ currency = "USD", amount = "5" }]
+```
+
+设置文件解析失败时程序以缺省值启动、不覆盖原文件，并在设置页显示错误位置。

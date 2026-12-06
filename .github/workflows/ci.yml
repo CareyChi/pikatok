@@ -1,0 +1,633 @@
+name: CI
+
+# 检查与发版：
+# - Pull Request：只做检查与构建验证，不创建发布。
+# - 目标平台四个，均原生构建：Windows x64、Windows arm64、Linux x64、Linux arm64。
+# - 推送 main：app 自最近一次已发布版本以来有改动时发布开发版（dev，预发布）。
+# - 正式版（stable）：只从 main 手动触发并勾选发布；与推送使用不同并发组，不会被后续推送替换。
+# - 只有 docs/ 与 *.md 的改动不触发；仓库尚无 Cargo.toml 时不跑 Rust 步骤。
+
+on:
+  pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "发布 pikatok 正式版（只从 main 发布，只在用户要求时发版）"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || (github.event_name == 'workflow_dispatch' && format('ci-stable-{0}', github.ref)) || format('ci-dev-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_REPO: ${{ github.repository }}
+  RUST_VERSION: "1.100.1"
+  NODE_VERSION: "24.22.3"
+  # Linux 构建与检查所需的开发包（Slint、托盘、密钥存储），空格分隔，可增删
+  LINUX_DEV_PACKAGES: "libfontconfig1-dev libxkbcommon-dev libdbus-1-dev pkg-config"
+  # Linux 发行二进制允许的动态库（readelf -d 的 NEEDED），空格分隔，可调整
+  LINUX_NEEDED_ALLOWLIST: "libc.so.6 libm.so.6 libgcc_s.so.1 libdl.so.2 libpthread.so.0 librt.so.1 ld-linux-x86-64.so.2 ld-linux-aarch64.so.1 libfontconfig.so.1 libdbus-1.so.3 libxkbcommon.so.0"
+
+jobs:
+
+  detect:
+    name: 检测改动
+    runs-on: ubuntu-24.04
+    outputs:
+      mode: ${{ steps.detect.outputs.mode }}
+      release: ${{ steps.select.outputs.release }}
+      build: ${{ steps.select.outputs.build }}
+      error: ${{ steps.select.outputs.error }}
+    steps:
+      - name: 检出
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # 改动基线与祖先检查需要完整历史
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 安装 Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: 检测触发方式
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            pull_request) mode=pull_request ;;
+            push) mode=dev ;;
+            workflow_dispatch) mode=stable ;;
+          esac
+          if [[ "$mode" == stable && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::正式版只能从 main 手动触发" >&2
+            exit 1
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+      - name: 校验发版脚本与预发布保留规则
+        run: node --test .github/scripts/*.test.cjs
+
+      - name: 判定是否构建与发布
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ steps.detect.outputs.mode }}
+          INPUT_RELEASE: ${{ inputs.release }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$MODE" == dev ]]; then
+            # 改动基线取自最近一次已发布版本；发布列表写入临时文件，不经环境变量传递
+            gh api --paginate --jq '.[] | {tag_name, prerelease, draft, published_at} | tojson | @base64' "repos/$GH_REPO/releases" > "$RUNNER_TEMP/releases.b64"
+            export RELEASES_FILE="$RUNNER_TEMP/releases.b64"
+          fi
+          node .github/scripts/ci-select.cjs
+
+  prepare:
+    name: 版本检查
+    needs: detect
+    if: ${{ needs.detect.outputs.build == 'true' }}
+    runs-on: ubuntu-24.04
+    outputs:
+      mode: ${{ needs.detect.outputs.mode }}
+      release: ${{ needs.detect.outputs.release }}
+      release_version: ${{ steps.version.outputs.release_version }}
+      tag: ${{ steps.version.outputs.tag }}
+      assets: ${{ steps.version.outputs.assets }}
+    steps:
+      - name: 检出
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 安装 Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: 安装 Rust 工具链
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+
+      - name: 校验版本与计算标签
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ needs.detect.outputs.mode }}
+          SELECTION_ERROR: ${{ needs.detect.outputs.error }}
+        run: node .github/scripts/ci-version.cjs
+
+  check:
+    name: 检查（${{ matrix.label }}）
+    needs: prepare
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: windows-x64, label: "Windows x64", os: windows, runner: windows-2025, fmt: false }
+          - { target: windows-arm64, label: "Windows arm64", os: windows, runner: windows-11-arm, fmt: false }
+          - { target: linux-x64, label: "Linux x64", os: linux, runner: ubuntu-22.04, fmt: true }
+          - { target: linux-arm64, label: "Linux arm64", os: linux, runner: ubuntu-22.04-arm, fmt: false }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: 检出
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 安装 Linux 开发包
+        if: ${{ matrix.os == 'linux' }}
+        run: |
+          set -euo pipefail
+          read -r -a packages <<< "$LINUX_DEV_PACKAGES"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+
+      - name: 安装 Rust 工具链
+        id: rust
+        run: |
+          set -euo pipefail
+          # Windows arm64 镜像若未预装 rustup，先安装 rustup 本体
+          if [[ "$RUNNER_OS" == Windows ]] && ! command -v rustup > /dev/null 2>&1; then
+            case "$RUNNER_ARCH" in
+              ARM64) host=aarch64-pc-windows-msvc ;;
+              *) host=x86_64-pc-windows-msvc ;;
+            esac
+            curl -fsSL -o "$RUNNER_TEMP/rustup-init.exe" "https://static.rust-lang.org/rustup/dist/$host/rustup-init.exe"
+            "$RUNNER_TEMP/rustup-init.exe" -y --default-toolchain none --profile minimal
+            cargo_bin="$(cygpath -u "$USERPROFILE")/.cargo/bin"
+            cygpath -w "$cargo_bin" >> "$GITHUB_PATH"
+            export PATH="$cargo_bin:$PATH"
+          fi
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt --component clippy
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+
+      - name: 缓存 Cargo 依赖与编译
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-check-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: fmt
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' && matrix.fmt }}
+        run: |
+          set -euo pipefail
+          cargo fmt --all --check
+
+      - name: clippy
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
+
+      - name: 测试
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked --workspace --no-fail-fast
+
+  draft:
+    name: 创建草稿
+    needs: [prepare, check]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.check.result == 'success' && needs.prepare.outputs.release == 'true' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ needs.prepare.outputs.tag }}
+      release_id: ${{ steps.create.outputs.release_id }}
+    steps:
+      - name: 确认标签与同名 Release 不存在
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          encoded="${TAG//+/%2B}"
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$encoded" --jq '.[].ref')
+          if grep -qxF "refs/tags/$TAG" <<< "$refs"; then
+            echo "::error::标签已存在：$TAG" >&2
+            exit 1
+          fi
+          rows=$(gh api --paginate --jq '.[] | [.tag_name, .draft] | @tsv' "repos/$GH_REPO/releases")
+          if awk -F '\t' -v t="$TAG" '$1 == t { found = 1 } END { exit !found }' <<< "$rows"; then
+            echo "::error::已存在同名 Release（含草稿）：$TAG" >&2
+            exit 1
+          fi
+
+      - name: 创建草稿 Release
+        id: create
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+          MODE: ${{ needs.prepare.outputs.mode }}
+        run: |
+          set -euo pipefail
+          prerelease=false
+          if [[ "$MODE" == dev ]]; then prerelease=true; fi
+          release_id=$(gh api -X POST "repos/$GH_REPO/releases" \
+            -f tag_name="$TAG" \
+            -f target_commitish="$GITHUB_SHA" \
+            -f name="Pikatok $RELEASE_VERSION" \
+            -F draft=true \
+            -F prerelease="$prerelease" \
+            --jq '.id')
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+          echo "::notice::已创建草稿 $TAG（id $release_id）"
+
+  build:
+    name: 构建（${{ matrix.label }}）
+    needs: [prepare, check, draft]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.check.result == 'success' && (needs.prepare.outputs.release != 'true' || needs.draft.result == 'success') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: windows-x64, label: "Windows x64", os: windows, runner: windows-2025 }
+          - { target: windows-arm64, label: "Windows arm64", os: windows, runner: windows-11-arm }
+          - { target: linux-x64, label: "Linux x64", os: linux, runner: ubuntu-22.04 }
+          - { target: linux-arm64, label: "Linux arm64", os: linux, runner: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    env:
+      ASSET_NAME: ${{ fromJSON(needs.prepare.outputs.assets)[matrix.target] }}
+    steps:
+      - name: 检出
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 检查 Linux 发行资源
+        if: ${{ matrix.os == 'linux' }}
+        run: |
+          set -euo pipefail
+          for file in pikatok.desktop pikatok.png; do
+            if [[ ! -f "crates/app/assets/linux/$file" ]]; then
+              echo "::error::缺少发行资源：crates/app/assets/linux/$file" >&2
+              exit 1
+            fi
+          done
+
+      - name: 安装 Linux 开发包
+        if: ${{ matrix.os == 'linux' }}
+        run: |
+          set -euo pipefail
+          read -r -a packages <<< "$LINUX_DEV_PACKAGES"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+
+      - name: 安装 Rust 工具链
+        run: |
+          set -euo pipefail
+          # Windows arm64 镜像若未预装 rustup，先安装 rustup 本体
+          if [[ "$RUNNER_OS" == Windows ]] && ! command -v rustup > /dev/null 2>&1; then
+            case "$RUNNER_ARCH" in
+              ARM64) host=aarch64-pc-windows-msvc ;;
+              *) host=x86_64-pc-windows-msvc ;;
+            esac
+            curl -fsSL -o "$RUNNER_TEMP/rustup-init.exe" "https://static.rust-lang.org/rustup/dist/$host/rustup-init.exe"
+            "$RUNNER_TEMP/rustup-init.exe" -y --default-toolchain none --profile minimal
+            cargo_bin="$(cygpath -u "$USERPROFILE")/.cargo/bin"
+            cygpath -w "$cargo_bin" >> "$GITHUB_PATH"
+            export PATH="$cargo_bin:$PATH"
+          fi
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$RUST_VERSION" >> "$GITHUB_ENV"
+
+      - name: 缓存 Cargo 依赖与编译
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-build-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+
+      # 只构建托盘程序 pikatok；开发用的 pikatok-report 不随发行包分发。
+      # Windows 发行包是便携 zip，要求解压即用，故静态链接 C 运行时（仅作用于本步骤）。
+      - name: 构建 pikatok（静态 C 运行时）
+        if: ${{ matrix.os == 'windows' }}
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p app --bin pikatok
+
+      - name: 构建 pikatok
+        if: ${{ matrix.os == 'linux' }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p app --bin pikatok
+
+      - name: 检查二进制仅依赖系统 DLL
+        if: ${{ matrix.os == 'windows' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsPath = & $vswhere -latest -products '*' -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vsPath) { throw 'Visual Studio not found' }
+          # 优先用与 runner 同架构的原生 dumpbin；arm64 上找不到时退回 x64 版（可模拟运行，能读取任意架构的 PE）
+          $hosts = if ($env:RUNNER_ARCH -eq 'ARM64') { @('Hostarm64\arm64', 'Hostx64\x64') } else { @('Hostx64\x64') }
+          $dumpbin = $null
+          foreach ($hostDir in $hosts) {
+            $dumpbin = Get-ChildItem -Path (Join-Path $vsPath 'VC\Tools\MSVC') -Recurse -Filter dumpbin.exe | Where-Object { $_.FullName -like "*\$hostDir\dumpbin.exe" } | Select-Object -First 1
+            if ($dumpbin) { break }
+          }
+          if (-not $dumpbin) { throw 'dumpbin.exe not found' }
+          Write-Output "dumpbin：$($dumpbin.FullName)"
+          $deps = @(& $dumpbin.FullName /dependents 'target\release\pikatok.exe')
+          if ($LASTEXITCODE -ne 0) { throw 'dumpbin failed' }
+          $deps | ForEach-Object { Write-Output $_ }
+          $bad = @($deps | Where-Object { $_ -match 'VCRUNTIME|MSVCP|ucrtbase|api-ms-win-crt' })
+          if ($bad.Count -gt 0) { throw "non-static C runtime dependency: $($bad -join ', ')" }
+
+      - name: 检查二进制动态依赖白名单
+        if: ${{ matrix.os == 'linux' }}
+        run: |
+          set -euo pipefail
+          needed=$(readelf -d target/release/pikatok | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+          echo "动态依赖："
+          echo "$needed"
+          bad=()
+          while IFS= read -r lib; do
+            [[ -n "$lib" ]] || continue
+            case " $LINUX_NEEDED_ALLOWLIST " in
+              *" $lib "*) ;;
+              *) bad+=("$lib") ;;
+            esac
+          done <<< "$needed"
+          if (( ${#bad[@]} > 0 )); then
+            echo "::error::出现白名单外的动态依赖：${bad[*]}" >&2
+            exit 1
+          fi
+
+      - name: 打包（pikatok.exe 与空文件 portable.flag）
+        if: ${{ matrix.os == 'windows' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = Join-Path $env:RUNNER_TEMP 'dist'
+          $stage = Join-Path $env:RUNNER_TEMP 'stage'
+          New-Item -ItemType Directory -Path $dist, $stage | Out-Null
+          Copy-Item -LiteralPath 'target\release\pikatok.exe' -Destination $stage
+          New-Item -ItemType File -Path (Join-Path $stage 'portable.flag') | Out-Null
+          $zip = Join-Path $dist $env:ASSET_NAME
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          try {
+            $entries = @($archive.Entries | ForEach-Object { [pscustomobject]@{ Name = $_.FullName; Length = $_.Length } })
+          } finally {
+            $archive.Dispose()
+          }
+          $names = @($entries | ForEach-Object { $_.Name } | Sort-Object) -join ','
+          if ($names -ne 'pikatok.exe,portable.flag') { throw "发行包内容不符：$names" }
+          if (($entries | Where-Object { $_.Name -eq 'portable.flag' }).Length -ne 0) { throw 'portable.flag 必须为空文件' }
+
+      - name: 打包（pikatok、portable.flag、pikatok.desktop、pikatok.png）
+        if: ${{ matrix.os == 'linux' }}
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/dist"
+          stage="$RUNNER_TEMP/stage"
+          mkdir -p "$dist" "$stage"
+          install -m 755 target/release/pikatok "$stage/pikatok"
+          : > "$stage/portable.flag"
+          install -m 644 crates/app/assets/linux/pikatok.desktop "$stage/pikatok.desktop"
+          install -m 644 crates/app/assets/linux/pikatok.png "$stage/pikatok.png"
+          tar --owner=0 --group=0 --numeric-owner -C "$stage" -czf "$dist/$ASSET_NAME" pikatok portable.flag pikatok.desktop pikatok.png
+          listing=$(tar -tzf "$dist/$ASSET_NAME" | LC_ALL=C sort | paste -sd,)
+          if [[ "$listing" != "pikatok,pikatok.desktop,pikatok.png,portable.flag" ]]; then
+            echo "::error::发行包内容不符：$listing" >&2
+            exit 1
+          fi
+
+      # 同一矩阵的各个构建没有各自的 job 输出，故在这里核对上传结果（状态、大小、摘要）；
+      # 发布 job 再按资产名与 GitHub 记录的摘要生成 SHA256SUMS。
+      - name: 上传到草稿并核对
+        if: ${{ needs.prepare.outputs.release == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.draft.outputs.tag }}
+          RELEASE_ID: ${{ needs.draft.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          asset="$RUNNER_TEMP/dist/$ASSET_NAME"
+          sha=$(sha256sum "$asset" | cut -d' ' -f1)
+          size=$(stat -c %s "$asset")
+          gh release upload "$TAG" "$asset"
+          assets=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '.assets[] | [.name, .state, .size, (.digest // "")] | @tsv' | tr -d '\r')
+          line=$(awk -F '\t' -v n="$ASSET_NAME" '$1 == n' <<< "$assets")
+          if [[ -z "$line" ]]; then echo "::error::草稿中没有资产：$ASSET_NAME" >&2; exit 1; fi
+          IFS=$'\t' read -r _ state got_size digest <<< "$line"
+          if [[ "$state" != uploaded ]]; then echo "::error::资产状态异常：$ASSET_NAME=$state" >&2; exit 1; fi
+          if [[ "$got_size" != "$size" ]]; then echo "::error::资产大小与构建结果不一致：$ASSET_NAME" >&2; exit 1; fi
+          if [[ "$digest" != "sha256:$sha" ]]; then echo "::error::资产摘要与构建结果不一致：$ASSET_NAME" >&2; exit 1; fi
+          echo "已上传 $ASSET_NAME（sha256:$sha，$size 字节）"
+
+  publish:
+    name: 发布
+    needs: [prepare, check, draft, build]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.check.result == 'success' && needs.draft.result == 'success' && needs.build.result == 'success' && needs.prepare.outputs.release == 'true' }}
+    concurrency:
+      group: ci-prune-${{ github.repository }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.draft.outputs.tag }}
+      MODE: ${{ needs.prepare.outputs.mode }}
+      ASSETS_JSON: ${{ needs.prepare.outputs.assets }}
+    steps:
+      - name: 查找草稿
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rows=$(gh api --paginate --jq '.[] | [.id, .tag_name, .draft] | @tsv' "repos/$GH_REPO/releases")
+          ids=$(awk -F '\t' -v t="$TAG" '$2 == t && $3 == "true" { print $1 }' <<< "$rows")
+          if [[ -z "$ids" ]]; then
+            echo "::error::未找到草稿 $TAG" >&2
+            exit 1
+          fi
+          if [[ "$ids" == *$'\n'* ]]; then
+            echo "::error::草稿 $TAG 不唯一" >&2
+            exit 1
+          fi
+          echo "release_id=$ids" >> "$GITHUB_OUTPUT"
+
+      - name: 生成期望资产清单
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.find.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          # 资产名来自版本检查（四个包）；大小与摘要取自草稿（各构建已逐个与本地结果核对）
+          names=$(jq -r '.[]' <<< "$ASSETS_JSON")
+          assets=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '.assets[] | [.name, .size, (.digest // "")] | @tsv')
+          : > "$RUNNER_TEMP/expected.tsv"
+          while IFS= read -r name; do
+            line=$(awk -F '\t' -v n="$name" '$1 == n' <<< "$assets")
+            if [[ -z "$line" ]]; then echo "::error::缺少资产：$name" >&2; exit 1; fi
+            IFS=$'\t' read -r _ size digest <<< "$line"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then echo "::error::资产摘要缺失或格式异常：$name" >&2; exit 1; fi
+            printf '%s\t%s\t%s\n' "$name" "${digest#sha256:}" "$size" >> "$RUNNER_TEMP/expected.tsv"
+          done <<< "$names"
+          if [[ $(wc -l < "$RUNNER_TEMP/expected.tsv") -ne 4 ]]; then echo "::error::期望资产数量应为 4" >&2; exit 1; fi
+
+      - name: 校验资产、上传 SHA256SUMS 并复核
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.find.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          check_assets() {
+            local expected="$1" assets name state size digest line sha exp_size expected_count
+            local -A got=()
+            assets=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '.assets[] | [.name, .state, .size, (.digest // "")] | @tsv')
+            while IFS=$'\t' read -r name state size digest; do
+              [[ -n "$name" ]] || continue
+              if [[ -n "${got[$name]:-}" ]]; then echo "::error::资产重复：$name" >&2; exit 1; fi
+              got[$name]=1
+              line=$(awk -F '\t' -v n="$name" '$1 == n' "$expected")
+              if [[ -z "$line" ]]; then echo "::error::多余的资产：$name" >&2; exit 1; fi
+              IFS=$'\t' read -r _ sha exp_size <<< "$line"
+              if [[ "$state" != uploaded ]]; then echo "::error::资产状态异常：$name=$state" >&2; exit 1; fi
+              if [[ "$size" != "$exp_size" ]]; then echo "::error::资产大小与构建结果不一致：$name" >&2; exit 1; fi
+              if [[ "$digest" != "sha256:$sha" ]]; then echo "::error::资产摘要与构建结果不一致：$name" >&2; exit 1; fi
+            done <<< "$assets"
+            expected_count=$(wc -l < "$expected")
+            if [[ ${#got[@]} -ne $expected_count ]]; then echo "::error::资产数量与清单不一致" >&2; exit 1; fi
+          }
+          check_assets "$RUNNER_TEMP/expected.tsv"
+          sums="$RUNNER_TEMP/SHA256SUMS"
+          LC_ALL=C sort "$RUNNER_TEMP/expected.tsv" | awk -F '\t' '{ print $2 "  " $1 }' > "$sums"
+          gh release upload "$TAG" "$sums"
+          final="$RUNNER_TEMP/expected-final.tsv"
+          sums_sha=$(sha256sum "$sums" | cut -d' ' -f1)
+          sums_size=$(stat -c %s "$sums")
+          {
+            cat "$RUNNER_TEMP/expected.tsv"
+            printf 'SHA256SUMS\t%s\t%s\n' "$sums_sha" "$sums_size"
+          } > "$final"
+          check_assets "$final"
+
+      - name: 公开 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.find.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          prerelease=true
+          latest=false
+          channel=dev
+          if [[ "$MODE" == stable ]]; then
+            prerelease=false
+            latest=true
+            channel=stable
+          fi
+          notes="$RUNNER_TEMP/notes.md"
+          {
+            echo "- 渠道：pikatok ($channel)"
+            echo "- 运行：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > "$notes"
+          draft_state=$(gh api -X PATCH "repos/$GH_REPO/releases/$RELEASE_ID" \
+            -F draft=false \
+            -F prerelease="$prerelease" \
+            -f make_latest="$latest" \
+            -F "body=@$notes" \
+            --jq '.draft')
+          if [[ "$draft_state" != false ]]; then
+            echo "::error::Release $TAG 未能公开" >&2
+            exit 1
+          fi
+          echo "::notice::已公开 $TAG"
+
+  prune:
+    name: 清理旧开发版
+    needs: [publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
+    concurrency:
+      group: ci-prune-${{ github.repository }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: 检出
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 安装 Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: 保留回退版本和最近开发版
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/ci-prune.cjs
+
+  cleanup:
+    name: 清理草稿
+    needs: [draft, build, publish]
+    if: ${{ always() && needs.draft.result == 'success' && needs.publish.result != 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: 删除本次草稿
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.draft.outputs.release_id }}
+          TAG: ${{ needs.draft.outputs.tag }}
+        run: |
+          set -euo pipefail
+          info=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '[.draft, .tag_name] | @tsv')
+          IFS=$'\t' read -r draft tag <<< "$info"
+          if [[ "$tag" != "$TAG" ]]; then
+            echo "::error::Release $RELEASE_ID 的标签与本次不符，不删除" >&2
+            exit 1
+          fi
+          if [[ "$draft" != true ]]; then
+            echo "::notice::Release $RELEASE_ID 已公开，不删除"
+            exit 0
+          fi
+          gh api -X DELETE "repos/$GH_REPO/releases/$RELEASE_ID"
+          echo "::notice::已删除草稿 $TAG（id $RELEASE_ID）"

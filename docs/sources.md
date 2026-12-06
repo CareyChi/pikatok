@@ -1,0 +1,266 @@
+# 内置插件清单与来源核实
+
+本文件列出 pikatok 内置的全部插件，以及编写每个插件所依据的来源事实（日志位置、格式、字段、接口）。插件的写法见 [plugin-spec.md](plugin-spec.md)，任务见 [dev-core.md](dev-core.md) §7（G 任务）。
+
+## 1. 核实状态
+
+- 第三方客户端的日志格式与额度接口都不是公开契约，会随客户端版本变化。本文件的事实来自两类来源：本机真实数据与官方文档（一手），以及 cc-switch 4.0.49（提交 `def5f2a`，2026-12-06）的实现所反映的格式（二手，只作线索）。
+- 每个条目标注状态：**待核实**（只有二手线索）或 **已核实（日期，客户端版本）**。G 任务开工第一步核实对应条目，把结论交主会话更新本文件后再写插件。
+- 核实用的真实样本只在本机只读使用，不入库；入库的样本按 [plugin-spec.md](plugin-spec.md) §9.3 虚构化。
+- 字段路径写成 JSON Pointer 形式，相对于一条记录。
+
+## 2. 用量插件
+
+| 插件 id | Agent 客户端 | 格式 | 被动额度 | 批次 | 状态 |
+| --- | --- | --- | --- | --- | --- |
+| `claude-code` | Claude Code | jsonl | — | P1 | 待核实 |
+| `codex` | Codex CLI | jsonl（含 zstd） | 有 | P1 | 待核实 |
+| `gemini-cli` | Gemini CLI | json、jsonl | — | P1 | 待核实 |
+| `opencode` | OpenCode | sqlite | — | P1 | 待核实 |
+| `grok-build` | Grok Build | jsonl | — | P4 | 待核实 |
+| `pi` | Pi | jsonl | — | P4 | 待核实 |
+| `oh-my-pi` | Oh My Pi | jsonl | — | P4 | 待核实（目录未知） |
+| `mcode` | MCode | sqlite | — | P4 | 待核实 |
+| `antigravity` | Antigravity（agy） | jsonl | — | P4 | 待核实 |
+| `kimi-code` | Kimi Code | jsonl | — | P4 | 待核实 |
+| `zcode` | ZCode | sqlite | — | P4 | 待核实 |
+| `qoder` | Qoder CLI（国际版） | jsonl | — | P4 | 待核实 |
+| `qoder-cn` | Qoder CLI（国内版） | jsonl | — | P4 | 待核实 |
+| `copilot-cli` | GitHub Copilot CLI | jsonl | — | P4 | 待核实 |
+| `workbuddy` | WorkBuddy | jsonl | — | P4 | 待核实 |
+| `codebuddy` | CodeBuddy CLI | jsonl | — | P4 | 待核实 |
+| `codebuddy-ide` | CodeBuddy IDE 插件 | json | — | P4 | 待核实 |
+| `deepseek-harness` | DeepSeek Harness | jsonl（含 zstd） | — | P4 | 待核实 |
+
+### 2.1 `claude-code`
+
+- 根目录：`CLAUDE_CONFIG_DIR`（独占）；否则 `{home}/.claude`、`{home}/.config/claude`。
+- 文件：`projects/**/*.jsonl`（含 `<会话>/subagents/` 与其下 `workflows/` 中的子代理记录）。
+- 记录：`/type` = `assistant`，`/message/id` 与 `/message/usage` 存在，`/message/model` ≠ `<synthetic>`。
+- 映射：时间 `/timestamp`（rfc3339）；模型 `/message/model`；会话 `/sessionId`；工作目录 `/cwd`；子代理 `/isSidechain`；服务层级 `/message/usage/service_tier`。
+- token（输入不含缓存）：`input` = `/message/usage/input_tokens`；`cache_read` = `cache_read_input_tokens`；`cache_write_1h` = `cache_creation/ephemeral_1h_input_tokens`；`cache_write_5m` = `cache_creation/ephemeral_5m_input_tokens`，没有细分时为 `cache_creation_input_tokens − 1h 部分`；`output` = `output_tokens`。
+- 去重：`/message/id` + `/requestId`；同一消息拆成多行时各行用量可能是流式中途值，`on_duplicate = "max"`。
+- 备注：恢复与分叉会话会把旧记录复制进新文件，靠去重键合并。
+
+### 2.2 `codex`
+
+- 根目录：`CODEX_HOME`（独占）；否则 `{home}/.codex`。
+- 文件：`sessions/**/rollout-*.jsonl`、`sessions/**/rollout-*.jsonl.zst`、`archived_sessions/*`（两个数据流）。
+- 记录结构：每行 `{timestamp, type, payload}`。
+  - `type = session_meta`：`set` 会话 `/payload/id`、工作目录 `/payload/cwd`。
+  - `type = turn_context`：`set` 模型 `/payload/model`。
+  - `type = event_msg` 且 `/payload/type = token_count` 且 `/payload/info` 非空：`emit`。
+- token（输入**含**缓存）：优先单次值 `/payload/info/last_token_usage`，没有时对 `/payload/info/total_token_usage` 求 `delta`。`input` = `input_tokens − cached_input_tokens`（缓存字段缺失时回退 `cache_read_input_tokens`）；`cache_read` = 缓存命中；`output` = `output_tokens`；`reasoning` = `reasoning_output_tokens`。
+- 去重：会话 id + `total_token_usage/total_tokens`（累计值单调）；同值重复写出 `ignore`。
+- 被动额度：`quota_time` 取行 `/timestamp`；`/payload/rate_limits/primary` 与 `secondary`（`optional`，可能为 `null`）的 `used_percent`、`window_minutes`、`resets_at`（时间格式待核实）。
+- 待核实点：
+  - `output_tokens` 是否已含推理 token。
+  - `cache_write_input_tokens` 是否出现、是否计费；若出现且非零，价格表须提供 `cache_write_5m` 单价，否则这些请求会被标为缺少单价。
+  - 服务层级（作者使用优先层级）是否写入日志。
+  - 分叉会话是否重放父会话的 `token_count`，重放部分能否用去重键合并。
+  - 模型是否另见于 `thread_settings_applied` 事件。
+
+### 2.3 `gemini-cli`
+
+- 根目录：`{home}/.gemini`。
+- 文件：`tmp/*/chats/session-*.json`（`json`，`records = "/messages"`，`document_context` 取会话 `/sessionId`）与 `tmp/*/chats/session-*.jsonl`（`jsonl`，结构待核实）。
+- 记录：`/type` = `gemini` 且 `/tokens` 为对象，四项 token 全 0 跳过（`when` 中写 `any` 加四个 `gt = 0`）。
+- 映射：时间 `/timestamp`；模型 `/model`；消息 id `/id`。
+- token（输入**含**缓存）：`input` = `tokens/input − tokens/cached`；`cache_read` = `tokens/cached`；`output` = `tokens/output + tokens/thoughts`；`reasoning` = `tokens/thoughts`。
+- 去重：会话 id + 消息 id，`on_duplicate = "replace"`（文件整体改写）。
+- 备注：日志中没有工作目录，目录名是项目路径的哈希，项目归属为“未知项目”。
+
+### 2.4 `opencode`
+
+- 根目录：`OPENCODE_DB`（独占，`file = true`）；否则 `{env:XDG_DATA_HOME}/opencode/opencode.db`（独占，`file = true`），再否则 `{home}/.local/share/opencode/opencode.db`（全平台）。
+- 数据流：两套表结构各一个 `sqlite` 数据流。
+  - 旧版：表 `message`，`data` 列为 JSON，`/data/role` = `assistant` 且 `/data/time/completed` 存在。
+  - 新版：表 `session_message`，`type` 为 `assistant` 或 `compaction`，后者需状态为完成或失败。
+  - 游标：会话或消息的更新时间（列名待核实）。
+- token（输入不含缓存）：`input` = `tokens/input`；`output` = `tokens/output + tokens/reasoning`；`reasoning` = `tokens/reasoning`；`cache_read` = `tokens/cache/read`；`cache_write_5m` = `tokens/cache/write`。
+- 其他：模型 `modelID`（新版 `model/id`）、服务商 `providerID`；`reported_cost` = `cost`；时间 `time/completed`（unix_ms 待核实）。
+- 去重：会话 id + 消息 id，`replace`。
+
+### 2.5 `grok-build`
+
+- 根目录：`{home}/.grok`。文件：`{sessions,archived_sessions}/*/*/updates.jsonl`，会话 id 取所在目录名（`{ file = "parent" }`）。
+- 记录：`/method` = `_x.ai/session/update`，`/params/update/sessionUpdate` = `turn_completed`，`usage` 为对象。
+- 每个模型一条：`each = { path = "…/usage/modelUsage" }`，模型为键名；`input` = `inputTokens − cachedReadTokens`（输入含缓存读）；`cache_read` = `cachedReadTokens`；`output` = `outputTokens`（推理已含在内）；`reported_cost` = `costUsdTicks ÷ 10¹⁰`。
+- 去重：会话 + `prompt_id` + 模型，`replace`。
+- 待核实：记录完整路径；`modelUsage` 缺失时的顶层 `usage` 结构；是否需要等文件写完再读。
+
+### 2.6 `pi` 与 `oh-my-pi`
+
+- `pi` 根目录：`PI_CODING_AGENT_SESSION_DIR`（独占）；否则 `{home}/.pi/agent/settings.json` 的 `/sessionDir`（独占，`json_file`）；否则 `{env:PI_CODING_AGENT_DIR}/sessions`（独占）；否则 `{home}/.pi/agent/sessions`。`oh-my-pi` 目录待调研，格式与 Pi 相同。
+- 记录：`/type` = `message` 且 `/message/role` 为 `assistant` 或 `toolResult` 且带 `usage`；或 `/type` 为 `compaction`、`branch_summary` 且带 `usage`；Oh My Pi 另有 `model_usage`。
+- token（输入不含缓存）：`usage/input`、`output`、`cacheRead`、`cacheWrite`；`reported_cost` = `cost/total`；服务商 `provider`。
+- 去重：条目 `id`；没有时用 `raw_hash`。
+
+### 2.7 `mcode`
+
+- 根目录：`MINIMAX_DATA_DIR`、`MAVIS_DATA_DIR`（独占）；否则 `{home}/.minimax`。文件：`v2/sqlite/runtime-state.sqlite`。
+- 查询：表 `local_runtime_token_usage`，游标 `id`。
+- token（输入不含缓存）：`input_tokens`；`output` = `output_tokens + reasoning_tokens`；`cache_read_tokens`；`cache_write_tokens`；`reported_cost` = `cost_usd`；时间 `ts`（格式待核实）。
+- 去重：`id`。
+
+### 2.8 `antigravity`
+
+- 根目录：`{home}/.gemini` 下的 `antigravity-cli/brain`、`antigravity/brain`、`antigravity-ide/brain`、`antigravity-acp/brain`。文件：`*/.system_generated/logs/transcript_full.jsonl`，会话 id 取目录名。
+- 记录：`/type` = `PLANNER_RESPONSE` 且 `/status` = `DONE`。
+- token（输入不含缓存，输出含思考）：`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`。
+- 去重：会话 + `step_index`。
+- 待核实：没有 transcript 时数据在 `conversations/*.db`，表结构未知；模型字段可能缺失（缺失时模型记 `unknown`，计为未定价）。
+
+### 2.9 `kimi-code`
+
+- 根目录：`KIMI_CODE_HOME`（独占）；否则 `{home}/.kimi-code`。文件：`sessions/*/*/agents/*/wire.jsonl`。
+- 记录（两种格式两条规则）：新版 `/type` = `context.append_loop_event` 且 `/event/type` = `step.end` 且带 `event/usage`；旧版 `agent.message.appended` 类事件中 `message/meta/usage`。
+- token（输入不含缓存）：`inputOther`、`output`、`inputCacheRead`、`inputCacheCreation`；模型与服务商在 `meta/model`。
+- 去重：服务商 + 消息 id；没有时 `raw_hash`。
+
+### 2.10 `zcode`
+
+- 根目录：`{home}/.zcode`。文件：`cli/db/db.sqlite`（WAL）。
+- 查询：表 `model_usage`，游标用行的更新时间列（列名待核实），条件 `>= :cursor`，不过滤 `running`：运行中的行先入库，完成后更新时间变化被再次读到并 `replace`。表中没有更新时间列时只读已完成的行，以完成时间作游标。
+- token：`input_tokens`、`output_tokens`（已含推理）、`reasoning_tokens`、`cache_read_input_tokens`、`cache_creation_input_tokens`；模型 `model_id`、服务商 `provider_id`；时间 `started_at`（unix_ms）；会话 `session_id`。
+- 去重：`id`，`replace`（运行中的行完成后会更新）。
+
+### 2.11 `qoder` 与 `qoder-cn`
+
+- 根目录：国际版 `QODER_CONFIG_DIR`（独占）或 `{home}/.qoder`；国内版 `QODERCN_CONFIG_DIR`（独占）或 `{home}/.qoder-cn`。文件：`projects/**/*.jsonl`。
+- 记录：`/type` = `assistant`，`/isApiErrorMessage` ≠ `true`，`/message/usage` 为对象。
+- token：Anthropic 风格字段（同 `claude-code`）。
+- 去重：`message/id`，没有时依次 `requestId`、`uuid`；同一消息多块是流式快照，`max`。
+- 待核实：使用自定义 OpenAI 协议服务商时，`input_tokens` 是否包含缓存（是则需减去）。账户“积分”不是费用，不映射为 `reported_cost`。
+
+### 2.12 `copilot-cli`
+
+- 根目录：`COPILOT_HOME`（独占）；否则 `{home}/.copilot`。文件：`session-state/*/events.jsonl`，会话 id 取目录名。
+- 记录：`/type` = `session.usage_record`。
+- token（`inputTokens` 含缓存读写）：`input` 优先取 `copilotUsage/tokenDetails` 中 `tokenType = input` 的数（`find`），否则 `inputTokens − cacheReadTokens − cacheWriteTokens`；`cache_read`、`cache_write_5m`、`output` 对应字段；模型 `data/model`。
+- 去重：会话 + 事件 `id`（没有时 `accounting/sequence`）。
+
+### 2.13 `workbuddy` 与 `codebuddy`
+
+- 根目录：`WORKBUDDY_CONFIG_DIR` / `CODEBUDDY_CONFIG_DIR`（独占）；否则 `{home}/.workbuddy` / `{home}/.codebuddy`。文件：`projects/*/*.jsonl` 与 `projects/*/*/subagents/*.jsonl`。
+- 记录：带 `providerData/rawUsage` 的事件（CodeBuddy 另可回退 `providerData/usage`）。
+- token（`prompt_tokens` 含缓存）：缓存读取 `prompt_cache_hit_tokens`、`cache_read_input_tokens`、`cached_tokens`、`prompt_tokens_details/cached_tokens` 中的最大值（`max`）；缓存写 `prompt_cache_write_tokens` 或 `cache_creation_input_tokens`；`input` = `prompt − 缓存读 − 缓存写`；`output` = `completion_tokens`（已含思考）；`reasoning` = `completion_thinking_tokens` 或 `completion_tokens_details/reasoning_tokens`。
+- 模型：`providerData/model` 或 `requestModelId`，去掉 `custom-local:` 前缀（`regex`）。
+- 去重：WorkBuddy 为会话 + 事件 `id`；CodeBuddy 为会话 + `messageId` + `stepSeq`。
+- 备注：`credit` 是积分，不映射为费用。
+
+### 2.14 `codebuddy-ide`
+
+- 根目录：Windows `{local_data}`、macOS `{config}`、Linux `{data}` 下的 `CodeBuddyExtension`。文件：`Data/**/history/*/*/index.json`（`json`，`records = "/requests"`）。
+- 记录：`/state` = `complete` 且 `/usage` 为对象。
+- token：`input` = `inputTokens − cacheTokens − cachedWriteTokens`；`cache_read` = `cacheTokens`；`cache_write_5m` = `cachedWriteTokens`；`output` = `outputTokens`。
+- 去重：请求 `id`，`replace`。
+- 限制：模型名在同目录的其他消息文件中，插件规范不支持跨文件取值；模型取本文件中可得的字段，取不到时记 `unknown`。待核实本文件是否含模型。
+
+### 2.15 `deepseek-harness`
+
+- 根目录：`DSH_HOME`（独占）；否则 `{home}/.dsh`。文件：`sessions/*/*/session.v4.jsonl` 与 `session.v4.jsonl.zstd`（多帧 zstd）。
+- 记录：`/type` = `assistant/message`。
+- token（互不重叠）：`data/usage/inputTokens`、`outputTokens`、`cacheReadTokens`、`cacheWriteTokens`；模型 `data/message/source/model`、服务商 `…/provider`；时间 `time`（unix_ms）。
+- 去重：`data/message/id`。
+
+## 3. 额度插件
+
+额度接入写在对应的 Agent 插件中（同一插件同时提供用量与额度），或作为独立的服务插件（`kind = "service"`）。
+
+| 插件 id | 内容 | 账户 | 批次 | 状态 |
+| --- | --- | --- | --- | --- |
+| `claude-code` | Claude 订阅窗口 | auto | P3 | 待核实 |
+| `codex` | ChatGPT 订阅窗口与额度点数（补充被动额度） | auto | P3 | 待核实 |
+| `gemini-cli` | Gemini Code Assist 配额 | auto | P3 | 待核实 |
+| `deepseek` | DeepSeek 余额 | manual | P3 | 待核实 |
+| `openrouter` | OpenRouter 余额 | manual | P3 | 待核实 |
+| `siliconflow` | 硅基流动余额（国内、国际站） | manual | P3 | 待核实 |
+| `zhipu-coding` | 智谱 GLM 编程套餐 | manual | P3 | 待核实 |
+| `kimi-coding` | Kimi 编程套餐 | manual | P3 | 待核实 |
+| `minimax-coding` | MiniMax 编程套餐 | manual | P3 | 待核实 |
+| `newapi` | New API 兼容中转站 | manual | P3 | 待核实 |
+| `sub2api` | Sub2API 兼容中转站 | manual | P3 | 待核实 |
+| `relay-balance` | 通用 `/user/balance` 中转站 | manual | P3 | 待核实 |
+| `copilot-cli` | Copilot 配额 | 待调研 | P4 | 待调研（令牌来源未知） |
+| `codebuddy` | CodeBuddy 套餐用量 | 待调研 | P4 | 待调研 |
+| `deepseek-harness` | DeepSeek 平台账户 | 待调研 | P4 | 待调研 |
+| `stepfun` | 阶跃星辰余额 | manual | P4 | 待核实 |
+| `novita` | Novita 余额 | manual | P4 | 待核实 |
+| `xiaomi-mimo` | 小米 MiMo 按量余额 | manual | P4 | 待核实 |
+| `xiaomi-mimo-token-plan` | 小米 MiMo Token 套餐 | manual | P4 | 待核实 |
+| `zhipu-balance` | 智谱账户余额 | manual | P4 | 待核实 |
+| `zenmux` | ZenMux 订阅窗口 | manual | P4 | 待核实 |
+| `opencode-go` | OpenCode Go 用量窗口 | manual | P4 | 待核实 |
+| `ollama-cloud` | Ollama Cloud 余额与窗口 | manual | P4 | 待核实 |
+| `command-code` | Command Code 额度 | manual | P4 | 待核实 |
+
+### 3.1 订阅（复用客户端登录凭据）
+
+**`claude-code`**
+
+- 凭据：根目录下 `.credentials.json`（Windows、Linux），macOS 钥匙串服务 `Claude Code-credentials`；字段 `/claudeAiOauth/accessToken`，过期 `/claudeAiOauth/expiresAt`（unix_ms）。
+- 请求：`GET https://api.anthropic.com/api/oauth/usage`，头 `Authorization: Bearer <令牌>`、`anthropic-beta: oauth-2025-04-20`。
+- 映射：各窗口对象（5 小时、7 天、分模型 7 天）的 `utilization`（百分比）与 `resets_at`；窗口键名与是否另有 `limits[]` 待核实。
+- 非官方接口。
+
+**`codex`**
+
+- 凭据：根目录下 `auth.json` 的访问令牌与账户 id（字段路径待核实），不取刷新令牌。
+- 请求：`GET https://chatgpt.com/backend-api/wham/usage`，头 `Authorization: Bearer`、`ChatGPT-Account-Id`，客户端标识头待核实。
+- 映射：`rate_limit/primary_window`、`secondary_window` 的 `used_percent`、`limit_window_seconds`（÷60 为分钟）、`reset_at`；`credits/balance` 为余额（`unit = "credits"`，含义待核实）；`plan_type` 为套餐名。窗口 `id` 与被动额度一致（`primary`、`secondary`）。
+- 非官方接口。
+
+**`gemini-cli`**
+
+- 凭据：`{home}/.gemini/oauth_creds.json` 的访问令牌与过期时间（字段待核实）。访问令牌约一小时过期，CLI 未运行时会显示“凭据已过期”，属预期行为。
+- 请求：先 `POST https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` 取 `cloudaicompanionProject`，再 `POST …/v1internal:retrieveUserQuota`（请求体引用前者，§6.2 的响应引用）。
+- 映射：`buckets[]` 每项一个窗口：`modelId` 为标签，`remainingFraction` 换算为已用百分比 `(1 − x) × 100`，`resetTime`。
+- 非官方接口。
+
+### 3.2 平台余额
+
+均为用户填写 API 密钥（`secret` 输入），`Authorization: Bearer <密钥>`。
+
+| 插件 | 请求 | 映射 |
+| --- | --- | --- |
+| `deepseek` | `GET https://api.deepseek.com/user/balance` | `balance_infos[]` 每项一个余额：`currency`、`total_balance` |
+| `openrouter` | `GET https://openrouter.ai/api/v1/credits` | 余额 = `data/total_credits − data/total_usage`，总额 `total_credits`，USD |
+| `siliconflow` | `GET https://api.siliconflow.cn/v1/user/info`；`choice` 输入切换国际站 `.com` | `data/totalBalance`，币种按站点（国内 CNY、国际 USD，待核实） |
+| `stepfun` | `GET https://api.stepfun.com/v1/accounts` | `balance`，CNY |
+| `novita` | `GET https://api.novita.ai/v3/user/balance` | `availableBalance ÷ 10000`，USD |
+| `xiaomi-mimo` | `GET https://api.xiaomimimo.com/v1/platform/balance` | `balance_infos[]`：`total_available`、`currency` |
+| `zhipu-balance` | `GET https://<站点>/api/biz/account/query-customer-account-report`，站点 `open.bigmodel.cn` 或 `api.z.ai`；认证头**不加** `Bearer` | `data/availableBalance` 或 `balance` |
+
+### 3.3 编程套餐
+
+| 插件 | 请求 | 映射 |
+| --- | --- | --- |
+| `zhipu-coding` | `GET https://<站点>/api/monitor/usage/quota/limit`（团队版：组织、项目为可选输入，填写时发送对应请求头，`query` 写 `type = { value = "2", if_input = "<组织输入 id>" }`）；认证不加 `Bearer` | `data/limits[]` 每项一个窗口：`type` 经 `map` 转为标签，`percentage`，`nextResetTime`（unix_ms）；`data/level` 为套餐名 |
+| `kimi-coding` | `GET https://api.kimi.com/coding/v1/usages`（站点可选 `api.kimi.ai`） | 各窗口 `limit_5h`、`limit_7d`、`limit_month_total` 等的 `used_ratio × 100`；具体结构待核实 |
+| `minimax-coding` | `GET https://<站点>/v1/api/openplatform/coding_plan/remains`，站点 `api.minimaxi.com` 或 `api.minimax.io` | `model_remains[]` 中 `model_name = general` 的项（`each` + `where`）：已用 = `100 − current_interval_remaining_percent`，`end_time`；周窗口字段同理 |
+| `zenmux` | `GET <用户填写的地址>` | `data/quota_5_hour`、`quota_7_day` 的 `usage_percentage`、`resets_at` |
+| `opencode-go` | `GET https://opencode.ai/zen/go/v1/usage` | `usage` 对象每个键一个窗口（`each`）：`percent`、`resetsAt` |
+| `ollama-cloud` | `GET https://ollama.com/api/balance` | 余额 `included/balance_usd`、总额 `allowance_usd`；各窗口 `remaining_percent` |
+| `xiaomi-mimo-token-plan` | `GET https://token-plan-cn.xiaomimimo.com/v1/platform/token_plan` | 窗口：`quota/used_credits`、`total_credits`，单位 `credits` |
+| `command-code` | `GET https://api.commandcode.ai/alpha/billing/credits` 等多个请求 | `credits`、`windowLimits` 结构待核实 |
+
+### 3.4 中转站
+
+| 插件 | 输入 | 请求 | 映射 |
+| --- | --- | --- | --- |
+| `newapi` | 站点地址、访问令牌、用户 id、额度单位（缺省 500000 = 1 美元） | `GET {{input.base_url}}/api/user/self`，头 `Authorization: Bearer`、`New-Api-User: {{input.user_id}}` | 余额 = `data/quota ÷ 单位`，已用 `data/used_quota ÷ 单位` |
+| `sub2api` | 站点地址、API 密钥 | `GET {{input.base_url}}/v1/usage` | `remaining`、`quota/limit`、`quota/used`；`isValid` 为假时 `rejected` |
+| `relay-balance` | 站点地址、API 密钥 | `GET {{input.base_url}}/user/balance` | `balance`；`is_active` 为假时 `rejected` |
+
+### 3.5 不支持的来源
+
+以下接入方式与插件规范的安全约束冲突，不提供：
+
+| 来源 | 原因 |
+| --- | --- |
+| Grok 订阅额度 | 响应为无公开定义的 protobuf，不是 JSON |
+| WorkBuddy 套餐 | 通过本机进程间通信代发请求 |
+| 通过子进程运行 `agy`、`claude` 读取用量 | 插件不能执行程序 |
+| 火山方舟编程套餐 | 需要 AK/SK 签名算法，属于为单一平台定制的代码 |
+| 任何需要刷新 OAuth 令牌的查询 | 刷新会使客户端登录失效（[plugin-spec.md](plugin-spec.md) §3.4） |

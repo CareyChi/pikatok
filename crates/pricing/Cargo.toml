@@ -1,0 +1,10 @@
+[package]
+name = "pricing"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+model = { path = "../model" }
+
+[lints]
+workspace = true

@@ -1,0 +1,647 @@
+# 插件开发规范
+
+本规范面向为 pikatok 适配新 Agent 客户端或新平台的开发者与 AI。只读本文件即可写出、校验并测试一个插件。
+
+当前插件接口版本：**`api_version = 1`**。
+
+## 1. 概述
+
+pikatok 本体与数据来源解耦：本体不包含任何针对具体 Agent 客户端或平台的代码。所有数据接入都由**插件**完成，插件有两种能力，可以只提供其一，也可以都提供：
+
+- **用量接入**：告诉本体某个 Agent 客户端把会话用量写在哪里、如何从中取出字段，产出**标准用量记录**（§5）。
+- **额度接入**：告诉本体如何查询某个订阅或账户的额度与余额，产出**标准额度报告**（§7）。日志中携带的额度信息也可以由用量接入顺带产出（§4.6）。
+
+| 插件负责（声明） | 本体负责（实现） |
+| --- | --- |
+| Agent 或平台的名称与标识 | 按声明发现目录与文件、监听变化 |
+| 用量文件在哪里、什么格式、哪些记录是一次用量、各字段怎么取与换算 | 增量读取、状态保存、表达式求值、类型校验、去重、项目归属 |
+| 额度查询需要用户填什么、读哪个凭据、发什么请求、响应字段如何对应 | 凭据读取与保管、发送请求、主机限制、错误分类、刷新计划 |
+| — | 计价、存储、统计、界面、提醒 |
+
+插件是**纯声明**的：一个 TOML 清单加若干测试样本，不含可执行代码。插件：
+
+- 不能执行代码，不能写任何文件；
+- 只能读取自己声明的根目录与凭据文件；
+- 只能向自己声明的主机发送请求，客户端凭据只发往清单中写明的主机（§6.4）；
+- 不能提取刷新令牌、不能请求令牌刷新（§3.4）。
+
+插件表达不了某种格式或接口时，不在本体中为某个 Agent 或平台写特殊代码，而是按 §11 扩展本规范的通用能力。
+
+## 2. 目录、加载与授权
+
+### 2.1 目录
+
+```
+<插件 id>/
+├── plugin.toml                 清单
+└── fixtures/                   测试样本（§9），内置插件必须提供
+    ├── usage/<用例名>/
+    └── quota/<用例名>/
+```
+
+| 位置 | 说明 |
+| --- | --- |
+| 仓库 `plugins/<id>/` | 内置插件，编译进程序 |
+| 数据目录 `plugins/<id>/` | 用户插件；与内置插件同 id 时覆盖内置插件 |
+
+- `id` 匹配 `^[a-z0-9][a-z0-9-]{1,39}$`，与目录名一致。
+- 某个插件加载失败只影响它自己：该插件不启用，设置页显示文件、行号与原因。
+- 用户可在设置页逐个启用或停用插件、重新加载插件目录。
+
+### 2.2 访问声明与授权
+
+插件的**访问声明**是它会读取的全部路径（根目录、凭据文件、钥匙串条目）、会访问的全部主机，以及全部 `url` 类型输入及其缺省值（§3.3）。
+
+- 内置插件随程序发布，视为已授权。
+- 用户插件首次启用时，以及访问声明与上次批准时不同时，本体列出完整的访问声明请用户确认；确认前插件不启用。批准记录保存访问声明的摘要。
+- 设置页始终可查看每个插件的访问声明。
+
+## 3. 清单通用部分
+
+### 3.1 `[plugin]`
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `api_version` | 是 | 整数，本规范版本，当前为 `1` |
+| `id` | 是 | 插件标识 |
+| `name` | 是 | Agent 客户端或平台的显示名 |
+| `badge` | 否 | 字母标，1–2 个大写 ASCII 字母或数字；缺省由 `name` 生成（[ui.md](ui.md) §2.4） |
+| `version` | 是 | 插件自身版本，语义化版本 |
+| `kind` | 是 | `agent`（Agent 客户端）或 `service`（服务平台、中转站） |
+| `homepage` | 否 | 主页 |
+| `min_app` | 否 | 用到较新本体才有的能力时，声明所需最低本体版本；本体低于该版本时插件不启用，设置页提示所需版本 |
+| `notes` | 否 | 给维护者的一行说明（如适配的客户端版本范围），不在界面显示 |
+
+### 3.2 `[[root]]`：根目录候选
+
+用量接入与凭据文件都相对根目录定位。按顺序解析，得到根目录集合。
+
+| 字段 | 说明 |
+| --- | --- |
+| `id` | 可选，根目录标识，供数据流按 `roots` 选用（§4.1） |
+| `env` | 环境变量名；存在且非空时取其值 |
+| `path` | 路径模板，全平台通用 |
+| `windows`、`macos`、`linux` | 分平台路径模板，与 `path` 二选一；未写的平台不使用本条 |
+| `json_file` + `pointer` | 从某个 JSON 文件（路径模板）的指定字段读取路径，用于客户端在自己的设置文件中改过目录的情况；文件或字段不存在时本条不生效 |
+| `file` | `true` 表示解析出的是一个文件而不是目录（如环境变量直接指向数据库文件）；数据流用 `globs = ["."]` 匹配它本身 |
+| `exclusive` | `true` 时：本条解析出存在的路径，就只用本条，忽略**同 `id`**（未写 `id` 时为全部未写 `id`）的其余候选。缺省 `false` |
+
+每条必须且只能有 `env`、`path`、分平台路径、`json_file` 之一。解析出的相对路径以用户主目录为基准。只有实际存在的路径进入集合；集合为空时插件状态为“未发现”。
+
+- 根目录在启动与重新加载插件时解析。对尚不存在的候选路径，本体非递归地监听其最近一层已存在的上级目录，路径出现时重新解析该插件，因此客户端在 pikatok 之后安装也能自动发现（不轮询）。
+- 需要跨组独占时，把候选写在同一 `id` 下。
+- 用户可在设置页为插件手动添加根目录；插件的候选写了 `id` 时，添加时须选择所属 `id`。手动添加的根目录排在自动解析结果之前，不受 `exclusive` 影响。
+
+路径模板变量：
+
+| 变量 | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| `{home}` | `%USERPROFILE%` | `$HOME` | `$HOME` |
+| `{config}` | `%APPDATA%` | `~/Library/Application Support` | `$XDG_CONFIG_HOME`，缺省 `~/.config` |
+| `{data}` | `%APPDATA%` | `~/Library/Application Support` | `$XDG_DATA_HOME`，缺省 `~/.local/share` |
+| `{local_data}` | `%LOCALAPPDATA%` | `~/Library/Application Support` | `$XDG_DATA_HOME`，缺省 `~/.local/share` |
+| `{cache}` | `%LOCALAPPDATA%` | `~/Library/Caches` | `$XDG_CACHE_HOME`，缺省 `~/.cache` |
+| `{env:NAME}` | 环境变量 `NAME` 的值；未设置或为空时本条候选不生效 | 同左 | 同左 |
+
+路径分隔符一律写 `/`。
+
+### 3.3 `[[input]]`：用户输入
+
+额度接入需要用户提供的参数（如中转站地址、API 密钥）。本体据此生成“添加账户”表单，每个账户保存一组输入值。
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `id` | 是 | 输入标识，模板中用 `{{input.<id>}}` 引用 |
+| `label` | 是 | 表单标签（短名词） |
+| `type` | 是 | `text`、`url`、`secret`、`number`、`choice` |
+| `required` | 否 | 缺省 `true` |
+| `default` | 否 | 缺省值 |
+| `choices` | `choice` 必填 | 可选值数组 |
+
+- `secret` 类型只存系统凭据管理器，界面与日志中不回显。
+- `url` 类型的值须为 `https://` 或 `http://` 开头的地址；其主机与端口自动加入该账户的允许主机，但不接收客户端凭据（§6.4）。在模板中只能出现在 `url` 的开头，去掉末尾 `/` 后原样代入。
+- 可选输入未填写时为空：引用它的请求头与查询参数不发送（§6.2）；`url` 与 `body` 不得引用可选输入，否则校验失败。
+
+### 3.4 `[[credential]]`：读取本机已有凭据
+
+用于复用 Agent 客户端已登录的凭据（如 CLI 的登录令牌）。
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `id` | 是 | 凭据标识，模板中用 `{{cred.<id>.<字段>}}` 引用 |
+| `from` | 是 | 来源候选数组，按顺序取第一个存在的；每项为 `{ root_file = "相对根目录的路径" }`、`{ path = "路径模板" }` 或 `{ keychain_service = "服务名", keychain_account = "账户名（可选）" }`（仅 macOS），每项可加 `os = "windows" / "macos" / "linux"` 限定平台 |
+| `format` | 是 | `json`（内容按 JSON 解析）或 `text`（整个内容去首尾空白为一个值） |
+| `fields` | 是 | `{ 字段名 = "JSON Pointer" }`；`text` 格式时写 `{ 字段名 = "" }` |
+| `expires_at` | 否 | 值表达式（带 `time`），指向过期时间；已过期时不发请求，报 `credential_expired` |
+
+规则：
+
+- 本体每次查询前重新读取凭据，用后丢弃，不缓存、不写回。
+- **不得提取刷新令牌，不得请求令牌刷新端点。** 许多客户端的刷新令牌会轮换，插件一旦刷新，客户端手里的令牌立即失效、用户被登出。为此：
+  - `json` 格式的 `fields` 指针不得为空串，任一段含 `refresh`（不区分大小写）时校验失败；
+  - 字段取到的值必须是字符串或数字，取到对象或数组时报 `credential_missing`；
+  - `text` 格式读到的内容能解析为 JSON 对象或数组时拒绝，报 `credential_missing`。
+- 含 `{{cred.*}}` 的请求只能发往 `hosts` 中的主机；`url` 类型输入带来的主机不接收凭据值，违反时报 `host_not_allowed`。
+- 访问令牌过期时只报告过期，由用户在对应客户端中操作一次后自然恢复。
+
+## 4. 用量接入
+
+### 4.1 `[[stream]]`：数据流
+
+一个插件可有多个数据流（如“活动会话”和“归档会话”格式不同）。
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `id` | 是 | 插件内唯一 |
+| `globs` | 是 | 相对根目录的匹配规则数组，支持 `*`、`**`、`?`、`{a,b}` |
+| `exclude` | 否 | 排除规则数组 |
+| `roots` | 否 | 只在这些 `id` 的根目录下匹配；缺省为全部根目录 |
+| `format` | 是 | `jsonl`、`json`、`sqlite`，见 §4.2 |
+| `compression` | 否 | `zstd`：文件为 zstd 压缩（可由多帧拼接，末帧未写完时忽略该帧）。缺省按扩展名判断：`.zst`、`.zstd` 视为 zstd，其余不压缩 |
+| `granularity` | 否 | `request`（每条记录是一次请求，缺省）或 `aggregate`（每条记录是多次请求的汇总） |
+| 格式参数 | 视格式 | 见 §4.2 |
+| `[[stream.rule]]` | 是 | 记录规则，见 §4.3 |
+
+`aggregate` 的记录无法按单次请求定档，多档位模型会被标为“无法定档”而不计金额；能取到单次请求数据时必须用 `request`。
+
+### 4.2 文件格式
+
+**`jsonl`**：每行一个 JSON 值，每个值是一条记录。本体按字节偏移增量读取，只处理以换行结尾的完整行；文件变小或被替换时从头重读，依赖去重避免重复。适用于只追加写入的日志。压缩的 `jsonl` 无法按偏移续读，每次变化整体解压重读，已处理过的记录靠去重跳过。单行超过 16 MiB 时跳过该行并计为解析失败。
+
+**`json`**：整个文件是一个 JSON 文档。
+
+| 参数 | 说明 |
+| --- | --- |
+| `records` | JSON Pointer，指向记录数组；为空串 `""` 时整个文档即一条记录 |
+| `document_context` | 可选，`{ 变量名 = 值表达式 }`，处理记录前从整个文档求值写入上下文 |
+
+文件每次变化都整体重读，靠去重与 `on_duplicate` 保证结果正确。适用于整体改写的会话文件、每条消息一个文件的存储。
+
+**`sqlite`**：
+
+| 参数 | 说明 |
+| --- | --- |
+| `query` | 单条只读 `SELECT`；条件写 `游标列 >= :cursor`（与上次最大值相同的行会再次读到，由去重合并，避免同值的行漏读），并按游标列升序排序 |
+| `cursor` | 游标列名，取值单调不减（如自增 id、更新时间）；行内容会被更新的表用更新时间作游标 |
+| `json_columns` | 可选，内容为 JSON 文本、需要解析后再取字段的列名 |
+
+本体以只读方式打开数据库（同时监听 `-wal` 文件的变化），每次变化执行一次查询，`:cursor` 绑定上次处理到的最大游标值（首次为 `0`），每行转为一条记录：列名为键，`json_columns` 中的列解析为 JSON 值。数据库被客户端锁住时等待下一次变化再读，不报错。
+
+表结构随客户端版本变化时，用多个数据流分别适配，查询失败（如表不存在）的数据流记为“不适用”而不是错误，只要插件内至少一个数据流可用。
+
+### 4.3 记录规则
+
+每条记录按顺序与全部 `[[stream.rule]]` 比对，**每一条条件成立的规则都会执行**。
+
+| 字段 | 说明 |
+| --- | --- |
+| `when` | 条件数组，全部成立才执行；省略表示总是执行；需要“或”“非”时用 `any`、`not` |
+| `set` | `{ 变量名 = 值表达式 }`：写入上下文 |
+| `each` | 可选，`{ path = "/数组或对象", where = [条件…] }`：对其中每个元素（对象则每个键值对）各执行一次 `emit`，`where` 只保留满足条件的元素（条件 `path` 相对元素）；元素内用 `{ item = … }`、`{ key = true }` 取值。路径不存在或为空时不产出记录；单个元素失败只计该元素为解析失败。适用于一条记录含多个模型用量的格式 |
+| `emit` | 产出一条标准用量记录（§5） |
+| `quota` | 产出被动额度数据（§4.6），须同时写 `quota_time` |
+| `quota_time` | 被动额度的获取时间，值表达式，须带 `time` |
+| `on_duplicate` | 仅用于 `emit`：`ignore`（缺省）、`replace` 或 `max`（§4.5） |
+
+一条规则同时有 `set` 与 `emit` 时，先执行 `set`。
+
+条件写法：
+
+| 写法 | 含义 |
+| --- | --- |
+| `{ path = "/type", eq = "assistant" }` | 值等于（JSON 类型与值都相同） |
+| `{ path = "/model", ne = "<synthetic>" }` | 值不等于；字段不存在也算成立 |
+| `{ path = "/kind", in = ["a", "b"] }` | 值在列表中 |
+| `{ path = "/usage", exists = true }` | 存在且不为 `null`；`false` 表示不存在或为 `null` |
+| `{ path = "/model", matches = "^gpt-" }` | 字符串匹配正则（RE2 语法） |
+| `{ path = "/usage/input", gt = 0 }` | 数值比较：`gt`、`ge`、`lt`、`le`；只比较 JSON 数字，值不存在或不是数字时不成立 |
+| `{ any = [条件, …] }` | 任一条件成立 |
+| `{ not = 条件 }` | 条件不成立 |
+| `{ ctx = "model", exists = true }` | 以上各写法都可以把 `path` 换成 `ctx`，判断上下文变量 |
+
+### 4.4 上下文
+
+- 上下文是一组变量，作用域为**单个文件**，在后续记录的表达式中用 `{ ctx = "名" }` 读取。用于“前面某行声明模型或会话，后面的用量行引用”这类格式。
+- 本体把上下文与读取位置一起保存，增量续读时恢复；文件从头重读时清空。
+- 上下文变量只能是字符串、数字、布尔或 `null`，字符串不超过 1 KiB；不满足时该变量不写入，该记录计为解析失败。不得把消息正文放入上下文。
+
+### 4.5 去重与更新
+
+- 去重键 = SHA-256（插件 id 与 `dedup` 各组成部分组成的 JSON 数组的规范序列化）。字符串与数字按 JSON 类型区分（`1` 与 `"1"` 不同），数字按十进制最短形式写出。任一组成部分不存在或为 `null` 时该记录计为解析失败；需要回退时用 `first`。
+- 去重范围是（插件 id、去重键），跨数据流、跨文件生效。
+- `ignore`：已存在同键记录时丢弃新记录。适用于同一请求被重复写出。
+- `replace`：用新记录整体替换旧记录，统计与金额随之修正。适用于同一消息被多次改写、最后一次才是最终用量。
+- `max`：与旧记录逐个 token 字段取较大值合并，其他字段取新记录。适用于同一请求被拆成多行、各行是流式过程中不同时刻的用量快照。
+- `replace` 与 `max` 得到的记录由本体重新计价，不沿用任何一行原来的计价结果（[pricing.md](pricing.md) §9）。
+
+### 4.6 被动额度
+
+日志中带有额度信息（如每次请求后写出的速率限制状态）时，规则可用 `quota` 产出额度窗口，不需要联网：
+
+```toml
+[[stream.rule]]
+when = [{ path = "/payload/rate_limits", exists = true }]
+quota_time = { path = "/timestamp", time = "rfc3339" }
+quota = [
+  { id = "primary", used_percent = { path = "/payload/rate_limits/primary/used_percent" },
+    window_minutes = { path = "/payload/rate_limits/primary/window_minutes" },
+    resets_at = { path = "/payload/rate_limits/primary/resets_at", time = "unix_s" } },
+  { id = "secondary", optional = true,
+    used_percent = { path = "/payload/rate_limits/secondary/used_percent" },
+    window_minutes = { path = "/payload/rate_limits/secondary/window_minutes" },
+    resets_at = { path = "/payload/rate_limits/secondary/resets_at", time = "unix_s" } },
+]
+```
+
+字段与 §7.2 的窗口相同，`quota_time` 为获取时间。窗口项写 `optional = true` 时取不到必需值则省略该窗口；未写时本条记录的被动额度整体作废。被动额度失败只计入该文件的解析失败数，不影响同一条记录的 `emit`。被动额度写入该插件的自动账户（§6.1），与主动查询的窗口 `id` 相同时以获取时间较新者为准。
+
+## 5. 标准用量记录（v1）
+
+`emit` 是一个表：键为下列字段名，值为值表达式（§8）。任一必填字段缺失或类型不符时，该记录计为“解析失败”，不入库。
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `timestamp` | 时间 | 是 | 请求完成时间；表达式须带 `time` |
+| `model` | 字符串 | 是 | 模型名，保持日志原样，计价时由价格表匹配 |
+| `dedup` | 表达式数组 | 是 | 去重键的组成部分（§4.5）；必须能区分不同请求、合并同一请求的重复写出 |
+| `input` | 整数 ≥ 0 | 是 | 未命中缓存、也未写入缓存的输入 token |
+| `output` | 整数 ≥ 0 | 是 | 输出 token，**含**推理 token |
+| `cache_read` | 整数 ≥ 0 | 否 | 命中缓存的输入 token，缺省 0 |
+| `cache_write_5m` | 整数 ≥ 0 | 否 | 写入 5 分钟缓存的 token；日志不区分时长时全部记在这里，缺省 0 |
+| `cache_write_1h` | 整数 ≥ 0 | 否 | 写入 1 小时缓存的 token，缺省 0 |
+| `reasoning` | 整数 ≥ 0 | 否 | 输出中的推理 token，仅展示；大于 `output` 时该记录解析失败；缺省 0 |
+| `session` | 字符串 | 否 | 会话标识 |
+| `cwd` | 字符串 | 否 | 工作目录绝对路径，用于项目归属 |
+| `provider` | 字符串 | 否 | 服务商标识（如 `anthropic`、`openai`），用于筛选与价格匹配 |
+| `service_tier` | 字符串 | 否 | 服务层级，只能取 [pricing.md](pricing.md) §4.1 所列之一，日志原值用 `map` 转换；表外的值使该记录解析失败；缺省 `standard` |
+| `subagent` | 布尔 | 否 | 是否由子代理发起，缺省 `false` |
+| `reported_cost` | 十进制 | 否 | 客户端自己记录的费用，仅展示对照，不参与计价 |
+| `reported_currency` | 字符串 | 否 | `reported_cost` 的币种，`USD` 或 `CNY`，缺省 `USD`；其他币种时本字段与 `reported_cost` 都视为未提供 |
+
+### 5.1 口径归一化
+
+插件必须把日志的原始字段换算为上表口径：
+
+| 日志口径 | 写法 |
+| --- | --- |
+| 输入**包含**缓存命中（OpenAI 风格） | `input = { sub = [输入总数, { path = "…缓存命中…", default = 0 }] }`，`cache_read` 取缓存命中数 |
+| 输入**不含**缓存（Anthropic 风格） | 直接映射 |
+| 输出**不含**推理 token | `output = { sum = [输出, 推理] }` |
+| 一次响应拆成多行、每行重复完全相同的用量 | `dedup` 用对每行都相同的响应 id，`on_duplicate = "ignore"` |
+| 一次响应拆成多行、各行是流式过程中的用量快照 | 同上，`on_duplicate = "max"` |
+| 同一消息多次改写，最终用量在最后一次 | `on_duplicate = "replace"` |
+| 只有会话累计值、没有单次值 | 各 token 字段用 `{ delta = … }` 求单次值；有单次值时优先用单次值：`{ first = [单次值, { delta = 累计值 }] }` |
+| 输入含缓存、但另有“纯输入”明细字段 | 优先取明细：`{ first = [明细, { sub = [...] }] }` |
+
+## 6. 额度接入
+
+### 6.1 `[quota]`
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `hosts` | 是 | 允许访问的主机名数组（不含协议与路径） |
+| `account` | 是 | `auto`：不需要用户输入，凭据存在时自动生成唯一账户；`manual`：用户按 `[[input]]` 添加账户，可添加多个 |
+| `refresh_secs` | 否 | 建议刷新间隔，缺省 300，最小 60；用户可在设置中改 |
+| `[[quota.request]]` | 是 | 请求，见 §6.2 |
+| `[[quota.error]]` | 否 | 错误规则，见 §6.3 |
+| `[quota.report]` | 是 | 响应到标准额度报告的映射，见 §7 |
+
+只有被动额度、没有主动查询的插件不写 `[quota]`，自动账户由被动额度产生。
+
+### 6.2 `[[quota.request]]`
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `id` | 是 | 请求标识，映射中用 `{ response = "<id>", path = … }` 引用其响应 |
+| `method` | 是 | `GET` 或 `POST` |
+| `url` | 是 | URL 模板；`url` 类型输入只能出现在开头（§3.3） |
+| `query` | 否 | `{ 名 = 模板 }`，代入后按 URL 编码追加为查询参数 |
+| `headers` | 否 | `{ 名 = 模板 }` |
+| `body` | 否 | TOML 表，代入后序列化为 JSON 请求体，自动加 `Content-Type: application/json`；模板只能出现在字符串值中，代入结果为 JSON 字符串 |
+
+`query` 与 `headers` 的值也可写成 `{ value = 模板, if_input = "<输入 id>" }`：该可选输入填写时才发送此项。
+
+- 模板中可用 `{{input.<id>}}`、`{{cred.<id>.<字段>}}`、`{{response.<请求 id>:<JSON Pointer>}}`（引用**更早**请求的响应字段，如先查项目 id 再查额度）；引用不存在的输入或凭据时不发请求，报 `credential_missing`，引用不存在的响应字段时报 `bad_response`。
+- 多个请求按书写顺序依次发送；任一请求失败即停止，按 §6.3 报告。
+- 代入规则：非 `url` 类型的输入出现在 URL 主机部分时（如可选站点）按原值代入、不做 URL 编码，值只允许 `[a-z0-9.-]`，否则报 `bad_input`，代入后的主机仍须在 `hosts` 中；路径与 `query` 中的值按 URL 编码；请求头中原样写入，代入结果含 CR、LF 或其他控制字符时不发请求，报 `bad_input`；`body` 中的值作为 JSON 字符串写入。
+- `headers`、`query` 中引用了未填写的可选输入的项不发送；`url`、`body` 引用可选输入时校验失败。
+- 响应须为 JSON，大小不超过 1 MiB；超时 10 秒。
+
+### 6.3 `[[quota.error]]`
+
+按顺序比对，第一条成立的规则决定错误种类：
+
+| 字段 | 说明 |
+| --- | --- |
+| `request` | 适用的请求 id；省略表示全部 |
+| `status` | HTTP 状态码数组 |
+| `when` | 对响应 JSON 的条件数组（写法同 §4.3），用于“HTTP 200 但响应体表示失败”的接口 |
+| `kind` | 错误种类，见 §7.3 |
+| `message` | 可选，错误说明的值表达式 |
+
+没有规则成立时：401、403 为 `credential_rejected`，429 为 `rate_limited`，其他非 2xx 为 `http_status`。
+
+### 6.4 主机与安全
+
+- 只允许 HTTPS。`url` 类型输入填写的 `http://` 地址允许使用，但该账户在界面上标注“未加密”。
+- `hosts` 每项是主机名（不区分大小写；不含协议与路径；不允许通配符与 IP 字面量），可附端口写成 `host:port`；未写端口时只允许 443。
+- 请求 URL 的主机必须在 `hosts` 中，或等于本账户 `url` 类型输入的主机与端口（可为 IP 与本机地址）；否则不发送，报 `host_not_allowed`。
+- 有 `url` 类型输入的插件可写 `hosts = []`，此时只能访问该输入的主机。不以 `url` 输入开头的 `url` 模板必须以 `https://` 开头（校验）。
+- 含 `{{cred.*}}` 的请求只能发往 `hosts` 中的主机（§3.4）。
+- 重定向只跟随到同一主机与端口，不得从 `https` 降为 `http`，最多 3 次。
+- 本体不记录请求头与请求体；错误信息中的凭据与密钥脱敏。
+
+## 7. 标准额度报告（v1）
+
+### 7.1 `[quota.report]`
+
+| 字段 | 说明 |
+| --- | --- |
+| `plan` | 可选，套餐名的值表达式 |
+| `[[quota.report.window]]` | 额度窗口映射，见 §7.2 |
+| `[[quota.report.balance]]` | 余额映射，见 §7.2 |
+
+窗口与余额至少有一项；同一份报告中窗口或余额的 `id` 重复时报 `bad_response`。数量随响应变化时，在映射项中写 `each = { response = "<id>", path = "/数组或对象" }`，本体对每个元素（对象则每个键值对）生成一项，该项内用 `{ item = "/字段" }`、`{ key = true }` 取值；`each` 可加 `where = [条件…]`（条件写法同 §4.3，`path` 相对元素）只保留满足条件的元素。映射项写 `optional = true` 时，取不到值则省略该项；否则报 `bad_response`。
+
+### 7.2 字段
+
+映射项的字符串字段（`id`、`label`、`unit`、`currency`）可写字符串字面量或值表达式；数值与时间字段写值表达式。
+
+窗口：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `id` | 字符串 | 是 | 插件内稳定的窗口标识；`each` 时写成表达式 |
+| `label` | 字符串 | 否 | 显示名；缺省由窗口长度生成（如 `5h`、`7d`） |
+| `used_percent` | 十进制 | 二选一 | 已用百分比；大于 100 按 100 计，小于 0 报 `bad_response` |
+| `used`、`limit` | 十进制 | 二选一 | 已用量与上限，本体计算比例；`limit` ≤ 0 或 `used` < 0 报 `bad_response`，`used` 超过 `limit` 时比例按 100% 计 |
+| `unit` | 字符串 | 否 | `percent`（缺省）、`tokens`、`requests`、`credits`、`money` |
+| `currency` | 字符串 | `money` 必填 | `USD` 或 `CNY`；其他值报 `bad_response` |
+| `window_minutes` | 整数 | 否 | 窗口长度 |
+| `resets_at` | 时间 | 否 | 回满时间 |
+
+余额：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `id` | 字符串 | 是 | — |
+| `label` | 字符串 | 否 | — |
+| `amount` | 十进制 | 是 | 剩余量 |
+| `total` | 十进制 | 否 | 总量 |
+| `unit` | 字符串 | 否 | `money`（缺省）、`credits`、`tokens`、`requests` |
+| `currency` | 字符串 | `money` 必填 | `USD` 或 `CNY`；其他值报 `bad_response` |
+
+### 7.3 错误种类
+
+| 种类 | 含义 |
+| --- | --- |
+| `credential_missing` | 凭据文件或输入缺失 |
+| `credential_expired` | 凭据已过期（§3.4） |
+| `credential_rejected` | 服务端拒绝凭据 |
+| `rate_limited` | 请求过于频繁 |
+| `host_not_allowed` | 请求主机不在允许范围 |
+| `network` | 连接失败或超时 |
+| `http_status` | 其他非 2xx 状态 |
+| `rejected` | 服务端以响应体表示失败 |
+| `bad_input` | 输入或凭据的值不合法（如含控制字符），请求未发出 |
+| `bad_response` | 响应不是 JSON、映射取不到必需值、`id` 重复或币种不支持 |
+
+## 8. 值表达式
+
+用量接入与额度接入共用。
+
+| 写法 | 结果 |
+| --- | --- |
+| `{ path = "/a/b" }` | 当前记录中 JSON Pointer（RFC 6901）指向的值 |
+| `{ ctx = "名" }` | 上下文变量（用量接入） |
+| `{ file = "stem" }` | 当前文件信息：`path`、`rel`（相对根目录，分隔符一律为 `/`）、`name`、`stem`、`parent`（用量接入） |
+| `{ response = "<请求 id>", path = "/a" }` | 指定请求的响应字段（额度接入） |
+| `{ item = "/a" }` | `each` 当前元素的字段；元素本身用 `{ item = "" }` |
+| `{ key = true }` | `each` 遍历对象时当前键名 |
+| `{ input = "<id>" }` | 账户输入值（额度接入；`secret` 类型不可用于表达式，只能用于模板） |
+| `{ const = 值 }` | 常量 |
+| `{ first = [表达式, …] }` | 第一个存在且非 `null` 的值 |
+| `{ max = [表达式, …] }` | 存在的值中的最大数；全部不存在时结果不存在 |
+| `{ sum = [表达式, …] }`、`{ sub = [a, b] }` | 加、减；任一项不存在（且未配 `default`）时结果不存在；用于 token 时结果为负则该记录解析失败 |
+| `{ mul = [a, b] }`、`{ div = [a, b] }` | 十进制乘、除（单位换算，如站点以 500000 单位为 1 美元、费用以 10⁻¹⁰ 美元为单位）；结果保留 9 位小数，四舍六入五成双；除数为 0 时该记录解析失败 |
+| `{ delta = 表达式 }` | 本位置上一次求得的值与本次之差（首次为本次值），用于只记录累计值的日志。基准按位置区分（数据流、规则序号、字段名、该 `delta` 在字段表达式中的路径），各位置独立，随上下文保存；同一记录中同一位置只求值一次。本次小于上次时视为计数重置，结果为本次值；本次取不到值时结果不存在，基准不变。所在规则执行时总会求值以更新基准，不受 `first` 短路影响。不得用在 `each` 内（校验失败） |
+| `{ find = { path = "/数组" }, where = [条件…], value = "/字段" }` | 数组中第一个满足条件的元素的字段（条件 `path` 相对元素）；没有满足的元素视为不存在 |
+| `{ map = 表达式, table = { 原值 = 新值, … } }` | 查表转换，表中没有时视为不存在（可配 `default`） |
+| `{ concat = [表达式, …] }` | 字符串拼接，数字按十进制转换 |
+| `{ regex = 表达式, pattern = "…", group = 1 }` | 正则捕获组；不匹配视为不存在 |
+| `{ raw_hash = true }` | 当前记录原文的 SHA-256 十六进制串（原文：`jsonl` 为该行原始字节，不含换行；`json` 数组元素与 `sqlite` 行为其规范 JSON 序列化，键按字典序、无空白），仅在记录没有任何稳定标识时用作 `dedup` 的组成部分 |
+
+任一表达式可附加：
+
+| 附加键 | 说明 |
+| --- | --- |
+| `default` | 值不存在或为 `null` 时使用的常量 |
+| `time` | 解析为时间：`rfc3339`、`unix_s`、`unix_ms` |
+| `as` | 类型转换：`int`（接受整数、整数字符串与小数部分为 0 的数）、`decimal`（接受数字与数字字符串）、`string` |
+
+类型规则：未写 `as` 时，整数字段只接受 JSON 整数，十进制字段接受 JSON 数字与数字字符串（最多 9 位小数），字符串字段只接受 JSON 字符串；不带 `default` 的可选字段取不到值时视为未提供，必填字段取不到值则失败。
+
+## 9. 测试样本与工具
+
+### 9.1 用量样本 `fixtures/usage/<用例>/`
+
+- `root/` 模拟一个根目录，按 `globs` 摆放样本文件；插件的根目录候选写了 `id` 时改用 `roots/<id>/`。
+- `expected.jsonl`：引擎去重前的原始输出，每行一条，顺序与输出一致；每行是 JSON 对象，键为 §5 字段名（只写有值的字段）加 `on_duplicate`，`timestamp` 写 RFC 3339 UTC，`dedup` 写各组成部分的原文数组。
+- `expected-final.jsonl`：按去重策略合并后的最终记录，按（`timestamp`、`dedup`）排序。测试工具两种期望都比对。
+- 有被动额度时另附 `expected-quota.jsonl`，每行 `{ "at": 时间, "windows": [...] }`。
+- 增量用例：用 `step-1/`、`step-2/` … 代替用例目录的顶层内容，每步各含 `root/`（或 `roots/`）、`expected.jsonl` 与 `expected-final.jsonl`；后一步是前一步的延续（追加、改写或截断）。`expected.jsonl` 只列该步的原始输出，`expected-final.jsonl` 列截至该步的全部最终记录。
+
+### 9.2 额度样本 `fixtures/quota/<用例>/`
+
+| 文件 | 内容 |
+| --- | --- |
+| `case.toml` | `now`（固定当前时间，用于过期判断）；`[inputs]` 账户输入值（密钥用虚构值）；`[env]` 环境变量；`[[response]]`：`request`、`status`、`file`（响应体文件） |
+| `root/` 或 `roots/<id>/` | 需要时放凭据文件样本（虚构令牌） |
+| `vars/<变量名>/` | `path` 类凭据的路径模板变量映射到这里，如 `{home}` → `vars/home/` |
+| `expected-requests.jsonl` | 期望发出的请求：方法、URL、请求头、请求体；密钥位置写 `<secret:输入 id>` 或 `<cred:凭据 id.字段>` |
+| `expected.json` | 期望的标准额度报告，或 `{ "error": "<种类>" }` |
+
+### 9.3 覆盖要求
+
+内置插件至少覆盖：每条规则命中一次、重复记录、可选字段缺失、应被跳过的记录、一次增量续读；额度接入的成功响应、凭据缺失、凭据过期（有 `expires_at` 时）、凭据被拒、每条 `[[quota.error]]`。
+
+样本必须虚构：对话正文、工具输出、用户名、令牌一律替换为占位内容，只保留结构与用量字段。
+
+### 9.4 工具
+
+开发用控制台程序 `pikatok-report`：
+
+| 命令 | 作用 |
+| --- | --- |
+| `pikatok-report plugin check <目录>` | 校验清单：字段、表达式、正则、SQL 只读性、凭据字段、主机、`api_version` |
+| `pikatok-report plugin test <目录>` | 运行全部样本，逐条比对，失败时输出差异 |
+| `pikatok-report plugin run <目录> --usage [--root <路径>]` | 对本机真实目录只读运行，输出前 N 条标准记录与解析失败统计，不写数据库 |
+| `pikatok-report plugin run <目录> --quota [--input 名=值 …]` | 真实发起一次额度查询，输出标准额度报告；密钥类输入从环境变量读取，不写在命令行 |
+
+仓库提供由本体类型生成的 `plugins/plugin.schema.json`，编辑器可据此校验与补全（在 `plugin.toml` 首行写 `#:schema ../plugin.schema.json`）。
+
+## 10. 示例
+
+### 10.1 用量接入：虚构 Agent 客户端
+
+日志为 JSONL：先有一行会话头，之后每次请求一行用量；输入包含缓存命中。
+
+```toml
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "example-agent"
+name = "Example Agent"
+version = "1.0.0"
+kind = "agent"
+homepage = "https://example.com/agent"
+
+[[root]]
+env = "EXAMPLE_AGENT_HOME"
+exclusive = true
+
+[[root]]
+path = "{home}/.example-agent"
+
+[[stream]]
+id = "sessions"
+globs = ["sessions/**/*.jsonl"]
+format = "jsonl"
+
+[[stream.rule]]
+when = [{ path = "/kind", eq = "session_start" }]
+set = { session = { path = "/session_id" }, cwd = { path = "/cwd" } }
+
+[[stream.rule]]
+when = [
+  { path = "/kind", eq = "usage" },
+  { any = [{ path = "/usage/prompt_tokens", gt = 0 }, { path = "/usage/completion_tokens", gt = 0 }] },
+]
+emit.timestamp = { path = "/ts", time = "rfc3339" }
+emit.model = { path = "/model" }
+emit.dedup = [{ ctx = "session" }, { path = "/request_id" }]
+emit.input = { sub = [{ path = "/usage/prompt_tokens" }, { path = "/usage/cached_tokens", default = 0 }] }
+emit.cache_read = { path = "/usage/cached_tokens", default = 0 }
+emit.output = { path = "/usage/completion_tokens" }
+emit.reasoning = { path = "/usage/reasoning_tokens", default = 0 }
+emit.session = { ctx = "session" }
+emit.cwd = { ctx = "cwd" }
+emit.provider = { const = "openai" }
+```
+
+### 10.2 额度接入：虚构平台余额
+
+```toml
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "example-cloud"
+name = "Example Cloud"
+version = "1.0.0"
+kind = "service"
+
+[[input]]
+id = "api_key"
+label = "API 密钥"
+type = "secret"
+
+[quota]
+hosts = ["api.example.com"]
+account = "manual"
+
+[[quota.request]]
+id = "balance"
+method = "GET"
+url = "https://api.example.com/v1/balance"
+headers = { Authorization = "Bearer {{input.api_key}}" }
+
+[[quota.error]]
+request = "balance"
+when = [{ path = "/ok", eq = false }]
+kind = "rejected"
+message = { path = "/error" }
+
+[[quota.report.balance]]
+id = "main"
+amount = { response = "balance", path = "/data/remaining" }
+total = { response = "balance", path = "/data/granted" }
+currency = { response = "balance", path = "/data/currency" }
+```
+
+### 10.3 额度接入：复用客户端登录凭据
+
+```toml
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "example-login"
+name = "Example Agent Login"
+version = "1.0.0"
+kind = "agent"
+
+[[root]]
+env = "EXAMPLE_AGENT_HOME"
+exclusive = true
+
+[[root]]
+path = "{home}/.example-agent"
+
+[[credential]]
+id = "login"
+from = [
+  { root_file = "auth.json", os = "windows" },
+  { root_file = "auth.json", os = "linux" },
+  { keychain_service = "Example Agent", os = "macos" },
+]
+format = "json"
+fields = { token = "/access_token", account = "/account_id" }
+expires_at = { path = "/expires_at", time = "unix_ms" }
+
+[quota]
+hosts = ["api.example.com"]
+account = "auto"
+
+[[quota.request]]
+id = "usage"
+method = "GET"
+url = "https://api.example.com/subscription/usage"
+headers = { Authorization = "Bearer {{cred.login.token}}", X-Account = "{{cred.login.account}}" }
+
+[quota.report]
+plan = { response = "usage", path = "/plan" }
+
+[[quota.report.window]]
+each = { response = "usage", path = "/windows" }
+id = { item = "/name" }
+used_percent = { item = "/used_percent" }
+window_minutes = { item = "/minutes" }
+resets_at = { item = "/reset_at", time = "rfc3339" }
+```
+
+## 11. 版本与兼容
+
+- `api_version` 是插件接口的主版本，覆盖本文件规定的全部内容：清单结构、标准用量记录、标准额度报告、表达式、文件格式、错误种类。
+- 同一主版本内只做**向后兼容**的扩展：新增可选字段、表达式、格式、错误种类。用到新能力的插件写 `min_app`。
+- 删除或改变已有内容的含义属于不兼容变更：`api_version` 加 1，本规范、全部内置插件及其样本、`plugin.schema.json` 在同一次改动中更新。
+- 本体只加载与自身 `api_version` 相同的插件；不同的插件不启用，设置页提示“需要适配 api_version N”。
+- 插件的用量部分（`[[root]]`、`[[stream]]`）变化后，本体删除该插件仍存在的文件产生的记录并从头重读。已消失文件的记录保留；但 `dedup`、`on_duplicate`、`document_context` 或任一规则的 `set` 变化时一并删除，因为它们无法按新的去重键重算。因此修改 `dedup` 会丢失客户端已删除日志的历史，非必要不改。
+- 需要新的通用能力时，先修改本规范并经确认，再实现；不为单个 Agent 或平台在本体中写特殊逻辑。
+
+## 12. 给 AI 的适配步骤
+
+### 12.1 用量接入
+
+1. 查官方文档与本机目录，确认 Agent 把会话或用量写在哪里，记录环境变量覆盖方式与各平台缺省路径。
+2. 取几份真实文件，找出：哪些记录携带 token 用量；模型、时间、会话、工作目录在哪；同一请求是否出现多次；文件是追加写、整体改写还是数据库。
+3. 对照 §5.1 确认输入是否含缓存、输出是否含推理、缓存写入是否分时长。
+4. 写 `plugin.toml`，选定 `format`、`dedup` 与 `on_duplicate`。
+5. 把真实样本去除正文与个人信息后放入 `fixtures/usage/`，手写 `expected.jsonl`，补齐 §9.3 要求的用例。
+6. 运行 `plugin check`、`plugin test` 至全部通过；再用 `plugin run --usage` 对本机真实目录只读运行，核对条数与总 token 是否与 Agent 自身的统计一致。
+
+### 12.2 额度接入
+
+1. 以官方文档为准确认接口：方法、URL、认证方式、响应字段与错误响应；记录来源链接与日期。只能找到非官方接口时在 `notes` 中注明。
+2. 确认凭据来源：用户填写，还是复用客户端已登录的凭据；后者只取访问令牌及其过期时间，不取刷新令牌。
+3. 写 `[[input]]` 或 `[[credential]]`、`[quota]`、请求、错误规则与报告映射；`hosts` 只列实际需要的主机。
+4. 用虚构值写 `fixtures/quota/` 的成功与各类失败用例，补齐 §9.3。
+5. 运行 `plugin check`、`plugin test` 至全部通过；再用 `plugin run --quota` 真实查询一次，与平台网页上显示的额度核对。

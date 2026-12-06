@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Pikatok
+Exec=pikatok
+Icon=pikatok
+Type=Application
+Categories=Utility;
+Terminal=false
