@@ -38,7 +38,7 @@
 
 | 变量 | 值 |
 | --- | --- |
-| 字体 | 系统界面字体：Windows 为 Segoe UI Variable + Microsoft YaHei UI；Linux 为 fontconfig 默认无衬线字体，中文回退 Noto Sans CJK SC；macOS 为系统字体 |
+| 字体 | 系统界面字体：Windows 为 Segoe UI Variable + Microsoft YaHei UI；Linux 为 fontconfig 默认无衬线字体，中文回退 Noto Sans CJK SC |
 | 字号 | `xs` 11、`sm` 12、`md` 13（正文）、`lg` 15、`xl` 20、`hero` 28 |
 | 数字 | 等宽数字。系统字体数字不等宽时，读数与表格数字列改用等宽字体（U01 验证） |
 | 间距 | 4 的倍数：4、8、12、16、24 |
@@ -214,7 +214,7 @@
 
 ## 6. 截图验收
 
-界面任务完成后按下表截图，交主会话对照本文件判定。每张在浅色与深色、100% 与 150% 缩放下各一张；托盘、电量面板与插件授权对话框另在 Linux（X11 与 Wayland 各一）上截图，由 P6 的 C08 补做。
+界面任务完成后按下表截图，交主会话对照本文件判定。每张在浅色与深色、100% 与 150% 缩放下各一张。只在 Windows 上截图。
 
 | 画面 | 必须覆盖的状态 |
 | --- | --- |

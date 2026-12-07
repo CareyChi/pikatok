@@ -215,7 +215,7 @@ pub enum WriteRequest {                // 写线程的输入，覆盖全部写�
 | K05 | 写线程与变更信号 | 写线程持有唯一写连接与计价函数（由 app 注入，`SetPricer` 更换）；`WriteRequest` 通道、批处理、变更信号（插件、受影响日期；`SetPricer` 已生效；信号类型由 K05 在 store crate 定义并公开，不增加 `WriteRequest` 变体）；全部发送端关闭后写线程处理完已入队请求再退出，另提供等待退出的句柄；写线程启动时比对 `app_state.rollup_tz` 与当前系统时区，不同（含未记录）则先执行 `RebuildRollup` | 单测：提交顺序、信号内容、更换计价函数后新写入按新价、时区变化后重建汇总 | P1 | ✔ 完成 |
 | K06 | 设置文件与数据目录 | `settings.toml` 读取、写回（保留未知键）、解析失败处理（[data-model.md](data-model.md) §3）；数据目录解析与便携模式（[architecture.md](architecture.md) §5）；程序日志写入 `logs/`，按系统本地日期轮转、保留含当天在内的最近 7 个日历日，不含令牌、密钥与请求内容；解析数据目录所需的环境变量缺失（Windows 无 `APPDATA`；Linux 同时无 `XDG_DATA_HOME` 与 `HOME`）时返回错误，不猜测路径 | 单测 | P1 | ✔ 完成 |
 | K07 | 界面查询 | 范围尺日序列、概览读数与分布（客户端、模型、项目）、高档位统计（档位序号 ≥ 1）、账本键集分页与筛选、会话分组、未计价计数；电量面板读数：今日按小时费用、今日与前 7 个完整日日均的比较；插件设置页的各数据流请求数 | C07 填充的百万条数据下每个查询 ≤ 100 ms（发布构建） | P2 | ✔ 完成 |
-| K08 | 单实例 | [architecture.md](architecture.md) §6.2，Windows 与 Linux 两种实现 | 手动：Windows 上二次启动唤起已运行实例；Linux 实现单测（套接字收发），实机由 C08 验证 | P2 | ✔ 完成 |
+| K08 | 单实例 | [architecture.md](architecture.md) §6.2，Windows 与 Linux 两种实现 | 手动：Windows 上二次启动唤起已运行实例；Linux 实现单测（套接字收发） | P2 | ✔ 完成 |
 | K09 | 数据清理 | 按日期删除请求并重建受影响汇总；写入 `app_state.purge_before`，此后入库的早于该日期的记录丢弃（[data-model.md](data-model.md) §2） | 单测：清理后整体重读 `json` 文件不恢复已清理记录 | P2 | ✔ 完成 |
 | K10 | 开发工具 `pikatok-report` | app crate 的第二个 bin（控制台，不进发行包）：一次性导入并按日、插件、模型、档位、计价状态输出汇总（可指定范围与数据目录）；`plugin check`、`plugin test`、`plugin run --usage` 子命令（[plugin-spec.md](plugin-spec.md) §9.4）；`plugin run --quota` 在 P3 由 Q07 补上 | 手动：对本机日志输出合理结果；对示例插件运行三个子命令 | P1 | ✔ 完成 |
 
@@ -458,13 +458,13 @@ pub enum QuotaOutcome {
 
 | 编号 | 任务 | 内容 | 验收 | 里程碑 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| Q01 | 账户与密钥 | P3 表迁移（同一迁移事务内把全部插件的 `usage_digest` 置空，使日志重读一次以补读被动额度，见 §4）；账户写入经 `AccountSave`、`AccountDelete`；自动账户的生成与移除（凭据出现 / 消失、被动额度出现）；手动账户的输入保存，`secret` 输入写入系统凭据管理器（Windows 凭据管理器、Linux Secret Service；Linux 无密钥服务时按 [architecture.md](architecture.md) §7.1 报告） | 单测（凭据管理器部分在 Windows 上手动，Linux 由 C08 验证） | P3 | 进行中 |
-| Q02 | 凭据读取 | `root_file`/`path`/钥匙串候选、平台限定、`json`/`text` 格式、`fields`（值须为字符串或数字；`text` 内容为 JSON 对象或数组时拒绝）、`expires_at`；每次重新读取、不缓存 | 单测：候选顺序、过期、字段缺失、字段取到对象 | P3 | 进行中 |
-| Q03 | 请求执行 | 模板（输入、凭据、前序响应引用）、`query` 与 `if_input`、`body` 序列化、代入编码与控制字符检查、可选输入省略、主机与端口规则、凭据只发往 `hosts`、HTTPS 与不降级的同主机重定向、超时与大小上限、日志脱敏（[plugin-spec.md](plugin-spec.md) §6.2、§6.4） | 单测（替换 `HttpClient`）：每条规则一个用例 | P3 | 进行中 |
-| Q04 | 错误分类与报告映射 | [plugin-spec.md](plugin-spec.md) §6.3 错误规则与缺省分类；§7 窗口与余额映射（`each`/`where`/`optional`、比例计算、单位与币种、`id` 重复） | 单测 | P3 | 进行中 |
-| Q05 | 刷新计划与快照 | 刷新间隔取账户设置，未设置时取插件 `refresh_secs`，再取设置 `default_refresh_secs`，计划间隔不小于 60 秒；手动刷新与打开面板触发的刷新对同一账户 30 秒内只执行一次；打开面板时刷新获取时间超过 60 秒的账户；失败保留上次数据并按计划继续（不追加重试）；快照变化才写、保留 180 天；被动与主动来源按时间合并；余额可用天数（过去 7 日余额下降量的日均） | 单测：计划时序、间隔优先级、30 秒去抖、合并、可用天数 | P3 | 进行中 |
-| Q06 | 阈值提醒 | 窗口阈值与余额阈值；`alerts_sent` 去重与重新生效（[data-model.md](data-model.md) §2）；系统通知（Windows 与 Linux） | 单测：同周期不重复；手动：Windows 上通知弹出（Linux 由 C08 验证） | P3 | 进行中 |
-| Q07 | 额度样本测试与工具 | 遍历 `plugins/*` 运行额度样本（模拟响应、期望请求、期望报告）；`pikatok-report plugin run --quota` | 测试通过；手动运行示例插件 | P3 | 进行中 |
+| Q01 | 账户与密钥 | P3 表迁移（同一迁移事务内把全部插件的 `usage_digest` 置空，使日志重读一次以补读被动额度，见 §4）；账户写入经 `AccountSave`、`AccountDelete`；自动账户的生成与移除（凭据出现 / 消失、被动额度出现）；手动账户的输入保存，`secret` 输入写入系统凭据管理器（Windows 凭据管理器、Linux Secret Service；Linux 无密钥服务时按 [architecture.md](architecture.md) §7.1 报告） | 单测（凭据管理器部分在 Windows 上手动） | P3 | 进行中 |
+| Q02 | 凭据读取 | `root_file`/`path`/钥匙串候选、平台限定、`json`/`text` 格式、`fields`（值须为字符串或数字；`text` 内容为 JSON 对象或数组时拒绝）、`expires_at`；每次重新读取、不缓存 | 单测：候选顺序、过期、字段缺失、字段取到对象 | P3 | ✔ 完成 |
+| Q03 | 请求执行 | 模板（输入、凭据、前序响应引用）、`query` 与 `if_input`、`body` 序列化、代入编码与控制字符检查、可选输入省略、主机与端口规则、凭据只发往 `hosts`、HTTPS 与不降级的同主机重定向、超时与大小上限、日志脱敏（[plugin-spec.md](plugin-spec.md) §6.2、§6.4） | 单测（替换 `HttpClient`）：每条规则一个用例 | P3 | ✔ 完成 |
+| Q04 | 错误分类与报告映射 | [plugin-spec.md](plugin-spec.md) §6.3 错误规则与缺省分类；§7 窗口与余额映射（`each`/`where`/`optional`、比例计算、单位与币种、`id` 重复） | 单测 | P3 | ✔ 完成 |
+| Q05 | 刷新计划与快照 | 刷新间隔取账户设置，未设置时取插件 `refresh_secs`，再取设置 `default_refresh_secs`，计划间隔不小于 60 秒；手动刷新与打开面板触发的刷新对同一账户 30 秒内只执行一次；打开面板时刷新获取时间超过 60 秒的账户；失败保留上次数据并按计划继续（不追加重试）；快照变化才写、保留 180 天；被动与主动来源按时间合并；余额可用天数（过去 7 日余额下降量的日均） | 单测：计划时序、间隔优先级、30 秒去抖、合并、可用天数 | P3 | ✔ 完成 |
+| Q06 | 阈值提醒 | 窗口阈值与余额阈值；`alerts_sent` 去重与重新生效（[data-model.md](data-model.md) §2）；系统通知（Windows 与 Linux） | 单测：同周期不重复；手动：Windows 上通知弹出 | P3 | 进行中 |
+| Q07 | 额度样本测试与工具 | 遍历 `plugins/*` 运行额度样本（模拟响应、期望请求、期望报告）；`pikatok-report plugin run --quota` | 测试通过；手动运行示例插件 | P3 | ✔ 完成 |
 
 ## 7. 内置插件（plugins/）
 
@@ -487,16 +487,16 @@ pub enum QuotaOutcome {
 | G03 | `gemini-cli` | 用量 | P1 | ✔ 完成 |
 | G04 | `opencode` | 用量 | P1 | ✔ 完成 |
 | G05 | `claude-code` | 额度（订阅窗口） | P3 | 未开始 |
-| G06 | `codex` | 额度（主动查询） | P3 | 未开始 |
-| G07 | `gemini-cli` | 额度 | P3 | 未开始 |
-| G08 | `deepseek` | 余额 | P3 | 未开始 |
-| G09 | `openrouter` | 余额 | P3 | 未开始 |
+| G06 | `codex` | 额度（主动查询） | P3 | ✔ 完成 |
+| G07 | `gemini-cli` | 额度 | P3 | ✔ 完成 |
+| G08 | `deepseek` | 余额 | P3 | ✔ 完成 |
+| G09 | `openrouter` | 余额 | P3 | ✔ 完成 |
 | G10 | `siliconflow` | 余额 | P3 | 未开始 |
-| G11 | `zhipu-coding` | 编程套餐 | P3 | 未开始 |
+| G11 | `zhipu-coding` | 编程套餐 | P3 | ✔ 完成 |
 | G12 | `kimi-coding` | 编程套餐 | P3 | 未开始 |
 | G13 | `minimax-coding` | 编程套餐 | P3 | 未开始 |
-| G14 | `newapi` | 中转站 | P3 | 未开始 |
-| G15 | `sub2api` | 中转站 | P3 | 未开始 |
+| G14 | `newapi` | 中转站 | P3 | ✔ 完成 |
+| G15 | `sub2api` | 中转站 | P3 | ✔ 完成 |
 | G16 | `relay-balance` | 中转站 | P3 | 未开始 |
 | G17 | `grok-build` | 用量 | P4 | 未开始 |
 | G18 | `pi` | 用量 | P4 | 未开始 |
@@ -547,8 +547,8 @@ pub enum QuotaOutcome {
 
 | 编号 | 任务 | 内容 | 交付 | 里程碑 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| X01 | 界面技术验证 | [architecture.md](architecture.md) §2.3 的放行条件；Slint 许可核对；Linux 托盘、通知、文件夹选择器所用 crate 选定（不引入 tokio 与 GTK）、核对许可并在 CI 编译通过；实测只在 Windows x64 | 原型与测量记录；结论交主会话写入 architecture.md §2 | P0 | 未开始 |
-| X02 | P1 插件格式核实 | 用本机真实数据（只读，样本不入库）核实 [sources.md](sources.md) §2.1–§2.4，并逐条确认能用 [plugin-spec.md](plugin-spec.md) 现有能力表达 | 核实结论与规范缺口清单，交主会话更新 sources.md 与 plugin-spec.md | P0 | 未开始 |
+| X01 | 界面技术验证 | [architecture.md](architecture.md) §2.3 的放行条件；Slint 许可核对；Linux 托盘、通知、文件夹选择器所用 crate 选定（不引入 tokio 与 GTK）、核对许可并在 CI 编译通过；实测只在 Windows x64 | 原型与测量记录；结论交主会话写入 architecture.md §2 | P0 | ✔ 完成 |
+| X02 | P1 插件格式核实 | 用本机真实数据（只读，样本不入库）核实 [sources.md](sources.md) §2.1–§2.4，并逐条确认能用 [plugin-spec.md](plugin-spec.md) 现有能力表达 | 核实结论与规范缺口清单，交主会话更新 sources.md 与 plugin-spec.md | P0 | ✔ 完成 |
 
 ## 9. 构建与 CI
 
@@ -584,11 +584,9 @@ pub enum QuotaOutcome {
 
 | 编号 | 任务 | 内容 | 验收 | 里程碑 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| C01 | CI | §9.2 的工作流与脚本（已从 Pikalot-Monitor 适配，脚本测试与 actionlint 本机通过）；Linux 依赖白名单在 X01 定出渲染后端后核定 | 推送后 CI 在 `main` 通过；首个含 `Cargo.toml` 的推送产出四个目标的开发版 | P0 | 进行中 |
-| C02 | 首个正式版 | §9.1 图标与版本信息；README 的安装说明与 Linux 运行依赖；按 §9.2 产出首个正式版 | Windows x64 包在未装 VC++ 运行库的系统上解压即可运行；Linux 包通过 CI 的依赖检查，README 注明 Linux 包尚未经实机验证（C08 完成时删去） | P3 | 未开始 |
+| C01 | CI | §9.2 的工作流与脚本（已从 Pikalot-Monitor 适配，脚本测试与 actionlint 本机通过）；Linux 依赖白名单在 X01 定出渲染后端后核定 | 推送后 CI 在 `main` 通过；首个含 `Cargo.toml` 的推送产出四个目标的开发版 | P0 | ✔ 完成 |
+| C02 | 首个正式版 | §9.1 图标与版本信息；README 的安装说明与 Linux 运行依赖；按 §9.2 产出首个正式版 | Windows x64 包在未装 VC++ 运行库的系统上解压即可运行；Linux 包通过 CI 的依赖检查，README 注明 Linux 包未经实机验证 | P3 | 未开始 |
 | C03 | 版本检查 | 设置中手动检查 GitHub 最新 Release 并打开下载页；不自动下载安装 | 手动 | P6 | 未开始 |
 | C04 | 性能测量 | 启动、内存、导入、查询的测量方法与记录，数据用 C07 生成 | 产出 [requirements.md](requirements.md) §4.1 的一行记录 | P2 | 未开始 |
-| C05 | macOS 发行 | CI 测试矩阵加入 macOS arm64，产出发行包 | 产物可运行 | P6 | 未开始 |
 | C07 | 合成数据 | 自行定义一个虚构的 `jsonl` 格式及其插件清单（按 [plugin-spec.md](plugin-spec.md) 编写，放在 `crates/ingest/tests/fixtures/synthetic/`），生成可指定规模的该格式日志；向数据库填充指定条数的合成请求（分布于多个插件、模型、项目、档位与计价状态） | 生成 1 GB 日志与百万条请求各一次，供 I06、K07 验收 | P1 | ✔ 完成 |
-| C06 | arm64 实机验证 | 在 Windows arm64 与 Linux arm64 设备上按 [ui.md](ui.md) §6 抽查截图与基本功能 | 截图与功能清单通过 | P6 | 未开始 |
-| C08 | Linux 实机验证 | 在 Ubuntu 24.04 桌面的 Wayland 与 Xorg 会话中：[architecture.md](architecture.md) §2.3 的 Linux 条目、§7.1 各项（托盘、面板放置、无托盘时以主窗口启动）、单实例、开机启动、通知、Secret Service、文件夹选择器；按 [ui.md](ui.md) §6 截图；按 [requirements.md](requirements.md) §4 测量 Linux 性能；完成后删去 README 中“未经实机验证”的说明 | 截图、功能清单通过；产出一行 Linux 测量记录 | P6 | 未开始 |
+| C06 | Windows arm64 实机验证 | 在 Windows arm64 设备上按 [ui.md](ui.md) §6 抽查截图与基本功能 | 截图与功能清单通过 | P6 | 未开始 |

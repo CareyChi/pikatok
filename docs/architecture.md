@@ -35,7 +35,7 @@ pikatok 是单进程桌面程序。本体只实现通用功能；每个 Agent �
 | 清单结构描述 | `schemars` | 由清单类型生成 `plugin.schema.json` | — |
 | 时间 | `jiff` | 时区与本地日界线计算 | — |
 | 摘要 | `sha2` | 去重键、访问声明摘要 | — |
-| 密钥 | `keyring` | Windows 凭据管理器、Linux Secret Service（D-Bus）、macOS 钥匙串（P6）；也用于读取插件声明的钥匙串凭据（`keychain_service` 候选仅 macOS，见 [plugin-spec.md](plugin-spec.md)） | — |
+| 密钥 | `keyring` | Windows 凭据管理器、Linux Secret Service（D-Bus）；插件的 `keychain_service` 候选仅 macOS 生效（[plugin-spec.md](plugin-spec.md)），支持的平台上不会用到 | — |
 | 通知 | Windows：`windows` crate 调用 WinRT toast；Linux：`notify-rust` 4.19（freedesktop 通知，D-Bus，默认特性即可，不启用 `d`） | — | — |
 | 文件夹选择 | Windows：系统对话框；Linux：`ashpd` 0.14（xdg-desktop-portal 的 FileChooser，D-Bus），依赖声明 `default-features = false, features = ["async-io", "file_chooser"]`；`ashpd` 只有异步接口，用 `zbus::block_on` 驱动 | Linux 不引入 GTK 与 tokio | — |
 | 线程通信 | `crossbeam-channel` | — | — |
@@ -51,7 +51,7 @@ Slint 采用多重许可。本项目以 MIT 发布源码，二进制分发使用
 
 ### 2.3 P0 技术验证的放行条件
 
-X01 在 Windows x64 上做最小原型并实测，同一原型在 CI 的四个目标上编译通过；下列 Windows 条目全部满足才沿用 §2.1，否则在本节记录原因并改用备选。Linux 条目由 C08 实测，X01 只确认 Linux 所用 crate 能编译且满足依赖约束：
+X01 在 Windows x64 上做最小原型并实测，同一原型在 CI 的四个目标上编译通过；下列 Windows 条目全部满足才沿用 §2.1，否则在本节记录原因并改用备选。Linux 条目不做实机验证，X01 只确认 Linux 所用 crate 能编译且满足依赖约束：
 
 - Windows：托盘左键点击后，无边框弹窗出现在托盘图标旁（任务栏在下、上、左、右四种位置），失焦自动隐藏。
 - Linux：托盘图标在支持 StatusNotifierItem 的桌面（KDE Plasma；GNOME 装 AppIndicator 扩展）出现；X11 下弹窗出现在点击位置旁，Wayland 下弹窗由合成器放置（§7.1）；失焦自动隐藏。
@@ -122,7 +122,6 @@ pikatok/
 | 平台 | 目录 |
 | --- | --- |
 | Windows | `%APPDATA%\pikatok\` |
-| macOS | `~/Library/Application Support/pikatok/` |
 | Linux | `$XDG_DATA_HOME/pikatok/`（缺省 `~/.local/share/pikatok/`） |
 
 可执行文件同目录存在 `portable.flag` 时为便携模式，数据目录为可执行文件旁的 `data/`。
@@ -158,11 +157,10 @@ pikatok/
 | Windows 11 | arm64 | P0 起 | 首发 |
 | Linux（glibc ≥ 2.35，X11 或 Wayland） | x64 | P0 起 | 首发 |
 | Linux（glibc ≥ 2.35，X11 或 Wayland） | arm64 | P0 起 | 首发 |
-| macOS 13+ | arm64 | P6 | 菜单栏应用，不显示 Dock 图标 |
 
 - 四个首发目标在 CI 中原生编译并运行全部测试（[dev-core.md](dev-core.md) §9.2），每次发版都产出四个包。
-- 界面实机验证目前只在 Windows x64 上进行。Linux 与 arm64 由 CI 编译与测试保证。Linux 实机验证由 C08 补做，环境为 Ubuntu 24.04 桌面，分别登录 Wayland 会话与 Xorg 会话（GNOME 自带 AppIndicator 扩展提供 StatusNotifierItem 托盘）；arm64 实机验证由 C06 补做。
-- 插件中的分平台路径一律写全 Windows、Linux、macOS 三项。
+- 界面实机验证只在 Windows 上进行：x64 随开发批次验收，arm64 由 C06 补做。Linux 不做实机验证，以 CI 的编译与测试为准。
+- 插件中的分平台路径一律写全 Windows、Linux 两项。
 
 ### 7.1 Linux 说明
 
