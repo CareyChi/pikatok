@@ -395,7 +395,7 @@ mod imp {
                             // 单个下划线会被当作访问键标记。
                             label: profile.label.replace('_', "__"),
                             checked: profile.current,
-                            activate: Box::new(move |tray: &mut LinuxTray| {
+                            activate: Box::new(move |tray: &mut Self| {
                                 (tray.on_action)(TrayAction::SwitchProfile(id));
                             }),
                             ..Default::default()
