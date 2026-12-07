@@ -84,5 +84,7 @@
 | D84 | 2026-12-08 | 外部修改提示被取消后不重复提示：记录在提示前已落库，列表此时没有“当前”配置 | 记录反映文件的实际状态，用户已看过提示 | U13、[dev-core.md](dev-core.md) §8.1 |
 | D85 | 2026-12-08 | 在线价格更新保存合并后的结果而非原样下载内容；上限按 1 MiB | 原样覆盖会让上次更新的模型退回旧价；上限与现有 HTTP 客户端的响应上限一致，价格数据约 75 KiB | [pricing.md](pricing.md) §8.1、R08 |
 | D86 | 2026-12-08 | xAI 价格以 `docs.x.ai` 301 指向的 `docs.grok.com` 页面为官方来源；priority 按官方 2 倍规则录入，批量与区域端点价不录 | 重定向由官方域名给出；批量与区域端点不是本机客户端的计费路径 | R09 |
+| D87 | 2026-12-08 | 点击面板以外时隐藏：Windows 上用低级鼠标钩子，只在面板可见期间安装，隐藏即卸载；托盘图标区域的点击忽略 | 失焦事件在面板没拿到前台时不会到达；面板隐藏时不保留钩子 | B02、[ui.md](ui.md) §3.2 |
+| D88 | 2026-12-08 | “托盘不可用”提示放在设置的“启动”分段 | [architecture.md](architecture.md) §7.1 只规定设置页，未指定分段；它与程序启动方式直接相关 | U02、[ui.md](ui.md) §4.6 |
 | D70 | 2026-12-07 | P5 切换只改 `settings.toml` 类配置文件，不读写任何登录凭据文件；Codex 自定义接口写独立的 `model_providers.pikatok` 表，密钥用 `experimental_bearer_token`；上次写入的模型与额外键记在 `switch_log.written_keys` 以便下次清除 | 官方登录状态不受影响；用户自己的 provider 条目不改；删除范围可确定 | [dev-core.md](dev-core.md) §8.1、W02–W04 |
 | D12 | 2026-12-07 | `claude-code` 与 `codex` 的新增核实点（过滤合成记录、不使用 `iterations` 与 `token_usage_record`、服务层级取自 `thread_settings_applied`）写入 sources.md，由 G01、G02 按其实现 | 本机真实数据核实结果 | G01、G02 |
