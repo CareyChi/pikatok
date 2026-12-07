@@ -488,7 +488,7 @@ pub enum QuotaOutcome {
 | G02 | `codex` | 用量与被动额度 | P1 | ✔ 完成 |
 | G03 | `gemini-cli` | 用量 | P1 | ✔ 完成 |
 | G04 | `opencode` | 用量 | P1 | ✔ 完成 |
-| G05 | `claude-code` | 额度（订阅窗口） | P3 | 未开始 |
+| G05 | `claude-code` | 额度（订阅窗口），仅样本验证 | P3 | ✔ 完成 |
 | G06 | `codex` | 额度（主动查询） | P3 | ✔ 完成 |
 | G07 | `gemini-cli` | 额度 | P3 | ✔ 完成 |
 | G08 | `deepseek` | 余额 | P3 | ✔ 完成 |
@@ -523,7 +523,7 @@ pub enum QuotaOutcome {
 | G37 | `opencode-go` | 用量窗口 | P4 | 未开始 |
 | G38 | `ollama-cloud` | 余额与窗口 | P4 | ✔ 完成 |
 | G39 | `command-code` | 额度 | P4 | 未开始 |
-| G40 | `lang-en` | 英文语言插件（[plugin-spec.md](plugin-spec.md) §13）：覆盖程序界面、托盘、通知与内置插件清单显示文字的全部原文，仓库测试比对覆盖 | P6 | 未开始 |
+| G40 | `lang-en` | 英文语言插件（[plugin-spec.md](plugin-spec.md) §13）：覆盖程序界面、托盘、通知与内置插件清单显示文字的全部原文，仓库测试比对覆盖 | P6 | 进行中 |
 
 ## 8. 配置切换（switch，P5）
 
@@ -600,5 +600,5 @@ pub enum QuotaOutcome {
 | C01 | CI | §9.2 的工作流与脚本（已从 Pikalot-Monitor 适配，脚本测试与 actionlint 本机通过）；Linux 依赖白名单在 X01 定出渲染后端后核定 | 推送后 CI 在 `main` 通过；首个含 `Cargo.toml` 的推送产出四个目标的开发版 | P0 | ✔ 完成 |
 | C02 | 首个正式版 | §9.1 图标与版本信息；README 的安装说明与 Linux 运行依赖；按 §9.2 产出首个正式版 | Windows x64 包在未装 VC++ 运行库的系统上解压即可运行；Linux 包通过 CI 的依赖检查，README 注明 Linux 包未经实机验证 | P3 | 未开始 |
 | C03 | 版本检查 | 设置中手动检查 GitHub 最新 Release 并打开下载页；不自动下载安装 | 手动 | P6 | 进行中 |
-| C04 | 性能测量 | 启动、内存、导入、查询的测量方法与记录，数据用 C07 生成 | 产出 [requirements.md](requirements.md) §4.1 的一行记录 | P2 | 未开始 |
+| C04 | 性能测量 | 启动、内存、导入、查询的测量方法与记录，数据用 C07 生成 | 产出 [requirements.md](requirements.md) §4.1 的一行记录 | P2 | 进行中 |
 | C07 | 合成数据 | 自行定义一个虚构的 `jsonl` 格式及其插件清单（按 [plugin-spec.md](plugin-spec.md) 编写，放在 `crates/ingest/tests/fixtures/synthetic/`），生成可指定规模的该格式日志；向数据库填充指定条数的合成请求（分布于多个插件、模型、项目、档位与计价状态） | 生成 1 GB 日志与百万条请求各一次，供 I06、K07 验收 | P1 | ✔ 完成 |

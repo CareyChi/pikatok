@@ -56,7 +56,7 @@ X01 在 Windows x64 上做最小原型并实测，同一原型在 CI 的四个�
 
 - Windows：托盘左键点击后，无边框弹窗出现在托盘图标旁（任务栏在下、上、左、右四种位置），失焦自动隐藏。
 - Linux：托盘图标在支持 StatusNotifierItem 的桌面（KDE Plasma；GNOME 装 AppIndicator 扩展）出现；X11 下弹窗出现在点击位置旁，Wayland 下弹窗由合成器放置（§7.1）；失焦自动隐藏。
-- 冷启动 ≤ 300 ms，空闲内存 ≤ 40 MB（[requirements.md](requirements.md) §4）。
+- 冷启动 ≤ 300 ms，空闲内存 ≤ 50 MB（[requirements.md](requirements.md) §4）。
 - 窗口隐藏时 CPU 为 0。
 - 高 DPI（150%、200%）下文字与线条清晰，多显示器坐标正确。
 - 渲染后端选定：优先评估软件渲染（不依赖显卡驱动，四个目标行为一致，体积与内存最小），与 femtovg、skia 对比体积、内存与绘制耗时后定一种，四个目标使用同一种。
