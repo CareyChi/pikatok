@@ -169,6 +169,7 @@ pub struct Profile {                   // profiles 一行（P5）；id 0 表示�
 pub struct SwitchLogEntry {            // switch_log 一行（P5）
     pub target: String, pub profile_id: Option<i64>, pub ts: jiff::Timestamp,
     pub hash_before: String, pub hash_after: String,
+    pub written_keys: Vec<String>,     // 本次写入的受管理键，下次切换时清除
 }
 
 pub type Pricer = Arc<dyn Fn(&UsageRecord) -> Priced + Send + Sync>;
@@ -254,6 +255,7 @@ pub fn eval(expr: &Expr, scope: &Scope) -> Result<Value, EvalError>;
 | E04 | 值表达式求值 | [plugin-spec.md](plugin-spec.md) §8 全部表达式与附加键、类型规则；§4.3 条件（含 `any`、`not`、数值比较）；`delta` 按位置保存基准、同一记录同一位置只求值一次；`each`/`item`/`key` 作用域 | 单测：每种表达式含缺失、`null`、类型不符、负数、除零；同一累计字段在 `sub` 内与另一字段中各用一次 `delta` 时两处结果都正确 | P1 | ✔ 完成 |
 | E05 | 插件加载与授权 | 内置嵌入与用户目录加载、同 id 覆盖、启停状态（`plugins` 表）、访问声明与摘要、批准状态判断；`api_version` 不同或 `min_app` 高于本体时不启用；`usage_digest`、`dedup_digest` 与 `reread_needed`（表中旧值为空视为不同；`dedup_digest` 不同时删除已消失文件的记录）；读 `plugins` 表、调用比对、经 `WriteRequest::PluginState` 写入由 app 完成（I06 接入），plugin crate 不访问数据库；启动时在用量线程开始扫描之前完成比对，运行中重新加载插件时再次比对；单个插件失败不影响其他 | 单测：覆盖、失败隔离、访问声明变化需重新批准、用量部分变化列为重读、去重键变化附带删除标记 | P1 | ✔ 完成 |
 | E06 | 清单结构描述 | 由清单类型生成 `plugins/plugin.schema.json`；测试比对仓库中的文件，不一致时失败并提示重新生成的命令 | 测试通过 | P1 | ✔ 完成 |
+| E07 | 语言插件 | [plugin-spec.md](plugin-spec.md) §13：`kind = "language"` 与 `[language]` 的类型、校验、`plugin.schema.json`；加载结果提供语言代码与词条 | 单测：合法清单、每条校验规则一个失败用例；schema 比对 | P6 | ✔ 完成 |
 
 ## 4. 用量引擎（ingest crate）
 
@@ -399,9 +401,9 @@ impl PriceBook {
 | R04 | 计价状态与算式 | [pricing.md](pricing.md) §6 全部状态；`explain` | 单测：每种状态一个用例 | P1 | ✔ 完成 |
 | R05 | 内置价格表（P1 模型） | 对照官方价格页录入 Anthropic、OpenAI、Google 全部在售文本模型，含长上下文档位、缓存单价、服务层级；逐条写 `source_url` 与 `checked`；[pricing.md](pricing.md) §8.4 的核实点结论补入该文件 | 加载测试通过；逐条附来源链接交主会话核对 | P1 | ✔ 完成 |
 | R06 | 覆盖文件与重算 | 读写 `pricing-overrides.toml`；`pricing_state` 迁移；按 [pricing.md](pricing.md) §9 的顺序换价、找出需重算的组合并经写线程分批重算；启动时比对发现程序升级带来的变化 | 单测：覆盖替换整条模型、为未定价模型添加价格后其请求被计价、条目摘要不变的组合不重算；手动：改价后账本金额更新 | P2 | ✔ 完成 |
-| R07 | 配置倍率 | [pricing.md](pricing.md) §7 | 单测 | P5 | 未开始 |
+| R07 | 配置倍率 | [pricing.md](pricing.md) §7 | 单测 | P5 | ✔ 完成 |
 | R08 | 价格表在线更新 | 用户手动触发，从本仓库发布的价格表文件获取，校验通过后作为新的内置层；显示差异后确认生效 | 手动 | P6 | 未开始 |
-| R09 | 内置价格表（P4 模型） | 录入 P4 插件涉及的模型：DeepSeek、智谱 GLM、Kimi、MiniMax、通义千问、xAI Grok、小米 MiMo 等，人民币定价的平台按人民币录入 | 同 R05 | P4 | 未开始 |
+| R09 | 内置价格表（P4 模型） | 录入 P4 插件涉及的模型：DeepSeek、智谱 GLM、Kimi、MiniMax、通义千问、xAI Grok、小米 MiMo 等，人民币定价的平台按人民币录入 | 同 R05 | P4 | 进行中 |
 
 ## 6. 额度引擎（quota crate）
 
@@ -494,33 +496,34 @@ pub enum QuotaOutcome {
 | G10 | `siliconflow` | 余额 | P3 | 未开始 |
 | G11 | `zhipu-coding` | 编程套餐 | P3 | ✔ 完成 |
 | G12 | `kimi-coding` | 编程套餐 | P3 | 未开始 |
-| G13 | `minimax-coding` | 编程套餐 | P3 | 未开始 |
+| G13 | `minimax-coding` | 编程套餐 | P3 | ✔ 完成 |
 | G14 | `newapi` | 中转站 | P3 | ✔ 完成 |
 | G15 | `sub2api` | 中转站 | P3 | ✔ 完成 |
 | G16 | `relay-balance` | 中转站 | P3 | 未开始 |
-| G17 | `grok-build` | 用量 | P4 | 未开始 |
-| G18 | `pi` | 用量 | P4 | 未开始 |
-| G19 | `oh-my-pi` | 用量（先调研目录） | P4 | 未开始 |
-| G20 | `mcode` | 用量 | P4 | 未开始 |
-| G21 | `antigravity` | 用量 | P4 | 未开始 |
-| G22 | `kimi-code` | 用量 | P4 | 未开始 |
-| G23 | `zcode` | 用量 | P4 | 未开始 |
-| G24 | `qoder` | 用量 | P4 | 未开始 |
-| G25 | `qoder-cn` | 用量 | P4 | 未开始 |
+| G17 | `grok-build` | 用量 | P4 | ✔ 完成 |
+| G18 | `pi` | 用量 | P4 | ✔ 完成 |
+| G19 | `oh-my-pi` | 用量（先调研目录） | P4 | ✔ 完成 |
+| G20 | `mcode` | 用量 | P4 | ✔ 完成 |
+| G21 | `antigravity` | 用量 | P4 | ✔ 完成 |
+| G22 | `kimi-code` | 用量 | P4 | ✔ 完成 |
+| G23 | `zcode` | 用量 | P4 | ✔ 完成 |
+| G24 | `qoder` | 用量 | P4 | ✔ 完成 |
+| G25 | `qoder-cn` | 用量 | P4 | ✔ 完成 |
 | G26 | `copilot-cli` | 用量；额度（先调研令牌来源） | P4 | 未开始 |
-| G27 | `workbuddy` | 用量 | P4 | 未开始 |
-| G28 | `codebuddy` | 用量；额度（先调研凭据来源） | P4 | 未开始 |
-| G29 | `codebuddy-ide` | 用量 | P4 | 未开始 |
-| G30 | `deepseek-harness` | 用量；额度（先调研凭据来源） | P4 | 未开始 |
-| G31 | `stepfun` | 余额 | P4 | 未开始 |
-| G32 | `novita` | 余额 | P4 | 未开始 |
-| G33 | `xiaomi-mimo` | 余额 | P4 | 未开始 |
-| G34 | `xiaomi-mimo-token-plan` | 套餐 | P4 | 未开始 |
+| G27 | `workbuddy` | 用量 | P4 | ✔ 完成 |
+| G28 | `codebuddy` | 用量；额度（先调研凭据来源） | P4 | ✔ 完成 |
+| G29 | `codebuddy-ide` | 用量 | P4 | ✔ 完成 |
+| G30 | `deepseek-harness` | 用量；额度（先调研凭据来源） | P4 | ✔ 完成 |
+| G31 | `stepfun` | 余额 | P4 | ✔ 完成 |
+| G32 | `novita` | 余额 | P4 | ✔ 完成 |
+| G33 | `xiaomi-mimo` | 余额 | P4 | ✔ 完成 |
+| G34 | `xiaomi-mimo-token-plan` | 套餐 | P4 | ✔ 完成 |
 | G35 | `zhipu-balance` | 余额 | P4 | 未开始 |
-| G36 | `zenmux` | 订阅窗口 | P4 | 未开始 |
+| G36 | `zenmux` | 订阅窗口 | P4 | ✔ 完成 |
 | G37 | `opencode-go` | 用量窗口 | P4 | 未开始 |
-| G38 | `ollama-cloud` | 余额与窗口 | P4 | 未开始 |
+| G38 | `ollama-cloud` | 余额与窗口 | P4 | ✔ 完成 |
 | G39 | `command-code` | 额度 | P4 | 未开始 |
+| G40 | `lang-en` | 英文语言插件（[plugin-spec.md](plugin-spec.md) §13）：覆盖程序界面、托盘、通知与内置插件清单显示文字的全部原文，仓库测试比对覆盖 | P6 | 未开始 |
 
 ## 8. 配置切换（switch，P5）
 
@@ -529,19 +532,29 @@ pub enum QuotaOutcome {
 - 只改受管理的键，文件中其他内容（含注释、键顺序）原样保留：JSON 用保序解析写回，TOML 用 `toml_edit`。
 - 写入方式：写临时文件 → 刷盘 → 原子替换。写前把原文件复制到 `backups/<target>/<时间>.bak`，每个目标保留最近 20 份。
 - 切换前比对文件摘要与上次切换后记录的摘要；不一致说明被外部修改，界面提示后由用户选择继续或取消，并在 `switch_log` 记录“外部修改”。
-- 官方登录配置 = 删除全部受管理的键。
+- 官方登录配置（`base_url` 为空）= 删除全部受管理的键。
+- 自定义接口必须带密钥，缺密钥时拒绝切换，避免官方登录凭据发往第三方接口。
 - 密钥写入 CLI 配置文件是 CLI 的工作方式所必需，写入的文件位置在配置编辑界面显示。
-- 配置切换只涉及 Claude Code 与 Codex 两个目标，目标的文件位置与受管理键写在本节（W01 补写），属于本体功能，不经插件。
+- 配置切换只涉及 Claude Code 与 Codex 两个目标，属于本体功能，不经插件；目标的文件位置与受管理键见下表。
 - switch crate 提供目标与插件 id 的对应（`claude_code` → `claude-code`，`codex` → `codex`），W04 据此把请求归属到配置；app 不写这一对应。
+- 每次切换要删除的键 = 下表的固定受管理键 ∪ 该目标上一条 `switch_log` 记录的 `written_keys`（上次写入的模型与额外键）；之后写入新配置的键，并把本次写入的键记入 `written_keys`。
+- 只改配置文件，不读写任何登录凭据文件（Claude Code 的 `.credentials.json`、Codex 的 `auth.json`），官方登录状态因此保持不变。
+
+| 目标 | 文件 | 固定受管理键 | 自定义接口配置写入 |
+| --- | --- | --- | --- |
+| `claude_code` | `settings.json`，位于环境变量 `CLAUDE_CONFIG_DIR` 指定的目录，未设置时为 `{home}/.claude` | `env.ANTHROPIC_BASE_URL`、`env.ANTHROPIC_AUTH_TOKEN`、`env.ANTHROPIC_API_KEY`、`env.ANTHROPIC_MODEL`、`env.ANTHROPIC_DEFAULT_OPUS_MODEL`、`env.ANTHROPIC_DEFAULT_SONNET_MODEL`、`env.ANTHROPIC_DEFAULT_HAIKU_MODEL`、`env.ANTHROPIC_DEFAULT_FABLE_MODEL`、顶层 `apiKeyHelper` | `env.ANTHROPIC_BASE_URL`、`env.ANTHROPIC_AUTH_TOKEN`（密钥）；模型映射写对应的 `env.ANTHROPIC_*_MODEL`；`extra` 的每一项写入 `env.<名称>`。删除后 `env` 为空对象时移除 `env` |
+| `codex` | `config.toml`，位于环境变量 `CODEX_HOME` 指定的目录，未设置时为 `{home}/.codex` | 顶层 `model_provider`、顶层 `profile`、整个表 `model_providers.pikatok` | 顶层 `model_provider = "pikatok"`；表 `model_providers.pikatok`：`name`（配置名）、`base_url`、`wire_api = "responses"`、`experimental_bearer_token`（密钥），`extra` 的每一项写入该表；配置指定模型时写顶层 `model` |
+
+用户自己的其他 `model_providers` 条目与 `profiles` 表不改。依据：<https://code.claude.com/docs/en/settings>、<https://code.claude.com/docs/en/authentication>、<https://code.claude.com/docs/en/env-vars>、<https://raw.githubusercontent.com/openai/codex/main/codex-rs/core/config.schema.json>（查阅日期 2026-12-07）。
 
 ### 8.2 任务
 
 | 编号 | 任务 | 内容 | 验收 | 里程碑 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| W01 | 受管理键清单 | 核实 Claude Code、Codex 当前版本的连接相关配置键与文件位置，结论交主会话写入 §8.1 | 文档核对 | P5 | 未开始 |
-| W02 | Claude Code 写入 | 按 W01 与 §8.1 | 单测：保留无关键、原子写、备份轮转 | P5 | 未开始 |
-| W03 | Codex 写入 | 同上，`config.toml` 与 `auth.json` | 单测 | P5 | 未开始 |
-| W04 | 切换记录与外部修改检测 | `profiles`、`switch_log` 迁移；摘要比对；查询时按请求时间与 `switch_log` 归属配置（请求表不存配置） | 单测 | P5 | 未开始 |
+| W01 | 受管理键清单 | 核实 Claude Code、Codex 当前版本的连接相关配置键与文件位置，结论交主会话写入 §8.1 | 文档核对 | P5 | ✔ 完成 |
+| W02 | Claude Code 写入 | 按 W01 与 §8.1 | 单测：保留无关键、原子写、备份轮转 | P5 | ✔ 完成 |
+| W03 | Codex 写入 | 同上，`config.toml` | 单测 | P5 | ✔ 完成 |
+| W04 | 切换记录与外部修改检测 | `profiles`、`switch_log` 迁移；摘要比对；查询时按请求时间与 `switch_log` 归属配置（请求表不存配置） | 单测 | P5 | ✔ 完成 |
 
 ### 8.3 调研与验证（X）
 

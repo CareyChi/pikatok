@@ -161,15 +161,15 @@
 | `target` | TEXT | `claude_code`、`codex` |
 | `name` | TEXT | — |
 | `base_url` | TEXT NULL | 空表示官方登录 |
-| `secret_ref` | TEXT NULL | — |
-| `models` | TEXT | 模型映射 JSON |
-| `extra` | TEXT | 额外环境变量或配置键 JSON |
+| `secret_ref` | TEXT NULL | 凭据管理器条目名（服务名 `pikatok`，条目名 `profile/<target>/<纳秒时间>-<序号>`）；改密钥写新条目，配置提交后删旧条目 |
+| `models` | TEXT | 模型映射 JSON。键：Claude Code 为 `default`、`opus`、`sonnet`、`haiku`、`fable`，Codex 只有 `default` |
+| `extra` | TEXT | 额外环境变量或配置键 JSON；与固定键同名时以 `extra` 为准。Claude Code 的值须为字符串 |
 | `multiplier_ppm` | INTEGER | 计价倍率，百万分比；1 000 000 为原价 |
 | `sort` | INTEGER | — |
 
 ### `switch_log`（P5）
 
-`id`、`target`、`profile_id`（NULL 为“外部修改，配置未知”）、`ts`、`hash_before`、`hash_after`。请求按时间归属配置依据此表。
+`id`、`target`、`profile_id`（NULL 为“外部修改，配置未知”）、`ts`、`hash_before`、`hash_after`、`written_keys`（本次切换写入的键路径，JSON 数组，见 [dev-core.md](dev-core.md) §8.1）。请求按时间归属配置依据此表。
 
 ## 3. 设置文件 `settings.toml`
 
@@ -177,7 +177,7 @@
 
 ```toml
 [general]
-language = "zh-CN"          # zh-CN | en（P6）
+language = "zh-CN"          # zh-CN（内置）或语言插件 id（P6）；所选插件不可用时界面用简体中文，设置值保留
 theme = "system"            # system | light | dark
 autostart = false
 

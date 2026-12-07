@@ -67,4 +67,22 @@
 | D66 | 2026-12-07 | 全部内容虚构的 SQLite 样本库随插件入库；公开仓库禁止提交的“数据库”指含真实数据的库 | `sqlite` 输入的样本只能是数据库文件，样本内容已逐条核对 | opencode 插件 |
 | D67 | 2026-12-07 | Windows 通知去掉 `winrt-notification`，改用已依赖的 `windows` crate 发 toast | 该库依赖的 `windows` 0.24 不支持 arm64，链接失败，且无更新版本 | Q06、Windows arm64 |
 | D68 | 2026-12-07 | 文件发现按文件名字节序遍历 | 目录遍历顺序随文件系统不同，`replace` 等去重结果与样本顺序跨平台不一致 | ingest、全部插件 |
+| D69 | 2026-12-07 | 语言插件用 `[language.messages]` 以简体中文原文为键，写在清单内；运行时经 `i-slint-core` 外部翻译器接入 `@tr()`，应用层文字查同一词条表；清单校验原因与底层错误详情不翻译 | 本体保持单一原文来源，不引入 `.po` 解析与 gettext；内部接口可行性已实测 | [plugin-spec.md](plugin-spec.md) §13、E07、U14、G40 |
+| D71 | 2026-12-07 | 阶跃余额按国内站 `api.stepfun.com`、人民币实现（币种为推断：国内站按人民币结算，非官方客户端同样标人民币）；MiMo 余额的币种取接口返回值；智谱余额无官方接口，暂缓 | 官方页未注明币种或未记载接口 | G31、G33、G35 |
+| D72 | 2026-12-07 | 国内平台价格页只写“K”“k”而未定义时，档位阈值按 1000 录入 | 边界请求归入较高档，不会把超档请求按低档计价（[pricing.md](pricing.md) §1） | R09 |
+| D73 | 2026-12-07 | DeepSeek 按时段（含法定节假日）定价，现价格表无法表达，不录入，对应请求显示未定价 | 只录一种时段价会算错金额 | R09，见 [pending.md](pending.md) |
+| D74 | 2026-12-07 | R09 取价口径：只收中国内地（北京）人民币价；限时折扣取原价，“限时免费”且无原价的项按 0 录入；思考与非思考输出价不同的模型不录入；只有倍率规则、没有逐模型数字的缓存单价不录入 | 价格未经核实不入表，且不得按低价计 | R09 |
+| D75 | 2026-12-07 | qoder 系的 `input_tokens` 按含缓存读取处理（扣除后作为输入）；四项 token 全为 0 的行不产出记录；codebuddy-ide 的时间取请求开始时间 | 本机真实数据中输入恒不小于缓存读取；索引没有完成时间 | G24、G25、G29 |
+| D76 | 2026-12-08 | R09 的生效日统一取 2025-01-01（官方价格页未标注生效日）；分档页面未写计档口径的按 `prompt_total` | 保证历史请求可定价；口径与 R05 一致 | R09 |
+| D77 | 2026-12-08 | 配置倍率只存当前值，修改后历史金额随之重算 | 与价格表更新后的重算一致，不增加倍率历史表 | [pricing.md](pricing.md) §7、R07 |
+| D78 | 2026-12-08 | Unix 上新建的 CLI 配置文件与备份权限设为 0600，原文件存在时沿用其权限 | 文件内含用户自填密钥，默认权限下本机其他用户可读 | [architecture.md](architecture.md) §2.1、W02、W03 |
+| D79 | 2026-12-08 | 内置用量插件以本机实际数据为准偏离原规则的部分：codebuddy 不回退 `providerData/usage`；antigravity 计入 ERROR 与 CHECKPOINT 行；kimi-code 用量取 `usage.record`；deepseek-harness 的子代理按 `delegationDepth > 0` 判定 | 原规则会漏计或取不到值；逐项记录见 [sources.md](sources.md) §2 | G18–G30 |
+| D80 | 2026-12-08 | 不做 macOS 不改清单格式：插件规范、schema 与既有清单中的 `macos` 键保留，不再新增 macOS 专用实现 | 删除属于清单结构的不兼容变更，保留不影响支持的平台 | plugin-spec.md、内置插件 |
+| D81 | 2026-12-08 | `zenmux` 的 flows 用量按 `credits` 单位显示 | 官方未给换算，规范的单位中最接近 | G36 |
+| D82 | 2026-12-08 | `PI_CODING_AGENT_DIR` 归 `pi` 插件，`oh-my-pi` 不接入该变量 | 两者根目录独占，同时接入会重复计数 | G18、G19 |
+| D83 | 2026-12-08 | 发版资产 `prices.toml` 在发布作业中按文件名排序拼接 `crates/pricing/data/*.toml` 生成，纳入 `SHA256SUMS` | 数据文件只含数组表，拼接即合法价格表 | [pricing.md](pricing.md) §8.1、R08 |
+| D84 | 2026-12-08 | 外部修改提示被取消后不重复提示：记录在提示前已落库，列表此时没有“当前”配置 | 记录反映文件的实际状态，用户已看过提示 | U13、[dev-core.md](dev-core.md) §8.1 |
+| D85 | 2026-12-08 | 在线价格更新保存合并后的结果而非原样下载内容；上限按 2 MiB | 原样覆盖会让上次更新的模型退回旧价 | [pricing.md](pricing.md) §8.1、R08 |
+| D86 | 2026-12-08 | xAI 价格以 `docs.x.ai` 301 指向的 `docs.grok.com` 页面为官方来源；priority 按官方 2 倍规则录入，批量与区域端点价不录 | 重定向由官方域名给出；批量与区域端点不是本机客户端的计费路径 | R09 |
+| D70 | 2026-12-07 | P5 切换只改 `settings.toml` 类配置文件，不读写任何登录凭据文件；Codex 自定义接口写独立的 `model_providers.pikatok` 表，密钥用 `experimental_bearer_token`；上次写入的模型与额外键记在 `switch_log.written_keys` 以便下次清除 | 官方登录状态不受影响；用户自己的 provider 条目不改；删除范围可确定 | [dev-core.md](dev-core.md) §8.1、W02–W04 |
 | D12 | 2026-12-07 | `claude-code` 与 `codex` 的新增核实点（过滤合成记录、不使用 `iterations` 与 `token_usage_record`、服务层级取自 `thread_settings_applied`）写入 sources.md，由 G01、G02 按其实现 | 本机真实数据核实结果 | G01、G02 |

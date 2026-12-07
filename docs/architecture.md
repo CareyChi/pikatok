@@ -24,6 +24,7 @@ pikatok 是单进程桌面程序。本体只实现通用功能；每个 Agent �
 | --- | --- | --- | --- |
 | 语言 | Rust（版本见 `rust-toolchain.toml`） | 原生性能、单文件分发 | — |
 | 界面 | Slint 1.x，软件渲染（四个目标同一种，X01 选定，见 §2.3） | 声明式 `.slint` 标记便于实现自有视觉；无浏览器内核；ListView 自带虚拟化；软件渲染不依赖显卡驱动、体积与内存最小 | iced（P0 验证不过时改用） |
+| 界面语言 | `i-slint-core` 的外部翻译器接口（`tr` 特性）加载语言插件词条；版本固定为与 `slint` 相同的精确版本 | 运行时加载词条、切换即时生效；`slint` 内置的打包翻译只能编译期打入，gettext 方式在 Windows 上不生效。该接口属内部接口，升级 Slint 时重新核对 | — |
 | 托盘与菜单 | Windows：`tray-icon` + `muda`；Linux：`ksni` 0.3，依赖声明 `default-features = false, features = ["async-io", "blocking"]`（StatusNotifierItem，经 D-Bus，不依赖 GTK 与 tokio） | 提供图标点击位置用于弹窗定位；Linux 不引入 GTK 以保持轻量 | Windows 直接调用 Win32 `Shell_NotifyIcon` |
 | 数据库 | `rusqlite`（bundled），WAL 模式；也用于只读打开插件声明的 SQLite 来源 | 无服务、单文件 | — |
 | 文件监听 | `notify` | 各平台原生事件，不轮询 | — |
@@ -43,7 +44,7 @@ pikatok 是单进程桌面程序。本体只实现通用功能；每个 Agent �
 
 不引入 tokio 等异步运行时，不内置脚本引擎：插件是声明式的，本体只需求值有限的表达式。Linux 上托盘、通知、文件夹选择所用的 D-Bus crate 同样不得引入 tokio 与 GTK（用其阻塞接口或轻量执行器），由 X01 核实。
 
-平台相关代码（托盘、通知、开机启动、单实例、文件标识）集中在 app crate 的 `platform/` 模块，按 `cfg(target_os)` 分文件，其余代码不写平台分支。
+平台相关代码（托盘、通知、开机启动、单实例、文件标识）集中在 app crate 的 `platform/` 模块，按 `cfg(target_os)` 分文件，其余代码不写平台分支。唯一例外：switch crate 在 Unix 上新建 CLI 配置文件与备份时把权限设为 0600（原文件存在时沿用其权限）。
 
 ### 2.2 Slint 许可
 
