@@ -20,11 +20,10 @@ use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use store::{ChangeSignal, open_read_only, query_unpriced_models};
 
 use self::model::{
-    ALL_SERVICE_TIERS, ERR_LOAD_FAILED, ERR_OVERRIDE_CORRUPT, ERR_SAVE_FAILED, EditGroupDraft,
-    EditTierDraft, LoadState, LoadedPricingData, ModelOrigin, PendingNavigation, PricingState,
-    RepriceStatus, STEP_CHART_HEIGHT, STEP_CHART_WIDTH, Selection, UpdateStatus, basis_label,
-    build_step_chart, currency_code, format_micro_price, format_thousands, service_tier_from_index,
-    service_tier_index, service_tier_label,
+    ALL_SERVICE_TIERS, EditGroupDraft, EditTierDraft, LoadState, LoadedPricingData, ModelOrigin,
+    PendingNavigation, PricingState, RepriceStatus, STEP_CHART_HEIGHT, STEP_CHART_WIDTH, Selection,
+    UpdateStatus, basis_label, build_step_chart, currency_code, format_micro_price,
+    format_thousands, service_tier_from_index, service_tier_index, service_tier_label,
 };
 use super::{
     ui::{
@@ -255,7 +254,7 @@ impl Pricing {
             Ok(handle) => self.workers.push(handle),
             Err(error) => {
                 self.state
-                    .apply_load_error(format!("{ERR_LOAD_FAILED}：{error}"));
+                    .apply_load_error(crate::tr!("读取价格数据失败：{}", error));
                 self.sync_all(false);
             }
         }
@@ -281,7 +280,7 @@ impl Pricing {
             .spawn(move || {
                 let result = save_overrides(&path, &overrides)
                     .map(|()| (overrides, effective, select_model_id))
-                    .map_err(|error| format!("{ERR_SAVE_FAILED}：{error}"));
+                    .map_err(|error| crate::tr!("保存价格覆盖失败：{}", error));
                 let _ = tx.send(BackgroundEvent::Saved { result });
                 let _ = window.upgrade_in_event_loop(|win| {
                     win.global::<PricingData>().invoke_poll_background();
@@ -291,7 +290,8 @@ impl Pricing {
         match spawn_result {
             Ok(handle) => self.workers.push(handle),
             Err(error) => {
-                self.state.fail_save(format!("{ERR_SAVE_FAILED}：{error}"));
+                self.state
+                    .fail_save(crate::tr!("保存价格覆盖失败：{}", error));
                 self.sync_all(false);
             }
         }
@@ -425,7 +425,8 @@ impl ViewModule for Pricing {
 
 /// 在后台线程加载内置层、用户覆盖文件与未定价模型列表。
 fn load_pricing_snapshot(data_dir: &Path, db_path: &Path) -> Result<LoadedPricingData, String> {
-    let layer = load_builtin(data_dir).map_err(|error| format!("{ERR_LOAD_FAILED}：{error}"))?;
+    let layer =
+        load_builtin(data_dir).map_err(|error| crate::tr!("读取价格数据失败：{}", error))?;
     let update_error = layer.update_error.map(|error| error.to_string());
     let builtin = layer.table;
     let path: PathBuf = overrides_path(data_dir);
@@ -435,21 +436,21 @@ fn load_pricing_snapshot(data_dir: &Path, db_path: &Path) -> Result<LoadedPricin
             Err(error) => (
                 PriceTable { models: Vec::new() },
                 builtin.clone(),
-                Some(format!("{ERR_OVERRIDE_CORRUPT}：{error}")),
+                Some(crate::tr!("覆盖文件无效，已回退内置价格：{}", error)),
             ),
         },
         Ok(None) => (PriceTable { models: Vec::new() }, builtin.clone(), None),
         Err(error) => (
             PriceTable { models: Vec::new() },
             builtin.clone(),
-            Some(format!("{ERR_OVERRIDE_CORRUPT}：{error}")),
+            Some(crate::tr!("覆盖文件无效，已回退内置价格：{}", error)),
         ),
     };
 
     let unpriced = if db_path.exists() {
         let conn =
-            open_read_only(db_path).map_err(|error| format!("{ERR_LOAD_FAILED}：{error}"))?;
-        query_unpriced_models(&conn).map_err(|error| format!("{ERR_LOAD_FAILED}：{error}"))?
+            open_read_only(db_path).map_err(|error| crate::tr!("读取价格数据失败：{}", error))?;
+        query_unpriced_models(&conn).map_err(|error| crate::tr!("读取价格数据失败：{}", error))?
     } else {
         Vec::new()
     };

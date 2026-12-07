@@ -948,16 +948,16 @@ export component LedgerView inherits Rectangle {
                         padding-right: Theme.space_12;
                         spacing: Theme.space_4;
 
-                        Text { width: 76px; horizontal-stretch: 0; text: @tr("时间"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; vertical-alignment: center; }
-                        Text { horizontal-stretch: 1; preferred-width: 0px; min-width: 56px; text: @tr("项目"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; vertical-alignment: center; }
-                        Text { horizontal-stretch: 2; preferred-width: 0px; min-width: 88px; text: @tr("模型"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; vertical-alignment: center; }
-                        Text { width: 68px; horizontal-stretch: 0; text: @tr("输入"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
-                        Text { width: 76px; horizontal-stretch: 0; text: @tr("缓存读"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
-                        Text { width: 60px; horizontal-stretch: 0; text: @tr("缓存写"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
-                        Text { width: 60px; horizontal-stretch: 0; text: @tr("输出"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
-                        Text { width: 64px; horizontal-stretch: 0; text: @tr("档位"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: center; vertical-alignment: center; }
-                        Text { width: 72px; horizontal-stretch: 0; text: @tr("官方等价"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
-                        Text { width: 76px; horizontal-stretch: 0; text: @tr("按配置倍率"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
+                        Text { width: 76px; horizontal-stretch: 0; text: @tr("时间"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                        Text { horizontal-stretch: 1; preferred-width: 0px; min-width: 56px; text: @tr("项目"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                        Text { horizontal-stretch: 2; preferred-width: 0px; min-width: 88px; text: @tr("模型"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                        Text { width: 68px; horizontal-stretch: 0; text: @tr("输入"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                        Text { width: 76px; horizontal-stretch: 0; text: @tr("缓存读"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                        Text { width: 60px; horizontal-stretch: 0; text: @tr("缓存写"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                        Text { width: 60px; horizontal-stretch: 0; text: @tr("输出"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                        Text { width: 64px; horizontal-stretch: 0; text: @tr("档位"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: center; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                        Text { width: 72px; horizontal-stretch: 0; text: @tr("官方等价"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                        Text { width: 76px; horizontal-stretch: 0; text: @tr("按配置倍率"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
                     }
 
                     Rectangle {
@@ -979,13 +979,13 @@ export component LedgerView inherits Rectangle {
                         spacing: Theme.space_8;
 
                         Rectangle { width: 16px; horizontal-stretch: 0; }
-                        Text { width: 96px; horizontal-stretch: 0; text: @tr("开始时间"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; vertical-alignment: center; }
-                        Text { horizontal-stretch: 2; preferred-width: 0px; min-width: 100px; text: @tr("项目"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; vertical-alignment: center; }
-                        Text { width: 88px; horizontal-stretch: 0; text: @tr("时长"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
-                        Text { width: 60px; horizontal-stretch: 0; text: @tr("请求数"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
-                        Text { width: 96px; horizontal-stretch: 0; text: @tr("token"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
-                        Text { width: 128px; horizontal-stretch: 0; text: @tr("官方等价"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
-                        Text { width: 80px; horizontal-stretch: 0; text: @tr("按配置倍率"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
+                        Text { width: 96px; horizontal-stretch: 0; text: @tr("开始时间"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                        Text { horizontal-stretch: 2; preferred-width: 0px; min-width: 100px; text: @tr("项目"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                        Text { width: 88px; horizontal-stretch: 0; text: @tr("时长"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                        Text { width: 60px; horizontal-stretch: 0; text: @tr("请求数"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                        Text { width: 96px; horizontal-stretch: 0; text: @tr("token"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                        Text { width: 128px; horizontal-stretch: 0; text: @tr("官方等价"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
+                        Text { width: 80px; horizontal-stretch: 0; text: @tr("按配置倍率"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; wrap: no-wrap; overflow: elide; vertical-alignment: center; }
                     }
 
                     Rectangle {

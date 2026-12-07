@@ -15,12 +15,6 @@ use crate::{
     update_check::CheckFailure,
 };
 
-/// 价格页固定错误短语（ui.md §5）。
-pub const ERR_LOAD_FAILED: &str = "读取价格数据失败";
-pub const ERR_SAVE_FAILED: &str = "保存价格覆盖失败";
-pub const ERR_OVERRIDE_CORRUPT: &str = "覆盖文件无效，已回退内置价格";
-pub const ERR_REPRICE_FAILED: &str = "重算失败";
-
 /// 台阶图默认画布尺寸（与 `pricing.slint` 中 `StepChart` 一致）。
 pub const STEP_CHART_WIDTH: f32 = 480.0;
 pub const STEP_CHART_HEIGHT: f32 = 112.0;
@@ -445,7 +439,7 @@ impl PricingState {
     /// 校验当前编辑草稿，成功时返回新的覆盖表与合并后的生效表（不直接写盘）。
     pub fn prepare_save(&mut self) -> Option<(PriceTable, PriceTable, String)> {
         if self.override_error.is_some() {
-            self.save_error = Some(format!("{ERR_SAVE_FAILED}：请先修复损坏的覆盖文件"));
+            self.save_error = Some(crate::tr!("保存价格覆盖失败：请先修复损坏的覆盖文件"));
             return None;
         }
         let draft = self.editor.as_ref()?;
@@ -462,7 +456,7 @@ impl PricingState {
                 Some((next_overrides, merged, model.id))
             }
             Err(error) => {
-                self.save_error = Some(format!("{ERR_SAVE_FAILED}：{error}"));
+                self.save_error = Some(crate::tr!("保存价格覆盖失败：{}", error));
                 None
             }
         }
@@ -474,14 +468,14 @@ impl PricingState {
         id: &str,
     ) -> Result<(PriceTable, PriceTable), String> {
         if self.override_error.is_some() {
-            return Err(format!("{ERR_SAVE_FAILED}：请先修复损坏的覆盖文件"));
+            return Err(crate::tr!("保存价格覆盖失败：请先修复损坏的覆盖文件"));
         }
         if !self.overrides.models.iter().any(|m| m.id == id) {
-            return Err(format!("{ERR_SAVE_FAILED}：该模型没有用户覆盖"));
+            return Err(crate::tr!("保存价格覆盖失败：该模型没有用户覆盖"));
         }
         let next_overrides = remove_override(&self.overrides, id);
         let merged = merge_overrides(&self.builtin, &next_overrides)
-            .map_err(|error| format!("{ERR_SAVE_FAILED}：{error}"))?;
+            .map_err(|error| crate::tr!("保存价格覆盖失败：{}", error))?;
         Ok((next_overrides, merged))
     }
 
@@ -527,9 +521,9 @@ impl PricingState {
             Ok(()) => RepriceStatus::Idle,
             Err(error) => {
                 if error.trim().is_empty() {
-                    RepriceStatus::Failed(ERR_REPRICE_FAILED.to_owned())
+                    RepriceStatus::Failed(crate::tr!("重算失败"))
                 } else {
-                    RepriceStatus::Failed(format!("{ERR_REPRICE_FAILED}：{error}"))
+                    RepriceStatus::Failed(crate::tr!("重算失败：{}", error))
                 }
             }
         };
@@ -664,9 +658,9 @@ pub fn validate_draft(
 
     let id = draft.id.trim().to_owned();
     if id.is_empty() {
-        errors.id = "模型 ID 不能为空".to_owned();
+        errors.id = crate::tr!("模型 ID 不能为空");
     } else if draft.is_new && effective.models.iter().any(|m| m.id == id) {
-        errors.id = "模型 ID 已存在".to_owned();
+        errors.id = crate::tr!("模型 ID 已存在");
     }
 
     let provider = draft.provider.trim().to_owned();
@@ -680,7 +674,7 @@ pub fn validate_draft(
         .collect();
 
     if matches.is_empty() {
-        errors.matches = "至少填写一条匹配规则".to_owned();
+        errors.matches = crate::tr!("至少填写一条匹配规则");
     } else {
         let mut other_patterns: HashMap<String, &str> = HashMap::new();
         for model in &effective.models {
@@ -696,11 +690,11 @@ pub fn validate_draft(
                 .find('*')
                 .is_some_and(|idx| idx == 0 || idx != pattern.len() - 1)
             {
-                errors.matches = format!("匹配规则 \"{pattern}\" 的 * 只能在末尾且前有字符");
+                errors.matches = crate::tr!("匹配规则 \"{}\" 的 * 只能在末尾且前有字符", pattern);
                 break;
             }
             if let Some(other_id) = other_patterns.get(&pattern.to_lowercase()) {
-                errors.matches = format!("匹配规则 \"{pattern}\" 与模型 {other_id} 冲突");
+                errors.matches = crate::tr!("匹配规则 \"{}\" 与模型 {} 冲突", pattern, other_id);
                 break;
             }
         }
@@ -708,19 +702,19 @@ pub fn validate_draft(
 
     let source_url = draft.source_url.trim().to_owned();
     if source_url.is_empty() {
-        errors.source_url = "来源不能为空".to_owned();
+        errors.source_url = crate::tr!("来源不能为空");
     }
 
     let checked = match draft.checked.trim().parse::<Date>() {
         Ok(date) => Some(date),
         Err(_) => {
-            errors.checked = "核对日期须为 YYYY-MM-DD".to_owned();
+            errors.checked = crate::tr!("核对日期须为 YYYY-MM-DD");
             None
         }
     };
 
     if draft.groups.is_empty() {
-        errors.groups_error = "至少添加一个价格组".to_owned();
+        errors.groups_error = crate::tr!("至少添加一个价格组");
     }
 
     let mut seen_group_keys: HashSet<(Date, &'static str)> = HashSet::new();
@@ -731,36 +725,36 @@ pub fn validate_draft(
         let from_date = match group.from.trim().parse::<Date>() {
             Ok(date) => {
                 if !seen_group_keys.insert((date, group.service_tier.as_str())) {
-                    group_errs.push("生效日期与服务层级组合重复".to_owned());
+                    group_errs.push(crate::tr!("生效日期与服务层级组合重复"));
                 }
                 Some(date)
             }
             Err(_) => {
-                group_errs.push("生效日期须为 YYYY-MM-DD".to_owned());
+                group_errs.push(crate::tr!("生效日期须为 YYYY-MM-DD"));
                 None
             }
         };
 
         if group.tiers.is_empty() {
-            group_errs.push("至少添加一个档位".to_owned());
+            group_errs.push(crate::tr!("至少添加一个档位"));
         }
 
         let mut parsed_tiers: Vec<PriceTier> = Vec::with_capacity(group.tiers.len());
         let mut seen_bounds: HashSet<(Option<u64>, Option<u64>)> = HashSet::new();
 
         for (tidx, tier) in group.tiers.iter().enumerate() {
-            let mut field_errs: Vec<&str> = Vec::new();
+            let mut field_errs: Vec<String> = Vec::new();
             let prompt_max = match parse_positive_u64(&tier.prompt_max) {
                 Ok(v) => Some(v),
                 Err(_) => {
-                    field_errs.push("计档量上限须为正整数");
+                    field_errs.push(crate::tr!("计档量上限须为正整数"));
                     None
                 }
             };
             let output_max = match parse_positive_u64(&tier.output_max) {
                 Ok(v) => Some(v),
                 Err(_) => {
-                    field_errs.push("输出上限须为正整数");
+                    field_errs.push(crate::tr!("输出上限须为正整数"));
                     None
                 }
             };
@@ -768,9 +762,9 @@ pub fn validate_draft(
                 Ok(v) => Some(v),
                 Err(msg) => {
                     field_errs.push(match msg {
-                        "负" => "输入单价不能为负",
-                        "小数" => "输入单价最多 6 位小数",
-                        _ => "输入单价格式无效",
+                        "负" => crate::tr!("输入单价不能为负"),
+                        "小数" => crate::tr!("输入单价最多 6 位小数"),
+                        _ => crate::tr!("输入单价格式无效"),
                     });
                     None
                 }
@@ -779,9 +773,9 @@ pub fn validate_draft(
                 Ok(v) => Some(v),
                 Err(msg) => {
                     field_errs.push(match msg {
-                        "负" => "输出单价不能为负",
-                        "小数" => "输出单价最多 6 位小数",
-                        _ => "输出单价格式无效",
+                        "负" => crate::tr!("输出单价不能为负"),
+                        "小数" => crate::tr!("输出单价最多 6 位小数"),
+                        _ => crate::tr!("输出单价格式无效"),
                     });
                     None
                 }
@@ -790,9 +784,9 @@ pub fn validate_draft(
                 Ok(v) => Some(v),
                 Err(msg) => {
                     field_errs.push(match msg {
-                        "负" => "缓存读单价不能为负",
-                        "小数" => "缓存读单价最多 6 位小数",
-                        _ => "缓存读单价格式无效",
+                        "负" => crate::tr!("缓存读单价不能为负"),
+                        "小数" => crate::tr!("缓存读单价最多 6 位小数"),
+                        _ => crate::tr!("缓存读单价格式无效"),
                     });
                     None
                 }
@@ -801,9 +795,9 @@ pub fn validate_draft(
                 Ok(v) => Some(v),
                 Err(msg) => {
                     field_errs.push(match msg {
-                        "负" => "缓存写 5m 单价不能为负",
-                        "小数" => "缓存写 5m 单价最多 6 位小数",
-                        _ => "缓存写 5m 单价格式无效",
+                        "负" => crate::tr!("缓存写 5m 单价不能为负"),
+                        "小数" => crate::tr!("缓存写 5m 单价最多 6 位小数"),
+                        _ => crate::tr!("缓存写 5m 单价格式无效"),
                     });
                     None
                 }
@@ -812,9 +806,9 @@ pub fn validate_draft(
                 Ok(v) => Some(v),
                 Err(msg) => {
                     field_errs.push(match msg {
-                        "负" => "缓存写 1h 单价不能为负",
-                        "小数" => "缓存写 1h 单价最多 6 位小数",
-                        _ => "缓存写 1h 单价格式无效",
+                        "负" => crate::tr!("缓存写 1h 单价不能为负"),
+                        "小数" => crate::tr!("缓存写 1h 单价最多 6 位小数"),
+                        _ => crate::tr!("缓存写 1h 单价格式无效"),
                     });
                     None
                 }
@@ -823,7 +817,7 @@ pub fn validate_draft(
             if let (Some(pm), Some(om)) = (prompt_max, output_max)
                 && !seen_bounds.insert((pm, om))
             {
-                field_errs.push("档位上限重复");
+                field_errs.push(crate::tr!("档位上限重复"));
             }
 
             if field_errs.is_empty() {
@@ -848,7 +842,7 @@ pub fn validate_draft(
                     .iter()
                     .any(|other| other.prompt_max == tier.prompt_max && other.output_max.is_none());
                 if !has_unbounded_output {
-                    group_errs.push("每个计档量上限下须有一档不设输出上限".to_owned());
+                    group_errs.push(crate::tr!("每个计档量上限下须有一档不设输出上限"));
                     break;
                 }
             }
@@ -1102,7 +1096,7 @@ pub fn build_step_chart(
             x_labels.push((1.0, format_threshold_label(limit)));
         } else {
             x_labels.push((0.0, "0".to_owned()));
-            x_labels.push((1.0, "无上限".to_owned()));
+            x_labels.push((1.0, crate::tr!("无上限")));
         }
     } else {
         let has_unbounded = plotted.last().is_some_and(|t| t.prompt_max.is_none());

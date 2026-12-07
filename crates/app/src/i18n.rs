@@ -222,12 +222,26 @@ fn collect_literals(dir: &Path, out: &mut BTreeSet<String>) {
             Some("rs") => "tr!(",
             _ => continue,
         };
-        let mut rest = source.as_str();
-        while let Some(at) = rest.find(marker) {
-            rest = &rest[at + marker.len()..];
-            if let Some(text) = string_literal(rest) {
-                out.insert(text);
-            }
+        collect_literals_from_source(&source, marker, out);
+    }
+}
+
+fn collect_literals_from_source(source: &str, marker: &str, out: &mut BTreeSet<String>) {
+    let mut offset = 0;
+    while let Some(rel) = source[offset..].find(marker) {
+        let start = offset + rel;
+        let after = start + marker.len();
+        offset = after;
+        if marker == "tr!("
+            && source[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_alphanumeric() || ch == '_' || ch == '"' || ch == '\'')
+        {
+            continue;
+        }
+        if let Some(text) = string_literal(&source[after..]) {
+            out.insert(text);
         }
     }
 }
@@ -237,11 +251,30 @@ fn string_literal(rest: &str) -> Option<String> {
     let rest = rest.trim_start();
     let body = rest.strip_prefix('"')?;
     let mut out = String::new();
-    let mut chars = body.char_indices();
-    while let Some((_, ch)) = chars.next() {
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
             '"' => return Some(out),
-            '\\' => out.push(chars.next()?.1),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '\n' => {
+                    while chars
+                        .next_if(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+                        .is_some()
+                    {}
+                }
+                '\r' if chars.next_if_eq(&'\n').is_some() => {
+                    while chars
+                        .next_if(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+                        .is_some()
+                    {}
+                }
+                other => out.push(other),
+            },
             ch => out.push(ch),
         }
     }
@@ -369,6 +402,45 @@ mod tests {
         assert!(
             texts.iter().any(|text| text.contains("{}")),
             "带占位符的原文"
+        );
+    }
+
+    #[test]
+    fn scanner_ignores_non_standalone_tr_calls_and_decodes_escapes() {
+        let sample = [
+            "let a = ",
+            "tr",
+            "!(\"正常词条\");\n",
+            "let b = include_s",
+            "tr",
+            "!(\"ignored.toml\");\n",
+            "let c = my_",
+            "tr",
+            "!(\"also_ignored\");\n",
+            "let d = \"",
+            "tr",
+            "!(\\\"quoted\\\")\";\n",
+            "let e = ",
+            "tr",
+            "!(\"第一行\\n第二行\\t\\\"引号\\\"\\\\反斜杠\");\n",
+            "let f = ",
+            "tr",
+            "!(\"续行\\\n                拼接\");\n",
+        ]
+        .concat();
+        let mut out = BTreeSet::new();
+        collect_literals_from_source(&sample, "tr!(", &mut out);
+        assert!(out.contains("正常词条"));
+        assert!(out.contains("第一行\n第二行\t\"引号\"\\反斜杠"));
+        assert!(out.contains("续行拼接"));
+        assert!(!out.contains("ignored.toml"));
+        assert!(!out.contains("also_ignored"));
+        assert_eq!(out.len(), 3);
+
+        // Windows CRLF 行尾续行
+        assert_eq!(
+            string_literal("\"行一\\\r\n    行二\"").as_deref(),
+            Some("行一行二")
         );
     }
 }

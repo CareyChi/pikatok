@@ -382,14 +382,14 @@ impl Worker {
             .filter(|manifest| manifest.quota.is_some())
             .ok_or_else(|| QuotaError {
                 kind: QuotaErrorKind::BadInput,
-                message: "插件没有可用的额度查询".into(),
+                message: crate::tr!("插件没有可用的额度查询"),
             })
             .and_then(|manifest| {
                 self.accounts
                     .prepare_trial(manifest, form)
                     .map_err(|error| {
                         let message = match error {
-                            AccountError::Store(_) => "无法读取额度账户".into(),
+                            AccountError::Store(_) => crate::tr!("无法读取额度账户"),
                             _ => error.to_string(),
                         };
                         QuotaError {

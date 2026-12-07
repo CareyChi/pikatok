@@ -81,3 +81,56 @@ fn switching_language_takes_effect_immediately_and_falls_back_to_chinese() {
     i18n::apply_language("lang-example");
     assert_eq!(probe.get_label(), "账本");
 }
+
+/// 价格页的错误短语、表单校验短语与托盘提示都按原文整串查找，且可被枚举（plugin-spec.md §13）。
+#[test]
+fn pricing_and_settings_texts_go_through_the_catalog() {
+    use app::bridge::main_window::pricing::model::{EditDraft, validate_draft};
+    use jiff::civil::date;
+    use pricing::PriceTable;
+
+    let _guard = LANGUAGE.lock().unwrap();
+
+    let texts = i18n::source_texts();
+    for text in [
+        "读取价格数据失败：{}",
+        "保存价格覆盖失败：{}",
+        "保存价格覆盖失败：请先修复损坏的覆盖文件",
+        "保存价格覆盖失败：该模型没有用户覆盖",
+        "覆盖文件无效，已回退内置价格：{}",
+        "重算失败",
+        "重算失败：{}",
+        "模型 ID 不能为空",
+        "匹配规则 \"{}\" 与模型 {} 冲突",
+        "输入单价不能为负",
+        "无上限",
+        "托盘不可用",
+    ] {
+        assert!(texts.contains(text), "未枚举到原文：{text}");
+    }
+
+    let mut draft = EditDraft::new_for_model("", "", date(2026, 12, 7));
+    draft.groups[0].tiers[0].input = "-1".into();
+    let effective = PriceTable { models: Vec::new() };
+
+    i18n::apply(Some(BTreeMap::from([
+        (
+            "模型 ID 不能为空".to_owned(),
+            "Model ID is required".to_owned(),
+        ),
+        (
+            "输入单价不能为负".to_owned(),
+            "Input price must not be negative".to_owned(),
+        ),
+    ])));
+    let (model, errors) = validate_draft(&draft, &effective);
+    assert!(model.is_none());
+    assert_eq!(errors.id, "Model ID is required");
+    // 内部错误码映射出的界面文字同样按当前语言查找
+    assert_eq!(errors.tier_errors[0][0], "Input price must not be negative");
+
+    i18n::apply(None);
+    let (_, errors) = validate_draft(&draft, &effective);
+    assert_eq!(errors.id, "模型 ID 不能为空");
+    assert_eq!(errors.tier_errors[0][0], "输入单价不能为负");
+}

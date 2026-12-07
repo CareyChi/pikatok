@@ -219,9 +219,9 @@ fn amount_text(amount: Decimal, unit: Unit) -> String {
     match unit {
         Unit::Money(currency) => money_text(amount, currency),
         Unit::Percent => format!("{amount}%"),
-        Unit::Tokens => format!("{amount} token"),
-        Unit::Requests => format!("{amount} 次"),
-        Unit::Credits => format!("{amount} 积分"),
+        Unit::Tokens => crate::tr!("{} token", amount),
+        Unit::Requests => crate::tr!("{} 次", amount),
+        Unit::Credits => crate::tr!("{} 积分", amount),
     }
 }
 
@@ -238,12 +238,11 @@ fn money_text(amount: Decimal, currency: Currency) -> String {
 
 fn time_text(at: Timestamp, zone: &TimeZone) -> String {
     let at = at.to_zoned(zone.clone());
-    format!(
-        "{}月{}日 {:02}:{:02}",
+    crate::tr!(
+        "{}月{}日 {}",
         at.month(),
         at.day(),
-        at.hour(),
-        at.minute()
+        format!("{:02}:{:02}", at.hour(), at.minute())
     )
 }
 

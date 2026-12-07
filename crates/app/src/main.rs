@@ -23,7 +23,10 @@ use app::bridge::{
         plugins::PluginsChanged,
         quota::QuotaViewFeed,
         ruler_error_text,
-        ui::{MainWindow, PanelWindow, RangePreset, ResizeEdge, RulerBar, Theme, ThemeMode},
+        ui::{
+            MainWindow, PanelWindow, RangePreset, ResizeEdge, RulerBar, StartupData, Theme,
+            ThemeMode,
+        },
         views::{LedgerFilter, MainViews, Navigation, SharedSettings, ViewEnv},
     },
     panel::{PanelController, PanelFrame, PanelSignal, database_query},
@@ -221,6 +224,9 @@ struct PanelState {
     visible: bool,
     last_toggle: Instant,
     last_focus_hide: Option<Instant>,
+    /// 面板显示期间的“点击面板以外”监听句柄；隐藏时丢弃以卸载钩子。
+    #[cfg(target_os = "windows")]
+    click_watch: Option<app::platform::windows::OutsideClickWatch>,
 }
 
 impl PanelState {
@@ -229,6 +235,8 @@ impl PanelState {
             visible: false,
             last_toggle: Instant::now() - Duration::from_secs(1),
             last_focus_hide: None,
+            #[cfg(target_os = "windows")]
+            click_watch: None,
         }
     }
 }
@@ -278,6 +286,11 @@ fn hide_panel(panel: &PanelWindow, state: &Arc<Mutex<PanelState>>, from_focus_lo
             return;
         }
         st.visible = false;
+        // 卸载钩子并结束监听线程；监听线程不取 state 锁，不会死锁。
+        #[cfg(target_os = "windows")]
+        {
+            st.click_watch = None;
+        }
         if from_focus_loss {
             st.last_focus_hide = Some(Instant::now());
         }
@@ -314,6 +327,11 @@ fn toggle_panel(
         st.last_toggle = Instant::now();
         if st.visible {
             st.visible = false;
+            // 托盘图标切换隐藏面板时同样卸载钩子。
+            #[cfg(target_os = "windows")]
+            {
+                st.click_watch = None;
+            }
             false
         } else {
             st.visible = true;
@@ -331,6 +349,11 @@ fn toggle_panel(
         eprintln!("请求刷新额度失败：{error}");
     }
     show_panel(panel, main_window, anchor);
+    // 面板显示期间监听面板以外的点击（bugs.md B02）；点击托盘图标仍由切换逻辑处理。
+    #[cfg(target_os = "windows")]
+    if let Ok(mut st) = state.lock() {
+        st.click_watch = start_outside_click_watch(panel, anchor, state);
+    }
 }
 
 fn show_panel(panel: &PanelWindow, main_window: &MainWindow, anchor: Option<PhysicalRect>) {
@@ -360,6 +383,41 @@ fn show_panel(panel: &PanelWindow, main_window: &MainWindow, anchor: Option<Phys
     configure_native_window(panel, Some(main_window));
     panel.set_panel_visible(true);
     panel.window().with_winit_window(|w| w.focus_window());
+}
+
+/// 面板显示期间监听面板以外的点击（bugs.md B02）；点击托盘图标仍由切换逻辑处理。
+#[cfg(target_os = "windows")]
+fn start_outside_click_watch(
+    panel: &PanelWindow,
+    anchor: Option<PhysicalRect>,
+    state: &Arc<Mutex<PanelState>>,
+) -> Option<app::platform::windows::OutsideClickWatch> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let hwnd = panel.window().with_winit_window(|w| {
+        let handle = w.window_handle().ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+            _ => None,
+        }
+    })??;
+    let panel_weak = panel.as_weak();
+    let state = Arc::clone(state);
+    match app::platform::windows::OutsideClickWatch::start(hwnd, anchor, move || {
+        let panel_weak = panel_weak.clone();
+        let state = Arc::clone(&state);
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(panel) = panel_weak.upgrade() {
+                hide_panel(&panel, &state, false);
+            }
+        });
+    }) {
+        Ok(watch) => Some(watch),
+        Err(error) => {
+            eprintln!("安装面板点击监听失败：{error}");
+            None
+        }
+    }
 }
 
 enum RulerSignal {
@@ -1230,7 +1288,10 @@ fn run_ui<C>(
     })? {
         TrayStartup::Available(handle) => Some(Rc::new(handle)),
         TrayStartup::Unavailable => {
-            // 托盘不可用时以主窗口启动（architecture.md §7.1）。
+            // 托盘不可用时以主窗口启动，并在设置页提示（architecture.md §7.1）。
+            main_window
+                .global::<StartupData>()
+                .set_tray_unavailable(true);
             main_ctrl
                 .borrow_mut()
                 .show(&main_window, &panel, store::query_daily_series);

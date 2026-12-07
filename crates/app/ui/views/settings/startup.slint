@@ -10,6 +10,8 @@ export global StartupData {
     in property <bool> ready;
     in property <bool> read_failed;
     in property <bool> save_failed;
+    // 当前桌面不提供托盘，程序以主窗口启动（architecture.md §7.1）
+    in property <bool> tray_unavailable;
 
     callback autostart_toggled(bool);
 }
@@ -19,6 +21,10 @@ export component StartupSection inherits VerticalLayout {
 
     SectionHeading {
         text: @tr("启动");
+    }
+
+    if StartupData.tray_unavailable : ErrorText {
+        text: @tr("托盘不可用");
     }
 
     FieldRow {

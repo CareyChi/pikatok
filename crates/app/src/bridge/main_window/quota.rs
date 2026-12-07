@@ -273,9 +273,9 @@ fn amount_text(amount: Decimal, unit: Unit) -> String {
                 Err(_) => amount.to_string(),
             }
         }
-        Unit::Credits => format!("{} 积分", number_text(amount)),
-        Unit::Tokens => format!("{} token", number_text(amount)),
-        Unit::Requests => format!("{} 次", number_text(amount)),
+        Unit::Credits => crate::tr!("{} 积分", number_text(amount)),
+        Unit::Tokens => crate::tr!("{} token", number_text(amount)),
+        Unit::Requests => crate::tr!("{} 次", number_text(amount)),
         Unit::Percent => format!("{}%", number_text(amount)),
     }
 }
@@ -308,12 +308,11 @@ fn plot_value(amount: Decimal) -> f64 {
 
 fn absolute(at: Timestamp, now: &Zoned) -> String {
     let at = at.to_zoned(now.time_zone().clone());
-    format!(
-        "{}月{}日 {:02}:{:02}",
+    crate::tr!(
+        "{}月{}日 {}",
         at.month(),
         at.day(),
-        at.hour(),
-        at.minute()
+        format!("{:02}:{:02}", at.hour(), at.minute())
     )
 }
 
