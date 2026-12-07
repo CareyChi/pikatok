@@ -1,0 +1,9 @@
+now = "2026-12-08T00:00:00Z"
+
+[inputs]
+management_key = "fictional-key"
+
+[[response]]
+request = "subscription"
+status = 200
+file = "response.json"

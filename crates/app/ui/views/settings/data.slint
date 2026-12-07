@@ -186,11 +186,6 @@ export component StorageSection inherits VerticalLayout {
                 text: @tr("读取失败");
             }
 
-            if !StorageData.hosts_loading && !StorageData.hosts_failed && StorageData.hosts.length == 0 : FieldText {
-                text: "—";
-                color: Theme.text_dim;
-            }
-
             for host in StorageData.hosts : WrappedText {
                 text: host;
             }

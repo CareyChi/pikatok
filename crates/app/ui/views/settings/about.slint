@@ -2,10 +2,34 @@
 // 数据与回调放在 AboutData，由 src/bridge/main_window/general.rs 接入。
 import { AboutSlint } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
-import { SectionHeading, FieldRow, FieldText } from "currency.slint";
+import { Button } from "../../widgets/button.slint";
+import { SectionHeading, FieldRow, FieldText, ErrorText } from "currency.slint";
+
+export enum AboutUpdateState {
+    idle,
+    checking,
+    latest,
+    available,
+    no_release,
+    failed,
+}
+
+export enum AboutUpdateFailure {
+    network,
+    status,
+    response,
+}
 
 export global AboutData {
     in property <string> version;
+    in property <AboutUpdateState> update_state;
+    in property <AboutUpdateFailure> update_failure;
+    // 失败原因为 status 时的 HTTP 状态码
+    in property <int> update_status;
+    in property <bool> open_failed;
+
+    callback check_requested();
+    callback download_page_requested();
 }
 
 export component AboutSection inherits VerticalLayout {
@@ -28,6 +52,54 @@ export component AboutSection inherits VerticalLayout {
 
         FieldText {
             text: "MIT";
+        }
+    }
+
+    FieldRow {
+        label: @tr("更新");
+
+        Button {
+            text: @tr("检查更新");
+            enabled: AboutData.update_state != AboutUpdateState.checking;
+            clicked => {
+                AboutData.check_requested();
+            }
+        }
+
+        if AboutData.update_state == AboutUpdateState.checking : FieldText {
+            text: @tr("检查中");
+            color: Theme.text_dim;
+        }
+
+        if AboutData.update_state == AboutUpdateState.latest : FieldText {
+            text: @tr("已是最新");
+            color: Theme.ok_text;
+        }
+
+        if AboutData.update_state == AboutUpdateState.available : FieldText {
+            text: @tr("有新版本");
+        }
+
+        if AboutData.update_state == AboutUpdateState.available : Button {
+            text: @tr("打开下载页");
+            clicked => {
+                AboutData.download_page_requested();
+            }
+        }
+
+        if AboutData.update_state == AboutUpdateState.no_release : FieldText {
+            text: @tr("暂无正式版本");
+            color: Theme.text_dim;
+        }
+
+        if AboutData.update_state == AboutUpdateState.failed : ErrorText {
+            text: AboutData.update_failure == AboutUpdateFailure.network ? @tr("检查失败 · 请求失败")
+                : AboutData.update_failure == AboutUpdateFailure.status ? @tr("检查失败 · HTTP {}", AboutData.update_status)
+                : @tr("检查失败 · 响应无效");
+        }
+
+        if AboutData.open_failed : ErrorText {
+            text: @tr("打开失败");
         }
     }
 

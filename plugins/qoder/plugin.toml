@@ -1,0 +1,62 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "qoder"
+name = "Qoder CLI（国际版）"
+badge = "QI"
+version = "1.0.0"
+kind = "agent"
+notes = "与 qoder-cn 同格式，按其本机实测结果实现；本机无国际版数据，仅样本验证。无 token 的记录不产出"
+
+[[root]]
+env = "QODER_CONFIG_DIR"
+exclusive = true
+
+[[root]]
+path = "{home}/.qoder"
+
+[[stream]]
+id = "sessions"
+globs = ["projects/**/*.jsonl"]
+format = "jsonl"
+
+# 一条助手消息可能写成多行，同一 message.id 的各行用量取最大值。
+# 错误提示（isApiErrorMessage 为 true，模型 <synthetic>）不计用量。
+# 用量全为 0 的行不产出：这类行没有 token 信息，计为 0 会把有积分消耗的请求记为零元。
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "assistant" },
+  { path = "/isApiErrorMessage", ne = true },
+  { path = "/message/usage", exists = true },
+  { any = [
+    { path = "/message/usage/input_tokens", gt = 0 },
+    { path = "/message/usage/output_tokens", gt = 0 },
+    { path = "/message/usage/cache_read_input_tokens", gt = 0 },
+    { path = "/message/usage/cache_creation_input_tokens", gt = 0 },
+  ] },
+]
+on_duplicate = "max"
+
+[stream.rule.emit]
+timestamp = { path = "/timestamp", time = "rfc3339" }
+model = { path = "/message/model" }
+dedup = [{ path = "/message/id" }]
+# input_tokens 包含缓存读取（实测 316 条非零用量行中每行 input_tokens 均不小于 cache_read_input_tokens）；
+# 输入归一化为未命中缓存的部分。cache_creation 恒为 0，按同样口径从输入中扣除（未经实测验证）。
+input = { sub = [
+  { sub = [{ path = "/message/usage/input_tokens" }, { path = "/message/usage/cache_read_input_tokens" }] },
+  { path = "/message/usage/cache_creation_input_tokens" },
+] }
+cache_read = { path = "/message/usage/cache_read_input_tokens" }
+cache_write_5m = { first = [
+  { path = "/message/usage/cache_creation/ephemeral_5m_input_tokens" },
+  { sub = [
+    { path = "/message/usage/cache_creation_input_tokens" },
+    { path = "/message/usage/cache_creation/ephemeral_1h_input_tokens" },
+  ] },
+] }
+cache_write_1h = { path = "/message/usage/cache_creation/ephemeral_1h_input_tokens" }
+output = { path = "/message/usage/output_tokens" }
+session = { path = "/sessionId" }
+cwd = { path = "/cwd" }
+subagent = { path = "/isSidechain" }

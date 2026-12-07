@@ -1,0 +1,40 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "zenmux"
+name = "ZenMux"
+badge = "ZM"
+version = "1.0.0"
+kind = "service"
+notes = "订阅详情接口（2026-12-07 核实）；used_flows 与 max_flows 以 credits 展示，单位映射待决"
+
+[[input]]
+id = "management_key"
+label = "Management 密钥"
+type = "secret"
+
+[quota]
+hosts = ["zenmux.ai"]
+account = "manual"
+
+[[quota.request]]
+id = "subscription"
+method = "GET"
+url = "https://zenmux.ai/api/v1/management/subscription/detail"
+headers = { Authorization = "Bearer {{input.management_key}}" }
+
+[[quota.report.window]]
+id = "5h"
+window_minutes = { const = 300 }
+used = { response = "subscription", path = "/data/quota_5_hour/used_flows" }
+limit = { response = "subscription", path = "/data/quota_5_hour/max_flows" }
+unit = "credits"
+resets_at = { response = "subscription", path = "/data/quota_5_hour/resets_at", time = "rfc3339" }
+
+[[quota.report.window]]
+id = "7d"
+window_minutes = { const = 10080 }
+used = { response = "subscription", path = "/data/quota_7_day/used_flows" }
+limit = { response = "subscription", path = "/data/quota_7_day/max_flows" }
+unit = "credits"
+resets_at = { response = "subscription", path = "/data/quota_7_day/resets_at", time = "rfc3339" }

@@ -26,6 +26,7 @@ use super::{
     overview::Overview,
     plugins::PluginSettings,
     pricing::Pricing,
+    profiles::ProfileSettings,
     quota::Quota,
     ui::{MainView, MainWindow},
 };
@@ -279,6 +280,7 @@ pub struct MainViews {
     pricing: Rc<RefCell<Pricing>>,
     accounts: Rc<RefCell<AccountSettings>>,
     alerts: Rc<RefCell<AlertSettings>>,
+    profiles: Rc<RefCell<ProfileSettings>>,
     quota: Rc<RefCell<Quota>>,
 }
 
@@ -308,6 +310,7 @@ impl MainViews {
         let pricing = Pricing::attach(window, context.clone());
         let accounts = AccountSettings::attach(window, &context);
         let alerts = AlertSettings::attach(window, context.clone());
+        let profiles = ProfileSettings::attach(window, &context);
         let quota = Quota::attach(window, context.clone());
         shell.dispatcher.borrow_mut().modules = vec![
             (Page::Overview, Overview::attach(window, context.clone())),
@@ -317,6 +320,7 @@ impl MainViews {
             (Page::Settings, plugins.clone()),
             (Page::Settings, accounts.clone()),
             (Page::Settings, alerts.clone()),
+            (Page::Settings, profiles.clone()),
             (
                 Page::Settings,
                 GeneralSettings::attach(window, context, bridge.settings_results.clone()),
@@ -359,8 +363,14 @@ impl MainViews {
             pricing,
             accounts,
             alerts,
+            profiles,
             quota,
         }
+    }
+
+    /// 配置模块，供装配层启动配置线程、接上托盘子菜单（`ProfileSettings::start`）。
+    pub fn profiles(&self) -> &Rc<RefCell<ProfileSettings>> {
+        &self.profiles
     }
 
     /// 装配层在额度服务启动后注入，供额度视图与设置的账户、提醒分段使用。

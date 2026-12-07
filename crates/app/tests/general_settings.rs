@@ -16,8 +16,8 @@ use std::{
 use app::bridge::Bridge;
 use app::bridge::main_window::RangeRulerState;
 use app::bridge::main_window::ui::{
-    AboutData, AppearanceData, CurrencyData, MainWindow, StartupData, StorageData,
-    StoragePurgeState, Theme, ThemeMode,
+    AboutData, AboutUpdateFailure, AboutUpdateState, AppearanceData, CurrencyData, MainWindow,
+    StartupData, StorageData, StoragePurgeState, Theme, ThemeMode,
 };
 use app::bridge::main_window::views::{MainViews, SharedSettings, ViewEnv};
 use app::settings::{Currency, Settings, Theme as SettingsTheme};
@@ -178,10 +178,10 @@ fn press(window: &MainWindow, key: Key) {
 }
 
 /// 单击左侧锚点目录：0 插件、1 币种、2 外观、3 启动、4 数据、5 关于。
-/// 插件与币种之间还有账户、提醒两项锚点。
+/// 插件与币种之间还有账户、提醒、配置三项锚点。
 fn scroll_to(window: &MainWindow, adapter: &MinimalSoftwareWindow, anchor: u8) {
     render(adapter);
-    let row = if anchor == 0 { 0 } else { anchor + 2 };
+    let row = if anchor == 0 { 0 } else { anchor + 3 };
     let position = LogicalPosition::new(60.0, 80.0 + 8.0 + f32::from(row) * 32.0 + 14.0);
     let button = PointerEventButton::Left;
     window
@@ -339,9 +339,14 @@ fn general_settings_sections() {
     assert!(!currency.get_read_failed());
     assert_eq!(appearance.get_theme_index(), 0);
     assert!(!storage.get_hosts_failed());
-    assert_eq!(storage.get_hosts().row_count(), 0);
+    assert_eq!(
+        storage.get_hosts().iter().collect::<Vec<_>>(),
+        ["api.github.com"]
+    );
     assert!(!storage.get_portable());
-    assert_eq!(window.global::<AboutData>().get_version(), "0.1.0");
+    let about = window.global::<AboutData>();
+    assert_eq!(about.get_version(), "0.1.0");
+    assert_eq!(about.get_update_state(), AboutUpdateState::Idle);
 
     // —— 账户变化后重读出站主机 ——
     let (plugin_id, mut expected) = app::BUILTIN_PLUGINS
@@ -352,7 +357,9 @@ fn general_settings_sections() {
             (!hosts.is_empty()).then_some((manifest.plugin.id, hosts))
         })
         .unwrap();
+    expected.push("api.github.com".into());
     expected.sort();
+    expected.dedup();
     writer
         .sender
         .send(WriteRequest::AccountSave(Account {
@@ -368,7 +375,7 @@ fn general_settings_sections() {
         }))
         .unwrap();
     pump_until(&tasks, "出站主机", || {
-        storage.get_hosts().row_count() > 0
+        storage.get_hosts().row_count() == expected.len()
     });
     assert_eq!(
         storage.get_hosts().iter().collect::<Vec<_>>(),
@@ -546,6 +553,26 @@ fn screenshots(
         ] {
             shot(file, anchor);
         }
+
+        let about = window.global::<AboutData>();
+        about.set_open_failed(false);
+        about.set_update_failure(AboutUpdateFailure::Status);
+        about.set_update_status(403);
+        for (file, state) in [
+            ("about-checking", AboutUpdateState::Checking),
+            ("about-latest", AboutUpdateState::Latest),
+            ("about-available", AboutUpdateState::Available),
+            ("about-no-release", AboutUpdateState::NoRelease),
+            ("about-failed", AboutUpdateState::Failed),
+        ] {
+            about.set_update_state(state);
+            shot(file, 5);
+        }
+        about.set_update_state(AboutUpdateState::Available);
+        about.set_open_failed(true);
+        adapter.set_size(LogicalSize::new(760.0, 520.0));
+        shot("about-open-failed-min", 5);
+        adapter.set_size(LogicalSize::new(960.0, 640.0));
 
         storage.set_purge_date("2026-06-01".into());
         storage.invoke_purge_requested();

@@ -1,0 +1,6 @@
+{"timestamp":"2026-01-03T00:00:01Z","model":"example-pro","dedup":["00000000-0000-4000-8000-0000000000a5",1],"session":"00000000-0000-4000-8000-0000000000a5","input":100,"output":10,"cache_read":0}
+{"timestamp":"2026-01-03T00:00:02Z","model":"example-pro","dedup":["00000000-0000-4000-8000-0000000000a5",2],"session":"00000000-0000-4000-8000-0000000000a5","input":110,"output":11,"cache_read":10}
+{"timestamp":"2026-01-03T00:00:03Z","model":"example-pro","dedup":["00000000-0000-4000-8000-0000000000a5",3],"session":"00000000-0000-4000-8000-0000000000a5","input":120,"output":12,"cache_read":20}
+{"timestamp":"2026-01-03T00:00:04Z","model":"example-flash-tiered","dedup":["00000000-0000-4000-8000-0000000000a5",4],"session":"00000000-0000-4000-8000-0000000000a5","input":130,"output":13,"cache_read":30}
+{"timestamp":"2026-01-03T00:00:05Z","model":"example-chat-v2","dedup":["00000000-0000-4000-8000-0000000000a5",5],"session":"00000000-0000-4000-8000-0000000000a5","input":140,"output":14,"cache_read":40}
+{"timestamp":"2026-01-03T00:00:06Z","model":"example-mini-low-tier","dedup":["00000000-0000-4000-8000-0000000000a5",6],"session":"00000000-0000-4000-8000-0000000000a5","input":150,"output":15,"cache_read":50}

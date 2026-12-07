@@ -19,6 +19,7 @@ import { StorageData } from "views/settings/data.slint";
 import { AboutData } from "views/settings/about.slint";
 import { AccountsData } from "views/settings/accounts.slint";
 import { AlertsData } from "views/settings/alerts.slint";
+import { ProfilesData, ProfileSwitchDialog } from "views/settings/profiles.slint";
 
 export { Theme, ThemeMode }
 
@@ -36,6 +37,7 @@ export {
     AboutData,
     AccountsData,
     AlertsData,
+    ProfilesData,
 }
 
 export enum MainView {
@@ -466,6 +468,9 @@ export component MainWindow inherits Window {
 
         key-pressed(event) => {
             if event.text == Key.Escape {
+                if ProfilesData.handle_escape() {
+                    return accept;
+                }
                 if PluginsData.handle_escape() {
                     return accept;
                 }
@@ -851,6 +856,11 @@ export component MainWindow inherits Window {
                     }
 
                     PluginConsentDialog {
+                        width: 100%;
+                        height: 100%;
+                    }
+
+                    ProfileSwitchDialog {
                         width: 100%;
                         height: 100%;
                     }

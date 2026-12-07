@@ -198,6 +198,8 @@ pub struct SwitchLogEntry {
     pub ts: jiff::Timestamp,
     pub hash_before: String,
     pub hash_after: String,
+    /// 本次切换写入的键路径，下次切换据此删除。
+    pub written_keys: Vec<String>,
 }
 pub type Pricer = Arc<dyn Fn(&UsageRecord) -> Priced + Send + Sync>;
 pub enum WriteRequest {

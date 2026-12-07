@@ -1,0 +1,1 @@
+{"method":"GET","url":"https://zenmux.ai/api/v1/management/subscription/detail","headers":{"Authorization":"Bearer <secret:management_key>"}}

@@ -1,0 +1,1 @@
+{"method":"GET","url":"https://token-plan-cn.xiaomimimo.com/v1/platform/token_plan","headers":{"Authorization":"Bearer <secret:api_key>"}}

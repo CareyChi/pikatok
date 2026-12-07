@@ -37,9 +37,11 @@ use app::pricing_service::{
     PricingService, PricingServiceConfig, spawn_pricing_service, split_pricing_signals,
 };
 use app::pricing_sync::{DEFAULT_REPRICE_BATCH_SIZE, sync_pricing_with_builtin};
+use app::profiles::split_profile_signals;
 use app::quota_service::{
     QuotaControl, QuotaIo, QuotaService, QuotaServiceConfig, spawn_quota_service,
 };
+use app::secrets::SystemSecretStore;
 use app::settings::{Settings, Theme as SettingsTheme};
 use app::single_instance::{SingleInstance, Stopper};
 use app::tray::{TrayAction, TrayStartup, create_tray};
@@ -721,6 +723,9 @@ struct UiContext<'a, C> {
     pricing_events_tx: Sender<PricingEvent>,
     pricing_events: Receiver<PricingEvent>,
     plugin_confirmations: Receiver<()>,
+    /// 配置与切换记录的写入确认。
+    profile_confirmations: Receiver<()>,
+    env: plugin::Environment,
     writer: crossbeam_channel::Sender<model::WriteRequest>,
     /// 写线程意外退出时在界面线程收到通知。
     writer_closed: Receiver<()>,
@@ -745,6 +750,8 @@ fn run_ui<C>(
         pricing_events_tx,
         pricing_events,
         plugin_confirmations,
+        profile_confirmations,
+        env,
         writer,
         writer_closed,
         quota_feed,
@@ -1207,6 +1214,7 @@ fn run_ui<C>(
     });
 
     let (actions_tx, actions) = unbounded();
+    let attention_tx = actions_tx.clone();
     let tray = match create_tray(move |action| {
         // 界面已退出时接收端随之释放。
         let _ = actions_tx.send(action);
@@ -1225,6 +1233,24 @@ fn run_ui<C>(
             None
         }
     };
+
+    {
+        let mut profiles = views.profiles().borrow_mut();
+        if let Some(tray) = &tray {
+            let tray = Rc::clone(tray);
+            profiles.on_menu(move |groups| {
+                if let Err(error) = tray.set_profiles(&groups) {
+                    eprintln!("更新切换配置菜单失败：{error}");
+                }
+            });
+        }
+        // 托盘发起的切换需要用户决定时打开主窗口。
+        profiles.on_attention(move || {
+            let _ = attention_tx.send(TrayAction::OpenMainWindow);
+            wake_ui();
+        });
+        profiles.start(profile_confirmations, Box::new(SystemSecretStore), env);
+    }
 
     let quota_ui = panel_quota::attach(
         &panel,
@@ -1286,6 +1312,7 @@ fn run_ui<C>(
     let panel_ctrl_pump = Rc::clone(&panel_ctrl);
     let progress = usage.progress.clone();
     let pricing_view = Rc::clone(views.pricing());
+    let profiles_view = Rc::clone(views.profiles());
     let quota_ui_pump = quota_ui.clone();
     let mut paused = false;
     let mut startup_done = false;
@@ -1393,6 +1420,9 @@ fn run_ui<C>(
                         }
                         Err(error) => eprintln!("请求切换采集状态失败：{error}"),
                     }
+                }
+                TrayAction::SwitchProfile(id) => {
+                    profiles_view.borrow_mut().switch_from_tray(id);
                 }
                 TrayAction::Quit => {
                     ctrl_pump.borrow_mut().flush_geometry();
@@ -1515,6 +1545,7 @@ fn assemble(
         write_forwarder = Some(forwarder);
         let (signals, pricing_confirmations) = split_pricing_signals(writer.signals.clone())?;
         let (signals, account_changes) = split_account_signals(signals)?;
+        let (signals, profile_confirmations) = split_profile_signals(signals)?;
         let (signals, plugin_confirmations) = split_plugin_signals(signals, plugin_requests)?;
         let (signals, writer_closed) = watch_writer_signals(signals, wake_ui)?;
         let quota_feed = QuotaFeed::new();
@@ -1568,7 +1599,7 @@ fn assemble(
             writer: sender.clone(),
             account_changes,
             plugins,
-            env,
+            env: env.clone(),
             settings: settings.clone(),
             io: QuotaIo::system(),
             on_started: Box::new(move |account_id| {
@@ -1590,6 +1621,8 @@ fn assemble(
                 pricing_events_tx,
                 pricing_events,
                 plugin_confirmations,
+                profile_confirmations,
+                env: env.clone(),
                 writer: ui_sender.clone(),
                 writer_closed,
                 quota_feed,

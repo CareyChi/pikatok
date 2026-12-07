@@ -1,0 +1,936 @@
+// 设置：配置分段与切换对话框（dev-ui.md U13、dev-core.md §8.1）。
+// 数据与回调放在 ProfilesData，由 src/bridge/main_window/profiles.rs 接入。
+import { Theme } from "../../theme.slint";
+import { Button } from "../../widgets/button.slint";
+import { LetterMark } from "../../widgets/letter_mark.slint";
+import { Select } from "../../widgets/select.slint";
+import { Tag, TagTone } from "../../widgets/tag.slint";
+import { TextField } from "../../widgets/text_field.slint";
+import { SectionHeading, FieldRow, FieldText, ErrorText } from "currency.slint";
+
+export enum ProfilesLoadState {
+    loading,
+    failed,
+    ready,
+}
+
+export enum ProfilesListError {
+    none,
+    save,
+    delete,
+    order,
+    stale_secret,
+}
+
+export enum ProfileFieldError {
+    none,
+    required,
+    url,
+    number,
+    duplicate,
+    json,
+}
+
+export enum ProfileSwitchPhase {
+    closed,
+    confirm,
+    running,
+    external,
+    failed,
+}
+
+export enum ProfileFailure {
+    read_only,
+    changed,
+    parse,
+    io,
+    missing_secret,
+    invalid_field,
+    other,
+}
+
+export struct ProfileRow {
+    id: int,
+    name: string,
+    // 空表示官方登录
+    address: string,
+    current: bool,
+    can_move_up: bool,
+    can_move_down: bool,
+}
+
+export struct ProfileGroup {
+    badge: string,
+    color_index: int,
+    client: string,
+    rows: [ProfileRow],
+}
+
+export struct ProfileModelField {
+    key: string,
+    value: string,
+}
+
+export struct ProfileExtraField {
+    name: string,
+    value: string,
+    // 值按 JSON 解析
+    json: bool,
+    name_error: ProfileFieldError,
+    value_error: ProfileFieldError,
+}
+
+export global ProfilesData {
+    in property <ProfilesLoadState> load_state;
+    in property <[ProfileGroup]> groups;
+    in property <ProfilesListError> list_error;
+    // 待确认删除的配置；0 表示没有
+    in property <int> confirm_id;
+
+    in property <bool> form_open;
+    in property <bool> editing;
+    in property <[string]> clients;
+    in-out property <int> client_index;
+    in-out property <string> name_text;
+    in property <ProfileFieldError> name_error;
+    in-out property <string> url_text;
+    in property <ProfileFieldError> url_error;
+    in-out property <string> secret_text;
+    in property <bool> secret_stored;
+    in property <ProfileFieldError> secret_error;
+    in property <[ProfileModelField]> models;
+    in property <[ProfileExtraField]> extras;
+    in-out property <string> multiplier_text;
+    in property <ProfileFieldError> multiplier_error;
+    // 切换时写入的文件
+    in property <string> config_path;
+    in property <bool> saving;
+    in property <bool> save_failed;
+    in property <string> save_error;
+
+    in property <ProfileSwitchPhase> switch_phase;
+    in property <string> switch_name;
+    in property <string> switch_client;
+    in property <string> switch_path;
+    in property <ProfileFailure> switch_failure;
+    in property <string> switch_detail;
+    // 正在写入，期间不接受新的切换
+    in property <bool> switching;
+
+    // 递增时焦点回到“添加配置”
+    in property <int> focus_add_seq;
+
+    callback add_requested();
+    callback client_selected(int);
+    callback model_edited(int, string);
+    callback extra_added();
+    callback extra_removed(int);
+    callback extra_name_edited(int, string);
+    callback extra_value_edited(int, string);
+    callback extra_type_selected(int, int);
+    callback save_requested();
+    callback cancel_requested();
+    callback edit_requested(int);
+    callback delete_requested(int);
+    callback delete_confirmed();
+    callback delete_cancelled();
+    // 配置 id 与是否上移
+    callback move_requested(int, bool);
+    callback switch_requested(int);
+    callback switch_confirmed();
+    callback switch_cancelled();
+    // 后台结果到达
+    callback deliver();
+
+    // Esc 关闭切换对话框；写入中只拦下按键
+    public function handle_escape() -> bool {
+        if self.switch_phase == ProfileSwitchPhase.closed {
+            return false;
+        }
+        if self.switch_phase != ProfileSwitchPhase.running {
+            self.switch_cancelled();
+        }
+        return true;
+    }
+}
+
+component DimText inherits FieldText {
+    color: Theme.text_dim;
+    font-size: Theme.font_size_sm;
+}
+
+// 长名称与长路径换行显示，不撑宽页面
+component ValueText inherits Text {
+    color: Theme.text;
+    font-size: Theme.font_size_md;
+    font-family: Theme.font_ui;
+    wrap: char-wrap;
+}
+
+component WrappedValue inherits VerticalLayout {
+    in property <string> text;
+
+    horizontal-stretch: 1;
+    alignment: center;
+    min-height: Theme.control_height;
+
+    ValueText {
+        text: root.text;
+    }
+}
+
+component GroupHeading inherits HorizontalLayout {
+    in property <ProfileGroup> info;
+
+    spacing: Theme.space_8;
+    height: Theme.row_height_list;
+
+    VerticalLayout {
+        alignment: center;
+
+        LetterMark {
+            text: root.info.badge;
+            color: root.info.color_index == 0 ? Theme.cat_1
+                : root.info.color_index == 1 ? Theme.cat_2
+                : root.info.color_index == 2 ? Theme.cat_3
+                : root.info.color_index == 3 ? Theme.cat_4
+                : root.info.color_index == 4 ? Theme.cat_5
+                : Theme.cat_6;
+        }
+    }
+
+    DimText {
+        height: Theme.row_height_list;
+        horizontal-stretch: 1;
+        text: root.info.client;
+    }
+}
+
+// 行内控件在行高内居中
+component RowCell inherits VerticalLayout {
+    alignment: start;
+    padding-top: (Theme.row_height_list - Theme.control_height) / 2;
+    padding-bottom: (Theme.row_height_list - Theme.control_height) / 2;
+}
+
+component MoveButton inherits Button {
+    min-width: 32px;
+    max-width: 32px;
+}
+
+component RowButton inherits Button {
+    width: 64px;
+}
+
+component ProfileItem inherits VerticalLayout {
+    in property <ProfileRow> info;
+    private property <bool> confirming: ProfilesData.confirm_id == root.info.id;
+    private property <bool> can_up: root.info.can_move_up;
+    private property <bool> can_down: root.info.can_move_down;
+
+    // 移到端点后当前按钮不可用，焦点交给另一个
+    changed can_up => {
+        if !self.can_up && i-up.focused {
+            i-down.focus();
+        }
+    }
+    changed can_down => {
+        if !self.can_down && i-down.focused {
+            i-up.focus();
+        }
+    }
+
+    HorizontalLayout {
+        spacing: Theme.space_8;
+        height: Theme.row_height_list;
+
+        FieldText {
+            height: Theme.row_height_list;
+            horizontal-stretch: 1;
+            min-width: 64px;
+            text: root.info.name;
+        }
+
+        DimText {
+            height: Theme.row_height_list;
+            width: 144px;
+            text: root.info.address == "" ? @tr("官方登录") : root.info.address;
+        }
+
+        // 固定宽度使各行的按钮对齐
+        Rectangle {
+            width: 48px;
+
+            if root.info.current : Tag {
+                y: (parent.height - self.height) / 2;
+                text: @tr("当前");
+                tone: TagTone.charge;
+                outline: true;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: Theme.space_4;
+
+            RowCell {
+                i-up := MoveButton {
+                    text: "↑";
+                    accessible-label: @tr("上移 {}", root.info.name);
+                    enabled: root.can_up;
+                    clicked => {
+                        ProfilesData.move_requested(root.info.id, true);
+                    }
+                }
+            }
+
+            RowCell {
+                i-down := MoveButton {
+                    text: "↓";
+                    accessible-label: @tr("下移 {}", root.info.name);
+                    enabled: root.can_down;
+                    clicked => {
+                        ProfilesData.move_requested(root.info.id, false);
+                    }
+                }
+            }
+        }
+
+        RowCell {
+            RowButton {
+                text: @tr("切换");
+                accessible-label: @tr("切换到 {}", root.info.name);
+                enabled: !ProfilesData.switching;
+                clicked => {
+                    ProfilesData.switch_requested(root.info.id);
+                }
+            }
+        }
+
+        RowCell {
+            RowButton {
+                text: @tr("编辑");
+                accessible-label: @tr("编辑 {}", root.info.name);
+                clicked => {
+                    ProfilesData.edit_requested(root.info.id);
+                }
+            }
+        }
+
+        RowCell {
+            i-delete := RowButton {
+                text: @tr("删除");
+                accessible-label: @tr("删除 {}", root.info.name);
+                clicked => {
+                    ProfilesData.delete_requested(root.info.id);
+                }
+            }
+        }
+    }
+
+    // 确认行：焦点落在“取消”上，Esc 取消确认而不关闭设置
+    if root.confirming : FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                ProfilesData.delete_cancelled();
+                i-delete.focus();
+                return accept;
+            }
+            return reject;
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: Theme.space_8;
+            padding-bottom: Theme.space_4;
+
+            FieldText {
+                text: @tr("删除此配置");
+            }
+
+            Button {
+                text: @tr("确认删除");
+                danger: true;
+                clicked => {
+                    ProfilesData.delete_confirmed();
+                }
+            }
+
+            Button {
+                text: @tr("取消");
+                clicked => {
+                    ProfilesData.delete_cancelled();
+                    i-delete.focus();
+                }
+                init => {
+                    self.focus();
+                }
+            }
+        }
+    }
+}
+
+component FieldFailure inherits ErrorText {
+    in property <ProfileFieldError> error;
+
+    text: root.error == ProfileFieldError.required ? @tr("必填")
+        : root.error == ProfileFieldError.url ? @tr("地址无效")
+        : root.error == ProfileFieldError.number ? @tr("数字无效")
+        : root.error == ProfileFieldError.duplicate ? @tr("名称重复")
+        : @tr("JSON 无效");
+}
+
+component ExtraRow inherits VerticalLayout {
+    in property <ProfileExtraField> info;
+    in property <int> index;
+
+    HorizontalLayout {
+        spacing: Theme.space_8;
+
+        VerticalLayout {
+            alignment: start;
+            horizontal-stretch: 1;
+
+            TextField {
+                placeholder: @tr("名称");
+                accessible-label: @tr("额外项 {} 名称", root.index + 1);
+                text: root.info.name;
+                edited(text) => {
+                    ProfilesData.extra_name_edited(root.index, text);
+                }
+                init => {
+                    if self.text == "" {
+                        self.focus();
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: start;
+
+            Select {
+                width: 88px;
+                options: [@tr("文本"), "JSON"];
+                selected_index: root.info.json ? 1 : 0;
+                text: root.info.json ? "JSON" : @tr("文本");
+                accessible-label: @tr("额外项 {} 类型", root.index + 1);
+                activated(choice) => {
+                    ProfilesData.extra_type_selected(root.index, choice);
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: start;
+            horizontal-stretch: 1;
+
+            TextField {
+                placeholder: @tr("值");
+                accessible-label: @tr("额外项 {} 值", root.index + 1);
+                text: root.info.value;
+                edited(text) => {
+                    ProfilesData.extra_value_edited(root.index, text);
+                }
+                accepted => {
+                    ProfilesData.save_requested();
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: start;
+
+            RowButton {
+                text: @tr("移除");
+                accessible-label: @tr("移除额外项 {}", root.index + 1);
+                clicked => {
+                    ProfilesData.extra_removed(root.index);
+                }
+            }
+        }
+    }
+
+    if root.info.name_error != ProfileFieldError.none : FieldFailure {
+        error: root.info.name_error;
+    }
+
+    if root.info.value_error != ProfileFieldError.none : FieldFailure {
+        error: root.info.value_error;
+    }
+}
+
+component ProfileEditor inherits VerticalLayout {
+    private property <bool> custom: ProfilesData.url_text != "";
+
+    spacing: Theme.space_8;
+
+    FieldRow {
+        label: @tr("客户端");
+
+        if !ProfilesData.editing : Select {
+            width: 280px;
+            options: ProfilesData.clients;
+            selected_index: ProfilesData.client_index;
+            text: ProfilesData.clients[ProfilesData.client_index];
+            accessible-label: @tr("客户端");
+            activated(choice) => {
+                ProfilesData.client_selected(choice);
+            }
+        }
+
+        if ProfilesData.editing : FieldText {
+            width: 280px;
+            text: ProfilesData.clients[ProfilesData.client_index];
+        }
+    }
+
+    FieldRow {
+        label: @tr("名称");
+
+        TextField {
+            width: 280px;
+            placeholder: @tr("名称");
+            text <=> ProfilesData.name_text;
+            accepted => {
+                ProfilesData.save_requested();
+            }
+            init => {
+                self.focus();
+            }
+        }
+
+        if ProfilesData.name_error != ProfileFieldError.none : FieldFailure {
+            error: ProfilesData.name_error;
+        }
+    }
+
+    FieldRow {
+        label: @tr("接口地址");
+
+        TextField {
+            width: 280px;
+            placeholder: @tr("官方登录");
+            accessible-label: @tr("接口地址");
+            text <=> ProfilesData.url_text;
+            accepted => {
+                ProfilesData.save_requested();
+            }
+        }
+
+        if ProfilesData.url_error != ProfileFieldError.none : FieldFailure {
+            error: ProfilesData.url_error;
+        }
+    }
+
+    if root.custom : FieldRow {
+        label: @tr("密钥");
+
+        TextField {
+            width: 280px;
+            placeholder: ProfilesData.secret_stored ? @tr("已保存") : "";
+            accessible-label: @tr("密钥");
+            secret: true;
+            text <=> ProfilesData.secret_text;
+            accepted => {
+                ProfilesData.save_requested();
+            }
+        }
+
+        if ProfilesData.secret_error != ProfileFieldError.none : FieldFailure {
+            error: ProfilesData.secret_error;
+        }
+    }
+
+    if root.custom : VerticalLayout {
+        spacing: Theme.space_8;
+
+        for field[index] in ProfilesData.models : FieldRow {
+            private property <string> title: field.key == "default" ? @tr("主模型") : @tr("{} 模型", field.key);
+
+            label: self.title;
+
+            TextField {
+                width: 280px;
+                accessible-label: parent.title;
+                text: field.value;
+                edited(text) => {
+                    ProfilesData.model_edited(index, text);
+                }
+                accepted => {
+                    ProfilesData.save_requested();
+                }
+            }
+        }
+    }
+
+    if root.custom : FieldRow {
+        label: @tr("额外项");
+        alignment: stretch;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: Theme.space_8;
+
+            for extra[index] in ProfilesData.extras : ExtraRow {
+                info: extra;
+                index: index;
+            }
+
+            HorizontalLayout {
+                alignment: start;
+
+                Button {
+                    text: @tr("添加额外项");
+                    clicked => {
+                        ProfilesData.extra_added();
+                    }
+                }
+            }
+        }
+    }
+
+    FieldRow {
+        label: @tr("计价倍率");
+
+        TextField {
+            width: 160px;
+            accessible-label: @tr("计价倍率");
+            text <=> ProfilesData.multiplier_text;
+            accepted => {
+                ProfilesData.save_requested();
+            }
+        }
+
+        if ProfilesData.multiplier_error != ProfileFieldError.none : FieldFailure {
+            error: ProfilesData.multiplier_error;
+        }
+    }
+
+    FieldRow {
+        label: @tr("写入文件");
+        alignment: stretch;
+
+        WrappedValue {
+            text: ProfilesData.config_path;
+        }
+    }
+
+    FieldRow {
+        label: "";
+
+        Button {
+            text: @tr("保存");
+            primary: true;
+            enabled: !ProfilesData.saving;
+            clicked => {
+                ProfilesData.save_requested();
+            }
+        }
+
+        Button {
+            text: @tr("取消");
+            enabled: !ProfilesData.saving;
+            clicked => {
+                ProfilesData.cancel_requested();
+            }
+        }
+
+        if ProfilesData.saving : DimText {
+            text: @tr("保存中");
+        }
+    }
+
+    if ProfilesData.save_failed : FieldRow {
+        label: "";
+        alignment: stretch;
+
+        ValueText {
+            horizontal-stretch: 1;
+            text: @tr("保存失败 · {}", ProfilesData.save_error);
+            color: Theme.low_text;
+            font-size: Theme.font_size_sm;
+        }
+    }
+}
+
+export component ProfilesSection inherits VerticalLayout {
+    spacing: Theme.space_8;
+
+    private property <int> focus_add_seq: ProfilesData.focus_add_seq;
+    changed focus_add_seq => {
+        i-add.focus();
+    }
+
+    HorizontalLayout {
+        spacing: Theme.space_12;
+
+        SectionHeading {
+            horizontal-stretch: 1;
+            text: @tr("配置");
+            vertical-alignment: center;
+        }
+
+        i-add := Button {
+            text: @tr("添加配置");
+            enabled: ProfilesData.load_state == ProfilesLoadState.ready && !ProfilesData.form_open;
+            clicked => {
+                ProfilesData.add_requested();
+            }
+        }
+    }
+
+    // 添加与编辑：Esc 放弃表单而不关闭设置
+    if ProfilesData.form_open : FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if !ProfilesData.saving {
+                    ProfilesData.cancel_requested();
+                }
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            padding-bottom: Theme.space_8;
+            spacing: Theme.space_12;
+
+            ProfileEditor { }
+
+            Rectangle {
+                height: Theme.border_width;
+                background: Theme.hairline;
+            }
+        }
+    }
+
+    if ProfilesData.load_state == ProfilesLoadState.loading : DimText {
+        text: @tr("加载中");
+    }
+
+    if ProfilesData.load_state == ProfilesLoadState.failed : ErrorText {
+        text: @tr("读取失败");
+    }
+
+    if ProfilesData.list_error != ProfilesListError.none : ErrorText {
+        text: ProfilesData.list_error == ProfilesListError.save ? @tr("保存失败")
+            : ProfilesData.list_error == ProfilesListError.delete ? @tr("删除失败")
+            : ProfilesData.list_error == ProfilesListError.order ? @tr("排序失败")
+            : @tr("旧密钥未删除");
+    }
+
+    if ProfilesData.load_state == ProfilesLoadState.ready && ProfilesData.groups.length == 0 : DimText {
+        text: @tr("无配置");
+    }
+
+    if ProfilesData.load_state == ProfilesLoadState.ready && ProfilesData.groups.length > 0 : VerticalLayout {
+        for group in ProfilesData.groups : VerticalLayout {
+            GroupHeading {
+                info: group;
+            }
+
+            for row in group.rows : ProfileItem {
+                info: row;
+            }
+        }
+    }
+}
+
+component SwitchBox inherits FocusScope {
+    private property <ProfileSwitchPhase> phase: ProfilesData.switch_phase;
+    private property <bool> failed: root.phase == ProfileSwitchPhase.failed;
+    private property <bool> running: root.phase == ProfileSwitchPhase.running;
+
+    // 进入需要用户决定的状态时焦点回到“取消”或“关闭”
+    function focus_default() {
+        if root.failed {
+            i-accept.focus();
+        } else {
+            i-cancel.focus();
+        }
+    }
+    changed phase => {
+        if self.phase != ProfileSwitchPhase.running {
+            root.focus_default();
+        }
+    }
+    init => {
+        root.focus_default();
+    }
+
+    // 焦点限制在对话框的按钮之间
+    capture-key-pressed(event) => {
+        if event.text == Key.Escape {
+            ProfilesData.handle_escape();
+            return accept;
+        }
+        if event.text == Key.Tab || event.text == Key.Backtab {
+            if root.failed || i-cancel.focused {
+                i-accept.focus();
+            } else {
+                i-cancel.focus();
+            }
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        background: Theme.surface;
+        border-width: Theme.border_width;
+        border-color: Theme.hairline;
+        border-radius: Theme.radius_panel;
+    }
+
+    i-box := VerticalLayout {
+        padding: Theme.space_16;
+        spacing: Theme.space_12;
+
+        Text {
+            text: root.failed ? @tr("切换失败")
+                : root.phase == ProfileSwitchPhase.external ? @tr("配置文件已被外部修改")
+                : @tr("切换配置");
+            color: Theme.text;
+            font-size: Theme.font_size_lg;
+            font-family: Theme.font_ui;
+            font-weight: 600;
+            wrap: char-wrap;
+        }
+
+        i-scroll := Flickable {
+            vertical-stretch: 1;
+            min-height: Theme.row_height_list;
+            preferred-height: i-detail.preferred-height;
+            content-width: self.width;
+            content-height: i-detail.preferred-height;
+
+            i-detail := VerticalLayout {
+                width: i-scroll.width;
+                alignment: start;
+                spacing: Theme.space_4;
+
+                FieldRow {
+                    label: @tr("客户端");
+                    alignment: stretch;
+
+                    WrappedValue {
+                        text: ProfilesData.switch_client;
+                    }
+                }
+
+                FieldRow {
+                    label: @tr("配置");
+                    alignment: stretch;
+
+                    WrappedValue {
+                        text: ProfilesData.switch_name;
+                    }
+                }
+
+                FieldRow {
+                    label: @tr("写入文件");
+                    alignment: stretch;
+
+                    WrappedValue {
+                        text: ProfilesData.switch_path;
+                    }
+                }
+
+                if root.failed : VerticalLayout {
+                    spacing: Theme.space_4;
+                    padding-top: Theme.space_8;
+
+                    ValueText {
+                        text: ProfilesData.switch_failure == ProfileFailure.read_only ? @tr("文件为只读")
+                            : ProfilesData.switch_failure == ProfileFailure.changed ? @tr("文件在读取后被修改")
+                            : ProfilesData.switch_failure == ProfileFailure.parse ? @tr("文件解析失败")
+                            : ProfilesData.switch_failure == ProfileFailure.io ? @tr("文件读写失败")
+                            : ProfilesData.switch_failure == ProfileFailure.missing_secret ? @tr("缺少密钥")
+                            : ProfilesData.switch_failure == ProfileFailure.invalid_field ? @tr("配置项无效")
+                            : ProfilesData.switch_detail;
+                        color: Theme.low_text;
+                    }
+
+                    if ProfilesData.switch_failure != ProfileFailure.other && ProfilesData.switch_detail != "" : ValueText {
+                        text: ProfilesData.switch_detail;
+                        color: Theme.text_dim;
+                        font-size: Theme.font_size_sm;
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: Theme.space_8;
+
+            if root.running : DimText {
+                text: @tr("切换中");
+            }
+
+            // 失败时只留右侧按钮作“关闭”；隐藏的按钮仍占位，放在左侧才不影响靠右对齐
+            i-cancel := Button {
+                visible: !root.failed;
+                text: @tr("取消");
+                enabled: !root.running && !root.failed;
+                clicked => {
+                    ProfilesData.switch_cancelled();
+                }
+            }
+
+            i-accept := Button {
+                text: root.failed ? @tr("关闭")
+                    : root.phase == ProfileSwitchPhase.external ? @tr("继续")
+                    : @tr("切换");
+                primary: !root.failed;
+                enabled: !root.running;
+                clicked => {
+                    if root.failed {
+                        ProfilesData.switch_cancelled();
+                    } else {
+                        ProfilesData.switch_confirmed();
+                    }
+                }
+            }
+        }
+    }
+
+    out property <length> wanted_height: i-box.preferred-height;
+}
+
+// 覆盖整个主窗口主体区，未打开时不拦截输入
+export component ProfileSwitchDialog inherits Rectangle {
+    property <bool> open: ProfilesData.switch_phase != ProfileSwitchPhase.closed;
+
+    // 对话框关闭后焦点留在主窗口内，使全局快捷键继续生效
+    changed open => {
+        if !self.open {
+            i-rest.focus();
+        }
+    }
+
+    i-rest := FocusScope {
+        width: 0px;
+        height: 0px;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+    }
+
+    if root.open : Rectangle {
+        width: 100%;
+        height: 100%;
+        background: Theme.bg;
+
+        // 拦截指向下层页面的点击与滚动
+        TouchArea {
+            scroll-event(event) => {
+                return accept;
+            }
+        }
+
+        SwitchBox {
+            width: min(parent.width - Theme.space_24 * 2, 560px);
+            height: min(parent.height - Theme.space_24 * 2, self.wanted_height);
+        }
+    }
+}

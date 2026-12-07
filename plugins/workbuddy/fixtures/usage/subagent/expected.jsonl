@@ -1,0 +1,2 @@
+{"timestamp":"2026-12-01T08:00:02.500Z","model":"hy4-free","dedup":["00000000-0000-4000-8000-0000000000b2","sub-1"],"session":"00000000-0000-4000-8000-0000000000b2","cwd":"/synthetic/alpha","subagent":true,"input":500,"output":40,"cache_read":400,"reasoning":5,"on_duplicate":"ignore"}
+{"timestamp":"2026-12-01T08:00:03.000Z","model":"hy4-free","dedup":["00000000-0000-4000-8000-0000000000b2","sub-2"],"session":"00000000-0000-4000-8000-0000000000b2","subagent":true,"input":300,"output":8,"on_duplicate":"ignore"}

@@ -9,6 +9,7 @@ use crate::{
     StoreError, UsageFile,
     accounts::{delete_account, save_account},
     drop_secondary_indexes, ensure_indexes,
+    profiles::{append_switch_log, delete_profile, save_profile},
     quota::{clear_alert, passive_quota, prune_snapshots, quota_result, set_alert},
     rebuild_rollup, reprice_with_state, reset_file, restore_missing_indexes,
     write::{purge, write_usage_batch},
@@ -73,6 +74,14 @@ pub enum ChangeSignal {
         account_id: i64,
     },
     SnapshotsPruned,
+    /// 配置写入或删除提交后的变更信号。
+    ProfileChanged {
+        id: i64,
+    },
+    /// 切换记录追加提交后的变更信号。
+    SwitchLogged {
+        target: String,
+    },
     FileReset {
         plugin_id: String,
         stream_id: String,
@@ -265,9 +274,20 @@ fn apply_request(
                 prune_snapshots(connection, before)?.then_some(ChangeSignal::SnapshotsPruned)
             );
         }
-        WriteRequest::ProfileSave(_) => Err(StoreError::Unsupported("ProfileSave")),
-        WriteRequest::ProfileDelete { .. } => Err(StoreError::Unsupported("ProfileDelete")),
-        WriteRequest::SwitchLog(_) => Err(StoreError::Unsupported("SwitchLog")),
+        WriteRequest::ProfileSave(profile) => {
+            let id = save_profile(connection, &profile)?;
+            Ok(ChangeSignal::ProfileChanged { id })
+        }
+        WriteRequest::ProfileDelete { id } => {
+            delete_profile(connection, id)?;
+            Ok(ChangeSignal::ProfileChanged { id })
+        }
+        WriteRequest::SwitchLog(entry) => {
+            append_switch_log(connection, &entry)?;
+            Ok(ChangeSignal::SwitchLogged {
+                target: entry.target,
+            })
+        }
     };
     signal.map(Some)
 }

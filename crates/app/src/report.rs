@@ -25,8 +25,8 @@ use model::{
     PricingStatus, QuotaWindow, ServiceTier, Unit, UsageRecord, WriteRequest, dedup_key,
 };
 use plugin::{
-    BuiltinPlugin, Environment, HostInfo, InputType, Manifest, PluginSource, PluginStatus,
-    UserRoot, compare_digests, load_plugins, parse_manifest, validate,
+    BuiltinPlugin, Environment, HostInfo, InputType, Manifest, PluginKind, PluginSource,
+    PluginStatus, UserRoot, compare_digests, load_plugins, parse_manifest, validate,
 };
 use pricing::{PriceTable, builtin_price_table, make_pricer};
 use quota::{FetchCtx, QuotaEngine, SecretError, SecretStore, SystemCredentialReader, UreqClient};
@@ -1086,6 +1086,10 @@ fn plugin_test(dir: &Path, context: &Context, out: &mut dyn Write) -> Result<boo
         return Ok(false);
     }
     let manifest = parse_manifest(&text)?;
+    if matches!(manifest.plugin.kind, PluginKind::Language) {
+        writeln!(out, "{}：语言插件没有测试样本，清单校验通过", dir.display())?;
+        return Ok(true);
+    }
     let cases = case_dirs(&dir.join("fixtures").join("usage"))?;
     let quota_cases = case_dirs(&dir.join("fixtures/quota"))?;
     if cases.is_empty() && quota_cases.is_empty() {

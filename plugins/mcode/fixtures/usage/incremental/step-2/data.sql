@@ -1,0 +1,5 @@
+-- 增量用例第二步：追加 id 4–6。上一步最后一行（id 3）会被游标再次读到，须由去重合并。
+INSERT INTO local_runtime_token_usage (id, session_id, agent_name, framework_type, turn_id, model, ts, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, cost_usd, raw) VALUES
+  (4, '00000000-0000-4000-8000-000000000001', 'mavis', 'pi-agent', 'turn-example-003', 'example-vendor/example-model-a', 1767571500250, 800, 180, 30, 9000, 0, 0.0042, '{"input":800,"output":180,"cacheRead":9000,"cacheWrite":0,"totalTokens":9980,"cost":{"total":0.0042}}'),
+  (5, '00000000-0000-4000-8000-000000000002', 'worker', 'pi-agent', 'turn-example-004', 'example-vendor/example-model-b', 1767571560000, 0, 25, 0, 1000, 0, NULL, '{"input":0,"output":25,"cacheRead":1000,"cacheWrite":0,"totalTokens":1025,"cost":{"total":0}}'),
+  (6, '00000000-0000-4000-8000-000000000003', 'bunny', 'pi-agent', 'turn-example-005', 'example-vendor/example-model-a', 1767571620000, 300, 60, 0, 0, 0, 0, '{"input":300,"output":60,"cacheRead":0,"cacheWrite":0,"totalTokens":360,"cost":{"total":0}}');

@@ -1,0 +1,9 @@
+now = "2026-12-08T00:00:00Z"
+
+[inputs]
+api_key = "fictional-key"
+
+[[response]]
+request = "remains"
+status = 429
+file = "response.json"

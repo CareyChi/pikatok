@@ -309,3 +309,42 @@ fn canonical_digest_is_stable() {
         "f9ca64c4adf648a9de7259079e5242b543fecd5711741c3304149d4a58bbf6bb"
     );
 }
+
+#[test]
+fn language_plugin_exposes_code_and_messages_once_enabled() {
+    let dir = Temp::new();
+    dir.write("lang-en", include_str!("fixtures/language.toml"));
+    let plugins = dir.load(&[], &[]);
+    assert_eq!(plugins[0].status, PluginStatus::NeedsApproval);
+    assert!(plugins[0].language().is_some());
+    let access = plugins[0].access.as_ref().unwrap();
+    assert!(
+        access
+            .values()
+            .all(|value| value.as_array().is_some_and(Vec::is_empty))
+    );
+
+    let plugins = dir.load(&[], &[row(&plugins[0], true)]);
+    let plugin = &plugins[0];
+    assert_eq!(plugin.status, PluginStatus::Enabled);
+    let language = plugin.language().unwrap();
+    assert_eq!(language.code, "en");
+    assert_eq!(language.messages["账本"], "Ledger");
+    assert_eq!(language.messages.len(), 3);
+}
+
+#[test]
+fn language_accessor_is_empty_for_invalid_or_non_language_plugins() {
+    let dir = Temp::new();
+    dir.write(
+        "lang-en",
+        "[plugin]\napi_version=1\nid='lang-en'\nname='English'\nversion='1.0.0'\nkind='language'\n",
+    );
+    dir.write("example", BASE);
+    let plugins = dir.load(&[], &[]);
+    for plugin in &plugins {
+        assert!(plugin.language().is_none(), "{}", plugin.id);
+    }
+    let invalid = plugins.iter().find(|p| p.id == "lang-en").unwrap();
+    assert_eq!(invalid.status, PluginStatus::LoadFailed);
+}

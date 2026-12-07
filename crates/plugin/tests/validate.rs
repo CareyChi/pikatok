@@ -320,3 +320,90 @@ fn constant_expression_errors_are_reported() {
         );
     }
 }
+
+const LANGUAGE: &str = "[plugin]\napi_version=1\nid='lang-en'\nname='English'\nversion='1.0.0'\nkind='language'\n[language]\ncode='en'\n[language.messages]\n";
+
+fn language(suffix: &str) -> String {
+    format!("{LANGUAGE}{suffix}")
+}
+
+#[test]
+fn language_manifests_are_valid() {
+    let manifest = parse_manifest(include_str!("fixtures/language.toml")).unwrap();
+    assert_eq!(validate(&manifest, &host()), vec![]);
+    let manifest = parse_manifest(&language(
+        "\"{}年{}月{}日\" = \"{0}-{1}-{2}\"\n\"已导入 {} 个请求\" = \"{{x}} {} requests\"\n",
+    ))
+    .unwrap();
+    assert_eq!(validate(&manifest, &host()), vec![]);
+}
+
+#[test]
+fn language_kind_and_section_must_match() {
+    check(
+        "[plugin]\napi_version=1\nid='lang-en'\nname='English'\nversion='1.0.0'\nkind='language'\n",
+        R::LanguageKind,
+        "plugin.kind",
+    );
+    check(
+        &format!("{BASE}[language]\ncode='en'\n[language.messages]\n"),
+        R::LanguageKind,
+        "language",
+    );
+    for (suffix, location) in [
+        ("[[root]]\nenv='X'\npath='x'\n", "root"),
+        ("[[input]]\nid='x'\nlabel='X'\ntype='text'\n", "input"),
+        (
+            "[[credential]]\nid='c'\nfrom=[]\nformat='text'\nfields={}\n",
+            "credential",
+        ),
+        (
+            "[[stream]]\nid='s'\nglobs=[]\nformat='jsonl'\nrule=[]\n",
+            "stream",
+        ),
+        (
+            "[quota]\nhosts=[]\naccount='auto'\nrequest=[]\n[quota.report]\n",
+            "quota",
+        ),
+    ] {
+        check(&language(&format!("\n{suffix}")), R::LanguageKind, location);
+    }
+}
+
+#[test]
+fn language_code_must_be_bcp47_and_not_builtin() {
+    for code in ["english", "EN", "en_US", "zh-CN", "zh-cn"] {
+        check(
+            &LANGUAGE.replace("code='en'", &format!("code='{code}'")),
+            R::LanguageCode,
+            "language.code",
+        );
+    }
+}
+
+#[test]
+fn language_message_must_not_be_empty() {
+    check(
+        &language("\"账本\" = \"\"\n"),
+        R::LanguageMessage,
+        "language.messages.账本",
+    );
+}
+
+#[test]
+fn language_placeholder_rules() {
+    for (key, value) in [
+        ("已导入 {ab} 个请求", "x"),
+        ("已导入 {} 个请求", "{abc} requests"),
+        ("已导入 {} 个请求", "{} {"),
+        ("已导入 {} 个请求", "{0} {}"),
+        ("已导入 {} 个请求", "{1} requests"),
+        ("已导入 {} 个请求", "{} and {}"),
+    ] {
+        check(
+            &language(&format!("\"{key}\" = \"{value}\"\n")),
+            R::Placeholder,
+            &format!("language.messages.{key}"),
+        );
+    }
+}

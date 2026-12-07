@@ -37,7 +37,7 @@ pub struct CurrencyTotals {
 }
 
 impl CurrencyTotals {
-    fn add_currency(&mut self, currency: Currency, nano: i64) -> Result<(), StoreError> {
+    pub(crate) fn add_currency(&mut self, currency: Currency, nano: i64) -> Result<(), StoreError> {
         let slot = match currency {
             Currency::Usd => &mut self.usd_nano,
             Currency::Cny => &mut self.cny_nano,
@@ -956,7 +956,7 @@ pub fn query_stream_stats(
     Ok(grouped.into_values().collect())
 }
 
-fn append_ledger_filters(
+pub(crate) fn append_ledger_filters(
     filter: &LedgerFilter,
     conditions: &mut Vec<String>,
     values: &mut Vec<SqlValue>,
@@ -997,7 +997,7 @@ fn append_ledger_filters(
     }
 }
 
-fn push_param(values: &mut Vec<SqlValue>, value: SqlValue) -> String {
+pub(crate) fn push_param(values: &mut Vec<SqlValue>, value: SqlValue) -> String {
     values.push(value);
     format!("?{}", values.len())
 }
@@ -1138,7 +1138,7 @@ fn parse_currency(value: Option<&str>) -> Result<Currency, StoreError> {
     }
 }
 
-fn read_optional_money(
+pub(crate) fn read_optional_money(
     nano: Option<i64>,
     currency: Option<&str>,
     field: &'static str,

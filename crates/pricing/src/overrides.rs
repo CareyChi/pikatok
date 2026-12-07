@@ -296,8 +296,15 @@ pub fn merge_overrides(
         }
     }
 
+    check_matches(&merged)?;
+    Ok(PriceTable { models: merged })
+}
+
+/// 检查每个模型的 `match` 规则非空、格式合法，且不同模型之间不冲突（不区分大小写）。
+pub(crate) fn check_matches(models: &[PriceModel]) -> Result<(), PriceError> {
+    let default_loc = Location { line: 1, column: 1 };
     let mut patterns: HashMap<String, String> = HashMap::new();
-    for model in &merged {
+    for model in models {
         if model.matches.is_empty() {
             return Err(PriceError::InvalidValue {
                 id: model.id.clone(),
@@ -333,8 +340,7 @@ pub fn merge_overrides(
             }
         }
     }
-
-    Ok(PriceTable { models: merged })
+    Ok(())
 }
 
 fn hex_encode(bytes: &[u8; 32]) -> String {

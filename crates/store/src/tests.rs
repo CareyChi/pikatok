@@ -7,6 +7,10 @@ use rusqlite::Connection;
 
 use crate::{StoreError, drop_secondary_indexes, ensure_indexes, migrate, open, open_read_only};
 
+#[path = "multiplier_tests.rs"]
+mod multiplier_tests;
+#[path = "profile_tests.rs"]
+mod profile_tests;
 #[path = "write_tests.rs"]
 mod write_tests;
 
@@ -40,13 +44,13 @@ impl Drop for TestDir {
 }
 
 #[test]
-fn new_database_has_p3_schema_and_connection_settings() {
+fn new_database_has_current_schema_and_connection_settings() {
     let dir = TestDir::new();
     let connection = open(dir.db()).unwrap();
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     let mut statement = connection
         .prepare(
             "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
@@ -69,12 +73,14 @@ fn new_database_has_p3_schema_and_connection_settings() {
         "quota_snapshots",
         "quota_state",
         "alerts_sent",
+        "profiles",
+        "switch_log",
     ] {
         assert!(objects.contains(&("table".into(), table.into())), "{table}");
     }
     assert_eq!(
         objects.iter().filter(|(kind, _)| kind == "table").count(),
-        11
+        13
     );
     for index in [
         "usage_events_ts",
@@ -88,6 +94,7 @@ fn new_database_has_p3_schema_and_connection_settings() {
         "usage_events_high_tier",
         "quota_accounts_auto_plugin",
         "quota_snapshots_account_item_ts",
+        "switch_log_target_ts",
     ] {
         assert!(objects.contains(&("index".into(), index.into())), "{index}");
     }
@@ -146,28 +153,28 @@ fn reopening_preserves_data_and_read_only_cannot_write() {
 fn newer_database_is_rejected_without_changing_file() {
     let dir = TestDir::new();
     let connection = Connection::open(dir.db()).unwrap();
-    connection.execute_batch("CREATE TABLE example (value TEXT); INSERT INTO example VALUES ('kept'); PRAGMA user_version = 5;").unwrap();
+    connection.execute_batch("CREATE TABLE example (value TEXT); INSERT INTO example VALUES ('kept'); PRAGMA user_version = 6;").unwrap();
     drop(connection);
     let before = fs::read(dir.db()).unwrap();
     assert!(matches!(
         open(dir.db()),
         Err(StoreError::NewerVersion {
-            found: 5,
-            supported: 4
+            found: 6,
+            supported: 5
         })
     ));
     assert!(matches!(
         open_read_only(dir.db()),
         Err(StoreError::NewerVersion {
-            found: 5,
-            supported: 4
+            found: 6,
+            supported: 5
         })
     ));
     assert_eq!(before, fs::read(dir.db()).unwrap());
 }
 
 #[test]
-fn upgrades_from_v1_to_v4_and_creates_pricing_state() {
+fn upgrades_from_v1_and_creates_pricing_state() {
     let dir = TestDir::new();
     let connection = Connection::open(dir.db()).unwrap();
     connection.execute_batch(crate::MIGRATIONS[0]).unwrap();
@@ -180,7 +187,7 @@ fn upgrades_from_v1_to_v4_and_creates_pricing_state() {
     let version: i64 = upgraded
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     assert!(dir.0.join("backups/pikatok-v1.db").exists());
     let has_table: bool = upgraded
         .query_row(
@@ -310,6 +317,37 @@ fn upgrade_from_v3_keeps_approval_and_adds_empty_approved_access() {
         .unwrap();
     assert_eq!(row, ("approved".into(), None, "usage".into()));
     assert!(dir.0.join("backups/pikatok-v3.db").exists());
+}
+
+#[test]
+fn upgrade_from_v4_adds_profile_tables_and_keeps_data() {
+    let dir = TestDir::new();
+    let mut connection = Connection::open(dir.db()).unwrap();
+    migrate(&mut connection, &dir.db(), &crate::MIGRATIONS[..4]).unwrap();
+    connection
+        .execute(
+            "INSERT INTO plugins VALUES ('example', 1, 'approved', '[]', 'usage', 'dedup', NULL)",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+
+    let upgraded = open(dir.db()).unwrap();
+    let version: i64 = upgraded
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 5);
+    assert!(dir.0.join("backups/pikatok-v4.db").exists());
+    let usage: String = upgraded
+        .query_row("SELECT usage_digest FROM plugins", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(usage, "usage");
+    assert!(crate::query_profiles(&upgraded).unwrap().is_empty());
+    assert!(
+        crate::query_latest_switch(&upgraded, "example-target")
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

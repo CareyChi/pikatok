@@ -8,6 +8,7 @@ pub mod overview;
 pub mod plugin_meta;
 pub mod plugins;
 pub mod pricing;
+pub mod profiles;
 pub mod quota;
 pub mod ui;
 pub mod views;

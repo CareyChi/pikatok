@@ -1,0 +1,15 @@
+{
+  "plan": "sample-plan",
+  "windows": [
+    {
+      "id": "period",
+      "label": "套餐额度",
+      "used_ppm": 240000,
+      "used": "1200",
+      "limit": "5000",
+      "unit": "credits"
+    }
+  ],
+  "balances": [],
+  "fetched_at": "2026-12-07T00:00:00Z"
+}

@@ -1,0 +1,2 @@
+{"type":"session","id":"00000000-0000-4000-8000-0000000000c3","timestamp":"2026-01-05T12:00:00.000Z","cwd":"/synthetic/project-beta"}
+{"type":"compaction","id":"o0000031","parentId":null,"timestamp":"2026-01-05T12:00:30.000Z","summary":"placeholder","firstKeptEntryId":"o0000030","tokensBefore":1000,"usage":{"input":100,"output":20,"cacheRead":0,"cacheWrite":0,"totalTokens":120,"cost":{"total":0}}}

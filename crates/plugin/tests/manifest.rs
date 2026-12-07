@@ -1,4 +1,4 @@
-use plugin::{InputDefault, parse_manifest};
+use plugin::{InputDefault, PluginKind, parse_manifest};
 
 const BASE: &str = "[plugin]\napi_version = 1\nid = \"example\"\nname = \"Example\"\nversion = \"1.0.0\"\nkind = \"agent\"\n";
 
@@ -178,4 +178,34 @@ fn invalid_input_default_reports_field_and_type() {
         error.contains("default") && error.contains("line 12") && error.contains("字符串或整数"),
         "{error}"
     );
+}
+
+#[test]
+fn language_section_parses() {
+    let manifest = parse_manifest(include_str!("fixtures/language.toml")).unwrap();
+    assert!(matches!(manifest.plugin.kind, PluginKind::Language));
+    let language = manifest.language.expect("语言插件应有 [language] 段");
+    assert_eq!(language.code, "en");
+    assert_eq!(language.messages.len(), 3);
+    assert_eq!(language.messages["账本"], "Ledger");
+}
+
+#[test]
+fn language_section_rejects_unknown_and_missing_fields() {
+    let kind = "[plugin]\napi_version = 1\nid = 'lang-en'\nname = 'English'\nversion = '1.0.0'\nkind = 'language'\n";
+    let text = format!("{kind}[language]\ncode = 'en'\nmessages = {{}}\nwrong = true\n");
+    let line = text
+        .lines()
+        .position(|line| line.contains("wrong"))
+        .unwrap()
+        + 1;
+    let error = parse_manifest(&text).unwrap_err().to_string();
+    assert!(
+        error.contains("wrong") && error.contains(&format!("line {line}")),
+        "{error}"
+    );
+    let error = parse_manifest(&format!("{kind}[language]\ncode = 'en'\n"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("messages"), "{error}");
 }

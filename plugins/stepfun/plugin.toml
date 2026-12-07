@@ -1,0 +1,28 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "stepfun"
+name = "阶跃星辰 StepFun"
+badge = "SF"
+version = "1.0.0"
+kind = "service"
+
+[[input]]
+id = "api_key"
+label = "API 密钥"
+type = "secret"
+
+[quota]
+hosts = ["api.stepfun.com"]
+account = "manual"
+
+[[quota.request]]
+id = "accounts"
+method = "GET"
+url = "https://api.stepfun.com/v1/accounts"
+headers = { Authorization = "Bearer {{input.api_key}}" }
+
+[[quota.report.balance]]
+id = "main"
+amount = { response = "accounts", path = "/balance" }
+currency = "CNY"

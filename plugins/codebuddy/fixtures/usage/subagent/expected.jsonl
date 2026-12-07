@@ -1,0 +1,1 @@
+{"timestamp":"2026-12-01T08:00:05.000Z","model":"minimax-m4","dedup":["00000000-0000-4000-8000-0000000000e2","cm-s1",1],"session":"00000000-0000-4000-8000-0000000000e2","cwd":"/synthetic/alpha","subagent":true,"input":500,"output":40,"cache_read":400,"reasoning":5,"on_duplicate":"ignore"}

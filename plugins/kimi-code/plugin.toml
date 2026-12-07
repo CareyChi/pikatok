@@ -1,0 +1,58 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "kimi-code"
+name = "Kimi Code"
+version = "1.0.0"
+kind = "agent"
+notes = "适配 kimi-code 2.5.2 的 wire.jsonl：只接入 usage.record（每次模型调用一条，含时间）；旧版 agent.message.appended 的 message/meta/usage 本机未见，未接入。"
+
+[[root]]
+env = "KIMI_CODE_HOME"
+exclusive = true
+
+[[root]]
+path = "{home}/.kimi-code"
+
+# usage.record 的用量与同一次调用的 context.append_loop_event（event.type = step.end）逐字段相同，
+# 但只有 usage.record 带时间，且多一条在 step.end 写出前中断的调用，因此以它为准。
+# 该记录没有稳定标识，去重键用原文哈希；usageScope 只接受本机出现过的 turn，其他取值不计数，避免重复。
+[[stream]]
+id = "wire"
+globs = ["sessions/*/*/agents/*/wire.jsonl"]
+format = "jsonl"
+
+[[stream.rule]]
+set = { session = { regex = { file = "rel" }, pattern = "^sessions/[^/]+/([^/]+)/agents/", group = 1 } }
+
+# 工作目录在 profile.bind 行（每个文件一条，早于该文件的第一条用量记录）；增量续读时随上下文恢复。
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "profile.bind" },
+  { path = "/environmentDisclosure/cwd", exists = true },
+]
+set = { cwd = { path = "/environmentDisclosure/cwd" } }
+
+# 上游模型名在 llm.request 行（每次模型调用一条，先于同一次调用的 usage.record）。
+# 本机每条 usage.record 之前都有对应的 llm.request，且 llm.request 的 modelAlias 与 usage.record 的 model 相同（677/677）。
+# 文件内找不到 llm.request 时，模型保持 usage.record 中的别名。
+[[stream.rule]]
+when = [{ path = "/type", eq = "llm.request" }]
+set = { upstream = { path = "/model" } }
+
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "usage.record" },
+  { path = "/usageScope", eq = "turn" },
+]
+
+[stream.rule.emit]
+timestamp = { path = "/time", time = "unix_ms" }
+model = { first = [{ ctx = "upstream" }, { path = "/model" }] }
+dedup = [{ ctx = "session" }, { raw_hash = true }]
+input = { path = "/usage/inputOther" }
+output = { path = "/usage/output" }
+cache_read = { path = "/usage/inputCacheRead" }
+cache_write_5m = { path = "/usage/inputCacheCreation" }
+session = { ctx = "session" }
+cwd = { ctx = "cwd" }

@@ -1,0 +1,29 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "xiaomi-mimo"
+name = "小米 MiMo 按量余额"
+badge = "MI"
+version = "1.0.0"
+kind = "service"
+
+[[input]]
+id = "api_key"
+label = "API 密钥"
+type = "secret"
+
+[quota]
+hosts = ["api.xiaomimimo.com"]
+account = "manual"
+
+[[quota.request]]
+id = "balance"
+method = "GET"
+url = "https://api.xiaomimimo.com/v1/platform/balance"
+headers = { Authorization = "Bearer {{input.api_key}}" }
+
+[[quota.report.balance]]
+each = { response = "balance", path = "/balance_infos" }
+id = { item = "/currency" }
+amount = { item = "/total_available" }
+currency = { item = "/currency" }

@@ -1,0 +1,15 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "lang-en"
+name = "English"
+version = "1.0.0"
+kind = "language"
+
+[language]
+code = "en"
+
+[language.messages]
+"账本" = "Ledger"
+"已导入 {} 个请求" = "{} requests imported"
+"{}年{}月{}日" = "{0}-{1}-{2}"

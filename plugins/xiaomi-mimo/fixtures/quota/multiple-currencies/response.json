@@ -1,0 +1,12 @@
+{
+  "balance_infos": [
+    {
+      "currency": "CNY",
+      "total_available": "21.37"
+    },
+    {
+      "currency": "USD",
+      "total_available": "4.56"
+    }
+  ]
+}

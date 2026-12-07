@@ -1,0 +1,44 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "codebuddy-ide"
+name = "CodeBuddy IDE"
+version = "1.0.0"
+kind = "agent"
+notes = "适配 Windows 本机 CodeBuddy IDE 插件数据（history 索引的 requests）；Linux 路径未实机核实；索引中没有模型名，模型记为 unknown（未计价）"
+
+[[root]]
+windows = "{local_data}/CodeBuddyExtension"
+
+[[root]]
+linux = "{data}/CodeBuddyExtension"
+
+# 每个会话的 index.json 整体重写；运行中的请求完成后同一 id 的用量才出现，由 replace 更新。
+[[stream]]
+id = "history"
+globs = ["Data/**/history/*/*/index.json"]
+format = "json"
+records = "/requests"
+
+# 只统计已完成且带用量的请求；运行中与已取消的请求没有 usage。
+[[stream.rule]]
+when = [
+  { path = "/state", eq = "complete" },
+  { path = "/usage", exists = true },
+]
+on_duplicate = "replace"
+
+[stream.rule.emit]
+# 索引中只有请求开始时间（startedAt），没有请求完成时间。
+timestamp = { path = "/startedAt", time = "unix_ms" }
+# 索引中没有模型字段；模型只在同目录的消息文件中，插件规范不支持跨文件取值。
+model = { const = "unknown" }
+dedup = [{ path = "/id" }]
+# inputTokens 包含缓存读取与缓存写入（实测 inputTokens - cacheTokens - cachedWriteTokens 等于 cachedMissTokens）。
+input = { sub = [
+  { sub = [{ path = "/usage/inputTokens" }, { path = "/usage/cacheTokens" }] },
+  { path = "/usage/cachedWriteTokens" },
+] }
+cache_read = { path = "/usage/cacheTokens" }
+cache_write_5m = { path = "/usage/cachedWriteTokens" }
+output = { path = "/usage/outputTokens" }

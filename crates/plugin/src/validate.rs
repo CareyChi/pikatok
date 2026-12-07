@@ -42,6 +42,16 @@ pub enum Rule {
     Each,
     Report,
     StreamFormat,
+    LanguageKind,
+    LanguageCode,
+    LanguageMessage,
+    Placeholder,
+}
+
+/// 占位符：`{}` 按出现顺序取参数，`{N}` 按序号取参数。
+enum Slot {
+    Next,
+    Index(usize),
 }
 
 /// 一项校验违规及其在清单中的位置。
@@ -429,6 +439,84 @@ impl Validator<'_> {
             _ => (),
         }
     }
+
+    fn language(&mut self, language: &Language) {
+        let code_valid = regex::Regex::new(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$")
+            .unwrap()
+            .is_match(&language.code);
+        if !code_valid {
+            self.error(Rule::LanguageCode, "language.code", "语言代码格式无效");
+        } else if language.code.eq_ignore_ascii_case("zh-CN") {
+            self.error(
+                Rule::LanguageCode,
+                "language.code",
+                "zh-CN 是内置语言，不能由插件提供",
+            );
+        }
+        for (key, value) in &language.messages {
+            let location = format!("language.messages.{key}");
+            if value.is_empty() {
+                self.error(Rule::LanguageMessage, &location, "译文不能为空");
+            }
+            let Some(source) = placeholders(key) else {
+                self.error(Rule::Placeholder, &location, "原文的占位符语法无效");
+                continue;
+            };
+            let Some(target) = placeholders(value) else {
+                self.error(Rule::Placeholder, &location, "译文的占位符语法无效");
+                continue;
+            };
+            let next = target
+                .iter()
+                .filter(|slot| matches!(slot, Slot::Next))
+                .count();
+            let indexed = target.iter().any(|slot| matches!(slot, Slot::Index(_)));
+            if next > 0 && indexed {
+                self.error(Rule::Placeholder, &location, "同一条译文不能混用 {} 与 {N}");
+            }
+            if next > source.len() {
+                self.error(Rule::Placeholder, &location, "译文的 {} 多于原文的占位符");
+            }
+            if target
+                .iter()
+                .any(|slot| matches!(slot, Slot::Index(n) if *n >= source.len()))
+            {
+                self.error(
+                    Rule::Placeholder,
+                    &location,
+                    "译文引用的序号超出原文的占位符个数",
+                );
+            }
+        }
+    }
+}
+
+/// 解析占位符，`{{` 与 `}}` 为字面花括号；语法无效时返回 None。
+fn placeholders(text: &str) -> Option<Vec<Slot>> {
+    let bytes = text.as_bytes();
+    let mut slots = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' if bytes.get(i + 1) == Some(&b'{') => i += 2,
+            b'}' if bytes.get(i + 1) == Some(&b'}') => i += 2,
+            b'{' => {
+                let close = i + 1 + bytes[i + 1..].iter().position(|&b| b == b'}')?;
+                let inner = &text[i + 1..close];
+                slots.push(if inner.is_empty() {
+                    Slot::Next
+                } else if inner.bytes().all(|b| b.is_ascii_digit()) {
+                    Slot::Index(inner.parse().ok()?)
+                } else {
+                    return None;
+                });
+                i = close + 1;
+            }
+            b'}' => return None,
+            _ => i += 1,
+        }
+    }
+    Some(slots)
 }
 
 fn host_valid(host: &str) -> bool {
@@ -912,6 +1000,40 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
                 v.opt_expr(&b.total, &format!("{p}.total"), each);
             }
         }
+    }
+    let is_language = matches!(manifest.plugin.kind, PluginKind::Language);
+    match (is_language, manifest.language.is_some()) {
+        (true, false) => v.error(
+            Rule::LanguageKind,
+            "plugin.kind",
+            "语言插件须声明 [language] 段",
+        ),
+        (false, true) => v.error(
+            Rule::LanguageKind,
+            "language",
+            "只有语言插件可以声明 [language] 段",
+        ),
+        _ => (),
+    }
+    if is_language {
+        for (present, location) in [
+            (!manifest.root.is_empty(), "root"),
+            (!manifest.input.is_empty(), "input"),
+            (!manifest.credential.is_empty(), "credential"),
+            (!manifest.stream.is_empty(), "stream"),
+            (manifest.quota.is_some(), "quota"),
+        ] {
+            if present {
+                v.error(
+                    Rule::LanguageKind,
+                    location,
+                    "语言插件不能声明数据接入或额度接入",
+                );
+            }
+        }
+    }
+    if let Some(language) = &manifest.language {
+        v.language(language);
     }
     v.violations
 }

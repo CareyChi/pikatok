@@ -1,0 +1,1 @@
+{"timestamp":1767571280,"method":"_x.ai/session/update","params":{"update":{"sessionUpdate":"turn_completed","prompt_id":"prompt-01","usage":{"modelUsage":{"example-model-a":{"inputTokens":1000,"outputTokens":100,"cacheCreationTokens":500}}}}}}

@@ -7,6 +7,12 @@ pub fn builtin_price_table() -> Result<PriceTable, PriceError> {
         ("anthropic.toml", include_str!("../data/anthropic.toml")),
         ("openai.toml", include_str!("../data/openai.toml")),
         ("google.toml", include_str!("../data/google.toml")),
+        ("zhipu.toml", include_str!("../data/zhipu.toml")),
+        ("moonshot.toml", include_str!("../data/moonshot.toml")),
+        ("minimax.toml", include_str!("../data/minimax.toml")),
+        ("qwen.toml", include_str!("../data/qwen.toml")),
+        ("mimo.toml", include_str!("../data/mimo.toml")),
+        ("xai.toml", include_str!("../data/xai.toml")),
     ])
 }
 

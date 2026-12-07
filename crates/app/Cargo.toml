@@ -2,6 +2,7 @@
 name = "app"
 version.workspace = true
 edition.workspace = true
+repository = "https://github.com/CareyChi/pikatok"
 build = "build.rs"
 
 [features]

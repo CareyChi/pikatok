@@ -4,7 +4,13 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+indexmap = { version = "2", features = ["serde"] }
+jiff = "0.2"
 model = { path = "../model" }
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
+thiserror = "2"
+toml_edit = "0.22"
 
 [lints]
 workspace = true

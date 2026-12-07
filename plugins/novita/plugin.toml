@@ -1,0 +1,28 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "novita"
+name = "Novita"
+badge = "NV"
+version = "1.0.0"
+kind = "service"
+
+[[input]]
+id = "api_key"
+label = "API 密钥"
+type = "secret"
+
+[quota]
+hosts = ["api.novita.ai"]
+account = "manual"
+
+[[quota.request]]
+id = "balance"
+method = "GET"
+url = "https://api.novita.ai/openapi/v1/billing/balance/detail"
+headers = { Authorization = "Bearer {{input.api_key}}" }
+
+[[quota.report.balance]]
+id = "main"
+amount = { div = [{ response = "balance", path = "/availableBalance" }, { const = 10000 }] }
+currency = "USD"

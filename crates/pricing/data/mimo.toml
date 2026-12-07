@@ -1,0 +1,60 @@
+# 小米 MiMo 国内人民币价，单位元 / 百万 tokens。
+# 来源：https://mimo.mi.com/docs/en-US/price/pay-as-you-go（查阅 2026-12-07；zh-CN 页数字一致）。
+# 页面未写生效日，按 D30 取 2025-01-01。无上下文分档，计档口径不影响计价。
+# 批量推理价不录（D74）。海外美元价不录。
+# “缓存写入：限时免费”没有原价，按 0 录入（D74）；页面未区分 TTL，录入 5m 字段。
+# 缓存命中按页面的缓存命中价录入。
+
+[[model]]
+id = "mimo-v2.6-pro"
+provider = "mimo"
+currency = "CNY"
+basis = "prompt_total"
+match = ["mimo-v2.6-pro", "mimo/mimo-v2.6-pro"]
+source_url = "https://mimo.mi.com/docs/en-US/price/pay-as-you-go"
+checked = "2026-12-07"
+
+[[price]]
+model = "mimo-v2.6-pro"
+from = "2025-01-01"
+service_tier = "standard"
+input = "3.00"
+output = "6.00"
+cache_read = "0.025"
+cache_write_5m = "0"
+
+[[model]]
+id = "mimo-v2.6-flash"
+provider = "mimo"
+currency = "CNY"
+basis = "prompt_total"
+match = ["mimo-v2.6-flash", "mimo/mimo-v2.6-flash"]
+source_url = "https://mimo.mi.com/docs/en-US/price/pay-as-you-go"
+checked = "2026-12-07"
+
+[[price]]
+model = "mimo-v2.6-flash"
+from = "2025-01-01"
+service_tier = "standard"
+input = "1.00"
+output = "2.00"
+cache_read = "0.02"
+cache_write_5m = "0"
+
+[[model]]
+id = "mimo-v2.6-pro-ultraspeed"
+provider = "mimo"
+currency = "CNY"
+basis = "prompt_total"
+match = ["mimo-v2.6-pro-ultraspeed", "mimo/mimo-v2.6-pro-ultraspeed"]
+source_url = "https://mimo.mi.com/docs/en-US/price/pay-as-you-go"
+checked = "2026-12-07"
+
+[[price]]
+model = "mimo-v2.6-pro-ultraspeed"
+from = "2025-01-01"
+service_tier = "standard"
+input = "30.00"
+output = "60.00"
+cache_read = "0.25"
+cache_write_5m = "0"

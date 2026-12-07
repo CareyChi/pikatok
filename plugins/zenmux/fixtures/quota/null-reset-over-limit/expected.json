@@ -1,0 +1,8 @@
+{
+  "windows": [
+    { "id": "5h", "label": "5h", "used_ppm": 1000000, "used": "320", "limit": "300", "unit": "credits", "window_minutes": 300 },
+    { "id": "7d", "label": "7d", "used_ppm": 0, "used": "0", "limit": "5000", "unit": "credits", "window_minutes": 10080 }
+  ],
+  "balances": [],
+  "fetched_at": "2026-12-08T00:00:00Z"
+}

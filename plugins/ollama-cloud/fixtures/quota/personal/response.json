@@ -1,0 +1,10 @@
+{
+  "included": {
+    "balance_usd": 12.5,
+    "allowance_usd": 20,
+    "period": "sample-period"
+  },
+  "purchased": {
+    "balance_usd": 3
+  }
+}

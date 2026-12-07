@@ -1,4 +1,4 @@
-//! 托盘图标与右键菜单（ui.md §3.1、dev-ui.md U02、U10）。
+//! 托盘图标与右键菜单（ui.md §3.1、dev-ui.md U02、U10、U13）。
 //!
 //! 菜单动作以回调暴露给装配层，本模块不直接绑定业务线程。
 //! 图标在运行时绘制；电量档位、颜色与提示文字由装配层给出。
@@ -18,9 +18,22 @@ pub enum TrayAction {
     RefreshNow,
     /// 右键菜单：暂停采集。
     TogglePauseIngest,
+    /// 右键菜单“切换配置”子菜单：配置 id。
+    SwitchProfile(i64),
     /// 右键菜单：退出。
     Quit,
 }
+
+/// “切换配置”子菜单中的一项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayProfile {
+    pub id: i64,
+    pub label: String,
+    /// 当前生效的配置，显示勾选。
+    pub current: bool,
+}
+
+const PROFILES_LABEL: &str = "切换配置";
 
 /// 托盘初始化结果。
 pub enum TrayStartup {
@@ -124,17 +137,20 @@ pub(crate) fn build_placeholder_icon_rgba(size: u32) -> Vec<u8> {
 mod imp {
     use std::sync::Arc;
 
-    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
     use tray_icon::{
         MouseButton, MouseButtonState, Rect, TrayIcon, TrayIconBuilder, TrayIconEvent,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
 
     use super::{
-        TrayAction, TrayError, TrayIconArt, TrayStartup, build_icon_rgba,
-        build_placeholder_icon_rgba,
+        PROFILES_LABEL, TrayAction, TrayError, TrayIconArt, TrayProfile, TrayStartup,
+        build_icon_rgba, build_placeholder_icon_rgba,
     };
     use crate::platform::PhysicalRect;
+
+    /// 子菜单配置项的菜单标识前缀，其后是配置 id。
+    const PROFILE_ITEM: &str = "profile:";
 
     /// 通知区域小图标的像素尺寸，取不小于系统值的支持尺寸。
     fn icon_size() -> u32 {
@@ -149,9 +165,37 @@ mod imp {
     pub struct TrayHandle {
         tray: TrayIcon,
         pause_item: MenuItem,
+        profiles_menu: Submenu,
     }
 
     impl TrayHandle {
+        /// 重建“切换配置”子菜单；各组之间以分隔线隔开，没有配置时子菜单不可用。
+        pub fn set_profiles(&self, groups: &[Vec<TrayProfile>]) -> Result<(), TrayError> {
+            while self.profiles_menu.remove_at(0).is_some() {}
+            for (index, group) in groups.iter().enumerate() {
+                if index > 0 {
+                    self.profiles_menu
+                        .append(&PredefinedMenuItem::separator())
+                        .map_err(|e| TrayError::Update(e.to_string()))?;
+                }
+                for profile in group {
+                    let item = CheckMenuItem::with_id(
+                        format!("{PROFILE_ITEM}{}", profile.id),
+                        // 单个 & 会被当作助记键标记。
+                        profile.label.replace('&', "&&"),
+                        true,
+                        profile.current,
+                        None,
+                    );
+                    self.profiles_menu
+                        .append(&item)
+                        .map_err(|e| TrayError::Update(e.to_string()))?;
+                }
+            }
+            self.profiles_menu.set_enabled(!groups.is_empty());
+            Ok(())
+        }
+
         /// 查询托盘图标当前物理矩形（可用于定位回退或验证）。
         pub fn icon_rect(&self) -> Option<PhysicalRect> {
             self.tray.rect().map(rect_to_physical)
@@ -191,6 +235,7 @@ mod imp {
         let refresh_item = MenuItem::new("立即刷新", true, None);
         let pause_item = MenuItem::new(super::pause_label(false), true, None);
         let quit_item = MenuItem::new("退出", true, None);
+        let profiles_menu = Submenu::new(PROFILES_LABEL, false);
 
         let open_id = open_item.id().clone();
         let refresh_id = refresh_item.id().clone();
@@ -203,6 +248,8 @@ mod imp {
         menu.append(&refresh_item)
             .map_err(|e| TrayError::Build(e.to_string()))?;
         menu.append(&pause_item)
+            .map_err(|e| TrayError::Build(e.to_string()))?;
+        menu.append(&profiles_menu)
             .map_err(|e| TrayError::Build(e.to_string()))?;
         menu.append(&PredefinedMenuItem::separator())
             .map_err(|e| TrayError::Build(e.to_string()))?;
@@ -259,20 +306,31 @@ mod imp {
                 menu_cb(TrayAction::TogglePauseIngest);
             } else if event.id == quit_id {
                 menu_cb(TrayAction::Quit);
+            } else if let Some(id) = event.id.0.strip_prefix(PROFILE_ITEM) {
+                menu_cb(TrayAction::SwitchProfile(
+                    id.parse().expect("菜单标识由本模块按配置 id 生成"),
+                ));
             }
         })));
 
-        Ok(TrayStartup::Available(TrayHandle { tray, pause_item }))
+        Ok(TrayStartup::Available(TrayHandle {
+            tray,
+            pause_item,
+            profiles_menu,
+        }))
     }
 }
 
 #[cfg(target_os = "linux")]
 mod imp {
     use ksni::blocking::{Handle, TrayMethods};
-    use ksni::menu::{MenuItem, StandardItem};
+    use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
     use ksni::{Icon, Tray};
 
-    use super::{INITIAL_ART, TrayAction, TrayError, TrayIconArt, TrayStartup, build_icon_rgba};
+    use super::{
+        INITIAL_ART, PROFILES_LABEL, TrayAction, TrayError, TrayIconArt, TrayProfile, TrayStartup,
+        build_icon_rgba,
+    };
     use crate::platform::PhysicalRect;
 
     pub struct TrayHandle {
@@ -286,6 +344,14 @@ mod imp {
 
         pub fn set_ingest_paused(&self, paused: bool) {
             self.tray.update(|tray| tray.paused = paused);
+        }
+
+        /// 更换“切换配置”子菜单内容。
+        pub fn set_profiles(&self, groups: &[Vec<TrayProfile>]) -> Result<(), TrayError> {
+            let groups = groups.to_vec();
+            self.tray
+                .update(move |tray| tray.profiles = groups)
+                .ok_or_else(|| TrayError::Update("托盘服务已停止".into()))
         }
 
         /// 更换图标与悬停提示。
@@ -311,6 +377,41 @@ mod imp {
         paused: bool,
         art: TrayIconArt,
         tooltip: String,
+        profiles: Vec<Vec<TrayProfile>>,
+    }
+
+    impl LinuxTray {
+        /// “切换配置”子菜单；各组之间以分隔线隔开，没有配置时不可用。
+        fn profiles_menu(&self) -> MenuItem<Self> {
+            let mut entries: Vec<MenuItem<Self>> = Vec::new();
+            for (index, group) in self.profiles.iter().enumerate() {
+                if index > 0 {
+                    entries.push(MenuItem::Separator);
+                }
+                for profile in group {
+                    let id = profile.id;
+                    entries.push(
+                        CheckmarkItem {
+                            // 单个下划线会被当作访问键标记。
+                            label: profile.label.replace('_', "__"),
+                            checked: profile.current,
+                            activate: Box::new(move |tray: &mut LinuxTray| {
+                                (tray.on_action)(TrayAction::SwitchProfile(id));
+                            }),
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                }
+            }
+            SubMenu {
+                label: PROFILES_LABEL.into(),
+                enabled: !self.profiles.is_empty(),
+                submenu: entries,
+                ..Default::default()
+            }
+            .into()
+        }
     }
 
     impl Tray for LinuxTray {
@@ -374,6 +475,7 @@ mod imp {
                     super::pause_label(self.paused),
                     TrayAction::TogglePauseIngest,
                 ),
+                self.profiles_menu(),
                 MenuItem::Separator,
                 item("退出", TrayAction::Quit),
             ]
@@ -388,6 +490,7 @@ mod imp {
             paused: false,
             art: INITIAL_ART,
             tooltip: "pikatok".into(),
+            profiles: Vec::new(),
         };
         match tray.assume_sni_available(false).spawn() {
             Ok(tray) => Ok(TrayStartup::Available(TrayHandle { tray })),
@@ -414,11 +517,26 @@ mod imp {
                 paused: false,
                 art: INITIAL_ART,
                 tooltip: "pikatok".into(),
+                profiles: vec![vec![TrayProfile {
+                    id: 7,
+                    label: "示例_配置".into(),
+                    current: true,
+                }]],
             };
             tray.activate(-120, 42);
             for entry in tray.menu() {
-                if let MenuItem::Standard(item) = entry {
-                    (item.activate)(&mut tray);
+                match entry {
+                    MenuItem::Standard(item) => (item.activate)(&mut tray),
+                    MenuItem::SubMenu(menu) => {
+                        for child in menu.submenu {
+                            if let MenuItem::Checkmark(item) = child {
+                                assert!(item.checked);
+                                assert_eq!(item.label, "示例__配置");
+                                (item.activate)(&mut tray);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             assert_eq!(
@@ -433,6 +551,7 @@ mod imp {
                     TrayAction::OpenMainWindow,
                     TrayAction::RefreshNow,
                     TrayAction::TogglePauseIngest,
+                    TrayAction::SwitchProfile(7),
                     TrayAction::Quit,
                 ]
             );

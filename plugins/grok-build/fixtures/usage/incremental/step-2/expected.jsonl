@@ -1,0 +1,1 @@
+{"timestamp":"2026-01-05T00:07:00Z","model":"example-model-a","dedup":["00000000-0000-4000-8000-0000000000c1","prompt-02","example-model-a"],"session":"00000000-0000-4000-8000-0000000000c1","input":1000,"output":200,"cache_read":0,"cache_write_5m":0,"reasoning":10,"reported_cost":"2.5","on_duplicate":"replace"}

@@ -7,9 +7,12 @@ use std::collections::{BTreeMap, HashMap};
 use jiff::{Timestamp, tz::TimeZone};
 use model::{Currency, Money, Priced, PricingStatus, ServiceTier, TokenCounts, UsageRecord};
 use pricing::{Basis, PriceGroup, PriceMatcher, PriceModel, PriceTable};
-use store::{LedgerRow, UsageTotals};
+use store::{CurrencyTotals, LedgerRow, UsageTotals};
 
 use crate::bridge::main_window::{format_currency_totals, format_nano_money};
+
+/// 没有“按配置倍率”金额时的占位（pricing.md §7：未知配置或未计价）。
+const NO_MULTIPLIED_TEXT: &str = "—";
 
 /// 单行费用算式条目（对应 ui.md §4.3 算式区）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +152,33 @@ pub fn format_session_cost(
     } else {
         (cost_text, false)
     }
+}
+
+/// 格式化请求的“按配置倍率”列，币种与格式同费用列。
+pub fn format_row_multiplied(multiplied: Option<Money>) -> String {
+    match multiplied {
+        Some(money) => format_nano_money(i128::from(money.nano), money.currency, false),
+        None => NO_MULTIPLIED_TEXT.to_owned(),
+    }
+}
+
+/// 格式化按会话行的“按配置倍率”列：只合计有倍率金额的请求，一条都没有时显示占位。
+pub fn format_session_multiplied(
+    multiplied: CurrencyTotals,
+    without_multiplier: u64,
+    requests: u64,
+    display_currency: Currency,
+    usd_cny_nano: i128,
+) -> String {
+    if without_multiplier >= requests {
+        return NO_MULTIPLIED_TEXT.to_owned();
+    }
+    format_currency_totals(
+        i128::from(multiplied.usd_nano),
+        i128::from(multiplied.cny_nano),
+        display_currency,
+        usd_cny_nano,
+    )
 }
 
 /// 计算总 token 数（与范围尺一致，不重复计入 `reasoning`；`output` 已含推理 token，见 pricing.md §2）。
@@ -666,6 +696,29 @@ mod tests {
             assert!(!text.contains('0'));
             assert!(!text.is_empty());
         }
+    }
+
+    #[test]
+    fn session_multiplied_distinguishes_missing_from_zero() {
+        let zero = CurrencyTotals::default();
+        let rate = 7_000_000_000;
+        assert_eq!(
+            format_session_multiplied(zero, 3, 3, Currency::Usd, rate),
+            "—"
+        );
+        // 倍率为 0 的请求有金额，显示 0 而不是占位
+        assert_eq!(
+            format_session_multiplied(zero, 2, 3, Currency::Usd, rate),
+            "$0.00"
+        );
+        let mixed = CurrencyTotals {
+            usd_nano: 1_000_000_000,
+            cny_nano: 7_000_000_000,
+        };
+        assert_eq!(
+            format_session_multiplied(mixed, 0, 2, Currency::Usd, rate),
+            "$2.00≈"
+        );
     }
 
     #[test]

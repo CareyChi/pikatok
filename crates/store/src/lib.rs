@@ -1,8 +1,10 @@
 //! 提供 SQLite 存储、数据迁移与用量写入。
 
 mod accounts;
+mod multiplier;
 mod overview_query;
 mod pricing_state;
+mod profiles;
 mod query;
 mod quota;
 mod quota_history;
@@ -11,8 +13,15 @@ mod write;
 mod writer;
 
 pub use accounts::query_accounts;
+pub use multiplier::{
+    MultipliedLedgerPage, MultipliedLedgerRow, MultipliedSessionPage, MultipliedSessionSummary,
+    query_ledger_page_with_multiplier, query_sessions_page_with_multiplier,
+};
 pub use overview_query::{OverviewReport, OverviewUnpriced, query_overview_report};
 pub use pricing_state::{PricingCombo, query_pricing_combos, query_pricing_state};
+pub use profiles::{
+    ProfileAttribution, query_latest_switch, query_profile_attribution, query_profiles,
+};
 pub use query::{
     CurrencyTotals, DailySeriesPoint, DateRange, HighTierStats, LedgerCursor, LedgerFilter,
     LedgerPage, LedgerRow, LedgerStatusFilter, ModelBreakdown, OverviewSummary, PanelSummary,
@@ -42,6 +51,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migration_2.sql"),
     include_str!("migration_3.sql"),
     include_str!("migration_4.sql"),
+    include_str!("migration_5.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 
@@ -82,8 +92,6 @@ pub enum StoreError {
     RollupTimeZoneUnset,
     #[error("日汇总时区由 {stored} 变为 {requested}，需要全量重建")]
     RollupTimeZoneChanged { stored: String, requested: String },
-    #[error("尚不支持写请求 {0}")]
-    Unsupported(&'static str),
     #[error("无法启动写线程: {0}")]
     WriterSpawn(#[source] std::io::Error),
     #[error("写线程发生 panic")]

@@ -1,0 +1,2 @@
+{"timestamp":"2026-01-05T00:06:00Z","model":"example-model-a","dedup":["00000000-0000-4000-8000-0000000000c1","prompt-01","example-model-a"],"session":"00000000-0000-4000-8000-0000000000c1","input":300,"output":40,"cache_read":100,"cache_write_5m":0,"reasoning":0,"reported_cost":"0.5"}
+{"timestamp":"2026-01-05T00:07:00Z","model":"example-model-a","dedup":["00000000-0000-4000-8000-0000000000c1","prompt-02","example-model-a"],"session":"00000000-0000-4000-8000-0000000000c1","input":1000,"output":200,"cache_read":0,"cache_write_5m":0,"reasoning":10,"reported_cost":"2.5"}

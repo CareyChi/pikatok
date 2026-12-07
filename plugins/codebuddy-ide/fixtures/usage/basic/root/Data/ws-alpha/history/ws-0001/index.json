@@ -1,0 +1,19 @@
+{
+  "conversations": [
+    {
+      "id": "conv-0001",
+      "name": "synthetic conversation",
+      "type": "craft",
+      "createdAt": "2026-12-01T09:59:00.000Z",
+      "lastMessageAt": "2026-12-01T10:12:00.000Z"
+    },
+    {
+      "id": "conv-0002",
+      "name": "synthetic copy",
+      "type": "craft",
+      "createdAt": "2026-12-01T10:09:00.000Z",
+      "lastMessageAt": "2026-12-01T10:11:00.000Z"
+    }
+  ],
+  "current": "conv-0002"
+}

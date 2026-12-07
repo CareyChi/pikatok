@@ -10,7 +10,8 @@ use sha2::{Digest, Sha256};
 use toml::{Table, Value};
 
 use crate::{
-    HostInfo, Manifest, ManifestError, ValidationRule, Violation, parse_manifest, validate,
+    HostInfo, Language, Manifest, ManifestError, ValidationRule, Violation, parse_manifest,
+    validate,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -65,6 +66,13 @@ pub struct LoadedPlugin {
     pub digests: Option<PluginDigests>,
     pub extra_roots: Vec<ExtraRoot>,
     pub errors: Vec<PluginLoadError>,
+}
+
+impl LoadedPlugin {
+    /// 语言插件的语言代码与词条。清单未通过校验或不是语言插件时为 None；调用方另须确认插件处于启用状态。
+    pub fn language(&self) -> Option<&Language> {
+        self.manifest.as_ref()?.language.as_ref()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

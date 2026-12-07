@@ -1,0 +1,34 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "xiaomi-mimo-token-plan"
+name = "小米 MiMo Token 套餐"
+badge = "MI"
+version = "1.0.0"
+kind = "service"
+notes = "套餐密钥以 tp- 开头；period.end_at 为 UTC 的 YYYY-MM-DD HH:mm:ss，time 不支持该格式，暂不映射 resets_at"
+
+[[input]]
+id = "api_key"
+label = "Token 套餐密钥"
+type = "secret"
+
+[quota]
+hosts = ["token-plan-cn.xiaomimimo.com"]
+account = "manual"
+
+[[quota.request]]
+id = "token_plan"
+method = "GET"
+url = "https://token-plan-cn.xiaomimimo.com/v1/platform/token_plan"
+headers = { Authorization = "Bearer {{input.api_key}}" }
+
+[quota.report]
+plan = { response = "token_plan", path = "/plan_code" }
+
+[[quota.report.window]]
+id = "period"
+label = "套餐额度"
+used = { response = "token_plan", path = "/quota/used_credits" }
+limit = { response = "token_plan", path = "/quota/total_credits" }
+unit = "credits"

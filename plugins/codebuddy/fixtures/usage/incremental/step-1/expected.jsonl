@@ -1,0 +1,1 @@
+{"timestamp":"2026-12-01T08:00:10.000Z","model":"hy4-flash","dedup":["00000000-0000-4000-8000-0000000000f3","fm-10",1],"session":"00000000-0000-4000-8000-0000000000f3","cwd":"/synthetic/gamma","input":200,"output":20,"cache_read":100,"on_duplicate":"ignore"}

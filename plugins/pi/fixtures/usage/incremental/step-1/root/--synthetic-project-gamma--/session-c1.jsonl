@@ -1,0 +1,3 @@
+{"type":"session","version":3,"id":"00000000-0000-4000-8000-0000000000c1","timestamp":"2026-01-06T09:00:00.000Z","cwd":"/synthetic/project-gamma"}
+{"type":"model_change","id":"c0000001","parentId":null,"timestamp":"2026-01-06T09:00:00.100Z","provider":"example-provider","modelId":"example-model-a"}
+{"type":"message","id":"c0000002","parentId":"c0000001","timestamp":"2026-01-06T09:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"placeholder"}],"provider":"example-provider","model":"example-model-a","usage":{"input":500,"output":90,"cacheRead":1000,"cacheWrite":0,"reasoning":10,"totalTokens":1590,"cost":{"total":0}},"stopReason":"stop","timestamp":1767690005000}}

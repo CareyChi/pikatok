@@ -1,0 +1,80 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "pi"
+name = "Pi"
+version = "1.0.0"
+kind = "agent"
+notes = "适配本机 pi 会话 jsonl（核实 2026-12-07）：只计 assistant 消息；toolResult 的子代理汇总用量与子会话重复，不计；压缩与分支摘要记录没有模型字段，沿用同文件最近的 model_change"
+
+# 会话目录：环境变量与设置文件指定的目录独占；否则用默认目录。
+[[root]]
+env = "PI_CODING_AGENT_SESSION_DIR"
+exclusive = true
+
+[[root]]
+json_file = "{home}/.pi/agent/settings.json"
+pointer = "/sessionDir"
+exclusive = true
+
+[[root]]
+path = "{env:PI_CODING_AGENT_DIR}/sessions"
+exclusive = true
+
+[[root]]
+path = "{home}/.pi/agent/sessions"
+
+[[stream]]
+id = "sessions"
+globs = ["**/*.jsonl"]
+format = "jsonl"
+
+# 会话头：每个文件第一行，提供会话标识与工作目录。
+[[stream.rule]]
+when = [{ path = "/type", eq = "session" }]
+set = { session = { path = "/id" }, cwd = { path = "/cwd" } }
+
+# 模型切换：之后的压缩与分支摘要记录（没有模型字段）沿用这里的模型与服务商。
+[[stream.rule]]
+when = [{ path = "/type", eq = "model_change" }]
+set = { model = { path = "/modelId" }, provider = { path = "/provider" } }
+
+# 助手消息：一次模型响应一行，条目 id 唯一；输入不含缓存，总量等于 input + output + cacheRead + cacheWrite，输出含推理。
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "message" },
+  { path = "/message/role", eq = "assistant" },
+  { path = "/message/usage/totalTokens", gt = 0 },
+]
+emit.timestamp = { path = "/timestamp", time = "rfc3339" }
+emit.model = { path = "/message/model" }
+emit.provider = { path = "/message/provider" }
+emit.dedup = [{ path = "/id" }]
+emit.input = { path = "/message/usage/input" }
+emit.output = { path = "/message/usage/output" }
+emit.cache_read = { path = "/message/usage/cacheRead" }
+emit.cache_write_5m = { path = "/message/usage/cacheWrite" }
+emit.reasoning = { path = "/message/usage/reasoning" }
+emit.session = { ctx = "session" }
+emit.cwd = { ctx = "cwd" }
+emit.reported_cost = { path = "/message/usage/cost/total" }
+
+# 上下文压缩与分支摘要：用量结构同助手消息，但没有模型字段，模型取自上下文中最近的 model_change。
+# 同文件没有 model_change 时模型不存在，记录计为解析失败，不入库。
+[[stream.rule]]
+when = [
+  { path = "/type", in = ["compaction", "branch_summary"] },
+  { path = "/usage/totalTokens", gt = 0 },
+]
+emit.timestamp = { path = "/timestamp", time = "rfc3339" }
+emit.model = { ctx = "model" }
+emit.provider = { ctx = "provider" }
+emit.dedup = [{ path = "/id" }]
+emit.input = { path = "/usage/input" }
+emit.output = { path = "/usage/output" }
+emit.cache_read = { path = "/usage/cacheRead" }
+emit.cache_write_5m = { path = "/usage/cacheWrite" }
+emit.reasoning = { path = "/usage/reasoning" }
+emit.session = { ctx = "session" }
+emit.cwd = { ctx = "cwd" }
+emit.reported_cost = { path = "/usage/cost/total" }

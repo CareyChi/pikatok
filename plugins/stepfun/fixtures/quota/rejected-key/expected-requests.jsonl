@@ -1,0 +1,1 @@
+{"method":"GET","url":"https://api.stepfun.com/v1/accounts","headers":{"Authorization":"Bearer <secret:api_key>"}}

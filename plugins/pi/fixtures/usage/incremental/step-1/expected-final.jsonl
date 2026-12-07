@@ -1,0 +1,1 @@
+{"timestamp":"2026-01-06T09:00:05.000Z","model":"example-model-a","provider":"example-provider","dedup":["c0000002"],"session":"00000000-0000-4000-8000-0000000000c1","cwd":"/synthetic/project-gamma","input":500,"output":90,"cache_read":1000,"cache_write_5m":0,"reasoning":10,"reported_cost":"0"}

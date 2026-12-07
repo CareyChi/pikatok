@@ -1,0 +1,18 @@
+-- 虚构样本库的表结构：只含 local_runtime_token_usage，列名、类型与可空性与 MCode 的同名表一致。
+-- 样本库由 build.mjs 按各用例的 data.sql 生成，见该脚本开头的说明。
+CREATE TABLE local_runtime_token_usage (
+  id INTEGER PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  agent_name TEXT NOT NULL,
+  framework_type TEXT NOT NULL,
+  turn_id TEXT,
+  model TEXT,
+  ts INTEGER NOT NULL,
+  input_tokens INTEGER NOT NULL,
+  output_tokens INTEGER NOT NULL,
+  reasoning_tokens INTEGER NOT NULL,
+  cache_read_tokens INTEGER NOT NULL,
+  cache_write_tokens INTEGER NOT NULL,
+  cost_usd REAL,
+  raw TEXT
+);

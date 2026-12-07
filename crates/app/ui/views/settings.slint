@@ -4,6 +4,7 @@ import { Theme } from "../theme.slint";
 import { PluginsSection } from "settings/plugins.slint";
 import { AccountsData, AccountsSection } from "settings/accounts.slint";
 import { AlertsSection } from "settings/alerts.slint";
+import { ProfilesSection } from "settings/profiles.slint";
 import { CurrencySection } from "settings/currency.slint";
 import { AppearanceSection } from "settings/appearance.slint";
 import { StartupSection } from "settings/startup.slint";
@@ -115,6 +116,12 @@ export component SettingsView inherits Rectangle {
                 }
             }
             AnchorItem {
+                label: @tr("配置");
+                clicked => {
+                    root.jump_to(i-profiles.y);
+                }
+            }
+            AnchorItem {
                 label: @tr("币种");
                 clicked => {
                     root.jump_to(i-currency.y);
@@ -168,6 +175,7 @@ export component SettingsView inherits Rectangle {
                 i-plugins := PluginsSection { }
                 i-accounts := AccountsSection { }
                 i-alerts := AlertsSection { }
+                i-profiles := ProfilesSection { }
                 i-currency := CurrencySection { }
                 i-appearance := AppearanceSection { }
                 i-startup := StartupSection { }

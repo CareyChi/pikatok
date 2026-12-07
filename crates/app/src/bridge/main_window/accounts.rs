@@ -22,6 +22,7 @@ use quota::QuotaError;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use store::ChangeSignal;
 
+pub(super) use self::form::is_web_url;
 use self::form::{Field, FieldError, Form, preview_rows};
 use super::{
     ledger::format::plugin_color_index,

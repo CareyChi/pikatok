@@ -1,0 +1,14 @@
+{
+  "data": {
+    "quota_5_hour": {
+      "used_flows": 0,
+      "max_flows": 0,
+      "resets_at": null
+    },
+    "quota_7_day": {
+      "used_flows": 0,
+      "max_flows": 5000,
+      "resets_at": null
+    }
+  }
+}

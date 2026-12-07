@@ -1,0 +1,1 @@
+{"method":"GET","url":"https://www.minimax.io/v1/token_plan/remains","headers":{"Authorization":"Bearer <secret:api_key>"}}

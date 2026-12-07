@@ -1,0 +1,55 @@
+{
+  "messages": [
+    { "id": "msg-0001", "role": "user", "type": "text", "isComplete": true },
+    { "id": "msg-0002", "role": "assistant", "type": "text", "isComplete": true }
+  ],
+  "requests": [
+    {
+      "id": "req-0001",
+      "type": "craft",
+      "state": "complete",
+      "startedAt": 1796119200000,
+      "messages": ["msg-0001", "msg-0002"],
+      "usage": {
+        "inputTokens": 10000,
+        "outputTokens": 300,
+        "totalTokens": 10300,
+        "lastTokens": 10000,
+        "cacheTokens": 8000,
+        "cachedWriteTokens": 0,
+        "cachedMissTokens": 2000,
+        "credit": 1.5
+      }
+    },
+    {
+      "id": "req-0002",
+      "type": "craft",
+      "state": "running",
+      "startedAt": 1796119260000,
+      "messages": ["msg-0003"]
+    },
+    {
+      "id": "req-0003",
+      "type": "craft",
+      "state": "canceled",
+      "messages": ["msg-0004"]
+    },
+    {
+      "id": "req-0004",
+      "type": "craft",
+      "state": "complete",
+      "startedAt": 1796119500000,
+      "messages": ["msg-0005"],
+      "usage": {
+        "inputTokens": 20000,
+        "outputTokens": 800,
+        "totalTokens": 20800,
+        "lastTokens": 20000,
+        "cacheTokens": 5000,
+        "cachedWriteTokens": 3000,
+        "cachedMissTokens": 12000,
+        "credit": 2.25
+      }
+    }
+  ]
+}

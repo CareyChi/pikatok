@@ -1,0 +1,61 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "grok-build"
+name = "Grok Build"
+version = "1.0.0"
+kind = "agent"
+homepage = "https://github.com/xai-org/grok-build"
+notes = "适配 grok-build 的 sessions/*/*/updates.jsonl（核实 2026-12-08，官方仓库）：每个模型一条用量；不接入 archived_sessions；工作目录与 current_model_id 在 summary.json 中，跨文件，规范不支持，记录不带工作目录"
+
+# 数据目录：GROK_HOME 非空且存在时独占；否则 {home}/.grok。
+[[root]]
+env = "GROK_HOME"
+exclusive = true
+
+[[root]]
+path = "{home}/.grok"
+
+# sessions/<编码后的工作目录>/<会话 id>/updates.jsonl；会话 id 取所在目录名。
+[[stream]]
+id = "sessions"
+globs = ["sessions/*/*/updates.jsonl"]
+format = "jsonl"
+
+# 每个轮次完成时一行，usage.modelUsage 按模型分键，每个键产出一条用量。
+# 输入含缓存读与缓存写，扣除后为纯输入。去重键为（会话、prompt_id、模型），同一轮次被改写时以后写入的为准。
+# costIsPartial 为真时不映射费用，因此费用项与非部分费用拆成两条规则，各自的 where 互斥。
+[[stream.rule]]
+when = [
+  { path = "/method", eq = "_x.ai/session/update" },
+  { path = "/params/update/sessionUpdate", eq = "turn_completed" },
+]
+each = { path = "/params/update/usage/modelUsage", where = [{ path = "/costIsPartial", ne = true }] }
+on_duplicate = "replace"
+emit.timestamp = { path = "/timestamp", time = "unix_s" }
+emit.model = { key = true }
+emit.session = { regex = { file = "rel" }, pattern = '([^/]+)/updates\.jsonl$', group = 1 }
+emit.dedup = [{ regex = { file = "rel" }, pattern = '([^/]+)/updates\.jsonl$', group = 1 }, { path = "/params/update/prompt_id" }, { key = true }]
+emit.input = { sub = [{ item = "/inputTokens" }, { sum = [{ item = "/cachedReadTokens", default = 0 }, { item = "/cacheCreationTokens", default = 0 }] }] }
+emit.output = { item = "/outputTokens" }
+emit.reasoning = { item = "/reasoningTokens", default = 0 }
+emit.cache_read = { item = "/cachedReadTokens", default = 0 }
+emit.cache_write_5m = { item = "/cacheCreationTokens", default = 0 }
+emit.reported_cost = { div = [{ item = "/costUsdTicks" }, { const = 10000000000 }] }
+
+[[stream.rule]]
+when = [
+  { path = "/method", eq = "_x.ai/session/update" },
+  { path = "/params/update/sessionUpdate", eq = "turn_completed" },
+]
+each = { path = "/params/update/usage/modelUsage", where = [{ path = "/costIsPartial", eq = true }] }
+on_duplicate = "replace"
+emit.timestamp = { path = "/timestamp", time = "unix_s" }
+emit.model = { key = true }
+emit.session = { regex = { file = "rel" }, pattern = '([^/]+)/updates\.jsonl$', group = 1 }
+emit.dedup = [{ regex = { file = "rel" }, pattern = '([^/]+)/updates\.jsonl$', group = 1 }, { path = "/params/update/prompt_id" }, { key = true }]
+emit.input = { sub = [{ item = "/inputTokens" }, { sum = [{ item = "/cachedReadTokens", default = 0 }, { item = "/cacheCreationTokens", default = 0 }] }] }
+emit.output = { item = "/outputTokens" }
+emit.reasoning = { item = "/reasoningTokens", default = 0 }
+emit.cache_read = { item = "/cachedReadTokens", default = 0 }
+emit.cache_write_5m = { item = "/cacheCreationTokens", default = 0 }

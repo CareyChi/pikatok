@@ -471,6 +471,12 @@ jobs:
       MODE: ${{ needs.prepare.outputs.mode }}
       ASSETS_JSON: ${{ needs.prepare.outputs.assets }}
     steps:
+      - name: 检出
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
       - name: 查找草稿
         id: find
         env:
@@ -489,14 +495,40 @@ jobs:
           fi
           echo "release_id=$ids" >> "$GITHUB_OUTPUT"
 
+      - name: 生成并上传 prices.toml
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.draft.outputs.tag }}
+          RELEASE_ID: ${{ steps.find.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          out="$RUNNER_TEMP/prices.toml"
+          : > "$out"
+          for f in crates/pricing/data/*.toml; do
+            cat "$f" >> "$out"
+            echo >> "$out"
+          done
+          sha=$(sha256sum "$out" | cut -d' ' -f1)
+          size=$(stat -c %s "$out")
+          gh release upload "$TAG" "$out"
+          assets=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '.assets[] | [.name, .state, .size, (.digest // "")] | @tsv' | tr -d '\r')
+          line=$(awk -F '\t' '$1 == "prices.toml"' <<< "$assets")
+          if [[ -z "$line" ]]; then echo "::error::草稿中没有资产：prices.toml" >&2; exit 1; fi
+          IFS=$'\t' read -r _ state got_size digest <<< "$line"
+          if [[ "$state" != uploaded ]]; then echo "::error::资产状态异常：prices.toml=$state" >&2; exit 1; fi
+          if [[ "$got_size" != "$size" ]]; then echo "::error::资产大小与构建结果不一致：prices.toml" >&2; exit 1; fi
+          if [[ "$digest" != "sha256:$sha" ]]; then echo "::error::资产摘要与构建结果不一致：prices.toml" >&2; exit 1; fi
+          echo "已上传 prices.toml（sha256:$sha，$size 字节）"
+
       - name: 生成期望资产清单
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ steps.find.outputs.release_id }}
         run: |
           set -euo pipefail
-          # 资产名来自版本检查（四个包）；大小与摘要取自草稿（各构建已逐个与本地结果核对）
-          names=$(jq -r '.[]' <<< "$ASSETS_JSON")
+          # 资产名来自版本检查（四个包）与 prices.toml；大小与摘要取自草稿（各构建已逐个与本地结果核对）
+          names=$(jq -r '.[]' <<< "$ASSETS_JSON"; echo prices.toml)
           assets=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '.assets[] | [.name, .size, (.digest // "")] | @tsv')
           : > "$RUNNER_TEMP/expected.tsv"
           while IFS= read -r name; do
@@ -506,7 +538,7 @@ jobs:
             if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then echo "::error::资产摘要缺失或格式异常：$name" >&2; exit 1; fi
             printf '%s\t%s\t%s\n' "$name" "${digest#sha256:}" "$size" >> "$RUNNER_TEMP/expected.tsv"
           done <<< "$names"
-          if [[ $(wc -l < "$RUNNER_TEMP/expected.tsv") -ne 4 ]]; then echo "::error::期望资产数量应为 4" >&2; exit 1; fi
+          if [[ $(wc -l < "$RUNNER_TEMP/expected.tsv") -ne 5 ]]; then echo "::error::期望资产数量应为 5" >&2; exit 1; fi
 
       - name: 校验资产、上传 SHA256SUMS 并复核
         id: verify

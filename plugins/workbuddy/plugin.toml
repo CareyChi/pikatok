@@ -1,0 +1,122 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "workbuddy"
+name = "WorkBuddy"
+version = "1.0.0"
+kind = "agent"
+notes = "适配本机会话记录 projects/*/*.jsonl 与子代理记录 projects/*/*/subagents/*.jsonl（2026-12-07 核实，客户端版本未核实）；用量取 providerData/rawUsage，credit 为积分不映射为费用；rawUsage/quota 为额度信息，本插件未接入"
+
+[[root]]
+env = "WORKBUDDY_CONFIG_DIR"
+exclusive = true
+
+[[root]]
+path = "{home}/.workbuddy"
+
+# 主会话与子代理分两个数据流，子代理标志由文件位置决定（子代理文件中有 4 条用量记录缺少 isSubAgent 字段）。
+# 两个数据流的规则相同。
+
+[[stream]]
+id = "sessions"
+globs = ["projects/*/*.jsonl"]
+format = "jsonl"
+
+# 模型记录（type = model-usage）没有 sessionId，取同文件内此前记录的会话。
+[[stream.rule]]
+when = [{ path = "/sessionId", exists = true }]
+set = { session = { path = "/sessionId" } }
+
+# 去掉 custom-local: 前缀后再计价。
+[[stream.rule]]
+when = [{ path = "/providerData/rawUsage/prompt_tokens", exists = true }]
+on_duplicate = "ignore"
+
+[stream.rule.emit]
+timestamp = { path = "/timestamp", time = "unix_ms" }
+model = { regex = { path = "/providerData/model" }, pattern = "^(?:custom-local:)?(.+)$", group = 1 }
+dedup = [{ ctx = "session" }, { path = "/id" }]
+input = { sub = [
+  { path = "/providerData/rawUsage/prompt_tokens" },
+  { sum = [
+    { max = [
+      { path = "/providerData/rawUsage/prompt_cache_hit_tokens" },
+      { path = "/providerData/rawUsage/cache_read_input_tokens" },
+      { path = "/providerData/rawUsage/cached_tokens" },
+      { path = "/providerData/rawUsage/prompt_tokens_details/cached_tokens" },
+    ], default = 0 },
+    { first = [
+      { path = "/providerData/rawUsage/prompt_cache_write_tokens" },
+      { path = "/providerData/rawUsage/cache_creation_input_tokens" },
+    ], default = 0 },
+  ] },
+] }
+output = { path = "/providerData/rawUsage/completion_tokens" }
+cache_read = { max = [
+  { path = "/providerData/rawUsage/prompt_cache_hit_tokens" },
+  { path = "/providerData/rawUsage/cache_read_input_tokens" },
+  { path = "/providerData/rawUsage/cached_tokens" },
+  { path = "/providerData/rawUsage/prompt_tokens_details/cached_tokens" },
+], default = 0 }
+cache_write_5m = { first = [
+  { path = "/providerData/rawUsage/prompt_cache_write_tokens" },
+  { path = "/providerData/rawUsage/cache_creation_input_tokens" },
+], default = 0 }
+reasoning = { first = [
+  { path = "/providerData/rawUsage/completion_thinking_tokens" },
+  { path = "/providerData/rawUsage/completion_tokens_details/reasoning_tokens" },
+], default = 0 }
+session = { ctx = "session" }
+cwd = { path = "/cwd" }
+subagent = { const = false }
+
+[[stream]]
+id = "subagents"
+globs = ["projects/*/*/subagents/*.jsonl"]
+format = "jsonl"
+
+[[stream.rule]]
+when = [{ path = "/sessionId", exists = true }]
+set = { session = { path = "/sessionId" } }
+
+[[stream.rule]]
+when = [{ path = "/providerData/rawUsage/prompt_tokens", exists = true }]
+on_duplicate = "ignore"
+
+[stream.rule.emit]
+timestamp = { path = "/timestamp", time = "unix_ms" }
+model = { regex = { path = "/providerData/model" }, pattern = "^(?:custom-local:)?(.+)$", group = 1 }
+dedup = [{ ctx = "session" }, { path = "/id" }]
+input = { sub = [
+  { path = "/providerData/rawUsage/prompt_tokens" },
+  { sum = [
+    { max = [
+      { path = "/providerData/rawUsage/prompt_cache_hit_tokens" },
+      { path = "/providerData/rawUsage/cache_read_input_tokens" },
+      { path = "/providerData/rawUsage/cached_tokens" },
+      { path = "/providerData/rawUsage/prompt_tokens_details/cached_tokens" },
+    ], default = 0 },
+    { first = [
+      { path = "/providerData/rawUsage/prompt_cache_write_tokens" },
+      { path = "/providerData/rawUsage/cache_creation_input_tokens" },
+    ], default = 0 },
+  ] },
+] }
+output = { path = "/providerData/rawUsage/completion_tokens" }
+cache_read = { max = [
+  { path = "/providerData/rawUsage/prompt_cache_hit_tokens" },
+  { path = "/providerData/rawUsage/cache_read_input_tokens" },
+  { path = "/providerData/rawUsage/cached_tokens" },
+  { path = "/providerData/rawUsage/prompt_tokens_details/cached_tokens" },
+], default = 0 }
+cache_write_5m = { first = [
+  { path = "/providerData/rawUsage/prompt_cache_write_tokens" },
+  { path = "/providerData/rawUsage/cache_creation_input_tokens" },
+], default = 0 }
+reasoning = { first = [
+  { path = "/providerData/rawUsage/completion_thinking_tokens" },
+  { path = "/providerData/rawUsage/completion_tokens_details/reasoning_tokens" },
+], default = 0 }
+session = { ctx = "session" }
+cwd = { path = "/cwd" }
+subagent = { const = true }

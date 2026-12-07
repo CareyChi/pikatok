@@ -1,4 +1,7 @@
-//! U06 账本视图模块级测试与离屏渲染截图（dev-ui.md U06；ui.md §4.3、§6）。
+//! U06 账本视图模块级测试与离屏渲染截图（dev-ui.md U06；ui.md §4.3、§6），
+//! 以及 U13 的“按配置倍率”列（pricing.md §7）。
+//!
+//! 环境变量 `PIKATOK_SHOT_DIR`：把各状态的浅色、深色画面写入该目录。
 
 use std::{
     collections::VecDeque,
@@ -31,7 +34,8 @@ use app::{
 use crossbeam_channel::unbounded;
 use jiff::{Timestamp, civil::date, tz::TimeZone};
 use model::{
-    Currency, DuplicatePolicy, FileState, Granularity, Money, ServiceTier, TokenCounts, UsageRecord,
+    Currency, DuplicatePolicy, FileState, Granularity, Money, Profile, ServiceTier, SwitchLogEntry,
+    TokenCounts, UsageRecord, WriteRequest,
 };
 use slint::{
     ComponentHandle, EventLoopError, LogicalSize, Model, ModelRc, VecModel,
@@ -40,6 +44,7 @@ use slint::{
         software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
     },
 };
+use switch::Target;
 
 struct TempDir(PathBuf);
 
@@ -296,7 +301,7 @@ cache_write_1h = "12.00"
     fs::write(data_dir.join(pricing::OVERRIDES_FILE), toml).unwrap();
 }
 
-fn seed_ledger_db(db_path: &Path, data_dir: &Path) {
+fn seed_ledger_db(db_path: &Path, data_dir: &Path, plugin_id: &str) {
     let mut conn = store::open(db_path).unwrap();
     let tz = TimeZone::system();
     store::rebuild_rollup(&mut conn, None, &tz).unwrap();
@@ -315,7 +320,7 @@ fn seed_ledger_db(db_path: &Path, data_dir: &Path) {
         .timestamp();
 
     let file = FileState {
-        plugin_id: "example-alpha".into(),
+        plugin_id: plugin_id.into(),
         stream_id: "main".into(),
         path: data_dir.join("alpha.jsonl"),
         file_key: "alpha-1".into(),
@@ -334,7 +339,7 @@ fn seed_ledger_db(db_path: &Path, data_dir: &Path) {
         // 1. 高档位（T2 >200K）+ 自报费用对照
         (
             UsageRecord {
-                plugin_id: "example-alpha".into(),
+                plugin_id: plugin_id.into(),
                 stream_id: "main".into(),
                 dedup: [1; 32],
                 dedup_parts: Vec::new(),
@@ -364,7 +369,7 @@ fn seed_ledger_db(db_path: &Path, data_dir: &Path) {
         // 2. 未计价模型（UnpricedModel）
         (
             UsageRecord {
-                plugin_id: "example-alpha".into(),
+                plugin_id: plugin_id.into(),
                 stream_id: "main".into(),
                 dedup: [2; 32],
                 dedup_parts: Vec::new(),
@@ -391,7 +396,7 @@ fn seed_ledger_db(db_path: &Path, data_dir: &Path) {
         // 3. 长模型名 + 同名不同上级目录项目 + 大数值
         (
             UsageRecord {
-                plugin_id: "example-alpha".into(),
+                plugin_id: plugin_id.into(),
                 stream_id: "main".into(),
                 dedup: [3; 32],
                 dedup_parts: Vec::new(),
@@ -418,7 +423,7 @@ fn seed_ledger_db(db_path: &Path, data_dir: &Path) {
         // 4. 第 1 档正常请求 + 超长项目名
         (
             UsageRecord {
-                plugin_id: "example-alpha".into(),
+                plugin_id: plugin_id.into(),
                 stream_id: "main".into(),
                 dedup: [4; 32],
                 dedup_parts: Vec::new(),
@@ -451,7 +456,7 @@ fn seed_ledger_db(db_path: &Path, data_dir: &Path) {
         dedup[1..5].copy_from_slice(&i.to_be_bytes());
         records.push((
             UsageRecord {
-                plugin_id: "example-alpha".into(),
+                plugin_id: plugin_id.into(),
                 stream_id: "main".into(),
                 dedup,
                 dedup_parts: Vec::new(),
@@ -493,7 +498,7 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
     let dir = TempDir::new("u06-ledger");
     let db_path = dir.path().join("pikatok.db");
     write_test_price_override(dir.path());
-    seed_ledger_db(&db_path, dir.path());
+    seed_ledger_db(&db_path, dir.path(), "example-alpha");
 
     let window = MainWindow::new().unwrap();
     let bars: Vec<RulerBar> = (0..90)
@@ -567,17 +572,12 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
     let third = data.get_requests().row_data(2).unwrap();
     assert_eq!(third.project_text.as_str(), "team-b/service-core");
 
-    // 截屏：按请求（浅色 & 深色）
-    let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join(".claude/agent-runs/u06-ledger-view");
-    window.global::<Theme>().set_mode(ThemeMode::Light);
-    render_png(&sw_win, &out_dir.join("ledger-requests-light.png"));
-    window.global::<Theme>().set_mode(ThemeMode::Dark);
-    render_png(&sw_win, &out_dir.join("ledger-requests-dark.png"));
+    // 没有任何配置时该列常驻，显示占位
+    assert_eq!(first.multiplied_text.as_str(), "—");
+
+    // 截屏：按请求
+    let shots = std::env::var_os("PIKATOK_SHOT_DIR").map(PathBuf::from);
+    shoot(&window, &sw_win, shots.as_deref(), "ledger-requests");
 
     // 2. 验证增量分页加载（200 -> 214）
     data.invoke_load_more_requested();
@@ -602,11 +602,8 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
     assert_eq!(detail.tier_line.as_str(), "238,412 > 200,000 → 第 2 档");
     assert_eq!(data.get_formula_lines().row_count(), 4);
 
-    // 截屏：已计价详情抽屉（浅色 & 深色）
-    window.global::<Theme>().set_mode(ThemeMode::Light);
-    render_png(&sw_win, &out_dir.join("ledger-drawer-priced-light.png"));
-    window.global::<Theme>().set_mode(ThemeMode::Dark);
-    render_png(&sw_win, &out_dir.join("ledger-drawer-priced-dark.png"));
+    // 截屏：已计价详情抽屉
+    shoot(&window, &sw_win, shots.as_deref(), "ledger-drawer-priced");
 
     // 4. 键盘操作：下移选中到未计价行
     data.invoke_step_selected_row(1);
@@ -615,11 +612,8 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
     assert_eq!(unpriced_detail.status_phrase.as_str(), "未定价");
     assert!(unpriced_detail.can_add_price);
 
-    // 截屏：未计价详情抽屉（浅色 & 深色）
-    window.global::<Theme>().set_mode(ThemeMode::Light);
-    render_png(&sw_win, &out_dir.join("ledger-drawer-unpriced-light.png"));
-    window.global::<Theme>().set_mode(ThemeMode::Dark);
-    render_png(&sw_win, &out_dir.join("ledger-drawer-unpriced-dark.png"));
+    // 截屏：未计价详情抽屉
+    shoot(&window, &sw_win, shots.as_deref(), "ledger-drawer-unpriced");
 
     // 5. Ctrl+F 聚焦筛选与 Esc 关闭抽屉
     let before_seq = data.get_focus_filter_seq();
@@ -652,11 +646,8 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
     let child_row = data.get_sessions().row_data(1).unwrap();
     assert_eq!(child_row.row_kind, 1);
 
-    // 截屏：按会话（含展开子请求，浅色 & 深色）
-    window.global::<Theme>().set_mode(ThemeMode::Light);
-    render_png(&sw_win, &out_dir.join("ledger-sessions-light.png"));
-    window.global::<Theme>().set_mode(ThemeMode::Dark);
-    render_png(&sw_win, &out_dir.join("ledger-sessions-dark.png"));
+    // 截屏：按会话（含展开子请求）
+    shoot(&window, &sw_win, shots.as_deref(), "ledger-sessions");
 
     // 7. 从别处跳转带入筛选：仅高档位
     views.navigate(Navigation::Ledger(NavLedgerFilter::HighTier));
@@ -697,8 +688,216 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
     bridge.join().unwrap();
     drop(window);
 
-    // 9. 验证数据库不可用时显示固定错误短语“读取失败”
+    // 9. “按配置倍率”列与切换记录、配置变化后的刷新
+    verify_multiplied_column(&sw_win, shots.as_deref());
+
+    // 10. 验证数据库不可用时显示固定错误短语“读取失败”
     verify_error_state_when_database_missing();
+}
+
+fn shoot(window: &MainWindow, sw: &Rc<MinimalSoftwareWindow>, dir: Option<&Path>, name: &str) {
+    let Some(dir) = dir else {
+        return;
+    };
+    for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+        window.global::<Theme>().set_mode(mode);
+        render_png(sw, &dir.join(format!("{name}-{suffix}.png")));
+    }
+}
+
+/// 在默认与最小窗口尺寸下各截一组，结束时恢复默认尺寸。
+fn shoot_both_sizes(
+    window: &MainWindow,
+    sw: &Rc<MinimalSoftwareWindow>,
+    dir: Option<&Path>,
+    name: &str,
+) {
+    shoot(window, sw, dir, &format!("{name}-960x640"));
+    sw.set_size(LogicalSize::new(760.0, 520.0));
+    shoot(window, sw, dir, &format!("{name}-760x520"));
+    sw.set_size(LogicalSize::new(960.0, 640.0));
+}
+
+/// 等到条件连续成立：一次写入可能引发多次重载，单次成立后模型仍可能被清空。
+fn pump_until_stable(mut predicate: impl FnMut() -> bool) {
+    let mut since = None;
+    pump_until(
+        || {
+            if !predicate() {
+                since = None;
+                return false;
+            }
+            since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(200)
+        },
+        Duration::from_secs(5),
+    );
+}
+
+fn verify_multiplied_column(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) {
+    let target = Target::ALL[0];
+    let dir = TempDir::new("u13-ledger-multiplied");
+    let db_path = dir.path().join("pikatok.db");
+    write_test_price_override(dir.path());
+    seed_ledger_db(&db_path, dir.path(), target.plugin_id());
+
+    let profiles_writer = store::spawn_writer(
+        store::open(&db_path).unwrap(),
+        pricing::make_pricer(Arc::new(pricing::builtin_price_table().unwrap())),
+        TimeZone::system(),
+    )
+    .unwrap();
+
+    let window = MainWindow::new().unwrap();
+    let bridge = Bridge::new(
+        (),
+        dir.path().join("settings.toml"),
+        None,
+        profiles_writer.signals.clone(),
+    )
+    .unwrap();
+    let (writer, writes) = unbounded();
+    let usage = spawn_usage(UsageConfig {
+        db_path: db_path.clone(),
+        builtin: Vec::new(),
+        user_plugin_dir: dir.path().join("plugins"),
+        env: plugin::Environment::current().unwrap(),
+        sender: writer.clone(),
+        passive: None,
+    })
+    .unwrap();
+    let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
+    let mut ruler = RangeRulerState::new(date(2026, 12, 7), &settings.get().money);
+    let views = MainViews::attach(
+        &window,
+        &bridge,
+        ViewEnv {
+            data_dir: dir.path().to_path_buf(),
+            db_path: db_path.clone(),
+            writer,
+            usage: usage.control.clone(),
+        },
+        Rc::clone(&settings),
+        &mut ruler,
+    );
+    window.show().unwrap();
+    views.window_shown();
+    window.invoke_switch_view(MainView::Ledger);
+
+    let data = window.global::<LedgerData>();
+    let multiplied = |index: usize| {
+        data.get_requests()
+            .row_data(index)
+            .map(|row| row.multiplied_text.to_string())
+    };
+    pump_until_stable(|| !data.get_loading() && data.get_requests().row_count() == 200);
+    assert_eq!(multiplied(0).as_deref(), Some("—"));
+
+    // 配置与切换记录经写线程落库，账本靠变更信号刷新
+    let mut profile = Profile {
+        id: 0,
+        target: target.as_str().into(),
+        name: "示例配置".into(),
+        base_url: None,
+        secret_ref: None,
+        models: Default::default(),
+        extra: Default::default(),
+        multiplier_ppm: 600_000,
+        sort: 0,
+    };
+    profiles_writer
+        .sender
+        .send(WriteRequest::ProfileSave(profile.clone()))
+        .unwrap();
+    let reader = store::open_read_only(&db_path).unwrap();
+    pump_until(
+        || !store::query_profiles(&reader).unwrap().is_empty(),
+        Duration::from_secs(5),
+    );
+    profile.id = store::query_profiles(&reader).unwrap()[0].id;
+
+    // 时间线：全部归属该配置，其间一段为外部修改（未知配置）
+    let base = date(2026, 12, 7)
+        .at(14, 30, 0, 0)
+        .to_zoned(TimeZone::system())
+        .unwrap()
+        .timestamp()
+        .as_second();
+    for (offset, profile_id) in [
+        (7_000, Some(profile.id)),
+        (3_700, None),
+        (1_000, Some(profile.id)),
+    ] {
+        profiles_writer
+            .sender
+            .send(WriteRequest::SwitchLog(SwitchLogEntry {
+                target: target.as_str().into(),
+                profile_id,
+                ts: Timestamp::from_second(base - offset).unwrap(),
+                hash_before: String::new(),
+                hash_after: String::new(),
+                written_keys: Vec::new(),
+            }))
+            .unwrap();
+    }
+    pump_until_stable(|| {
+        multiplied(0).as_deref() == Some("$0.15") && multiplied(3).as_deref() == Some("—")
+    });
+    let rows = data.get_requests();
+    let row = |index| rows.row_data(index).unwrap();
+    assert_eq!(row(0).cost_text.as_str(), "$0.24");
+    // 未计价：不显示原价或 0
+    assert_eq!(row(1).cost_text.as_str(), "未定价");
+    assert_eq!(row(1).multiplied_text.as_str(), "—");
+    assert_eq!(row(2).multiplied_text.as_str(), "$88.83");
+    // 外部修改期间：只有官方等价
+    assert_eq!(row(3).multiplied_text.as_str(), "—");
+    assert_ne!(row(3).cost_text.as_str(), "—");
+    assert_eq!(row(4).multiplied_text.as_str(), "$0.0072");
+    shoot_both_sizes(&window, sw_win, shots, "multiplied-requests");
+
+    data.invoke_load_more_requested();
+    pump_until_stable(|| !data.get_loading_more() && data.get_requests().row_count() == 214);
+    assert_eq!(multiplied(213).as_deref(), Some("$0.0076"));
+
+    data.invoke_group_mode_changed(LedgerGroupMode::Sessions);
+    pump_until_stable(|| !data.get_loading() && data.get_sessions().row_count() > 0);
+    let session = |index| data.get_sessions().row_data(index).unwrap();
+    // 会话只合计有倍率金额的请求
+    assert_eq!(session(0).cost_text.as_str(), "$0.24 · 1 未计价");
+    assert_eq!(session(0).multiplied_text.as_str(), "$0.15");
+    assert_eq!(session(1).multiplied_text.as_str(), "$88.83");
+    assert_eq!(session(2).multiplied_text.as_str(), "—");
+    assert_ne!(session(2).cost_text.as_str(), "—");
+
+    data.invoke_session_toggled(session(0).session_key);
+    pump_until_stable(|| {
+        data.get_sessions()
+            .row_data(2)
+            .is_some_and(|row| row.row_kind == 1)
+    });
+    assert_eq!(session(1).multiplied_text.as_str(), "$0.15");
+    assert_eq!(session(2).multiplied_text.as_str(), "—");
+    shoot_both_sizes(&window, sw_win, shots, "multiplied-sessions");
+
+    // 修改倍率后历史金额随之重算
+    profile.multiplier_ppm = 2_000_000;
+    profiles_writer
+        .sender
+        .send(WriteRequest::ProfileSave(profile))
+        .unwrap();
+    pump_until_stable(|| {
+        data.get_sessions()
+            .row_data(0)
+            .is_some_and(|row| row.multiplied_text.as_str() == "$0.49")
+    });
+
+    views.window_hidden();
+    drop(views);
+    drop(settings);
+    usage.stop().unwrap();
+    drop((reader, writes));
+    profiles_writer.join().unwrap();
+    bridge.join().unwrap();
 }
 
 fn verify_error_state_when_database_missing() {

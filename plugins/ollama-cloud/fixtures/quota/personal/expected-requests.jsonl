@@ -1,0 +1,1 @@
+{"method":"GET","url":"https://ollama.com/api/balance","headers":{"Authorization":"Bearer <secret:api_key>"}}

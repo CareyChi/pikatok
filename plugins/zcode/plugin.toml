@@ -1,0 +1,53 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "zcode"
+name = "ZCode"
+version = "1.0.0"
+kind = "agent"
+homepage = "https://github.com/zai-org/ZCode"
+notes = "适配 ZCode 的 model_usage 表（核实 2026-12-08，官方仓库）：按完成时间作游标；运行中的行不计，完成后被读到；工作目录来自 session 表"
+
+# 数据库是单个文件：环境变量指定的文件独占；否则用默认路径。
+[[root]]
+env = "ZCODE_SESSION_DB_PATH"
+file = true
+exclusive = true
+
+[[root]]
+path = "{home}/.zcode/cli/db/db.sqlite"
+file = true
+
+# "." 匹配文件根目录本身；用户手动添加的目录根目录选 db.sqlite 所在目录。
+# 表没有更新时间列：运行中的行没有完成时间，完成后才有，游标取完成时间，保证早开始、晚完成的行能被读到。
+# 同一完成时间的行会再次读到，由去重合并。
+[[stream]]
+id = "model-usage"
+globs = [".", "db.sqlite"]
+format = "sqlite"
+query = """
+SELECT m.id AS id, m.session_id AS session_id, m.provider_id AS provider_id, m.model_id AS model_id,
+       m.completed_at AS completed_at, m.input_tokens AS input_tokens, m.output_tokens AS output_tokens,
+       m.reasoning_tokens AS reasoning_tokens, m.cache_creation_input_tokens AS cache_creation_input_tokens,
+       m.cache_read_input_tokens AS cache_read_input_tokens, s.directory AS directory
+FROM model_usage AS m
+LEFT JOIN session AS s ON s.id = m.session_id
+WHERE m.status <> 'running' AND m.completed_at >= :cursor
+ORDER BY m.completed_at ASC, m.id ASC
+"""
+cursor = "completed_at"
+
+# 输入含缓存读与缓存写，扣除后为纯输入；输出与推理字段直接映射。
+[[stream.rule]]
+on_duplicate = "replace"
+emit.timestamp = { path = "/completed_at", time = "unix_ms" }
+emit.model = { path = "/model_id" }
+emit.provider = { path = "/provider_id" }
+emit.dedup = [{ path = "/id" }]
+emit.input = { sub = [{ path = "/input_tokens" }, { sum = [{ path = "/cache_read_input_tokens", default = 0 }, { path = "/cache_creation_input_tokens", default = 0 }] }] }
+emit.output = { path = "/output_tokens" }
+emit.reasoning = { path = "/reasoning_tokens", default = 0 }
+emit.cache_read = { path = "/cache_read_input_tokens", default = 0 }
+emit.cache_write_5m = { path = "/cache_creation_input_tokens", default = 0 }
+emit.session = { path = "/session_id" }
+emit.cwd = { path = "/directory" }

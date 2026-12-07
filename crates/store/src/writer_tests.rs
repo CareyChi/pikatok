@@ -447,7 +447,7 @@ fn unnamed_zone_fails_at_spawn() {
 }
 
 #[test]
-fn unsupported_request_stops_writer_without_a_success_signal() {
+fn failed_request_stops_writer_without_a_success_signal() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(MIGRATIONS[0]).unwrap();
     let writer = spawn_writer(db, fixed_price(1), TimeZone::UTC).unwrap();
@@ -460,10 +460,8 @@ fn unsupported_request_stops_writer_without_a_success_signal() {
         writer.signals.recv_timeout(WAIT),
         Err(RecvTimeoutError::Disconnected)
     );
-    assert!(matches!(
-        writer.join(),
-        Err(StoreError::Unsupported("ProfileDelete"))
-    ));
+    // 只执行了第一个迁移，配置表不存在。
+    assert!(matches!(writer.join(), Err(StoreError::Sqlite(_))));
 }
 
 fn account() -> Account {

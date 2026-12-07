@@ -1,0 +1,16 @@
+{
+  "model_remains": [
+    {
+      "model_name": "sample-model-a",
+      "current_interval_remaining_percent": 80,
+      "current_weekly_remaining_percent": 60,
+      "status": 1
+    },
+    {
+      "model_name": "sample-model-b",
+      "current_interval_remaining_percent": 100,
+      "current_weekly_remaining_percent": 0,
+      "status": 1
+    }
+  ]
+}

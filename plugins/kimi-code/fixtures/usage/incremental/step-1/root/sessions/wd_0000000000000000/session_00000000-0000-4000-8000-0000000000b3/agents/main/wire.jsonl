@@ -1,0 +1,3 @@
+{"type":"profile.bind","agentId":"main","time":1767398399000,"profileName":"placeholder","modelAlias":"example-provider/example-pro","environmentDisclosure":{"cwd":"/synthetic/project-kimi"}}
+{"kind":"loop","type":"llm.request","agentId":"main","time":1767398399500,"model":"example-pro","provider":"openai","modelAlias":"example-provider/example-pro","messageCount":3,"thinkingEffort":"high","turnStep":1}
+{"type":"usage.record","agentId":"main","time":1767398400000,"model":"example-provider/example-pro","usage":{"inputOther":700,"output":60,"inputCacheRead":300,"inputCacheCreation":0},"usageScope":"turn"}

@@ -1,0 +1,21 @@
+{
+  "requests": [
+    {
+      "id": "req-9001",
+      "type": "craft",
+      "state": "complete",
+      "startedAt": 1796119200000,
+      "messages": ["msg-9001"],
+      "usage": {
+        "inputTokens": 9999,
+        "outputTokens": 999,
+        "totalTokens": 10998,
+        "lastTokens": 9999,
+        "cacheTokens": 0,
+        "cachedWriteTokens": 0,
+        "cachedMissTokens": 9999,
+        "credit": 9
+      }
+    }
+  ]
+}

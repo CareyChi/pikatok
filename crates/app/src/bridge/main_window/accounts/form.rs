@@ -81,7 +81,7 @@ impl Field {
     }
 }
 
-fn is_web_url(value: &str) -> bool {
+pub fn is_web_url(value: &str) -> bool {
     value.split_once("://").is_some_and(|(scheme, rest)| {
         (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
             && !rest.is_empty()

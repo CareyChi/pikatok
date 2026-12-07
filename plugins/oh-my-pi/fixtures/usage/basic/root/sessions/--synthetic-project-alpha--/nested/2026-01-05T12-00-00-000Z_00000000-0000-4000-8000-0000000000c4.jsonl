@@ -1,0 +1,2 @@
+{"type":"session","id":"00000000-0000-4000-8000-0000000000c4","timestamp":"2026-01-05T12:00:00.000Z","cwd":"/synthetic/project-alpha"}
+{"type":"model_usage","id":"o0000041","parentId":null,"timestamp":"2026-01-05T12:00:05.000Z","purpose":"title","provider":"example-provider","model":"example-model-a","usage":{"input":100,"output":10,"cacheRead":0,"cacheWrite":0,"totalTokens":110,"cost":{"total":0}}}

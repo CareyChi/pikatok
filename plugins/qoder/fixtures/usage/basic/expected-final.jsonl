@@ -1,0 +1,6 @@
+{"timestamp":"2026-12-01T10:00:02.000Z","model":"dfmodel","dedup":["msg_a1"],"session":"00000000-0000-4000-8000-000000000001","cwd":"/synthetic/project-alpha","subagent":false,"input":4000,"output":420,"cache_read":8000}
+{"timestamp":"2026-12-01T10:00:20.000Z","model":"qmodel_latest","dedup":["msg_s1"],"session":"00000000-0000-4000-8000-000000000001","cwd":"/synthetic/project-alpha","subagent":true,"input":1000,"output":90,"cache_read":6000}
+{"timestamp":"2026-12-01T10:01:00.000Z","model":"mmodel_latest","dedup":["msg_a3"],"session":"00000000-0000-4000-8000-000000000001","subagent":false,"input":500,"output":80,"cache_read":4500}
+{"timestamp":"2026-12-01T10:02:05.000Z","model":"dfmodel","dedup":["msg_a5"],"session":"00000000-0000-4000-8000-000000000001","cwd":"/synthetic/project-alpha","subagent":false,"input":18000,"output":1000,"cache_read":10000,"cache_write_5m":1500,"cache_write_1h":500}
+{"timestamp":"2026-12-01T10:02:50.000Z","model":"qfmodel","dedup":["msg_a6"],"session":"00000000-0000-4000-8000-000000000001","cwd":"/synthetic/project-alpha","subagent":false,"input":22600,"output":47}
+{"timestamp":"2026-12-01T10:05:00.000Z","model":"lmodel","dedup":["msg_b1"],"session":"00000000-0000-4000-8000-000000000002","cwd":"/synthetic/project-alpha","subagent":false,"input":3000,"output":500}

@@ -8,6 +8,7 @@ use std::{
     collections::BTreeSet,
     env,
     error::Error,
+    ffi::OsStr,
     io,
     path::Path,
     process::{Child, Command},
@@ -19,14 +20,15 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use jiff::{Zoned, civil::Date};
 use model::{Account, WriteRequest};
 use plugin::{BuiltinPlugin, HostInfo, InputType, LoadedPlugin, PluginStatus, load_plugins};
+use quota::UreqClient;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use store::{ChangeSignal, DateRange};
 
 use super::{
     parse_rate_nano,
     ui::{
-        AboutData, AlertsData, AppearanceData, CurrencyData, MainWindow, StartupData, StorageData,
-        StoragePurgeState, Theme, ThemeMode,
+        AboutData, AboutUpdateFailure, AboutUpdateState, AlertsData, AppearanceData, CurrencyData,
+        MainWindow, StartupData, StorageData, StoragePurgeState, Theme, ThemeMode,
     },
     views::{ViewContext, ViewModule},
 };
@@ -35,6 +37,7 @@ use crate::{
     bridge::SettingsResult,
     platform,
     settings::{self, Currency, Settings},
+    update_check::{self, CheckFailure, UpdateCheck},
     usage::read_plugin_rows,
 };
 
@@ -68,6 +71,7 @@ enum Reply {
     Purged(bool),
     /// 设置文件写盘结果，`true` 为写入失败。
     SettingsSaved(bool),
+    UpdateChecked(UpdateCheck),
 }
 
 /// 读取线程；模块销毁时等它做完已提交的任务并退出，之后不再占用数据库。
@@ -92,8 +96,12 @@ pub struct GeneralSettings {
     context: ViewContext,
     worker: Worker,
     replies: Receiver<Reply>,
-    /// 打开文件夹启动的进程，下次打开时回收已退出的。
+    /// 版本检查线程回传结果用。
+    reply_sender: Sender<Reply>,
+    /// 打开文件夹或链接启动的进程，下次打开时回收已退出的。
     openers: Vec<Child>,
+    /// 最近一次检查到的新版本的 Release 页面。
+    download_page: Option<String>,
     /// 设置文件当前无法解析或读取，此时写入不会落盘。
     file_broken: bool,
     /// 待确认或进行中的清理截止日期。
@@ -111,11 +119,10 @@ impl GeneralSettings {
     ) -> Rc<RefCell<Self>> {
         let (reply_sender, replies) = unbounded();
         spawn_save_results(results, context.window.clone(), reply_sender.clone());
-        let worker = spawn_worker(&context, reply_sender);
+        let worker = spawn_worker(&context, reply_sender.clone());
 
-        window
-            .global::<AboutData>()
-            .set_version(env!("CARGO_PKG_VERSION").into());
+        let about = window.global::<AboutData>();
+        about.set_version(env!("CARGO_PKG_VERSION").into());
         let storage = window.global::<StorageData>();
         let data_dir = &context.env.data_dir;
         storage.set_data_dir(data_dir.display().to_string().into());
@@ -133,7 +140,9 @@ impl GeneralSettings {
             context,
             worker,
             replies,
+            reply_sender,
             openers: Vec::new(),
+            download_page: None,
             file_broken: false,
             purge_before: None,
             file_save_failed: false,
@@ -167,6 +176,11 @@ impl GeneralSettings {
                     module.set_autostart(window, enable);
                 });
             });
+
+        let this = weak.clone();
+        about.on_check_requested(move || with(&this, Self::check_update));
+        let this = weak.clone();
+        about.on_download_page_requested(move || with(&this, Self::open_download_page));
 
         let this = weak.clone();
         storage.on_open_folder_requested(move || with(&this, Self::open_data_dir));
@@ -229,16 +243,87 @@ impl GeneralSettings {
     }
 
     fn open_data_dir(&mut self, window: &MainWindow) {
-        self.openers
-            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
-        let opened = open_folder(&self.context.env.data_dir);
+        let data_dir = self.context.env.data_dir.clone();
+        let opened = self.open(data_dir.as_os_str());
         window
             .global::<StorageData>()
             .set_open_failed(opened.is_err());
-        match opened {
-            Ok(child) => self.openers.push(child),
-            Err(error) => eprintln!("打开数据目录失败：{error}"),
+        if let Err(error) = opened {
+            eprintln!("打开数据目录失败：{error}");
         }
+    }
+
+    fn open(&mut self, target: &OsStr) -> io::Result<()> {
+        self.openers
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        self.openers.push(open_with_system(target)?);
+        Ok(())
+    }
+
+    /// 每次点击起一个线程：请求最长等到超时，不占用读取线程，退出时也不等它。
+    fn check_update(&mut self, window: &MainWindow) {
+        let data = window.global::<AboutData>();
+        if data.get_update_state() == AboutUpdateState::Checking {
+            return;
+        }
+        data.set_update_state(AboutUpdateState::Checking);
+        data.set_open_failed(false);
+        let replies = self.reply_sender.clone();
+        let window = self.context.window.clone();
+        thread::Builder::new()
+            .name("pikatok-update-check".into())
+            .spawn(move || {
+                let result = update_check::check_latest(&UreqClient, env!("CARGO_PKG_VERSION"));
+                if replies.send(Reply::UpdateChecked(result)).is_err() {
+                    return;
+                }
+                let delivered = window.upgrade_in_event_loop(|window| {
+                    window.global::<CurrencyData>().invoke_deliver();
+                });
+                if let Err(error) = delivered {
+                    eprintln!("回传版本检查结果失败：{error}");
+                }
+            })
+            .expect("启动版本检查线程失败");
+    }
+
+    fn open_download_page(&mut self, window: &MainWindow) {
+        let Some(page) = self.download_page.clone() else {
+            return;
+        };
+        let opened = self.open(OsStr::new(&page));
+        window
+            .global::<AboutData>()
+            .set_open_failed(opened.is_err());
+        if let Err(error) = opened {
+            eprintln!("打开下载页失败：{error}");
+        }
+    }
+
+    fn show_update(&mut self, window: &MainWindow, result: UpdateCheck) {
+        let data = window.global::<AboutData>();
+        self.download_page = None;
+        let state = match result {
+            UpdateCheck::Latest => AboutUpdateState::Latest,
+            UpdateCheck::Available(page) => {
+                self.download_page = Some(page);
+                AboutUpdateState::Available
+            }
+            UpdateCheck::NoRelease => AboutUpdateState::NoRelease,
+            UpdateCheck::Failed(failure) => {
+                eprintln!("检查更新失败：{failure:?}");
+                data.set_update_failure(match failure {
+                    CheckFailure::Network => AboutUpdateFailure::Network,
+                    CheckFailure::Status(status) => {
+                        data.set_update_status(status.into());
+                        AboutUpdateFailure::Status
+                    }
+                    CheckFailure::Response => AboutUpdateFailure::Response,
+                });
+                AboutUpdateState::Failed
+            }
+        };
+        data.set_update_state(state);
     }
 
     fn request_purge(&mut self, window: &MainWindow) {
@@ -336,6 +421,7 @@ impl GeneralSettings {
                 self.file_save_failed = failed;
                 show_file_save(window, failed);
             }
+            Reply::UpdateChecked(result) => self.show_update(window, result),
         }
     }
 }
@@ -590,10 +676,10 @@ fn load_hosts(data_dir: &Path, db_path: &Path) -> Result<Vec<String>, Box<dyn Er
     Ok(outbound_hosts(&accounts, &plugins))
 }
 
-/// 已启用账户的额度查询可能访问的主机（architecture.md §6.2）：
-/// 插件声明的主机与账户填写的 `url` 输入的主机。
+/// 程序可能访问的主机（architecture.md §6.2）：手动版本检查的主机，
+/// 以及已启用账户额度查询的插件声明主机与账户填写的 `url` 输入的主机。
 fn outbound_hosts(accounts: &[Account], plugins: &[LoadedPlugin]) -> Vec<String> {
-    let mut hosts = BTreeSet::new();
+    let mut hosts = BTreeSet::from([update_check::API_HOST.to_owned()]);
     for account in accounts.iter().filter(|account| account.enabled) {
         let Some(manifest) = plugins
             .iter()
@@ -639,13 +725,14 @@ fn is_portable(data_dir: &Path, exe: &Path) -> bool {
     exe.parent().is_some_and(|dir| data_dir == dir.join("data"))
 }
 
-fn open_folder(path: &Path) -> io::Result<Child> {
+/// 用系统默认程序打开目录或链接。
+fn open_with_system(target: &OsStr) -> io::Result<Child> {
     let program = if cfg!(target_os = "windows") {
         "explorer"
     } else {
         "xdg-open"
     };
-    Command::new(program).arg(path).spawn()
+    Command::new(program).arg(target).spawn()
 }
 
 #[cfg(test)]
@@ -722,11 +809,12 @@ used_percent = { response = "usage", path = "/used" }
             outbound_hosts(&accounts, &plugins),
             [
                 "api.example.com",
+                "api.github.com",
                 "lan.example.com",
                 "relay.example.com:8443"
             ]
         );
-        assert!(outbound_hosts(&accounts[2..], &plugins).is_empty());
+        assert_eq!(outbound_hosts(&accounts[2..], &plugins), ["api.github.com"]);
     }
 
     #[test]

@@ -1,0 +1,7 @@
+{
+  "windows": [
+    { "id": "sample-model-c/interval", "label": "sample-model-c 当前周期", "used_ppm": 500000, "unit": "percent" }
+  ],
+  "balances": [],
+  "fetched_at": "2026-12-08T00:00:00Z"
+}

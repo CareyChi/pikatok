@@ -1,0 +1,1 @@
+{"method":"GET","url":"https://api.novita.ai/openapi/v1/billing/balance/detail","headers":{"Authorization":"Bearer <secret:api_key>"}}

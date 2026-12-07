@@ -5,6 +5,7 @@ mod calc;
 mod matching;
 mod overrides;
 mod pricer;
+mod update;
 pub use builtin::builtin_price_table;
 pub use calc::{CalcError, CalculatedPrice, calculate};
 pub use matching::PriceMatcher;
@@ -13,6 +14,10 @@ pub use overrides::{
     plan_reprice, save_overrides, table_digests,
 };
 pub use pricer::{explain, make_pricer, price};
+pub use update::{
+    BuiltinLayer, ModelChange, PendingUpdate, UPDATE_FILE, UPDATE_MAX_BYTES, load_builtin_layer,
+    save_update,
+};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -90,6 +95,10 @@ pub enum PriceError {
         prompt_max: Option<u64>,
         location: Location,
     },
+    #[error("价格表更新内容 {size} 字节超过上限 {limit} 字节")]
+    UpdateTooLarge { size: usize, limit: usize },
+    #[error("价格表更新内容不是 UTF-8：{source}")]
+    NotUtf8 { source: std::str::Utf8Error },
     #[error("价格表序列化失败：{source}")]
     Serialize { source: toml::ser::Error },
     #[error("内置价格表 {file} 加载失败：{source}")]

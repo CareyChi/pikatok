@@ -1,0 +1,36 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "minimax-coding"
+name = "MiniMax 编程套餐"
+badge = "MM"
+version = "1.0.0"
+kind = "service"
+notes = "M Plan 额度接口（2026-12-07 核实：官方说明与 MiniMax-AI/cli 实现）；剩余百分比换算为已用百分比，status 未映射"
+
+[[input]]
+id = "api_key"
+label = "M Plan 密钥"
+type = "secret"
+
+[quota]
+hosts = ["www.minimax.io"]
+account = "manual"
+
+[[quota.request]]
+id = "remains"
+method = "GET"
+url = "https://www.minimax.io/v1/token_plan/remains"
+headers = { Authorization = "Bearer {{input.api_key}}" }
+
+[[quota.report.window]]
+each = { response = "remains", path = "/model_remains", where = [{ path = "/current_interval_remaining_percent", exists = true }] }
+id = { concat = [{ item = "/model_name" }, { const = "/interval" }] }
+label = { concat = [{ item = "/model_name" }, { const = " 当前周期" }] }
+used_percent = { sub = [{ const = 100 }, { item = "/current_interval_remaining_percent" }] }
+
+[[quota.report.window]]
+each = { response = "remains", path = "/model_remains", where = [{ path = "/current_weekly_remaining_percent", exists = true }] }
+id = { concat = [{ item = "/model_name" }, { const = "/weekly" }] }
+label = { concat = [{ item = "/model_name" }, { const = " 本周" }] }
+used_percent = { sub = [{ const = 100 }, { item = "/current_weekly_remaining_percent" }] }

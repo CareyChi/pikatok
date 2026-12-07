@@ -49,6 +49,7 @@ pub struct Manifest {
     #[serde(default)]
     pub stream: Vec<Stream>,
     pub quota: Option<Quota>,
+    pub language: Option<Language>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -70,6 +71,18 @@ pub struct PluginInfo {
 pub enum PluginKind {
     Agent,
     Service,
+    Language,
+}
+
+/// 语言插件的 `[language]` 段，见 plugin-spec.md §13。
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Language {
+    /// BCP 47 语言标签。
+    #[schemars(regex(pattern = r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$"))]
+    pub code: String,
+    /// 键为内置简体中文原文（含占位符），值为译文。
+    pub messages: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]

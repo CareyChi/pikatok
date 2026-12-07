@@ -1,0 +1,2 @@
+# 虚构样本库需要入库（根 .gitignore 忽略 *.sqlite，防止提交真实数据库）。
+!fixtures/usage/**/root/v2/sqlite/runtime-state.sqlite

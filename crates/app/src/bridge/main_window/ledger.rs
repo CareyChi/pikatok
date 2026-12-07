@@ -18,17 +18,17 @@ use jiff::{Timestamp, tz::TimeZone};
 use model::{Granularity, PricingStatus};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use store::{
-    ChangeSignal, DateRange, LedgerCursor, LedgerFilter as StoreLedgerFilter, LedgerPage,
-    LedgerRow, LedgerStatusFilter as StoreStatusFilter, SessionCursor, SessionPage, SessionSummary,
-    StoreError,
+    ChangeSignal, DateRange, LedgerCursor, LedgerFilter as StoreLedgerFilter, LedgerRow,
+    LedgerStatusFilter as StoreStatusFilter, MultipliedLedgerPage, MultipliedLedgerRow,
+    MultipliedSessionPage, MultipliedSessionSummary, SessionCursor, StoreError,
 };
 
 use self::{
     format::{
         build_formula, build_project_display_names, format_duration, format_reported_cost,
-        format_row_cost, format_session_cost, format_tier_badge, format_timestamp,
-        format_u64_commas, plugin_color_index, pricing_status_phrase, project_leaf_name,
-        service_tier_label, total_tokens_for_display,
+        format_row_cost, format_row_multiplied, format_session_cost, format_session_multiplied,
+        format_tier_badge, format_timestamp, format_u64_commas, plugin_color_index,
+        pricing_status_phrase, project_leaf_name, service_tier_label, total_tokens_for_display,
     },
     query::{
         EffectivePricing, FilterOptions, InitialLoadResult, InitialPageData, build_store_filter,
@@ -51,7 +51,7 @@ pub const LEDGER_ERROR_TEXT: &str = "读取失败";
 struct ExpandedSession {
     plugin_id: String,
     session: String,
-    rows: Vec<LedgerRow>,
+    rows: Vec<MultipliedLedgerRow>,
     next_cursor: Option<LedgerCursor>,
     loading: bool,
 }
@@ -63,17 +63,17 @@ enum BgResponse {
     },
     MoreRequests {
         generation: u64,
-        result: Result<LedgerPage, StoreError>,
+        result: Result<MultipliedLedgerPage, StoreError>,
     },
     MoreSessions {
         generation: u64,
-        result: Result<SessionPage, StoreError>,
+        result: Result<MultipliedSessionPage, StoreError>,
     },
     SessionChildren {
         generation: u64,
         session_key: String,
         append: bool,
-        result: Result<LedgerPage, StoreError>,
+        result: Result<MultipliedLedgerPage, StoreError>,
     },
 }
 
@@ -97,10 +97,10 @@ pub struct Ledger {
     project_names: BTreeMap<String, String>,
 
     // 已加载数据与分页游标
-    requests: Vec<LedgerRow>,
+    requests: Vec<MultipliedLedgerRow>,
     requests_by_id: HashMap<i64, LedgerRow>,
     next_request_cursor: Option<LedgerCursor>,
-    sessions: Vec<SessionSummary>,
+    sessions: Vec<MultipliedSessionSummary>,
     next_session_cursor: Option<SessionCursor>,
     expanded_sessions: HashMap<String, ExpandedSession>,
     selected_request_id: Option<i64>,
@@ -507,7 +507,7 @@ impl Ledger {
                 self.requests = page.rows;
                 self.requests_by_id.clear();
                 for row in &self.requests {
-                    self.requests_by_id.insert(row.id, row.clone());
+                    self.requests_by_id.insert(row.row.id, row.row.clone());
                 }
                 let items: Vec<LedgerRequestItem> = self
                     .requests
@@ -631,13 +631,13 @@ impl Ledger {
         }
     }
 
-    fn append_requests(&mut self, page: LedgerPage) {
+    fn append_requests(&mut self, page: MultipliedLedgerPage) {
         self.next_request_cursor = page.next_cursor;
         let now = Timestamp::now();
         for row in page.rows {
             let item = self.build_request_item(&row, now);
             self.request_model.push(item);
-            self.requests_by_id.insert(row.id, row.clone());
+            self.requests_by_id.insert(row.row.id, row.row.clone());
             self.requests.push(row);
         }
         if let Some(win) = self.context.window.upgrade() {
@@ -646,7 +646,7 @@ impl Ledger {
         }
     }
 
-    fn append_sessions(&mut self, page: SessionPage) {
+    fn append_sessions(&mut self, page: MultipliedSessionPage) {
         self.next_session_cursor = page.next_cursor;
         let now = Timestamp::now();
         let (display_currency, usd_cny_nano) = money_conversion(&self.context.settings.get().money);
@@ -672,7 +672,8 @@ impl Ledger {
         }
     }
 
-    fn build_request_item(&self, row: &LedgerRow, now: Timestamp) -> LedgerRequestItem {
+    fn build_request_item(&self, item: &MultipliedLedgerRow, now: Timestamp) -> LedgerRequestItem {
+        let row = &item.row;
         let (time_text, _) = format_timestamp(row.ts, now, &self.tz);
         let cache_write = row
             .tokens
@@ -692,17 +693,19 @@ impl Ledger {
             output_text: format_u64_commas(row.tokens.output).into(),
             tier_badge: tier_badge.into(),
             cost_text: cost_text.into(),
+            multiplied_text: format_row_multiplied(item.multiplied).into(),
             unpriced,
         }
     }
 
     fn build_session_item(
         &self,
-        session: &SessionSummary,
+        item: &MultipliedSessionSummary,
         now: Timestamp,
         display_currency: model::Currency,
         usd_cny_nano: i128,
     ) -> LedgerSessionItem {
+        let session = &item.summary;
         let key = make_session_key(&session.plugin_id, &session.session);
         let expanded = self.expanded_sessions.contains_key(&key);
         let (time_text, _) = format_timestamp(session.started_at, now, &self.tz);
@@ -711,6 +714,13 @@ impl Ledger {
         let (cost_text, unpriced) = format_session_cost(
             &session.totals,
             session.unpriced_requests,
+            display_currency,
+            usd_cny_nano,
+        );
+        let multiplied_text = format_session_multiplied(
+            item.multiplied,
+            item.without_multiplier,
+            session.totals.requests,
             display_currency,
             usd_cny_nano,
         );
@@ -726,6 +736,7 @@ impl Ledger {
             requests_text: format_u64_commas(session.totals.requests).into(),
             tokens_text: format_u64_commas(total_tokens).into(),
             cost_text: cost_text.into(),
+            multiplied_text: multiplied_text.into(),
             tier_badge: SharedString::new(),
             unpriced,
             loading_children: false,
@@ -735,9 +746,10 @@ impl Ledger {
     fn build_session_child_item(
         &self,
         session_key: &str,
-        row: &LedgerRow,
+        item: &MultipliedLedgerRow,
         now: Timestamp,
     ) -> LedgerSessionItem {
+        let row = &item.row;
         let (time_text, _) = format_timestamp(row.ts, now, &self.tz);
         let total_tokens = total_tokens_for_display(&row.tokens);
         let tier_badge = format_tier_badge(row, Some(&self.pricing.table));
@@ -754,6 +766,7 @@ impl Ledger {
             requests_text: SharedString::new(),
             tokens_text: format!("{} tok", format_u64_commas(total_tokens)).into(),
             cost_text: cost_text.into(),
+            multiplied_text: format_row_multiplied(item.multiplied).into(),
             tier_badge: tier_badge.into(),
             unpriced,
             loading_children: false,
@@ -765,7 +778,7 @@ impl Ledger {
         let (display_currency, usd_cny_nano) = money_conversion(&self.context.settings.get().money);
         let mut flat = Vec::with_capacity(self.sessions.len());
         for session in &self.sessions {
-            let key = make_session_key(&session.plugin_id, &session.session);
+            let key = make_session_key(&session.summary.plugin_id, &session.summary.session);
             flat.push(self.build_session_item(session, now, display_currency, usd_cny_nano));
             if let Some(exp) = self.expanded_sessions.get(&key) {
                 for child in &exp.rows {
@@ -783,6 +796,7 @@ impl Ledger {
                         requests_text: SharedString::new(),
                         tokens_text: SharedString::new(),
                         cost_text: SharedString::new(),
+                        multiplied_text: SharedString::new(),
                         tier_badge: SharedString::new(),
                         unpriced: false,
                         loading_children: exp.loading,
@@ -801,6 +815,7 @@ impl Ledger {
         let Some(summary) = self
             .sessions
             .iter()
+            .map(|s| &s.summary)
             .find(|s| make_session_key(&s.plugin_id, &s.session) == key)
             .cloned()
         else {
@@ -893,7 +908,7 @@ impl Ledger {
         &mut self,
         session_key: &str,
         append: bool,
-        result: Result<LedgerPage, StoreError>,
+        result: Result<MultipliedLedgerPage, StoreError>,
     ) {
         let Some(exp) = self.expanded_sessions.get_mut(session_key) else {
             return;
@@ -903,7 +918,7 @@ impl Ledger {
             Ok(page) => {
                 exp.next_cursor = page.next_cursor;
                 for row in &page.rows {
-                    self.requests_by_id.insert(row.id, row.clone());
+                    self.requests_by_id.insert(row.row.id, row.row.clone());
                 }
                 if append {
                     exp.rows.extend(page.rows);
@@ -1025,7 +1040,7 @@ impl Ledger {
         let len = self.requests.len();
         let next_idx = match self
             .selected_request_id
-            .and_then(|id| self.requests.iter().position(|r| r.id == id))
+            .and_then(|id| self.requests.iter().position(|r| r.row.id == id))
         {
             Some(curr) => {
                 if delta >= 0 {
@@ -1036,7 +1051,7 @@ impl Ledger {
             }
             None => 0,
         };
-        let target_id = self.requests[next_idx].id;
+        let target_id = self.requests[next_idx].row.id;
         self.open_detail(target_id);
     }
 
@@ -1126,9 +1141,12 @@ impl Ledger {
             ChangeSignal::Usage { days, .. } | ChangeSignal::Purged { days } => days
                 .iter()
                 .any(|&day| day >= range.start && day <= range.end),
-            ChangeSignal::PricerApplied | ChangeSignal::Repriced | ChangeSignal::RollupRebuilt => {
-                true
-            }
+            // 配置倍率与切换记录决定“按配置倍率”列，与范围内有无新用量无关
+            ChangeSignal::PricerApplied
+            | ChangeSignal::Repriced
+            | ChangeSignal::RollupRebuilt
+            | ChangeSignal::ProfileChanged { .. }
+            | ChangeSignal::SwitchLogged { .. } => true,
             _ => false,
         }
     }

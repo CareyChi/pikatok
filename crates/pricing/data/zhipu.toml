@@ -1,0 +1,263 @@
+# 智谱 GLM（BigModel）中国内地（北京）人民币价，单位元 / 百万 tokens。
+# 来源：https://docs.bigmodel.cn/cn/guide/start/pricing（查阅 2026-12-07）。
+# 只录 GLM-4.5 及之后的文本、代码模型；免费型号不录。
+# “K”未定义，按 1000 计（D72）。页面未写生效日，按 D30 取 2025-01-01。
+# 页面写作 [0, 32K) 半开区间，32K 对应整数上界 31999。
+# 页面未说明计档口径，有档位的模型按 prompt_total 录入（口径同 google.toml）。
+# 缓存存储费为按小时计费，没有对应的 token 字段，未录入。
+
+[[model]]
+id = "glm-5.4"
+provider = "zhipu"
+currency = "CNY"
+basis = "prompt_total"
+match = ["glm-5.4", "zhipu/glm-5.4"]
+source_url = "https://docs.bigmodel.cn/cn/guide/start/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "glm-5.4"
+from = "2025-01-01"
+service_tier = "standard"
+input = "8"
+output = "28"
+cache_read = "2"
+
+[[model]]
+id = "glm-5.3"
+provider = "zhipu"
+currency = "CNY"
+basis = "prompt_total"
+match = ["glm-5.3", "zhipu/glm-5.3"]
+source_url = "https://docs.bigmodel.cn/cn/guide/start/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "glm-5.3"
+from = "2025-01-01"
+service_tier = "standard"
+input = "8"
+output = "28"
+cache_read = "2"
+
+[[model]]
+id = "glm-5.3-flash"
+provider = "zhipu"
+currency = "CNY"
+basis = "prompt_total"
+match = ["glm-5.3-flash", "zhipu/glm-5.3-flash"]
+source_url = "https://docs.bigmodel.cn/cn/guide/start/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "glm-5.3-flash"
+from = "2025-01-01"
+service_tier = "standard"
+input = "0.8"
+output = "2.8"
+cache_read = "0.23"
+
+[[model]]
+id = "glm-5.3-flashx"
+provider = "zhipu"
+currency = "CNY"
+basis = "prompt_total"
+match = ["glm-5.3-flashx", "zhipu/glm-5.3-flashx"]
+source_url = "https://docs.bigmodel.cn/cn/guide/start/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "glm-5.3-flashx"
+from = "2025-01-01"
+service_tier = "standard"
+input = "2"
+output = "7"
+cache_read = "0.57"
+
+[[model]]
+id = "glm-5.3-flashx-legal"
+provider = "zhipu"
+currency = "CNY"
+basis = "prompt_total"
+match = ["glm-5.3-flashx-legal", "zhipu/glm-5.3-flashx-legal"]
+source_url = "https://docs.bigmodel.cn/cn/guide/start/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "glm-5.3-flashx-legal"
+from = "2025-01-01"
+service_tier = "standard"
+input = "2"
+output = "7"
+cache_read = "0.57"
+
+[[model]]
+id = "glm-5.2"
+provider = "zhipu"
+currency = "CNY"
+basis = "prompt_total"
+match = ["glm-5.2", "zhipu/glm-5.2"]
+source_url = "https://docs.bigmodel.cn/cn/guide/start/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "glm-5.2"
+from = "2025-01-01"
+service_tier = "standard"
+input = "8"
+output = "28"
+cache_read = "2"
+
+[[model]]
+id = "glm-5.1"
+provider = "zhipu"
+currency = "CNY"
+basis = "prompt_total"
+match = ["glm-5.1", "zhipu/glm-5.1"]
+source_url = "https://docs.bigmodel.cn/cn/guide/start/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "glm-5.1"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 31999
+input = "6"
+output = "24"
+cache_read = "1.3"
+
+[[price]]
+model = "glm-5.1"
+from = "2025-01-01"
+service_tier = "standard"
+input = "8"
+output = "28"
+cache_read = "2"
+
+[[model]]
+id = "glm-5-turbo"
+provider = "zhipu"
+currency = "CNY"
+basis = "prompt_total"
+match = ["glm-5-turbo", "zhipu/glm-5-turbo"]
+source_url = "https://docs.bigmodel.cn/cn/guide/start/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "glm-5-turbo"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 31999
+input = "5"
+output = "22"
+cache_read = "1.2"
+
+[[price]]
+model = "glm-5-turbo"
+from = "2025-01-01"
+service_tier = "standard"
+input = "7"
+output = "26"
+cache_read = "1.8"
+
+[[model]]
+id = "glm-5"
+provider = "zhipu"
+currency = "CNY"
+basis = "prompt_total"
+match = ["glm-5", "zhipu/glm-5"]
+source_url = "https://docs.bigmodel.cn/cn/guide/start/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "glm-5"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 31999
+input = "4"
+output = "18"
+cache_read = "1"
+
+[[price]]
+model = "glm-5"
+from = "2025-01-01"
+service_tier = "standard"
+input = "6"
+output = "22"
+cache_read = "1.5"
+
+# 二维档位：输入 [0, 32K) 且输出 [0, 0.2K) 为第一档；输入 [0, 32K) 且输出 ≥ 0.2K 为第二档；输入 [32K, 200K) 为第三档。
+[[model]]
+id = "glm-4.7"
+provider = "zhipu"
+currency = "CNY"
+basis = "prompt_total"
+match = ["glm-4.7", "zhipu/glm-4.7"]
+source_url = "https://docs.bigmodel.cn/cn/guide/start/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "glm-4.7"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 31999
+output_max = 199
+input = "2"
+output = "8"
+cache_read = "0.4"
+
+[[price]]
+model = "glm-4.7"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 31999
+input = "3"
+output = "14"
+cache_read = "0.6"
+
+[[price]]
+model = "glm-4.7"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 199999
+input = "4"
+output = "16"
+cache_read = "0.8"
+
+# 二维档位：输入 [0, 32K) 且输出 [0, 0.2K) 为第一档；输入 [0, 32K) 为第二档；输入 [32K, 128K) 为第三档。
+[[model]]
+id = "glm-4.5-air"
+provider = "zhipu"
+currency = "CNY"
+basis = "prompt_total"
+match = ["glm-4.5-air", "zhipu/glm-4.5-air"]
+source_url = "https://docs.bigmodel.cn/cn/guide/start/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "glm-4.5-air"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 31999
+output_max = 199
+input = "0.8"
+output = "2"
+cache_read = "0.16"
+
+[[price]]
+model = "glm-4.5-air"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 31999
+input = "0.8"
+output = "6"
+cache_read = "0.16"
+
+[[price]]
+model = "glm-4.5-air"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 127999
+input = "1.2"
+output = "8"
+cache_read = "0.24"

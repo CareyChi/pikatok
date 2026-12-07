@@ -1,0 +1,2 @@
+{"timestamp":"2026-01-05T00:01:00Z","model":"example-model-a","provider":"example-provider","dedup":["zc_i_01"],"input":1000,"output":400,"cache_read":4000,"cache_write_5m":50,"reasoning":120,"session":"ses_z_a","cwd":"/synthetic/project-z-a"}
+{"timestamp":"2026-01-05T00:01:40Z","model":"example-model-b","provider":"example-other","dedup":["zc_i_03"],"input":10,"output":45,"cache_read":20,"cache_write_5m":0,"reasoning":5,"session":"ses_z_b","cwd":"/synthetic/project-z-b"}

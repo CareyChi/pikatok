@@ -1,0 +1,1 @@
+{"timestamp":"2026-01-02T09:05:00Z","model":"example-flash","dedup":["00000000-0000-4000-8000-0000000000a4",3],"session":"00000000-0000-4000-8000-0000000000a4","input":400,"output":90,"cache_read":200,"on_duplicate":"ignore"}

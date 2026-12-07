@@ -1,0 +1,14 @@
+{
+  "messages": [
+    { "id": "msg-0010", "role": "user", "type": "text", "isComplete": true }
+  ],
+  "requests": [
+    {
+      "id": "req-0010",
+      "type": "craft",
+      "state": "running",
+      "startedAt": 1796120100000,
+      "messages": ["msg-0011"]
+    }
+  ]
+}

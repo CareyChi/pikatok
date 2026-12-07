@@ -1,0 +1,25 @@
+{
+  "messages": [
+    { "id": "msg-0010", "role": "user", "type": "text", "isComplete": true },
+    { "id": "msg-0011", "role": "assistant", "type": "text", "isComplete": true }
+  ],
+  "requests": [
+    {
+      "id": "req-0010",
+      "type": "craft",
+      "state": "complete",
+      "startedAt": 1796120100000,
+      "messages": ["msg-0011"],
+      "usage": {
+        "inputTokens": 6000,
+        "outputTokens": 400,
+        "totalTokens": 6400,
+        "lastTokens": 6000,
+        "cacheTokens": 4000,
+        "cachedWriteTokens": 0,
+        "cachedMissTokens": 2000,
+        "credit": 1
+      }
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "plan_code": "sample-plan",
+  "period": {
+    "end_at": "2026-12-31 23:59:59"
+  },
+  "quota": {
+    "used_credits": 5000,
+    "total_credits": 5000
+  }
+}

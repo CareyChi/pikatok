@@ -1,0 +1,37 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "ollama-cloud"
+name = "Ollama Cloud"
+badge = "OL"
+version = "1.0.0"
+kind = "service"
+notes = "余额接口（2026-12-07 核实，docs.ollama.com/api/balance）；无剩余百分比字段，只产出余额，不产出窗口"
+
+[[input]]
+id = "api_key"
+label = "API 密钥"
+type = "secret"
+
+[quota]
+hosts = ["ollama.com"]
+account = "manual"
+
+[[quota.request]]
+id = "balance"
+method = "GET"
+url = "https://ollama.com/api/balance"
+headers = { Authorization = "Bearer {{input.api_key}}" }
+
+[[quota.report.balance]]
+id = "included"
+label = { first = [{ response = "balance", path = "/included/period", as = "string" }, { const = "包含额度" }] }
+amount = { response = "balance", path = "/included/balance_usd" }
+total = { response = "balance", path = "/included/allowance_usd" }
+currency = "USD"
+
+[[quota.report.balance]]
+id = "purchased"
+label = "已购买额度"
+amount = { response = "balance", path = "/purchased/balance_usd" }
+currency = "USD"

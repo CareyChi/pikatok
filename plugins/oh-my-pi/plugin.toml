@@ -1,0 +1,88 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "oh-my-pi"
+name = "Oh My Pi"
+version = "1.0.0"
+kind = "agent"
+homepage = "https://github.com/can1357/oh-my-pi"
+notes = "适配 Oh My Pi 会话 jsonl（核实 2026-12-08，官方仓库）：助手消息、模型用量、压缩与分支摘要用量；压缩与分支摘要的模型沿用 model_change，未经样本核实；不接入命名 profile 与 .gz 归档；PI_CODING_AGENT_DIR 与 pi 的会话根目录重叠，未接入"
+
+# agent 目录：PI_CONFIG_DIR 非空且存在时取 {home}/<PI_CONFIG_DIR>/agent，否则 {home}/.omp/agent。
+# PI_CODING_AGENT_DIR 不接入：pi 插件已把它的 sessions 作为独占根目录，两者重叠会重复计数。
+[[root]]
+path = "{home}/{env:PI_CONFIG_DIR}/agent"
+exclusive = true
+
+[[root]]
+path = "{home}/.omp/agent"
+
+# sessions/<编码后的工作目录>/<时间>_<会话 id>.jsonl；命名 profile 与 .gz 归档不匹配。
+[[stream]]
+id = "sessions"
+globs = ["sessions/*/*.jsonl"]
+format = "jsonl"
+
+# 会话头：每个文件第一行，提供会话标识与工作目录。
+[[stream.rule]]
+when = [{ path = "/type", eq = "session" }]
+set = { session = { path = "/id" }, cwd = { path = "/cwd" } }
+
+# 模型切换：之后的压缩与分支摘要条目没有模型字段，沿用这里的模型与服务商（未经 omp 样本核实）。
+[[stream.rule]]
+when = [{ path = "/type", eq = "model_change" }]
+set = { model = { path = "/modelId" }, provider = { path = "/provider" } }
+
+# 助手消息：只计 assistant 角色；toolResult 的用量不接入。输入不含缓存，输出不含缓存。
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "message" },
+  { path = "/message/role", eq = "assistant" },
+  { path = "/message/usage/totalTokens", gt = 0 },
+]
+emit.timestamp = { path = "/timestamp", time = "rfc3339" }
+emit.model = { path = "/message/model" }
+emit.provider = { path = "/message/provider" }
+emit.dedup = [{ path = "/id" }]
+emit.input = { path = "/message/usage/input" }
+emit.output = { path = "/message/usage/output" }
+emit.cache_read = { path = "/message/usage/cacheRead" }
+emit.cache_write_5m = { path = "/message/usage/cacheWrite" }
+emit.session = { ctx = "session" }
+emit.cwd = { ctx = "cwd" }
+
+# 模型用量条目：purpose 以 compaction: 或 branch-summary 开头的，与 compaction、branch_summary 条目重复，不计。
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "model_usage" },
+  { not = { path = "/purpose", matches = "^(compaction:|branch-summary)" } },
+  { path = "/usage/totalTokens", gt = 0 },
+]
+emit.timestamp = { path = "/timestamp", time = "rfc3339" }
+emit.model = { path = "/model" }
+emit.provider = { path = "/provider" }
+emit.dedup = [{ path = "/id" }]
+emit.input = { path = "/usage/input" }
+emit.output = { path = "/usage/output" }
+emit.cache_read = { path = "/usage/cacheRead" }
+emit.cache_write_5m = { path = "/usage/cacheWrite" }
+emit.session = { ctx = "session" }
+emit.cwd = { ctx = "cwd" }
+
+# 上下文压缩与分支摘要条目：用量结构同助手消息，没有模型字段，模型取自上下文中最近的 model_change；
+# 同文件没有 model_change 时模型不存在，记录计为解析失败，不入库。
+[[stream.rule]]
+when = [
+  { path = "/type", in = ["compaction", "branch_summary"] },
+  { path = "/usage/totalTokens", gt = 0 },
+]
+emit.timestamp = { path = "/timestamp", time = "rfc3339" }
+emit.model = { ctx = "model" }
+emit.provider = { ctx = "provider" }
+emit.dedup = [{ path = "/id" }]
+emit.input = { path = "/usage/input" }
+emit.output = { path = "/usage/output" }
+emit.cache_read = { path = "/usage/cacheRead" }
+emit.cache_write_5m = { path = "/usage/cacheWrite" }
+emit.session = { ctx = "session" }
+emit.cwd = { ctx = "cwd" }

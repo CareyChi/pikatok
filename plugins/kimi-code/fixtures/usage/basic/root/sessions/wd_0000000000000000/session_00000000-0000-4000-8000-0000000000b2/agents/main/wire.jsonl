@@ -1,0 +1,2 @@
+{"type":"context.append_message","agentId":"main","time":1767311999000,"message":{"role":"user","content":[{"type":"text","text":"placeholder prompt"}]}}
+{"type":"usage.record","agentId":"main","time":1767312000000,"model":"example-provider/example-flash","usage":{"inputOther":50,"output":8,"inputCacheRead":20,"inputCacheCreation":30},"usageScope":"turn"}

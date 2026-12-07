@@ -1,0 +1,1 @@
+{"method":"GET","url":"https://api.xiaomimimo.com/v1/platform/balance","headers":{"Authorization":"Bearer <secret:api_key>"}}

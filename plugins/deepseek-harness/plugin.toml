@@ -1,0 +1,53 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "deepseek-harness"
+name = "DeepSeek Harness"
+version = "1.0.0"
+kind = "agent"
+notes = "适配本机会话记录 sessions/*/*/session.v4.jsonl.zstd（2026-12-07 核实，客户端版本未核实）：多帧 zstd；本机未见明文 session.v4.jsonl；额度部分未接入"
+
+[[root]]
+env = "DSH_HOME"
+exclusive = true
+
+[[root]]
+path = "{home}/.dsh"
+
+[[stream]]
+id = "sessions"
+globs = ["sessions/*/*/session.v4.jsonl", "sessions/*/*/session.v4.jsonl.zstd"]
+format = "jsonl"
+
+# 每个会话文件的第一条记录是会话头，提供会话 id、工作目录；delegationDepth 大于 0 为子代理会话。
+[[stream.rule]]
+when = [{ path = "/type", eq = "session" }]
+set = { session = { path = "/id" }, cwd = { path = "/cwd" } }
+
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "session" },
+  { path = "/delegationDepth", gt = 0 },
+]
+set = { subagent = { const = true } }
+
+# 只有 data/usage 存在的助手消息是一次模型调用；输入不含缓存，缓存读写与输入互不重叠。
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "assistant/message" },
+  { path = "/data/usage", exists = true },
+]
+on_duplicate = "ignore"
+
+[stream.rule.emit]
+timestamp = { path = "/time", time = "unix_ms" }
+model = { path = "/data/message/source/model" }
+provider = { path = "/data/message/source/provider" }
+dedup = [{ path = "/data/message/id" }]
+input = { path = "/data/usage/inputTokens" }
+output = { path = "/data/usage/outputTokens" }
+cache_read = { path = "/data/usage/cacheReadTokens", default = 0 }
+cache_write_5m = { path = "/data/usage/cacheWriteTokens", default = 0 }
+session = { ctx = "session" }
+cwd = { ctx = "cwd" }
+subagent = { ctx = "subagent", default = false }
