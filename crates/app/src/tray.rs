@@ -432,7 +432,7 @@ mod imp {
                 }
             }
             SubMenu {
-                label: PROFILES_LABEL.into(),
+                label: profiles_label(),
                 enabled: !self.profiles.is_empty(),
                 submenu: entries,
                 ..Default::default()
