@@ -10,6 +10,18 @@ use app::settings::Settings;
 use app::usage::{UsageConfig, spawn_usage};
 use crossbeam_channel::unbounded;
 use jiff::civil::date;
+use slint::platform::{
+    Platform, PlatformError, WindowAdapter,
+    software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+};
+
+struct Offscreen(Rc<MinimalSoftwareWindow>);
+
+impl Platform for Offscreen {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(self.0.clone())
+    }
+}
 
 #[test]
 fn attached_views_follow_window_pages_and_ruler_selection() {
@@ -18,10 +30,9 @@ fn attached_views_follow_window_pages_and_ruler_selection() {
     let db_path = dir.join("pikatok.db");
     drop(store::open(&db_path).unwrap());
 
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .select()
-        .unwrap();
+    // 离屏平台：只创建软件渲染窗口，不依赖显示环境。
+    let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Offscreen(adapter))).unwrap();
     let window = MainWindow::new().unwrap();
 
     let (signals_tx, signals) = unbounded();

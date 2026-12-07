@@ -1,4 +1,11 @@
-use std::{fs, sync::Arc, thread, time::Duration};
+use std::{
+    collections::VecDeque,
+    fs,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
 
 use app::{
     bridge::Bridge,
@@ -8,7 +15,69 @@ use app::{
 use crossbeam_channel::bounded;
 use jiff::tz::TimeZone;
 use plugin::Environment;
+use slint::{
+    EventLoopError,
+    platform::{
+        EventLoopProxy, Platform, PlatformError, WindowAdapter,
+        software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+    },
+};
 use store::ChangeSignal;
+
+type Events = Arc<Mutex<VecDeque<Box<dyn FnOnce() + Send>>>>;
+
+struct Proxy(Events);
+
+impl EventLoopProxy for Proxy {
+    fn quit_event_loop(&self) -> Result<(), EventLoopError> {
+        Ok(())
+    }
+
+    fn invoke_from_event_loop(
+        &self,
+        event: Box<dyn FnOnce() + Send>,
+    ) -> Result<(), EventLoopError> {
+        self.0.lock().unwrap().push_back(event);
+        Ok(())
+    }
+}
+
+struct Offscreen {
+    window: Rc<MinimalSoftwareWindow>,
+    events: Events,
+}
+
+impl Platform for Offscreen {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(self.window.clone())
+    }
+
+    fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
+        Some(Box::new(Proxy(Arc::clone(&self.events))))
+    }
+}
+
+/// 在测试线程上执行排队的界面事件，直到 `ready` 给出结果或超时。
+fn pump_until<T>(
+    events: &Events,
+    mut ready: impl FnMut() -> Option<T>,
+    timeout: Duration,
+) -> Option<T> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let pending: Vec<_> = events.lock().unwrap().drain(..).collect();
+        for event in pending {
+            event();
+        }
+        if let Some(value) = ready() {
+            return Some(value);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
 
 #[test]
 fn imported_usage_reaches_refresh_callback() {
@@ -21,10 +90,12 @@ fn imported_usage_reaches_refresh_callback() {
         "\n"
     )).unwrap();
 
-    slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .select()
-        .unwrap();
+    let events: Events = Arc::default();
+    slint::platform::set_platform(Box::new(Offscreen {
+        window: MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer),
+        events: Arc::clone(&events),
+    }))
+    .unwrap();
     let db = dir.join("pikatok.db");
     let writer = store::spawn_writer(
         store::open(&db).unwrap(),
@@ -64,24 +135,17 @@ fn imported_usage_reaches_refresh_callback() {
         passive: None,
     })
     .unwrap();
-    let worker = thread::spawn(move || {
-        let changed = changed_rx.recv_timeout(Duration::from_secs(10));
-        let startup = usage.ready.recv_timeout(Duration::from_secs(10));
-        let stopped = usage.stop();
-        let written = writer.join();
-        let finished = bridge.join();
-        slint::invoke_from_event_loop(|| slint::quit_event_loop().unwrap()).unwrap();
-        (
-            changed,
-            startup,
-            stopped,
-            written,
-            finished.map_err(|e| e.to_string()),
-        )
-    });
-    slint::run_event_loop_until_quit().unwrap();
-    let (changed, startup, stopped, written, finished) = worker.join().unwrap();
-    changed.unwrap();
+    let changed = pump_until(
+        &events,
+        || changed_rx.try_recv().ok(),
+        Duration::from_secs(10),
+    );
+    let startup = usage.ready.recv_timeout(Duration::from_secs(10));
+    let stopped = usage.stop();
+    let written = writer.join();
+    let finished = bridge.join();
+
+    assert!(changed.is_some(), "10 s 内未收到用量刷新信号");
     let startup = startup.unwrap();
     assert!(startup.reread_failures.is_empty() && startup.scan.failures.is_empty());
     assert_eq!(startup.scan.files_read, 1);

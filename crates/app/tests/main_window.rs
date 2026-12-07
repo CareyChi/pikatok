@@ -1,6 +1,7 @@
 use std::{
     fs,
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -10,6 +11,10 @@ use app::settings::Money;
 use crossbeam_channel::bounded;
 use jiff::{Timestamp, civil::date, tz::TimeZone};
 use model::{DuplicatePolicy, FileState, Granularity, ServiceTier, TokenCounts, UsageRecord};
+use slint::platform::{
+    Platform, PlatformError, WindowAdapter,
+    software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+};
 use slint::{ModelRc, VecModel};
 
 slint::slint! {
@@ -162,11 +167,19 @@ fn daily_series_loader_sync_and_background_query_real_sqlite() {
     assert!(state.summary_text().contains("28.0K"));
 }
 
+struct Offscreen(Rc<MinimalSoftwareWindow>);
+
+impl Platform for Offscreen {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(self.0.clone())
+    }
+}
+
 #[test]
 fn main_window_view_switch_stays_under_50ms() {
-    let _ = slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .select();
+    // 离屏平台：只测属性切换耗时，不依赖显示环境。
+    let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Offscreen(adapter))).unwrap();
     let win = MainWindow::new().unwrap();
     let bars: Vec<RulerBar> = (0..90)
         .map(|i| RulerBar {

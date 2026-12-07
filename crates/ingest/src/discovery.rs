@@ -119,7 +119,11 @@ impl Discovery {
                 if root.file {
                     add_file(&mut files, source, root, &root.path, Path::new("."))?;
                 } else {
-                    for entry in WalkDir::new(&root.path).follow_links(false) {
+                    // 同一目录内按文件名排序，使扫描与输出顺序不依赖操作系统的目录遍历顺序。
+                    for entry in WalkDir::new(&root.path)
+                        .follow_links(false)
+                        .sort_by_file_name()
+                    {
                         let entry = entry.map_err(|e| {
                             IngestError::Io(
                                 e.into_io_error()

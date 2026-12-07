@@ -115,6 +115,7 @@ pub fn build_icon_rgba(art: TrayIconArt, size: u32) -> Vec<u8> {
     rgba
 }
 
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn build_placeholder_icon_rgba(size: u32) -> Vec<u8> {
     build_icon_rgba(INITIAL_ART, size)
 }
