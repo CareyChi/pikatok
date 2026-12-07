@@ -23,8 +23,8 @@ pikatok 是单进程桌面程序。本体只实现通用功能；每个 Agent �
 | 用途 | 选择 | 理由 | 备选 |
 | --- | --- | --- | --- |
 | 语言 | Rust（版本见 `rust-toolchain.toml`） | 原生性能、单文件分发 | — |
-| 界面 | Slint 1.x | 声明式 `.slint` 标记便于实现自有视觉；无浏览器内核；ListView 自带虚拟化 | iced（P0 验证不过时改用） |
-| 托盘与菜单 | Windows：`tray-icon` + `muda`；Linux：`ksni`（StatusNotifierItem，纯 Rust，经 D-Bus，不依赖 GTK） | 提供图标点击位置用于弹窗定位；Linux 不引入 GTK 以保持轻量 | Windows 直接调用 Win32 `Shell_NotifyIcon` |
+| 界面 | Slint 1.x，软件渲染（四个目标同一种，X01 选定，见 §2.3） | 声明式 `.slint` 标记便于实现自有视觉；无浏览器内核；ListView 自带虚拟化；软件渲染不依赖显卡驱动、体积与内存最小 | iced（P0 验证不过时改用） |
+| 托盘与菜单 | Windows：`tray-icon` + `muda`；Linux：`ksni` 0.3，依赖声明 `default-features = false, features = ["async-io", "blocking"]`（StatusNotifierItem，经 D-Bus，不依赖 GTK 与 tokio） | 提供图标点击位置用于弹窗定位；Linux 不引入 GTK 以保持轻量 | Windows 直接调用 Win32 `Shell_NotifyIcon` |
 | 数据库 | `rusqlite`（bundled），WAL 模式；也用于只读打开插件声明的 SQLite 来源 | 无服务、单文件 | — |
 | 文件监听 | `notify` | 各平台原生事件，不轮询 | — |
 | 文件匹配 | `globset` + `walkdir` | — | — |
@@ -35,9 +35,9 @@ pikatok 是单进程桌面程序。本体只实现通用功能；每个 Agent �
 | 清单结构描述 | `schemars` | 由清单类型生成 `plugin.schema.json` | — |
 | 时间 | `jiff` | 时区与本地日界线计算 | — |
 | 摘要 | `sha2` | 去重键、访问声明摘要 | — |
-| 密钥 | `keyring` | Windows 凭据管理器、Linux Secret Service（D-Bus）、macOS 钥匙串（P6）；也用于读取插件声明的钥匙串凭据 | — |
-| 通知 | Windows：`winrt-notification`；Linux：`notify-rust`（freedesktop 通知，D-Bus） | — | — |
-| 文件夹选择 | Windows：系统对话框；Linux：xdg-desktop-portal 的 FileChooser（D-Bus），crate 由 X01 选定 | Linux 不引入 GTK | — |
+| 密钥 | `keyring` | Windows 凭据管理器、Linux Secret Service（D-Bus）、macOS 钥匙串（P6）；也用于读取插件声明的钥匙串凭据（`keychain_service` 候选仅 macOS，见 [plugin-spec.md](plugin-spec.md)） | — |
+| 通知 | Windows：`winrt-notification`；Linux：`notify-rust` 4.19（freedesktop 通知，D-Bus，默认特性即可，不启用 `d`） | — | — |
+| 文件夹选择 | Windows：系统对话框；Linux：`ashpd` 0.14（xdg-desktop-portal 的 FileChooser，D-Bus），依赖声明 `default-features = false, features = ["async-io", "file_chooser"]`；`ashpd` 只有异步接口，用 `zbus::block_on` 驱动 | Linux 不引入 GTK 与 tokio | — |
 | 线程通信 | `crossbeam-channel` | — | — |
 | 错误类型 | 库 crate：`thiserror`；app 顶层：`anyhow` | 见 dev-core.md §1.1 | — |
 
@@ -59,6 +59,13 @@ X01 在 Windows x64 上做最小原型并实测，同一原型在 CI 的四个�
 - 窗口隐藏时 CPU 为 0。
 - 高 DPI（150%、200%）下文字与线条清晰，多显示器坐标正确。
 - 渲染后端选定：优先评估软件渲染（不依赖显卡驱动，四个目标行为一致，体积与内存最小），与 femtovg、skia 对比体积、内存与绘制耗时后定一种，四个目标使用同一种。
+
+#### X01 结论（2026-12-07，Windows x64）
+
+- 渲染后端：软件渲染。Release 原型可执行文件约 9.0 MiB；隐藏时工作集 22.2 MiB、窗口隐藏 10 秒内 CPU 时间增量为 0；首帧（进程启动到窗口首次绘制）5 次均值 425 ms（397–449 ms，测量时机器上有其他编译任务在运行）。
+- 依赖约束（Linux）：`ksni`、`notify-rust`、`ashpd` 按 §2.1 的特性组合，在 x86_64 与 aarch64 的依赖树中均不含 tokio、gtk、gtk4、glib；musl 目标编译通过，gnu 目标因本机未装 target 未实测编译，由 CI 确认。`ksni` 的 `blocking` 必须与 `async-io` 同时开启，默认特性与单独 `blocking` 都不满足。
+- Slint 许可：Royalty-free 2.0，须在“关于”页显示 `AboutSlint`（§2.2）。
+- 未实测，改由后续任务补验：托盘左键点击后的弹窗位置、失焦隐藏、右键菜单（任务栏在上、左、右三个位置仅由弹窗位置纯函数的单元测试覆盖，不做实机，见 decisions.md D21、D27）；“冷启动到托盘图标出现 ≤ 300 ms”（原型测的是首帧，托盘图标出现更早，须在 U 系列首个托盘任务落地后实测）；高 DPI 与多显示器。任一项实测不过，按本节开头的放行条件改用备选。
 
 ## 3. 线程模型
 

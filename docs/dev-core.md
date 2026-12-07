@@ -15,14 +15,14 @@
 
 ### 1.2 插件解耦
 
-- 本体代码（`crates/`）中不得出现任何具体客户端或平台的名称、路径、字段名、接口地址与特判分支；这些只存在于 `plugins/`。例外：switch crate（§8）配置切换要改写 Claude Code 与 Codex 的配置文件，属于本体功能；`crates/pricing/data/` 下的价格数据文件含平台与模型名，但计价代码中不得出现具体模型名或平台名。
+- 本体代码（`crates/`）中不得出现任何具体客户端或平台的名称、路径、字段名、接口地址与特判分支；这些只存在于 `plugins/`。例外：switch crate（§8）配置切换要改写 Claude Code 与 Codex 的配置文件，属于本体功能；`crates/pricing/data/` 下的价格数据文件含平台与模型名，但计价代码中不得出现具体模型名或平台名；校验这些数据文件的测试（`crates/pricing/tests/builtin_*.rs`）随数据文件算在此例外内。
 - 某个插件需要规范没有的能力时，先按 [plugin-spec.md](plugin-spec.md) §11 扩展规范（通用能力），再实现；不为单个插件加特例。
 - 标准用量记录、标准额度报告、清单结构、表达式、文件格式、错误种类任何一项变更，必须在同一次改动中同步：[plugin-spec.md](plugin-spec.md)、model 与 plugin crate 的类型、`plugins/plugin.schema.json`、全部受影响的内置插件及其样本与期望结果、[sources.md](sources.md) 中受影响的条目；不兼容变更按 plugin-spec.md §11 递增 `api_version`。
 
 ### 1.3 性能
 
 - 日志按行流式读取（`BufRead`，缓冲 64 KiB）。加载插件时从各规则 `when` 中的字符串等值条件提取必需字面量，行内不含任何规则所需字面量时跳过 JSON 解析；任一规则没有字符串等值条件时，该数据流不做预过滤。
-- 写库按批（每 1000 条或每个文件末尾）提交一个事务；文件读取状态与它覆盖的记录在同一事务提交。
+- 写库按批（每 1000 条或每个文件末尾）提交一个事务；批量导入模式（首次导入，[data-model.md](data-model.md) §2）下每批上限 64000 条，写线程在该模式下临时加大页缓存并合并同键日汇总增量，100 万条含重建索引的总耗时实测 22–27 s；文件读取状态与它覆盖的记录在同一事务提交。
 - 界面查询走 `daily_rollup` 或带时间范围的索引查询，不做全表扫描；账本分页用键集分页（`ts`、`id`），不用 `OFFSET`。
 - 不轮询文件；额度刷新只由刷新计划触发。
 
@@ -154,6 +154,7 @@ pub struct ExtraRoot { pub id: Option<String>, pub path: PathBuf }  // 用户手
 pub struct PluginPatch {               // plugins 表一行的部分更新；None 的字段不改；行不存在时插入，未指定的 enabled 为 0
     pub enabled: Option<bool>,
     pub approved_digest: Option<Option<String>>,
+    pub approved_access: Option<Option<String>>, // 批准时的访问声明 JSON，与 approved_digest 一起写
     pub extra_roots: Option<Vec<ExtraRoot>>,
     pub usage_digest: Option<Option<String>>,    // Some(None) 写入 NULL
     pub dedup_digest: Option<Option<String>>,
@@ -177,6 +178,8 @@ pub enum WriteRequest {                // 写线程的输入，覆盖全部写�
     Usage { records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState },  // 同一事务
     ResetFile { plugin_id: String, stream_id: String, path: PathBuf },        // 删除该文件的请求、回减汇总、删除文件状态（I06）
     RebuildRollup,                                                           // 系统时区变化后重建日汇总（K04）
+    DropIndexes,                                                             // 批量导入前删二级索引（K04、I06；data-model.md §2）
+    EnsureIndexes,                                                           // 批量导入后重建；写线程启动时也执行一次；两者都不发变更信号，失败经 `join()` 返回
     // 插件（P1）
     PluginState { id: String, patch: PluginPatch },                           // E05、I06、U08
     // 计价（P1、P2）
@@ -190,7 +193,7 @@ pub enum WriteRequest {                // 写线程的输入，覆盖全部写�
     AccountSave(Account),                                                    // 新建或更新（Q01、U12）
     AccountDelete { id: i64 },
     AlertSet { account_id: i64, item: String, threshold: String, period: i64 },  // Q06；threshold 为设置中阈值的原文
-    AlertClear { account_id: i64, item: String, threshold: String },
+    AlertClear { account_id: i64, item: String, threshold: String, period: i64 },  // 按主键删除一条
     PruneSnapshots { before: jiff::Timestamp },                              // Q05，每日一次
     // 配置切换（P5）
     ProfileSave(Profile),
@@ -205,16 +208,16 @@ pub enum WriteRequest {                // 写线程的输入，覆盖全部写�
 
 | 编号 | 任务 | 内容 | 验收 | 里程碑 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| K01 | workspace 骨架 | 按 [architecture.md](architecture.md) §4 建 workspace 与各 crate 空壳（根 `Cargo.toml` 写 `[workspace.package] version`，各成员 `version.workspace = true`；app 的包名 `app`，bin 为 `pikatok` 与 `pikatok-report`；提交 `Cargo.lock`）、`plugins/` 目录、app 的 `platform/` 模块（Windows、Linux 各一个文件）；Linux 打包素材 `crates/app/assets/linux/pikatok.desktop` 与 `pikatok.png`（图标先用简单占位图，U01 替换）；app 能启动并退出；统一 lint 配置（`clippy::pedantic` 中选定的子集写在根 `Cargo.toml`）；§9.1 发布构建配置与 Windows 清单（DPI 感知） | `cargo fmt --all --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace` 通过；推送后 CI 四个目标全部通过 | P0 | 未开始 |
-| K02 | 领域类型 | §2.1 全部类型；计档量方法（按 `basis`）；`PricingStatus`、`ServiceTier` 与存储值互转；`Decimal` 解析与运算；去重键计算（[plugin-spec.md](plugin-spec.md) §4.5） | 单测：互转、计档量、十进制精度、去重键区分 `["ab","c"]` 与 `["a","bc"]`、`1` 与 `"1"` | P1 | 未开始 |
-| K03 | 数据库连接与迁移 | [data-model.md](data-model.md) §1 的迁移机制与 P1 表（含 `app_state`）；写连接与只读连接；迁移前以 `VACUUM INTO` 备份 | 单测：空库迁移、重复打开、高版本拒绝 | P1 | 未开始 |
-| K04 | 请求写入与日汇总 | 批量写入请求，并在同一事务维护 `daily_rollup` 与文件读取状态；写入时调用计价函数计价；去重：`ignore` 丢弃，`replace` 替换，`max` 逐字段取大合并，替换与合并后的记录重新计价（[pricing.md](pricing.md) §9）；按（provider, model）组合重算；按文件删除请求（插件重读）；按日期重建汇总；项目归属（`cwd` → `projects`） | 单测：重复不重复计数；替换与合并后汇总一致；跨档合并（两行计档量各自 ≤ 200000、合并后 238412）按高档计价；重算后汇总一致；文件状态与记录同事务 | P1 | 未开始 |
-| K05 | 写线程与变更信号 | 写线程持有唯一写连接与计价函数（由 app 注入，`SetPricer` 更换）；`WriteRequest` 通道、批处理、变更信号（插件、受影响日期；`SetPricer` 已生效）；写线程启动时比对 `app_state.rollup_tz` 与当前系统时区，不同（含未记录）则先执行 `RebuildRollup` | 单测：提交顺序、信号内容、更换计价函数后新写入按新价、时区变化后重建汇总 | P1 | 未开始 |
-| K06 | 设置文件与数据目录 | `settings.toml` 读取、写回（保留未知键）、解析失败处理（[data-model.md](data-model.md) §3）；数据目录解析与便携模式（[architecture.md](architecture.md) §5）；程序日志写入 `logs/`，按日轮转、保留 7 天，不含令牌、密钥与请求内容 | 单测 | P1 | 未开始 |
-| K07 | 界面查询 | 范围尺日序列、概览读数与分布（客户端、模型、项目）、高档位统计（档位序号 ≥ 1）、账本键集分页与筛选、会话分组、未计价计数；电量面板读数：今日按小时费用、今日与前 7 个完整日日均的比较；插件设置页的各数据流请求数 | C07 填充的百万条数据下每个查询 ≤ 100 ms（发布构建） | P2 | 未开始 |
-| K08 | 单实例 | [architecture.md](architecture.md) §6.2，Windows 与 Linux 两种实现 | 手动：Windows 上二次启动唤起已运行实例；Linux 实现单测（套接字收发），实机由 C08 验证 | P2 | 未开始 |
-| K09 | 数据清理 | 按日期删除请求并重建受影响汇总；写入 `app_state.purge_before`，此后入库的早于该日期的记录丢弃（[data-model.md](data-model.md) §2） | 单测：清理后整体重读 `json` 文件不恢复已清理记录 | P2 | 未开始 |
-| K10 | 开发工具 `pikatok-report` | app crate 的第二个 bin（控制台，不进发行包）：一次性导入并按日、插件、模型、档位、计价状态输出汇总（可指定范围与数据目录）；`plugin check`、`plugin test`、`plugin run --usage` 子命令（[plugin-spec.md](plugin-spec.md) §9.4）；`plugin run --quota` 在 P3 由 Q07 补上 | 手动：对本机日志输出合理结果；对示例插件运行三个子命令 | P1 | 未开始 |
+| K01 | workspace 骨架 | 按 [architecture.md](architecture.md) §4 建 workspace 与各 crate 空壳（根 `Cargo.toml` 写 `[workspace.package] version`，各成员 `version.workspace = true`；app 的包名 `app`，bin 为 `pikatok` 与 `pikatok-report`；提交 `Cargo.lock`）、`plugins/` 目录、app 的 `platform/` 模块（Windows、Linux 各一个文件）；Linux 打包素材 `crates/app/assets/linux/pikatok.desktop` 与 `pikatok.png`（图标先用简单占位图，U01 替换）；app 能启动并退出；统一 lint 配置（`clippy::pedantic` 中选定的子集写在根 `Cargo.toml`）；§9.1 发布构建配置与 Windows 清单（DPI 感知） | `cargo fmt --all --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace` 通过；推送后 CI 四个目标全部通过 | P0 | ✔ 完成 |
+| K02 | 领域类型 | §2.1 全部类型；计档量方法（按 `basis`）；`PricingStatus`、`ServiceTier` 与存储值互转；`Decimal` 解析与运算；去重键计算（[plugin-spec.md](plugin-spec.md) §4.5） | 单测：互转、计档量、十进制精度、去重键区分 `["ab","c"]` 与 `["a","bc"]`、`1` 与 `"1"` | P1 | ✔ 完成 |
+| K03 | 数据库连接与迁移 | [data-model.md](data-model.md) §1 的迁移机制与 P1 表（含 `app_state`）；写连接与只读连接；迁移前以 `VACUUM INTO` 备份 | 单测：空库迁移、重复打开、高版本拒绝 | P1 | ✔ 完成 |
+| K04 | 请求写入与日汇总 | 批量写入请求，并在同一事务维护 `daily_rollup` 与文件读取状态；写入时调用计价函数计价；去重：`ignore` 丢弃，`replace` 替换，`max` 逐字段取大合并，替换与合并后的记录重新计价（[pricing.md](pricing.md) §9）；按（provider, model）组合重算；按文件删除请求（插件重读）；按日期重建汇总；项目归属（`cwd` → `projects`）；批量导入模式（[data-model.md](data-model.md) §2：导入前删二级索引、导入后重建，打开库时补齐索引）；单批写入吞吐 100 万条 ≤ 30 s（release、含二级索引已删的批量模式） | 单测：重复不重复计数；替换与合并后汇总一致；跨档合并（两行计档量各自 ≤ 200000、合并后 238412）按高档计价；重算后汇总一致；文件状态与记录同事务 | P1 | ✔ 完成 |
+| K05 | 写线程与变更信号 | 写线程持有唯一写连接与计价函数（由 app 注入，`SetPricer` 更换）；`WriteRequest` 通道、批处理、变更信号（插件、受影响日期；`SetPricer` 已生效；信号类型由 K05 在 store crate 定义并公开，不增加 `WriteRequest` 变体）；全部发送端关闭后写线程处理完已入队请求再退出，另提供等待退出的句柄；写线程启动时比对 `app_state.rollup_tz` 与当前系统时区，不同（含未记录）则先执行 `RebuildRollup` | 单测：提交顺序、信号内容、更换计价函数后新写入按新价、时区变化后重建汇总 | P1 | ✔ 完成 |
+| K06 | 设置文件与数据目录 | `settings.toml` 读取、写回（保留未知键）、解析失败处理（[data-model.md](data-model.md) §3）；数据目录解析与便携模式（[architecture.md](architecture.md) §5）；程序日志写入 `logs/`，按系统本地日期轮转、保留含当天在内的最近 7 个日历日，不含令牌、密钥与请求内容；解析数据目录所需的环境变量缺失（Windows 无 `APPDATA`；Linux 同时无 `XDG_DATA_HOME` 与 `HOME`）时返回错误，不猜测路径 | 单测 | P1 | ✔ 完成 |
+| K07 | 界面查询 | 范围尺日序列、概览读数与分布（客户端、模型、项目）、高档位统计（档位序号 ≥ 1）、账本键集分页与筛选、会话分组、未计价计数；电量面板读数：今日按小时费用、今日与前 7 个完整日日均的比较；插件设置页的各数据流请求数 | C07 填充的百万条数据下每个查询 ≤ 100 ms（发布构建） | P2 | ✔ 完成 |
+| K08 | 单实例 | [architecture.md](architecture.md) §6.2，Windows 与 Linux 两种实现 | 手动：Windows 上二次启动唤起已运行实例；Linux 实现单测（套接字收发），实机由 C08 验证 | P2 | ✔ 完成 |
+| K09 | 数据清理 | 按日期删除请求并重建受影响汇总；写入 `app_state.purge_before`，此后入库的早于该日期的记录丢弃（[data-model.md](data-model.md) §2） | 单测：清理后整体重读 `json` 文件不恢复已清理记录 | P2 | ✔ 完成 |
+| K10 | 开发工具 `pikatok-report` | app crate 的第二个 bin（控制台，不进发行包）：一次性导入并按日、插件、模型、档位、计价状态输出汇总（可指定范围与数据目录）；`plugin check`、`plugin test`、`plugin run --usage` 子命令（[plugin-spec.md](plugin-spec.md) §9.4）；`plugin run --quota` 在 P3 由 Q07 补上 | 手动：对本机日志输出合理结果；对示例插件运行三个子命令 | P1 | ✔ 完成 |
 
 ## 3. 插件框架（plugin crate）
 
@@ -245,12 +248,12 @@ pub fn eval(expr: &Expr, scope: &Scope) -> Result<Value, EvalError>;
 
 | 编号 | 任务 | 内容 | 验收 | 里程碑 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| E01 | 清单类型与解析 | [plugin-spec.md](plugin-spec.md) §3、§4、§6、§7 全部结构的类型；未知字段报错并给出行号 | 单测：示例插件（§10）全部可解析；未知字段报错 | P1 | 未开始 |
-| E02 | 清单校验 | `api_version` 与 `min_app`、`id` 格式与唯一、`badge` 格式、根目录候选互斥规则、glob 与正则可编译、SQL 为单条只读 `SELECT` 且含 `:cursor`、条件写法（含 `any`、`not`、数值比较）、`delta` 不在 `each` 内、凭据指针非空且任一段不含 `refresh`、`hosts` 格式（有 `url` 输入时允许为空）、静态 `url` 模板为 `https://`、模板引用存在、`url` 输入只在 URL 开头、`url` 与 `body` 不引用可选输入、写 `quota` 的规则有 `quota_time`、`emit` 必填字段齐全 | 单测：每条校验规则一个失败用例 | P1 | 未开始 |
-| E03 | 路径模板与根目录解析 | 模板变量（§3.2 表，含 `{env:NAME}`）、`env`、`json_file`、`file`、`exclusive` 分组、用户添加的根目录（带 `id`）；尚不存在的候选给出其最近一层已存在的上级目录供监听；`root_file` 按根目录解析顺序查找；符号链接解析后仍须位于根目录内 | 单测：三平台变量表、`{env:NAME}` 未设置、独占规则、`json_file` 缺失、上级目录计算 | P1 | 未开始 |
-| E04 | 值表达式求值 | [plugin-spec.md](plugin-spec.md) §8 全部表达式与附加键、类型规则；§4.3 条件（含 `any`、`not`、数值比较）；`delta` 按位置保存基准、同一记录同一位置只求值一次；`each`/`item`/`key` 作用域 | 单测：每种表达式含缺失、`null`、类型不符、负数、除零；同一累计字段在 `sub` 内与另一字段中各用一次 `delta` 时两处结果都正确 | P1 | 未开始 |
-| E05 | 插件加载与授权 | 内置嵌入与用户目录加载、同 id 覆盖、启停状态（`plugins` 表）、访问声明与摘要、批准状态判断；`api_version` 不同或 `min_app` 高于本体时不启用；`usage_digest`、`dedup_digest` 与 `reread_needed`（表中旧值为空视为不同；`dedup_digest` 不同时删除已消失文件的记录）；读 `plugins` 表、调用比对、经 `WriteRequest::PluginState` 写入由 app 完成（I06 接入），plugin crate 不访问数据库；启动时在用量线程开始扫描之前完成比对，运行中重新加载插件时再次比对；单个插件失败不影响其他 | 单测：覆盖、失败隔离、访问声明变化需重新批准、用量部分变化列为重读、去重键变化附带删除标记 | P1 | 未开始 |
-| E06 | 清单结构描述 | 由清单类型生成 `plugins/plugin.schema.json`；测试比对仓库中的文件，不一致时失败并提示重新生成的命令 | 测试通过 | P1 | 未开始 |
+| E01 | 清单类型与解析 | [plugin-spec.md](plugin-spec.md) §3、§4、§6、§7 全部结构的类型；未知字段报错并给出行号 | 单测：示例插件（§10）全部可解析；未知字段报错 | P1 | ✔ 完成 |
+| E02 | 清单校验 | `api_version` 与 `min_app`、`id` 格式与唯一、`badge` 格式、根目录候选互斥规则、glob 与正则可编译、SQL 为单条只读 `SELECT` 且含 `:cursor`、条件写法（含 `any`、`not`、数值比较）、`delta` 不在 `each` 内、凭据指针非空且任一段不含 `refresh`、`hosts` 格式（有 `url` 输入时允许为空）、静态 `url` 模板为 `https://`、模板引用存在、`url` 输入只在 URL 开头、`url` 与 `body` 不引用可选输入、写 `quota` 的规则有 `quota_time`、`emit` 必填字段齐全 | 单测：每条校验规则一个失败用例 | P1 | ✔ 完成 |
+| E03 | 路径模板与根目录解析 | 模板变量（§3.2 表，含 `{env:NAME}`）、`env`、`json_file`、`file`、`exclusive` 分组、用户添加的根目录（带 `id`）；尚不存在的候选给出其最近一层已存在的上级目录供监听；`root_file` 按根目录解析顺序查找；符号链接解析后仍须位于根目录内 | 单测：三平台变量表、`{env:NAME}` 未设置、独占规则、`json_file` 缺失、上级目录计算 | P1 | ✔ 完成 |
+| E04 | 值表达式求值 | [plugin-spec.md](plugin-spec.md) §8 全部表达式与附加键、类型规则；§4.3 条件（含 `any`、`not`、数值比较）；`delta` 按位置保存基准、同一记录同一位置只求值一次；`each`/`item`/`key` 作用域 | 单测：每种表达式含缺失、`null`、类型不符、负数、除零；同一累计字段在 `sub` 内与另一字段中各用一次 `delta` 时两处结果都正确 | P1 | ✔ 完成 |
+| E05 | 插件加载与授权 | 内置嵌入与用户目录加载、同 id 覆盖、启停状态（`plugins` 表）、访问声明与摘要、批准状态判断；`api_version` 不同或 `min_app` 高于本体时不启用；`usage_digest`、`dedup_digest` 与 `reread_needed`（表中旧值为空视为不同；`dedup_digest` 不同时删除已消失文件的记录）；读 `plugins` 表、调用比对、经 `WriteRequest::PluginState` 写入由 app 完成（I06 接入），plugin crate 不访问数据库；启动时在用量线程开始扫描之前完成比对，运行中重新加载插件时再次比对；单个插件失败不影响其他 | 单测：覆盖、失败隔离、访问声明变化需重新批准、用量部分变化列为重读、去重键变化附带删除标记 | P1 | ✔ 完成 |
+| E06 | 清单结构描述 | 由清单类型生成 `plugins/plugin.schema.json`；测试比对仓库中的文件，不一致时失败并提示重新生成的命令 | 测试通过 | P1 | ✔ 完成 |
 
 ## 4. 用量引擎（ingest crate）
 
@@ -274,17 +277,105 @@ pub trait UsageSink {                  // app 实现，各方法转为 WriteRequ
 }
 ```
 
-启动时用量线程先对 E05 列出的插件执行 `reread_plugin`，再执行 `scan_all`；运行中重新加载插件后同样处理。P1、P2 中 app 丢弃 `passive_quota`；P3 的迁移完成后，app 对含 `quota` 规则的插件发出 `PluginState`（`usage_digest: Some(None)`），启动比对时这些插件按 I06 重读一次以补齐被动额度。
+启动时用量线程先对 E05 列出的插件执行 `reread_plugin`，再执行 `scan_all`；运行中重新加载插件后同样处理。P1、P2 中 app 丢弃 `passive_quota`；P3 迁移把全部插件的 `usage_digest` 置空（[data-model.md](data-model.md) §1 的迁移机制内完成），启动比对时按 I06 重读一次以补齐被动额度。
+
+### 4.1 内部接口（I00–I06 共用）
+
+用量引擎内部按“发现 → 读取 → 规则执行 → 汇总提交”分层；读取器只产出原始项，不求值；规则执行只求值，不做 IO；批次提交与文件状态由 I06 的引擎负责。类型放在 `crates/ingest/src/types.rs`（I00），各层只依赖它们：
+
+```rust
+pub struct FileStamp { pub file_key: String, pub size: u64, pub mtime: jiff::Timestamp, pub offset: u64 }  // 上次处理后的文件状态（取自 files 表）
+
+pub struct Item<'a> {                    // 读取器交给规则执行的一项
+    pub value: &'a serde_json::Value,    // jsonl 一行、json 的一条记录、sqlite 的一行（列名为键）
+    pub raw: Option<&'a [u8]>,           // jsonl 的原始行字节（不含换行），其余为 None
+    pub end_offset: u64,                 // 处理完本项后的字节偏移，仅未压缩 jsonl 有意义，其余为 0
+    pub cursor: Option<&'a serde_json::Value>, // sqlite 本行的游标列值，其余为 None
+}
+
+pub enum ReadStatus { Done, Locked, Inapplicable(String) }   // Locked：sqlite 被锁，等下次变化；Inapplicable：查询失败
+
+pub struct ReadResult {
+    pub status: ReadStatus,
+    pub reset: bool,                     // 本次从头读取（新文件、截断、被替换、整体重读）：调用方须清空该文件的上下文与 delta 基准、bad_records 重新计数
+    pub size: u64, pub mtime: jiff::Timestamp,   // 读取开始时观察到的大小与修改时间
+    pub offset: u64,                     // 读完后的字节偏移（jsonl）
+    pub cursor: Option<serde_json::Value>,       // 读完后的游标（sqlite）
+    pub bad_lines: u64,                  // 读取层的失败数：超长行、非法 JSON
+    pub last_error: Option<String>,      // 不含记录原文
+}
+
+pub enum IngestError { /* thiserror：Io、Zstd、Sqlite、Visit(Box<dyn Error + Send + Sync>) 等，由 I00 定义 */ }
+
+pub fn read_decompressed(path: &Path, compressed: bool) -> Result<Vec<u8>, IngestError>;   // I00：zstd 多帧、末帧不完整时忽略该帧；整体读入内存
+```
+
+读取器（I02–I04）签名：
+
+```rust
+// I02
+pub fn read_jsonl(path: &Path, compressed: bool, prev: Option<&FileStamp>, file_key: &str,
+                  accept: &dyn Fn(&[u8]) -> bool,                       // 预过滤：返回 false 的行不解析、不访问
+                  visit: &mut dyn FnMut(Item<'_>) -> Result<(), IngestError>) -> Result<ReadResult, IngestError>;
+// I03
+pub fn load_json_document(path: &Path, compressed: bool) -> Result<serde_json::Value, IngestError>;
+pub fn select_records<'a>(doc: &'a serde_json::Value, pointer: &str) -> Result<Vec<&'a serde_json::Value>, IngestError>;  // "" 时整个文档为一条
+// I04
+pub fn read_sqlite(path: &Path, query: &str, cursor_column: &str, json_columns: &[String],
+                   prev_cursor: Option<&serde_json::Value>,             // None 时 :cursor 绑定 0
+                   visit: &mut dyn FnMut(Item<'_>) -> Result<(), IngestError>) -> Result<ReadResult, IngestError>;
+```
+
+`read_jsonl` 的续读判定：无 `prev`、`file_key` 与 `prev` 不同、或当前大小小于 `prev.offset` 时 `reset = true` 并从 0 读；否则从 `prev.offset` 读；压缩文件每次整体读（`reset = true`）。只处理以换行结尾的完整行，未完成的行留待下次（`offset` 停在其行首）。`visit` 返回错误即中止并原样返回该错误。
+
+规则执行（I05）签名：
+
+```rust
+pub struct FileContext { pub vars: BTreeMap<String, serde_json::Value>, pub delta: plugin::DeltaState }
+impl FileContext {
+    pub fn from_state(map: &serde_json::Map<String, serde_json::Value>) -> Result<Self, IngestError>;   // 读 FileState.context：键 "vars" 与 "delta"
+    pub fn to_state(&self) -> serde_json::Map<String, serde_json::Value>;                             // 写回同一布局
+}
+pub struct Output { pub records: Vec<(model::UsageRecord, model::DuplicatePolicy)>,
+                    pub quota: Vec<(Vec<model::QuotaWindow>, jiff::Timestamp)>,
+                    pub bad_records: u64, pub last_error: Option<String> }
+pub struct StreamRunner { /* 持有插件 id、Stream 清单与预过滤字面量 */ }
+impl StreamRunner {
+    pub fn new(plugin_id: &str, stream: &plugin::Stream) -> Result<Self, IngestError>;
+    pub fn prefilter(&self) -> Option<Prefilter>;                       // 无法预过滤（某规则无字符串等值条件）时为 None
+    pub fn document_context(&self, doc: &serde_json::Value, ctx: &mut FileContext, file: plugin::FileInfo<'_>) -> Result<(), IngestError>;  // json 数据流的 document_context
+    pub fn process(&self, item: &Item<'_>, file: plugin::FileInfo<'_>, ctx: &mut FileContext, out: &mut Output);   // 单项失败只增加 out.bad_records
+}
+impl Prefilter { pub fn accepts(&self, raw: &[u8]) -> bool; }
+```
+
+发现（I01）签名：
+
+```rust
+pub struct DiscoveredFile { pub plugin_id: String, pub stream_id: String, pub path: PathBuf, pub relative: PathBuf, pub size: u64, pub mtime: jiff::Timestamp }
+pub struct Discovery { /* 持有已启用插件的数据流匹配器与解析后的根目录 */ }
+impl Discovery {
+    pub fn new(plugins: &[plugin::LoadedPlugin], env: &plugin::Environment, user_roots: &HashMap<String, Vec<plugin::UserRoot>>) -> Result<Self, IngestError>;
+    pub fn list_files(&self) -> Result<Vec<DiscoveredFile>, IngestError>;                  // 全量枚举
+    pub fn match_path(&self, path: &Path) -> Vec<(String /*plugin_id*/, String /*stream_id*/, PathBuf /*relative*/)>;   // 事件路径匹配
+}
+pub struct Watcher { /* notify 监听 + 500 ms 去抖；输出路径批次 */ }
+impl Watcher { pub fn start(discovery: &Discovery, tx: crossbeam_channel::Sender<Vec<PathBuf>>) -> Result<Self, IngestError>;
+               pub fn pause(&self); pub fn resume(&self); pub fn limited_roots(&self) -> Vec<PathBuf>; }   // limited_roots：监听数达到上限的根目录
+```
+
+文件标识（`file_key`）由 app 的 `platform/` 提供（architecture.md §2.1），引擎通过注入的函数 `fn(&Path) -> io::Result<String>` 取得，ingest 不含平台分支。引擎（I06）按“`read_*` → `StreamRunner::process` → 每 1000 项或读完一个文件时 `UsageSink::batch`（`FileState.offset` 取最近一项的 `end_offset`，读完则取 `ReadResult.offset`；`context` 取 `FileContext::to_state()`）”组织；`reset = true` 时先以空 `FileContext` 开始。
 
 | 编号 | 任务 | 内容 | 验收 | 里程碑 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| I01 | 文件发现与监听 | 按根目录与 `globs`/`exclude`/`roots` 匹配；`notify` 监听根目录、500 ms 去抖；SQLite 同时监听 `-wal`；非递归监听尚不存在的候选路径最近一层已存在的上级目录，出现后重新解析；启动时对比大小与修改时间补读离线期间的变化；Linux 监听数达到上限时报告该根目录“监听受限”；暂停采集（停止处理事件，恢复时按启动流程补读） | 单测：匹配规则；手动：写入后 2 s 内产出、客户端目录后建立后被发现 | P1 | 未开始 |
-| I02 | `jsonl` 读取 | 字节偏移续读、只处理完整行、截断与替换从头重读、16 MiB 行上限；zstd（含多帧、末帧不完整）整体重读 | 单测：追加、半行、截断、替换、压缩 | P1 | 未开始 |
-| I03 | `json` 读取 | `records` 指针、`document_context`、变化即整体重读 | 单测 | P1 | 未开始 |
-| I04 | `sqlite` 读取 | 只读打开、`:cursor` 绑定（`>=`）与推进、`json_columns`、锁定时等待下次变化、查询失败的数据流记为“不适用” | 单测：游标推进、锁定、表不存在 | P1 | 未开始 |
-| I05 | 规则执行 | `when`/`set`/`each`（含 `where`）/`emit`/`quota` 按 [plugin-spec.md](plugin-spec.md) §4.3 顺序执行；上下文随文件状态保存与恢复，值类型与 1 KiB 上限；被动额度的 `quota_time` 与 `optional` 窗口；字面量预过滤；记录校验失败计数与原因 | 单测：多规则命中、上下文跨续读恢复、`each` 展开与单元素失败、被动额度部分窗口缺失、预过滤不改变结果 | P1 | 未开始 |
-| I06 | 首次导入与重读 | 全量扫描、按文件分批提交、进度信号；app 侧接入：启动时读 `plugins` 表并按 E05 比对，内置插件首次出现时以 `enabled: Some(true)` 写入行；导入期间的新写入照常处理；`reread_plugin` 分两阶段：① 对 `files` 表中该插件的每一行，文件仍存在、或已消失且 `drop_vanished` 为真时发出 `reset_file`（已消失且不删除的保留其历史记录），并丢弃内存中该插件的全部文件状态；② 全部清除发出后，按当前清单的根目录与数据流重新发现文件并从头读取。全部完成后 `reread_done`；中途退出时摘要未更新，下次启动整体重来 | C07 生成的 1 GB 合成日志 ≤ 20 s（[requirements.md](requirements.md) §4）；单测：重读后无重复计数；重读不沿用旧偏移；同一记录出现在两个文件且 `on_duplicate = "max"` 时，改规则后的重读结果不与旧值合并；数据流删除后其旧文件不再读取；去重键变化后已消失文件的旧记录被删除 | P1 | 未开始 |
-| I07 | 内置插件样本测试 | 遍历 `plugins/*` 运行用量样本（含分步增量用例），比对原始输出与按去重策略合并后的最终记录（[plugin-spec.md](plugin-spec.md) §9.1） | 测试通过 | P1 | 未开始 |
+| I00 | 公共类型与解压 | §4.1 的 `types.rs`（`FileStamp`、`Item`、`ReadStatus`、`ReadResult`、`IngestError`）与 `read_decompressed`（zstd 多帧；末帧不完整时忽略该帧） | 单测：多帧、末帧不完整、未压缩直读 | P1 | ✔ 完成 |
+| I01 | 文件发现与监听 | 按根目录与 `globs`/`exclude`/`roots` 匹配；`notify` 监听根目录、500 ms 去抖；SQLite 同时监听 `-wal`；非递归监听尚不存在的候选路径最近一层已存在的上级目录，出现后重新解析；启动时对比大小与修改时间补读离线期间的变化；Linux 监听数达到上限时报告该根目录“监听受限”；暂停采集（停止处理事件，恢复时按启动流程补读） | 单测：匹配规则；手动：写入后 2 s 内产出、客户端目录后建立后被发现 | P1 | ✔ 完成 |
+| I02 | `jsonl` 读取 | 字节偏移续读、只处理完整行、截断与替换从头重读、16 MiB 行上限；zstd（含多帧、末帧不完整）整体重读 | 单测：追加、半行、截断、替换、压缩 | P1 | ✔ 完成 |
+| I03 | `json` 读取 | `records` 指针、`document_context`、变化即整体重读 | 单测 | P1 | ✔ 完成 |
+| I04 | `sqlite` 读取 | 只读打开、`:cursor` 绑定（`>=`）与推进、`json_columns`、锁定时等待下次变化、查询失败的数据流记为“不适用” | 单测：游标推进、锁定、表不存在 | P1 | ✔ 完成 |
+| I05 | 规则执行 | `when`/`set`/`each`（含 `where`）/`emit`/`quota` 按 [plugin-spec.md](plugin-spec.md) §4.3 顺序执行；上下文随文件状态保存与恢复，值类型与 1 KiB 上限；被动额度的 `quota_time` 与 `optional` 窗口；字面量预过滤；记录校验失败计数与原因 | 单测：多规则命中、上下文跨续读恢复、`each` 展开与单元素失败、被动额度部分窗口缺失、预过滤不改变结果 | P1 | ✔ 完成 |
+| I06 | 首次导入与重读 | 全量扫描、按文件分批提交、进度信号；首次导入（库中尚无该批文件的读取状态）经写线程发 `DropIndexes`、以批量导入模式写入、结束发 `EnsureIndexes`（[data-model.md](data-model.md) §2）；app 侧接入：启动时读 `plugins` 表并按 E05 比对，内置插件首次出现时以 `enabled: Some(true)` 写入行；导入期间的新写入照常处理；`reread_plugin` 分两阶段：① 对 `files` 表中该插件的每一行，文件仍存在、或已消失且 `drop_vanished` 为真时发出 `reset_file`（已消失且不删除的保留其历史记录），并丢弃内存中该插件的全部文件状态；② 全部清除发出后，按当前清单的根目录与数据流重新发现文件并从头读取。全部完成后 `reread_done`；中途退出时摘要未更新，下次启动整体重来 | C07 生成的 1 GB 合成日志 ≤ 20 s（[requirements.md](requirements.md) §4）；单测：重读后无重复计数；重读不沿用旧偏移；同一记录出现在两个文件且 `on_duplicate = "max"` 时，改规则后的重读结果不与旧值合并；数据流删除后其旧文件不再读取；去重键变化后已消失文件的旧记录被删除 | P1 | ✔ 完成 |
+| I07 | 内置插件样本测试 | 遍历 `plugins/*` 运行用量样本（含分步增量用例），比对原始输出与按去重策略合并后的最终记录（[plugin-spec.md](plugin-spec.md) §9.1） | 测试通过 | P1 | ✔ 完成 |
 
 ## 5. 计价（pricing crate）
 
@@ -302,12 +393,12 @@ impl PriceBook {
 
 | 编号 | 任务 | 内容 | 验收 | 里程碑 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| R01 | 价格表解析与校验 | [pricing.md](pricing.md) §8.2、§8.3；十进制字符串精确转整数 | 单测：每条校验规则一个失败用例 | P1 | 未开始 |
-| R02 | 模型匹配 | `provider/model` 优先、精确优先、最长前缀、不区分大小写；冲突检测 | 单测 | P1 | 未开始 |
-| R03 | 档位选择与金额计算 | [pricing.md](pricing.md) §3–§5；含 `output_max` 的档位排序；生效期与服务层级选择；逐项取整 | 单测：本文件 §1.4 所列场景；[pricing.md](pricing.md) §4 输入 × 输出分档示例；§5.1 示例结果一致 | P1 | 未开始 |
-| R04 | 计价状态与算式 | [pricing.md](pricing.md) §6 全部状态；`explain` | 单测：每种状态一个用例 | P1 | 未开始 |
-| R05 | 内置价格表（P1 模型） | 对照官方价格页录入 Anthropic、OpenAI、Google 全部在售文本模型，含长上下文档位、缓存单价、服务层级；逐条写 `source_url` 与 `checked`；[pricing.md](pricing.md) §8.4 的核实点结论补入该文件 | 加载测试通过；逐条附来源链接交主会话核对 | P1 | 未开始 |
-| R06 | 覆盖文件与重算 | 读写 `pricing-overrides.toml`；`pricing_state` 迁移；按 [pricing.md](pricing.md) §9 的顺序换价、找出需重算的组合并经写线程分批重算；启动时比对发现程序升级带来的变化 | 单测：覆盖替换整条模型、为未定价模型添加价格后其请求被计价、条目摘要不变的组合不重算；手动：改价后账本金额更新 | P2 | 未开始 |
+| R01 | 价格表解析与校验 | [pricing.md](pricing.md) §8.2、§8.3；十进制字符串精确转整数 | 单测：每条校验规则一个失败用例 | P1 | ✔ 完成 |
+| R02 | 模型匹配 | `provider/model` 优先、精确优先、最长前缀、不区分大小写；冲突检测 | 单测 | P1 | ✔ 完成 |
+| R03 | 档位选择与金额计算 | [pricing.md](pricing.md) §3–§5；含 `output_max` 的档位排序；生效期与服务层级选择；逐项取整 | 单测：本文件 §1.4 所列场景；[pricing.md](pricing.md) §4 输入 × 输出分档示例；§5.1 示例结果一致 | P1 | ✔ 完成 |
+| R04 | 计价状态与算式 | [pricing.md](pricing.md) §6 全部状态；`explain` | 单测：每种状态一个用例 | P1 | ✔ 完成 |
+| R05 | 内置价格表（P1 模型） | 对照官方价格页录入 Anthropic、OpenAI、Google 全部在售文本模型，含长上下文档位、缓存单价、服务层级；逐条写 `source_url` 与 `checked`；[pricing.md](pricing.md) §8.4 的核实点结论补入该文件 | 加载测试通过；逐条附来源链接交主会话核对 | P1 | ✔ 完成 |
+| R06 | 覆盖文件与重算 | 读写 `pricing-overrides.toml`；`pricing_state` 迁移；按 [pricing.md](pricing.md) §9 的顺序换价、找出需重算的组合并经写线程分批重算；启动时比对发现程序升级带来的变化 | 单测：覆盖替换整条模型、为未定价模型添加价格后其请求被计价、条目摘要不变的组合不重算；手动：改价后账本金额更新 | P2 | ✔ 完成 |
 | R07 | 配置倍率 | [pricing.md](pricing.md) §7 | 单测 | P5 | 未开始 |
 | R08 | 价格表在线更新 | 用户手动触发，从本仓库发布的价格表文件获取，校验通过后作为新的内置层；显示差异后确认生效 | 手动 | P6 | 未开始 |
 | R09 | 内置价格表（P4 模型） | 录入 P4 插件涉及的模型：DeepSeek、智谱 GLM、Kimi、MiniMax、通义千问、xAI Grok、小米 MiMo 等，人民币定价的平台按人民币录入 | 同 R05 | P4 | 未开始 |
@@ -320,7 +411,10 @@ impl PriceBook {
 pub struct QuotaEngine { /* 持有 PluginSet 的额度部分 */ }
 
 impl QuotaEngine {
+    pub fn new(plugins: &[LoadedPlugin], env: Environment) -> Self;
     pub fn fetch(&self, account: &Account, ctx: &FetchCtx) -> Result<QuotaReport, QuotaError>;
+    /// 在额度线程上运行刷新计划，直到收到 `Stop` 或命令发送端关闭。
+    pub fn run(&self, io: &RefreshIo<'_>, commands: &Receiver<QuotaCommand>, outcomes: &Sender<QuotaOutcome>);
 }
 
 pub struct FetchCtx<'a> {
@@ -329,17 +423,48 @@ pub struct FetchCtx<'a> {
     pub fs: &'a dyn CredentialReader,      // 凭据文件与钥匙串
     pub now: jiff::Timestamp,
 }
+
+/// 由 app 以系统凭据管理器实现；仅当条目不存在时返回 `Ok(None)`。
+pub trait SecretStore {
+    fn read(&self, name: &str) -> Result<Option<String>, SecretError>;
+}
+
+pub struct RefreshIo<'a> {
+    pub http: &'a dyn HttpClient,
+    pub secrets: &'a dyn SecretStore,
+    pub fs: &'a dyn CredentialReader,
+    pub clock: &'a dyn Clock,
+}
+
+pub enum QuotaCommand {
+    /// 替换全部账户与缺省间隔；仍在列表中的账户保留计时状态。启动及账户、缺省间隔变化后发送。
+    Configure { accounts: Vec<ScheduledAccount>, default_refresh_secs: u64 },
+    Refresh(i64),      // 单账户刷新
+    RefreshAll,        // 托盘与 Ctrl+R
+    PanelOpened,
+    Stop,
+}
+
+pub struct ScheduledAccount { pub account: Account, pub fetched_at: Option<jiff::Timestamp> }  // fetched_at 取自 quota_state
+
+/// 每次查询先发 `Started`，完成后发 `Finished`。账户可能在查询期间被删除。
+pub enum QuotaOutcome {
+    Started { account_id: i64 },
+    Finished { account_id: i64, result: Result<QuotaReport, QuotaError> },
+}
 ```
+
+插件重新加载时停止 `run`、重建引擎后再启动。改了账户的密钥或输入后由 app 发 `Refresh`。
 
 | 编号 | 任务 | 内容 | 验收 | 里程碑 | 状态 |
 | --- | --- | --- | --- | --- | --- |
-| Q01 | 账户与密钥 | P3 表迁移（迁移完成后由 app 把含 `quota` 规则的插件的 `usage_digest` 置空，见 §4）；账户写入经 `AccountSave`、`AccountDelete`；自动账户的生成与移除（凭据出现 / 消失、被动额度出现）；手动账户的输入保存，`secret` 输入写入系统凭据管理器（Windows 凭据管理器、Linux Secret Service；Linux 无密钥服务时按 [architecture.md](architecture.md) §7.1 报告） | 单测（凭据管理器部分在 Windows 上手动，Linux 由 C08 验证） | P3 | 未开始 |
-| Q02 | 凭据读取 | `root_file`/`path`/钥匙串候选、平台限定、`json`/`text` 格式、`fields`（值须为字符串或数字；`text` 内容为 JSON 对象或数组时拒绝）、`expires_at`；每次重新读取、不缓存 | 单测：候选顺序、过期、字段缺失、字段取到对象 | P3 | 未开始 |
-| Q03 | 请求执行 | 模板（输入、凭据、前序响应引用）、`query` 与 `if_input`、`body` 序列化、代入编码与控制字符检查、可选输入省略、主机与端口规则、凭据只发往 `hosts`、HTTPS 与不降级的同主机重定向、超时与大小上限、日志脱敏（[plugin-spec.md](plugin-spec.md) §6.2、§6.4） | 单测（替换 `HttpClient`）：每条规则一个用例 | P3 | 未开始 |
-| Q04 | 错误分类与报告映射 | [plugin-spec.md](plugin-spec.md) §6.3 错误规则与缺省分类；§7 窗口与余额映射（`each`/`where`/`optional`、比例计算、单位与币种、`id` 重复） | 单测 | P3 | 未开始 |
-| Q05 | 刷新计划与快照 | 刷新间隔取账户设置，未设置时取插件 `refresh_secs`，再取设置 `default_refresh_secs`，计划间隔不小于 60 秒；手动刷新与打开面板触发的刷新对同一账户 30 秒内只执行一次；打开面板时刷新获取时间超过 60 秒的账户；失败保留上次数据并按计划继续（不追加重试）；快照变化才写、保留 180 天；被动与主动来源按时间合并；余额可用天数（过去 7 日余额下降量的日均） | 单测：计划时序、间隔优先级、30 秒去抖、合并、可用天数 | P3 | 未开始 |
-| Q06 | 阈值提醒 | 窗口阈值与余额阈值；`alerts_sent` 去重与重新生效（[data-model.md](data-model.md) §2）；系统通知（Windows 与 Linux） | 单测：同周期不重复；手动：Windows 上通知弹出（Linux 由 C08 验证） | P3 | 未开始 |
-| Q07 | 额度样本测试与工具 | 遍历 `plugins/*` 运行额度样本（模拟响应、期望请求、期望报告）；`pikatok-report plugin run --quota` | 测试通过；手动运行示例插件 | P3 | 未开始 |
+| Q01 | 账户与密钥 | P3 表迁移（同一迁移事务内把全部插件的 `usage_digest` 置空，使日志重读一次以补读被动额度，见 §4）；账户写入经 `AccountSave`、`AccountDelete`；自动账户的生成与移除（凭据出现 / 消失、被动额度出现）；手动账户的输入保存，`secret` 输入写入系统凭据管理器（Windows 凭据管理器、Linux Secret Service；Linux 无密钥服务时按 [architecture.md](architecture.md) §7.1 报告） | 单测（凭据管理器部分在 Windows 上手动，Linux 由 C08 验证） | P3 | 进行中 |
+| Q02 | 凭据读取 | `root_file`/`path`/钥匙串候选、平台限定、`json`/`text` 格式、`fields`（值须为字符串或数字；`text` 内容为 JSON 对象或数组时拒绝）、`expires_at`；每次重新读取、不缓存 | 单测：候选顺序、过期、字段缺失、字段取到对象 | P3 | 进行中 |
+| Q03 | 请求执行 | 模板（输入、凭据、前序响应引用）、`query` 与 `if_input`、`body` 序列化、代入编码与控制字符检查、可选输入省略、主机与端口规则、凭据只发往 `hosts`、HTTPS 与不降级的同主机重定向、超时与大小上限、日志脱敏（[plugin-spec.md](plugin-spec.md) §6.2、§6.4） | 单测（替换 `HttpClient`）：每条规则一个用例 | P3 | 进行中 |
+| Q04 | 错误分类与报告映射 | [plugin-spec.md](plugin-spec.md) §6.3 错误规则与缺省分类；§7 窗口与余额映射（`each`/`where`/`optional`、比例计算、单位与币种、`id` 重复） | 单测 | P3 | 进行中 |
+| Q05 | 刷新计划与快照 | 刷新间隔取账户设置，未设置时取插件 `refresh_secs`，再取设置 `default_refresh_secs`，计划间隔不小于 60 秒；手动刷新与打开面板触发的刷新对同一账户 30 秒内只执行一次；打开面板时刷新获取时间超过 60 秒的账户；失败保留上次数据并按计划继续（不追加重试）；快照变化才写、保留 180 天；被动与主动来源按时间合并；余额可用天数（过去 7 日余额下降量的日均） | 单测：计划时序、间隔优先级、30 秒去抖、合并、可用天数 | P3 | 进行中 |
+| Q06 | 阈值提醒 | 窗口阈值与余额阈值；`alerts_sent` 去重与重新生效（[data-model.md](data-model.md) §2）；系统通知（Windows 与 Linux） | 单测：同周期不重复；手动：Windows 上通知弹出（Linux 由 C08 验证） | P3 | 进行中 |
+| Q07 | 额度样本测试与工具 | 遍历 `plugins/*` 运行额度样本（模拟响应、期望请求、期望报告）；`pikatok-report plugin run --quota` | 测试通过；手动运行示例插件 | P3 | 进行中 |
 
 ## 7. 内置插件（plugins/）
 
@@ -357,10 +482,10 @@ pub struct FetchCtx<'a> {
 
 | 编号 | 插件 | 内容 | 里程碑 | 状态 |
 | --- | --- | --- | --- | --- |
-| G01 | `claude-code` | 用量 | P1 | 未开始 |
-| G02 | `codex` | 用量与被动额度 | P1 | 未开始 |
-| G03 | `gemini-cli` | 用量 | P1 | 未开始 |
-| G04 | `opencode` | 用量 | P1 | 未开始 |
+| G01 | `claude-code` | 用量 | P1 | ✔ 完成 |
+| G02 | `codex` | 用量与被动额度 | P1 | ✔ 完成 |
+| G03 | `gemini-cli` | 用量 | P1 | ✔ 完成 |
+| G04 | `opencode` | 用量 | P1 | ✔ 完成 |
 | G05 | `claude-code` | 额度（订阅窗口） | P3 | 未开始 |
 | G06 | `codex` | 额度（主动查询） | P3 | 未开始 |
 | G07 | `gemini-cli` | 额度 | P3 | 未开始 |
@@ -464,6 +589,6 @@ pub struct FetchCtx<'a> {
 | C03 | 版本检查 | 设置中手动检查 GitHub 最新 Release 并打开下载页；不自动下载安装 | 手动 | P6 | 未开始 |
 | C04 | 性能测量 | 启动、内存、导入、查询的测量方法与记录，数据用 C07 生成 | 产出 [requirements.md](requirements.md) §4.1 的一行记录 | P2 | 未开始 |
 | C05 | macOS 发行 | CI 测试矩阵加入 macOS arm64，产出发行包 | 产物可运行 | P6 | 未开始 |
-| C07 | 合成数据 | 自行定义一个虚构的 `jsonl` 格式及其插件清单（按 [plugin-spec.md](plugin-spec.md) 编写，放在 `crates/ingest/tests/fixtures/synthetic/`），生成可指定规模的该格式日志；向数据库填充指定条数的合成请求（分布于多个插件、模型、项目、档位与计价状态） | 生成 1 GB 日志与百万条请求各一次，供 I06、K07 验收 | P1 | 未开始 |
+| C07 | 合成数据 | 自行定义一个虚构的 `jsonl` 格式及其插件清单（按 [plugin-spec.md](plugin-spec.md) 编写，放在 `crates/ingest/tests/fixtures/synthetic/`），生成可指定规模的该格式日志；向数据库填充指定条数的合成请求（分布于多个插件、模型、项目、档位与计价状态） | 生成 1 GB 日志与百万条请求各一次，供 I06、K07 验收 | P1 | ✔ 完成 |
 | C06 | arm64 实机验证 | 在 Windows arm64 与 Linux arm64 设备上按 [ui.md](ui.md) §6 抽查截图与基本功能 | 截图与功能清单通过 | P6 | 未开始 |
 | C08 | Linux 实机验证 | 在 Ubuntu 24.04 桌面的 Wayland 与 Xorg 会话中：[architecture.md](architecture.md) §2.3 的 Linux 条目、§7.1 各项（托盘、面板放置、无托盘时以主窗口启动）、单实例、开机启动、通知、Secret Service、文件夹选择器；按 [ui.md](ui.md) §6 截图；按 [requirements.md](requirements.md) §4 测量 Linux 性能；完成后删去 README 中“未经实机验证”的说明 | 截图、功能清单通过；产出一行 Linux 测量记录 | P6 | 未开始 |

@@ -37,36 +37,36 @@
 - 根目录：`CLAUDE_CONFIG_DIR`（独占）；否则 `{home}/.claude`、`{home}/.config/claude`。
 - 文件：`projects/**/*.jsonl`（含 `<会话>/subagents/` 与其下 `workflows/` 中的子代理记录）。
 - 记录：`/type` = `assistant`，`/message/id` 与 `/message/usage` 存在，`/message/model` ≠ `<synthetic>`。`<synthetic>` 记录没有 `/requestId` 且 token 全 0，必须由 `ne` 条件过滤，否则因去重键缺失计为解析失败。
-- 映射：时间 `/timestamp`（rfc3339，毫秒，UTC）；模型 `/message/model`；会话 `/sessionId`；工作目录 `/cwd`；子代理 `/isSidechain`（子代理文件均为 `true`）；服务层级 `/message/usage/service_tier`（实测只见 `standard`）。
+- 映射：时间 `/timestamp`（rfc3339，毫秒，UTC）；模型 `/message/model`；会话 `/sessionId`；工作目录 `/cwd`；子代理 `/isSidechain`（子代理文件均为 `true`）；服务层级先看 `/message/usage/speed`（`fast` 映射为 `fast`），否则取 `/message/usage/service_tier`（实测只见 `standard`）。
 - token（输入不含缓存）：`input` = `/message/usage/input_tokens`；`cache_read` = `cache_read_input_tokens`；`cache_write_1h` = `cache_creation/ephemeral_1h_input_tokens`；`cache_write_5m` = `cache_creation/ephemeral_5m_input_tokens`，没有细分时为 `cache_creation_input_tokens − 1h 部分`；`output` = `output_tokens`（含推理）；`reasoning` = `output_tokens_details/thinking_tokens`（可选，实测恒不大于 `output_tokens`）。
 - 不得使用：`usage/iterations` 数组，其元素与顶层用量相同，求和会重复计数。
-- 去重：`/message/id` + `/requestId`；实测同一消息拆成多行时各行用量完全相同，`on_duplicate = "max"`（兼顾流式中途值的可能，对相同值与 `ignore` 结果一致）。
+- 去重：`/message/id` + `/requestId`；实测同一消息拆成多行时各行用量完全相同；流式中途写出的行可能偏小，故 `on_duplicate = "max"`（对相同值与 `ignore` 结果一致）。
 - 备注：恢复与分叉会话会把旧记录复制进新文件，靠去重键合并。
 - 核实记录（2026-12-07）：约 2 GB、1500 余个文件的本机数据，其中子代理文件占大多数；39237 个不同消息 id 对应 88999 行；同一 id 跨文件 15 个，用量全部相同；未见 `.zst` 文件与 `workflows/` 目录。
 
 ### 2.2 `codex`
 
 - 根目录：`CODEX_HOME`（独占）；否则 `{home}/.codex`。
-- 文件：`sessions/**/rollout-*.jsonl`、`sessions/**/rollout-*.jsonl.zst`、`archived_sessions/*`（两个数据流）。
+- 文件：明文流 `sessions/**/rollout-*.jsonl`，压缩流 `sessions/**/rollout-*.jsonl.zst` 与 `archived_sessions/*.zst`（两个数据流，两流规则相同；按压缩分流，便于显式声明 `compression`）。
 - 记录结构：每行 `{timestamp, type, payload}`（另有 `ordinal`、`metadata`，不使用）。时间戳为 rfc3339，毫秒，UTC。
-  - `type = session_meta`：`set` 会话 `/payload/id`、工作目录 `/payload/cwd`；子代理文件的 `/payload/source` 是含 `subagent` 的对象（普通会话为字符串），`/payload/parent_thread_id` 存在，可据此 `set` 子代理标志。
+  - `type = session_meta`：只取文件内第一条（`ctx exists = false` 条件）。`set` 会话 `/payload/id`、工作目录 `/payload/cwd`、服务商 `/payload/model_provider`；子代理文件的 `/payload/source` 是含 `subagent` 的对象（普通会话为字符串），`/payload/parent_thread_id` 存在，据此 `set` 子代理标志，规则必须排在会话规则之前。分叉型子代理文件（实测 100 个）含第二条重放的父线程 `session_meta`，若取第二条，子代理用量会记到父会话名下且子代理标志变 `false`。子代理文件的 `id` 是子线程，`session_id` 是根会话。
   - `type = turn_context`：`set` 模型 `/payload/model`。
-  - `type = event_msg` 且 `/payload/type = thread_settings_applied`：`set` 服务层级 `/payload/thread_settings/service_tier`（实测取值 `default`、`priority`，`default` 映射为 `standard`）；该事件的 `/payload/thread_settings/model` 也有模型，与 `turn_context` 择一为准。
+  - `type = event_msg` 且 `/payload/type = thread_settings_applied`：`set` 服务层级 `/payload/thread_settings/service_tier`（实测取值 `default`、`priority`；映射 `default`→`standard`、`priority`→`priority`、`fast`→`priority`、`flex`→`flex`，后两项来自官方源码，本机无样本）；该事件的 `/payload/thread_settings/model` 也有模型，与 `turn_context` 择一为准。
   - `type = event_msg` 且 `/payload/type = token_count` 且 `/payload/info` 非空：`emit`。
   - `type = token_usage_record` 与 token_count 同源，不得产出记录，否则重复计数。
-- token（输入**含**缓存）：优先单次值 `/payload/info/last_token_usage`，没有时对 `/payload/info/total_token_usage` 求 `delta`。`input` = `input_tokens − cached_input_tokens`；`cache_read` = 缓存命中；`output` = `output_tokens`（已含推理，`total_tokens` = `input_tokens + output_tokens`）；`reasoning` = `reasoning_output_tokens`。`cache_write_input_tokens` 字段存在但实测恒为 0，不映射。
-- 去重：会话 id + `total_token_usage/total_tokens`（文件内单调不降）；同值重复写出 `ignore`。实测同一会话 id 可出现在多个文件（分叉），完整重放（累计值与单次值都相同）未见，重复条目靠去重键合并。
+- token（输入**含**缓存）：优先单次值 `/payload/info/last_token_usage`，没有时对 `/payload/info/total_token_usage` 求 `delta`（实测 `last_token_usage` 恒存在，`delta` 只是备用路径）。必须以单次值为准：7 个带 `history_base` 的延续文件继承了前文累计值，对累计值求 `delta` 会多算约 4000 万 input。单次值 `input` 与 `output` 都为 0 的记录（上下文快照，累计值不变）不产出。`input` = `input_tokens − cached_input_tokens`；`cache_read` = 缓存命中；`output` = `output_tokens`（已含推理，`total_tokens` = `input_tokens + output_tokens`）；`reasoning` = `reasoning_output_tokens`。`cache_write_input_tokens` 字段存在但实测恒为 0，不映射。
+- 去重：会话 id + `total_token_usage/total_tokens`（文件内单调不降）；同值重复写出 `ignore`。同一会话 id 出现在多个文件，主要原因是分叉文件内重放的第二条 `session_meta`，另有 7 个延续文件（`history_base`）；按第一条 `session_meta` 取会话后，跨文件的（会话，累计值）重复为 0，文件内同值重复写出靠去重键合并。
 - 已知口径：约 0.1% 的条目累计值相同而单次值不同，按去重键只保留第一条；累计值是权威计数（核对 83 个文件均与累计增量一致）。
-- 被动额度：`quota_time` 取行 `/timestamp`；`/payload/rate_limits/primary` 与 `secondary`（`optional`，可能为 `null`）的 `used_percent`、`window_minutes`（实测 300 与 10080）、`resets_at`（unix 秒整数）。`rate_limits` 本身也可为 `null`，`info` 为空时 `rate_limits` 仍可能有值。
-- 核实记录（2026-12-07）：本机 620 个文件（含 298 个 `.zst`，无同名成对），`archived_sessions` 只见 1 个 `.zst`；两个数据流的文件匹配写法保持不变。
+- 被动额度：只取 `/payload/rate_limits/limit_id` = `codex` 的记录（另有 `premium` 桶，窗口全为 `null`，不得与 `primary` 混用）；`quota_time` 取行 `/timestamp`；`/payload/rate_limits/primary` 与 `secondary`（`optional`，可能为 `null`）的 `used_percent`、`window_minutes`（实测 300 与 10080）、`resets_at`（unix 秒整数）。`rate_limits` 本身也可为 `null`，`info` 为空时 `rate_limits` 仍可能有值。
+- 核实记录（2026-12-07，0.166.0–0.173.0，官方最新发布 0.174.0）：本机 697 个文件（398 个 `.jsonl`、298 个 `.jsonl.zst`，`archived_sessions` 1 个 `.zst`）；去重后 25950 条请求，与独立脚本按（第一条 `session_meta` 的 id，`total_tokens`）去重求和的总数及「服务层级 × 是否子代理」四个分组全部一致；按线程取累计最大值求和的另一路核对，input、output、cache 差异分别约 0.05%、0.01%、0（分叉后被放弃的分支）。`last_usage_includes_reasoning` 在真、假、缺三种值下 `total_tokens` 都等于 `input + output`，输出已含推理。官方依据：`developers.openai.com/codex/config-advanced`（`CODEX_HOME`）与 `openai/codex` 仓库 `codex-rs/protocol/src/protocol.rs`（`TokenUsage`、`RateLimitWindow`，`used_percent` 为浮点且可超过 100）、`config_types.rs`（服务层级）。未验证：`flex`、`fast` 层级与小数或超 100 的 `used_percent` 只在虚构样本中验证；主动额度（G06）未核实。
 
 ### 2.3 `gemini-cli`
 
-- 根目录：`{home}/.gemini`。
+- 根目录：`GEMINI_CLI_HOME`（独占，实际目录为 `{env:GEMINI_CLI_HOME}/.gemini`）；否则 `{home}/.gemini`。
 - 核实范围：本机没有该客户端的会话数据，以下依据上游源码与官方文档（2026-12-07），未经真实样本验证；G03 的样本由此推断后虚构，汇报写“仅样本验证”。
-- 文件：当前版本写 `tmp/*/chats/session-*.jsonl`（只追加，每行一条记录；子代理会话在 `chats/<父会话 id>/` 下，本批不接入）；旧版 `tmp/*/chats/session-*.json`（`json`，`records = "/messages"`，`document_context` 取会话 `/sessionId`）保留为第二个数据流。
-- 记录：`/type` = `gemini` 且 `/tokens` 为对象，四项 token（`input`、`output`、`cached`、`thoughts`）全 0 跳过（`when` 中写 `any` 加四个 `gt = 0`）。`jsonl` 中以 `$set`、`$patch`、`$rewindTo` 为键的控制行不带 `/type`，不满足条件，被忽略。
-- 映射：时间 `/timestamp`（rfc3339，毫秒，UTC）；模型 `/model`；消息 id `/id`；`jsonl` 的会话 id 取文件内记录的 `/sessionId`（`set` 到上下文，待样本确认位置）。
+- 文件：当前版本写 `tmp/*/chats/session-*.jsonl`（只追加，首行是会话头，之后每条消息一行，同一消息有更新时整条重写一行；子代理会话在 `chats/<父会话 id>/` 下，本批不接入；`*.jsonl.tmp-*` 与 `logs.json` 不匹配）；旧版 `tmp/*/chats/session-*.json`（`json`，`records = "/messages"`，`document_context` 取会话 `/sessionId`）保留为第二个数据流。
+- 记录：`/type` = `gemini`，且四项 token（`input`、`output`、`cached`、`thoughts`）不全为 0（`when` 中写 `any` 加四个 `gt = 0`）。`jsonl` 中以 `$set`、`$patch`、`$rewindTo` 为键的控制行不带 `/type`，不产出记录。会话头行含 `/sessionId` 与 `/projectHash`，只用于 `set` 会话。
+- 映射：时间 `/timestamp`（rfc3339，毫秒，UTC）；模型 `/model`；消息 id `/id`；`jsonl` 的会话 id 取文件内记录的 `/sessionId`（`set` 到上下文，位置由虚构样本推断，待真实样本确认）；缺 `/model` 的行与 `cached` 大于 `input` 的行不产出，计为解析失败。
 - token（输入**含**缓存）：`input` = `tokens/input − tokens/cached`；`cache_read` = `tokens/cached`；`output` = `tokens/output + tokens/thoughts`；`reasoning` = `tokens/thoughts`。`tokens/tool` 与 `tokens/total` 不映射。
 - 去重：会话 id + 消息 id，`on_duplicate = "replace"`。
 - 已知限制：上游把 token 附到“最后一条消息”，持久化形式是否经 `$patch` 控制行完成未核实；若如此，本插件对这类记录取不到 token。有样本后重新核实并补规则。
@@ -76,10 +76,10 @@
 
 - 根目录：`OPENCODE_DB`（独占，`file = true`）；否则 `{env:XDG_DATA_HOME}/opencode/opencode.db`（独占，`file = true`），再否则 `{home}/.local/share/opencode/opencode.db`（全平台）。
 - 数据流：只接入新版表 `session_message`（列 `id`、`session_id`、`type`、`seq`、`time_created`、`time_updated`、`data`，`data` 为 JSON）；用 `session_id` 关联 `session_v2` 取工作目录列 `directory`。旧版表 `message` 本机不存在、字段未核实，本批不接入，取得样本后另行添加。
-  - 记录：`type` = `assistant`，且 `/data/time/completed` 与 `/data/tokens` 同时存在（有完成时间但无 `tokens` 的中止记录不产出）；`type` = `compaction` 且状态为完成或失败的记录，`tokens` 位于 `data` 根下（状态字段路径由 G04 开工时核实）。其余 `type`（`user`、`idle`、`synthetic`、`system`、`model-switched`）没有 `tokens`，不产出。
-  - 游标：`session_message.time_updated`（unix 毫秒，行被更新时变大）。
+  - 记录：`type` = `assistant`，且 `/data/time/completed` 与 `/data/tokens` 同时存在（有完成时间但无 `tokens` 的中止记录不产出）；`type` = `compaction` 的记录，`tokens` 位于 `data` 根下；运行中的记录没有 `tokens`，失败的记录没有 `model`，二者都不产出（状态在 `data.status`，由有无 `tokens` 与 `model` 自然区分，规则不加状态条件）。查询在 SQL 层只取 `type IN ('assistant', 'compaction')`（`user` 行可能含附件数据），并 `LEFT JOIN session_v2`，会话行缺失时记录无工作目录。其余 `type`（`user`、`idle`、`synthetic`、`system`、`model-switched`）没有 `tokens`，不产出。
+  - 游标：`session_message.time_updated`（unix 毫秒，行被更新时变大），条件 `>= :cursor`；该列没有索引，每次变化对 `session_message` 做一次全表扫描。库为 WAL 模式，读取方式见 decisions.md D36。
 - token（输入不含缓存，输出不含推理）：`input` = `tokens/input`；`output` = `tokens/output + tokens/reasoning`；`reasoning` = `tokens/reasoning`；`cache_read` = `tokens/cache/read`；`cache_write_5m` = `tokens/cache/write`（本机恒为 0，未经非零样本验证）。
-- 其他：模型 `/data/model/id`、服务商 `/data/model/providerID`；时间 `/data/time/completed`（unix_ms，已核实），`compaction` 没有该字段时取 `/data/time/created`；工作目录取关联查询的 `directory` 列。`cost` 本机全为 0 且单位未核实，不映射 `reported_cost`。
+- 其他：模型 `/data/model/id`、服务商 `/data/model/providerID`；时间 `/data/time/completed`（unix_ms，已核实），`compaction` 固定取 `/data/time/created`；工作目录取关联查询的 `directory` 列。`cost` 本机全为 0 且单位未核实，不映射 `reported_cost`。
 - 去重：会话 id + 消息 id（`session_message.id`），`replace`（行先插入、流式结束时再更新）。
 - 核实记录（2026-12-07，v2.2.6）：`opencode.db` 为 WAL 模式，约 70 MB；`session_message` 1341 行，其中 `assistant` 1267 行。
 
@@ -172,18 +172,18 @@
 
 | 插件 id | 内容 | 账户 | 批次 | 状态 |
 | --- | --- | --- | --- | --- |
-| `claude-code` | Claude 订阅窗口 | auto | P3 | 待核实 |
-| `codex` | ChatGPT 订阅窗口与额度点数（补充被动额度） | auto | P3 | 待核实 |
-| `gemini-cli` | Gemini Code Assist 配额 | auto | P3 | 待核实 |
-| `deepseek` | DeepSeek 余额 | manual | P3 | 待核实 |
-| `openrouter` | OpenRouter 余额 | manual | P3 | 待核实 |
-| `siliconflow` | 硅基流动余额（国内、国际站） | manual | P3 | 待核实 |
-| `zhipu-coding` | 智谱 GLM 编程套餐 | manual | P3 | 待核实 |
-| `kimi-coding` | Kimi 编程套餐 | manual | P3 | 待核实 |
-| `minimax-coding` | MiniMax 编程套餐 | manual | P3 | 待核实 |
-| `newapi` | New API 兼容中转站 | manual | P3 | 待核实 |
-| `sub2api` | Sub2API 兼容中转站 | manual | P3 | 待核实 |
-| `relay-balance` | 通用 `/user/balance` 中转站 | manual | P3 | 待核实 |
+| `claude-code` | Claude 订阅窗口 | auto | P3 | 待核实（第三方实现为据；2026-12-07 本机凭据过期，真实查询未完成） |
+| `codex` | ChatGPT 订阅窗口与额度点数（补充被动额度） | auto | P3 | 已核实（2026-12-07，官方客户端源码与真实账户查询；点数余额非空的情形未实测） |
+| `gemini-cli` | Gemini Code Assist 配额 | auto | P3 | 已核实（2026-12-07，官方客户端源码；未经真实账户验证） |
+| `deepseek` | DeepSeek 余额 | manual | P3 | 已核实（2026-12-07，官方文档；未经真实账户验证） |
+| `openrouter` | OpenRouter 余额 | manual | P3 | 已核实（2026-12-07，官方文档；未经真实账户验证） |
+| `siliconflow` | 硅基流动余额（国内、国际站） | manual | P3 | 暂缓（[pending.md](pending.md) P01） |
+| `zhipu-coding` | 智谱 GLM 编程套餐 | manual | P3 | 已核实（2026-12-07，官方客户端源码；未经真实账户验证） |
+| `kimi-coding` | Kimi 编程套餐 | manual | P3 | 暂缓（[pending.md](pending.md) P02） |
+| `minimax-coding` | MiniMax 编程套餐 | manual | P3 | 暂缓（[pending.md](pending.md) P03） |
+| `newapi` | New API 兼容中转站 | manual | P3 | 已核实（2026-12-07，官方服务端源码；未经真实账户验证） |
+| `sub2api` | Sub2API 兼容中转站 | manual | P3 | 已核实（2026-12-07，官方服务端源码；未经真实账户验证） |
+| `relay-balance` | 通用 `/user/balance` 中转站 | manual | P3 | 暂缓（[pending.md](pending.md) P04） |
 | `copilot-cli` | Copilot 配额 | 待调研 | P4 | 待调研（令牌来源未知） |
 | `codebuddy` | CodeBuddy 套餐用量 | 待调研 | P4 | 待调研 |
 | `deepseek-harness` | DeepSeek 平台账户 | 待调研 | P4 | 待调研 |
@@ -201,24 +201,24 @@
 
 **`claude-code`**
 
-- 凭据：根目录下 `.credentials.json`（Windows、Linux），macOS 钥匙串服务 `Claude Code-credentials`；字段 `/claudeAiOauth/accessToken`，过期 `/claudeAiOauth/expiresAt`（unix_ms）。
+- 凭据：根目录下 `.credentials.json`（Windows、Linux），macOS 钥匙串服务 `Claude Code-credentials`（取不到时读该文件）；字段 `/claudeAiOauth/accessToken`，过期 `/claudeAiOauth/expiresAt`（unix_ms）。
 - 请求：`GET https://api.anthropic.com/api/oauth/usage`，头 `Authorization: Bearer <令牌>`、`anthropic-beta: oauth-2025-04-20`。
-- 映射：各窗口对象（5 小时、7 天、分模型 7 天）的 `utilization`（百分比）与 `resets_at`；窗口键名与是否另有 `limits[]` 待核实。
-- 非官方接口。
+- 映射：窗口对象 `five_hour`、`seven_day`、`seven_day_sonnet`、`seven_day_opus` 的 `utilization`（0–100 的百分比）与 `resets_at`（RFC 3339 字符串，可为 null）；缺失或为 null 的窗口省略。`extra_usage` 等其他键不映射。
+- 非官方接口，无官方文档。依据第三方实现的源码与测试样本（[cship](https://docs.rs/crate/cship/1.7.1/source/src/usage_limits.rs)、[clauth](https://docs.rs/crate/clauth/0.5.4/source/src/usage/fetch.rs)、[burnrate](https://docs.rs/crate/burnrate/0.1.8/source/src/providers/claude.rs)），未经真实账户验证。
 
 **`codex`**
 
-- 凭据：根目录下 `auth.json` 的访问令牌与账户 id（字段路径待核实），不取刷新令牌。
-- 请求：`GET https://chatgpt.com/backend-api/wham/usage`，头 `Authorization: Bearer`、`ChatGPT-Account-Id`，客户端标识头待核实。
-- 映射：`rate_limit/primary_window`、`secondary_window` 的 `used_percent`、`limit_window_seconds`（÷60 为分钟）、`reset_at`；`credits/balance` 为余额（`unit = "credits"`，含义待核实）；`plan_type` 为套餐名。窗口 `id` 与被动额度一致（`primary`、`secondary`）。
-- 非官方接口。
+- 凭据：根目录下 `auth.json` 的 `/tokens/access_token` 与 `/tokens/account_id`，两者缺一即报 `credential_missing`；不取刷新令牌。
+- 请求：`GET https://chatgpt.com/backend-api/wham/usage`，头 `Authorization: Bearer`、`chatgpt-account-id`。
+- 映射：`rate_limit/primary_window`、`secondary_window` 的 `used_percent`、`limit_window_seconds`（÷60 为分钟，非整分钟报 `bad_response`）、`reset_at`（Unix 秒）；`credits/balance` 为点数余额；`plan_type` 为套餐名。空的副窗口与余额省略。窗口 `id` 与被动额度一致（`primary`、`secondary`）。
+- 非官方接口。依据为官方客户端源码固定提交 `7abbad4`（[请求](https://github.com/openai/codex/blob/7abbad450424bcafeb70af1a0f4664dda42b90c6/codex-rs/backend-client/src/client/rate_limit_resets.rs)、[映射](https://github.com/openai/codex/blob/7abbad450424bcafeb70af1a0f4664dda42b90c6/codex-rs/backend-client/src/client.rs)）。
 
 **`gemini-cli`**
 
-- 凭据：`{home}/.gemini/oauth_creds.json` 的访问令牌与过期时间（字段待核实）。访问令牌约一小时过期，CLI 未运行时会显示“凭据已过期”，属预期行为。
+- 凭据：根目录（支持 `GEMINI_CLI_HOME`）下 `oauth_creds.json` 的 `access_token` 与 `expiry_date`（Unix 毫秒）。访问令牌约一小时过期，CLI 未运行时会显示“凭据已过期”，属预期行为。
 - 请求：先 `POST https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` 取 `cloudaicompanionProject`，再 `POST …/v1internal:retrieveUserQuota`（请求体引用前者，§6.2 的响应引用）。
-- 映射：`buckets[]` 每项一个窗口：`modelId` 为标签，`remainingFraction` 换算为已用百分比 `(1 − x) × 100`，`resetTime`。
-- 非官方接口。
+- 映射：`buckets[]` 每项一个窗口：`modelId` 为标签，`remainingFraction` 换算为已用百分比 `(1 − x) × 100`，`resetTime`（RFC 3339）；缺模型名或剩余比例的项省略。
+- 非官方接口。依据为官方客户端源码固定提交 `8ba1fdb`（[项目发现](https://github.com/google-gemini/gemini-cli/blob/8ba1fdb293b6647f5f66a0a2fe91cb590d16b6f6/packages/core/src/code_assist/setup.ts)、[额度调用](https://github.com/google-gemini/gemini-cli/blob/8ba1fdb293b6647f5f66a0a2fe91cb590d16b6f6/packages/core/src/config/config.ts)）。需外部指定项目的账户未覆盖。
 
 ### 3.2 平台余额
 
@@ -226,9 +226,9 @@
 
 | 插件 | 请求 | 映射 |
 | --- | --- | --- |
-| `deepseek` | `GET https://api.deepseek.com/user/balance` | `balance_infos[]` 每项一个余额：`currency`、`total_balance` |
-| `openrouter` | `GET https://openrouter.ai/api/v1/credits` | 余额 = `data/total_credits − data/total_usage`，总额 `total_credits`，USD |
-| `siliconflow` | `GET https://api.siliconflow.cn/v1/user/info`；`choice` 输入切换国际站 `.com` | `data/totalBalance`，币种按站点（国内 CNY、国际 USD，待核实） |
+| `deepseek` | `GET https://api.deepseek.com/user/balance`（[官方文档](https://api-docs.deepseek.com/api/get-user-balance/)） | `balance_infos[]` 每项一个余额：`currency`（CNY、USD）、`total_balance`（十进制字符串）；`is_available = false` 时照常展示 |
+| `openrouter` | `GET https://openrouter.ai/api/v1/credits`（[官方文档](https://openrouter.ai/docs/api/api-reference/credits/get-credits)），须用管理密钥，推理密钥返回 403 | 余额 = `data/total_credits − data/total_usage`，总额 `total_credits`，USD |
+| `siliconflow` | 国内站 `/v1/user/info` 已于 2026-08-14 停用（[公告](https://docs.siliconflow.cn/docs/release-notes/overview?release=api-service-adjustment-userinfo-endpoint-deprecation)），未查到替代接口；国际站 `GET https://api.siliconflow.com/v1/user/info`（[文档](https://docs.siliconflow.com/en/api-reference/userinfo/get-user-info)） | `data/totalBalance`，文档未注明单位与币种 |
 | `stepfun` | `GET https://api.stepfun.com/v1/accounts` | `balance`，CNY |
 | `novita` | `GET https://api.novita.ai/v3/user/balance` | `availableBalance ÷ 10000`，USD |
 | `xiaomi-mimo` | `GET https://api.xiaomimimo.com/v1/platform/balance` | `balance_infos[]`：`total_available`、`currency` |
@@ -238,9 +238,9 @@
 
 | 插件 | 请求 | 映射 |
 | --- | --- | --- |
-| `zhipu-coding` | `GET https://<站点>/api/monitor/usage/quota/limit`（团队版：组织、项目为可选输入，填写时发送对应请求头，`query` 写 `type = { value = "2", if_input = "<组织输入 id>" }`）；认证不加 `Bearer` | `data/limits[]` 每项一个窗口：`type` 经 `map` 转为标签，`percentage`，`nextResetTime`（unix_ms）；`data/level` 为套餐名 |
-| `kimi-coding` | `GET https://api.kimi.com/coding/v1/usages`（站点可选 `api.kimi.ai`） | 各窗口 `limit_5h`、`limit_7d`、`limit_month_total` 等的 `used_ratio × 100`；具体结构待核实 |
-| `minimax-coding` | `GET https://<站点>/v1/api/openplatform/coding_plan/remains`，站点 `api.minimaxi.com` 或 `api.minimax.io` | `model_remains[]` 中 `model_name = general` 的项（`each` + `where`）：已用 = `100 − current_interval_remaining_percent`，`end_time`；周窗口字段同理 |
+| `zhipu-coding` | `GET https://<站点>/api/monitor/usage/quota/limit`，站点 `open.bigmodel.cn`、`bigmodel.cn`、`api.z.ai`；`Authorization` 直接填套餐密钥，不加 `Bearer`。团队版：组织、项目为可选输入，填写时发送请求头 `bigmodel-organization`、`bigmodel-project`，填写组织时另带查询参数 `type=2`。依据 [接口说明](https://github.com/zai-org/ZCode/blob/main/docs/bigmodel-coding-plan-usage-quota.md)、[查询实现](https://github.com/zai-org/ZCode/blob/main/packages/services/src/usage-stats/providers/bigmodelUsageQuotaProvider.ts) | `data/limits[]` 按 `type`、`unit`、`number` 识别窗口（[展示实现](https://github.com/zai-org/ZCode/blob/main/packages/ui/src/lib/codingPlanQuotaPresentation.ts)）：`percentage` 为已用百分比，`nextResetTime`（unix_ms）可缺；`data/level` 为套餐名 |
+| `kimi-coding` | `GET https://api.kimi.com/coding/v1/usages`，`Authorization: Bearer`。暂缓：[旧版 CLI](https://github.com/MoonshotAI/kimi-cli/blob/main/src/kimi_cli/ui/shell/usage.py) 与[新版 CLI](https://github.com/MoonshotAI/kimi-code/blob/main/packages/oauth/src/managed-usage.ts) 读取的字段不同，计数值与 `used_ratio` 可能矛盾（[问题记录](https://github.com/MoonshotAI/kimi-code/issues/3951)） | 未定 |
+| `minimax-coding` | `GET https://<站点>/v1/token_plan/remains`，`Authorization: Bearer`（[官方说明](https://platform.minimax.io/docs/m-plan/faq.md)、[官方 CLI 改动](https://github.com/MiniMax-AI/cli/pull/175)）。暂缓：站点主机名在来源间不一致（`www.minimax.io` 与 `api.minimax.io`、`api.minimaxi.com`） | `model_remains[]`；`*_usage_count` 表示剩余还是已用不明确（[类型](https://github.com/MiniMax-AI/cli/blob/main/src/types/api.ts)、[换算](https://github.com/MiniMax-AI/cli/blob/main/src/utils/quota.ts)） |
 | `zenmux` | `GET <用户填写的地址>` | `data/quota_5_hour`、`quota_7_day` 的 `usage_percentage`、`resets_at` |
 | `opencode-go` | `GET https://opencode.ai/zen/go/v1/usage` | `usage` 对象每个键一个窗口（`each`）：`percent`、`resetsAt` |
 | `ollama-cloud` | `GET https://ollama.com/api/balance` | 余额 `included/balance_usd`、总额 `allowance_usd`；各窗口 `remaining_percent` |
@@ -251,9 +251,13 @@
 
 | 插件 | 输入 | 请求 | 映射 |
 | --- | --- | --- | --- |
-| `newapi` | 站点地址、访问令牌、用户 id、额度单位（缺省 500000 = 1 美元） | `GET {{input.base_url}}/api/user/self`，头 `Authorization: Bearer`、`New-Api-User: {{input.user_id}}` | 余额 = `data/quota ÷ 单位`，已用 `data/used_quota ÷ 单位` |
-| `sub2api` | 站点地址、API 密钥 | `GET {{input.base_url}}/v1/usage` | `remaining`、`quota/limit`、`quota/used`；`isValid` 为假时 `rejected` |
-| `relay-balance` | 站点地址、API 密钥 | `GET {{input.base_url}}/user/balance` | `balance`；`is_active` 为假时 `rejected` |
+| `newapi` | 站点地址、访问令牌（`profile:read` 权限）、用户 id（可选，旧版实例需要）、额度单位（缺省 500000 = 1 美元） | `GET {{input.base_url}}/api/user/self`，头 `Authorization: Bearer`；填写用户 id 时另带 `New-Api-User` | 余额 = `data/quota ÷ 单位`，总额 = `(data/quota + data/used_quota) ÷ 单位`；200 且 `success = false` 时 `rejected` |
+| `sub2api` | 站点地址、API 密钥 | `GET {{input.base_url}}/v1/usage`，`Authorization: Bearer` | USD。按密钥限额时 `remaining`、`quota/limit`、`quota/used` 与 `rate_limits`；钱包模式 `balance`（可为负）；订阅模式 `remaining = -1` 表示不限，省略余额；200 且 `isValid = false` 时 `rejected` |
+| `relay-balance` | 站点地址、API 密钥 | `GET {{input.base_url}}/user/balance` | 暂缓：认证头格式、币种与换算没有官方来源 |
+
+`newapi` 依据服务端源码固定提交 `6e40d9a`（[路由](https://github.com/QuantumNous/new-api/blob/6e40d9a639ff048ac4e0ac6634b724a8c16215cb/router/api-router.go)、[访问令牌权限](https://github.com/QuantumNous/new-api/blob/6e40d9a639ff048ac4e0ac6634b724a8c16215cb/middleware/access_token_routes.go)、[响应](https://github.com/QuantumNous/new-api/blob/6e40d9a639ff048ac4e0ac6634b724a8c16215cb/controller/user.go)、[额度单位](https://github.com/QuantumNous/new-api/blob/6e40d9a639ff048ac4e0ac6634b724a8c16215cb/common/constants.go)）；该提交用访问令牌调用时不要求 `New-Api-User`。
+
+`sub2api` 依据服务端源码固定提交 `aa5d53f`（[路由](https://github.com/Wei-Shaw/sub2api/blob/aa5d53fe81509314f371d53e3b3aa6495ac88b00/backend/internal/server/routes/gateway.go)、[认证](https://github.com/Wei-Shaw/sub2api/blob/aa5d53fe81509314f371d53e3b3aa6495ac88b00/backend/internal/server/middleware/api_key_auth.go)、[响应](https://github.com/Wei-Shaw/sub2api/blob/aa5d53fe81509314f371d53e3b3aa6495ac88b00/backend/internal/handler/gateway_handler.go)）。
 
 ### 3.5 不支持的来源
 

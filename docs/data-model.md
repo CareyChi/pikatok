@@ -12,7 +12,7 @@
 
 ## 2. 数据表
 
-时间一律存 UTC Unix 毫秒（`INTEGER`）。金额存纳元（`INTEGER`），附币种。token 计数存 `INTEGER`。插件 id、数据流 id 为插件清单中的字符串。
+时间一律存 UTC Unix 毫秒（`INTEGER`）。金额存纳元（`INTEGER`），附币种。token 计数存 `INTEGER`。例外：额度来源返回的数值（`quota_snapshots` 的 `used`、`limit`、`amount`、`total` 与提醒阈值 `alerts_sent.threshold`）单位与精度由来源决定，存十进制字符串（`TEXT`）。插件 id、数据流 id 为插件清单中的字符串。
 
 ### `plugins`（P1）
 
@@ -23,6 +23,7 @@
 | `id` | TEXT PK | 插件 id |
 | `enabled` | INTEGER | 0 / 1；内置插件缺省 1，用户插件批准后为 1 |
 | `approved_digest` | TEXT NULL | 用户批准时的访问声明摘要；内置插件为空 |
+| `approved_access` | TEXT NULL | 用户批准时的访问声明内容（JSON：读取路径、访问主机、`url` 输入及缺省值），只用于授权对话框标出新增项；内置插件为空 |
 | `extra_roots` | TEXT | 用户手动添加的根目录，JSON 数组 `[{ "id": 根目录 id 或 null, "path": 路径 }]` |
 | `usage_digest` | TEXT NULL | 插件用量部分（`[[root]]`、`[[stream]]`）的摘要；为空或与当前插件不同时按 I06 重读，重读完成后写入 |
 | `dedup_digest` | TEXT NULL | 决定去重键取值的部分的摘要：各数据流的 `dedup`、`on_duplicate`、`document_context` 与全部规则的 `set`；与当前插件不同时，重读同时删除该插件来自已消失文件的记录（这些记录的去重键无法按新组成重算，保留会与重读产生的记录重复计数） |
@@ -86,6 +87,8 @@
 
 约束与索引：`UNIQUE(plugin_id, dedup)`；`(ts)`；`(plugin_id, ts)`；`(model, ts)`；`(project_id, ts)`；`(session, ts)`；`(file_id)`；`(provider, model, price_model)`；部分索引 `(status) WHERE status <> 0`、`(ts) WHERE tier >= 1`。
 
+批量导入：首次导入大批量历史数据时，写入前删除除 `UNIQUE(plugin_id, dedup)` 外的全部二级索引（逐条维护它们占写入耗时的约三分之二），导入结束后一次性重建；增量写入不删索引。每次打开数据库时都以 `CREATE INDEX IF NOT EXISTS` 补齐全部索引，导入中途退出或崩溃后下次启动即恢复。索引定义只有一份，迁移与重建共用。
+
 ### `daily_rollup`（P1）
 
 概览与图表读这张表，不扫描请求表。
@@ -112,12 +115,12 @@
 
 | 列 | 类型 | 说明 |
 | --- | --- | --- |
-| `id` | INTEGER PK | — |
+| `id` | INTEGER PK | `AUTOINCREMENT`，删除后不复用，使迟到的写入不会落到新账户上 |
 | `plugin_id` | TEXT | 提供该账户的插件 |
 | `auto` | INTEGER | 1 为插件自动生成的账户（`account = "auto"` 或被动额度） |
 | `label` | TEXT | 显示名；自动账户缺省为插件名 |
 | `inputs` | TEXT | 非密钥输入值 JSON |
-| `secret_refs` | TEXT | `{ 输入 id: 凭据管理器条目名 }` JSON；不存密钥本身 |
+| `secret_refs` | TEXT | `{ 输入 id: 凭据管理器条目名 }` JSON；不存密钥本身。条目的服务名为 `pikatok`，条目名为 `<插件 id>/<输入 id>/<纳秒时间>-<序号>`，每次改密钥写新条目，账户提交后删旧条目 |
 | `refresh_secs` | INTEGER NULL | NULL 跟随插件建议值或设置缺省（[dev-core.md](dev-core.md) Q05）；0 表示仅手动 |
 | `enabled`、`sort` | INTEGER | — |
 
@@ -144,11 +147,11 @@
 
 ### `quota_state`（P3）
 
-每个账户一行：`account_id` PK、`plan`、`fetched_at`、`error_kind`、`error_message`、`error_at`。
+每个账户一行：`account_id` PK（→ `quota_accounts.id`，级联删除）、`plan`、`fetched_at`、`error_kind`、`error_message`、`error_at`。`error_kind` 存 [plugin-spec.md](plugin-spec.md) §7.3 的错误种类标识。主动查询成功时清除三个错误列；失败时只写错误列，保留 `plan`、`fetched_at` 与快照。被动额度只写快照，不写本表。
 
 ### `alerts_sent`（P3）
 
-`account_id`、`item`、`threshold`、`period` 为主键。`period` 是窗口的 `resets_at`，同一周期内同一阈值只通知一次；窗口没有回满时间、以及余额阈值，`period` 记 0，已用比例回落到阈值以下（余额回升到阈值以上）时删除该行，阈值重新生效。
+`account_id`、`item`、`threshold`、`period` 为主键；`account_id` → `quota_accounts.id`，级联删除。`item` 与 `quota_snapshots.item` 取值相同。`period` 是通知时窗口的 `resets_at`；窗口没有回满时间、以及余额阈值，记 0。同一周期内同一阈值只通知一次：存在 `period = 0` 或 `period` 尚未到达的记录时不通知（回满时间的小幅漂移不会造成重复通知）。记录在以下情况删除，阈值重新生效：`period` 非 0 且已到达；已用比例回落到阈值以下（余额回升到阈值以上），且 `period = 0` 或当前 `resets_at` 与 `period` 不同。
 
 ### `profiles`（P5）
 
@@ -184,6 +187,7 @@ usd_cny = "7.20"            # 固定汇率，用户填写；不联网获取
 
 [quota]
 default_refresh_secs = 300  # 插件与账户都未设置刷新间隔时使用，最小 60
+order = "remaining"         # 账户排序：remaining（剩余比例升序）| manual（按 quota_accounts.sort）
 
 [alerts]
 thresholds = [80, 95]       # 窗口已用百分比
