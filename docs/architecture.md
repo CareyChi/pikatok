@@ -36,7 +36,7 @@ pikatok 是单进程桌面程序。本体只实现通用功能；每个 Agent �
 | 时间 | `jiff` | 时区与本地日界线计算 | — |
 | 摘要 | `sha2` | 去重键、访问声明摘要 | — |
 | 密钥 | `keyring` | Windows 凭据管理器、Linux Secret Service（D-Bus）、macOS 钥匙串（P6）；也用于读取插件声明的钥匙串凭据（`keychain_service` 候选仅 macOS，见 [plugin-spec.md](plugin-spec.md)） | — |
-| 通知 | Windows：`winrt-notification`；Linux：`notify-rust` 4.19（freedesktop 通知，D-Bus，默认特性即可，不启用 `d`） | — | — |
+| 通知 | Windows：`windows` crate 调用 WinRT toast；Linux：`notify-rust` 4.19（freedesktop 通知，D-Bus，默认特性即可，不启用 `d`） | — | — |
 | 文件夹选择 | Windows：系统对话框；Linux：`ashpd` 0.14（xdg-desktop-portal 的 FileChooser，D-Bus），依赖声明 `default-features = false, features = ["async-io", "file_chooser"]`；`ashpd` 只有异步接口，用 `zbus::block_on` 驱动 | Linux 不引入 GTK 与 tokio | — |
 | 线程通信 | `crossbeam-channel` | — | — |
 | 错误类型 | 库 crate：`thiserror`；app 顶层：`anyhow` | 见 dev-core.md §1.1 | — |
