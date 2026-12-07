@@ -160,7 +160,7 @@ pikatok/
 | Linux（glibc ≥ 2.35，X11 或 Wayland） | arm64 | P0 起 | 首发 |
 
 - 四个首发目标在 CI 中原生编译并运行全部测试（[dev-core.md](dev-core.md) §9.2），每次发版都产出四个包。
-- 界面实机验证只在 Windows 上进行：x64 随开发批次验收，arm64 由 C06 补做。Linux 不做实机验证，以 CI 的编译与测试为准。
+- 实机验证只在 Windows x64 上进行，随开发批次验收。Linux 与 Windows arm64 不做实机验证，以 CI 的编译与测试为准。
 - 插件中的分平台路径一律写全 Windows、Linux 两项。
 
 ### 7.1 Linux 说明

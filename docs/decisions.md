@@ -1,13 +1,13 @@
 # 决策记录
 
-主会话自行做出的设计与技术决策。每条写明决策、理由与影响范围；编号唯一，不复用。用户对主会话的行为要求不记在本文件，见 [directives.md](directives.md)；原 D01、D02、D07、D35 属此类，已移走，编号不复用。
+主会话自行做出的设计与技术决策。每条写明决策、理由与影响范围；编号唯一，不复用。用户对主会话的行为要求不记在本文件；原 D01、D02、D07、D35 属此类，已移走，编号不复用。
 
 | 编号 | 日期 | 决策 | 理由 | 影响 |
 | --- | --- | --- | --- | --- |
 | D03 | 2026-12-07 | K01 的 `pikatok` 先做空 `main`（启动即正常退出），Slint 接入由 X01 验证放行后进行 | 与 [architecture.md](architecture.md) §2.3 的放行流程一致，避免在放行前引入渲染依赖 | K01、X01 |
 | D04 | 2026-12-07 | X01 放行条件中任务栏四个位置（下、上、左、右）全部实测，测完还原为原位置；任务栏位置记录在操作前，还原后核对一致 | [architecture.md](architecture.md) §2.3 要求四种位置；D01 授权修改本机非安全类设置 | X01 |
 | D05 | 2026-12-07 | [architecture.md](architecture.md) §2.1 选型表补充 `thiserror`（库 crate）与 `anyhow`（app 顶层）；[requirements.md](requirements.md) §4.1 的合成日志归属改为 C07 | 与 [dev-core.md](dev-core.md) §1.1、C04、C07 保持一致，属文档缺陷修正 | 文档 |
-| D06 | 2026-12-07 | P0、P1 的任务分派、模型与审查安排按会话中确认的方案执行：共享层 K02、K03、E01、R01 先完成并验收；E04、I05、R03、R04 与 K04 完成后各做一次难点独立审查；G01–G04 在 X02 核实结论更新到 [sources.md](sources.md) 之后开工 | [workflow.md](workflow.md) 的拆分与选择规则 | P0、P1 |
+| D06 | 2026-12-07 | P0、P1 的任务分派、模型与审查安排按会话中确认的方案执行：共享层 K02、K03、E01、R01 先完成并验收；E04、I05、R03、R04 与 K04 完成后各做一次难点独立审查；G01–G04 在 X02 核实结论更新到 [sources.md](sources.md) 之后开工 | 多智能体工作流的拆分与选择规则 | P0、P1 |
 | D08 | 2026-12-07 | K01 的 clippy pedantic 子集保持现状（5 个 warn 项加 4 个允许的噪声项），不扩充；空壳 crate 的“未使用依赖”提示随后续任务消失，不加全局 allow | 范围与 AGENTS.md「不预设未来架构」一致 | K01 |
 | D09 | 2026-12-07 | X02 核实结论已写入 [sources.md](sources.md) §2.1–§2.4；四个 P1 插件都能用现有 [plugin-spec.md](plugin-spec.md) 能力表达，不扩展规范 | 读取结果逐项对照 plugin-spec 条目均有对应；控制行、子代理标志、服务层级均可由现有条件与上下文表达 | G01–G04 |
 | D10 | 2026-12-07 | `gemini-cli` 本机无数据：G03 按上游源码推断编写，只接入 `session-*.jsonl` 与旧版 `session-*.json`，子代理会话子目录不接入；`$patch` 附 token 的情形列为已知限制，状态记“部分核实”，汇报写“仅样本验证” | 无法取得真实样本；不为猜测的格式扩展规范 | G03 |
@@ -82,7 +82,7 @@
 | D82 | 2026-12-08 | `PI_CODING_AGENT_DIR` 归 `pi` 插件，`oh-my-pi` 不接入该变量 | 两者根目录独占，同时接入会重复计数 | G18、G19 |
 | D83 | 2026-12-08 | 发版资产 `prices.toml` 在发布作业中按文件名排序拼接 `crates/pricing/data/*.toml` 生成，纳入 `SHA256SUMS` | 数据文件只含数组表，拼接即合法价格表 | [pricing.md](pricing.md) §8.1、R08 |
 | D84 | 2026-12-08 | 外部修改提示被取消后不重复提示：记录在提示前已落库，列表此时没有“当前”配置 | 记录反映文件的实际状态，用户已看过提示 | U13、[dev-core.md](dev-core.md) §8.1 |
-| D85 | 2026-12-08 | 在线价格更新保存合并后的结果而非原样下载内容；上限按 2 MiB | 原样覆盖会让上次更新的模型退回旧价 | [pricing.md](pricing.md) §8.1、R08 |
+| D85 | 2026-12-08 | 在线价格更新保存合并后的结果而非原样下载内容；上限按 1 MiB | 原样覆盖会让上次更新的模型退回旧价；上限与现有 HTTP 客户端的响应上限一致，价格数据约 75 KiB | [pricing.md](pricing.md) §8.1、R08 |
 | D86 | 2026-12-08 | xAI 价格以 `docs.x.ai` 301 指向的 `docs.grok.com` 页面为官方来源；priority 按官方 2 倍规则录入，批量与区域端点价不录 | 重定向由官方域名给出；批量与区域端点不是本机客户端的计费路径 | R09 |
 | D70 | 2026-12-07 | P5 切换只改 `settings.toml` 类配置文件，不读写任何登录凭据文件；Codex 自定义接口写独立的 `model_providers.pikatok` 表，密钥用 `experimental_bearer_token`；上次写入的模型与额外键记在 `switch_log.written_keys` 以便下次清除 | 官方登录状态不受影响；用户自己的 provider 条目不改；删除范围可确定 | [dev-core.md](dev-core.md) §8.1、W02–W04 |
 | D12 | 2026-12-07 | `claude-code` 与 `codex` 的新增核实点（过滤合成记录、不使用 `iterations` 与 `token_usage_record`、服务层级取自 `thread_settings_applied`）写入 sources.md，由 G01、G02 按其实现 | 本机真实数据核实结果 | G01、G02 |

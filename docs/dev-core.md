@@ -402,7 +402,7 @@ impl PriceBook {
 | R05 | 内置价格表（P1 模型） | 对照官方价格页录入 Anthropic、OpenAI、Google 全部在售文本模型，含长上下文档位、缓存单价、服务层级；逐条写 `source_url` 与 `checked`；[pricing.md](pricing.md) §8.4 的核实点结论补入该文件 | 加载测试通过；逐条附来源链接交主会话核对 | P1 | ✔ 完成 |
 | R06 | 覆盖文件与重算 | 读写 `pricing-overrides.toml`；`pricing_state` 迁移；按 [pricing.md](pricing.md) §9 的顺序换价、找出需重算的组合并经写线程分批重算；启动时比对发现程序升级带来的变化 | 单测：覆盖替换整条模型、为未定价模型添加价格后其请求被计价、条目摘要不变的组合不重算；手动：改价后账本金额更新 | P2 | ✔ 完成 |
 | R07 | 配置倍率 | [pricing.md](pricing.md) §7 | 单测 | P5 | ✔ 完成 |
-| R08 | 价格表在线更新 | 用户手动触发，从本仓库发布的价格表文件获取，校验通过后作为新的内置层；显示差异后确认生效 | 手动 | P6 | 未开始 |
+| R08 | 价格表在线更新 | 用户手动触发，从本仓库发布的价格表文件获取，校验通过后作为新的内置层；显示差异后确认生效 | 手动 | P6 | 进行中 |
 | R09 | 内置价格表（P4 模型） | 录入 P4 插件涉及的模型：DeepSeek、智谱 GLM、Kimi、MiniMax、通义千问、xAI Grok、小米 MiMo 等，人民币定价的平台按人民币录入 | 同 R05 | P4 | 进行中 |
 
 ## 6. 额度引擎（quota crate）
@@ -599,7 +599,6 @@ pub enum QuotaOutcome {
 | --- | --- | --- | --- | --- | --- |
 | C01 | CI | §9.2 的工作流与脚本（已从 Pikalot-Monitor 适配，脚本测试与 actionlint 本机通过）；Linux 依赖白名单在 X01 定出渲染后端后核定 | 推送后 CI 在 `main` 通过；首个含 `Cargo.toml` 的推送产出四个目标的开发版 | P0 | ✔ 完成 |
 | C02 | 首个正式版 | §9.1 图标与版本信息；README 的安装说明与 Linux 运行依赖；按 §9.2 产出首个正式版 | Windows x64 包在未装 VC++ 运行库的系统上解压即可运行；Linux 包通过 CI 的依赖检查，README 注明 Linux 包未经实机验证 | P3 | 未开始 |
-| C03 | 版本检查 | 设置中手动检查 GitHub 最新 Release 并打开下载页；不自动下载安装 | 手动 | P6 | 未开始 |
+| C03 | 版本检查 | 设置中手动检查 GitHub 最新 Release 并打开下载页；不自动下载安装 | 手动 | P6 | 进行中 |
 | C04 | 性能测量 | 启动、内存、导入、查询的测量方法与记录，数据用 C07 生成 | 产出 [requirements.md](requirements.md) §4.1 的一行记录 | P2 | 未开始 |
 | C07 | 合成数据 | 自行定义一个虚构的 `jsonl` 格式及其插件清单（按 [plugin-spec.md](plugin-spec.md) 编写，放在 `crates/ingest/tests/fixtures/synthetic/`），生成可指定规模的该格式日志；向数据库填充指定条数的合成请求（分布于多个插件、模型、项目、档位与计价状态） | 生成 1 GB 日志与百万条请求各一次，供 I06、K07 验收 | P1 | ✔ 完成 |
-| C06 | Windows arm64 实机验证 | 在 Windows arm64 设备上按 [ui.md](ui.md) §6 抽查截图与基本功能 | 截图与功能清单通过 | P6 | 未开始 |
