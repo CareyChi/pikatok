@@ -321,11 +321,11 @@ fn absolute(at: Timestamp, now: &Zoned) -> String {
 fn relative(at: Timestamp, now: &Zoned) -> String {
     let seconds = now.timestamp().duration_since(at).as_secs();
     if seconds < 60 {
-        "刚刚".to_string()
+        crate::tr!("刚刚")
     } else if seconds < 3600 {
-        format!("{} 分钟前", seconds / 60)
+        crate::tr!("{} 分钟前", seconds / 60)
     } else if seconds < 86_400 {
-        format!("{} 小时前", seconds / 3600)
+        crate::tr!("{} 小时前", seconds / 3600)
     } else {
         let day = at.to_zoned(now.time_zone().clone()).date();
         format_date_range(
@@ -339,15 +339,15 @@ fn relative(at: Timestamp, now: &Zoned) -> String {
 }
 
 /// 获取时间与来源（decisions.md D58）：快照只在变化时写入，晚于最近一次成功查询的来自本机日志。
-fn origin(snapshot_at: Timestamp, fetched: Option<Timestamp>) -> (Timestamp, &'static str) {
+fn origin(snapshot_at: Timestamp, fetched: Option<Timestamp>) -> (Timestamp, String) {
     match fetched {
-        Some(fetched) if snapshot_at <= fetched => (fetched, "查询"),
-        _ => (snapshot_at, "本机日志"),
+        Some(fetched) if snapshot_at <= fetched => (fetched, crate::tr!("查询")),
+        _ => (snapshot_at, crate::tr!("本机日志")),
     }
 }
 
-fn origin_text((at, source): (Timestamp, &str), now: &Zoned) -> String {
-    format!("获取 {}\n来源 {source}", absolute(at, now))
+fn origin_text((at, source): (Timestamp, String), now: &Zoned) -> String {
+    crate::tr!("获取 {}\n来源 {}", absolute(at, now), source)
 }
 
 /// 一个项目的历史与换算所需的上下文。
@@ -385,10 +385,10 @@ impl Series<'_> {
             .is_some_and(|reset| reset <= now.timestamp());
         let mut detail = origin_text(origin(latest.at, self.fetched), now);
         if expired && let Some(reset) = latest.resets_at {
-            detail = format!("回满 {}\n{detail}", absolute(reset, now));
+            detail = format!("{}\n{detail}", crate::tr!("回满 {}", absolute(reset, now)));
         }
         QuotaWindowChart {
-            label: latest.label.as_ref().unwrap_or(&latest.item).into(),
+            label: crate::tr!(latest.label.as_deref().unwrap_or(&latest.item)).into(),
             // 向上取整，与面板向下取整的剩余比例互补。
             used: format!("{}%", used_ppm.div_ceil(10_000)).into(),
             stale: expired,
@@ -451,7 +451,11 @@ impl Series<'_> {
             }
         };
         Ok(QuotaBalanceChart {
-            label: latest.label.as_deref().unwrap_or("余额").into(),
+            label: match latest.label.as_deref() {
+                Some(label) => crate::tr!(label),
+                None => crate::tr!("余额"),
+            }
+            .into(),
             amount: amount_text(amount, unit).into(),
             detail: origin_text(origin(latest.at, self.fetched), now).into(),
             has_points,
@@ -536,7 +540,7 @@ fn account_row(
     let newest = latest.iter().map(|snapshot| snapshot.at).max();
     let last = match (newest, fetched) {
         (Some(at), _) => Some(origin(at, fetched)),
-        (None, fetched) => fetched.map(|at| (at, "查询")),
+        (None, fetched) => fetched.map(|at| (at, crate::tr!("查询"))),
     };
     let error = state.and_then(|state| Some((state.error_kind?, state)));
     let error_at = error.and_then(|(_, state)| state.error_at);
@@ -556,14 +560,15 @@ fn account_row(
             .unwrap_or_default()
             .into(),
         fetched: last
-            .map_or_else(String::new, |(at, _)| relative(at, now))
+            .as_ref()
+            .map_or_else(String::new, |(at, _)| relative(*at, now))
             .into(),
         fetched_detail: last
             .map_or_else(String::new, |last| origin_text(last, now))
             .into(),
         refreshing,
         error: error
-            .map_or("", |(kind, _)| quota_error_phrase(kind))
+            .map_or_else(String::new, |(kind, _)| quota_error_phrase(kind))
             .into(),
         error_time: error_at
             .map_or_else(String::new, |at| relative(at, now))

@@ -17,7 +17,7 @@ use app::{
         Bridge,
         main_window::{
             RangeRulerState,
-            ledger::LEDGER_ERROR_TEXT,
+            ledger::ledger_error_text,
             ui::{
                 LedgerData, LedgerGroupMode, LedgerStatusFilter, MainView, MainWindow, RulerBar,
                 Theme, ThemeMode,
@@ -940,7 +940,7 @@ fn verify_error_state_when_database_missing() {
 
     let data = window.global::<LedgerData>();
     pump_until(
-        || !data.get_loading() && data.get_error_text().as_str() == LEDGER_ERROR_TEXT,
+        || !data.get_loading() && data.get_error_text() == ledger_error_text(),
         Duration::from_secs(5),
     );
 

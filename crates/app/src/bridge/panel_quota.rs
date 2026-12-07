@@ -27,7 +27,7 @@ use crate::bridge::main_window::{
     plugin_meta::{PluginMeta, PluginMetas, read_plugin_metas},
     ui::{PanelWindow, QuotaBalanceRow, QuotaGroup, QuotaTone, QuotaWindowRow, Theme},
 };
-use crate::bridge::panel::{PANEL_ERROR_TEXT, PanelState, format_count, load_panel_data};
+use crate::bridge::panel::{PanelState, format_count, load_panel_data, panel_error_text};
 use crate::platform::{PANEL_LOGICAL_WIDTH, PhysicalRect, PhysicalSize, resolve_panel_position};
 use crate::settings::{Money as MoneySettings, QuotaOrder};
 use crate::tray::{TrayHandle, TrayIconArt};
@@ -42,18 +42,18 @@ const ERROR_DETAIL_CHARS: usize = 200;
 const TOOLTIP_NAME_CHARS: usize = 16;
 
 /// 额度错误的固定短语（ui.md §5），面板与其他视图共用。
-pub fn quota_error_phrase(kind: QuotaErrorKind) -> &'static str {
+pub fn quota_error_phrase(kind: QuotaErrorKind) -> String {
     match kind {
-        QuotaErrorKind::CredentialMissing => "凭据缺失",
-        QuotaErrorKind::CredentialExpired => "凭据已过期",
-        QuotaErrorKind::CredentialRejected => "凭据被拒绝",
-        QuotaErrorKind::RateLimited => "请求过于频繁",
-        QuotaErrorKind::HostNotAllowed => "主机不允许",
-        QuotaErrorKind::Network => "网络错误",
-        QuotaErrorKind::HttpStatus => "HTTP 错误",
-        QuotaErrorKind::Rejected => "服务端返回失败",
-        QuotaErrorKind::BadInput => "输入无效",
-        QuotaErrorKind::BadResponse => "响应无法解析",
+        QuotaErrorKind::CredentialMissing => crate::tr!("凭据缺失"),
+        QuotaErrorKind::CredentialExpired => crate::tr!("凭据已过期"),
+        QuotaErrorKind::CredentialRejected => crate::tr!("凭据被拒绝"),
+        QuotaErrorKind::RateLimited => crate::tr!("请求过于频繁"),
+        QuotaErrorKind::HostNotAllowed => crate::tr!("主机不允许"),
+        QuotaErrorKind::Network => crate::tr!("网络错误"),
+        QuotaErrorKind::HttpStatus => crate::tr!("HTTP 错误"),
+        QuotaErrorKind::Rejected => crate::tr!("服务端返回失败"),
+        QuotaErrorKind::BadInput => crate::tr!("输入无效"),
+        QuotaErrorKind::BadResponse => crate::tr!("响应无法解析"),
     }
 }
 
@@ -207,23 +207,24 @@ fn group_view(data: &AccountData, now: &Zoned) -> GroupView {
     for snapshot in snapshots {
         // 来源按 decisions.md D58 判定：快照只在变化时写入，晚于最近一次成功查询的来自本机日志。
         let (at, source) = match fetched {
-            Some(fetched) if snapshot.at <= fetched => (fetched, "查询"),
-            _ => (snapshot.at, "本机日志"),
+            Some(fetched) if snapshot.at <= fetched => (fetched, crate::tr!("查询")),
+            _ => (snapshot.at, crate::tr!("本机日志")),
         };
-        let origin = format!("获取 {}\n来源 {source}", absolute(at, now));
+        let origin = crate::tr!("获取 {}\n来源 {}", absolute(at, now), source);
         if let Some(used) = snapshot.used_ppm {
             windows.push(window_view(snapshot, used, &origin, now));
         } else if let Some(amount) = snapshot.amount {
+            // 余额名是清单中的显示文字，同样按原文整串查找。
             let label = snapshot
                 .label
-                .as_ref()
-                .map_or_else(String::new, |label| format!("{label}\n"));
+                .as_deref()
+                .map_or_else(String::new, |label| format!("{}\n", crate::tr!(label)));
             balances.push(BalanceView {
                 amount: amount_text(amount, snapshot.unit),
                 estimate: data
                     .days_left
                     .get(&snapshot.item)
-                    .map_or_else(String::new, |days| format!("按 7 日均约 {days} 天")),
+                    .map_or_else(String::new, |days| crate::tr!("按 7 日均约 {} 天", days)),
                 detail: format!("{label}{origin}"),
             });
         }
@@ -231,10 +232,7 @@ fn group_view(data: &AccountData, now: &Zoned) -> GroupView {
     let (error, error_detail) = state
         .and_then(|state| Some((state.error_kind?, state)))
         .map_or_else(Default::default, |(kind, state)| {
-            (
-                quota_error_phrase(kind).to_string(),
-                error_detail(state, now),
-            )
+            (quota_error_phrase(kind), error_detail(state, now))
         });
     GroupView {
         account_id: data.account.id,
@@ -257,10 +255,8 @@ fn group_view(data: &AccountData, now: &Zoned) -> GroupView {
 }
 
 fn window_view(snapshot: &QuotaSnapshot, used: u32, origin: &str, now: &Zoned) -> WindowView {
-    let label = snapshot
-        .label
-        .clone()
-        .unwrap_or_else(|| snapshot.item.clone());
+    // 窗口名是清单中的显示文字，同样按原文整串查找。
+    let label = crate::tr!(snapshot.label.as_deref().unwrap_or(&snapshot.item));
     let remaining = FULL_PPM.saturating_sub(used);
     let now_at = now.timestamp();
     let expired = snapshot.resets_at.is_some_and(|reset| reset <= now_at);
@@ -281,7 +277,7 @@ fn window_view(snapshot: &QuotaSnapshot, used: u32, origin: &str, now: &Zoned) -
         Tone::Charge
     };
     let reset_line = snapshot.resets_at.map_or_else(String::new, |reset| {
-        format!("回满 {}\n", absolute(reset, now))
+        format!("{}\n", crate::tr!("回满 {}", absolute(reset, now)))
     });
     WindowView {
         remaining_ppm: remaining,
@@ -308,10 +304,10 @@ fn error_detail(state: &QuotaState, now: &Zoned) -> String {
         lines.push(clip(message, ERROR_DETAIL_CHARS));
     }
     if let Some(at) = state.error_at {
-        lines.push(format!("失败 {}", absolute(at, now)));
+        lines.push(crate::tr!("失败 {}", absolute(at, now)));
     }
     if let Some(at) = state.fetched_at {
-        lines.push(format!("获取 {}", absolute(at, now)));
+        lines.push(crate::tr!("获取 {}", absolute(at, now)));
     }
     lines.join("\n")
 }
@@ -328,12 +324,11 @@ fn clip(text: &str, limit: usize) -> String {
 
 fn absolute(at: Timestamp, now: &Zoned) -> String {
     let at = at.to_zoned(now.time_zone().clone());
-    format!(
-        "{}月{}日 {:02}:{:02}",
+    crate::tr!(
+        "{}月{}日 {}",
         at.month(),
         at.day(),
-        at.hour(),
-        at.minute()
+        format!("{:02}:{:02}", at.hour(), at.minute())
     )
 }
 
@@ -343,7 +338,7 @@ fn reset_text(reset: Timestamp, now: &Zoned) -> String {
     if seconds < 86_400 {
         let minutes = (seconds.max(0) + 59) / 60;
         let minutes = minutes.max(1);
-        return format!("{}:{:02} 后", minutes / 60, minutes % 60);
+        return crate::tr!("{}:{} 后", minutes / 60, format!("{:02}", minutes % 60));
     }
     let date = reset.to_zoned(now.time_zone().clone()).date();
     let days = now
@@ -351,21 +346,27 @@ fn reset_text(reset: Timestamp, now: &Zoned) -> String {
         .until((TimeUnit::Day, date))
         .map_or(i32::MAX, |span| span.get_days());
     if days < 7 {
-        let weekday = ["一", "二", "三", "四", "五", "六", "日"]
-            [date.weekday().to_monday_zero_offset() as usize];
-        format!("周{weekday}")
+        match date.weekday().to_monday_zero_offset() {
+            0 => crate::tr!("周一"),
+            1 => crate::tr!("周二"),
+            2 => crate::tr!("周三"),
+            3 => crate::tr!("周四"),
+            4 => crate::tr!("周五"),
+            5 => crate::tr!("周六"),
+            _ => crate::tr!("周日"),
+        }
     } else {
-        format!("{}月{}日", date.month(), date.day())
+        crate::tr!("{}月{}日", date.month(), date.day())
     }
 }
 
 fn amount_text(amount: Decimal, unit: Unit) -> String {
     match unit {
         Unit::Money(currency) => money_text(amount, currency),
-        Unit::Credits => format!("{} 积分", number_text(amount)),
-        Unit::Tokens => format!("{} token", number_text(amount)),
-        Unit::Requests => format!("{} 次", number_text(amount)),
-        Unit::Percent => format!("{}%", number_text(amount)),
+        Unit::Credits => crate::tr!("{} 积分", number_text(amount)),
+        Unit::Tokens => crate::tr!("{} token", number_text(amount)),
+        Unit::Requests => crate::tr!("{} 次", number_text(amount)),
+        Unit::Percent => crate::tr!("{}%", number_text(amount)),
     }
 }
 
@@ -421,7 +422,7 @@ pub fn tray_summary(groups: &[GroupView], today_cost: &str) -> TraySummary {
         .iter()
         .take(2)
         .map(|(group, window)| {
-            format!(
+            crate::tr!(
                 "{} {} {}",
                 clip(&group.name, TOOLTIP_NAME_CHARS),
                 clip(&window.label, TOOLTIP_NAME_CHARS),
@@ -430,7 +431,7 @@ pub fn tray_summary(groups: &[GroupView], today_cost: &str) -> TraySummary {
         })
         .collect();
     if !today_cost.is_empty() {
-        parts.push(format!("今日 {today_cost}"));
+        parts.push(crate::tr!("今日 {}", today_cost));
     }
     let tooltip = if parts.is_empty() {
         "pikatok".to_string()
@@ -704,7 +705,14 @@ pub fn show_quota(
         panel.set_quota_groups(ModelRc::new(VecModel::from(rows)));
     }
     panel.set_quota_ready(ready);
-    panel.set_quota_error(if failed { PANEL_ERROR_TEXT } else { "" }.into());
+    panel.set_quota_error(
+        if failed {
+            panel_error_text()
+        } else {
+            String::new()
+        }
+        .into(),
+    );
     panel.set_quota_refreshing(refreshing);
 }
 
@@ -803,6 +811,11 @@ impl QuotaUi {
     /// 展示币种或汇率变化。
     pub fn update_money(&self, money: &MoneySettings) {
         let _ = self.0.borrow().requests.send(Request::Money(money.clone()));
+    }
+
+    /// 界面语言变化：按当前语言重排额度区与托盘提示。
+    pub fn update_language(&self) {
+        self.0.borrow_mut().render();
     }
 }
 

@@ -185,19 +185,20 @@ pub fn preview_rows(report: &QuotaReport, zone: &TimeZone) -> Vec<PreviewRow> {
     let windows = report.windows.iter().map(|window| {
         let mut detail = Vec::new();
         if let (Some(used), Some(limit)) = (window.used, window.limit) {
-            detail.push(format!(
+            detail.push(crate::tr!(
                 "已用 {} / {}",
                 amount_text(used, window.unit),
                 amount_text(limit, window.unit)
             ));
         }
         if let Some(reset) = window.resets_at {
-            detail.push(format!("回满 {}", time_text(reset, zone)));
+            detail.push(crate::tr!("回满 {}", time_text(reset, zone)));
         }
         PreviewRow {
-            label: window.label.clone().unwrap_or_else(|| window.id.clone()),
+            // 窗口名是清单中的显示文字，同样按原文整串查找。
+            label: crate::tr!(window.label.as_deref().unwrap_or(&window.id)),
             // 向下取整，不高报剩余量
-            value: format!(
+            value: crate::tr!(
                 "剩余 {}%",
                 FULL_PPM.saturating_sub(window.used_ppm) / 10_000
             ),
@@ -205,10 +206,10 @@ pub fn preview_rows(report: &QuotaReport, zone: &TimeZone) -> Vec<PreviewRow> {
         }
     });
     let balances = report.balances.iter().map(|balance| PreviewRow {
-        label: balance.label.clone().unwrap_or_else(|| balance.id.clone()),
+        label: crate::tr!(balance.label.as_deref().unwrap_or(&balance.id)),
         value: amount_text(balance.amount, balance.unit),
         detail: balance.total.map_or_else(String::new, |total| {
-            format!("总额 {}", amount_text(total, balance.unit))
+            crate::tr!("总额 {}", amount_text(total, balance.unit))
         }),
     });
     windows.chain(balances).collect()

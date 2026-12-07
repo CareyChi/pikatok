@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod bridge;
 pub mod data_dir;
+pub mod i18n;
 pub mod logging;
 pub mod platform;
 pub mod price_update;

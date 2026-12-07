@@ -35,8 +35,9 @@ use super::{
 use crate::{
     BUILTIN_PLUGINS,
     bridge::SettingsResult,
+    i18n::{self, BUILTIN_LANGUAGE, LanguagePlugin},
     platform, price_update,
-    settings::{self, Currency, Settings},
+    settings::{self, Currency, Language, Settings},
     update_check::{self, CheckFailure, UpdateCheck},
     usage::read_plugin_rows,
 };
@@ -56,6 +57,7 @@ enum Job {
     Autostart,
     SetAutostart(bool),
     Hosts,
+    Languages,
     CheckPurge(Date),
 }
 
@@ -68,6 +70,8 @@ enum Reply {
         written: bool,
     },
     Hosts(Option<Vec<String>>),
+    /// 已启用的语言插件；读取失败时为空，界面用内置中文。
+    Languages(Vec<LanguagePlugin>),
     Purged(bool),
     /// 设置文件写盘结果，`true` 为写入失败。
     SettingsSaved(bool),
@@ -108,6 +112,8 @@ pub struct GeneralSettings {
     purge_before: Option<Date>,
     /// 最近一次设置文件写盘是否失败；页面重新显示时据此恢复保存失败状态。
     file_save_failed: bool,
+    /// 已启用的语言插件，顺序即语言选项的顺序（第 0 项为内置简体中文）。
+    languages: Vec<LanguagePlugin>,
 }
 
 impl GeneralSettings {
@@ -146,6 +152,7 @@ impl GeneralSettings {
             file_broken: false,
             purge_before: None,
             file_save_failed: false,
+            languages: Vec::new(),
         }));
         let weak = Rc::downgrade(&module);
 
@@ -166,6 +173,15 @@ impl GeneralSettings {
             .global::<AppearanceData>()
             .on_theme_selected(move |index| {
                 with(&this, |module, window| module.select_theme(window, index));
+            });
+
+        let this = weak.clone();
+        window
+            .global::<AppearanceData>()
+            .on_language_selected(move |index| {
+                with(&this, |module, window| {
+                    module.select_language(window, index);
+                });
             });
 
         let this = weak.clone();
@@ -233,6 +249,48 @@ impl GeneralSettings {
         let theme = THEMES[index as usize].0;
         let failed = self.save(|settings| settings.general.theme = theme);
         window.global::<AppearanceData>().set_save_failed(failed);
+    }
+
+    /// 切换界面语言：写入设置后由设置订阅者（main.rs）立即生效。
+    fn select_language(&mut self, window: &MainWindow, index: i32) {
+        let Some(id) = self.language_id(index) else {
+            return;
+        };
+        let failed = self.save(|settings| settings.general.language = Language::from(id));
+        window.global::<AppearanceData>().set_save_failed(failed);
+        self.show_languages(window);
+    }
+
+    /// 语言选项第 `index` 项的设置值；第 0 项是内置简体中文。
+    fn language_id(&self, index: i32) -> Option<&str> {
+        if index == 0 {
+            return Some(BUILTIN_LANGUAGE);
+        }
+        self.languages
+            .get(usize::try_from(index).ok()?.checked_sub(1)?)
+            .map(|plugin| plugin.id.as_str())
+    }
+
+    /// 把语言选项与选中项写到外观分段；选项文字随当前语言变化。
+    fn show_languages(&self, window: &MainWindow) {
+        let appearance = window.global::<AppearanceData>();
+        let mut options: Vec<SharedString> = vec![crate::tr!("简体中文").into()];
+        options.extend(
+            self.languages
+                .iter()
+                .map(|plugin| plugin.name.as_str().into()),
+        );
+        let current = self.context.settings.get().general.language;
+        let index = if current.is_builtin() {
+            0
+        } else {
+            self.languages
+                .iter()
+                .position(|plugin| plugin.id == current.as_str())
+                .map_or(0, |position| position as i32 + 1)
+        };
+        appearance.set_language_options(ModelRc::new(VecModel::from(options)));
+        appearance.set_language_index(index);
     }
 
     fn set_autostart(&mut self, window: &MainWindow, enable: bool) {
@@ -401,6 +459,12 @@ impl GeneralSettings {
                     data.set_save_failed(true);
                 }
             }
+            Reply::Languages(plugins) => {
+                i18n::set_plugins(plugins.clone());
+                self.languages = plugins;
+                i18n::apply_language(self.context.settings.get().general.language.as_str());
+                self.show_languages(window);
+            }
             Reply::Hosts(hosts) => {
                 let data = window.global::<StorageData>();
                 data.set_hosts_loading(false);
@@ -446,6 +510,7 @@ impl ViewModule for GeneralSettings {
             .position(|&(theme, _)| theme == settings.general.theme);
         appearance.set_theme_index(theme.unwrap_or_default() as i32);
         appearance.set_save_failed(self.file_save_failed);
+        self.show_languages(&window);
 
         let startup = window.global::<StartupData>();
         startup.set_autostart(settings.general.autostart);
@@ -466,6 +531,7 @@ impl ViewModule for GeneralSettings {
         self.submit(Job::SettingsFile);
         self.submit(Job::Autostart);
         self.submit(Job::Hosts);
+        self.submit(Job::Languages);
         // 页面不可见期间收不到清理完成的信号
         if storage.get_purge_state() == StoragePurgeState::Running
             && let Some(before) = self.purge_before
@@ -493,8 +559,12 @@ impl ViewModule for GeneralSettings {
         };
         match signal {
             ChangeSignal::Purged { .. } => finish_purge(&window),
-            ChangeSignal::AccountChanged { .. } | ChangeSignal::PluginChanged { .. } => {
+            ChangeSignal::AccountChanged { .. } => {
                 self.submit(Job::Hosts);
+            }
+            ChangeSignal::PluginChanged { .. } => {
+                self.submit(Job::Hosts);
+                self.submit(Job::Languages);
             }
             _ => {}
         }
@@ -638,6 +708,11 @@ fn run_job(job: &Job, data_dir: &Path, db_path: &Path) -> Reply {
             load_hosts(data_dir, db_path)
                 .map_err(|error| eprintln!("读取出站主机失败：{error}"))
                 .ok(),
+        ),
+        Job::Languages => Reply::Languages(
+            i18n::load_language_plugins(data_dir, db_path)
+                .map_err(|error| eprintln!("读取语言插件失败：{error}"))
+                .unwrap_or_default(),
         ),
         Job::CheckPurge(before) => Reply::Purged(
             nothing_before(db_path, before)

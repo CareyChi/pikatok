@@ -1176,12 +1176,12 @@ fn sync_reprice(data: &PricingData<'_>, status: &RepriceStatus) {
             if *total == 0 {
                 data.set_reprice_indeterminate(true);
                 data.set_reprice_progress(0.0);
-                data.set_reprice_label("重算中".into());
+                data.set_reprice_label(crate::tr!("重算中").into());
             } else {
                 data.set_reprice_indeterminate(false);
                 let progress = (*done as f64 / *total as f64).clamp(0.0, 1.0) as f32;
                 data.set_reprice_progress(progress);
-                data.set_reprice_label(format!("重算 {done}/{total}").into());
+                data.set_reprice_label(crate::tr!("重算 {}/{}", done, total).into());
             }
             data.set_reprice_error(SharedString::new());
         }
@@ -1232,7 +1232,7 @@ fn build_detail(model: &pricing::PriceModel, origin: ModelOrigin) -> PricingMode
                     prompt_max: tier
                         .prompt_max
                         .map(format_thousands)
-                        .unwrap_or_else(|| "无上限".to_owned())
+                        .unwrap_or_else(|| crate::tr!("无上限"))
                         .into(),
                     output_max: tier
                         .output_max

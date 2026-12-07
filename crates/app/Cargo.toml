@@ -18,6 +18,7 @@ ingest = { path = "../ingest" }
 quota = { path = "../quota" }
 switch = { path = "../switch" }
 crossbeam-channel = "0.5"
+i-slint-core = { version = "=1.19.1", features = ["tr"] }
 jiff = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

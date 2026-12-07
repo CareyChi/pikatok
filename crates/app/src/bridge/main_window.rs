@@ -37,7 +37,9 @@ pub const MIN_WINDOW_HEIGHT: u32 = 520;
 pub const SLOW_QUERY_THRESHOLD: Duration = Duration::from_millis(16);
 
 /// 范围尺读取失败时的固定错误短语（ui.md §5）。
-pub const RULER_ERROR_TEXT: &str = "读取失败";
+pub fn ruler_error_text() -> String {
+    crate::tr!("读取失败")
+}
 
 const NANO_SCALE: i128 = 1_000_000_000;
 const DEFAULT_USD_CNY_NANO: i128 = 7_200_000_000;
@@ -709,9 +711,9 @@ pub fn format_date_range(range: DateRange, current_year: i16) -> String {
 
 fn format_single_date(date: Date, with_year: bool) -> String {
     if with_year {
-        format!("{}年{}月{}日", date.year(), date.month(), date.day())
+        crate::tr!("{}年{}月{}日", date.year(), date.month(), date.day())
     } else {
-        format!("{}月{}日", date.month(), date.day())
+        crate::tr!("{}月{}日", date.month(), date.day())
     }
 }
 

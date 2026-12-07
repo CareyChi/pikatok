@@ -17,11 +17,12 @@ use app::accounts::split_account_signals;
 use app::bridge::{
     Bridge,
     main_window::{
-        DailySeriesLoader, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, QuickRange, RULER_ERROR_TEXT,
-        RangeRulerState, WindowGeometry,
+        DailySeriesLoader, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, QuickRange, RangeRulerState,
+        WindowGeometry,
         accounts::AccountsTarget,
         plugins::PluginsChanged,
         quota::QuotaViewFeed,
+        ruler_error_text,
         ui::{MainWindow, PanelWindow, RangePreset, ResizeEdge, RulerBar, Theme, ThemeMode},
         views::{LedgerFilter, MainViews, Navigation, SharedSettings, ViewEnv},
     },
@@ -454,7 +455,7 @@ impl<C> MainWindowController<C> {
                 wake_ui();
             }) {
                 eprintln!("启动范围尺后台查询失败：{error}");
-                self.ruler.apply_error(RULER_ERROR_TEXT);
+                self.ruler.apply_error(ruler_error_text());
                 self.sync_ruler_to_ui(main_window);
             }
             return;
@@ -466,7 +467,7 @@ impl<C> MainWindowController<C> {
             Ok((series, _elapsed)) => self.ruler.apply_series(series),
             Err(error) => {
                 eprintln!("查询范围尺日序列失败：{error}");
-                self.ruler.apply_error(RULER_ERROR_TEXT);
+                self.ruler.apply_error(ruler_error_text());
             }
         }
         self.sync_ruler_to_ui(main_window);
@@ -482,7 +483,7 @@ impl<C> MainWindowController<C> {
                 Ok(series) => self.ruler.apply_series(series),
                 Err(error) => {
                     eprintln!("后台查询范围尺日序列失败：{error}");
-                    self.ruler.apply_error(RULER_ERROR_TEXT);
+                    self.ruler.apply_error(ruler_error_text());
                 }
             }
             updated = true;
@@ -769,6 +770,13 @@ fn run_ui<C>(
         .global::<Theme>()
         .set_reduce_motion(reduce_motion);
     main_window.global::<Theme>().set_mode(theme_mode);
+
+    // 界面语言：外部翻译器须在平台与首个组件创建之后设置
+    match app::i18n::load_language_plugins(data_dir, db_path) {
+        Ok(plugins) => app::i18n::set_plugins(plugins),
+        Err(error) => eprintln!("读取语言插件失败：{error}"),
+    }
+    app::i18n::apply_language(settings.general.language.as_str());
 
     let state = Arc::new(Mutex::new(PanelState::new()));
     let shared_settings = SharedSettings::new(settings.clone(), bridge.settings_saver());
@@ -1269,6 +1277,31 @@ fn run_ui<C>(
         shared_settings.on_change(move |settings| {
             quota_ui.update_money(&settings.money);
             quota_ui.update_order(settings.quota.order);
+        });
+    }
+    {
+        // 界面语言变化：切换词条并让由 Rust 拼装文字的界面重新推送
+        let views = Rc::clone(&views);
+        let quota_ui = quota_ui.clone();
+        let tray = tray.clone();
+        let main_weak = main_window.as_weak();
+        let main_ctrl = Rc::downgrade(&main_ctrl);
+        let applied = RefCell::new(settings.general.language.clone());
+        shared_settings.on_change(move |settings| {
+            if *applied.borrow() == settings.general.language {
+                return;
+            }
+            *applied.borrow_mut() = settings.general.language.clone();
+            app::i18n::apply_language(settings.general.language.as_str());
+            views.language_changed();
+            if let (Some(main), Some(ctrl)) = (main_weak.upgrade(), main_ctrl.upgrade()) {
+                ctrl.borrow_mut().sync_ruler_to_ui(&main);
+            }
+            quota_ui.update_language();
+            if let Some(tray) = &tray {
+                tray.set_language();
+            }
+            wake_ui();
         });
     }
 

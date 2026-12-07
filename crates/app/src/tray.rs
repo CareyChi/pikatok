@@ -33,7 +33,10 @@ pub struct TrayProfile {
     pub current: bool,
 }
 
-const PROFILES_LABEL: &str = "切换配置";
+/// “切换配置”子菜单的标题。
+fn profiles_label() -> String {
+    crate::tr!("切换配置")
+}
 
 /// 托盘初始化结果。
 pub enum TrayStartup {
@@ -135,7 +138,7 @@ pub(crate) fn build_placeholder_icon_rgba(size: u32) -> Vec<u8> {
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use std::sync::Arc;
+    use std::{cell::Cell, sync::Arc};
 
     use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
     use tray_icon::{
@@ -144,8 +147,8 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
 
     use super::{
-        PROFILES_LABEL, TrayAction, TrayError, TrayIconArt, TrayProfile, TrayStartup,
-        build_icon_rgba, build_placeholder_icon_rgba,
+        TrayAction, TrayError, TrayIconArt, TrayProfile, TrayStartup, build_icon_rgba,
+        build_placeholder_icon_rgba, profiles_label,
     };
     use crate::platform::PhysicalRect;
 
@@ -164,8 +167,12 @@ mod imp {
 
     pub struct TrayHandle {
         tray: TrayIcon,
+        open_item: MenuItem,
+        refresh_item: MenuItem,
         pause_item: MenuItem,
+        quit_item: MenuItem,
         profiles_menu: Submenu,
+        paused: Cell<bool>,
     }
 
     impl TrayHandle {
@@ -202,7 +209,18 @@ mod imp {
         }
 
         pub fn set_ingest_paused(&self, paused: bool) {
+            self.paused.set(paused);
             self.pause_item.set_text(super::pause_label(paused));
+        }
+
+        /// 界面语言变化：按当前语言重写菜单文字。
+        pub fn set_language(&self) {
+            self.open_item.set_text(crate::tr!("打开主窗口"));
+            self.refresh_item.set_text(crate::tr!("立即刷新"));
+            self.pause_item
+                .set_text(super::pause_label(self.paused.get()));
+            self.quit_item.set_text(crate::tr!("退出"));
+            self.profiles_menu.set_text(profiles_label());
         }
 
         /// 更换图标与悬停提示。系统提示最多显示 127 个 UTF-16 单元。
@@ -231,11 +249,11 @@ mod imp {
     pub fn create_tray(
         on_action: impl Fn(TrayAction) + Send + Sync + 'static,
     ) -> Result<TrayStartup, TrayError> {
-        let open_item = MenuItem::new("打开主窗口", true, None);
-        let refresh_item = MenuItem::new("立即刷新", true, None);
+        let open_item = MenuItem::new(crate::tr!("打开主窗口"), true, None);
+        let refresh_item = MenuItem::new(crate::tr!("立即刷新"), true, None);
         let pause_item = MenuItem::new(super::pause_label(false), true, None);
-        let quit_item = MenuItem::new("退出", true, None);
-        let profiles_menu = Submenu::new(PROFILES_LABEL, false);
+        let quit_item = MenuItem::new(crate::tr!("退出"), true, None);
+        let profiles_menu = Submenu::new(profiles_label(), false);
 
         let open_id = open_item.id().clone();
         let refresh_id = refresh_item.id().clone();
@@ -315,8 +333,12 @@ mod imp {
 
         Ok(TrayStartup::Available(TrayHandle {
             tray,
+            open_item,
+            refresh_item,
             pause_item,
+            quit_item,
             profiles_menu,
+            paused: Cell::new(false),
         }))
     }
 }
@@ -328,8 +350,8 @@ mod imp {
     use ksni::{Icon, Tray};
 
     use super::{
-        INITIAL_ART, PROFILES_LABEL, TrayAction, TrayError, TrayIconArt, TrayProfile, TrayStartup,
-        build_icon_rgba,
+        INITIAL_ART, TrayAction, TrayError, TrayIconArt, TrayProfile, TrayStartup, build_icon_rgba,
+        profiles_label,
     };
     use crate::platform::PhysicalRect;
 
@@ -344,6 +366,11 @@ mod imp {
 
         pub fn set_ingest_paused(&self, paused: bool) {
             self.tray.update(|tray| tray.paused = paused);
+        }
+
+        /// 界面语言变化：菜单在下一次更新时按当前语言重建。
+        pub fn set_language(&self) {
+            self.tray.update(|_| {});
         }
 
         /// 更换“切换配置”子菜单内容。
@@ -469,15 +496,15 @@ mod imp {
             }
 
             vec![
-                item("打开主窗口", TrayAction::OpenMainWindow),
-                item("立即刷新", TrayAction::RefreshNow),
+                item(&crate::tr!("打开主窗口"), TrayAction::OpenMainWindow),
+                item(&crate::tr!("立即刷新"), TrayAction::RefreshNow),
                 item(
-                    super::pause_label(self.paused),
+                    &super::pause_label(self.paused),
                     TrayAction::TogglePauseIngest,
                 ),
                 self.profiles_menu(),
                 MenuItem::Separator,
-                item("退出", TrayAction::Quit),
+                item(&crate::tr!("退出"), TrayAction::Quit),
             ]
         }
     }
@@ -578,11 +605,11 @@ mod imp {
 
 pub use imp::{TrayHandle, create_tray};
 
-fn pause_label(paused: bool) -> &'static str {
+fn pause_label(paused: bool) -> String {
     if paused {
-        "恢复采集"
+        crate::tr!("恢复采集")
     } else {
-        "暂停采集"
+        crate::tr!("暂停采集")
     }
 }
 

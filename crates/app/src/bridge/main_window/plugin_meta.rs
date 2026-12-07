@@ -25,7 +25,8 @@ impl PluginMeta {
     fn from_manifest(manifest: &Manifest) -> Self {
         let plugin = &manifest.plugin;
         Self {
-            name: plugin.name.clone(),
+            // 清单中的显示名按当前界面语言查找（plugin-spec.md §13）；字母标仍取原文。
+            name: crate::tr!(&plugin.name),
             badge: plugin
                 .badge
                 .clone()

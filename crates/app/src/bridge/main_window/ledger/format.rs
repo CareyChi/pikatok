@@ -35,25 +35,25 @@ pub struct FormulaDisplay {
 }
 
 /// 计价状态固定短语（ui.md §5；pricing.md §6）。
-pub const fn pricing_status_phrase(status: PricingStatus) -> &'static str {
+pub fn pricing_status_phrase(status: PricingStatus) -> String {
     match status {
-        PricingStatus::Priced => "已计价",
-        PricingStatus::UnpricedModel => "未定价",
-        PricingStatus::UnpricedVariant => "无该层级价格",
-        PricingStatus::UnpricedComponent => "缺字段单价",
-        PricingStatus::TierUnmatched => "无匹配档位",
-        PricingStatus::TierUnknown => "汇总无法定档",
+        PricingStatus::Priced => crate::tr!("已计价"),
+        PricingStatus::UnpricedModel => crate::tr!("未定价"),
+        PricingStatus::UnpricedVariant => crate::tr!("无该层级价格"),
+        PricingStatus::UnpricedComponent => crate::tr!("缺字段单价"),
+        PricingStatus::TierUnmatched => crate::tr!("无匹配档位"),
+        PricingStatus::TierUnknown => crate::tr!("汇总无法定档"),
     }
 }
 
 /// 服务层级中文/标准展示标签。
-pub const fn service_tier_label(tier: ServiceTier) -> &'static str {
+pub fn service_tier_label(tier: ServiceTier) -> String {
     match tier {
-        ServiceTier::Standard => "standard（标准）",
-        ServiceTier::Priority => "priority（优先）",
-        ServiceTier::Flex => "flex（弹性）",
-        ServiceTier::Batch => "batch（批处理）",
-        ServiceTier::Fast => "fast（快速）",
+        ServiceTier::Standard => crate::tr!("standard（标准）"),
+        ServiceTier::Priority => crate::tr!("priority（优先）"),
+        ServiceTier::Flex => crate::tr!("flex（弹性）"),
+        ServiceTier::Batch => crate::tr!("batch（批处理）"),
+        ServiceTier::Fast => crate::tr!("fast（快速）"),
     }
 }
 
@@ -119,7 +119,7 @@ pub fn format_row_cost(priced: &Priced) -> (String, bool) {
             format_nano_money(i128::from(money.nano), money.currency, false),
             false,
         ),
-        (status, _) => (pricing_status_phrase(status).to_owned(), true),
+        (status, _) => (pricing_status_phrase(status), true),
     }
 }
 
@@ -136,10 +136,7 @@ pub fn format_session_cost(
     usd_cny_nano: i128,
 ) -> (String, bool) {
     if totals.requests > 0 && unpriced_requests >= totals.requests {
-        return (
-            pricing_status_phrase(PricingStatus::UnpricedModel).to_owned(),
-            true,
-        );
+        return (pricing_status_phrase(PricingStatus::UnpricedModel), true);
     }
     let cost_text = format_currency_totals(
         i128::from(totals.cost.usd_nano),
@@ -148,7 +145,10 @@ pub fn format_session_cost(
         usd_cny_nano,
     );
     if unpriced_requests > 0 {
-        (format!("{cost_text} · {unpriced_requests} 未计价"), false)
+        (
+            crate::tr!("{} · {} 未计价", cost_text, unpriced_requests),
+            false,
+        )
     } else {
         (cost_text, false)
     }
@@ -207,11 +207,11 @@ pub fn format_timestamp(ts: Timestamp, now: Timestamp, tz: &TimeZone) -> (String
     let diff_secs = now.as_second() - ts.as_second();
     if (0..86_400).contains(&diff_secs) {
         let short = if diff_secs < 60 {
-            "刚刚".to_owned()
+            crate::tr!("刚刚")
         } else if diff_secs < 3_600 {
-            format!("{} 分钟前", diff_secs / 60)
+            crate::tr!("{} 分钟前", diff_secs / 60)
         } else {
-            format!("{} 小时前", diff_secs / 3_600)
+            crate::tr!("{} 小时前", diff_secs / 3_600)
         };
         return (short, absolute);
     }
@@ -241,18 +241,18 @@ pub fn format_timestamp(ts: Timestamp, now: Timestamp, tz: &TimeZone) -> (String
 pub fn format_duration(started_at: Timestamp, ended_at: Timestamp) -> String {
     let secs = (ended_at.as_second() - started_at.as_second()).max(0);
     if secs < 60 {
-        return "<1 分钟".to_owned();
+        return crate::tr!("<1 分钟");
     }
     let mins = secs / 60;
     if mins < 60 {
-        return format!("{mins} 分钟");
+        return crate::tr!("{} 分钟", mins);
     }
     let hours = mins / 60;
     let rem_mins = mins % 60;
     if rem_mins == 0 {
-        format!("{hours} 小时")
+        crate::tr!("{} 小时", hours)
     } else {
-        format!("{hours} 小时 {rem_mins} 分")
+        crate::tr!("{} 小时 {} 分", hours, rem_mins)
     }
 }
 
@@ -397,14 +397,14 @@ fn format_source_url(url: &str) -> &str {
         .unwrap_or(url)
 }
 
-fn field_display_label(field: &str) -> &'static str {
+fn field_display_label(field: &str) -> String {
     match field {
-        "input" => "输入",
-        "cache_read" => "缓存读",
-        "cache_write_5m" => "缓存写 5m",
-        "cache_write_1h" => "缓存写 1h",
-        "output" => "输出",
-        _ => "其他",
+        "input" => crate::tr!("输入"),
+        "cache_read" => crate::tr!("缓存读"),
+        "cache_write_5m" => crate::tr!("缓存写 5m"),
+        "cache_write_1h" => crate::tr!("缓存写 1h"),
+        "output" => crate::tr!("输出"),
+        _ => crate::tr!("其他"),
     }
 }
 
@@ -445,7 +445,7 @@ pub fn build_formula(
         let unpriced_reason = build_unpriced_reason(row, explanation.tier_rule.as_deref());
         let source_text = matched_model
             .map(|m| {
-                format!(
+                crate::tr!(
                     "价格来源 {} · 核对于 {}",
                     format_source_url(&m.source_url),
                     m.checked
@@ -478,7 +478,7 @@ pub fn build_formula(
         (Some(tier_idx), Some(model), Some(group)) => {
             format_tier_decision_line(usize::from(tier_idx), model.basis, group, &row.tokens)
         }
-        (Some(tier_idx), _, _) => format!("第 {} 档", usize::from(tier_idx) + 1),
+        (Some(tier_idx), _, _) => crate::tr!("第 {} 档", usize::from(tier_idx) + 1),
         _ => String::new(),
     };
 
@@ -487,7 +487,7 @@ pub fn build_formula(
         .iter()
         .filter(|line| line.tokens > 0)
         .map(|line| FormulaLineData {
-            label: field_display_label(line.field).to_owned(),
+            label: field_display_label(line.field),
             tokens: format_u64_commas(line.tokens),
             unit_price: line
                 .unit_price_micro
@@ -508,7 +508,7 @@ pub fn build_formula(
 
     let source_text = matched_model
         .map(|m| {
-            format!(
+            crate::tr!(
                 "价格来源 {} · 核对于 {}",
                 format_source_url(&m.source_url),
                 m.checked
@@ -528,7 +528,7 @@ pub fn build_formula(
 
 fn format_basis_line(basis: Basis, tokens: &TokenCounts) -> String {
     match basis {
-        Basis::InputOnly => format!(
+        Basis::InputOnly => crate::tr!(
             "计档量 {} = 输入 {}",
             format_u64_commas(tokens.input),
             format_u64_commas(tokens.input)
@@ -541,18 +541,21 @@ fn format_basis_line(basis: Basis, tokens: &TokenCounts) -> String {
                 .saturating_add(cache_write);
             let mut parts = Vec::new();
             if tokens.input > 0 {
-                parts.push(format!("输入 {}", format_u64_commas(tokens.input)));
+                parts.push(crate::tr!("输入 {}", format_u64_commas(tokens.input)));
             }
             if tokens.cache_read > 0 {
-                parts.push(format!("缓存读 {}", format_u64_commas(tokens.cache_read)));
+                parts.push(crate::tr!(
+                    "缓存读 {}",
+                    format_u64_commas(tokens.cache_read)
+                ));
             }
             if cache_write > 0 {
-                parts.push(format!("缓存写 {}", format_u64_commas(cache_write)));
+                parts.push(crate::tr!("缓存写 {}", format_u64_commas(cache_write)));
             }
             if parts.is_empty() {
-                format!("计档量 {}", format_u64_commas(total))
+                crate::tr!("计档量 {}", format_u64_commas(total))
             } else {
-                format!(
+                crate::tr!(
                     "计档量 {} = {}",
                     format_u64_commas(total),
                     parts.join(" + ")
@@ -578,12 +581,12 @@ fn format_tier_decision_line(
     };
     let tier_num = tier_idx + 1;
     let Some(curr) = group.tiers.get(tier_idx) else {
-        return format!("第 {tier_num} 档");
+        return crate::tr!("第 {} 档", tier_num);
     };
     if tier_idx == 0 {
         if let Some(p_max) = curr.prompt_max {
             if let Some(o_max) = curr.output_max {
-                return format!(
+                return crate::tr!(
                     "{} ≤ {}，输出 {} ≤ {} → 第 1 档",
                     format_u64_commas(basis_val),
                     format_u64_commas(p_max),
@@ -591,51 +594,49 @@ fn format_tier_decision_line(
                     format_u64_commas(o_max)
                 );
             }
-            return format!(
+            return crate::tr!(
                 "{} ≤ {} → 第 1 档",
                 format_u64_commas(basis_val),
                 format_u64_commas(p_max)
             );
         }
-        return "第 1 档".to_owned();
+        return crate::tr!("第 1 档");
     }
     if let Some(prev) = group.tiers.get(tier_idx - 1) {
         if prev.prompt_max != curr.prompt_max {
             if let Some(prev_max) = prev.prompt_max {
-                return format!(
-                    "{} > {} → 第 {tier_num} 档",
+                return crate::tr!(
+                    "{} > {} → 第 {} 档",
                     format_u64_commas(basis_val),
-                    format_u64_commas(prev_max)
+                    format_u64_commas(prev_max),
+                    tier_num
                 );
             }
         } else if let Some(prev_out) = prev.output_max {
-            return format!(
-                "输出 {} > {} → 第 {tier_num} 档",
+            return crate::tr!(
+                "输出 {} > {} → 第 {} 档",
                 format_u64_commas(tokens.output),
-                format_u64_commas(prev_out)
+                format_u64_commas(prev_out),
+                tier_num
             );
         }
     }
-    format!("第 {tier_num} 档")
+    crate::tr!("第 {} 档", tier_num)
 }
 
 fn build_unpriced_reason(row: &LedgerRow, explain_rule: Option<&str>) -> String {
     match row.priced.status {
-        PricingStatus::UnpricedModel => {
-            format!("价格表中未找到模型「{}」", row.model)
-        }
-        PricingStatus::UnpricedVariant => {
-            format!(
-                "模型「{}」在当前生效期缺少 {} 层级价格",
-                row.model,
-                row.service_tier.as_str()
-            )
-        }
+        PricingStatus::UnpricedModel => crate::tr!("价格表中未找到模型「{}」", row.model),
+        PricingStatus::UnpricedVariant => crate::tr!(
+            "模型「{}」在当前生效期缺少 {} 层级价格",
+            row.model,
+            row.service_tier.as_str()
+        ),
         PricingStatus::UnpricedComponent => explain_rule
             .map(str::to_owned)
-            .unwrap_or_else(|| "所落档位缺少非零 token 字段的单价".to_owned()),
-        PricingStatus::TierUnmatched => "请求长度超出已定义档位上限".to_owned(),
-        PricingStatus::TierUnknown => "多档位模型的汇总粒度记录无法定档".to_owned(),
+            .unwrap_or_else(|| crate::tr!("所落档位缺少非零 token 字段的单价")),
+        PricingStatus::TierUnmatched => crate::tr!("请求长度超出已定义档位上限"),
+        PricingStatus::TierUnknown => crate::tr!("多档位模型的汇总粒度记录无法定档"),
         PricingStatus::Priced => String::new(),
     }
 }

@@ -1,7 +1,17 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, fmt::Display};
 
 use jiff::Timestamp;
 use model::{Currency, Decimal, DecimalError, QuotaReport, Unit, WriteRequest};
+
+/// 窗口提醒正文的原文：`{}` 依次为窗口名与已用百分比。
+pub const WINDOW_ALERT: &str = "{} 已用 {}%";
+/// 余额提醒正文的原文：`{}` 依次为币种与阈值。
+pub const BALANCE_ALERT: &str = "{} 余额低于 {}";
+/// 提醒文字的全部原文模板，供语言插件的词条覆盖比对（plugin-spec.md §13）。
+pub const ALERT_TEMPLATES: &[&str] = &[WINDOW_ALERT, BALANCE_ALERT];
+
+/// 按原文整串查找当前界面语言的词条并替换占位符（plugin-spec.md §13），由调用方提供。
+pub type Translate<'a> = dyn Fn(&str, &[&dyn Display]) -> String + 'a;
 
 /// 已发送提醒的查询键（账户由调用方限定）。
 pub type AlertRecord = (String, String, i64);
@@ -20,6 +30,7 @@ pub struct AlertDecision {
 }
 
 /// 判定本次报告应发送的提醒与对应的写入请求。余额阈值使用设置中的原文。
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_alerts(
     account_id: i64,
     account_name: &str,
@@ -28,6 +39,7 @@ pub fn evaluate_alerts(
     balance_thresholds: &[(Currency, &str)],
     sent: &HashSet<AlertRecord>,
     now: Timestamp,
+    translate: &Translate<'_>,
 ) -> Result<AlertDecision, DecimalError> {
     let mut decision = AlertDecision::default();
     let mut sent = sent.clone();
@@ -59,7 +71,7 @@ pub fn evaluate_alerts(
             .any(|(old_item, old_threshold, _)| old_item == item && old_threshold == threshold)
         {
             decision.notifications.push(AlertNotification {
-                title: account_name.into(),
+                title: translate(account_name, &[]),
                 body,
             });
             decision.set.push(WriteRequest::AlertSet {
@@ -74,14 +86,15 @@ pub fn evaluate_alerts(
 
     for window in &report.windows {
         let period = window.resets_at.map_or(0, |time| time.as_millisecond());
-        let label = window.label.as_deref().unwrap_or(&window.id);
+        // 窗口名是清单中的显示文字，同样按原文整串查找。
+        let label = translate(window.label.as_deref().unwrap_or(&window.id), &[]);
         for &threshold in window_thresholds {
             // 整数百分比换算成百万分比时无需舍入。
             let reached = u128::from(window.used_ppm) >= u128::from(threshold) * 10_000;
             evaluate(
                 (window.id.clone(), threshold.to_string(), period),
                 reached,
-                format!("{label} 已用 {}%", window.used_ppm / 10_000),
+                translate(WINDOW_ALERT, &[&label, &(window.used_ppm / 10_000)]),
             );
         }
     }
@@ -100,7 +113,7 @@ pub fn evaluate_alerts(
             evaluate(
                 (format!("balance:{}", balance.id), threshold.into(), 0),
                 balance.amount <= amount,
-                format!("{code} 余额低于 {threshold}"),
+                translate(BALANCE_ALERT, &[&code, &threshold]),
             );
         }
     }

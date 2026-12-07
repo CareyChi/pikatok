@@ -570,6 +570,7 @@ impl Worker {
             &balance_thresholds,
             sent,
             Timestamp::now(),
+            &crate::i18n::translate,
         ) {
             Ok(decision) => decision,
             Err(error) => {

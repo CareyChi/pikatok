@@ -8,8 +8,12 @@ export global AppearanceData {
     // 0：跟随系统，1：浅色，2：深色
     in-out property <int> theme_index;
     in property <bool> save_failed;
+    // 语言选项：第 0 项是内置简体中文，其后是已启用的语言插件（plugin-spec.md §13）
+    in property <[string]> language_options;
+    in-out property <int> language_index;
 
     callback theme_selected(int);
+    callback language_selected(int);
 }
 
 export component AppearanceSection inherits VerticalLayout {
@@ -35,6 +39,21 @@ export component AppearanceSection inherits VerticalLayout {
 
         if AppearanceData.save_failed : ErrorText {
             text: @tr("保存失败");
+        }
+    }
+
+    FieldRow {
+        label: @tr("语言");
+
+        Select {
+            width: 160px;
+            options: AppearanceData.language_options;
+            selected_index <=> AppearanceData.language_index;
+            text: self.options[self.selected_index];
+            accessible-label: @tr("语言");
+            activated(index) => {
+                AppearanceData.language_selected(index);
+            }
         }
     }
 }

@@ -46,7 +46,9 @@ use super::{
 };
 
 /// 读取失败固定短语（ui.md §5）。
-pub const LEDGER_ERROR_TEXT: &str = "读取失败";
+pub fn ledger_error_text() -> String {
+    crate::tr!("读取失败")
+}
 
 struct ExpandedSession {
     plugin_id: String,
@@ -438,7 +440,7 @@ impl Ledger {
             data.set_loading(false);
             data.set_loading_more(false);
             data.set_has_more(false);
-            data.set_error_text(LEDGER_ERROR_TEXT.into());
+            data.set_error_text(ledger_error_text().into());
         }
     }
 
@@ -556,7 +558,7 @@ impl Ledger {
 
         // 客户端选项
         let mut plugin_ids: Vec<Option<String>> = vec![None];
-        let mut plugin_labels: Vec<SharedString> = vec!["全部客户端".into()];
+        let mut plugin_labels: Vec<SharedString> = vec![crate::tr!("全部客户端").into()];
         for id in options.plugins {
             let label = self.plugin_metas.get(&id).name;
             plugin_ids.push(Some(id));
@@ -579,7 +581,7 @@ impl Ledger {
 
         // 模型选项
         let mut model_values: Vec<Option<String>> = vec![None];
-        let mut model_labels: Vec<SharedString> = vec!["全部模型".into()];
+        let mut model_labels: Vec<SharedString> = vec![crate::tr!("全部模型").into()];
         for model in options.models {
             model_labels.push(model.clone().into());
             model_values.push(Some(model));
@@ -600,7 +602,7 @@ impl Ledger {
 
         // 项目选项
         let mut project_ids: Vec<Option<Option<i64>>> = vec![None];
-        let mut project_labels: Vec<SharedString> = vec!["全部项目".into()];
+        let mut project_labels: Vec<SharedString> = vec![crate::tr!("全部项目").into()];
         for opt in options.projects {
             let label = match (&opt.project_id, &opt.path) {
                 (Some(_), Some(path)) => self
@@ -608,8 +610,8 @@ impl Ledger {
                     .get(path)
                     .cloned()
                     .unwrap_or_else(|| project_leaf_name(path)),
-                (Some(id), None) => format!("项目 #{id}"),
-                (None, _) => "无项目".to_owned(),
+                (Some(id), None) => crate::tr!("项目 #{}", id),
+                (None, _) => crate::tr!("无项目"),
             };
             project_ids.push(Some(opt.project_id));
             project_labels.push(label.into());
@@ -956,8 +958,8 @@ impl Ledger {
 
         let can_add_price = !is_priced && row.priced.status != PricingStatus::TierUnknown;
         let add_price_label = match row.priced.status {
-            PricingStatus::UnpricedModel => "为该模型添加价格",
-            _ => "在价格表中编辑该模型",
+            PricingStatus::UnpricedModel => crate::tr!("为该模型添加价格"),
+            _ => crate::tr!("在价格表中编辑该模型"),
         };
 
         let detail = LedgerDetail {
@@ -980,7 +982,7 @@ impl Ledger {
                 .into(),
             service_tier_text: service_tier_label(row.service_tier).into(),
             granularity_text: match row.granularity {
-                Granularity::Aggregate => "汇总粒度".into(),
+                Granularity::Aggregate => crate::tr!("汇总粒度").into(),
                 Granularity::Request => SharedString::new(),
             },
             tier_badge: tier_badge.into(),

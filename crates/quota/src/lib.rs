@@ -20,4 +20,6 @@ pub use sample::{QuotaSample, SampleError, SampleResponse, SampleRun, run_sample
 pub use sample::{check_sample, error_kind_name, report_json};
 
 mod alerts;
-pub use alerts::{AlertDecision, AlertNotification, AlertRecord, evaluate_alerts};
+pub use alerts::{
+    ALERT_TEMPLATES, AlertDecision, AlertNotification, AlertRecord, Translate, evaluate_alerts,
+};

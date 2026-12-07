@@ -1,8 +1,24 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, fmt::Display};
 
 use jiff::Timestamp;
 use model::{Balance, Currency, QuotaReport, QuotaWindow, Unit, WriteRequest};
 use quota::{AlertDecision, AlertNotification, AlertRecord, evaluate_alerts};
+
+/// 内置中文的词条查找：没有词条，按出现顺序把 `{}` 换成参数。
+fn builtin(source: &str, args: &[&dyn Display]) -> String {
+    let mut out = String::new();
+    let mut rest = source;
+    let mut args = args.iter();
+    while let Some(open) = rest.find("{}") {
+        out.push_str(&rest[..open]);
+        if let Some(arg) = args.next() {
+            out.push_str(&arg.to_string());
+        }
+        rest = &rest[open + 2..];
+    }
+    out.push_str(rest);
+    out
+}
 
 fn ts(ms: i64) -> Timestamp {
     Timestamp::from_millisecond(ms).unwrap()
@@ -65,7 +81,17 @@ fn reset_time_drift_does_not_duplicate_notifications() {
     report.windows[0].label = Some("5h".into());
     let mut sent = HashSet::new();
 
-    let first = evaluate_alerts(42, "示例账户", &report, &[80], &[], &sent, ts(50_000)).unwrap();
+    let first = evaluate_alerts(
+        42,
+        "示例账户",
+        &report,
+        &[80],
+        &[],
+        &sent,
+        ts(50_000),
+        &builtin,
+    )
+    .unwrap();
     assert_eq!(
         first.notifications,
         vec![AlertNotification {
@@ -81,8 +107,17 @@ fn reset_time_drift_does_not_duplicate_notifications() {
 
     for drifted in [103_000, 97_000] {
         report.windows[0].resets_at = Some(ts(drifted));
-        let repeat =
-            evaluate_alerts(42, "示例账户", &report, &[80], &[], &sent, ts(60_000)).unwrap();
+        let repeat = evaluate_alerts(
+            42,
+            "示例账户",
+            &report,
+            &[80],
+            &[],
+            &sent,
+            ts(60_000),
+            &builtin,
+        )
+        .unwrap();
         assert!(repeat.notifications.is_empty());
         assert!(repeat.set.is_empty());
         assert!(repeat.clear.is_empty());
@@ -94,7 +129,17 @@ fn expired_record_clears_and_notifies_again() {
     let mut report = report(850_000, Some(100_000), "10");
     let mut sent = HashSet::new();
 
-    let first = evaluate_alerts(42, "示例账户", &report, &[80], &[], &sent, ts(50_000)).unwrap();
+    let first = evaluate_alerts(
+        42,
+        "示例账户",
+        &report,
+        &[80],
+        &[],
+        &sent,
+        ts(50_000),
+        &builtin,
+    )
+    .unwrap();
     assert_eq!(
         first.notifications,
         vec![AlertNotification {
@@ -105,7 +150,17 @@ fn expired_record_clears_and_notifies_again() {
     apply(&mut sent, &first);
 
     report.windows[0].resets_at = Some(ts(200_000));
-    let expired = evaluate_alerts(42, "示例账户", &report, &[80], &[], &sent, ts(100_000)).unwrap();
+    let expired = evaluate_alerts(
+        42,
+        "示例账户",
+        &report,
+        &[80],
+        &[],
+        &sent,
+        ts(100_000),
+        &builtin,
+    )
+    .unwrap();
     assert_eq!(expired.clear.len(), 1);
     assert_eq!(expired.notifications.len(), 1);
     apply(&mut sent, &expired);
@@ -115,8 +170,17 @@ fn expired_record_clears_and_notifies_again() {
     );
 
     report.windows[0].used_ppm = 100_000;
-    let recovered =
-        evaluate_alerts(42, "示例账户", &report, &[80], &[], &sent, ts(200_000)).unwrap();
+    let recovered = evaluate_alerts(
+        42,
+        "示例账户",
+        &report,
+        &[80],
+        &[],
+        &sent,
+        ts(200_000),
+        &builtin,
+    )
+    .unwrap();
     assert!(recovered.notifications.is_empty());
     assert!(recovered.set.is_empty());
     assert_eq!(recovered.clear.len(), 1);
@@ -129,21 +193,49 @@ fn early_window_reset_rearms_after_drop_with_new_reset_time() {
     let mut report = report(800_000, Some(100_000), "10");
     let mut sent = HashSet::new();
 
-    let first = evaluate_alerts(42, "示例账户", &report, &[80], &[], &sent, ts(50_000)).unwrap();
+    let first = evaluate_alerts(
+        42,
+        "示例账户",
+        &report,
+        &[80],
+        &[],
+        &sent,
+        ts(50_000),
+        &builtin,
+    )
+    .unwrap();
     assert_eq!(first.notifications.len(), 1);
     apply(&mut sent, &first);
 
     // 同周期内回落但 resets_at 未变，不清除记录。
     report.windows[0].used_ppm = 799_999;
-    let same_period_drop =
-        evaluate_alerts(42, "示例账户", &report, &[80], &[], &sent, ts(60_000)).unwrap();
+    let same_period_drop = evaluate_alerts(
+        42,
+        "示例账户",
+        &report,
+        &[80],
+        &[],
+        &sent,
+        ts(60_000),
+        &builtin,
+    )
+    .unwrap();
     assert!(same_period_drop.clear.is_empty());
     assert!(same_period_drop.notifications.is_empty());
 
     // 提前重置：用量回落且 resets_at 变化，清除旧记录。
     report.windows[0].resets_at = Some(ts(180_000));
-    let early_reset =
-        evaluate_alerts(42, "示例账户", &report, &[80], &[], &sent, ts(70_000)).unwrap();
+    let early_reset = evaluate_alerts(
+        42,
+        "示例账户",
+        &report,
+        &[80],
+        &[],
+        &sent,
+        ts(70_000),
+        &builtin,
+    )
+    .unwrap();
     assert!(early_reset.notifications.is_empty());
     assert_eq!(early_reset.clear.len(), 1);
     apply(&mut sent, &early_reset);
@@ -151,7 +243,17 @@ fn early_window_reset_rearms_after_drop_with_new_reset_time() {
 
     // 新周期再次达到阈值时重新通知。
     report.windows[0].used_ppm = 800_000;
-    let next = evaluate_alerts(42, "示例账户", &report, &[80], &[], &sent, ts(80_000)).unwrap();
+    let next = evaluate_alerts(
+        42,
+        "示例账户",
+        &report,
+        &[80],
+        &[],
+        &sent,
+        ts(80_000),
+        &builtin,
+    )
+    .unwrap();
     assert_eq!(next.notifications.len(), 1);
     apply(&mut sent, &next);
     assert_eq!(
@@ -166,8 +268,17 @@ fn untimed_window_and_balance_rearm_after_recovery() {
     let thresholds = [(Currency::Usd, "5.00")];
     let mut sent = HashSet::new();
 
-    let first =
-        evaluate_alerts(42, "示例账户", &report, &[95], &thresholds, &sent, ts(10)).unwrap();
+    let first = evaluate_alerts(
+        42,
+        "示例账户",
+        &report,
+        &[95],
+        &thresholds,
+        &sent,
+        ts(10),
+        &builtin,
+    )
+    .unwrap();
     assert_eq!(
         first.notifications,
         vec![
@@ -190,15 +301,33 @@ fn untimed_window_and_balance_rearm_after_recovery() {
         ])
     );
 
-    let repeat =
-        evaluate_alerts(42, "示例账户", &report, &[95], &thresholds, &sent, ts(20)).unwrap();
+    let repeat = evaluate_alerts(
+        42,
+        "示例账户",
+        &report,
+        &[95],
+        &thresholds,
+        &sent,
+        ts(20),
+        &builtin,
+    )
+    .unwrap();
     assert!(repeat.notifications.is_empty());
     assert!(repeat.clear.is_empty());
 
     report.windows[0].used_ppm = 949_999;
     report.balances[0].amount = "5.000000001".parse().unwrap();
-    let recovered =
-        evaluate_alerts(42, "示例账户", &report, &[95], &thresholds, &sent, ts(30)).unwrap();
+    let recovered = evaluate_alerts(
+        42,
+        "示例账户",
+        &report,
+        &[95],
+        &thresholds,
+        &sent,
+        ts(30),
+        &builtin,
+    )
+    .unwrap();
     assert!(recovered.notifications.is_empty());
     assert_eq!(recovered.clear.len(), 2);
     apply(&mut sent, &recovered);
@@ -206,8 +335,17 @@ fn untimed_window_and_balance_rearm_after_recovery() {
 
     report.windows[0].used_ppm = 950_000;
     report.balances[0].amount = "4.999999999".parse().unwrap();
-    let again =
-        evaluate_alerts(42, "示例账户", &report, &[95], &thresholds, &sent, ts(40)).unwrap();
+    let again = evaluate_alerts(
+        42,
+        "示例账户",
+        &report,
+        &[95],
+        &thresholds,
+        &sent,
+        ts(40),
+        &builtin,
+    )
+    .unwrap();
     assert_eq!(again.notifications.len(), 2);
 }
 
@@ -227,6 +365,7 @@ fn multiple_thresholds_notify_once_each_and_ignore_other_currencies() {
         ],
         &sent,
         ts(10),
+        &builtin,
     )
     .unwrap();
     assert_eq!(result.notifications.len(), 3);
@@ -253,6 +392,7 @@ fn invalid_balance_threshold_returns_a_decimal_error() {
             &[(Currency::Usd, "abc")],
             &HashSet::new(),
             ts(10),
+            &builtin,
         ),
         Err(model::DecimalError::Invalid { .. })
     ));

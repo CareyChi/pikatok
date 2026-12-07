@@ -1011,10 +1011,10 @@ pub fn format_threshold_label(value: u64) -> String {
     }
 }
 
-pub const fn basis_label(basis: Basis) -> &'static str {
+pub fn basis_label(basis: Basis) -> String {
     match basis {
-        Basis::PromptTotal => "完整输入",
-        Basis::InputOnly => "仅输入",
+        Basis::PromptTotal => crate::tr!("完整输入"),
+        Basis::InputOnly => crate::tr!("仅输入"),
     }
 }
 
@@ -1025,13 +1025,13 @@ pub const fn currency_code(currency: Currency) -> &'static str {
     }
 }
 
-pub const fn service_tier_label(tier: ServiceTier) -> &'static str {
+pub fn service_tier_label(tier: ServiceTier) -> String {
     match tier {
-        ServiceTier::Standard => "标准",
-        ServiceTier::Priority => "优先",
-        ServiceTier::Flex => "弹性",
-        ServiceTier::Batch => "批处理",
-        ServiceTier::Fast => "快速",
+        ServiceTier::Standard => crate::tr!("标准"),
+        ServiceTier::Priority => crate::tr!("优先"),
+        ServiceTier::Flex => crate::tr!("弹性"),
+        ServiceTier::Batch => crate::tr!("批处理"),
+        ServiceTier::Fast => crate::tr!("快速"),
     }
 }
 

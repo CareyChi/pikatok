@@ -94,6 +94,8 @@ pub trait ViewModule {
     fn window_shown(&mut self) {}
     /// 其他视图跳转到本视图；随后切换页面并调用 `activate`。
     fn navigate(&mut self, _target: &Navigation) {}
+    /// 界面语言变化；重新推送由 Rust 拼装的文字。
+    fn language_changed(&mut self) {}
 }
 
 type SettingsListener = Box<dyn Fn(&Settings)>;
@@ -171,6 +173,13 @@ impl ViewContext {
     pub fn navigate(&self, target: Navigation) {
         navigate_later(self.shell.clone(), target);
     }
+
+    /// 界面语言变化：通知全部视图模块重新推送由 Rust 拼装的文字。
+    pub fn language_changed(&self) {
+        if let Some(shell) = self.shell.upgrade() {
+            shell.dispatcher.borrow().language_changed();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -214,6 +223,13 @@ impl Dispatcher {
 
     fn navigate(&self, target: &Navigation) {
         self.each_on(Some(target.view().0), |module| module.navigate(target));
+    }
+
+    /// 界面语言变化：可见页面重新读取（`activate` 应整体读取）；隐藏页面在下次显示时读取。
+    fn language_changed(&self) {
+        let page = self.page;
+        self.each_on(page, |module| module.deactivate());
+        self.each_on(page, |module| module.activate());
     }
 }
 
@@ -421,6 +437,11 @@ impl MainViews {
     /// 视图模块看到的选中日期范围。
     pub fn range(&self) -> DateRange {
         self.range.get()
+    }
+
+    /// 界面语言变化：通知全部视图模块重新推送由 Rust 拼装的文字。
+    pub fn language_changed(&self) {
+        self.shell.dispatcher.borrow().language_changed();
     }
 }
 

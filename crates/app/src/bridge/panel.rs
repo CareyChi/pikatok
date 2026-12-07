@@ -15,13 +15,15 @@ use model::Currency;
 use store::{ChangeSignal, DateRange, PanelSummary, StoreError};
 
 use crate::bridge::main_window::{
-    RULER_ERROR_TEXT, SLOW_QUERY_THRESHOLD, converted_nano, format_currency_totals,
-    format_date_range, money_conversion,
+    SLOW_QUERY_THRESHOLD, converted_nano, format_currency_totals, format_date_range,
+    money_conversion,
 };
 use crate::settings::Money as MoneySettings;
 
 /// 面板读取失败时的固定错误短语，与范围尺同措辞（ui.md §5）。
-pub const PANEL_ERROR_TEXT: &str = RULER_ERROR_TEXT;
+pub fn panel_error_text() -> String {
+    crate::tr!("读取失败")
+}
 
 /// 没有插件发现数据（ui.md §3.3）或今日请求全部未计价时的读数。
 pub const PANEL_EMPTY_VALUE: &str = "—";
@@ -230,7 +232,7 @@ impl PanelState {
             ..PanelFrame::default()
         };
         if self.failed {
-            frame.error_text = PANEL_ERROR_TEXT.to_string();
+            frame.error_text = panel_error_text();
         }
         if let Some((loaded, at)) = &self.loaded_at {
             frame.updated_text = relative_time(now.saturating_duration_since(*loaded), at);
@@ -308,11 +310,11 @@ impl PanelState {
 fn relative_time(elapsed: Duration, at: &Zoned) -> String {
     let seconds = elapsed.as_secs();
     if seconds < 60 {
-        "刚刚".to_string()
+        crate::tr!("刚刚")
     } else if seconds < 3600 {
-        format!("{} 分钟前", seconds / 60)
+        crate::tr!("{} 分钟前", seconds / 60)
     } else if seconds < 86400 {
-        format!("{} 小时前", seconds / 3600)
+        crate::tr!("{} 小时前", seconds / 3600)
     } else {
         let day = at.date();
         format_date_range(
@@ -326,12 +328,11 @@ fn relative_time(elapsed: Duration, at: &Zoned) -> String {
 }
 
 fn absolute_time(at: &Zoned) -> String {
-    format!(
-        "{}月{}日 {:02}:{:02}",
+    crate::tr!(
+        "{}月{}日 {}",
         at.month(),
         at.day(),
-        at.hour(),
-        at.minute()
+        format!("{:02}:{:02}", at.hour(), at.minute())
     )
 }
 

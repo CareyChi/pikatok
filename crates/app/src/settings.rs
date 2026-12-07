@@ -31,13 +31,32 @@ pub struct General {
     pub autostart: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub enum Language {
-    #[default]
-    #[serde(rename = "zh-CN")]
-    ZhCn,
-    #[serde(rename = "en")]
-    En,
+/// 界面语言：内置简体中文 `zh-CN` 或某个语言插件的 id（plugin-spec.md §13、data-model.md §3）。
+/// 取值不受校验：所选插件不可用时界面用内置中文，设置值保留。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct Language(String);
+
+impl Default for Language {
+    fn default() -> Self {
+        Self(crate::i18n::BUILTIN_LANGUAGE.to_owned())
+    }
+}
+
+impl Language {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_builtin(&self) -> bool {
+        self.0 == crate::i18n::BUILTIN_LANGUAGE
+    }
+}
+
+impl From<&str> for Language {
+    fn from(id: &str) -> Self {
+        Self(id.to_owned())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -274,7 +293,7 @@ mod tests {
         let path = dir.path().join("settings.toml");
         let (settings, issue) = Settings::load(&path).unwrap();
         assert!(issue.is_none());
-        assert!(matches!(settings.general.language, Language::ZhCn));
+        assert_eq!(settings.general.language.as_str(), "zh-CN");
         assert!(matches!(settings.general.theme, Theme::System));
         assert!(!settings.general.autostart);
         assert!(matches!(settings.money.display, Currency::Usd));
@@ -324,6 +343,17 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), text);
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         }
+    }
+
+    #[test]
+    fn language_keeps_a_plugin_id_that_is_not_available() {
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.toml");
+        fs::write(&path, "[general]\nlanguage = \"lang-missing\"\n").unwrap();
+        let (settings, issue) = Settings::load(&path).unwrap();
+        assert!(issue.is_none());
+        assert_eq!(settings.general.language.as_str(), "lang-missing");
+        assert!(!settings.general.language.is_builtin());
     }
 
     #[test]

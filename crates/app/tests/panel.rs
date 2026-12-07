@@ -13,8 +13,8 @@ use std::{
 };
 
 use app::bridge::panel::{
-    PANEL_EMPTY_VALUE, PANEL_ERROR_TEXT, PanelController, PanelData, PanelSignal, PanelState,
-    format_count, load_panel_data,
+    PANEL_EMPTY_VALUE, PanelController, PanelData, PanelSignal, PanelState, format_count,
+    load_panel_data, panel_error_text,
 };
 use app::settings::Money;
 use ingest::ScanProgress;
@@ -222,7 +222,7 @@ fn read_failure_keeps_the_last_readout() {
     state.apply_error();
 
     let frame = state.frame(now, 9);
-    assert_eq!(frame.error_text, PANEL_ERROR_TEXT);
+    assert_eq!(frame.error_text, panel_error_text());
     assert_eq!(frame.today_value, "$12.48");
     assert!(!frame.refreshing);
 }
@@ -444,7 +444,7 @@ fn panel_height_follows_content_and_stays_put_while_importing() {
     assert_eq!(panel.get_panel_height(), height);
 
     panel.set_importing(false);
-    panel.set_error_text(PANEL_ERROR_TEXT.into());
+    panel.set_error_text(panel_error_text().into());
     panel.set_unpriced_count("12,345,678".into());
     assert_eq!(panel.get_panel_height(), height);
 
