@@ -5,9 +5,7 @@
 use std::{path::Path, sync::Arc};
 
 use jiff::tz::TimeZone;
-use pricing::{
-    OVERRIDES_FILE, PriceMatcher, PriceTable, builtin_price_table, load_overrides, merge_overrides,
-};
+use pricing::{PriceMatcher, PriceTable};
 use store::{
     DateRange, LedgerCursor, LedgerFilter, MultipliedLedgerPage, MultipliedSessionPage,
     SessionCursor, StoreError, local_date_range_bounds, open_read_only,
@@ -17,6 +15,7 @@ use store::{
 use switch::Target;
 
 use crate::bridge::main_window::plugin_meta::{PluginMetas, read_plugin_metas};
+use crate::pricing_sync::load_effective_table;
 
 /// 请求表每页条数：键集分页按需加载，避免整表载入。
 pub const REQUEST_PAGE_SIZE: usize = 200;
@@ -43,7 +42,7 @@ pub struct FilterOptions {
     pub projects: Vec<ProjectOption>,
 }
 
-/// 生效价格表及其匹配器（内置价格表与用户覆盖合并）。
+/// 生效价格表及其匹配器（内置层与用户覆盖合并）。
 #[derive(Clone)]
 pub struct EffectivePricing {
     pub table: Arc<PriceTable>,
@@ -51,15 +50,12 @@ pub struct EffectivePricing {
 }
 
 impl EffectivePricing {
-    /// 读取内置价格表并合并 `data_dir/pricing-overrides.toml`（若存在且有效）。
+    /// 读取内置层并合并 `data_dir/pricing-overrides.toml`（若存在且有效）。
     pub fn load(data_dir: &Path) -> Self {
-        let builtin = builtin_price_table().unwrap_or(PriceTable { models: Vec::new() });
-        let overrides_path = data_dir.join(OVERRIDES_FILE);
-        let table = match load_overrides(&overrides_path) {
-            Ok(Some(overrides)) => merge_overrides(&builtin, &overrides).unwrap_or(builtin),
-            Ok(None) | Err(_) => builtin,
-        };
-        let table = Arc::new(table);
+        let table = load_effective_table(data_dir).map_or_else(
+            |_| Arc::new(PriceTable { models: Vec::new() }),
+            |effective| effective.table,
+        );
         let matcher = Arc::new(PriceMatcher::new(Arc::clone(&table)));
         Self { table, matcher }
     }

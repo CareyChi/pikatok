@@ -35,7 +35,7 @@ use super::{
 use crate::{
     BUILTIN_PLUGINS,
     bridge::SettingsResult,
-    platform,
+    platform, price_update,
     settings::{self, Currency, Settings},
     update_check::{self, CheckFailure, UpdateCheck},
     usage::read_plugin_rows,
@@ -676,10 +676,11 @@ fn load_hosts(data_dir: &Path, db_path: &Path) -> Result<Vec<String>, Box<dyn Er
     Ok(outbound_hosts(&accounts, &plugins))
 }
 
-/// 程序可能访问的主机（architecture.md §6.2）：手动版本检查的主机，
+/// 程序可能访问的主机（architecture.md §6.2）：手动版本检查与价格表更新的主机，
 /// 以及已启用账户额度查询的插件声明主机与账户填写的 `url` 输入的主机。
 fn outbound_hosts(accounts: &[Account], plugins: &[LoadedPlugin]) -> Vec<String> {
     let mut hosts = BTreeSet::from([update_check::API_HOST.to_owned()]);
+    hosts.extend(price_update::DOWNLOAD_HOSTS.map(str::to_owned));
     for account in accounts.iter().filter(|account| account.enabled) {
         let Some(manifest) = plugins
             .iter()
@@ -810,11 +811,20 @@ used_percent = { response = "usage", path = "/used" }
             [
                 "api.example.com",
                 "api.github.com",
+                "github.com",
                 "lan.example.com",
-                "relay.example.com:8443"
+                "relay.example.com:8443",
+                "release-assets.githubusercontent.com"
             ]
         );
-        assert_eq!(outbound_hosts(&accounts[2..], &plugins), ["api.github.com"]);
+        assert_eq!(
+            outbound_hosts(&accounts[2..], &plugins),
+            [
+                "api.github.com",
+                "github.com",
+                "release-assets.githubusercontent.com"
+            ]
+        );
     }
 
     #[test]

@@ -119,9 +119,16 @@ pub fn spawn_pricing_service(
                 )
                 .map_err(|error| error.to_string())
                 .and_then(|report| {
-                    report
-                        .override_error
-                        .map_or(Ok(()), |error| Err(error.to_string()))
+                    let errors: Vec<String> = [report.override_error, report.update_error]
+                        .into_iter()
+                        .flatten()
+                        .map(|error| error.to_string())
+                        .collect();
+                    if errors.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(errors.join("；"))
+                    }
                 });
                 (config.on_finished)(result);
                 if stop {

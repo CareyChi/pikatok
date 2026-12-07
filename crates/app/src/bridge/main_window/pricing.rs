@@ -6,31 +6,40 @@ use std::{
     cell::RefCell,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
+    sync::Arc,
     thread,
 };
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use jiff::Zoned;
-use pricing::{PriceTable, builtin_price_table, load_overrides, merge_overrides, save_overrides};
+use pricing::{
+    ModelChange, PriceError, PriceTable, load_overrides, merge_overrides, save_overrides,
+};
+use quota::{HttpClient, UreqClient};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use store::{ChangeSignal, open_read_only, query_unpriced_models};
 
 use self::model::{
     ALL_SERVICE_TIERS, ERR_LOAD_FAILED, ERR_OVERRIDE_CORRUPT, ERR_SAVE_FAILED, EditGroupDraft,
     EditTierDraft, LoadState, LoadedPricingData, ModelOrigin, PendingNavigation, PricingState,
-    RepriceStatus, STEP_CHART_HEIGHT, STEP_CHART_WIDTH, Selection, basis_label, build_step_chart,
-    currency_code, format_micro_price, format_thousands, service_tier_from_index,
+    RepriceStatus, STEP_CHART_HEIGHT, STEP_CHART_WIDTH, Selection, UpdateStatus, basis_label,
+    build_step_chart, currency_code, format_micro_price, format_thousands, service_tier_from_index,
     service_tier_index, service_tier_label,
 };
 use super::{
     ui::{
-        MainWindow, PricingAxisLabel, PricingData, PricingEditGroup, PricingEditTier,
-        PricingGroupCard, PricingLoadState, PricingModelDetail, PricingModelItem,
+        MainWindow, PricingAxisLabel, PricingChangeItem, PricingData, PricingEditGroup,
+        PricingEditTier, PricingGroupCard, PricingLoadState, PricingModelDetail, PricingModelItem,
         PricingModelSource, PricingRepriceState, PricingTierRow, PricingUnpricedItem,
+        PricingUpdateFailure, PricingUpdateState,
     },
     views::{Navigation, ViewContext, ViewModule},
 };
-use crate::pricing_sync::overrides_path;
+use crate::{
+    price_update::{PriceApply, PriceCheck, apply_price_update, check_price_update},
+    pricing_sync::{load_builtin, overrides_path},
+    update_check::CheckFailure,
+};
 
 /// 价格覆盖保存后通知外部执行重算的窄接口（装配时注入实现）。
 pub trait RepriceTrigger {
@@ -51,12 +60,15 @@ enum BackgroundEvent {
     Saved {
         result: Result<(PriceTable, PriceTable, Option<String>), String>,
     },
+    UpdateChecked(PriceCheck),
+    UpdateApplied(Result<PriceApply, PriceError>),
 }
 
 pub struct Pricing {
     pub context: ViewContext,
     state: PricingState,
     reprice_trigger: Option<Box<dyn RepriceTrigger>>,
+    http: Arc<dyn HttpClient>,
     bg_tx: Sender<BackgroundEvent>,
     bg_rx: Receiver<BackgroundEvent>,
     load_seq: u64,
@@ -79,6 +91,7 @@ impl Pricing {
             context,
             state: PricingState::default(),
             reprice_trigger: None,
+            http: Arc::new(UreqClient),
             bg_tx,
             bg_rx,
             load_seq: 0,
@@ -88,12 +101,18 @@ impl Pricing {
         bind_callbacks(window, Rc::downgrade(&module));
         sync_options(window);
         sync_ui(window, &module.borrow().state, true);
+        sync_update(window, &module.borrow().state.update);
         module
     }
 
     /// 注入“价格已保存，请重算”的触发器。
     pub fn set_reprice_trigger(&mut self, trigger: Box<dyn RepriceTrigger>) {
         self.reprice_trigger = Some(trigger);
+    }
+
+    /// 替换价格表下载使用的 HTTP 客户端（测试注入假实现）。
+    pub fn set_http_client(&mut self, http: Arc<dyn HttpClient>) {
+        self.http = http;
     }
 
     /// 接收外部重算进度（已完成数、总数）并刷新标题栏指示器。
@@ -108,12 +127,15 @@ impl Pricing {
         self.sync_reprice_only();
     }
 
-    /// 消费后台线程送回的加载与保存结果。
+    /// 消费后台线程送回的加载、保存与价格更新结果。
     pub fn poll_background(&mut self) {
         self.reap_finished_workers();
         let mut changed = false;
         let mut rebuild_editor = false;
         let mut trigger_reprice = false;
+        let mut reload = false;
+        let mut recheck = false;
+        let mut update_changed = false;
 
         while let Ok(event) = self.bg_rx.try_recv() {
             match event {
@@ -145,11 +167,50 @@ impl Pricing {
                     }
                     changed = true;
                 }
+                BackgroundEvent::UpdateChecked(result) => {
+                    self.state.update = result.into();
+                    update_changed = true;
+                }
+                BackgroundEvent::UpdateApplied(result) => {
+                    match result {
+                        Ok(PriceApply::Saved) => {
+                            self.state.update = UpdateStatus::Idle;
+                            reload = true;
+                            trigger_reprice = true;
+                        }
+                        Ok(PriceApply::Stale) => {
+                            self.state.update = UpdateStatus::Idle;
+                            recheck = true;
+                        }
+                        Err(error) => {
+                            eprintln!("保存价格更新失败：{error}");
+                            if let UpdateStatus::Available {
+                                applying,
+                                save_failed,
+                                ..
+                            } = &mut self.state.update
+                            {
+                                *applying = false;
+                                *save_failed = true;
+                            }
+                        }
+                    }
+                    update_changed = true;
+                }
             }
         }
 
         if changed {
             self.sync_all(rebuild_editor);
+        }
+        if update_changed {
+            self.sync_update_only();
+        }
+        if reload {
+            self.start_load();
+        }
+        if recheck {
+            self.start_update_check();
         }
         if trigger_reprice && let Some(trigger) = &self.reprice_trigger {
             trigger.trigger_reprice();
@@ -236,6 +297,85 @@ impl Pricing {
         }
     }
 
+    /// 只在用户点击时联网。请求最长等到超时，退出时不等它。
+    fn start_update_check(&mut self) {
+        if matches!(
+            self.state.update,
+            UpdateStatus::Checking | UpdateStatus::Available { applying: true, .. }
+        ) {
+            return;
+        }
+        self.state.update = UpdateStatus::Checking;
+        self.sync_update_only();
+
+        let http = Arc::clone(&self.http);
+        let data_dir = self.context.env.data_dir.clone();
+        let tx = self.bg_tx.clone();
+        let window = self.context.window.clone();
+        thread::Builder::new()
+            .name("pikatok-price-check".into())
+            .spawn(move || {
+                let result = check_price_update(http.as_ref(), &data_dir);
+                let _ = tx.send(BackgroundEvent::UpdateChecked(result));
+                let _ = window.upgrade_in_event_loop(|win| {
+                    win.global::<PricingData>().invoke_poll_background();
+                });
+            })
+            .expect("启动价格检查线程失败");
+    }
+
+    fn start_update_apply(&mut self) {
+        let UpdateStatus::Available {
+            update,
+            applying,
+            save_failed,
+        } = &mut self.state.update
+        else {
+            return;
+        };
+        if *applying {
+            return;
+        }
+        *applying = true;
+        *save_failed = false;
+        let update = Arc::clone(update);
+        self.sync_update_only();
+
+        let data_dir = self.context.env.data_dir.clone();
+        let tx = self.bg_tx.clone();
+        let window = self.context.window.clone();
+        let handle = thread::Builder::new()
+            .name("pikatok-price-apply".into())
+            .spawn(move || {
+                let result = apply_price_update(&data_dir, &update);
+                let _ = tx.send(BackgroundEvent::UpdateApplied(result));
+                let _ = window.upgrade_in_event_loop(|win| {
+                    win.global::<PricingData>().invoke_poll_background();
+                });
+            })
+            .expect("启动价格保存线程失败");
+        self.workers.push(handle);
+    }
+
+    fn cancel_update(&mut self) {
+        if matches!(
+            self.state.update,
+            UpdateStatus::Available {
+                applying: false,
+                ..
+            }
+        ) {
+            self.state.update = UpdateStatus::Idle;
+            self.sync_update_only();
+        }
+    }
+
+    fn sync_update_only(&self) {
+        if let Some(window) = self.context.window.upgrade() {
+            sync_update(&window, &self.state.update);
+        }
+    }
+
     fn sync_all(&self, rebuild_editor: bool) {
         if let Some(window) = self.context.window.upgrade() {
             sync_ui(&window, &self.state, rebuild_editor);
@@ -283,9 +423,11 @@ impl ViewModule for Pricing {
     }
 }
 
-/// 在后台线程加载内置价格表、用户覆盖文件与未定价模型列表。
+/// 在后台线程加载内置层、用户覆盖文件与未定价模型列表。
 fn load_pricing_snapshot(data_dir: &Path, db_path: &Path) -> Result<LoadedPricingData, String> {
-    let builtin = builtin_price_table().map_err(|error| format!("{ERR_LOAD_FAILED}：{error}"))?;
+    let layer = load_builtin(data_dir).map_err(|error| format!("{ERR_LOAD_FAILED}：{error}"))?;
+    let update_error = layer.update_error.map(|error| error.to_string());
+    let builtin = layer.table;
     let path: PathBuf = overrides_path(data_dir);
     let (overrides, effective, override_error) = match load_overrides(&path) {
         Ok(Some(table)) => match merge_overrides(&builtin, &table) {
@@ -317,6 +459,7 @@ fn load_pricing_snapshot(data_dir: &Path, db_path: &Path) -> Result<LoadedPricin
         overrides,
         effective,
         override_error,
+        update_error,
         unpriced,
     })
 }
@@ -333,6 +476,33 @@ fn bind_callbacks(window: &MainWindow, weak: Weak<RefCell<Pricing>>) {
         data.on_poll_background(move || {
             if let Some(module) = weak.upgrade() {
                 module.borrow_mut().poll_background();
+            }
+        });
+    }
+
+    {
+        let weak = weak.clone();
+        data.on_check_update(move || {
+            if let Some(module) = weak.upgrade() {
+                module.borrow_mut().start_update_check();
+            }
+        });
+    }
+
+    {
+        let weak = weak.clone();
+        data.on_apply_update(move || {
+            if let Some(module) = weak.upgrade() {
+                module.borrow_mut().start_update_apply();
+            }
+        });
+    }
+
+    {
+        let weak = weak.clone();
+        data.on_cancel_update(move || {
+            if let Some(module) = weak.upgrade() {
+                module.borrow_mut().cancel_update();
             }
         });
     }
@@ -808,6 +978,7 @@ pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor:
     }
 
     data.set_override_error(state.override_error.as_deref().unwrap_or_default().into());
+    data.set_update_error(state.update_error.as_deref().unwrap_or_default().into());
 
     if data.get_search_query().as_str() != state.search_query.as_str() {
         data.set_search_query(state.search_query.as_str().into());
@@ -936,6 +1107,59 @@ pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor:
     }
 
     sync_reprice(&data, &state.reprice);
+}
+
+/// 同步在线更新区。只在其状态变化时调用，避免重置改动列表的滚动位置。
+fn sync_update(window: &MainWindow, status: &UpdateStatus) {
+    let data = window.global::<PricingData>();
+    let mut changes = Vec::new();
+    let mut apply_failed = false;
+    let state = match status {
+        UpdateStatus::Idle => PricingUpdateState::Idle,
+        UpdateStatus::Checking => PricingUpdateState::Checking,
+        UpdateStatus::NoChanges => PricingUpdateState::NoChanges,
+        UpdateStatus::NotPublished => PricingUpdateState::NotPublished,
+        UpdateStatus::Failed(failure) => {
+            data.set_update_failure(match failure {
+                CheckFailure::Network => PricingUpdateFailure::Network,
+                CheckFailure::Status(status) => {
+                    data.set_update_status((*status).into());
+                    PricingUpdateFailure::Status
+                }
+                CheckFailure::Response => PricingUpdateFailure::Response,
+            });
+            PricingUpdateState::Failed
+        }
+        UpdateStatus::Available {
+            update,
+            applying,
+            save_failed,
+        } => {
+            changes = update
+                .changes()
+                .iter()
+                .map(|change| {
+                    let (id, added) = match change {
+                        ModelChange::Added { id, .. } => (id, true),
+                        ModelChange::Replaced { id, .. } => (id, false),
+                    };
+                    PricingChangeItem {
+                        id: id.as_str().into(),
+                        added,
+                    }
+                })
+                .collect();
+            apply_failed = *save_failed;
+            if *applying {
+                PricingUpdateState::Applying
+            } else {
+                PricingUpdateState::Available
+            }
+        }
+    };
+    data.set_update_changes(ModelRc::new(VecModel::from(changes)));
+    data.set_update_apply_failed(apply_failed);
+    data.set_update_state(state);
 }
 
 fn sync_reprice(data: &PricingData<'_>, status: &RepriceStatus) {

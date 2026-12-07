@@ -3,6 +3,7 @@ pub mod bridge;
 pub mod data_dir;
 pub mod logging;
 pub mod platform;
+pub mod price_update;
 pub mod pricing_service;
 pub mod pricing_sync;
 pub mod profiles;

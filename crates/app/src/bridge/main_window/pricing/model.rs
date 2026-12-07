@@ -1,11 +1,19 @@
 //! 价格视图的纯业务状态、整数价格格式化与解析、台阶图几何计算与表单校验（ui.md §4.5；pricing.md）。
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use jiff::civil::Date;
 use model::{Currency, ServiceTier};
 use pricing::{Basis, PriceGroup, PriceModel, PriceTable, PriceTier, merge_overrides};
 use store::UnpricedModelCount;
+
+use crate::{
+    price_update::{AvailableUpdate, PriceCheck},
+    update_check::CheckFailure,
+};
 
 /// 价格页固定错误短语（ui.md §5）。
 pub const ERR_LOAD_FAILED: &str = "读取价格数据失败";
@@ -139,6 +147,38 @@ impl EditValidationErrors {
     }
 }
 
+/// 在线价格更新的当前状态（ui.md §4.5）。
+#[derive(Debug, Default)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    NoChanges,
+    NotPublished,
+    Failed(CheckFailure),
+    /// 有更新待确认。
+    Available {
+        update: Arc<AvailableUpdate>,
+        applying: bool,
+        save_failed: bool,
+    },
+}
+
+impl From<PriceCheck> for UpdateStatus {
+    fn from(result: PriceCheck) -> Self {
+        match result {
+            PriceCheck::NoChanges => Self::NoChanges,
+            PriceCheck::NotPublished => Self::NotPublished,
+            PriceCheck::Failed(failure) => Self::Failed(failure),
+            PriceCheck::Available(update) => Self::Available {
+                update: Arc::from(update),
+                applying: false,
+                save_failed: false,
+            },
+        }
+    }
+}
+
 /// 后台加载一次价格视图所需数据的结果。
 #[derive(Debug, Clone)]
 pub struct LoadedPricingData {
@@ -146,6 +186,7 @@ pub struct LoadedPricingData {
     pub overrides: PriceTable,
     pub effective: PriceTable,
     pub override_error: Option<String>,
+    pub update_error: Option<String>,
     pub unpriced: Vec<UnpricedModelCount>,
 }
 
@@ -156,6 +197,8 @@ pub struct PricingState {
     pub overrides: PriceTable,
     pub effective: PriceTable,
     pub override_error: Option<String>,
+    pub update_error: Option<String>,
+    pub update: UpdateStatus,
     pub unpriced: Vec<UnpricedModelCount>,
     pub search_query: String,
     pub selection: Selection,
@@ -175,6 +218,8 @@ impl Default for PricingState {
             overrides: PriceTable { models: Vec::new() },
             effective: PriceTable { models: Vec::new() },
             override_error: None,
+            update_error: None,
+            update: UpdateStatus::Idle,
             unpriced: Vec::new(),
             search_query: String::new(),
             selection: Selection::None,
@@ -195,6 +240,7 @@ impl PricingState {
         self.overrides = data.overrides;
         self.effective = data.effective;
         self.override_error = data.override_error;
+        self.update_error = data.update_error;
         self.unpriced = data.unpriced;
         self.load_state = LoadState::Ready;
         self.saving = false;

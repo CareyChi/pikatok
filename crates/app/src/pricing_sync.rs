@@ -8,8 +8,8 @@ use std::{
 use crossbeam_channel::{Receiver, Sender};
 use model::WriteRequest;
 use pricing::{
-    OVERRIDES_FILE, PriceError, PriceTable, RequestCombo, builtin_price_table, load_overrides,
-    make_pricer, merge_overrides, plan_reprice,
+    BuiltinLayer, OVERRIDES_FILE, PriceError, PriceTable, RequestCombo, UPDATE_FILE,
+    load_builtin_layer, load_overrides, make_pricer, merge_overrides, plan_reprice,
 };
 use store::{ChangeSignal, StoreError, open_read_only, query_pricing_combos, query_pricing_state};
 
@@ -29,10 +29,13 @@ pub enum PricingSyncError {
 /// 一次价格同步（换价与按需重算）的完成结果。
 #[derive(Debug)]
 pub struct PricingSyncReport {
-    /// 生效的价格表（合并后的结果；覆盖文件失效时回退为内置表）。
+    /// 生效的价格表（合并后的结果；覆盖文件失效时回退为内置层）。
     pub table: Arc<PriceTable>,
     /// 覆盖文件读取、解析或与内置表合并失败时的错误；`None` 表示无覆盖文件或覆盖已生效。
     pub override_error: Option<PriceError>,
+    /// 价格更新文件加载失败时的错误（该文件被忽略）；`None` 表示无更新文件或更新已生效。
+    /// 由读取数据目录内置层的入口填写，指定内置表的入口恒为 `None`。
+    pub update_error: Option<PriceError>,
     /// 本次经写线程重算的 `(provider, model)` 组合。
     pub repriced_groups: Vec<(Option<String>, String)>,
     /// 本次发出的 `WriteRequest::Reprice` 批次数（含仅更新 `pricing_state` 的空组合批次）。
@@ -66,15 +69,31 @@ pub fn load_effective_table_with_builtin(
     }
 }
 
-/// 读取内置价格表并与数据目录下的用户覆盖文件合并。
-pub fn load_effective_table(
-    data_dir: &Path,
-) -> Result<(Arc<PriceTable>, Option<PriceError>), PricingSyncError> {
-    let builtin = builtin_price_table().map_err(PricingSyncError::Builtin)?;
-    Ok(load_effective_table_with_builtin(data_dir, &builtin))
+/// 读取数据目录对应的内置层：程序内置表叠加价格更新文件（pricing.md §8.1）。
+pub fn load_builtin(data_dir: &Path) -> Result<BuiltinLayer, PricingSyncError> {
+    load_builtin_layer(data_dir.join(UPDATE_FILE)).map_err(PricingSyncError::Builtin)
 }
 
-/// 启动时比对与覆盖文件变更共用的价格同步入口（使用编译进程序的内置价格表）。
+/// 数据目录下的生效价格表及两个价格文件各自的错误。
+#[derive(Debug)]
+pub struct EffectiveTable {
+    pub table: Arc<PriceTable>,
+    pub override_error: Option<PriceError>,
+    pub update_error: Option<PriceError>,
+}
+
+/// 读取内置层并与数据目录下的用户覆盖文件合并。
+pub fn load_effective_table(data_dir: &Path) -> Result<EffectiveTable, PricingSyncError> {
+    let builtin = load_builtin(data_dir)?;
+    let (table, override_error) = load_effective_table_with_builtin(data_dir, &builtin.table);
+    Ok(EffectiveTable {
+        table,
+        override_error,
+        update_error: builtin.update_error,
+    })
+}
+
+/// 启动时比对与价格文件变更共用的价格同步入口（使用数据目录对应的内置层）。
 pub fn sync_pricing(
     data_dir: &Path,
     db_path: &Path,
@@ -84,7 +103,7 @@ pub fn sync_pricing(
     sync_pricing_with_progress(data_dir, db_path, writer_tx, signals, |_, _| {})
 }
 
-/// 使用内置价格表同步，并在计划生成及各批确认后报告批次进度。
+/// 使用内置层同步，并在计划生成及各批确认后报告批次进度。
 pub fn sync_pricing_with_progress(
     data_dir: &Path,
     db_path: &Path,
@@ -92,16 +111,18 @@ pub fn sync_pricing_with_progress(
     signals: &Receiver<ChangeSignal>,
     progress: impl FnMut(u64, u64),
 ) -> Result<PricingSyncReport, PricingSyncError> {
-    let builtin = builtin_price_table().map_err(PricingSyncError::Builtin)?;
-    sync_pricing_with_builtin_and_progress(
+    let builtin = load_builtin(data_dir)?;
+    let mut report = sync_pricing_with_builtin_and_progress(
         data_dir,
         db_path,
-        &builtin,
+        &builtin.table,
         writer_tx,
         signals,
         DEFAULT_REPRICE_BATCH_SIZE,
         progress,
-    )
+    )?;
+    report.update_error = builtin.update_error;
+    Ok(report)
 }
 
 /// 使用指定内置价格表与批大小执行完整的换价与按需重算流程（[pricing.md](../../../docs/pricing.md) §9）。
@@ -168,6 +189,7 @@ pub fn sync_pricing_with_builtin_and_progress(
         return Ok(PricingSyncReport {
             table,
             override_error,
+            update_error: None,
             repriced_groups: Vec::new(),
             batches: 0,
             other_signals,
@@ -192,6 +214,7 @@ pub fn sync_pricing_with_builtin_and_progress(
     Ok(PricingSyncReport {
         table,
         override_error,
+        update_error: None,
         repriced_groups: plan.groups,
         batches,
         other_signals,

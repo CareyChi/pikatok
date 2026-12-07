@@ -341,7 +341,11 @@ fn general_settings_sections() {
     assert!(!storage.get_hosts_failed());
     assert_eq!(
         storage.get_hosts().iter().collect::<Vec<_>>(),
-        ["api.github.com"]
+        [
+            "api.github.com",
+            "github.com",
+            "release-assets.githubusercontent.com"
+        ]
     );
     assert!(!storage.get_portable());
     let about = window.global::<AboutData>();
@@ -357,7 +361,14 @@ fn general_settings_sections() {
             (!hosts.is_empty()).then_some((manifest.plugin.id, hosts))
         })
         .unwrap();
-    expected.push("api.github.com".into());
+    expected.extend(
+        [
+            "api.github.com",
+            "github.com",
+            "release-assets.githubusercontent.com",
+        ]
+        .map(String::from),
+    );
     expected.sort();
     expected.dedup();
     writer

@@ -14,7 +14,7 @@ use crate::{
 pub const UPDATE_FILE: &str = "pricing-update.toml";
 
 /// 下载的价格表内容大小上限（pricing.md §8.1）。
-pub const UPDATE_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub const UPDATE_MAX_BYTES: usize = 1024 * 1024;
 
 /// 生效的内置层：编译进程序的价格表叠加更新文件后的结果。用户覆盖应在其之上合并。
 #[derive(Debug)]

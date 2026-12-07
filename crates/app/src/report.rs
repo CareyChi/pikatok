@@ -28,7 +28,7 @@ use plugin::{
     BuiltinPlugin, Environment, HostInfo, InputType, Manifest, PluginKind, PluginSource,
     PluginStatus, UserRoot, compare_digests, load_plugins, parse_manifest, validate,
 };
-use pricing::{PriceTable, builtin_price_table, make_pricer};
+use pricing::{PriceTable, UPDATE_FILE, builtin_price_table, load_builtin_layer, make_pricer};
 use quota::{FetchCtx, QuotaEngine, SecretError, SecretStore, SystemCredentialReader, UreqClient};
 use serde_json::{Map, Value, json};
 use store::spawn_writer;
@@ -402,11 +402,18 @@ fn summary(
 
     let data = DataDir::open(args.data_dir.as_deref())?;
     let db = data.path.join(DB_FILE);
-    let writer = spawn_writer(
-        store::open(&db)?,
-        make_pricer(Arc::clone(&context.prices)),
-        context.tz.clone(),
-    )?;
+    // 数据目录带有价格更新文件时按其内置层计价
+    let update = data.path.join(UPDATE_FILE);
+    let prices = if update.try_exists()? {
+        let layer = load_builtin_layer(&update)?;
+        if let Some(error) = layer.update_error {
+            writeln!(err, "价格更新文件无效：{error}")?;
+        }
+        Arc::new(layer.table)
+    } else {
+        Arc::clone(&context.prices)
+    };
+    let writer = spawn_writer(store::open(&db)?, make_pricer(prices), context.tz.clone())?;
     let usage = spawn_usage(UsageConfig {
         db_path: db.clone(),
         builtin,

@@ -389,6 +389,7 @@ fn state_machine_covers_navigation_override_restore_and_reprice() {
             overrides: PriceTable { models: Vec::new() },
             effective: builtin.clone(),
             override_error: None,
+            update_error: None,
             unpriced: vec![UnpricedModelCount {
                 model: "example-unpriced-x".into(),
                 requests: 42,
@@ -638,6 +639,7 @@ fn offscreen_render_pricing_views_and_escape_handling() {
             overrides,
             effective,
             override_error: None,
+            update_error: None,
             unpriced: vec![
                 UnpricedModelCount {
                     model: "example-ultra-very-long-model-identifier-20261207".into(),

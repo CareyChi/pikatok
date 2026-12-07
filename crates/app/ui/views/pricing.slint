@@ -10,6 +10,7 @@ import { Tag, TagTone } from "../widgets/tag.slint";
 import { Badge, BadgeTone } from "../widgets/badge.slint";
 import { ProgressBar } from "../widgets/progress_bar.slint";
 import { StepChart } from "../widgets/step_chart.slint";
+import { ListView } from "std-widgets.slint";
 
 export enum PricingLoadState {
     loading,
@@ -27,6 +28,28 @@ export enum PricingModelSource {
     builtin,
     overridden,
     custom,
+}
+
+export enum PricingUpdateState {
+    idle,
+    checking,
+    no_changes,
+    not_published,
+    failed,
+    available,
+    applying,
+}
+
+export enum PricingUpdateFailure {
+    network,
+    status,
+    response,
+}
+
+export struct PricingChangeItem {
+    id: string,
+    // 假表示已有模型的价格变化
+    added: bool,
 }
 
 export struct PricingUnpricedItem {
@@ -110,6 +133,15 @@ export global PricingData {
     in-out property <PricingLoadState> load_state: PricingLoadState.loading;
     in-out property <string> load_error: "";
     in-out property <string> override_error: "";
+    in-out property <string> update_error: "";
+
+    // 左栏底部：在线价格更新
+    in-out property <PricingUpdateState> update_state: PricingUpdateState.idle;
+    in-out property <PricingUpdateFailure> update_failure;
+    // 失败原因为 status 时的 HTTP 状态码
+    in-out property <int> update_status;
+    in-out property <[PricingChangeItem]> update_changes: [];
+    in-out property <bool> update_apply_failed: false;
 
     // 左栏：搜索、未定价分组、已定价模型列表
     in-out property <string> search_query: "";
@@ -161,6 +193,9 @@ export global PricingData {
     in-out property <string> reprice_error: "";
 
     // 交互回调
+    callback check_update();
+    callback apply_update();
+    callback cancel_update();
     callback search_changed(string);
     callback retry_load();
     callback select_unpriced(int);
@@ -386,6 +421,133 @@ component FieldError {
         font-family: Theme.font_ui;
         horizontal-alignment: left;
         wrap: word-wrap;
+    }
+}
+
+component UpdateText inherits Text {
+    color: Theme.text_dim;
+    font-size: Theme.font_size_sm;
+    font-family: Theme.font_ui;
+    horizontal-alignment: center;
+    wrap: word-wrap;
+}
+
+// 左栏底部的在线价格更新区（ui.md §4.5）
+component PriceUpdatePanel inherits Rectangle {
+    private property <bool> pending: PricingData.update_state == PricingUpdateState.available
+        || PricingData.update_state == PricingUpdateState.applying;
+    // 改动列表最多露出的行数，其余滚动查看
+    private property <int> visible_rows: 6;
+
+    background: Theme.surface;
+    vertical-stretch: 0;
+
+    VerticalLayout {
+        padding: Theme.space_12;
+        spacing: Theme.space_8;
+
+        if root.pending : ListView {
+            height: min(PricingData.update_changes.length, root.visible_rows) * Theme.row_height_table;
+
+            for item in PricingData.update_changes : Rectangle {
+                height: Theme.row_height_table;
+                accessible-role: list-item;
+                accessible-label: item.id;
+                accessible-description: item.added ? @tr("新增") : @tr("变化");
+
+                HorizontalLayout {
+                    // 右侧给滚动条留位
+                    padding-right: Theme.space_12;
+                    spacing: Theme.space_8;
+
+                    Text {
+                        text: item.id;
+                        color: Theme.text;
+                        font-size: Theme.font_size_sm;
+                        font-family: Theme.font_ui;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        wrap: no-wrap;
+                        overflow: elide;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Tag {
+                            text: item.added ? @tr("新增") : @tr("变化");
+                            tone: item.added ? TagTone.charge : TagTone.neutral;
+                            outline: true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if PricingData.update_apply_failed : UpdateText {
+            text: @tr("保存失败");
+            color: Theme.low_text;
+        }
+
+        if root.pending : HorizontalLayout {
+            spacing: Theme.space_8;
+
+            Button {
+                text: @tr("应用");
+                primary: true;
+                horizontal-stretch: 1;
+                enabled: PricingData.update_state == PricingUpdateState.available && !PricingData.saving;
+                clicked => {
+                    PricingData.apply_update();
+                }
+            }
+
+            Button {
+                text: @tr("取消");
+                horizontal-stretch: 1;
+                enabled: PricingData.update_state == PricingUpdateState.available;
+                clicked => {
+                    PricingData.cancel_update();
+                }
+            }
+        }
+
+        if PricingData.update_state == PricingUpdateState.checking : UpdateText {
+            text: @tr("检查中");
+        }
+
+        if PricingData.update_state == PricingUpdateState.no_changes : UpdateText {
+            text: @tr("没有更新");
+            color: Theme.ok_text;
+        }
+
+        if PricingData.update_state == PricingUpdateState.not_published : UpdateText {
+            text: @tr("暂无发布的价格表");
+        }
+
+        if PricingData.update_state == PricingUpdateState.failed : UpdateText {
+            text: PricingData.update_failure == PricingUpdateFailure.network ? @tr("检查失败 · 请求失败")
+                : PricingData.update_failure == PricingUpdateFailure.status ? @tr("检查失败 · HTTP {}", PricingData.update_status)
+                : @tr("检查失败 · 响应无效");
+            color: Theme.low_text;
+        }
+
+        Button {
+            text: @tr("检查价格更新");
+            enabled: PricingData.update_state != PricingUpdateState.checking
+                && PricingData.update_state != PricingUpdateState.applying;
+            clicked => {
+                PricingData.check_update();
+            }
+        }
+    }
+
+    // 顶部分隔线
+    Rectangle {
+        y: Theme.zero;
+        width: parent.width;
+        height: Theme.border_width;
+        background: Theme.hairline;
     }
 }
 
@@ -1436,6 +1598,8 @@ export component PricingView inherits Rectangle {
                         }
                     }
                 }
+
+                PriceUpdatePanel {}
             }
 
             // 右侧分隔线
@@ -1468,6 +1632,33 @@ export component PricingView inherits Rectangle {
 
                         Text {
                             text: PricingData.override_error;
+                            color: Theme.low_text;
+                            font-size: Theme.font_size_sm;
+                            font-family: Theme.font_ui;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    Rectangle {
+                        y: parent.height - Theme.border_width;
+                        width: parent.width;
+                        height: Theme.border_width;
+                        background: Theme.low;
+                    }
+                }
+
+                // 价格更新文件加载错误条（该文件被忽略，pricing.md §8.1）
+                if PricingData.update_error != "" : Rectangle {
+                    background: Theme.surface;
+
+                    HorizontalLayout {
+                        padding-left: Theme.space_16;
+                        padding-right: Theme.space_16;
+                        padding-top: Theme.space_8;
+                        padding-bottom: Theme.space_8;
+
+                        Text {
+                            text: @tr("价格更新文件无效，已忽略：{}", PricingData.update_error);
                             color: Theme.low_text;
                             font-size: Theme.font_size_sm;
                             font-family: Theme.font_ui;

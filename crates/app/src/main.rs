@@ -36,7 +36,7 @@ use app::platform::{
 use app::pricing_service::{
     PricingService, PricingServiceConfig, spawn_pricing_service, split_pricing_signals,
 };
-use app::pricing_sync::{DEFAULT_REPRICE_BATCH_SIZE, sync_pricing_with_builtin};
+use app::pricing_sync::{load_builtin, sync_pricing};
 use app::profiles::split_profile_signals;
 use app::quota_service::{
     QuotaControl, QuotaIo, QuotaService, QuotaServiceConfig, spawn_quota_service,
@@ -1511,10 +1511,9 @@ fn assemble(
 ) -> Result<(), Box<dyn Error>> {
     let db_path = data_dir.join("pikatok.db");
     let env = plugin::Environment::current()?;
-    let builtin = Arc::new(pricing::builtin_price_table()?);
     let writer = store::spawn_writer(
         store::open(&db_path)?,
-        pricing::make_pricer(Arc::clone(&builtin)),
+        pricing::make_pricer(Arc::new(load_builtin(data_dir)?.table)),
         jiff::tz::TimeZone::system(),
     )?;
     let mut bridge = None;
@@ -1526,14 +1525,7 @@ fn assemble(
     let mut ui_write_sender = None;
     let mut write_forwarder = None;
     let result = (|| {
-        let pricing = sync_pricing_with_builtin(
-            data_dir,
-            &db_path,
-            &builtin,
-            &writer.sender,
-            &writer.signals,
-            DEFAULT_REPRICE_BATCH_SIZE,
-        )?;
+        let pricing = sync_pricing(data_dir, &db_path, &writer.sender, &writer.signals)?;
         let WriteForwarder {
             sender,
             ui_sender,
@@ -1572,6 +1564,9 @@ fn assemble(
             })?);
         if pricing.override_error.is_some() {
             logger.write_line("价格覆盖文件无效，使用内置价格表")?;
+        }
+        if pricing.update_error.is_some() {
+            logger.write_line("价格更新文件无效，忽略该文件")?;
         }
         slint::BackendSelector::new()
             .backend_name("winit".into())
