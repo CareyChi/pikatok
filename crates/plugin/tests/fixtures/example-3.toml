@@ -1,0 +1,45 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "example-login"
+name = "Example Agent Login"
+version = "1.0.0"
+kind = "agent"
+
+[[root]]
+env = "EXAMPLE_AGENT_HOME"
+exclusive = true
+
+[[root]]
+path = "{home}/.example-agent"
+
+[[credential]]
+id = "login"
+from = [
+  { root_file = "auth.json", os = "windows" },
+  { root_file = "auth.json", os = "linux" },
+  { keychain_service = "Example Agent", os = "macos" },
+]
+format = "json"
+fields = { token = "/access_token", account = "/account_id" }
+expires_at = { path = "/expires_at", time = "unix_ms" }
+
+[quota]
+hosts = ["api.example.com"]
+account = "auto"
+
+[[quota.request]]
+id = "usage"
+method = "GET"
+url = "https://api.example.com/subscription/usage"
+headers = { Authorization = "Bearer {{cred.login.token}}", X-Account = "{{cred.login.account}}" }
+
+[quota.report]
+plan = { response = "usage", path = "/plan" }
+
+[[quota.report.window]]
+each = { response = "usage", path = "/windows" }
+id = { item = "/name" }
+used_percent = { item = "/used_percent" }
+window_minutes = { item = "/minutes" }
+resets_at = { item = "/reset_at", time = "rfc3339" }

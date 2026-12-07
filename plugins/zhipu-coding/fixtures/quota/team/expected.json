@@ -1,0 +1,20 @@
+{
+  "windows": [
+    {
+      "id": "5h",
+      "label": "5h",
+      "used_ppm": 0,
+      "unit": "percent",
+      "window_minutes": 300
+    },
+    {
+      "id": "7d",
+      "label": "7d",
+      "used_ppm": 420000,
+      "unit": "percent",
+      "window_minutes": 10080
+    }
+  ],
+  "balances": [],
+  "fetched_at": "2026-12-07T00:00:00Z"
+}

@@ -1,0 +1,13 @@
+{
+  "sessionId": "00000000-0000-4000-8000-0000000000d4",
+  "projectHash": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "startTime": "2025-12-31T00:00:00.000Z",
+  "lastUpdated": "2025-12-31T00:03:00.000Z",
+  "messages": [
+    { "id": "m-001", "timestamp": "2025-12-31T00:00:01.000Z", "type": "user", "content": "placeholder prompt" },
+    { "id": "m-002", "timestamp": "2025-12-31T00:00:02.000Z", "type": "gemini", "content": "placeholder reply", "thoughts": [], "tokens": { "input": 1200, "output": 150, "cached": 200, "thoughts": 25, "tool": 0, "total": 1375 }, "model": "gemini-3.6-flash" },
+    { "id": "m-003", "timestamp": "2025-12-31T00:01:00.000Z", "type": "gemini", "content": "placeholder reply", "tokens": { "input": 0, "output": 0, "cached": 0, "thoughts": 0, "tool": 0, "total": 0 }, "model": "gemini-3.6-flash" },
+    { "id": "m-004", "timestamp": "2025-12-31T00:02:00.000Z", "type": "gemini", "content": "placeholder reply", "model": "gemini-3.6-flash" },
+    { "id": "m-005", "timestamp": "2025-12-31T00:03:00.000Z", "type": "error", "content": "placeholder error" }
+  ]
+}

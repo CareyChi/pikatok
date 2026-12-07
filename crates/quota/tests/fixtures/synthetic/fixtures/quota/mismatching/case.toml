@@ -1,0 +1,7 @@
+now = "2026-01-01T00:00:00Z"
+[inputs]
+key = "fictional-key"
+[[response]]
+request = "quota"
+status = 200
+file = "response.json"

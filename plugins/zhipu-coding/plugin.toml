@@ -1,0 +1,73 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "zhipu-coding"
+name = "智谱 GLM 编程套餐"
+badge = "GL"
+version = "1.0.0"
+kind = "service"
+
+[[input]]
+id = "api_key"
+label = "编程套餐 API 密钥"
+type = "secret"
+
+[[input]]
+id = "site"
+label = "站点"
+type = "choice"
+choices = ["open.bigmodel.cn", "bigmodel.cn", "api.z.ai"]
+default = "open.bigmodel.cn"
+
+[[input]]
+id = "organization"
+label = "团队组织 ID"
+type = "text"
+required = false
+
+[[input]]
+id = "project"
+label = "团队项目 ID"
+type = "text"
+required = false
+
+[quota]
+hosts = ["open.bigmodel.cn", "bigmodel.cn", "api.z.ai"]
+account = "manual"
+
+[[quota.request]]
+id = "usage"
+method = "GET"
+url = "https://{{input.site}}/api/monitor/usage/quota/limit"
+headers = { Authorization = "{{input.api_key}}", bigmodel-organization = "{{input.organization}}", bigmodel-project = "{{input.project}}" }
+query = { type = { value = "2", if_input = "organization" } }
+
+[[quota.error]]
+request = "usage"
+status = [200]
+when = [{ any = [{ path = "/success", eq = false }, { not = { any = [{ path = "/code", exists = false }, { path = "/code", in = [0, 200] }] } }] }]
+kind = "rejected"
+
+[quota.report]
+plan = { response = "usage", path = "/data/level" }
+
+[[quota.report.window]]
+each = { response = "usage", path = "/data/limits", where = [{ path = "/type", in = ["TOKENS_LIMIT", "CREDIT_LIMIT"] }, { path = "/unit", eq = 3 }, { path = "/number", eq = 5 }] }
+id = { const = "5h" }
+window_minutes = { const = 300 }
+used_percent = { item = "/percentage" }
+resets_at = { item = "/nextResetTime", time = "unix_ms" }
+
+[[quota.report.window]]
+each = { response = "usage", path = "/data/limits", where = [{ path = "/type", in = ["TOKENS_LIMIT", "CREDIT_LIMIT"] }, { path = "/unit", eq = 6 }, { path = "/number", eq = 1 }] }
+id = { const = "7d" }
+window_minutes = { const = 10080 }
+used_percent = { item = "/percentage" }
+resets_at = { item = "/nextResetTime", time = "unix_ms" }
+
+[[quota.report.window]]
+each = { response = "usage", path = "/data/limits", where = [{ path = "/type", eq = "TIME_LIMIT" }, { path = "/unit", eq = 5 }, { path = "/number", eq = 1 }] }
+id = { const = "mcp" }
+label = "MCP 月额度"
+used_percent = { item = "/percentage" }
+resets_at = { item = "/nextResetTime", time = "unix_ms" }

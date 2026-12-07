@@ -1,0 +1,2 @@
+{"timestamp":"2026-01-07T08:00:00.000Z","model":"claude-sonnet-5-5","dedup":["msg_g1","req_g1"],"session":"00000000-0000-4000-8000-000000000004","cwd":"/synthetic/project-gamma","input":12,"output":1,"cache_read":900,"cache_write_5m":100,"on_duplicate":"max"}
+{"timestamp":"2026-01-07T08:01:00.000Z","model":"claude-haiku-5-5","dedup":["msg_g2","req_g2"],"session":"00000000-0000-4000-8000-000000000004","cwd":"/synthetic/project-gamma","input":5,"output":60,"on_duplicate":"max"}

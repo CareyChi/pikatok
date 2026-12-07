@@ -1,0 +1,732 @@
+use std::{
+    cell::Cell,
+    fs,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use jiff::civil::date;
+use model::{Currency, ServiceTier};
+use pricing::{
+    Basis, PriceGroup, PriceModel, PriceTable, PriceTier, load_overrides, save_overrides,
+};
+use slint::{
+    ComponentHandle, LogicalSize,
+    platform::{
+        Platform, PlatformError, WindowAdapter,
+        software_renderer::{
+            MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType, TargetPixel,
+        },
+    },
+};
+use store::UnpricedModelCount;
+
+use super::{
+    Pricing, RepriceTrigger,
+    model::{
+        EditDraft, EditGroupDraft, EditTierDraft, LoadState, LoadedPricingData, ModelOrigin,
+        PendingNavigation, PricingState, RepriceStatus, STEP_CHART_HEIGHT, STEP_CHART_WIDTH,
+        Selection, build_step_chart, format_micro_price, format_micro_price_plain,
+        format_thousands, format_threshold_label, parse_micro_price, parse_positive_u64,
+        validate_draft,
+    },
+    sync_options, sync_ui,
+};
+use crate::bridge::main_window::ui::{
+    MainView, MainWindow, PricingData, PricingRepriceState, Theme, ThemeMode,
+};
+
+fn sample_builtin_table() -> PriceTable {
+    PriceTable {
+        models: vec![
+            PriceModel {
+                id: "example-pro-long-context-202612".into(),
+                provider: "example".into(),
+                currency: Currency::Usd,
+                basis: Basis::PromptTotal,
+                matches: vec!["example-pro".into(), "example-pro-2026*".into()],
+                source_url: "https://example.com/pricing".into(),
+                checked: date(2026, 12, 7),
+                groups: vec![
+                    PriceGroup {
+                        from: date(2026, 10, 1),
+                        service_tier: ServiceTier::Standard,
+                        tiers: vec![
+                            PriceTier {
+                                prompt_max: Some(32_000),
+                                output_max: Some(200),
+                                input: Some(1_000_000),
+                                output: Some(4_000_000),
+                                cache_read: Some(100_000),
+                                cache_write_5m: Some(1_250_000),
+                                cache_write_1h: Some(2_000_000),
+                            },
+                            PriceTier {
+                                prompt_max: Some(32_000),
+                                output_max: None,
+                                input: Some(1_500_000),
+                                output: Some(6_000_000),
+                                cache_read: Some(150_000),
+                                cache_write_5m: Some(1_875_000),
+                                cache_write_1h: Some(3_000_000),
+                            },
+                            PriceTier {
+                                prompt_max: Some(200_000),
+                                output_max: None,
+                                input: Some(3_000_000),
+                                output: Some(15_000_000),
+                                cache_read: Some(300_000),
+                                cache_write_5m: Some(3_750_000),
+                                cache_write_1h: Some(6_000_000),
+                            },
+                            PriceTier {
+                                prompt_max: None,
+                                output_max: None,
+                                input: Some(6_000_000),
+                                output: Some(22_500_000),
+                                cache_read: Some(600_000),
+                                cache_write_5m: Some(7_500_000),
+                                cache_write_1h: Some(12_000_000),
+                            },
+                        ],
+                    },
+                    PriceGroup {
+                        from: date(2026, 10, 1),
+                        service_tier: ServiceTier::Fast,
+                        tiers: vec![PriceTier {
+                            prompt_max: None,
+                            output_max: None,
+                            input: Some(12_000_000),
+                            output: Some(45_000_000),
+                            cache_read: Some(1_200_000),
+                            cache_write_5m: None,
+                            cache_write_1h: None,
+                        }],
+                    },
+                ],
+            },
+            PriceModel {
+                id: "example-mini".into(),
+                provider: "example-cn".into(),
+                currency: Currency::Cny,
+                basis: Basis::InputOnly,
+                matches: vec!["example-mini".into()],
+                source_url: "https://example.com/cn-pricing".into(),
+                checked: date(2026, 12, 7),
+                groups: vec![PriceGroup {
+                    from: date(2026, 11, 1),
+                    service_tier: ServiceTier::Standard,
+                    tiers: vec![PriceTier {
+                        prompt_max: None,
+                        output_max: None,
+                        input: Some(500_000),
+                        output: Some(2_000_000),
+                        cache_read: Some(50_000),
+                        cache_write_5m: None,
+                        cache_write_1h: None,
+                    }],
+                }],
+            },
+        ],
+    }
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("pikatok-u07-{label}-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("创建临时目录");
+    dir
+}
+
+// ---------------------------------------------------------------------------
+// 1. 纯整数单价解析与格式化
+// ---------------------------------------------------------------------------
+
+#[test]
+fn micro_price_parse_and_format_use_exact_integers() {
+    assert_eq!(parse_micro_price(""), Ok(None));
+    assert_eq!(parse_micro_price("  "), Ok(None));
+    assert_eq!(parse_micro_price("0"), Ok(Some(0)));
+    assert_eq!(parse_micro_price("3"), Ok(Some(3_000_000)));
+    assert_eq!(parse_micro_price("0.125"), Ok(Some(125_000)));
+    assert_eq!(
+        parse_micro_price("123456.654321"),
+        Ok(Some(123_456_654_321))
+    );
+
+    assert!(parse_micro_price("-1").is_err());
+    assert!(parse_micro_price("1.1234567").is_err());
+    assert!(parse_micro_price("1.").is_err());
+    assert!(parse_micro_price(".5").is_err());
+    assert!(parse_micro_price("abc").is_err());
+    assert!(parse_micro_price("999999999999999999").is_err());
+
+    assert_eq!(format_micro_price(3_000_000, Currency::Usd), "$3.00");
+    assert_eq!(format_micro_price(125_000, Currency::Usd), "$0.125");
+    assert_eq!(format_micro_price(500_000, Currency::Cny), "¥0.50");
+    assert_eq!(format_micro_price(1, Currency::Usd), "$0.000001");
+    assert_eq!(
+        format_micro_price(99_999_000_000, Currency::Usd),
+        "$99999.00"
+    );
+
+    assert_eq!(format_micro_price_plain(3_000_000), "3");
+    assert_eq!(format_micro_price_plain(3_750_000), "3.75");
+    assert_eq!(format_micro_price_plain(125_000), "0.125");
+
+    assert_eq!(parse_positive_u64(""), Ok(None));
+    assert_eq!(parse_positive_u64("200000"), Ok(Some(200_000)));
+    assert!(parse_positive_u64("0").is_err());
+    assert!(parse_positive_u64("-10").is_err());
+    assert!(parse_positive_u64("200K").is_err());
+
+    assert_eq!(format_thousands(0), "0");
+    assert_eq!(format_thousands(999), "999");
+    assert_eq!(format_thousands(200_000), "200,000");
+    assert_eq!(format_thousands(1_234_567_890), "1,234,567,890");
+
+    assert_eq!(format_threshold_label(200_000), "200K");
+    assert_eq!(format_threshold_label(1_000_000), "1M");
+    assert_eq!(format_threshold_label(32_768), "32,768");
+}
+
+// ---------------------------------------------------------------------------
+// 2. 台阶图几何：单档、多档、同 prompt_max 过滤 output_max
+// ---------------------------------------------------------------------------
+
+#[test]
+fn step_chart_single_tier_and_multi_tier_with_output_max_filter() {
+    let table = sample_builtin_table();
+
+    // 多档含 output_max：只画 3 个不写 output_max 的档位（32K, 200K, 无上限）
+    let multi = &table.models[0].groups[0].tiers;
+    let chart = build_step_chart(multi, Currency::Usd, STEP_CHART_WIDTH, STEP_CHART_HEIGHT);
+    assert!(chart.has_data);
+    assert_eq!(chart.thresholds.len(), 2, "32K 与 200K 两处跳档竖线");
+    assert_eq!(chart.x_labels.len(), 2);
+    assert_eq!(chart.x_labels[0].1, "32K");
+    assert_eq!(chart.x_labels[1].1, "200K");
+    assert_eq!(chart.y_max, "$6.00");
+    assert_eq!(chart.y_min, "$0.00");
+    assert!(chart.path.starts_with("M 0.0 "));
+
+    // 单档无上限
+    let single = &table.models[1].groups[0].tiers;
+    let single_chart = build_step_chart(single, Currency::Cny, STEP_CHART_WIDTH, STEP_CHART_HEIGHT);
+    assert!(single_chart.has_data);
+    assert!(single_chart.thresholds.is_empty());
+    assert_eq!(single_chart.y_max, "¥0.50");
+    assert_eq!(single_chart.x_labels.len(), 2);
+    assert_eq!(single_chart.x_labels[1].1, "无上限");
+
+    // 无输入单价时不画图
+    let empty_input = vec![PriceTier {
+        prompt_max: None,
+        output_max: None,
+        input: None,
+        output: Some(1_000_000),
+        cache_read: None,
+        cache_write_5m: None,
+        cache_write_1h: None,
+    }];
+    let no_chart = build_step_chart(
+        &empty_input,
+        Currency::Usd,
+        STEP_CHART_WIDTH,
+        STEP_CHART_HEIGHT,
+    );
+    assert!(!no_chart.has_data);
+}
+
+// ---------------------------------------------------------------------------
+// 3. 逐字段表单校验
+// ---------------------------------------------------------------------------
+
+#[test]
+fn draft_validation_reports_per_field_errors() {
+    let table = sample_builtin_table();
+
+    // 全部非法字段
+    let bad = EditDraft {
+        is_new: true,
+        id: "".into(),
+        provider: "example".into(),
+        currency: Currency::Usd,
+        basis: Basis::PromptTotal,
+        matches: "bad*mid".into(),
+        source_url: "   ".into(),
+        checked: "2026/12/07".into(),
+        groups: vec![EditGroupDraft {
+            from: "not-a-date".into(),
+            service_tier: ServiceTier::Standard,
+            tiers: vec![EditTierDraft {
+                prompt_max: "0".into(),
+                output_max: "-5".into(),
+                input: "-1".into(),
+                output: "1.1234567".into(),
+                cache_read: "abc".into(),
+                cache_write_5m: "".into(),
+                cache_write_1h: "".into(),
+            }],
+        }],
+    };
+    let (model, errs) = validate_draft(&bad, &table);
+    assert!(model.is_none());
+    assert!(!errs.id.is_empty());
+    assert!(!errs.matches.is_empty());
+    assert!(!errs.source_url.is_empty());
+    assert!(!errs.checked.is_empty());
+    assert!(!errs.group_errors[0].is_empty());
+    assert!(errs.tier_errors[0][0].contains("计档量上限"));
+    assert!(errs.tier_errors[0][0].contains("输出上限"));
+    assert!(errs.tier_errors[0][0].contains("输入单价不能为负"));
+    assert!(errs.tier_errors[0][0].contains("最多 6 位小数"));
+    assert!(errs.tier_errors[0][0].contains("缓存读单价格式无效"));
+
+    // 缺少无 output_max 的档位
+    let missing_unbounded = EditDraft {
+        is_new: true,
+        id: "example-custom".into(),
+        provider: "example".into(),
+        currency: Currency::Usd,
+        basis: Basis::PromptTotal,
+        matches: "example-custom".into(),
+        source_url: "https://example.com/custom".into(),
+        checked: "2026-12-07".into(),
+        groups: vec![EditGroupDraft {
+            from: "2026-12-01".into(),
+            service_tier: ServiceTier::Standard,
+            tiers: vec![EditTierDraft {
+                prompt_max: "32000".into(),
+                output_max: "200".into(),
+                input: "1.00".into(),
+                output: "2.00".into(),
+                ..EditTierDraft::default()
+            }],
+        }],
+    };
+    let (model, errs) = validate_draft(&missing_unbounded, &table);
+    assert!(model.is_none());
+    assert!(errs.group_errors[0].contains("不设输出上限"));
+
+    // match 与其他模型冲突
+    let conflict = EditDraft {
+        is_new: true,
+        id: "example-other".into(),
+        provider: "example".into(),
+        currency: Currency::Usd,
+        basis: Basis::PromptTotal,
+        matches: "EXAMPLE-PRO".into(),
+        source_url: "https://example.com/other".into(),
+        checked: "2026-12-07".into(),
+        groups: vec![EditGroupDraft {
+            from: "2026-12-01".into(),
+            service_tier: ServiceTier::Standard,
+            tiers: vec![EditTierDraft {
+                input: "1.00".into(),
+                output: "2.00".into(),
+                ..EditTierDraft::default()
+            }],
+        }],
+    };
+    let (model, errs) = validate_draft(&conflict, &table);
+    assert!(model.is_none());
+    assert!(errs.matches.contains("冲突"));
+
+    // 合法编辑
+    let valid = EditDraft {
+        is_new: true,
+        id: "example-new".into(),
+        provider: "example".into(),
+        currency: Currency::Usd,
+        basis: Basis::PromptTotal,
+        matches: "example-new, example-new-*".into(),
+        source_url: "https://example.com/new".into(),
+        checked: "2026-12-07".into(),
+        groups: vec![EditGroupDraft {
+            from: "2026-12-01".into(),
+            service_tier: ServiceTier::Standard,
+            tiers: vec![EditTierDraft {
+                prompt_max: "100000".into(),
+                input: "1.50".into(),
+                output: "6.00".into(),
+                ..EditTierDraft::default()
+            }],
+        }],
+    };
+    let (model, errs) = validate_draft(&valid, &table);
+    assert!(!errs.has_any());
+    let model = model.expect("合法草稿应生成模型");
+    assert_eq!(model.id, "example-new");
+    assert_eq!(model.groups[0].tiers[0].input, Some(1_500_000));
+}
+
+// ---------------------------------------------------------------------------
+// 4. 状态机：搜索、键盘移动、跨视图跳转、覆盖与恢复、保存失败与重算进度
+// ---------------------------------------------------------------------------
+
+#[test]
+fn state_machine_covers_navigation_override_restore_and_reprice() {
+    let builtin = sample_builtin_table();
+    let mut state = PricingState::default();
+    assert_eq!(state.load_state, LoadState::Loading);
+
+    // 跨视图跳转在加载完成前先排队
+    state.handle_navigation(
+        PendingNavigation {
+            provider: Some("example-lab".into()),
+            model: "example-unpriced-x".into(),
+        },
+        date(2026, 12, 7),
+    );
+    state.apply_loaded(
+        LoadedPricingData {
+            builtin: builtin.clone(),
+            overrides: PriceTable { models: Vec::new() },
+            effective: builtin.clone(),
+            override_error: None,
+            unpriced: vec![UnpricedModelCount {
+                model: "example-unpriced-x".into(),
+                requests: 42,
+            }],
+        },
+        date(2026, 12, 7),
+    );
+    assert_eq!(state.load_state, LoadState::Ready);
+    let editor = state.editor.as_mut().expect("未定价跳转应自动打开新建表单");
+    assert_eq!(editor.id, "example-unpriced-x");
+    assert_eq!(editor.provider, "example-lab");
+    editor.source_url = "https://example.com/unpriced-x".into();
+    editor.groups[0].tiers[0].input = "2.50".into();
+    editor.groups[0].tiers[0].output = "10.00".into();
+
+    let (overrides, effective, saved_id) = state.prepare_save().expect("保存准备应成功");
+    let dir = temp_dir("override-roundtrip");
+    let path = dir.join("pricing-overrides.toml");
+    save_overrides(&path, &overrides).expect("写入覆盖文件");
+    let reloaded = load_overrides(&path)
+        .expect("读取覆盖文件")
+        .expect("文件存在");
+    assert_eq!(reloaded.models.len(), 1);
+    assert_eq!(reloaded.models[0].id, "example-unpriced-x");
+    let _ = fs::remove_dir_all(&dir);
+
+    state.commit_saved(overrides, effective, Some(saved_id));
+    assert!(state.editor.is_none());
+    assert_eq!(
+        state.model_origin("example-unpriced-x"),
+        ModelOrigin::Custom
+    );
+
+    // 键盘移动选中项
+    state.selection = Selection::Unpriced("example-unpriced-x".into());
+    state.move_selection(1);
+    assert_eq!(
+        state.selection,
+        Selection::Model("example-pro-long-context-202612".into())
+    );
+    state.move_selection(-1);
+    assert_eq!(
+        state.selection,
+        Selection::Unpriced("example-unpriced-x".into())
+    );
+
+    // 覆盖内置模型后可恢复内置
+    state.selection = Selection::Model("example-mini".into());
+    state.start_edit_selected();
+    state.editor.as_mut().unwrap().groups[0].tiers[0].input = "0.80".into();
+    let (overrides2, effective2, id2) = state.prepare_save().expect("覆盖内置模型");
+    state.commit_saved(overrides2, effective2, Some(id2));
+    assert_eq!(state.model_origin("example-mini"), ModelOrigin::Overridden);
+
+    let (restored_overrides, restored_effective) = state
+        .prepare_remove_override("example-mini")
+        .expect("恢复内置");
+    state.commit_saved(
+        restored_overrides,
+        restored_effective,
+        Some("example-mini".into()),
+    );
+    assert_eq!(state.model_origin("example-mini"), ModelOrigin::Builtin);
+
+    // 保存失败不丢草稿
+    state.start_edit_selected();
+    state.fail_save("保存失败：磁盘只读");
+    assert!(state.editor.is_some());
+    assert_eq!(state.save_error.as_deref(), Some("保存失败：磁盘只读"));
+
+    // 重算进度与失败
+    state.set_reprice_progress(3, 10);
+    assert_eq!(state.reprice, RepriceStatus::Running { done: 3, total: 10 });
+    state.set_reprice_finished(Err("连接关闭".into()));
+    assert!(matches!(state.reprice, RepriceStatus::Failed(_)));
+    state.set_reprice_finished(Ok(()));
+    assert_eq!(state.reprice, RepriceStatus::Idle);
+}
+
+// ---------------------------------------------------------------------------
+// 5. 离屏渲染与截图验收（浅色与深色写入 .claude/agent-runs/u07-pricing-view/）
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static TEST_WINDOW: Rc<MinimalSoftwareWindow> =
+        MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+}
+
+struct TestPlatform;
+
+impl Platform for TestPlatform {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(TEST_WINDOW.with(Rc::clone))
+    }
+}
+
+fn install_test_platform() {
+    let _ = slint::platform::set_platform(Box::new(TestPlatform));
+}
+
+#[derive(Clone, Copy, Default)]
+struct RgbPixel {
+    r: u8,
+    g: u8,
+    b: u8,
+}
+
+impl TargetPixel for RgbPixel {
+    fn blend(&mut self, color: PremultipliedRgbaColor) {
+        let inv_alpha = 255u32 - color.alpha as u32;
+        self.r = (color.red as u32 + self.r as u32 * inv_alpha / 255).min(255) as u8;
+        self.g = (color.green as u32 + self.g as u32 * inv_alpha / 255).min(255) as u8;
+        self.b = (color.blue as u32 + self.b as u32 * inv_alpha / 255).min(255) as u8;
+    }
+
+    fn from_rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+}
+
+fn render_offscreen(width: f32, height: f32, scale: f32) -> (u32, u32, Vec<u8>) {
+    TEST_WINDOW.with(|win| {
+        win.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
+        win.set_size(LogicalSize::new(width, height));
+        let size = win.size();
+        let (w, h) = (size.width as usize, size.height as usize);
+        let mut buffer = vec![RgbPixel::default(); w * h];
+        win.request_redraw();
+        win.draw_if_needed(|renderer| {
+            renderer.render(buffer.as_mut_slice(), w);
+        });
+        let mut out = Vec::with_capacity(buffer.len() * 3);
+        for pixel in buffer {
+            out.push(pixel.r);
+            out.push(pixel.g);
+            out.push(pixel.b);
+        }
+        (size.width, size.height, out)
+    })
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in data {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_input = Vec::with_capacity(4 + data.len());
+    crc_input.extend_from_slice(kind);
+    crc_input.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+}
+
+fn write_png(path: &Path, width: u32, height: u32, rgb: &[u8]) {
+    let mut raw = Vec::with_capacity((width as usize * 3 + 1) * height as usize);
+    for y in 0..height as usize {
+        raw.push(0);
+        let start = y * width as usize * 3;
+        raw.extend_from_slice(&rgb[start..start + width as usize * 3]);
+    }
+    let mut zlib = vec![0x78u8, 0x01];
+    let mut offset = 0usize;
+    loop {
+        let len = (raw.len() - offset).min(65535);
+        let last = offset + len == raw.len();
+        zlib.push(if last { 1 } else { 0 });
+        zlib.extend_from_slice(&(len as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(len as u16)).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + len]);
+        offset += len;
+        if last {
+            break;
+        }
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = vec![0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8);
+    ihdr.push(2);
+    ihdr.push(0);
+    ihdr.push(0);
+    ihdr.push(0);
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    png_chunk(&mut png, b"IDAT", &zlib);
+    png_chunk(&mut png, b"IEND", &[]);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("创建截图目录");
+    }
+    fs::write(path, png).expect("写入 PNG 截图");
+}
+
+fn screenshot_dir() -> PathBuf {
+    // CARGO_MANIFEST_DIR 指向 crates/app，上溯两级到仓库根
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("仓库根目录")
+        .join(".claude")
+        .join("agent-runs")
+        .join("u07-pricing-view")
+}
+
+#[test]
+fn offscreen_render_pricing_views_and_escape_handling() {
+    install_test_platform();
+    let window = MainWindow::new().expect("创建主窗口");
+    window.set_active_view(MainView::Pricing);
+    window.set_settings_open(false);
+    sync_options(&window);
+
+    let builtin = sample_builtin_table();
+    let mut overrides = PriceTable { models: Vec::new() };
+    let mut overridden = builtin.models[0].clone();
+    overridden.source_url = "https://example.com/custom-override".into();
+    overrides.models.push(overridden);
+    let effective = pricing::merge_overrides(&builtin, &overrides).expect("合并覆盖");
+
+    let mut state = PricingState::default();
+    state.apply_loaded(
+        LoadedPricingData {
+            builtin,
+            overrides,
+            effective,
+            override_error: None,
+            unpriced: vec![
+                UnpricedModelCount {
+                    model: "example-ultra-very-long-model-identifier-20261207".into(),
+                    requests: 12_345,
+                },
+                UnpricedModelCount {
+                    model: "example-beta".into(),
+                    requests: 7,
+                },
+            ],
+        },
+        date(2026, 12, 7),
+    );
+    state.set_reprice_progress(4, 12);
+
+    let out_dir = screenshot_dir();
+
+    // 1. 多档台阶图 + 未定价分组 + 标题栏重算进度（浅色与深色）
+    sync_ui(&window, &state, true);
+    let data = window.global::<PricingData>();
+    assert_eq!(data.get_reprice_state(), PricingRepriceState::Running);
+    assert!(!data.invoke_handle_escape(), "非编辑态 Esc 返回 false");
+
+    for (suffix, mode) in [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)] {
+        window.global::<Theme>().set_mode(mode);
+        let (w, h, rgb) = render_offscreen(960.0, 640.0, 1.0);
+        assert!(rgb.iter().any(|&b| b != 0), "渲染画布非全黑");
+        write_png(
+            &out_dir.join(format!("pricing-multi-tier-{suffix}.png")),
+            w,
+            h,
+            &rgb,
+        );
+    }
+
+    // 2. 选中未定价模型预览（浅色与深色）
+    state.select_unpriced_index(0);
+    sync_ui(&window, &state, false);
+    for (suffix, mode) in [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)] {
+        window.global::<Theme>().set_mode(mode);
+        let (w, h, rgb) = render_offscreen(960.0, 640.0, 1.0);
+        write_png(
+            &out_dir.join(format!("pricing-unpriced-{suffix}.png")),
+            w,
+            h,
+            &rgb,
+        );
+    }
+
+    // 3. 编辑表单 + 逐字段错误校验 + 保存失败（浅色与深色）
+    state.select_model_index(0);
+    state.start_edit_selected();
+    if let Some(editor) = state.editor.as_mut() {
+        editor.source_url = "".into();
+        editor.groups[0].tiers[0].input = "-3".into();
+    }
+    assert!(state.prepare_save().is_none());
+    state.fail_save("保存价格覆盖失败：权限不足");
+    sync_ui(&window, &state, true);
+
+    // 验证 Esc 触发 cancel_edit 并返回 true
+    let escaped = Rc::new(Cell::new(false));
+    let escaped_clone = Rc::clone(&escaped);
+    window.global::<PricingData>().on_cancel_edit(move || {
+        escaped_clone.set(true);
+    });
+    assert!(window.global::<PricingData>().invoke_handle_escape());
+    assert!(escaped.get());
+
+    for (suffix, mode) in [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)] {
+        window.global::<Theme>().set_mode(mode);
+        let (w, h, rgb) = render_offscreen(960.0, 640.0, 1.0);
+        write_png(
+            &out_dir.join(format!("pricing-edit-{suffix}.png")),
+            w,
+            h,
+            &rgb,
+        );
+    }
+}
+
+#[test]
+fn reprice_trigger_trait_accepts_closure() {
+    let called = Rc::new(Cell::new(false));
+    let called_clone = Rc::clone(&called);
+    let trigger: Box<dyn RepriceTrigger> = Box::new(move || {
+        called_clone.set(true);
+    });
+    trigger.trigger_reprice();
+    assert!(called.get());
+    let _ = std::any::type_name::<Pricing>();
+}

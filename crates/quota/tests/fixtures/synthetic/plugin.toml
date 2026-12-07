@@ -1,0 +1,34 @@
+[plugin]
+id = "synthetic-quota"
+name = "Synthetic Quota"
+version = "1.0.0"
+api_version = 1
+kind = "service"
+
+[[input]]
+id = "key"
+label = "Sample key"
+type = "secret"
+
+[[credential]]
+id = "session"
+from = [{ path = "{home}/sample-session.json" }]
+format = "json"
+fields = { token = "/token" }
+
+[quota]
+hosts = ["example.com"]
+account = "manual"
+
+[[quota.request]]
+id = "quota"
+method = "POST"
+url = "https://example.com/quota"
+query = { session = "{{cred.session.token}}" }
+headers = { Authorization = "Bearer {{input.key}}" }
+body = { session = ["{{cred.session.token}}"] }
+
+[[quota.report.balance]]
+id = "balance"
+unit = "credits"
+amount = { response = "quota", path = "/remaining" }

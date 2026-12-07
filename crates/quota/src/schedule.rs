@@ -1,0 +1,420 @@
+//! 刷新计划与额度线程的循环。
+
+use std::{
+    collections::BTreeMap,
+    sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError},
+    time::Duration,
+};
+
+use jiff::Timestamp;
+use model::{Account, QuotaReport};
+
+use crate::{CredentialReader, FetchCtx, HttpClient, QuotaEngine, QuotaError, SecretStore};
+
+const MIN_INTERVAL_SECS: u64 = 60;
+const TRIGGER_WINDOW: Duration = Duration::from_secs(30);
+const PANEL_FRESH: Duration = Duration::from_secs(60);
+
+pub trait Clock {
+    fn now(&self) -> Timestamp;
+}
+
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::now()
+    }
+}
+
+pub struct ScheduledAccount {
+    pub account: Account,
+    /// 已保存数据的获取时间；仅在账户首次进入计划时采用。
+    pub fetched_at: Option<Timestamp>,
+}
+
+type TrialDone = Box<dyn FnOnce(Result<QuotaReport, QuotaError>) + Send>;
+
+pub enum QuotaCommand {
+    /// 一次性查询，直接回传结果，不进入刷新计划。
+    Trial {
+        account: Account,
+        secrets: BTreeMap<String, String>,
+        done: TrialDone,
+    },
+    /// 替换全部账户与缺省间隔；仍在列表中的账户保留计时状态。
+    Configure {
+        accounts: Vec<ScheduledAccount>,
+        default_refresh_secs: u64,
+    },
+    /// 手动刷新一个账户。
+    Refresh(i64),
+    /// 手动刷新全部账户。
+    RefreshAll,
+    PanelOpened,
+    Stop,
+}
+
+/// 结果通道上的事件；每次查询先发 `Started`，完成后发 `Finished`。
+pub enum QuotaOutcome {
+    Started {
+        account_id: i64,
+    },
+    Finished {
+        account_id: i64,
+        result: Result<QuotaReport, QuotaError>,
+    },
+}
+
+/// 刷新循环使用的外部访问与时钟。
+pub struct RefreshIo<'a> {
+    pub http: &'a dyn HttpClient,
+    pub secrets: &'a dyn SecretStore,
+    pub fs: &'a dyn CredentialReader,
+    pub clock: &'a dyn Clock,
+}
+
+impl QuotaEngine {
+    /// 在调用方的额度线程上执行刷新计划，查询逐个进行。
+    /// 收到 `Stop`、命令发送端全部关闭或结果接收端关闭时返回；进行中的查询先完成。
+    pub fn run(
+        &self,
+        io: &RefreshIo<'_>,
+        commands: &Receiver<QuotaCommand>,
+        outcomes: &Sender<QuotaOutcome>,
+    ) {
+        let mut plan = Plan::default();
+        loop {
+            // 每次查询前先收完已到达的命令，停止请求不必等排队中的账户查完。
+            let command = match commands.try_recv() {
+                Ok(command) => command,
+                Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty) => {
+                    let now = io.clock.now();
+                    if let Some(account) = plan.take(now) {
+                        let started = QuotaOutcome::Started {
+                            account_id: account.id,
+                        };
+                        if outcomes.send(started).is_err() {
+                            return;
+                        }
+                        let result = self.fetch(
+                            &account,
+                            &FetchCtx {
+                                http: io.http,
+                                secrets: io.secrets,
+                                fs: io.fs,
+                                now,
+                            },
+                        );
+                        if let Ok(report) = &result {
+                            plan.fetched(account.id, report.fetched_at);
+                        }
+                        let finished = QuotaOutcome::Finished {
+                            account_id: account.id,
+                            result,
+                        };
+                        if outcomes.send(finished).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    let received = match plan.wait(now) {
+                        Some(wait) => commands.recv_timeout(wait),
+                        None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                    };
+                    match received {
+                        Ok(command) => command,
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+            };
+            match command {
+                QuotaCommand::Configure {
+                    accounts,
+                    default_refresh_secs,
+                } => plan.configure(accounts, default_refresh_secs, |plugin_id| {
+                    self.suggested_refresh(plugin_id)
+                }),
+                QuotaCommand::Refresh(id) => plan.trigger(Some(id), io.clock.now()),
+                QuotaCommand::RefreshAll => plan.trigger(None, io.clock.now()),
+                QuotaCommand::PanelOpened => plan.panel_opened(io.clock.now()),
+                QuotaCommand::Trial {
+                    account,
+                    secrets,
+                    done,
+                } => done(self.trial(
+                    &account,
+                    &secrets,
+                    &FetchCtx {
+                        http: io.http,
+                        secrets: io.secrets,
+                        fs: io.fs,
+                        now: io.clock.now(),
+                    },
+                )),
+                QuotaCommand::Stop => return,
+            }
+        }
+    }
+}
+
+/// 账户设置优先于插件建议值，再取设置缺省值；`None` 为仅手动。
+fn interval(account: Option<u32>, plugin: Option<u64>, default: u64) -> Option<Duration> {
+    let secs = account.map(u64::from).or(plugin).unwrap_or(default);
+    (secs != 0).then(|| Duration::from_secs(secs.max(MIN_INTERVAL_SECS)))
+}
+
+/// `since` 起的时间窗还剩多久；不在窗内（含系统时间早于 `since`）时为 `None`。
+fn remaining(since: Option<Timestamp>, now: Timestamp, window: Duration) -> Option<Duration> {
+    let elapsed = Duration::try_from(now.duration_since(since?)).ok()?;
+    window.checked_sub(elapsed).filter(|left| !left.is_zero())
+}
+
+struct Entry {
+    account: Account,
+    interval: Option<Duration>,
+    attempted_at: Option<Timestamp>,
+    fetched_at: Option<Timestamp>,
+    triggered_at: Option<Timestamp>,
+    pending: bool,
+}
+
+impl Entry {
+    fn due_in(&self, now: Timestamp) -> Option<Duration> {
+        let interval = self.interval?;
+        Some(remaining(self.attempted_at, now, interval).unwrap_or_default())
+    }
+
+    fn trigger(&mut self, now: Timestamp) {
+        if remaining(self.triggered_at, now, TRIGGER_WINDOW).is_none() {
+            self.pending = true;
+        }
+    }
+}
+
+#[derive(Default)]
+struct Plan {
+    entries: BTreeMap<i64, Entry>,
+}
+
+impl Plan {
+    fn configure(
+        &mut self,
+        accounts: Vec<ScheduledAccount>,
+        default_refresh_secs: u64,
+        suggested: impl Fn(&str) -> Option<Option<u64>>,
+    ) {
+        let mut previous = std::mem::take(&mut self.entries);
+        for ScheduledAccount {
+            account,
+            fetched_at,
+        } in accounts
+        {
+            if !account.enabled {
+                continue;
+            }
+            // 只有被动额度或插件未启用的账户不查询。
+            let Some(plugin) = suggested(&account.plugin_id) else {
+                continue;
+            };
+            let interval = interval(account.refresh_secs, plugin, default_refresh_secs);
+            let entry = match previous.remove(&account.id) {
+                Some(entry) => Entry {
+                    account,
+                    interval,
+                    ..entry
+                },
+                None => Entry {
+                    account,
+                    interval,
+                    attempted_at: fetched_at,
+                    fetched_at,
+                    triggered_at: None,
+                    pending: false,
+                },
+            };
+            self.entries.insert(entry.account.id, entry);
+        }
+    }
+
+    fn trigger(&mut self, id: Option<i64>, now: Timestamp) {
+        for entry in self.entries.values_mut() {
+            if id.is_none_or(|id| id == entry.account.id) {
+                entry.trigger(now);
+            }
+        }
+    }
+
+    /// 仅手动的账户不随面板打开刷新。
+    fn panel_opened(&mut self, now: Timestamp) {
+        for entry in self.entries.values_mut() {
+            if entry.interval.is_some() && remaining(entry.fetched_at, now, PANEL_FRESH).is_none() {
+                entry.trigger(now);
+            }
+        }
+    }
+
+    /// 取下一个要查询的账户：触发的优先，其次是最久未查询的到期账户。
+    fn take(&mut self, now: Timestamp) -> Option<Account> {
+        let entry = self
+            .entries
+            .values_mut()
+            .filter(|entry| entry.pending || entry.due_in(now) == Some(Duration::ZERO))
+            .min_by_key(|entry| {
+                (
+                    !entry.pending,
+                    entry.attempted_at,
+                    entry.account.sort,
+                    entry.account.id,
+                )
+            })?;
+        if entry.pending {
+            entry.pending = false;
+            entry.triggered_at = Some(now);
+        }
+        entry.attempted_at = Some(now);
+        Some(entry.account.clone())
+    }
+
+    fn fetched(&mut self, id: i64, at: Timestamp) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.fetched_at = Some(at);
+        }
+    }
+
+    /// 距下一次计划查询的时间；没有计划查询时为 `None`。
+    fn wait(&self, now: Timestamp) -> Option<Duration> {
+        self.entries
+            .values()
+            .filter_map(|entry| entry.due_in(now))
+            .min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_second(1_000_000 + secs).unwrap()
+    }
+
+    fn account(id: i64, refresh_secs: Option<u32>) -> ScheduledAccount {
+        ScheduledAccount {
+            account: Account {
+                id,
+                plugin_id: "example".into(),
+                auto: false,
+                label: "示例".into(),
+                inputs: BTreeMap::new(),
+                secret_refs: BTreeMap::new(),
+                refresh_secs,
+                enabled: true,
+                sort: 0,
+            },
+            fetched_at: None,
+        }
+    }
+
+    fn plan(accounts: Vec<ScheduledAccount>) -> Plan {
+        let mut plan = Plan::default();
+        plan.configure(accounts, 300, |_| Some(None));
+        plan
+    }
+
+    fn take(plan: &mut Plan, secs: i64) -> Option<i64> {
+        plan.take(at(secs)).map(|account| account.id)
+    }
+
+    #[test]
+    fn interval_priority_floor_and_manual_only() {
+        let secs = |value| Some(Duration::from_secs(value));
+        assert_eq!(interval(Some(120), Some(600), 900), secs(120));
+        assert_eq!(interval(None, Some(600), 900), secs(600));
+        assert_eq!(interval(None, None, 900), secs(900));
+        assert_eq!(interval(Some(5), Some(600), 900), secs(60));
+        assert_eq!(interval(Some(0), Some(600), 900), None);
+    }
+
+    #[test]
+    fn scheduled_queries_follow_the_interval() {
+        let mut stored = account(2, None);
+        stored.fetched_at = Some(at(-100));
+        let mut plan = plan(vec![account(1, Some(60)), stored, account(3, Some(0))]);
+        assert_eq!(take(&mut plan, 0), Some(1));
+        assert_eq!(take(&mut plan, 0), None);
+        assert_eq!(plan.wait(at(0)), Some(Duration::from_secs(60)));
+        assert_eq!(take(&mut plan, 59), None);
+        assert_eq!(take(&mut plan, 60), Some(1));
+        assert_eq!(take(&mut plan, 199), Some(1));
+        assert_eq!(take(&mut plan, 200), Some(2));
+    }
+
+    #[test]
+    fn longest_waiting_account_goes_first() {
+        let mut plan = plan(vec![account(1, Some(60)), account(2, Some(60))]);
+        assert_eq!(take(&mut plan, 0), Some(1));
+        assert_eq!(take(&mut plan, 90), Some(2));
+        assert_eq!(take(&mut plan, 200), Some(1));
+    }
+
+    #[test]
+    fn triggers_run_once_per_thirty_seconds_per_account() {
+        let mut plan = plan(vec![account(1, Some(0)), account(2, Some(0))]);
+        assert_eq!(take(&mut plan, 0), None);
+        assert_eq!(plan.wait(at(0)), None);
+        plan.trigger(Some(1), at(0));
+        plan.trigger(Some(1), at(0));
+        assert_eq!(take(&mut plan, 0), Some(1));
+        assert_eq!(take(&mut plan, 0), None);
+        plan.trigger(None, at(29));
+        assert_eq!(take(&mut plan, 29), Some(2));
+        assert_eq!(take(&mut plan, 29), None);
+        plan.trigger(Some(1), at(30));
+        assert_eq!(take(&mut plan, 30), Some(1));
+    }
+
+    #[test]
+    fn panel_refreshes_only_data_older_than_sixty_seconds() {
+        let mut plan = plan(vec![account(1, None), account(2, Some(0))]);
+        assert_eq!(take(&mut plan, 0), Some(1));
+        plan.fetched(1, at(0));
+        plan.panel_opened(at(59));
+        assert_eq!(take(&mut plan, 59), None);
+        plan.panel_opened(at(61));
+        assert_eq!(take(&mut plan, 61), Some(1));
+        // 上一次失败后数据仍旧，30 秒内的再次打开不重复查询。
+        plan.panel_opened(at(80));
+        assert_eq!(take(&mut plan, 80), None);
+        plan.panel_opened(at(91));
+        assert_eq!(take(&mut plan, 91), Some(1));
+    }
+
+    #[test]
+    fn reconfigure_keeps_timing_and_drops_unqueryable_accounts() {
+        let mut plan = plan(vec![account(1, Some(60))]);
+        assert_eq!(take(&mut plan, 0), Some(1));
+        let mut disabled = account(2, None);
+        disabled.account.enabled = false;
+        let mut passive = account(3, None);
+        passive.account.plugin_id = "passive".into();
+        plan.configure(vec![account(1, Some(120)), disabled, passive], 300, |id| {
+            (id == "example").then_some(None)
+        });
+        plan.trigger(None, at(0));
+        assert_eq!(take(&mut plan, 0), Some(1));
+        assert_eq!(take(&mut plan, 0), None);
+        assert_eq!(plan.wait(at(0)), Some(Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn clock_moved_back_does_not_block_refresh() {
+        let mut plan = plan(vec![account(1, Some(60))]);
+        plan.trigger(None, at(1000));
+        assert_eq!(take(&mut plan, 1000), Some(1));
+        plan.trigger(None, at(0));
+        assert_eq!(take(&mut plan, 0), Some(1));
+    }
+}

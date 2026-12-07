@@ -1,0 +1,2 @@
+# 虚构样本库需要入库（根 .gitignore 忽略 *.db，防止提交真实数据库）。
+!fixtures/usage/**/root/opencode.db

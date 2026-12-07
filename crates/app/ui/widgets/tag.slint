@@ -1,0 +1,71 @@
+// 标签 / 徽标：中性、强调、错误、正常四种色调；描边样式用于档位徽标；长文本截断。
+import { Theme } from "../theme.slint";
+
+export enum TagTone {
+    neutral,
+    charge,
+    low,
+    ok,
+}
+
+export component Tag {
+    in property <string> text: "";
+    in property <TagTone> tone: TagTone.neutral;
+    // 描边徽标（档位徽标用强调色描边）
+    in property <bool> outline: false;
+
+    height: 20px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+
+    accessible-role: AccessibleRole.text;
+
+    // 描边与边框用的状态色
+    private property <color> accent: root.tone == TagTone.charge ? Theme.charge
+        : root.tone == TagTone.low ? Theme.low
+        : root.tone == TagTone.ok ? Theme.ok
+        : Theme.hairline;
+
+    // 填充底色：状态色直接做底色时与浅色文字的对比度不足（low 4.38:1、ok 3.43:1），
+    // 改用同色系的深色变体（low-text / ok-text）。
+    private property <color> fill: root.tone == TagTone.charge ? Theme.charge
+        : root.tone == TagTone.low ? Theme.low_text
+        : root.tone == TagTone.ok ? Theme.ok_text
+        : Theme.hairline;
+
+    // 描边徽标的底色是面板色，文字用状态文字色；
+    // 填充徽标的底色是状态色，文字用状态底上的文字色。
+    private property <color> fg: root.outline
+        ? (root.tone == TagTone.charge ? Theme.charge_ink
+            : root.tone == TagTone.low ? Theme.low_text
+            : root.tone == TagTone.ok ? Theme.ok_text
+            : Theme.text_dim)
+        : (root.tone == TagTone.charge ? Theme.on_charge
+            : root.tone == TagTone.low || root.tone == TagTone.ok ? Theme.on_status
+            : Theme.text);
+
+    i-bg := Rectangle {
+        x: 0px;
+        y: 0px;
+        border-radius: Theme.radius_control;
+        background: root.outline ? Theme.surface : root.fill;
+        border-width: Theme.border_width;
+        border-color: root.accent;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space_8;
+        padding-right: Theme.space_8;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: root.fg;
+            font-size: Theme.font_size_xs;
+            font-family: Theme.font_ui;
+            wrap: no-wrap;
+            overflow: elide;
+            max-width: 200px;
+            vertical-alignment: center;
+        }
+    }
+}

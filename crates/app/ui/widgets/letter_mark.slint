@@ -1,0 +1,34 @@
+// 字母标：圆角方块内的两个字母。底色由调用方按插件 id 摘要从分类板取，
+// 字母颜色取与底色对比度达标的一侧（浅色板用面板色，深色板用底色）。
+import { Theme } from "../theme.slint";
+
+export component LetterMark {
+    in property <string> text: "";
+    // 分类板色值：cat_1…cat_6
+    in property <color> color: Theme.cat_1;
+
+    width: 20px;
+    height: 20px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+
+    accessible-role: image;
+
+    i-bg := Rectangle {
+        border-radius: Theme.radius_control;
+        background: root.color;
+    }
+
+    Text {
+        text: root.text;
+        color: Theme.dark ? Theme.bg : Theme.surface;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_ui;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: elide;
+        max-width: parent.width;
+    }
+}

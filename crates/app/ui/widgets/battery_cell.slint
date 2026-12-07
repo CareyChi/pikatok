@@ -1,0 +1,48 @@
+// 电量格：一格与一排格子。每格的点亮比例由调用方（Rust）按剩余比例算出，
+// 边界格按比例部分点亮。
+import { Theme } from "../theme.slint";
+
+export component BatteryCell {
+    // 0..1 的点亮比例
+    in property <float> fill: 0;
+    in property <color> color: Theme.charge;
+
+    width: 8px;
+    height: 12px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+
+    accessible-role: image;
+
+    i-off := Rectangle {
+        border-radius: Theme.radius_small;
+        background: Theme.charge_off;
+    }
+
+    i-on := Rectangle {
+        x: 0px;
+        y: 0px;
+        border-radius: Theme.radius_small;
+        background: root.color;
+        width: parent.width * max(0, min(1, root.fill));
+    }
+}
+
+export component BatteryCells {
+    // 每格的点亮比例（0..1），由 Rust 计算
+    in property <[float]> fills: [];
+    in property <color> color: Theme.charge;
+    in property <length> cell_width: 8px;
+    in property <length> cell_gap: Theme.space_4;
+
+    height: 12px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+
+    for fill[index] in root.fills : BatteryCell {
+        x: index * (root.cell_width + root.cell_gap);
+        width: root.cell_width;
+        fill: fill;
+        color: root.color;
+    }
+}

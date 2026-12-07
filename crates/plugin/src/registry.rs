@@ -1,0 +1,361 @@
+//! 插件清单加载、授权与重读判定。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use model::ExtraRoot;
+use sha2::{Digest, Sha256};
+use toml::{Table, Value};
+
+use crate::{
+    HostInfo, Manifest, ManifestError, ValidationRule, Violation, parse_manifest, validate,
+};
+
+#[derive(Debug, Clone, Copy)]
+pub struct BuiltinPlugin<'a> {
+    pub directory: &'a str,
+    pub manifest: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginStateRow {
+    pub id: String,
+    pub enabled: bool,
+    pub approved_digest: Option<String>,
+    /// 批准时的访问声明 JSON；只用于标出新增项，不参与授权判定。
+    pub approved_access: Option<String>,
+    pub extra_roots: Vec<ExtraRoot>,
+    pub usage_digest: Option<String>,
+    pub dedup_digest: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginSource {
+    Builtin,
+    User,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginStatus {
+    Enabled,
+    Disabled,
+    NeedsApproval,
+    NeedsReapproval,
+    LoadFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginDigests {
+    pub access: String,
+    pub usage: String,
+    pub dedup: String,
+}
+
+#[derive(Debug)]
+pub struct LoadedPlugin {
+    pub id: String,
+    pub source: PluginSource,
+    pub manifest_path: PathBuf,
+    pub status: PluginStatus,
+    pub manifest: Option<Manifest>,
+    /// 可展示的规范化访问声明。
+    pub access: Option<Table>,
+    pub digests: Option<PluginDigests>,
+    pub extra_roots: Vec<ExtraRoot>,
+    pub errors: Vec<PluginLoadError>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RegistryError {
+    #[error("读取用户插件目录失败（{}）：{source}", path.display())]
+    Directory { path: PathBuf, source: io::Error },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum PluginLoadError {
+    #[error("读取清单失败：{0}")]
+    Read(#[from] io::Error),
+    #[error(transparent)]
+    Parse(#[from] ManifestError),
+    #[error("清单标识 {manifest_id} 与目录名不一致")]
+    DirectoryId { manifest_id: String },
+    #[error(transparent)]
+    Validation(#[from] Violation),
+    #[error("无法序列化摘要输入：{0}")]
+    Digest(#[from] toml::ser::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RereadAction {
+    pub id: String,
+    pub reread_needed: bool,
+    pub drop_vanished: bool,
+    pub usage_digest: String,
+    pub dedup_digest: String,
+}
+
+/// user_dir 指向数据目录中的 plugins。按目录标识覆盖，再解析和校验选中的清单。
+pub fn load_plugins(
+    builtins: &[BuiltinPlugin<'_>],
+    user_dir: &Path,
+    host: &HostInfo,
+    rows: &[PluginStateRow],
+) -> Result<Vec<LoadedPlugin>, RegistryError> {
+    let directory_error = |path: &Path, source| RegistryError::Directory {
+        path: path.to_owned(),
+        source,
+    };
+    let mut candidates: BTreeMap<_, _> = builtins
+        .iter()
+        .map(|builtin| {
+            (
+                builtin.directory.to_owned(),
+                (
+                    Path::new("plugins")
+                        .join(builtin.directory)
+                        .join("plugin.toml"),
+                    Some(builtin.manifest),
+                ),
+            )
+        })
+        .collect();
+    match fs::read_dir(user_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|error| directory_error(user_dir, error))?;
+                let path = entry.path();
+                if entry
+                    .file_type()
+                    .map_err(|error| directory_error(&path, error))?
+                    .is_dir()
+                {
+                    candidates.insert(
+                        entry.file_name().to_string_lossy().into_owned(),
+                        (path.join("plugin.toml"), None),
+                    );
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(directory_error(user_dir, error)),
+    }
+    let rows = index_rows(rows);
+    Ok(candidates
+        .into_iter()
+        .map(|(id, (path, embedded))| {
+            let row = rows.get(id.as_str()).copied();
+            load_plugin(id, path, embedded, host, row)
+        })
+        .collect())
+}
+
+fn index_rows(rows: &[PluginStateRow]) -> BTreeMap<&str, &PluginStateRow> {
+    rows.iter().map(|row| (row.id.as_str(), row)).collect()
+}
+
+fn load_plugin(
+    id: String,
+    manifest_path: PathBuf,
+    embedded: Option<&str>,
+    host: &HostInfo,
+    row: Option<&PluginStateRow>,
+) -> LoadedPlugin {
+    let source = if embedded.is_some() {
+        PluginSource::Builtin
+    } else {
+        PluginSource::User
+    };
+    let mut plugin = LoadedPlugin {
+        id,
+        source,
+        manifest_path,
+        status: PluginStatus::LoadFailed,
+        manifest: None,
+        access: None,
+        digests: None,
+        extra_roots: row.map_or_else(Vec::new, |row| row.extra_roots.clone()),
+        errors: Vec::new(),
+    };
+    let result = match embedded {
+        Some(text) => prepare_plugin(&mut plugin, text, host, row),
+        None => fs::read_to_string(&plugin.manifest_path)
+            .map_err(PluginLoadError::from)
+            .and_then(|text| prepare_plugin(&mut plugin, &text, host, row)),
+    };
+    if let Err(error) = result {
+        plugin.errors.push(error);
+    }
+    plugin
+}
+
+fn prepare_plugin(
+    plugin: &mut LoadedPlugin,
+    text: &str,
+    host: &HostInfo,
+    row: Option<&PluginStateRow>,
+) -> Result<(), PluginLoadError> {
+    let manifest = parse_manifest(text)?;
+    if manifest.plugin.id != plugin.id {
+        plugin.errors.push(PluginLoadError::DirectoryId {
+            manifest_id: manifest.plugin.id.clone(),
+        });
+    }
+    plugin
+        .errors
+        .extend(validate(&manifest, host).into_iter().map(|mut violation| {
+            match violation.rule {
+                ValidationRule::ApiVersion => {
+                    violation.message = format!("需要适配 api_version {}", host.api_version);
+                }
+                ValidationRule::MinApp => {
+                    if let Some(min_app) = &manifest.plugin.min_app {
+                        violation.message = format!("{}（min_app: {min_app}）", violation.message);
+                    }
+                }
+                _ => {}
+            }
+            PluginLoadError::Validation(violation)
+        }));
+    if !plugin.errors.is_empty() {
+        return Ok(());
+    }
+
+    // E01 类型只支持反序列化。用同一份已校验清单的 TOML 树提取摘要字段。
+    let raw: Table = text.parse().map_err(ManifestError::from)?;
+    let access = access_declaration(&raw);
+    let digests = PluginDigests {
+        access: digest(&access)?,
+        usage: digest(&select(&raw, &["root", "stream"]))?,
+        dedup: digest(&dedup_declaration(&raw))?,
+    };
+    plugin.status = status(plugin.source, row, &digests.access);
+    plugin.manifest = Some(manifest);
+    plugin.access = Some(access);
+    plugin.digests = Some(digests);
+    Ok(())
+}
+
+fn status(source: PluginSource, row: Option<&PluginStateRow>, access: &str) -> PluginStatus {
+    if source == PluginSource::User {
+        match row.and_then(|row| row.approved_digest.as_deref()) {
+            None | Some("") => return PluginStatus::NeedsApproval,
+            Some(approved) if approved != access => return PluginStatus::NeedsReapproval,
+            Some(_) => {}
+        }
+    }
+    if row.is_some_and(|row| !row.enabled) {
+        PluginStatus::Disabled
+    } else {
+        PluginStatus::Enabled
+    }
+}
+
+/// 只有已启用的插件可重读。调用方在重读结束后保存两个新摘要。
+pub fn compare_digests(plugins: &[LoadedPlugin], rows: &[PluginStateRow]) -> Vec<RereadAction> {
+    let rows = index_rows(rows);
+    plugins
+        .iter()
+        .filter(|plugin| plugin.status == PluginStatus::Enabled)
+        .filter_map(|plugin| {
+            let digests = plugin.digests.as_ref()?;
+            let row = rows.get(plugin.id.as_str());
+            let old_usage = row.and_then(|row| row.usage_digest.as_deref());
+            let old_dedup = row.and_then(|row| row.dedup_digest.as_deref());
+            let drop_vanished = old_dedup != Some(digests.dedup.as_str());
+            let reread_needed = drop_vanished || old_usage != Some(digests.usage.as_str());
+            reread_needed.then(|| RereadAction {
+                id: plugin.id.clone(),
+                reread_needed,
+                drop_vanished,
+                usage_digest: digests.usage.clone(),
+                dedup_digest: digests.dedup.clone(),
+            })
+        })
+        .collect()
+}
+
+fn select(table: &Table, keys: &[&str]) -> Table {
+    keys.iter()
+        .filter_map(|&key| table.get(key).map(|value| (key.to_owned(), value.clone())))
+        .collect()
+}
+
+fn tables<'a>(table: &'a Table, key: &str) -> impl Iterator<Item = &'a Table> {
+    table
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_table)
+}
+
+fn access_declaration(raw: &Table) -> Table {
+    let mut access = select(raw, &["root", "credential"]);
+    let streams = tables(raw, "stream").map(|stream| {
+        let mut fields = select(stream, &["id", "globs", "exclude", "roots"]);
+        for key in ["globs", "exclude", "roots"] {
+            if let Some(Value::Array(values)) = fields.get_mut(key) {
+                normalize_strings(values, false);
+            }
+        }
+        Value::Table(fields)
+    });
+    access.insert("stream".into(), Value::Array(streams.collect()));
+
+    let urls = tables(raw, "input")
+        .filter(|input| input.get("type").and_then(Value::as_str) == Some("url"))
+        .map(|input| Value::Table(select(input, &["id", "default"])));
+    access.insert("url_input".into(), Value::Array(urls.collect()));
+
+    if let Some(Value::Array(hosts)) = raw.get("quota").and_then(|quota| quota.get("hosts")) {
+        let mut hosts = hosts.clone();
+        normalize_strings(&mut hosts, true);
+        if !hosts.is_empty() {
+            access.insert("hosts".into(), Value::Array(hosts));
+        }
+    }
+    access
+}
+
+fn normalize_strings(values: &mut Vec<Value>, lowercase: bool) {
+    if lowercase {
+        for value in values.iter_mut() {
+            if let Value::String(text) = value {
+                text.make_ascii_lowercase();
+            }
+        }
+    }
+    values.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+    values.dedup();
+}
+
+fn dedup_declaration(raw: &Table) -> Table {
+    let streams = tables(raw, "stream").filter_map(|stream| {
+        let mut fields = select(stream, &["document_context"]);
+        let rules: Vec<_> = tables(stream, "rule")
+            .filter_map(|rule| {
+                let mut fields = select(rule, &["set", "on_duplicate"]);
+                if let Some(dedup) = rule.get("emit").and_then(|emit| emit.get("dedup")) {
+                    fields.insert("dedup".into(), dedup.clone());
+                }
+                (!fields.is_empty()).then_some(Value::Table(fields))
+            })
+            .collect();
+        if !rules.is_empty() {
+            fields.insert("rule".into(), Value::Array(rules));
+        }
+        if fields.is_empty() {
+            return None;
+        }
+        fields.extend(select(stream, &["id"]));
+        Some(Value::Table(fields))
+    });
+    Table::from_iter([("stream".into(), Value::Array(streams.collect()))])
+}
+
+fn digest(table: &Table) -> Result<String, toml::ser::Error> {
+    let canonical = toml::to_string(table)?;
+    Ok(format!("{:x}", Sha256::digest(canonical.as_bytes())))
+}

@@ -1,0 +1,1 @@
+{"plan":"plus","windows":[{"id":"primary","label":"5h","used_ppm":250000,"unit":"percent","window_minutes":300,"resets_at":"2026-01-01T05:00:00Z"},{"id":"secondary","label":"7d","used_ppm":1000000,"unit":"percent","window_minutes":10080,"resets_at":"2026-01-08T00:00:00Z"}],"balances":[{"id":"credits","unit":"credits","amount":"12.5"}],"fetched_at":"2026-01-01T00:00:00Z"}

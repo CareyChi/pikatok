@@ -1,0 +1,602 @@
+//! 设置的币种、外观、启动、数据、关于分段（U09）：经主窗口装配驱动，离屏渲染，不弹出窗口。
+//!
+//! 环境变量：
+//! - `PIKATOK_SHOT_DIR`：把各分段与各状态的浅色、深色画面写入该目录；
+//! - `PIKATOK_AUTOSTART_VERIFY=1`：实机写入当前用户的启动项并在结束时移除，
+//!   启动项已存在时中止。
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use app::bridge::Bridge;
+use app::bridge::main_window::RangeRulerState;
+use app::bridge::main_window::ui::{
+    AboutData, AppearanceData, CurrencyData, MainWindow, StartupData, StorageData,
+    StoragePurgeState, Theme, ThemeMode,
+};
+use app::bridge::main_window::views::{MainViews, SharedSettings, ViewEnv};
+use app::settings::{Currency, Settings, Theme as SettingsTheme};
+use app::usage::{UsageConfig, spawn_usage};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use jiff::{Timestamp, civil::date, tz::TimeZone};
+use model::{
+    Account, DuplicatePolicy, FileState, Granularity, ServiceTier, TokenCounts, UsageRecord,
+    WriteRequest,
+};
+use slint::platform::software_renderer::{
+    MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType, TargetPixel,
+};
+use slint::platform::{
+    EventLoopProxy, Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
+};
+use slint::{
+    ComponentHandle, EventLoopError, LogicalPosition, LogicalSize, Model, ModelRc, SharedString,
+    VecModel,
+};
+
+type Task = Box<dyn FnOnce() + Send>;
+
+struct Offscreen {
+    window: Rc<MinimalSoftwareWindow>,
+    tasks: Sender<Task>,
+}
+
+struct Proxy(Sender<Task>);
+
+impl EventLoopProxy for Proxy {
+    fn quit_event_loop(&self) -> Result<(), EventLoopError> {
+        Ok(())
+    }
+
+    fn invoke_from_event_loop(&self, event: Task) -> Result<(), EventLoopError> {
+        self.0
+            .send(event)
+            .map_err(|_| EventLoopError::EventLoopTerminated)
+    }
+}
+
+impl Platform for Offscreen {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(self.window.clone())
+    }
+
+    fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
+        Some(Box::new(Proxy(self.tasks.clone())))
+    }
+}
+
+/// 执行排队的界面任务，直到条件成立。
+fn pump_until(tasks: &Receiver<Task>, what: &str, mut done: impl FnMut() -> bool) {
+    let started = Instant::now();
+    loop {
+        if let Ok(task) = tasks.recv_timeout(Duration::from_millis(20)) {
+            task();
+        }
+        slint::platform::update_timers_and_animations();
+        if done() {
+            return;
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "超时：{what}");
+    }
+}
+
+fn pump_for(tasks: &Receiver<Task>, duration: Duration) {
+    let started = Instant::now();
+    pump_until(tasks, "等待", || started.elapsed() >= duration);
+}
+
+#[derive(Clone, Copy, Default)]
+struct Rgb([u8; 3]);
+
+impl TargetPixel for Rgb {
+    fn blend(&mut self, color: PremultipliedRgbaColor) {
+        let inverse = 255 - u32::from(color.alpha);
+        for (channel, source) in self.0.iter_mut().zip([color.red, color.green, color.blue]) {
+            let mixed = u32::from(source) + u32::from(*channel) * inverse / 255;
+            *channel = mixed.min(255) as u8;
+        }
+    }
+
+    fn from_rgb(r: u8, g: u8, b: u8) -> Self {
+        Self([r, g, b])
+    }
+}
+
+/// 渲染一帧；条件元素与焦点在渲染时才实例化。
+fn render(adapter: &MinimalSoftwareWindow) -> (u32, u32, Vec<Rgb>) {
+    slint::platform::update_timers_and_animations();
+    let size = adapter.size();
+    let mut buffer = vec![Rgb::default(); (size.width * size.height) as usize];
+    adapter.request_redraw();
+    adapter.draw_if_needed(|renderer| {
+        renderer.render(&mut buffer, size.width as usize);
+    });
+    (size.width, size.height, buffer)
+}
+
+fn write_png(path: &Path, (width, height, pixels): (u32, u32, Vec<Rgb>)) {
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend((data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend(kind);
+        out.extend(data);
+        let mut crc = u32::MAX;
+        for &byte in &out[start..] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+            }
+        }
+        out.extend((!crc).to_be_bytes());
+    }
+
+    let mut raw = Vec::new();
+    for row in pixels.chunks(width as usize) {
+        raw.push(0);
+        raw.extend(row.iter().flat_map(|pixel| pixel.0));
+    }
+    // zlib 流：不压缩的 deflate 块
+    let mut zlib = vec![0x78, 0x01];
+    let blocks = raw.len().div_ceil(65535);
+    for (index, block) in raw.chunks(65535).enumerate() {
+        zlib.push(u8::from(index + 1 == blocks));
+        zlib.extend((block.len() as u16).to_le_bytes());
+        zlib.extend((!(block.len() as u16)).to_le_bytes());
+        zlib.extend(block);
+    }
+    let (mut a, mut b) = (1_u32, 0_u32);
+    for &byte in &raw {
+        a = (a + u32::from(byte)) % 65521;
+        b = (b + a) % 65521;
+    }
+    zlib.extend(((b << 16) | a).to_be_bytes());
+
+    let mut header = Vec::new();
+    header.extend(width.to_be_bytes());
+    header.extend(height.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]);
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    chunk(&mut png, b"IHDR", &header);
+    chunk(&mut png, b"IDAT", &zlib);
+    chunk(&mut png, b"IEND", &[]);
+    fs::write(path, png).unwrap();
+}
+
+fn press(window: &MainWindow, key: Key) {
+    let text = SharedString::from(key);
+    window
+        .window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    window
+        .window()
+        .dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+/// 单击左侧锚点目录：0 插件、1 币种、2 外观、3 启动、4 数据、5 关于。
+/// 插件与币种之间还有账户、提醒两项锚点。
+fn scroll_to(window: &MainWindow, adapter: &MinimalSoftwareWindow, anchor: u8) {
+    render(adapter);
+    let row = if anchor == 0 { 0 } else { anchor + 2 };
+    let position = LogicalPosition::new(60.0, 80.0 + 8.0 + f32::from(row) * 32.0 + 14.0);
+    let button = PointerEventButton::Left;
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    window.window().dispatch_event(WindowEvent::PointerExited);
+}
+
+fn set_settings_open(window: &MainWindow, open: bool) {
+    window.set_settings_open(open);
+    window.invoke_settings_toggled(open);
+}
+
+fn usage_record(dedup: u8, seconds: i64) -> (UsageRecord, DuplicatePolicy) {
+    let record = UsageRecord {
+        plugin_id: "synthetic-plugin".into(),
+        stream_id: "main".into(),
+        dedup: [dedup; 32],
+        dedup_parts: Vec::new(),
+        ts: Timestamp::from_second(seconds).unwrap(),
+        model: "synthetic-model".into(),
+        provider: None,
+        service_tier: ServiceTier::Standard,
+        session: None,
+        cwd: None,
+        subagent: false,
+        granularity: Granularity::Request,
+        tokens: TokenCounts {
+            input: 100,
+            cache_read: 0,
+            cache_write_5m: 0,
+            cache_write_1h: 0,
+            output: 10,
+            reasoning: 0,
+        },
+        reported_cost: None,
+    };
+    (record, DuplicatePolicy::Ignore)
+}
+
+/// 2019-03-01 与 2021-03-01 各一条请求。
+fn seed(dir: &Path, db_path: &Path, pricer: &model::Pricer) {
+    let mut connection = store::open(db_path).unwrap();
+    let read_at = Timestamp::from_second(1_614_600_000).unwrap();
+    let file = FileState {
+        plugin_id: "synthetic-plugin".into(),
+        stream_id: "main".into(),
+        path: dir.join("synthetic.jsonl"),
+        file_key: "key-1".into(),
+        size: 2,
+        mtime: read_at,
+        offset: 2,
+        cursor: None,
+        context: Default::default(),
+        bad_records: 0,
+        last_error: None,
+        inapplicable: false,
+        read_at,
+    };
+    store::rebuild_rollup(&mut connection, None, &TimeZone::UTC).unwrap();
+    store::write_usage(
+        &mut connection,
+        &[
+            usage_record(1, 1_551_441_600),
+            usage_record(2, 1_614_600_000),
+        ],
+        store::UsageFile::State(&file),
+        pricer,
+        &TimeZone::UTC,
+    )
+    .unwrap();
+}
+
+fn requests(db_path: &Path) -> u64 {
+    let range = store::DateRange {
+        start: date(2000, 1, 1),
+        end: date(2030, 1, 1),
+    };
+    store::query_usage_totals(&store::open_read_only(db_path).unwrap(), range)
+        .unwrap()
+        .requests
+}
+
+#[test]
+fn general_settings_sections() {
+    let dir = std::env::temp_dir().join(format!("pikatok-general-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("pikatok.db");
+    let settings_path = dir.join("settings.toml");
+    let pricer = pricing::make_pricer(Arc::new(pricing::builtin_price_table().unwrap()));
+    seed(&dir, &db_path, &pricer);
+
+    let (tasks_sender, tasks) = unbounded();
+    let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Offscreen {
+        window: adapter.clone(),
+        tasks: tasks_sender,
+    }))
+    .unwrap();
+    let window = MainWindow::new().unwrap();
+    window.show().unwrap();
+    adapter.set_size(LogicalSize::new(960.0, 640.0));
+    window
+        .window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+
+    let writer = store::spawn_writer(
+        store::open(&db_path).unwrap(),
+        pricer.clone(),
+        TimeZone::UTC,
+    )
+    .unwrap();
+    let bridge = Bridge::new((), settings_path.clone(), None, writer.signals.clone()).unwrap();
+    let usage = spawn_usage(UsageConfig {
+        db_path: db_path.clone(),
+        builtin: Vec::new(),
+        user_plugin_dir: dir.join("plugins"),
+        env: plugin::Environment::current().unwrap(),
+        sender: writer.sender.clone(),
+        passive: None,
+    })
+    .unwrap();
+    let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
+    let mut ruler = RangeRulerState::new(date(2026, 12, 7), &settings.get().money);
+    let views = MainViews::attach(
+        &window,
+        &bridge,
+        ViewEnv {
+            data_dir: dir.clone(),
+            db_path: db_path.clone(),
+            writer: writer.sender.clone(),
+            usage: usage.control.clone(),
+        },
+        Rc::clone(&settings),
+        &mut ruler,
+    );
+
+    let currency = window.global::<CurrencyData>();
+    let appearance = window.global::<AppearanceData>();
+    let startup = window.global::<StartupData>();
+    let storage = window.global::<StorageData>();
+
+    // —— 打开设置：整体读取 ——
+    window.set_settings_open(true);
+    views.window_shown();
+    pump_until(&tasks, "首次读取", || {
+        !storage.get_hosts_loading() && startup.get_ready()
+    });
+    assert_eq!(currency.get_display_index(), 0);
+    assert_eq!(currency.get_rate_text(), "7.20");
+    assert_eq!(currency.get_file_error_line(), 0);
+    assert!(!currency.get_read_failed());
+    assert_eq!(appearance.get_theme_index(), 0);
+    assert!(!storage.get_hosts_failed());
+    assert_eq!(storage.get_hosts().row_count(), 0);
+    assert!(!storage.get_portable());
+    assert_eq!(window.global::<AboutData>().get_version(), "0.1.0");
+
+    // —— 账户变化后重读出站主机 ——
+    let (plugin_id, mut expected) = app::BUILTIN_PLUGINS
+        .iter()
+        .find_map(|(_, text)| {
+            let manifest = plugin::parse_manifest(text).unwrap();
+            let hosts = manifest.quota?.hosts;
+            (!hosts.is_empty()).then_some((manifest.plugin.id, hosts))
+        })
+        .unwrap();
+    expected.sort();
+    writer
+        .sender
+        .send(WriteRequest::AccountSave(Account {
+            id: 0,
+            plugin_id,
+            auto: false,
+            label: "示例账户".into(),
+            inputs: Default::default(),
+            secret_refs: Default::default(),
+            refresh_secs: None,
+            enabled: true,
+            sort: 0,
+        }))
+        .unwrap();
+    pump_until(&tasks, "出站主机", || {
+        storage.get_hosts().row_count() > 0
+    });
+    assert_eq!(
+        storage.get_hosts().iter().collect::<Vec<_>>(),
+        expected.iter().map(SharedString::from).collect::<Vec<_>>()
+    );
+
+    // —— 币种与主题 ——
+    currency.set_display_index(1);
+    currency.invoke_display_selected(1);
+    assert_eq!(settings.get().money.display, Currency::Cny);
+    currency.set_rate_text("abc".into());
+    currency.invoke_rate_committed();
+    assert!(currency.get_rate_invalid());
+    assert_eq!(settings.get().money.usd_cny, "7.20");
+    currency.set_rate_text("7.05".into());
+    currency.invoke_rate_committed();
+    assert!(!currency.get_rate_invalid());
+    assert_eq!(settings.get().money.usd_cny, "7.05");
+
+    appearance.set_theme_index(2);
+    appearance.invoke_theme_selected(2);
+    assert_eq!(settings.get().general.theme, SettingsTheme::Dark);
+    assert_eq!(window.global::<Theme>().get_mode(), ThemeMode::Dark);
+    assert!(!currency.get_save_failed() && !appearance.get_save_failed());
+
+    // 未回车直接离开设置时提交输入框内容
+    currency.set_rate_text("7.10".into());
+    set_settings_open(&window, false);
+    assert_eq!(settings.get().money.usd_cny, "7.10");
+    pump_until(&tasks, "设置落盘", || {
+        fs::read_to_string(&settings_path)
+            .is_ok_and(|text| text.contains("7.10") && text.contains("dark"))
+    });
+    set_settings_open(&window, true);
+    pump_until(&tasks, "再次读取", || startup.get_ready());
+
+    // —— 清理：校验、确认与键盘 ——
+    storage.set_purge_date("2020-13-01".into());
+    storage.invoke_purge_requested();
+    assert!(storage.get_date_invalid());
+    assert_eq!(storage.get_purge_state(), StoragePurgeState::Idle);
+
+    storage.set_purge_date("2020-01-01".into());
+    storage.invoke_purge_requested();
+    assert!(!storage.get_date_invalid());
+    assert_eq!(storage.get_purge_state(), StoragePurgeState::Confirm);
+    assert_eq!(storage.get_confirm_date(), "2020-01-01");
+    // 焦点在“取消”上：Esc 只取消确认，再按一次才关闭设置
+    scroll_to(&window, &adapter, 4);
+    render(&adapter);
+    press(&window, Key::Escape);
+    assert_eq!(storage.get_purge_state(), StoragePurgeState::Idle);
+    assert!(window.get_settings_open());
+    render(&adapter);
+    press(&window, Key::Escape);
+    assert!(!window.get_settings_open());
+    set_settings_open(&window, true);
+
+    // 只用键盘确认：Shift+Tab 到“确认清理”后按空格
+    storage.invoke_purge_requested();
+    scroll_to(&window, &adapter, 4);
+    storage.invoke_purge_cancelled();
+    render(&adapter);
+    storage.invoke_purge_requested();
+    render(&adapter);
+    press(&window, Key::Backtab);
+    press(&window, Key::Space);
+    assert_eq!(storage.get_purge_state(), StoragePurgeState::Running);
+    pump_until(&tasks, "清理完成", || {
+        storage.get_purge_state() == StoragePurgeState::Done
+    });
+    assert_eq!(requests(&db_path), 1);
+
+    // —— 清理期间离开设置，回来后核对结果 ——
+    storage.set_purge_date("2022-01-01".into());
+    storage.invoke_purge_requested();
+    storage.invoke_purge_confirmed();
+    set_settings_open(&window, false);
+    pump_until(&tasks, "第二次清理", || requests(&db_path) == 0);
+    pump_for(&tasks, Duration::from_millis(300));
+    assert_eq!(storage.get_purge_state(), StoragePurgeState::Running);
+    set_settings_open(&window, true);
+    pump_until(&tasks, "核对清理结果", || {
+        storage.get_purge_state() == StoragePurgeState::Done
+    });
+
+    // —— 启动项实机写入（仅按需）——
+    if std::env::var_os("PIKATOK_AUTOSTART_VERIFY").is_some() {
+        pump_until(&tasks, "读取启动项", || startup.get_ready());
+        assert!(!app::platform::autostart_enabled().unwrap(), "启动项已存在");
+        for enable in [true, false] {
+            startup.set_autostart(enable);
+            startup.invoke_autostart_toggled(enable);
+            assert!(!startup.get_ready());
+            pump_until(&tasks, "写入启动项", || startup.get_ready());
+            assert_eq!(app::platform::autostart_enabled().unwrap(), enable);
+            assert_eq!(settings.get().general.autostart, enable);
+            assert!(!startup.get_save_failed());
+            println!("启动项写入验证：enable = {enable} 通过");
+        }
+    }
+
+    // —— 设置文件解析失败：显示位置，保存失败 ——
+    set_settings_open(&window, false);
+    pump_for(&tasks, Duration::from_millis(300));
+    let broken = "[general]\ntheme = ]\n";
+    fs::write(&settings_path, broken).unwrap();
+    set_settings_open(&window, true);
+    pump_until(&tasks, "解析失败位置", || {
+        currency.get_file_error_line() == 2
+    });
+    assert!(currency.get_file_error_column() > 1);
+    currency.set_display_index(0);
+    currency.invoke_display_selected(0);
+    assert!(currency.get_save_failed());
+    pump_for(&tasks, Duration::from_millis(300));
+    assert_eq!(fs::read_to_string(&settings_path).unwrap(), broken);
+
+    if let Some(out) = std::env::var_os("PIKATOK_SHOT_DIR") {
+        screenshots(&PathBuf::from(out), &window, &adapter, &tasks);
+    }
+
+    views.window_hidden();
+    drop(views);
+    drop(settings);
+    usage.stop().unwrap();
+    writer.join().unwrap();
+    // 信号线程在通道关闭后退出
+    bridge.join().unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+fn screenshots(
+    out: &Path,
+    window: &MainWindow,
+    adapter: &MinimalSoftwareWindow,
+    tasks: &Receiver<Task>,
+) {
+    fs::create_dir_all(out).unwrap();
+    let currency = window.global::<CurrencyData>();
+    let appearance = window.global::<AppearanceData>();
+    let startup = window.global::<StartupData>();
+    let storage = window.global::<StorageData>();
+    let theme = window.global::<Theme>();
+
+    for (name, mode, index) in [("light", ThemeMode::Light, 1), ("dark", ThemeMode::Dark, 2)] {
+        // 重建设置页后只改全局对象，画面内容全部为虚构值
+        set_settings_open(window, false);
+        pump_for(tasks, Duration::from_millis(200));
+        set_settings_open(window, true);
+        pump_until(tasks, "截图前读取", || {
+            startup.get_ready() && !storage.get_hosts_loading()
+        });
+        theme.set_mode(mode);
+        appearance.set_theme_index(index);
+        currency.set_file_error_line(0);
+        currency.set_save_failed(false);
+        startup.set_autostart(true);
+        storage.set_data_dir(r"C:\Users\example\AppData\Roaming\pikatok".into());
+        storage.set_purge_state(StoragePurgeState::Idle);
+        storage.set_purge_date("".into());
+        let hosts: Vec<SharedString> = vec!["api.example.com".into(), "usage.example.com".into()];
+        storage.set_hosts(ModelRc::new(VecModel::from(hosts)));
+
+        let shot = |file: &str, anchor: u8| {
+            scroll_to(window, adapter, anchor);
+            write_png(&out.join(format!("{file}-{name}.png")), render(adapter));
+        };
+        for (file, anchor) in [
+            ("currency", 1),
+            ("appearance", 2),
+            ("startup", 3),
+            ("data", 4),
+            ("about", 5),
+        ] {
+            shot(file, anchor);
+        }
+
+        storage.set_purge_date("2026-06-01".into());
+        storage.invoke_purge_requested();
+        shot("data-confirm", 4);
+        storage.set_purge_state(StoragePurgeState::Running);
+        shot("data-running", 4);
+        storage.set_purge_state(StoragePurgeState::Done);
+        shot("data-done", 4);
+
+        currency.set_read_failed(true);
+        currency.set_file_error_line(2);
+        currency.set_file_error_column(9);
+        currency.set_rate_text("7.2.0".into());
+        currency.set_rate_invalid(true);
+        currency.set_save_failed(true);
+        appearance.set_save_failed(true);
+        startup.set_ready(false);
+        startup.set_read_failed(true);
+        startup.set_save_failed(true);
+        storage.set_open_failed(true);
+        storage.set_purge_state(StoragePurgeState::Idle);
+        storage.set_date_invalid(true);
+        storage.set_purge_failed(true);
+        storage.set_hosts(ModelRc::default());
+        storage.set_hosts_failed(true);
+        shot("errors", 1);
+        shot("errors-data", 4);
+
+        storage.set_open_failed(false);
+        storage.set_date_invalid(false);
+        storage.set_purge_failed(false);
+        storage.set_hosts_failed(false);
+        storage.set_portable(true);
+        storage.set_data_dir(
+            format!(
+                r"D:\Example\{}pikatok\data",
+                "VeryLongFolderName\\".repeat(10)
+            )
+            .into(),
+        );
+        let long = format!("{}.example.com:8443", "very-long-relay-host".repeat(5));
+        storage.set_hosts(ModelRc::new(VecModel::from(vec![SharedString::from(long)])));
+        shot("data-long", 4);
+
+        // 最小窗口
+        adapter.set_size(LogicalSize::new(760.0, 520.0));
+        shot("data-long-min", 4);
+        adapter.set_size(LogicalSize::new(960.0, 640.0));
+        storage.set_portable(false);
+        currency.set_read_failed(false);
+        currency.set_rate_invalid(false);
+        startup.set_read_failed(false);
+    }
+}

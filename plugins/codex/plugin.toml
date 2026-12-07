@@ -1,0 +1,260 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "codex"
+name = "Codex CLI"
+badge = "CX"
+version = "1.0.0"
+kind = "agent"
+homepage = "https://developers.openai.com/codex/cli"
+notes = "适配 rollout 日志（0.166.0–0.172.0）；不使用 token_usage_record，它与 token_count 同源；明文与 zstd 文件分属两个数据流，规则相同"
+
+[[root]]
+env = "CODEX_HOME"
+exclusive = true
+
+[[root]]
+path = "{home}/.codex"
+
+[[stream]]
+id = "plain"
+globs = ["sessions/**/rollout-*.jsonl", "archived_sessions/rollout-*.jsonl"]
+format = "jsonl"
+
+# 文件内第一条 session_meta 是本文件所属线程；分叉的子代理文件随后会重放父线程的 session_meta，
+# 因此以下三条规则只在会话尚未写入上下文时执行，且 subagent 先于 session 写入。
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "session_meta" },
+  { ctx = "session", exists = false },
+  { path = "/payload/source/subagent", exists = true },
+]
+set = { subagent = { const = true } }
+
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "session_meta" },
+  { ctx = "session", exists = false },
+  { path = "/payload/source/subagent", exists = false },
+]
+set = { subagent = { const = false } }
+
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "session_meta" },
+  { ctx = "session", exists = false },
+]
+set = { session = { path = "/payload/id" }, cwd = { path = "/payload/cwd" }, provider = { path = "/payload/model_provider" } }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "turn_context" }]
+set = { model = { path = "/payload/model" } }
+
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "event_msg" },
+  { path = "/payload/type", eq = "thread_settings_applied" },
+]
+set = { service_tier = { map = { path = "/payload/thread_settings/service_tier" }, table = { default = "standard", priority = "priority", fast = "priority", flex = "flex" } } }
+
+# 用量：输入含缓存命中，输出已含推理。优先取单次值 last_token_usage，没有时对累计值 total_token_usage 求 delta。
+# 单次值全为 0 的记录（上下文窗口快照，累计值不变）不是请求，跳过。
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "event_msg" },
+  { path = "/payload/type", eq = "token_count" },
+  { path = "/payload/info", exists = true },
+  { any = [
+    { path = "/payload/info/last_token_usage", exists = false },
+    { path = "/payload/info/last_token_usage/input_tokens", gt = 0 },
+    { path = "/payload/info/last_token_usage/output_tokens", gt = 0 },
+  ] },
+]
+on_duplicate = "ignore"
+
+[stream.rule.emit]
+timestamp = { path = "/timestamp", time = "rfc3339" }
+model = { ctx = "model" }
+dedup = [{ ctx = "session" }, { path = "/payload/info/total_token_usage/total_tokens" }]
+input = { first = [
+  { sub = [{ path = "/payload/info/last_token_usage/input_tokens" }, { path = "/payload/info/last_token_usage/cached_input_tokens" }] },
+  { sub = [{ delta = { path = "/payload/info/total_token_usage/input_tokens" } }, { delta = { path = "/payload/info/total_token_usage/cached_input_tokens" } }] },
+] }
+cache_read = { first = [
+  { path = "/payload/info/last_token_usage/cached_input_tokens" },
+  { delta = { path = "/payload/info/total_token_usage/cached_input_tokens" } },
+] }
+output = { first = [
+  { path = "/payload/info/last_token_usage/output_tokens" },
+  { delta = { path = "/payload/info/total_token_usage/output_tokens" } },
+] }
+reasoning = { first = [
+  { path = "/payload/info/last_token_usage/reasoning_output_tokens" },
+  { delta = { path = "/payload/info/total_token_usage/reasoning_output_tokens" } },
+] }
+session = { ctx = "session" }
+cwd = { ctx = "cwd" }
+provider = { ctx = "provider" }
+service_tier = { ctx = "service_tier" }
+subagent = { ctx = "subagent" }
+
+# 被动额度：只取主额度桶（limit_id 为 codex）；其他桶（如 premium）的窗口为 null，且不得与 primary、secondary 混用。
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "event_msg" },
+  { path = "/payload/type", eq = "token_count" },
+  { path = "/payload/rate_limits/limit_id", eq = "codex" },
+  { any = [
+    { path = "/payload/rate_limits/primary", exists = true },
+    { path = "/payload/rate_limits/secondary", exists = true },
+  ] },
+]
+quota_time = { path = "/timestamp", time = "rfc3339" }
+quota = [
+  { id = "primary", optional = true, used_percent = { path = "/payload/rate_limits/primary/used_percent" }, window_minutes = { path = "/payload/rate_limits/primary/window_minutes" }, resets_at = { path = "/payload/rate_limits/primary/resets_at", time = "unix_s" } },
+  { id = "secondary", optional = true, used_percent = { path = "/payload/rate_limits/secondary/used_percent" }, window_minutes = { path = "/payload/rate_limits/secondary/window_minutes" }, resets_at = { path = "/payload/rate_limits/secondary/resets_at", time = "unix_s" } },
+]
+
+[[stream]]
+id = "zstd"
+globs = ["sessions/**/rollout-*.jsonl.zst", "archived_sessions/rollout-*.jsonl.zst"]
+format = "jsonl"
+compression = "zstd"
+
+# 文件内第一条 session_meta 是本文件所属线程；分叉的子代理文件随后会重放父线程的 session_meta，
+# 因此以下三条规则只在会话尚未写入上下文时执行，且 subagent 先于 session 写入。
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "session_meta" },
+  { ctx = "session", exists = false },
+  { path = "/payload/source/subagent", exists = true },
+]
+set = { subagent = { const = true } }
+
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "session_meta" },
+  { ctx = "session", exists = false },
+  { path = "/payload/source/subagent", exists = false },
+]
+set = { subagent = { const = false } }
+
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "session_meta" },
+  { ctx = "session", exists = false },
+]
+set = { session = { path = "/payload/id" }, cwd = { path = "/payload/cwd" }, provider = { path = "/payload/model_provider" } }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "turn_context" }]
+set = { model = { path = "/payload/model" } }
+
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "event_msg" },
+  { path = "/payload/type", eq = "thread_settings_applied" },
+]
+set = { service_tier = { map = { path = "/payload/thread_settings/service_tier" }, table = { default = "standard", priority = "priority", fast = "priority", flex = "flex" } } }
+
+# 用量：输入含缓存命中，输出已含推理。优先取单次值 last_token_usage，没有时对累计值 total_token_usage 求 delta。
+# 单次值全为 0 的记录（上下文窗口快照，累计值不变）不是请求，跳过。
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "event_msg" },
+  { path = "/payload/type", eq = "token_count" },
+  { path = "/payload/info", exists = true },
+  { any = [
+    { path = "/payload/info/last_token_usage", exists = false },
+    { path = "/payload/info/last_token_usage/input_tokens", gt = 0 },
+    { path = "/payload/info/last_token_usage/output_tokens", gt = 0 },
+  ] },
+]
+on_duplicate = "ignore"
+
+[stream.rule.emit]
+timestamp = { path = "/timestamp", time = "rfc3339" }
+model = { ctx = "model" }
+dedup = [{ ctx = "session" }, { path = "/payload/info/total_token_usage/total_tokens" }]
+input = { first = [
+  { sub = [{ path = "/payload/info/last_token_usage/input_tokens" }, { path = "/payload/info/last_token_usage/cached_input_tokens" }] },
+  { sub = [{ delta = { path = "/payload/info/total_token_usage/input_tokens" } }, { delta = { path = "/payload/info/total_token_usage/cached_input_tokens" } }] },
+] }
+cache_read = { first = [
+  { path = "/payload/info/last_token_usage/cached_input_tokens" },
+  { delta = { path = "/payload/info/total_token_usage/cached_input_tokens" } },
+] }
+output = { first = [
+  { path = "/payload/info/last_token_usage/output_tokens" },
+  { delta = { path = "/payload/info/total_token_usage/output_tokens" } },
+] }
+reasoning = { first = [
+  { path = "/payload/info/last_token_usage/reasoning_output_tokens" },
+  { delta = { path = "/payload/info/total_token_usage/reasoning_output_tokens" } },
+] }
+session = { ctx = "session" }
+cwd = { ctx = "cwd" }
+provider = { ctx = "provider" }
+service_tier = { ctx = "service_tier" }
+subagent = { ctx = "subagent" }
+
+# 被动额度：只取主额度桶（limit_id 为 codex）；其他桶（如 premium）的窗口为 null，且不得与 primary、secondary 混用。
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "event_msg" },
+  { path = "/payload/type", eq = "token_count" },
+  { path = "/payload/rate_limits/limit_id", eq = "codex" },
+  { any = [
+    { path = "/payload/rate_limits/primary", exists = true },
+    { path = "/payload/rate_limits/secondary", exists = true },
+  ] },
+]
+quota_time = { path = "/timestamp", time = "rfc3339" }
+quota = [
+  { id = "primary", optional = true, used_percent = { path = "/payload/rate_limits/primary/used_percent" }, window_minutes = { path = "/payload/rate_limits/primary/window_minutes" }, resets_at = { path = "/payload/rate_limits/primary/resets_at", time = "unix_s" } },
+  { id = "secondary", optional = true, used_percent = { path = "/payload/rate_limits/secondary/used_percent" }, window_minutes = { path = "/payload/rate_limits/secondary/window_minutes" }, resets_at = { path = "/payload/rate_limits/secondary/resets_at", time = "unix_s" } },
+]
+
+[[credential]]
+id = "session"
+from = [{ root_file = "auth.json" }]
+format = "json"
+fields = { token = "/tokens/access_token", account = "/tokens/account_id" }
+
+[quota]
+hosts = ["chatgpt.com"]
+account = "auto"
+
+[[quota.request]]
+id = "usage"
+method = "GET"
+url = "https://chatgpt.com/backend-api/wham/usage"
+headers = { Authorization = "Bearer {{cred.session.token}}", chatgpt-account-id = "{{cred.session.account}}", User-Agent = "codex-cli" }
+
+[[quota.error]]
+request = "usage"
+status = [401, 403]
+kind = "credential_rejected"
+
+[quota.report]
+plan = { response = "usage", path = "/plan_type" }
+
+[[quota.report.window]]
+id = "primary"
+optional = true
+used_percent = { response = "usage", path = "/rate_limit/primary_window/used_percent" }
+window_minutes = { div = [{ response = "usage", path = "/rate_limit/primary_window/limit_window_seconds" }, { const = 60 }], as = "int" }
+resets_at = { response = "usage", path = "/rate_limit/primary_window/reset_at", time = "unix_s" }
+
+[[quota.report.window]]
+id = "secondary"
+optional = true
+used_percent = { response = "usage", path = "/rate_limit/secondary_window/used_percent" }
+window_minutes = { div = [{ response = "usage", path = "/rate_limit/secondary_window/limit_window_seconds" }, { const = 60 }], as = "int" }
+resets_at = { response = "usage", path = "/rate_limit/secondary_window/reset_at", time = "unix_s" }
+
+[[quota.report.balance]]
+id = "credits"
+optional = true
+unit = "credits"
+amount = { response = "usage", path = "/credits/balance" }

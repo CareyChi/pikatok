@@ -1,0 +1,27 @@
+[plugin]
+api_version = 1
+id = "paper-observatory"
+name = "Paper Observatory"
+version = "1.0.0"
+kind = "agent"
+homepage = "https://example.com"
+
+[[root]]
+env = "PIKATOK_SYNTHETIC_LOG_DIR"
+
+[[stream]]
+id = "requests"
+globs = ["synthetic.jsonl"]
+format = "jsonl"
+
+[[stream.rule]]
+when = [{ path = "/kind", eq = "sample" }]
+on_duplicate = "ignore"
+
+[stream.rule.emit]
+timestamp = { path = "/finished", time = "unix_s" }
+model = { path = "/engine" }
+dedup = [{ path = "/request" }]
+cwd = { path = "/project" }
+input = { path = "/incoming" }
+output = { delta = { path = "/outgoing_total" } }

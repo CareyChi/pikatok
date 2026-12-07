@@ -1,0 +1,9 @@
+{
+  "is_available": true,
+  "balance_infos": [
+    {
+      "currency": "EUR",
+      "total_balance": "8.21"
+    }
+  ]
+}

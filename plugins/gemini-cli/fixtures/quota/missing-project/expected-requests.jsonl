@@ -1,0 +1,1 @@
+{"url":"https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist","method":"POST","headers":{"Authorization":"Bearer <cred:session.token>","Content-Type":"application/json"},"body":{"metadata":{"ideType":"IDE_UNSPECIFIED","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}}

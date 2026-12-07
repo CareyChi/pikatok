@@ -1,0 +1,89 @@
+// 输入框：默认 / 悬停 / 按下（聚焦）/ 禁用 / 聚焦五种状态；宽度固定，长文本在框内滚动。
+import { Theme } from "../theme.slint";
+
+export component TextField {
+    in-out property <string> text: "";
+    in property <string> placeholder: "";
+    in property <bool> enabled: true;
+    in property <bool> secret: false;
+
+    // 预览用状态覆盖
+    in property <bool> preview_hover: false;
+    in property <bool> preview_pressed: false;
+    in property <bool> preview_focus: false;
+
+    callback edited(string);
+    callback accepted();
+
+    out property <bool> hovered: i-touch.has-hover || root.preview_hover;
+    out property <bool> pressed: root.enabled && (i-touch.pressed || root.preview_pressed);
+    out property <bool> focused: i-input.has-focus || root.preview_focus;
+
+    height: Theme.control_height;
+    // 显式最小宽度：输入内容再长也不撑大布局，文本在框内滚动
+    min-width: 120px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    forward-focus: i-input;
+
+    accessible-role: text-input;
+    accessible-enabled: root.enabled;
+    accessible-label: root.placeholder;
+
+    private property <color> border: !root.enabled ? Theme.hairline
+        : (root.focused || root.pressed) ? Theme.focus_ring
+        : root.hovered ? Theme.text_dim
+        : Theme.hairline;
+
+    i-bg := Rectangle {
+        border-radius: Theme.radius_control;
+        border-width: Theme.border_width;
+        background: root.enabled ? Theme.surface : Theme.disabled_surface;
+        border-color: root.border;
+    }
+
+    // 占位文字在输入框之下，输入内容为空时可见
+    if root.text == "" : Text {
+        x: Theme.space_12;
+        width: root.width - Theme.space_12 * 2;
+        height: Theme.control_height;
+        text: root.placeholder;
+        color: Theme.text_dim;
+        font-size: Theme.font_size_md;
+        font-family: Theme.font_ui;
+        wrap: no-wrap;
+        overflow: elide;
+        max-width: root.width - Theme.space_12 * 2;
+        vertical-alignment: center;
+    }
+
+    i-input := TextInput {
+        // 外层已有 text-input 角色，内层不再重复暴露
+        accessible-role: none;
+        // 与组件的 text 双向绑定
+        text <=> root.text;
+        x: Theme.space_12;
+        width: root.width - Theme.space_12 * 2;
+        height: Theme.control_height;
+        font-size: Theme.font_size_md;
+        font-family: Theme.font_ui;
+        // 与占位文字一致：文字在框内垂直居中
+        vertical-alignment: center;
+        color: root.enabled ? Theme.text : Theme.disabled_text;
+        selection-background-color: Theme.charge;
+        selection-foreground-color: Theme.on_charge;
+        input-type: root.secret ? InputType.password : InputType.text;
+        read-only: !root.enabled;
+        wrap: no-wrap;
+        edited => {
+            root.edited(self.text);
+        }
+        accepted => {
+            root.accepted();
+        }
+    }
+
+    i-touch := TouchArea {
+        enabled: root.enabled;
+    }
+}

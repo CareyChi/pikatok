@@ -1,0 +1,42 @@
+// 设置：关于分段（ui.md §4.6；dev-ui.md U09）。
+// 数据与回调放在 AboutData，由 src/bridge/main_window/general.rs 接入。
+import { AboutSlint } from "std-widgets.slint";
+import { Theme } from "../../theme.slint";
+import { SectionHeading, FieldRow, FieldText } from "currency.slint";
+
+export global AboutData {
+    in property <string> version;
+}
+
+export component AboutSection inherits VerticalLayout {
+    spacing: Theme.space_8;
+
+    SectionHeading {
+        text: @tr("关于");
+    }
+
+    FieldRow {
+        label: @tr("版本");
+
+        FieldText {
+            text: AboutData.version;
+        }
+    }
+
+    FieldRow {
+        label: @tr("许可证");
+
+        FieldText {
+            text: "MIT";
+        }
+    }
+
+    HorizontalLayout {
+        alignment: start;
+
+        AboutSlint {
+            width: 280px;
+            height: self.min-height;
+        }
+    }
+}

@@ -1,0 +1,1 @@
+{"at":"2026-01-08T11:00:02.500Z","windows":[{"id":"primary","label":"5h","used_ppm":50000,"unit":"percent","window_minutes":300,"resets_at":"2026-01-08T16:00:00.000Z"},{"id":"secondary","label":"7d","used_ppm":80000,"unit":"percent","window_minutes":10080,"resets_at":"2026-01-15T00:00:00.000Z"}]}

@@ -1,0 +1,763 @@
+// 设置：插件分段（ui.md §4.6；dev-ui.md U08）。
+// 数据与回调放在 PluginsData，由 src/bridge/main_window/plugins.rs 接入。
+// 本文件同时定义访问声明列表，授权对话框（consent.slint）共用。
+import { Theme } from "../../theme.slint";
+import { Button } from "../../widgets/button.slint";
+import { LetterMark } from "../../widgets/letter_mark.slint";
+import { Select } from "../../widgets/select.slint";
+import { Tag, TagTone } from "../../widgets/tag.slint";
+import { Toggle } from "../../widgets/toggle.slint";
+import { SectionHeading, FieldText, ErrorText } from "currency.slint";
+
+export enum PluginGroup {
+    found,
+    missing,
+    disabled,
+    failed,
+}
+
+export enum PluginOrigin {
+    builtin,
+    user,
+    override,
+}
+
+export enum PluginPathKind {
+    root,
+    files,
+    excluded,
+    credential,
+    keychain,
+}
+
+export struct PluginRow {
+    id: string,
+    name: string,
+    badge: string,
+    // 分类板序号 0…5
+    color_index: int,
+    version: string,
+    origin: PluginOrigin,
+    usage: bool,
+    quota: bool,
+    enabled: bool,
+    // 待授权
+    pending: bool,
+    group: PluginGroup,
+    // 是否为所在分组的首行
+    group_head: bool,
+}
+
+export struct PluginRootRow {
+    root_id: string,
+    path: string,
+    manual: bool,
+    missing: bool,
+    // 手动项在手动列表中的序号
+    index: int,
+}
+
+export struct PluginStreamRow {
+    id: string,
+    files: string,
+    requests: string,
+    bad_records: string,
+    last_error: string,
+    // 查询失败、记为“不适用”的数据流（plugin-spec.md）
+    inapplicable: bool,
+    read_at: string,
+    read_at_exact: string,
+}
+
+// added：重新授权时相对上次批准新增的项
+export struct PluginPathRow {
+    kind: PluginPathKind,
+    value: string,
+    added: bool,
+}
+
+export struct PluginHostRow {
+    value: string,
+    added: bool,
+}
+
+export struct PluginInputRow {
+    label: string,
+    default_value: string,
+    added: bool,
+}
+
+export struct PluginAccess {
+    paths: [PluginPathRow],
+    hosts: [PluginHostRow],
+    inputs: [PluginInputRow],
+}
+
+export struct PluginErrorRow {
+    // 0：没有行号
+    line: int,
+    reason: string,
+}
+
+export struct PluginConsent {
+    id: string,
+    name: string,
+    version: string,
+    source_dir: string,
+    access: PluginAccess,
+}
+
+export global PluginsData {
+    // 首次读取尚未返回
+    in property <bool> loading;
+    in property <bool> read_failed;
+    in property <bool> save_failed;
+    in property <bool> open_failed;
+    in property <[PluginRow]> rows;
+
+    // 展开行
+    in property <string> expanded_id;
+    in property <[PluginRootRow]> roots;
+    in property <string> root_error;
+    in property <bool> can_add_root;
+    in property <[string]> root_ids;
+    // 正在选择新根目录所属的 id
+    in property <bool> choosing_root_id;
+    in-out property <int> root_id_index;
+    // 文件夹选择器打开中
+    in property <bool> picking;
+    in property <bool> pick_failed;
+    in property <[PluginStreamRow]> streams;
+    in property <bool> stats_loading;
+    in property <bool> stats_failed;
+    in property <PluginAccess> access;
+    in property <string> manifest_path;
+    in property <[PluginErrorRow]> errors;
+
+    // 授权对话框
+    in property <bool> consent_open;
+    in property <PluginConsent> consent;
+
+    // 开关所在行换组后需要取回焦点的插件
+    in-out property <string> focus_id;
+
+    callback reload_requested();
+    callback open_folder_requested();
+    callback expand_toggled(string);
+    callback enable_toggled(string, bool);
+    callback add_root_requested();
+    callback add_root_confirmed();
+    callback add_root_cancelled();
+    callback remove_root_requested(int);
+    callback consent_accepted();
+    callback consent_declined();
+    callback consent_dismissed();
+    // 后台读取结果到达
+    callback deliver();
+
+    // Esc：关闭授权对话框或根目录 id 选择；已处理时返回 true（ui.md §4.8）
+    public function handle_escape() -> bool {
+        if self.consent_open {
+            self.consent_dismissed();
+            return true;
+        }
+        if self.choosing_root_id {
+            self.add_root_cancelled();
+            return true;
+        }
+        return false;
+    }
+}
+
+component BodyText inherits Text {
+    color: Theme.text;
+    font-size: Theme.font_size_sm;
+    font-family: Theme.font_ui;
+    wrap: char-wrap;
+    vertical-alignment: center;
+}
+
+component DimText inherits BodyText {
+    color: Theme.text_dim;
+}
+
+component SubHeading inherits Text {
+    color: Theme.text_dim;
+    font-size: Theme.font_size_sm;
+    font-family: Theme.font_ui;
+    font-weight: 600;
+    wrap: no-wrap;
+    overflow: elide;
+}
+
+component NumberText inherits Text {
+    color: Theme.text;
+    font-size: Theme.font_size_sm;
+    font-family: Theme.font_mono;
+    wrap: no-wrap;
+    overflow: elide;
+    horizontal-alignment: right;
+    vertical-alignment: center;
+}
+
+component AddedTag inherits Tag {
+    text: @tr("新增");
+    tone: TagTone.charge;
+    outline: true;
+}
+
+component AccessLine inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> value;
+    in property <bool> added;
+    spacing: Theme.space_8;
+
+    DimText {
+        width: 72px;
+        text: root.label;
+        wrap: no-wrap;
+        overflow: elide;
+        vertical-alignment: top;
+    }
+
+    BodyText {
+        horizontal-stretch: 1;
+        text: root.value;
+        vertical-alignment: top;
+    }
+
+    if root.added: AddedTag { }
+}
+
+// 将读取的路径、将访问的主机、url 类型输入及其缺省值（plugin-spec.md §2.2）
+export component PluginAccessList inherits VerticalLayout {
+    in property <PluginAccess> access;
+    spacing: Theme.space_4;
+
+    SubHeading {
+        text: @tr("读取路径");
+    }
+    if root.access.paths.length == 0: DimText {
+        text: "—";
+    }
+    for line in root.access.paths: AccessLine {
+        label: line.kind == PluginPathKind.root ? @tr("根目录")
+            : line.kind == PluginPathKind.files ? @tr("文件")
+            : line.kind == PluginPathKind.excluded ? @tr("排除")
+            : line.kind == PluginPathKind.credential ? @tr("凭据")
+            : @tr("钥匙串");
+        value: line.value;
+        added: line.added;
+    }
+
+    SubHeading {
+        text: @tr("访问主机");
+    }
+    if root.access.hosts.length == 0: DimText {
+        text: "—";
+    }
+    for host in root.access.hosts: HorizontalLayout {
+        spacing: Theme.space_8;
+
+        BodyText {
+            horizontal-stretch: 1;
+            text: host.value;
+            vertical-alignment: top;
+        }
+        if host.added: AddedTag { }
+    }
+
+    if root.access.inputs.length > 0: SubHeading {
+        text: @tr("地址输入");
+    }
+    for input in root.access.inputs: AccessLine {
+        label: input.label;
+        value: input.default_value == "" ? "—" : input.default_value;
+        added: input.added;
+    }
+}
+
+// 键盘可操作的行首：展开或收起该插件
+component PluginSummary inherits Rectangle {
+    in property <PluginRow> info;
+    in property <bool> expanded;
+    callback clicked();
+
+    horizontal-stretch: 1;
+    min-width: 0px;
+    forward-focus: i-focus;
+    accessible-role: button;
+    accessible-label: root.info.name;
+    accessible-expandable: true;
+    accessible-expanded: root.expanded;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    border-radius: Theme.radius_control;
+    border-width: i-focus.has-focus ? Theme.focus_ring_width : Theme.zero;
+    border-color: Theme.focus_ring;
+    background: i-touch.has-hover ? Theme.charge_off : Theme.transparent_color;
+
+    HorizontalLayout {
+        padding-left: Theme.space_4;
+        padding-right: Theme.space_4;
+        spacing: Theme.space_8;
+        alignment: stretch;
+
+        VerticalLayout {
+            alignment: center;
+            Path {
+                width: Theme.icon_size;
+                height: Theme.icon_size;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                stroke: Theme.text_dim;
+                stroke-width: Theme.icon_stroke;
+                fill: Theme.transparent_color;
+                commands: root.expanded ? "M 4 6 L 8 10 L 12 6" : "M 6 4 L 10 8 L 6 12";
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            LetterMark {
+                text: root.info.badge;
+                color: root.info.color_index == 0 ? Theme.cat_1
+                    : root.info.color_index == 1 ? Theme.cat_2
+                    : root.info.color_index == 2 ? Theme.cat_3
+                    : root.info.color_index == 3 ? Theme.cat_4
+                    : root.info.color_index == 4 ? Theme.cat_5
+                    : Theme.cat_6;
+            }
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 64px;
+            text: root.info.name;
+            color: Theme.text;
+            font-size: Theme.font_size_md;
+            font-family: Theme.font_ui;
+            wrap: no-wrap;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+
+        if root.info.version != "": DimText {
+            max-width: 96px;
+            text: root.info.version;
+            wrap: no-wrap;
+            overflow: elide;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Tag {
+                text: root.info.origin == PluginOrigin.builtin ? @tr("内置")
+                    : root.info.origin == PluginOrigin.user ? @tr("用户")
+                    : @tr("覆盖内置");
+                outline: true;
+            }
+        }
+
+        // 固定宽度使各行的能力与来源对齐
+        DimText {
+            width: 64px;
+            text: root.info.usage && root.info.quota ? @tr("用量 · 额度")
+                : root.info.usage ? @tr("用量")
+                : root.info.quota ? @tr("额度")
+                : "";
+            wrap: no-wrap;
+            overflow: elide;
+        }
+
+        if root.info.pending: VerticalLayout {
+            alignment: center;
+            Tag {
+                text: @tr("待授权");
+                tone: TagTone.charge;
+                outline: true;
+            }
+        }
+    }
+
+    i-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    i-focus := FocusScope {
+        x: 0px;
+        width: 0px;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+component PluginHeader inherits HorizontalLayout {
+    in property <PluginRow> info;
+    property <bool> on: root.info.enabled;
+
+    // 开关点击时自行改写 checked，之后以数据为准
+    changed on => {
+        i-toggle.checked = self.on;
+    }
+
+    height: Theme.row_height_list;
+    padding-left: Theme.space_4;
+    padding-right: Theme.space_12;
+    spacing: Theme.space_8;
+
+    PluginSummary {
+        info: root.info;
+        expanded: PluginsData.expanded_id == root.info.id;
+        clicked => {
+            PluginsData.expand_toggled(root.info.id);
+        }
+    }
+
+    VerticalLayout {
+        alignment: center;
+        i-toggle := Toggle {
+            checked: root.info.enabled;
+            enabled: root.info.group != PluginGroup.failed;
+            accessible-label: root.info.name;
+            toggled => {
+                let wanted = self.checked;
+                self.checked = root.info.enabled;
+                PluginsData.enable_toggled(root.info.id, wanted);
+            }
+            init => {
+                if PluginsData.focus_id == root.info.id {
+                    self.focus();
+                    PluginsData.focus_id = "";
+                }
+            }
+        }
+    }
+}
+
+component RootList inherits VerticalLayout {
+    spacing: Theme.space_4;
+
+    SubHeading {
+        text: @tr("根目录");
+    }
+
+    if PluginsData.root_error != "": BodyText {
+        text: PluginsData.root_error;
+        color: Theme.low_text;
+    }
+
+    if PluginsData.roots.length == 0: DimText {
+        text: "—";
+    }
+
+    for item in PluginsData.roots: HorizontalLayout {
+        spacing: Theme.space_8;
+
+        VerticalLayout {
+            alignment: center;
+            Tag {
+                text: item.manual ? @tr("手动") : @tr("自动");
+                outline: true;
+            }
+        }
+        if item.root_id != "": VerticalLayout {
+            alignment: center;
+            Tag {
+                text: item.root_id;
+            }
+        }
+        BodyText {
+            horizontal-stretch: 1;
+            min-height: Theme.control_height;
+            text: item.path;
+        }
+        if item.missing: VerticalLayout {
+            alignment: center;
+            Tag {
+                text: @tr("不存在");
+                tone: TagTone.low;
+                outline: true;
+            }
+        }
+        if item.manual: VerticalLayout {
+            alignment: center;
+            Button {
+                text: @tr("移除");
+                clicked => {
+                    PluginsData.remove_root_requested(item.index);
+                }
+            }
+        }
+    }
+
+    if PluginsData.can_add_root && !PluginsData.choosing_root_id: HorizontalLayout {
+        alignment: start;
+        spacing: Theme.space_8;
+
+        Button {
+            text: @tr("添加根目录");
+            enabled: !PluginsData.picking;
+            clicked => {
+                PluginsData.add_root_requested();
+            }
+        }
+        if PluginsData.pick_failed: ErrorText {
+            text: @tr("打开失败");
+        }
+    }
+
+    if PluginsData.choosing_root_id: HorizontalLayout {
+        alignment: start;
+        spacing: Theme.space_8;
+
+        Select {
+            width: 200px;
+            options: PluginsData.root_ids;
+            selected_index <=> PluginsData.root_id_index;
+            text: self.options[self.selected_index];
+            accessible-label: @tr("根目录 id");
+            init => {
+                self.focus();
+            }
+        }
+        VerticalLayout {
+            alignment: start;
+            Button {
+                text: @tr("选择文件夹");
+                primary: true;
+                clicked => {
+                    PluginsData.add_root_confirmed();
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: start;
+            Button {
+                text: @tr("取消");
+                clicked => {
+                    PluginsData.add_root_cancelled();
+                }
+            }
+        }
+    }
+}
+
+component StreamList inherits VerticalLayout {
+    spacing: Theme.space_4;
+
+    SubHeading {
+        text: @tr("数据流");
+    }
+
+    if PluginsData.stats_loading: DimText {
+        text: @tr("加载中");
+    }
+    if PluginsData.stats_failed: ErrorText {
+        text: @tr("读取失败");
+    }
+
+    if PluginsData.streams.length > 0: HorizontalLayout {
+        spacing: Theme.space_8;
+
+        DimText {
+            horizontal-stretch: 1;
+            min-width: 64px;
+            text: @tr("数据流");
+            wrap: no-wrap;
+            overflow: elide;
+        }
+        DimText {
+            width: 64px;
+            text: @tr("文件");
+            horizontal-alignment: right;
+        }
+        DimText {
+            width: 88px;
+            text: @tr("请求");
+            horizontal-alignment: right;
+        }
+        DimText {
+            width: 64px;
+            text: @tr("解析失败");
+            horizontal-alignment: right;
+        }
+        DimText {
+            width: 136px;
+            text: @tr("最近读取");
+            horizontal-alignment: right;
+        }
+    }
+
+    for stream in PluginsData.streams: VerticalLayout {
+        HorizontalLayout {
+            spacing: Theme.space_8;
+
+            BodyText {
+                horizontal-stretch: 1;
+                min-width: 64px;
+                text: stream.id;
+                wrap: no-wrap;
+                overflow: elide;
+            }
+            NumberText {
+                width: 64px;
+                text: stream.files;
+            }
+            NumberText {
+                width: 88px;
+                text: stream.requests;
+            }
+            NumberText {
+                width: 64px;
+                text: stream.bad_records;
+            }
+            // 悬停显示绝对时间（ui.md §5）
+            Rectangle {
+                width: 136px;
+
+                i-time := TouchArea { }
+
+                NumberText {
+                    width: parent.width;
+                    height: parent.height;
+                    text: i-time.has-hover ? stream.read_at_exact : stream.read_at;
+                    accessible-description: stream.read_at_exact;
+                }
+            }
+        }
+        if stream.inapplicable: DimText {
+            text: @tr("不适用");
+        }
+        if stream.last_error != "": BodyText {
+            text: stream.last_error;
+            color: Theme.low_text;
+        }
+    }
+}
+
+component PluginDetail inherits VerticalLayout {
+    padding-left: Theme.space_24;
+    padding-right: Theme.space_12;
+    padding-top: Theme.space_4;
+    padding-bottom: Theme.space_12;
+    spacing: Theme.space_12;
+
+    // 加载失败：文件、行号与原因
+    if PluginsData.errors.length > 0: VerticalLayout {
+        spacing: Theme.space_4;
+
+        BodyText {
+            text: PluginsData.manifest_path;
+        }
+        for error in PluginsData.errors: BodyText {
+            text: error.line > 0 ? @tr("第 {} 行 · {}", error.line, error.reason) : error.reason;
+            color: Theme.low_text;
+        }
+    }
+
+    if PluginsData.errors.length == 0: RootList { }
+
+    if PluginsData.errors.length == 0 && (PluginsData.streams.length > 0 || PluginsData.stats_loading || PluginsData.stats_failed): StreamList { }
+
+    if PluginsData.errors.length == 0: VerticalLayout {
+        spacing: Theme.space_4;
+
+        Text {
+            text: @tr("访问声明");
+            color: Theme.text;
+            font-size: Theme.font_size_md;
+            font-family: Theme.font_ui;
+            font-weight: 600;
+        }
+        PluginAccessList {
+            access: PluginsData.access;
+        }
+    }
+}
+
+export component PluginsSection inherits VerticalLayout {
+    spacing: Theme.space_8;
+
+    HorizontalLayout {
+        spacing: Theme.space_8;
+
+        SectionHeading {
+            text: @tr("插件");
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+        }
+        Button {
+            text: @tr("重新加载插件");
+            clicked => {
+                PluginsData.reload_requested();
+            }
+        }
+        Button {
+            text: @tr("打开插件文件夹");
+            clicked => {
+                PluginsData.open_folder_requested();
+            }
+        }
+    }
+
+    if PluginsData.read_failed: ErrorText {
+        text: @tr("读取失败");
+    }
+    if PluginsData.save_failed: ErrorText {
+        text: @tr("保存失败");
+    }
+    if PluginsData.open_failed: ErrorText {
+        text: @tr("打开失败");
+    }
+    if PluginsData.loading: FieldText {
+        text: @tr("加载中");
+        color: Theme.text_dim;
+    }
+    if !PluginsData.loading && !PluginsData.read_failed && PluginsData.rows.length == 0: FieldText {
+        text: @tr("无插件");
+        color: Theme.text_dim;
+    }
+
+    VerticalLayout {
+        for item in PluginsData.rows: VerticalLayout {
+            if item.group_head: VerticalLayout {
+                padding-top: Theme.space_8;
+                padding-bottom: Theme.space_4;
+
+                SubHeading {
+                    text: item.group == PluginGroup.found ? @tr("有数据")
+                        : item.group == PluginGroup.missing ? @tr("未发现")
+                        : item.group == PluginGroup.disabled ? @tr("已停用")
+                        : @tr("加载失败");
+                    color: item.group == PluginGroup.failed ? Theme.low_text : Theme.text_dim;
+                }
+            }
+
+            Rectangle {
+                background: Theme.surface;
+
+                VerticalLayout {
+                    PluginHeader {
+                        info: item;
+                    }
+                    if PluginsData.expanded_id == item.id: PluginDetail { }
+                    Rectangle {
+                        height: Theme.border_width;
+                        background: Theme.hairline;
+                    }
+                }
+            }
+        }
+    }
+}

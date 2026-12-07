@@ -1,0 +1,40 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "example-agent"
+name = "Example Agent"
+version = "1.0.0"
+kind = "agent"
+homepage = "https://example.com/agent"
+
+[[root]]
+env = "EXAMPLE_AGENT_HOME"
+exclusive = true
+
+[[root]]
+path = "{home}/.example-agent"
+
+[[stream]]
+id = "sessions"
+globs = ["sessions/**/*.jsonl"]
+format = "jsonl"
+
+[[stream.rule]]
+when = [{ path = "/kind", eq = "session_start" }]
+set = { session = { path = "/session_id" }, cwd = { path = "/cwd" } }
+
+[[stream.rule]]
+when = [
+  { path = "/kind", eq = "usage" },
+  { any = [{ path = "/usage/prompt_tokens", gt = 0 }, { path = "/usage/completion_tokens", gt = 0 }] },
+]
+emit.timestamp = { path = "/ts", time = "rfc3339" }
+emit.model = { path = "/model" }
+emit.dedup = [{ ctx = "session" }, { path = "/request_id" }]
+emit.input = { sub = [{ path = "/usage/prompt_tokens" }, { path = "/usage/cached_tokens", default = 0 }] }
+emit.cache_read = { path = "/usage/cached_tokens", default = 0 }
+emit.output = { path = "/usage/completion_tokens" }
+emit.reasoning = { path = "/usage/reasoning_tokens", default = 0 }
+emit.session = { ctx = "session" }
+emit.cwd = { ctx = "cwd" }
+emit.provider = { const = "example" }

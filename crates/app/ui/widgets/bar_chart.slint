@@ -1,0 +1,34 @@
+// 细柱图：一排细竖柱（小时柱、范围尺）。柱高比例由 Rust 侧算好传入。
+import { Theme } from "../theme.slint";
+
+export component BarChart {
+    // 每根柱子的高度比例（0..1）
+    in property <[float]> values: [];
+    // 可选的逐柱颜色（分类带用）；为空时用 default_color
+    in property <[color]> colors: [];
+    in property <color> default_color: Theme.text_dim;
+    // 高亮柱（如当前小时）
+    in property <int> highlight_index: -1;
+    in property <color> highlight_color: Theme.charge;
+    in property <length> bar_width: 3px;
+    in property <length> bar_gap: Theme.bar_gap;
+    in property <length> chart_height: 32px;
+    // 柱的最小高度；非零时无数据的位置也画出底线
+    in property <length> min_bar_height: Theme.zero;
+
+    width: root.values.length * (root.bar_width + root.bar_gap);
+    height: root.chart_height;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+
+    accessible-role: image;
+
+    for value[index] in root.values : Rectangle {
+        x: index * (root.bar_width + root.bar_gap);
+        y: root.chart_height - self.height;
+        width: root.bar_width;
+        height: max(root.min_bar_height, max(0, min(1, value)) * root.chart_height);
+        background: index == root.highlight_index ? root.highlight_color
+            : (root.colors.length > index ? root.colors[index] : root.default_color);
+    }
+}

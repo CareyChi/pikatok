@@ -1,0 +1,111 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "claude-code"
+name = "Claude Code"
+version = "1.0.0"
+kind = "agent"
+homepage = "https://code.claude.com"
+notes = "适配 2.1.316–2.1.337：会话记录 projects/**/*.jsonl，含子代理记录；额度接口为非官方接口，字段待实机核实"
+
+[[root]]
+env = "CLAUDE_CONFIG_DIR"
+exclusive = true
+
+[[root]]
+path = "{home}/.claude"
+
+[[root]]
+path = "{home}/.config/claude"
+
+[[stream]]
+id = "sessions"
+globs = ["projects/**/*.jsonl"]
+format = "jsonl"
+
+# 一条助手消息会按内容块拆成多行，各行带相同的消息 id 与请求 id；用量取各行的最大值。
+# 合成记录（本地生成的错误提示，没有真实请求）的模型为 <synthetic>，token 全 0，须过滤。
+# usage/iterations 与顶层用量重复，不使用。
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "assistant" },
+  { path = "/message/id", exists = true },
+  { path = "/message/usage", exists = true },
+  { path = "/message/model", ne = "<synthetic>" },
+]
+on_duplicate = "max"
+
+[stream.rule.emit]
+timestamp = { path = "/timestamp", time = "rfc3339" }
+model = { path = "/message/model" }
+dedup = [{ path = "/message/id" }, { path = "/requestId" }]
+input = { path = "/message/usage/input_tokens" }
+output = { path = "/message/usage/output_tokens" }
+cache_read = { path = "/message/usage/cache_read_input_tokens" }
+cache_write_5m = { first = [
+  { path = "/message/usage/cache_creation/ephemeral_5m_input_tokens" },
+  { sub = [
+    { path = "/message/usage/cache_creation_input_tokens" },
+    { path = "/message/usage/cache_creation/ephemeral_1h_input_tokens", default = 0 },
+  ] },
+] }
+cache_write_1h = { path = "/message/usage/cache_creation/ephemeral_1h_input_tokens" }
+reasoning = { path = "/message/usage/output_tokens_details/thinking_tokens" }
+session = { path = "/sessionId" }
+cwd = { path = "/cwd" }
+subagent = { path = "/isSidechain" }
+service_tier = { first = [
+  { map = { path = "/message/usage/speed" }, table = { fast = "fast" } },
+  { path = "/message/usage/service_tier" },
+] }
+
+[[credential]]
+id = "session"
+from = [
+  { os = "macos", keychain_service = "Claude Code-credentials" },
+  { root_file = ".credentials.json" },
+]
+format = "json"
+fields = { token = "/claudeAiOauth/accessToken" }
+expires_at = { path = "/claudeAiOauth/expiresAt", time = "unix_ms" }
+
+[quota]
+hosts = ["api.anthropic.com"]
+account = "auto"
+
+[[quota.request]]
+id = "usage"
+method = "GET"
+url = "https://api.anthropic.com/api/oauth/usage"
+headers = { Authorization = "Bearer {{cred.session.token}}", anthropic-beta = "oauth-2025-04-20" }
+
+[[quota.report.window]]
+id = "five_hour"
+optional = true
+used_percent = { response = "usage", path = "/five_hour/utilization" }
+window_minutes = { const = 300 }
+resets_at = { response = "usage", path = "/five_hour/resets_at", time = "rfc3339" }
+
+[[quota.report.window]]
+id = "seven_day"
+optional = true
+used_percent = { response = "usage", path = "/seven_day/utilization" }
+window_minutes = { const = 10080 }
+resets_at = { response = "usage", path = "/seven_day/resets_at", time = "rfc3339" }
+
+[[quota.report.window]]
+id = "seven_day_sonnet"
+label = "Sonnet"
+optional = true
+used_percent = { response = "usage", path = "/seven_day_sonnet/utilization" }
+window_minutes = { const = 10080 }
+resets_at = { response = "usage", path = "/seven_day_sonnet/resets_at", time = "rfc3339" }
+
+[[quota.report.window]]
+id = "seven_day_opus"
+label = "Opus"
+optional = true
+used_percent = { response = "usage", path = "/seven_day_opus/utilization" }
+window_minutes = { const = 10080 }
+resets_at = { response = "usage", path = "/seven_day_opus/resets_at", time = "rfc3339" }
+

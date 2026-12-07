@@ -1,0 +1,770 @@
+//! 设置的币种、外观、启动、数据、关于分段的数据接入（ui.md §4.6；dev-ui.md U09）。
+//!
+//! 文件、注册表与数据库的读取以及启动项写入在一个后台线程按提交顺序执行；
+//! 设置经 `SharedSettings` 写入，清理请求经写线程执行（dev-core.md K09）。
+
+use std::{
+    cell::RefCell,
+    collections::BTreeSet,
+    env,
+    error::Error,
+    io,
+    path::Path,
+    process::{Child, Command},
+    rc::{Rc, Weak},
+    thread::{self, JoinHandle},
+};
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use jiff::{Zoned, civil::Date};
+use model::{Account, WriteRequest};
+use plugin::{BuiltinPlugin, HostInfo, InputType, LoadedPlugin, PluginStatus, load_plugins};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+use store::{ChangeSignal, DateRange};
+
+use super::{
+    parse_rate_nano,
+    ui::{
+        AboutData, AlertsData, AppearanceData, CurrencyData, MainWindow, StartupData, StorageData,
+        StoragePurgeState, Theme, ThemeMode,
+    },
+    views::{ViewContext, ViewModule},
+};
+use crate::{
+    BUILTIN_PLUGINS,
+    bridge::SettingsResult,
+    platform,
+    settings::{self, Currency, Settings},
+    usage::read_plugin_rows,
+};
+
+const PLUGIN_API_VERSION: i64 = 1;
+
+/// 下拉选项的顺序，与 .slint 中的选项一致。
+const CURRENCIES: [Currency; 2] = [Currency::Usd, Currency::Cny];
+const THEMES: [(settings::Theme, ThemeMode); 3] = [
+    (settings::Theme::System, ThemeMode::Auto),
+    (settings::Theme::Light, ThemeMode::Light),
+    (settings::Theme::Dark, ThemeMode::Dark),
+];
+
+enum Job {
+    SettingsFile,
+    Autostart,
+    SetAutostart(bool),
+    Hosts,
+    CheckPurge(Date),
+}
+
+enum Reply {
+    /// `Ok(Some((行, 列)))` 为设置文件解析失败的位置；`Err` 为无法读取。
+    SettingsFile(Result<Option<(usize, usize)>, ()>),
+    Autostart(Option<bool>),
+    AutostartWritten {
+        enable: bool,
+        written: bool,
+    },
+    Hosts(Option<Vec<String>>),
+    Purged(bool),
+    /// 设置文件写盘结果，`true` 为写入失败。
+    SettingsSaved(bool),
+}
+
+/// 读取线程；模块销毁时等它做完已提交的任务并退出，之后不再占用数据库。
+struct Worker {
+    jobs: Option<Sender<Job>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // 关闭任务通道后线程退出
+        self.jobs = None;
+        if let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            eprintln!("设置读取线程异常退出");
+        }
+    }
+}
+
+pub struct GeneralSettings {
+    context: ViewContext,
+    worker: Worker,
+    replies: Receiver<Reply>,
+    /// 打开文件夹启动的进程，下次打开时回收已退出的。
+    openers: Vec<Child>,
+    /// 设置文件当前无法解析或读取，此时写入不会落盘。
+    file_broken: bool,
+    /// 待确认或进行中的清理截止日期。
+    purge_before: Option<Date>,
+    /// 最近一次设置文件写盘是否失败；页面重新显示时据此恢复保存失败状态。
+    file_save_failed: bool,
+}
+
+impl GeneralSettings {
+    /// 在此注册 各分段全局对象 上的回调。`results` 为设置线程的保存结果。
+    pub fn attach(
+        window: &MainWindow,
+        context: ViewContext,
+        results: Receiver<SettingsResult>,
+    ) -> Rc<RefCell<Self>> {
+        let (reply_sender, replies) = unbounded();
+        spawn_save_results(results, context.window.clone(), reply_sender.clone());
+        let worker = spawn_worker(&context, reply_sender);
+
+        window
+            .global::<AboutData>()
+            .set_version(env!("CARGO_PKG_VERSION").into());
+        let storage = window.global::<StorageData>();
+        let data_dir = &context.env.data_dir;
+        storage.set_data_dir(data_dir.display().to_string().into());
+        storage.set_portable(env::current_exe().is_ok_and(|exe| is_portable(data_dir, &exe)));
+
+        // 主题改动立即作用于主窗口
+        let weak_window = context.window.clone();
+        context.settings.on_change(move |settings| {
+            if let Some(window) = weak_window.upgrade() {
+                apply_theme(&window, settings);
+            }
+        });
+
+        let module = Rc::new(RefCell::new(Self {
+            context,
+            worker,
+            replies,
+            openers: Vec::new(),
+            file_broken: false,
+            purge_before: None,
+            file_save_failed: false,
+        }));
+        let weak = Rc::downgrade(&module);
+
+        let currency = window.global::<CurrencyData>();
+        let this = weak.clone();
+        currency.on_display_selected(move |index| {
+            with(&this, |module, window| {
+                module.select_currency(window, index);
+            });
+        });
+        let this = weak.clone();
+        currency.on_rate_committed(move || with(&this, Self::commit_rate));
+        let this = weak.clone();
+        currency.on_deliver(move || with(&this, Self::receive));
+
+        let this = weak.clone();
+        window
+            .global::<AppearanceData>()
+            .on_theme_selected(move |index| {
+                with(&this, |module, window| module.select_theme(window, index));
+            });
+
+        let this = weak.clone();
+        window
+            .global::<StartupData>()
+            .on_autostart_toggled(move |enable| {
+                with(&this, |module, window| {
+                    module.set_autostart(window, enable);
+                });
+            });
+
+        let this = weak.clone();
+        storage.on_open_folder_requested(move || with(&this, Self::open_data_dir));
+        let this = weak.clone();
+        storage.on_purge_requested(move || with(&this, Self::request_purge));
+        let this = weak.clone();
+        storage.on_purge_confirmed(move || with(&this, Self::confirm_purge));
+        storage.on_purge_cancelled(move || with(&weak, Self::cancel_purge));
+
+        module
+    }
+
+    fn submit(&self, job: Job) {
+        if let Some(jobs) = &self.worker.jobs
+            && jobs.send(job).is_err()
+        {
+            eprintln!("设置读取线程已退出");
+        }
+    }
+
+    /// 修改并保存设置；返回写入是否失败。
+    fn save(&self, change: impl FnOnce(&mut Settings)) -> bool {
+        let sent = self.context.settings.update(change);
+        if let Err(error) = &sent {
+            eprintln!("保存设置失败：{error}");
+        }
+        sent.is_err() || self.file_broken
+    }
+
+    fn select_currency(&mut self, window: &MainWindow, index: i32) {
+        let currency = CURRENCIES[index as usize];
+        let failed = self.save(|settings| settings.money.display = currency);
+        window.global::<CurrencyData>().set_save_failed(failed);
+    }
+
+    fn commit_rate(&mut self, window: &MainWindow) {
+        let data = window.global::<CurrencyData>();
+        let rate = data.get_rate_text().trim().to_owned();
+        if rate == self.context.settings.get().money.usd_cny {
+            data.set_rate_invalid(false);
+        } else if parse_rate_nano(&rate).is_none() {
+            data.set_rate_invalid(true);
+        } else {
+            data.set_rate_invalid(false);
+            data.set_save_failed(self.save(|settings| settings.money.usd_cny = rate));
+        }
+    }
+
+    fn select_theme(&mut self, window: &MainWindow, index: i32) {
+        let theme = THEMES[index as usize].0;
+        let failed = self.save(|settings| settings.general.theme = theme);
+        window.global::<AppearanceData>().set_save_failed(failed);
+    }
+
+    fn set_autostart(&mut self, window: &MainWindow, enable: bool) {
+        let data = window.global::<StartupData>();
+        data.set_ready(false);
+        data.set_save_failed(false);
+        self.submit(Job::SetAutostart(enable));
+    }
+
+    fn open_data_dir(&mut self, window: &MainWindow) {
+        self.openers
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        let opened = open_folder(&self.context.env.data_dir);
+        window
+            .global::<StorageData>()
+            .set_open_failed(opened.is_err());
+        match opened {
+            Ok(child) => self.openers.push(child),
+            Err(error) => eprintln!("打开数据目录失败：{error}"),
+        }
+    }
+
+    fn request_purge(&mut self, window: &MainWindow) {
+        let data = window.global::<StorageData>();
+        if data.get_purge_state() == StoragePurgeState::Running {
+            return;
+        }
+        data.set_purge_failed(false);
+        self.purge_before = purge_date(data.get_purge_date().trim(), Zoned::now().date());
+        data.set_date_invalid(self.purge_before.is_none());
+        match self.purge_before {
+            Some(before) => {
+                data.set_confirm_date(before.to_string().into());
+                data.set_purge_state(StoragePurgeState::Confirm);
+            }
+            None => data.set_purge_state(StoragePurgeState::Idle),
+        }
+    }
+
+    fn confirm_purge(&mut self, window: &MainWindow) {
+        let data = window.global::<StorageData>();
+        if data.get_purge_state() != StoragePurgeState::Confirm {
+            return;
+        }
+        let Some(before) = self.purge_before else {
+            return;
+        };
+        match self.context.env.writer.send(WriteRequest::Purge { before }) {
+            Ok(()) => data.set_purge_state(StoragePurgeState::Running),
+            Err(error) => {
+                eprintln!("提交清理请求失败：{error}");
+                data.set_purge_state(StoragePurgeState::Idle);
+                data.set_purge_failed(true);
+            }
+        }
+    }
+
+    fn cancel_purge(&mut self, window: &MainWindow) {
+        window
+            .global::<StorageData>()
+            .set_purge_state(StoragePurgeState::Idle);
+    }
+
+    fn receive(&mut self, window: &MainWindow) {
+        while let Ok(reply) = self.replies.try_recv() {
+            self.apply(window, reply);
+        }
+    }
+
+    fn apply(&mut self, window: &MainWindow, reply: Reply) {
+        match reply {
+            Reply::SettingsFile(result) => {
+                self.file_broken = !matches!(result, Ok(None));
+                let data = window.global::<CurrencyData>();
+                let (line, column) = result.ok().flatten().unwrap_or_default();
+                data.set_file_error_line(line as i32);
+                data.set_file_error_column(column as i32);
+                data.set_read_failed(result.is_err());
+            }
+            Reply::Autostart(enabled) => {
+                let data = window.global::<StartupData>();
+                if let Some(enabled) = enabled {
+                    data.set_autostart(enabled);
+                }
+                data.set_ready(enabled.is_some());
+                data.set_read_failed(enabled.is_none());
+            }
+            Reply::AutostartWritten { enable, written } => {
+                let data = window.global::<StartupData>();
+                data.set_ready(true);
+                if written {
+                    data.set_save_failed(self.save(|settings| settings.general.autostart = enable));
+                } else {
+                    data.set_autostart(!enable);
+                    data.set_save_failed(true);
+                }
+            }
+            Reply::Hosts(hosts) => {
+                let data = window.global::<StorageData>();
+                data.set_hosts_loading(false);
+                data.set_hosts_failed(hosts.is_none());
+                let hosts: Vec<SharedString> = hosts
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(Into::into)
+                    .collect();
+                data.set_hosts(ModelRc::new(VecModel::from(hosts)));
+            }
+            Reply::Purged(done) => {
+                if done {
+                    finish_purge(window);
+                }
+            }
+            Reply::SettingsSaved(failed) => {
+                self.file_save_failed = failed;
+                show_file_save(window, failed);
+            }
+        }
+    }
+}
+
+impl ViewModule for GeneralSettings {
+    fn activate(&mut self) {
+        let Some(window) = self.context.window.upgrade() else {
+            return;
+        };
+        let settings = self.context.settings.get();
+
+        let currency = window.global::<CurrencyData>();
+        let display = CURRENCIES.iter().position(|&c| c == settings.money.display);
+        currency.set_display_index(display.unwrap_or_default() as i32);
+        currency.set_rate_text(settings.money.usd_cny.into());
+        currency.set_rate_invalid(false);
+        currency.set_save_failed(self.file_save_failed);
+
+        let appearance = window.global::<AppearanceData>();
+        let theme = THEMES
+            .iter()
+            .position(|&(theme, _)| theme == settings.general.theme);
+        appearance.set_theme_index(theme.unwrap_or_default() as i32);
+        appearance.set_save_failed(self.file_save_failed);
+
+        let startup = window.global::<StartupData>();
+        startup.set_autostart(settings.general.autostart);
+        startup.set_ready(false);
+        startup.set_save_failed(self.file_save_failed);
+        // 提醒分段的 activate 先于本模块执行（见 views.rs 的模块顺序），在其之后恢复设置文件的失败状态。
+        window
+            .global::<AlertsData>()
+            .set_save_failed(self.file_save_failed);
+
+        let storage = window.global::<StorageData>();
+        storage.set_open_failed(false);
+        storage.set_purge_failed(false);
+        storage.set_hosts_loading(true);
+        storage.set_hosts_failed(false);
+        storage.set_hosts(ModelRc::default());
+
+        self.submit(Job::SettingsFile);
+        self.submit(Job::Autostart);
+        self.submit(Job::Hosts);
+        // 页面不可见期间收不到清理完成的信号
+        if storage.get_purge_state() == StoragePurgeState::Running
+            && let Some(before) = self.purge_before
+        {
+            self.submit(Job::CheckPurge(before));
+        }
+    }
+
+    fn deactivate(&mut self) {
+        let Some(window) = self.context.window.upgrade() else {
+            return;
+        };
+        // 输入后直接离开设置时输入框不会失去焦点
+        self.commit_rate(&window);
+        let storage = window.global::<StorageData>();
+        storage.set_date_invalid(false);
+        if storage.get_purge_state() != StoragePurgeState::Running {
+            storage.set_purge_state(StoragePurgeState::Idle);
+        }
+    }
+
+    fn data_changed(&mut self, signal: &ChangeSignal) {
+        let Some(window) = self.context.window.upgrade() else {
+            return;
+        };
+        match signal {
+            ChangeSignal::Purged { .. } => finish_purge(&window),
+            ChangeSignal::AccountChanged { .. } | ChangeSignal::PluginChanged { .. } => {
+                self.submit(Job::Hosts);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 在模块与窗口仍存在时执行界面回调。
+fn with(
+    module: &Weak<RefCell<GeneralSettings>>,
+    action: impl FnOnce(&mut GeneralSettings, &MainWindow),
+) {
+    let Some(module) = module.upgrade() else {
+        return;
+    };
+    let mut module = module.borrow_mut();
+    if let Some(window) = module.context.window.upgrade() {
+        action(&mut module, &window);
+    }
+}
+
+fn apply_theme(window: &MainWindow, settings: &Settings) {
+    if let Some(&(_, mode)) = THEMES
+        .iter()
+        .find(|&&(theme, _)| theme == settings.general.theme)
+    {
+        window.global::<Theme>().set_mode(mode);
+    }
+}
+
+fn finish_purge(window: &MainWindow) {
+    let data = window.global::<StorageData>();
+    if data.get_purge_state() == StoragePurgeState::Running {
+        data.set_purge_state(StoragePurgeState::Done);
+    }
+}
+
+/// 设置文件写盘结果显示在写设置的各分段上（decisions.md D62）。
+/// 启动分段的标志同时表示启动项写入失败，成功的设置保存不清除它。
+fn show_file_save(window: &MainWindow, failed: bool) {
+    window.global::<CurrencyData>().set_save_failed(failed);
+    window.global::<AppearanceData>().set_save_failed(failed);
+    window.global::<AlertsData>().set_save_failed(failed);
+    if failed {
+        window.global::<StartupData>().set_save_failed(true);
+    }
+}
+
+/// 设置线程的保存结果转给界面线程，投递方式与读取线程相同。
+fn spawn_save_results(
+    results: Receiver<SettingsResult>,
+    window: slint::Weak<MainWindow>,
+    replies: Sender<Reply>,
+) {
+    thread::Builder::new()
+        .name("pikatok-settings-saves".into())
+        .spawn(move || {
+            for result in results {
+                let Some(reply) = save_reply(result) else {
+                    continue;
+                };
+                if replies.send(reply).is_err() {
+                    break;
+                }
+                let delivered = window.upgrade_in_event_loop(|window| {
+                    window.global::<CurrencyData>().invoke_deliver();
+                });
+                if delivered.is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("启动设置保存结果线程失败");
+}
+
+/// 写设置的结果转为界面回复；读取结果由 `Bridge::load_settings` 产生，本模块不处理。
+fn save_reply(result: SettingsResult) -> Option<Reply> {
+    let SettingsResult::Saved(outcome) = result else {
+        return None;
+    };
+    if let Err(error) = &outcome {
+        eprintln!("写入设置文件失败：{error}");
+    }
+    Some(Reply::SettingsSaved(outcome.is_err()))
+}
+
+fn spawn_worker(context: &ViewContext, replies: Sender<Reply>) -> Worker {
+    let (jobs, queue) = unbounded();
+    let window = context.window.clone();
+    let data_dir = context.env.data_dir.clone();
+    let db_path = context.env.db_path.clone();
+    let thread = thread::Builder::new()
+        .name("pikatok-general-settings".into())
+        .spawn(move || {
+            for job in queue {
+                let reply = run_job(&job, &data_dir, &db_path);
+                if replies.send(reply).is_err() {
+                    break;
+                }
+                let delivered = window.upgrade_in_event_loop(|window| {
+                    window.global::<CurrencyData>().invoke_deliver();
+                });
+                if delivered.is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("启动设置读取线程失败");
+    Worker {
+        jobs: Some(jobs),
+        thread: Some(thread),
+    }
+}
+
+fn run_job(job: &Job, data_dir: &Path, db_path: &Path) -> Reply {
+    match *job {
+        Job::SettingsFile => Reply::SettingsFile(
+            Settings::load(&data_dir.join("settings.toml"))
+                .map(|(_, issue)| issue.map(|issue| (issue.line, issue.column)))
+                .map_err(|error| eprintln!("读取设置文件失败：{error}")),
+        ),
+        Job::Autostart => Reply::Autostart(
+            platform::autostart_enabled()
+                .map_err(|error| eprintln!("读取启动项失败：{error}"))
+                .ok(),
+        ),
+        Job::SetAutostart(enable) => {
+            let result = if enable {
+                platform::enable_autostart()
+            } else {
+                platform::disable_autostart()
+            };
+            if let Err(error) = &result {
+                eprintln!("写入启动项失败：{error}");
+            }
+            Reply::AutostartWritten {
+                enable,
+                written: result.is_ok(),
+            }
+        }
+        Job::Hosts => Reply::Hosts(
+            load_hosts(data_dir, db_path)
+                .map_err(|error| eprintln!("读取出站主机失败：{error}"))
+                .ok(),
+        ),
+        Job::CheckPurge(before) => Reply::Purged(
+            nothing_before(db_path, before)
+                .map_err(|error| eprintln!("核对清理结果失败：{error}"))
+                .unwrap_or(false),
+        ),
+    }
+}
+
+/// 汇总表中是否已没有早于 `before` 的请求。
+fn nothing_before(db_path: &Path, before: Date) -> Result<bool, Box<dyn Error>> {
+    let range = DateRange {
+        start: Date::MIN,
+        end: before.yesterday()?,
+    };
+    let totals = store::query_usage_totals(&store::open_read_only(db_path)?, range)?;
+    Ok(totals.requests == 0)
+}
+
+fn load_hosts(data_dir: &Path, db_path: &Path) -> Result<Vec<String>, Box<dyn Error>> {
+    let rows = read_plugin_rows(db_path)?;
+    let builtin: Vec<_> = BUILTIN_PLUGINS
+        .iter()
+        .map(|&(directory, manifest)| BuiltinPlugin {
+            directory,
+            manifest,
+        })
+        .collect();
+    let host = HostInfo {
+        api_version: PLUGIN_API_VERSION,
+        version: env!("CARGO_PKG_VERSION").parse()?,
+        other_ids: Vec::new(),
+    };
+    let plugins = load_plugins(&builtin, &data_dir.join("plugins"), &host, &rows)?;
+    let accounts = store::query_accounts(&store::open_read_only(db_path)?)?;
+    Ok(outbound_hosts(&accounts, &plugins))
+}
+
+/// 已启用账户的额度查询可能访问的主机（architecture.md §6.2）：
+/// 插件声明的主机与账户填写的 `url` 输入的主机。
+fn outbound_hosts(accounts: &[Account], plugins: &[LoadedPlugin]) -> Vec<String> {
+    let mut hosts = BTreeSet::new();
+    for account in accounts.iter().filter(|account| account.enabled) {
+        let Some(manifest) = plugins
+            .iter()
+            .find(|plugin| plugin.id == account.plugin_id && plugin.status == PluginStatus::Enabled)
+            .and_then(|plugin| plugin.manifest.as_ref())
+        else {
+            continue;
+        };
+        let Some(quota) = &manifest.quota else {
+            continue;
+        };
+        hosts.extend(quota.hosts.iter().map(|host| host.to_ascii_lowercase()));
+        hosts.extend(
+            manifest
+                .input
+                .iter()
+                .filter(|input| matches!(input.r#type, InputType::Url))
+                .filter_map(|input| url_host(account.inputs.get(&input.id)?)),
+        );
+    }
+    hosts.into_iter().collect()
+}
+
+/// `http(s)` 地址中的主机与端口；额度引擎拒绝请求的地址返回 `None`。
+fn url_host(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let accepted = (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        && !authority.is_empty()
+        && !authority.contains('@');
+    accepted.then(|| authority.to_ascii_lowercase())
+}
+
+/// 只接受 `YYYY-MM-DD` 且不晚于今天的日期：清理截止日期只前进不回退（K09），
+/// 晚于今天会使此后产生的记录一直被丢弃。
+fn purge_date(text: &str, today: Date) -> Option<Date> {
+    let date: Date = text.parse().ok()?;
+    (date.to_string() == text && date <= today).then_some(date)
+}
+
+/// 便携模式的数据目录是程序所在目录下的 `data`（architecture.md §5）。
+fn is_portable(data_dir: &Path, exe: &Path) -> bool {
+    exe.parent().is_some_and(|dir| data_dir == dir.join("data"))
+}
+
+fn open_folder(path: &Path) -> io::Result<Child> {
+    let program = if cfg!(target_os = "windows") {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    Command::new(program).arg(path).spawn()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use jiff::civil::date;
+
+    use super::*;
+    use crate::settings::SettingsError;
+
+    const MANIFEST: &str = r#"
+[plugin]
+api_version = 1
+id = "example-relay"
+name = "Example Relay"
+version = "1.0.0"
+kind = "service"
+
+[[input]]
+id = "base"
+label = "地址"
+type = "url"
+
+[quota]
+hosts = ["api.example.com"]
+account = "manual"
+
+[[quota.request]]
+id = "usage"
+method = "GET"
+url = "{{input.base}}/usage"
+
+[[quota.report.window]]
+id = "primary"
+label = "示例窗口"
+used_percent = { response = "usage", path = "/used" }
+"#;
+
+    fn account(enabled: bool, base: &str) -> Account {
+        Account {
+            id: 1,
+            plugin_id: "example-relay".into(),
+            auto: false,
+            label: "示例账户".into(),
+            inputs: BTreeMap::from([("base".into(), base.into())]),
+            secret_refs: BTreeMap::new(),
+            refresh_secs: None,
+            enabled,
+            sort: 0,
+        }
+    }
+
+    #[test]
+    fn outbound_hosts_cover_enabled_accounts_only() {
+        let host = HostInfo {
+            api_version: PLUGIN_API_VERSION,
+            version: env!("CARGO_PKG_VERSION").parse().unwrap(),
+            other_ids: Vec::new(),
+        };
+        let builtin = [BuiltinPlugin {
+            directory: "example-relay",
+            manifest: MANIFEST,
+        }];
+        let plugins = load_plugins(&builtin, Path::new("no-user-plugins"), &host, &[]).unwrap();
+        assert_eq!(plugins[0].status, PluginStatus::Enabled);
+
+        let accounts = [
+            account(true, "https://Relay.example.com:8443/v1"),
+            account(true, "http://lan.example.com"),
+            account(false, "https://off.example.com"),
+        ];
+        assert_eq!(
+            outbound_hosts(&accounts, &plugins),
+            [
+                "api.example.com",
+                "lan.example.com",
+                "relay.example.com:8443"
+            ]
+        );
+        assert!(outbound_hosts(&accounts[2..], &plugins).is_empty());
+    }
+
+    #[test]
+    fn purge_date_must_be_canonical_and_not_in_the_future() {
+        let today = date(2026, 12, 7);
+        assert_eq!(purge_date("2026-06-01", today), Some(date(2026, 6, 1)));
+        assert_eq!(purge_date("2026-12-07", today), Some(today));
+        for text in [
+            "",
+            "2026-12-08",
+            "2026-6-1",
+            "20260601",
+            "2026-02-30",
+            "2026-06-01T00:00",
+        ] {
+            assert_eq!(purge_date(text, today), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn portable_data_dir_sits_beside_the_executable() {
+        let exe = Path::new("apps/pikatok/pikatok.exe");
+        assert!(is_portable(Path::new("apps/pikatok/data"), exe));
+        assert!(!is_portable(Path::new("profile/pikatok"), exe));
+    }
+
+    #[test]
+    fn only_settings_writes_are_reported_as_save_results() {
+        let failed = SettingsError::Io(io::Error::other("只读"));
+        assert!(matches!(
+            save_reply(SettingsResult::Saved(Ok(()))),
+            Some(Reply::SettingsSaved(false))
+        ));
+        assert!(matches!(
+            save_reply(SettingsResult::Saved(Err(failed))),
+            Some(Reply::SettingsSaved(true))
+        ));
+        let loaded = SettingsResult::Loaded(Ok((Settings::default(), None)));
+        assert!(save_reply(loaded).is_none());
+    }
+}

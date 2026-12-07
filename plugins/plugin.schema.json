@@ -1,0 +1,1463 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Pikatok plugin manifest",
+  "type": "object",
+  "properties": {
+    "credential": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Credential"
+      }
+    },
+    "input": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Input"
+      }
+    },
+    "plugin": {
+      "$ref": "#/$defs/PluginInfo"
+    },
+    "quota": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Quota"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "root": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Root"
+      }
+    },
+    "stream": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Stream"
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "plugin"
+  ],
+  "$defs": {
+    "AccountMode": {
+      "type": "string",
+      "enum": [
+        "auto",
+        "manual"
+      ]
+    },
+    "Balance": {
+      "type": "object",
+      "properties": {
+        "amount": {
+          "$ref": "#/$defs/Expr"
+        },
+        "currency": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StringExpr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "each": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Each"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/StringExpr"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StringExpr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "optional": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "total": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StringExpr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "amount"
+      ]
+    },
+    "Compression": {
+      "type": "string",
+      "enum": [
+        "zstd"
+      ]
+    },
+    "Condition": {
+      "type": "object",
+      "properties": {
+        "any": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Condition"
+          }
+        },
+        "ctx": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "eq": true,
+        "exists": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "ge": true,
+        "gt": true,
+        "in": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": true
+        },
+        "le": true,
+        "lt": true,
+        "matches": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ne": true,
+        "not": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Condition"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ConditionalTemplate": {
+      "type": "object",
+      "properties": {
+        "if_input": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "value",
+        "if_input"
+      ]
+    },
+    "Conversion": {
+      "type": "string",
+      "enum": [
+        "int",
+        "decimal",
+        "string"
+      ]
+    },
+    "Credential": {
+      "type": "object",
+      "properties": {
+        "expires_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fields": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "format": {
+          "$ref": "#/$defs/CredentialFormat"
+        },
+        "from": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CredentialSource"
+          }
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "from",
+        "format",
+        "fields"
+      ]
+    },
+    "CredentialFormat": {
+      "type": "string",
+      "enum": [
+        "json",
+        "text"
+      ]
+    },
+    "CredentialSource": {
+      "type": "object",
+      "properties": {
+        "keychain_account": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "keychain_service": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "os": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OperatingSystem"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "root_file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "DuplicatePolicySchema": {
+      "type": "string",
+      "enum": [
+        "ignore",
+        "replace",
+        "max"
+      ]
+    },
+    "Each": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "response": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "where": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Condition"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ]
+    },
+    "Emit": {
+      "type": "object",
+      "properties": {
+        "cache_read": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cache_write_1h": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cache_write_5m": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cwd": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dedup": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Expr"
+          }
+        },
+        "input": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "output": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reasoning": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reported_cost": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reported_currency": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "service_tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "subagent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timestamp": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Expr": {
+      "type": "object",
+      "properties": {
+        "as": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Conversion"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "concat": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Expr"
+          }
+        },
+        "const": true,
+        "ctx": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "default": true,
+        "delta": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "div": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Expr"
+          }
+        },
+        "file": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FilePart"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "find": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "first": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Expr"
+          }
+        },
+        "group": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "input": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "item": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "map": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "max": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Expr"
+          }
+        },
+        "mul": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Expr"
+          }
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pattern": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "raw_hash": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "regex": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "response": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sub": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Expr"
+          }
+        },
+        "sum": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Expr"
+          }
+        },
+        "table": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
+        "time": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimeFormat"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "value": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "where": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Condition"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "FilePart": {
+      "type": "string",
+      "enum": [
+        "path",
+        "rel",
+        "name",
+        "stem",
+        "parent"
+      ]
+    },
+    "GranularitySchema": {
+      "type": "string",
+      "enum": [
+        "request",
+        "aggregate"
+      ]
+    },
+    "HttpMethod": {
+      "type": "string",
+      "enum": [
+        "GET",
+        "POST"
+      ]
+    },
+    "Input": {
+      "type": "object",
+      "properties": {
+        "choices": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "default": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InputDefault"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        },
+        "required": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "type": {
+          "$ref": "#/$defs/InputType"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "type"
+      ]
+    },
+    "InputDefault": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer",
+          "format": "int64"
+        }
+      ]
+    },
+    "InputType": {
+      "type": "string",
+      "enum": [
+        "text",
+        "url",
+        "secret",
+        "number",
+        "choice"
+      ]
+    },
+    "OperatingSystem": {
+      "type": "string",
+      "enum": [
+        "windows",
+        "macos",
+        "linux"
+      ]
+    },
+    "PluginInfo": {
+      "type": "object",
+      "properties": {
+        "api_version": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "badge": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "homepage": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/PluginKind"
+        },
+        "min_app": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "notes": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "api_version",
+        "id",
+        "name",
+        "version",
+        "kind"
+      ]
+    },
+    "PluginKind": {
+      "type": "string",
+      "enum": [
+        "agent",
+        "service"
+      ]
+    },
+    "Quota": {
+      "type": "object",
+      "properties": {
+        "account": {
+          "$ref": "#/$defs/AccountMode"
+        },
+        "error": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/QuotaError"
+          }
+        },
+        "hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "refresh_secs": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "report": {
+          "$ref": "#/$defs/QuotaMapping"
+        },
+        "request": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QuotaRequest"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "hosts",
+        "account",
+        "request",
+        "report"
+      ]
+    },
+    "QuotaError": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/QuotaErrorKindSchema"
+        },
+        "message": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "request": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0
+          }
+        },
+        "when": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Condition"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ]
+    },
+    "QuotaErrorKindSchema": {
+      "type": "string",
+      "enum": [
+        "credential_missing",
+        "credential_expired",
+        "credential_rejected",
+        "rate_limited",
+        "host_not_allowed",
+        "network",
+        "http_status",
+        "rejected",
+        "bad_input",
+        "bad_response"
+      ]
+    },
+    "QuotaMapping": {
+      "type": "object",
+      "properties": {
+        "balance": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Balance"
+          }
+        },
+        "plan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "window": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Window"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "QuotaRequest": {
+      "type": "object",
+      "properties": {
+        "body": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
+        "headers": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/Template"
+          }
+        },
+        "id": {
+          "type": "string"
+        },
+        "method": {
+          "$ref": "#/$defs/HttpMethod"
+        },
+        "query": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/Template"
+          }
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "method",
+        "url"
+      ]
+    },
+    "Root": {
+      "type": "object",
+      "properties": {
+        "env": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exclusive": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "file": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "json_file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "linux": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "macos": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pointer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "windows": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Rule": {
+      "type": "object",
+      "properties": {
+        "each": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Each"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "emit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Emit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "on_duplicate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DuplicatePolicySchema"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "quota": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Window"
+          }
+        },
+        "quota_time": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "set": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/Expr"
+          }
+        },
+        "when": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Condition"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Stream": {
+      "type": "object",
+      "properties": {
+        "compression": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Compression"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "document_context": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "$ref": "#/$defs/Expr"
+          }
+        },
+        "exclude": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "format": {
+          "$ref": "#/$defs/StreamFormat"
+        },
+        "globs": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "granularity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GranularitySchema"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "id": {
+          "type": "string"
+        },
+        "json_columns": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "query": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "records": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "roots": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "rule": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Rule"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "globs",
+        "format",
+        "rule"
+      ]
+    },
+    "StreamFormat": {
+      "type": "string",
+      "enum": [
+        "jsonl",
+        "json",
+        "sqlite"
+      ]
+    },
+    "StringExpr": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/Expr"
+        }
+      ]
+    },
+    "Template": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/ConditionalTemplate"
+        }
+      ]
+    },
+    "TimeFormat": {
+      "type": "string",
+      "enum": [
+        "rfc3339",
+        "unix_s",
+        "unix_ms"
+      ]
+    },
+    "Window": {
+      "type": "object",
+      "properties": {
+        "currency": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StringExpr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "each": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Each"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/StringExpr"
+        },
+        "label": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StringExpr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "optional": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "resets_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unit": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StringExpr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "used": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "used_percent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "window_minutes": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ]
+    }
+  }
+}

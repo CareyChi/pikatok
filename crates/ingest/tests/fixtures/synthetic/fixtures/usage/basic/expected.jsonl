@@ -1,0 +1,4 @@
+{"timestamp":"2026-01-01T00:00:00Z","model":"paper-kite","dedup":["req-001"],"input":1000,"output":300,"cwd":"/synthetic/project-01","on_duplicate":"ignore"}
+{"timestamp":"2026-01-01T00:01:00Z","model":"paper-kite","dedup":["req-002"],"input":2000,"output":200,"cwd":"/synthetic/project-01","on_duplicate":"ignore"}
+{"timestamp":"2026-01-01T00:02:00Z","model":"paper-moon","dedup":["req-003"],"input":10,"output":40,"cwd":"/synthetic/project-02","on_duplicate":"ignore"}
+{"timestamp":"2026-01-01T00:01:00Z","model":"paper-kite","dedup":["req-002"],"input":2000,"output":460,"cwd":"/synthetic/project-01","on_duplicate":"ignore"}

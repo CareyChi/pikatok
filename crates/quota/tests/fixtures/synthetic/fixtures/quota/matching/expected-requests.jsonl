@@ -1,0 +1,1 @@
+{"method":"POST","url":"https://example.com/quota?session=<cred:session.token>","headers":{"Authorization":"Bearer <secret:key>","Content-Type":"application/json"},"body":{"session":["<cred:session.token>"]}}

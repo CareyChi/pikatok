@@ -1,0 +1,1 @@
+{"method":"GET","url":"https://example.com/api/user/self","headers":{"Authorization":"Bearer <secret:access_token>"}}

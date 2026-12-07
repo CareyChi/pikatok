@@ -1,0 +1,545 @@
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ingest::{ScanReport, UsageEngine, UsageSink};
+use jiff::Timestamp;
+use model::{DuplicatePolicy, FileState, QuotaWindow, UsageRecord};
+use plugin::{
+    BuiltinPlugin, Environment, HostInfo, LoadedPlugin, OperatingSystem, PluginStatus, load_plugins,
+};
+use rusqlite::Connection;
+
+struct TestDir(PathBuf);
+impl TestDir {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "pikatok-engine-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+const JSONL: &str = r#"
+[[stream]]
+id = "requests"
+globs = ["*.jsonl", "*.jsonl.zst"]
+format = "jsonl"
+
+[[stream.rule]]
+when = [{ path = "/kind", eq = "sample" }]
+[stream.rule.emit]
+timestamp = { path = "/t", time = "unix_s" }
+model = { const = "fictional-orbit" }
+dedup = [{ path = "/id" }]
+input = { path = "/in" }
+output = { delta = { path = "/total" } }
+"#;
+
+const SQLITE: &str = r#"
+[[stream]]
+id = "db"
+globs = ["*.db"]
+format = "sqlite"
+query = "SELECT id, total FROM events WHERE id >= :cursor ORDER BY id"
+cursor = "id"
+
+[[stream.rule]]
+[stream.rule.emit]
+timestamp = { const = 1700000000, time = "unix_s" }
+model = { const = "fictional-orbit" }
+dedup = [{ path = "/id" }]
+input = { path = "/total" }
+output = { const = 1 }
+"#;
+
+const JSON_DOC: &str = r#"
+[[stream]]
+id = "docs"
+globs = ["*.json"]
+format = "json"
+records = "/items"
+
+[[stream.rule]]
+[stream.rule.emit]
+timestamp = { const = 1700000000, time = "unix_s" }
+model = { const = "fictional-orbit" }
+dedup = [{ path = "/id" }]
+input = { path = "/in" }
+output = { const = 1 }
+"#;
+
+fn plugins(streams: &str) -> Vec<LoadedPlugin> {
+    let manifest = format!(
+        "[plugin]\napi_version = 1\nid = \"fictional\"\nname = \"Fictional\"\nversion = \"1.0.0\"\n\
+         kind = \"agent\"\nhomepage = \"https://example.com\"\n\n[[root]]\nenv = \"FICTIONAL_LOG_DIR\"\n{streams}"
+    );
+    let plugins = load_plugins(
+        &[BuiltinPlugin {
+            directory: "fictional",
+            manifest: &manifest,
+        }],
+        Path::new("unused-user-plugins"),
+        &HostInfo {
+            api_version: 1,
+            version: "1.0.0".parse().unwrap(),
+            other_ids: Vec::new(),
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        plugins[0].status,
+        PluginStatus::Enabled,
+        "{:?}",
+        plugins[0].errors
+    );
+    plugins
+}
+
+fn env(dir: &TestDir) -> Environment {
+    Environment {
+        home: dir.0.clone(),
+        config: None,
+        data: None,
+        local_data: None,
+        cache: None,
+        variables: BTreeMap::from([("FICTIONAL_LOG_DIR".into(), dir.0.to_str().unwrap().into())]),
+        platform: OperatingSystem::Linux,
+    }
+}
+
+fn file_key(path: &Path) -> io::Result<String> {
+    fs::metadata(path)?;
+    Ok(path.display().to_string())
+}
+
+fn engine(dir: &TestDir, streams: &str, states: Vec<FileState>) -> UsageEngine {
+    UsageEngine::new(
+        &plugins(streams),
+        &env(dir),
+        &Default::default(),
+        states,
+        file_key,
+    )
+    .unwrap()
+}
+
+#[derive(Debug)]
+enum Event {
+    Batch(Vec<(UsageRecord, DuplicatePolicy)>, Box<FileState>),
+    Reset(PathBuf),
+    Done(String, String, String),
+}
+
+#[derive(Default)]
+struct Recorder(Vec<Event>);
+
+impl Recorder {
+    fn batches(&self) -> Vec<(&[(UsageRecord, DuplicatePolicy)], &FileState)> {
+        self.0
+            .iter()
+            .filter_map(|event| match event {
+                Event::Batch(records, state) => Some((records.as_slice(), &**state)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn states(&self) -> Vec<FileState> {
+        self.batches().iter().map(|(_, s)| (*s).clone()).collect()
+    }
+}
+
+impl UsageSink for Recorder {
+    fn batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState) {
+        self.0.push(Event::Batch(records, Box::new(file)));
+    }
+    fn reset_file(&mut self, _plugin_id: &str, _stream_id: &str, path: &Path) {
+        self.0.push(Event::Reset(path.to_path_buf()));
+    }
+    fn reread_done(&mut self, plugin_id: &str, usage_digest: &str, dedup_digest: &str) {
+        self.0.push(Event::Done(
+            plugin_id.to_owned(),
+            usage_digest.to_owned(),
+            dedup_digest.to_owned(),
+        ));
+    }
+    fn passive_quota(&mut self, _: &str, _: Vec<QuotaWindow>, _: Timestamp) {}
+}
+
+/// 第 `row` 行，累计值为 `total`。
+fn line(row: u64, total: u64) -> String {
+    format!(
+        "{{\"kind\":\"sample\",\"id\":\"r{row}\",\"t\":1700000000,\"in\":5,\"total\":{total}}}\n"
+    )
+}
+
+fn append(path: &Path, text: &str) {
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+}
+
+fn ids(records: &[(UsageRecord, DuplicatePolicy)]) -> Vec<String> {
+    records
+        .iter()
+        .map(|(record, _)| record.dedup_parts[0].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn outputs(records: &[(UsageRecord, DuplicatePolicy)]) -> Vec<u64> {
+    records.iter().map(|(r, _)| r.tokens.output).collect()
+}
+
+#[test]
+fn resumes_from_stored_offset_and_restores_context_after_restart() {
+    let dir = TestDir::new();
+    let log = dir.path("a.jsonl");
+    append(&log, &(line(0, 10) + &line(1, 25)));
+    let mut first = Recorder::default();
+    let mut engine_one = engine(&dir, JSONL, vec![]);
+    let report = engine_one.scan_all(&mut first).unwrap();
+    assert_eq!((report.files_read, report.failures.len()), (1, 0));
+    assert_eq!(outputs(first.batches()[0].0), [10, 15]);
+
+    // 大小与修改时间未变：再次扫描不产生批。
+    engine_one.scan_all(&mut first).unwrap();
+    assert_eq!(first.batches().len(), 1);
+
+    // 重启后只读追加的行，累计值的基准取自保存的上下文。
+    append(&log, &(line(2, 40) + &line(3, 70)));
+    let mut second = Recorder::default();
+    let mut engine_two = engine(&dir, JSONL, first.states());
+    engine_two.scan_all(&mut second).unwrap();
+    let batches = second.batches();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(ids(batches[0].0), ["r2", "r3"]);
+    assert_eq!(outputs(batches[0].0), [15, 30]);
+    assert_eq!(batches[0].1.offset, fs::metadata(&log).unwrap().len());
+}
+
+#[test]
+fn undeclared_compression_is_decided_by_extension() {
+    let dir = TestDir::new();
+    append(&dir.path("a.jsonl"), &(line(0, 10) + &line(1, 25)));
+    let packed = line(2, 40) + &line(3, 70);
+    fs::write(
+        dir.path("b.jsonl.zst"),
+        zstd::stream::encode_all(packed.as_bytes(), 0).unwrap(),
+    )
+    .unwrap();
+
+    let mut sink = Recorder::default();
+    let report = engine(&dir, JSONL, vec![]).scan_all(&mut sink).unwrap();
+    assert_eq!((report.files_read, report.failures.len()), (2, 0));
+    let mut read: Vec<String> = sink
+        .batches()
+        .iter()
+        .flat_map(|(records, _)| ids(records))
+        .collect();
+    read.sort();
+    assert_eq!(read, ["r0", "r1", "r2", "r3"]);
+}
+
+#[test]
+fn truncated_file_is_read_again_from_the_start_with_a_fresh_context() {
+    let dir = TestDir::new();
+    let log = dir.path("a.jsonl");
+    append(&log, &(line(0, 100) + &line(1, 200)));
+    let mut sink = Recorder::default();
+    let mut engine = engine(&dir, JSONL, vec![]);
+    engine.scan_all(&mut sink).unwrap();
+
+    fs::write(&log, line(7, 30)).unwrap();
+    let mut after = Recorder::default();
+    engine
+        .on_fs_events(std::slice::from_ref(&log), &mut after)
+        .unwrap();
+    let batches = after.batches();
+    assert_eq!(ids(batches[0].0), ["r7"]);
+    // 基准清空：输出等于新文件的累计值，不与旧文件的 200 相减。
+    assert_eq!(outputs(batches[0].0), [30]);
+}
+
+#[test]
+fn batches_follow_the_limit_and_unfinished_states_force_a_resume() {
+    let dir = TestDir::new();
+    let log = dir.path("a.jsonl");
+    let text: String = (0..2500).map(|row| line(row, row + 1)).collect();
+    append(&log, &text);
+
+    let mut sink = Recorder::default();
+    engine(&dir, JSONL, vec![]).scan_all(&mut sink).unwrap();
+    let batches = sink.batches();
+    assert_eq!(
+        batches.iter().map(|(r, _)| r.len()).collect::<Vec<_>>(),
+        [1000, 1000, 500]
+    );
+    let first_end: usize = (0..1000).map(|row| line(row, row + 1).len()).sum();
+    assert_eq!(batches[0].1.offset, first_end as u64);
+    assert_eq!(batches[0].1.mtime, Timestamp::UNIX_EPOCH);
+    assert_ne!(batches[2].1.mtime, Timestamp::UNIX_EPOCH);
+    assert_eq!(batches[2].1.offset, text.len() as u64);
+
+    // 只保存了第一个检查点就中断：下次扫描必须续读剩余部分。
+    let mut resumed = Recorder::default();
+    let mut engine_two = engine(&dir, JSONL, vec![sink.states().remove(0)]);
+    engine_two.scan_all(&mut resumed).unwrap();
+    let rest: usize = resumed.batches().iter().map(|(r, _)| r.len()).sum();
+    assert_eq!(rest, 1500);
+    assert_eq!(ids(resumed.batches()[0].0)[0], "r1000");
+
+    let mut bulk = Recorder::default();
+    let mut engine_three = engine(&dir, JSONL, vec![]);
+    engine_three.set_bulk_import(true);
+    engine_three.scan_all(&mut bulk).unwrap();
+    assert_eq!(bulk.batches().len(), 1);
+    assert_eq!(bulk.batches()[0].0.len(), 2500);
+}
+
+#[test]
+fn first_import_is_pending_only_for_plugins_without_any_state() {
+    let dir = TestDir::new();
+    assert!(!engine(&dir, JSONL, vec![]).first_import_pending().unwrap());
+    append(&dir.path("a.jsonl"), &line(0, 1));
+    let mut sink = Recorder::default();
+    let mut fresh = engine(&dir, JSONL, vec![]);
+    assert!(fresh.first_import_pending().unwrap());
+    fresh.scan_all(&mut sink).unwrap();
+    assert!(
+        !engine(&dir, JSONL, sink.states())
+            .first_import_pending()
+            .unwrap()
+    );
+}
+
+/// 读取 `log` 后得到的真实状态，再附加两个只存在于库中的状态：已消失的文件，以及清单已不再声明的数据流的文件。
+fn stored_states(dir: &TestDir) -> Vec<FileState> {
+    let mut sink = Recorder::default();
+    engine(dir, JSONL, vec![]).scan_all(&mut sink).unwrap();
+    let mut states = sink.states();
+    let template = states[0].clone();
+    states.push(FileState {
+        path: dir.path("gone.jsonl"),
+        file_key: dir.path("gone.jsonl").display().to_string(),
+        ..template.clone()
+    });
+    states.push(FileState {
+        stream_id: "retired".into(),
+        path: dir.path("b.log"),
+        file_key: dir.path("b.log").display().to_string(),
+        ..template
+    });
+    states
+}
+
+#[test]
+fn reread_clears_everything_first_then_reads_from_the_start() {
+    let dir = TestDir::new();
+    let log = dir.path("a.jsonl");
+    append(&log, &(line(0, 10) + &line(1, 25) + &line(2, 40)));
+    fs::write(dir.path("b.log"), "x").unwrap();
+    let states = stored_states(&dir);
+    // 存下的状态与文件完全一致，普通扫描不会读取任何内容。
+    assert_eq!(
+        engine(&dir, JSONL, states.clone())
+            .scan_all(&mut Recorder::default())
+            .unwrap()
+            .files_read,
+        0
+    );
+    let digests = plugins(JSONL)[0].digests.clone().unwrap();
+
+    let mut sink = Recorder::default();
+    let mut reread = ScanReport::default();
+    engine(&dir, JSONL, states.clone())
+        .reread_plugin("fictional", false, &mut sink, &mut reread)
+        .unwrap();
+    // b.log 不匹配任何数据流，只有 a.jsonl 被读取。
+    assert_eq!(reread.files_read, 1);
+    let kinds: Vec<_> = sink
+        .0
+        .iter()
+        .map(|event| match event {
+            Event::Reset(path) => {
+                format!("reset {}", path.file_name().unwrap().to_str().unwrap())
+            }
+            Event::Batch(records, _) => format!("batch {}", records.len()),
+            Event::Done(..) => "done".into(),
+        })
+        .collect();
+    // 仍存在的文件（含已不属于任何数据流的）清除，已消失的保留；全部清除后才读取。
+    assert_eq!(kinds, ["reset a.jsonl", "reset b.log", "batch 3", "done"]);
+    let batch = sink.batches()[0];
+    assert_eq!(outputs(batch.0), [10, 15, 15]);
+    assert_eq!(batch.1.offset, fs::metadata(&log).unwrap().len());
+    assert!(matches!(
+        sink.0.last().unwrap(),
+        Event::Done(id, usage, dedup)
+            if id == "fictional" && *usage == digests.usage && *dedup == digests.dedup
+    ));
+
+    let mut dropped = Recorder::default();
+    engine(&dir, JSONL, states)
+        .reread_plugin("fictional", true, &mut dropped, &mut ScanReport::default())
+        .unwrap();
+    let resets = dropped
+        .0
+        .iter()
+        .filter(|event| matches!(event, Event::Reset(..)))
+        .count();
+    assert_eq!(resets, 3);
+
+    let missing = engine(&dir, JSONL, vec![]).reread_plugin(
+        "absent",
+        false,
+        &mut Recorder::default(),
+        &mut ScanReport::default(),
+    );
+    assert!(missing.is_err());
+}
+
+/// 与 `file_key` 相同，但 `denied.jsonl` 取不到文件标识，模拟读取失败。
+fn denied_key(path: &Path) -> io::Result<String> {
+    if path.ends_with("denied.jsonl") {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "拒绝访问"));
+    }
+    file_key(path)
+}
+
+#[test]
+fn reread_keeps_the_count_of_files_read_before_a_failure() {
+    let dir = TestDir::new();
+    append(&dir.path("a.jsonl"), &line(0, 10));
+    append(&dir.path("denied.jsonl"), &line(1, 20));
+    let mut engine = UsageEngine::new(
+        &plugins(JSONL),
+        &env(&dir),
+        &Default::default(),
+        vec![],
+        denied_key,
+    )
+    .unwrap();
+    let mut reread = ScanReport::default();
+    let result = engine.reread_plugin("fictional", false, &mut Recorder::default(), &mut reread);
+    assert!(result.is_err());
+    assert_eq!(reread.files_read, 1);
+}
+
+#[test]
+fn events_read_each_matching_file_once_and_ignore_other_paths() {
+    let dir = TestDir::new();
+    let log = dir.path("a.jsonl");
+    append(&log, &line(0, 5));
+    let mut sink = Recorder::default();
+    let mut engine = engine(&dir, JSONL, vec![]);
+    engine
+        .on_fs_events(
+            &[
+                log.clone(),
+                log.clone(),
+                dir.path("other.txt"),
+                dir.path("deleted.jsonl"),
+            ],
+            &mut sink,
+        )
+        .unwrap();
+    assert_eq!(sink.batches().len(), 1);
+    assert_eq!(ids(sink.batches()[0].0), ["r0"]);
+}
+
+#[test]
+fn sqlite_cursor_advances_and_failing_query_is_marked_inapplicable() {
+    let dir = TestDir::new();
+    let db = dir.path("events.db");
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE events (id INTEGER PRIMARY KEY, total INTEGER);
+             INSERT INTO events VALUES (1, 10), (2, 20);",
+        )
+        .unwrap();
+    }
+    let mut sink = Recorder::default();
+    let mut usage = engine(&dir, SQLITE, vec![]);
+    usage.scan_all(&mut sink).unwrap();
+    assert_eq!(sink.batches()[0].1.cursor, Some(2.into()));
+
+    Connection::open(&db)
+        .unwrap()
+        .execute("INSERT INTO events VALUES (3, 30)", [])
+        .unwrap();
+    let mut after = Recorder::default();
+    usage
+        .on_fs_events(std::slice::from_ref(&db), &mut after)
+        .unwrap();
+    // 游标按 >= 绑定，边界行再次出现，由写入端按去重键丢弃。
+    assert_eq!(after.batches()[0].0.len(), 2);
+    assert_eq!(after.batches()[0].1.cursor, Some(3.into()));
+
+    // 游标停在最后一行：该边界行仍会读到。
+    let mut idle = Recorder::default();
+    usage
+        .on_fs_events(std::slice::from_ref(&db), &mut idle)
+        .unwrap();
+    assert_eq!(idle.batches()[0].0.len(), 1);
+
+    let broken = TestDir::new();
+    Connection::open(broken.path("events.db"))
+        .unwrap()
+        .execute_batch("CREATE TABLE other (id INTEGER)")
+        .unwrap();
+    let mut failed = Recorder::default();
+    engine(&broken, SQLITE, vec![])
+        .scan_all(&mut failed)
+        .unwrap();
+    let state = failed.batches()[0].1;
+    assert!(state.inapplicable && state.last_error.is_some());
+    assert!(failed.batches()[0].0.is_empty());
+}
+
+#[test]
+fn unparsable_document_is_recorded_in_the_file_state() {
+    let dir = TestDir::new();
+    fs::write(
+        dir.path("a.json"),
+        r#"{"items":[{"id":"d1","in":3},{"id":"d2","in":4}]}"#,
+    )
+    .unwrap();
+    fs::write(dir.path("bad.json"), "{ not json").unwrap();
+    let mut sink = Recorder::default();
+    let report = engine(&dir, JSON_DOC, vec![]).scan_all(&mut sink).unwrap();
+    assert!(report.failures.is_empty());
+    let batches = sink.batches();
+    assert_eq!(batches.len(), 2);
+    let good = batches.iter().find(|(r, _)| !r.is_empty()).unwrap();
+    assert_eq!(ids(good.0), ["d1", "d2"]);
+    assert_eq!(good.1.offset, 0);
+    let bad = batches.iter().find(|(r, _)| r.is_empty()).unwrap();
+    assert_eq!(bad.1.bad_records, 1);
+    assert!(bad.1.last_error.is_some());
+}

@@ -1,0 +1,1 @@
+{"method":"GET","url":"https://api.z.ai/api/monitor/usage/quota/limit?type=2","headers":{"Authorization":"<secret:api_key>","bigmodel-organization":"sample-org","bigmodel-project":"sample-project"}}

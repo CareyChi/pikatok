@@ -1,0 +1,2 @@
+{"sessionId":"00000000-0000-4000-8000-0000000000e6","projectHash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","startTime":"2026-01-04T00:00:00.000Z","lastUpdated":"2026-01-04T00:00:00.000Z","kind":"subagent","directories":["/synthetic/project"]}
+{"id":"m-001","timestamp":"2026-01-04T00:00:01.000Z","type":"gemini","content":"placeholder reply","tokens":{"input":900,"output":90,"cached":0,"thoughts":0,"tool":0,"total":990},"model":"gemini-3.6-flash"}

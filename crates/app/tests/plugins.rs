@@ -1,0 +1,825 @@
+//! U08 插件分段与授权对话框的模块级测试与离屏渲染截图（dev-ui.md U08；ui.md §4.6、§4.7、§6）。
+//!
+//! 截图写到 `PIKATOK_SHOTS` 指定的目录，未指定时写到系统临时目录。
+
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    fs, io,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use app::{
+    bridge::main_window::{
+        plugins::{PluginSettings, PluginsChanged, PluginsConfig},
+        ui::{
+            MainWindow, PluginAccess, PluginGroup, PluginOrigin, PluginRow, PluginsData, Theme,
+            ThemeMode,
+        },
+        views::ViewModule,
+    },
+    usage::read_plugin_rows,
+};
+use crossbeam_channel::Sender;
+use model::{ExtraRoot, PluginPatch, WriteRequest};
+use plugin::{Environment, OperatingSystem};
+use serde_json::{Value, json};
+use slint::{
+    ComponentHandle, EventLoopError, LogicalPosition, LogicalSize, Model, SharedString,
+    platform::{
+        EventLoopProxy, Key, Platform, PlatformError, PointerEventButton, WindowAdapter,
+        WindowEvent,
+        software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
+    },
+};
+use store::{ChangeSignal, WriterHandle};
+
+const BUILTINS: &[(&str, &str)] = &[
+    (
+        "example-agent",
+        r#"
+[plugin]
+api_version = 1
+id = "example-agent"
+name = "Example Agent"
+version = "1.2.0"
+kind = "agent"
+
+[[root]]
+id = "logs"
+path = "{home}/.example-agent"
+
+[[root]]
+id = "extra"
+path = "{home}/.example-extra"
+
+[[stream]]
+id = "sessions"
+globs = ["sessions/**/*.jsonl"]
+exclude = ["sessions/tmp/**"]
+format = "jsonl"
+
+[[stream.rule]]
+emit.timestamp = { path = "/ts", time = "rfc3339" }
+emit.model = { path = "/model" }
+emit.dedup = [{ path = "/id" }]
+emit.input = { path = "/input" }
+emit.output = { path = "/output" }
+"#,
+    ),
+    (
+        "absent-agent",
+        r#"
+[plugin]
+api_version = 1
+id = "absent-agent"
+name = "Absent Agent"
+version = "0.3.0"
+kind = "agent"
+
+[[root]]
+path = "{home}/.absent-agent"
+
+[[stream]]
+id = "sessions"
+globs = ["*.jsonl"]
+format = "jsonl"
+
+[[stream.rule]]
+emit.timestamp = { path = "/ts", time = "rfc3339" }
+emit.model = { path = "/model" }
+emit.dedup = [{ path = "/id" }]
+emit.input = { path = "/input" }
+emit.output = { path = "/output" }
+"#,
+    ),
+];
+
+/// 用户插件：声明一个超长名称与超长路径。
+fn user_manifest(host: &str) -> String {
+    format!(
+        r#"
+[plugin]
+api_version = 1
+id = "sample-user"
+name = "Sample User Plugin With A Deliberately Very Long Display Name For Layout"
+version = "2.0.0-preview.20261207"
+kind = "agent"
+
+[[root]]
+env = "SAMPLE_USER_HOME"
+
+[[root]]
+path = "{{home}}/.sample-user/a-very-long-directory-name-without-any-break-points-0123456789abcdefghijklmnopqrstuvwxyz0123456789/logs"
+
+[[input]]
+id = "base_url"
+label = "接口地址"
+type = "url"
+default = "https://{host}/api"
+
+[[stream]]
+id = "sessions"
+globs = ["**/*.jsonl"]
+format = "jsonl"
+
+[[stream.rule]]
+emit.timestamp = {{ path = "/ts", time = "rfc3339" }}
+emit.model = {{ path = "/model" }}
+emit.dedup = [{{ path = "/id" }}]
+emit.input = {{ path = "/input" }}
+emit.output = {{ path = "/output" }}
+"#
+    )
+}
+
+/// 在 `user_manifest` 上增加一个根目录、一个文件匹配与访问主机。
+fn expanded_manifest(input_label: &str, quota_hosts: &str) -> String {
+    let manifest = user_manifest("other.example.com")
+        .replace("接口地址", input_label)
+        .replace(
+            r#"globs = ["**/*.jsonl"]"#,
+            r#"globs = ["**/*.jsonl", "archive/*.jsonl"]"#,
+        );
+    format!(
+        r#"{manifest}
+[[root]]
+path = "{{home}}/.sample-user-added"
+
+[quota]
+hosts = [{quota_hosts}]
+account = "manual"
+
+[[quota.request]]
+id = "balance"
+method = "GET"
+url = "https://quota.example.com/credits"
+
+[[quota.report.balance]]
+id = "main"
+amount = {{ response = "balance", path = "/amount" }}
+currency = "USD"
+"#
+    )
+}
+
+/// 标为新增的路径、主机与 `url` 输入缺省值。
+fn added(access: &PluginAccess) -> Vec<SharedString> {
+    let paths = access.paths.iter().filter(|path| path.added);
+    let hosts = access.hosts.iter().filter(|host| host.added);
+    let inputs = access.inputs.iter().filter(|input| input.added);
+    paths
+        .map(|path| path.value)
+        .chain(hosts.map(|host| host.value))
+        .chain(inputs.map(|input| input.default_value))
+        .collect()
+}
+
+type EventQueue = Arc<Mutex<VecDeque<Box<dyn FnOnce() + Send>>>>;
+
+struct OffscreenProxy(EventQueue);
+
+impl EventLoopProxy for OffscreenProxy {
+    fn quit_event_loop(&self) -> Result<(), EventLoopError> {
+        Ok(())
+    }
+
+    fn invoke_from_event_loop(
+        &self,
+        event: Box<dyn FnOnce() + Send>,
+    ) -> Result<(), EventLoopError> {
+        self.0.lock().unwrap().push_back(event);
+        Ok(())
+    }
+}
+
+struct OffscreenPlatform {
+    window: Rc<MinimalSoftwareWindow>,
+    events: EventQueue,
+}
+
+impl Platform for OffscreenPlatform {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(self.window.clone())
+    }
+
+    fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
+        Some(Box::new(OffscreenProxy(Arc::clone(&self.events))))
+    }
+}
+
+fn fake_pick() -> io::Result<Option<PathBuf>> {
+    Ok(Some(std::env::temp_dir()))
+}
+
+fn fake_open(_: &Path) -> io::Result<()> {
+    Err(io::Error::other("测试中不打开文件夹"))
+}
+
+struct Harness {
+    screen: Rc<MinimalSoftwareWindow>,
+    events: EventQueue,
+    window: MainWindow,
+    root: PathBuf,
+    shots: PathBuf,
+}
+
+impl Harness {
+    fn new() -> Self {
+        let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        screen.set_size(LogicalSize::new(960.0, 640.0));
+        let events = EventQueue::default();
+        slint::platform::set_platform(Box::new(OffscreenPlatform {
+            window: Rc::clone(&screen),
+            events: Arc::clone(&events),
+        }))
+        .unwrap();
+        let window = MainWindow::new().unwrap();
+        window.show().unwrap();
+        let root = std::env::temp_dir().join(format!("pikatok-u08-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let shots = std::env::var_os("PIKATOK_SHOTS").map_or_else(
+            || std::env::temp_dir().join("pikatok-u08-shots"),
+            PathBuf::from,
+        );
+        fs::create_dir_all(&shots).unwrap();
+        Self {
+            screen,
+            events,
+            window,
+            root,
+            shots,
+        }
+    }
+
+    fn data(&self) -> PluginsData<'_> {
+        self.window.global::<PluginsData>()
+    }
+
+    fn pump(&self) {
+        let pending: Vec<_> = self.events.lock().unwrap().drain(..).collect();
+        for event in pending {
+            event();
+        }
+        slint::platform::update_timers_and_animations();
+    }
+
+    fn pump_until(&self, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            self.pump();
+            if done() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "等待异步界面更新超时");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn row(&self, id: &str) -> Option<PluginRow> {
+        self.data().get_rows().iter().find(|row| row.id == id)
+    }
+
+    fn key(&self, key: impl Into<SharedString>) {
+        let text = key.into();
+        self.window
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        self.window
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+        self.pump();
+    }
+
+    fn click(&self, x: f32, y: f32) {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        let window = self.window.window();
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        window.dispatch_event(WindowEvent::PointerExited);
+        self.pump();
+    }
+
+    fn render(&self) -> Vec<u8> {
+        // 先渲染一帧使条件元素实例化并执行 `init` 与 `changed`。
+        let size = self.screen.size();
+        let (width, height) = (size.width as usize, size.height as usize);
+        let mut buffer = vec![PremultipliedRgbaColor::default(); width * height];
+        for _ in 0..3 {
+            self.pump();
+            self.screen.request_redraw();
+            self.screen.draw_if_needed(|renderer| {
+                renderer.render(&mut buffer, width);
+            });
+        }
+        buffer
+            .iter()
+            .flat_map(|pixel| [pixel.red, pixel.green, pixel.blue])
+            .collect()
+    }
+
+    /// 浅色与深色各存一张。
+    fn shot(&self, name: &str) {
+        for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+            self.window.global::<Theme>().set_mode(mode);
+            let rgb = self.render();
+            let size = self.screen.size();
+            fs::write(
+                self.shots.join(format!("{name}-{suffix}.png")),
+                encode_png(size.width, size.height, &rgb),
+            )
+            .unwrap();
+        }
+    }
+
+    fn resize(&self, width: f32, height: f32) {
+        self.screen.set_size(LogicalSize::new(width, height));
+        self.render();
+    }
+}
+
+fn module(
+    harness: &Harness,
+    data_dir: &Path,
+    db_path: &Path,
+    writer: Sender<WriteRequest>,
+    builtins: &'static [(&'static str, &'static str)],
+) -> Rc<RefCell<PluginSettings>> {
+    let home = harness.root.join("home");
+    PluginSettings::new(
+        &harness.window,
+        PluginsConfig {
+            data_dir: data_dir.to_owned(),
+            db_path: db_path.to_owned(),
+            writer,
+            builtins,
+            environment: Ok(Environment {
+                home,
+                config: None,
+                data: None,
+                local_data: None,
+                cache: None,
+                variables: Default::default(),
+                platform: OperatingSystem::Windows,
+            }),
+            pick_folder: fake_pick,
+            open_folder: fake_open,
+        },
+    )
+}
+
+fn writer(db_path: &Path) -> WriterHandle {
+    store::spawn_writer(
+        store::open(db_path).unwrap(),
+        pricing::make_pricer(Arc::new(pricing::builtin_price_table().unwrap())),
+        jiff::tz::TimeZone::UTC,
+    )
+    .unwrap()
+}
+
+/// 等写线程提交该插件的状态，并按页面可见时的行为交给模块。
+fn committed(
+    harness: &Harness,
+    writer: &WriterHandle,
+    module: &Rc<RefCell<PluginSettings>>,
+    id: &str,
+) {
+    // 写线程启动时还会发出价格相关的信号。
+    let signal = loop {
+        let signal = writer
+            .signals
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap();
+        if matches!(signal, ChangeSignal::PluginChanged { .. }) {
+            break signal;
+        }
+    };
+    assert!(matches!(&signal, ChangeSignal::PluginChanged { id: changed } if changed == id));
+    module.borrow_mut().data_changed(&signal);
+    harness.pump();
+}
+
+fn write_user_plugin(data_dir: &Path, id: &str, manifest: &str) {
+    let directory = data_dir.join("plugins").join(id);
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("plugin.toml"), manifest).unwrap();
+}
+
+#[test]
+fn plugin_section_and_consent_dialog() {
+    let harness = Harness::new();
+    let root = harness.root.clone();
+    fs::create_dir_all(root.join("home/.example-agent")).unwrap();
+
+    // 读取失败与空列表
+    let empty_dir = root.join("empty");
+    fs::create_dir_all(&empty_dir).unwrap();
+    let empty_writer = writer(&empty_dir.join("data.db"));
+    harness.window.set_settings_open(true);
+    {
+        let broken = module(
+            &harness,
+            &empty_dir,
+            &root.join("missing.db"),
+            empty_writer.sender.clone(),
+            &[],
+        );
+        harness.shot("loading");
+        broken.borrow_mut().activate();
+        assert!(harness.data().get_loading());
+        harness.pump_until(|| harness.data().get_read_failed());
+        assert!(!harness.data().get_loading());
+        harness.shot("read-failed");
+    }
+    harness.data().set_read_failed(false);
+    {
+        let empty = module(
+            &harness,
+            &empty_dir,
+            &empty_dir.join("data.db"),
+            empty_writer.sender.clone(),
+            &[],
+        );
+        empty.borrow_mut().activate();
+        harness.pump_until(|| !harness.data().get_loading());
+        assert_eq!(harness.data().get_rows().row_count(), 0);
+        harness.shot("empty");
+    }
+    empty_writer.join().unwrap();
+
+    let data_dir = root.join("data");
+    write_user_plugin(&data_dir, "sample-user", &user_manifest("api.example.com"));
+    write_user_plugin(
+        &data_dir,
+        "broken-syntax",
+        "[plugin]\napi_version = 1\nid = \n",
+    );
+    write_user_plugin(
+        &data_dir,
+        "broken-rules",
+        "[plugin]\napi_version = 99\nid = \"broken-rules\"\nname = \"Broken Rules\"\nversion = \"0.1.0\"\nkind = \"agent\"\n",
+    );
+    let db_path = data_dir.join("data.db");
+    let writer = writer(&db_path);
+    let changes = Rc::new(RefCell::new(Vec::new()));
+    let plugins = module(
+        &harness,
+        &data_dir,
+        &db_path,
+        writer.sender.clone(),
+        BUILTINS,
+    );
+    let recorded = Rc::clone(&changes);
+    plugins
+        .borrow_mut()
+        .on_changed(move |change| recorded.borrow_mut().push(change));
+    let saved = |id: &str| PluginsChanged::Saved { id: id.into() };
+
+    // 打开主窗口：逐个询问待授权的用户插件
+    harness.window.set_settings_open(false);
+    plugins.borrow_mut().window_shown();
+    std::thread::sleep(Duration::from_millis(500));
+    harness.pump_until(|| harness.data().get_consent_open());
+    let consent = harness.data().get_consent();
+    assert_eq!(consent.id, "sample-user");
+    assert!(consent.source_dir.ends_with("sample-user"));
+    assert_eq!(
+        consent.access.inputs.row_data(0).unwrap().default_value,
+        "https://api.example.com/api"
+    );
+    assert!(added(&consent.access).is_empty());
+    harness.render();
+    harness.shot("consent-first");
+    harness.resize(720.0, 360.0);
+    harness.shot("consent-small");
+    for _ in 0..8 {
+        harness.key(Key::DownArrow);
+    }
+    harness.shot("consent-scrolled");
+    harness.resize(960.0, 640.0);
+
+    // Esc 关闭对话框，不写入状态
+    harness.key(Key::Escape);
+    assert!(!harness.data().get_consent_open());
+    assert!(read_plugin_rows(&db_path).unwrap().is_empty());
+
+    // 焦点默认在“保持停用”，回车即保持停用
+    plugins.borrow_mut().window_shown();
+    harness.pump_until(|| harness.data().get_consent_open());
+    harness.render();
+    harness.key(Key::Return);
+    assert!(!harness.data().get_consent_open());
+    committed(&harness, &writer, &plugins, "sample-user");
+    let row = read_plugin_rows(&db_path).unwrap().remove(0);
+    assert!(!row.enabled && row.approved_digest.is_none());
+    assert_eq!(*changes.borrow(), [saved("sample-user")]);
+
+    // 已拒绝的插件不再自动询问
+    harness.window.set_settings_open(true);
+    plugins.borrow_mut().window_shown();
+    plugins.borrow_mut().activate();
+    harness.pump_until(|| harness.row("sample-user").is_some_and(|row| row.pending));
+    std::thread::sleep(Duration::from_millis(100));
+    harness.pump();
+    assert!(!harness.data().get_consent_open());
+
+    let group = |id: &str| harness.row(id).unwrap().group;
+    assert_eq!(group("example-agent"), PluginGroup::Found);
+    assert_eq!(group("absent-agent"), PluginGroup::Missing);
+    assert_eq!(group("sample-user"), PluginGroup::Disabled);
+    assert_eq!(group("broken-syntax"), PluginGroup::Failed);
+    assert_eq!(group("broken-rules"), PluginGroup::Failed);
+    assert_eq!(harness.row("broken-rules").unwrap().name, "Broken Rules");
+    assert_eq!(harness.row("broken-syntax").unwrap().name, "broken-syntax");
+    assert_eq!(
+        harness.row("sample-user").unwrap().origin,
+        PluginOrigin::User
+    );
+    harness.shot("list");
+
+    // 开关所在行换组后焦点跟随，随后全程用键盘操作
+    harness.click(913.0, 178.0);
+    committed(&harness, &writer, &plugins, "example-agent");
+    assert_eq!(group("example-agent"), PluginGroup::Disabled);
+    harness.render();
+    harness.key(" ");
+    committed(&harness, &writer, &plugins, "example-agent");
+    assert_eq!(group("example-agent"), PluginGroup::Found);
+    harness.render();
+    harness.key(Key::Backtab);
+    harness.key(" ");
+    assert_eq!(harness.data().get_expanded_id(), "example-agent");
+    harness.key(Key::Return);
+    assert_eq!(harness.data().get_expanded_id(), "");
+
+    // 加载失败：文件、行号与原因
+    harness.data().invoke_expand_toggled("broken-syntax".into());
+    let error = harness.data().get_errors().row_data(0).unwrap();
+    assert_eq!(error.line, 3);
+    assert!(harness.data().get_manifest_path().ends_with("plugin.toml"));
+    harness.shot("failed-expanded");
+
+    // 展开行：根目录、数据流与访问声明
+    harness.data().invoke_expand_toggled("example-agent".into());
+    harness.pump_until(|| !harness.data().get_stats_loading());
+    assert!(!harness.data().get_stats_failed());
+    assert_eq!(harness.data().get_streams().row_data(0).unwrap().files, "0");
+    assert_eq!(harness.data().get_roots().row_count(), 1);
+    harness.shot("expanded");
+
+    // 添加根目录：先选所属 id，Esc 可取消
+    harness.data().invoke_add_root_requested();
+    assert!(harness.data().get_choosing_root_id());
+    harness.render();
+    harness.shot("root-id");
+    harness.key(Key::Escape);
+    assert!(!harness.data().get_choosing_root_id());
+    assert!(harness.window.get_settings_open());
+
+    harness.data().invoke_add_root_requested();
+    harness.data().set_root_id_index(1);
+    harness.data().invoke_add_root_confirmed();
+    harness.pump_until(|| !harness.data().get_picking());
+    committed(&harness, &writer, &plugins, "example-agent");
+    let stored = || {
+        read_plugin_rows(&db_path)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == "example-agent")
+            .unwrap()
+    };
+    assert!(stored().enabled);
+    // 候选 id 按清单顺序列出：logs、extra
+    assert_eq!(
+        stored().extra_roots,
+        [ExtraRoot {
+            id: Some("extra".into()),
+            path: std::env::temp_dir(),
+        }]
+    );
+    let manual = harness.data().get_roots().row_data(0).unwrap();
+    assert!(manual.manual && !manual.missing);
+    harness.shot("root-added");
+    harness.data().invoke_remove_root_requested(0);
+    committed(&harness, &writer, &plugins, "example-agent");
+    assert!(stored().extra_roots.is_empty());
+
+    // 启停
+    harness
+        .data()
+        .invoke_enable_toggled("example-agent".into(), false);
+    committed(&harness, &writer, &plugins, "example-agent");
+    assert!(!stored().enabled);
+    assert_eq!(group("example-agent"), PluginGroup::Disabled);
+    harness
+        .data()
+        .invoke_enable_toggled("example-agent".into(), true);
+    committed(&harness, &writer, &plugins, "example-agent");
+    assert!(stored().enabled);
+    // 内置插件不保存批准内容
+    assert!(stored().approved_digest.is_none() && stored().approved_access.is_none());
+    harness.data().invoke_expand_toggled("example-agent".into());
+
+    // 打开插件文件夹失败
+    harness.data().invoke_open_folder_requested();
+    harness.pump_until(|| harness.data().get_open_failed());
+
+    // 未经授权的插件经开关弹出对话框，启用后写入批准摘要
+    harness
+        .data()
+        .invoke_enable_toggled("sample-user".into(), true);
+    assert!(harness.data().get_consent_open());
+    assert!(!harness.row("sample-user").unwrap().enabled);
+    harness.render();
+    harness.key(Key::Tab);
+    harness.key(Key::Return);
+    assert!(!harness.data().get_consent_open());
+    committed(&harness, &writer, &plugins, "sample-user");
+    let approved = || {
+        read_plugin_rows(&db_path)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == "sample-user")
+            .unwrap()
+    };
+    let first_digest = approved().approved_digest.unwrap();
+    assert!(approved().enabled);
+    let first_access = approved().approved_access.unwrap();
+    let saved_access: Value = serde_json::from_str(&first_access).unwrap();
+    assert_eq!(saved_access["paths"].as_array().unwrap().len(), 3);
+    assert_eq!(saved_access["hosts"], json!([]));
+    assert_eq!(
+        saved_access["inputs"],
+        json!([{ "id": "base_url", "default": "https://api.example.com/api" }])
+    );
+    harness.pump_until(|| {
+        harness
+            .row("sample-user")
+            .is_some_and(|row| row.group == PluginGroup::Missing)
+    });
+
+    // 声明变化须重新授权
+    write_user_plugin(
+        &data_dir,
+        "sample-user",
+        &expanded_manifest("接口地址", r#""quota.example.com""#),
+    );
+    changes.borrow_mut().clear();
+    harness.data().invoke_reload_requested();
+    assert_eq!(*changes.borrow(), [PluginsChanged::Reload]);
+    harness.pump_until(|| harness.row("sample-user").is_some_and(|row| row.pending));
+    assert!(!harness.row("sample-user").unwrap().enabled);
+    plugins.borrow_mut().window_shown();
+    harness.pump_until(|| harness.data().get_consent_open());
+    let new_items = [
+        "{home}/.sample-user-added",
+        "archive/*.jsonl",
+        "quota.example.com",
+        "https://other.example.com/api",
+    ];
+    assert_eq!(added(&harness.data().get_consent().access), new_items);
+    harness.resize(960.0, 900.0);
+    harness.shot("consent-changed");
+    harness.resize(960.0, 640.0);
+
+    // 保持停用不改已保存的声明，再次启用时仍标出
+    harness.data().invoke_consent_declined();
+    committed(&harness, &writer, &plugins, "sample-user");
+    assert_eq!(approved().approved_access.unwrap(), first_access);
+    harness.data().invoke_expand_toggled("sample-user".into());
+    assert_eq!(added(&harness.data().get_access()), new_items);
+    harness
+        .data()
+        .invoke_enable_toggled("sample-user".into(), true);
+    assert_eq!(added(&harness.data().get_consent().access), new_items);
+    harness.data().invoke_consent_accepted();
+    assert!(added(&harness.data().get_access()).is_empty());
+    committed(&harness, &writer, &plugins, "sample-user");
+    assert_ne!(approved().approved_digest.unwrap(), first_digest);
+    assert_ne!(approved().approved_access.unwrap(), first_access);
+    harness.data().invoke_expand_toggled("sample-user".into());
+
+    // 展开超长名称与路径的插件
+    harness.pump_until(|| harness.row("sample-user").is_some_and(|row| row.enabled));
+    harness.data().invoke_expand_toggled("sample-user".into());
+    harness.pump_until(|| !harness.data().get_stats_loading());
+    harness.resize(960.0, 900.0);
+    harness.shot("long-text");
+    harness.resize(720.0, 900.0);
+    harness.shot("long-text-narrow");
+
+    // 只改输入的显示名不算新增
+    write_user_plugin(
+        &data_dir,
+        "sample-user",
+        &expanded_manifest("服务地址", r#""quota.example.com", "second.example.com""#),
+    );
+    harness.data().invoke_reload_requested();
+    harness.pump_until(|| harness.row("sample-user").is_some_and(|row| row.pending));
+    harness
+        .data()
+        .invoke_enable_toggled("sample-user".into(), true);
+    assert_eq!(
+        added(&harness.data().get_consent().access),
+        ["second.example.com"]
+    );
+
+    // 旧库中已批准但没有保存声明：没有可比对象
+    writer
+        .sender
+        .send(WriteRequest::PluginState {
+            id: "sample-user".into(),
+            patch: PluginPatch {
+                enabled: None,
+                approved_digest: None,
+                approved_access: Some(None),
+                extra_roots: None,
+                usage_digest: None,
+                dedup_digest: None,
+            },
+        })
+        .unwrap();
+    committed(&harness, &writer, &plugins, "sample-user");
+    harness.pump_until(|| added(&harness.data().get_consent().access).is_empty());
+    assert!(harness.data().get_consent_open());
+    harness.data().invoke_consent_dismissed();
+
+    // 写入发不出去：显示“保存失败”，状态保持不变
+    drop(plugins);
+    write_user_plugin(
+        &data_dir,
+        "sample-user",
+        &user_manifest("third.example.com"),
+    );
+    let (dead, _) = crossbeam_channel::unbounded();
+    let plugins = module(&harness, &data_dir, &db_path, dead, BUILTINS);
+    harness.resize(960.0, 640.0);
+    plugins.borrow_mut().activate();
+    harness.pump_until(|| harness.row("example-agent").is_some());
+    harness
+        .data()
+        .invoke_enable_toggled("example-agent".into(), false);
+    assert!(harness.data().get_save_failed());
+    assert!(harness.row("example-agent").unwrap().enabled);
+    harness.shot("save-failed");
+    harness
+        .data()
+        .invoke_enable_toggled("sample-user".into(), true);
+    harness.data().invoke_consent_accepted();
+    assert!(harness.data().get_consent_open());
+    harness.shot("consent-save-failed");
+
+    drop(plugins);
+    writer.join().unwrap();
+    fs::remove_dir_all(&root).unwrap();
+}
+
+fn encode_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    let stride = width as usize * 3;
+    let mut raw = Vec::with_capacity((stride + 1) * height as usize);
+    for row in rgb.chunks(stride) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let mut chunks = raw.chunks(65_535).peekable();
+    while let Some(chunk) = chunks.next() {
+        zlib.push(u8::from(chunks.peek().is_none()));
+        let length = chunk.len() as u16;
+        zlib.extend_from_slice(&length.to_le_bytes());
+        zlib.extend_from_slice(&(!length).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    let (mut low, mut high) = (1u32, 0u32);
+    for &byte in &raw {
+        low = (low + u32::from(byte)) % 65_521;
+        high = (high + low) % 65_521;
+    }
+    zlib.extend_from_slice(&((high << 16) | low).to_be_bytes());
+
+    let mut header = Vec::with_capacity(13);
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 2, 0, 0, 0]);
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    for (kind, data) in [(b"IHDR", header), (b"IDAT", zlib), (b"IEND", Vec::new())] {
+        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = png.len();
+        png.extend_from_slice(kind);
+        png.extend_from_slice(&data);
+        let mut crc = !0u32;
+        for &byte in &png[start..] {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
+            }
+        }
+        png.extend_from_slice(&(!crc).to_be_bytes());
+    }
+    png
+}

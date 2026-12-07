@@ -1,0 +1,30 @@
+// 进度条：确定态与不定态（加载）；禁用态。
+import { Theme } from "../theme.slint";
+
+export component ProgressBar {
+    // 0..1 的进度；indeterminate 为真时表示加载中，进度未知
+    in property <float> value: 0;
+    in property <bool> indeterminate: false;
+    in property <bool> enabled: true;
+
+    height: 4px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+
+    accessible-role: progress-indicator;
+
+    private property <color> fill: root.enabled ? Theme.charge : Theme.disabled_text;
+
+    i-track := Rectangle {
+        border-radius: Theme.radius_control;
+        background: Theme.charge_off;
+    }
+
+    // 不定态用固定的一段占位表示加载中，不做动画（ui.md §2.3 只允许面板淡入）
+    i-fill := Rectangle {
+        border-radius: Theme.radius_control;
+        background: root.fill;
+        width: root.indeterminate ? parent.width / 3 : parent.width * max(0, min(1, root.value));
+        x: root.indeterminate ? 0 : 0;
+    }
+}

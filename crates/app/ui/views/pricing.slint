@@ -1,0 +1,1845 @@
+// 价格视图与标题栏重算进度（ui.md §4.5；dev-ui.md U07）。
+// 数据与回调放在 PricingData，由 src/bridge/main_window/pricing.rs 接入。
+// 颜色、字号、间距与圆角全部引用 Theme，不写字面颜色值。
+
+import { Theme } from "../theme.slint";
+import { Button } from "../widgets/button.slint";
+import { TextField } from "../widgets/text_field.slint";
+import { Select } from "../widgets/select.slint";
+import { Tag, TagTone } from "../widgets/tag.slint";
+import { Badge, BadgeTone } from "../widgets/badge.slint";
+import { ProgressBar } from "../widgets/progress_bar.slint";
+import { StepChart } from "../widgets/step_chart.slint";
+
+export enum PricingLoadState {
+    loading,
+    ready,
+    error,
+}
+
+export enum PricingRepriceState {
+    idle,
+    running,
+    failed,
+}
+
+export enum PricingModelSource {
+    builtin,
+    overridden,
+    custom,
+}
+
+export struct PricingUnpricedItem {
+    model: string,
+    requests_text: string,
+    selected: bool,
+}
+
+export struct PricingModelItem {
+    id: string,
+    provider: string,
+    source: PricingModelSource,
+    selected: bool,
+}
+
+export struct PricingAxisLabel {
+    x_ratio: float,
+    text: string,
+}
+
+export struct PricingTierRow {
+    tier_label: string,
+    high_tier: bool,
+    prompt_max: string,
+    output_max: string,
+    input_price: string,
+    output_price: string,
+    cache_read_price: string,
+    cache_write_5m_price: string,
+    cache_write_1h_price: string,
+}
+
+export struct PricingGroupCard {
+    from_date: string,
+    service_tier: string,
+    unit_label: string,
+    chart_has_data: bool,
+    chart_path: string,
+    chart_thresholds: [float],
+    chart_x_labels: [PricingAxisLabel],
+    chart_y_max: string,
+    chart_y_min: string,
+    tiers: [PricingTierRow],
+}
+
+export struct PricingModelDetail {
+    id: string,
+    provider: string,
+    source: PricingModelSource,
+    currency: string,
+    basis_label: string,
+    matches_text: string,
+    source_url: string,
+    checked: string,
+    can_restore_builtin: bool,
+    can_delete_custom: bool,
+    groups: [PricingGroupCard],
+}
+
+export struct PricingEditTier {
+    prompt_max: string,
+    output_max: string,
+    input_price: string,
+    output_price: string,
+    cache_read_price: string,
+    cache_write_5m_price: string,
+    cache_write_1h_price: string,
+    error_text: string,
+}
+
+export struct PricingEditGroup {
+    from_date: string,
+    service_tier_index: int,
+    service_tier_text: string,
+    error_text: string,
+    tiers: [PricingEditTier],
+}
+
+export global PricingData {
+    // 加载与错误状态
+    in-out property <PricingLoadState> load_state: PricingLoadState.loading;
+    in-out property <string> load_error: "";
+    in-out property <string> override_error: "";
+
+    // 左栏：搜索、未定价分组、已定价模型列表
+    in-out property <string> search_query: "";
+    in-out property <string> unpriced_count_text: "";
+    in-out property <[PricingUnpricedItem]> unpriced_models: [];
+    in-out property <[PricingModelItem]> models: [];
+    in-out property <bool> list_empty: false;
+
+    // 右栏：当前选中态（未定价模型预览 或 已定价模型详情）
+    in-out property <bool> has_selected_unpriced: false;
+    in-out property <string> selected_unpriced_model: "";
+    in-out property <string> selected_unpriced_requests: "";
+    in-out property <bool> has_selected_model: false;
+    in-out property <PricingModelDetail> detail;
+
+    // 编辑表单状态
+    in-out property <bool> editing: false;
+    in-out property <bool> edit_is_new: false;
+    in-out property <bool> saving: false;
+    in-out property <string> save_error: "";
+    in-out property <string> edit_id: "";
+    in-out property <bool> edit_id_readonly: false;
+    in-out property <string> edit_provider: "";
+    in-out property <int> edit_currency_index: 0;
+    in-out property <string> edit_currency_text: "USD";
+    in-out property <[string]> currency_options: ["USD", "CNY"];
+    in-out property <int> edit_basis_index: 0;
+    in-out property <string> edit_basis_text: "";
+    in-out property <[string]> basis_options: ["prompt_total", "input_only"];
+    in-out property <[string]> service_tier_options: ["standard", "priority", "flex", "batch", "fast"];
+    in-out property <string> edit_matches: "";
+    in-out property <string> edit_source_url: "";
+    in-out property <string> edit_checked: "";
+
+    // 编辑表单逐字段错误
+    in-out property <string> edit_id_error: "";
+    in-out property <string> edit_provider_error: "";
+    in-out property <string> edit_matches_error: "";
+    in-out property <string> edit_source_url_error: "";
+    in-out property <string> edit_checked_error: "";
+    in-out property <string> edit_groups_error: "";
+    in-out property <[PricingEditGroup]> edit_groups: [];
+
+    // 标题栏重算进度
+    in-out property <PricingRepriceState> reprice_state: PricingRepriceState.idle;
+    in-out property <float> reprice_progress: 0;
+    in-out property <bool> reprice_indeterminate: false;
+    in-out property <string> reprice_label: "";
+    in-out property <string> reprice_error: "";
+
+    // 交互回调
+    callback search_changed(string);
+    callback retry_load();
+    callback select_unpriced(int);
+    callback select_model(int);
+    callback move_selection(int);
+    callback start_new_model();
+    callback start_add_unpriced();
+    callback start_edit_selected();
+    callback restore_builtin();
+    callback delete_custom();
+
+    // 编辑表单回调
+    callback edit_id_changed(string);
+    callback edit_provider_changed(string);
+    callback edit_currency_changed(int);
+    callback edit_basis_changed(int);
+    callback edit_matches_changed(string);
+    callback edit_source_url_changed(string);
+    callback edit_checked_changed(string);
+    callback edit_add_group();
+    callback edit_remove_group(int);
+    callback edit_group_from_changed(int, string);
+    callback edit_group_service_tier_changed(int, int);
+    callback edit_add_tier(int);
+    callback edit_remove_tier(int, int);
+    callback edit_tier_field_changed(int, int, int, string);
+    callback save_edit();
+    callback cancel_edit();
+
+    // 后台结果回填钩子（由 bridge 通过 upgrade_in_event_loop 触发）
+    callback poll_background();
+
+    // Esc：关闭编辑表单；已处理时返回 true（ui.md §4.8）
+    public function handle_escape() -> bool {
+        if root.editing {
+            root.cancel_edit();
+            return true;
+        }
+        return false;
+    }
+}
+
+component ModelRow {
+    in property <string> title: "";
+    in property <string> subtitle: "";
+    in property <string> trailing_text: "";
+    in property <bool> trailing_mono: false;
+    in property <PricingModelSource> source: PricingModelSource.builtin;
+    in property <bool> show_source_tag: false;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: Theme.row_height_list;
+    accessible-role: list-item;
+    accessible-label: root.title;
+    forward-focus: i-focus;
+
+    Rectangle {
+        background: root.selected ? Theme.charge_off
+            : i-touch.has-hover ? Theme.bg
+            : Theme.transparent_color;
+
+        // 选中态左侧强调条
+        if root.selected : Rectangle {
+            x: Theme.zero;
+            y: Theme.space_4;
+            width: Theme.focus_ring_width;
+            height: parent.height - Theme.space_8;
+            background: Theme.charge;
+        }
+
+        HorizontalLayout {
+            padding-left: Theme.space_12;
+            padding-right: Theme.space_12;
+            spacing: Theme.space_8;
+            alignment: space-between;
+
+            VerticalLayout {
+                alignment: center;
+                spacing: Theme.zero;
+                horizontal-stretch: 1;
+
+                Text {
+                    text: root.title;
+                    color: Theme.text;
+                    font-size: Theme.font_size_md;
+                    font-family: Theme.font_ui;
+                    wrap: no-wrap;
+                    overflow: elide;
+                }
+
+                if root.subtitle != "" : Text {
+                    text: root.subtitle;
+                    color: Theme.text_dim;
+                    font-size: Theme.font_size_xs;
+                    font-family: Theme.font_ui;
+                    wrap: no-wrap;
+                    overflow: elide;
+                }
+            }
+
+            if root.trailing_text != "" : Text {
+                text: root.trailing_text;
+                color: Theme.text_dim;
+                font-size: Theme.font_size_sm;
+                font-family: root.trailing_mono ? Theme.font_mono : Theme.font_ui;
+                wrap: no-wrap;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+
+            if root.show_source_tag && root.source == PricingModelSource.overridden : VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Tag {
+                    text: @tr("已覆盖");
+                    tone: TagTone.charge;
+                    outline: true;
+                }
+            }
+
+            if root.show_source_tag && root.source == PricingModelSource.custom : VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                Tag {
+                    text: @tr("自定义");
+                    tone: TagTone.neutral;
+                    outline: true;
+                }
+            }
+        }
+    }
+
+    if i-focus.has-focus : Rectangle {
+        border-width: Theme.focus_ring_width;
+        border-color: Theme.focus_ring;
+        background: Theme.transparent_color;
+    }
+
+    i-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    i-focus := FocusScope {
+        x: Theme.zero;
+        width: Theme.zero;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space {
+                root.clicked();
+                return accept;
+            }
+            if event.text == Key.DownArrow {
+                PricingData.move_selection(1);
+                return accept;
+            }
+            if event.text == Key.UpArrow {
+                PricingData.move_selection(-1);
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+component MetaCell {
+    in property <string> label: "";
+    in property <string> value: "";
+    in property <bool> mono: false;
+
+    VerticalLayout {
+        spacing: Theme.space_4;
+        horizontal-stretch: 1;
+
+        Text {
+            text: root.label;
+            color: Theme.text_dim;
+            font-size: Theme.font_size_xs;
+            font-family: Theme.font_ui;
+            wrap: no-wrap;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.value;
+            color: Theme.text;
+            font-size: Theme.font_size_md;
+            font-family: root.mono ? Theme.font_mono : Theme.font_ui;
+            wrap: no-wrap;
+            overflow: elide;
+        }
+    }
+}
+
+component FieldLabel {
+    in property <string> text: "";
+    horizontal-stretch: 1;
+
+    Text {
+        width: 100%;
+        text: root.text;
+        color: Theme.text_dim;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_ui;
+        horizontal-alignment: left;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+}
+
+component FieldError {
+    in property <string> text: "";
+    horizontal-stretch: 1;
+
+    if root.text != "" : Text {
+        width: 100%;
+        text: root.text;
+        color: Theme.low_text;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_ui;
+        horizontal-alignment: left;
+        wrap: word-wrap;
+    }
+}
+
+component PriceGroupSection {
+    in property <PricingGroupCard> group;
+
+    Rectangle {
+        background: Theme.surface;
+        border-radius: Theme.radius_panel;
+        border-width: Theme.border_width;
+        border-color: Theme.hairline;
+
+        VerticalLayout {
+            padding: Theme.space_16;
+            spacing: Theme.space_12;
+
+            // 分组头：生效日期 × 服务层级 + 单位
+            HorizontalLayout {
+                alignment: space-between;
+                spacing: Theme.space_8;
+
+                HorizontalLayout {
+                    spacing: Theme.space_8;
+                    alignment: start;
+
+                    Text {
+                        text: root.group.from_date;
+                        color: Theme.text;
+                        font-size: Theme.font_size_lg;
+                        font-family: Theme.font_mono;
+                        wrap: no-wrap;
+                        vertical-alignment: center;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Tag {
+                            text: root.group.service_tier;
+                            tone: TagTone.neutral;
+                            outline: true;
+                        }
+                    }
+                }
+
+                Text {
+                    text: root.group.unit_label;
+                    color: Theme.text_dim;
+                    font-size: Theme.font_size_xs;
+                    font-family: Theme.font_mono;
+                    wrap: no-wrap;
+                    vertical-alignment: center;
+                }
+            }
+
+            // 台阶图：横轴计档量、纵轴输入单价，台阶处标阈值（ui.md §4.5）
+            if root.group.chart_has_data : VerticalLayout {
+                spacing: Theme.space_4;
+
+                HorizontalLayout {
+                    spacing: Theme.space_8;
+                    alignment: start;
+
+                    // 纵轴刻度（输入单价）
+                    VerticalLayout {
+                        width: 64px;
+                        height: 112px;
+                        alignment: space-between;
+                        horizontal-stretch: 0;
+
+                        Text {
+                            text: root.group.chart_y_max;
+                            color: Theme.text_dim;
+                            font-size: Theme.font_size_xs;
+                            font-family: Theme.font_mono;
+                            horizontal-alignment: right;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+
+                        Text {
+                            text: root.group.chart_y_min;
+                            color: Theme.text_dim;
+                            font-size: Theme.font_size_xs;
+                            font-family: Theme.font_mono;
+                            horizontal-alignment: right;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+                    }
+
+                    // 台阶图画布 + 底边轴线 + 阈值标签
+                    VerticalLayout {
+                        spacing: Theme.space_4;
+                        horizontal-stretch: 0;
+
+                        Rectangle {
+                            width: 480px;
+                            height: 112px;
+                            background: Theme.bg;
+                            border-radius: Theme.radius_control;
+                            border-width: Theme.border_width;
+                            border-color: Theme.hairline;
+
+                            StepChart {
+                                x: Theme.zero;
+                                y: Theme.zero;
+                                plot_width: 480;
+                                plot_height: 112;
+                                path: root.group.chart_path;
+                                threshold_x: root.group.chart_thresholds;
+                                line_color: Theme.charge;
+                            }
+                        }
+
+                        // 横轴阈值标签行
+                        Rectangle {
+                            width: 480px;
+                            height: 16px;
+                            background: Theme.transparent_color;
+
+                            for lbl in root.group.chart_x_labels : Text {
+                                x: clamp(lbl.x_ratio * 480px - 28px, Theme.zero, 424px);
+                                y: Theme.zero;
+                                width: 56px;
+                                text: lbl.text;
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_xs;
+                                font-family: Theme.font_mono;
+                                horizontal-alignment: center;
+                                wrap: no-wrap;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 单价表（所有档位，含按输出长度分出的多档）
+            VerticalLayout {
+                spacing: Theme.zero;
+
+                // 表头
+                Rectangle {
+                    height: Theme.row_height_table;
+                    background: Theme.transparent_color;
+
+                    HorizontalLayout {
+                        spacing: Theme.space_8;
+
+                        Text {
+                            width: 44px;
+                            horizontal-stretch: 0;
+                            text: @tr("档位");
+                            color: Theme.text_dim;
+                            font-size: Theme.font_size_xs;
+                            font-family: Theme.font_ui;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: @tr("计档量上限");
+                            color: Theme.text_dim;
+                            font-size: Theme.font_size_xs;
+                            font-family: Theme.font_ui;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: @tr("输出上限");
+                            color: Theme.text_dim;
+                            font-size: Theme.font_size_xs;
+                            font-family: Theme.font_ui;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: @tr("输入");
+                            color: Theme.text_dim;
+                            font-size: Theme.font_size_xs;
+                            font-family: Theme.font_ui;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: @tr("输出");
+                            color: Theme.text_dim;
+                            font-size: Theme.font_size_xs;
+                            font-family: Theme.font_ui;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: @tr("缓存读");
+                            color: Theme.text_dim;
+                            font-size: Theme.font_size_xs;
+                            font-family: Theme.font_ui;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: @tr("缓存写 5m");
+                            color: Theme.text_dim;
+                            font-size: Theme.font_size_xs;
+                            font-family: Theme.font_ui;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: @tr("缓存写 1h");
+                            color: Theme.text_dim;
+                            font-size: Theme.font_size_xs;
+                            font-family: Theme.font_ui;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+                    }
+
+                    Rectangle {
+                        y: parent.height - Theme.border_width;
+                        width: parent.width;
+                        height: Theme.border_width;
+                        background: Theme.hairline;
+                    }
+                }
+
+                // 档位行
+                for tier in root.group.tiers : Rectangle {
+                    height: Theme.row_height_table;
+                    background: Theme.transparent_color;
+
+                    HorizontalLayout {
+                        spacing: Theme.space_8;
+
+                        HorizontalLayout {
+                            width: 44px;
+                            horizontal-stretch: 0;
+                            alignment: start;
+
+                            if tier.high_tier : VerticalLayout {
+                                alignment: center;
+                                Tag {
+                                    text: tier.tier_label;
+                                    tone: TagTone.charge;
+                                    outline: true;
+                                }
+                            }
+                            if !tier.high_tier : Text {
+                                text: tier.tier_label;
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_mono;
+                                vertical-alignment: center;
+                                wrap: no-wrap;
+                            }
+                        }
+
+                        Text {
+                            horizontal-stretch: 1;
+                            text: tier.prompt_max;
+                            color: Theme.text;
+                            font-size: Theme.font_size_sm;
+                            font-family: Theme.font_mono;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: tier.output_max;
+                            color: Theme.text_dim;
+                            font-size: Theme.font_size_sm;
+                            font-family: Theme.font_mono;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: tier.input_price;
+                            color: Theme.text;
+                            font-size: Theme.font_size_sm;
+                            font-family: Theme.font_mono;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: tier.output_price;
+                            color: Theme.text;
+                            font-size: Theme.font_size_sm;
+                            font-family: Theme.font_mono;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: tier.cache_read_price;
+                            color: Theme.text;
+                            font-size: Theme.font_size_sm;
+                            font-family: Theme.font_mono;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: tier.cache_write_5m_price;
+                            color: Theme.text;
+                            font-size: Theme.font_size_sm;
+                            font-family: Theme.font_mono;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+                        Text {
+                            horizontal-stretch: 1;
+                            text: tier.cache_write_1h_price;
+                            color: Theme.text;
+                            font-size: Theme.font_size_sm;
+                            font-family: Theme.font_mono;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+                    }
+
+                    Rectangle {
+                        y: parent.height - Theme.border_width;
+                        width: parent.width;
+                        height: Theme.border_width;
+                        background: Theme.hairline;
+                    }
+                }
+            }
+        }
+    }
+}
+
+component PricingEditor {
+    VerticalLayout {
+        spacing: Theme.zero;
+
+        // 编辑页顶栏
+        Rectangle {
+            height: 52px;
+            background: Theme.surface;
+
+            HorizontalLayout {
+                padding-left: Theme.space_16;
+                padding-right: Theme.space_16;
+                spacing: Theme.space_8;
+                alignment: space-between;
+
+                Text {
+                    text: PricingData.edit_is_new ? @tr("添加价格") : @tr("编辑价格");
+                    color: Theme.text;
+                    font-size: Theme.font_size_lg;
+                    font-family: Theme.font_ui;
+                    wrap: no-wrap;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space_8;
+                    alignment: end;
+
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: @tr("取消");
+                            enabled: !PricingData.saving;
+                            clicked => {
+                                PricingData.cancel_edit();
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Button {
+                            text: PricingData.saving ? @tr("保存中") : @tr("保存");
+                            primary: true;
+                            enabled: !PricingData.saving;
+                            clicked => {
+                                PricingData.save_edit();
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                y: parent.height - Theme.border_width;
+                width: parent.width;
+                height: Theme.border_width;
+                background: Theme.hairline;
+            }
+        }
+
+        // 保存失败提示条
+        if PricingData.save_error != "" : Rectangle {
+            background: Theme.surface;
+
+            HorizontalLayout {
+                padding-left: Theme.space_16;
+                padding-right: Theme.space_16;
+                padding-top: Theme.space_8;
+                padding-bottom: Theme.space_8;
+
+                Text {
+                    text: PricingData.save_error;
+                    color: Theme.low_text;
+                    font-size: Theme.font_size_sm;
+                    font-family: Theme.font_ui;
+                    wrap: word-wrap;
+                }
+            }
+
+            Rectangle {
+                y: parent.height - Theme.border_width;
+                width: parent.width;
+                height: Theme.border_width;
+                background: Theme.low;
+            }
+        }
+
+        // 表单滚动主体
+        Flickable {
+            vertical-stretch: 1;
+            content-width: self.width;
+            content-height: i-form-body.preferred-height;
+
+            i-form-body := VerticalLayout {
+                width: parent.width;
+                padding: Theme.space_16;
+                spacing: Theme.space_16;
+
+                // 模型基本字段
+                Rectangle {
+                    background: Theme.surface;
+                    border-radius: Theme.radius_panel;
+                    border-width: Theme.border_width;
+                    border-color: Theme.hairline;
+
+                    VerticalLayout {
+                        padding: Theme.space_16;
+                        spacing: Theme.space_12;
+
+                        HorizontalLayout {
+                            spacing: Theme.space_12;
+
+                            VerticalLayout {
+                                spacing: Theme.space_4;
+                                horizontal-stretch: 1;
+                                FieldLabel { text: @tr("模型 ID"); }
+                                TextField {
+                                    text: PricingData.edit_id;
+                                    placeholder: "example-model";
+                                    enabled: !PricingData.edit_id_readonly && !PricingData.saving;
+                                    edited(val) => {
+                                        PricingData.edit_id_changed(val);
+                                    }
+                                }
+                                FieldError { text: PricingData.edit_id_error; }
+                            }
+
+                            VerticalLayout {
+                                spacing: Theme.space_4;
+                                horizontal-stretch: 1;
+                                FieldLabel { text: @tr("服务商"); }
+                                TextField {
+                                    text: PricingData.edit_provider;
+                                    placeholder: "example";
+                                    enabled: !PricingData.saving;
+                                    edited(val) => {
+                                        PricingData.edit_provider_changed(val);
+                                    }
+                                }
+                                FieldError { text: PricingData.edit_provider_error; }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.space_12;
+
+                            VerticalLayout {
+                                spacing: Theme.space_4;
+                                width: 140px;
+                                horizontal-stretch: 0;
+                                FieldLabel { text: @tr("币种"); }
+                                Select {
+                                    width: 140px;
+                                    text: PricingData.edit_currency_text;
+                                    options: PricingData.currency_options;
+                                    selected_index: PricingData.edit_currency_index;
+                                    enabled: !PricingData.saving;
+                                    activated(idx) => {
+                                        PricingData.edit_currency_changed(idx);
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: Theme.space_4;
+                                width: 180px;
+                                horizontal-stretch: 0;
+                                FieldLabel { text: @tr("计档量口径"); }
+                                Select {
+                                    width: 180px;
+                                    text: PricingData.edit_basis_text;
+                                    options: PricingData.basis_options;
+                                    selected_index: PricingData.edit_basis_index;
+                                    enabled: !PricingData.saving;
+                                    activated(idx) => {
+                                        PricingData.edit_basis_changed(idx);
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: Theme.space_4;
+                                horizontal-stretch: 1;
+                                FieldLabel { text: @tr("核对日期"); }
+                                TextField {
+                                    text: PricingData.edit_checked;
+                                    placeholder: "YYYY-MM-DD";
+                                    enabled: !PricingData.saving;
+                                    edited(val) => {
+                                        PricingData.edit_checked_changed(val);
+                                    }
+                                }
+                                FieldError { text: PricingData.edit_checked_error; }
+                            }
+                        }
+
+                        VerticalLayout {
+                            spacing: Theme.space_4;
+                            FieldLabel { text: @tr("匹配规则"); }
+                            TextField {
+                                text: PricingData.edit_matches;
+                                placeholder: "model-name, model-name-*";
+                                enabled: !PricingData.saving;
+                                edited(val) => {
+                                    PricingData.edit_matches_changed(val);
+                                }
+                            }
+                            FieldError { text: PricingData.edit_matches_error; }
+                        }
+
+                        VerticalLayout {
+                            spacing: Theme.space_4;
+                            FieldLabel { text: @tr("来源"); }
+                            TextField {
+                                text: PricingData.edit_source_url;
+                                placeholder: "https://example.com/pricing";
+                                enabled: !PricingData.saving;
+                                edited(val) => {
+                                    PricingData.edit_source_url_changed(val);
+                                }
+                            }
+                            FieldError { text: PricingData.edit_source_url_error; }
+                        }
+                    }
+                }
+
+                // 价格组列表标题 + 添加按钮
+                HorizontalLayout {
+                    alignment: space-between;
+                    spacing: Theme.space_8;
+
+                    Text {
+                        text: @tr("价格组");
+                        color: Theme.text;
+                        font-size: Theme.font_size_md;
+                        font-family: Theme.font_ui;
+                        vertical-alignment: center;
+                    }
+
+                    Button {
+                        text: @tr("添加价格组");
+                        enabled: !PricingData.saving;
+                        clicked => {
+                            PricingData.edit_add_group();
+                        }
+                    }
+                }
+
+                FieldError { text: PricingData.edit_groups_error; }
+
+                // 价格组卡片
+                for group[gidx] in PricingData.edit_groups : Rectangle {
+                    background: Theme.surface;
+                    border-radius: Theme.radius_panel;
+                    border-width: Theme.border_width;
+                    border-color: group.error_text != "" ? Theme.low : Theme.hairline;
+
+                    VerticalLayout {
+                        padding: Theme.space_12;
+                        spacing: Theme.space_12;
+
+                        HorizontalLayout {
+                            spacing: Theme.space_12;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                spacing: Theme.space_12;
+                                horizontal-stretch: 1;
+
+                                VerticalLayout {
+                                    spacing: Theme.space_4;
+                                    width: 140px;
+                                    horizontal-stretch: 0;
+                                    FieldLabel { text: @tr("生效日期"); }
+                                    TextField {
+                                        min-width: 120px;
+                                        text: group.from_date;
+                                        placeholder: "YYYY-MM-DD";
+                                        enabled: !PricingData.saving;
+                                        edited(val) => {
+                                            PricingData.edit_group_from_changed(gidx, val);
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    spacing: Theme.space_4;
+                                    width: 140px;
+                                    horizontal-stretch: 0;
+                                    FieldLabel { text: @tr("服务层级"); }
+                                    Select {
+                                        width: 140px;
+                                        text: group.service_tier_text;
+                                        options: PricingData.service_tier_options;
+                                        selected_index: group.service_tier_index;
+                                        enabled: !PricingData.saving;
+                                        activated(idx) => {
+                                            PricingData.edit_group_service_tier_changed(gidx, idx);
+                                        }
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: end;
+                                Button {
+                                    text: @tr("删除分组");
+                                    danger: true;
+                                    enabled: !PricingData.saving;
+                                    clicked => {
+                                        PricingData.edit_remove_group(gidx);
+                                    }
+                                }
+                            }
+                        }
+
+                        FieldError { text: group.error_text; }
+
+                        // 档位编辑行
+                        for tier[tidx] in group.tiers : Rectangle {
+                            background: Theme.bg;
+                            border-radius: Theme.radius_control;
+                            border-width: Theme.border_width;
+                            border-color: tier.error_text != "" ? Theme.low : Theme.hairline;
+
+                            VerticalLayout {
+                                padding: Theme.space_8;
+                                spacing: Theme.space_8;
+
+                                HorizontalLayout {
+                                    spacing: Theme.space_8;
+
+                                    VerticalLayout {
+                                        spacing: Theme.space_4;
+                                        horizontal-stretch: 1;
+                                        FieldLabel { text: @tr("计档量上限"); }
+                                        TextField {
+                                            min-width: 80px;
+                                            text: tier.prompt_max;
+                                            placeholder: @tr("无上限");
+                                            enabled: !PricingData.saving;
+                                            edited(val) => {
+                                                PricingData.edit_tier_field_changed(gidx, tidx, 0, val);
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: Theme.space_4;
+                                        horizontal-stretch: 1;
+                                        FieldLabel { text: @tr("输出上限"); }
+                                        TextField {
+                                            min-width: 80px;
+                                            text: tier.output_max;
+                                            placeholder: @tr("无上限");
+                                            enabled: !PricingData.saving;
+                                            edited(val) => {
+                                                PricingData.edit_tier_field_changed(gidx, tidx, 1, val);
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: end;
+                                        Button {
+                                            text: @tr("删除");
+                                            danger: true;
+                                            enabled: !PricingData.saving;
+                                            clicked => {
+                                                PricingData.edit_remove_tier(gidx, tidx);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    spacing: Theme.space_8;
+
+                                    VerticalLayout {
+                                        spacing: Theme.space_4;
+                                        horizontal-stretch: 1;
+                                        FieldLabel { text: @tr("输入"); }
+                                        TextField {
+                                            min-width: 64px;
+                                            text: tier.input_price;
+                                            placeholder: "0.00";
+                                            enabled: !PricingData.saving;
+                                            edited(val) => {
+                                                PricingData.edit_tier_field_changed(gidx, tidx, 2, val);
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: Theme.space_4;
+                                        horizontal-stretch: 1;
+                                        FieldLabel { text: @tr("输出"); }
+                                        TextField {
+                                            min-width: 64px;
+                                            text: tier.output_price;
+                                            placeholder: "0.00";
+                                            enabled: !PricingData.saving;
+                                            edited(val) => {
+                                                PricingData.edit_tier_field_changed(gidx, tidx, 3, val);
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: Theme.space_4;
+                                        horizontal-stretch: 1;
+                                        FieldLabel { text: @tr("缓存读"); }
+                                        TextField {
+                                            min-width: 64px;
+                                            text: tier.cache_read_price;
+                                            placeholder: "—";
+                                            enabled: !PricingData.saving;
+                                            edited(val) => {
+                                                PricingData.edit_tier_field_changed(gidx, tidx, 4, val);
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: Theme.space_4;
+                                        horizontal-stretch: 1;
+                                        FieldLabel { text: @tr("缓存写 5m"); }
+                                        TextField {
+                                            min-width: 64px;
+                                            text: tier.cache_write_5m_price;
+                                            placeholder: "—";
+                                            enabled: !PricingData.saving;
+                                            edited(val) => {
+                                                PricingData.edit_tier_field_changed(gidx, tidx, 5, val);
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: Theme.space_4;
+                                        horizontal-stretch: 1;
+                                        FieldLabel { text: @tr("缓存写 1h"); }
+                                        TextField {
+                                            min-width: 64px;
+                                            text: tier.cache_write_1h_price;
+                                            placeholder: "—";
+                                            enabled: !PricingData.saving;
+                                            edited(val) => {
+                                                PricingData.edit_tier_field_changed(gidx, tidx, 6, val);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                FieldError { text: tier.error_text; }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            alignment: start;
+                            Button {
+                                text: @tr("添加档位");
+                                enabled: !PricingData.saving;
+                                clicked => {
+                                    PricingData.edit_add_tier(gidx);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component PricingView inherits Rectangle {
+    background: Theme.bg;
+
+    HorizontalLayout {
+        spacing: Theme.zero;
+
+        // —— 左栏：搜索、未定价分组、已定价模型列表 ——
+        Rectangle {
+            width: 260px;
+            horizontal-stretch: 0;
+            background: Theme.surface;
+
+            VerticalLayout {
+                spacing: Theme.zero;
+
+                // 搜索与新建
+                Rectangle {
+                    height: 52px;
+                    background: Theme.surface;
+
+                    HorizontalLayout {
+                        padding-left: Theme.space_12;
+                        padding-right: Theme.space_12;
+                        spacing: Theme.space_8;
+                        alignment: space-between;
+
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            TextField {
+                                min-width: 100px;
+                                text: PricingData.search_query;
+                                placeholder: @tr("搜索模型");
+                                edited(val) => {
+                                    PricingData.search_changed(val);
+                                }
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 0;
+                            Button {
+                                text: @tr("新建");
+                                enabled: PricingData.load_state == PricingLoadState.ready;
+                                clicked => {
+                                    PricingData.start_new_model();
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        y: parent.height - Theme.border_width;
+                        width: parent.width;
+                        height: Theme.border_width;
+                        background: Theme.hairline;
+                    }
+                }
+
+                // 列表内容区
+                if PricingData.load_state == PricingLoadState.loading : VerticalLayout {
+                    vertical-stretch: 1;
+                    padding: Theme.space_16;
+                    spacing: Theme.space_8;
+                    alignment: center;
+
+                    Text {
+                        text: @tr("加载中");
+                        color: Theme.text_dim;
+                        font-size: Theme.font_size_sm;
+                        font-family: Theme.font_ui;
+                        horizontal-alignment: center;
+                    }
+
+                    ProgressBar {
+                        indeterminate: true;
+                    }
+                }
+
+                if PricingData.load_state == PricingLoadState.error : VerticalLayout {
+                    vertical-stretch: 1;
+                    padding: Theme.space_16;
+                    spacing: Theme.space_12;
+                    alignment: center;
+
+                    Text {
+                        text: PricingData.load_error;
+                        color: Theme.low_text;
+                        font-size: Theme.font_size_sm;
+                        font-family: Theme.font_ui;
+                        wrap: word-wrap;
+                        horizontal-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        alignment: center;
+                        Button {
+                            text: @tr("重试");
+                            clicked => {
+                                PricingData.retry_load();
+                            }
+                        }
+                    }
+                }
+
+                if PricingData.load_state == PricingLoadState.ready : Flickable {
+                    vertical-stretch: 1;
+                    content-width: self.width;
+                    content-height: i-list-col.preferred-height;
+
+                    i-list-col := VerticalLayout {
+                        width: parent.width;
+                        padding-top: Theme.space_8;
+                        padding-bottom: Theme.space_8;
+                        spacing: Theme.zero;
+
+                        // 未定价分组（ui.md §4.5）
+                        if PricingData.unpriced_models.length > 0 : VerticalLayout {
+                            spacing: Theme.zero;
+
+                            HorizontalLayout {
+                                padding-left: Theme.space_12;
+                                padding-right: Theme.space_12;
+                                padding-top: Theme.space_4;
+                                padding-bottom: Theme.space_4;
+                                spacing: Theme.space_8;
+                                alignment: space-between;
+
+                                Text {
+                                    text: @tr("未定价");
+                                    color: Theme.low_text;
+                                    font-size: Theme.font_size_xs;
+                                    font-family: Theme.font_ui;
+                                    vertical-alignment: center;
+                                }
+
+                                Badge {
+                                    text: PricingData.unpriced_count_text;
+                                    tone: BadgeTone.low;
+                                }
+                            }
+
+                            for item[idx] in PricingData.unpriced_models : ModelRow {
+                                title: item.model;
+                                trailing_text: item.requests_text;
+                                trailing_mono: true;
+                                selected: item.selected;
+                                clicked => {
+                                    PricingData.select_unpriced(idx);
+                                }
+                            }
+
+                            Rectangle {
+                                height: Theme.space_8;
+                                background: Theme.transparent_color;
+                                Rectangle {
+                                    y: Theme.space_4;
+                                    width: parent.width;
+                                    height: Theme.border_width;
+                                    background: Theme.hairline;
+                                }
+                            }
+                        }
+
+                        // 已定价模型分组标题
+                        if PricingData.models.length > 0 : HorizontalLayout {
+                            padding-left: Theme.space_12;
+                            padding-right: Theme.space_12;
+                            padding-top: Theme.space_4;
+                            padding-bottom: Theme.space_4;
+
+                            Text {
+                                text: @tr("价格表");
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_xs;
+                                font-family: Theme.font_ui;
+                            }
+                        }
+
+                        for item[idx] in PricingData.models : ModelRow {
+                            title: item.id;
+                            subtitle: item.provider;
+                            source: item.source;
+                            show_source_tag: item.source != PricingModelSource.builtin;
+                            selected: item.selected;
+                            clicked => {
+                                PricingData.select_model(idx);
+                            }
+                        }
+
+                        if PricingData.list_empty : VerticalLayout {
+                            padding: Theme.space_24;
+                            alignment: center;
+
+                            Text {
+                                text: PricingData.search_query == "" ? @tr("暂无价格") : @tr("无匹配模型");
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_ui;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 右侧分隔线
+            Rectangle {
+                x: parent.width - Theme.border_width;
+                width: Theme.border_width;
+                height: parent.height;
+                background: Theme.hairline;
+            }
+        }
+
+        // —— 右栏：详情 / 未定价预览 / 编辑表单 ——
+        Rectangle {
+            horizontal-stretch: 1;
+            background: Theme.bg;
+
+            VerticalLayout {
+                spacing: Theme.zero;
+
+                // 覆盖文件加载错误条（不阻断查看内置表，pricing.md §8.3）
+                if PricingData.override_error != "" : Rectangle {
+                    background: Theme.surface;
+
+                    HorizontalLayout {
+                        padding-left: Theme.space_16;
+                        padding-right: Theme.space_16;
+                        padding-top: Theme.space_8;
+                        padding-bottom: Theme.space_8;
+                        spacing: Theme.space_8;
+
+                        Text {
+                            text: PricingData.override_error;
+                            color: Theme.low_text;
+                            font-size: Theme.font_size_sm;
+                            font-family: Theme.font_ui;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    Rectangle {
+                        y: parent.height - Theme.border_width;
+                        width: parent.width;
+                        height: Theme.border_width;
+                        background: Theme.low;
+                    }
+                }
+
+                // 编辑表单态
+                if PricingData.editing : PricingEditor {
+                    vertical-stretch: 1;
+                }
+
+                // 非编辑态：未定价模型预览
+                if !PricingData.editing && PricingData.has_selected_unpriced : VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: Theme.zero;
+
+                    Rectangle {
+                        height: 52px;
+                        background: Theme.surface;
+
+                        HorizontalLayout {
+                            padding-left: Theme.space_16;
+                            padding-right: Theme.space_16;
+                            spacing: Theme.space_12;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                spacing: Theme.space_8;
+                                horizontal-stretch: 1;
+
+                                Text {
+                                    text: PricingData.selected_unpriced_model;
+                                    color: Theme.text;
+                                    font-size: Theme.font_size_lg;
+                                    font-family: Theme.font_ui;
+                                    wrap: no-wrap;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 0;
+                                    Tag {
+                                        text: @tr("未定价");
+                                        tone: TagTone.low;
+                                        outline: true;
+                                    }
+                                }
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 0;
+                                Button {
+                                    text: @tr("添加价格");
+                                    primary: true;
+                                    clicked => {
+                                        PricingData.start_add_unpriced();
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            y: parent.height - Theme.border_width;
+                            width: parent.width;
+                            height: Theme.border_width;
+                            background: Theme.hairline;
+                        }
+                    }
+
+                    VerticalLayout {
+                        padding: Theme.space_16;
+                        spacing: Theme.space_12;
+                        alignment: start;
+
+                        Rectangle {
+                            background: Theme.surface;
+                            border-radius: Theme.radius_panel;
+                            border-width: Theme.border_width;
+                            border-color: Theme.hairline;
+
+                            HorizontalLayout {
+                                padding: Theme.space_16;
+                                spacing: Theme.space_24;
+
+                                MetaCell {
+                                    label: @tr("模型");
+                                    value: PricingData.selected_unpriced_model;
+                                }
+
+                                MetaCell {
+                                    label: @tr("未计价请求数");
+                                    value: PricingData.selected_unpriced_requests;
+                                    mono: true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 非编辑态：已定价模型详情
+                if !PricingData.editing && !PricingData.has_selected_unpriced && PricingData.has_selected_model : VerticalLayout {
+                    vertical-stretch: 1;
+                    spacing: Theme.zero;
+
+                    // 详情顶栏
+                    Rectangle {
+                        height: 52px;
+                        background: Theme.surface;
+
+                        HorizontalLayout {
+                            padding-left: Theme.space_16;
+                            padding-right: Theme.space_16;
+                            spacing: Theme.space_12;
+                            alignment: space-between;
+
+                            HorizontalLayout {
+                                spacing: Theme.space_8;
+                                horizontal-stretch: 1;
+
+                                Text {
+                                    text: PricingData.detail.id;
+                                    color: Theme.text;
+                                    font-size: Theme.font_size_lg;
+                                    font-family: Theme.font_ui;
+                                    wrap: no-wrap;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+
+                                if PricingData.detail.source == PricingModelSource.overridden : VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 0;
+                                    Tag {
+                                        text: @tr("已覆盖");
+                                        tone: TagTone.charge;
+                                        outline: true;
+                                    }
+                                }
+
+                                if PricingData.detail.source == PricingModelSource.custom : VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 0;
+                                    Tag {
+                                        text: @tr("自定义");
+                                        tone: TagTone.neutral;
+                                        outline: true;
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: Theme.space_8;
+                                alignment: end;
+                                horizontal-stretch: 0;
+
+                                if PricingData.detail.can_restore_builtin : VerticalLayout {
+                                    alignment: center;
+                                    Button {
+                                        text: @tr("恢复内置");
+                                        danger: true;
+                                        enabled: !PricingData.saving;
+                                        clicked => {
+                                            PricingData.restore_builtin();
+                                        }
+                                    }
+                                }
+
+                                if PricingData.detail.can_delete_custom : VerticalLayout {
+                                    alignment: center;
+                                    Button {
+                                        text: @tr("删除");
+                                        danger: true;
+                                        enabled: !PricingData.saving;
+                                        clicked => {
+                                            PricingData.delete_custom();
+                                        }
+                                    }
+                                }
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    Button {
+                                        text: @tr("编辑");
+                                        primary: true;
+                                        enabled: !PricingData.saving;
+                                        clicked => {
+                                            PricingData.start_edit_selected();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            y: parent.height - Theme.border_width;
+                            width: parent.width;
+                            height: Theme.border_width;
+                            background: Theme.hairline;
+                        }
+                    }
+
+                    // 保存/恢复失败提示条（非编辑态恢复内置或删除失败时显示）
+                    if PricingData.save_error != "" : Rectangle {
+                        background: Theme.surface;
+
+                        HorizontalLayout {
+                            padding-left: Theme.space_16;
+                            padding-right: Theme.space_16;
+                            padding-top: Theme.space_8;
+                            padding-bottom: Theme.space_8;
+
+                            Text {
+                                text: PricingData.save_error;
+                                color: Theme.low_text;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_ui;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        Rectangle {
+                            y: parent.height - Theme.border_width;
+                            width: parent.width;
+                            height: Theme.border_width;
+                            background: Theme.low;
+                        }
+                    }
+
+                    // 详情滚动主体
+                    Flickable {
+                        vertical-stretch: 1;
+                        content-width: self.width;
+                        content-height: i-detail-body.preferred-height;
+
+                        i-detail-body := VerticalLayout {
+                            width: parent.width;
+                            padding: Theme.space_16;
+                            spacing: Theme.space_16;
+
+                            // 元信息面板
+                            Rectangle {
+                                background: Theme.surface;
+                                border-radius: Theme.radius_panel;
+                                border-width: Theme.border_width;
+                                border-color: Theme.hairline;
+
+                                VerticalLayout {
+                                    padding: Theme.space_16;
+                                    spacing: Theme.space_12;
+
+                                    HorizontalLayout {
+                                        spacing: Theme.space_16;
+
+                                        MetaCell {
+                                            label: @tr("服务商");
+                                            value: PricingData.detail.provider;
+                                        }
+                                        MetaCell {
+                                            label: @tr("计档量口径");
+                                            value: PricingData.detail.basis_label;
+                                        }
+                                        MetaCell {
+                                            label: @tr("币种");
+                                            value: PricingData.detail.currency;
+                                            mono: true;
+                                        }
+                                        MetaCell {
+                                            label: @tr("核对日期");
+                                            value: PricingData.detail.checked;
+                                            mono: true;
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: Theme.border_width;
+                                        background: Theme.hairline;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: Theme.space_16;
+
+                                        MetaCell {
+                                            label: @tr("匹配规则");
+                                            value: PricingData.detail.matches_text;
+                                            mono: true;
+                                        }
+                                        MetaCell {
+                                            label: @tr("来源");
+                                            value: PricingData.detail.source_url;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 各价格组（生效日期 × 服务层级）
+                            for group in PricingData.detail.groups : PriceGroupSection {
+                                group: group;
+                            }
+                        }
+                    }
+                }
+
+                // 非编辑态：空 / 未选中
+                if !PricingData.editing && !PricingData.has_selected_unpriced && !PricingData.has_selected_model : VerticalLayout {
+                    vertical-stretch: 1;
+                    alignment: center;
+
+                    Text {
+                        text: PricingData.load_state == PricingLoadState.loading ? @tr("加载中") : "—";
+                        color: Theme.text_dim;
+                        font-size: Theme.font_size_md;
+                        font-family: Theme.font_ui;
+                        horizontal-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 标题栏中的重算进度位置（ui.md §4.5）
+export component RepriceIndicator inherits Rectangle {
+    horizontal-stretch: 0;
+    height: Theme.titlebar_height;
+    width: PricingData.reprice_state == PricingRepriceState.idle ? Theme.zero : i-layout.preferred-width;
+    background: Theme.transparent_color;
+
+    i-layout := HorizontalLayout {
+        padding-left: PricingData.reprice_state == PricingRepriceState.idle ? Theme.zero : Theme.space_8;
+        padding-right: PricingData.reprice_state == PricingRepriceState.idle ? Theme.zero : Theme.space_8;
+        spacing: Theme.space_8;
+        alignment: center;
+
+        if PricingData.reprice_state == PricingRepriceState.running : VerticalLayout {
+            alignment: center;
+            width: 64px;
+            ProgressBar {
+                value: PricingData.reprice_progress;
+                indeterminate: PricingData.reprice_indeterminate;
+            }
+        }
+
+        if PricingData.reprice_state == PricingRepriceState.running : Text {
+            text: PricingData.reprice_label;
+            color: Theme.text_dim;
+            font-size: Theme.font_size_xs;
+            font-family: Theme.font_mono;
+            wrap: no-wrap;
+            vertical-alignment: center;
+        }
+
+        if PricingData.reprice_state == PricingRepriceState.failed : Text {
+            text: PricingData.reprice_error;
+            color: Theme.low_text;
+            font-size: Theme.font_size_xs;
+            font-family: Theme.font_ui;
+            wrap: no-wrap;
+            overflow: elide;
+            max-width: 160px;
+            vertical-alignment: center;
+        }
+    }
+}

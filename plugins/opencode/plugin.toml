@@ -1,0 +1,85 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "opencode"
+name = "OpenCode"
+badge = "OC"
+version = "1.0.0"
+kind = "agent"
+homepage = "https://opencode.ai"
+notes = "适配 OpenCode 2.2.x 的 session_message 表（须关联 session_v2 取工作目录）；不接入旧版 message 表。"
+
+# 数据库是单个文件：环境变量与 XDG 目录下的候选按文件解析（file = true）。
+[[root]]
+env = "OPENCODE_DB"
+file = true
+exclusive = true
+
+[[root]]
+path = "{env:XDG_DATA_HOME}/opencode/opencode.db"
+file = true
+exclusive = true
+
+[[root]]
+path = "{home}/.local/share/opencode/opencode.db"
+file = true
+
+# "." 匹配文件根目录本身；用户手动添加的目录根目录用 "opencode.db"。
+# 只取 assistant 与 compaction 两类行：user 行可能含附件数据，其余类型没有用量。
+# 游标 time_updated 没有索引，每次变化对 session_message 做一次全表扫描（行数即消息数）。
+[[stream]]
+id = "session-messages"
+globs = [".", "opencode.db"]
+format = "sqlite"
+query = """
+SELECT m.id AS id, m.session_id AS session_id, m.type AS type, m.time_updated AS time_updated,
+       m.data AS data, s.directory AS directory
+FROM session_message AS m
+LEFT JOIN session_v2 AS s ON s.id = m.session_id
+WHERE m.time_updated >= :cursor AND m.type IN ('assistant', 'compaction')
+ORDER BY m.time_updated ASC, m.id ASC
+"""
+cursor = "time_updated"
+json_columns = ["data"]
+
+# 一次模型响应：有完成时间与 tokens 才是用量（中止的记录没有 tokens）。
+# 输入不含缓存，输出不含推理；行在流式结束后才补全，同键以后写入的为准。
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "assistant" },
+  { path = "/data/time/completed", exists = true },
+  { path = "/data/tokens", exists = true },
+]
+on_duplicate = "replace"
+emit.timestamp = { path = "/data/time/completed", time = "unix_ms" }
+emit.model = { path = "/data/model/id" }
+emit.provider = { path = "/data/model/providerID" }
+emit.dedup = [{ path = "/session_id" }, { path = "/id" }]
+emit.input = { path = "/data/tokens/input" }
+emit.output = { sum = [{ path = "/data/tokens/output" }, { path = "/data/tokens/reasoning" }] }
+emit.reasoning = { path = "/data/tokens/reasoning" }
+emit.cache_read = { path = "/data/tokens/cache/read" }
+emit.cache_write_5m = { path = "/data/tokens/cache/write" }
+emit.session = { path = "/session_id" }
+emit.cwd = { path = "/directory" }
+
+# 上下文压缩请求：tokens 在 data 根下，没有完成时间，取创建时间；
+# 运行中的记录没有 tokens，失败的记录没有 model，两者都不产出。
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "compaction" },
+  { path = "/data/tokens", exists = true },
+  { path = "/data/model/id", exists = true },
+]
+on_duplicate = "replace"
+emit.timestamp = { path = "/data/time/created", time = "unix_ms" }
+emit.model = { path = "/data/model/id" }
+emit.provider = { path = "/data/model/providerID" }
+emit.dedup = [{ path = "/session_id" }, { path = "/id" }]
+emit.input = { path = "/data/tokens/input" }
+emit.output = { sum = [{ path = "/data/tokens/output" }, { path = "/data/tokens/reasoning" }] }
+emit.reasoning = { path = "/data/tokens/reasoning" }
+emit.cache_read = { path = "/data/tokens/cache/read" }
+emit.cache_write_5m = { path = "/data/tokens/cache/write" }
+emit.session = { path = "/session_id" }
+emit.cwd = { path = "/directory" }

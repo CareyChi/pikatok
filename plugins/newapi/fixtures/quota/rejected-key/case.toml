@@ -1,0 +1,10 @@
+now = "2026-12-07T00:00:00Z"
+
+[inputs]
+base_url = "https://example.com/"
+access_token = "fictional-key"
+
+[[response]]
+request = "self"
+status = 401
+file = "response.json"

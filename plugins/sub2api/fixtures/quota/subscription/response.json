@@ -1,0 +1,11 @@
+{
+  "mode": "unrestricted",
+  "isValid": true,
+  "planName": "虚构订阅",
+  "unit": "USD",
+  "remaining": 1.75,
+  "subscription": {
+    "daily_usage_usd": 0.25,
+    "daily_limit_usd": 2
+  }
+}

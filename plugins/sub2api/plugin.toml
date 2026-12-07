@@ -1,0 +1,65 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "sub2api"
+name = "Sub2API"
+version = "1.0.0"
+kind = "service"
+notes = "用量接口核对提交 aa5d53fe81509314f371d53e3b3aa6495ac88b00。"
+
+[[input]]
+id = "base_url"
+label = "站点地址"
+type = "url"
+
+[[input]]
+id = "api_key"
+label = "API 密钥"
+type = "secret"
+
+[quota]
+hosts = []
+account = "manual"
+
+[[quota.request]]
+id = "usage"
+method = "GET"
+url = "{{input.base_url}}/v1/usage"
+headers = { Authorization = "Bearer {{input.api_key}}" }
+
+[[quota.error]]
+request = "usage"
+status = [200]
+when = [{ path = "/isValid", eq = false }]
+kind = "rejected"
+
+[quota.report]
+plan = { response = "usage", path = "/planName" }
+
+[[quota.report.balance]]
+id = "balance"
+optional = true
+# 钱包可为负数，订阅的 -1 表示无限额度。
+amount = { first = [{ response = "usage", path = "/balance" }, { regex = { response = "usage", path = "/remaining", as = "string" }, pattern = '^[0-9]+(?:\.[0-9]+)?$' }] }
+total = { response = "usage", path = "/quota/limit" }
+currency = "USD"
+
+[[quota.report.window]]
+id = "quota"
+label = "密钥总额度"
+optional = true
+used = { response = "usage", path = "/quota/used" }
+limit = { response = "usage", path = "/quota/limit" }
+unit = "money"
+currency = "USD"
+
+[[quota.report.window]]
+each = { response = "usage", path = "/rate_limits" }
+id = { item = "/window" }
+optional = true
+used = { item = "/used" }
+limit = { item = "/limit" }
+unit = "money"
+currency = "USD"
+window_minutes = { map = { item = "/window" }, table = { "5h" = 300, "1d" = 1440, "7d" = 10080 } }
+resets_at = { item = "/reset_at", time = "rfc3339" }

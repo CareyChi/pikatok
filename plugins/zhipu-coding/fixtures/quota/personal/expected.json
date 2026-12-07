@@ -1,0 +1,28 @@
+{
+  "plan": "sample-tier",
+  "windows": [
+    {
+      "id": "5h",
+      "label": "5h",
+      "used_ppm": 125000,
+      "unit": "percent",
+      "window_minutes": 300,
+      "resets_at": "2026-12-07T05:00:00Z"
+    },
+    {
+      "id": "7d",
+      "label": "7d",
+      "used_ppm": 1000000,
+      "unit": "percent",
+      "window_minutes": 10080
+    },
+    {
+      "id": "mcp",
+      "label": "MCP 月额度",
+      "used_ppm": 70000,
+      "unit": "percent"
+    }
+  ],
+  "balances": [],
+  "fetched_at": "2026-12-07T00:00:00Z"
+}

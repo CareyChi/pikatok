@@ -1,0 +1,6 @@
+{"sessionId":"00000000-0000-4000-8000-0000000000c3","projectHash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","startTime":"2026-01-03T00:00:00.000Z","lastUpdated":"2026-01-03T00:00:00.000Z"}
+{"id":"m-001","timestamp":"2026-01-03T00:00:01.000Z","type":"user","content":[{"text":"placeholder prompt"}]}
+{"id":"m-002","timestamp":"2026-01-03T00:00:02.000Z","type":"gemini","content":"placeholder reply","tokens":{"input":800,"output":60,"cached":0,"thoughts":10,"tool":0,"total":870},"model":"gemini-3.6-flash"}
+{"id":"m-002","timestamp":"2026-01-03T00:00:02.000Z","type":"gemini","content":"placeholder reply","tokens":{"input":800,"output":60,"cached":0,"thoughts":10,"tool":0,"total":870},"model":"gemini-3.6-flash","toolCalls":[{"id":"call-1","name":"placeholder_tool","args":{},"status":"success","timestamp":"2026-01-03T00:00:03.000Z"}]}
+{"id":"m-003","timestamp":"2026-01-03T00:01:00.000Z","type":"gemini","content":"placeholder reply","tokens":{"input":1500,"output":90,"cached":700,"thoughts":30,"tool":0,"total":1620},"model":"gemini-3.1-pro-preview"}
+{"id":"m-004","timestamp":"2026-01-03T00:01:30.000Z","type":"gemini","content":"placeholder reply","tokens":null,"model":"gemini-3.1-pro-preview"}

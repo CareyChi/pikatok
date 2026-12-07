@@ -1,0 +1,123 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "gemini-cli"
+name = "Gemini CLI"
+version = "1.0.0"
+kind = "agent"
+homepage = "https://github.com/google-gemini/gemini-cli"
+notes = "依据上游源码（0.72.0）推断，无本机真实样本；只接入主会话文件，子代理会话（chats/<父会话 id>/）不接入。"
+
+[[root]]
+path = "{env:GEMINI_CLI_HOME}/.gemini"
+exclusive = true
+
+[[root]]
+path = "{home}/.gemini"
+
+# 当前版本：只追加的 JSONL，首行是会话头，之后每条消息一行；同一消息有更新时整条重写一行。
+[[stream]]
+id = "sessions"
+globs = ["tmp/*/chats/session-*.jsonl"]
+format = "jsonl"
+
+[[stream.rule]]
+when = [
+  { path = "/sessionId", exists = true },
+  { path = "/projectHash", exists = true },
+]
+set = { session = { path = "/sessionId" } }
+
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "gemini" },
+  { any = [
+    { path = "/tokens/input", gt = 0 },
+    { path = "/tokens/output", gt = 0 },
+    { path = "/tokens/cached", gt = 0 },
+    { path = "/tokens/thoughts", gt = 0 },
+  ] },
+]
+on_duplicate = "replace"
+
+[stream.rule.emit]
+timestamp = { path = "/timestamp", time = "rfc3339" }
+model = { path = "/model" }
+dedup = [{ ctx = "session" }, { path = "/id" }]
+input = { sub = [{ path = "/tokens/input" }, { path = "/tokens/cached", default = 0 }] }
+cache_read = { path = "/tokens/cached", default = 0 }
+output = { sum = [{ path = "/tokens/output" }, { path = "/tokens/thoughts", default = 0 }] }
+reasoning = { path = "/tokens/thoughts", default = 0 }
+session = { ctx = "session" }
+provider = { const = "google" }
+
+# 旧版：整个会话是一个 JSON 文档，每次变化整体重写。
+[[stream]]
+id = "sessions-legacy"
+globs = ["tmp/*/chats/session-*.json"]
+format = "json"
+records = "/messages"
+document_context = { session = { path = "/sessionId" } }
+
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "gemini" },
+  { any = [
+    { path = "/tokens/input", gt = 0 },
+    { path = "/tokens/output", gt = 0 },
+    { path = "/tokens/cached", gt = 0 },
+    { path = "/tokens/thoughts", gt = 0 },
+  ] },
+]
+on_duplicate = "replace"
+
+[stream.rule.emit]
+timestamp = { path = "/timestamp", time = "rfc3339" }
+model = { path = "/model" }
+dedup = [{ ctx = "session" }, { path = "/id" }]
+input = { sub = [{ path = "/tokens/input" }, { path = "/tokens/cached", default = 0 }] }
+cache_read = { path = "/tokens/cached", default = 0 }
+output = { sum = [{ path = "/tokens/output" }, { path = "/tokens/thoughts", default = 0 }] }
+reasoning = { path = "/tokens/thoughts", default = 0 }
+session = { ctx = "session" }
+provider = { const = "google" }
+
+[[credential]]
+id = "session"
+from = [{ root_file = "oauth_creds.json" }]
+format = "json"
+fields = { token = "/access_token" }
+expires_at = { path = "/expiry_date", time = "unix_ms" }
+
+[quota]
+hosts = ["cloudcode-pa.googleapis.com"]
+account = "auto"
+
+[[quota.request]]
+id = "project"
+method = "POST"
+url = "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
+headers = { Authorization = "Bearer {{cred.session.token}}" }
+body = { metadata = { ideType = "IDE_UNSPECIFIED", platform = "PLATFORM_UNSPECIFIED", pluginType = "GEMINI" } }
+
+[[quota.request]]
+id = "usage"
+method = "POST"
+url = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota"
+headers = { Authorization = "Bearer {{cred.session.token}}" }
+body = { project = "{{response.project:/cloudaicompanionProject}}" }
+
+[[quota.error]]
+status = [401, 403]
+kind = "credential_rejected"
+
+[quota.report]
+plan = { first = [{ response = "project", path = "/paidTier/name" }, { response = "project", path = "/currentTier/name" }] }
+
+[[quota.report.window]]
+each = { response = "usage", path = "/buckets" }
+id = { item = "/modelId" }
+label = { item = "/modelId" }
+optional = true
+used_percent = { mul = [{ sub = [{ const = 1 }, { item = "/remainingFraction" }] }, { const = 100 }] }
+resets_at = { item = "/resetTime", time = "rfc3339" }

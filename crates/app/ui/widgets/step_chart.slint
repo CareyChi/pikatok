@@ -1,0 +1,40 @@
+// 台阶图：横轴计档量、纵轴单价的台阶折线。路径与刻度位置由 Rust 侧算好传入
+// （dev-ui.md §1.2：图表几何在 Rust 侧计算）。
+import { Theme } from "../theme.slint";
+
+export component StepChart {
+    // SVG path 指令（坐标与画布一致）
+    in property <string> path: "";
+    // 阈值竖线的位置比例（0..1）
+    in property <[float]> threshold_x: [];
+    in property <float> plot_width: 320;
+    in property <float> plot_height: 120;
+    in property <color> line_color: Theme.charge;
+
+    width: root.plot_width * 1px;
+    height: root.plot_height * 1px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+
+    accessible-role: image;
+
+    for t[index] in root.threshold_x : Rectangle {
+        x: t * root.plot_width * 1px;
+        y: 0;
+        width: Theme.border_width;
+        height: root.plot_height * 1px;
+        background: Theme.hairline;
+    }
+
+    Path {
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: root.plot_width;
+        viewbox-height: root.plot_height;
+        commands: root.path;
+        fill: Theme.transparent_color;
+        stroke: root.line_color;
+        stroke-width: Theme.icon_stroke;
+        stroke-line-join: LineJoin.miter;
+    }
+}

@@ -1,0 +1,861 @@
+// 设置：账户分段（ui.md §4.6；dev-ui.md U12）。
+// 数据与回调放在 AccountsData，由 src/bridge/main_window/accounts.rs 接入。
+import { Theme } from "../../theme.slint";
+import { Button } from "../../widgets/button.slint";
+import { LetterMark } from "../../widgets/letter_mark.slint";
+import { Select } from "../../widgets/select.slint";
+import { Tag, TagTone } from "../../widgets/tag.slint";
+import { TextField } from "../../widgets/text_field.slint";
+import { Toggle } from "../../widgets/toggle.slint";
+import { SectionHeading, FieldRow, FieldText, ErrorText } from "currency.slint";
+
+export enum AccountsLoadState {
+    loading,
+    failed,
+    ready,
+}
+
+export enum AccountsStep {
+    closed,
+    choose,
+    fill,
+    preview,
+}
+
+export enum AccountsTrialState {
+    running,
+    failed,
+    ready,
+}
+
+export enum AccountFieldError {
+    none,
+    required,
+    url,
+    number,
+}
+
+export enum AccountsListError {
+    none,
+    save,
+    delete,
+    stale_secret,
+}
+
+export struct AccountRow {
+    id: int,
+    badge: string,
+    color_index: int,
+    name: string,
+    plugin: string,
+    enabled: bool,
+    unencrypted: bool,
+    // 插件可用时才能启停或编辑
+    usable: bool,
+    // 刷新间隔选项序号
+    interval: int,
+    can_move_up: bool,
+    can_move_down: bool,
+}
+
+export struct AccountPluginChoice {
+    badge: string,
+    color_index: int,
+    name: string,
+}
+
+export struct AccountField {
+    label: string,
+    secret: bool,
+    // 非空时为下拉
+    choices: [string],
+    selected: int,
+    value: string,
+    // 已保存的密钥，留空沿用
+    stored: bool,
+    error: AccountFieldError,
+}
+
+export struct AccountPreviewRow {
+    label: string,
+    value: string,
+    detail: string,
+}
+
+export global AccountsData {
+    in property <AccountsLoadState> load_state;
+    in property <[AccountRow]> auto_rows;
+    in property <[AccountRow]> manual_rows;
+    // 0：按剩余比例，1：手动
+    in property <int> order_index;
+    in property <AccountsListError> list_error;
+    // 待确认删除的账户；0 表示没有
+    in property <int> confirm_id;
+
+    in property <AccountsStep> step;
+    in property <bool> editing;
+    in property <[AccountPluginChoice]> plugins;
+    in property <string> form_plugin;
+    in property <string> label_text;
+    in property <AccountFieldError> label_error;
+    in property <[AccountField]> fields;
+
+    in property <AccountsTrialState> trial_state;
+    in property <string> trial_error;
+    in property <string> trial_detail;
+    in property <string> preview_plan;
+    in property <[AccountPreviewRow]> preview_rows;
+    in property <bool> saving;
+    in property <bool> save_failed;
+    in property <string> save_error;
+
+    // 递增时设置页滚到本分段
+    in property <int> reveal_seq;
+    // 递增时焦点回到“添加账户”
+    in property <int> focus_add_seq;
+
+    callback add_requested();
+    callback plugin_chosen(int);
+    callback label_edited(string);
+    callback field_edited(int, string);
+    callback field_selected(int, int);
+    callback submit_requested();
+    callback back_requested();
+    callback cancel_requested();
+    callback save_requested();
+    callback toggle_requested(int, bool);
+    callback order_selected(int);
+    callback interval_selected(int, int);
+    // 账户 id 与是否上移
+    callback move_requested(int, bool);
+    callback edit_requested(int);
+    callback delete_requested(int);
+    callback delete_confirmed();
+    callback delete_cancelled();
+    // 后台结果到达
+    callback deliver();
+}
+
+component DimText inherits FieldText {
+    color: Theme.text_dim;
+    font-size: Theme.font_size_sm;
+}
+
+component Mark {
+    in property <string> badge;
+    in property <int> color_index;
+
+    width: i-mark.width;
+    horizontal-stretch: 0;
+
+    i-mark := LetterMark {
+        y: (root.height - self.height) / 2;
+        text: root.badge;
+        color: root.color_index == 0 ? Theme.cat_1
+            : root.color_index == 1 ? Theme.cat_2
+            : root.color_index == 2 ? Theme.cat_3
+            : root.color_index == 3 ? Theme.cat_4
+            : root.color_index == 4 ? Theme.cat_5
+            : Theme.cat_6;
+    }
+}
+
+component RowName inherits HorizontalLayout {
+    in property <AccountRow> info;
+
+    horizontal-stretch: 1;
+    spacing: Theme.space_8;
+
+    Mark {
+        badge: root.info.badge;
+        color_index: root.info.color_index;
+    }
+
+    // 文字与字母标记、按钮同在行高内居中
+    FieldText {
+        height: Theme.row_height_list;
+        horizontal-stretch: 1;
+        min-width: 64px;
+        text: root.info.name;
+    }
+
+    DimText {
+        height: Theme.row_height_list;
+        width: 96px;
+        text: root.info.plugin;
+    }
+
+    // 固定宽度使各行的插件名对齐
+    Rectangle {
+        width: 64px;
+
+        if root.info.unencrypted : Tag {
+            y: (parent.height - self.height) / 2;
+            text: @tr("未加密");
+            tone: TagTone.low;
+            outline: true;
+        }
+    }
+}
+
+// 行内控件在首行高度内居中；下拉展开时行向下增高
+component RowCell inherits VerticalLayout {
+    alignment: start;
+    padding-top: (Theme.row_height_list - Theme.control_height) / 2;
+    padding-bottom: (Theme.row_height_list - Theme.control_height) / 2;
+}
+
+component MoveButton inherits Button {
+    min-width: 32px;
+    max-width: 32px;
+}
+
+component MoveButtons inherits HorizontalLayout {
+    in property <AccountRow> info;
+    private property <bool> can_up: root.info.can_move_up;
+    private property <bool> can_down: root.info.can_move_down;
+
+    spacing: Theme.space_4;
+
+    // 移到组端后当前按钮不可用，焦点交给另一个
+    changed can_up => {
+        if !self.can_up && i-up.focused {
+            i-down.focus();
+        }
+    }
+    changed can_down => {
+        if !self.can_down && i-down.focused {
+            i-up.focus();
+        }
+    }
+
+    RowCell {
+        i-up := MoveButton {
+            text: "↑";
+            accessible-label: @tr("上移 {}", root.info.name);
+            enabled: root.can_up;
+            clicked => {
+                AccountsData.move_requested(root.info.id, true);
+            }
+        }
+    }
+
+    RowCell {
+        i-down := MoveButton {
+            text: "↓";
+            accessible-label: @tr("下移 {}", root.info.name);
+            enabled: root.can_down;
+            clicked => {
+                AccountsData.move_requested(root.info.id, false);
+            }
+        }
+    }
+}
+
+component RowControls inherits HorizontalLayout {
+    in property <AccountRow> info;
+    private property <[string]> intervals: [
+        @tr("默认"), @tr("1 分钟"), @tr("5 分钟"), @tr("15 分钟"), @tr("30 分钟"), @tr("60 分钟"), @tr("仅手动"),
+    ];
+
+    spacing: Theme.space_8;
+
+    RowCell {
+        Select {
+            width: 96px;
+            options: root.intervals;
+            selected_index: root.info.interval;
+            text: root.info.interval < 0 ? "" : root.intervals[root.info.interval];
+            accessible-label: @tr("{} 刷新间隔", root.info.name);
+            activated(choice) => {
+                AccountsData.interval_selected(root.info.id, choice);
+            }
+        }
+    }
+
+    if AccountsData.order_index == 1 : MoveButtons {
+        info: root.info;
+    }
+}
+
+component AutoAccount inherits HorizontalLayout {
+    in property <AccountRow> info;
+
+    spacing: Theme.space_8;
+
+    VerticalLayout {
+        horizontal-stretch: 1;
+        alignment: start;
+
+        RowName {
+            height: Theme.row_height_list;
+            info: root.info;
+        }
+    }
+
+    RowControls {
+        info: root.info;
+    }
+
+    // 与手动账户的两个按钮同宽，列对齐
+    Rectangle {
+        width: 64px * 2 + Theme.space_8;
+
+        Toggle {
+            x: parent.width - self.width;
+            y: (Theme.row_height_list - self.height) / 2;
+            checked: root.info.enabled;
+            enabled: root.info.usable;
+            accessible-label: @tr("启用 {}", root.info.name);
+            toggled => {
+                AccountsData.toggle_requested(root.info.id, self.checked);
+            }
+        }
+    }
+}
+
+component ManualAccount inherits VerticalLayout {
+    in property <AccountRow> info;
+    private property <bool> confirming: AccountsData.confirm_id == root.info.id;
+
+    HorizontalLayout {
+        spacing: Theme.space_8;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: start;
+
+            RowName {
+                height: Theme.row_height_list;
+                info: root.info;
+            }
+        }
+
+        RowControls {
+            info: root.info;
+        }
+
+        RowCell {
+            Button {
+                width: 64px;
+                text: @tr("编辑");
+                accessible-label: @tr("编辑 {}", root.info.name);
+                enabled: root.info.usable;
+                clicked => {
+                    AccountsData.edit_requested(root.info.id);
+                }
+            }
+        }
+
+        RowCell {
+            i-delete := Button {
+                width: 64px;
+                text: @tr("删除");
+                accessible-label: @tr("删除 {}", root.info.name);
+                clicked => {
+                    AccountsData.delete_requested(root.info.id);
+                }
+            }
+        }
+    }
+
+    // 确认行：焦点落在“取消”上，Esc 取消确认而不关闭设置
+    if root.confirming : FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                AccountsData.delete_cancelled();
+                i-delete.focus();
+                return accept;
+            }
+            return reject;
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: Theme.space_8;
+            padding-bottom: Theme.space_4;
+
+            FieldText {
+                text: @tr("删除此账户");
+            }
+
+            Button {
+                text: @tr("确认删除");
+                danger: true;
+                clicked => {
+                    AccountsData.delete_confirmed();
+                }
+            }
+
+            Button {
+                text: @tr("取消");
+                clicked => {
+                    AccountsData.delete_cancelled();
+                    i-delete.focus();
+                }
+                init => {
+                    self.focus();
+                }
+            }
+        }
+    }
+}
+
+component PluginChoice {
+    in property <AccountPluginChoice> info;
+    callback clicked();
+
+    height: Theme.row_height_list;
+    forward-focus: i-focus;
+    accessible-role: button;
+    accessible-label: root.info.name;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    public function take_focus() {
+        i-focus.focus();
+    }
+
+    Rectangle {
+        border-radius: Theme.radius_control;
+        border-width: i-focus.has-focus ? Theme.focus_ring_width : Theme.border_width;
+        border-color: i-focus.has-focus ? Theme.focus_ring : Theme.hairline;
+        background: i-touch.has-hover ? Theme.charge_off : Theme.surface;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space_8;
+        padding-right: Theme.space_8;
+        spacing: Theme.space_8;
+
+        Mark {
+            badge: root.info.badge;
+            color_index: root.info.color_index;
+        }
+
+        FieldText {
+            height: root.height;
+            horizontal-stretch: 1;
+            text: root.info.name;
+        }
+    }
+
+    i-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    i-focus := FocusScope {
+        x: 0px;
+        width: 0px;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+component ChooseStep inherits VerticalLayout {
+    spacing: Theme.space_4;
+
+    if AccountsData.plugins.length == 0 : DimText {
+        text: @tr("无可用插件");
+    }
+
+    for plugin[index] in AccountsData.plugins : PluginChoice {
+        info: plugin;
+        clicked => {
+            AccountsData.plugin_chosen(index);
+        }
+        init => {
+            if index == 0 {
+                self.take_focus();
+            }
+        }
+    }
+
+    HorizontalLayout {
+        alignment: start;
+        padding-top: Theme.space_4;
+
+        Button {
+            text: @tr("取消");
+            clicked => {
+                AccountsData.cancel_requested();
+            }
+            init => {
+                if AccountsData.plugins.length == 0 {
+                    self.focus();
+                }
+            }
+        }
+    }
+}
+
+component FieldFailure inherits ErrorText {
+    in property <AccountFieldError> error;
+
+    text: root.error == AccountFieldError.required ? @tr("必填")
+        : root.error == AccountFieldError.url ? @tr("地址无效")
+        : @tr("数字无效");
+}
+
+component FillStep inherits VerticalLayout {
+    spacing: Theme.space_8;
+
+    FieldRow {
+        label: @tr("插件");
+
+        FieldText {
+            width: 280px;
+            text: AccountsData.form_plugin;
+        }
+    }
+
+    FieldRow {
+        label: @tr("名称");
+
+        TextField {
+            width: 280px;
+            placeholder: @tr("名称");
+            text: AccountsData.label_text;
+            edited(text) => {
+                AccountsData.label_edited(text);
+            }
+            accepted => {
+                AccountsData.submit_requested();
+            }
+            init => {
+                self.focus();
+            }
+        }
+
+        if AccountsData.label_error != AccountFieldError.none : FieldFailure {
+            error: AccountsData.label_error;
+        }
+    }
+
+    for field[index] in AccountsData.fields : FieldRow {
+        label: field.label;
+
+        if field.choices.length == 0 : TextField {
+            width: 280px;
+            placeholder: field.stored ? @tr("已保存") : "";
+            accessible-label: field.label;
+            secret: field.secret;
+            text: field.value;
+            edited(text) => {
+                AccountsData.field_edited(index, text);
+            }
+            accepted => {
+                AccountsData.submit_requested();
+            }
+        }
+
+        if field.choices.length > 0 : Select {
+            width: 280px;
+            options: field.choices;
+            selected_index: field.selected;
+            text: field.value == "" ? "—" : field.value;
+            accessible-label: field.label;
+            activated(choice) => {
+                AccountsData.field_selected(index, choice);
+            }
+        }
+
+        if field.error != AccountFieldError.none : FieldFailure {
+            error: field.error;
+        }
+    }
+
+    FieldRow {
+        label: "";
+
+        Button {
+            text: @tr("试查询");
+            primary: true;
+            clicked => {
+                AccountsData.submit_requested();
+            }
+        }
+
+        if !AccountsData.editing : Button {
+            text: @tr("返回");
+            clicked => {
+                AccountsData.back_requested();
+            }
+        }
+
+        Button {
+            text: @tr("取消");
+            clicked => {
+                AccountsData.cancel_requested();
+            }
+        }
+    }
+}
+
+// 长名称与长数值换行显示，不撑宽页面
+component ValueText inherits Text {
+    color: Theme.text;
+    font-size: Theme.font_size_md;
+    font-family: Theme.font_ui;
+    wrap: char-wrap;
+}
+
+component PreviewStep inherits VerticalLayout {
+    spacing: Theme.space_8;
+
+    FieldRow {
+        label: @tr("插件");
+
+        FieldText {
+            width: 280px;
+            text: AccountsData.form_plugin;
+        }
+    }
+
+    FieldRow {
+        label: @tr("名称");
+
+        FieldText {
+            width: 280px;
+            text: AccountsData.label_text;
+        }
+    }
+
+    if AccountsData.trial_state == AccountsTrialState.running : FieldRow {
+        label: "";
+
+        DimText {
+            text: @tr("查询中");
+        }
+    }
+
+    if AccountsData.trial_state == AccountsTrialState.failed : FieldRow {
+        label: "";
+        alignment: stretch;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: start;
+
+            ErrorText {
+                text: AccountsData.trial_error;
+            }
+
+            if AccountsData.trial_detail != "" : ValueText {
+                text: AccountsData.trial_detail;
+                color: Theme.text_dim;
+                font-size: Theme.font_size_sm;
+            }
+        }
+    }
+
+    if AccountsData.trial_state == AccountsTrialState.ready && AccountsData.preview_plan != "" : FieldRow {
+        label: @tr("套餐");
+        alignment: stretch;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+
+            ValueText {
+                text: AccountsData.preview_plan;
+            }
+        }
+    }
+
+    if AccountsData.trial_state == AccountsTrialState.ready && AccountsData.preview_rows.length == 0 : FieldRow {
+        label: "";
+
+        DimText {
+            text: @tr("无额度数据");
+        }
+    }
+
+    if AccountsData.trial_state == AccountsTrialState.ready : VerticalLayout {
+        spacing: Theme.space_4;
+
+        for row in AccountsData.preview_rows : FieldRow {
+            label: row.label;
+            alignment: stretch;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: start;
+
+                FieldText {
+                    text: row.value;
+                }
+
+                if row.detail != "" : ValueText {
+                    text: row.detail;
+                    color: Theme.text_dim;
+                    font-size: Theme.font_size_sm;
+                }
+            }
+        }
+    }
+
+    FieldRow {
+        label: "";
+
+        if AccountsData.trial_state == AccountsTrialState.ready : Button {
+            text: @tr("保存");
+            primary: true;
+            enabled: !AccountsData.saving;
+            clicked => {
+                AccountsData.save_requested();
+            }
+        }
+
+        Button {
+            text: @tr("返回");
+            enabled: !AccountsData.saving;
+            clicked => {
+                AccountsData.back_requested();
+            }
+            init => {
+                self.focus();
+            }
+        }
+
+        Button {
+            text: @tr("取消");
+            enabled: !AccountsData.saving;
+            clicked => {
+                AccountsData.cancel_requested();
+            }
+        }
+
+        if AccountsData.saving : DimText {
+            text: @tr("保存中");
+        }
+    }
+
+    if AccountsData.save_failed : FieldRow {
+        label: "";
+        alignment: stretch;
+
+        ValueText {
+            horizontal-stretch: 1;
+            text: @tr("保存失败 · {}", AccountsData.save_error);
+            color: Theme.low_text;
+            font-size: Theme.font_size_sm;
+        }
+    }
+}
+
+export component AccountsSection inherits VerticalLayout {
+    spacing: Theme.space_8;
+
+    private property <int> focus_add_seq: AccountsData.focus_add_seq;
+    changed focus_add_seq => {
+        i-add.focus();
+    }
+
+    HorizontalLayout {
+        spacing: Theme.space_12;
+
+        SectionHeading {
+            horizontal-stretch: 1;
+            text: @tr("账户");
+            vertical-alignment: center;
+        }
+
+        i-add := Button {
+            text: @tr("添加账户");
+            enabled: AccountsData.load_state == AccountsLoadState.ready && AccountsData.step == AccountsStep.closed;
+            clicked => {
+                AccountsData.add_requested();
+            }
+        }
+    }
+
+    FieldRow {
+        label: @tr("排序");
+
+        Select {
+            width: 160px;
+            options: [@tr("按剩余比例"), @tr("手动")];
+            selected_index: AccountsData.order_index;
+            text: AccountsData.order_index == 1 ? @tr("手动") : @tr("按剩余比例");
+            accessible-label: @tr("排序");
+            activated(choice) => {
+                AccountsData.order_selected(choice);
+            }
+        }
+    }
+
+    // 添加与编辑：Esc 放弃表单而不关闭设置
+    if AccountsData.step != AccountsStep.closed : FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if !AccountsData.saving {
+                    AccountsData.cancel_requested();
+                }
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            padding-bottom: Theme.space_8;
+            spacing: Theme.space_12;
+
+            if AccountsData.step == AccountsStep.choose : ChooseStep { }
+            if AccountsData.step == AccountsStep.fill : FillStep { }
+            if AccountsData.step == AccountsStep.preview : PreviewStep { }
+
+            Rectangle {
+                height: Theme.border_width;
+                background: Theme.hairline;
+            }
+        }
+    }
+
+    if AccountsData.load_state == AccountsLoadState.loading : DimText {
+        text: @tr("加载中");
+    }
+
+    if AccountsData.load_state == AccountsLoadState.failed : ErrorText {
+        text: @tr("读取失败");
+    }
+
+    if AccountsData.list_error != AccountsListError.none : ErrorText {
+        text: AccountsData.list_error == AccountsListError.save ? @tr("保存失败")
+            : AccountsData.list_error == AccountsListError.delete ? @tr("删除失败")
+            : @tr("旧密钥未删除");
+    }
+
+    if AccountsData.load_state == AccountsLoadState.ready && AccountsData.auto_rows.length == 0 && AccountsData.manual_rows.length == 0 : DimText {
+        text: @tr("无账户");
+    }
+
+    if AccountsData.load_state == AccountsLoadState.ready && AccountsData.auto_rows.length > 0 : VerticalLayout {
+        DimText {
+            text: @tr("自动");
+        }
+
+        for row in AccountsData.auto_rows : AutoAccount {
+            info: row;
+        }
+    }
+
+    if AccountsData.load_state == AccountsLoadState.ready && AccountsData.manual_rows.length > 0 : VerticalLayout {
+        DimText {
+            text: @tr("手动");
+        }
+
+        for row in AccountsData.manual_rows : ManualAccount {
+            info: row;
+        }
+    }
+}

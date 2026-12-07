@@ -1,0 +1,1130 @@
+//! 价格视图的纯业务状态、整数价格格式化与解析、台阶图几何计算与表单校验（ui.md §4.5；pricing.md）。
+
+use std::collections::{HashMap, HashSet};
+
+use jiff::civil::Date;
+use model::{Currency, ServiceTier};
+use pricing::{Basis, PriceGroup, PriceModel, PriceTable, PriceTier, merge_overrides};
+use store::UnpricedModelCount;
+
+/// 价格页固定错误短语（ui.md §5）。
+pub const ERR_LOAD_FAILED: &str = "读取价格数据失败";
+pub const ERR_SAVE_FAILED: &str = "保存价格覆盖失败";
+pub const ERR_OVERRIDE_CORRUPT: &str = "覆盖文件无效，已回退内置价格";
+pub const ERR_REPRICE_FAILED: &str = "重算失败";
+
+/// 台阶图默认画布尺寸（与 `pricing.slint` 中 `StepChart` 一致）。
+pub const STEP_CHART_WIDTH: f32 = 480.0;
+pub const STEP_CHART_HEIGHT: f32 = 112.0;
+
+/// 全部支持的服务层级（顺序与下拉选项一致）。
+pub const ALL_SERVICE_TIERS: [ServiceTier; 5] = [
+    ServiceTier::Standard,
+    ServiceTier::Priority,
+    ServiceTier::Flex,
+    ServiceTier::Batch,
+    ServiceTier::Fast,
+];
+
+/// 模型来源分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelOrigin {
+    Builtin,
+    Overridden,
+    Custom,
+}
+
+/// 数据加载状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadState {
+    Loading,
+    Ready,
+    Error(String),
+}
+
+/// 标题栏重算状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepriceStatus {
+    Idle,
+    Running { done: u64, total: u64 },
+    Failed(String),
+}
+
+/// 左栏当前选中项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selection {
+    None,
+    Unpriced(String),
+    Model(String),
+}
+
+/// 跨视图跳转来的待处理目标（`Navigation::Pricing`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingNavigation {
+    pub provider: Option<String>,
+    pub model: String,
+}
+
+/// 台阶图几何数据（Rust 侧计算，直接交给 Slint 绘制）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepChartData {
+    pub has_data: bool,
+    pub path: String,
+    pub thresholds: Vec<f32>,
+    pub x_labels: Vec<(f32, String)>,
+    pub y_max: String,
+    pub y_min: String,
+}
+
+/// 编辑表单中的单个档位草稿。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditTierDraft {
+    pub prompt_max: String,
+    pub output_max: String,
+    pub input: String,
+    pub output: String,
+    pub cache_read: String,
+    pub cache_write_5m: String,
+    pub cache_write_1h: String,
+}
+
+/// 编辑表单中的单个价格组草稿。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditGroupDraft {
+    pub from: String,
+    pub service_tier: ServiceTier,
+    pub tiers: Vec<EditTierDraft>,
+}
+
+/// 编辑表单草稿。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditDraft {
+    pub is_new: bool,
+    pub id: String,
+    pub provider: String,
+    pub currency: Currency,
+    pub basis: Basis,
+    pub matches: String,
+    pub source_url: String,
+    pub checked: String,
+    pub groups: Vec<EditGroupDraft>,
+}
+
+/// 编辑表单逐字段校验错误。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EditValidationErrors {
+    pub id: String,
+    pub provider: String,
+    pub matches: String,
+    pub source_url: String,
+    pub checked: String,
+    pub groups_error: String,
+    pub group_errors: Vec<String>,
+    pub tier_errors: Vec<Vec<String>>,
+}
+
+impl EditValidationErrors {
+    pub fn has_any(&self) -> bool {
+        !self.id.is_empty()
+            || !self.provider.is_empty()
+            || !self.matches.is_empty()
+            || !self.source_url.is_empty()
+            || !self.checked.is_empty()
+            || !self.groups_error.is_empty()
+            || self.group_errors.iter().any(|e| !e.is_empty())
+            || self
+                .tier_errors
+                .iter()
+                .any(|tiers| tiers.iter().any(|e| !e.is_empty()))
+    }
+}
+
+/// 后台加载一次价格视图所需数据的结果。
+#[derive(Debug, Clone)]
+pub struct LoadedPricingData {
+    pub builtin: PriceTable,
+    pub overrides: PriceTable,
+    pub effective: PriceTable,
+    pub override_error: Option<String>,
+    pub unpriced: Vec<UnpricedModelCount>,
+}
+
+/// 价格视图核心状态机。
+pub struct PricingState {
+    pub load_state: LoadState,
+    pub builtin: PriceTable,
+    pub overrides: PriceTable,
+    pub effective: PriceTable,
+    pub override_error: Option<String>,
+    pub unpriced: Vec<UnpricedModelCount>,
+    pub search_query: String,
+    pub selection: Selection,
+    pub editor: Option<EditDraft>,
+    pub editor_errors: EditValidationErrors,
+    pub saving: bool,
+    pub save_error: Option<String>,
+    pub reprice: RepriceStatus,
+    pub pending_nav: Option<PendingNavigation>,
+}
+
+impl Default for PricingState {
+    fn default() -> Self {
+        Self {
+            load_state: LoadState::Loading,
+            builtin: PriceTable { models: Vec::new() },
+            overrides: PriceTable { models: Vec::new() },
+            effective: PriceTable { models: Vec::new() },
+            override_error: None,
+            unpriced: Vec::new(),
+            search_query: String::new(),
+            selection: Selection::None,
+            editor: None,
+            editor_errors: EditValidationErrors::default(),
+            saving: false,
+            save_error: None,
+            reprice: RepriceStatus::Idle,
+            pending_nav: None,
+        }
+    }
+}
+
+impl PricingState {
+    /// 应用后台加载成功的数据，并处理可能存在的跨视图跳转。
+    pub fn apply_loaded(&mut self, data: LoadedPricingData, today: Date) {
+        self.builtin = data.builtin;
+        self.overrides = data.overrides;
+        self.effective = data.effective;
+        self.override_error = data.override_error;
+        self.unpriced = data.unpriced;
+        self.load_state = LoadState::Ready;
+        self.saving = false;
+
+        if let Some(nav) = self.pending_nav.take() {
+            self.apply_navigation(&nav, today);
+            return;
+        }
+        self.ensure_valid_selection();
+    }
+
+    /// 应用后台加载失败状态。
+    pub fn apply_load_error(&mut self, message: impl Into<String>) {
+        self.load_state = LoadState::Error(message.into());
+        self.saving = false;
+    }
+
+    /// 处理跨视图跳转（`Navigation::Pricing`）。
+    pub fn handle_navigation(&mut self, nav: PendingNavigation, today: Date) {
+        if self.load_state != LoadState::Ready {
+            self.pending_nav = Some(nav);
+            return;
+        }
+        self.apply_navigation(&nav, today);
+    }
+
+    fn apply_navigation(&mut self, nav: &PendingNavigation, today: Date) {
+        self.search_query.clear();
+        self.save_error = None;
+        if let Some(existing) = self
+            .effective
+            .models
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(&nav.model))
+        {
+            self.selection = Selection::Model(existing.id.clone());
+            self.editor = None;
+            self.editor_errors = EditValidationErrors::default();
+            return;
+        }
+        // 未定价模型：直接进入预填的新建表单
+        self.selection = Selection::Unpriced(nav.model.clone());
+        self.editor = Some(EditDraft::new_for_model(
+            &nav.model,
+            nav.provider.as_deref().unwrap_or(""),
+            today,
+        ));
+        self.editor_errors = EditValidationErrors::default();
+    }
+
+    /// 更新搜索关键词，若当前选中项不在过滤结果中则自动调整选中项。
+    pub fn set_search_query(&mut self, query: String) {
+        self.search_query = query;
+        self.ensure_valid_selection();
+    }
+
+    /// 过滤后的未定价模型列表。
+    pub fn filtered_unpriced(&self) -> Vec<&UnpricedModelCount> {
+        let q = self.search_query.trim().to_lowercase();
+        self.unpriced
+            .iter()
+            .filter(|item| q.is_empty() || item.model.to_lowercase().contains(&q))
+            .collect()
+    }
+
+    /// 过滤后的已定价模型列表。
+    pub fn filtered_models(&self) -> Vec<&PriceModel> {
+        let q = self.search_query.trim().to_lowercase();
+        self.effective
+            .models
+            .iter()
+            .filter(|m| {
+                q.is_empty()
+                    || m.id.to_lowercase().contains(&q)
+                    || m.provider.to_lowercase().contains(&q)
+                    || m.matches
+                        .iter()
+                        .any(|pattern| pattern.to_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
+    /// 判断某个模型 id 的来源（内置 / 覆盖内置 / 自定义新增）。
+    pub fn model_origin(&self, id: &str) -> ModelOrigin {
+        let in_builtin = self.builtin.models.iter().any(|m| m.id == id);
+        let in_override = self.overrides.models.iter().any(|m| m.id == id);
+        match (in_builtin, in_override) {
+            (true, true) => ModelOrigin::Overridden,
+            (true, false) => ModelOrigin::Builtin,
+            (false, _) => ModelOrigin::Custom,
+        }
+    }
+
+    /// 选中过滤后列表中的未定价项。
+    pub fn select_unpriced_index(&mut self, index: usize) {
+        if let Some(model) = self
+            .filtered_unpriced()
+            .get(index)
+            .map(|item| item.model.clone())
+        {
+            self.selection = Selection::Unpriced(model);
+            self.editor = None;
+            self.editor_errors = EditValidationErrors::default();
+            self.save_error = None;
+        }
+    }
+
+    /// 选中过滤后列表中的已定价模型。
+    pub fn select_model_index(&mut self, index: usize) {
+        if let Some(id) = self.filtered_models().get(index).map(|m| m.id.clone()) {
+            self.selection = Selection::Model(id);
+            self.editor = None;
+            self.editor_errors = EditValidationErrors::default();
+            self.save_error = None;
+        }
+    }
+
+    /// 键盘上下方向键移动左栏选中项（跨越未定价与已定价两个分组）。
+    pub fn move_selection(&mut self, delta: i32) {
+        if self.editor.is_some() || delta == 0 {
+            return;
+        }
+        let unpriced: Vec<Selection> = self
+            .filtered_unpriced()
+            .into_iter()
+            .map(|item| Selection::Unpriced(item.model.clone()))
+            .collect();
+        let models: Vec<Selection> = self
+            .filtered_models()
+            .into_iter()
+            .map(|m| Selection::Model(m.id.clone()))
+            .collect();
+        let all: Vec<Selection> = unpriced.into_iter().chain(models).collect();
+        if all.is_empty() {
+            self.selection = Selection::None;
+            return;
+        }
+        let current = all.iter().position(|item| item == &self.selection);
+        let next_idx = match current {
+            Some(idx) => {
+                let target = idx as isize + delta as isize;
+                target.clamp(0, (all.len() - 1) as isize) as usize
+            }
+            None => 0,
+        };
+        self.selection = all[next_idx].clone();
+        self.save_error = None;
+    }
+
+    /// 当前选中的已定价模型详情。
+    pub fn selected_model(&self) -> Option<&PriceModel> {
+        match &self.selection {
+            Selection::Model(id) => self.effective.models.iter().find(|m| m.id == *id),
+            _ => None,
+        }
+    }
+
+    /// 当前选中的未定价模型。
+    pub fn selected_unpriced(&self) -> Option<&UnpricedModelCount> {
+        match &self.selection {
+            Selection::Unpriced(name) => self.unpriced.iter().find(|item| item.model == *name),
+            _ => None,
+        }
+    }
+
+    /// 打开新建模型表单。
+    pub fn start_new_model(&mut self, today: Date) {
+        self.editor = Some(EditDraft::new_for_model("", "", today));
+        self.editor_errors = EditValidationErrors::default();
+        self.save_error = None;
+    }
+
+    /// 为当前选中的未定价模型打开添加价格表单。
+    pub fn start_add_selected_unpriced(&mut self, today: Date) {
+        if let Selection::Unpriced(model) = &self.selection {
+            self.editor = Some(EditDraft::new_for_model(model, "", today));
+            self.editor_errors = EditValidationErrors::default();
+            self.save_error = None;
+        }
+    }
+
+    /// 编辑当前选中的已定价模型。
+    pub fn start_edit_selected(&mut self) {
+        if let Some(model) = self.selected_model().cloned() {
+            self.editor = Some(EditDraft::from_price_model(&model));
+            self.editor_errors = EditValidationErrors::default();
+            self.save_error = None;
+        }
+    }
+
+    /// 取消编辑（返回查看态）。
+    pub fn cancel_edit(&mut self) {
+        if self.saving {
+            return;
+        }
+        self.editor = None;
+        self.editor_errors = EditValidationErrors::default();
+        self.save_error = None;
+        self.ensure_valid_selection();
+    }
+
+    /// 校验当前编辑草稿，成功时返回新的覆盖表与合并后的生效表（不直接写盘）。
+    pub fn prepare_save(&mut self) -> Option<(PriceTable, PriceTable, String)> {
+        if self.override_error.is_some() {
+            self.save_error = Some(format!("{ERR_SAVE_FAILED}：请先修复损坏的覆盖文件"));
+            return None;
+        }
+        let draft = self.editor.as_ref()?;
+        let (model, errors) = validate_draft(draft, &self.effective);
+        self.editor_errors = errors;
+        let Some(model) = model else {
+            self.save_error = None;
+            return None;
+        };
+        let next_overrides = upsert_override(&self.overrides, model.clone());
+        match merge_overrides(&self.builtin, &next_overrides) {
+            Ok(merged) => {
+                self.save_error = None;
+                Some((next_overrides, merged, model.id))
+            }
+            Err(error) => {
+                self.save_error = Some(format!("{ERR_SAVE_FAILED}：{error}"));
+                None
+            }
+        }
+    }
+
+    /// 准备“恢复内置”或“删除自定义模型”的新覆盖表与合并生效表（不直接写盘）。
+    pub fn prepare_remove_override(
+        &mut self,
+        id: &str,
+    ) -> Result<(PriceTable, PriceTable), String> {
+        if self.override_error.is_some() {
+            return Err(format!("{ERR_SAVE_FAILED}：请先修复损坏的覆盖文件"));
+        }
+        if !self.overrides.models.iter().any(|m| m.id == id) {
+            return Err(format!("{ERR_SAVE_FAILED}：该模型没有用户覆盖"));
+        }
+        let next_overrides = remove_override(&self.overrides, id);
+        let merged = merge_overrides(&self.builtin, &next_overrides)
+            .map_err(|error| format!("{ERR_SAVE_FAILED}：{error}"))?;
+        Ok((next_overrides, merged))
+    }
+
+    /// 保存覆盖表成功后的状态提交。
+    pub fn commit_saved(
+        &mut self,
+        overrides: PriceTable,
+        effective: PriceTable,
+        select_model_id: Option<String>,
+    ) {
+        self.overrides = overrides;
+        self.effective = effective;
+        self.override_error = None;
+        self.saving = false;
+        self.save_error = None;
+        self.editor = None;
+        self.editor_errors = EditValidationErrors::default();
+        if let Some(id) = select_model_id {
+            if self.effective.models.iter().any(|m| m.id == id) {
+                self.selection = Selection::Model(id);
+            } else {
+                self.ensure_valid_selection();
+            }
+        } else {
+            self.ensure_valid_selection();
+        }
+    }
+
+    /// 保存失败时保留表单与输入，展示错误短语。
+    pub fn fail_save(&mut self, message: impl Into<String>) {
+        self.saving = false;
+        self.save_error = Some(message.into());
+    }
+
+    /// 更新标题栏重算进度。
+    pub fn set_reprice_progress(&mut self, done: u64, total: u64) {
+        self.reprice = RepriceStatus::Running { done, total };
+    }
+
+    /// 更新标题栏重算结束结果。
+    pub fn set_reprice_finished(&mut self, result: Result<(), String>) {
+        self.reprice = match result {
+            Ok(()) => RepriceStatus::Idle,
+            Err(error) => {
+                if error.trim().is_empty() {
+                    RepriceStatus::Failed(ERR_REPRICE_FAILED.to_owned())
+                } else {
+                    RepriceStatus::Failed(format!("{ERR_REPRICE_FAILED}：{error}"))
+                }
+            }
+        };
+    }
+
+    fn ensure_valid_selection(&mut self) {
+        let valid = match &self.selection {
+            Selection::None => false,
+            Selection::Unpriced(name) => self
+                .filtered_unpriced()
+                .iter()
+                .any(|item| item.model == *name),
+            Selection::Model(id) => self.filtered_models().iter().any(|m| m.id == *id),
+        };
+        if valid {
+            return;
+        }
+        if let Some(first_model) = self.filtered_models().first() {
+            self.selection = Selection::Model(first_model.id.clone());
+        } else if let Some(first_unpriced) = self.filtered_unpriced().first() {
+            self.selection = Selection::Unpriced(first_unpriced.model.clone());
+        } else {
+            self.selection = Selection::None;
+        }
+    }
+}
+
+impl EditDraft {
+    pub fn new_for_model(model_name: &str, provider: &str, today: Date) -> Self {
+        let today_str = today.to_string();
+        Self {
+            is_new: true,
+            id: model_name.to_owned(),
+            provider: provider.to_owned(),
+            currency: Currency::Usd,
+            basis: Basis::PromptTotal,
+            matches: model_name.to_owned(),
+            source_url: String::new(),
+            checked: today_str.clone(),
+            groups: vec![EditGroupDraft {
+                from: today_str,
+                service_tier: ServiceTier::Standard,
+                tiers: vec![EditTierDraft::default()],
+            }],
+        }
+    }
+
+    pub fn from_price_model(model: &PriceModel) -> Self {
+        let groups = model
+            .groups
+            .iter()
+            .map(|group| EditGroupDraft {
+                from: group.from.to_string(),
+                service_tier: group.service_tier,
+                tiers: group
+                    .tiers
+                    .iter()
+                    .map(|tier| EditTierDraft {
+                        prompt_max: tier.prompt_max.map(|v| v.to_string()).unwrap_or_default(),
+                        output_max: tier.output_max.map(|v| v.to_string()).unwrap_or_default(),
+                        input: tier.input.map(format_micro_price_plain).unwrap_or_default(),
+                        output: tier
+                            .output
+                            .map(format_micro_price_plain)
+                            .unwrap_or_default(),
+                        cache_read: tier
+                            .cache_read
+                            .map(format_micro_price_plain)
+                            .unwrap_or_default(),
+                        cache_write_5m: tier
+                            .cache_write_5m
+                            .map(format_micro_price_plain)
+                            .unwrap_or_default(),
+                        cache_write_1h: tier
+                            .cache_write_1h
+                            .map(format_micro_price_plain)
+                            .unwrap_or_default(),
+                    })
+                    .collect(),
+            })
+            .collect();
+        Self {
+            is_new: false,
+            id: model.id.clone(),
+            provider: model.provider.clone(),
+            currency: model.currency,
+            basis: model.basis,
+            matches: model.matches.join(", "),
+            source_url: model.source_url.clone(),
+            checked: model.checked.to_string(),
+            groups,
+        }
+    }
+}
+
+/// 在覆盖表中新增或替换指定 `id` 的模型条目。
+pub fn upsert_override(overrides: &PriceTable, model: PriceModel) -> PriceTable {
+    let mut models = overrides.models.clone();
+    if let Some(existing) = models.iter_mut().find(|item| item.id == model.id) {
+        *existing = model;
+    } else {
+        models.push(model);
+    }
+    PriceTable { models }
+}
+
+/// 从覆盖表中移除指定 `id` 的模型条目。
+pub fn remove_override(overrides: &PriceTable, id: &str) -> PriceTable {
+    let models = overrides
+        .models
+        .iter()
+        .filter(|item| item.id != id)
+        .cloned()
+        .collect();
+    PriceTable { models }
+}
+
+/// 逐字段校验编辑草稿（pricing.md §8.3）。
+pub fn validate_draft(
+    draft: &EditDraft,
+    effective: &PriceTable,
+) -> (Option<PriceModel>, EditValidationErrors) {
+    let mut errors = EditValidationErrors {
+        group_errors: vec![String::new(); draft.groups.len()],
+        tier_errors: draft
+            .groups
+            .iter()
+            .map(|g| vec![String::new(); g.tiers.len()])
+            .collect(),
+        ..EditValidationErrors::default()
+    };
+
+    let id = draft.id.trim().to_owned();
+    if id.is_empty() {
+        errors.id = "模型 ID 不能为空".to_owned();
+    } else if draft.is_new && effective.models.iter().any(|m| m.id == id) {
+        errors.id = "模型 ID 已存在".to_owned();
+    }
+
+    let provider = draft.provider.trim().to_owned();
+
+    let matches: Vec<String> = draft
+        .matches
+        .split([',', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    if matches.is_empty() {
+        errors.matches = "至少填写一条匹配规则".to_owned();
+    } else {
+        let mut other_patterns: HashMap<String, &str> = HashMap::new();
+        for model in &effective.models {
+            if !draft.is_new && model.id == id {
+                continue;
+            }
+            for pattern in &model.matches {
+                other_patterns.insert(pattern.to_lowercase(), model.id.as_str());
+            }
+        }
+        for pattern in &matches {
+            if pattern
+                .find('*')
+                .is_some_and(|idx| idx == 0 || idx != pattern.len() - 1)
+            {
+                errors.matches = format!("匹配规则 \"{pattern}\" 的 * 只能在末尾且前有字符");
+                break;
+            }
+            if let Some(other_id) = other_patterns.get(&pattern.to_lowercase()) {
+                errors.matches = format!("匹配规则 \"{pattern}\" 与模型 {other_id} 冲突");
+                break;
+            }
+        }
+    }
+
+    let source_url = draft.source_url.trim().to_owned();
+    if source_url.is_empty() {
+        errors.source_url = "来源不能为空".to_owned();
+    }
+
+    let checked = match draft.checked.trim().parse::<Date>() {
+        Ok(date) => Some(date),
+        Err(_) => {
+            errors.checked = "核对日期须为 YYYY-MM-DD".to_owned();
+            None
+        }
+    };
+
+    if draft.groups.is_empty() {
+        errors.groups_error = "至少添加一个价格组".to_owned();
+    }
+
+    let mut seen_group_keys: HashSet<(Date, &'static str)> = HashSet::new();
+    let mut parsed_groups: Vec<PriceGroup> = Vec::with_capacity(draft.groups.len());
+
+    for (gidx, group) in draft.groups.iter().enumerate() {
+        let mut group_errs: Vec<String> = Vec::new();
+        let from_date = match group.from.trim().parse::<Date>() {
+            Ok(date) => {
+                if !seen_group_keys.insert((date, group.service_tier.as_str())) {
+                    group_errs.push("生效日期与服务层级组合重复".to_owned());
+                }
+                Some(date)
+            }
+            Err(_) => {
+                group_errs.push("生效日期须为 YYYY-MM-DD".to_owned());
+                None
+            }
+        };
+
+        if group.tiers.is_empty() {
+            group_errs.push("至少添加一个档位".to_owned());
+        }
+
+        let mut parsed_tiers: Vec<PriceTier> = Vec::with_capacity(group.tiers.len());
+        let mut seen_bounds: HashSet<(Option<u64>, Option<u64>)> = HashSet::new();
+
+        for (tidx, tier) in group.tiers.iter().enumerate() {
+            let mut field_errs: Vec<&str> = Vec::new();
+            let prompt_max = match parse_positive_u64(&tier.prompt_max) {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    field_errs.push("计档量上限须为正整数");
+                    None
+                }
+            };
+            let output_max = match parse_positive_u64(&tier.output_max) {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    field_errs.push("输出上限须为正整数");
+                    None
+                }
+            };
+            let input = match parse_micro_price(&tier.input) {
+                Ok(v) => Some(v),
+                Err(msg) => {
+                    field_errs.push(match msg {
+                        "负" => "输入单价不能为负",
+                        "小数" => "输入单价最多 6 位小数",
+                        _ => "输入单价格式无效",
+                    });
+                    None
+                }
+            };
+            let output = match parse_micro_price(&tier.output) {
+                Ok(v) => Some(v),
+                Err(msg) => {
+                    field_errs.push(match msg {
+                        "负" => "输出单价不能为负",
+                        "小数" => "输出单价最多 6 位小数",
+                        _ => "输出单价格式无效",
+                    });
+                    None
+                }
+            };
+            let cache_read = match parse_micro_price(&tier.cache_read) {
+                Ok(v) => Some(v),
+                Err(msg) => {
+                    field_errs.push(match msg {
+                        "负" => "缓存读单价不能为负",
+                        "小数" => "缓存读单价最多 6 位小数",
+                        _ => "缓存读单价格式无效",
+                    });
+                    None
+                }
+            };
+            let cache_write_5m = match parse_micro_price(&tier.cache_write_5m) {
+                Ok(v) => Some(v),
+                Err(msg) => {
+                    field_errs.push(match msg {
+                        "负" => "缓存写 5m 单价不能为负",
+                        "小数" => "缓存写 5m 单价最多 6 位小数",
+                        _ => "缓存写 5m 单价格式无效",
+                    });
+                    None
+                }
+            };
+            let cache_write_1h = match parse_micro_price(&tier.cache_write_1h) {
+                Ok(v) => Some(v),
+                Err(msg) => {
+                    field_errs.push(match msg {
+                        "负" => "缓存写 1h 单价不能为负",
+                        "小数" => "缓存写 1h 单价最多 6 位小数",
+                        _ => "缓存写 1h 单价格式无效",
+                    });
+                    None
+                }
+            };
+
+            if let (Some(pm), Some(om)) = (prompt_max, output_max)
+                && !seen_bounds.insert((pm, om))
+            {
+                field_errs.push("档位上限重复");
+            }
+
+            if field_errs.is_empty() {
+                parsed_tiers.push(PriceTier {
+                    prompt_max: prompt_max.unwrap(),
+                    output_max: output_max.unwrap(),
+                    input: input.unwrap(),
+                    output: output.unwrap(),
+                    cache_read: cache_read.unwrap(),
+                    cache_write_5m: cache_write_5m.unwrap(),
+                    cache_write_1h: cache_write_1h.unwrap(),
+                });
+            } else {
+                errors.tier_errors[gidx][tidx] = field_errs.join("；");
+            }
+        }
+
+        // 检查每个 prompt_max 下恰有一档不写 output_max（pricing.md §8.3）
+        if parsed_tiers.len() == group.tiers.len() && !parsed_tiers.is_empty() {
+            for tier in &parsed_tiers {
+                let has_unbounded_output = parsed_tiers
+                    .iter()
+                    .any(|other| other.prompt_max == tier.prompt_max && other.output_max.is_none());
+                if !has_unbounded_output {
+                    group_errs.push("每个计档量上限下须有一档不设输出上限".to_owned());
+                    break;
+                }
+            }
+        }
+
+        if !group_errs.is_empty() {
+            errors.group_errors[gidx] = group_errs.join("；");
+        } else if let Some(from) = from_date {
+            parsed_tiers.sort_by_key(|tier| {
+                (
+                    tier.prompt_max.unwrap_or(u64::MAX),
+                    tier.output_max.unwrap_or(u64::MAX),
+                )
+            });
+            parsed_groups.push(PriceGroup {
+                from,
+                service_tier: group.service_tier,
+                tiers: parsed_tiers,
+            });
+        }
+    }
+
+    if errors.has_any() {
+        return (None, errors);
+    }
+
+    parsed_groups
+        .sort_by(|a, b| (a.from, a.service_tier.as_str()).cmp(&(b.from, b.service_tier.as_str())));
+
+    let model = PriceModel {
+        id,
+        provider,
+        currency: draft.currency,
+        basis: draft.basis,
+        matches,
+        source_url,
+        checked: checked.expect("已校验日期合法"),
+        groups: parsed_groups,
+    };
+    (Some(model), errors)
+}
+
+/// 纯整数解析正整数上限（留空返回 `Ok(None)`）。
+pub fn parse_positive_u64(text: &str) -> Result<Option<u64>, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("非法");
+    }
+    let value: u64 = trimmed.parse().map_err(|_| "溢出")?;
+    if value == 0 {
+        return Err("零");
+    }
+    Ok(Some(value))
+}
+
+/// 纯整数解析单价字符串为微元/百万 token（`i64`），最多 6 位小数、非负；留空返回 `Ok(None)`。
+pub fn parse_micro_price(text: &str) -> Result<Option<i64>, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('-') {
+        return Err("负");
+    }
+    let (whole, frac) = match trimmed.split_once('.') {
+        Some((w, f)) => {
+            if f.is_empty() {
+                return Err("格式");
+            }
+            if f.len() > 6 {
+                return Err("小数");
+            }
+            (w, f)
+        }
+        None => (trimmed, ""),
+    };
+    if whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("格式");
+    }
+    let mut micro: i128 = 0;
+    for byte in whole
+        .bytes()
+        .chain(frac.bytes())
+        .chain(std::iter::repeat_n(b'0', 6 - frac.len()))
+    {
+        micro = micro
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(i128::from(byte - b'0')))
+            .ok_or("溢出")?;
+    }
+    i64::try_from(micro).map(Some).map_err(|_| "溢出")
+}
+
+/// 纯整数格式化微元单价（带币种符号，至少 2 位小数，多于 2 位时去尾零至有效位）。
+pub fn format_micro_price(micro: i64, currency: Currency) -> String {
+    let symbol = match currency {
+        Currency::Usd => "$",
+        Currency::Cny => "¥",
+    };
+    let sign = if micro < 0 { "-" } else { "" };
+    let abs = micro.unsigned_abs();
+    let whole = abs / 1_000_000;
+    let frac = abs % 1_000_000;
+    if frac.is_multiple_of(10_000) {
+        let cents = frac / 10_000;
+        format!("{sign}{symbol}{whole}.{cents:02}")
+    } else {
+        let padded = format!("{frac:06}");
+        let trimmed = padded.trim_end_matches('0');
+        format!("{sign}{symbol}{whole}.{trimmed}")
+    }
+}
+
+/// 纯整数格式化微元单价（表单编辑用，不带币种符号）。
+pub fn format_micro_price_plain(micro: i64) -> String {
+    let sign = if micro < 0 { "-" } else { "" };
+    let abs = micro.unsigned_abs();
+    let whole = abs / 1_000_000;
+    let frac = abs % 1_000_000;
+    if frac == 0 {
+        format!("{sign}{whole}")
+    } else {
+        let padded = format!("{frac:06}");
+        let trimmed = padded.trim_end_matches('0');
+        format!("{sign}{whole}.{trimmed}")
+    }
+}
+
+/// 格式化千分位整数。
+pub fn format_thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let len = digits.len();
+    if len <= 3 {
+        return digits;
+    }
+    let mut out = String::with_capacity(len + (len - 1) / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// 台阶图横轴阈值标签（只对整千/整百万缩写，不擅自换算非整千如 32,768）。
+pub fn format_threshold_label(value: u64) -> String {
+    if value >= 1_000_000 && value.is_multiple_of(1_000_000) {
+        format!("{}M", value / 1_000_000)
+    } else if value >= 1_000 && value.is_multiple_of(1_000) {
+        format!("{}K", value / 1_000)
+    } else {
+        format_thousands(value)
+    }
+}
+
+pub const fn basis_label(basis: Basis) -> &'static str {
+    match basis {
+        Basis::PromptTotal => "完整输入",
+        Basis::InputOnly => "仅输入",
+    }
+}
+
+pub const fn currency_code(currency: Currency) -> &'static str {
+    match currency {
+        Currency::Usd => "USD",
+        Currency::Cny => "CNY",
+    }
+}
+
+pub const fn service_tier_label(tier: ServiceTier) -> &'static str {
+    match tier {
+        ServiceTier::Standard => "标准",
+        ServiceTier::Priority => "优先",
+        ServiceTier::Flex => "弹性",
+        ServiceTier::Batch => "批处理",
+        ServiceTier::Fast => "快速",
+    }
+}
+
+pub fn service_tier_index(tier: ServiceTier) -> i32 {
+    ALL_SERVICE_TIERS
+        .iter()
+        .position(|&item| item == tier)
+        .unwrap_or(0) as i32
+}
+
+pub fn service_tier_from_index(index: i32) -> ServiceTier {
+    ALL_SERVICE_TIERS
+        .get(index.max(0) as usize)
+        .copied()
+        .unwrap_or(ServiceTier::Standard)
+}
+
+/// 计算单组价格的台阶图几何（横轴计档量、纵轴输入单价；同一 `prompt_max` 只画无 `output_max` 的一档）。
+pub fn build_step_chart(
+    tiers: &[PriceTier],
+    currency: Currency,
+    width: f32,
+    height: f32,
+) -> StepChartData {
+    let mut plotted: Vec<&PriceTier> = tiers.iter().filter(|t| t.output_max.is_none()).collect();
+    plotted.sort_by_key(|t| t.prompt_max.unwrap_or(u64::MAX));
+
+    let prices: Vec<i64> = plotted.iter().filter_map(|t| t.input).collect();
+    if plotted.is_empty() || prices.is_empty() {
+        return StepChartData {
+            has_data: false,
+            path: String::new(),
+            thresholds: Vec::new(),
+            x_labels: Vec::new(),
+            y_max: String::new(),
+            y_min: String::new(),
+        };
+    }
+
+    let max_price = prices.iter().copied().max().unwrap_or(0);
+    let pad_top = 14.0_f32;
+    let pad_bottom = 14.0_f32;
+    let usable_h = (height - pad_top - pad_bottom).max(1.0);
+
+    let y_for_price = |price: i64| -> f32 {
+        if max_price <= 0 {
+            height - pad_bottom
+        } else if plotted.len() == 1 {
+            pad_top + usable_h * 0.35
+        } else {
+            let ratio = (price.max(0) as f64 / max_price as f64).clamp(0.0, 1.0) as f32;
+            pad_top + usable_h * (1.0 - ratio)
+        }
+    };
+
+    let y_max = format_micro_price(max_price, currency);
+    let y_min = format_micro_price(0, currency);
+
+    // 计算每个档位区间的 [x0_ratio, x1_ratio] 与阈值竖线
+    let mut segments: Vec<(f32, f32, Option<i64>)> = Vec::with_capacity(plotted.len());
+    let mut thresholds: Vec<f32> = Vec::new();
+    let mut x_labels: Vec<(f32, String)> = Vec::new();
+
+    if plotted.len() == 1 {
+        segments.push((0.0, 1.0, plotted[0].input));
+        if let Some(limit) = plotted[0].prompt_max {
+            x_labels.push((0.0, "0".to_owned()));
+            x_labels.push((1.0, format_threshold_label(limit)));
+        } else {
+            x_labels.push((0.0, "0".to_owned()));
+            x_labels.push((1.0, "无上限".to_owned()));
+        }
+    } else {
+        let has_unbounded = plotted.last().is_some_and(|t| t.prompt_max.is_none());
+        let finite_limits: Vec<u64> = plotted.iter().filter_map(|t| t.prompt_max).collect();
+        let last_finite = finite_limits.last().copied().unwrap_or(1).max(1);
+        let x_max = if has_unbounded {
+            (last_finite as f64) * 1.4
+        } else {
+            last_finite as f64
+        };
+
+        let mut prev_ratio = 0.0_f32;
+        for (idx, tier) in plotted.iter().enumerate() {
+            let is_last = idx + 1 == plotted.len();
+            let end_ratio = if let Some(limit) = tier.prompt_max {
+                if is_last && !has_unbounded {
+                    1.0_f32
+                } else {
+                    let raw = (limit as f64 / x_max) as f32;
+                    let min_step = prev_ratio + 0.06;
+                    raw.clamp(min_step, 0.92)
+                }
+            } else {
+                1.0_f32
+            };
+            segments.push((prev_ratio, end_ratio, tier.input));
+            if let Some(limit) = tier.prompt_max {
+                if !is_last {
+                    thresholds.push(end_ratio);
+                }
+                x_labels.push((end_ratio, format_threshold_label(limit)));
+            }
+            prev_ratio = end_ratio;
+        }
+    }
+
+    // 生成 SVG 台阶折线路径
+    let mut path = String::new();
+    let mut prev_end: Option<(f32, f32)> = None;
+    for (r0, r1, input) in segments {
+        let Some(price) = input else {
+            prev_end = None;
+            continue;
+        };
+        let x0 = r0 * width;
+        let x1 = r1 * width;
+        let y = y_for_price(price);
+        if let Some((px, _py)) = prev_end {
+            if (px - x0).abs() < 0.01 {
+                path.push_str(&format!(" L {x0:.1} {y:.1} L {x1:.1} {y:.1}"));
+            } else {
+                path.push_str(&format!(" M {x0:.1} {y:.1} L {x1:.1} {y:.1}"));
+            }
+        } else {
+            if !path.is_empty() {
+                path.push(' ');
+            }
+            path.push_str(&format!("M {x0:.1} {y:.1} L {x1:.1} {y:.1}"));
+        }
+        prev_end = Some((x1, y));
+    }
+
+    StepChartData {
+        has_data: !path.is_empty(),
+        path,
+        thresholds,
+        x_labels,
+        y_max,
+        y_min,
+    }
+}

@@ -1,0 +1,23 @@
+{
+  "windows": [
+    {
+      "id": "quota",
+      "label": "密钥总额度",
+      "used_ppm": 1000000,
+      "used": "12.5",
+      "limit": "12.5",
+      "unit": "money",
+      "currency": "USD"
+    }
+  ],
+  "balances": [
+    {
+      "id": "balance",
+      "amount": "0",
+      "total": "12.5",
+      "unit": "money",
+      "currency": "USD"
+    }
+  ],
+  "fetched_at": "2026-12-07T00:00:00Z"
+}

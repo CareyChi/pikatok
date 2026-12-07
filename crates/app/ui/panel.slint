@@ -1,0 +1,531 @@
+// 电量面板：读数区、额度区与底栏（ui.md §3.2、§3.3；dev-ui.md U03、U10）。
+// 无边框、圆角、失焦隐藏、120ms 淡入（系统减少动画时取消）；额度区见 panel_quota.slint。
+import { Palette } from "std-widgets.slint";
+import { Theme, ThemeMode } from "theme.slint";
+import { QuotaBalanceRow, QuotaGroup, QuotaSection, QuotaTone, QuotaWindowRow } from "panel_quota.slint";
+import { BarChart } from "widgets/bar_chart.slint";
+import { ProgressBar } from "widgets/progress_bar.slint";
+import { Readout, ReadoutSize } from "widgets/readout.slint";
+
+export { Theme, ThemeMode, QuotaBalanceRow, QuotaGroup, QuotaTone, QuotaWindowRow }
+
+// 底栏图标按钮：悬停铺底色，键盘聚焦显示聚焦环，Space / Return 触发。
+component PanelIconButton {
+    in property <string> label;
+    callback clicked();
+
+    width: Theme.control_height;
+    height: Theme.control_height;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    forward-focus: i-focus;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    Rectangle {
+        border-radius: Theme.radius_control;
+        background: i-touch.has-hover ? Theme.charge_off : Theme.transparent_color;
+    }
+
+    // 图标居中
+    HorizontalLayout {
+        alignment: center;
+
+        VerticalLayout {
+            alignment: center;
+
+            @children
+        }
+    }
+
+    i-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    i-focus := FocusScope {
+        x: 0;
+        width: 0;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    if i-focus.has-focus : Rectangle {
+        border-radius: Theme.radius_control;
+        border-width: Theme.focus_ring_width;
+        border-color: Theme.focus_ring;
+    }
+}
+
+// 底栏文字链接：未计价提示。
+component PanelLink {
+    in property <string> text;
+    callback clicked();
+
+    height: Theme.control_height;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    forward-focus: i-focus;
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    Rectangle {
+        border-radius: Theme.radius_control;
+        background: i-touch.has-hover ? Theme.charge_off : Theme.transparent_color;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space_4;
+        padding-right: Theme.space_4;
+
+        Text {
+            text: root.text;
+            color: Theme.low_text;
+            font-size: Theme.font_size_sm;
+            font-family: Theme.font_ui;
+            wrap: no-wrap;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+    }
+
+    i-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    i-focus := FocusScope {
+        x: 0;
+        width: 0;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    if i-focus.has-focus : Rectangle {
+        border-radius: Theme.radius_control;
+        border-width: Theme.focus_ring_width;
+        border-color: Theme.focus_ring;
+    }
+}
+
+// 16px 线性图标（ui.md §2.4）
+component LineIcon inherits Path {
+    width: Theme.icon_size;
+    height: Theme.icon_size;
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 16;
+    viewbox-height: 16;
+    stroke: Theme.text;
+    stroke-width: Theme.icon_stroke;
+    fill: Theme.transparent_color;
+}
+
+// 刷新图标：顺时针圆弧，箭头在弧的末端。
+// 软件渲染器不支持元素旋转，转动由各端点绕中心 (8, 8) 计算得出。
+component RefreshIcon inherits LineIcon {
+    in property <angle> turn;
+    private property <float> tip_x: 8 + 5 * cos(root.turn - 90deg);
+    private property <float> tip_y: 8 + 5 * sin(root.turn - 90deg);
+
+    MoveTo {
+        x: 8 + 5 * cos(root.turn - 25deg);
+        y: 8 + 5 * sin(root.turn - 25deg);
+    }
+
+    ArcTo {
+        radius-x: 5;
+        radius-y: 5;
+        large-arc: true;
+        sweep: true;
+        x: root.tip_x;
+        y: root.tip_y;
+    }
+
+    LineTo {
+        x: 8 + 7.5 * cos(root.turn - 109deg);
+        y: 8 + 7.5 * sin(root.turn - 109deg);
+    }
+
+    MoveTo {
+        x: root.tip_x;
+        y: root.tip_y;
+    }
+
+    LineTo {
+        x: 8 + 3.5 * cos(root.turn - 130deg);
+        y: 8 + 3.5 * sin(root.turn - 130deg);
+    }
+}
+
+export component PanelWindow inherits Window {
+    width: 360px;
+    height: root.panel_height;
+    no-frame: true;
+    always-on-top: true;
+    background: Theme.transparent_color;
+    title: "pikatok";
+
+    // 高随内容、最高 560（ui.md §3.2）；宿主据此定位
+    out property <length> panel_height: min(i-body.preferred-height, 560px);
+
+    // 宿主控制显隐与淡入；隐藏时即时归零，显示时按 Theme.motion_panel_fade 淡入
+    in property <bool> panel_visible: false;
+
+    // —— 读数区 ——
+    in property <string> today_value;
+    // 与过去 7 日日均的比较，如 +18%
+    in property <string> comparison;
+    // 24 根小时柱的高度比例
+    in property <[float]> hourly_ratios;
+    in property <int> highlight_hour: -1;
+    // 读取失败时的固定短语
+    in property <string> error_text;
+    // 正在导入历史
+    in property <bool> importing;
+    in property <float> import_ratio;
+    in property <string> imported_requests;
+
+    // —— 额度区 ——
+    // 已读到账户列表；读到之前额度区不占位
+    in property <bool> quota_ready;
+    in property <[QuotaGroup]> quota_groups;
+    in property <string> quota_error;
+    // 有账户正在查询额度：刷新图标转动
+    in property <bool> quota_refreshing;
+
+    // —— 底栏 ——
+    // 今日未计价请求数；为空时不显示
+    in property <string> unpriced_count;
+    in property <string> updated_text;
+    // 悬停时显示的绝对时间
+    in property <string> updated_absolute;
+    in property <bool> paused;
+    // 正在读取或扫描：刷新图标转动
+    in property <bool> refreshing;
+
+    callback close_requested();
+    callback refresh_requested();
+    callback expand_requested();
+    callback unpriced_requested();
+    callback add_account_requested();
+    // 深浅色变化时通知宿主重画托盘图标
+    callback theme_changed();
+    // 账户行实例化后高度才更新，通知宿主按新高度重新贴边
+    callback height_changed();
+    changed panel_height => {
+        root.height_changed();
+    }
+
+    // 标准控件（如滚动条）的配色跟随应用主题，本窗口的 Palette 随 Theme.dark 设置
+    private property <bool> theme_dark: Theme.dark;
+    function sync_color_scheme() {
+        Palette.color-scheme = root.theme_dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    init => {
+        root.sync_color_scheme();
+    }
+    changed theme_dark => {
+        root.sync_color_scheme();
+        root.theme_changed();
+    }
+
+    // 悬停详情；面板隐藏与额度数据更换时撤下
+    private property <string> tip_text;
+    private property <length> tip_top;
+    private property <length> tip_bottom;
+    changed panel_visible => {
+        root.tip_text = "";
+    }
+    changed quota_groups => {
+        root.tip_text = "";
+    }
+
+    // 金额放不下 hero 字号时改用 xl，整串金额保持可见
+    private property <length> value_space: root.width - Theme.space_16 * 2 - i-today-measure.preferred-width
+        - Theme.space_8 - (root.hourly_ratios.length > 0 ? i-chart.width + Theme.space_12 : Theme.zero);
+
+    i-today-measure := Text {
+        visible: false;
+        text: @tr("今日");
+        font-size: Theme.font_size_md;
+        font-family: Theme.font_ui;
+        wrap: no-wrap;
+    }
+
+    i-value-measure := Text {
+        visible: false;
+        text: root.today_value;
+        font-size: Theme.font_size_hero;
+        font-family: Theme.font_mono;
+        wrap: no-wrap;
+    }
+
+    forward-focus: i-focus;
+
+    i-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close_requested();
+                return accept;
+            }
+            // 额度区超出时用方向键滚动
+            if event.text == Key.UpArrow || event.text == Key.DownArrow {
+                i-quota-scroll.scroll_by(event.text == Key.UpArrow ? -Theme.row_height_list : Theme.row_height_list);
+                return accept;
+            }
+            reject
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Theme.surface;
+            border-radius: Theme.radius_panel;
+            border-width: Theme.border_width;
+            border-color: Theme.hairline;
+            clip: true;
+
+            opacity: root.panel_visible ? 1.0 : 0.0;
+            animate opacity {
+                duration: root.panel_visible ? Theme.motion_panel_fade : Theme.motion_instant;
+                easing: ease-out;
+            }
+
+            i-body := VerticalLayout {
+                // —— ① 读数区 ——
+                HorizontalLayout {
+                    padding: Theme.space_16;
+                    spacing: Theme.space_12;
+
+                    VerticalLayout {
+                        spacing: Theme.space_4;
+                        horizontal-stretch: 1;
+
+                        HorizontalLayout {
+                            height: i-value-measure.preferred-height;
+                            spacing: Theme.space_8;
+                            alignment: start;
+
+                            Text {
+                                text: i-today-measure.text;
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_md;
+                                font-family: Theme.font_ui;
+                                wrap: no-wrap;
+                                vertical-alignment: center;
+                            }
+
+                            VerticalLayout {
+                                alignment: center;
+
+                                Readout {
+                                    value: root.today_value;
+                                    size: i-value-measure.preferred-width > root.value_space ? ReadoutSize.large : ReadoutSize.hero;
+                                }
+                            }
+                        }
+
+                        // 说明行；导入时换成进度条与已导入请求数，面板高度不变
+                        Rectangle {
+                            height: i-caption.preferred-height;
+
+                            i-caption := Text {
+                                width: parent.width;
+                                visible: !root.importing || root.error_text != "";
+                                text: root.error_text != "" ? root.error_text
+                                    : root.comparison != "" ? @tr("等价费用 · 较 7 日均 {}", root.comparison)
+                                    : @tr("等价费用");
+                                color: root.error_text != "" ? Theme.low_text : Theme.text_dim;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_ui;
+                                wrap: no-wrap;
+                                overflow: elide;
+                            }
+
+                            if root.importing && root.error_text == "" : HorizontalLayout {
+                                spacing: Theme.space_8;
+
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+
+                                    ProgressBar {
+                                        value: root.import_ratio;
+                                    }
+                                }
+
+                                Text {
+                                    text: @tr("已导入 {} 个请求", root.imported_requests);
+                                    color: Theme.text_dim;
+                                    font-size: Theme.font_size_sm;
+                                    font-family: Theme.font_ui;
+                                    wrap: no-wrap;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    // 24 根小时柱，当前小时高亮
+                    i-chart := BarChart {
+                        values: root.hourly_ratios;
+                        highlight_index: root.highlight_hour;
+                        min_bar_height: Theme.ruler_bar_min_height;
+                        accessible-label: @tr("今日各小时费用");
+                    }
+                }
+
+                Rectangle {
+                    height: Theme.border_width;
+                    background: Theme.hairline;
+                }
+
+                // —— ② 额度区：超出面板高度时滚动 ——
+                i-quota-scroll := Flickable {
+                    min-height: 0px;
+                    preferred-height: i-quota.preferred-height;
+                    content-height: max(self.height, i-quota.preferred-height);
+
+                    public function scroll_by(delta: length) {
+                        self.content-y = max(self.height - self.content-height, min(0px, self.content-y - delta));
+                    }
+
+                    i-quota := QuotaSection {
+                        x: 0;
+                        y: 0;
+                        width: parent.width;
+                        height: self.preferred-height;
+                        ready: root.quota_ready;
+                        groups: root.quota_groups;
+                        error_text: root.quota_error;
+                        add_account_requested => {
+                            root.add_account_requested();
+                        }
+                        show_tip(detail, top, bottom) => {
+                            root.tip_text = detail;
+                            root.tip_top = top;
+                            root.tip_bottom = bottom;
+                        }
+                        hide_tip => {
+                            root.tip_text = "";
+                        }
+                    }
+                }
+
+                if root.quota_ready || root.quota_error != "" : Rectangle {
+                    height: Theme.border_width;
+                    background: Theme.hairline;
+                }
+
+                // —— ③ 底栏 ——
+                HorizontalLayout {
+                    padding-left: Theme.space_12;
+                    padding-right: Theme.space_12;
+                    padding-top: Theme.space_8;
+                    padding-bottom: Theme.space_8;
+                    spacing: Theme.space_8;
+
+                    if root.unpriced_count != "" : PanelLink {
+                        text: @tr("另有 {} 条未计价 ›", root.unpriced_count);
+                        clicked => {
+                            root.unpriced_requested();
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+
+                    // 最近一次刷新的相对时间，悬停显示绝对时间
+                    Text {
+                        text: i-time-hover.has-hover && root.updated_absolute != "" ? root.updated_absolute
+                            : root.paused ? @tr("已暂停")
+                            : root.updated_text;
+                        color: Theme.text_dim;
+                        font-size: Theme.font_size_sm;
+                        font-family: Theme.font_ui;
+                        wrap: no-wrap;
+                        horizontal-stretch: 0;
+                        vertical-alignment: center;
+
+                        i-time-hover := TouchArea { }
+                    }
+
+                    PanelIconButton {
+                        label: @tr("刷新");
+                        clicked => {
+                            root.refresh_requested();
+                        }
+
+                        RefreshIcon {
+                            turn: (root.refreshing || root.quota_refreshing) && root.panel_visible
+                                ? mod(animation-tick() / 1s, 1.0) * 360deg
+                                : 0deg;
+                        }
+                    }
+
+                    PanelIconButton {
+                        label: @tr("展开");
+                        clicked => {
+                            root.expand_requested();
+                        }
+
+                        LineIcon {
+                            commands: "M 3 13 L 13 3 M 8.5 3 L 13 3 L 13 7.5 M 3 8.5 L 3 13 L 7.5 13";
+                        }
+                    }
+                }
+            }
+
+            // 悬停详情浮层：行下方放不下时放到行上方
+            if root.tip_text != "" : Rectangle {
+                x: Theme.space_16;
+                y: root.tip_bottom + self.height <= parent.height ? root.tip_bottom : max(0px, root.tip_top - self.height);
+                width: parent.width - Theme.space_16 * 2;
+                height: i-tip.preferred-height;
+                background: Theme.surface;
+                border-radius: Theme.radius_control;
+                border-width: Theme.border_width;
+                border-color: Theme.text_dim;
+
+                i-tip := VerticalLayout {
+                    padding: Theme.space_8;
+
+                    Text {
+                        text: root.tip_text;
+                        color: Theme.text;
+                        font-size: Theme.font_size_sm;
+                        font-family: Theme.font_ui;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+    }
+}

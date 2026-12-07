@@ -1,0 +1,40 @@
+use std::path::Path;
+
+use app::BUILTIN_PLUGINS;
+use plugin::{BuiltinPlugin, HostInfo, PluginStatus, load_plugins};
+
+#[test]
+fn embedded_plugins_match_repository_and_load() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let count = std::fs::read_dir(root)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.path().is_dir() && entry.path().join("plugin.toml").is_file())
+        .count();
+    assert_eq!(BUILTIN_PLUGINS.len(), count);
+
+    let builtins = BUILTIN_PLUGINS
+        .iter()
+        .map(|(directory, manifest)| BuiltinPlugin {
+            directory,
+            manifest,
+        })
+        .collect::<Vec<_>>();
+    let host = HostInfo {
+        api_version: 1,
+        version: env!("CARGO_PKG_VERSION").parse().unwrap(),
+        other_ids: Vec::new(),
+    };
+    let absent = std::env::temp_dir().join(format!("pikatok-builtins-{}", std::process::id()));
+    let loaded = load_plugins(&builtins, &absent, &host, &[]).unwrap();
+    assert_eq!(loaded.len(), count);
+    for plugin in loaded {
+        assert_eq!(
+            plugin.status,
+            PluginStatus::Enabled,
+            "{}: {:?}",
+            plugin.id,
+            plugin.errors
+        );
+    }
+}

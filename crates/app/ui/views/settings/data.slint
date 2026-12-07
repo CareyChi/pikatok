@@ -1,0 +1,199 @@
+// 设置：数据分段（ui.md §4.6；dev-ui.md U09、dev-core.md K09）。
+// 数据与回调放在 StorageData，由 src/bridge/main_window/general.rs 接入。
+import { Theme } from "../../theme.slint";
+import { Button } from "../../widgets/button.slint";
+import { TextField } from "../../widgets/text_field.slint";
+import { SectionHeading, FieldRow, FieldText, ErrorText } from "currency.slint";
+
+export enum StoragePurgeState {
+    idle,
+    confirm,
+    running,
+    done,
+}
+
+export global StorageData {
+    in property <string> data_dir;
+    in property <bool> portable;
+    in property <bool> open_failed;
+
+    in-out property <string> purge_date;
+    // 待确认的清理日期
+    in property <string> confirm_date;
+    in property <StoragePurgeState> purge_state;
+    in property <bool> date_invalid;
+    in property <bool> purge_failed;
+
+    in property <[string]> hosts;
+    in property <bool> hosts_loading;
+    in property <bool> hosts_failed;
+
+    callback open_folder_requested();
+    callback purge_requested();
+    callback purge_confirmed();
+    callback purge_cancelled();
+}
+
+// 长路径与长主机名换行显示完整内容，不撑宽页面
+component WrappedText inherits Text {
+    min-height: Theme.control_height;
+    color: Theme.text;
+    font-size: Theme.font_size_md;
+    font-family: Theme.font_ui;
+    wrap: char-wrap;
+    vertical-alignment: center;
+}
+
+export component StorageSection inherits VerticalLayout {
+    spacing: Theme.space_8;
+
+    SectionHeading {
+        text: @tr("数据");
+    }
+
+    FieldRow {
+        label: @tr("数据目录");
+        alignment: stretch;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: start;
+
+            WrappedText {
+                text: StorageData.data_dir;
+            }
+
+            if StorageData.open_failed : ErrorText {
+                text: @tr("打开失败");
+            }
+        }
+
+        VerticalLayout {
+            alignment: start;
+
+            Button {
+                text: @tr("打开文件夹");
+                clicked => {
+                    StorageData.open_folder_requested();
+                }
+            }
+        }
+    }
+
+    FieldRow {
+        label: @tr("便携模式");
+
+        FieldText {
+            text: StorageData.portable ? @tr("已启用") : @tr("未启用");
+        }
+    }
+
+    FieldRow {
+        label: @tr("清理请求记录");
+
+        i-date := TextField {
+            width: 160px;
+            placeholder: "YYYY-MM-DD";
+            accessible-label: @tr("清理此日期之前的记录");
+            text <=> StorageData.purge_date;
+            enabled: StorageData.purge_state != StoragePurgeState.running;
+            accepted => {
+                StorageData.purge_requested();
+            }
+        }
+
+        i-purge := Button {
+            text: @tr("清理");
+            enabled: StorageData.purge_state == StoragePurgeState.idle || StorageData.purge_state == StoragePurgeState.done;
+            clicked => {
+                StorageData.purge_requested();
+            }
+        }
+
+        if StorageData.purge_state == StoragePurgeState.running : FieldText {
+            text: @tr("清理中");
+            color: Theme.text_dim;
+        }
+
+        if StorageData.purge_state == StoragePurgeState.done : FieldText {
+            text: @tr("已清理");
+            color: Theme.ok_text;
+        }
+
+        if StorageData.date_invalid : ErrorText {
+            text: @tr("日期无效");
+        }
+
+        if StorageData.purge_failed : ErrorText {
+            text: @tr("清理失败");
+        }
+    }
+
+    // 确认行：焦点落在“取消”上，Esc 取消确认而不关闭设置
+    if StorageData.purge_state == StoragePurgeState.confirm : FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                StorageData.purge_cancelled();
+                i-purge.focus();
+                return accept;
+            }
+            return reject;
+        }
+
+        FieldRow {
+            label: "";
+
+            FieldText {
+                text: @tr("删除 {} 之前的请求记录", StorageData.confirm_date);
+            }
+
+            Button {
+                text: @tr("确认清理");
+                danger: true;
+                clicked => {
+                    i-date.focus();
+                    StorageData.purge_confirmed();
+                }
+            }
+
+            i-cancel := Button {
+                text: @tr("取消");
+                clicked => {
+                    StorageData.purge_cancelled();
+                    i-purge.focus();
+                }
+                init => {
+                    self.focus();
+                }
+            }
+        }
+    }
+
+    FieldRow {
+        label: @tr("出站主机");
+        alignment: stretch;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: start;
+
+            if StorageData.hosts_loading : FieldText {
+                text: @tr("加载中");
+                color: Theme.text_dim;
+            }
+
+            if StorageData.hosts_failed : ErrorText {
+                text: @tr("读取失败");
+            }
+
+            if !StorageData.hosts_loading && !StorageData.hosts_failed && StorageData.hosts.length == 0 : FieldText {
+                text: "—";
+                color: Theme.text_dim;
+            }
+
+            for host in StorageData.hosts : WrappedText {
+                text: host;
+            }
+        }
+    }
+}

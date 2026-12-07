@@ -1,0 +1,959 @@
+// 主窗口外壳与范围尺（ui.md §4、§4.1、§4.8；dev-ui.md U04）。
+//
+// 自绘标题栏（拖动、双击最大化、平台样式系统按钮）、视图分段切换（概览、账本、额度、价格）、
+// 范围尺（48px 日序列柱、单击、拖选、滚轮缩放 30/90/365 天、快捷范围与合计读数）、
+// 设置覆盖层与键盘快捷键。颜色与尺寸全部引用 Theme，不写字面量。
+import { Palette } from "std-widgets.slint";
+import { Theme, ThemeMode } from "theme.slint";
+import { OverviewData, OverviewView } from "views/overview.slint";
+import { LedgerData, LedgerView } from "views/ledger.slint";
+import { QuotaData, QuotaView } from "views/quota.slint";
+import { PricingData, PricingView, RepriceIndicator } from "views/pricing.slint";
+import { SettingsView } from "views/settings.slint";
+import { PluginsData } from "views/settings/plugins.slint";
+import { PluginConsentDialog } from "views/settings/consent.slint";
+import { CurrencyData } from "views/settings/currency.slint";
+import { AppearanceData } from "views/settings/appearance.slint";
+import { StartupData } from "views/settings/startup.slint";
+import { StorageData } from "views/settings/data.slint";
+import { AboutData } from "views/settings/about.slint";
+import { AccountsData } from "views/settings/accounts.slint";
+import { AlertsData } from "views/settings/alerts.slint";
+
+export { Theme, ThemeMode }
+
+// 各视图的数据全局对象：Rust 侧只能访问在此导出的全局对象
+export {
+    OverviewData,
+    LedgerData,
+    QuotaData,
+    PricingData,
+    PluginsData,
+    CurrencyData,
+    AppearanceData,
+    StartupData,
+    StorageData,
+    AboutData,
+    AccountsData,
+    AlertsData,
+}
+
+export enum MainView {
+    overview,
+    ledger,
+    quota,
+    pricing,
+}
+
+export enum RangePreset {
+    none,
+    today,
+    last_7d,
+    last_30d,
+    this_month,
+}
+
+export enum ResizeEdge {
+    north,
+    south,
+    east,
+    west,
+    north_east,
+    north_west,
+    south_east,
+    south_west,
+}
+
+export struct RulerBar {
+    height_ratio: float,
+    selected: bool,
+}
+
+component SegmentTab {
+    in property <string> label: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    height: Theme.segment_height;
+    horizontal-stretch: 0;
+    accessible-role: tab;
+    accessible-label: root.label;
+
+    Rectangle {
+        border-radius: Theme.radius_control;
+        background: root.active ? Theme.charge : (i-touch.has-hover ? Theme.charge_off : Theme.transparent_color);
+
+        HorizontalLayout {
+            padding-left: Theme.space_12;
+            padding-right: Theme.space_12;
+            alignment: center;
+
+            Text {
+                text: root.label;
+                color: root.active ? Theme.on_charge : Theme.text;
+                font-size: Theme.font_size_md;
+                font-family: Theme.font_ui;
+                wrap: no-wrap;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    i-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component PresetChip {
+    in property <string> label: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    height: Theme.preset_height;
+    horizontal-stretch: 0;
+    accessible-role: button;
+    accessible-label: root.label;
+
+    Rectangle {
+        border-radius: Theme.radius_control;
+        border-width: Theme.border_width;
+        border-color: root.active ? Theme.charge : (i-touch.has-hover ? Theme.text_dim : Theme.hairline);
+        background: root.active ? Theme.surface : (i-touch.has-hover ? Theme.charge_off : Theme.transparent_color);
+
+        HorizontalLayout {
+            padding-left: Theme.space_8;
+            padding-right: Theme.space_8;
+            alignment: center;
+
+            Text {
+                text: root.label;
+                color: root.active ? Theme.charge_ink : Theme.text_dim;
+                font-size: Theme.font_size_sm;
+                font-family: Theme.font_ui;
+                wrap: no-wrap;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    i-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component TitleIconButton {
+    in property <string> label: "";
+    in property <bool> active: false;
+    in property <bool> danger: false;
+    callback clicked();
+
+    width: Theme.window_btn_width;
+    height: Theme.titlebar_height;
+    horizontal-stretch: 0;
+    accessible-role: button;
+    accessible-label: root.label;
+
+    out property <bool> hovered: i-touch.has-hover;
+
+    Rectangle {
+        background: root.danger && i-touch.has-hover ? Theme.low
+            : root.active ? Theme.charge_off
+            : i-touch.has-hover ? Theme.charge_off
+            : Theme.transparent_color;
+    }
+
+    @children
+
+    i-touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component RangeRuler {
+    in property <[RulerBar]> bars: [];
+    in property <int> selection_start_idx: -1;
+    in property <int> selection_end_idx: -1;
+    in property <RangePreset> active_preset: RangePreset.last_7d;
+    in property <string> summary: "";
+    in property <bool> loading: false;
+    in property <string> error_text: "";
+
+    callback preset_selected(RangePreset);
+    callback range_selected(int, int);
+    callback zoom_requested(int);
+
+    private property <int> bar_count: max(1, root.bars.length);
+    private property <bool> dragging: false;
+    private property <int> drag_anchor: -1;
+
+    pure function index_from_x(mx: length, total_w: length, count: int) -> int {
+        if count <= 1 || total_w <= Theme.zero {
+            return 0;
+        }
+        return clamp(Math.floor((mx / total_w) * count), 0, count - 1);
+    }
+
+    Rectangle {
+        background: Theme.surface;
+
+        VerticalLayout {
+            padding-left: Theme.space_16;
+            padding-right: Theme.space_16;
+            padding-top: Theme.space_8;
+            padding-bottom: Theme.space_8;
+            spacing: Theme.space_8;
+
+            // 48px 高日序列细柱带（ui.md §4.1）
+            i-strip := Rectangle {
+                height: Theme.ruler_height;
+                background: Theme.transparent_color;
+                clip: true;
+
+                private property <length> step: self.width / root.bar_count;
+                private property <length> bar_w: max(Theme.border_width, self.step - Theme.bar_gap);
+                private property <length> plot_h: self.height - Theme.ruler_track_height - Theme.space_4;
+
+                // 底线
+                Rectangle {
+                    x: Theme.zero;
+                    y: parent.height - Theme.ruler_track_height;
+                    width: parent.width;
+                    height: Theme.border_width;
+                    background: Theme.hairline;
+                }
+
+                // 日序列柱
+                for bar[index] in root.bars : Rectangle {
+                    private property <length> h: bar.height_ratio > 0
+                        ? max(Theme.ruler_bar_min_height, clamp(bar.height_ratio, 0, 1) * i-strip.plot_h)
+                        : Theme.zero;
+                    x: index * i-strip.step;
+                    y: i-strip.plot_h - self.h;
+                    width: i-strip.bar_w;
+                    height: self.h;
+                    border-radius: Theme.radius_small;
+                    background: bar.selected ? Theme.charge : Theme.text_dim;
+                }
+
+                // 选中范围底部轨道指示 [══════]
+                if root.selection_start_idx >= 0 && root.selection_end_idx >= root.selection_start_idx && root.bars.length > 0 : Rectangle {
+                    x: root.selection_start_idx * i-strip.step;
+                    y: parent.height - Theme.ruler_track_height;
+                    width: max(i-strip.bar_w, (root.selection_end_idx - root.selection_start_idx + 1) * i-strip.step - Theme.bar_gap);
+                    height: Theme.ruler_track_height;
+                    border-radius: Theme.radius_small;
+                    background: Theme.charge;
+                }
+
+                i-ruler-touch := TouchArea {
+                    mouse-cursor: ew-resize;
+
+                    pointer-event(event) => {
+                        if root.bars.length <= 0 {
+                            return;
+                        }
+                        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                            root.drag_anchor = root.index_from_x(self.mouse-x, self.width, root.bars.length);
+                            root.dragging = true;
+                            root.range_selected(root.drag_anchor, root.drag_anchor);
+                        } else if event.kind == PointerEventKind.move && root.dragging && root.drag_anchor >= 0 {
+                            let cur = root.index_from_x(self.mouse-x, self.width, root.bars.length);
+                            root.range_selected(min(root.drag_anchor, cur), max(root.drag_anchor, cur));
+                        } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
+                            if root.dragging && root.drag_anchor >= 0 {
+                                let cur = root.index_from_x(self.mouse-x, self.width, root.bars.length);
+                                root.range_selected(min(root.drag_anchor, cur), max(root.drag_anchor, cur));
+                            }
+                            root.dragging = false;
+                            root.drag_anchor = -1;
+                        }
+                    }
+
+                    scroll-event(event) => {
+                        if event.delta-y > Theme.zero {
+                            root.zoom_requested(-1);
+                            return accept;
+                        }
+                        if event.delta-y < Theme.zero {
+                            root.zoom_requested(1);
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
+            }
+
+            // 快捷范围 + 合计费用与 token 读数
+            HorizontalLayout {
+                height: Theme.ruler_footer_height;
+                spacing: Theme.space_8;
+                alignment: space-between;
+
+                HorizontalLayout {
+                    spacing: Theme.space_4;
+                    alignment: start;
+
+                    PresetChip {
+                        label: @tr("今天");
+                        active: root.active_preset == RangePreset.today;
+                        clicked => {
+                            root.preset_selected(RangePreset.today);
+                        }
+                    }
+                    PresetChip {
+                        label: @tr("近 7 天");
+                        active: root.active_preset == RangePreset.last_7d;
+                        clicked => {
+                            root.preset_selected(RangePreset.last_7d);
+                        }
+                    }
+                    PresetChip {
+                        label: @tr("近 30 天");
+                        active: root.active_preset == RangePreset.last_30d;
+                        clicked => {
+                            root.preset_selected(RangePreset.last_30d);
+                        }
+                    }
+                    PresetChip {
+                        label: @tr("本月");
+                        active: root.active_preset == RangePreset.this_month;
+                        clicked => {
+                            root.preset_selected(RangePreset.this_month);
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: Theme.space_8;
+                    alignment: end;
+                    horizontal-stretch: 1;
+
+                    if root.loading : Text {
+                        text: @tr("加载中");
+                        color: Theme.text_dim;
+                        font-size: Theme.font_size_sm;
+                        font-family: Theme.font_ui;
+                        wrap: no-wrap;
+                        vertical-alignment: center;
+                    }
+
+                    if root.error_text != "" : Text {
+                        text: root.error_text;
+                        color: Theme.low_text;
+                        font-size: Theme.font_size_sm;
+                        font-family: Theme.font_ui;
+                        wrap: no-wrap;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        text: root.summary;
+                        color: Theme.text_dim;
+                        font-size: Theme.font_size_sm;
+                        font-family: Theme.font_mono;
+                        wrap: no-wrap;
+                        overflow: elide;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+    }
+
+    // 底部细分隔线
+    Rectangle {
+        y: parent.height - Theme.border_width;
+        width: parent.width;
+        height: Theme.border_width;
+        background: Theme.hairline;
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "pikatok";
+    no-frame: true;
+    background: Theme.bg;
+    preferred-width: Theme.main_default_width;
+    preferred-height: Theme.main_default_height;
+    min-width: Theme.main_min_width;
+    min-height: Theme.main_min_height;
+
+    in-out property <MainView> active_view: MainView.overview;
+    in-out property <bool> settings_open: false;
+    in property <bool> is_maximized: false;
+
+    in property <[RulerBar]> ruler_bars: [];
+    in property <int> selection_start_idx: -1;
+    in property <int> selection_end_idx: -1;
+    in property <RangePreset> active_preset: RangePreset.last_7d;
+    in property <string> range_summary: "";
+    in property <bool> ruler_loading: false;
+    in property <string> ruler_error: "";
+
+    callback drag_window();
+    callback drag_resize(ResizeEdge);
+    callback minimize_requested();
+    callback toggle_maximize_requested();
+    callback close_requested();
+
+    callback view_changed(MainView);
+    callback settings_toggled(bool);
+    callback preset_selected(RangePreset);
+    callback range_indices_selected(int, int);
+    callback ruler_zoom_requested(int);
+    callback focus_ledger_filter();
+    callback refresh_requested();
+
+    // 标准控件（如 ListView 滚动条）的配色跟随应用主题，本窗口的 Palette 随 Theme.dark 设置
+    private property <bool> theme_dark: Theme.dark;
+    function sync_color_scheme() {
+        Palette.color-scheme = root.theme_dark ? ColorScheme.dark : ColorScheme.light;
+    }
+    init => {
+        root.sync_color_scheme();
+    }
+    changed theme_dark => {
+        root.sync_color_scheme();
+    }
+
+    // 先写入两项状态再发事件，接收方读到的总是切换后的页面
+    public function switch_view(target: MainView) {
+        let closing_settings = root.settings_open;
+        let changing_view = root.active_view != target;
+        if changing_view || closing_settings {
+            root.focus_shortcuts();
+        }
+        root.active_view = target;
+        root.settings_open = false;
+        if closing_settings {
+            root.settings_toggled(false);
+        }
+        if changing_view {
+            root.view_changed(target);
+        }
+    }
+
+    function set_settings(open: bool) {
+        if root.settings_open != open {
+            root.focus_shortcuts();
+            root.settings_open = open;
+            root.settings_toggled(open);
+        }
+    }
+
+    // 切换页面会销毁持有焦点的控件，之后按键无处可送；切换前先把焦点交回快捷键层
+    public function focus_shortcuts() {
+        i-keys.focus();
+    }
+
+    forward-focus: i-keys;
+
+    i-keys := FocusScope {
+        width: 100%;
+        height: 100%;
+
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if PluginsData.handle_escape() {
+                    return accept;
+                }
+                if root.settings_open {
+                    root.set_settings(false);
+                    return accept;
+                }
+                if root.active_view == MainView.ledger && LedgerData.handle_escape() {
+                    return accept;
+                }
+                if root.active_view == MainView.pricing && PricingData.handle_escape() {
+                    return accept;
+                }
+                return reject;
+            }
+            if event.modifiers.control {
+                if event.text == "1" {
+                    root.switch_view(MainView.overview);
+                    return accept;
+                }
+                if event.text == "2" {
+                    root.switch_view(MainView.ledger);
+                    return accept;
+                }
+                if event.text == "3" {
+                    root.switch_view(MainView.quota);
+                    return accept;
+                }
+                if event.text == "4" {
+                    root.switch_view(MainView.pricing);
+                    return accept;
+                }
+                if event.text == "," {
+                    root.set_settings(true);
+                    return accept;
+                }
+                if event.text == "f" || event.text == "F" {
+                    if !root.settings_open && root.active_view == MainView.ledger {
+                        root.focus_ledger_filter();
+                        return accept;
+                    }
+                    return reject;
+                }
+                if event.text == "r" || event.text == "R" {
+                    root.refresh_requested();
+                    return accept;
+                }
+            }
+            return reject;
+        }
+
+        // 外框：非最大化时保留 1px 细边框
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Theme.bg;
+            border-width: root.is_maximized ? Theme.zero : Theme.border_width;
+            border-color: Theme.hairline;
+
+            VerticalLayout {
+                spacing: Theme.zero;
+
+                // —— 自绘标题栏 ——
+                i-titlebar := Rectangle {
+                    height: Theme.titlebar_height;
+                    background: Theme.surface;
+
+                    // 标题栏拖动与双击最大化区域（置于控件下层）
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                root.drag_window();
+                            }
+                        }
+
+                        double-clicked => {
+                            root.toggle_maximize_requested();
+                        }
+                    }
+
+                    HorizontalLayout {
+                        padding-left: Theme.space_16;
+                        spacing: Theme.space_16;
+                        alignment: space-between;
+
+                        // 左侧：品牌名 + 视图分段切换
+                        HorizontalLayout {
+                            spacing: Theme.space_16;
+                            alignment: start;
+
+                            Text {
+                                text: "pikatok";
+                                color: Theme.text;
+                                font-size: Theme.font_size_md;
+                                font-family: Theme.font_ui;
+                                font-weight: 600;
+                                wrap: no-wrap;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                height: Theme.segment_height;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: Theme.radius_control;
+                                border-width: Theme.border_width;
+                                border-color: Theme.hairline;
+                                background: Theme.bg;
+
+                                HorizontalLayout {
+                                    spacing: Theme.zero;
+                                    SegmentTab {
+                                        label: @tr("概览");
+                                        active: !root.settings_open && root.active_view == MainView.overview;
+                                        clicked => {
+                                            root.switch_view(MainView.overview);
+                                        }
+                                    }
+                                    SegmentTab {
+                                        label: @tr("账本");
+                                        active: !root.settings_open && root.active_view == MainView.ledger;
+                                        clicked => {
+                                            root.switch_view(MainView.ledger);
+                                        }
+                                    }
+                                    SegmentTab {
+                                        label: @tr("额度");
+                                        active: !root.settings_open && root.active_view == MainView.quota;
+                                        clicked => {
+                                            root.switch_view(MainView.quota);
+                                        }
+                                    }
+                                    SegmentTab {
+                                        label: @tr("价格");
+                                        active: !root.settings_open && root.active_view == MainView.pricing;
+                                        clicked => {
+                                            root.switch_view(MainView.pricing);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 右侧：设置按钮 + 系统窗口按钮
+                        HorizontalLayout {
+                            spacing: Theme.zero;
+                            alignment: end;
+
+                            RepriceIndicator { }
+
+                            TitleIconButton {
+                                label: @tr("设置");
+                                active: root.settings_open;
+                                clicked => {
+                                    root.set_settings(!root.settings_open);
+                                }
+
+                                // 16px 线性齿轮图标（1.5px 描边）
+                                Path {
+                                    width: Theme.icon_size;
+                                    height: Theme.icon_size;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    viewbox-x: 0;
+                                    viewbox-y: 0;
+                                    viewbox-width: 16;
+                                    viewbox-height: 16;
+                                    stroke: root.settings_open ? Theme.charge_ink : Theme.text;
+                                    stroke-width: Theme.icon_stroke;
+                                    fill: Theme.transparent_color;
+                                    commands: "M 8 5.5 A 2.5 2.5 0 1 0 8 10.5 A 2.5 2.5 0 1 0 8 5.5 M 8 1.5 L 8 3.2 M 8 12.8 L 8 14.5 M 1.5 8 L 3.2 8 M 12.8 8 L 14.5 8 M 3.4 3.4 L 4.6 4.6 M 11.4 11.4 L 12.6 12.6 M 12.6 3.4 L 11.4 4.6 M 4.6 11.4 L 3.4 12.6";
+                                }
+                            }
+
+                            Rectangle {
+                                width: Theme.border_width;
+                                height: Theme.divider_length;
+                                y: (parent.height - self.height) / 2;
+                                background: Theme.hairline;
+                            }
+
+                            TitleIconButton {
+                                label: @tr("最小化");
+                                clicked => {
+                                    root.minimize_requested();
+                                }
+
+                                Path {
+                                    width: Theme.icon_size;
+                                    height: Theme.icon_size;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    viewbox-x: 0;
+                                    viewbox-y: 0;
+                                    viewbox-width: 16;
+                                    viewbox-height: 16;
+                                    stroke: Theme.text;
+                                    stroke-width: Theme.icon_stroke;
+                                    fill: Theme.transparent_color;
+                                    commands: "M 3.5 8.5 L 12.5 8.5";
+                                }
+                            }
+
+                            TitleIconButton {
+                                label: root.is_maximized ? @tr("还原") : @tr("最大化");
+                                clicked => {
+                                    root.toggle_maximize_requested();
+                                }
+
+                                Path {
+                                    width: Theme.icon_size;
+                                    height: Theme.icon_size;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    viewbox-x: 0;
+                                    viewbox-y: 0;
+                                    viewbox-width: 16;
+                                    viewbox-height: 16;
+                                    stroke: Theme.text;
+                                    stroke-width: Theme.icon_stroke;
+                                    fill: Theme.transparent_color;
+                                    commands: root.is_maximized
+                                        ? "M 5.5 3.5 L 12.5 3.5 L 12.5 10.5 M 3.5 5.5 L 10.5 5.5 L 10.5 12.5 L 3.5 12.5 Z"
+                                        : "M 3.5 3.5 L 12.5 3.5 L 12.5 12.5 L 3.5 12.5 Z";
+                                }
+                            }
+
+                            i-close-btn := TitleIconButton {
+                                label: @tr("关闭");
+                                danger: true;
+                                clicked => {
+                                    root.close_requested();
+                                }
+
+                                Path {
+                                    width: Theme.icon_size;
+                                    height: Theme.icon_size;
+                                    x: (parent.width - self.width) / 2;
+                                    y: (parent.height - self.height) / 2;
+                                    viewbox-x: 0;
+                                    viewbox-y: 0;
+                                    viewbox-width: 16;
+                                    viewbox-height: 16;
+                                    stroke: i-close-btn.hovered ? Theme.on_status : Theme.text;
+                                    stroke-width: Theme.icon_stroke;
+                                    fill: Theme.transparent_color;
+                                    commands: "M 4 4 L 12 12 M 12 4 L 4 12";
+                                }
+                            }
+                        }
+                    }
+
+                    // 标题栏底部分隔线
+                    Rectangle {
+                        y: parent.height - Theme.border_width;
+                        width: parent.width;
+                        height: Theme.border_width;
+                        background: Theme.hairline;
+                    }
+                }
+
+                // —— 主体区（范围尺 + 视图内容，或设置覆盖层）——
+                Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.bg;
+
+                    VerticalLayout {
+                        spacing: Theme.zero;
+
+                        // 范围尺：概览、账本共用；价格视图与设置中隐藏（ui.md §4.1）
+                        if !root.settings_open && root.active_view != MainView.pricing : RangeRuler {
+                            bars: root.ruler_bars;
+                            selection_start_idx: root.selection_start_idx;
+                            selection_end_idx: root.selection_end_idx;
+                            active_preset: root.active_preset;
+                            summary: root.range_summary;
+                            loading: root.ruler_loading;
+                            error_text: root.ruler_error;
+
+                            preset_selected(preset) => {
+                                root.preset_selected(preset);
+                            }
+                            range_selected(start_idx, end_idx) => {
+                                root.range_indices_selected(start_idx, end_idx);
+                            }
+                            zoom_requested(delta) => {
+                                root.ruler_zoom_requested(delta);
+                            }
+                        }
+
+                        // 视图内容
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: Theme.bg;
+
+                            if !root.settings_open && root.active_view == MainView.overview : OverviewView {
+                                width: 100%;
+                                height: 100%;
+                            }
+
+                            if !root.settings_open && root.active_view == MainView.ledger : LedgerView {
+                                width: 100%;
+                                height: 100%;
+                            }
+
+                            if !root.settings_open && root.active_view == MainView.quota : QuotaView {
+                                width: 100%;
+                                height: 100%;
+                            }
+
+                            if !root.settings_open && root.active_view == MainView.pricing : PricingView {
+                                width: 100%;
+                                height: 100%;
+                            }
+                        }
+                    }
+
+                    // 设置覆盖层
+                    if root.settings_open : Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        background: Theme.bg;
+
+                        VerticalLayout {
+                            spacing: Theme.zero;
+
+                            Rectangle {
+                                height: Theme.titlebar_height;
+                                background: Theme.surface;
+
+                                HorizontalLayout {
+                                    padding-left: Theme.space_16;
+                                    padding-right: Theme.space_8;
+                                    alignment: space-between;
+
+                                    Text {
+                                        text: @tr("设置");
+                                        color: Theme.text;
+                                        font-size: Theme.font_size_lg;
+                                        font-family: Theme.font_ui;
+                                        wrap: no-wrap;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+
+                                    TitleIconButton {
+                                        label: @tr("关闭设置");
+                                        clicked => {
+                                            root.set_settings(false);
+                                        }
+
+                                        Path {
+                                            width: Theme.icon_size;
+                                            height: Theme.icon_size;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                            viewbox-x: 0;
+                                            viewbox-y: 0;
+                                            viewbox-width: 16;
+                                            viewbox-height: 16;
+                                            stroke: Theme.text;
+                                            stroke-width: Theme.icon_stroke;
+                                            fill: Theme.transparent_color;
+                                            commands: "M 4 4 L 12 12 M 12 4 L 4 12";
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    y: parent.height - Theme.border_width;
+                                    width: parent.width;
+                                    height: Theme.border_width;
+                                    background: Theme.hairline;
+                                }
+                            }
+
+                            SettingsView {
+                                vertical-stretch: 1;
+                            }
+                        }
+                    }
+
+                    PluginConsentDialog {
+                        width: 100%;
+                        height: 100%;
+                    }
+                }
+            }
+
+            // —— 无边框窗口四边与四角缩放热区（非最大化时启用）——
+            if !root.is_maximized : TouchArea {
+                x: Theme.resize_border;
+                y: Theme.zero;
+                width: parent.width - Theme.resize_border * 2;
+                height: Theme.resize_border;
+                mouse-cursor: ns-resize;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        root.drag_resize(ResizeEdge.north);
+                    }
+                }
+            }
+            if !root.is_maximized : TouchArea {
+                x: Theme.resize_border;
+                y: parent.height - Theme.resize_border;
+                width: parent.width - Theme.resize_border * 2;
+                height: Theme.resize_border;
+                mouse-cursor: ns-resize;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        root.drag_resize(ResizeEdge.south);
+                    }
+                }
+            }
+            if !root.is_maximized : TouchArea {
+                x: Theme.zero;
+                y: Theme.resize_border;
+                width: Theme.resize_border;
+                height: parent.height - Theme.resize_border * 2;
+                mouse-cursor: ew-resize;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        root.drag_resize(ResizeEdge.west);
+                    }
+                }
+            }
+            if !root.is_maximized : TouchArea {
+                x: parent.width - Theme.resize_border;
+                y: Theme.resize_border;
+                width: Theme.resize_border;
+                height: parent.height - Theme.resize_border * 2;
+                mouse-cursor: ew-resize;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        root.drag_resize(ResizeEdge.east);
+                    }
+                }
+            }
+            if !root.is_maximized : TouchArea {
+                x: Theme.zero;
+                y: Theme.zero;
+                width: Theme.resize_border;
+                height: Theme.resize_border;
+                mouse-cursor: nwse-resize;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        root.drag_resize(ResizeEdge.north_west);
+                    }
+                }
+            }
+            if !root.is_maximized : TouchArea {
+                x: parent.width - Theme.resize_border;
+                y: Theme.zero;
+                width: Theme.resize_border;
+                height: Theme.resize_border;
+                mouse-cursor: nesw-resize;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        root.drag_resize(ResizeEdge.north_east);
+                    }
+                }
+            }
+            if !root.is_maximized : TouchArea {
+                x: Theme.zero;
+                y: parent.height - Theme.resize_border;
+                width: Theme.resize_border;
+                height: Theme.resize_border;
+                mouse-cursor: nesw-resize;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        root.drag_resize(ResizeEdge.south_west);
+                    }
+                }
+            }
+            if !root.is_maximized : TouchArea {
+                x: parent.width - Theme.resize_border;
+                y: parent.height - Theme.resize_border;
+                width: Theme.resize_border;
+                height: Theme.resize_border;
+                mouse-cursor: nwse-resize;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        root.drag_resize(ResizeEdge.south_east);
+                    }
+                }
+            }
+        }
+    }
+}

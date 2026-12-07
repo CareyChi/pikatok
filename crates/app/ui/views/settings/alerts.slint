@@ -1,0 +1,124 @@
+// 设置：提醒分段（ui.md §4.6；dev-ui.md U12）。
+// 数据与回调放在 AlertsData，由 src/bridge/main_window/alerts.rs 接入。
+import { Theme } from "../../theme.slint";
+import { Button } from "../../widgets/button.slint";
+import { Select } from "../../widgets/select.slint";
+import { TextField } from "../../widgets/text_field.slint";
+import { SectionHeading, FieldRow, FieldText, ErrorText } from "currency.slint";
+
+export struct AlertBalanceRow {
+    // 0：USD，1：CNY
+    currency_index: int,
+    amount: string,
+    invalid: bool,
+}
+
+export global AlertsData {
+    // 逗号分隔的已用百分比
+    in-out property <string> thresholds_text;
+    in property <bool> thresholds_invalid;
+    in property <[AlertBalanceRow]> balances;
+    in property <bool> save_failed;
+
+    callback thresholds_committed();
+    callback currency_selected(int, int);
+    callback amount_edited(int, string);
+    callback amount_committed(int);
+    callback remove_requested(int);
+    callback add_requested();
+}
+
+export component AlertsSection inherits VerticalLayout {
+    spacing: Theme.space_8;
+
+    SectionHeading {
+        text: @tr("提醒");
+    }
+
+    FieldRow {
+        label: @tr("窗口阈值");
+
+        TextField {
+            width: 160px;
+            placeholder: "80, 95";
+            accessible-label: @tr("窗口阈值");
+            text <=> AlertsData.thresholds_text;
+            accepted => {
+                AlertsData.thresholds_committed();
+            }
+            changed focused => {
+                if !self.focused {
+                    AlertsData.thresholds_committed();
+                }
+            }
+        }
+
+        FieldText {
+            text: "%";
+        }
+
+        if AlertsData.thresholds_invalid : ErrorText {
+            text: @tr("阈值无效");
+        }
+    }
+
+    for row[index] in AlertsData.balances : FieldRow {
+        label: index == 0 ? @tr("余额阈值") : "";
+
+        Select {
+            width: 96px;
+            options: ["USD", "CNY"];
+            selected_index: row.currency_index;
+            text: row.currency_index == 0 ? "USD" : "CNY";
+            accessible-label: @tr("余额阈值币种");
+            activated(currency) => {
+                AlertsData.currency_selected(index, currency);
+            }
+        }
+
+        TextField {
+            width: 160px;
+            accessible-label: @tr("余额阈值金额");
+            text: row.amount;
+            edited(text) => {
+                AlertsData.amount_edited(index, text);
+            }
+            accepted => {
+                AlertsData.amount_committed(index);
+            }
+            changed focused => {
+                if !self.focused {
+                    AlertsData.amount_committed(index);
+                }
+            }
+        }
+
+        Button {
+            text: @tr("删除");
+            accessible-label: @tr("删除余额阈值");
+            clicked => {
+                AlertsData.remove_requested(index);
+            }
+        }
+
+        if row.invalid : ErrorText {
+            text: @tr("金额无效");
+        }
+    }
+
+    FieldRow {
+        label: AlertsData.balances.length == 0 ? @tr("余额阈值") : "";
+
+        Button {
+            text: @tr("添加");
+            accessible-label: @tr("添加余额阈值");
+            clicked => {
+                AlertsData.add_requested();
+            }
+        }
+    }
+
+    if AlertsData.save_failed : ErrorText {
+        text: @tr("保存失败");
+    }
+}

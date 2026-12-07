@@ -1,0 +1,1558 @@
+// 账本视图（ui.md §4.3、§4.8；dev-ui.md U06）。
+// 数据与回调放在 LedgerData，由 src/bridge/main_window/ledger.rs 接入。
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Button } from "../widgets/button.slint";
+import { LetterMark } from "../widgets/letter_mark.slint";
+import { Tag, TagTone } from "../widgets/tag.slint";
+
+export enum LedgerStatusFilter {
+    all,
+    high_tier,
+    unpriced,
+}
+
+export enum LedgerGroupMode {
+    requests,
+    sessions,
+}
+
+export struct LedgerRequestItem {
+    row_id: int,
+    time_text: string,
+    project_text: string,
+    model_text: string,
+    input_text: string,
+    cache_read_text: string,
+    cache_write_text: string,
+    output_text: string,
+    tier_badge: string,
+    cost_text: string,
+    unpriced: bool,
+}
+
+// 按会话视图的扁平化虚拟列表项：
+// row_kind = 0 会话行；1 展开的子请求行；2 子请求加载/更多行。
+export struct LedgerSessionItem {
+    row_kind: int,
+    session_key: string,
+    request_id: int,
+    expanded: bool,
+    time_text: string,
+    project_text: string,
+    duration_text: string,
+    requests_text: string,
+    tokens_text: string,
+    cost_text: string,
+    tier_badge: string,
+    unpriced: bool,
+    loading_children: bool,
+}
+
+export struct LedgerFormulaLine {
+    label: string,
+    tokens_text: string,
+    unit_price_text: string,
+    amount_text: string,
+}
+
+export struct LedgerDetail {
+    time_text: string,
+    plugin_name: string,
+    plugin_badge: string,
+    plugin_color_idx: int,
+    session_text: string,
+    project_text: string,
+    model_text: string,
+    price_model_text: string,
+    provider_text: string,
+    service_tier_text: string,
+    granularity_text: string,
+    tier_badge: string,
+    is_priced: bool,
+    status_phrase: string,
+    cost_text: string,
+    has_reported_cost: bool,
+    reported_cost_text: string,
+    basis_line: string,
+    tier_line: string,
+    total_text: string,
+    source_text: string,
+    unpriced_reason: string,
+    can_add_price: bool,
+    add_price_label: string,
+    input_text: string,
+    cache_read_text: string,
+    cache_write_5m_text: string,
+    cache_write_1h_text: string,
+    output_text: string,
+    reasoning_text: string,
+}
+
+export global LedgerData {
+    // 筛选状态
+    in-out property <[string]> plugin_options: [@tr("全部客户端")];
+    in-out property <int> selected_plugin_idx: 0;
+    in-out property <[string]> model_options: [@tr("全部模型")];
+    in-out property <int> selected_model_idx: 0;
+    in-out property <[string]> project_options: [@tr("全部项目")];
+    in-out property <int> selected_project_idx: 0;
+
+    in-out property <LedgerStatusFilter> status_filter: LedgerStatusFilter.all;
+    in-out property <LedgerGroupMode> group_mode: LedgerGroupMode.requests;
+
+    // 下拉弹层状态：0 无、1 客户端、2 模型、3 项目
+    in-out property <int> open_dropdown: 0;
+    // Ctrl+F 聚焦筛选触发序号
+    in-out property <int> focus_filter_seq: 0;
+
+    // 列表数据与加载态
+    in-out property <[LedgerRequestItem]> requests: [];
+    in-out property <[LedgerSessionItem]> sessions: [];
+    in-out property <bool> loading: false;
+    in-out property <bool> loading_more: false;
+    in-out property <bool> has_more: false;
+    in-out property <string> error_text: "";
+
+    // 选中行与详情抽屉
+    in-out property <int> selected_request_id: -1;
+    in-out property <bool> drawer_open: false;
+    in-out property <LedgerDetail> detail;
+    in-out property <[LedgerFormulaLine]> formula_lines: [];
+
+    // 回调
+    callback plugin_filter_changed(int);
+    callback model_filter_changed(int);
+    callback project_filter_changed(int);
+    callback status_filter_changed(LedgerStatusFilter);
+    callback group_mode_changed(LedgerGroupMode);
+    callback load_more_requested();
+    callback retry_requested();
+    callback request_selected(int);
+    callback session_toggled(string);
+    callback session_load_more(string);
+    callback close_drawer();
+    callback add_price_for_selected();
+    callback step_selected_row(int);
+    callback poll_results();
+
+    // Esc：先关下拉弹层，再关详情抽屉；已处理时返回 true（ui.md §4.8）
+    public function handle_escape() -> bool {
+        if open_dropdown != 0 {
+            open_dropdown = 0;
+            return true;
+        }
+        if drawer_open {
+            drawer_open = false;
+            selected_request_id = -1;
+            close_drawer();
+            return true;
+        }
+        return false;
+    }
+
+    pure public function cat_color(idx: int) -> color {
+        if idx == 1 { return Theme.cat_2; }
+        if idx == 2 { return Theme.cat_3; }
+        if idx == 3 { return Theme.cat_4; }
+        if idx == 4 { return Theme.cat_5; }
+        if idx == 5 { return Theme.cat_6; }
+        return Theme.cat_1;
+    }
+}
+
+component FilterChipButton {
+    in property <string> label: "";
+    in property <bool> active: false;
+    callback clicked();
+
+    height: Theme.control_height;
+    horizontal-stretch: 0;
+    accessible-role: button;
+    accessible-label: root.label;
+
+    Rectangle {
+        border-radius: Theme.radius_control;
+        background: root.active ? Theme.charge
+            : i-touch.has-hover ? Theme.charge_off
+            : Theme.transparent_color;
+
+        HorizontalLayout {
+            padding-left: Theme.space_8;
+            padding-right: Theme.space_8;
+            alignment: center;
+
+            Text {
+                text: root.label;
+                color: root.active ? Theme.on_charge : Theme.text;
+                font-size: Theme.font_size_sm;
+                font-family: Theme.font_ui;
+                wrap: no-wrap;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    i-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component FilterDropdownTrigger {
+    in property <string> text: "";
+    in property <string> accessible_name: "";
+    in property <bool> open: false;
+    callback toggled();
+    callback move_selection(int);
+
+    height: Theme.control_height;
+    min-width: 112px;
+    max-width: 176px;
+    horizontal-stretch: 0;
+    forward-focus: i-focus;
+    accessible-role: combobox;
+    accessible-label: root.accessible_name + " " + root.text;
+
+    private property <color> border: (i-focus.has-focus || root.open) ? Theme.focus_ring
+        : i-touch.has-hover ? Theme.text_dim
+        : Theme.hairline;
+
+    Rectangle {
+        border-radius: Theme.radius_control;
+        border-width: Theme.border_width;
+        border-color: root.border;
+        background: Theme.surface;
+
+        HorizontalLayout {
+            padding-left: Theme.space_8;
+            padding-right: Theme.space_8;
+            spacing: Theme.space_4;
+            alignment: space-between;
+
+            Text {
+                horizontal-stretch: 1;
+                text: root.text;
+                color: Theme.text;
+                font-size: Theme.font_size_sm;
+                font-family: Theme.font_ui;
+                wrap: no-wrap;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+
+            Path {
+                width: 12px;
+                height: 12px;
+                y: (parent.height - self.height) / 2;
+                viewbox-x: 0;
+                viewbox-y: 0;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                stroke: Theme.text_dim;
+                stroke-width: Theme.icon_stroke;
+                fill: Theme.transparent_color;
+                commands: root.open ? "M 4 10 L 8 6 L 12 10" : "M 4 6 L 8 10 L 12 6";
+            }
+        }
+    }
+
+    i-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            i-focus.focus();
+            root.toggled();
+        }
+    }
+
+    i-focus := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.toggled();
+                return accept;
+            }
+            if event.text == Key.DownArrow {
+                root.move_selection(1);
+                return accept;
+            }
+            if event.text == Key.UpArrow {
+                root.move_selection(-1);
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+component DetailRow {
+    in property <string> label: "";
+    in property <string> value: "";
+    in property <bool> mono: false;
+
+    HorizontalLayout {
+        spacing: Theme.space_8;
+        alignment: space-between;
+
+        Text {
+            width: 80px;
+            horizontal-stretch: 0;
+            text: root.label;
+            color: Theme.text_dim;
+            font-size: Theme.font_size_sm;
+            font-family: Theme.font_ui;
+            wrap: no-wrap;
+            vertical-alignment: center;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.value;
+            color: Theme.text;
+            font-size: Theme.font_size_sm;
+            font-family: root.mono ? Theme.font_mono : Theme.font_ui;
+            horizontal-alignment: right;
+            wrap: no-wrap;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component DetailDrawer inherits Rectangle {
+    width: 340px;
+    background: Theme.surface;
+
+    // 左侧细分隔线
+    Rectangle {
+        x: Theme.zero;
+        y: Theme.zero;
+        width: Theme.border_width;
+        height: parent.height;
+        background: Theme.hairline;
+    }
+
+    VerticalLayout {
+        padding-left: Theme.border_width;
+        spacing: Theme.zero;
+
+        // 抽屉顶栏
+        Rectangle {
+            height: 36px;
+            background: Theme.surface;
+
+            HorizontalLayout {
+                padding-left: Theme.space_16;
+                padding-right: Theme.space_8;
+                alignment: space-between;
+
+                Text {
+                    text: @tr("请求详情");
+                    color: Theme.text;
+                    font-size: Theme.font_size_md;
+                    font-family: Theme.font_ui;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    width: Theme.control_height;
+                    height: Theme.control_height;
+                    y: (parent.height - self.height) / 2;
+                    border-radius: Theme.radius_control;
+                    background: i-close-touch.has-hover ? Theme.charge_off : Theme.transparent_color;
+                    accessible-role: button;
+                    accessible-label: @tr("关闭");
+
+                    Path {
+                        width: Theme.icon_size;
+                        height: Theme.icon_size;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        viewbox-x: 0;
+                        viewbox-y: 0;
+                        viewbox-width: 16;
+                        viewbox-height: 16;
+                        stroke: Theme.text;
+                        stroke-width: Theme.icon_stroke;
+                        fill: Theme.transparent_color;
+                        commands: "M 4 4 L 12 12 M 12 4 L 4 12";
+                    }
+
+                    i-close-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            LedgerData.drawer_open = false;
+                            LedgerData.selected_request_id = -1;
+                            LedgerData.close_drawer();
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                y: parent.height - Theme.border_width;
+                width: parent.width;
+                height: Theme.border_width;
+                background: Theme.hairline;
+            }
+        }
+
+        // 抽屉滚动内容区
+        ScrollView {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                padding: Theme.space_12;
+                spacing: Theme.space_8;
+                alignment: start;
+
+                // 客户端与模型头部
+                HorizontalLayout {
+                    spacing: Theme.space_8;
+                    alignment: start;
+
+                    LetterMark {
+                        text: LedgerData.detail.plugin_badge;
+                        color: LedgerData.cat_color(LedgerData.detail.plugin_color_idx);
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: Theme.space_4;
+
+                        Text {
+                            text: LedgerData.detail.plugin_name;
+                            color: Theme.text;
+                            font-size: Theme.font_size_md;
+                            font-family: Theme.font_ui;
+                            font-weight: 600;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.space_4;
+                            alignment: start;
+
+                            Text {
+                                text: LedgerData.detail.time_text;
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_xs;
+                                font-family: Theme.font_mono;
+                                wrap: no-wrap;
+                            }
+
+                            if LedgerData.detail.tier_badge != "" : Tag {
+                                text: LedgerData.detail.tier_badge;
+                                tone: TagTone.charge;
+                                outline: true;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: Theme.border_width;
+                    background: Theme.hairline;
+                }
+
+                // 基本信息
+                VerticalLayout {
+                    spacing: Theme.space_4;
+
+                    DetailRow { label: @tr("模型"); value: LedgerData.detail.model_text; mono: true; }
+                    if LedgerData.detail.price_model_text != "" && LedgerData.detail.price_model_text != LedgerData.detail.model_text : DetailRow {
+                        label: @tr("价格表模型");
+                        value: LedgerData.detail.price_model_text;
+                        mono: true;
+                    }
+                    DetailRow { label: @tr("服务商"); value: LedgerData.detail.provider_text; }
+                    DetailRow { label: @tr("服务层级"); value: LedgerData.detail.service_tier_text; }
+                    DetailRow { label: @tr("项目"); value: LedgerData.detail.project_text; }
+                    DetailRow { label: @tr("会话"); value: LedgerData.detail.session_text; mono: true; }
+                    if LedgerData.detail.granularity_text != "" : DetailRow {
+                        label: @tr("粒度");
+                        value: LedgerData.detail.granularity_text;
+                    }
+                }
+
+                // 客户端自报费用对照（存在时显示）
+                if LedgerData.detail.has_reported_cost : VerticalLayout {
+                    spacing: Theme.space_4;
+
+                    Rectangle {
+                        height: Theme.border_width;
+                        background: Theme.hairline;
+                    }
+
+                    Text {
+                        text: @tr("费用对照");
+                        color: Theme.text_dim;
+                        font-size: Theme.font_size_xs;
+                        font-family: Theme.font_ui;
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.space_12;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: Theme.space_4;
+
+                            Text {
+                                text: @tr("算式结果");
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_xs;
+                                font-family: Theme.font_ui;
+                            }
+
+                            Text {
+                                text: LedgerData.detail.is_priced ? LedgerData.detail.total_text : LedgerData.detail.status_phrase;
+                                color: LedgerData.detail.is_priced ? Theme.text : Theme.low_text;
+                                font-size: Theme.font_size_md;
+                                font-family: Theme.font_mono;
+                                font-weight: 600;
+                                wrap: no-wrap;
+                                overflow: elide;
+                            }
+                        }
+
+                        Rectangle {
+                            width: Theme.border_width;
+                            background: Theme.hairline;
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: Theme.space_4;
+
+                            Text {
+                                text: @tr("客户端自报");
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_xs;
+                                font-family: Theme.font_ui;
+                            }
+
+                            Text {
+                                text: LedgerData.detail.reported_cost_text;
+                                color: Theme.text;
+                                font-size: Theme.font_size_md;
+                                font-family: Theme.font_mono;
+                                font-weight: 600;
+                                wrap: no-wrap;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: Theme.border_width;
+                    background: Theme.hairline;
+                }
+
+                // 已计价：费用算式（ui.md §4.3）
+                if LedgerData.detail.is_priced : VerticalLayout {
+                    spacing: Theme.space_4;
+
+                    Text {
+                        text: @tr("费用算式");
+                        color: Theme.text_dim;
+                        font-size: Theme.font_size_xs;
+                        font-family: Theme.font_ui;
+                    }
+
+                    if LedgerData.detail.basis_line != "" : Text {
+                        text: LedgerData.detail.basis_line;
+                        color: Theme.text;
+                        font-size: Theme.font_size_xs;
+                        font-family: Theme.font_mono;
+                        wrap: word-wrap;
+                    }
+
+                    if LedgerData.detail.tier_line != "" : Text {
+                        text: LedgerData.detail.tier_line;
+                        color: LedgerData.detail.tier_badge != "" ? Theme.charge_ink : Theme.text_dim;
+                        font-size: Theme.font_size_xs;
+                        font-family: Theme.font_mono;
+                        wrap: word-wrap;
+                    }
+
+                    VerticalLayout {
+                        spacing: Theme.space_4;
+
+                        for line in LedgerData.formula_lines : HorizontalLayout {
+                            spacing: Theme.space_4;
+
+                            Text {
+                                width: 64px;
+                                horizontal-stretch: 0;
+                                text: line.label;
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_xs;
+                                font-family: Theme.font_ui;
+                                wrap: no-wrap;
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: line.tokens_text + " × " + line.unit_price_text;
+                                color: Theme.text;
+                                font-size: Theme.font_size_xs;
+                                font-family: Theme.font_mono;
+                                horizontal-alignment: right;
+                                wrap: no-wrap;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                width: 76px;
+                                horizontal-stretch: 0;
+                                text: line.amount_text;
+                                color: Theme.text;
+                                font-size: Theme.font_size_xs;
+                                font-family: Theme.font_mono;
+                                horizontal-alignment: right;
+                                wrap: no-wrap;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: Theme.border_width;
+                        background: Theme.hairline;
+                    }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+
+                        Text {
+                            text: @tr("合计");
+                            color: Theme.text;
+                            font-size: Theme.font_size_sm;
+                            font-family: Theme.font_ui;
+                            font-weight: 600;
+                        }
+
+                        Text {
+                            text: LedgerData.detail.total_text;
+                            color: Theme.text;
+                            font-size: Theme.font_size_sm;
+                            font-family: Theme.font_mono;
+                            font-weight: 600;
+                            horizontal-alignment: right;
+                        }
+                    }
+
+                    if LedgerData.detail.source_text != "" : Text {
+                        text: LedgerData.detail.source_text;
+                        color: Theme.text_dim;
+                        font-size: Theme.font_size_xs;
+                        font-family: Theme.font_ui;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // 未计价：原因、token 明细与操作项（ui.md §4.3）
+                if !LedgerData.detail.is_priced : VerticalLayout {
+                    spacing: Theme.space_8;
+
+                    HorizontalLayout {
+                        spacing: Theme.space_8;
+                        alignment: start;
+
+                        Tag {
+                            text: LedgerData.detail.status_phrase;
+                            tone: TagTone.low;
+                            outline: true;
+                        }
+                    }
+
+                    Text {
+                        text: LedgerData.detail.unpriced_reason;
+                        color: Theme.text;
+                        font-size: Theme.font_size_sm;
+                        font-family: Theme.font_ui;
+                        wrap: word-wrap;
+                    }
+
+                    VerticalLayout {
+                        spacing: Theme.space_4;
+                        DetailRow { label: @tr("输入"); value: LedgerData.detail.input_text; mono: true; }
+                        DetailRow { label: @tr("缓存读"); value: LedgerData.detail.cache_read_text; mono: true; }
+                        DetailRow { label: @tr("缓存写 5m"); value: LedgerData.detail.cache_write_5m_text; mono: true; }
+                        DetailRow { label: @tr("缓存写 1h"); value: LedgerData.detail.cache_write_1h_text; mono: true; }
+                        DetailRow { label: @tr("输出"); value: LedgerData.detail.output_text; mono: true; }
+                        DetailRow { label: @tr("推理"); value: LedgerData.detail.reasoning_text; mono: true; }
+                    }
+
+                    if LedgerData.detail.can_add_price : HorizontalLayout {
+                        alignment: start;
+                        Button {
+                            text: LedgerData.detail.add_price_label;
+                            primary: true;
+                            clicked => {
+                                LedgerData.add_price_for_selected();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component LedgerView inherits Rectangle {
+    background: Theme.bg;
+
+    private property <int> focus_seq: LedgerData.focus_filter_seq;
+    changed focus_seq => {
+        i-plugin-trigger.focus();
+    }
+
+    function dropdown_options() -> [string] {
+        if LedgerData.open_dropdown == 1 { return LedgerData.plugin_options; }
+        if LedgerData.open_dropdown == 2 { return LedgerData.model_options; }
+        if LedgerData.open_dropdown == 3 { return LedgerData.project_options; }
+        return [];
+    }
+
+    function dropdown_selected() -> int {
+        if LedgerData.open_dropdown == 1 { return LedgerData.selected_plugin_idx; }
+        if LedgerData.open_dropdown == 2 { return LedgerData.selected_model_idx; }
+        if LedgerData.open_dropdown == 3 { return LedgerData.selected_project_idx; }
+        return 0;
+    }
+
+    function select_dropdown_item(idx: int) {
+        let which = LedgerData.open_dropdown;
+        LedgerData.open_dropdown = 0;
+        if which == 1 {
+            LedgerData.selected_plugin_idx = idx;
+            LedgerData.plugin_filter_changed(idx);
+        } else if which == 2 {
+            LedgerData.selected_model_idx = idx;
+            LedgerData.model_filter_changed(idx);
+        } else if which == 3 {
+            LedgerData.selected_project_idx = idx;
+            LedgerData.project_filter_changed(idx);
+        }
+    }
+
+    function step_filter(which: int, delta: int) {
+        if which == 1 && LedgerData.plugin_options.length > 0 {
+            let next = Math.mod(LedgerData.selected_plugin_idx + delta + LedgerData.plugin_options.length, LedgerData.plugin_options.length);
+            LedgerData.selected_plugin_idx = next;
+            LedgerData.plugin_filter_changed(next);
+        } else if which == 2 && LedgerData.model_options.length > 0 {
+            let next = Math.mod(LedgerData.selected_model_idx + delta + LedgerData.model_options.length, LedgerData.model_options.length);
+            LedgerData.selected_model_idx = next;
+            LedgerData.model_filter_changed(next);
+        } else if which == 3 && LedgerData.project_options.length > 0 {
+            let next = Math.mod(LedgerData.selected_project_idx + delta + LedgerData.project_options.length, LedgerData.project_options.length);
+            LedgerData.selected_project_idx = next;
+            LedgerData.project_filter_changed(next);
+        }
+    }
+
+    VerticalLayout {
+        spacing: Theme.zero;
+
+        // —— 筛选行（ui.md §4.3）——
+        i-filter-bar := Rectangle {
+            height: Theme.control_height + Theme.space_16;
+            background: Theme.surface;
+
+            HorizontalLayout {
+                padding-left: Theme.space_16;
+                padding-right: Theme.space_16;
+                padding-top: Theme.space_8;
+                padding-bottom: Theme.space_8;
+                spacing: Theme.space_8;
+                alignment: space-between;
+
+                // 左侧：客户端、模型、项目下拉
+                HorizontalLayout {
+                    spacing: Theme.space_8;
+                    alignment: start;
+
+                    i-plugin-trigger := FilterDropdownTrigger {
+                        width: 132px;
+                        accessible_name: @tr("客户端");
+                        text: LedgerData.selected_plugin_idx >= 0 && LedgerData.selected_plugin_idx < LedgerData.plugin_options.length
+                            ? LedgerData.plugin_options[LedgerData.selected_plugin_idx]
+                            : @tr("全部客户端");
+                        open: LedgerData.open_dropdown == 1;
+                        toggled => {
+                            LedgerData.open_dropdown = LedgerData.open_dropdown == 1 ? 0 : 1;
+                        }
+                        move_selection(delta) => {
+                            root.step_filter(1, delta);
+                        }
+                    }
+
+                    i-model-trigger := FilterDropdownTrigger {
+                        width: 152px;
+                        accessible_name: @tr("模型");
+                        text: LedgerData.selected_model_idx >= 0 && LedgerData.selected_model_idx < LedgerData.model_options.length
+                            ? LedgerData.model_options[LedgerData.selected_model_idx]
+                            : @tr("全部模型");
+                        open: LedgerData.open_dropdown == 2;
+                        toggled => {
+                            LedgerData.open_dropdown = LedgerData.open_dropdown == 2 ? 0 : 2;
+                        }
+                        move_selection(delta) => {
+                            root.step_filter(2, delta);
+                        }
+                    }
+
+                    i-project-trigger := FilterDropdownTrigger {
+                        width: 132px;
+                        accessible_name: @tr("项目");
+                        text: LedgerData.selected_project_idx >= 0 && LedgerData.selected_project_idx < LedgerData.project_options.length
+                            ? LedgerData.project_options[LedgerData.selected_project_idx]
+                            : @tr("全部项目");
+                        open: LedgerData.open_dropdown == 3;
+                        toggled => {
+                            LedgerData.open_dropdown = LedgerData.open_dropdown == 3 ? 0 : 3;
+                        }
+                        move_selection(delta) => {
+                            root.step_filter(3, delta);
+                        }
+                    }
+                }
+
+                // 右侧：状态切换 + 分组切换
+                HorizontalLayout {
+                    spacing: Theme.space_8;
+                    alignment: end;
+
+                    // 状态切换：全部 / 仅高档位 / 未计价
+                    Rectangle {
+                        height: Theme.control_height;
+                        border-radius: Theme.radius_control;
+                        border-width: Theme.border_width;
+                        border-color: Theme.hairline;
+                        background: Theme.bg;
+
+                        HorizontalLayout {
+                            spacing: Theme.zero;
+
+                            FilterChipButton {
+                                label: @tr("全部");
+                                active: LedgerData.status_filter == LedgerStatusFilter.all;
+                                clicked => {
+                                    LedgerData.open_dropdown = 0;
+                                    LedgerData.status_filter_changed(LedgerStatusFilter.all);
+                                }
+                            }
+                            FilterChipButton {
+                                label: @tr("仅高档位");
+                                active: LedgerData.status_filter == LedgerStatusFilter.high_tier;
+                                clicked => {
+                                    LedgerData.open_dropdown = 0;
+                                    LedgerData.status_filter_changed(LedgerStatusFilter.high_tier);
+                                }
+                            }
+                            FilterChipButton {
+                                label: @tr("未计价");
+                                active: LedgerData.status_filter == LedgerStatusFilter.unpriced;
+                                clicked => {
+                                    LedgerData.open_dropdown = 0;
+                                    LedgerData.status_filter_changed(LedgerStatusFilter.unpriced);
+                                }
+                            }
+                        }
+                    }
+
+                    // 分组切换：按请求 / 按会话
+                    Rectangle {
+                        height: Theme.control_height;
+                        border-radius: Theme.radius_control;
+                        border-width: Theme.border_width;
+                        border-color: Theme.hairline;
+                        background: Theme.bg;
+
+                        HorizontalLayout {
+                            spacing: Theme.zero;
+
+                            FilterChipButton {
+                                label: @tr("按请求");
+                                active: LedgerData.group_mode == LedgerGroupMode.requests;
+                                clicked => {
+                                    LedgerData.open_dropdown = 0;
+                                    LedgerData.group_mode_changed(LedgerGroupMode.requests);
+                                }
+                            }
+                            FilterChipButton {
+                                label: @tr("按会话");
+                                active: LedgerData.group_mode == LedgerGroupMode.sessions;
+                                clicked => {
+                                    LedgerData.open_dropdown = 0;
+                                    LedgerData.group_mode_changed(LedgerGroupMode.sessions);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                y: parent.height - Theme.border_width;
+                width: parent.width;
+                height: Theme.border_width;
+                background: Theme.hairline;
+            }
+        }
+
+        // —— 表头与主体区 ——
+        i-table-focus := FocusScope {
+            vertical-stretch: 1;
+            key-pressed(event) => {
+                if event.text == Key.DownArrow {
+                    LedgerData.step_selected_row(1);
+                    return accept;
+                }
+                if event.text == Key.UpArrow {
+                    LedgerData.step_selected_row(-1);
+                    return accept;
+                }
+                return reject;
+            }
+
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                background: Theme.surface;
+                clip: true;
+
+            VerticalLayout {
+                spacing: Theme.zero;
+
+                // 请求表头
+                if LedgerData.group_mode == LedgerGroupMode.requests : Rectangle {
+                    height: Theme.row_height_table;
+                    background: Theme.bg;
+
+                    HorizontalLayout {
+                        padding-left: Theme.space_16;
+                        padding-right: Theme.space_16;
+                        spacing: Theme.space_8;
+
+                        Text { width: 84px; horizontal-stretch: 0; text: @tr("时间"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; vertical-alignment: center; }
+                        Text { horizontal-stretch: 1; preferred-width: 0px; min-width: 64px; text: @tr("项目"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; vertical-alignment: center; }
+                        Text { horizontal-stretch: 2; preferred-width: 0px; min-width: 96px; text: @tr("模型"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; vertical-alignment: center; }
+                        Text { width: 72px; horizontal-stretch: 0; text: @tr("输入"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
+                        Text { width: 80px; horizontal-stretch: 0; text: @tr("缓存读"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
+                        Text { width: 72px; horizontal-stretch: 0; text: @tr("缓存写"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
+                        Text { width: 68px; horizontal-stretch: 0; text: @tr("输出"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
+                        Text { width: 76px; horizontal-stretch: 0; text: @tr("档位"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: center; vertical-alignment: center; }
+                        Text { width: 92px; horizontal-stretch: 0; text: @tr("费用"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
+                    }
+
+                    Rectangle {
+                        y: parent.height - Theme.border_width;
+                        width: parent.width;
+                        height: Theme.border_width;
+                        background: Theme.hairline;
+                    }
+                }
+
+                // 按会话表头
+                if LedgerData.group_mode == LedgerGroupMode.sessions : Rectangle {
+                    height: Theme.row_height_table;
+                    background: Theme.bg;
+
+                    HorizontalLayout {
+                        padding-left: Theme.space_16;
+                        padding-right: Theme.space_16;
+                        spacing: Theme.space_8;
+
+                        Rectangle { width: 16px; horizontal-stretch: 0; }
+                        Text { width: 96px; horizontal-stretch: 0; text: @tr("开始时间"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; vertical-alignment: center; }
+                        Text { horizontal-stretch: 2; min-width: 100px; text: @tr("项目"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; vertical-alignment: center; }
+                        Text { width: 88px; horizontal-stretch: 0; text: @tr("时长"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
+                        Text { width: 68px; horizontal-stretch: 0; text: @tr("请求数"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
+                        Text { width: 104px; horizontal-stretch: 0; text: @tr("token"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
+                        Text { width: 128px; horizontal-stretch: 0; text: @tr("费用"); color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_ui; horizontal-alignment: right; vertical-alignment: center; }
+                    }
+
+                    Rectangle {
+                        y: parent.height - Theme.border_width;
+                        width: parent.width;
+                        height: Theme.border_width;
+                        background: Theme.hairline;
+                    }
+                }
+
+                // 错误态
+                if LedgerData.error_text != "" : Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.surface;
+
+                    HorizontalLayout {
+                        alignment: center;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: Theme.space_8;
+
+                            Text {
+                                text: LedgerData.error_text;
+                                color: Theme.low_text;
+                                font-size: Theme.font_size_md;
+                                font-family: Theme.font_ui;
+                                horizontal-alignment: center;
+                            }
+
+                            HorizontalLayout {
+                                alignment: center;
+                                Button {
+                                    text: @tr("重试");
+                                    clicked => {
+                                        LedgerData.retry_requested();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 初始加载态（无数据时显示）
+                if LedgerData.error_text == ""
+                    && LedgerData.loading
+                    && ((LedgerData.group_mode == LedgerGroupMode.requests && LedgerData.requests.length == 0)
+                        || (LedgerData.group_mode == LedgerGroupMode.sessions && LedgerData.sessions.length == 0)) : Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.surface;
+
+                    Text {
+                        text: @tr("加载中");
+                        color: Theme.text_dim;
+                        font-size: Theme.font_size_md;
+                        font-family: Theme.font_ui;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // 空结果态
+                if LedgerData.error_text == ""
+                    && !LedgerData.loading
+                    && ((LedgerData.group_mode == LedgerGroupMode.requests && LedgerData.requests.length == 0)
+                        || (LedgerData.group_mode == LedgerGroupMode.sessions && LedgerData.sessions.length == 0)) : Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.surface;
+
+                    Text {
+                        text: @tr("无记录");
+                        color: Theme.text_dim;
+                        font-size: Theme.font_size_md;
+                        font-family: Theme.font_ui;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+
+                // —— 虚拟滚动请求表 ——
+                if LedgerData.error_text == ""
+                    && LedgerData.group_mode == LedgerGroupMode.requests
+                    && LedgerData.requests.length > 0 : ListView {
+                    vertical-stretch: 1;
+                    scrolled => {
+                        if LedgerData.has_more && !LedgerData.loading_more
+                            && self.content-height + self.content-y <= self.visible-height + 80px {
+                            LedgerData.load_more_requested();
+                        }
+                    }
+
+                    for item in LedgerData.requests : Rectangle {
+                        height: Theme.row_height_table;
+                        background: item.row_id == LedgerData.selected_request_id
+                            ? Theme.charge_off
+                            : i-req-touch.has-hover ? Theme.bg
+                            : Theme.surface;
+
+                        // 选中态左侧强调条
+                        if item.row_id == LedgerData.selected_request_id : Rectangle {
+                            x: Theme.zero;
+                            y: Theme.zero;
+                            width: 3px;
+                            height: parent.height;
+                            background: Theme.charge;
+                        }
+
+                        HorizontalLayout {
+                            padding-left: Theme.space_16;
+                            padding-right: Theme.space_16;
+                            spacing: Theme.space_8;
+
+                            Text {
+                                width: 84px;
+                                horizontal-stretch: 0;
+                                text: item.time_text;
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_mono;
+                                wrap: no-wrap;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                preferred-width: 0px;
+                                min-width: 64px;
+                                text: item.project_text;
+                                color: Theme.text;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_ui;
+                                wrap: no-wrap;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                horizontal-stretch: 2;
+                                preferred-width: 0px;
+                                min-width: 96px;
+                                text: item.model_text;
+                                color: Theme.text;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_mono;
+                                wrap: no-wrap;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                width: 72px;
+                                horizontal-stretch: 0;
+                                text: item.input_text;
+                                color: Theme.text;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_mono;
+                                horizontal-alignment: right;
+                                wrap: no-wrap;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                width: 80px;
+                                horizontal-stretch: 0;
+                                text: item.cache_read_text;
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_mono;
+                                horizontal-alignment: right;
+                                wrap: no-wrap;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                width: 72px;
+                                horizontal-stretch: 0;
+                                text: item.cache_write_text;
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_mono;
+                                horizontal-alignment: right;
+                                wrap: no-wrap;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                width: 68px;
+                                horizontal-stretch: 0;
+                                text: item.output_text;
+                                color: Theme.text;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_mono;
+                                horizontal-alignment: right;
+                                wrap: no-wrap;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                width: 76px;
+                                horizontal-stretch: 0;
+                                background: Theme.transparent_color;
+
+                                if item.tier_badge != "" : HorizontalLayout {
+                                    alignment: center;
+                                    Tag {
+                                        y: (parent.height - self.height) / 2;
+                                        text: item.tier_badge;
+                                        tone: TagTone.charge;
+                                        outline: true;
+                                    }
+                                }
+                            }
+
+                            Text {
+                                width: 92px;
+                                horizontal-stretch: 0;
+                                text: item.cost_text;
+                                color: item.unpriced ? Theme.low_text : Theme.text;
+                                font-size: Theme.font_size_sm;
+                                font-family: item.unpriced ? Theme.font_ui : Theme.font_mono;
+                                horizontal-alignment: right;
+                                wrap: no-wrap;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            y: parent.height - Theme.border_width;
+                            width: parent.width;
+                            height: Theme.border_width;
+                            background: Theme.hairline;
+                        }
+
+                        i-req-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                LedgerData.open_dropdown = 0;
+                                i-table-focus.focus();
+                                LedgerData.request_selected(item.row_id);
+                            }
+                        }
+                    }
+                }
+
+                // —— 虚拟滚动按会话表（含展开子请求）——
+                if LedgerData.error_text == ""
+                    && LedgerData.group_mode == LedgerGroupMode.sessions
+                    && LedgerData.sessions.length > 0 : ListView {
+                    vertical-stretch: 1;
+                    scrolled => {
+                        if LedgerData.has_more && !LedgerData.loading_more
+                            && self.content-height + self.content-y <= self.visible-height + 80px {
+                            LedgerData.load_more_requested();
+                        }
+                    }
+
+                    for item in LedgerData.sessions : Rectangle {
+                        height: Theme.row_height_table;
+                        background: item.row_kind == 1 && item.request_id == LedgerData.selected_request_id
+                            ? Theme.charge_off
+                            : item.row_kind == 0
+                                ? (i-sess-touch.has-hover ? Theme.bg : Theme.surface)
+                                : (i-sess-touch.has-hover ? Theme.charge_off : Theme.bg);
+
+                        if item.row_kind == 1 && item.request_id == LedgerData.selected_request_id : Rectangle {
+                            x: Theme.zero;
+                            y: Theme.zero;
+                            width: 3px;
+                            height: parent.height;
+                            background: Theme.charge;
+                        }
+
+                        // 会话主行
+                        if item.row_kind == 0 : HorizontalLayout {
+                            padding-left: Theme.space_16;
+                            padding-right: Theme.space_16;
+                            spacing: Theme.space_8;
+
+                            Path {
+                                width: 16px;
+                                height: 16px;
+                                y: (parent.height - self.height) / 2;
+                                horizontal-stretch: 0;
+                                viewbox-x: 0;
+                                viewbox-y: 0;
+                                viewbox-width: 16;
+                                viewbox-height: 16;
+                                stroke: Theme.text_dim;
+                                stroke-width: Theme.icon_stroke;
+                                fill: Theme.transparent_color;
+                                commands: item.expanded ? "M 4 6 L 8 10 L 12 6" : "M 6 4 L 10 8 L 6 12";
+                            }
+
+                            Text {
+                                width: 96px;
+                                horizontal-stretch: 0;
+                                text: item.time_text;
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_mono;
+                                wrap: no-wrap;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                horizontal-stretch: 2;
+                                min-width: 100px;
+                                text: item.project_text;
+                                color: Theme.text;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_ui;
+                                font-weight: 600;
+                                wrap: no-wrap;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                width: 88px;
+                                horizontal-stretch: 0;
+                                text: item.duration_text;
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_mono;
+                                horizontal-alignment: right;
+                                wrap: no-wrap;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                width: 68px;
+                                horizontal-stretch: 0;
+                                text: item.requests_text;
+                                color: Theme.text;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_mono;
+                                horizontal-alignment: right;
+                                wrap: no-wrap;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                width: 104px;
+                                horizontal-stretch: 0;
+                                text: item.tokens_text;
+                                color: Theme.text;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_mono;
+                                horizontal-alignment: right;
+                                wrap: no-wrap;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                width: 128px;
+                                horizontal-stretch: 0;
+                                text: item.cost_text;
+                                color: item.unpriced ? Theme.low_text : Theme.text;
+                                font-size: Theme.font_size_sm;
+                                font-family: item.unpriced ? Theme.font_ui : Theme.font_mono;
+                                horizontal-alignment: right;
+                                wrap: no-wrap;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        // 会话展开的子请求行
+                        if item.row_kind == 1 : HorizontalLayout {
+                            padding-left: Theme.space_24 + Theme.space_16;
+                            padding-right: Theme.space_16;
+                            spacing: Theme.space_8;
+
+                            Text {
+                                width: 88px;
+                                horizontal-stretch: 0;
+                                text: item.time_text;
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_mono;
+                                wrap: no-wrap;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                horizontal-stretch: 2;
+                                min-width: 100px;
+                                text: item.project_text;
+                                color: Theme.text;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_mono;
+                                wrap: no-wrap;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                width: 140px;
+                                horizontal-stretch: 0;
+                                text: item.tokens_text;
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_xs;
+                                font-family: Theme.font_mono;
+                                horizontal-alignment: right;
+                                wrap: no-wrap;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+
+                            Rectangle {
+                                width: 76px;
+                                horizontal-stretch: 0;
+                                background: Theme.transparent_color;
+
+                                if item.tier_badge != "" : HorizontalLayout {
+                                    alignment: center;
+                                    Tag {
+                                        y: (parent.height - self.height) / 2;
+                                        text: item.tier_badge;
+                                        tone: TagTone.charge;
+                                        outline: true;
+                                    }
+                                }
+                            }
+
+                            Text {
+                                width: 104px;
+                                horizontal-stretch: 0;
+                                text: item.cost_text;
+                                color: item.unpriced ? Theme.low_text : Theme.text;
+                                font-size: Theme.font_size_sm;
+                                font-family: item.unpriced ? Theme.font_ui : Theme.font_mono;
+                                horizontal-alignment: right;
+                                wrap: no-wrap;
+                                overflow: elide;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        // 子请求加载中 / 加载更多
+                        if item.row_kind == 2 : HorizontalLayout {
+                            padding-left: Theme.space_24 + Theme.space_16;
+                            padding-right: Theme.space_16;
+                            alignment: start;
+
+                            Text {
+                                text: item.loading_children ? @tr("加载中") : @tr("加载更多请求");
+                                color: item.loading_children ? Theme.text_dim : Theme.charge_ink;
+                                font-size: Theme.font_size_xs;
+                                font-family: Theme.font_ui;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Rectangle {
+                            y: parent.height - Theme.border_width;
+                            width: parent.width;
+                            height: Theme.border_width;
+                            background: Theme.hairline;
+                        }
+
+                        i-sess-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                LedgerData.open_dropdown = 0;
+                                i-table-focus.focus();
+                                if item.row_kind == 0 {
+                                    LedgerData.session_toggled(item.session_key);
+                                } else if item.row_kind == 1 {
+                                    LedgerData.request_selected(item.request_id);
+                                } else if item.row_kind == 2 && !item.loading_children {
+                                    LedgerData.session_load_more(item.session_key);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 底部加载下一页提示条
+                if LedgerData.loading_more : Rectangle {
+                    height: Theme.row_height_table;
+                    background: Theme.bg;
+
+                    Text {
+                        text: @tr("加载中");
+                        color: Theme.text_dim;
+                        font-size: Theme.font_size_xs;
+                        font-family: Theme.font_ui;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+
+            // —— 右侧详情抽屉（宽 340，即时切换）——
+            if LedgerData.drawer_open : DetailDrawer {
+                x: parent.width - self.width;
+                y: Theme.zero;
+                height: parent.height;
+            }
+            }
+        }
+    }
+
+    // —— 下拉菜单弹层（点击空白关闭，支持滚动）——
+    if LedgerData.open_dropdown != 0 : Rectangle {
+        x: Theme.zero;
+        y: Theme.zero;
+        width: parent.width;
+        height: parent.height;
+        background: Theme.transparent_color;
+
+        TouchArea {
+            clicked => {
+                LedgerData.open_dropdown = 0;
+            }
+        }
+
+        Rectangle {
+            x: LedgerData.open_dropdown == 1 ? Theme.space_16
+                : LedgerData.open_dropdown == 2 ? Theme.space_16 + 132px + Theme.space_8
+                : Theme.space_16 + 132px + Theme.space_8 + 152px + Theme.space_8;
+            y: Theme.control_height + Theme.space_8 + Theme.space_4;
+            width: LedgerData.open_dropdown == 2 ? 220px : 180px;
+            height: min(252px, max(Theme.row_height_list, root.dropdown_options().length * Theme.row_height_list));
+            background: Theme.surface;
+            border-width: Theme.border_width;
+            border-color: Theme.hairline;
+            border-radius: Theme.radius_control;
+            clip: true;
+
+            ListView {
+                width: 100%;
+                height: 100%;
+
+                for opt[idx] in root.dropdown_options() : Rectangle {
+                    height: Theme.row_height_list;
+                    background: idx == root.dropdown_selected() ? Theme.charge
+                        : i-opt-touch.has-hover ? Theme.charge_off
+                        : Theme.surface;
+
+                    Text {
+                        x: Theme.space_12;
+                        width: parent.width - Theme.space_12 * 2;
+                        height: parent.height;
+                        text: opt;
+                        color: idx == root.dropdown_selected() ? Theme.on_charge : Theme.text;
+                        font-size: Theme.font_size_sm;
+                        font-family: Theme.font_ui;
+                        wrap: no-wrap;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+
+                    i-opt-touch := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.select_dropdown_item(idx);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,13 @@
+{
+  "mode": "quota_limited",
+  "isValid": true,
+  "status": "quota_exhausted",
+  "unit": "USD",
+  "remaining": 0,
+  "quota": {
+    "limit": 12.5,
+    "used": 12.5,
+    "remaining": 0,
+    "unit": "USD"
+  }
+}

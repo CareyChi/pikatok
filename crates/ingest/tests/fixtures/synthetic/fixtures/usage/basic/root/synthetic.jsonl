@@ -1,0 +1,5 @@
+{"kind":"sample","request":"req-001","finished":1767225600,"engine":"paper-kite","project":"/synthetic/project-01","incoming":1000,"outgoing_total":300}
+{"kind":"sample","request":"req-002","finished":1767225660,"engine":"paper-kite","project":"/synthetic/project-01","incoming":2000,"outgoing_total":500}
+{"kind":"sample","request":"req-003","finished":1767225720,"engine":"paper-moon","project":"/synthetic/project-02","incoming":10,"outgoing_total":40}
+{"kind":"sample","request":"req-002","finished":1767225660,"engine":"paper-kite","project":"/synthetic/project-01","incoming":2000,"outgoing_total":500}
+{"kind":"other","request":"req-009","finished":1767225780,"engine":"paper-kite","project":"/synthetic/project-01","incoming":1,"outgoing_total":1}

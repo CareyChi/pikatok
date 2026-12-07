@@ -1,0 +1,316 @@
+use std::{collections::BTreeSet, thread};
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use jiff::{civil::Date, tz::TimeZone};
+use model::{PluginPatch, Pricer, WriteRequest};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::{
+    StoreError, UsageFile,
+    accounts::{delete_account, save_account},
+    drop_secondary_indexes, ensure_indexes,
+    quota::{clear_alert, passive_quota, prune_snapshots, quota_result, set_alert},
+    rebuild_rollup, reprice_with_state, reset_file, restore_missing_indexes,
+    write::{purge, write_usage_batch},
+};
+
+#[cfg(test)]
+#[path = "writer_tests.rs"]
+mod writer_tests;
+
+struct BulkPragmas {
+    cache_size: i64,
+    wal_autocheckpoint: i64,
+}
+
+impl BulkPragmas {
+    // 负数以 KiB 为单位；检查点阈值以页为单位，默认页大小下约为 256 MiB。
+    const IMPORT: Self = Self {
+        cache_size: -256 * 1024,
+        wal_autocheckpoint: 65_536,
+    };
+
+    fn read(connection: &Connection) -> Result<Self, StoreError> {
+        Ok(Self {
+            cache_size: connection.pragma_query_value(None, "cache_size", |row| row.get(0))?,
+            wal_autocheckpoint: connection.pragma_query_value(
+                None,
+                "wal_autocheckpoint",
+                |row| row.get(0),
+            )?,
+        })
+    }
+
+    fn apply(&self, connection: &Connection) -> Result<(), StoreError> {
+        connection.pragma_update(None, "cache_size", self.cache_size)?;
+        connection.pragma_update(None, "wal_autocheckpoint", self.wal_autocheckpoint)?;
+        Ok(())
+    }
+}
+
+/// 写请求提交或计价函数切换生效后的变更信号。
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChangeSignal {
+    Usage {
+        plugin_id: String,
+        days: BTreeSet<Date>,
+    },
+    PricerApplied,
+    Repriced,
+    RollupRebuilt,
+    PluginChanged {
+        id: String,
+    },
+    /// 账户写入或删除提交后的变更信号。
+    AccountChanged {
+        id: i64,
+    },
+    QuotaChanged {
+        account_id: i64,
+    },
+    AlertsChanged {
+        account_id: i64,
+    },
+    SnapshotsPruned,
+    FileReset {
+        plugin_id: String,
+        stream_id: String,
+    },
+    /// 清理请求提交后的变更信号，`days` 为被删除请求所在的本地日期，无删除时为空。
+    Purged {
+        days: BTreeSet<Date>,
+    },
+}
+
+/// 写线程的请求入口、变更信号及退出句柄。
+pub struct WriterHandle {
+    pub sender: Sender<WriteRequest>,
+    pub signals: Receiver<ChangeSignal>,
+    thread: thread::JoinHandle<Result<(), StoreError>>,
+}
+
+impl WriterHandle {
+    /// 关闭句柄持有的发送端并等待退出。调用方须先丢弃自己的发送端克隆。
+    pub fn join(self) -> Result<(), StoreError> {
+        drop(self.sender);
+        self.thread.join().map_err(|_| StoreError::WriterPanicked)?
+    }
+}
+
+/// 将已迁移的写连接交给写线程。线程先补齐索引并核对汇总时区，再处理请求。
+pub fn spawn_writer(
+    mut connection: Connection,
+    mut pricer: Pricer,
+    tz: TimeZone,
+) -> Result<WriterHandle, StoreError> {
+    let zone = tz
+        .iana_name()
+        .ok_or(StoreError::UnnamedTimeZone)?
+        .to_owned();
+    let (sender, requests) = unbounded();
+    let (notifications, signals) = unbounded();
+    let thread = thread::Builder::new()
+        .name("pikatok-writer".into())
+        .spawn(move || {
+            restore_missing_indexes(&mut connection)?;
+            let stored: Option<String> = connection
+                .query_row(
+                    "SELECT value FROM app_state WHERE key = 'rollup_tz'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if stored.as_deref() != Some(zone.as_str()) {
+                rebuild_rollup(&mut connection, None, &tz)?;
+                let _ = notifications.send(ChangeSignal::RollupRebuilt);
+            }
+
+            let mut original_pragmas = None;
+            for request in requests {
+                if let Some(signal) = apply_request(
+                    &mut connection,
+                    &mut pricer,
+                    &tz,
+                    request,
+                    &mut original_pragmas,
+                )? {
+                    // 观察方关闭信号通道后，写线程仍须处理已入队的请求。
+                    let _ = notifications.send(signal);
+                }
+            }
+            Ok(())
+        })
+        .map_err(StoreError::WriterSpawn)?;
+    Ok(WriterHandle {
+        sender,
+        signals,
+        thread,
+    })
+}
+
+fn apply_request(
+    connection: &mut Connection,
+    pricer: &mut Pricer,
+    tz: &TimeZone,
+    request: WriteRequest,
+    original_pragmas: &mut Option<BulkPragmas>,
+) -> Result<Option<ChangeSignal>, StoreError> {
+    let signal = match request {
+        WriteRequest::Usage { records, file } => {
+            let stats = write_usage_batch(
+                connection,
+                &records,
+                UsageFile::State(&file),
+                pricer,
+                tz,
+                original_pragmas.is_some(),
+            )?;
+            Ok(ChangeSignal::Usage {
+                plugin_id: file.plugin_id,
+                days: stats.affected_days,
+            })
+        }
+        WriteRequest::ResetFile {
+            plugin_id,
+            stream_id,
+            path,
+        } => {
+            reset_file(connection, &plugin_id, &stream_id, &path, tz)?;
+            Ok(ChangeSignal::FileReset {
+                plugin_id,
+                stream_id,
+            })
+        }
+        WriteRequest::RebuildRollup => {
+            rebuild_rollup(connection, None, tz)?;
+            Ok(ChangeSignal::RollupRebuilt)
+        }
+        WriteRequest::DropIndexes => {
+            if original_pragmas.is_none() {
+                let previous = BulkPragmas::read(connection)?;
+                BulkPragmas::IMPORT.apply(connection)?;
+                *original_pragmas = Some(previous);
+            }
+            drop_secondary_indexes(connection)?;
+            return Ok(None);
+        }
+        WriteRequest::EnsureIndexes => {
+            ensure_indexes(connection)?;
+            if let Some(previous) = original_pragmas.take() {
+                previous.apply(connection)?;
+            }
+            return Ok(None);
+        }
+        WriteRequest::PluginState { id, patch } => {
+            patch_plugin(connection, &id, &patch)?;
+            Ok(ChangeSignal::PluginChanged { id })
+        }
+        WriteRequest::SetPricer(next) => {
+            *pricer = next;
+            Ok(ChangeSignal::PricerApplied)
+        }
+        WriteRequest::Reprice { groups, digests } => {
+            reprice_with_state(connection, &groups, digests.as_ref(), pricer, tz)?;
+            Ok(ChangeSignal::Repriced)
+        }
+        WriteRequest::Purge { before } => {
+            let days = purge(connection, before, tz)?;
+            Ok(ChangeSignal::Purged { days })
+        }
+        WriteRequest::PassiveQuota {
+            plugin_id,
+            windows,
+            at,
+        } => {
+            return Ok(passive_quota(connection, &plugin_id, windows, at)?
+                .map(|account_id| ChangeSignal::QuotaChanged { account_id }));
+        }
+        WriteRequest::QuotaResult { account_id, result } => {
+            return Ok(quota_result(connection, account_id, result)?
+                .then_some(ChangeSignal::QuotaChanged { account_id }));
+        }
+        WriteRequest::AccountSave(account) => {
+            let id = save_account(connection, &account)?;
+            Ok(ChangeSignal::AccountChanged { id })
+        }
+        WriteRequest::AccountDelete { id } => {
+            delete_account(connection, id)?;
+            Ok(ChangeSignal::AccountChanged { id })
+        }
+        WriteRequest::AlertSet {
+            account_id,
+            item,
+            threshold,
+            period,
+        } => {
+            return Ok(
+                set_alert(connection, account_id, &item, &threshold, period)?
+                    .then_some(ChangeSignal::AlertsChanged { account_id }),
+            );
+        }
+        WriteRequest::AlertClear {
+            account_id,
+            item,
+            threshold,
+            period,
+        } => {
+            return Ok(
+                clear_alert(connection, account_id, &item, &threshold, period)?
+                    .then_some(ChangeSignal::AlertsChanged { account_id }),
+            );
+        }
+        WriteRequest::PruneSnapshots { before } => {
+            return Ok(
+                prune_snapshots(connection, before)?.then_some(ChangeSignal::SnapshotsPruned)
+            );
+        }
+        WriteRequest::ProfileSave(_) => Err(StoreError::Unsupported("ProfileSave")),
+        WriteRequest::ProfileDelete { .. } => Err(StoreError::Unsupported("ProfileDelete")),
+        WriteRequest::SwitchLog(_) => Err(StoreError::Unsupported("SwitchLog")),
+    };
+    signal.map(Some)
+}
+
+fn patch_plugin(connection: &Connection, id: &str, patch: &PluginPatch) -> Result<(), StoreError> {
+    let roots = patch
+        .extra_roots
+        .as_ref()
+        .map(|roots| {
+            let roots = roots
+                .iter()
+                .map(|root| {
+                    let path = serde_json::to_value(&root.path)?;
+                    Ok(serde_json::json!({"id": root.id, "path": path}))
+                })
+                .collect::<Result<Vec<_>, serde_json::Error>>()?;
+            serde_json::to_string(&roots)
+        })
+        .transpose()?;
+    connection.execute(
+        "INSERT INTO plugins
+           (id, enabled, approved_digest, extra_roots, usage_digest, dedup_digest, approved_access)
+         VALUES (?1, coalesce(?2, 0), ?3, coalesce(?4, '[]'), ?5, ?6, ?10)
+         ON CONFLICT(id) DO UPDATE SET
+           enabled = coalesce(?2, enabled),
+           approved_digest = CASE WHEN ?7 THEN ?3 ELSE approved_digest END,
+           extra_roots = coalesce(?4, extra_roots),
+           usage_digest = CASE WHEN ?8 THEN ?5 ELSE usage_digest END,
+           dedup_digest = CASE WHEN ?9 THEN ?6 ELSE dedup_digest END,
+           approved_access = CASE WHEN ?11 THEN ?10 ELSE approved_access END",
+        params![
+            id,
+            patch.enabled,
+            patch.approved_digest.as_ref().and_then(Option::as_deref),
+            roots,
+            patch.usage_digest.as_ref().and_then(Option::as_deref),
+            patch.dedup_digest.as_ref().and_then(Option::as_deref),
+            patch.approved_digest.is_some(),
+            patch.usage_digest.is_some(),
+            patch.dedup_digest.is_some(),
+            patch.approved_access.as_ref().and_then(Option::as_deref),
+            patch.approved_access.is_some(),
+        ],
+    )?;
+    Ok(())
+}

@@ -1,0 +1,149 @@
+// 插件授权对话框（ui.md §4.7；dev-ui.md U08）。覆盖整个主窗口主体区，未询问时不拦截输入。
+import { Theme } from "../../theme.slint";
+import { Button } from "../../widgets/button.slint";
+import { ErrorText } from "currency.slint";
+import { PluginsData, PluginAccessList } from "plugins.slint";
+
+component ConsentBox inherits FocusScope {
+    property <string> plugin_id: PluginsData.consent.id;
+
+    // 逐个询问：换到下一个插件时焦点回到“保持停用”并回到顶部
+    changed plugin_id => {
+        i-scroll.content-y = Theme.zero;
+        i-keep.focus();
+    }
+    init => {
+        i-keep.focus();
+    }
+
+    function scroll_by(delta: length) {
+        i-scroll.content-y = max(min(Theme.zero, i-scroll.height - i-scroll.content-height), min(Theme.zero, i-scroll.content-y + delta));
+    }
+
+    // 焦点限制在两个按钮之间；上下键滚动声明列表
+    capture-key-pressed(event) => {
+        if event.text == Key.Tab || event.text == Key.Backtab {
+            if i-keep.focused {
+                i-enable.focus();
+            } else {
+                i-keep.focus();
+            }
+            return accept;
+        }
+        if event.text == Key.DownArrow {
+            self.scroll_by(-Theme.row_height_list);
+            return accept;
+        }
+        if event.text == Key.UpArrow {
+            self.scroll_by(Theme.row_height_list);
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        background: Theme.surface;
+        border-width: Theme.border_width;
+        border-color: Theme.hairline;
+        border-radius: Theme.radius_panel;
+    }
+
+    i-box := VerticalLayout {
+        padding: Theme.space_16;
+        spacing: Theme.space_12;
+
+        VerticalLayout {
+            spacing: Theme.space_4;
+
+            Text {
+                text: PluginsData.consent.name + " " + PluginsData.consent.version;
+                color: Theme.text;
+                font-size: Theme.font_size_lg;
+                font-family: Theme.font_ui;
+                font-weight: 600;
+                wrap: char-wrap;
+            }
+            Text {
+                text: PluginsData.consent.source_dir;
+                color: Theme.text_dim;
+                font-size: Theme.font_size_sm;
+                font-family: Theme.font_ui;
+                wrap: char-wrap;
+            }
+        }
+
+        i-scroll := Flickable {
+            vertical-stretch: 1;
+            min-height: Theme.row_height_list;
+            preferred-height: i-access.preferred-height;
+            content-width: self.width;
+            content-height: i-access.preferred-height;
+
+            i-access := PluginAccessList {
+                width: i-scroll.width;
+                alignment: start;
+                access: PluginsData.consent.access;
+            }
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: Theme.space_8;
+
+            if PluginsData.save_failed: ErrorText {
+                text: @tr("保存失败");
+            }
+            i-keep := Button {
+                text: @tr("保持停用");
+                clicked => {
+                    PluginsData.consent_declined();
+                }
+            }
+            i-enable := Button {
+                text: @tr("启用");
+                primary: true;
+                clicked => {
+                    PluginsData.consent_accepted();
+                }
+            }
+        }
+    }
+
+    out property <length> wanted_height: i-box.preferred-height;
+}
+
+export component PluginConsentDialog inherits Rectangle {
+    property <bool> open: PluginsData.consent_open;
+
+    // 对话框关闭后焦点留在主窗口内，使全局快捷键继续生效
+    changed open => {
+        if !self.open {
+            i-rest.focus();
+        }
+    }
+
+    i-rest := FocusScope {
+        width: 0px;
+        height: 0px;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+    }
+
+    if PluginsData.consent_open: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: Theme.bg;
+
+        // 拦截指向下层页面的点击与滚动
+        TouchArea {
+            scroll-event(event) => {
+                return accept;
+            }
+        }
+
+        i-dialog := ConsentBox {
+            width: min(parent.width - Theme.space_24 * 2, 560px);
+            height: min(parent.height - Theme.space_24 * 2, self.wanted_height);
+        }
+    }
+}

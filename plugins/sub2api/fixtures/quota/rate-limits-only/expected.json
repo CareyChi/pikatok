@@ -1,0 +1,17 @@
+{
+  "windows": [
+    {
+      "id": "5h",
+      "label": "5h",
+      "used_ppm": 250000,
+      "used": "1",
+      "limit": "4",
+      "unit": "money",
+      "currency": "USD",
+      "window_minutes": 300,
+      "resets_at": "2026-12-07T04:00:00Z"
+    }
+  ],
+  "balances": [],
+  "fetched_at": "2026-12-07T00:00:00Z"
+}

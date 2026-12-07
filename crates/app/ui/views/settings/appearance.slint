@@ -1,0 +1,40 @@
+// 设置：外观分段（ui.md §4.6；dev-ui.md U09）。
+// 数据与回调放在 AppearanceData，由 src/bridge/main_window/general.rs 接入。
+import { Theme } from "../../theme.slint";
+import { Select } from "../../widgets/select.slint";
+import { SectionHeading, FieldRow, ErrorText } from "currency.slint";
+
+export global AppearanceData {
+    // 0：跟随系统，1：浅色，2：深色
+    in-out property <int> theme_index;
+    in property <bool> save_failed;
+
+    callback theme_selected(int);
+}
+
+export component AppearanceSection inherits VerticalLayout {
+    spacing: Theme.space_8;
+
+    SectionHeading {
+        text: @tr("外观");
+    }
+
+    FieldRow {
+        label: @tr("主题");
+
+        Select {
+            width: 160px;
+            options: [@tr("跟随系统"), @tr("浅色"), @tr("深色")];
+            selected_index <=> AppearanceData.theme_index;
+            text: self.options[self.selected_index];
+            accessible-label: @tr("主题");
+            activated(index) => {
+                AppearanceData.theme_selected(index);
+            }
+        }
+
+        if AppearanceData.save_failed : ErrorText {
+            text: @tr("保存失败");
+        }
+    }
+}

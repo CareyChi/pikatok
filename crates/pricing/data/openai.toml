@@ -1,0 +1,956 @@
+# 生效日期未标明且报告未找到模型发布日期；Priority 短档与长档取官方定价页 Fast 行。未录 Ultrafast。
+[[model]]
+id = "gpt-6.2-astra"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-6.2-astra"]
+source_url = "https://developers.openai.com/api/docs/models/gpt-6.2-astra"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-6.2-astra"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 272000
+input = "8.00"
+cache_read = "0.40"
+output = "40.00"
+
+[[price]]
+model = "gpt-6.2-astra"
+from = "2025-01-01"
+service_tier = "standard"
+input = "16.00"
+cache_read = "0.80"
+output = "60.00"
+
+[[price]]
+model = "gpt-6.2-astra"
+from = "2025-01-01"
+service_tier = "priority"
+prompt_max = 272000
+input = "16.00"
+cache_read = "0.80"
+output = "80.00"
+
+[[price]]
+model = "gpt-6.2-astra"
+from = "2025-01-01"
+service_tier = "priority"
+input = "32.00"
+cache_read = "1.60"
+output = "120.00"
+
+# 生效日期未标明且报告未找到模型发布日期；Priority 短档与长档取官方定价页 Fast 行。
+[[model]]
+id = "gpt-6.2-sol"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-6.2-sol"]
+source_url = "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-6.2-sol"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 272000
+input = "2.00"
+cache_read = "0.10"
+output = "10.00"
+
+[[price]]
+model = "gpt-6.2-sol"
+from = "2025-01-01"
+service_tier = "standard"
+input = "4.00"
+cache_read = "0.20"
+output = "15.00"
+
+[[price]]
+model = "gpt-6.2-sol"
+from = "2025-01-01"
+service_tier = "priority"
+prompt_max = 272000
+input = "4.00"
+cache_read = "0.20"
+output = "20.00"
+
+[[price]]
+model = "gpt-6.2-sol"
+from = "2025-01-01"
+service_tier = "priority"
+input = "8.00"
+cache_read = "0.40"
+output = "30.00"
+
+# 生效日期未标明且报告未找到模型发布日期；Priority 短档与长档取官方定价页 Fast 行。
+[[model]]
+id = "gpt-6-astra"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-6-astra"]
+source_url = "https://developers.openai.com/api/docs/models/gpt-6-astra"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-6-astra"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 272000
+input = "10.00"
+cache_read = "1.00"
+output = "50.00"
+
+[[price]]
+model = "gpt-6-astra"
+from = "2025-01-01"
+service_tier = "standard"
+input = "20.00"
+cache_read = "2.00"
+output = "75.00"
+
+[[price]]
+model = "gpt-6-astra"
+from = "2025-01-01"
+service_tier = "priority"
+prompt_max = 272000
+input = "20"
+cache_read = "2"
+output = "100"
+
+[[price]]
+model = "gpt-6-astra"
+from = "2025-01-01"
+service_tier = "priority"
+input = "40.00"
+cache_read = "4.00"
+output = "150.00"
+
+# 生效日期未标明且报告未找到模型发布日期；Priority 短档与长档取官方定价页 Fast 行。
+[[model]]
+id = "gpt-6.1-sol"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-6.1-sol"]
+source_url = "https://developers.openai.com/api/docs/models/gpt-6.1-sol"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-6.1-sol"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 272000
+input = "2.00"
+cache_read = "0.10"
+output = "10.00"
+
+[[price]]
+model = "gpt-6.1-sol"
+from = "2025-01-01"
+service_tier = "standard"
+input = "4.00"
+cache_read = "0.20"
+output = "15.00"
+
+[[price]]
+model = "gpt-6.1-sol"
+from = "2025-01-01"
+service_tier = "priority"
+prompt_max = 272000
+input = "4"
+cache_read = "0.2"
+output = "20"
+
+[[price]]
+model = "gpt-6.1-sol"
+from = "2025-01-01"
+service_tier = "priority"
+input = "8.00"
+cache_read = "0.40"
+output = "30.00"
+
+# 生效日期未标明且报告未找到模型发布日期；Priority 短档与长档取官方定价页 Fast 行。
+[[model]]
+id = "gpt-6.1-terra"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-6.1-terra"]
+source_url = "https://developers.openai.com/api/docs/models/gpt-6.1-terra"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-6.1-terra"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 272000
+input = "1.00"
+cache_read = "0.05"
+output = "5.00"
+
+[[price]]
+model = "gpt-6.1-terra"
+from = "2025-01-01"
+service_tier = "standard"
+input = "2.00"
+cache_read = "0.10"
+output = "7.50"
+
+[[price]]
+model = "gpt-6.1-terra"
+from = "2025-01-01"
+service_tier = "priority"
+prompt_max = 272000
+input = "2"
+cache_read = "0.1"
+output = "10"
+
+[[price]]
+model = "gpt-6.1-terra"
+from = "2025-01-01"
+service_tier = "priority"
+input = "4.00"
+cache_read = "0.20"
+output = "15.00"
+
+# 生效日期未标明且报告未找到模型发布日期；Priority 短档与长档取官方定价页 Fast 行。
+[[model]]
+id = "gpt-6-luna"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-6-luna"]
+source_url = "https://developers.openai.com/api/docs/models/gpt-6-luna"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-6-luna"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 272000
+input = "0.10"
+cache_read = "0.01"
+output = "0.50"
+
+[[price]]
+model = "gpt-6-luna"
+from = "2025-01-01"
+service_tier = "standard"
+input = "0.20"
+cache_read = "0.02"
+output = "0.75"
+
+[[price]]
+model = "gpt-6-luna"
+from = "2025-01-01"
+service_tier = "priority"
+prompt_max = 272000
+input = "0.2"
+cache_read = "0.02"
+output = "1.0"
+
+[[price]]
+model = "gpt-6-luna"
+from = "2025-01-01"
+service_tier = "priority"
+input = "0.40"
+cache_read = "0.04"
+output = "1.50"
+
+# 生效日期未标明且报告未找到模型发布日期；Priority 短档与长档取官方定价页 Fast 行。标准缓存读价取定价页。
+[[model]]
+id = "gpt-6-sol"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-6-sol"]
+source_url = "https://developers.openai.com/api/docs/models/gpt-6-sol"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-6-sol"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 272000
+input = "2.00"
+cache_read = "0.20"
+output = "10.00"
+
+[[price]]
+model = "gpt-6-sol"
+from = "2025-01-01"
+service_tier = "standard"
+input = "4.00"
+cache_read = "0.40"
+output = "15.00"
+
+[[price]]
+model = "gpt-6-sol"
+from = "2025-01-01"
+service_tier = "priority"
+prompt_max = 272000
+input = "4"
+cache_read = "0.4"
+output = "20"
+
+[[price]]
+model = "gpt-6-sol"
+from = "2025-01-01"
+service_tier = "priority"
+input = "8.00"
+cache_read = "0.80"
+output = "30.00"
+
+# 生效日期未标明且报告未找到模型发布日期；Priority 短档与长档取官方定价页 Fast 行。
+[[model]]
+id = "gpt-5.6-sol"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-5.6-sol", "gpt-5.6"]
+source_url = "https://developers.openai.com/api/docs/models/gpt-5.6-sol"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-5.6-sol"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 272000
+input = "5.00"
+cache_read = "0.50"
+output = "30.00"
+
+[[price]]
+model = "gpt-5.6-sol"
+from = "2025-01-01"
+service_tier = "standard"
+input = "10.00"
+cache_read = "1.00"
+output = "45.00"
+
+[[price]]
+model = "gpt-5.6-sol"
+from = "2025-01-01"
+service_tier = "priority"
+prompt_max = 272000
+input = "10"
+cache_read = "1"
+output = "60"
+
+[[price]]
+model = "gpt-5.6-sol"
+from = "2025-01-01"
+service_tier = "priority"
+input = "20.00"
+cache_read = "2.00"
+output = "90.00"
+
+# 生效日期未标明且报告未找到模型发布日期；Priority 短档与长档取官方定价页 Fast 行。
+[[model]]
+id = "gpt-5.6-terra"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-5.6-terra"]
+source_url = "https://developers.openai.com/api/docs/models/gpt-5.6-terra"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-5.6-terra"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 272000
+input = "2.00"
+cache_read = "0.20"
+output = "12.00"
+
+[[price]]
+model = "gpt-5.6-terra"
+from = "2025-01-01"
+service_tier = "standard"
+input = "4.00"
+cache_read = "0.40"
+output = "18.00"
+
+[[price]]
+model = "gpt-5.6-terra"
+from = "2025-01-01"
+service_tier = "priority"
+prompt_max = 272000
+input = "4"
+cache_read = "0.4"
+output = "24"
+
+[[price]]
+model = "gpt-5.6-terra"
+from = "2025-01-01"
+service_tier = "priority"
+input = "8.00"
+cache_read = "0.80"
+output = "36.00"
+
+# 生效日期未标明且报告未找到模型发布日期；Priority 短档与长档取官方定价页 Fast 行。
+[[model]]
+id = "gpt-5.6-luna"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-5.6-luna"]
+source_url = "https://developers.openai.com/api/docs/models/gpt-5.6-luna"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-5.6-luna"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 272000
+input = "0.20"
+cache_read = "0.02"
+output = "1.20"
+
+[[price]]
+model = "gpt-5.6-luna"
+from = "2025-01-01"
+service_tier = "standard"
+input = "0.40"
+cache_read = "0.04"
+output = "1.80"
+
+[[price]]
+model = "gpt-5.6-luna"
+from = "2025-01-01"
+service_tier = "priority"
+prompt_max = 272000
+input = "0.4"
+cache_read = "0.04"
+output = "2.4"
+
+[[price]]
+model = "gpt-5.6-luna"
+from = "2025-01-01"
+service_tier = "priority"
+input = "0.80"
+cache_read = "0.08"
+output = "3.60"
+
+# 生效日期未标明且报告未找到模型发布日期；核验事项：Flex 长上下文价格有冲突，缓存写入未列；Priority 未提供长档数值。
+[[model]]
+id = "gpt-5.5"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-5.5", "gpt-5.5-2026-04-23"]
+source_url = "https://developers.openai.com/api/docs/models/gpt-5.5"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-5.5"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 272000
+input = "5.00"
+cache_read = "0.50"
+output = "30.00"
+
+[[price]]
+model = "gpt-5.5"
+from = "2025-01-01"
+service_tier = "standard"
+input = "10.00"
+cache_read = "1.00"
+output = "45.00"
+
+[[price]]
+model = "gpt-5.5"
+from = "2025-01-01"
+service_tier = "priority"
+prompt_max = 272000
+input = "12.50"
+cache_read = "1.25"
+output = "75.00"
+
+# 生效日期未标明且报告未找到模型发布日期。模型页未说明长档，标准长档来源为官方定价页。
+[[model]]
+id = "gpt-5.5-pro"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-5.5-pro", "gpt-5.5-pro-2026-04-23"]
+source_url = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-5.5-pro"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 272000
+input = "30.00"
+output = "180.00"
+
+# 标准长档为超过 272000 token 的整单跳档价；缓存读价未列。
+[[price]]
+model = "gpt-5.5-pro"
+from = "2025-01-01"
+service_tier = "standard"
+input = "60.00"
+output = "270.00"
+
+# 生效日期未标明且报告未找到模型发布日期；核验事项：Priority 未提供长档数值，故仅录短档。
+[[model]]
+id = "gpt-5.4"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-5.4", "gpt-5.4-2026-03-05"]
+source_url = "https://developers.openai.com/api/docs/models/gpt-5.4"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-5.4"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 272000
+input = "2.50"
+cache_read = "0.25"
+output = "15.00"
+
+[[price]]
+model = "gpt-5.4"
+from = "2025-01-01"
+service_tier = "standard"
+input = "5.00"
+cache_read = "0.50"
+output = "22.50"
+
+[[price]]
+model = "gpt-5.4"
+from = "2025-01-01"
+service_tier = "priority"
+prompt_max = 272000
+input = "5.00"
+cache_read = "0.50"
+output = "30.00"
+
+# 生效日期未标明且报告未找到模型发布日期。模型页说明超过 272K 输入按 2 倍、输出按 1.5 倍计价，与官方定价页数值一致。
+[[model]]
+id = "gpt-5.4-pro"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-5.4-pro"]
+source_url = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-5.4-pro"
+from = "2025-01-01"
+service_tier = "standard"
+prompt_max = 272000
+input = "30.00"
+output = "180.00"
+
+# 标准长档为超过 272000 token 的整单跳档价；缓存读价未列。
+[[price]]
+model = "gpt-5.4-pro"
+from = "2025-01-01"
+service_tier = "standard"
+input = "60.00"
+output = "270.00"
+
+# 仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：定价页的 Fast 价按规范映射为 priority，Batch 未列。
+[[model]]
+id = "gpt-5.3-codex"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-5.3-codex"]
+source_url = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-5.3-codex"
+from = "2025-01-01"
+service_tier = "standard"
+input = "1.75"
+cache_read = "0.175"
+output = "14.00"
+
+[[price]]
+model = "gpt-5.3-codex"
+from = "2025-01-01"
+service_tier = "priority"
+input = "3.50"
+cache_read = "0.35"
+output = "28.00"
+
+# GPT-5-Codex 已于 2026-07-23 下线，定价页未列，官方模型页仍列历史价格。
+# 生效日期未标明且报告未找到模型发布日期。
+[[model]]
+id = "gpt-5-codex"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-5-codex"]
+source_url = "https://developers.openai.com/api/docs/models/gpt-5-codex"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-5-codex"
+from = "2025-01-01"
+service_tier = "standard"
+input = "1.25"
+cache_read = "0.125"
+output = "10.00"
+
+# 仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：报告未提供长上下文档位价格。
+[[model]]
+id = "gpt-5.4-mini"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-5.4-mini"]
+source_url = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-5.4-mini"
+from = "2025-01-01"
+service_tier = "standard"
+input = "0.75"
+cache_read = "0.075"
+output = "4.50"
+
+[[price]]
+model = "gpt-5.4-mini"
+from = "2025-01-01"
+service_tier = "priority"
+input = "1.50"
+cache_read = "0.15"
+output = "9.00"
+
+# 仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：Priority 未列。
+[[model]]
+id = "gpt-5.4-nano"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-5.4-nano", "gpt-5.4-nano-2026-03-17"]
+source_url = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-5.4-nano"
+from = "2025-01-01"
+service_tier = "standard"
+input = "0.20"
+cache_read = "0.02"
+output = "1.25"
+
+# 仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：报告未提供长上下文档位价格。
+[[model]]
+id = "gpt-5.2"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-5.2"]
+source_url = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-5.2"
+from = "2025-01-01"
+service_tier = "standard"
+input = "1.75"
+cache_read = "0.175"
+output = "14.00"
+
+[[price]]
+model = "gpt-5.2"
+from = "2025-01-01"
+service_tier = "priority"
+input = "3.50"
+cache_read = "0.35"
+output = "28.00"
+
+# 仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：Batch 价未录，Priority 未列。
+[[model]]
+id = "gpt-5.2-pro"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-5.2-pro"]
+source_url = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-5.2-pro"
+from = "2025-01-01"
+service_tier = "standard"
+input = "21.00"
+output = "168.00"
+
+# 仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期。
+[[model]]
+id = "gpt-5.1"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-5.1", "gpt-5.1-2025-11-13"]
+source_url = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-5.1"
+from = "2025-01-01"
+service_tier = "standard"
+input = "1.25"
+cache_read = "0.125"
+output = "10.00"
+
+[[price]]
+model = "gpt-5.1"
+from = "2025-01-01"
+service_tier = "priority"
+input = "2.50"
+cache_read = "0.25"
+output = "20.00"
+
+# 仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期。
+[[model]]
+id = "gpt-5"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-5", "gpt-5-2025-08-07"]
+source_url = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-5"
+from = "2025-01-01"
+service_tier = "standard"
+input = "1.25"
+cache_read = "0.125"
+output = "10.00"
+
+[[price]]
+model = "gpt-5"
+from = "2025-01-01"
+service_tier = "priority"
+input = "2.50"
+cache_read = "0.25"
+output = "20.00"
+
+# 仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期。
+[[model]]
+id = "gpt-5-mini"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-5-mini", "gpt-5-mini-2025-08-07"]
+source_url = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-5-mini"
+from = "2025-01-01"
+service_tier = "standard"
+input = "0.25"
+cache_read = "0.025"
+output = "2.00"
+
+[[price]]
+model = "gpt-5-mini"
+from = "2025-01-01"
+service_tier = "priority"
+input = "0.45"
+cache_read = "0.045"
+output = "3.60"
+
+# 仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：Priority 未列。
+[[model]]
+id = "gpt-5-nano"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-5-nano", "gpt-5-nano-2025-08-07"]
+source_url = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-5-nano"
+from = "2025-01-01"
+service_tier = "standard"
+input = "0.05"
+cache_read = "0.005"
+output = "0.40"
+
+# 仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：缓存读与 Priority 未列。
+[[model]]
+id = "gpt-5-pro"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-5-pro", "gpt-5-pro-2025-10-06"]
+source_url = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-5-pro"
+from = "2025-01-01"
+service_tier = "standard"
+input = "15.00"
+output = "120.00"
+
+# 仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：Batch/Flex 未录。
+[[model]]
+id = "o3"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["o3", "o3-2025-04-16"]
+source_url = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "o3"
+from = "2025-01-01"
+service_tier = "standard"
+input = "2.00"
+cache_read = "0.50"
+output = "8.00"
+
+[[price]]
+model = "o3"
+from = "2025-01-01"
+service_tier = "priority"
+input = "3.50"
+cache_read = "0.875"
+output = "14.00"
+
+# 仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：Batch 与 Priority 未录。
+[[model]]
+id = "o3-pro"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["o3-pro", "o3-pro-2025-06-10"]
+source_url = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "o3-pro"
+from = "2025-01-01"
+service_tier = "standard"
+input = "20.00"
+output = "80.00"
+
+# 仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：报告未提供长上下文档位价格。
+[[model]]
+id = "gpt-4.1"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-4.1"]
+source_url = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-4.1"
+from = "2025-01-01"
+service_tier = "standard"
+input = "2.00"
+cache_read = "0.50"
+output = "8.00"
+
+[[price]]
+model = "gpt-4.1"
+from = "2025-01-01"
+service_tier = "priority"
+input = "3.50"
+cache_read = "0.875"
+output = "14.00"
+
+# 仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：报告未提供长上下文档位价格。
+[[model]]
+id = "gpt-4.1-mini"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-4.1-mini"]
+source_url = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-4.1-mini"
+from = "2025-01-01"
+service_tier = "standard"
+input = "0.40"
+cache_read = "0.10"
+output = "1.60"
+
+[[price]]
+model = "gpt-4.1-mini"
+from = "2025-01-01"
+service_tier = "priority"
+input = "0.70"
+cache_read = "0.175"
+output = "2.80"
+
+# 仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：报告未提供长上下文档位价格。
+[[model]]
+id = "gpt-4o"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-4o"]
+source_url = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-4o"
+from = "2025-01-01"
+service_tier = "standard"
+input = "2.50"
+cache_read = "1.25"
+output = "10.00"
+
+[[price]]
+model = "gpt-4o"
+from = "2025-01-01"
+service_tier = "priority"
+input = "4.25"
+cache_read = "2.125"
+output = "17.00"
+
+# 仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：报告未提供长上下文档位价格。
+[[model]]
+id = "gpt-4o-mini"
+provider = "openai"
+currency = "USD"
+basis = "prompt_total"
+match = ["gpt-4o-mini"]
+source_url = "https://developers.openai.com/api/docs/pricing"
+checked = "2026-12-07"
+
+[[price]]
+model = "gpt-4o-mini"
+from = "2025-01-01"
+service_tier = "standard"
+input = "0.15"
+cache_read = "0.075"
+output = "0.60"
+
+[[price]]
+model = "gpt-4o-mini"
+from = "2025-01-01"
+service_tier = "priority"
+input = "0.25"
+cache_read = "0.125"
+output = "1.00"
+

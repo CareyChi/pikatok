@@ -1,0 +1,2 @@
+{"timestamp":"2026-01-03T00:00:02Z","model":"gemini-3.6-flash","dedup":["00000000-0000-4000-8000-0000000000c3","m-002"],"input":800,"output":70,"reasoning":10,"session":"00000000-0000-4000-8000-0000000000c3","provider":"google","on_duplicate":"replace"}
+{"timestamp":"2026-01-03T00:01:00Z","model":"gemini-3.1-pro-preview","dedup":["00000000-0000-4000-8000-0000000000c3","m-003"],"input":800,"output":120,"cache_read":700,"reasoning":30,"session":"00000000-0000-4000-8000-0000000000c3","provider":"google","on_duplicate":"replace"}

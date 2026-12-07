@@ -1,0 +1,13 @@
+{
+  "mode": "unrestricted",
+  "isValid": true,
+  "planName": "虚构订阅",
+  "unit": "USD",
+  "remaining": -1,
+  "subscription": {
+    "daily_usage_usd": 0,
+    "daily_limit_usd": null,
+    "weekly_limit_usd": null,
+    "monthly_limit_usd": null
+  }
+}

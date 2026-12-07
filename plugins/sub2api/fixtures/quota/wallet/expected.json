@@ -1,0 +1,13 @@
+{
+  "plan": "钱包余额",
+  "windows": [],
+  "balances": [
+    {
+      "id": "balance",
+      "amount": "-1",
+      "unit": "money",
+      "currency": "USD"
+    }
+  ],
+  "fetched_at": "2026-12-07T00:00:00Z"
+}

@@ -3,5 +3,12 @@ name = "model"
 version.workspace = true
 edition.workspace = true
 
+[dependencies]
+jiff = { version = "0.2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+sha2 = "0.10"
+thiserror = "2"
+
 [lints]
 workspace = true

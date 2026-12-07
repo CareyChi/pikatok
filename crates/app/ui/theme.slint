@@ -1,0 +1,188 @@
+// 设计变量：浅色、深色、跟随系统三套令牌。
+//
+// 依据 docs/ui.md §2：颜色（§2.1）、字体与版式（§2.2）、动效（§2.3）。
+// 约定：颜色只在本文件定义；其他 .slint 文件一律引用 Theme.*，不写散落的颜色值。
+//
+// ui.md 用连字符命名，Slint 标识符只能含下划线，对照如下：
+//   text-dim → text_dim   charge-ink → charge_ink   charge-off → charge_off
+//   cat-1…cat-6 → cat_1…cat_6
+//
+// 分类板（cat_1…cat_6）由 U01 定值：与浅色/深色的 bg、surface 对比度均 ≥ 3:1，
+// 第 6 色为中性灰，对应“其他”桶。
+// 对比度校验：crates/app/ui/theme_contrast.rs（cargo test）与
+// crates/app/examples/ui_preview.rs（预览时打印结果表），两处共用 crates/app/ui/contrast.rs 的校验项。
+
+export enum ThemeMode {
+    light,
+    dark,
+    auto,
+}
+
+// —— 浅色令牌（ui.md §2.1 浅色列）——
+export global LightTokens {
+    out property <color> bg: #F7F6F3;
+    out property <color> surface: #FFFFFF;
+    out property <color> hairline: #E6E3DC;
+    out property <color> text: #1C1B19;
+    out property <color> text_dim: #6B675F;
+    out property <color> charge: #E8B400;
+    out property <color> charge_ink: #7A5E00;
+    out property <color> charge_off: #ECE8DF;
+    out property <color> ahead: #D9822B;
+    out property <color> low: #D64545;
+    out property <color> ok: #3E9B6E;
+    // 状态文字色：同色系加深，使状态词在 bg、surface 上仍满足 4.5:1；
+    // 也用作填充标签的底色（状态色直接做底色时与浅色文字的对比度不足）。
+    out property <color> low_text: #B93A3A;
+    out property <color> ok_text: #2E7A54;
+    // 分类板
+    out property <color> cat_1: #3C77B3;
+    out property <color> cat_2: #297573;
+    out property <color> cat_3: #296C41;
+    out property <color> cat_4: #85601F;
+    out property <color> cat_5: #753596;
+    out property <color> cat_6: #766F60;
+}
+
+// —— 深色令牌（ui.md §2.1 深色列）——
+export global DarkTokens {
+    out property <color> bg: #141413;
+    out property <color> surface: #1C1B1A;
+    out property <color> hairline: #2E2C29;
+    out property <color> text: #EDEBE6;
+    out property <color> text_dim: #9A968D;
+    out property <color> charge: #FFD23F;
+    out property <color> charge_ink: #FFD23F;
+    out property <color> charge_off: #2A2825;
+    out property <color> ahead: #F0A04B;
+    out property <color> low: #F06A6A;
+    out property <color> ok: #5CC08F;
+    out property <color> low_text: #F06A6A;
+    out property <color> ok_text: #5CC08F;
+    out property <color> cat_1: #7FAAD4;
+    out property <color> cat_2: #6FB8B0;
+    out property <color> cat_3: #79C093;
+    out property <color> cat_4: #D2A15E;
+    out property <color> cat_5: #AE92CC;
+    out property <color> cat_6: #A5A29A;
+}
+
+// —— 主题：按模式解析出的令牌 ——
+export global Theme {
+    // 外观模式：浅色、深色、跟随系统
+    in property <ThemeMode> mode: ThemeMode.auto;
+    // 跟随系统时由宿主写入系统是否为深色：
+    // 宿主从平台取得系统主题（Windows 读 winit 的 Window::theme()）后写入这里，
+    // Slint 的 Palette.color-scheme 在非 Qt 样式下拿不到系统主题，故不走它。
+    in property <bool> system_dark: false;
+    // 宿主写入系统的“减少动画”开关
+    in property <bool> reduce_motion: false;
+
+    out property <bool> dark: mode == ThemeMode.dark || (mode == ThemeMode.auto && system_dark);
+
+    // —— 颜色 ——
+    out property <color> bg: dark ? DarkTokens.bg : LightTokens.bg;
+    out property <color> surface: dark ? DarkTokens.surface : LightTokens.surface;
+    out property <color> hairline: dark ? DarkTokens.hairline : LightTokens.hairline;
+    out property <color> text: dark ? DarkTokens.text : LightTokens.text;
+    out property <color> text_dim: dark ? DarkTokens.text_dim : LightTokens.text_dim;
+    out property <color> charge: dark ? DarkTokens.charge : LightTokens.charge;
+    out property <color> charge_ink: dark ? DarkTokens.charge_ink : LightTokens.charge_ink;
+    out property <color> charge_off: dark ? DarkTokens.charge_off : LightTokens.charge_off;
+    out property <color> ahead: dark ? DarkTokens.ahead : LightTokens.ahead;
+    out property <color> low: dark ? DarkTokens.low : LightTokens.low;
+    out property <color> ok: dark ? DarkTokens.ok : LightTokens.ok;
+    out property <color> low_text: dark ? DarkTokens.low_text : LightTokens.low_text;
+    out property <color> ok_text: dark ? DarkTokens.ok_text : LightTokens.ok_text;
+    out property <color> cat_1: dark ? DarkTokens.cat_1 : LightTokens.cat_1;
+    out property <color> cat_2: dark ? DarkTokens.cat_2 : LightTokens.cat_2;
+    out property <color> cat_3: dark ? DarkTokens.cat_3 : LightTokens.cat_3;
+    out property <color> cat_4: dark ? DarkTokens.cat_4 : LightTokens.cat_4;
+    out property <color> cat_5: dark ? DarkTokens.cat_5 : LightTokens.cat_5;
+    out property <color> cat_6: dark ? DarkTokens.cat_6 : LightTokens.cat_6;
+
+    // —— 派生语义令牌 ——
+    // 强调色（选中态、电量格点亮）
+    out property <color> accent: charge;
+    // 强调色底上的文字：浅色用正文色，深色用底色，两者对 charge 均 ≥ 4.5:1
+    out property <color> on_charge: dark ? bg : text;
+    // 状态色底上的文字（错误 / 正常）：浅色用面板色，深色用底色
+    out property <color> on_status: dark ? bg : surface;
+    // 聚焦环
+    out property <color> focus_ring: text;
+    // 禁用态
+    out property <color> disabled_surface: charge_off;
+    out property <color> disabled_text: text_dim;
+    // 透明色：需要画笔但不填充时的颜色（图表路径、选项行底色）
+    out property <color> transparent_color: transparent;
+
+    // —— 字体（ui.md §2.2）——
+    // 系统界面字体；空字符串表示使用平台默认 UI 字体，宿主可按平台改写。
+    in property <string> font_ui: "";
+    // 等宽字体：系统字体数字不等宽时，读数与表格数字列改用它。
+    in property <string> font_mono: "Consolas";
+
+    out property <length> font_size_xs: 11px;
+    out property <length> font_size_sm: 12px;
+    out property <length> font_size_md: 13px;
+    out property <length> font_size_lg: 15px;
+    out property <length> font_size_xl: 20px;
+    out property <length> font_size_hero: 28px;
+
+    // —— 间距：4 的倍数 ——
+    out property <length> space_4: 4px;
+    out property <length> space_8: 8px;
+    out property <length> space_12: 12px;
+    out property <length> space_16: 16px;
+    out property <length> space_24: 24px;
+
+    // —— 圆角 ——
+    out property <length> radius_control: 4px;
+    out property <length> radius_panel: 8px;
+    // 小圆角：电量格
+    out property <length> radius_small: 1px;
+    // 开关滑块圆角（滑块直径的一半）
+    out property <length> radius_toggle: 7px;
+
+    // —— 阴影 ——
+    // ui.md §1.2 不用卡片阴影，故默认全部为零、不可见；
+    // 变量只在本文件定义，需要阴影时改这里，组件内不写数值。
+    out property <color> shadow_color: transparent;
+    out property <length> shadow_offset_x: 0px;
+    out property <length> shadow_offset_y: 0px;
+    out property <length> shadow_blur: 0px;
+    out property <length> shadow_spread: 0px;
+
+    // —— 尺寸 ——
+    out property <length> border_width: 1px;
+    out property <length> focus_ring_width: 2px;
+    out property <length> icon_size: 16px;
+    out property <length> icon_stroke: 1.5px;
+    out property <length> control_height: 28px;
+    // 细柱图相邻柱之间的间隙
+    out property <length> bar_gap: 1px;
+    out property <length> row_height_table: 28px;
+    out property <length> row_height_list: 36px;
+
+    // —— 主窗口与范围尺尺寸（ui.md §4、§4.1）——
+    out property <length> main_default_width: 960px;
+    out property <length> main_default_height: 640px;
+    out property <length> main_min_width: 760px;
+    out property <length> main_min_height: 520px;
+    out property <length> titlebar_height: 40px;
+    out property <length> window_btn_width: 40px;
+    out property <length> resize_border: 4px;
+    out property <length> ruler_height: 48px;
+    out property <length> ruler_track_height: 3px;
+    out property <length> ruler_bar_min_height: 2px;
+    out property <length> ruler_footer_height: 28px;
+    out property <length> segment_height: 28px;
+    out property <length> divider_length: 16px;
+    out property <length> preset_height: 24px;
+    out property <length> settings_nav_width: 120px;
+    out property <length> zero: 0px;
+
+    // —— 动效（ui.md §2.3）：只有面板淡入 120ms，其余即时；减少动画时取消淡入 ——
+    out property <duration> motion_panel_fade: reduce_motion ? 0ms : 120ms;
+    out property <duration> motion_instant: 0ms;
+}

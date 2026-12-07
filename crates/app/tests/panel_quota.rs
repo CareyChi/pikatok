@@ -1,0 +1,482 @@
+//! 电量面板额度区与托盘提示（ui.md §3.1、§3.2、§3.3；dev-ui.md U10）。数据全部虚构。
+
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use app::bridge::main_window::{
+    plugin_meta::PluginMeta, plugin_meta::PluginMetas, ui::PanelWindow,
+};
+use app::bridge::panel_quota::{
+    AccountData, Tone, load_accounts, quota_error_phrase, quota_groups, show_quota, tray_summary,
+};
+use app::settings::QuotaOrder;
+use jiff::{SignedDuration, Timestamp, Zoned, civil::date, tz::TimeZone};
+use model::{
+    Account, Balance, Currency, Decimal, QuotaErrorKind, QuotaReport, QuotaWindow, Unit,
+    WriteRequest,
+};
+use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+use slint::platform::{Key, Platform, PlatformError, WindowAdapter, WindowEvent};
+use slint::{ComponentHandle, ModelRc, VecModel};
+use store::{QuotaSnapshot, QuotaState};
+
+/// 2026-12-07 是星期一。
+fn now() -> Zoned {
+    date(2026, 12, 7)
+        .at(12, 0, 0, 0)
+        .to_zoned(TimeZone::UTC)
+        .unwrap()
+}
+
+fn after(minutes: i64) -> Timestamp {
+    now().timestamp() + SignedDuration::from_mins(minutes)
+}
+
+fn account(id: i64, label: &str) -> Account {
+    Account {
+        id,
+        plugin_id: "synthetic-plugin".into(),
+        auto: false,
+        label: label.into(),
+        inputs: BTreeMap::new(),
+        secret_refs: BTreeMap::new(),
+        refresh_secs: None,
+        enabled: true,
+        sort: 0,
+    }
+}
+
+fn window(item: &str, used_ppm: u32, minutes: u32, resets_in: i64) -> QuotaSnapshot {
+    QuotaSnapshot {
+        item: item.into(),
+        at: after(-10),
+        label: Some(item.into()),
+        used_ppm: Some(used_ppm),
+        used: None,
+        limit: None,
+        unit: Unit::Percent,
+        window_minutes: Some(minutes),
+        resets_at: Some(after(resets_in)),
+        amount: None,
+        total: None,
+    }
+}
+
+fn balance(item: &str, amount: &str, unit: Unit) -> QuotaSnapshot {
+    QuotaSnapshot {
+        item: item.into(),
+        at: after(-10),
+        label: None,
+        used_ppm: None,
+        used: None,
+        limit: None,
+        unit,
+        window_minutes: None,
+        resets_at: None,
+        amount: Some(amount.parse::<Decimal>().unwrap()),
+        total: None,
+    }
+}
+
+fn data(id: i64, label: &str, snapshots: Vec<QuotaSnapshot>) -> AccountData {
+    AccountData {
+        account: account(id, label),
+        meta: PluginMeta {
+            name: "示例插件".into(),
+            badge: "AA".into(),
+        },
+        state: Some(QuotaState {
+            plan: None,
+            fetched_at: Some(after(-5)),
+            error_kind: None,
+            error_message: None,
+            error_at: None,
+        }),
+        snapshots,
+        days_left: BTreeMap::new(),
+    }
+}
+
+#[test]
+fn windows_get_tone_tick_percent_and_reset_text() {
+    let accounts = [data(
+        1,
+        "示例账户",
+        vec![
+            window("7d", 290_000, 10_080, 3 * 24 * 60),
+            window("5h", 620_000, 300, 134),
+            window("30d", 100_000, 43_200, 20 * 24 * 60),
+            window("1h", 1_000_000, 60, 30),
+        ],
+    )];
+
+    let group = quota_groups(&accounts, &now(), QuotaOrder::Remaining).remove(0);
+
+    let rows: Vec<_> = group
+        .windows
+        .iter()
+        .map(|row| {
+            (
+                row.label.as_str(),
+                row.percent.as_str(),
+                row.tone,
+                row.reset.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("1h", "0%", Tone::Low, "0:30 后"),
+            ("5h", "38%", Tone::Ahead, "2:14 后"),
+            ("7d", "71%", Tone::Charge, "周四"),
+            ("30d", "90%", Tone::Charge, "12月27日"),
+        ]
+    );
+    let fills = group.windows[1].fills();
+    assert_eq!(&fills[..3], &[1.0, 1.0, 1.0]);
+    assert!((fills[3] - 0.8).abs() < 1e-6);
+    assert_eq!(&fills[4..], &[0.0; 6]);
+    let tick = group.windows[1].tick.unwrap();
+    assert!((tick - 134.0 / 300.0).abs() < 1e-4, "{tick}");
+}
+
+#[test]
+fn elapsed_window_is_stale_and_leaves_sorting_and_tray() {
+    let accounts = [
+        data(1, "过期账户", vec![window("5h", 990_000, 300, -60)]),
+        data(2, "宽裕账户", vec![window("5h", 100_000, 300, 60)]),
+        data(3, "紧张账户", vec![window("5h", 960_000, 300, 60)]),
+        data(4, "无数据账户", Vec::new()),
+    ];
+
+    let groups = quota_groups(&accounts, &now(), QuotaOrder::Remaining);
+
+    let names: Vec<_> = groups.iter().map(|group| group.name.as_str()).collect();
+    assert_eq!(names, ["紧张账户", "宽裕账户", "过期账户", "无数据账户"]);
+    let stale = &groups[2].windows[0];
+    assert_eq!(
+        (stale.tone, stale.tick, stale.reset.as_str()),
+        (Tone::Stale, None, "")
+    );
+    let tray = tray_summary(&groups, "$12.48");
+    assert_eq!(tray.level, Some((40_000, Tone::Low)));
+    assert_eq!(
+        tray.tooltip,
+        "紧张账户 5h 4% · 宽裕账户 5h 90% · 今日 $12.48"
+    );
+}
+
+#[test]
+fn manual_order_lists_auto_accounts_first_then_follows_sort() {
+    let mut accounts = [
+        data(1, "紧张账户", vec![window("5h", 960_000, 300, 60)]),
+        data(2, "靠前账户", vec![window("5h", 100_000, 300, 60)]),
+        data(3, "自动账户", Vec::new()),
+    ];
+    accounts[0].account.sort = 2;
+    accounts[1].account.sort = 1;
+    accounts[2].account.auto = true;
+    accounts[2].account.sort = 9;
+    let names = |order| {
+        let groups = quota_groups(&accounts, &now(), order);
+        groups
+            .into_iter()
+            .map(|group| group.name)
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        names(QuotaOrder::Manual),
+        ["自动账户", "靠前账户", "紧张账户"]
+    );
+    assert_eq!(
+        names(QuotaOrder::Remaining),
+        ["紧张账户", "靠前账户", "自动账户"]
+    );
+}
+
+#[test]
+fn tray_without_window_data_has_no_level() {
+    assert_eq!(tray_summary(&[], "").tooltip, "pikatok");
+    let accounts = [data(
+        1,
+        "余额账户",
+        vec![balance("balance:main", "5", Unit::Credits)],
+    )];
+    let tray = tray_summary(
+        &quota_groups(&accounts, &now(), QuotaOrder::Remaining),
+        "$0.00",
+    );
+    assert_eq!((tray.level, tray.tooltip.as_str()), (None, "今日 $0.00"));
+}
+
+#[test]
+fn tray_tooltip_fits_the_system_limit_with_long_names() {
+    let long = "名称很长的示例团队共享账户".repeat(8);
+    let accounts = [
+        data(1, &long, vec![window(&long, 500_000, 300, 60)]),
+        data(2, &long, vec![window(&long, 600_000, 300, 60)]),
+    ];
+
+    let tray = tray_summary(
+        &quota_groups(&accounts, &now(), QuotaOrder::Remaining),
+        "¥123456.78≈",
+    );
+
+    let units = tray.tooltip.encode_utf16().count();
+    assert!(units <= 127, "{units}: {}", tray.tooltip);
+}
+
+#[test]
+fn detail_source_follows_snapshot_and_fetch_time() {
+    let mut passive = window("7d", 100_000, 10_080, 600);
+    passive.at = after(-1);
+    let mut accounts = [data(
+        1,
+        "示例账户",
+        vec![window("5h", 100_000, 300, 60), passive],
+    )];
+
+    let group = quota_groups(&accounts, &now(), QuotaOrder::Remaining).remove(0);
+    assert!(
+        group.windows[0]
+            .detail
+            .ends_with("获取 12月7日 11:55\n来源 查询")
+    );
+    assert!(
+        group.windows[1]
+            .detail
+            .ends_with("获取 12月7日 11:59\n来源 本机日志")
+    );
+
+    accounts[0].state = None;
+    let group = quota_groups(&accounts, &now(), QuotaOrder::Remaining).remove(0);
+    assert!(
+        group.windows[0]
+            .detail
+            .ends_with("获取 12月7日 11:50\n来源 本机日志")
+    );
+}
+
+#[test]
+fn failed_account_keeps_values_and_shows_a_fixed_phrase() {
+    let mut accounts = [data(1, "示例账户", vec![window("5h", 100_000, 300, 60)])];
+    let state = accounts[0].state.as_mut().unwrap();
+    state.error_kind = Some(QuotaErrorKind::CredentialExpired);
+    state.error_message = Some("x".repeat(500));
+    state.error_at = Some(after(-1));
+    accounts[0].account.inputs =
+        BTreeMap::from([("url".into(), "HTTP://relay.example.com".into())]);
+
+    let group = quota_groups(&accounts, &now(), QuotaOrder::Remaining).remove(0);
+
+    assert_eq!(group.error, "凭据已过期");
+    assert!(group.unencrypted);
+    assert_eq!(group.windows.len(), 1);
+    let lines: Vec<_> = group.error_detail.lines().collect();
+    assert_eq!(lines[0].chars().count(), 201);
+    assert_eq!(&lines[1..], ["失败 12月7日 11:59", "获取 12月7日 11:55"]);
+    assert_eq!(
+        quota_error_phrase(QuotaErrorKind::CredentialMissing),
+        "凭据缺失"
+    );
+}
+
+#[test]
+fn balances_keep_their_own_currency_and_unit() {
+    let mut accounts = [data(
+        1,
+        "余额账户",
+        vec![
+            balance("balance:a", "86.2", Unit::Money(Currency::Cny)),
+            balance("balance:b", "12.345", Unit::Money(Currency::Usd)),
+            balance("balance:c", "1234567.5", Unit::Credits),
+        ],
+    )];
+    accounts[0].days_left = BTreeMap::from([("balance:a".into(), 11)]);
+
+    let group = quota_groups(&accounts, &now(), QuotaOrder::Remaining).remove(0);
+
+    let rows: Vec<_> = group
+        .balances
+        .iter()
+        .map(|row| (row.amount.as_str(), row.estimate.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("¥86.20", "按 7 日均约 11 天"),
+            ("$12.35", ""),
+            ("1,234,567.5 积分", ""),
+        ]
+    );
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("pikatok-u10-quota-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn loads_enabled_accounts_with_state_and_balance_estimate() {
+    let dir = TempDir::new();
+    let db = dir.0.join("pikatok.db");
+    let writer = store::spawn_writer(
+        store::open(&db).unwrap(),
+        pricing::make_pricer(Arc::new(pricing::builtin_price_table().unwrap())),
+        TimeZone::UTC,
+    )
+    .unwrap();
+    let mut disabled = account(0, "停用账户");
+    disabled.enabled = false;
+    let report = |amount: &str, at: Timestamp| WriteRequest::QuotaResult {
+        account_id: 1,
+        result: Ok(QuotaReport {
+            plan: Some("Pro".into()),
+            windows: vec![QuotaWindow {
+                id: "5h".into(),
+                label: Some("5h".into()),
+                used_ppm: 250_000,
+                used: None,
+                limit: None,
+                unit: Unit::Percent,
+                window_minutes: Some(300),
+                resets_at: Some(after(60)),
+            }],
+            balances: vec![Balance {
+                id: "main".into(),
+                label: None,
+                amount: amount.parse().unwrap(),
+                total: None,
+                unit: Unit::Money(Currency::Cny),
+            }],
+            fetched_at: at,
+        }),
+    };
+    for request in [
+        WriteRequest::AccountSave(account(0, "启用账户")),
+        WriteRequest::AccountSave(disabled),
+        report("100", after(-3 * 24 * 60)),
+        report("86", after(-24 * 60)),
+    ] {
+        writer.sender.send(request).unwrap();
+    }
+    writer.join().unwrap();
+
+    let accounts = load_accounts(&db, &PluginMetas::default(), now().timestamp()).unwrap();
+
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0].meta.name, "synthetic-plugin");
+    let group = quota_groups(&accounts, &now(), QuotaOrder::Remaining).remove(0);
+    assert_eq!(group.plan, "Pro");
+    assert_eq!(group.windows[0].percent, "75%");
+    assert_eq!(group.balances[0].amount, "¥86.00");
+    assert_eq!(group.balances[0].estimate, "按 7 日均约 43 天");
+}
+
+struct Offscreen(Rc<MinimalSoftwareWindow>);
+
+impl Platform for Offscreen {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(self.0.clone())
+    }
+}
+
+/// 离屏平台按线程设置，不创建系统窗口。
+fn offscreen_panel() -> (PanelWindow, Rc<MinimalSoftwareWindow>) {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+    let panel = PanelWindow::new().unwrap();
+    panel.set_today_value("$12.48".into());
+    panel.set_hourly_ratios(ModelRc::new(VecModel::from(vec![0.5_f32; 24])));
+    panel.show().unwrap();
+    window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+    (panel, window)
+}
+
+fn press(window: &MinimalSoftwareWindow, key: impl Into<slint::SharedString>) {
+    let text = key.into();
+    window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    window.dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+#[test]
+fn add_account_is_offered_only_once_the_account_list_is_known_to_be_empty() {
+    let (panel, window) = offscreen_panel();
+    let added = Rc::new(Cell::new(0));
+    let count = Rc::clone(&added);
+    panel.on_add_account_requested(move || count.set(count.get() + 1));
+    let without = panel.get_panel_height();
+
+    show_quota(&panel, true, false, false, Some(&[]));
+    assert!(panel.get_panel_height() > without);
+    press(&window, Key::Tab);
+    press(&window, Key::Return);
+
+    assert_eq!(added.get(), 1);
+}
+
+#[test]
+fn many_accounts_stop_growing_the_panel_at_its_maximum_height() {
+    let (panel, window) = offscreen_panel();
+    let notified = Rc::new(Cell::new(0));
+    let count = Rc::clone(&notified);
+    panel.on_height_changed(move || count.set(count.get() + 1));
+    window.set_size(slint::PhysicalSize::new(360, 560));
+    let accounts: Vec<_> = (1..=12)
+        .map(|id| {
+            data(
+                id,
+                "示例账户",
+                vec![window_row("5h", 300), window_row("7d", 10_080)],
+            )
+        })
+        .collect();
+
+    show_quota(
+        &panel,
+        true,
+        false,
+        false,
+        Some(&quota_groups(&accounts, &now(), QuotaOrder::Remaining)),
+    );
+
+    // 账户行在渲染时实例化，之后高度更新并经事件循环通知宿主。
+    window.request_redraw();
+    window.draw_if_needed(|renderer| {
+        let mut buffer = vec![slint::Rgb8Pixel::default(); 360 * 560];
+        renderer.render(&mut buffer, 360);
+    });
+    slint::platform::update_timers_and_animations();
+
+    assert_eq!(panel.get_panel_height(), 560.0);
+    assert!(notified.get() > 0);
+}
+
+fn window_row(item: &str, minutes: u32) -> QuotaSnapshot {
+    window(item, 500_000, minutes, 60)
+}

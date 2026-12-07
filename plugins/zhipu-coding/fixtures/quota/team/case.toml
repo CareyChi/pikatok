@@ -1,0 +1,12 @@
+now = "2026-12-07T00:00:00Z"
+
+[inputs]
+api_key = "fictional-key"
+site = "api.z.ai"
+organization = "sample-org"
+project = "sample-project"
+
+[[response]]
+request = "usage"
+status = 200
+file = "response.json"

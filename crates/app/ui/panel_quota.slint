@@ -1,0 +1,375 @@
+// 电量面板额度区（ui.md §3.2 额度区、§3.3 面板状态；dev-ui.md U10）。
+// 文案、比例与颜色档位由 Rust 算好，这里只排版。
+import { Theme } from "theme.slint";
+import { BatteryCells } from "widgets/battery_cell.slint";
+import { Button } from "widgets/button.slint";
+import { LetterMark } from "widgets/letter_mark.slint";
+
+// 电量格颜色档位；dim 用于出错账户与回满时间已过的窗口
+export enum QuotaTone {
+    charge,
+    ahead,
+    low,
+    dim,
+}
+
+export struct QuotaWindowRow {
+    label: string,
+    // 10 格各自的点亮比例
+    fills: [float],
+    tone: QuotaTone,
+    // 窗口剩余时间比例；小于 0 表示不画节奏刻度
+    tick: float,
+    percent: string,
+    reset: string,
+    exhausted: bool,
+    detail: string,
+}
+
+export struct QuotaBalanceRow {
+    amount: string,
+    // 可用天数估算；为空时不显示
+    estimate: string,
+    detail: string,
+}
+
+export struct QuotaGroup {
+    badge: string,
+    // 分类板序号 0…5
+    color_index: int,
+    name: string,
+    plan: string,
+    unencrypted: bool,
+    // 出错原因短语；非空时整组变灰
+    error: string,
+    error_detail: string,
+    // 还没有任何额度数据
+    empty: bool,
+    // 只有一项余额而没有窗口时，余额写在账户名同一行
+    inline_balance: bool,
+    windows: [QuotaWindowRow],
+    balances: [QuotaBalanceRow],
+}
+
+// 悬停详情的触发区：进入时报告内容与所在行的上下沿
+component HoverArea inherits TouchArea {
+    in property <string> detail;
+    callback show_tip(string, length, length);
+    callback hide_tip();
+
+    changed has-hover => {
+        if (self.has-hover && root.detail != "") {
+            root.show_tip(root.detail, self.absolute-position.y, self.absolute-position.y + self.height);
+        } else {
+            root.hide_tip();
+        }
+    }
+}
+
+component Cell inherits Text {
+    color: Theme.text;
+    font-size: Theme.font_size_sm;
+    font-family: Theme.font_ui;
+    wrap: no-wrap;
+    overflow: elide;
+    vertical-alignment: center;
+}
+
+component WindowRow {
+    in property <QuotaWindowRow> entry;
+    in property <bool> dimmed;
+    callback show_tip(string, length, length);
+    callback hide_tip();
+
+    private property <length> cell_width: 8px;
+    private property <length> cell_gap: Theme.space_4;
+    private property <length> cells_width: root.cell_width * 10 + root.cell_gap * 9;
+    // 刻度与点亮区用同一套格位换算，两者的左右关系才可比
+    private property <float> tick_cells: max(0, min(1, root.entry.tick)) * 10;
+    private property <int> tick_index: min(9, floor(root.tick_cells));
+    private property <length> tick_x: root.tick_index * (root.cell_width + root.cell_gap)
+        + (root.tick_cells - root.tick_index) * root.cell_width;
+
+    height: 20px;
+
+    accessible-role: text;
+    accessible-label: root.entry.label + " " + root.entry.percent + " " + root.entry.reset;
+    accessible-description: root.entry.detail;
+
+    HorizontalLayout {
+        padding-left: Theme.space_24 + Theme.space_4;
+        spacing: Theme.space_8;
+
+        Cell {
+            width: 68px;
+            text: root.entry.label;
+            color: Theme.text_dim;
+        }
+
+        Rectangle {
+            width: root.cells_width;
+
+            BatteryCells {
+                x: 0;
+                y: Theme.space_4;
+                width: root.cells_width;
+                cell_width: root.cell_width;
+                cell_gap: root.cell_gap;
+                fills: root.entry.fills;
+                color: root.dimmed || root.entry.tone == QuotaTone.dim ? Theme.text_dim
+                    : root.entry.tone == QuotaTone.low ? Theme.low
+                    : root.entry.tone == QuotaTone.ahead ? Theme.ahead
+                    : Theme.charge;
+            }
+
+            // 节奏刻度
+            if root.entry.tick >= 0 : Path {
+                x: root.tick_x - self.width / 2;
+                y: parent.height - self.height;
+                width: 7px;
+                height: 4px;
+                viewbox-width: 7;
+                viewbox-height: 4;
+                commands: "M 0 4 L 3.5 0 L 7 4 Z";
+                fill: Theme.text_dim;
+            }
+        }
+
+        Cell {
+            horizontal-stretch: 1;
+            text: root.entry.percent;
+            color: root.dimmed || root.entry.tone == QuotaTone.dim ? Theme.text_dim : Theme.text;
+            font-family: Theme.font_mono;
+            horizontal-alignment: right;
+        }
+
+        Cell {
+            width: 56px;
+            text: root.entry.reset;
+            color: !root.dimmed && root.entry.exhausted ? Theme.low_text : Theme.text_dim;
+            horizontal-alignment: right;
+        }
+    }
+
+    HoverArea {
+        detail: root.entry.detail;
+        show_tip(detail, top, bottom) => {
+            root.show_tip(detail, top, bottom);
+        }
+        hide_tip => {
+            root.hide_tip();
+        }
+    }
+}
+
+component BalanceText inherits HorizontalLayout {
+    in property <string> amount;
+    in property <bool> dimmed;
+
+    spacing: Theme.space_4;
+    alignment: end;
+
+    // 金额不截断，同一行放不下时让账户名省略
+    Cell {
+        text: @tr("余额");
+        color: Theme.text_dim;
+        horizontal-stretch: 0;
+        min-width: self.preferred-width;
+    }
+
+    Cell {
+        text: root.amount;
+        color: root.dimmed ? Theme.text_dim : Theme.text;
+        font-family: Theme.font_mono;
+        font-size: Theme.font_size_md;
+        horizontal-stretch: 0;
+        min-width: self.preferred-width;
+    }
+}
+
+component BalanceRow {
+    in property <QuotaBalanceRow> entry;
+    in property <bool> dimmed;
+    // 金额已写在账户名一行
+    in property <bool> amount_hidden;
+    callback show_tip(string, length, length);
+    callback hide_tip();
+
+    accessible-role: text;
+    accessible-label: root.entry.amount + " " + root.entry.estimate;
+    accessible-description: root.entry.detail;
+
+    VerticalLayout {
+        if !root.amount_hidden : BalanceText {
+            amount: root.entry.amount;
+            dimmed: root.dimmed;
+        }
+
+        if root.entry.estimate != "" : Cell {
+            text: root.entry.estimate;
+            color: Theme.text_dim;
+            horizontal-alignment: right;
+        }
+    }
+
+    HoverArea {
+        detail: root.entry.detail;
+        show_tip(detail, top, bottom) => {
+            root.show_tip(detail, top, bottom);
+        }
+        hide_tip => {
+            root.hide_tip();
+        }
+    }
+}
+
+component Group inherits VerticalLayout {
+    in property <QuotaGroup> group;
+    callback show_tip(string, length, length);
+    callback hide_tip();
+
+    private property <bool> dimmed: root.group.error != "";
+
+    spacing: Theme.space_4;
+
+    Rectangle {
+        height: 20px;
+
+        HorizontalLayout {
+            spacing: Theme.space_8;
+
+            LetterMark {
+                text: root.group.badge;
+                color: root.dimmed ? Theme.text_dim
+                    : root.group.color_index == 0 ? Theme.cat_1
+                    : root.group.color_index == 1 ? Theme.cat_2
+                    : root.group.color_index == 2 ? Theme.cat_3
+                    : root.group.color_index == 3 ? Theme.cat_4
+                    : root.group.color_index == 4 ? Theme.cat_5
+                    : Theme.cat_6;
+            }
+
+            Cell {
+                text: root.group.name;
+                color: root.dimmed ? Theme.text_dim : Theme.text;
+                font-size: Theme.font_size_md;
+                font-weight: 600;
+                horizontal-stretch: 0;
+            }
+
+            if root.group.plan != "" : Cell {
+                text: root.group.plan;
+                color: Theme.text_dim;
+                horizontal-stretch: 0;
+                max-width: 96px;
+            }
+
+            if root.group.unencrypted : Cell {
+                text: @tr("未加密");
+                color: Theme.low_text;
+                horizontal-stretch: 0;
+                min-width: self.preferred-width;
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            if root.group.error != "" : Cell {
+                text: root.group.error;
+                color: Theme.low_text;
+                horizontal-stretch: 0;
+                min-width: self.preferred-width;
+            }
+
+            if root.group.error == "" && root.group.empty : Cell {
+                text: "—";
+                color: Theme.text_dim;
+                horizontal-stretch: 0;
+                min-width: self.preferred-width;
+            }
+
+            if root.group.error == "" && root.group.inline_balance : BalanceText {
+                amount: root.group.balances[0].amount;
+                horizontal-stretch: 0;
+            }
+        }
+
+        // 只有出错账户带详情
+        HoverArea {
+            detail: root.group.error_detail;
+            show_tip(detail, top, bottom) => {
+                root.show_tip(detail, top, bottom);
+            }
+            hide_tip => {
+                root.hide_tip();
+            }
+        }
+    }
+
+    for data in root.group.windows : WindowRow {
+        entry: data;
+        dimmed: root.dimmed;
+        show_tip(detail, top, bottom) => {
+            root.show_tip(detail, top, bottom);
+        }
+        hide_tip => {
+            root.hide_tip();
+        }
+    }
+
+    for data in root.group.balances : BalanceRow {
+        entry: data;
+        dimmed: root.dimmed;
+        // 出错时账户名一行让给原因短语，金额回到下方
+        amount_hidden: root.group.inline_balance && !root.dimmed;
+        show_tip(detail, top, bottom) => {
+            root.show_tip(detail, top, bottom);
+        }
+        hide_tip => {
+            root.hide_tip();
+        }
+    }
+}
+
+export component QuotaSection inherits VerticalLayout {
+    // 已读到账户列表
+    in property <bool> ready;
+    in property <[QuotaGroup]> groups;
+    in property <string> error_text;
+    callback add_account_requested();
+    callback show_tip(string, length, length);
+    callback hide_tip();
+
+    padding-left: Theme.space_16;
+    padding-right: Theme.space_16;
+    padding-top: root.ready || root.error_text != "" ? Theme.space_12 : Theme.zero;
+    padding-bottom: self.padding-top;
+    spacing: Theme.space_12;
+
+    if root.error_text != "" : Cell {
+        text: root.error_text;
+        color: Theme.low_text;
+    }
+
+    if root.ready && root.groups.length == 0 : HorizontalLayout {
+        alignment: center;
+
+        Button {
+            text: @tr("添加账户");
+            clicked => {
+                root.add_account_requested();
+            }
+        }
+    }
+
+    for group in root.groups : Group {
+        group: group;
+        show_tip(detail, top, bottom) => {
+            root.show_tip(detail, top, bottom);
+        }
+        hide_tip => {
+            root.hide_tip();
+        }
+    }
+}

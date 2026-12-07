@@ -1,0 +1,10 @@
+now = "2026-12-07T00:00:00Z"
+
+[inputs]
+base_url = "https://example.com/"
+api_key = "fictional-key"
+
+[[response]]
+request = "usage"
+status = 200
+file = "response.json"

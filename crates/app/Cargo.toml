@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 build = "build.rs"
 
+[features]
+default = ["x01-software"]
+x01-software = ["slint/renderer-software"]
+x01-femtovg = ["slint/renderer-femtovg"]
+x01-skia = ["slint/renderer-skia"]
+
 [dependencies]
 model = { path = "../model" }
 plugin = { path = "../plugin" }
@@ -12,6 +18,39 @@ store = { path = "../store" }
 ingest = { path = "../ingest" }
 quota = { path = "../quota" }
 switch = { path = "../switch" }
+crossbeam-channel = "0.5"
+jiff = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml_edit = { version = "0.22", features = ["serde"] }
+slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "unstable-winit-030"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "file_chooser"] }
+keyring = { version = "3.6.3", features = ["async-secret-service", "async-io", "crypto-rust"] }
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+notify-rust = "4.19"
+slint = { version = "1.19.1", default-features = false, features = ["backend-winit-x11", "backend-winit-wayland"] }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native"] }
+tray-icon = { version = "0.28.0", default-features = false }
+winrt-notification = "0.5.1"
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [[bin]]
 name = "pikatok"
@@ -20,6 +59,19 @@ path = "src/main.rs"
 [[bin]]
 name = "pikatok-report"
 path = "src/report.rs"
+
+[[bin]]
+name = "x01-proto"
+path = "src/bin/x01_proto.rs"
+
+[[example]]
+name = "ui_preview"
+path = "examples/ui_preview.rs"
+
+# 设计变量的对比度校验：与预览 example 共用 crates/app/ui/contrast.rs 的校验项。
+[[test]]
+name = "ui_theme_contrast"
+path = "ui/theme_contrast.rs"
 
 [lints]
 workspace = true

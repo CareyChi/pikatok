@@ -1,0 +1,54 @@
+// 徽标：计数徽标（数字或短词），可禁用。
+import { Theme } from "../theme.slint";
+
+export enum BadgeTone {
+    neutral,
+    charge,
+    low,
+    ok,
+}
+
+export component Badge {
+    in property <string> text: "";
+    in property <BadgeTone> tone: BadgeTone.neutral;
+    in property <bool> enabled: true;
+
+    height: 16px;
+    min-width: 16px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+
+    accessible-role: AccessibleRole.text;
+
+    private property <color> bg: !root.enabled ? Theme.disabled_surface
+        : root.tone == BadgeTone.charge ? Theme.charge
+        : root.tone == BadgeTone.low ? Theme.low_text
+        : root.tone == BadgeTone.ok ? Theme.ok_text
+        : Theme.text_dim;
+    private property <color> fg: !root.enabled ? Theme.disabled_text
+        : root.tone == BadgeTone.charge ? Theme.on_charge
+        : root.tone == BadgeTone.low ? Theme.on_status
+        : root.tone == BadgeTone.ok ? Theme.on_status
+        : Theme.surface;
+
+    i-bg := Rectangle {
+        border-radius: Theme.radius_panel;
+        background: root.bg;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space_4;
+        padding-right: Theme.space_4;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: root.fg;
+            font-size: Theme.font_size_xs;
+            font-family: Theme.font_mono;
+            wrap: no-wrap;
+            overflow: elide;
+            max-width: 96px;
+            vertical-alignment: center;
+        }
+    }
+}

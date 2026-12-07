@@ -5,6 +5,11 @@ edition.workspace = true
 
 [dependencies]
 model = { path = "../model" }
+jiff = "0.2"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2"
+toml = "0.8"
 
 [lints]
 workspace = true

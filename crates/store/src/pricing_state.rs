@@ -1,0 +1,70 @@
+//! `pricing_state` 表与重算所需的只读查询。
+
+use std::collections::BTreeMap;
+
+use rusqlite::{Connection, Transaction, params};
+
+use crate::StoreError;
+
+/// 请求表中去重后的（服务商，原始模型名，当前命中的价格模型 id）组合及其请求数。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PricingCombo {
+    pub provider: Option<String>,
+    pub model: String,
+    pub price_model: Option<String>,
+    pub requests: u64,
+}
+
+/// 列出当前库内去重的 `(provider, model, price_model)` 组合及其请求数。
+///
+/// 走 `usage_events_provider_model_price` 覆盖索引，不扫描数据行。
+pub fn query_pricing_combos(connection: &Connection) -> Result<Vec<PricingCombo>, StoreError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT provider, model, price_model, COUNT(*)
+         FROM usage_events
+         GROUP BY provider, model, price_model
+         ORDER BY provider, model, price_model",
+    )?;
+    let mut rows = statement.query([])?;
+    let mut combos = Vec::new();
+    while let Some(row) = rows.next()? {
+        let count = row.get::<_, i64>(3)?;
+        let requests =
+            u64::try_from(count).map_err(|_| StoreError::InvalidStoredValue("requests"))?;
+        combos.push(PricingCombo {
+            provider: row.get(0)?,
+            model: row.get(1)?,
+            price_model: row.get(2)?,
+            requests,
+        });
+    }
+    Ok(combos)
+}
+
+/// 读取 `pricing_state` 中记录的全部价格模型条目摘要（`model_id` → `digest`）。
+pub fn query_pricing_state(
+    connection: &Connection,
+) -> Result<BTreeMap<String, String>, StoreError> {
+    let mut statement = connection
+        .prepare_cached("SELECT model_id, digest FROM pricing_state ORDER BY model_id")?;
+    let mut rows = statement.query([])?;
+    let mut state = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        state.insert(row.get(0)?, row.get(1)?);
+    }
+    Ok(state)
+}
+
+/// 在当前事务内以新的生效摘要全量替换 `pricing_state` 表内容。
+pub(crate) fn replace_pricing_state(
+    tx: &Transaction<'_>,
+    digests: &BTreeMap<String, String>,
+) -> Result<(), StoreError> {
+    tx.execute("DELETE FROM pricing_state", [])?;
+    let mut insert =
+        tx.prepare_cached("INSERT INTO pricing_state (model_id, digest) VALUES (?1, ?2)")?;
+    for (model_id, digest) in digests {
+        insert.execute(params![model_id, digest])?;
+    }
+    Ok(())
+}

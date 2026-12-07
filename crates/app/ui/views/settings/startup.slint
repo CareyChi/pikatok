@@ -1,0 +1,49 @@
+// 设置：启动分段（ui.md §4.6；dev-ui.md U09）。
+// 数据与回调放在 StartupData，由 src/bridge/main_window/general.rs 接入。
+import { Theme } from "../../theme.slint";
+import { Toggle } from "../../widgets/toggle.slint";
+import { SectionHeading, FieldRow, ErrorText } from "currency.slint";
+
+export global StartupData {
+    in-out property <bool> autostart;
+    // 已读到系统中的启动项且没有写入在进行时可操作
+    in property <bool> ready;
+    in property <bool> read_failed;
+    in property <bool> save_failed;
+
+    callback autostart_toggled(bool);
+}
+
+export component StartupSection inherits VerticalLayout {
+    spacing: Theme.space_8;
+
+    SectionHeading {
+        text: @tr("启动");
+    }
+
+    FieldRow {
+        label: @tr("开机启动");
+
+        VerticalLayout {
+            height: Theme.control_height;
+            alignment: center;
+
+            Toggle {
+                checked <=> StartupData.autostart;
+                enabled: StartupData.ready;
+                accessible-label: @tr("开机启动");
+                toggled => {
+                    StartupData.autostart_toggled(self.checked);
+                }
+            }
+        }
+
+        if StartupData.read_failed : ErrorText {
+            text: @tr("读取失败");
+        }
+
+        if StartupData.save_failed : ErrorText {
+            text: @tr("保存失败");
+        }
+    }
+}

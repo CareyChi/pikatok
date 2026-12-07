@@ -1,0 +1,57 @@
+// 折线：额度窗口的用量折线（0–100%），可画回满时刻的竖向虚线。
+// 路径由 Rust 侧算好传入（dev-ui.md §1.2）。
+import { Theme } from "../theme.slint";
+
+export component LineChart {
+    in property <string> path: "";
+    // 回满时刻的竖向虚线（SVG path 指令）
+    in property <string> marker_path: "";
+    // 标记文字的位置比例（0..1）
+    in property <float> marker_x: -1;
+    in property <string> marker_label: "";
+    in property <float> plot_width: 240;
+    in property <float> plot_height: 80;
+    in property <color> line_color: Theme.charge;
+
+    width: root.plot_width * 1px;
+    height: root.plot_height * 1px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+
+    accessible-role: image;
+
+    if root.marker_path != "" : Path {
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: root.plot_width;
+        viewbox-height: root.plot_height;
+        commands: root.marker_path;
+        fill: Theme.transparent_color;
+        stroke: Theme.text_dim;
+        stroke-width: Theme.border_width;
+        stroke-dash-array: [3px, 3px];
+    }
+
+    Path {
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: root.plot_width;
+        viewbox-height: root.plot_height;
+        commands: root.path;
+        fill: Theme.transparent_color;
+        stroke: root.line_color;
+        stroke-width: Theme.icon_stroke;
+    }
+
+    if root.marker_label != "" : Text {
+        x: root.marker_x * root.plot_width * 1px;
+        y: 0;
+        text: root.marker_label;
+        color: Theme.text_dim;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_ui;
+        wrap: no-wrap;
+        overflow: elide;
+        max-width: 120px;
+    }
+}

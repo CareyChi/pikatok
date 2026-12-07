@@ -1,0 +1,322 @@
+use plugin::{HostInfo, ValidationRule as R, parse_manifest, validate};
+
+const BASE: &str =
+    "[plugin]\napi_version=1\nid='example'\nname='Example'\nversion='1.0.0'\nkind='agent'\n";
+
+fn host() -> HostInfo {
+    HostInfo {
+        api_version: 1,
+        version: "1.0.0".parse().unwrap(),
+        other_ids: Vec::new(),
+    }
+}
+
+fn check(text: &str, rule: R, location: &str) {
+    let manifest = parse_manifest(text).unwrap();
+    let violations = validate(&manifest, &host());
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.rule == rule && v.location == location),
+        "{violations:?}"
+    );
+}
+
+#[test]
+fn specification_examples_are_valid() {
+    for text in [
+        include_str!("fixtures/example-1.toml"),
+        include_str!("fixtures/example-2.toml"),
+        include_str!("fixtures/example-3.toml"),
+    ] {
+        let manifest = parse_manifest(text).unwrap();
+        assert_eq!(validate(&manifest, &host()), vec![]);
+    }
+}
+
+#[test]
+fn plugin_and_root_rules() {
+    for (suffix, rule, location) in [
+        ("min_app='2.0.0'\n", R::MinApp, "plugin.min_app"),
+        ("badge='abc'\n", R::Badge, "plugin.badge"),
+        ("\n[[root]]\nenv='X'\npath='x'\n", R::Root, "root[0]"),
+        ("\n[[root]]\njson_file='x'\n", R::Root, "root[0]"),
+    ] {
+        check(&format!("{BASE}{suffix}"), rule, location);
+    }
+    check(
+        &BASE.replace("api_version=1", "api_version=2"),
+        R::ApiVersion,
+        "plugin.api_version",
+    );
+    check(&BASE.replace("id='example'", "id='X'"), R::Id, "plugin.id");
+    check(
+        &BASE.replace("version='1.0.0'", "version='wrong'"),
+        R::Version,
+        "plugin.version",
+    );
+    let mut h = host();
+    h.other_ids.push("example".into());
+    assert!(
+        validate(&parse_manifest(BASE).unwrap(), &h)
+            .iter()
+            .any(|v| v.rule == R::DuplicateId && v.location == "plugin.id")
+    );
+}
+
+#[test]
+fn inputs_and_credentials() {
+    for (suffix, rule, location) in [
+        (
+            "\n[[input]]\nid='x'\nlabel='X'\ntype='choice'\n",
+            R::InputChoices,
+            "input[0].choices",
+        ),
+        (
+            "\n[[input]]\nid='x'\nlabel='X'\ntype='choice'\nchoices=['a','a']\n",
+            R::InputChoices,
+            "input[0].choices",
+        ),
+        (
+            "\n[[input]]\nid='x'\nlabel='X'\ntype='text'\nchoices=['a']\n",
+            R::InputChoices,
+            "input[0].choices",
+        ),
+        (
+            "\n[[input]]\nid='x'\nlabel='X'\ntype='number'\ndefault='1'\n",
+            R::InputDefault,
+            "input[0].default",
+        ),
+        (
+            "\n[[input]]\nid='x'\nlabel='X'\ntype='url'\ndefault=1\n",
+            R::InputDefault,
+            "input[0].default",
+        ),
+        (
+            "\n[[input]]\nid='x'\nlabel='X'\ntype='secret'\ndefault='x'\n",
+            R::InputDefault,
+            "input[0].default",
+        ),
+        (
+            "\n[[input]]\nid='x'\nlabel='X'\ntype='choice'\nchoices=['a']\ndefault='b'\n",
+            R::InputDefault,
+            "input[0].default",
+        ),
+        (
+            "\n[[credential]]\nid='c'\nfrom=[{path='a',root_file='b'}]\nformat='json'\nfields={token='/x'}\n",
+            R::CredentialSource,
+            "credential[0].from[0]",
+        ),
+        (
+            "\n[[credential]]\nid='c'\nfrom=[]\nformat='json'\nfields={token='/RefreshToken'}\n",
+            R::CredentialPointer,
+            "credential[0].fields.token",
+        ),
+        (
+            "\n[[credential]]\nid='c'\nfrom=[]\nformat='json'\nfields={token=''}\n",
+            R::CredentialPointer,
+            "credential[0].fields.token",
+        ),
+    ] {
+        check(&format!("{BASE}{suffix}"), rule, location);
+    }
+}
+
+#[test]
+fn stream_rules() {
+    let prefix =
+        format!("{BASE}\n[[stream]]\nid='s'\nglobs=['[']\nformat='jsonl'\n[[stream.rule]]\n");
+    check(&prefix, R::Glob, "stream[0].globs[0]");
+    for (extra, rule, location) in [
+        (
+            "when=[{path='/x',eq=1,ne=2}]\n",
+            R::Condition,
+            "stream[0].rule[0].when[0]",
+        ),
+        (
+            "when=[{path='/x',gt='bad'}]\n",
+            R::Condition,
+            "stream[0].rule[0].when[0]",
+        ),
+        (
+            "when=[{any=[{path='/x',eq=1}],not={path='/x',eq=2}}]\n",
+            R::Condition,
+            "stream[0].rule[0].when[0]",
+        ),
+        (
+            "when=[{not={path='/x',eq=1,ne=2}}]\n",
+            R::Condition,
+            "stream[0].rule[0].when[0].not[0]",
+        ),
+        (
+            "when=[{path='/x',matches='['}]\n",
+            R::Regex,
+            "stream[0].rule[0].when[0].matches",
+        ),
+        (
+            "set={x={path='/x',ctx='x'}}\n",
+            R::Expression,
+            "stream[0].rule[0].set.x",
+        ),
+        (
+            "each={path='/x',response='r'}\n",
+            R::Each,
+            "stream[0].rule[0].each.response",
+        ),
+        (
+            "each={path='/x'}\nemit.model={delta={path='/n'}}\n",
+            R::DeltaEach,
+            "stream[0].rule[0].emit.model.delta",
+        ),
+        (
+            "emit.model={const='x'}\n",
+            R::Emit,
+            "stream[0].rule[0].emit.timestamp",
+        ),
+        ("quota=[]\n", R::QuotaTime, "stream[0].rule[0].quota_time"),
+    ] {
+        check(&format!("{prefix}{extra}"), rule, location);
+    }
+    for sql in [
+        "SELECT * FROM t",
+        "DELETE FROM t WHERE id=:cursor",
+        "SELECT * FROM t WHERE id=:cursor; DELETE FROM t",
+        "SELECT ':cursor'",
+        "SELECT * FROM t WHERE id=:cursor /*",
+    ] {
+        let text = format!(
+            "{BASE}\n[[stream]]\nid='s'\nglobs=['x']\nformat='sqlite'\nquery=\"{sql}\"\ncursor='id'\nrule=[]\n"
+        );
+        check(&text, R::Sql, "stream[0].query");
+    }
+    let text = format!(
+        "{BASE}\n[[stream]]\nid='s'\nglobs=['x']\nformat='sqlite'\nquery=\"SELECT 'delete; insert' FROM t WHERE id >= :cursor -- drop\"\ncursor='id'\nrule=[]\n"
+    );
+    assert!(validate(&parse_manifest(&text).unwrap(), &host()).is_empty());
+    check(
+        &format!("{BASE}\n[[stream]]\nid='s'\nglobs=[]\nformat='json'\nrule=[]\n"),
+        R::StreamFormat,
+        "stream[0].records",
+    );
+}
+
+#[test]
+fn quota_rules() {
+    let prefix = format!(
+        "{BASE}\n[[input]]\nid='site'\nlabel='Site'\ntype='url'\nrequired=false\n[quota]\nhosts=['127.0.0.1']\naccount='manual'\n[[quota.request]]\nid='r'\nmethod='GET'\nurl='http://example.com/{{{{input.site}}}}'\nbody={{ x='{{{{input.site}}}}' }}\n[quota.report]\n"
+    );
+    for (rule, location) in [
+        (R::Host, "quota.hosts[0]"),
+        (R::Url, "quota.request[0].url"),
+        (R::OptionalInput, "quota.request[0].url"),
+        (R::OptionalInput, "quota.request[0].body.x"),
+        (R::Report, "quota.report"),
+    ] {
+        check(&prefix, rule, location);
+    }
+    let bad_ref = prefix.replace("{{input.site}}", "{{input.missing}}");
+    check(&bad_ref, R::Reference, "quota.request[0].url");
+}
+
+fn check_expression_pair(bad: &str, good: &str, rule: R, suffix: &str) {
+    let prefix =
+        format!("{BASE}\n[[stream]]\nid='s'\nglobs=['x']\nformat='jsonl'\n[[stream.rule]]\n");
+    check(
+        &format!("{prefix}{bad}\n"),
+        rule,
+        &format!("stream[0].rule[0].{suffix}"),
+    );
+    let manifest = parse_manifest(&format!("{prefix}{good}\n")).unwrap();
+    assert_eq!(validate(&manifest, &host()), vec![]);
+}
+
+#[test]
+fn expression_shape_rules() {
+    for op in ["first", "max", "sum", "concat"] {
+        check_expression_pair(
+            &format!("set.x={{{op}=[]}}"),
+            &format!("set.x={{{op}=[{{const=1}}]}}"),
+            R::Expression,
+            &format!("set.x.{op}"),
+        );
+    }
+    check_expression_pair(
+        "set.x={const=1,as='int',time='unix_s'}",
+        "set.x={const=1,time='unix_s'}",
+        R::Expression,
+        "set.x",
+    );
+    check_expression_pair(
+        "set.x={regex={path='/x'},pattern='(a)(?:b)',group=2}",
+        "set.x={regex={path='/x'},pattern='(a)(?:b)',group=1}",
+        R::Regex,
+        "set.x.group",
+    );
+    check_expression_pair(
+        "set.x={regex={path='/x'},pattern='a',group=1}",
+        "set.x={regex={path='/x'},pattern='a',group=0}",
+        R::Regex,
+        "set.x.group",
+    );
+}
+
+#[test]
+fn float_literals_are_rejected_recursively() {
+    for (bad, good, suffix) in [
+        (
+            "set.x={const={values=[1.5]}}",
+            "set.x={const={values=[1]}}",
+            "set.x.const.values[0]",
+        ),
+        (
+            "set.x={path='/x',default=1.5}",
+            "set.x={path='/x',default='1.5'}",
+            "set.x.default",
+        ),
+        (
+            "set.x={map={path='/x'},table={a=1.5}}",
+            "set.x={map={path='/x'},table={a='1.5'}}",
+            "set.x.table.a",
+        ),
+        (
+            "set.x={sum=[{const=1},{const=1.5}]}",
+            "set.x={sum=[{const=1},{const='1.5'}]}",
+            "set.x.sum[1].const",
+        ),
+    ] {
+        check_expression_pair(bad, good, R::Expression, suffix);
+    }
+    for op in ["eq", "ne", "gt", "ge", "lt", "le"] {
+        check_expression_pair(
+            &format!("when=[{{path='/x',{op}=1.5}}]"),
+            &format!("when=[{{path='/x',{op}=1}}]"),
+            R::Condition,
+            &format!("when[0].{op}"),
+        );
+    }
+    check_expression_pair(
+        "set.x={find={path='/rows'},where=[{path='/x',in=[1,{a=[1.5]}]}],value='/x'}",
+        "set.x={find={path='/rows'},where=[{path='/x',in=[1,{a=[2]}]}],value='/x'}",
+        R::Condition,
+        "set.x.where[0].in[1].a[0]",
+    );
+}
+
+#[test]
+fn constant_expression_errors_are_reported() {
+    for (bad, good) in [
+        ("{const=true,as='string'}", "{const=1,as='string'}"),
+        (
+            "{div=[{const=1},{const='0.0'}]}",
+            "{div=[{const=1},{const='0.1'}]}",
+        ),
+        ("{const='bad',time='rfc3339'}", "{const=0,time='unix_s'}"),
+    ] {
+        check_expression_pair(
+            &format!("set.x={bad}"),
+            &format!("set.x={good}"),
+            R::Expression,
+            "set.x",
+        );
+    }
+}

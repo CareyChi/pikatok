@@ -1,0 +1,179 @@
+// 设置分段容器：单页滚动，左侧锚点目录（ui.md §4.6）。
+// 分段内容分别在 settings/ 下各自的文件中。
+import { Theme } from "../theme.slint";
+import { PluginsSection } from "settings/plugins.slint";
+import { AccountsData, AccountsSection } from "settings/accounts.slint";
+import { AlertsSection } from "settings/alerts.slint";
+import { CurrencySection } from "settings/currency.slint";
+import { AppearanceSection } from "settings/appearance.slint";
+import { StartupSection } from "settings/startup.slint";
+import { StorageSection } from "settings/data.slint";
+import { AboutSection } from "settings/about.slint";
+
+component AnchorItem {
+    in property <string> label: "";
+    callback clicked();
+
+    height: Theme.control_height;
+    forward-focus: i-focus;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    Rectangle {
+        border-radius: Theme.radius_control;
+        border-width: i-focus.has-focus ? Theme.focus_ring_width : Theme.zero;
+        border-color: Theme.focus_ring;
+        background: i-touch.has-hover ? Theme.charge_off : Theme.transparent_color;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space_8;
+        padding-right: Theme.space_8;
+
+        Text {
+            text: root.label;
+            color: Theme.text;
+            font-size: Theme.font_size_md;
+            font-family: Theme.font_ui;
+            wrap: no-wrap;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+    }
+
+    i-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    i-focus := FocusScope {
+        x: 0;
+        width: 0;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component SettingsView inherits Rectangle {
+    // 把分段顶部滚到可视区顶部，末段不足一屏时停在页面底部
+    function scroll_to(top: length) {
+        i-page.content-y = -max(Theme.zero, min(top, i-page.content-height - i-page.height));
+    }
+    // 点锚点后不再跟随账户分段
+    function jump_to(top: length) {
+        root.following_accounts = false;
+        root.scroll_to(top);
+    }
+
+    // 跳到账户分段后，上方分段异步读取完成会把它推下去，此后继续跟随直到用户滚动
+    private property <bool> following_accounts: false;
+    private property <int> accounts_reveal: AccountsData.reveal_seq;
+    private property <length> accounts_top: i-accounts.y;
+    changed accounts_reveal => {
+        root.following_accounts = true;
+        root.scroll_to(i-accounts.y);
+    }
+    changed accounts_top => {
+        if root.following_accounts {
+            root.scroll_to(root.accounts_top);
+        }
+    }
+
+    HorizontalLayout {
+        VerticalLayout {
+            width: Theme.settings_nav_width;
+            padding: Theme.space_8;
+            spacing: Theme.space_4;
+            alignment: start;
+
+            AnchorItem {
+                label: @tr("插件");
+                clicked => {
+                    root.jump_to(i-plugins.y);
+                }
+            }
+            AnchorItem {
+                label: @tr("账户");
+                clicked => {
+                    root.jump_to(i-accounts.y);
+                }
+            }
+            AnchorItem {
+                label: @tr("提醒");
+                clicked => {
+                    root.jump_to(i-alerts.y);
+                }
+            }
+            AnchorItem {
+                label: @tr("币种");
+                clicked => {
+                    root.jump_to(i-currency.y);
+                }
+            }
+            AnchorItem {
+                label: @tr("外观");
+                clicked => {
+                    root.jump_to(i-appearance.y);
+                }
+            }
+            AnchorItem {
+                label: @tr("启动");
+                clicked => {
+                    root.jump_to(i-startup.y);
+                }
+            }
+            AnchorItem {
+                label: @tr("数据");
+                clicked => {
+                    root.jump_to(i-storage.y);
+                }
+            }
+            AnchorItem {
+                label: @tr("关于");
+                clicked => {
+                    root.jump_to(i-about.y);
+                }
+            }
+        }
+
+        Rectangle {
+            width: Theme.border_width;
+            background: Theme.hairline;
+        }
+
+        i-page := Flickable {
+            horizontal-stretch: 1;
+            content-width: self.width;
+            content-height: max(self.height, i-sections.preferred-height);
+            flicked => {
+                root.following_accounts = false;
+            }
+
+            i-sections := VerticalLayout {
+                width: i-page.width;
+                padding: Theme.space_16;
+                spacing: Theme.space_24;
+                alignment: start;
+
+                i-plugins := PluginsSection { }
+                i-accounts := AccountsSection { }
+                i-alerts := AlertsSection { }
+                i-currency := CurrencySection { }
+                i-appearance := AppearanceSection { }
+                i-startup := StartupSection { }
+                i-storage := StorageSection { }
+                i-about := AboutSection { }
+            }
+        }
+    }
+}

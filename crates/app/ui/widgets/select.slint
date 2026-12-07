@@ -1,0 +1,155 @@
+// 下拉：字段本体 + 内联展开的选项列表。选项行有悬停与选中态。
+import { Theme } from "../theme.slint";
+
+export component Select {
+    in-out property <string> text: "";
+    in property <[string]> options: [];
+    in-out property <int> selected_index: -1;
+    in property <bool> enabled: true;
+    in-out property <bool> open: false;
+
+    // 预览用状态覆盖
+    in property <bool> preview_hover: false;
+    in property <bool> preview_pressed: false;
+    in property <bool> preview_focus: false;
+
+    callback activated(int);
+
+    out property <bool> hovered: i-touch.has-hover || root.preview_hover;
+    out property <bool> pressed: root.enabled && (i-touch.pressed || root.preview_pressed);
+    out property <bool> focused: i-focus.has-focus || root.preview_focus;
+
+    height: Theme.control_height + (root.open ? root.options.length * Theme.row_height_list : 0px);
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    forward-focus: i-focus;
+
+    accessible-role: combobox;
+    accessible-enabled: root.enabled;
+    accessible-label: root.text;
+
+    private property <color> border: !root.enabled ? Theme.hairline
+        : (root.focused || root.pressed || root.open) ? Theme.focus_ring
+        : root.hovered ? Theme.text_dim
+        : Theme.hairline;
+
+    // 字段本体。位置写死：组件高度会随展开的列表变高，
+    // 不写 x/y 的定尺寸子元素会被放到组件的中部。
+    i-bg := Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: Theme.control_height;
+        border-radius: Theme.radius_control;
+        border-width: Theme.border_width;
+        background: root.enabled ? Theme.surface : Theme.disabled_surface;
+        border-color: root.border;
+    }
+
+    i-text := Text {
+        x: Theme.space_12;
+        y: 0px;
+        width: root.width - Theme.space_12 * 2;
+        height: Theme.control_height;
+        text: root.text;
+        color: root.enabled ? Theme.text : Theme.disabled_text;
+        font-size: Theme.font_size_md;
+        font-family: Theme.font_ui;
+        wrap: no-wrap;
+        overflow: elide;
+        max-width: root.width - Theme.space_12 * 2;
+        vertical-alignment: center;
+    }
+
+    // 展开的选项列表
+    if root.open : Rectangle {
+        x: 0px;
+        y: Theme.control_height;
+        width: root.width;
+        height: root.options.length * Theme.row_height_list;
+        background: Theme.surface;
+        border-width: Theme.border_width;
+        border-color: Theme.hairline;
+        border-radius: Theme.radius_control;
+
+        for option[index] in root.options : Rectangle {
+            y: index * Theme.row_height_list;
+            width: parent.width;
+            height: Theme.row_height_list;
+            background: index == root.selected_index ? Theme.charge
+                : i-row-touch.has-hover ? Theme.charge_off
+                : Theme.transparent_color;
+
+            i-row-touch := TouchArea {
+                enabled: root.enabled;
+                clicked => {
+                    root.selected_index = index;
+                    root.text = option;
+                    root.activated(index);
+                    root.open = false;
+                }
+            }
+
+            Text {
+                x: Theme.space_12;
+                y: 0px;
+                width: parent.width - Theme.space_12 * 2;
+                height: Theme.row_height_list;
+                text: option;
+                color: index == root.selected_index ? Theme.on_charge : Theme.text;
+                font-size: Theme.font_size_md;
+                font-family: Theme.font_ui;
+                wrap: no-wrap;
+                overflow: elide;
+                max-width: parent.width - Theme.space_12 * 2;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    // 只盖字段本体；展开的选项列表在其下方，由各行接收点击。
+    i-touch := TouchArea {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: Theme.control_height;
+        enabled: root.enabled;
+        clicked => {
+            root.open = !root.open;
+        }
+    }
+
+    i-focus := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.open = !root.open;
+                return accept;
+            }
+            if (event.text == Key.Escape && root.open) {
+                root.open = false;
+                return accept;
+            }
+            if (event.text == Key.DownArrow || event.text == Key.UpArrow) {
+                root.open = true;
+                if (root.options.length > 0) {
+                    // 在选项之间移动选中项
+                    if (event.text == Key.DownArrow) {
+                        root.selected_index = Math.mod(root.selected_index + 1, root.options.length);
+                    } else {
+                        root.selected_index = root.selected_index < 0
+                            ? root.options.length - 1
+                            : Math.mod(root.selected_index + root.options.length - 1, root.options.length);
+                    }
+                    root.text = root.options[root.selected_index];
+                    root.activated(root.selected_index);
+                }
+                return accept;
+            }
+            return reject;
+        }
+    }
+}

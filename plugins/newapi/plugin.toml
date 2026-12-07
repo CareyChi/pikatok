@@ -1,0 +1,53 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "newapi"
+name = "New API"
+version = "1.0.0"
+kind = "service"
+notes = "需有 profile:read 权限的访问令牌，核对提交 6e40d9a639ff048ac4e0ac6634b724a8c16215cb。"
+
+[[input]]
+id = "base_url"
+label = "站点地址"
+type = "url"
+
+[[input]]
+id = "access_token"
+label = "访问令牌"
+type = "secret"
+
+[[input]]
+id = "user_id"
+label = "用户 ID"
+type = "text"
+required = false
+
+[[input]]
+id = "quota_per_unit"
+label = "每美元额度单位"
+type = "number"
+required = false
+default = 500000
+
+[quota]
+hosts = []
+account = "manual"
+
+[[quota.request]]
+id = "self"
+method = "GET"
+url = "{{input.base_url}}/api/user/self"
+headers = { Authorization = "Bearer {{input.access_token}}", New-Api-User = "{{input.user_id}}" }
+
+[[quota.error]]
+request = "self"
+status = [200]
+when = [{ path = "/success", eq = false }]
+kind = "rejected"
+
+[[quota.report.balance]]
+id = "balance"
+amount = { div = [{ response = "self", path = "/data/quota" }, { regex = { input = "quota_per_unit", default = "500000" }, pattern = '^[1-9][0-9]*$' }] }
+total = { div = [{ sum = [{ response = "self", path = "/data/quota" }, { response = "self", path = "/data/used_quota" }] }, { regex = { input = "quota_per_unit", default = "500000" }, pattern = '^[1-9][0-9]*$' }] }
+currency = "USD"

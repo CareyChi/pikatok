@@ -4,8 +4,18 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+crossbeam-channel = "0.5"
+globset = "0.4"
+jiff = "0.2"
 model = { path = "../model" }
+notify = "9"
 plugin = { path = "../plugin" }
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1"
+thiserror = "2"
+walkdir = "2"
+zstd = "0.14"
 
 [lints]
 workspace = true

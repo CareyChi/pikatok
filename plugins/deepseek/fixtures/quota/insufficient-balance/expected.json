@@ -1,0 +1,12 @@
+{
+  "windows": [],
+  "balances": [
+    {
+      "id": "CNY",
+      "amount": "0",
+      "unit": "money",
+      "currency": "CNY"
+    }
+  ],
+  "fetched_at": "2026-12-07T00:00:00Z"
+}

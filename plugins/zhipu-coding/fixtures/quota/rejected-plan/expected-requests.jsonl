@@ -1,0 +1,1 @@
+{"method":"GET","url":"https://open.bigmodel.cn/api/monitor/usage/quota/limit","headers":{"Authorization":"<secret:api_key>"}}

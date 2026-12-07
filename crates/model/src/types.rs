@@ -1,0 +1,362 @@
+use crate::Decimal;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenCounts {
+    pub input: u64,
+    pub cache_read: u64,
+    pub cache_write_5m: u64,
+    pub cache_write_1h: u64,
+    pub output: u64,
+    pub reasoning: u64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Granularity {
+    Request,
+    Aggregate,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServiceTier {
+    Standard,
+    Priority,
+    Flex,
+    Batch,
+    Fast,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageRecord {
+    pub plugin_id: String,
+    pub stream_id: String,
+    pub dedup: [u8; 32],
+    pub dedup_parts: Vec<serde_json::Value>,
+    pub ts: jiff::Timestamp,
+    pub model: String,
+    pub provider: Option<String>,
+    pub service_tier: ServiceTier,
+    pub session: Option<String>,
+    pub cwd: Option<String>,
+    pub subagent: bool,
+    pub granularity: Granularity,
+    pub tokens: TokenCounts,
+    pub reported_cost: Option<Money>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuplicatePolicy {
+    Ignore,
+    Replace,
+    Max,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PricingStatus {
+    Priced = 0,
+    UnpricedModel = 1,
+    UnpricedVariant = 2,
+    UnpricedComponent = 3,
+    TierUnmatched = 4,
+    TierUnknown = 5,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Currency {
+    Usd,
+    Cny,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Money {
+    pub nano: i64,
+    pub currency: Currency,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Priced {
+    pub status: PricingStatus,
+    pub price_model: Option<String>,
+    pub price_from: Option<jiff::civil::Date>,
+    pub tier: Option<u8>,
+    pub cost: Option<Money>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Explanation {
+    pub priced: Priced,
+    pub basis_tokens: Option<u64>,
+    pub tier_rule: Option<String>,
+    pub lines: Vec<ExplainLine>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplainLine {
+    pub field: &'static str,
+    pub tokens: u64,
+    pub unit_price_micro: Option<i64>,
+    pub amount_nano: Option<i64>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileState {
+    pub plugin_id: String,
+    pub stream_id: String,
+    pub path: PathBuf,
+    pub file_key: String,
+    pub size: u64,
+    pub mtime: jiff::Timestamp,
+    pub offset: u64,
+    pub cursor: Option<serde_json::Value>,
+    pub context: serde_json::Map<String, serde_json::Value>,
+    pub bad_records: u64,
+    pub last_error: Option<String>,
+    pub inapplicable: bool,
+    pub read_at: jiff::Timestamp,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Unit {
+    Percent,
+    Tokens,
+    Requests,
+    Credits,
+    Money(Currency),
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaWindow {
+    pub id: String,
+    pub label: Option<String>,
+    pub used_ppm: u32,
+    pub used: Option<Decimal>,
+    pub limit: Option<Decimal>,
+    pub unit: Unit,
+    pub window_minutes: Option<u32>,
+    pub resets_at: Option<jiff::Timestamp>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Balance {
+    pub id: String,
+    pub label: Option<String>,
+    pub amount: Decimal,
+    pub total: Option<Decimal>,
+    pub unit: Unit,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaReport {
+    pub plan: Option<String>,
+    pub windows: Vec<QuotaWindow>,
+    pub balances: Vec<Balance>,
+    pub fetched_at: jiff::Timestamp,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaErrorKind {
+    CredentialMissing,
+    CredentialExpired,
+    CredentialRejected,
+    RateLimited,
+    HostNotAllowed,
+    Network,
+    HttpStatus,
+    Rejected,
+    BadInput,
+    BadResponse,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub id: i64,
+    pub plugin_id: String,
+    pub auto: bool,
+    pub label: String,
+    pub inputs: BTreeMap<String, String>,
+    pub secret_refs: BTreeMap<String, String>,
+    pub refresh_secs: Option<u32>,
+    pub enabled: bool,
+    pub sort: i32,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraRoot {
+    pub id: Option<String>,
+    pub path: PathBuf,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginPatch {
+    pub enabled: Option<bool>,
+    pub approved_digest: Option<Option<String>>,
+    /// 批准时的访问声明 JSON，与 `approved_digest` 一起写。
+    pub approved_access: Option<Option<String>>,
+    pub extra_roots: Option<Vec<ExtraRoot>>,
+    pub usage_digest: Option<Option<String>>,
+    pub dedup_digest: Option<Option<String>>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub id: i64,
+    pub target: String,
+    pub name: String,
+    pub base_url: Option<String>,
+    pub secret_ref: Option<String>,
+    pub models: serde_json::Value,
+    pub extra: serde_json::Value,
+    pub multiplier_ppm: u32,
+    pub sort: i32,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchLogEntry {
+    pub target: String,
+    pub profile_id: Option<i64>,
+    pub ts: jiff::Timestamp,
+    pub hash_before: String,
+    pub hash_after: String,
+}
+pub type Pricer = Arc<dyn Fn(&UsageRecord) -> Priced + Send + Sync>;
+pub enum WriteRequest {
+    Usage {
+        records: Vec<(UsageRecord, DuplicatePolicy)>,
+        file: FileState,
+    },
+    ResetFile {
+        plugin_id: String,
+        stream_id: String,
+        path: PathBuf,
+    },
+    RebuildRollup,
+    DropIndexes,
+    EnsureIndexes,
+    PluginState {
+        id: String,
+        patch: PluginPatch,
+    },
+    SetPricer(Pricer),
+    Reprice {
+        groups: Vec<(Option<String>, String)>,
+        digests: Option<BTreeMap<String, String>>,
+    },
+    Purge {
+        before: jiff::civil::Date,
+    },
+    PassiveQuota {
+        plugin_id: String,
+        windows: Vec<QuotaWindow>,
+        at: jiff::Timestamp,
+    },
+    QuotaResult {
+        account_id: i64,
+        result: Result<QuotaReport, (QuotaErrorKind, String)>,
+    },
+    AccountSave(Account),
+    AccountDelete {
+        id: i64,
+    },
+    AlertSet {
+        account_id: i64,
+        item: String,
+        threshold: String,
+        period: i64,
+    },
+    AlertClear {
+        account_id: i64,
+        item: String,
+        threshold: String,
+        period: i64,
+    },
+    PruneSnapshots {
+        before: jiff::Timestamp,
+    },
+    ProfileSave(Profile),
+    ProfileDelete {
+        id: i64,
+    },
+    SwitchLog(SwitchLogEntry),
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ModelError {
+    #[error("无效的服务层级 {value:?}，期望 standard、priority、flex、batch 或 fast")]
+    InvalidServiceTier { value: String },
+    #[error("无效的计价状态 {value}，期望 0..=5")]
+    InvalidPricingStatus { value: i64 },
+    #[error("无效的计档依据 {value:?}，期望 input_only 或 prompt_total")]
+    InvalidBasis { value: String },
+    #[error("数值溢出")]
+    Overflow,
+    #[error("币种不一致")]
+    CurrencyMismatch,
+}
+
+impl ServiceTier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Priority => "priority",
+            Self::Flex => "flex",
+            Self::Batch => "batch",
+            Self::Fast => "fast",
+        }
+    }
+}
+impl std::str::FromStr for ServiceTier {
+    type Err = ModelError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "standard" => Ok(Self::Standard),
+            "priority" => Ok(Self::Priority),
+            "flex" => Ok(Self::Flex),
+            "batch" => Ok(Self::Batch),
+            "fast" => Ok(Self::Fast),
+            _ => Err(ModelError::InvalidServiceTier { value: s.into() }),
+        }
+    }
+}
+impl From<PricingStatus> for i64 {
+    fn from(value: PricingStatus) -> Self {
+        value as Self
+    }
+}
+impl TryFrom<i64> for PricingStatus {
+    type Error = ModelError;
+    fn try_from(value: i64) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Priced),
+            1 => Ok(Self::UnpricedModel),
+            2 => Ok(Self::UnpricedVariant),
+            3 => Ok(Self::UnpricedComponent),
+            4 => Ok(Self::TierUnmatched),
+            5 => Ok(Self::TierUnknown),
+            _ => Err(ModelError::InvalidPricingStatus { value }),
+        }
+    }
+}
+impl UsageRecord {
+    pub fn tier_basis(&self, basis: &str) -> Result<u64, ModelError> {
+        match basis {
+            "input_only" => Ok(self.tokens.input),
+            "prompt_total" => self
+                .tokens
+                .input
+                .checked_add(self.tokens.cache_read)
+                .and_then(|n| n.checked_add(self.tokens.cache_write_5m))
+                .and_then(|n| n.checked_add(self.tokens.cache_write_1h))
+                .ok_or(ModelError::Overflow),
+            _ => Err(ModelError::InvalidBasis {
+                value: basis.into(),
+            }),
+        }
+    }
+}
+impl Money {
+    pub fn checked_add(self, rhs: Self) -> Result<Self, ModelError> {
+        if self.currency != rhs.currency {
+            return Err(ModelError::CurrencyMismatch);
+        }
+        Ok(Self {
+            nano: self
+                .nano
+                .checked_add(rhs.nano)
+                .ok_or(ModelError::Overflow)?,
+            currency: self.currency,
+        })
+    }
+    pub fn checked_sub(self, rhs: Self) -> Result<Self, ModelError> {
+        if self.currency != rhs.currency {
+            return Err(ModelError::CurrencyMismatch);
+        }
+        Ok(Self {
+            nano: self
+                .nano
+                .checked_sub(rhs.nano)
+                .ok_or(ModelError::Overflow)?,
+            currency: self.currency,
+        })
+    }
+}

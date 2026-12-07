@@ -1,0 +1,677 @@
+// 额度视图（ui.md §4.4；dev-ui.md U11）。
+// 数据与回调放在 QuotaData，由 src/bridge/main_window/quota.rs 接入；折线与柱的几何在 Rust 侧计算。
+import { Theme } from "../theme.slint";
+import { BarChart } from "../widgets/bar_chart.slint";
+import { Button } from "../widgets/button.slint";
+import { LetterMark } from "../widgets/letter_mark.slint";
+import { LineChart } from "../widgets/line_chart.slint";
+
+export struct QuotaWindowChart {
+    label: string,
+    // 最近一次的已用比例
+    used: string,
+    // 最近一次数据的回满时间已过
+    stale: bool,
+    // 尚未到达的回满时间
+    reset: string,
+    // 获取时间与来源
+    detail: string,
+    has_points: bool,
+    path: string,
+    // 回满时刻的竖线
+    marker_path: string,
+}
+
+export struct QuotaBalanceChart {
+    label: string,
+    amount: string,
+    detail: string,
+    has_points: bool,
+    path: string,
+    // 纵轴上下端
+    top: string,
+    bottom: string,
+    // 范围内每天的消耗（相对单日最大值，0..1）
+    spent: [float],
+    spent_top: string,
+}
+
+export struct QuotaAccount {
+    badge: string,
+    // 分类板序号 0…5
+    color_index: int,
+    name: string,
+    plan: string,
+    // 最近获取时间；从未获取时为空
+    fetched: string,
+    fetched_detail: string,
+    refreshing: bool,
+    // 出错种类短语；为空时没有错误
+    error: string,
+    error_time: string,
+    error_time_detail: string,
+    error_message: string,
+    windows: [QuotaWindowChart],
+    balances: [QuotaBalanceChart],
+}
+
+export global QuotaData {
+    in property <bool> loaded;
+    in property <bool> failed;
+    // 装配层注入额度服务后才显示“刷新”
+    in property <bool> can_refresh;
+    in property <[QuotaAccount]> accounts;
+    // 时间轴两端
+    in property <string> axis_start;
+    in property <string> axis_end;
+    // 折线画布尺寸（逻辑像素）；宽度由视图按窗口宽度写入
+    in-out property <float> plot_width;
+    out property <float> plot_height: 80;
+
+    callback refresh(int);
+    callback edit(int);
+    // 由缓存数据重新换算界面内容
+    callback redraw();
+    // 后台读取结束，由 Rust 侧取走结果
+    callback results_ready();
+}
+
+component QuotaText inherits Text {
+    color: Theme.text_dim;
+    font-size: Theme.font_size_sm;
+    font-family: Theme.font_ui;
+    wrap: no-wrap;
+    overflow: elide;
+    vertical-alignment: center;
+}
+
+// 悬停详情的触发区：进入时报告内容与自身左下角
+component QuotaHover inherits TouchArea {
+    in property <string> detail;
+    callback show_tip(string, length, length);
+    callback hide_tip();
+
+    changed has-hover => {
+        if self.has-hover && root.detail != "" {
+            root.show_tip(root.detail, self.absolute-position.x, self.absolute-position.y + self.height);
+        } else {
+            root.hide_tip();
+        }
+    }
+}
+
+// 画布：上、中、下三条刻度线与两端读数
+component QuotaPlot {
+    in property <length> axis_width;
+    in property <string> top;
+    in property <string> bottom;
+    in property <bool> has_points;
+    in property <string> path;
+    in property <string> marker_path;
+
+    private property <length> plot_x: root.axis_width + Theme.space_8;
+    private property <length> inset: Theme.icon_stroke / 2;
+    private property <length> plot_h: QuotaData.plot_height * 1px;
+
+    height: root.plot_h + Theme.icon_stroke;
+
+    QuotaText {
+        x: Theme.zero;
+        y: Theme.zero;
+        width: root.axis_width;
+        text: root.top;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_mono;
+        horizontal-alignment: right;
+        vertical-alignment: TextVerticalAlignment.top;
+    }
+
+    QuotaText {
+        x: Theme.zero;
+        y: root.height - self.height;
+        width: root.axis_width;
+        text: root.bottom;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_mono;
+        horizontal-alignment: right;
+        vertical-alignment: TextVerticalAlignment.bottom;
+    }
+
+    for ratio in [0, 0.5, 1]: Rectangle {
+        x: root.plot_x;
+        y: root.inset + ratio * root.plot_h - self.height / 2;
+        width: QuotaData.plot_width * 1px + Theme.icon_stroke;
+        height: Theme.border_width;
+        background: Theme.hairline;
+    }
+
+    if root.has_points: LineChart {
+        x: root.plot_x;
+        y: Theme.zero;
+        // 画布外扩一个描边宽度，路径坐标与逻辑像素一一对应
+        width: self.plot_width * 1px + Theme.icon_stroke;
+        height: self.plot_height * 1px + Theme.icon_stroke;
+        plot_width: QuotaData.plot_width;
+        plot_height: QuotaData.plot_height;
+        path: root.path;
+        marker_path: root.marker_path;
+    }
+
+    if !root.has_points: QuotaText {
+        x: root.plot_x;
+        width: QuotaData.plot_width * 1px;
+        height: root.height / 2;
+        text: "—";
+        horizontal-alignment: center;
+    }
+}
+
+component QuotaWindowBlock inherits VerticalLayout {
+    in property <QuotaWindowChart> chart;
+    in property <length> axis_width;
+    callback show_tip(string, length, length);
+    callback hide_tip();
+
+    spacing: Theme.space_4;
+    accessible-role: groupbox;
+    accessible-label: root.chart.label + " " + @tr("已用 {}", root.chart.used) + " " + root.chart.reset;
+    accessible-description: root.chart.detail;
+
+    Rectangle {
+        height: Theme.preset_height;
+
+        HorizontalLayout {
+            padding-left: root.axis_width + Theme.space_8;
+            spacing: Theme.space_8;
+
+            QuotaText {
+                text: root.chart.label;
+                color: Theme.text;
+                horizontal-stretch: 0;
+                max-width: QuotaData.plot_width * 40px / 100;
+            }
+
+            QuotaText {
+                text: @tr("已用 {}", root.chart.used);
+                color: root.chart.stale ? Theme.text_dim : Theme.text;
+                horizontal-stretch: 0;
+                min-width: self.preferred-width;
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            if root.chart.reset != "": QuotaText {
+                text: @tr("回满 {}", root.chart.reset);
+                horizontal-stretch: 0;
+                min-width: self.preferred-width;
+            }
+        }
+
+        QuotaHover {
+            detail: root.chart.detail;
+            show_tip(detail, x, y) => {
+                root.show_tip(detail, x + root.axis_width, y);
+            }
+            hide_tip => {
+                root.hide_tip();
+            }
+        }
+    }
+
+    QuotaPlot {
+        axis_width: root.axis_width;
+        top: "100%";
+        bottom: "0%";
+        has_points: root.chart.has_points;
+        path: root.chart.path;
+        marker_path: root.chart.marker_path;
+    }
+}
+
+component QuotaBalanceBlock inherits VerticalLayout {
+    in property <QuotaBalanceChart> chart;
+    in property <length> axis_width;
+    callback show_tip(string, length, length);
+    callback hide_tip();
+
+    private property <length> bars_height: Theme.space_16 * 2;
+    // 每天占一格，柱在格内居中
+    private property <length> slot: QuotaData.plot_width * 1px / max(1, root.chart.spent.length);
+    private property <length> bar_width: max(Theme.border_width, min(Theme.space_24, root.slot - Theme.bar_gap));
+
+    spacing: Theme.space_4;
+    accessible-role: groupbox;
+    accessible-label: root.chart.label + " " + root.chart.amount + " " + @tr("每日消耗") + " " + root.chart.spent_top;
+    accessible-description: root.chart.detail;
+
+    Rectangle {
+        height: Theme.preset_height;
+
+        HorizontalLayout {
+            padding-left: root.axis_width + Theme.space_8;
+            spacing: Theme.space_8;
+
+            QuotaText {
+                text: root.chart.label;
+                color: Theme.text;
+                horizontal-stretch: 0;
+                max-width: QuotaData.plot_width * 40px / 100;
+            }
+
+            QuotaText {
+                text: root.chart.amount;
+                color: Theme.text;
+                font-family: Theme.font_mono;
+                font-size: Theme.font_size_md;
+                horizontal-stretch: 0;
+                min-width: self.preferred-width;
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+        }
+
+        QuotaHover {
+            detail: root.chart.detail;
+            show_tip(detail, x, y) => {
+                root.show_tip(detail, x + root.axis_width, y);
+            }
+            hide_tip => {
+                root.hide_tip();
+            }
+        }
+    }
+
+    QuotaPlot {
+        axis_width: root.axis_width;
+        top: root.chart.top;
+        bottom: root.chart.bottom;
+        has_points: root.chart.has_points;
+        path: root.chart.path;
+    }
+
+    HorizontalLayout {
+        padding-left: root.axis_width + Theme.space_8;
+
+        QuotaText {
+            text: @tr("每日消耗");
+        }
+    }
+
+    Rectangle {
+        height: root.bars_height;
+
+        QuotaText {
+            x: Theme.zero;
+            y: Theme.zero;
+            width: root.axis_width;
+            text: root.chart.spent_top;
+            font-size: Theme.font_size_xs;
+            font-family: Theme.font_mono;
+            horizontal-alignment: right;
+            vertical-alignment: TextVerticalAlignment.top;
+        }
+
+        Rectangle {
+            x: root.axis_width + Theme.space_8;
+            y: parent.height - self.height;
+            width: QuotaData.plot_width * 1px + Theme.icon_stroke;
+            height: Theme.border_width;
+            background: Theme.hairline;
+        }
+
+        BarChart {
+            x: root.axis_width + Theme.space_8 + (root.slot - root.bar_width) / 2;
+            y: Theme.zero;
+            values: root.chart.spent;
+            bar_width: root.bar_width;
+            bar_gap: root.slot - root.bar_width;
+            chart_height: root.bars_height;
+        }
+    }
+}
+
+component QuotaAccountSection inherits VerticalLayout {
+    in property <QuotaAccount> account;
+    in property <int> index;
+    in property <length> axis_width;
+    callback show_tip(string, length, length);
+    callback hide_tip();
+    // 键盘焦点进入本节的按钮
+    callback focused();
+
+    spacing: Theme.space_8;
+
+    // 账户行：字母标、名称、套餐、最近获取时间、刷新与编辑
+    HorizontalLayout {
+        height: Theme.control_height;
+        spacing: Theme.space_8;
+
+        LetterMark {
+            y: (parent.height - self.height) / 2;
+            text: root.account.badge;
+            color: root.account.color_index == 0 ? Theme.cat_1
+                : root.account.color_index == 1 ? Theme.cat_2
+                : root.account.color_index == 2 ? Theme.cat_3
+                : root.account.color_index == 3 ? Theme.cat_4
+                : root.account.color_index == 4 ? Theme.cat_5
+                : Theme.cat_6;
+        }
+
+        QuotaText {
+            text: root.account.name;
+            color: Theme.text;
+            font-size: Theme.font_size_lg;
+            font-weight: 600;
+            horizontal-stretch: 0;
+            max-width: QuotaData.plot_width * 40px / 100;
+        }
+
+        if root.account.plan != "": QuotaText {
+            text: root.account.plan;
+            horizontal-stretch: 0;
+            max-width: QuotaData.plot_width * 20px / 100;
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+        }
+
+        Rectangle {
+            horizontal-stretch: 0;
+            min-width: i-fetched.preferred-width;
+            accessible-role: text;
+            accessible-label: i-fetched.text;
+            accessible-description: root.account.fetched_detail;
+
+            i-fetched := QuotaText {
+                text: root.account.fetched == "" ? "—" : root.account.fetched;
+            }
+
+            QuotaHover {
+                detail: root.account.fetched_detail;
+                show_tip(detail, x, y) => {
+                    root.show_tip(detail, x, y);
+                }
+                hide_tip => {
+                    root.hide_tip();
+                }
+            }
+        }
+
+        if QuotaData.can_refresh: Button {
+            text: root.account.refreshing ? @tr("刷新中") : @tr("刷新");
+            enabled: !root.account.refreshing;
+            clicked => {
+                QuotaData.refresh(root.index);
+            }
+            changed focused => {
+                if self.focused {
+                    root.focused();
+                }
+            }
+        }
+
+        Button {
+            text: @tr("编辑");
+            clicked => {
+                QuotaData.edit(root.index);
+            }
+            changed focused => {
+                if self.focused {
+                    root.focused();
+                }
+            }
+        }
+    }
+
+    if root.account.error != "": VerticalLayout {
+        padding-left: root.axis_width + Theme.space_8;
+        spacing: Theme.space_4;
+
+        HorizontalLayout {
+            alignment: start;
+            spacing: Theme.space_8;
+
+            QuotaText {
+                text: root.account.error;
+                color: Theme.low_text;
+                font-weight: 600;
+            }
+
+            Rectangle {
+                horizontal-stretch: 0;
+                min-width: i-error-time.preferred-width;
+                accessible-role: text;
+                accessible-label: i-error-time.text;
+                accessible-description: root.account.error_time_detail;
+
+                i-error-time := QuotaText {
+                    text: root.account.error_time;
+                }
+
+                QuotaHover {
+                    detail: root.account.error_time_detail;
+                    show_tip(detail, x, y) => {
+                        root.show_tip(detail, x, y);
+                    }
+                    hide_tip => {
+                        root.hide_tip();
+                    }
+                }
+            }
+        }
+
+        if root.account.error_message != "": Text {
+            text: root.account.error_message;
+            color: Theme.text_dim;
+            font-size: Theme.font_size_sm;
+            font-family: Theme.font_ui;
+            wrap: word-wrap;
+            overflow: elide;
+            max-height: Theme.font_size_sm * 5;
+        }
+    }
+
+    if root.account.windows.length == 0 && root.account.balances.length == 0: QuotaText {
+        text: "—";
+        horizontal-alignment: center;
+        height: Theme.row_height_list;
+    }
+
+    for chart in root.account.windows: QuotaWindowBlock {
+        chart: chart;
+        axis_width: root.axis_width;
+        show_tip(detail, x, y) => {
+            root.show_tip(detail, x, y);
+        }
+        hide_tip => {
+            root.hide_tip();
+        }
+    }
+
+    for chart in root.account.balances: QuotaBalanceBlock {
+        chart: chart;
+        axis_width: root.axis_width;
+        show_tip(detail, x, y) => {
+            root.show_tip(detail, x, y);
+        }
+        hide_tip => {
+            root.hide_tip();
+        }
+    }
+
+    if root.account.windows.length > 0 || root.account.balances.length > 0: HorizontalLayout {
+        padding-left: root.axis_width + Theme.space_8;
+
+        QuotaText {
+            text: QuotaData.axis_start;
+            font-size: Theme.font_size_xs;
+        }
+
+        QuotaText {
+            text: QuotaData.axis_end;
+            font-size: Theme.font_size_xs;
+            horizontal-alignment: right;
+        }
+    }
+
+    Rectangle {
+        height: Theme.border_width;
+        background: Theme.hairline;
+    }
+}
+
+export component QuotaView inherits Rectangle {
+    background: Theme.bg;
+
+    private property <length> axis_width: Theme.space_24 * 3;
+    private property <float> measured: max(1, (self.width - Theme.space_16 * 2 - root.axis_width - Theme.space_8 - Theme.icon_stroke) / 1px);
+    private property <string> tip;
+    private property <length> tip_x;
+    private property <length> tip_y;
+
+    changed measured => {
+        QuotaData.plot_width = self.measured;
+        QuotaData.redraw();
+    }
+
+    init => {
+        QuotaData.plot_width = self.measured;
+        QuotaData.redraw();
+    }
+
+    if !QuotaData.loaded: Text {
+        text: QuotaData.failed ? @tr("读取失败") : @tr("加载中");
+        color: QuotaData.failed ? Theme.low_text : Theme.text_dim;
+        font-size: Theme.font_size_md;
+        font-family: Theme.font_ui;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if QuotaData.loaded && QuotaData.accounts.length == 0: Text {
+        text: @tr("无账户");
+        color: Theme.text_dim;
+        font-size: Theme.font_size_md;
+        font-family: Theme.font_ui;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    if QuotaData.loaded && QuotaData.accounts.length > 0: Rectangle {
+        i-page := Flickable {
+            x: Theme.zero;
+            y: Theme.zero;
+            width: parent.width;
+            height: parent.height;
+            content-width: self.width;
+            content-height: max(self.height, i-content.preferred-height);
+            changed content-y => {
+                root.tip = "";
+            }
+
+            i-content := VerticalLayout {
+                width: i-page.width;
+                padding: Theme.space_16;
+                spacing: Theme.space_16;
+                alignment: start;
+
+                for account[index] in QuotaData.accounts: QuotaAccountSection {
+                    account: account;
+                    index: index;
+                    axis_width: root.axis_width;
+                    show_tip(detail, x, y) => {
+                        root.tip = detail;
+                        root.tip_x = x - root.absolute-position.x;
+                        root.tip_y = y - root.absolute-position.y;
+                    }
+                    hide_tip => {
+                        root.tip = "";
+                    }
+                    focused => {
+                        // 账户行滚入可视区
+                        if self.y + i-page.content-y < Theme.zero {
+                            i-page.content-y = -self.y;
+                        } else if self.y + Theme.control_height + i-page.content-y > i-page.height {
+                            i-page.content-y = i-page.height - self.y - Theme.control_height;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 键盘滚动整页
+        i-scroll := FocusScope {
+            x: Theme.zero;
+            width: Theme.zero;
+
+            function scroll(delta: length) {
+                i-page.content-y = max(min(Theme.zero, i-page.height - i-page.content-height), min(Theme.zero, i-page.content-y + delta));
+            }
+
+            key-pressed(event) => {
+                if event.text == Key.DownArrow {
+                    self.scroll(-Theme.row_height_list);
+                    return accept;
+                }
+                if event.text == Key.UpArrow {
+                    self.scroll(Theme.row_height_list);
+                    return accept;
+                }
+                if event.text == Key.PageDown {
+                    self.scroll(-i-page.height);
+                    return accept;
+                }
+                if event.text == Key.PageUp {
+                    self.scroll(i-page.height);
+                    return accept;
+                }
+                return reject;
+            }
+        }
+
+        if i-scroll.has-focus: Rectangle {
+            border-width: Theme.focus_ring_width;
+            border-color: Theme.focus_ring;
+        }
+    }
+
+    if QuotaData.loaded && QuotaData.failed: Rectangle {
+        x: parent.width - self.width - Theme.space_16;
+        y: Theme.zero;
+        width: i-failed.preferred-width + Theme.space_8 * 2;
+        height: Theme.space_16;
+        background: Theme.bg;
+
+        i-failed := Text {
+            text: @tr("读取失败");
+            color: Theme.low_text;
+            font-size: Theme.font_size_sm;
+            font-family: Theme.font_ui;
+        }
+    }
+
+    if root.tip != "": Rectangle {
+        x: max(Theme.zero, min(root.tip_x, root.width - self.width - Theme.space_8));
+        y: min(root.tip_y, root.height - self.height - Theme.space_4);
+        width: i-tip.preferred-width + Theme.space_8 * 2;
+        height: i-tip.preferred-height + Theme.space_4 * 2;
+        border-radius: Theme.radius_control;
+        border-width: Theme.border_width;
+        border-color: Theme.hairline;
+        background: Theme.surface;
+
+        i-tip := Text {
+            x: Theme.space_8;
+            y: Theme.space_4;
+            text: root.tip;
+            color: Theme.text;
+            font-size: Theme.font_size_sm;
+            font-family: Theme.font_ui;
+        }
+    }
+}

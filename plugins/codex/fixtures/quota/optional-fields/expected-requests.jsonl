@@ -1,0 +1,1 @@
+{"method":"GET","url":"https://chatgpt.com/backend-api/wham/usage","headers":{"Authorization":"Bearer <cred:session.token>","chatgpt-account-id":"<cred:session.account>","User-Agent":"codex-cli"}}

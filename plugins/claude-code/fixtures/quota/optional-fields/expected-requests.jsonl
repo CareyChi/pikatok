@@ -1,0 +1,1 @@
+{"method":"GET","url":"https://api.anthropic.com/api/oauth/usage","headers":{"Authorization":"Bearer <cred:session.token>","anthropic-beta":"oauth-2025-04-20"}}

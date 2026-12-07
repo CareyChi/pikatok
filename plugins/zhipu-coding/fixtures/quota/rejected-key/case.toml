@@ -1,0 +1,10 @@
+now = "2026-12-07T00:00:00Z"
+
+[inputs]
+api_key = "fictional-key"
+site = "open.bigmodel.cn"
+
+[[response]]
+request = "usage"
+status = 401
+file = "response.json"

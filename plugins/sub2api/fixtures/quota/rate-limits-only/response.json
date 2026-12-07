@@ -1,0 +1,15 @@
+{
+  "mode": "quota_limited",
+  "isValid": true,
+  "status": "active",
+  "rate_limits": [
+    {
+      "window": "5h",
+      "limit": 4,
+      "used": 1,
+      "remaining": 3,
+      "window_start": "2026-12-06T23:00:00Z",
+      "reset_at": "2026-12-07T04:00:00Z"
+    }
+  ]
+}

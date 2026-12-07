@@ -1,0 +1,25 @@
+{
+  "code": 0,
+  "data": {
+    "limits": [
+      {
+        "type": "CREDIT_LIMIT",
+        "unit": 3,
+        "number": 5,
+        "percentage": 0
+      },
+      {
+        "type": "CREDIT_LIMIT",
+        "unit": 6,
+        "number": 1,
+        "percentage": 42
+      },
+      {
+        "type": "TIME_LIMIT",
+        "unit": 5,
+        "number": 2,
+        "percentage": 6
+      }
+    ]
+  }
+}

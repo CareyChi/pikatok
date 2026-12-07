@@ -1,0 +1,65 @@
+// 读数：数值用等宽字体（系统字体数字不等宽时改用 font_mono），单位与说明用次要文字。
+import { Theme } from "../theme.slint";
+
+export enum ReadoutSize {
+    normal,
+    large,
+    hero,
+}
+
+export component Readout {
+    in property <string> value: "";
+    in property <string> unit: "";
+    in property <string> caption: "";
+    in property <ReadoutSize> size: ReadoutSize.normal;
+    in property <bool> muted: false;
+
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+
+    accessible-role: AccessibleRole.text;
+
+    private property <length> value_size: root.size == ReadoutSize.hero ? Theme.font_size_hero
+        : root.size == ReadoutSize.large ? Theme.font_size_xl
+        : Theme.font_size_lg;
+
+    VerticalLayout {
+        spacing: Theme.space_4;
+        alignment: start;
+
+        HorizontalLayout {
+            spacing: Theme.space_4;
+            alignment: start;
+            Text {
+                text: root.value;
+                color: root.muted ? Theme.text_dim : Theme.text;
+                font-size: root.value_size;
+                font-family: Theme.font_mono;
+                wrap: no-wrap;
+                overflow: elide;
+                max-width: 280px;
+                vertical-alignment: center;
+            }
+            if root.unit != "" : Text {
+                text: root.unit;
+                color: Theme.text_dim;
+                font-size: Theme.font_size_md;
+                font-family: Theme.font_ui;
+                wrap: no-wrap;
+                overflow: elide;
+                max-width: 96px;
+                vertical-alignment: center;
+            }
+        }
+
+        if root.caption != "" : Text {
+            text: root.caption;
+            color: Theme.text_dim;
+            font-size: Theme.font_size_sm;
+            font-family: Theme.font_ui;
+            wrap: no-wrap;
+            overflow: elide;
+            max-width: 280px;
+        }
+    }
+}

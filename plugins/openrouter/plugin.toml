@@ -1,0 +1,34 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "openrouter"
+name = "OpenRouter"
+badge = "OR"
+version = "1.0.0"
+kind = "service"
+
+[[input]]
+id = "api_key"
+label = "管理 API 密钥"
+type = "secret"
+
+[quota]
+hosts = ["openrouter.ai"]
+account = "manual"
+
+[[quota.request]]
+id = "balance"
+method = "GET"
+url = "https://openrouter.ai/api/v1/credits"
+headers = { Authorization = "Bearer {{input.api_key}}" }
+
+[[quota.error]]
+request = "balance"
+status = [401, 403]
+kind = "credential_rejected"
+
+[[quota.report.balance]]
+id = "main"
+amount = { sub = [{ response = "balance", path = "/data/total_credits" }, { response = "balance", path = "/data/total_usage" }] }
+total = { response = "balance", path = "/data/total_credits" }
+currency = "USD"

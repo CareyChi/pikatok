@@ -6,6 +6,14 @@ edition.workspace = true
 [dependencies]
 model = { path = "../model" }
 plugin = { path = "../plugin" }
+jiff = "0.2"
+serde_json = { version = "1", features = ["raw_value"] }
+thiserror = "2"
+toml = "0.8"
+ureq = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6.3", features = ["apple-native"] }
 
 [lints]
 workspace = true
