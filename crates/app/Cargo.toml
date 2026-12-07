@@ -7,8 +7,6 @@ build = "build.rs"
 [features]
 default = ["x01-software"]
 x01-software = ["slint/renderer-software"]
-x01-femtovg = ["slint/renderer-femtovg"]
-x01-skia = ["slint/renderer-skia"]
 
 [dependencies]
 model = { path = "../model" }
@@ -64,10 +62,6 @@ path = "src/main.rs"
 [[bin]]
 name = "pikatok-report"
 path = "src/report.rs"
-
-[[bin]]
-name = "x01-proto"
-path = "src/bin/x01_proto.rs"
 
 [[example]]
 name = "ui_preview"

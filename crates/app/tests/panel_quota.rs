@@ -13,7 +13,9 @@ use std::{
 };
 
 use app::bridge::main_window::{
-    plugin_meta::PluginMeta, plugin_meta::PluginMetas, ui::PanelWindow,
+    plugin_meta::PluginMeta,
+    plugin_meta::PluginMetas,
+    ui::{PanelWindow, Theme, ThemeMode},
 };
 use app::bridge::panel_quota::{
     AccountData, Tone, load_accounts, quota_error_phrase, quota_groups, show_quota, tray_summary,
@@ -479,4 +481,73 @@ fn many_accounts_stop_growing_the_panel_at_its_maximum_height() {
 
 fn window_row(item: &str, minutes: u32) -> QuotaSnapshot {
     window(item, 500_000, minutes, 60)
+}
+
+/// 离屏渲染整个面板，统计恰好为 `charge` 色的像素数。
+fn charge_pixels(panel: &PanelWindow, window: &MinimalSoftwareWindow) -> usize {
+    let charge = panel.global::<Theme>().get_charge();
+    window.set_size(slint::PhysicalSize::new(360, 560));
+    window.request_redraw();
+    let mut buffer = vec![slint::Rgb8Pixel::default(); 360 * 560];
+    window.draw_if_needed(|renderer| {
+        renderer.render(&mut buffer, 360);
+    });
+    buffer
+        .iter()
+        .filter(|pixel| {
+            (pixel.r, pixel.g, pixel.b) == (charge.red(), charge.green(), charge.blue())
+        })
+        .count()
+}
+
+#[test]
+fn failed_account_keeps_values_but_is_drawn_grey_in_both_themes() {
+    let (panel, software) = offscreen_panel();
+    // 面板内容在可见时才绘制；减少动画让淡入立即完成。
+    panel.global::<Theme>().set_reduce_motion(true);
+    panel.set_panel_visible(true);
+    slint::platform::update_timers_and_animations();
+    let account = |failed: bool| {
+        let mut item = data(1, "示例账户", vec![window("5h", 380_000, 300, 134)]);
+        if failed {
+            let state = item.state.as_mut().unwrap();
+            state.error_kind = Some(QuotaErrorKind::Network);
+            state.error_message = Some("timeout".into());
+            state.error_at = Some(after(-1));
+        }
+        [item]
+    };
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        panel.global::<Theme>().set_mode(mode);
+
+        // 没有账户组时的同色像素是面板其他元素的基线，从各组计数中扣除。
+        show_quota(&panel, false, false, false, Some(&[]));
+        let baseline = charge_pixels(&panel, &software);
+        show_quota(
+            &panel,
+            true,
+            false,
+            false,
+            Some(&quota_groups(
+                &account(false),
+                &now(),
+                QuotaOrder::Remaining,
+            )),
+        );
+        let healthy = charge_pixels(&panel, &software);
+        show_quota(
+            &panel,
+            true,
+            false,
+            false,
+            Some(&quota_groups(&account(true), &now(), QuotaOrder::Remaining)),
+        );
+        let failed = charge_pixels(&panel, &software);
+
+        assert!(healthy > baseline, "{mode:?}: {healthy} <= {baseline}");
+        assert_eq!(
+            failed, baseline,
+            "{mode:?}: failed group still draws charge cells"
+        );
+    }
 }

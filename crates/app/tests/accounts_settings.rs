@@ -314,6 +314,18 @@ impl Screen {
         self.render();
     }
 
+    /// 按 Ctrl+A 选中输入框内容后键入。
+    fn replace_text(&self, text: &str) {
+        self.render();
+        let control = SharedString::from(Key::Control);
+        let window = self.window.window();
+        let pressed = control.clone();
+        window.dispatch_event(WindowEvent::KeyPressed { text: pressed });
+        self.type_text("a");
+        window.dispatch_event(WindowEvent::KeyReleased { text: control });
+        self.type_text(text);
+    }
+
     /// 单击左侧锚点目录：0 插件、1 账户、2 提醒。
     fn anchor(&self, index: u8) {
         self.render();
@@ -811,6 +823,14 @@ fn order_and_interval(
     screen.adapter.set_size(LogicalSize::new(960.0, 640.0));
     screen.anchor(1);
 
+    // 指针：单击一次“下移”即生效，再单击一次另一行的“下移”移回
+    for expected in [[second, first], [first, second]] {
+        screen.click(LogicalPosition::new(783.0, 270.0));
+        screen.pump_until("单击移动账户", || {
+            manual().iter().map(|row| row.0).eq(expected)
+        });
+    }
+
     // 键盘：从“添加账户”依次经过排序、自动账户的间隔与开关、首个手动账户的间隔，到“下移”。
     // 移动后焦点留在同一账户上，到组端时换到另一个方向，连续按键来回移动。
     data.invoke_cancel_requested();
@@ -985,6 +1005,20 @@ fn views_flows(
     assert_eq!(alerts.get_thresholds_text(), "80, 95");
     screen.anchor(2);
     screen.shot("alerts");
+    // 单击输入框一次即可编辑，回车保存
+    screen.click(LogicalPosition::new(349.0, 122.0));
+    screen.replace_text("70");
+    screen.press(Key::Return);
+    assert_eq!(alerts.get_thresholds_text(), "70");
+    assert_eq!(settings.get().alerts.thresholds, [70]);
+    // 单击框内左侧留白同样聚焦，Tab 移走焦点时保存
+    screen.press(Key::Tab);
+    screen.click(LogicalPosition::new(273.0, 122.0));
+    screen.replace_text("95, 80");
+    screen.press(Key::Tab);
+    assert_eq!(alerts.get_thresholds_text(), "80, 95");
+    assert_eq!(settings.get().alerts.thresholds, [80, 95]);
+    screen.window.invoke_focus_shortcuts();
     alerts.set_thresholds_text("80, abc".into());
     alerts.invoke_thresholds_committed();
     assert!(alerts.get_thresholds_invalid());

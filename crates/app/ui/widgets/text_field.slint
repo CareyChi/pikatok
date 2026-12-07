@@ -57,33 +57,38 @@ export component TextField {
         vertical-alignment: center;
     }
 
-    i-input := TextInput {
-        // 外层已有 text-input 角色，内层不再重复暴露
-        accessible-role: none;
-        // 与组件的 text 双向绑定
-        text <=> root.text;
-        x: Theme.space_12;
-        width: root.width - Theme.space_12 * 2;
-        height: Theme.control_height;
-        font-size: Theme.font_size_md;
-        font-family: Theme.font_ui;
-        // 与占位文字一致：文字在框内垂直居中
-        vertical-alignment: center;
-        color: root.enabled ? Theme.text : Theme.disabled_text;
-        selection-background-color: Theme.charge;
-        selection-foreground-color: Theme.on_charge;
-        input-type: root.secret ? InputType.password : InputType.text;
-        read-only: !root.enabled;
-        wrap: no-wrap;
-        edited => {
-            root.edited(self.text);
-        }
-        accepted => {
-            root.accepted();
-        }
-    }
-
+    // 输入框是 TouchArea 的子元素：文字区的指针事件先到输入框（聚焦、定位光标、选择），
+    // TouchArea 只提供整框的悬停态与两侧留白的点击聚焦。盖在输入框之上会吞掉按下事件。
     i-touch := TouchArea {
         enabled: root.enabled;
+        clicked => {
+            i-input.focus();
+        }
+
+        i-input := TextInput {
+            // 外层已有 text-input 角色，内层不再重复暴露
+            accessible-role: none;
+            // 与组件的 text 双向绑定
+            text <=> root.text;
+            x: Theme.space_12;
+            width: root.width - Theme.space_12 * 2;
+            height: Theme.control_height;
+            font-size: Theme.font_size_md;
+            font-family: Theme.font_ui;
+            // 与占位文字一致：文字在框内垂直居中
+            vertical-alignment: center;
+            color: root.enabled ? Theme.text : Theme.disabled_text;
+            selection-background-color: Theme.charge;
+            selection-foreground-color: Theme.on_charge;
+            input-type: root.secret ? InputType.password : InputType.text;
+            read-only: !root.enabled;
+            wrap: no-wrap;
+            edited => {
+                root.edited(self.text);
+            }
+            accepted => {
+                root.accepted();
+            }
+        }
     }
 }
