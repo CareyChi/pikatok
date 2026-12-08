@@ -21,7 +21,7 @@ use app::{
             RangeRulerState,
             ledger::ledger_error_text,
             ui::{
-                LedgerData, LedgerGroupMode, LedgerStatusFilter, MainView, MainWindow, RulerBar,
+                LedgerData, LedgerGroupMode, LedgerStatusFilter, MainView, MainWindow, RangeBar,
                 Theme, ThemeMode,
             },
             views::{
@@ -132,7 +132,7 @@ fn ensure_offscreen_platform() -> Rc<MinimalSoftwareWindow> {
             return Rc::clone(win);
         }
         let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        win.set_size(LogicalSize::new(960.0, 640.0));
+        win.set_size(LogicalSize::new(1160.0, 640.0));
         let events = Arc::clone(offscreen_events());
         INSTALLED.get_or_init(|| {
             slint::platform::set_platform(Box::new(OffscreenPlatform {
@@ -491,20 +491,18 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
     seed_ledger_db(&db_path, dir.path(), "example-alpha");
 
     let window = MainWindow::new().unwrap();
-    let bars: Vec<RulerBar> = (0..90)
-        .map(|i| RulerBar {
-            height_ratio: if i >= 83 {
-                0.4 + (i - 83) as f32 * 0.08
-            } else {
-                0.15
-            },
-            selected: i >= 83,
+    let bars: Vec<RangeBar> = (0..7)
+        .map(|i| RangeBar {
+            day_label: format!("12/{:02}", 7 - i).into(),
+            tooltip_date: String::new().into(),
+            value_text: String::new().into(),
+            ratio: 0.4 + i as f32 * 0.08,
         })
         .collect();
-    window.set_ruler_bars(ModelRc::new(VecModel::from(bars)));
-    window.set_selection_start_idx(83);
-    window.set_selection_end_idx(89);
-    window.set_range_summary("12月1日 – 12月7日 · $148.62 · 112.1M".into());
+    window.set_chart_bars(ModelRc::new(VecModel::from(bars)));
+    window.set_chart_axis_zero("$0.00".into());
+    window.set_chart_axis_half("$74.31".into());
+    window.set_chart_axis_max("$148.62".into());
 
     let (signals_tx, signals) = unbounded();
     let bridge = Bridge::new((), dir.path().join("settings.toml"), None, signals).unwrap();
@@ -733,10 +731,10 @@ fn shoot_both_sizes(
     dir: Option<&Path>,
     name: &str,
 ) {
-    shoot(window, sw, dir, &format!("{name}-960x640"));
-    sw.set_size(LogicalSize::new(760.0, 520.0));
-    shoot(window, sw, dir, &format!("{name}-760x520"));
-    sw.set_size(LogicalSize::new(960.0, 640.0));
+    shoot(window, sw, dir, &format!("{name}-1160x640"));
+    sw.set_size(LogicalSize::new(960.0, 520.0));
+    shoot(window, sw, dir, &format!("{name}-960x520"));
+    sw.set_size(LogicalSize::new(1160.0, 640.0));
 }
 
 /// 等到条件连续成立：一次写入可能引发多次重载，单次成立后模型仍可能被清空。

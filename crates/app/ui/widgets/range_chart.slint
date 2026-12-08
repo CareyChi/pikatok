@@ -1,0 +1,229 @@
+// 范围带柱状图（ui.md §4.1「范围带与柱状图」）：左侧纵坐标三档、所选范围内每天一根柱、
+// 悬停 0.5 秒弹出日期与数值标签、柱下日期标签。
+// 宽高由调用方给定，柱宽、间距与标签间隔按数量自适应；颜色、字号、间距只引用 Theme。
+// bars 由调用方排好序：第 0 项是最近的日期，画在最左。
+import { Theme } from "../theme.slint";
+
+export struct RangeBar {
+    day-label: string,
+    tooltip-date: string,
+    value-text: string,
+    ratio: float,
+}
+
+export component RangeChart inherits Rectangle {
+    in property <[RangeBar]> bars;        // 第 0 项是最近的日期，画在最左
+    in property <string> axis-zero;
+    in property <string> axis-half;
+    in property <string> axis-max;
+
+    accessible-role: image;
+
+    private property <int> count: root.bars.length;
+    // 悬停的柱序号；-1 表示鼠标不在柱上
+    private property <int> hover-index: -1;
+    // 悬停满 0.5 秒后才显示标签
+    private property <bool> tip-visible: false;
+
+    // 纵坐标三档文字的公共尺寸：取三档中最宽、最高的一档
+    private property <length> axis-w: max(i-axis-max.preferred-width, max(i-axis-half.preferred-width, i-axis-zero.preferred-width));
+    private property <length> axis-h: max(i-axis-max.preferred-height, max(i-axis-half.preferred-height, i-axis-zero.preferred-height));
+    // 日期标签尺寸：按第 0 根的标签测量（格式统一为两位数月/日）
+    private property <length> date-w: i-date-probe.preferred-width;
+    private property <length> date-h: i-date-probe.preferred-height;
+
+    // 绘图区：左侧留给纵坐标，底部留给日期标签
+    private property <length> plot-x: root.axis-w + Theme.space_4;
+    private property <length> plot-w: max(Theme.zero, root.width - root.plot-x);
+    private property <length> plot-top: root.axis-h / 2;
+    private property <length> plot-bottom: max(root.plot-top, root.height - root.date-h - Theme.space_4 - root.axis-h / 2);
+    private property <length> plot-h: root.plot-bottom - root.plot-top;
+
+    // 每根柱占一个等宽槽位；柱宽有上限，槽位宽时留白，槽位窄时收窄到槽宽
+    private property <length> step: root.count > 0 ? root.plot-w / root.count : root.plot-w;
+    private property <length> bar-w: clamp(root.step * Theme.range_bar_width_ratio, min(Theme.border_width, root.step), Theme.range_bar_max_width);
+
+    // 日期标签间隔：从隔一根（2）起，放不下时加大
+    private property <int> label-every: root.label_interval(root.step, root.date-w, root.count);
+    // 标签可用的最左位置：贴住绘图区左缘；最右不超过绘图区右缘
+    private property <length> date-max-x: max(Theme.zero, root.plot-w - root.date-w);
+
+    private property <length> hover-h: root.bar_height(root.bars[root.hover-index].ratio, root.plot-h);
+    private property <length> hover-center-x: root.plot-x + root.hover-index * root.step + root.step / 2;
+
+    // 柱高：值为 0 的日期不画柱，槽位仍然保留
+    pure function bar_height(ratio: float, plot_h: length) -> length {
+        if ratio <= 0 {
+            return Theme.zero;
+        }
+        return max(Theme.ruler_bar_min_height, clamp(ratio, 0, 1) * plot_h);
+    }
+
+    // 标签间隔：相邻两个标签的间距不小于标签宽加间距，
+    // 再留出两端贴边时回推的余量，保证标签不重叠
+    pure function label_interval(step: length, label_w: length, count: int) -> int {
+        if count <= 0 || step <= Theme.zero {
+            return 2;
+        }
+        let need = label_w + Theme.space_4 + max(Theme.zero, (label_w - step) / 2) + max(Theme.zero, label_w - step);
+        return max(2, Math.ceil(need / step));
+    }
+
+    pure function index_at(mx: length, step: length, count: int) -> int {
+        if count <= 0 || step <= Theme.zero {
+            return -1;
+        }
+        return clamp(Math.floor(mx / step), 0, count - 1);
+    }
+
+    // —— 纵坐标三档：最大值、一半、0 ——
+    i-axis-max := Text {
+        x: Theme.zero;
+        y: root.plot-top - root.axis-h / 2;
+        width: root.axis-w;
+        height: root.axis-h;
+        text: root.axis-max;
+        color: Theme.text_dim;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_mono;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        wrap: no-wrap;
+    }
+
+    i-axis-half := Text {
+        x: Theme.zero;
+        y: root.plot-top + root.plot-h / 2 - root.axis-h / 2;
+        width: root.axis-w;
+        height: root.axis-h;
+        text: root.axis-half;
+        color: Theme.text_dim;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_mono;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        wrap: no-wrap;
+    }
+
+    i-axis-zero := Text {
+        x: Theme.zero;
+        y: root.plot-bottom - root.axis-h / 2;
+        width: root.axis-w;
+        height: root.axis-h;
+        text: root.axis-zero;
+        color: Theme.text_dim;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_mono;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        wrap: no-wrap;
+    }
+
+    // 测量用：与日期标签同字体同字号，透明不显示
+    i-date-probe := Text {
+        x: root.plot-x;
+        y: root.height - self.height;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        text: root.count > 0 ? root.bars[0].day-label : "";
+        color: Theme.transparent_color;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_ui;
+        wrap: no-wrap;
+    }
+
+    // —— 柱：每项一根，槽位内居中 ——
+    for bar[index] in root.bars : Rectangle {
+        private property <length> h: root.bar_height(bar.ratio, root.plot-h);
+        x: root.plot-x + index * root.step + (root.step - root.bar-w) / 2;
+        y: root.plot-bottom - self.h;
+        width: root.bar-w;
+        height: self.h;
+        border-radius: Theme.radius_small;
+        background: Theme.text_dim;
+    }
+
+    // —— 日期标签：第 0 根起按间隔标注，放不下时加大间隔 ——
+    for bar[index] in root.bars : Text {
+        visible: Math.mod(index, root.label-every) == 0 && root.date-w <= root.plot-w;
+        x: root.plot-x + clamp(index * root.step + (root.step - root.date-w) / 2, Theme.zero, root.date-max-x);
+        y: root.height - self.height;
+        width: root.date-w;
+        height: self.preferred-height;
+        text: bar.day-label;
+        color: Theme.text_dim;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_ui;
+        wrap: no-wrap;
+        overflow: elide;
+    }
+
+    // —— 悬停：按柱所在的槽位判定，移开即消失 ——
+    i-plot-touch := TouchArea {
+        x: root.plot-x;
+        y: root.plot-top;
+        width: root.plot-w;
+        height: root.plot-h;
+
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.move {
+                let idx = root.index_at(self.mouse-x, root.step, root.count);
+                if idx != root.hover-index {
+                    root.hover-index = idx;
+                    root.tip-visible = false;
+                }
+            }
+        }
+
+        changed has-hover => {
+            if !self.has-hover {
+                root.hover-index = -1;
+                root.tip-visible = false;
+            }
+        }
+    }
+
+    i-tip-timer := Timer {
+        interval: 500ms;
+        running: root.hover-index >= 0 && !root.tip-visible;
+        triggered() => {
+            root.tip-visible = true;
+        }
+    }
+
+    // —— 悬停标签：日期与数值，贴住柱顶并夹在组件边界内 ——
+    if root.tip-visible && root.hover-index >= 0 && root.hover-index < root.count : Rectangle {
+        background: Theme.surface;
+        border-width: Theme.border_width;
+        border-color: Theme.hairline;
+        border-radius: Theme.radius_control;
+        width: i-tip-date.preferred-width + i-tip-value.preferred-width + Theme.space_8 * 3;
+        height: max(i-tip-date.preferred-height, i-tip-value.preferred-height) + Theme.space_4 * 2;
+        x: clamp(root.hover-center-x - self.width / 2, Theme.zero, max(Theme.zero, root.width - self.width));
+        y: clamp(root.plot-bottom - root.hover-h - self.height - Theme.space_4, Theme.zero, max(Theme.zero, root.height - self.height));
+
+        i-tip-date := Text {
+            x: Theme.space_8;
+            y: (parent.height - self.height) / 2;
+            width: self.preferred-width;
+            height: self.preferred-height;
+            text: root.bars[root.hover-index].tooltip-date;
+            color: Theme.text_dim;
+            font-size: Theme.font_size_xs;
+            font-family: Theme.font_ui;
+            wrap: no-wrap;
+        }
+
+        i-tip-value := Text {
+            x: Theme.space_8 * 2 + i-tip-date.preferred-width;
+            y: (parent.height - self.height) / 2;
+            width: self.preferred-width;
+            height: self.preferred-height;
+            text: root.bars[root.hover-index].value-text;
+            color: Theme.text;
+            font-size: Theme.font_size_xs;
+            font-family: Theme.font_mono;
+            wrap: no-wrap;
+        }
+    }
+}

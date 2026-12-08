@@ -254,12 +254,22 @@ fn group_view(data: &AccountData, now: &Zoned) -> GroupView {
     }
 }
 
+/// 窗口剩余比例（ppm）；用量超过上限时为 0。
+pub(crate) fn remaining_ppm(used_ppm: u32) -> u32 {
+    FULL_PPM.saturating_sub(used_ppm)
+}
+
+/// 回满时间已过、尚无新数据。
+pub(crate) fn window_expired(snapshot: &QuotaSnapshot, now: Timestamp) -> bool {
+    snapshot.resets_at.is_some_and(|reset| reset <= now)
+}
+
 fn window_view(snapshot: &QuotaSnapshot, used: u32, origin: &str, now: &Zoned) -> WindowView {
     // 窗口名是清单中的显示文字，同样按原文整串查找。
     let label = crate::tr!(snapshot.label.as_deref().unwrap_or(&snapshot.item));
-    let remaining = FULL_PPM.saturating_sub(used);
+    let remaining = remaining_ppm(used);
     let now_at = now.timestamp();
-    let expired = snapshot.resets_at.is_some_and(|reset| reset <= now_at);
+    let expired = window_expired(snapshot, now_at);
     let tick = match (snapshot.resets_at, snapshot.window_minutes) {
         (Some(reset), Some(minutes)) if !expired && minutes > 0 => {
             let left = reset.duration_since(now_at).as_secs_f32();

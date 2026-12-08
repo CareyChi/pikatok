@@ -1,6 +1,7 @@
-//! 概览视图的数据接入（ui.md §4.2；dev-ui.md U05）。
+//! 概览视图的数据接入（ui.md §4.2；dev-ui.md U05、U18）。
 //!
 //! 读取（插件清单与聚合查询）始终在后台线程进行；同时只有一个读取，期间的请求合并为结束后的一次。
+//! 订阅额度块另行读取，不随时间范围与软件选择变化；倒计时在界面线程由缓存的账户数据换算。
 
 use std::{
     cell::RefCell,
@@ -9,10 +10,11 @@ use std::{
     rc::{Rc, Weak},
     sync::Arc,
     thread,
+    time::Duration,
 };
 
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
-use jiff::{ToSpan, civil::Date};
+use jiff::{Timestamp, ToSpan, Zoned, civil::Date};
 use model::{Currency, TokenCounts};
 use plugin::RegistryError;
 use pricing::PriceMatcher;
@@ -23,17 +25,27 @@ use store::{
 use thiserror::Error;
 
 use super::{
-    converted_nano, format_currency_totals, format_tokens_short,
+    accounts::AccountsTarget,
+    converted_nano, format_currency_totals, format_currency_totals_plain, format_tokens_short,
     ledger::query::EffectivePricing,
     money_conversion,
+    overview_quota::{QuotaBar, QuotaBlockRow, QuotaLevel, quota_block},
     plugin_meta::{PluginMetas, read_plugin_metas},
-    ui::{MainWindow, OverviewData, OverviewDimension, OverviewProject, OverviewShare},
+    ui::{
+        MainWindow, OverviewData, OverviewDimension, OverviewProject, OverviewShare, QuotaBarView,
+        QuotaRowView,
+    },
     views::{LedgerFilter, Navigation, ViewContext, ViewModule},
 };
-use crate::bridge::panel::{PANEL_EMPTY_VALUE, format_count};
+use crate::bridge::{
+    panel::{PANEL_EMPTY_VALUE, format_count},
+    panel_quota::{AccountData, load_accounts},
+};
 
 /// 分类板颜色数；超过时末位合并为“其他”（ui.md §2.1）。
 const MAX_SHARES: usize = 6;
+/// 刷新倒计时的重排间隔，与额度视图一致。
+const CLOCK_TICK: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Error)]
 enum LoadError {
@@ -49,13 +61,57 @@ struct Load {
     matcher: Arc<PriceMatcher>,
 }
 
-fn load(db_path: &Path, data_dir: &Path, range: DateRange) -> Result<Load, LoadError> {
+fn load(
+    db_path: &Path,
+    data_dir: &Path,
+    range: DateRange,
+    plugin_id: Option<&str>,
+) -> Result<Load, LoadError> {
     let connection = store::open_read_only(db_path)?;
     Ok(Load {
-        report: query_overview_report(&connection, range, previous_range(range))?,
+        report: query_overview_report(&connection, range, previous_range(range), plugin_id)?,
         plugins: read_plugin_metas(data_dir)?,
         matcher: EffectivePricing::load(data_dir).matcher,
     })
+}
+
+fn load_quota(db_path: &Path, data_dir: &Path) -> Result<Vec<AccountData>, LoadError> {
+    let metas = read_plugin_metas(data_dir)?;
+    Ok(load_accounts(db_path, &metas, Timestamp::now())?)
+}
+
+fn quota_bar_view(bar: Option<QuotaBar>) -> QuotaBarView {
+    bar.map_or_else(QuotaBarView::default, |bar| QuotaBarView {
+        present: true,
+        title: bar.title.into(),
+        countdown: bar.countdown.unwrap_or_default().into(),
+        // 仅用于绘图几何。
+        ratio: bar.remaining_ppm as f32 / 1_000_000.0,
+        level: match bar.level {
+            QuotaLevel::High => 0,
+            QuotaLevel::Mid => 1,
+            QuotaLevel::Warn => 2,
+            QuotaLevel::Low => 3,
+        },
+        expired: bar.expired,
+    })
+}
+
+fn quota_row_view(row: QuotaBlockRow) -> QuotaRowView {
+    let error = row.error.unwrap_or_default();
+    let hover_text = [row.name.as_str(), row.plan.as_str(), error.as_str()]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    QuotaRowView {
+        badge: row.badge.into(),
+        color_index: row.color_index,
+        hover_text: hover_text.into(),
+        error: error.into(),
+        five_hour: quota_bar_view(row.five_hour),
+        weekly: quota_bar_view(row.weekly),
+    }
 }
 
 /// 紧邻所选范围之前的等长范围。
@@ -95,12 +151,25 @@ impl Exchange {
         converted_nano(cost, self.display, self.usd_cny_nano)
     }
 
-    /// 金额读数。没有一条已计价请求时金额未知，不显示为 0（pricing.md §1、§6）。
+    /// 分布带与项目列表的金额。没有一条已计价请求时金额未知，不显示为 0（pricing.md §1、§6）。
     fn cost_text(self, cost: CurrencyTotals, requests: u64, unpriced: u64) -> String {
         if unpriced >= requests {
             return PANEL_EMPTY_VALUE.to_string();
         }
         format_currency_totals(
+            i128::from(cost.usd_nano),
+            i128::from(cost.cny_nano),
+            self.display,
+            self.usd_cny_nano,
+        )
+    }
+
+    /// 读数行的折算金额：口径同 [`Self::cost_text`]，多币种换算后不标 `≈`（ui.md §4.2）。
+    fn readout_cost(self, cost: CurrencyTotals, requests: u64, unpriced: u64) -> String {
+        if unpriced >= requests {
+            return PANEL_EMPTY_VALUE.to_string();
+        }
+        format_currency_totals_plain(
             i128::from(cost.usd_nano),
             i128::from(cost.cny_nano),
             self.display,
@@ -117,17 +186,20 @@ struct Frame {
     tokens: String,
     requests: String,
     hit_rate: String,
+    output_share: String,
     cost_delta: String,
     tokens_delta: String,
     requests_delta: String,
     hit_rate_delta: String,
+    output_share_delta: String,
     unpriced_count: String,
     high_requests: String,
     high_cost: String,
     model_shares: Vec<OverviewShare>,
     model_filters: Vec<Option<LedgerFilter>>,
     client_shares: Vec<OverviewShare>,
-    client_filters: Vec<Option<LedgerFilter>>,
+    /// 客户端段对应侧边栏的软件标识。
+    client_filters: Vec<Option<String>>,
     projects: Vec<OverviewProject>,
 }
 
@@ -161,6 +233,17 @@ fn share_text(part: i128, whole: i128) -> String {
     format!("{}%", rounded(part * 100, whole))
 }
 
+/// 两个占比的百分点差；任一范围分母为零时没有可比值。
+fn point_change(part: i128, whole: i128, previous_part: i128, previous_whole: i128) -> String {
+    if whole <= 0 || previous_whole <= 0 {
+        return String::new();
+    }
+    signed(rounded(
+        (part * previous_whole - previous_part * whole) * 100,
+        whole * previous_whole,
+    ))
+}
+
 /// 相对上一范围的增减；上一范围为零时没有可比值。
 fn change_text(current: i128, previous: i128) -> String {
     if previous <= 0 {
@@ -181,6 +264,7 @@ fn build_frame(load: &Load, exchange: Exchange) -> Frame {
             tokens: empty(),
             requests: empty(),
             hit_rate: empty(),
+            output_share: empty(),
             ..Frame::default()
         };
     }
@@ -190,31 +274,36 @@ fn build_frame(load: &Load, exchange: Exchange) -> Frame {
     let cache_read = i128::from(totals.tokens.cache_read);
     let previous = &report.previous;
     let previous_prompt = i128::from(prompt_tokens(&previous.tokens));
+    let previous_tokens = total_tokens(&previous.tokens);
+    let output = i128::from(totals.tokens.output);
     let priced = totals.requests > unpriced.total;
     let previous_priced = previous.requests > report.previous_unpriced;
 
     let mut frame = Frame {
         has_requests: true,
-        cost: exchange.cost_text(totals.cost, totals.requests, unpriced.total),
+        cost: exchange.readout_cost(totals.cost, totals.requests, unpriced.total),
         tokens: format_tokens_short(tokens),
         requests: format_count(totals.requests),
         hit_rate: share_text(cache_read, prompt),
-        tokens_delta: change_text(
-            i128::from(tokens),
-            i128::from(total_tokens(&previous.tokens)),
-        ),
+        output_share: share_text(output, i128::from(tokens)),
+        tokens_delta: change_text(i128::from(tokens), i128::from(previous_tokens)),
         requests_delta: change_text(i128::from(totals.requests), i128::from(previous.requests)),
+        hit_rate_delta: point_change(
+            cache_read,
+            prompt,
+            i128::from(previous.tokens.cache_read),
+            previous_prompt,
+        ),
+        output_share_delta: point_change(
+            output,
+            i128::from(tokens),
+            i128::from(previous.tokens.output),
+            i128::from(previous_tokens),
+        ),
         ..Frame::default()
     };
     if priced && previous_priced {
         frame.cost_delta = change_text(exchange.nano(totals.cost), exchange.nano(previous.cost));
-    }
-    if prompt > 0 && previous_prompt > 0 {
-        let previous_read = i128::from(previous.tokens.cache_read);
-        frame.hit_rate_delta = signed(rounded(
-            (cache_read * previous_prompt - previous_read * prompt) * 100,
-            prompt * previous_prompt,
-        ));
     }
     if unpriced.total > 0 {
         frame.unpriced_count = format_count(unpriced.total);
@@ -230,7 +319,7 @@ fn build_frame(load: &Load, exchange: Exchange) -> Frame {
     };
 
     // 模型维度按展示名称合并日志原名（pricing.md §8.2）。
-    let mut models: BTreeMap<&str, Group> = BTreeMap::new();
+    let mut models: BTreeMap<&str, Group<LedgerFilter>> = BTreeMap::new();
     for item in &summary.by_model {
         let name = load.matcher.display_name(None, &item.model);
         let group = models.entry(name).or_insert_with(|| Group {
@@ -248,7 +337,7 @@ fn build_frame(load: &Load, exchange: Exchange) -> Frame {
     (frame.model_shares, frame.model_filters) = shares(models.into_values().collect(), exchange);
     let clients = summary.by_plugin.iter().map(|item| Group {
         name: load.plugins.get(&item.plugin_id).name,
-        filter: LedgerFilter::Plugin(item.plugin_id.clone()),
+        filter: item.plugin_id.clone(),
         cost: item.totals.cost,
         requests: item.totals.requests,
         unpriced: unpriced
@@ -263,19 +352,19 @@ fn build_frame(load: &Load, exchange: Exchange) -> Frame {
 }
 
 /// 分布带的一个分组。
-struct Group {
+struct Group<T> {
     name: String,
-    filter: LedgerFilter,
+    filter: T,
     cost: CurrencyTotals,
     requests: u64,
     unpriced: u64,
 }
 
-/// 按费用排序生成分布带与图例，以及每项点击后的账本筛选（“其他”没有筛选）。
-fn shares(
-    mut groups: Vec<Group>,
+/// 按费用排序生成分布带与图例，以及每项点击后的筛选（“其他”没有筛选）。
+fn shares<T>(
+    mut groups: Vec<Group<T>>,
     exchange: Exchange,
-) -> (Vec<OverviewShare>, Vec<Option<LedgerFilter>>) {
+) -> (Vec<OverviewShare>, Vec<Option<T>>) {
     groups.sort_by(|left, right| {
         exchange
             .nano(right.cost)
@@ -440,7 +529,7 @@ fn project_labels(paths: &[Option<&str>]) -> Vec<(String, String)> {
 }
 
 /// 只改动变化的行，保留列表的滚动位置与键盘焦点。
-fn sync_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
+pub(super) fn sync_rows<T: Clone + PartialEq + 'static>(model: &VecModel<T>, rows: Vec<T>) {
     while model.row_count() > rows.len() {
         model.remove(model.row_count() - 1);
     }
@@ -459,9 +548,26 @@ pub struct Overview {
     client_shares: Rc<VecModel<OverviewShare>>,
     projects: Rc<VecModel<OverviewProject>>,
     model_filters: Vec<Option<LedgerFilter>>,
-    client_filters: Vec<Option<LedgerFilter>>,
+    /// 客户端段对应侧边栏的软件标识。
+    client_filters: Vec<Option<String>>,
     pending: Option<Receiver<Result<Load, LoadError>>>,
     queued: bool,
+    quota_rows: Rc<VecModel<QuotaRowView>>,
+    /// 最近一次读出的额度账户；倒计时重排不重新读取。
+    accounts: Option<Vec<AccountData>>,
+    quota_pending: Option<Receiver<Result<Vec<AccountData>, LoadError>>>,
+    quota_queued: bool,
+    clock: slint::Timer,
+    /// 尚未结束的读取线程；释放前等它们结束，避免数据库连接在模块消失后仍被占用。
+    bg_threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl Drop for Overview {
+    fn drop(&mut self) {
+        for handle in self.bg_threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Overview {
@@ -476,6 +582,12 @@ impl Overview {
             client_filters: Vec::new(),
             pending: None,
             queued: false,
+            quota_rows: Rc::default(),
+            accounts: None,
+            quota_pending: None,
+            quota_queued: false,
+            clock: slint::Timer::default(),
+            bg_threads: Vec::new(),
         }));
         let data = window.global::<OverviewData>();
         {
@@ -483,7 +595,30 @@ impl Overview {
             data.set_model_shares(ModelRc::from(Rc::clone(&this.model_shares)));
             data.set_client_shares(ModelRc::from(Rc::clone(&this.client_shares)));
             data.set_projects(ModelRc::from(Rc::clone(&this.projects)));
+            data.set_quota_rows(ModelRc::from(Rc::clone(&this.quota_rows)));
         }
+
+        let weak = Rc::downgrade(&module);
+        data.on_quota_results_ready(move || {
+            if let Some(module) = Weak::upgrade(&weak) {
+                module.borrow_mut().poll_quota();
+            }
+        });
+        let weak = Rc::downgrade(&module);
+        data.on_quota_redraw(move || {
+            if let Some(module) = Weak::upgrade(&weak) {
+                module.borrow().render_quota();
+            }
+        });
+        let weak = Rc::downgrade(&module);
+        data.on_add_account_activated(move || {
+            if let Some(module) = Weak::upgrade(&weak) {
+                module
+                    .borrow()
+                    .context
+                    .navigate(Navigation::Accounts(AccountsTarget::Add));
+            }
+        });
 
         let weak = Rc::downgrade(&module);
         data.on_results_ready(move || {
@@ -517,15 +652,21 @@ impl Overview {
     }
 
     fn open_share(&self, dimension: OverviewDimension, index: i32) {
-        let filters = match dimension {
-            OverviewDimension::Model => &self.model_filters,
-            OverviewDimension::Client => &self.client_filters,
-        };
-        if let Some(Some(filter)) = usize::try_from(index)
-            .ok()
-            .and_then(|index| filters.get(index))
-        {
-            self.open_ledger(filter.clone());
+        let index = usize::try_from(index).ok();
+        match dimension {
+            OverviewDimension::Model => {
+                if let Some(Some(filter)) = index.and_then(|index| self.model_filters.get(index)) {
+                    self.open_ledger(filter.clone());
+                }
+            }
+            // 客户端段即在侧边栏选中它（ui.md §4.2）
+            OverviewDimension::Client => {
+                if let Some(Some(plugin_id)) =
+                    index.and_then(|index| self.client_filters.get(index))
+                {
+                    self.context.select_plugin(Some(plugin_id.clone()));
+                }
+            }
         }
     }
 
@@ -538,12 +679,14 @@ impl Overview {
         let db_path = self.context.env.db_path.clone();
         let data_dir = self.context.env.data_dir.clone();
         let range = self.context.range();
+        let plugin = self.context.plugin();
         let window = self.context.window.clone();
+        self.bg_threads.retain(|handle| !handle.is_finished());
         let spawned = thread::Builder::new()
             .name("pikatok-overview-query".into())
             .spawn(move || {
                 // 接收端随视图模块释放时结果丢弃。
-                let _ = sender.send(load(&db_path, &data_dir, range));
+                let _ = sender.send(load(&db_path, &data_dir, range, plugin.as_deref()));
                 if let Err(error) = window.upgrade_in_event_loop(|window| {
                     window.global::<OverviewData>().invoke_results_ready();
                 }) {
@@ -551,7 +694,10 @@ impl Overview {
                 }
             });
         match spawned {
-            Ok(_) => self.pending = Some(receiver),
+            Ok(handle) => {
+                self.pending = Some(receiver);
+                self.bg_threads.push(handle);
+            }
             Err(error) => {
                 eprintln!("启动概览后台查询失败：{error}");
                 self.set_failed();
@@ -582,6 +728,88 @@ impl Overview {
         }
     }
 
+    fn reload_quota(&mut self) {
+        if self.quota_pending.is_some() {
+            self.quota_queued = true;
+            return;
+        }
+        let (sender, receiver) = bounded(1);
+        let db_path = self.context.env.db_path.clone();
+        let data_dir = self.context.env.data_dir.clone();
+        let window = self.context.window.clone();
+        self.bg_threads.retain(|handle| !handle.is_finished());
+        let spawned = thread::Builder::new()
+            .name("pikatok-overview-quota".into())
+            .spawn(move || {
+                // 接收端随视图模块释放时结果丢弃。
+                let _ = sender.send(load_quota(&db_path, &data_dir));
+                if let Err(error) = window.upgrade_in_event_loop(|window| {
+                    window.global::<OverviewData>().invoke_quota_results_ready();
+                }) {
+                    eprintln!("回填概览订阅额度失败：{error}");
+                }
+            });
+        match spawned {
+            Ok(handle) => {
+                self.quota_pending = Some(receiver);
+                self.bg_threads.push(handle);
+            }
+            Err(error) => {
+                eprintln!("启动概览订阅额度读取失败：{error}");
+                self.set_quota_failed(true);
+            }
+        }
+    }
+
+    fn poll_quota(&mut self) {
+        let Some(pending) = &self.quota_pending else {
+            return;
+        };
+        let result = match pending.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => None,
+        };
+        self.quota_pending = None;
+        match result {
+            Some(Ok(accounts)) => {
+                self.accounts = Some(accounts);
+                self.set_quota_failed(false);
+                self.render_quota();
+            }
+            Some(Err(error)) => {
+                eprintln!("读取概览订阅额度失败：{error}");
+                self.set_quota_failed(true);
+            }
+            None => self.set_quota_failed(true),
+        }
+        if std::mem::take(&mut self.quota_queued) {
+            self.reload_quota();
+        }
+    }
+
+    /// 读取失败时保留上一次的额度数据。
+    fn set_quota_failed(&self, failed: bool) {
+        if let Some(window) = self.context.window.upgrade() {
+            window.global::<OverviewData>().set_quota_failed(failed);
+        }
+    }
+
+    fn render_quota(&self) {
+        let (Some(window), Some(accounts)) = (self.context.window.upgrade(), &self.accounts) else {
+            return;
+        };
+        let order = self.context.settings.get().quota.order;
+        let block = quota_block(accounts, &Zoned::now(), order);
+        let data = window.global::<OverviewData>();
+        data.set_has_accounts(block.has_accounts);
+        sync_rows(
+            &self.quota_rows,
+            block.rows.into_iter().map(quota_row_view).collect(),
+        );
+        data.set_quota_loaded(true);
+    }
+
     /// 读取失败时保留上一次的读数。
     fn set_failed(&self) {
         if let Some(window) = self.context.window.upgrade() {
@@ -608,10 +836,12 @@ impl Overview {
         data.set_tokens(frame.tokens.into());
         data.set_requests(frame.requests.into());
         data.set_hit_rate(frame.hit_rate.into());
+        data.set_output_share(frame.output_share.into());
         data.set_cost_delta(frame.cost_delta.into());
         data.set_tokens_delta(frame.tokens_delta.into());
         data.set_requests_delta(frame.requests_delta.into());
         data.set_hit_rate_delta(frame.hit_rate_delta.into());
+        data.set_output_share_delta(frame.output_share_delta.into());
         data.set_unpriced_count(frame.unpriced_count.into());
         data.set_high_requests(frame.high_requests.into());
         data.set_high_cost(frame.high_cost.into());
@@ -626,16 +856,41 @@ impl Overview {
 
 impl ViewModule for Overview {
     fn activate(&mut self) {
+        let window = self.context.window.clone();
+        self.clock
+            .start(slint::TimerMode::Repeated, CLOCK_TICK, move || {
+                if let Some(window) = window.upgrade() {
+                    window.global::<OverviewData>().invoke_quota_redraw();
+                }
+            });
         self.reload();
+        self.reload_quota();
+    }
+
+    fn deactivate(&mut self) {
+        self.clock.stop();
     }
 
     fn range_changed(&mut self, _range: DateRange) {
         self.reload();
     }
 
+    fn plugin_changed(&mut self, _plugin: Option<&str>) {
+        self.reload();
+    }
+
     fn data_changed(&mut self, signal: &ChangeSignal) {
         if affects(signal, self.context.range()) {
             self.reload();
+        }
+        if matches!(
+            signal,
+            ChangeSignal::QuotaChanged { .. }
+                | ChangeSignal::AccountChanged { .. }
+                | ChangeSignal::SnapshotsPruned
+                | ChangeSignal::PluginChanged { .. }
+        ) {
+            self.reload_quota();
         }
     }
 }
@@ -724,6 +979,9 @@ mod tests {
         assert_eq!(frame.projects[0].cost, "—");
         assert!(frame.projects[0].unknown);
         assert_eq!(frame.unpriced_count, "3");
+        // 没有 token 时输出占比无分母。
+        assert_eq!(frame.output_share, "—");
+        assert_eq!(frame.output_share_delta, "");
     }
 
     fn matcher(table: &str) -> Arc<PriceMatcher> {

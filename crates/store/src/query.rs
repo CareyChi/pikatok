@@ -128,6 +128,9 @@ impl UsageTotals {
 pub struct DailySeriesPoint {
     pub day: Date,
     pub totals: UsageTotals,
+    /// 当日未计价请求数。`totals.cost` 只含已计价请求；本值等于 `totals.requests` 时
+    /// 当日金额未知，不能当作 0。
+    pub unpriced_requests: u64,
 }
 
 /// 概览页按客户端（插件）的分布项。
@@ -314,12 +317,14 @@ pub fn local_date_range_bounds(
     Ok((start, end))
 }
 
-/// 范围尺日序列：按本地日期返回每日请求数、token 与分币种费用。
+/// 范围尺日序列：按本地日期返回每日请求数、token、分币种费用与未计价请求数。
 ///
-/// 走 `daily_rollup` 主键 `(day, ...)` 范围扫描；输出行数不超过所选天数。
+/// 只返回有记录的日期（升序），其余日期由调用方按零请求补齐。`plugin_id` 为 `None` 时统计全部插件。
+/// 走 `daily_rollup` 主键 `(day, ...)` 范围扫描，插件条件在范围内逐行过滤；输出行数不超过所选天数。
 pub fn query_daily_series(
     connection: &Connection,
     range: DateRange,
+    plugin_id: Option<&str>,
 ) -> Result<Vec<DailySeriesPoint>, StoreError> {
     if range.start > range.end {
         return Ok(Vec::new());
@@ -327,13 +332,18 @@ pub fn query_daily_series(
     let mut statement = connection.prepare_cached(
         "SELECT day, currency,
                 SUM(requests), SUM(input), SUM(cache_read), SUM(cache_write_5m),
-                SUM(cache_write_1h), SUM(output), SUM(reasoning), SUM(cost)
+                SUM(cache_write_1h), SUM(output), SUM(reasoning), SUM(cost),
+                SUM(CASE WHEN status <> 0 THEN requests ELSE 0 END)
          FROM daily_rollup
-         WHERE day >= ?1 AND day <= ?2
+         WHERE day >= ?1 AND day <= ?2 AND (?3 IS NULL OR plugin_id = ?3)
          GROUP BY day, currency
          ORDER BY day ASC",
     )?;
-    let mut rows = statement.query(params![range.start.to_string(), range.end.to_string()])?;
+    let mut rows = statement.query(params![
+        range.start.to_string(),
+        range.end.to_string(),
+        plugin_id
+    ])?;
     let mut series: Vec<DailySeriesPoint> = Vec::new();
     while let Some(row) = rows.next()? {
         let day: Date = row
@@ -344,15 +354,22 @@ pub fn query_daily_series(
         let requests = non_negative_u64(row.get(2)?, "requests")?;
         let tokens = read_tokens(row, 3)?;
         let cost: i64 = row.get(9)?;
+        let unpriced = non_negative_u64(row.get(10)?, "requests")?;
         if let Some(last) = series.last_mut()
             && last.day == day
         {
             last.totals
                 .add_rollup_row(requests, &tokens, &currency, cost)?;
+            // 不超过上一行刚做过溢出检查的请求总数。
+            last.unpriced_requests += unpriced;
         } else {
             let mut totals = UsageTotals::default();
             totals.add_rollup_row(requests, &tokens, &currency, cost)?;
-            series.push(DailySeriesPoint { day, totals });
+            series.push(DailySeriesPoint {
+                day,
+                totals,
+                unpriced_requests: unpriced,
+            });
         }
     }
     Ok(series)
@@ -360,10 +377,12 @@ pub fn query_daily_series(
 
 /// 日期范围内的聚合读数（可用于概览页与上一等长范围对比）。
 ///
-/// 走 `daily_rollup` 主键 `(day, ...)` 范围扫描。
+/// `plugin_id` 为 `None` 时统计全部插件。走 `daily_rollup` 主键 `(day, ...)` 范围扫描，
+/// 插件条件在范围内逐行过滤。
 pub fn query_usage_totals(
     connection: &Connection,
     range: DateRange,
+    plugin_id: Option<&str>,
 ) -> Result<UsageTotals, StoreError> {
     if range.start > range.end {
         return Ok(UsageTotals::default());
@@ -373,10 +392,14 @@ pub fn query_usage_totals(
                 SUM(requests), SUM(input), SUM(cache_read), SUM(cache_write_5m),
                 SUM(cache_write_1h), SUM(output), SUM(reasoning), SUM(cost)
          FROM daily_rollup
-         WHERE day >= ?1 AND day <= ?2
+         WHERE day >= ?1 AND day <= ?2 AND (?3 IS NULL OR plugin_id = ?3)
          GROUP BY currency",
     )?;
-    let mut rows = statement.query(params![range.start.to_string(), range.end.to_string()])?;
+    let mut rows = statement.query(params![
+        range.start.to_string(),
+        range.end.to_string(),
+        plugin_id
+    ])?;
     let mut totals = UsageTotals::default();
     while let Some(row) = rows.next()? {
         let currency: String = row.get(0)?;
@@ -390,10 +413,12 @@ pub fn query_usage_totals(
 
 /// 概览页汇总：读数、高档位统计（`tier >= 1`）、未计价请求数与按客户端/模型/项目分布。
 ///
-/// 走 `daily_rollup` 主键 `(day, ...)` 范围扫描并按 `projects.id` 主键关联项目路径。
+/// `plugin_id` 为 `None` 时统计全部插件。走 `daily_rollup` 主键 `(day, ...)` 范围扫描
+/// （插件条件在范围内逐行过滤）并按 `projects.id` 主键关联项目路径。
 pub fn query_overview(
     connection: &Connection,
     range: DateRange,
+    plugin_id: Option<&str>,
 ) -> Result<OverviewSummary, StoreError> {
     if range.start > range.end {
         return Ok(OverviewSummary::default());
@@ -407,10 +432,14 @@ pub fn query_overview(
                 SUM(r.cache_write_1h), SUM(r.output), SUM(r.reasoning), SUM(r.cost)
          FROM daily_rollup r
          LEFT JOIN projects p ON p.id = r.project_id
-         WHERE r.day >= ?1 AND r.day <= ?2
+         WHERE r.day >= ?1 AND r.day <= ?2 AND (?3 IS NULL OR r.plugin_id = ?3)
          GROUP BY r.plugin_id, r.model, r.project_id, (r.status <> 0), (r.tier >= 1), r.currency",
     )?;
-    let mut rows = statement.query(params![range.start.to_string(), range.end.to_string()])?;
+    let mut rows = statement.query(params![
+        range.start.to_string(),
+        range.end.to_string(),
+        plugin_id
+    ])?;
     let mut summary = OverviewSummary::default();
     let mut plugins: BTreeMap<String, UsageTotals> = BTreeMap::new();
     let mut models: BTreeMap<String, UsageTotals> = BTreeMap::new();
@@ -510,10 +539,12 @@ pub fn query_overview(
 
 /// 高档位统计（`tier >= 1`）及同范围总计。
 ///
-/// 走 `daily_rollup` 主键 `(day, ...)` 范围扫描。
+/// `plugin_id` 为 `None` 时统计全部插件。走 `daily_rollup` 主键 `(day, ...)` 范围扫描，
+/// 插件条件在范围内逐行过滤。
 pub fn query_high_tier_stats(
     connection: &Connection,
     range: DateRange,
+    plugin_id: Option<&str>,
 ) -> Result<HighTierStats, StoreError> {
     if range.start > range.end {
         return Ok(HighTierStats::default());
@@ -523,10 +554,14 @@ pub fn query_high_tier_stats(
                 SUM(requests), SUM(input), SUM(cache_read), SUM(cache_write_5m),
                 SUM(cache_write_1h), SUM(output), SUM(reasoning), SUM(cost)
          FROM daily_rollup
-         WHERE day >= ?1 AND day <= ?2
+         WHERE day >= ?1 AND day <= ?2 AND (?3 IS NULL OR plugin_id = ?3)
          GROUP BY (tier >= 1), currency",
     )?;
-    let mut rows = statement.query(params![range.start.to_string(), range.end.to_string()])?;
+    let mut rows = statement.query(params![
+        range.start.to_string(),
+        range.end.to_string(),
+        plugin_id
+    ])?;
     let mut stats = HighTierStats::default();
     while let Some(row) = rows.next()? {
         let high_tier: bool = row.get(0)?;
@@ -544,6 +579,26 @@ pub fn query_high_tier_stats(
         }
     }
     Ok(stats)
+}
+
+/// 有用量记录（任意时间）的插件标识，按标识升序。
+///
+/// 在以 `plugin_id` 打头的索引上逐个插件跳读（每个插件一次定位），不遍历 `usage_events` 的记录；
+/// 批量导入删去二级索引期间走 `(plugin_id, dedup)` 唯一索引。
+pub fn query_usage_plugin_ids(connection: &Connection) -> Result<Vec<String>, StoreError> {
+    let mut statement = connection.prepare_cached(
+        "WITH RECURSIVE ids(plugin_id) AS (
+             SELECT MIN(plugin_id) FROM usage_events
+             UNION ALL
+             SELECT (SELECT MIN(plugin_id) FROM usage_events WHERE plugin_id > ids.plugin_id)
+             FROM ids WHERE ids.plugin_id IS NOT NULL
+         )
+         SELECT plugin_id FROM ids WHERE plugin_id IS NOT NULL ORDER BY plugin_id",
+    )?;
+    let ids = statement
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(ids)
 }
 
 /// 账本键集分页查询，按 `(ts DESC, id DESC)` 排序，不使用 `OFFSET`。

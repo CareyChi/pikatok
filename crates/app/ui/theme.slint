@@ -6,6 +6,7 @@
 // ui.md 用连字符命名，Slint 标识符只能含下划线，对照如下：
 //   text-dim → text_dim   charge-ink → charge_ink   charge-off → charge_off
 //   cat-1…cat-6 → cat_1…cat_6
+//   level-high、level-mid、level-warn、level-low、level-tick → level_*   window-border → window_border
 //
 // 分类板（cat_1…cat_6）由 U01 定值：与浅色/深色的 bg、surface 对比度均 ≥ 3:1，
 // 第 6 色为中性灰，对应“其他”桶。
@@ -35,6 +36,13 @@ export global LightTokens {
     // 也用作填充标签的底色（状态色直接做底色时与浅色文字的对比度不足）。
     out property <color> low_text: #B93A3A;
     out property <color> ok_text: #2E7A54;
+    // 订阅额度进度条的四档剩余与刻度线、窗口外缘边框
+    out property <color> level_high: #5E9E6E;
+    out property <color> level_mid: #93A94F;
+    out property <color> level_warn: #C98A4B;
+    out property <color> level_low: #BF5F5F;
+    out property <color> level_tick: #FFFFFF73;
+    out property <color> window_border: #9C9284;
     // 分类板
     out property <color> cat_1: #3C77B3;
     out property <color> cat_2: #297573;
@@ -59,6 +67,12 @@ export global DarkTokens {
     out property <color> ok: #5CC08F;
     out property <color> low_text: #F06A6A;
     out property <color> ok_text: #5CC08F;
+    out property <color> level_high: #7BB88A;
+    out property <color> level_mid: #AFC36C;
+    out property <color> level_warn: #D9A066;
+    out property <color> level_low: #D58080;
+    out property <color> level_tick: #FFFFFF4D;
+    out property <color> window_border: #BDB8AE;
     out property <color> cat_1: #7FAAD4;
     out property <color> cat_2: #6FB8B0;
     out property <color> cat_3: #79C093;
@@ -94,6 +108,12 @@ export global Theme {
     out property <color> ok: dark ? DarkTokens.ok : LightTokens.ok;
     out property <color> low_text: dark ? DarkTokens.low_text : LightTokens.low_text;
     out property <color> ok_text: dark ? DarkTokens.ok_text : LightTokens.ok_text;
+    out property <color> level_high: dark ? DarkTokens.level_high : LightTokens.level_high;
+    out property <color> level_mid: dark ? DarkTokens.level_mid : LightTokens.level_mid;
+    out property <color> level_warn: dark ? DarkTokens.level_warn : LightTokens.level_warn;
+    out property <color> level_low: dark ? DarkTokens.level_low : LightTokens.level_low;
+    out property <color> level_tick: dark ? DarkTokens.level_tick : LightTokens.level_tick;
+    out property <color> window_border: dark ? DarkTokens.window_border : LightTokens.window_border;
     out property <color> cat_1: dark ? DarkTokens.cat_1 : LightTokens.cat_1;
     out property <color> cat_2: dark ? DarkTokens.cat_2 : LightTokens.cat_2;
     out property <color> cat_3: dark ? DarkTokens.cat_3 : LightTokens.cat_3;
@@ -165,19 +185,24 @@ export global Theme {
     out property <length> row_height_list: 36px;
 
     // —— 主窗口与范围尺尺寸（ui.md §4、§4.1）——
-    out property <length> main_default_width: 960px;
+    out property <length> main_default_width: 1160px;
     out property <length> main_default_height: 640px;
-    out property <length> main_min_width: 760px;
+    out property <length> main_min_width: 960px;
     out property <length> main_min_height: 520px;
+    // 软件侧边栏宽度与选中项左侧强调条宽度（ui.md §4.1）
+    out property <length> sidebar_width: 200px;
+    out property <length> selected_bar_width: 2px;
     out property <length> titlebar_height: 40px;
     out property <length> window_btn_width: 40px;
     out property <length> resize_border: 4px;
-    out property <length> ruler_height: 48px;
-    out property <length> ruler_track_height: 3px;
+    // 范围带：带内柱状图的高度与其宽度占带宽的比例（ui.md §4.1）
+    out property <length> range_band_height: 72px;
+    out property <float> range_chart_width_ratio: 0.46;
+    // 柱宽：每天所占宽度的六成，上限 32（ui.md §4.1）
+    out property <float> range_bar_width_ratio: 0.6;
+    out property <length> range_bar_max_width: 32px;
     out property <length> ruler_bar_min_height: 2px;
-    out property <length> ruler_footer_height: 28px;
     out property <length> segment_height: 28px;
-    out property <length> divider_length: 16px;
     out property <length> preset_height: 24px;
     out property <length> settings_nav_width: 120px;
     out property <length> zero: 0px;

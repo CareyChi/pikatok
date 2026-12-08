@@ -1,0 +1,79 @@
+//! 窗口圆角与外边框（ui.md §4）：Windows 11 交给系统合成器绘制，其他系统由界面绘制。
+
+use std::io;
+
+/// 让系统合成器给窗口画圆角和 `border` 色的 1 px 外边框；`border` 的透明度不生效。
+///
+/// 返回 `Ok(true)` 表示合成器已接管，界面不再自画边框；`Ok(false)` 表示当前系统版本
+/// 不支持（Windows 10），由界面画 1 px 直角边框。主题切换后再次调用即可更新颜色。
+/// 须在界面线程、原生窗口创建之后调用，取不到窗口句柄时返回错误。
+#[cfg(target_os = "windows")]
+pub fn apply_window_frame(window: &slint::Window, border: slint::Color) -> io::Result<bool> {
+    use slint::winit_030::{
+        WinitWindowAccessor,
+        winit::raw_window_handle::{HasWindowHandle, RawWindowHandle},
+    };
+    use windows::Win32::{
+        Foundation::{E_INVALIDARG, HWND},
+        Graphics::Dwm::{
+            DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
+            DwmSetWindowAttribute,
+        },
+    };
+
+    fn set_attribute<T>(
+        hwnd: HWND,
+        attribute: DWMWINDOWATTRIBUTE,
+        value: &T,
+    ) -> windows::core::Result<()> {
+        // SAFETY: 指针与长度来自同一个存活的引用，系统只在调用期间读取。
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute,
+                std::ptr::from_ref(value).cast(),
+                size_of::<T>() as u32,
+            )
+        }
+    }
+
+    let hwnd = window
+        .with_winit_window(
+            |w| match w.window_handle().map_err(io::Error::other)?.as_raw() {
+                RawWindowHandle::Win32(win32) => Ok(HWND(win32.hwnd.get() as *mut _)),
+                _ => Err(io::Error::other("窗口句柄不是 Win32 类型")),
+            },
+        )
+        .ok_or_else(|| io::Error::other("原生窗口尚未创建"))??;
+
+    // Windows 11 之前的系统不认识圆角与边框色属性，对有效窗口返回 E_INVALIDARG。
+    match set_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND) {
+        Err(error) if error.code() == E_INVALIDARG => return Ok(false),
+        result => result.map_err(io::Error::other)?,
+    }
+    set_attribute(hwnd, DWMWA_BORDER_COLOR, &colorref(border)).map_err(io::Error::other)?;
+    Ok(true)
+}
+
+/// Linux 没有该能力：恒返回 `Ok(false)`，由界面画 1 px 直角边框。
+#[cfg(target_os = "linux")]
+pub fn apply_window_frame(_window: &slint::Window, _border: slint::Color) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// Win32 `COLORREF` 的字节布局为 `0x00BBGGRR`。
+#[cfg(any(target_os = "windows", test))]
+fn colorref(color: slint::Color) -> u32 {
+    u32::from_le_bytes([color.red(), color.green(), color.blue(), 0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::colorref;
+
+    #[test]
+    fn colorref_orders_channels_as_bgr_and_drops_alpha() {
+        let color = slint::Color::from_argb_u8(0x80, 0x9C, 0x92, 0x84);
+        assert_eq!(colorref(color), 0x0084_929C);
+    }
+}

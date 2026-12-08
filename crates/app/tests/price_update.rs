@@ -318,7 +318,7 @@ fn price_update_states_apply_and_recheck() {
     .unwrap();
     let window = MainWindow::new().unwrap();
     window.show().unwrap();
-    adapter.set_size(LogicalSize::new(960.0, 640.0));
+    adapter.set_size(LogicalSize::new(1160.0, 640.0));
     window.global::<Theme>().set_mode(ThemeMode::Light);
 
     let (signals_tx, signals) = unbounded();
@@ -375,7 +375,7 @@ fn price_update_states_apply_and_recheck() {
     screen.shot("price-update-idle");
 
     // 按钮位于左栏底部，鼠标点击发起检查
-    screen.click(130.0, 640.0 - 26.0);
+    screen.click(330.0, 640.0 - 26.0);
     assert_eq!(data.get_update_state(), PricingUpdateState::Checking);
     screen.shot("price-update-checking");
     screen.pump_until("暂无发布", || {
@@ -409,7 +409,7 @@ fn price_update_states_apply_and_recheck() {
     assert_eq!(changes[0], ("Display example-existing".into(), false));
     assert_eq!(changes[2], ("Display example-new-model-01".into(), true));
     screen.shot("price-update-available");
-    screen.scroll(130.0, 460.0, -2000.0);
+    screen.scroll(330.0, 460.0, -2000.0);
     screen.shot("price-update-available-scrolled");
     data.invoke_cancel_update();
     assert_eq!(data.get_update_state(), PricingUpdateState::Idle);

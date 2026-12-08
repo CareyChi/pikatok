@@ -34,10 +34,9 @@ pub struct ProjectOption {
     pub path: Option<String>,
 }
 
-/// 账本筛选下拉选项（来自当前时间范围的 `daily_rollup`）。
+/// 账本筛选下拉选项（来自当前时间范围与所选软件的 `daily_rollup`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilterOptions {
-    pub plugins: Vec<String>,
     /// 模型展示名称，同名的日志原名合并为一项。
     pub models: Vec<String>,
     pub projects: Vec<ProjectOption>,
@@ -126,7 +125,7 @@ pub fn load_initial(
     by_sessions: bool,
 ) -> Result<InitialLoadResult, StoreError> {
     let conn = open_read_only(db_path)?;
-    let overview = query_overview(&conn, range)?;
+    let overview = query_overview(&conn, range, filter.plugin_id.as_deref())?;
     let pricing = EffectivePricing::load(data_dir);
     let models = selected_model.map(|selected| {
         overview
@@ -141,11 +140,6 @@ pub fn load_initial(
         ..filter.clone()
     };
     let options = FilterOptions {
-        plugins: overview
-            .by_plugin
-            .into_iter()
-            .map(|item| item.plugin_id)
-            .collect(),
         models: model_names(&overview.by_model, &pricing.matcher),
         projects: overview
             .by_project

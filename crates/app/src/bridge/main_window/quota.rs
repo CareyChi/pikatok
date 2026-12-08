@@ -626,6 +626,16 @@ pub struct Quota {
     feed: QuotaViewFeed,
     control: Option<QuotaControl>,
     clock: slint::Timer,
+    /// 尚未结束的读取线程；释放前等它们结束，避免数据库连接在模块消失后仍被占用。
+    bg_threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl Drop for Quota {
+    fn drop(&mut self) {
+        for handle in self.bg_threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Quota {
@@ -640,6 +650,7 @@ impl Quota {
             feed: QuotaViewFeed::new(),
             control: None,
             clock: slint::Timer::default(),
+            bg_threads: Vec::new(),
         }));
         let data = window.global::<QuotaData>();
         data.set_accounts(ModelRc::from(Rc::clone(&module.borrow().rows)));
@@ -723,6 +734,7 @@ impl Quota {
         let range = self.context.range();
         let order = self.context.settings.get().quota.order;
         let window = self.context.window.clone();
+        self.bg_threads.retain(|handle| !handle.is_finished());
         let spawned = thread::Builder::new()
             .name("pikatok-quota-view".into())
             .spawn(move || {
@@ -735,7 +747,10 @@ impl Quota {
                 }
             });
         match spawned {
-            Ok(_) => self.pending = Some(receiver),
+            Ok(handle) => {
+                self.pending = Some(receiver);
+                self.bg_threads.push(handle);
+            }
             Err(error) => {
                 eprintln!("启动额度后台读取失败：{error}");
                 self.set_failed();

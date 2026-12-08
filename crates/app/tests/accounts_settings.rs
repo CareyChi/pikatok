@@ -331,7 +331,7 @@ impl Screen {
     /// 单击左侧锚点目录：0 插件、1 账户、2 提醒。
     fn anchor(&self, index: u8) {
         self.render();
-        let position = LogicalPosition::new(60.0, 80.0 + 8.0 + f32::from(index) * 32.0 + 14.0);
+        let position = LogicalPosition::new(260.0, 80.0 + 8.0 + f32::from(index) * 32.0 + 14.0);
         let button = PointerEventButton::Left;
         let window = self.window.window();
         window.dispatch_event(WindowEvent::PointerPressed { position, button });
@@ -443,7 +443,7 @@ fn accounts_and_alerts_sections() {
     .unwrap();
     let window = MainWindow::new().unwrap();
     window.show().unwrap();
-    adapter.set_size(LogicalSize::new(960.0, 640.0));
+    adapter.set_size(LogicalSize::new(1160.0, 640.0));
     window
         .window()
         .dispatch_event(WindowEvent::WindowActiveChanged(true));
@@ -658,10 +658,10 @@ fn account_flows(
     assert!(data.get_manual_rows().row_data(1).unwrap().unencrypted);
     screen.anchor(1);
     screen.shot("accounts-list");
-    screen.adapter.set_size(LogicalSize::new(760.0, 520.0));
+    screen.adapter.set_size(LogicalSize::new(960.0, 520.0));
     screen.anchor(1);
     screen.shot("accounts-list-min");
-    screen.adapter.set_size(LogicalSize::new(960.0, 640.0));
+    screen.adapter.set_size(LogicalSize::new(1160.0, 640.0));
 
     let auto_id = data.get_auto_rows().row_data(0).unwrap().id;
     data.invoke_toggle_requested(auto_id, false);
@@ -820,15 +820,15 @@ fn order_and_interval(
     assert!(!auto.can_move_up && !auto.can_move_down);
     screen.anchor(1);
     screen.shot("accounts-order-manual");
-    screen.adapter.set_size(LogicalSize::new(760.0, 520.0));
+    screen.adapter.set_size(LogicalSize::new(960.0, 520.0));
     screen.anchor(1);
     screen.shot("accounts-order-manual-min");
-    screen.adapter.set_size(LogicalSize::new(960.0, 640.0));
+    screen.adapter.set_size(LogicalSize::new(1160.0, 640.0));
     screen.anchor(1);
 
     // 指针：单击一次“下移”即生效，再单击一次另一行的“下移”移回
     for expected in [[second, first], [first, second]] {
-        screen.click(LogicalPosition::new(783.0, 270.0));
+        screen.click(LogicalPosition::new(983.0, 270.0));
         screen.pump_until("单击移动账户", || {
             manual().iter().map(|row| row.0).eq(expected)
         });
@@ -897,7 +897,7 @@ fn order_and_interval(
 
     // 指针点选展开的选项：单击“5 分钟”行（窗口坐标，与截图中的行位置一致），选中并收起，设置保持打开
     screen.press(Key::Return);
-    screen.click(LogicalPosition::new(676.0, 374.0));
+    screen.click(LogicalPosition::new(876.0, 374.0));
     screen.pump_until("指针选择间隔", || {
         data.get_manual_rows()
             .iter()
@@ -1009,14 +1009,14 @@ fn views_flows(
     screen.anchor(2);
     screen.shot("alerts");
     // 单击输入框一次即可编辑，回车保存
-    screen.click(LogicalPosition::new(349.0, 122.0));
+    screen.click(LogicalPosition::new(549.0, 122.0));
     screen.replace_text("70");
     screen.press(Key::Return);
     assert_eq!(alerts.get_thresholds_text(), "70");
     assert_eq!(settings.get().alerts.thresholds, [70]);
     // 单击框内左侧留白同样聚焦，Tab 移走焦点时保存
     screen.press(Key::Tab);
-    screen.click(LogicalPosition::new(273.0, 122.0));
+    screen.click(LogicalPosition::new(473.0, 122.0));
     screen.replace_text("95, 80");
     screen.press(Key::Tab);
     assert_eq!(alerts.get_thresholds_text(), "80, 95");

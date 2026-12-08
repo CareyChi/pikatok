@@ -232,7 +232,7 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         let screen = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        screen.set_size(LogicalSize::new(960.0, 640.0));
+        screen.set_size(LogicalSize::new(1160.0, 640.0));
         let events = EventQueue::default();
         slint::platform::set_platform(Box::new(OffscreenPlatform {
             window: Rc::clone(&screen),
@@ -498,13 +498,13 @@ fn plugin_section_and_consent_dialog() {
     assert!(added(&consent.access).is_empty());
     harness.render();
     harness.shot("consent-first");
-    harness.resize(720.0, 360.0);
+    harness.resize(920.0, 360.0);
     harness.shot("consent-small");
     for _ in 0..8 {
         harness.key(Key::DownArrow);
     }
     harness.shot("consent-scrolled");
-    harness.resize(960.0, 640.0);
+    harness.resize(1160.0, 640.0);
 
     // Esc 关闭对话框，不写入状态
     harness.key(Key::Escape);
@@ -546,7 +546,7 @@ fn plugin_section_and_consent_dialog() {
     harness.shot("list");
 
     // 开关所在行换组后焦点跟随，随后全程用键盘操作
-    harness.click(913.0, 178.0);
+    harness.click(1113.0, 178.0);
     committed(&harness, &writer, &plugins, "example-agent");
     assert_eq!(group("example-agent"), PluginGroup::Disabled);
     harness.render();
@@ -686,9 +686,9 @@ fn plugin_section_and_consent_dialog() {
         "https://other.example.com/api",
     ];
     assert_eq!(added(&harness.data().get_consent().access), new_items);
-    harness.resize(960.0, 900.0);
+    harness.resize(1160.0, 900.0);
     harness.shot("consent-changed");
-    harness.resize(960.0, 640.0);
+    harness.resize(1160.0, 640.0);
 
     // 保持停用不改已保存的声明，再次启用时仍标出
     harness.data().invoke_consent_declined();
@@ -711,9 +711,9 @@ fn plugin_section_and_consent_dialog() {
     harness.pump_until(|| harness.row("sample-user").is_some_and(|row| row.enabled));
     harness.data().invoke_expand_toggled("sample-user".into());
     harness.pump_until(|| !harness.data().get_stats_loading());
-    harness.resize(960.0, 900.0);
+    harness.resize(1160.0, 900.0);
     harness.shot("long-text");
-    harness.resize(720.0, 900.0);
+    harness.resize(920.0, 900.0);
     harness.shot("long-text-narrow");
 
     // 只改输入的显示名不算新增
@@ -761,7 +761,7 @@ fn plugin_section_and_consent_dialog() {
     );
     let (dead, _) = crossbeam_channel::unbounded();
     let plugins = module(&harness, &data_dir, &db_path, dead, BUILTINS);
-    harness.resize(960.0, 640.0);
+    harness.resize(1160.0, 640.0);
     plugins.borrow_mut().activate();
     harness.pump_until(|| harness.row("example-agent").is_some());
     harness

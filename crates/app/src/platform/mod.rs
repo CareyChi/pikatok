@@ -169,3 +169,8 @@ pub use folder_picker::pick_folder;
 mod notify;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use notify::send_notification;
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod window_frame;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub use window_frame::apply_window_frame;

@@ -15,9 +15,9 @@ use serde_json::Value;
 use crate::{
     CurrencyTotals, DateRange, LedgerFilter, LedgerStatusFilter, StoreError, UsageFile,
     local_date_range_bounds, open, open_read_only, query_daily_series, query_high_tier_stats,
-    query_ledger_page, query_overview, query_panel_summary, query_sessions_page,
-    query_stream_stats, query_unpriced_models, query_unpriced_summary, query_usage_totals,
-    rebuild_rollup, write_usage,
+    query_ledger_page, query_overview, query_overview_report, query_panel_summary,
+    query_sessions_page, query_stream_stats, query_unpriced_models, query_unpriced_summary,
+    query_usage_plugin_ids, query_usage_totals, rebuild_rollup, write_usage,
 };
 
 struct TestDir(PathBuf);
@@ -383,14 +383,25 @@ fn empty_database_and_inverted_range_return_zeroed_results() {
         end: date(2026, 12, 1),
     };
 
-    assert!(query_daily_series(&conn, range).unwrap().is_empty());
-    assert!(query_daily_series(&conn, inverted).unwrap().is_empty());
-    assert_eq!(query_usage_totals(&conn, range).unwrap().requests, 0);
-    assert_eq!(query_overview(&conn, range).unwrap().totals.requests, 0);
+    assert!(query_daily_series(&conn, range, None).unwrap().is_empty());
+    assert!(
+        query_daily_series(&conn, inverted, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(query_usage_totals(&conn, range, None).unwrap().requests, 0);
     assert_eq!(
-        query_high_tier_stats(&conn, range).unwrap().total.requests,
+        query_overview(&conn, range, None).unwrap().totals.requests,
         0
     );
+    assert_eq!(
+        query_high_tier_stats(&conn, range, None)
+            .unwrap()
+            .total
+            .requests,
+        0
+    );
+    assert!(query_usage_plugin_ids(&conn).unwrap().is_empty());
     assert_eq!(
         query_ledger_page(&conn, &LedgerFilter::default(), None, 10)
             .unwrap()
@@ -424,7 +435,7 @@ fn daily_series_overview_and_high_tier_stats() {
         start: date(2026, 12, 1),
         end: date(2026, 12, 7),
     };
-    let series = query_daily_series(&conn, range).unwrap();
+    let series = query_daily_series(&conn, range, None).unwrap();
     assert_eq!(series.len(), 4);
     assert_eq!(series[0].day, date(2026, 12, 1));
     assert_eq!(series[0].totals.requests, 1);
@@ -437,12 +448,12 @@ fn daily_series_overview_and_high_tier_stats() {
     assert_eq!(dec7.totals.cost.usd_nano, 6_000_000);
     assert_eq!(dec7.totals.cost.cny_nano, 7_000_000);
 
-    let totals = query_usage_totals(&conn, range).unwrap();
+    let totals = query_usage_totals(&conn, range, None).unwrap();
     assert_eq!(totals.requests, 7);
     assert_eq!(totals.cost.usd_nano, 7_000_000);
     assert_eq!(totals.cost.cny_nano, 14_000_000);
 
-    let overview = query_overview(&conn, range).unwrap();
+    let overview = query_overview(&conn, range, None).unwrap();
     assert_eq!(overview.totals, totals);
     assert_eq!(overview.unpriced_requests, 2); // r4 (Dec 5) + r8 (Dec 7)
     // High tier in Dec 1..=Dec 7: r2 (t1, USD 5M), r3 (t2, CNY 7M), r6 (t2, CNY 7M)
@@ -468,9 +479,140 @@ fn daily_series_overview_and_high_tier_stats() {
             .any(|p| p.project_id.is_none() && p.path.is_none() && p.totals.requests == 2)
     );
 
-    let ht = query_high_tier_stats(&conn, range).unwrap();
+    let ht = query_high_tier_stats(&conn, range, None).unwrap();
     assert_eq!(ht.total, overview.totals);
     assert_eq!(ht.high_tier, overview.high_tier);
+}
+
+#[test]
+fn plugin_filter_limits_every_aggregate_to_that_plugin() {
+    let tz = TimeZone::get("Asia/Shanghai").unwrap();
+    let (_dir, conn) = setup_populated_db(&tz);
+    let range = DateRange {
+        start: date(2026, 12, 5),
+        end: date(2026, 12, 7),
+    };
+    let previous = DateRange {
+        start: date(2026, 12, 2),
+        end: date(2026, 12, 4),
+    };
+    let beta = Some("plugin-beta");
+
+    let all = query_overview_report(&conn, range, previous, None).unwrap();
+    assert_eq!(all.summary.totals.requests, 5);
+    assert_eq!(all.unpriced.total, 2);
+    assert_eq!(all.previous.requests, 1);
+
+    // 范围内 plugin-beta 只有今天的一条未计价请求 r8。
+    let only_beta = query_overview_report(&conn, range, previous, beta).unwrap();
+    assert_eq!(only_beta.summary.totals.requests, 1);
+    assert_eq!(only_beta.summary.unpriced_requests, 1);
+    assert_eq!(only_beta.summary.by_plugin.len(), 1);
+    assert_eq!(only_beta.summary.by_model[0].model, "model-tier-unknown");
+    assert_eq!(only_beta.unpriced.total, 1);
+    assert_eq!(only_beta.unpriced.by_plugin["plugin-beta"], 1);
+    assert_eq!(only_beta.previous.requests, 0);
+
+    // 上一范围内只有 plugin-alpha 的 r5。
+    let only_alpha = query_overview_report(&conn, range, previous, Some("plugin-alpha")).unwrap();
+    assert_eq!(only_alpha.summary.totals.requests, 4);
+    assert_eq!(only_alpha.unpriced.total, 1);
+    assert_eq!(only_alpha.previous.requests, 1);
+    assert_eq!(only_alpha.previous.cost.usd_nano, 1_000_000);
+    assert_eq!(only_alpha.previous_unpriced, 0);
+
+    // 把比较范围换成含 r4 的单日，未计价数同样按插件过滤。
+    let dec5 = DateRange {
+        start: date(2026, 12, 5),
+        end: date(2026, 12, 5),
+    };
+    assert_eq!(
+        query_overview_report(&conn, range, dec5, Some("plugin-alpha"))
+            .unwrap()
+            .previous_unpriced,
+        1
+    );
+    assert_eq!(
+        query_overview_report(&conn, range, dec5, beta)
+            .unwrap()
+            .previous_unpriced,
+        0
+    );
+
+    assert_eq!(
+        query_usage_totals(&conn, range, beta).unwrap(),
+        only_beta.summary.totals
+    );
+    let tiers = query_high_tier_stats(&conn, range, Some("plugin-alpha")).unwrap();
+    assert_eq!(tiers.total, only_alpha.summary.totals);
+    assert_eq!(tiers.high_tier.requests, 2); // r2、r3
+    assert_eq!(
+        query_high_tier_stats(&conn, range, beta)
+            .unwrap()
+            .high_tier
+            .requests,
+        0
+    );
+    assert_eq!(
+        query_overview(&conn, range, Some("plugin-missing")).unwrap(),
+        Default::default()
+    );
+}
+
+#[test]
+fn daily_series_carries_metric_inputs_and_marks_unpriced_days() {
+    let tz = TimeZone::get("Asia/Shanghai").unwrap();
+    let (_dir, conn) = setup_populated_db(&tz);
+    let range = DateRange {
+        start: date(2026, 12, 1),
+        end: date(2026, 12, 7),
+    };
+
+    let all = query_daily_series(&conn, range, None).unwrap();
+    // 没有记录的日期不出现。
+    assert_eq!(
+        all.iter().map(|point| point.day).collect::<Vec<_>>(),
+        [1, 4, 5, 7].map(|day| date(2026, 12, day))
+    );
+    // 12-05 只有未计价请求：金额为 0 但全部未计价。
+    assert_eq!(all[2].totals.requests, 1);
+    assert_eq!(all[2].unpriced_requests, 1);
+    assert_eq!(all[2].totals.cost, CurrencyTotals::default());
+    // 12-07 部分未计价。
+    assert_eq!(all[3].totals.requests, 4);
+    assert_eq!(all[3].unpriced_requests, 1);
+    assert_eq!(all[0].unpriced_requests, 0);
+    // 命中率与输出占比的原料：r1、r2、r3、r8 的输入之和与每条固定的缓存、输出量。
+    assert_eq!(
+        all[3].totals.tokens,
+        TokenCounts {
+            input: 1400,
+            cache_read: 200,
+            cache_write_5m: 40,
+            cache_write_1h: 20,
+            output: 80,
+            reasoning: 12,
+        }
+    );
+
+    let beta = query_daily_series(&conn, range, Some("plugin-beta")).unwrap();
+    assert_eq!(beta.len(), 2);
+    assert_eq!(beta[0].day, date(2026, 12, 1));
+    assert_eq!(beta[0].totals.cost.cny_nano, 7_000_000);
+    assert_eq!(beta[0].unpriced_requests, 0);
+    assert_eq!(beta[1].totals.requests, 1);
+    assert_eq!(beta[1].unpriced_requests, 1);
+    assert_eq!(beta[1].totals.tokens.input, 800);
+}
+
+#[test]
+fn usage_plugin_ids_cover_all_time() {
+    let tz = TimeZone::get("Asia/Shanghai").unwrap();
+    let (_dir, conn) = setup_populated_db(&tz);
+    assert_eq!(
+        query_usage_plugin_ids(&conn).unwrap(),
+        ["plugin-alpha", "plugin-beta"]
+    );
 }
 
 #[test]
@@ -881,11 +1023,11 @@ fn invalid_stored_values_return_error() {
         end: date(2026, 12, 7),
     };
     assert!(matches!(
-        query_daily_series(&conn, range),
+        query_daily_series(&conn, range, None),
         Err(StoreError::InvalidStoredValue("currency"))
     ));
     assert!(matches!(
-        query_overview(&conn, range),
+        query_overview(&conn, range, None),
         Err(StoreError::InvalidStoredValue("currency"))
     ));
     assert!(matches!(
@@ -931,6 +1073,31 @@ fn query_plans_use_indexes_without_scanning_usage_events() {
         // Stream stats per file (covering index)
         "SELECT COUNT(*) FROM usage_events u WHERE u.file_id = 1",
     ];
+
+    // 按插件筛选仍按 `day` 主键范围读取汇总表。
+    let filtered = explain(
+        "SELECT currency, SUM(requests) FROM daily_rollup WHERE day >= '2026-12-01' AND day <= '2026-12-07' AND ('plugin-alpha' IS NULL OR plugin_id = 'plugin-alpha') GROUP BY currency",
+    );
+    assert!(
+        filtered
+            .iter()
+            .any(|line| line.starts_with("SEARCH daily_rollup") && line.contains("day>")),
+        "{filtered:?}"
+    );
+
+    // 插件列表逐个跳读索引，不扫描用量表。
+    let plugin_ids = explain(
+        "WITH RECURSIVE ids(plugin_id) AS (SELECT MIN(plugin_id) FROM usage_events UNION ALL SELECT (SELECT MIN(plugin_id) FROM usage_events WHERE plugin_id > ids.plugin_id) FROM ids WHERE ids.plugin_id IS NOT NULL) SELECT plugin_id FROM ids WHERE plugin_id IS NOT NULL ORDER BY plugin_id",
+    );
+    assert!(
+        plugin_ids
+            .iter()
+            .any(|line| line.starts_with("SEARCH usage_events") && line.contains("plugin_id>"))
+            && !plugin_ids
+                .iter()
+                .any(|line| line.starts_with("SCAN usage_events")),
+        "{plugin_ids:?}"
+    );
 
     let merged = explain(queries[5]);
     assert_eq!(

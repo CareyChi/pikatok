@@ -184,7 +184,7 @@ fn press(window: &MainWindow, key: Key) {
 fn scroll_to(window: &MainWindow, adapter: &MinimalSoftwareWindow, anchor: u8) {
     render(adapter);
     let row = if anchor == 0 { 0 } else { anchor + 3 };
-    let position = LogicalPosition::new(60.0, 80.0 + 8.0 + f32::from(row) * 32.0 + 14.0);
+    let position = LogicalPosition::new(260.0, 80.0 + 8.0 + f32::from(row) * 32.0 + 14.0);
     let button = PointerEventButton::Left;
     window
         .window()
@@ -265,7 +265,7 @@ fn requests(db_path: &Path) -> u64 {
         start: date(2000, 1, 1),
         end: date(2030, 1, 1),
     };
-    store::query_usage_totals(&store::open_read_only(db_path).unwrap(), range)
+    store::query_usage_totals(&store::open_read_only(db_path).unwrap(), range, None)
         .unwrap()
         .requests
 }
@@ -289,7 +289,7 @@ fn general_settings_sections() {
     .unwrap();
     let window = MainWindow::new().unwrap();
     window.show().unwrap();
-    adapter.set_size(LogicalSize::new(960.0, 640.0));
+    adapter.set_size(LogicalSize::new(1160.0, 640.0));
     window
         .window()
         .dispatch_event(WindowEvent::WindowActiveChanged(true));
@@ -414,6 +414,16 @@ fn general_settings_sections() {
     assert_eq!(settings.get().general.theme, SettingsTheme::Dark);
     assert_eq!(window.global::<Theme>().get_mode(), ThemeMode::Dark);
     assert!(!currency.get_save_failed() && !appearance.get_save_failed());
+
+    // 标题栏深浅色切换：切到与当前显示相反的颜色并写成固定颜色，设置页同步显示
+    window.invoke_theme_toggle_requested();
+    assert_eq!(settings.get().general.theme, SettingsTheme::Light);
+    assert_eq!(window.global::<Theme>().get_mode(), ThemeMode::Light);
+    assert_eq!(appearance.get_theme_index(), 1);
+    window.invoke_theme_toggle_requested();
+    assert_eq!(settings.get().general.theme, SettingsTheme::Dark);
+    assert_eq!(window.global::<Theme>().get_mode(), ThemeMode::Dark);
+    assert_eq!(appearance.get_theme_index(), 2);
 
     // 未回车直接离开设置时提交输入框内容
     currency.set_rate_text("7.10".into());
@@ -584,9 +594,9 @@ fn screenshots(
         }
         about.set_update_state(AboutUpdateState::Available);
         about.set_open_failed(true);
-        adapter.set_size(LogicalSize::new(760.0, 520.0));
+        adapter.set_size(LogicalSize::new(960.0, 520.0));
         shot("about-open-failed-min", 5);
-        adapter.set_size(LogicalSize::new(960.0, 640.0));
+        adapter.set_size(LogicalSize::new(1160.0, 640.0));
 
         storage.set_purge_date("2026-06-01".into());
         storage.invoke_purge_requested();
@@ -632,9 +642,9 @@ fn screenshots(
         shot("data-long", 4);
 
         // 最小窗口
-        adapter.set_size(LogicalSize::new(760.0, 520.0));
+        adapter.set_size(LogicalSize::new(960.0, 520.0));
         shot("data-long-min", 4);
-        adapter.set_size(LogicalSize::new(960.0, 640.0));
+        adapter.set_size(LogicalSize::new(1160.0, 640.0));
         storage.set_portable(false);
         currency.set_read_failed(false);
         currency.set_rate_invalid(false);

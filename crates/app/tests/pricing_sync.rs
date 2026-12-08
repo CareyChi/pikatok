@@ -326,6 +326,7 @@ fn override_prices_unpriced_model_and_skips_unchanged_combos() {
             start: date(2026, 6, 15),
             end: date(2026, 6, 15),
         },
+        None,
     )
     .unwrap();
     assert_eq!(totals.requests, 3);

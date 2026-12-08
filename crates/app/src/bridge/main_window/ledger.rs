@@ -85,8 +85,7 @@ pub struct Ledger {
     generation: u64,
     tz: TimeZone,
 
-    // 当前筛选与分组
-    filter_plugin: Option<String>,
+    // 当前筛选与分组（客户端由侧边栏选择）
     /// 所选模型的展示名称。
     filter_model: Option<String>,
     /// `filter_model` 对应的日志原名，随首屏查询一起得到。
@@ -96,7 +95,6 @@ pub struct Ledger {
     group_mode: UiGroupMode,
 
     // 下拉选项映射
-    plugin_option_ids: Vec<Option<String>>,
     model_option_values: Vec<Option<String>>,
     project_option_ids: Vec<Option<Option<i64>>>,
     project_names: BTreeMap<String, String>,
@@ -149,13 +147,11 @@ impl Ledger {
             active: false,
             generation: 0,
             tz: TimeZone::system(),
-            filter_plugin: None,
             filter_model: None,
             filter_model_names: None,
             filter_project: None,
             filter_status: StoreStatusFilter::All,
             group_mode: UiGroupMode::Requests,
-            plugin_option_ids: vec![None],
             model_option_values: vec![None],
             project_option_ids: vec![None],
             project_names: BTreeMap::new(),
@@ -207,13 +203,6 @@ impl Ledger {
         data.on_poll_results(move || {
             if let Some(ledger) = weak.upgrade() {
                 ledger.borrow_mut().drain_bg_results();
-            }
-        });
-
-        let weak = Rc::downgrade(ledger);
-        data.on_plugin_filter_changed(move |idx| {
-            if let Some(ledger) = weak.upgrade() {
-                ledger.borrow_mut().on_plugin_changed(idx);
             }
         });
 
@@ -306,7 +295,7 @@ impl Ledger {
         build_store_filter(
             self.context.range(),
             &self.tz,
-            self.filter_plugin.clone(),
+            self.context.plugin(),
             self.filter_model_names.clone(),
             self.filter_project,
             None,
@@ -570,29 +559,6 @@ impl Ledger {
             .collect();
         self.project_names = build_project_display_names(project_paths);
 
-        // 客户端选项
-        let mut plugin_ids: Vec<Option<String>> = vec![None];
-        let mut plugin_labels: Vec<SharedString> = vec![crate::tr!("全部客户端").into()];
-        for id in options.plugins {
-            let label = self.plugin_metas.get(&id).name;
-            plugin_ids.push(Some(id));
-            plugin_labels.push(label.into());
-        }
-        if let Some(selected) = &self.filter_plugin
-            && !plugin_ids
-                .iter()
-                .any(|item| item.as_deref() == Some(selected.as_str()))
-        {
-            let label = self.plugin_metas.get(selected).name;
-            plugin_ids.push(Some(selected.clone()));
-            plugin_labels.push(label.into());
-        }
-        let selected_plugin_idx = plugin_ids
-            .iter()
-            .position(|item| item == &self.filter_plugin)
-            .unwrap_or(0) as i32;
-        self.plugin_option_ids = plugin_ids;
-
         // 模型选项
         let mut model_values: Vec<Option<String>> = vec![None];
         let mut model_labels: Vec<SharedString> = vec![crate::tr!("全部模型").into()];
@@ -638,8 +604,6 @@ impl Ledger {
 
         if let Some(win) = self.context.window.upgrade() {
             let data = win.global::<LedgerData>();
-            data.set_plugin_options(ModelRc::new(VecModel::from(plugin_labels)));
-            data.set_selected_plugin_idx(selected_plugin_idx);
             data.set_model_options(ModelRc::new(VecModel::from(model_labels)));
             data.set_selected_model_idx(selected_model_idx);
             data.set_project_options(ModelRc::new(VecModel::from(project_labels)));
@@ -1100,20 +1064,6 @@ impl Ledger {
         });
     }
 
-    fn on_plugin_changed(&mut self, idx: i32) {
-        let next = self
-            .plugin_option_ids
-            .get(idx.max(0) as usize)
-            .cloned()
-            .flatten();
-        if next != self.filter_plugin {
-            self.filter_plugin = next;
-            if self.active {
-                self.reload();
-            }
-        }
-    }
-
     fn on_model_changed(&mut self, idx: i32) {
         let next = self
             .model_option_values
@@ -1204,6 +1154,12 @@ impl ViewModule for Ledger {
         }
     }
 
+    fn plugin_changed(&mut self, _plugin: Option<&str>) {
+        if self.active {
+            self.reload();
+        }
+    }
+
     fn data_changed(&mut self, signal: &ChangeSignal) {
         if self.active && self.signal_affects_range(signal) {
             self.reload();
@@ -1214,14 +1170,12 @@ impl ViewModule for Ledger {
         let Navigation::Ledger(filter) = target else {
             return;
         };
-        self.filter_plugin = None;
         self.filter_model = None;
         self.filter_project = None;
         self.filter_status = StoreStatusFilter::All;
         self.group_mode = UiGroupMode::Requests;
 
         match filter {
-            NavLedgerFilter::Plugin(id) => self.filter_plugin = Some(id.clone()),
             NavLedgerFilter::Model(model) => self.filter_model = Some(model.clone()),
             NavLedgerFilter::HighTier => self.filter_status = StoreStatusFilter::HighTier,
             NavLedgerFilter::Unpriced => self.filter_status = StoreStatusFilter::Unpriced,

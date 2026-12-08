@@ -24,7 +24,7 @@ use app::secrets::{Secret, SecretError, SecretStore};
 use app::settings::Settings;
 use app::usage::{PLUGIN_API_VERSION, UsageConfig, spawn_usage};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use jiff::{SignedDuration, Timestamp, Zoned, tz::TimeZone};
+use jiff::{SignedDuration, Timestamp, ToSpan, Zoned, tz::TimeZone};
 use model::{
     Account, Balance, Currency, QuotaErrorKind, QuotaReport, QuotaWindow, Unit, WriteRequest,
 };
@@ -479,7 +479,7 @@ fn quota_view_shows_states_and_follows_refresh() {
     fs::write(&plugins_dir, "").unwrap();
 
     let window_ = MainWindow::new().unwrap();
-    window_.window().set_size(LogicalSize::new(960.0, 640.0));
+    window_.window().set_size(LogicalSize::new(1160.0, 640.0));
     let bridge = Bridge::new((), dir.join("settings.toml"), None, signals).unwrap();
     let usage = spawn_usage(UsageConfig {
         db_path: db_path.clone(),
@@ -516,10 +516,10 @@ fn quota_view_shows_states_and_follows_refresh() {
     press_ctrl(&window_, "3");
     assert_eq!(window_.get_active_view(), MainView::Quota);
     assert_eq!(views.page(), Some(Page::Quota));
-    screen.shoot(&window_, "loading", 960, 640, 1.0);
+    screen.shoot(&window_, "loading", 1160, 640, 1.0);
     pump_until(&events, "读取失败", || data.get_failed());
     assert!(!data.get_loaded());
-    screen.shoot(&window_, "load-error", 960, 640, 1.0);
+    screen.shoot(&window_, "load-error", 1160, 640, 1.0);
 
     fs::remove_file(&plugins_dir).unwrap();
     fs::create_dir_all(plugins_dir.join("example-relay")).unwrap();
@@ -530,13 +530,13 @@ fn quota_view_shows_states_and_follows_refresh() {
     pump_until(&events, "空列表", || data.get_loaded());
     assert!(!data.get_failed());
     assert_eq!(data.get_accounts().row_count(), 0);
-    screen.shoot(&window_, "empty", 960, 640, 1.0);
+    screen.shoot(&window_, "empty", 1160, 640, 1.0);
 
     seed(&writer.sender);
     pump_until(&events, "种子数据", || {
         data.get_accounts().row_count() == 5 && row(4).balances.row_count() == 1
     });
-    screen.shoot(&window_, "normal", 960, 640, 1.0);
+    screen.shoot(&window_, "normal", 1160, 640, 1.0);
     // 画布宽度跟随窗口。
     pump(&events);
     let relay = row(0);
@@ -568,32 +568,35 @@ fn quota_view_shows_states_and_follows_refresh() {
     assert!(!data.get_can_refresh());
 
     // 整页内容。
-    screen.shoot(&window_, "all", 960, 1900, 1.0);
-    screen.shoot(&window_, "all-min", 760, 1900, 1.0);
-    screen.shoot(&window_, "normal-min", 760, 520, 1.0);
-    screen.shoot(&window_, "normal-150", 960, 640, 1.5);
-    screen.shoot(&window_, "all-150", 960, 1900, 1.5);
+    screen.shoot(&window_, "all", 1160, 1900, 1.0);
+    screen.shoot(&window_, "all-min", 960, 1900, 1.0);
+    screen.shoot(&window_, "normal-min", 960, 520, 1.0);
+    screen.shoot(&window_, "normal-150", 1160, 640, 1.5);
+    screen.shoot(&window_, "all-150", 1160, 1900, 1.5);
 
     // 悬停账户的获取时间。
-    screen.shoot(&window_, "pre-hover", 960, 640, 1.0);
-    for x in (760..852).step_by(4) {
+    screen.shoot(&window_, "pre-hover", 1160, 640, 1.0);
+    for x in (960..1052).step_by(4) {
         window_.window().dispatch_event(WindowEvent::PointerMoved {
             position: LogicalPosition::new(x as f32, 170.0),
         });
         pump(&events);
     }
-    screen.shoot(&window_, "hover", 960, 640, 1.0);
+    screen.shoot(&window_, "hover", 1160, 640, 1.0);
     window_.window().dispatch_event(WindowEvent::PointerExited);
 
     // 单日范围与没有任何历史点的范围。
     ruler.select_preset(QuickRange::Today);
     pump_until(&events, "单日", || data.get_axis_start() == "00:00");
-    screen.shoot(&window_, "today", 960, 640, 1.0);
-    ruler.select_indices(0, 0);
+    screen.shoot(&window_, "today", 1160, 640, 1.0);
+    // 跨到没有历史点的日期：范围只由按钮决定，随“今天”推进
+    let past = Zoned::now().date().checked_sub(30.days()).unwrap();
+    ruler.set_today(past);
     pump_until(&events, "无历史点", || {
         data.get_axis_start() == "00:00" && !row(0).windows.row_data(0).unwrap().has_points
     });
-    screen.shoot(&window_, "no-points", 960, 640, 1.0);
+    screen.shoot(&window_, "no-points", 1160, 640, 1.0);
+    ruler.set_today(Zoned::now().date());
     ruler.select_preset(QuickRange::Last7Days);
     pump_until(&events, "近 7 天", || {
         row(0).windows.row_data(0).unwrap().has_points
@@ -636,15 +639,15 @@ fn quota_view_shows_states_and_follows_refresh() {
     .unwrap();
     views.set_quota_control(service.control.clone());
     assert!(data.get_can_refresh());
-    screen.shoot(&window_, "ready", 960, 640, 1.0);
+    screen.shoot(&window_, "ready", 1160, 640, 1.0);
     pump(&events);
     assert!(!row(0).refreshing);
     // 键盘：第一个按钮是首个账户的“刷新”。
     press(&window_, Key::Tab);
-    screen.shoot(&window_, "focus-refresh", 960, 640, 1.0);
+    screen.shoot(&window_, "focus-refresh", 1160, 640, 1.0);
     press(&window_, Key::Return);
     pump_until(&events, "刷新中", || row(0).refreshing);
-    screen.shoot(&window_, "refreshing", 960, 640, 1.0);
+    screen.shoot(&window_, "refreshing", 1160, 640, 1.0);
     // 离开页面期间结束的查询不残留“刷新中”。
     press_ctrl(&window_, "1");
     assert_eq!(window_.get_active_view(), MainView::Overview);
@@ -663,7 +666,7 @@ fn quota_view_shows_states_and_follows_refresh() {
         !row(0).refreshing && row(0).windows.row_count() == 3
     });
     assert_eq!(row(0).fetched, "刚刚");
-    screen.shoot(&window_, "refreshed", 960, 1900, 1.0);
+    screen.shoot(&window_, "refreshed", 1160, 1900, 1.0);
 
     // “编辑”打开设置的账户分段，Esc 返回额度页。
     press_ctrl(&window_, "1");
@@ -671,14 +674,14 @@ fn quota_view_shows_states_and_follows_refresh() {
     pump_until(&events, "返回额度页", || {
         views.page() == Some(Page::Quota)
     });
-    screen.shoot(&window_, "again", 960, 640, 1.0);
+    screen.shoot(&window_, "again", 1160, 640, 1.0);
     press(&window_, Key::Tab);
     press(&window_, Key::Tab);
-    screen.shoot(&window_, "focus-edit", 960, 640, 1.0);
+    screen.shoot(&window_, "focus-edit", 1160, 640, 1.0);
     press(&window_, Key::Return);
     pump_until(&events, "打开设置", || window_.get_settings_open());
     assert_eq!(views.page(), Some(Page::Settings));
-    screen.shoot(&window_, "edit", 960, 640, 1.0);
+    screen.shoot(&window_, "edit", 1160, 640, 1.0);
     pump(&events);
     press(&window_, Key::Escape);
     pump(&events);

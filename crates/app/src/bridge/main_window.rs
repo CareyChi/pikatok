@@ -1,20 +1,22 @@
-//! 主窗口外壳与范围尺的桥接状态、日序列查询与窗口尺寸记忆（dev-ui.md U04、ui.md §4.1）。
+//! 主窗口外壳与范围带的桥接状态、日序列查询与窗口尺寸记忆（dev-ui.md U04、U19；ui.md §4.1）。
 
 pub mod accounts;
 pub mod alerts;
 pub mod general;
 pub mod ledger;
 pub mod overview;
+pub mod overview_quota;
 pub mod plugin_meta;
 pub mod plugins;
 pub mod pricing;
 pub mod profiles;
 pub mod quota;
+pub mod range_chart;
+pub mod sidebar;
 pub mod ui;
 pub mod views;
 
 use std::{
-    collections::BTreeMap,
     io,
     path::PathBuf,
     thread,
@@ -27,10 +29,12 @@ use store::{ChangeSignal, CurrencyTotals, DailySeriesPoint, DateRange, StoreErro
 
 use crate::settings::{Currency as SettingsCurrency, Money as MoneySettings, WindowSettings};
 
+use self::range_chart::{ChartData, ChartMetric};
+
 /// 主窗口默认逻辑尺寸与最小逻辑尺寸（ui.md §4）。
-pub const DEFAULT_WINDOW_WIDTH: u32 = 960;
+pub const DEFAULT_WINDOW_WIDTH: u32 = 1160;
 pub const DEFAULT_WINDOW_HEIGHT: u32 = 640;
-pub const MIN_WINDOW_WIDTH: u32 = 760;
+pub const MIN_WINDOW_WIDTH: u32 = 960;
 pub const MIN_WINDOW_HEIGHT: u32 = 520;
 
 /// 单次界面查询超过该阈值时转入后台线程回填（architecture.md §3）。
@@ -44,58 +48,7 @@ pub fn ruler_error_text() -> String {
 const NANO_SCALE: i128 = 1_000_000_000;
 const DEFAULT_USD_CNY_NANO: i128 = 7_200_000_000;
 
-/// 范围尺可视跨度：30 / 90 / 365 天（ui.md §4.1）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RulerSpan {
-    Days30,
-    Days90,
-    Days365,
-}
-
-impl RulerSpan {
-    pub const fn days(self) -> usize {
-        match self {
-            Self::Days30 => 30,
-            Self::Days90 => 90,
-            Self::Days365 => 365,
-        }
-    }
-
-    /// 滚轮向上：缩小跨度（放大细节）。
-    pub const fn zoom_in(self) -> Self {
-        match self {
-            Self::Days365 => Self::Days90,
-            Self::Days90 | Self::Days30 => Self::Days30,
-        }
-    }
-
-    /// 滚轮向下：扩大跨度（缩小细节）。
-    pub const fn zoom_out(self) -> Self {
-        match self {
-            Self::Days30 => Self::Days90,
-            Self::Days90 | Self::Days365 => Self::Days365,
-        }
-    }
-
-    /// 点击跨度标签时循环切换：30 → 90 → 365 → 30。
-    pub const fn cycle(self) -> Self {
-        match self {
-            Self::Days30 => Self::Days90,
-            Self::Days90 => Self::Days365,
-            Self::Days365 => Self::Days30,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Days30 => "30 天",
-            Self::Days90 => "90 天",
-            Self::Days365 => "365 天",
-        }
-    }
-}
-
-/// 范围尺快捷范围（ui.md §4.1）。
+/// 范围带时间范围按钮对应的快捷范围（ui.md §4.1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuickRange {
     Today,
@@ -114,13 +67,6 @@ impl QuickRange {
         };
         DateRange { start, end: today }
     }
-}
-
-/// 传给 Slint 范围尺的单柱绘制数据。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RulerBarData {
-    pub height_ratio: f32,
-    pub selected: bool,
 }
 
 /// 主窗口几何尺寸记忆（逻辑宽高 + 物理位置 + 最大化标记）。
@@ -180,14 +126,17 @@ type RangeListener = Box<dyn FnMut(DateRange) + 'static>;
 /// 范围尺与共享选中日期范围的状态模型，供概览、账本与后续额度视图订阅。
 pub struct RangeRulerState {
     today: Date,
-    span: RulerSpan,
     selected: DateRange,
-    active_preset: Option<QuickRange>,
+    active_preset: QuickRange,
     series: Vec<DailySeriesPoint>,
     loading: bool,
     error: Option<String>,
     display_currency: Currency,
     usd_cny_nano: i128,
+    /// 侧边栏所选软件；`None` 为“全部”（ui.md §4.1）。
+    plugin_id: Option<String>,
+    /// 范围带柱状图当前指标（ui.md §4.1）。
+    chart_metric: ChartMetric,
     listeners: Vec<RangeListener>,
 }
 
@@ -196,16 +145,31 @@ impl RangeRulerState {
         let default_preset = QuickRange::Last7Days;
         Self {
             today,
-            span: RulerSpan::Days90,
             selected: default_preset.resolve(today),
-            active_preset: Some(default_preset),
+            active_preset: default_preset,
             series: Vec::new(),
             loading: false,
             error: None,
             display_currency: to_model_currency(money.display),
             usd_cny_nano: parse_rate_nano(&money.usd_cny).unwrap_or(DEFAULT_USD_CNY_NANO),
+            plugin_id: None,
+            chart_metric: ChartMetric::Cost,
             listeners: Vec::new(),
         }
+    }
+
+    /// 侧边栏当前选中的软件；`None` 为“全部”。
+    pub fn plugin_id(&self) -> Option<&str> {
+        self.plugin_id.as_deref()
+    }
+
+    /// 切换所选软件；返回 `true` 表示发生变化，需要重查日序列。
+    pub fn set_plugin_id(&mut self, plugin_id: Option<String>) -> bool {
+        if self.plugin_id == plugin_id {
+            return false;
+        }
+        self.plugin_id = plugin_id;
+        true
     }
 
     /// 更新展示币种与固定汇率设置。
@@ -214,18 +178,16 @@ impl RangeRulerState {
         self.usd_cny_nano = parse_rate_nano(&money.usd_cny).unwrap_or(DEFAULT_USD_CNY_NANO);
     }
 
-    /// 跨日后更新“今天”；若原选中范围对应快捷范围，则同步推进。
+    /// 跨日后更新“今天”；选中范围随当前快捷范围同步推进。
     pub fn set_today(&mut self, today: Date) -> bool {
         if self.today == today {
             return false;
         }
         self.today = today;
-        if let Some(preset) = self.active_preset {
-            let next = preset.resolve(today);
-            if next != self.selected {
-                self.selected = next;
-                self.notify_listeners();
-            }
+        let next = self.active_preset.resolve(today);
+        if next != self.selected {
+            self.selected = next;
+            self.notify_listeners();
         }
         true
     }
@@ -240,19 +202,9 @@ impl RangeRulerState {
         self.listeners.push(Box::new(listener));
     }
 
-    pub fn span(&self) -> RulerSpan {
-        self.span
-    }
-
-    pub fn active_preset(&self) -> Option<QuickRange> {
+    /// 当前生效的时间范围按钮（ui.md §4.1）。
+    pub fn active_preset(&self) -> QuickRange {
         self.active_preset
-    }
-
-    pub fn window_range(&self) -> DateRange {
-        DateRange {
-            start: subtract_days(self.today, (self.span.days() - 1) as i64),
-            end: self.today,
-        }
     }
 
     pub fn set_loading(&mut self, loading: bool) {
@@ -278,84 +230,24 @@ impl RangeRulerState {
         self.error = Some(message.into());
     }
 
-    /// 选中快捷范围；返回 `true` 表示可视跨度扩大，需要重查日序列。
+    /// 选中时间范围按钮；返回 `true` 表示范围变化，需要重查日序列。
     pub fn select_preset(&mut self, preset: QuickRange) -> bool {
+        self.active_preset = preset;
         let next = preset.resolve(self.today);
-        let mut span_changed = false;
-        if next.start < self.window_range().start {
-            self.span = RulerSpan::Days90;
-            span_changed = true;
-        }
-        self.active_preset = Some(preset);
-        if self.selected != next {
-            self.selected = next;
-            self.notify_listeners();
-        }
-        span_changed
-    }
-
-    /// 按范围尺柱索引（`0..span.days()`）更新选中范围；支持单击与正反向拖选。
-    pub fn select_indices(&mut self, start_idx: usize, end_idx: usize) {
-        let max_idx = self.span.days().saturating_sub(1);
-        let lo = start_idx.min(end_idx).min(max_idx);
-        let hi = start_idx.max(end_idx).min(max_idx);
-        let window_start = self.window_range().start;
-        let next = DateRange {
-            start: add_days(window_start, lo as i64),
-            end: add_days(window_start, hi as i64),
-        };
-        self.active_preset = match_preset(next, self.today);
-        if self.selected != next {
-            self.selected = next;
-            self.notify_listeners();
-        }
-    }
-
-    /// 滚轮缩放范围尺（`delta < 0` 放大细节至 30 天，`delta > 0` 缩小至 365 天）。
-    /// 返回 `true` 表示跨度实际发生变化，需要重新查询日序列。
-    pub fn zoom(&mut self, delta: i32) -> bool {
-        let next_span = if delta < 0 {
-            self.span.zoom_in()
-        } else if delta > 0 {
-            self.span.zoom_out()
-        } else {
-            self.span
-        };
-        self.set_span(next_span)
-    }
-
-    /// 循环切换范围尺跨度（30 → 90 → 365 → 30）。
-    pub fn cycle_span(&mut self) -> bool {
-        self.set_span(self.span.cycle())
-    }
-
-    fn set_span(&mut self, next_span: RulerSpan) -> bool {
-        if next_span == self.span {
+        if self.selected == next {
             return false;
         }
-        self.span = next_span;
-        let win = self.window_range();
-        let clamped_start = self.selected.start.clamp(win.start, win.end);
-        let clamped_end = self.selected.end.clamp(clamped_start, win.end);
-        let clamped = DateRange {
-            start: clamped_start,
-            end: clamped_end,
-        };
-        if clamped != self.selected {
-            self.selected = clamped;
-            self.active_preset = match_preset(clamped, self.today);
-            self.notify_listeners();
-        }
+        self.selected = next;
+        self.notify_listeners();
         true
     }
 
-    /// 判断写线程的变更信号是否影响当前范围尺可视窗口。
+    /// 判断写线程的变更信号是否影响所选范围。
     pub fn should_refresh(&self, signal: &ChangeSignal) -> bool {
-        let win = self.window_range();
         match signal {
-            ChangeSignal::Usage { days, .. } | ChangeSignal::Purged { days } => {
-                days.iter().any(|&day| day >= win.start && day <= win.end)
-            }
+            ChangeSignal::Usage { days, .. } | ChangeSignal::Purged { days } => days
+                .iter()
+                .any(|&day| day >= self.selected.start && day <= self.selected.end),
             ChangeSignal::PricerApplied | ChangeSignal::Repriced | ChangeSignal::RollupRebuilt => {
                 true
             }
@@ -363,78 +255,25 @@ impl RangeRulerState {
         }
     }
 
-    /// 计算范围尺每根日柱的高度比例（0..=1）与选中态；金额计算全部使用整数。
-    pub fn bars(&self) -> Vec<RulerBarData> {
-        let win = self.window_range();
-        let count = self.span.days();
-        let mut by_day: BTreeMap<Date, i128> = BTreeMap::new();
-        for point in &self.series {
-            if point.day < win.start || point.day > win.end {
-                continue;
-            }
-            let cost_nano =
-                converted_nano(point.totals.cost, self.display_currency, self.usd_cny_nano);
-            *by_day.entry(point.day).or_insert(0) += cost_nano.max(0);
-        }
-
-        let max_nano = by_day.values().copied().max().unwrap_or(0);
-        let mut bars = Vec::with_capacity(count);
-        for offset in 0..count {
-            let day = add_days(win.start, offset as i64);
-            let nano = by_day.get(&day).copied().unwrap_or(0);
-            let height_ratio = if max_nano > 0 && nano > 0 {
-                (nano as f64 / max_nano as f64) as f32
-            } else {
-                0.0
-            };
-            let selected = day >= self.selected.start && day <= self.selected.end;
-            bars.push(RulerBarData {
-                height_ratio,
-                selected,
-            });
-        }
-        bars
+    /// 柱状图当前指标（ui.md §4.1）。
+    pub fn chart_metric(&self) -> ChartMetric {
+        self.chart_metric
     }
 
-    /// 返回当前选中范围在可视柱数组中的起止索引（闭区间）。
-    pub fn selection_indices(&self) -> Option<(usize, usize)> {
-        let win = self.window_range();
-        if self.selected.end < win.start || self.selected.start > win.end {
-            return None;
-        }
-        let clamped_start = self.selected.start.max(win.start);
-        let clamped_end = self.selected.end.min(win.end);
-        let start_idx = days_between(win.start, clamped_start) as usize;
-        let end_idx = days_between(win.start, clamped_end) as usize;
-        Some((start_idx, end_idx))
+    /// 切换柱状图指标。
+    pub fn set_chart_metric(&mut self, metric: ChartMetric) {
+        self.chart_metric = metric;
     }
 
-    /// 格式化所选范围的日期、合计等价费用与 token 总量（ui.md §4.1、§5）。
-    pub fn summary_text(&self) -> String {
-        let date_label = format_date_range(self.selected, self.today.year());
-        let mut requests = 0_u64;
-        let mut tokens = 0_u64;
-        let mut usd_nano = 0_i128;
-        let mut cny_nano = 0_i128;
-
-        for point in &self.series {
-            if point.day < self.selected.start || point.day > self.selected.end {
-                continue;
-            }
-            requests = requests.saturating_add(point.totals.requests);
-            tokens = tokens.saturating_add(sum_tokens(&point.totals.tokens));
-            usd_nano = usd_nano.saturating_add(i128::from(point.totals.cost.usd_nano));
-            cny_nano = cny_nano.saturating_add(i128::from(point.totals.cost.cny_nano));
-        }
-
-        if requests == 0 && tokens == 0 && usd_nano == 0 && cny_nano == 0 {
-            return format!("{date_label} · —");
-        }
-
-        let cost_label =
-            format_currency_totals(usd_nano, cny_nano, self.display_currency, self.usd_cny_nano);
-        let tokens_label = format_tokens_short(tokens);
-        format!("{date_label} · {cost_label} · {tokens_label}")
+    /// 所选范围内每天一根柱的数据与纵坐标三档，最近的日期在最左（ui.md §4.1）。
+    pub fn chart(&self) -> ChartData {
+        range_chart::build_chart(
+            &self.series,
+            self.selected,
+            self.chart_metric,
+            self.display_currency,
+            self.usd_cny_nano,
+        )
     }
 
     fn notify_listeners(&mut self) {
@@ -450,6 +289,16 @@ pub struct DailySeriesLoader {
     db_path: Option<PathBuf>,
     next_request_id: u64,
     prefer_background: bool,
+    /// 尚未结束的查询线程；释放前等它们结束，避免数据库连接在调度器消失后仍被占用。
+    bg_threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl Drop for DailySeriesLoader {
+    fn drop(&mut self) {
+        for handle in self.bg_threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl DailySeriesLoader {
@@ -458,6 +307,7 @@ impl DailySeriesLoader {
             db_path,
             next_request_id: 0,
             prefer_background: false,
+            bg_threads: Vec::new(),
         }
     }
 
@@ -492,6 +342,7 @@ impl DailySeriesLoader {
     pub fn spawn_background(
         &mut self,
         range: DateRange,
+        plugin_id: Option<String>,
         on_done: impl FnOnce(u64, Result<Vec<DailySeriesPoint>, StoreError>) + Send + 'static,
     ) -> io::Result<u64> {
         let db_path = self
@@ -499,13 +350,15 @@ impl DailySeriesLoader {
             .clone()
             .ok_or_else(|| io::Error::other("缺少数据库路径，无法执行后台查询"))?;
         let request_id = self.bump_request_id();
-        thread::Builder::new()
+        self.bg_threads.retain(|handle| !handle.is_finished());
+        let handle = thread::Builder::new()
             .name("pikatok-ruler-query".into())
             .spawn(move || {
                 let result = store::open_read_only(&db_path)
-                    .and_then(|conn| store::query_daily_series(&conn, range));
+                    .and_then(|conn| store::query_daily_series(&conn, range, plugin_id.as_deref()));
                 on_done(request_id, result);
             })?;
+        self.bg_threads.push(handle);
         Ok(request_id)
     }
 }
@@ -521,26 +374,11 @@ fn subtract_days(date: Date, days: i64) -> Date {
     date.checked_sub(days.days()).unwrap_or(date)
 }
 
-fn add_days(date: Date, days: i64) -> Date {
-    date.checked_add(days.days()).unwrap_or(date)
-}
-
 fn days_between(start: Date, end: Date) -> i64 {
     start
         .until(end)
         .map(|span| span.get_days() as i64)
         .unwrap_or(0)
-}
-
-fn match_preset(range: DateRange, today: Date) -> Option<QuickRange> {
-    [
-        QuickRange::Today,
-        QuickRange::Last7Days,
-        QuickRange::Last30Days,
-        QuickRange::ThisMonth,
-    ]
-    .into_iter()
-    .find(|preset| preset.resolve(today) == range)
 }
 
 /// token 总量。`reasoning` 已含在 `output` 中，不重复计入（pricing.md §2）。
@@ -628,6 +466,26 @@ pub fn format_currency_totals(
     display: Currency,
     usd_cny_nano: i128,
 ) -> String {
+    format_totals(usd_nano, cny_nano, display, usd_cny_nano, true)
+}
+
+/// 同 [`format_currency_totals`]，但多币种换算后不标 `≈`（ui.md §4.1 侧边栏金额）。
+pub fn format_currency_totals_plain(
+    usd_nano: i128,
+    cny_nano: i128,
+    display: Currency,
+    usd_cny_nano: i128,
+) -> String {
+    format_totals(usd_nano, cny_nano, display, usd_cny_nano, false)
+}
+
+fn format_totals(
+    usd_nano: i128,
+    cny_nano: i128,
+    display: Currency,
+    usd_cny_nano: i128,
+    approx: bool,
+) -> String {
     match (usd_nano != 0, cny_nano != 0) {
         (true, false) => format_nano_money(usd_nano, Currency::Usd, false),
         (false, true) => format_nano_money(cny_nano, Currency::Cny, false),
@@ -638,7 +496,7 @@ pub fn format_currency_totals(
                 cny_nano: cny_nano.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
             };
             let combined = converted_nano(totals, display, usd_cny_nano);
-            format_nano_money(combined, display, true)
+            format_nano_money(combined, display, approx)
         }
     }
 }
@@ -719,39 +577,11 @@ fn format_single_date(date: Date, with_year: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::BTreeSet,
-        sync::{Arc, Mutex},
-    };
+    use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
     use jiff::civil::date;
-    use store::UsageTotals;
 
     use super::*;
-
-    fn sample_point(
-        day: Date,
-        requests: u64,
-        input: u64,
-        usd_nano: i64,
-        cny_nano: i64,
-    ) -> DailySeriesPoint {
-        DailySeriesPoint {
-            day,
-            totals: UsageTotals {
-                requests,
-                tokens: TokenCounts {
-                    input,
-                    cache_read: 0,
-                    cache_write_5m: 0,
-                    cache_write_1h: 0,
-                    output: 0,
-                    reasoning: 0,
-                },
-                cost: CurrencyTotals { usd_nano, cny_nano },
-            },
-        }
-    }
 
     #[test]
     fn quick_presets_resolve_expected_ranges() {
@@ -787,76 +617,70 @@ mod tests {
     }
 
     #[test]
-    fn ruler_selection_drag_click_and_listener_notification() {
+    fn presets_notify_listeners_and_follow_the_day_rollover() {
         let today = date(2026, 12, 7);
         let mut state = RangeRulerState::new(today, &MoneySettings::default());
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let observed_clone = Arc::clone(&observed);
-        state.on_range_changed(move |range| {
-            observed_clone.lock().unwrap().push(range);
-        });
+        assert_eq!(state.active_preset(), QuickRange::Last7Days);
+        assert_eq!(state.selected_range(), QuickRange::Last7Days.resolve(today));
 
-        // 90 天窗口，索引 89 为今天，索引 83 为 12 月 1 日
-        assert_eq!(state.selection_indices(), Some((83, 89)));
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&observed);
+        state.on_range_changed(move |range| sink.borrow_mut().push(range));
 
-        // 单击今天
-        state.select_indices(89, 89);
-        assert_eq!(state.active_preset(), Some(QuickRange::Today));
+        assert!(state.select_preset(QuickRange::Today));
+        assert_eq!(state.active_preset(), QuickRange::Today);
         assert_eq!(
             state.selected_range(),
             DateRange {
                 start: today,
-                end: today,
+                end: today
             }
         );
+        // 同一个按钮再点一次不重复通知
+        assert!(!state.select_preset(QuickRange::Today));
 
-        // 反向拖选（85 -> 80）自动规范化
-        state.select_indices(85, 80);
-        assert_eq!(state.active_preset(), None);
-        assert_eq!(state.selection_indices(), Some((80, 85)));
-        assert_eq!(observed.lock().unwrap().len(), 2);
+        // 跨日：选中范围随当前按钮推进
+        let tomorrow = date(2026, 12, 8);
+        assert!(state.set_today(tomorrow));
+        assert_eq!(
+            state.selected_range(),
+            DateRange {
+                start: tomorrow,
+                end: tomorrow
+            }
+        );
+        assert!(!state.set_today(tomorrow));
+
+        assert_eq!(
+            *observed.borrow(),
+            vec![
+                DateRange {
+                    start: today,
+                    end: today
+                },
+                DateRange {
+                    start: tomorrow,
+                    end: tomorrow
+                },
+            ]
+        );
     }
 
     #[test]
-    fn ruler_zoom_transitions_between_30_90_365_and_clamps_selection() {
+    fn change_signal_only_refreshes_the_selected_range() {
         let today = date(2026, 12, 7);
         let mut state = RangeRulerState::new(today, &MoneySettings::default());
-        assert_eq!(state.span(), RulerSpan::Days90);
+        state.select_preset(QuickRange::Today);
 
-        // 选中 90 天窗口最早的 5 天
-        state.select_indices(0, 4);
-        assert!(state.zoom(-1));
-        assert_eq!(state.span(), RulerSpan::Days30);
-        // 缩小至 30 天后，选中范围约束至新窗口内
-        let win = state.window_range();
-        assert!(state.selected_range().start >= win.start);
-        assert!(state.selected_range().end <= win.end);
-
-        // 已在 30 天继续放大不再变化
-        assert!(!state.zoom(-1));
-        assert!(state.zoom(1));
-        assert_eq!(state.span(), RulerSpan::Days90);
-        assert!(state.zoom(1));
-        assert_eq!(state.span(), RulerSpan::Days365);
-        assert!(!state.zoom(1));
-    }
-
-    #[test]
-    fn change_signal_only_refreshes_overlapping_days() {
-        let today = date(2026, 12, 7);
-        let state = RangeRulerState::new(today, &MoneySettings::default());
-        let win = state.window_range();
-
-        let in_window = BTreeSet::from([win.start]);
         assert!(state.should_refresh(&ChangeSignal::Usage {
             plugin_id: "p".into(),
-            days: in_window,
+            days: BTreeSet::from([today]),
         }));
 
-        let before_window = BTreeSet::from([subtract_days(win.start, 1)]);
+        let yesterday = subtract_days(today, 1);
         assert!(!state.should_refresh(&ChangeSignal::Usage {
             plugin_id: "p".into(),
-            days: before_window,
+            days: BTreeSet::from([yesterday]),
         }));
 
         assert!(state.should_refresh(&ChangeSignal::Repriced));
@@ -893,34 +717,35 @@ mod tests {
     }
 
     #[test]
-    fn summary_and_bars_reflect_series_and_empty_state() {
-        let today = date(2026, 12, 7);
-        let mut state = RangeRulerState::new(today, &MoneySettings::default());
-        assert_eq!(state.summary_text(), "12月1日 – 12月7日 · —");
-        assert_eq!(state.bars().len(), 90);
-        assert!(state.bars().iter().all(|b| b.height_ratio == 0.0));
-
-        state.apply_series(vec![
-            sample_point(date(2026, 12, 1), 10, 400_000, 24_100_000_000, 0),
-            sample_point(date(2026, 12, 7), 20, 800_000, 60_000_000_000, 0),
-        ]);
-        assert_eq!(state.summary_text(), "12月1日 – 12月7日 · $84.10 · 1.2M");
-        let bars = state.bars();
-        assert!((bars[89].height_ratio - 1.0).abs() < 1e-5);
-        assert!(bars[89].selected);
-        assert!(bars[83].height_ratio > 0.3 && bars[83].height_ratio < 0.5);
-        assert!(!bars[82].selected);
+    fn sidebar_amounts_omit_the_approx_marker() {
+        assert_eq!(
+            format_currency_totals_plain(
+                10_000_000_000,
+                7_200_000_000,
+                Currency::Usd,
+                7_200_000_000
+            ),
+            "$11.00"
+        );
+        assert_eq!(
+            format_currency_totals_plain(0, 86_200_000_000, Currency::Cny, 7_200_000_000),
+            "¥86.20"
+        );
+        assert_eq!(
+            format_currency_totals_plain(0, 0, Currency::Usd, 7_200_000_000),
+            "$0.00"
+        );
     }
 
     #[test]
-    fn summary_tokens_count_reasoning_once() {
+    fn plugin_selection_reports_only_real_changes() {
         let mut state = RangeRulerState::new(date(2026, 12, 7), &MoneySettings::default());
-        // output 已含 reasoning（pricing.md §2）：合计为 1000 + 400，不再加 300
-        let mut point = sample_point(date(2026, 12, 7), 1, 1_000, 0, 0);
-        point.totals.tokens.output = 400;
-        point.totals.tokens.reasoning = 300;
-        state.apply_series(vec![point]);
-        assert!(state.summary_text().ends_with("· 1.4K"));
+        assert_eq!(state.plugin_id(), None);
+        assert!(state.set_plugin_id(Some("example".into())));
+        assert_eq!(state.plugin_id(), Some("example"));
+        assert!(!state.set_plugin_id(Some("example".into())));
+        assert!(state.set_plugin_id(None));
+        assert_eq!(state.plugin_id(), None);
     }
 
     #[test]

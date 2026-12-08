@@ -22,11 +22,9 @@ use app::bridge::{
         accounts::AccountsTarget,
         plugins::PluginsChanged,
         quota::QuotaViewFeed,
+        range_chart::{apply_chart_metric, sync_chart},
         ruler_error_text,
-        ui::{
-            MainWindow, PanelWindow, RangePreset, ResizeEdge, RulerBar, StartupData, Theme,
-            ThemeMode,
-        },
+        ui::{MainWindow, PanelWindow, RangePreset, ResizeEdge, StartupData, Theme, ThemeMode},
         views::{LedgerFilter, MainViews, Navigation, SharedSettings, ViewEnv},
     },
     panel::{PanelController, PanelFrame, PanelSignal, database_query},
@@ -35,7 +33,8 @@ use app::bridge::{
 use app::data_dir::{Platform, resolve_data_dir};
 use app::logging::Logger;
 use app::platform::{
-    PANEL_LOGICAL_WIDTH, PhysicalRect, PhysicalSize, reduce_motion_enabled, resolve_panel_position,
+    PANEL_LOGICAL_WIDTH, PhysicalRect, PhysicalSize, apply_window_frame, reduce_motion_enabled,
+    resolve_panel_position,
 };
 use app::pricing_service::{
     PricingService, PricingServiceConfig, spawn_pricing_service, split_pricing_signals,
@@ -256,6 +255,58 @@ fn apply_winit_theme(
     }
 }
 
+/// 把圆角与边框交给系统合成器；返回 `false`（系统不支持或调用失败）时由界面自画边框（ui.md §4）。
+async fn compositor_frame(window: &slint::Window, border: impl FnOnce() -> slint::Color) -> bool {
+    let result = match window.winit_window().await {
+        Ok(_) => apply_window_frame(window, border()),
+        Err(error) => Err(std::io::Error::other(error.to_string())),
+    };
+    result.unwrap_or_else(|error| {
+        eprintln!("设置窗口圆角与边框失败：{error}");
+        false
+    })
+}
+
+// 两个 `apply_*_frame` 只在 `show` 之后或原生窗口已存在时调用：等待期间持有组件，
+// 对从未显示的窗口会一直等下去，使它与其回调持有的资源无法释放。
+fn apply_panel_frame(panel: &PanelWindow) {
+    let panel = panel.clone_strong();
+    let spawned = slint::spawn_local(async move {
+        let handled = compositor_frame(panel.window(), || {
+            panel.global::<Theme>().get_window_border()
+        })
+        .await;
+        panel.set_compositor_frame(handled);
+    });
+    if let Err(error) = spawned {
+        eprintln!("设置面板圆角与边框失败：{error}");
+    }
+}
+
+fn apply_main_frame(main_window: &MainWindow) {
+    let main_window = main_window.clone_strong();
+    let spawned = slint::spawn_local(async move {
+        let handled = compositor_frame(main_window.window(), || {
+            main_window.global::<Theme>().get_window_border()
+        })
+        .await;
+        main_window.set_compositor_frame(handled);
+    });
+    if let Err(error) = spawned {
+        eprintln!("设置主窗口圆角与边框失败：{error}");
+    }
+}
+
+/// 深浅色变化后更新边框颜色；尚未创建原生窗口的窗口在首次显示时应用。
+fn refresh_window_frames(panel: &PanelWindow, main_window: &MainWindow) {
+    if panel.window().has_winit_window() {
+        apply_panel_frame(panel);
+    }
+    if main_window.window().has_winit_window() {
+        apply_main_frame(main_window);
+    }
+}
+
 fn to_theme_mode(theme: SettingsTheme) -> ThemeMode {
     match theme {
         SettingsTheme::System => ThemeMode::Auto,
@@ -382,6 +433,7 @@ fn show_panel(panel: &PanelWindow, main_window: &MainWindow, anchor: Option<Phys
         eprintln!("显示面板失败：{error}");
     }
     configure_native_window(panel, Some(main_window));
+    apply_panel_frame(panel);
     panel.set_panel_visible(true);
     panel.window().with_winit_window(|w| w.focus_window());
 }
@@ -463,56 +515,38 @@ impl<C> MainWindowController<C> {
     }
 
     fn sync_ruler_to_ui(&self, main_window: &MainWindow) {
-        let bars: Vec<RulerBar> = self
-            .ruler
-            .bars()
-            .into_iter()
-            .map(|bar| RulerBar {
-                height_ratio: bar.height_ratio,
-                selected: bar.selected,
-            })
-            .collect();
-        main_window.set_ruler_bars(ModelRc::new(VecModel::from(bars)));
-
-        match self.ruler.selection_indices() {
-            Some((start, end)) => {
-                main_window.set_selection_start_idx(start as i32);
-                main_window.set_selection_end_idx(end as i32);
-            }
-            None => {
-                main_window.set_selection_start_idx(-1);
-                main_window.set_selection_end_idx(-1);
-            }
-        }
+        sync_chart(main_window, &self.ruler);
 
         main_window.set_active_preset(match self.ruler.active_preset() {
-            None => RangePreset::None,
-            Some(QuickRange::Today) => RangePreset::Today,
-            Some(QuickRange::Last7Days) => RangePreset::Last7d,
-            Some(QuickRange::Last30Days) => RangePreset::Last30d,
-            Some(QuickRange::ThisMonth) => RangePreset::ThisMonth,
+            QuickRange::Today => RangePreset::Today,
+            QuickRange::Last7Days => RangePreset::Last7d,
+            QuickRange::Last30Days => RangePreset::Last30d,
+            QuickRange::ThisMonth => RangePreset::ThisMonth,
         });
-        main_window.set_range_summary(self.ruler.summary_text().into());
         main_window.set_ruler_loading(self.ruler.is_loading());
         main_window.set_ruler_error(self.ruler.error().unwrap_or("").into());
     }
 
     fn reload_series<F>(&mut self, main_window: &MainWindow, query_fn: F)
     where
-        F: FnOnce(&C, store::DateRange) -> Result<Vec<DailySeriesPoint>, StoreError>,
+        F: FnOnce(&C, store::DateRange, Option<&str>) -> Result<Vec<DailySeriesPoint>, StoreError>,
     {
         let today = jiff::Zoned::now().date();
         let _ = self.ruler.set_today(today);
-        let range = self.ruler.window_range();
+        let range = self.ruler.selected_range();
+        let plugin = self.ruler.plugin_id().map(str::to_owned);
 
         if self.loader.should_use_background() {
             self.ruler.set_loading(true);
             self.sync_ruler_to_ui(main_window);
             let tx = self.async_tx.clone();
-            if let Err(error) = self.loader.spawn_background(range, move |req_id, result| {
-                let _ = tx.send((req_id, result));
-                wake_ui();
-            }) {
+            if let Err(error) =
+                self.loader
+                    .spawn_background(range, plugin, move |req_id, result| {
+                        let _ = tx.send((req_id, result));
+                        wake_ui();
+                    })
+            {
                 eprintln!("启动范围尺后台查询失败：{error}");
                 self.ruler.apply_error(ruler_error_text());
                 self.sync_ruler_to_ui(main_window);
@@ -522,7 +556,10 @@ impl<C> MainWindowController<C> {
 
         let _ = self.loader.bump_request_id();
         let read_conn = &self.read_conn;
-        match self.loader.query_sync(|| query_fn(read_conn, range)) {
+        match self
+            .loader
+            .query_sync(|| query_fn(read_conn, range, plugin.as_deref()))
+        {
             Ok((series, _elapsed)) => self.ruler.apply_series(series),
             Err(error) => {
                 eprintln!("查询范围尺日序列失败：{error}");
@@ -554,7 +591,7 @@ impl<C> MainWindowController<C> {
 
     fn handle_signal<F>(&mut self, signal: RulerSignal, main_window: &MainWindow, query_fn: F)
     where
-        F: FnOnce(&C, store::DateRange) -> Result<Vec<DailySeriesPoint>, StoreError>,
+        F: FnOnce(&C, store::DateRange, Option<&str>) -> Result<Vec<DailySeriesPoint>, StoreError>,
     {
         let change = match signal {
             RulerSignal::Days(days) => ChangeSignal::Usage {
@@ -606,7 +643,7 @@ impl<C> MainWindowController<C> {
 
     fn show<F>(&mut self, main_window: &MainWindow, panel: &PanelWindow, query_fn: F)
     where
-        F: FnOnce(&C, store::DateRange) -> Result<Vec<DailySeriesPoint>, StoreError>,
+        F: FnOnce(&C, store::DateRange, Option<&str>) -> Result<Vec<DailySeriesPoint>, StoreError>,
     {
         self.apply_initial_geometry(main_window);
 
@@ -636,6 +673,7 @@ impl<C> MainWindowController<C> {
         if let Some(t) = theme {
             apply_winit_theme(panel, Some(main_window), t);
         }
+        apply_main_frame(main_window);
         main_window.set_is_maximized(self.geometry.maximized);
         self.visible = true;
         self.reload_series(main_window, query_fn);
@@ -870,6 +908,22 @@ fn run_ui<C>(
         .borrow_mut()
         .connect_feed(&quota_view_feed, bridge);
     views.set_quota_control(quota.control.clone());
+    // 侧边栏所选软件变化后，范围尺按该软件重查日序列（ui.md §4.1）
+    {
+        let main_weak = main_window.as_weak();
+        let ctrl = Rc::clone(&main_ctrl);
+        views.on_plugin_changed(move |plugin| {
+            let Some(main) = main_weak.upgrade() else {
+                return;
+            };
+            let mut c = ctrl.borrow_mut();
+            if c.ruler.set_plugin_id(plugin.map(str::to_owned)) {
+                c.reload_series(&main, |conn, range, plugin| {
+                    store::query_daily_series(conn, range, plugin)
+                });
+            }
+        });
+    }
     {
         let control = pricing.control.clone();
         let events = pricing_events_tx;
@@ -921,6 +975,10 @@ fn run_ui<C>(
                     wake_ui();
                 }
             }
+            // 设置里切换主题与标题栏深浅色按钮都走到这里
+            if let (Some(panel), Some(main)) = (panel_weak.upgrade(), main_weak.upgrade()) {
+                refresh_window_frames(&panel, &main);
+            }
             if let Err(error) = quota.apply_settings(settings) {
                 eprintln!("更新额度设置失败：{error}");
             }
@@ -936,7 +994,9 @@ fn run_ui<C>(
         move || {
             if let (Some(main_win), Some(panel)) = (main_weak.upgrade(), panel_weak.upgrade()) {
                 ctrl.borrow_mut()
-                    .show(&main_win, &panel, store::query_daily_series);
+                    .show(&main_win, &panel, |conn, range, plugin| {
+                        store::query_daily_series(conn, range, plugin)
+                    });
                 let visible = ctrl.borrow().visible;
                 if visible {
                     views.window_shown();
@@ -1028,9 +1088,9 @@ fn run_ui<C>(
                     }
                 }
                 winit::event::WindowEvent::ThemeChanged(theme) => {
-                    if let Some(p) = panel_weak.upgrade() {
-                        let m = main_weak.upgrade();
-                        apply_winit_theme(&p, m.as_ref(), Some(*theme));
+                    if let (Some(p), Some(m)) = (panel_weak.upgrade(), main_weak.upgrade()) {
+                        apply_winit_theme(&p, Some(&m), Some(*theme));
+                        refresh_window_frames(&p, &m);
                     }
                 }
                 _ => {}
@@ -1141,9 +1201,9 @@ fn run_ui<C>(
             .on_winit_window_event(move |_win, event| {
                 match event {
                     winit::event::WindowEvent::ThemeChanged(theme) => {
-                        if let Some(p) = panel_weak.upgrade() {
-                            let m = main_weak.upgrade();
-                            apply_winit_theme(&p, m.as_ref(), Some(*theme));
+                        if let (Some(p), Some(m)) = (panel_weak.upgrade(), main_weak.upgrade()) {
+                            apply_winit_theme(&p, Some(&m), Some(*theme));
+                            refresh_window_frames(&p, &m);
                         }
                     }
                     winit::event::WindowEvent::Resized(size) => {
@@ -1209,13 +1269,13 @@ fn run_ui<C>(
                 RangePreset::Last7d => QuickRange::Last7Days,
                 RangePreset::Last30d => QuickRange::Last30Days,
                 RangePreset::ThisMonth => QuickRange::ThisMonth,
-                RangePreset::None => return,
             };
             if let Some(m) = main_weak.upgrade() {
                 let mut c = ctrl.borrow_mut();
-                let need_reload = c.ruler.select_preset(quick);
-                if need_reload {
-                    c.reload_series(&m, store::query_daily_series);
+                if c.ruler.select_preset(quick) {
+                    c.reload_series(&m, |conn, range, plugin| {
+                        store::query_daily_series(conn, range, plugin)
+                    });
                 } else {
                     c.sync_ruler_to_ui(&m);
                 }
@@ -1223,28 +1283,13 @@ fn run_ui<C>(
         });
     }
     {
+        // 概览读数点击后切换柱状图指标（ui.md §4.2 第 1 条）
         let main_weak = main_window.as_weak();
         let ctrl = Rc::clone(&main_ctrl);
-        main_window.on_range_indices_selected(move |start_idx, end_idx| {
-            if start_idx < 0 || end_idx < 0 {
-                return;
-            }
+        main_window.on_chart_metric_selected(move |metric| {
             if let Some(m) = main_weak.upgrade() {
                 let mut c = ctrl.borrow_mut();
-                c.ruler.select_indices(start_idx as usize, end_idx as usize);
-                c.sync_ruler_to_ui(&m);
-            }
-        });
-    }
-    {
-        let main_weak = main_window.as_weak();
-        let ctrl = Rc::clone(&main_ctrl);
-        main_window.on_ruler_zoom_requested(move |delta| {
-            if let Some(m) = main_weak.upgrade() {
-                let mut c = ctrl.borrow_mut();
-                if c.ruler.zoom(delta) {
-                    c.reload_series(&m, store::query_daily_series);
-                }
+                apply_chart_metric(&m, &mut c.ruler, metric);
             }
         });
     }
@@ -1295,7 +1340,9 @@ fn run_ui<C>(
                 .set_tray_unavailable(true);
             main_ctrl
                 .borrow_mut()
-                .show(&main_window, &panel, store::query_daily_series);
+                .show(&main_window, &panel, |conn, range, plugin| {
+                    store::query_daily_series(conn, range, plugin)
+                });
             let visible = main_ctrl.borrow().visible;
             if visible {
                 views.window_shown();
@@ -1465,7 +1512,9 @@ fn run_ui<C>(
             c.drain_async_results(&main_win);
             for signal in ruler_signals_rx.try_iter() {
                 if c.visible {
-                    c.handle_signal(signal, &main_win, store::query_daily_series);
+                    c.handle_signal(signal, &main_win, |conn, range, plugin| {
+                        store::query_daily_series(conn, range, plugin)
+                    });
                 }
             }
         }

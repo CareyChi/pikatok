@@ -3,7 +3,9 @@
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Button } from "../widgets/button.slint";
-import { Readout, ReadoutSize } from "../widgets/readout.slint";
+import { ReadoutSize } from "../widgets/readout.slint";
+import { MetricCell } from "../widgets/metric_cell.slint";
+import { QuotaBlock, QuotaRowView } from "../widgets/quota_block.slint";
 
 export enum OverviewDimension {
     model,
@@ -39,12 +41,15 @@ export global OverviewData {
     in property <string> tokens;
     in property <string> requests;
     in property <string> hit_rate;
+    // 输出 token 占 token 总量的比例
+    in property <string> output_share;
     // 与上一个等长范围比较的增减；无可比数据时为空
     in property <string> cost_delta;
     in property <string> tokens_delta;
     in property <string> requests_delta;
-    // 缓存命中率的百分点差
+    // 两个百分比读数的百分点差
     in property <string> hit_rate_delta;
+    in property <string> output_share_delta;
 
     // 没有未计价请求时为空
     in property <string> unpriced_count;
@@ -58,11 +63,21 @@ export global OverviewData {
 
     in property <[OverviewProject]> projects;
 
+    // 订阅额度块：不随时间范围与软件选择变化
+    in property <bool> quota_loaded;
+    in property <bool> quota_failed;
+    in property <bool> has_accounts;
+    in property <[QuotaRowView]> quota_rows;
+
     callback share_activated(OverviewDimension, int);
     callback high_tier_activated();
     callback unpriced_activated();
+    callback add_account_activated();
     // 后台读取结束，由 Rust 侧取走结果
     callback results_ready();
+    callback quota_results_ready();
+    // 倒计时按时间走动重排，不重新读取
+    callback quota_redraw();
 }
 
 // 可点击且可用键盘操作的区域
@@ -131,36 +146,6 @@ component OverviewNumber inherits Text {
     overflow: elide;
     horizontal-alignment: right;
     vertical-alignment: center;
-}
-
-component OverviewMetric {
-    in property <string> label;
-    in property <string> value;
-    in property <string> delta;
-    in property <ReadoutSize> size;
-    // 首个读数与下方内容左对齐
-    in property <length> lead: Theme.space_12;
-
-    VerticalLayout {
-        padding-left: root.lead;
-        padding-right: Theme.space_12;
-        spacing: Theme.space_4;
-        alignment: start;
-
-        OverviewLabel {
-            text: root.label;
-        }
-
-        Readout {
-            value: root.value;
-            size: root.size;
-        }
-
-        // 无增减时保留行高，四个读数对齐
-        OverviewLabel {
-            text: root.delta == "" ? " " : root.delta;
-        }
-    }
 }
 
 component OverviewLegendItem inherits OverviewPressable {
@@ -234,7 +219,6 @@ component OverviewDistribution {
         spacing: Theme.space_8;
 
         HorizontalLayout {
-            alignment: start;
             spacing: Theme.space_4;
 
             Button {
@@ -250,6 +234,41 @@ component OverviewDistribution {
                 primary: OverviewData.dimension == OverviewDimension.client;
                 clicked => {
                     OverviewData.dimension = OverviewDimension.client;
+                }
+            }
+
+            // 撑开中间，未计价提示靠右
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            if OverviewData.unpriced_count != "" : Text {
+                text: @tr("另有 {} 条未计价", OverviewData.unpriced_count);
+                color: Theme.low_text;
+                font-size: Theme.font_size_md;
+                font-family: Theme.font_ui;
+                wrap: no-wrap;
+                vertical-alignment: center;
+            }
+
+            if OverviewData.unpriced_count != "" : OverviewPressable {
+                label: @tr("查看");
+                clicked => {
+                    OverviewData.unpriced_activated();
+                }
+
+                HorizontalLayout {
+                    padding-left: Theme.space_8;
+                    padding-right: Theme.space_8;
+
+                    Text {
+                        text: @tr("查看");
+                        color: Theme.low_text;
+                        font-size: Theme.font_size_md;
+                        font-family: Theme.font_ui;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
                 }
             }
         }
@@ -357,6 +376,10 @@ component OverviewProjectRow {
 }
 
 export component OverviewView inherits Rectangle {
+    // 范围带柱状图当前指标，决定哪个读数为选中态
+    in property <int> chart-metric;
+    callback metric-selected(int);
+
     background: Theme.bg;
 
     if !OverviewData.loaded : Text {
@@ -368,7 +391,7 @@ export component OverviewView inherits Rectangle {
         vertical-alignment: center;
     }
 
-    // 窗口高度不足时整页滚动；项目列表占剩余高度并自行滚动
+    // 窗口高度不足时整页滚动；项目与额度两块占剩余高度并各自滚动
     if OverviewData.loaded : i-page := Flickable {
         content-width: self.width;
         content-height: max(self.height, i-content.min-height);
@@ -386,87 +409,80 @@ export component OverviewView inherits Rectangle {
                 font-family: Theme.font_ui;
             }
 
-            if OverviewData.unpriced_count != "" : HorizontalLayout {
-                alignment: start;
-                spacing: Theme.space_8;
-                height: Theme.preset_height;
-
-                Text {
-                    text: @tr("另有 {} 条未计价", OverviewData.unpriced_count);
-                    color: Theme.low_text;
-                    font-size: Theme.font_size_md;
-                    font-family: Theme.font_ui;
-                    wrap: no-wrap;
-                    vertical-alignment: center;
-                }
-
-                OverviewPressable {
-                    label: @tr("查看");
-                    clicked => {
-                        OverviewData.unpriced_activated();
-                    }
-
-                    HorizontalLayout {
-                        padding-left: Theme.space_8;
-                        padding-right: Theme.space_8;
-
-                        Text {
-                            text: @tr("查看");
-                            color: Theme.low_text;
-                            font-size: Theme.font_size_md;
-                            font-family: Theme.font_ui;
-                            font-weight: 600;
-                            vertical-alignment: center;
-                        }
-                    }
-                }
-            }
-
-            // 读数行：细线分隔，无卡片底色
+            // 读数行：细线分隔，无卡片底色；点击读数切换柱状图指标
             i-readouts := Rectangle {
-                private property <length> column: self.width / 4;
-                private property <ReadoutSize> size: i-page.width >= Theme.main_default_width ? ReadoutSize.hero : ReadoutSize.large;
+                private property <length> column: self.width / 5;
+                // 侧边栏占去固定宽度，按去掉侧边栏后的内容宽度决定读数字号
+                private property <ReadoutSize> size: i-page.width >= Theme.main_default_width - Theme.sidebar_width ? ReadoutSize.hero : ReadoutSize.large;
 
-                height: i-cost.min-height;
+                height: max(i-cost.min-height, i-tokens.min-height, i-requests.min-height, i-hit-rate.min-height, i-output-share.min-height);
 
-                i-cost := OverviewMetric {
+                i-cost := MetricCell {
                     x: Theme.zero;
                     width: i-readouts.column;
-                    lead: Theme.zero;
-                    label: @tr("等价费用");
+                    label: @tr("折算金额");
                     value: OverviewData.cost;
                     delta: OverviewData.cost_delta;
                     size: i-readouts.size;
+                    selected: root.chart-metric == 0;
+                    clicked => {
+                        root.metric-selected(0);
+                    }
                 }
 
-                OverviewMetric {
+                i-tokens := MetricCell {
                     x: i-readouts.column;
                     width: i-readouts.column;
-                    label: @tr("token");
+                    label: @tr("Token 用量");
                     value: OverviewData.tokens;
                     delta: OverviewData.tokens_delta;
                     size: i-readouts.size;
+                    selected: root.chart-metric == 1;
+                    clicked => {
+                        root.metric-selected(1);
+                    }
                 }
 
-                OverviewMetric {
+                i-requests := MetricCell {
                     x: i-readouts.column * 2;
                     width: i-readouts.column;
                     label: @tr("请求数");
                     value: OverviewData.requests;
                     delta: OverviewData.requests_delta;
                     size: i-readouts.size;
+                    selected: root.chart-metric == 2;
+                    clicked => {
+                        root.metric-selected(2);
+                    }
                 }
 
-                OverviewMetric {
+                i-hit-rate := MetricCell {
                     x: i-readouts.column * 3;
                     width: i-readouts.column;
                     label: @tr("缓存命中率");
                     value: OverviewData.hit_rate;
                     delta: OverviewData.hit_rate_delta == "" ? "" : @tr("{} 个百分点", OverviewData.hit_rate_delta);
                     size: i-readouts.size;
+                    selected: root.chart-metric == 3;
+                    clicked => {
+                        root.metric-selected(3);
+                    }
                 }
 
-                for index in 3 : Rectangle {
+                i-output-share := MetricCell {
+                    x: i-readouts.column * 4;
+                    width: i-readouts.column;
+                    label: @tr("输出占比");
+                    value: OverviewData.output_share;
+                    delta: OverviewData.output_share_delta == "" ? "" : @tr("{} 个百分点", OverviewData.output_share_delta);
+                    size: i-readouts.size;
+                    selected: root.chart-metric == 4;
+                    clicked => {
+                        root.metric-selected(4);
+                    }
+                }
+
+                for index in 4 : Rectangle {
                     x: i-readouts.column * (index + 1);
                     width: Theme.border_width;
                     height: i-readouts.height;
@@ -499,64 +515,108 @@ export component OverviewView inherits Rectangle {
                 }
             }
 
-            if OverviewData.has_requests : VerticalLayout {
+            // 项目与订阅额度：等宽两块，占剩余高度
+            HorizontalLayout {
                 vertical-stretch: 1;
-                spacing: Theme.space_4;
+                spacing: Theme.space_16;
 
-                OverviewLabel {
-                    text: @tr("项目");
-                }
+                // 左块：项目；范围内没有请求时留空。
+                // 两块的最小与首选宽度都置零、拉伸系数相同，与内容无关地平分
+                VerticalLayout {
+                    min-width: Theme.zero;
+                    preferred-width: Theme.zero;
+                    horizontal-stretch: 1;
+                    spacing: Theme.space_4;
 
-                Rectangle {
-                    vertical-stretch: 1;
-                    min-height: min(3, OverviewData.projects.length) * Theme.row_height_list;
-
-                    i-list := ListView {
-                        for project in OverviewData.projects : OverviewProjectRow {
-                            width: i-list.visible-width;
-                            project: project;
-                        }
+                    if OverviewData.has_requests : OverviewLabel {
+                        text: @tr("项目");
                     }
 
-                    // 键盘滚动项目列表；整页可滚动时随焦点移到底部
-                    i-list-focus := FocusScope {
-                        x: Theme.zero;
-                        width: Theme.zero;
+                    if OverviewData.has_requests : Rectangle {
+                        vertical-stretch: 1;
+                        min-height: min(3, OverviewData.projects.length) * Theme.row_height_list;
 
-                        changed has-focus => {
-                            if self.has-focus {
-                                i-page.content-y = i-page.height - i-page.content-height;
+                        i-list := ListView {
+                            for project in OverviewData.projects : OverviewProjectRow {
+                                width: i-list.visible-width;
+                                project: project;
                             }
                         }
 
-                        key-pressed(event) => {
-                            if event.text == Key.DownArrow {
-                                i-list.content-y = max(min(Theme.zero, i-list.visible-height - i-list.content-height), i-list.content-y - Theme.row_height_list);
-                                return accept;
-                            }
-                            if event.text == Key.UpArrow {
-                                if i-list.content-y >= Theme.zero {
-                                    i-page.content-y = Theme.zero;
-                                } else {
-                                    i-list.content-y = min(Theme.zero, i-list.content-y + Theme.row_height_list);
+                        // 键盘滚动项目列表；整页可滚动时随焦点移到底部
+                        i-list-focus := FocusScope {
+                            x: Theme.zero;
+                            width: Theme.zero;
+
+                            changed has-focus => {
+                                if self.has-focus {
+                                    i-page.content-y = i-page.height - i-page.content-height;
                                 }
-                                return accept;
                             }
-                            return reject;
+
+                            key-pressed(event) => {
+                                if event.text == Key.DownArrow {
+                                    i-list.content-y = max(min(Theme.zero, i-list.visible-height - i-list.content-height), i-list.content-y - Theme.row_height_list);
+                                    return accept;
+                                }
+                                if event.text == Key.UpArrow {
+                                    if i-list.content-y >= Theme.zero {
+                                        i-page.content-y = Theme.zero;
+                                    } else {
+                                        i-list.content-y = min(Theme.zero, i-list.content-y + Theme.row_height_list);
+                                    }
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+
+                        if i-list-focus.has-focus : Rectangle {
+                            border-radius: Theme.radius_control;
+                            border-width: Theme.focus_ring_width;
+                            border-color: Theme.focus_ring;
+                        }
+                    }
+                }
+
+                // 右块：订阅额度
+                VerticalLayout {
+                    min-width: Theme.zero;
+                    preferred-width: Theme.zero;
+                    horizontal-stretch: 1;
+                    spacing: Theme.space_4;
+
+                    OverviewLabel {
+                        text: @tr("订阅额度");
+                    }
+
+                    if OverviewData.quota_failed : Text {
+                        text: @tr("读取失败");
+                        color: Theme.low_text;
+                        font-size: Theme.font_size_sm;
+                        font-family: Theme.font_ui;
+                    }
+
+                    if OverviewData.quota_loaded : QuotaBlock {
+                        vertical-stretch: 1;
+                        min-height: max(1, min(3, OverviewData.quota_rows.length)) * Theme.row_height_list;
+                        has-accounts: OverviewData.has_accounts;
+                        rows: OverviewData.quota_rows;
+                        level-high: Theme.level_high;
+                        level-mid: Theme.level_mid;
+                        level-warn: Theme.level_warn;
+                        level-low: Theme.level_low;
+                        level-tick: Theme.level_tick;
+                        add-account => {
+                            OverviewData.add_account_activated();
                         }
                     }
 
-                    if i-list-focus.has-focus : Rectangle {
-                        border-radius: Theme.radius_control;
-                        border-width: Theme.focus_ring_width;
-                        border-color: Theme.focus_ring;
+                    // 读到账户之前占位，标题保持靠上
+                    if !OverviewData.quota_loaded : Rectangle {
+                        vertical-stretch: 1;
                     }
                 }
-            }
-
-            // 空范围时读数行靠上
-            if !OverviewData.has_requests : Rectangle {
-                vertical-stretch: 1;
             }
         }
     }

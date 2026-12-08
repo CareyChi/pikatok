@@ -134,11 +134,12 @@ impl GeneralSettings {
         storage.set_data_dir(data_dir.display().to_string().into());
         storage.set_portable(env::current_exe().is_ok_and(|exe| is_portable(data_dir, &exe)));
 
-        // 主题改动立即作用于主窗口
+        // 主题改动立即作用于主窗口，设置页的选项同步显示
         let weak_window = context.window.clone();
         context.settings.on_change(move |settings| {
             if let Some(window) = weak_window.upgrade() {
                 apply_theme(&window, settings);
+                show_theme_index(&window, settings.general.theme);
             }
         });
 
@@ -174,6 +175,11 @@ impl GeneralSettings {
             .on_theme_selected(move |index| {
                 with(&this, |module, window| module.select_theme(window, index));
             });
+
+        let this = weak.clone();
+        window.on_theme_toggle_requested(move || {
+            with(&this, |module, window| module.toggle_theme(window));
+        });
 
         let this = weak.clone();
         window
@@ -247,6 +253,17 @@ impl GeneralSettings {
 
     fn select_theme(&mut self, window: &MainWindow, index: i32) {
         let theme = THEMES[index as usize].0;
+        let failed = self.save(|settings| settings.general.theme = theme);
+        window.global::<AppearanceData>().set_save_failed(failed);
+    }
+
+    /// 标题栏深浅色切换：切到与当前实际显示相反的颜色，并写成对应的固定颜色（ui.md §4.1）。
+    fn toggle_theme(&mut self, window: &MainWindow) {
+        let theme = if window.global::<Theme>().get_dark() {
+            settings::Theme::Light
+        } else {
+            settings::Theme::Dark
+        };
         let failed = self.save(|settings| settings.general.theme = theme);
         window.global::<AppearanceData>().set_save_failed(failed);
     }
@@ -505,10 +522,7 @@ impl ViewModule for GeneralSettings {
         currency.set_save_failed(self.file_save_failed);
 
         let appearance = window.global::<AppearanceData>();
-        let theme = THEMES
-            .iter()
-            .position(|&(theme, _)| theme == settings.general.theme);
-        appearance.set_theme_index(theme.unwrap_or_default() as i32);
+        show_theme_index(&window, settings.general.theme);
         appearance.set_save_failed(self.file_save_failed);
         self.show_languages(&window);
 
@@ -583,6 +597,17 @@ fn with(
     if let Some(window) = module.context.window.upgrade() {
         action(&mut module, &window);
     }
+}
+
+/// 把设置里的主题写到外观分段的主题选项。
+fn show_theme_index(window: &MainWindow, theme: settings::Theme) {
+    let index = THEMES
+        .iter()
+        .position(|&(candidate, _)| candidate == theme)
+        .unwrap_or_default();
+    window
+        .global::<AppearanceData>()
+        .set_theme_index(index as i32);
 }
 
 fn apply_theme(window: &MainWindow, settings: &Settings) {
@@ -728,7 +753,7 @@ fn nothing_before(db_path: &Path, before: Date) -> Result<bool, Box<dyn Error>> 
         start: Date::MIN,
         end: before.yesterday()?,
     };
-    let totals = store::query_usage_totals(&store::open_read_only(db_path)?, range)?;
+    let totals = store::query_usage_totals(&store::open_read_only(db_path)?, range, None)?;
     Ok(totals.requests == 0)
 }
 

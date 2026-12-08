@@ -92,9 +92,7 @@ export struct LedgerDetail {
 }
 
 export global LedgerData {
-    // 筛选状态
-    in-out property <[string]> plugin_options: [@tr("全部客户端")];
-    in-out property <int> selected_plugin_idx: 0;
+    // 筛选状态（客户端由侧边栏选择，ui.md §4.3）
     in-out property <[string]> model_options: [@tr("全部模型")];
     in-out property <int> selected_model_idx: 0;
     in-out property <[string]> project_options: [@tr("全部项目")];
@@ -103,7 +101,7 @@ export global LedgerData {
     in-out property <LedgerStatusFilter> status_filter: LedgerStatusFilter.all;
     in-out property <LedgerGroupMode> group_mode: LedgerGroupMode.requests;
 
-    // 下拉弹层状态：0 无、1 客户端、2 模型、3 项目
+    // 下拉弹层状态：0 无、1 模型、2 项目
     in-out property <int> open_dropdown: 0;
     // Ctrl+F 聚焦筛选触发序号
     in-out property <int> focus_filter_seq: 0;
@@ -123,7 +121,6 @@ export global LedgerData {
     in-out property <[LedgerFormulaLine]> formula_lines: [];
 
     // 回调
-    callback plugin_filter_changed(int);
     callback model_filter_changed(int);
     callback project_filter_changed(int);
     callback status_filter_changed(LedgerStatusFilter);
@@ -716,20 +713,18 @@ export component LedgerView inherits Rectangle {
 
     private property <int> focus_seq: LedgerData.focus_filter_seq;
     changed focus_seq => {
-        i-plugin-trigger.focus();
+        i-model-trigger.focus();
     }
 
     function dropdown_options() -> [string] {
-        if LedgerData.open_dropdown == 1 { return LedgerData.plugin_options; }
-        if LedgerData.open_dropdown == 2 { return LedgerData.model_options; }
-        if LedgerData.open_dropdown == 3 { return LedgerData.project_options; }
+        if LedgerData.open_dropdown == 1 { return LedgerData.model_options; }
+        if LedgerData.open_dropdown == 2 { return LedgerData.project_options; }
         return [];
     }
 
     function dropdown_selected() -> int {
-        if LedgerData.open_dropdown == 1 { return LedgerData.selected_plugin_idx; }
-        if LedgerData.open_dropdown == 2 { return LedgerData.selected_model_idx; }
-        if LedgerData.open_dropdown == 3 { return LedgerData.selected_project_idx; }
+        if LedgerData.open_dropdown == 1 { return LedgerData.selected_model_idx; }
+        if LedgerData.open_dropdown == 2 { return LedgerData.selected_project_idx; }
         return 0;
     }
 
@@ -737,27 +732,20 @@ export component LedgerView inherits Rectangle {
         let which = LedgerData.open_dropdown;
         LedgerData.open_dropdown = 0;
         if which == 1 {
-            LedgerData.selected_plugin_idx = idx;
-            LedgerData.plugin_filter_changed(idx);
-        } else if which == 2 {
             LedgerData.selected_model_idx = idx;
             LedgerData.model_filter_changed(idx);
-        } else if which == 3 {
+        } else if which == 2 {
             LedgerData.selected_project_idx = idx;
             LedgerData.project_filter_changed(idx);
         }
     }
 
     function step_filter(which: int, delta: int) {
-        if which == 1 && LedgerData.plugin_options.length > 0 {
-            let next = Math.mod(LedgerData.selected_plugin_idx + delta + LedgerData.plugin_options.length, LedgerData.plugin_options.length);
-            LedgerData.selected_plugin_idx = next;
-            LedgerData.plugin_filter_changed(next);
-        } else if which == 2 && LedgerData.model_options.length > 0 {
+        if which == 1 && LedgerData.model_options.length > 0 {
             let next = Math.mod(LedgerData.selected_model_idx + delta + LedgerData.model_options.length, LedgerData.model_options.length);
             LedgerData.selected_model_idx = next;
             LedgerData.model_filter_changed(next);
-        } else if which == 3 && LedgerData.project_options.length > 0 {
+        } else if which == 2 && LedgerData.project_options.length > 0 {
             let next = Math.mod(LedgerData.selected_project_idx + delta + LedgerData.project_options.length, LedgerData.project_options.length);
             LedgerData.selected_project_idx = next;
             LedgerData.project_filter_changed(next);
@@ -780,17 +768,17 @@ export component LedgerView inherits Rectangle {
                 spacing: Theme.space_8;
                 alignment: space-between;
 
-                // 左侧：客户端、模型、项目下拉
+                // 左侧：模型、项目下拉
                 HorizontalLayout {
                     spacing: Theme.space_8;
                     alignment: start;
 
-                    i-plugin-trigger := FilterDropdownTrigger {
-                        width: 132px;
-                        accessible_name: @tr("客户端");
-                        text: LedgerData.selected_plugin_idx >= 0 && LedgerData.selected_plugin_idx < LedgerData.plugin_options.length
-                            ? LedgerData.plugin_options[LedgerData.selected_plugin_idx]
-                            : @tr("全部客户端");
+                    i-model-trigger := FilterDropdownTrigger {
+                        width: 152px;
+                        accessible_name: @tr("模型");
+                        text: LedgerData.selected_model_idx >= 0 && LedgerData.selected_model_idx < LedgerData.model_options.length
+                            ? LedgerData.model_options[LedgerData.selected_model_idx]
+                            : @tr("全部模型");
                         open: LedgerData.open_dropdown == 1;
                         toggled => {
                             LedgerData.open_dropdown = LedgerData.open_dropdown == 1 ? 0 : 1;
@@ -800,33 +788,18 @@ export component LedgerView inherits Rectangle {
                         }
                     }
 
-                    i-model-trigger := FilterDropdownTrigger {
-                        width: 152px;
-                        accessible_name: @tr("模型");
-                        text: LedgerData.selected_model_idx >= 0 && LedgerData.selected_model_idx < LedgerData.model_options.length
-                            ? LedgerData.model_options[LedgerData.selected_model_idx]
-                            : @tr("全部模型");
-                        open: LedgerData.open_dropdown == 2;
-                        toggled => {
-                            LedgerData.open_dropdown = LedgerData.open_dropdown == 2 ? 0 : 2;
-                        }
-                        move_selection(delta) => {
-                            root.step_filter(2, delta);
-                        }
-                    }
-
                     i-project-trigger := FilterDropdownTrigger {
                         width: 132px;
                         accessible_name: @tr("项目");
                         text: LedgerData.selected_project_idx >= 0 && LedgerData.selected_project_idx < LedgerData.project_options.length
                             ? LedgerData.project_options[LedgerData.selected_project_idx]
                             : @tr("全部项目");
-                        open: LedgerData.open_dropdown == 3;
+                        open: LedgerData.open_dropdown == 2;
                         toggled => {
-                            LedgerData.open_dropdown = LedgerData.open_dropdown == 3 ? 0 : 3;
+                            LedgerData.open_dropdown = LedgerData.open_dropdown == 2 ? 0 : 2;
                         }
                         move_selection(delta) => {
-                            root.step_filter(3, delta);
+                            root.step_filter(2, delta);
                         }
                     }
                 }
@@ -1556,10 +1529,9 @@ export component LedgerView inherits Rectangle {
 
         Rectangle {
             x: LedgerData.open_dropdown == 1 ? Theme.space_16
-                : LedgerData.open_dropdown == 2 ? Theme.space_16 + 132px + Theme.space_8
-                : Theme.space_16 + 132px + Theme.space_8 + 152px + Theme.space_8;
+                : Theme.space_16 + 152px + Theme.space_8;
             y: Theme.control_height + Theme.space_8 + Theme.space_4;
-            width: LedgerData.open_dropdown == 2 ? 220px : 180px;
+            width: LedgerData.open_dropdown == 1 ? 220px : 180px;
             height: min(252px, max(Theme.row_height_list, root.dropdown_options().length * Theme.row_height_list));
             background: Theme.surface;
             border-width: Theme.border_width;

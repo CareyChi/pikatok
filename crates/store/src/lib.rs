@@ -29,7 +29,7 @@ pub use query::{
     UnpricedModelCount, UnpricedSummary, UsageTotals, local_date_range_bounds, query_daily_series,
     query_high_tier_stats, query_ledger_page, query_overview, query_panel_summary,
     query_sessions_page, query_stream_stats, query_unpriced_models, query_unpriced_summary,
-    query_usage_totals,
+    query_usage_plugin_ids, query_usage_totals,
 };
 pub use quota::{
     QuotaSnapshot, QuotaState, query_alert_sent, query_quota_snapshots, query_quota_state,

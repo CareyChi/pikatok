@@ -28,7 +28,8 @@ use super::{
     pricing::Pricing,
     profiles::ProfileSettings,
     quota::Quota,
-    ui::{MainView, MainWindow},
+    sidebar::Sidebar,
+    ui::{MainView, MainWindow, SidebarData},
 };
 use crate::{
     bridge::{Bridge, SettingsSaver},
@@ -47,10 +48,9 @@ pub enum Page {
     Settings,
 }
 
-/// 跳到账本时附带的筛选（ui.md §4.2）。
+/// 跳到账本时附带的筛选（ui.md §4.2）。客户端由侧边栏选择，不在此列。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LedgerFilter {
-    Plugin(String),
     /// 模型展示名称。
     Model(String),
     HighTier,
@@ -89,6 +89,8 @@ pub trait ViewModule {
     fn deactivate(&mut self) {}
     /// 可见期间范围尺选中范围变化。
     fn range_changed(&mut self, _range: DateRange) {}
+    /// 可见期间侧边栏所选软件变化（ui.md §4.1）。
+    fn plugin_changed(&mut self, _plugin: Option<&str>) {}
     /// 可见期间写线程发出变更信号。
     fn data_changed(&mut self, _signal: &ChangeSignal) {}
     /// 主窗口被打开，与当前页面无关。
@@ -161,6 +163,7 @@ pub struct ViewContext {
     pub env: Rc<ViewEnv>,
     pub settings: Rc<SharedSettings>,
     range: Rc<Cell<DateRange>>,
+    plugin: Rc<RefCell<Option<String>>>,
     shell: Weak<Shell>,
 }
 
@@ -168,6 +171,16 @@ impl ViewContext {
     /// 范围尺当前选中的日期范围。
     pub fn range(&self) -> DateRange {
         self.range.get()
+    }
+
+    /// 侧边栏当前选中的软件；`None` 为“全部”（ui.md §4.1）。
+    pub fn plugin(&self) -> Option<String> {
+        self.plugin.borrow().clone()
+    }
+
+    /// 在侧边栏选中软件。在下一轮事件循环执行，可在本模块的回调中直接调用。
+    pub fn select_plugin(&self, plugin: Option<String>) {
+        select_plugin_later(self.shell.clone(), plugin);
     }
 
     /// 跳到另一个视图。在下一轮事件循环执行，可在本模块的回调中直接调用。
@@ -212,6 +225,10 @@ impl Dispatcher {
         self.each_on(self.page, |module| module.range_changed(range));
     }
 
+    fn plugin_changed(&self, plugin: Option<&str>) {
+        self.each_on(self.page, |module| module.plugin_changed(plugin));
+    }
+
     fn data_changed(&self, signal: &ChangeSignal) {
         self.each_on(self.page, |module| module.data_changed(signal));
     }
@@ -234,13 +251,71 @@ impl Dispatcher {
     }
 }
 
+type PluginListener = Box<dyn Fn(Option<&str>)>;
+
 struct Shell {
     window: slint::Weak<MainWindow>,
     visible: Cell<bool>,
     dispatcher: RefCell<Dispatcher>,
+    plugin: Rc<RefCell<Option<String>>>,
+    sidebar: RefCell<Option<Rc<RefCell<Sidebar>>>>,
+    plugin_listeners: RefCell<Vec<PluginListener>>,
 }
 
 impl Shell {
+    fn reload_sidebar(&self) {
+        if let Some(sidebar) = self.sidebar.borrow().as_ref() {
+            sidebar.borrow_mut().reload();
+        }
+    }
+
+    fn window_shown(&self) {
+        self.dispatcher.borrow().window_shown();
+        self.reload_sidebar();
+        self.sync();
+    }
+
+    fn range_changed(&self, range: DateRange) {
+        self.dispatcher.borrow().range_changed(range);
+        self.reload_sidebar();
+    }
+
+    fn data_changed(&self, signal: &ChangeSignal) {
+        self.dispatcher.borrow().data_changed(signal);
+        if let Some(sidebar) = self.sidebar.borrow().as_ref() {
+            sidebar.borrow_mut().data_changed(signal);
+        }
+    }
+
+    fn language_changed(&self) {
+        self.dispatcher.borrow().language_changed();
+        self.reload_sidebar();
+    }
+
+    /// 侧边栏选中软件：写入选择并通知可见页面与范围尺；
+    /// 设置、额度与价格视图不按软件筛选，切到概览（ui.md §4.1）。
+    fn select_plugin(&self, plugin: Option<&str>) {
+        *self.plugin.borrow_mut() = plugin.map(str::to_owned);
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        window
+            .global::<SidebarData>()
+            .set_selected_plugin_id(plugin.unwrap_or_default().into());
+        self.dispatcher.borrow().plugin_changed(plugin);
+        for listener in self.plugin_listeners.borrow().iter() {
+            listener(plugin);
+        }
+        if window.get_settings_open()
+            || matches!(
+                window.get_active_view(),
+                MainView::Quota | MainView::Pricing
+            )
+        {
+            window.invoke_switch_view(MainView::Overview);
+        }
+    }
+
     /// 按窗口状态更新可见页面。
     fn sync(&self) {
         let page = self
@@ -260,6 +335,14 @@ impl Shell {
             });
         self.dispatcher.borrow_mut().show(page);
     }
+}
+
+fn select_plugin_later(shell: Weak<Shell>, plugin: Option<String>) {
+    slint::Timer::single_shot(Duration::ZERO, move || {
+        if let Some(shell) = shell.upgrade() {
+            shell.select_plugin(plugin.as_deref());
+        }
+    });
 }
 
 fn navigate_later(shell: Weak<Shell>, target: Navigation) {
@@ -293,6 +376,7 @@ thread_local! {
 pub struct MainViews {
     shell: Rc<Shell>,
     range: Rc<Cell<DateRange>>,
+    plugin: Rc<RefCell<Option<String>>>,
     plugins: Rc<RefCell<PluginSettings>>,
     pricing: Rc<RefCell<Pricing>>,
     accounts: Rc<RefCell<AccountSettings>>,
@@ -310,10 +394,15 @@ impl MainViews {
         settings: Rc<SharedSettings>,
         ruler: &mut RangeRulerState,
     ) -> Self {
+        // 启动时选中“全部”（ui.md §4.1）
+        let plugin = Rc::new(RefCell::new(None));
         let shell = Rc::new(Shell {
             window: window.as_weak(),
             visible: Cell::new(false),
             dispatcher: RefCell::default(),
+            plugin: Rc::clone(&plugin),
+            sidebar: RefCell::default(),
+            plugin_listeners: RefCell::default(),
         });
         let range = Rc::new(Cell::new(ruler.selected_range()));
         let context = ViewContext {
@@ -321,8 +410,11 @@ impl MainViews {
             env: Rc::new(env),
             settings,
             range: Rc::clone(&range),
+            plugin: Rc::clone(&plugin),
             shell: Rc::downgrade(&shell),
         };
+        let sidebar = Sidebar::attach(window, context.clone());
+        *shell.sidebar.borrow_mut() = Some(sidebar);
         let plugins = PluginSettings::attach(window, context.clone());
         let pricing = Pricing::attach(window, context.clone());
         let accounts = AccountSettings::attach(window, &context);
@@ -362,20 +454,21 @@ impl MainViews {
         ruler.on_range_changed(move |next| {
             selected.set(next);
             if let Some(shell) = weak.upgrade() {
-                shell.dispatcher.borrow().range_changed(next);
+                shell.range_changed(next);
             }
         });
 
         SHELL.set(Rc::downgrade(&shell));
         bridge.on_refresh(|signal| {
             if let Some(shell) = SHELL.with_borrow(Weak::upgrade) {
-                shell.dispatcher.borrow().data_changed(signal);
+                shell.data_changed(signal);
             }
         });
 
         Self {
             shell,
             range,
+            plugin,
             plugins,
             pricing,
             accounts,
@@ -415,8 +508,7 @@ impl MainViews {
     /// 主窗口打开后调用；调用方先设置好目标页面。
     pub fn window_shown(&self) {
         self.shell.visible.set(true);
-        self.shell.dispatcher.borrow().window_shown();
-        self.shell.sync();
+        self.shell.window_shown();
     }
 
     /// 主窗口隐藏后调用。
@@ -442,7 +534,25 @@ impl MainViews {
 
     /// 界面语言变化：通知全部视图模块重新推送由 Rust 拼装的文字。
     pub fn language_changed(&self) {
-        self.shell.dispatcher.borrow().language_changed();
+        self.shell.language_changed();
+    }
+
+    /// 侧边栏当前选中的软件；`None` 为“全部”。
+    pub fn plugin(&self) -> Option<String> {
+        self.plugin.borrow().clone()
+    }
+
+    /// 在侧边栏选中软件；`None` 为“全部”。
+    pub fn select_plugin(&self, plugin: Option<String>) {
+        select_plugin_later(Rc::downgrade(&self.shell), plugin);
+    }
+
+    /// 订阅侧边栏所选软件的变化；装配层用它按软件重查范围尺日序列（ui.md §4.1）。
+    pub fn on_plugin_changed(&self, listener: impl Fn(Option<&str>) + 'static) {
+        self.shell
+            .plugin_listeners
+            .borrow_mut()
+            .push(Box::new(listener));
     }
 }
 
@@ -472,6 +582,9 @@ mod tests {
         }
         fn range_changed(&mut self, _range: DateRange) {
             self.record("range");
+        }
+        fn plugin_changed(&mut self, plugin: Option<&str>) {
+            self.record(plugin.unwrap_or("全部"));
         }
         fn data_changed(&mut self, _signal: &ChangeSignal) {
             self.record("data");
@@ -516,10 +629,18 @@ mod tests {
         dispatcher.show(Some(Page::Overview));
         dispatcher.show(Some(Page::Overview));
         dispatcher.range_changed(range);
+        dispatcher.plugin_changed(Some("example"));
+        dispatcher.plugin_changed(None);
         dispatcher.data_changed(&ChangeSignal::Repriced);
         assert_eq!(
             take(),
-            ["overview activate", "overview range", "overview data"]
+            [
+                "overview activate",
+                "overview range",
+                "overview example",
+                "overview 全部",
+                "overview data"
+            ]
         );
 
         dispatcher.navigate(&Navigation::Ledger(LedgerFilter::Unpriced));

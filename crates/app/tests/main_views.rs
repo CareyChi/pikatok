@@ -5,9 +5,9 @@ mod common;
 use std::{fs, rc::Rc};
 
 use app::bridge::Bridge;
-use app::bridge::main_window::RangeRulerState;
 use app::bridge::main_window::ui::{MainView, MainWindow};
 use app::bridge::main_window::views::{MainViews, Page, SharedSettings, ViewEnv};
+use app::bridge::main_window::{QuickRange, RangeRulerState};
 use app::settings::Settings;
 use app::usage::{UsageConfig, spawn_usage};
 use crossbeam_channel::unbounded;
@@ -81,8 +81,9 @@ fn attached_views_follow_window_pages_and_ruler_selection() {
     assert!(!window.get_settings_open());
     assert_eq!(views.page(), Some(Page::Pricing));
 
-    ruler.select_indices(89, 89);
+    ruler.select_preset(QuickRange::Today);
     assert_eq!(views.range(), ruler.selected_range());
+    assert_eq!(views.range().start, date(2026, 12, 7));
 
     views.window_hidden();
     assert_eq!(views.page(), None);

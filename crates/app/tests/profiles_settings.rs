@@ -199,7 +199,7 @@ impl Screen {
     /// 经锚点目录滚到配置分段（插件、账户、提醒之后的第四项）。
     fn show_profiles(&self) {
         self.render();
-        let position = LogicalPosition::new(60.0, 80.0 + 8.0 + 3.0 * 32.0 + 14.0);
+        let position = LogicalPosition::new(260.0, 80.0 + 8.0 + 3.0 * 32.0 + 14.0);
         let button = PointerEventButton::Left;
         let window = self.window.window();
         window.dispatch_event(WindowEvent::PointerPressed { position, button });
@@ -358,10 +358,10 @@ impl Fixture {
     fn shot_form(&self, name: &str, shown: &str, height: f32) {
         self.data().set_config_path(shown.into());
         self.hide_data_dir();
-        self.screen.resize(960.0, height);
+        self.screen.resize(1160.0, height);
         self.screen.show_profiles();
         self.screen.shot(name);
-        self.screen.resize(960.0, 640.0);
+        self.screen.resize(1160.0, 640.0);
     }
 
     fn shot_list(&self, name: &str) {
@@ -402,7 +402,7 @@ fn profiles_section_and_switch_dialog() {
     .unwrap();
     let window = MainWindow::new().unwrap();
     window.show().unwrap();
-    adapter.set_size(LogicalSize::new(960.0, 640.0));
+    adapter.set_size(LogicalSize::new(1160.0, 640.0));
     window
         .window()
         .dispatch_event(WindowEvent::WindowActiveChanged(true));
@@ -730,7 +730,7 @@ fn long_text_and_delete(fixture: &Fixture) {
     assert_eq!(label.chars().count(), 48);
     assert!(label.ends_with('…'));
     fixture.shot_list("profiles-long");
-    screen.resize(760.0, 520.0);
+    screen.resize(960.0, 520.0);
     fixture.shot_list("profiles-long-min");
     data.invoke_switch_requested(fixture.id(&name));
     fixture.shot_dialog(

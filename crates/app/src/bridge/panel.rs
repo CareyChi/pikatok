@@ -84,6 +84,7 @@ pub fn load_panel_data(
             start: Date::MIN,
             end: today,
         },
+        None,
     )?;
     Ok(PanelData {
         summary,

@@ -1,0 +1,340 @@
+// 订阅额度块（ui.md §4.2「订阅额度块」；dev-ui.md U18）。
+// 每个订阅账户一行：字母标 + 并排的 5 小时与每周两条进度条。
+// 文案、比例与档位由接线层算好，这里只排版；五个 level-* 颜色由调用方从主题传入，
+// 块的宽度与高度由调用方给定。
+import { ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Button } from "button.slint";
+import { LetterMark } from "letter_mark.slint";
+
+// 一个窗口：present 为假时该位置留空，另一条的位置不变
+export struct QuotaBarView {
+    present: bool,
+    // 周期与剩余百分比，如 "5h 62%"
+    title: string,
+    // 刷新倒计时，如 "2h 30min 后刷新"；没有重置时间时为空
+    countdown: string,
+    // 剩余比例 0..1
+    ratio: float,
+    // 0..3 依次为 high、mid、warn、low
+    level: int,
+    // 已过重置时间：填充用 text-dim，不写倒计时
+    expired: bool,
+}
+
+export struct QuotaRowView {
+    badge: string,
+    // 分类板序号 0…5
+    color-index: int,
+    // 字母标悬停显示的账户名与套餐
+    hover-text: string,
+    // 出错原因；非空时整行变灰，悬停看原因
+    error: string,
+    five-hour: QuotaBarView,
+    weekly: QuotaBarView,
+}
+
+// 悬停详情的触发区：进入时报告内容与自身上下沿
+component QuotaHover inherits TouchArea {
+    in property <string> detail;
+    callback show_tip(string, length, length);
+    callback hide_tip();
+
+    changed has-hover => {
+        if self.has-hover && root.detail != "" {
+            root.show_tip(root.detail, self.absolute-position.y, self.absolute-position.y + self.height);
+        } else {
+            root.hide_tip();
+        }
+    }
+}
+
+// 一个窗口：上方左侧周期与剩余百分比、右侧刷新倒计时，下方进度条
+component QuotaBarCell inherits Rectangle {
+    in property <QuotaBarView> view;
+    // 出错账户整行变灰
+    in property <bool> dimmed;
+    in property <color> level_high;
+    in property <color> level_mid;
+    in property <color> level_warn;
+    in property <color> level_low;
+    in property <color> level_tick;
+
+    private property <length> label_height: Theme.space_16;
+    private property <color> fill_color: root.dimmed || root.view.expired ? Theme.text_dim
+        : root.view.level == 0 ? root.level_high
+        : root.view.level == 1 ? root.level_mid
+        : root.view.level == 2 ? root.level_warn
+        : root.level_low;
+
+    // 标签行 + 间距 + 条高 12
+    height: root.label_height + Theme.space_4 + Theme.space_12;
+
+    if root.view.present : HorizontalLayout {
+        y: Theme.zero;
+        height: root.label_height;
+        spacing: Theme.space_4;
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.view.title;
+            color: root.dimmed ? Theme.text_dim : Theme.text;
+            font-size: Theme.font_size_sm;
+            font-family: Theme.font_mono;
+            wrap: no-wrap;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+
+        // 已过重置时间的窗口不写倒计时
+        if !root.view.expired && root.view.countdown != "" : Text {
+            horizontal-stretch: 0;
+            text: root.view.countdown;
+            color: Theme.text_dim;
+            font-size: Theme.font_size_xs;
+            font-family: Theme.font_ui;
+            wrap: no-wrap;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.view.present : i-track := Rectangle {
+        y: root.label_height + Theme.space_4;
+        height: Theme.space_12;
+        border-radius: Theme.radius_control;
+        background: Theme.charge_off;
+        clip: true;
+
+        Rectangle {
+            x: Theme.zero;
+            width: i-track.width * max(0, min(1, root.view.ratio));
+            height: i-track.height;
+            border-radius: Theme.radius_control;
+            background: root.fill_color;
+        }
+
+        // 每 10% 一道刻度线，共 9 道，从底部起高为条高的 75%
+        for tick in 9 : Rectangle {
+            x: (tick + 1) * i-track.width / 10 - self.width / 2;
+            y: i-track.height / 4;
+            width: Theme.border_width;
+            height: i-track.height * 3 / 4;
+            background: root.level_tick;
+        }
+    }
+}
+
+component QuotaRow inherits Rectangle {
+    in property <QuotaRowView> entry;
+    in property <color> level_high;
+    in property <color> level_mid;
+    in property <color> level_warn;
+    in property <color> level_low;
+    in property <color> level_tick;
+    callback show_tip(string, length, length);
+    callback hide_tip();
+
+    private property <bool> dimmed: root.entry.error != "";
+
+    height: Theme.row_height_list;
+
+    accessible-role: list-item;
+    accessible-label: (root.entry.five-hour.present ? root.entry.five-hour.title + " " + root.entry.five-hour.countdown : "")
+        + " " + (root.entry.weekly.present ? root.entry.weekly.title + " " + root.entry.weekly.countdown : "");
+    accessible-description: root.dimmed ? root.entry.error : root.entry.hover-text;
+
+    pure function category(index: int) -> color {
+        if index == 0 {
+            return Theme.cat_1;
+        }
+        if index == 1 {
+            return Theme.cat_2;
+        }
+        if index == 2 {
+            return Theme.cat_3;
+        }
+        if index == 3 {
+            return Theme.cat_4;
+        }
+        if index == 4 {
+            return Theme.cat_5;
+        }
+        return Theme.cat_6;
+    }
+
+    HorizontalLayout {
+        spacing: Theme.space_8;
+        cross-axis-alignment: center;
+
+        i-mark := LetterMark {
+            text: root.entry.badge;
+            color: root.dimmed ? Theme.text_dim : root.category(root.entry.color-index);
+        }
+
+        // 两条等宽；其中一个窗口缺失时另一半留空，位置不变
+        QuotaBarCell {
+            horizontal-stretch: 1;
+            view: root.entry.five-hour;
+            dimmed: root.dimmed;
+            level_high: root.level_high;
+            level_mid: root.level_mid;
+            level_warn: root.level_warn;
+            level_low: root.level_low;
+            level_tick: root.level_tick;
+        }
+
+        QuotaBarCell {
+            horizontal-stretch: 1;
+            view: root.entry.weekly;
+            dimmed: root.dimmed;
+            level_high: root.level_high;
+            level_mid: root.level_mid;
+            level_warn: root.level_warn;
+            level_low: root.level_low;
+            level_tick: root.level_tick;
+        }
+    }
+
+    // 字母标悬停显示账户名与套餐
+    QuotaHover {
+        x: i-mark.x;
+        width: i-mark.width;
+        detail: root.entry.hover-text;
+        show_tip(detail, top, bottom) => {
+            root.show_tip(detail, top, bottom);
+        }
+        hide_tip() => {
+            root.hide_tip();
+        }
+    }
+
+    // 出错账户悬停看原因
+    QuotaHover {
+        x: i-mark.x + i-mark.width;
+        width: root.width - self.x;
+        detail: root.entry.error;
+        show_tip(detail, top, bottom) => {
+            root.show_tip(detail, top, bottom);
+        }
+        hide_tip() => {
+            root.hide_tip();
+        }
+    }
+}
+
+export component QuotaBlock inherits Rectangle {
+    in property <[QuotaRowView]> rows;
+    in property <bool> has-accounts;
+    in property <color> level-high;
+    in property <color> level-mid;
+    in property <color> level-warn;
+    in property <color> level-low;
+    in property <color> level-tick;
+
+    callback add-account();
+
+    // 悬停详情；行数据更换时撤下
+    private property <string> tip_text;
+    private property <length> tip_top;
+    private property <length> tip_bottom;
+    changed rows => {
+        root.tip_text = "";
+    }
+
+    // 没有任何额度账户：只显示“添加账户”
+    if !root.has-accounts : HorizontalLayout {
+        alignment: center;
+        height: Theme.control_height;
+
+        Button {
+            text: @tr("添加账户");
+            clicked => {
+                root.add-account();
+            }
+        }
+    }
+
+    // 有账户但没有可显示的窗口
+    if root.has-accounts && root.rows.length == 0 : Text {
+        width: root.width;
+        height: root.height;
+        text: "—";
+        color: Theme.text_dim;
+        font-size: Theme.font_size_md;
+        font-family: Theme.font_ui;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // 行数多于可用高度时在块内滚动
+    if root.has-accounts && root.rows.length > 0 : Rectangle {
+        i-list := ListView {
+            for row in root.rows : QuotaRow {
+                width: i-list.visible-width;
+                entry: row;
+                level_high: root.level-high;
+                level_mid: root.level-mid;
+                level_warn: root.level-warn;
+                level_low: root.level-low;
+                level_tick: root.level-tick;
+                show_tip(detail, top, bottom) => {
+                    root.tip_text = detail;
+                    root.tip_top = top - root.absolute-position.y;
+                    root.tip_bottom = bottom - root.absolute-position.y;
+                }
+                hide_tip() => {
+                    root.tip_text = "";
+                }
+            }
+        }
+
+        // 键盘滚动行列表
+        i-list-focus := FocusScope {
+            x: Theme.zero;
+            width: Theme.zero;
+
+            key-pressed(event) => {
+                if event.text == Key.DownArrow {
+                    i-list.content-y = max(min(Theme.zero, i-list.visible-height - i-list.content-height), i-list.content-y - Theme.row_height_list);
+                    return accept;
+                }
+                if event.text == Key.UpArrow {
+                    i-list.content-y = min(Theme.zero, i-list.content-y + Theme.row_height_list);
+                    return accept;
+                }
+                return reject;
+            }
+        }
+
+        if i-list-focus.has-focus : Rectangle {
+            border-radius: Theme.radius_control;
+            border-width: Theme.focus_ring_width;
+            border-color: Theme.focus_ring;
+        }
+    }
+
+    // 悬停详情浮层：行下方放不下时放到行上方
+    if root.tip_text != "" : Rectangle {
+        x: Theme.zero;
+        y: root.tip_bottom + self.height <= root.height ? root.tip_bottom : max(Theme.zero, root.tip_top - self.height);
+        width: root.width;
+        height: i-tip.preferred-height;
+        background: Theme.surface;
+        border-radius: Theme.radius_control;
+        border-width: Theme.border_width;
+        border-color: Theme.text_dim;
+
+        i-tip := VerticalLayout {
+            padding: Theme.space_8;
+
+            Text {
+                text: root.tip_text;
+                color: Theme.text;
+                font-size: Theme.font_size_sm;
+                font-family: Theme.font_ui;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
