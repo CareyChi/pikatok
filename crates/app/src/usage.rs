@@ -27,7 +27,7 @@ use crate::quota_service::QuotaControl;
 
 /// 本体支持的插件接口版本（[plugin-spec.md](../../../docs/plugin-spec.md) §11）。
 pub const PLUGIN_API_VERSION: i64 = 1;
-/// 写线程队列中允许等待的用量批数；超过时用量线程等待，使首次导入不把整份历史攒在内存里。
+/// 写队列达到此长度时，用量批与文件清除先等待，使首次导入不把整份历史攒在内存里，也不在退出时留下大量积压。
 const MAX_QUEUED_BATCHES: usize = 1;
 
 #[derive(Debug, thiserror::Error)]
@@ -59,6 +59,8 @@ pub struct WriterSink {
     sender: Sender<WriteRequest>,
     closed: bool,
     passive: Option<QuotaControl>,
+    /// 用量线程的停止标志。
+    stop: Arc<AtomicBool>,
 }
 
 impl WriterSink {
@@ -67,6 +69,7 @@ impl WriterSink {
             sender,
             closed: false,
             passive: None,
+            stop: Arc::default(),
         }
     }
 
@@ -80,18 +83,27 @@ impl WriterSink {
     pub fn closed(&self) -> bool {
         self.closed
     }
+
+    /// 等待写队列空出。停止标志置位后不再等待，调用方仍须发出请求：引擎在返回后推进内存状态。
+    fn wait_for_queue(&self) {
+        // 写线程退出后队列被丢弃，长度归零，等待随之结束。
+        while !self.closed
+            && !self.stop.load(Ordering::Acquire)
+            && self.sender.len() >= MAX_QUEUED_BATCHES
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 impl UsageSink for WriterSink {
     fn batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState) {
-        // 写线程退出后队列被丢弃，长度归零，等待随之结束。
-        while !self.closed && self.sender.len() >= MAX_QUEUED_BATCHES {
-            thread::sleep(Duration::from_millis(1));
-        }
+        self.wait_for_queue();
         self.request(WriteRequest::Usage { records, file });
     }
 
     fn reset_file(&mut self, plugin_id: &str, stream_id: &str, path: &Path) {
+        self.wait_for_queue();
         self.request(WriteRequest::ResetFile {
             plugin_id: plugin_id.to_owned(),
             stream_id: stream_id.to_owned(),
@@ -417,6 +429,7 @@ fn run(
     let (plugins, rows) = load_usage_plugins(config)?;
     let mut sink = WriterSink::new(config.sender.clone());
     sink.passive = config.passive.clone();
+    sink.stop = Arc::clone(cancel);
     // 内置插件首次出现时写入启用的行，须先于重读写入摘要的请求。
     for plugin in &plugins {
         if plugin.source == PluginSource::Builtin
@@ -897,6 +910,74 @@ mod tests {
         assert!(usage_batches >= 1);
         assert!(usage_batches < 50);
         assert!(!reread_done_sent);
+    }
+
+    /// 停止标志已置位时，即使队列已满且无人消费，`batch` 也直接发出本批并返回。
+    #[test]
+    fn batch_sends_without_waiting_once_stopped() {
+        let (tx, rx) = unbounded::<WriteRequest>();
+        let mut sink = WriterSink::new(tx);
+        sink.stop = Arc::new(AtomicBool::new(true));
+        for _ in 0..MAX_QUEUED_BATCHES {
+            sink.request(WriteRequest::DropIndexes);
+        }
+        let file = FileState {
+            plugin_id: "paper-observatory".into(),
+            stream_id: "logs".into(),
+            path: PathBuf::from("synthetic.jsonl"),
+            file_key: "synthetic-key".into(),
+            size: 0,
+            mtime: Timestamp::UNIX_EPOCH,
+            offset: 0,
+            cursor: None,
+            context: Map::new(),
+            bad_records: 0,
+            last_error: None,
+            inapplicable: false,
+            read_at: Timestamp::UNIX_EPOCH,
+        };
+
+        // 在另一线程调用，仍在等待时由超时判为失败。
+        let (done_tx, done_rx) = unbounded();
+        thread::spawn(move || {
+            sink.batch(Vec::new(), file);
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("batch 仍在等待写队列");
+
+        let queued: Vec<_> = rx.try_iter().collect();
+        assert_eq!(queued.len(), MAX_QUEUED_BATCHES + 1);
+        assert!(matches!(queued.last(), Some(WriteRequest::Usage { .. })));
+    }
+
+    /// 未停止且队列已满时，`reset_file` 等待消费后才发出。
+    #[test]
+    fn reset_file_waits_for_a_full_queue() {
+        let (tx, rx) = unbounded::<WriteRequest>();
+        let mut sink = WriterSink::new(tx);
+        for _ in 0..MAX_QUEUED_BATCHES {
+            sink.request(WriteRequest::DropIndexes);
+        }
+
+        let (done_tx, done_rx) = unbounded();
+        thread::spawn(move || {
+            sink.reset_file("paper-observatory", "logs", Path::new("synthetic.jsonl"));
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_millis(200))
+                .is_err_and(|error| error.is_timeout()),
+            "reset_file 未等待写队列"
+        );
+
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("队列消费后 reset_file 仍未返回");
+        assert!(matches!(rx.try_recv(), Ok(WriteRequest::ResetFile { .. })));
     }
 
     /// 线程空闲时先排入扫描命令再调用 stop()，随后的扫描应被取消。
