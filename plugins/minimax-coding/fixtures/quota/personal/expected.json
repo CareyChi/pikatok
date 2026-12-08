@@ -1,9 +1,9 @@
 {
   "windows": [
-    { "id": "sample-model-a/interval", "label": "sample-model-a 当前周期", "used_ppm": 200000, "unit": "percent" },
-    { "id": "sample-model-b/interval", "label": "sample-model-b 当前周期", "used_ppm": 0, "unit": "percent" },
-    { "id": "sample-model-a/weekly", "label": "sample-model-a 本周", "used_ppm": 400000, "unit": "percent" },
-    { "id": "sample-model-b/weekly", "label": "sample-model-b 本周", "used_ppm": 1000000, "unit": "percent" }
+    { "id": "sample-model-a/interval", "used_ppm": 200000, "unit": "percent" },
+    { "id": "sample-model-b/interval", "used_ppm": 0, "unit": "percent" },
+    { "id": "sample-model-a/weekly", "used_ppm": 400000, "unit": "percent" },
+    { "id": "sample-model-b/weekly", "used_ppm": 1000000, "unit": "percent" }
   ],
   "balances": [],
   "fetched_at": "2026-12-08T00:00:00Z"

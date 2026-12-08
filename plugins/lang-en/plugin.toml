@@ -290,6 +290,7 @@ code = "en"
 "token" = "token"
 
 # --- plugins/*/plugin.toml ---
+"包含额度" = "Included Quota"
 "编程套餐 API 密钥" = "Coding Plan API Key"
 "访问令牌" = "Access Token"
 "管理 API 密钥" = "Management API Key"

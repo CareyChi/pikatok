@@ -3,7 +3,7 @@
 use std::{collections::BTreeSet, fs, path::Path};
 
 use app::i18n;
-use plugin::{HostInfo, parse_manifest, validate};
+use plugin::{Expr, HostInfo, StringExpr, parse_manifest, validate};
 
 /// 提取模板中的占位符参数索引集合：`{}` 按出现顺序编号，`{N}` 取序号，`{{`、`}}` 为字面花括号。
 fn placeholder_indices(template: &str) -> Result<BTreeSet<usize>, String> {
@@ -101,5 +101,119 @@ fn lang_en_covers_all_source_texts_with_matching_placeholders() {
         mismatched.is_empty(),
         "以下词条的占位符集合与原文不一致：\n{}",
         mismatched.join("\n")
+    );
+}
+
+fn collect_non_ascii_constants(expr: &Expr, out: &mut Vec<String>) {
+    if let Some(s) = expr.r#const.as_ref().and_then(|v| v.as_str())
+        && !s.is_ascii()
+    {
+        out.push(s.to_owned());
+    }
+    if let Some(s) = expr.default.as_ref().and_then(|v| v.as_str())
+        && !s.is_ascii()
+    {
+        out.push(s.to_owned());
+    }
+    if let Some(table) = &expr.table {
+        for v in table.values() {
+            if let Some(s) = v.as_str()
+                && !s.is_ascii()
+            {
+                out.push(s.to_owned());
+            }
+        }
+    }
+    for list in [
+        &expr.first,
+        &expr.max,
+        &expr.sum,
+        &expr.sub,
+        &expr.mul,
+        &expr.div,
+        &expr.concat,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        for child in list {
+            collect_non_ascii_constants(child, out);
+        }
+    }
+    for child in [&expr.delta, &expr.find, &expr.map, &expr.regex]
+        .into_iter()
+        .flatten()
+    {
+        collect_non_ascii_constants(child, out);
+    }
+}
+
+#[test]
+fn builtin_plugin_quota_label_exprs_have_no_non_ascii_constants() {
+    let plugins_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let mut entries: Vec<_> = fs::read_dir(&plugins_dir)
+        .unwrap_or_else(|err| panic!("读取 {} 失败：{err}", plugins_dir.display()))
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().join("plugin.toml"))
+        .filter(|path| path.is_file())
+        .collect();
+    entries.sort();
+    assert!(!entries.is_empty(), "未找到内置插件清单");
+
+    let mut violations = Vec::new();
+    for path in entries {
+        let content = fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("读取 {} 失败：{err}", path.display()));
+        let manifest = parse_manifest(&content)
+            .unwrap_or_else(|err| panic!("解析 {} 失败：{err}", path.display()));
+        let plugin_id = &manifest.plugin.id;
+
+        if let Some(quota) = &manifest.quota {
+            for (idx, window) in quota.report.window.iter().flatten().enumerate() {
+                if let Some(StringExpr::Expr(expr)) = &window.label {
+                    let mut found = Vec::new();
+                    collect_non_ascii_constants(expr, &mut found);
+                    if !found.is_empty() {
+                        violations.push(format!(
+                            "{plugin_id} quota.report.window[{idx}].label 含非 ASCII 常量：{found:?}"
+                        ));
+                    }
+                }
+            }
+            for (idx, balance) in quota.report.balance.iter().flatten().enumerate() {
+                if let Some(StringExpr::Expr(expr)) = &balance.label {
+                    let mut found = Vec::new();
+                    collect_non_ascii_constants(expr, &mut found);
+                    if !found.is_empty() {
+                        violations.push(format!(
+                            "{plugin_id} quota.report.balance[{idx}].label 含非 ASCII 常量：{found:?}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        for stream in &manifest.stream {
+            for (rule_idx, rule) in stream.rule.iter().enumerate() {
+                for (win_idx, window) in rule.quota.iter().flatten().enumerate() {
+                    if let Some(StringExpr::Expr(expr)) = &window.label {
+                        let mut found = Vec::new();
+                        collect_non_ascii_constants(expr, &mut found);
+                        if !found.is_empty() {
+                            violations.push(format!(
+                                "{plugin_id} stream[{}].rule[{rule_idx}].quota[{win_idx}].label 含非 ASCII 常量：{found:?}",
+                                stream.id
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "内置插件清单的非字面量额度标签包含无法翻译的非 ASCII 字符串常量：\n{}",
+        violations.join("\n")
     );
 }

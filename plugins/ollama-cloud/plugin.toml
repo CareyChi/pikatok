@@ -25,7 +25,7 @@ headers = { Authorization = "Bearer {{input.api_key}}" }
 
 [[quota.report.balance]]
 id = "included"
-label = { first = [{ response = "balance", path = "/included/period", as = "string" }, { const = "包含额度" }] }
+label = "包含额度"
 amount = { response = "balance", path = "/included/balance_usd" }
 total = { response = "balance", path = "/included/allowance_usd" }
 currency = "USD"

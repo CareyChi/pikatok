@@ -26,11 +26,9 @@ headers = { Authorization = "Bearer {{input.api_key}}" }
 [[quota.report.window]]
 each = { response = "remains", path = "/model_remains", where = [{ path = "/current_interval_remaining_percent", exists = true }] }
 id = { concat = [{ item = "/model_name" }, { const = "/interval" }] }
-label = { concat = [{ item = "/model_name" }, { const = " 当前周期" }] }
 used_percent = { sub = [{ const = 100 }, { item = "/current_interval_remaining_percent" }] }
 
 [[quota.report.window]]
 each = { response = "remains", path = "/model_remains", where = [{ path = "/current_weekly_remaining_percent", exists = true }] }
 id = { concat = [{ item = "/model_name" }, { const = "/weekly" }] }
-label = { concat = [{ item = "/model_name" }, { const = " 本周" }] }
 used_percent = { sub = [{ const = 100 }, { item = "/current_weekly_remaining_percent" }] }

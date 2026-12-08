@@ -1,7 +1,7 @@
 {
   "windows": [],
   "balances": [
-    { "id": "included", "label": "sample-period", "amount": "12.5", "total": "20", "unit": "money", "currency": "USD" },
+    { "id": "included", "label": "包含额度", "amount": "12.5", "total": "20", "unit": "money", "currency": "USD" },
     { "id": "purchased", "label": "已购买额度", "amount": "3", "unit": "money", "currency": "USD" }
   ],
   "fetched_at": "2026-12-08T00:00:00Z"

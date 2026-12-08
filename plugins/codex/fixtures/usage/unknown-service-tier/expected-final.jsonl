@@ -1,0 +1,1 @@
+{"timestamp":"2026-01-10T10:00:04.000Z","model":"gpt-6.2-sol","dedup":["00000000-0000-7000-8000-000000000051",990],"input":300,"output":40,"cache_read":100,"reasoning":10,"session":"00000000-0000-7000-8000-000000000051","cwd":"/synthetic/project-c","provider":"openai","service_tier":"priority","on_duplicate":"ignore"}

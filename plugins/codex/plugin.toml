@@ -55,7 +55,10 @@ when = [
   { path = "/type", eq = "event_msg" },
   { path = "/payload/type", eq = "thread_settings_applied" },
 ]
-set = { service_tier = { map = { path = "/payload/thread_settings/service_tier" }, table = { default = "standard", priority = "priority", fast = "priority", flex = "flex" } } }
+set = { service_tier = { first = [
+  { map = { path = "/payload/thread_settings/service_tier" }, table = { default = "standard", priority = "priority", fast = "priority", flex = "flex" } },
+  { path = "/payload/thread_settings/service_tier" },
+] } }
 
 # 用量：输入含缓存命中，输出已含推理。优先取单次值 last_token_usage，没有时对累计值 total_token_usage 求 delta。
 # 单次值全为 0 的记录（上下文窗口快照，累计值不变）不是请求，跳过。
@@ -155,7 +158,10 @@ when = [
   { path = "/type", eq = "event_msg" },
   { path = "/payload/type", eq = "thread_settings_applied" },
 ]
-set = { service_tier = { map = { path = "/payload/thread_settings/service_tier" }, table = { default = "standard", priority = "priority", fast = "priority", flex = "flex" } } }
+set = { service_tier = { first = [
+  { map = { path = "/payload/thread_settings/service_tier" }, table = { default = "standard", priority = "priority", fast = "priority", flex = "flex" } },
+  { path = "/payload/thread_settings/service_tier" },
+] } }
 
 # 用量：输入含缓存命中，输出已含推理。优先取单次值 last_token_usage，没有时对累计值 total_token_usage 求 delta。
 # 单次值全为 0 的记录（上下文窗口快照，累计值不变）不是请求，跳过。
