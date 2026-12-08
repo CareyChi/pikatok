@@ -39,6 +39,7 @@ use crate::{
     accounts::{AccountForm, Accounts},
     bridge::panel_quota::quota_error_phrase,
     quota_service::{QuotaControl, QuotaServiceError},
+    secrets::Secret,
     settings::QuotaOrder,
     usage::{PLUGIN_API_VERSION, read_plugin_rows},
 };
@@ -624,14 +625,7 @@ impl AccountSettings {
             return;
         };
         let manifest = manifest.clone();
-        let form = AccountForm {
-            id,
-            label: account.label.clone(),
-            values: BTreeMap::new(),
-            refresh_secs: account.refresh_secs,
-            enabled,
-            sort: account.sort,
-        };
+        let form = toggle_form(account, enabled);
         window
             .global::<AccountsData>()
             .set_list_error(AccountsListError::None);
@@ -1105,4 +1099,208 @@ fn load(
     let mut accounts = store::query_accounts(&store::open_read_only(db_path)?)?;
     accounts.sort_by_key(|account| (account.sort, account.id));
     Ok(Loaded { accounts, plugins })
+}
+
+fn toggle_form(account: &Account, enabled: bool) -> AccountForm {
+    let values = account
+        .inputs
+        .iter()
+        .map(|(id, value)| (id.clone(), Secret::new(value.clone())))
+        .collect();
+    AccountForm {
+        id: account.id,
+        label: account.label.clone(),
+        values,
+        refresh_secs: account.refresh_secs,
+        enabled,
+        sort: account.sort,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeMap,
+        fs,
+        path::PathBuf,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
+    };
+
+    use jiff::tz::TimeZone;
+    use plugin::parse_manifest;
+
+    use super::toggle_form;
+    use crate::{
+        accounts::{AccountForm, Accounts, split_account_signals},
+        secrets::{Secret, SecretError, SecretStore},
+    };
+
+    const MANUAL_WITH_REQUIRED_INPUT: &str = r#"
+[plugin]
+id = "example-manual"
+name = "Example Manual"
+version = "1.0.0"
+api_version = 1
+kind = "service"
+
+[[input]]
+id = "base_url"
+label = "接口地址"
+type = "url"
+required = true
+
+[[input]]
+id = "note"
+label = "备注"
+type = "text"
+required = false
+
+[[input]]
+id = "key"
+label = "密钥"
+type = "secret"
+required = true
+
+[quota]
+hosts = ["api.example.com"]
+account = "manual"
+refresh_secs = 300
+
+[[quota.request]]
+id = "balance"
+method = "GET"
+url = "https://api.example.com/balance"
+headers = { Authorization = "Bearer {{input.key}}" }
+
+[[quota.report.balance]]
+id = "main"
+amount = { response = "balance", path = "/remaining" }
+"#;
+
+    #[derive(Clone, Default)]
+    struct MemorySecrets(Arc<Mutex<BTreeMap<String, String>>>);
+
+    impl SecretStore for MemorySecrets {
+        fn set(&self, name: &str, secret: &Secret) -> Result<(), SecretError> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(name.to_owned(), secret.expose().to_owned());
+            Ok(())
+        }
+
+        fn get(&self, name: &str) -> Result<Option<Secret>, SecretError> {
+            Ok(self.0.lock().unwrap().get(name).cloned().map(Secret::new))
+        }
+
+        fn delete(&self, name: &str) -> Result<(), SecretError> {
+            self.0.lock().unwrap().remove(name);
+            Ok(())
+        }
+    }
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "pikatok-accounts-toggle-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn db(&self) -> PathBuf {
+            self.0.join("pikatok.db")
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn toggle_form_preserves_required_non_secret_inputs() {
+        let dir = TestDir::new();
+        let prices = Arc::new(pricing::builtin_price_table().unwrap());
+        let writer = store::spawn_writer(
+            store::open(dir.db()).unwrap(),
+            pricing::make_pricer(prices),
+            TimeZone::UTC,
+        )
+        .unwrap();
+        let (_forwarded, changes) = split_account_signals(writer.signals.clone()).unwrap();
+        let secrets = MemorySecrets::default();
+        let mut accounts = Accounts::new(
+            dir.db(),
+            writer.sender.clone(),
+            changes,
+            Box::new(secrets.clone()),
+        )
+        .unwrap();
+        let manifest = parse_manifest(MANUAL_WITH_REQUIRED_INPUT).unwrap();
+        let find = |id: i64| {
+            store::query_accounts(&store::open_read_only(dir.db()).unwrap())
+                .unwrap()
+                .into_iter()
+                .find(|account| account.id == id)
+                .unwrap()
+        };
+
+        let created = accounts
+            .save(
+                &manifest,
+                &AccountForm {
+                    id: 0,
+                    label: "主力".into(),
+                    values: BTreeMap::from([
+                        ("base_url".into(), Secret::new("https://api.example.com")),
+                        ("note".into(), Secret::new("fictional")),
+                        ("key".into(), Secret::new("fictional-key")),
+                    ]),
+                    refresh_secs: Some(600),
+                    enabled: true,
+                    sort: 3,
+                },
+            )
+            .unwrap();
+        let saved = find(created.id);
+        let initial_refs = saved.secret_refs.clone();
+        let initial_secrets = secrets.0.lock().unwrap().clone();
+
+        // 停用
+        accounts
+            .save(&manifest, &toggle_form(&saved, false))
+            .unwrap();
+        let disabled = find(created.id);
+        assert!(!disabled.enabled);
+        assert_eq!(disabled.inputs, saved.inputs);
+        assert_eq!(disabled.secret_refs, initial_refs);
+        assert_eq!(disabled.label, "主力");
+        assert_eq!(disabled.refresh_secs, Some(600));
+        assert_eq!(disabled.sort, 3);
+        assert_eq!(*secrets.0.lock().unwrap(), initial_secrets);
+
+        // 再启用
+        accounts
+            .save(&manifest, &toggle_form(&disabled, true))
+            .unwrap();
+        let reenabled = find(created.id);
+        assert!(reenabled.enabled);
+        assert_eq!(reenabled.inputs, saved.inputs);
+        assert_eq!(reenabled.secret_refs, initial_refs);
+        assert_eq!(*secrets.0.lock().unwrap(), initial_secrets);
+
+        drop(accounts);
+        writer.join().unwrap();
+    }
 }
