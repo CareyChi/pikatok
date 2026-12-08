@@ -68,7 +68,7 @@ match = ["gemini-2.5-flash-lite"]
 source_url = "https://aistudio.google.com/docs/pricing"
 checked = "2026-12-07"
 
-# 只有隐式缓存读价；上下文加价档与存储价格未找到；页面未将该模型归入 Pro、Flash 或 Flash-Lite；生效日未标明，按 D30 取 2025-01-01。
+# 只有隐式缓存读价；上下文加价档与存储价格未找到；页面未将该模型归入 Pro、Flash 或 Flash-Lite；优惠期至 2026-11-30 结束，优惠价只公布输入与输出（生效日与优惠价来源：https://ai.google.dev/gemini-api/docs/changelog）。
 [[model]]
 id = "gemini-4-carbon"
 provider = "google"
@@ -76,7 +76,7 @@ currency = "USD"
 basis = "prompt_total"
 match = ["gemini-4-carbon"]
 source_url = "https://aistudio.google.com/docs/pricing"
-checked = "2026-12-07"
+checked = "2026-12-08"
 
 # 只有隐式缓存读价；虽列有 1M 上下文窗口但未找到长上下文价格档；未推断模型类别；生效日未标明，按 D30 取 2025-01-01。
 [[model]]
@@ -98,7 +98,7 @@ match = ["gemini-4-hydrogen"]
 source_url = "https://aistudio.google.com/docs/pricing"
 checked = "2026-12-07"
 
-# 已弃用但页面仍列价；2026-12-15 起请求路由到 Carbon；价格生效日未标明，按 D30 取 2025-01-01。
+# 已弃用但页面仍列价；2026-12-15 起请求路由到 Carbon；优惠期至 2026-11-30 结束，优惠价官方未公布（生效日来源：https://ai.google.dev/gemini-api/docs/changelog）。
 [[model]]
 id = "gemini-4-argon"
 provider = "google"
@@ -106,7 +106,7 @@ currency = "USD"
 basis = "prompt_total"
 match = ["gemini-4-argon"]
 source_url = "https://aistudio.google.com/docs/pricing"
-checked = "2026-12-07"
+checked = "2026-12-08"
 
 [[price]]
 model = "gemini-3.1-pro-preview"
@@ -272,18 +272,27 @@ input = "0.18"
 output = "0.72"
 cache_read = "0.018"
 
+# 优惠价（2026-11-10 至 2026-11-30），只公布输入与输出；来源：https://ai.google.dev/gemini-api/docs/changelog
 [[price]]
 model = "gemini-4-carbon"
-from = "2025-01-01"
+from = "2026-11-10"
+service_tier = "standard"
+input = "2.00"
+output = "10.00"
+
+# 生效日来源：https://ai.google.dev/gemini-api/docs/changelog
+[[price]]
+model = "gemini-4-carbon"
+from = "2026-12-01"
 service_tier = "standard"
 input = "4.00"
 output = "20.00"
 cache_read = "0.20"
 
-# † 单次抓取，待复核。
+# † 单次抓取，待复核；生效日来源：https://ai.google.dev/gemini-api/docs/changelog
 [[price]]
 model = "gemini-4-carbon"
-from = "2025-01-01"
+from = "2026-12-01"
 service_tier = "priority"
 input = "7.20"
 output = "36.00"
@@ -323,18 +332,19 @@ input = "2.70"
 output = "13.50"
 cache_read = "0.135"
 
+# 生效日来源：https://ai.google.dev/gemini-api/docs/changelog
 [[price]]
 model = "gemini-4-argon"
-from = "2025-01-01"
+from = "2026-12-01"
 service_tier = "standard"
 input = "4.00"
 output = "20.00"
 cache_read = "0.20"
 
-# † 单次抓取，待复核。
+# † 单次抓取，待复核；生效日来源：https://ai.google.dev/gemini-api/docs/changelog
 [[price]]
 model = "gemini-4-argon"
-from = "2025-01-01"
+from = "2026-12-01"
 service_tier = "priority"
 input = "7.20"
 output = "36.00"
