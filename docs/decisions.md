@@ -86,5 +86,9 @@
 | D86 | 2026-12-08 | xAI 价格以 `docs.x.ai` 301 指向的 `docs.grok.com` 页面为官方来源；priority 按官方 2 倍规则录入，批量与区域端点价不录 | 重定向由官方域名给出；批量与区域端点不是本机客户端的计费路径 | R09 |
 | D87 | 2026-12-08 | 点击面板以外时隐藏：Windows 上用低级鼠标钩子，只在面板可见期间安装，隐藏即卸载；托盘图标区域的点击忽略 | 失焦事件在面板没拿到前台时不会到达；面板隐藏时不保留钩子 | B02、[ui.md](ui.md) §3.2 |
 | D88 | 2026-12-08 | “托盘不可用”提示放在设置的“启动”分段 | [architecture.md](architecture.md) §7.1 只规定设置页，未指定分段；它与程序启动方式直接相关 | U02、[ui.md](ui.md) §4.6 |
+| D89 | 2026-12-08 | `json` 文档上限 64 MiB，压缩 `jsonl` 解压后上限 512 MiB；超限的文件本次不导入并计一次解析失败，不截断 | [architecture.md](architecture.md) §6.1 要求有上限但未给数值；长会话日志解压后明显大于单份 JSON 文档，分开取值避免漏记 | [plugin-spec.md](plugin-spec.md) §4.2 |
+| D90 | 2026-12-08 | 表达式拼装的标签不写需要翻译的文字：MiniMax 窗口去掉 `label`（显示窗口 id），Ollama 包含额度余额用固定标签“包含额度” | 词条按原文整串匹配，拼出的整串无法翻译；不为此扩展规范 | [plugin-spec.md](plugin-spec.md) §13 |
+| D91 | 2026-12-08 | Gemini 4 优惠期（至 2026-11-30）只录官方写明的价：`gemini-4-argon` 价格行改从 2026-12-01 起，之前的请求显示未定价；`gemini-4-carbon` 增 2026-11-10 起的优惠段，只含输入与输出价 | 官方更新日志写明两个模型有优惠期，现价不适用于该期间；argon 优惠价与 carbon 优惠期缓存、priority 价未公布，价格未经核实不入表 | [pricing.md](pricing.md) §6、§8.4 |
+| D92 | 2026-12-08 | Linux X11 上面板按点击点所在显示器的边界定位，不扣除任务栏；查不到显示器时不定位 | 取工作区需要为此新增 X11 直接依赖；面板贴图标上下方弹出，显示器边界已能保证不出屏 | [ui.md](ui.md) §3.2、U02 |
 | D70 | 2026-12-07 | P5 切换只改 `settings.toml` 类配置文件，不读写任何登录凭据文件；Codex 自定义接口写独立的 `model_providers.pikatok` 表，密钥用 `experimental_bearer_token`；上次写入的模型与额外键记在 `switch_log.written_keys` 以便下次清除 | 官方登录状态不受影响；用户自己的 provider 条目不改；删除范围可确定 | [dev-core.md](dev-core.md) §8.1、W02–W04 |
 | D12 | 2026-12-07 | `claude-code` 与 `codex` 的新增核实点（过滤合成记录、不使用 `iterations` 与 `token_usage_record`、服务层级取自 `thread_settings_applied`）写入 sources.md，由 G01、G02 按其实现 | 本机真实数据核实结果 | G01、G02 |
