@@ -523,7 +523,7 @@ pub enum QuotaOutcome {
 | G37 | `opencode-go` | 用量窗口 | P4 | 未开始 |
 | G38 | `ollama-cloud` | 余额与窗口 | P4 | ✔ 完成 |
 | G39 | `command-code` | 额度 | P4 | 未开始 |
-| G40 | `lang-en` | 英文语言插件（[plugin-spec.md](plugin-spec.md) §13）：覆盖程序界面、托盘、通知与内置插件清单显示文字的全部原文，仓库测试比对覆盖 | P6 | 进行中 |
+| G40 | `lang-en` | 英文语言插件（[plugin-spec.md](plugin-spec.md) §13）：覆盖程序界面、托盘、通知与内置插件清单显示文字的全部原文，仓库测试比对覆盖 | P6 | ✔ 完成 |
 
 ## 8. 配置切换（switch，P5）
 
