@@ -220,10 +220,20 @@ fn backup(connection: &Connection, path: &Path, version: i64) -> Result<(), Stor
         .join("backups");
     fs::create_dir_all(&directory)?;
     let destination = directory.join(format!("pikatok-v{version}.db"));
-    let destination_text = destination
+    let temp = directory.join(format!("pikatok-v{version}.db.tmp"));
+    match fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let temp_text = temp
         .to_str()
-        .ok_or_else(|| StoreError::InvalidBackupPath(destination.clone()))?;
-    connection.execute("VACUUM INTO ?1", [destination_text])?;
+        .ok_or_else(|| StoreError::InvalidBackupPath(temp.clone()))?;
+    if let Err(error) = connection.execute("VACUUM INTO ?1", [temp_text]) {
+        let _ = fs::remove_file(&temp);
+        return Err(error.into());
+    }
+    fs::rename(&temp, &destination)?;
     let mut backups = Vec::<(i64, PathBuf)>::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;

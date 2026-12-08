@@ -375,6 +375,56 @@ fn failed_migration_rolls_back_and_keeps_backup() {
 }
 
 #[test]
+fn failed_migration_can_reopen_and_succeed_after_fix() {
+    let dir = TestDir::new();
+    let mut connection = Connection::open(dir.db()).unwrap();
+    connection
+        .execute_batch(
+            "CREATE TABLE example (value TEXT);
+             INSERT INTO example VALUES ('before-first');
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    let broken = ["", "CREATE TABLE transient (id INTEGER); INVALID SQL;"];
+    assert!(migrate(&mut connection, &dir.db(), &broken).is_err());
+    assert!(dir.0.join("backups/pikatok-v1.db").exists());
+
+    // 模拟上次迁移前数据更新以及遗留的临时备份文件。
+    connection
+        .execute("UPDATE example SET value = 'before-retry'", [])
+        .unwrap();
+    let temp_backup = dir.0.join("backups/pikatok-v1.db.tmp");
+    fs::write(&temp_backup, b"stale temp backup").unwrap();
+
+    let fixed = ["", "CREATE TABLE upgraded (id INTEGER);"];
+    migrate(&mut connection, &dir.db(), &fixed).unwrap();
+    let version: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    let has_upgraded: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'upgraded')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(has_upgraded);
+    assert!(!temp_backup.exists());
+
+    let backup = Connection::open(dir.0.join("backups/pikatok-v1.db")).unwrap();
+    let backup_version: i64 = backup
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    let backup_value: String = backup
+        .query_row("SELECT value FROM example", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(backup_version, 1);
+    assert_eq!(backup_value, "before-retry");
+    assert_eq!(fs::read_dir(dir.0.join("backups")).unwrap().count(), 1);
+}
+
+#[test]
 fn indexes_are_restored_on_reopen_and_ensure_is_idempotent() {
     let dir = TestDir::new();
     let mut db = open(dir.db()).unwrap();
