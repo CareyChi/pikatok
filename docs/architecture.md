@@ -22,7 +22,7 @@ pikatok 是单进程桌面程序。本体只实现通用功能；每个 Agent �
 
 | 用途 | 选择 | 理由 | 备选 |
 | --- | --- | --- | --- |
-| 语言 | Rust（版本见 `rust-toolchain.toml`） | 原生性能、单文件分发 | — |
+| 语言 | Rust（版本见 `rust-toolchain.toml`） | 原生性能、发行包无需安装运行时 | — |
 | 界面 | Slint 1.x，软件渲染（四个目标同一种，X01 选定，见 §2.3） | 声明式 `.slint` 标记便于实现自有视觉；无浏览器内核；ListView 自带虚拟化；软件渲染不依赖显卡驱动、体积与内存最小 | iced（P0 验证不过时改用） |
 | 界面语言 | `i-slint-core` 的外部翻译器接口（`tr` 特性）加载语言插件词条；版本固定为与 `slint` 相同的精确版本 | 运行时加载词条、切换即时生效；`slint` 内置的打包翻译只能编译期打入，gettext 方式在 Windows 上不生效。该接口属内部接口，升级 Slint 时重新核对 | — |
 | 托盘与菜单 | Windows：`tray-icon` + `muda`；Linux：`ksni` 0.3，依赖声明 `default-features = false, features = ["async-io", "blocking"]`（StatusNotifierItem，经 D-Bus，不依赖 GTK 与 tokio） | 提供图标点击位置用于弹窗定位；Linux 不引入 GTK 以保持轻量 | Windows 直接调用 Win32 `Shell_NotifyIcon` |
@@ -90,7 +90,7 @@ pikatok/
 ├── crates/
 │   ├── model/              标准用量记录、标准额度报告、金额等类型；无 IO
 │   ├── plugin/             清单类型、校验、路径模板、表达式求值、加载与授权、schema 生成
-│   ├── pricing/            价格表解析与计价引擎；内置价格表 data/*.toml
+│   ├── pricing/            价格表解析与计价引擎；内置价格表 data/prices.json
 │   ├── store/              SQLite 连接、迁移、查询
 │   ├── ingest/             用量引擎：文件发现、监听、格式读取、规则执行
 │   ├── quota/              额度引擎：凭据、请求、映射、刷新计划
@@ -113,7 +113,14 @@ pikatok/
 | switch | model |
 | app | 全部 |
 
-- 内置插件目录在编译时嵌入程序（app 的构建脚本列出 `plugins/*/plugin.toml`）。
+- 发行形态是一个目录：入口可执行文件加外部数据文件，不打包成单个可执行文件。内置插件与内置价格表是程序目录（可执行文件所在目录）下 `data/builtin/` 中的文件，启动时读取一次，不编译进程序；文件缺失或读取失败按启动错误处理，不使用替代来源。程序代码、界面、SQLite 与数据库迁移脚本仍编译进可执行文件。
+
+  | 程序目录下 | 内容 | 仓库来源 |
+  | --- | --- | --- |
+  | `data/builtin/plugins/<id>/plugin.toml` | 内置插件 | `plugins/<id>/plugin.toml` |
+  | `data/builtin/prices.json` | 内置价格表（全部厂商） | `crates/pricing/data/prices.json` |
+
+- app 的构建脚本把上表文件复制到构建输出目录（`target/<profile>/`），本机构建与发行包的布局一致；测试与示例程序直接读取仓库来源。
 - ingest、quota 只产出标准记录与报告，不直接写库，也不计价。计价在写线程内进行：app 从 pricing 构造计价函数注入写线程（类型 `Pricer` 定义在 model），store 不依赖 pricing。
 - `crates/pricing/data/` 下的价格数据含平台与模型名，是 §1 规则的唯一数据例外。
 - 各 crate 的公开接口在 [dev-core.md](dev-core.md) 对应任务中规定。
@@ -125,9 +132,9 @@ pikatok/
 | Windows | `%APPDATA%\pikatok\` |
 | Linux | `$XDG_DATA_HOME/pikatok/`（缺省 `~/.local/share/pikatok/`） |
 
-可执行文件同目录存在 `portable.flag` 时为便携模式，数据目录为可执行文件旁的 `data/`。
+可执行文件同目录存在 `portable.flag` 时为便携模式，数据目录为可执行文件旁的 `data/`。程序目录的 `data/builtin/` 是随版本发布的只读数据（§4），升级时整个替换，不属于用户数据；便携模式下它与用户数据同在 `data/` 下。
 
-目录内容：`pikatok.db`、`settings.toml`、`pricing-overrides.toml`、`plugins/`（用户插件）、`backups/`（数据库迁移前备份与 P5 配置备份）、`logs/`。格式见 [data-model.md](data-model.md)。
+目录内容：`pikatok.db`、`settings.toml`、`pricing-overrides.json`、`plugins/`（用户插件）、`backups/`（数据库迁移前备份与 P5 配置备份）、`logs/`。格式见 [data-model.md](data-model.md)。
 
 ## 6. 安全与隐私
 
@@ -140,6 +147,7 @@ pikatok/
 - 请求只发往声明的主机（或账户 `url` 输入的主机）；客户端凭据只发往声明的主机；HTTPS，重定向不跨主机、不降级为 HTTP。
 - 正则使用线性时间引擎；单行、单个响应、单个 JSON 文档都有大小上限。
 - 用户插件首次启用及访问声明变化时须用户批准。
+- 程序目录中的内置插件与可执行文件同属程序本体，免授权。
 
 ### 6.2 数据与凭据
 
@@ -174,4 +182,4 @@ pikatok/
 | 开机启动 | `$XDG_CONFIG_HOME/autostart/pikatok.desktop` |
 | 文件监听 | inotify；监听数达到系统上限时在设置页显示该根目录“监听受限”，并提示上限参数名，不改用轮询 |
 | 运行依赖 | 以 C01 的依赖检查白名单为准，写入 README 的安装说明 |
-| 分发 | `tar.gz`：可执行文件、`portable.flag`、`.desktop` 与图标；不做发行版软件包 |
+| 分发 | `tar.gz`：可执行文件、`data/builtin/`、`portable.flag`、`.desktop` 与图标；不做发行版软件包 |

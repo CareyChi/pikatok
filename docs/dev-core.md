@@ -253,7 +253,7 @@ pub fn eval(expr: &Expr, scope: &Scope) -> Result<Value, EvalError>;
 | E02 | 清单校验 | `api_version` 与 `min_app`、`id` 格式与唯一、`badge` 格式、根目录候选互斥规则、glob 与正则可编译、SQL 为单条只读 `SELECT` 且含 `:cursor`、条件写法（含 `any`、`not`、数值比较）、`delta` 不在 `each` 内、凭据指针非空且任一段不含 `refresh`、`hosts` 格式（有 `url` 输入时允许为空）、静态 `url` 模板为 `https://`、模板引用存在、`url` 输入只在 URL 开头、`url` 与 `body` 不引用可选输入、写 `quota` 的规则有 `quota_time`、`emit` 必填字段齐全 | 单测：每条校验规则一个失败用例 | P1 | ✔ 完成 |
 | E03 | 路径模板与根目录解析 | 模板变量（§3.2 表，含 `{env:NAME}`）、`env`、`json_file`、`file`、`exclusive` 分组、用户添加的根目录（带 `id`）；尚不存在的候选给出其最近一层已存在的上级目录供监听；`root_file` 按根目录解析顺序查找；符号链接解析后仍须位于根目录内 | 单测：三平台变量表、`{env:NAME}` 未设置、独占规则、`json_file` 缺失、上级目录计算 | P1 | ✔ 完成 |
 | E04 | 值表达式求值 | [plugin-spec.md](plugin-spec.md) §8 全部表达式与附加键、类型规则；§4.3 条件（含 `any`、`not`、数值比较）；`delta` 按位置保存基准、同一记录同一位置只求值一次；`each`/`item`/`key` 作用域 | 单测：每种表达式含缺失、`null`、类型不符、负数、除零；同一累计字段在 `sub` 内与另一字段中各用一次 `delta` 时两处结果都正确 | P1 | ✔ 完成 |
-| E05 | 插件加载与授权 | 内置嵌入与用户目录加载、同 id 覆盖、启停状态（`plugins` 表）、访问声明与摘要、批准状态判断；`api_version` 不同或 `min_app` 高于本体时不启用；`usage_digest`、`dedup_digest` 与 `reread_needed`（表中旧值为空视为不同；`dedup_digest` 不同时删除已消失文件的记录）；读 `plugins` 表、调用比对、经 `WriteRequest::PluginState` 写入由 app 完成（I06 接入），plugin crate 不访问数据库；启动时在用量线程开始扫描之前完成比对，运行中重新加载插件时再次比对；单个插件失败不影响其他 | 单测：覆盖、失败隔离、访问声明变化需重新批准、用量部分变化列为重读、去重键变化附带删除标记 | P1 | ✔ 完成 |
+| E05 | 插件加载与授权 | 内置目录与用户目录加载、同 id 覆盖、启停状态（`plugins` 表）、访问声明与摘要、批准状态判断；`api_version` 不同或 `min_app` 高于本体时不启用；`usage_digest`、`dedup_digest` 与 `reread_needed`（表中旧值为空视为不同；`dedup_digest` 不同时删除已消失文件的记录）；读 `plugins` 表、调用比对、经 `WriteRequest::PluginState` 写入由 app 完成（I06 接入），plugin crate 不访问数据库；启动时在用量线程开始扫描之前完成比对，运行中重新加载插件时再次比对；单个插件失败不影响其他 | 单测：覆盖、失败隔离、访问声明变化需重新批准、用量部分变化列为重读、去重键变化附带删除标记 | P1 | ✔ 完成 |
 | E06 | 清单结构描述 | 由清单类型生成 `plugins/plugin.schema.json`；测试比对仓库中的文件，不一致时失败并提示重新生成的命令 | 测试通过 | P1 | ✔ 完成 |
 | E07 | 语言插件 | [plugin-spec.md](plugin-spec.md) §13：`kind = "language"` 与 `[language]` 的类型、校验、`plugin.schema.json`；加载结果提供语言代码与词条 | 单测：合法清单、每条校验规则一个失败用例；schema 比对 | P6 | ✔ 完成 |
 
@@ -401,10 +401,11 @@ impl PriceBook {
 | R03 | 档位选择与金额计算 | [pricing.md](pricing.md) §3–§5；含 `output_max` 的档位排序；生效期与服务层级选择；逐项取整 | 单测：本文件 §1.4 所列场景；[pricing.md](pricing.md) §4 输入 × 输出分档示例；§5.1 示例结果一致 | P1 | ✔ 完成 |
 | R04 | 计价状态与算式 | [pricing.md](pricing.md) §6 全部状态；`explain` | 单测：每种状态一个用例 | P1 | ✔ 完成 |
 | R05 | 内置价格表（P1 模型） | 对照官方价格页录入 Anthropic、OpenAI、Google 全部在售文本模型，含长上下文档位、缓存单价、服务层级；逐条写 `source_url` 与 `checked`；[pricing.md](pricing.md) §8.4 的核实点结论补入该文件 | 加载测试通过；逐条附来源链接交主会话核对 | P1 | ✔ 完成 |
-| R06 | 覆盖文件与重算 | 读写 `pricing-overrides.toml`；`pricing_state` 迁移；按 [pricing.md](pricing.md) §9 的顺序换价、找出需重算的组合并经写线程分批重算；启动时比对发现程序升级带来的变化 | 单测：覆盖替换整条模型、为未定价模型添加价格后其请求被计价、条目摘要不变的组合不重算；手动：改价后账本金额更新 | P2 | ✔ 完成 |
+| R06 | 覆盖文件与重算 | 读写 `pricing-overrides.json`；`pricing_state` 迁移；按 [pricing.md](pricing.md) §9 的顺序换价、找出需重算的组合并经写线程分批重算；启动时比对发现程序升级带来的变化 | 单测：覆盖替换整条模型、为未定价模型添加价格后其请求被计价、条目摘要不变的组合不重算；手动：改价后账本金额更新 | P2 | ✔ 完成 |
 | R07 | 配置倍率 | [pricing.md](pricing.md) §7 | 单测 | P5 | ✔ 完成 |
 | R08 | 价格表在线更新 | 用户手动触发，从本仓库发布的价格表文件获取，校验通过后作为新的内置层；显示差异后确认生效 | 手动 | P6 | 进行中 |
 | R09 | 内置价格表（P4 模型） | 录入 P4 插件涉及的模型：DeepSeek、智谱 GLM、Kimi、MiniMax、通义千问、xAI Grok、小米 MiMo 等，人民币定价的平台按人民币录入 | 同 R05 | P4 | 进行中 |
+| R10 | 价格表 JSON 与展示名称 | 内置、覆盖、更新三种价格文件改为 [pricing.md](pricing.md) §8.2 的 JSON；模型加 `name`；界面按 §8.2「展示名称」显示 | `cargo test -p pricing`、`cargo test -p app`；转换前后全部模型的条目摘要一致 | P3 | 进行中 |
 
 ## 6. 额度引擎（quota crate）
 
@@ -570,6 +571,7 @@ pub enum QuotaOutcome {
 
 - 发布构建配置（根 `Cargo.toml`）：`opt-level = 3`、`lto = "fat"`、`codegen-units = 1`、`panic = "abort"`、`strip = true`。是否改用 `opt-level = "s"` 由 X01 的体积与启动测量决定。
 - Windows 可执行文件嵌入清单（DPI 感知：Per-Monitor V2，K01）、图标与版本信息（C02），以 `windows` 子系统链接；`pikatok-report` 为控制台程序，不进入发行包。
+- 发行形态为目录：入口可执行文件与 `data/builtin/`（[architecture.md](architecture.md) §4）。
 - Linux 发行包附 `.desktop` 文件与图标，可执行文件不依赖 GTK。
 - 四个目标使用同一套代码与同一渲染后端（[architecture.md](architecture.md) §2.3）。
 
@@ -581,13 +583,14 @@ pub enum QuotaOutcome {
 | --- | --- |
 | 触发 | 拉取请求与推送 `main`（忽略 `docs/**` 与 `**/*.md`）；手动触发且勾选 `release` 时发正式版，只能从 `main` |
 | 改动判定 | `crates/**`、`plugins/**`、`Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml` 变化：检查、构建并发布开发版；只改 `.github/**`：检查与构建，不发布；`Cargo.toml` 不存在时不运行 Rust 步骤；`Cargo.toml` 已存在而 `Cargo.lock` 或 `rust-toolchain.toml` 缺失时版本检查失败 |
-| 作业顺序 | 检测 → 版本检查 → 检查 → 草稿 → 构建（四个目标）→ 发布 → 清理旧开发版；发布失败时删除本次草稿 |
+| 作业顺序 | 检测 → 版本检查；之后“检查”与“草稿 → 构建（四个目标）”并行；两者全部成功才发布 → 清理旧开发版；检查、构建或发布失败时删除本次草稿 |
+| 缓存 | 缓存 Cargo 下载与 `target`。工作流设 `CARGO_INCREMENTAL=0`，检查作业另设 `CARGO_PROFILE_DEV_DEBUG=0`，使全部缓存留在仓库缓存上限（10 GB）之内；改动影响编译产物的环境变量时同时更换缓存键前缀 |
 | 检查 | 四个原生 runner 矩阵：`windows-2025`（x64）、`windows-11-arm`（arm64）、`ubuntu-22.04`（x64）、`ubuntu-22.04-arm`（arm64）；`cargo clippy --locked --workspace --all-targets -- -D warnings` 与 `cargo test --locked --workspace`（含全部内置插件的样本测试与 `plugin.schema.json` 一致性测试）四个都跑，`cargo fmt --all --check` 只在 Linux x64 跑；Linux 先安装工作流中列出的开发包 |
 | 构建 | 四个目标原生构建 `cargo build --release --locked -p app --bin pikatok`，不打包 `pikatok-report`。Windows：静态 C 运行时，dumpbin 检查不依赖 VC++ 运行库。Linux：`readelf` 检查动态依赖只在工作流定义的白名单内（Ubuntu 22.04 构建，glibc ≥ 2.35） |
 | 版本来源 | 根 `Cargo.toml` 的 `[workspace.package] version`（X.Y.Z），全部成员版本一致；app 的包名 `app`、bin `pikatok`；`rust-toolchain.toml` 与工作流中的工具链版本一致 |
 | 正式版 | 标签 `vX.Y.Z`，标题 `Pikatok X.Y.Z`，设为最新版；版本须高于已发布的最高正式版 |
 | 开发版 | 标签 `v<版本>+<提交前 8 位>`，预发布；版本取最高正式版的下一个补丁号（Cargo 版本更高时取 Cargo 版本） |
-| 产物 | `pikatok-<版本>-windows-<x64\|arm64>.zip`（`pikatok.exe`、空文件 `portable.flag`）；`pikatok-<版本>-linux-<x64\|arm64>.tar.gz`（`pikatok`、`portable.flag`、`pikatok.desktop`、`pikatok.png`）；`SHA256SUMS`。开发版文件名中 `+` 写作 `-` |
+| 产物 | `pikatok-<版本>-windows-<x64\|arm64>.zip`（`pikatok.exe`、`data/builtin/`、空文件 `portable.flag`）；`pikatok-<版本>-linux-<x64\|arm64>.tar.gz`（`pikatok`、`data/builtin/`、`portable.flag`、`pikatok.desktop`、`pikatok.png`）；`SHA256SUMS`。开发版文件名中 `+` 写作 `-` |
 | 清理 | 无正式版时保留最新 5 个开发版；有正式版时保留 1 个回退版与正式版之后最新 4 个 |
 | 权限 | 只用内置 `github.token`，无额外机密 |
 
@@ -603,3 +606,4 @@ pub enum QuotaOutcome {
 | C03 | 版本检查 | 设置中手动检查 GitHub 最新 Release 并打开下载页；不自动下载安装 | 手动 | P6 | 进行中 |
 | C04 | 性能测量 | 启动、内存、导入、查询的测量方法与记录，数据用 C07 生成 | 产出 [requirements.md](requirements.md) §4.1 的一行记录 | P2 | 进行中 |
 | C07 | 合成数据 | 自行定义一个虚构的 `jsonl` 格式及其插件清单（按 [plugin-spec.md](plugin-spec.md) 编写，放在 `crates/ingest/tests/fixtures/synthetic/`），生成可指定规模的该格式日志；向数据库填充指定条数的合成请求（分布于多个插件、模型、项目、档位与计价状态） | 生成 1 GB 日志与百万条请求各一次，供 I06、K07 验收 | P1 | ✔ 完成 |
+| C08 | 发行目录布局 | 内置插件与价格表移出可执行文件，改为程序目录下的外部文件，价格数据合为单一 `prices.json`（[architecture.md](architecture.md) §4）；构建脚本复制到构建输出目录；§9.2 的打包与产物核对同步；性能测量脚本复制整个布局 | `cargo test --workspace`；本机构建的程序目录含 `data/builtin/` 且启动后插件与价格可用；推送后 CI 通过，产物内容与 §9.2 一致 | P3 | 进行中 |

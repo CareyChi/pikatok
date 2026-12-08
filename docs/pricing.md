@@ -130,65 +130,84 @@ P5 的配置可设置倍率（如中转站按官方价 0.6 倍收费）。请求
 
 | 文件 | 位置 | 说明 |
 | --- | --- | --- |
-| 内置价格表 | `crates/pricing/data/<provider>.toml`，编译进程序 | 随版本发布 |
-| 用户覆盖 | 数据目录 `pricing-overrides.toml` | 在价格页编辑或手写 |
+| 内置价格表 | `crates/pricing/data/prices.json`，全部厂商在这一个文件中；发行包中位于程序目录 `data/builtin/prices.json` | 随版本发布 |
+| 用户覆盖 | 数据目录 `pricing-overrides.json` | 在价格页编辑或手写 |
 
 用户覆盖以模型 `id` 为单位整体替换内置条目（包括其全部价格行），不逐行合并；覆盖中出现内置没有的 `id` 即为新增模型。
 
 在线更新（P6，R08，只在用户点击时进行）：
 
-- 来源是本仓库最新正式 Release 的附件 `prices.toml`，内容为全部内置价格数据文件依次拼接，由发版流程生成。下载只跟随到 `github.com` 与 `release-assets.githubusercontent.com` 的 HTTPS 重定向；内容上限 1 MiB，按 §8.3 校验，不通过则整体不生效。
-- 与当前内置层比较后列出新增与变化的模型，用户确认后按下一条的同一日期规则与已保存的更新合并，保存为数据目录 `pricing-update.toml`（避免上次更新中本次附件没有的模型退回旧价）。
-- 内置层 = 程序内置表，其中 `pricing-update.toml` 里 `checked` 日期更晚的模型按 `id` 整体替换，内置没有的 `id` 新增；更新文件中缺少的模型不删除。程序升级后内置条目的 `checked` 不早于更新文件时以内置为准。用户覆盖仍优先于内置层。
+- 来源是本仓库最新正式 Release 的附件 `prices.json`，即内置价格数据文件，由发版流程上传。下载只跟随到 `github.com` 与 `release-assets.githubusercontent.com` 的 HTTPS 重定向；内容上限 1 MiB，按 §8.3 校验，不通过则整体不生效。
+- 与当前内置层比较后列出新增与变化的模型，用户确认后按下一条的同一日期规则与已保存的更新合并，保存为数据目录 `pricing-update.json`（避免上次更新中本次附件没有的模型退回旧价）。
+- 内置层 = 程序内置表，其中 `pricing-update.json` 里 `checked` 日期更晚的模型按 `id` 整体替换，内置没有的 `id` 新增；更新文件中缺少的模型不删除。程序升级后内置条目的 `checked` 不早于更新文件时以内置为准。用户覆盖仍优先于内置层。
 - 保存的更新文件加载失败时报告错误并忽略该文件，与用户覆盖文件的处理一致。
 
 ### 8.2 格式
 
-```toml
-[[model]]
-id = "example-sonnet"                       # 内部标识，唯一
-provider = "anthropic"
-currency = "USD"
-basis = "prompt_total"
-match = ["example-sonnet", "example-sonnet-2025*"]
-source_url = "https://example.com/pricing"
-checked = "2026-12-07"                      # 最近一次对照官方页面的日期
+内置价格表、用户覆盖与在线更新文件是同一种 JSON 格式（UTF-8），顶层只有 `models` 数组，每个模型带自己的价格行：
 
-[[price]]
-model = "example-sonnet"
-from = "2025-09-29"                         # 生效日期（UTC 当日 00:00 起）
-service_tier = "standard"
-prompt_max = 200000
-input = "3.00"
-output = "15.00"
-cache_read = "0.30"
-cache_write_5m = "3.75"
-cache_write_1h = "6.00"
-
-[[price]]
-model = "example-sonnet"
-from = "2025-09-29"
-service_tier = "standard"
-# 不写 prompt_max：无上限
-input = "6.00"
-output = "22.50"
-cache_read = "0.60"
-cache_write_5m = "7.50"
-cache_write_1h = "12.00"
+```json
+{
+  "models": [
+    {
+      "id": "example-sonnet",
+      "name": "Example Sonnet",
+      "match": ["example-sonnet", "example-sonnet-2025*"],
+      "provider": "anthropic",
+      "currency": "USD",
+      "basis": "prompt_total",
+      "source_url": "https://example.com/pricing",
+      "checked": "2026-12-07",
+      "prices": [
+        {
+          "from": "2025-09-29",
+          "service_tier": "standard",
+          "prompt_max": 200000,
+          "input": "3.00",
+          "cache_write_5m": "3.75",
+          "cache_write_1h": "6.00",
+          "cache_read": "0.30",
+          "output": "15.00"
+        },
+        {
+          "from": "2025-09-29",
+          "service_tier": "standard",
+          "input": "6.00",
+          "cache_write_5m": "7.50",
+          "cache_write_1h": "12.00",
+          "cache_read": "0.60",
+          "output": "22.50"
+        }
+      ]
+    }
+  ]
+}
 ```
 
-字段：
+字段（未列出的键是错误）：
 
 | 字段 | 必填 | 说明 |
 | --- | --- | --- |
-| `model.match` | 是 | 日志中的模型名匹配规则。记录带 `provider` 时先以 `provider/model` 形式匹配，不中再以 `model` 匹配；每种形式都先精确匹配，再在以 `*` 结尾的前缀规则中取最长前缀；匹配不区分大小写。多个模型的规则冲突时加载失败 |
-| `price.from` | 是 | 同一模型、同一层级的多组价格按 `from` 区分；请求取 `from` 不晚于其发生时刻的最新一组 |
-| `price.prompt_max`、`price.output_max` | 否 | 档位上限，含边界 |
-| 单价字段 | 否 | 未写表示该档不提供此项；见 §5 |
+| `id` | 是 | 模型标识，唯一；覆盖、更新与请求记录的 `price_model` 以它为键 |
+| `name` | 是 | 界面显示的模型名称；不参与匹配、计价与条目摘要（§9） |
+| `match` | 是 | 日志中的模型名匹配规则。记录带 `provider` 时先以 `provider/model` 形式匹配，不中再以 `model` 匹配；每种形式都先精确匹配，再在以 `*` 结尾的前缀规则中取最长前缀；匹配不区分大小写。多个模型的规则冲突时加载失败 |
+| `provider`、`currency`、`basis` | 是 | 厂商标识、币种、计档量口径（§3） |
+| `source_url`、`checked` | 是 | 官方价格页与最近一次对照的日期 |
+| `prices` | 是 | 价格行列表 |
+| `prices[].from` | 是 | 生效日期（UTC 当日 00:00 起）。同一层级的多组价格按 `from` 区分；请求取 `from` 不晚于其发生时刻的最新一组 |
+| `prices[].service_tier` | 否 | 缺省 `standard`（§4.1） |
+| `prices[].prompt_max`、`prices[].output_max` | 否 | 档位上限，含边界；不写表示无上限 |
+| `prices[].input` | 否 | 新增输入单价：未命中缓存、也未写入缓存的输入 |
+| `prices[].cache_write_5m`、`prices[].cache_write_1h` | 否 | 缓存写入单价，按缓存时长分开，与新增输入分开记 |
+| `prices[].cache_read`、`prices[].output` | 否 | 缓存读取与输出单价 |
+
+单价是十进制字符串（美元或元每百万 token）；不写表示该档不提供此项，见 §5。
+
+**展示名称**：界面中的模型一律显示 `name`（账本、详情抽屉、会话、筛选下拉、概览分布、价格页模型列表）；日志模型名按本节匹配规则找到条目，匹配不到时显示日志原名。概览分布与筛选下拉按展示名称合并，筛选某一名称包含其全部日志原名。详情抽屉的“模型”行给日志原名，展示名称不同时另起“价格表模型”行。导出与开发工具仍用日志原名。
 
 ### 8.3 加载校验
 
-加载失败时内置表使编译期测试失败；用户覆盖文件报告错误位置并整体不生效（继续使用内置表），界面显示错误。校验项：
+内置表由测试校验，运行时读取或校验失败按启动错误处理；用户覆盖文件报告错误位置（语法与类型错误给行列，校验错误给模型 `id`）并整体不生效（继续使用内置表），界面显示错误。校验项：
 
 - `id` 唯一；`match` 无冲突；`basis`、`currency`（`USD`、`CNY`）、`service_tier`（§4.1）取值合法。
 - 每组（模型、`from`、层级）内：（`prompt_max`, `output_max`）二元组唯一；每个 `prompt_max` 取值（含无上限）下恰有一档不写 `output_max`；至多一组档位不写 `prompt_max`。没有时，计档量超过最大 `prompt_max` 的请求标为 `tier_unmatched`（适用于有上下文长度上限的模型）。
@@ -204,7 +223,7 @@ cache_write_1h = "12.00"
 ## 9. 重算
 
 - **写入时计价**：新记录、`replace` 替换后的记录、`max` 合并后的记录都由写线程在写入事务内按当前价格表计价。合并后的 token 可能落入与合并前任一行都不同的档位，因此不得沿用合并前的计价结果。
-- **重算单位**是请求表中去重后的（`provider`, `model`）组合。`pricing_state` 表记录每个价格模型条目（`[[model]]` 及其全部价格行，内置与覆盖合并后的生效结果）的摘要。
+- **重算单位**是请求表中去重后的（`provider`, `model`）组合。`pricing_state` 表记录每个价格模型条目（`models[]` 中除 `name` 外的内容及其全部价格行，内置与覆盖合并后的生效结果）的摘要。
 - 启动时与价格表或覆盖变化后，按以下顺序：
   1. 写线程先换用新计价函数（`SetPricer`），此后的新写入按新价表计价；收到写线程处理完 `SetPricer` 的变更信号后再执行下一步，确保通道中排在其前的批次已提交；
   2. 读出请求表中的（`provider`, `model`, `price_model`）组合（只读索引），对每个（`provider`, `model`）按新价格表重新匹配；
