@@ -119,8 +119,11 @@ pub fn reduce_motion_enabled() -> bool {
 }
 
 /// 根据托盘点击矩形计算电量面板的物理坐标。
-/// 返回 `None` 表示当前平台/合成器不支持应用自定位置（如 Linux Wayland）。
+/// `window` 为面板窗口，Linux 经它查询显示器几何。
+/// 返回 `None` 表示当前平台/合成器不支持应用自定位置（如 Linux Wayland），
+/// 或查不到点击点所在的显示器。
 pub fn resolve_panel_position(
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] window: &slint::Window,
     anchor: Option<PhysicalRect>,
     panel_size: PhysicalSize,
     scale_factor: f32,
@@ -140,11 +143,12 @@ pub fn resolve_panel_position(
     {
         let click_rect = anchor?;
         let display_server = linux::detect_display_server();
-        let work_area = linux::fallback_work_area(click_rect, panel_size);
+        let monitors = linux::query_monitors(window)?;
+        let monitor = linux::monitor_at(click_rect, &monitors)?;
         linux::compute_panel_position(
             display_server,
             click_rect,
-            work_area,
+            monitor,
             panel_size,
             scale_factor,
         )

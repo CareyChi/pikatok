@@ -766,7 +766,7 @@ fn place(panel: &PanelWindow, anchor: Option<PhysicalRect>) {
         width: (PANEL_LOGICAL_WIDTH * scale).round() as i32,
         height: (panel.get_panel_height() * scale).round() as i32,
     };
-    if let Some(position) = resolve_panel_position(anchor, size, scale) {
+    if let Some(position) = resolve_panel_position(panel.window(), anchor, size, scale) {
         panel
             .window()
             .set_position(WindowPosition::Physical(PhysicalPosition::new(

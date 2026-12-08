@@ -363,7 +363,7 @@ fn show_panel(panel: &PanelWindow, main_window: &MainWindow, anchor: Option<Phys
         height: (panel.get_panel_height() * scale).round() as i32,
     };
 
-    if let Some(pos) = resolve_panel_position(anchor, panel_size, scale) {
+    if let Some(pos) = resolve_panel_position(panel.window(), anchor, panel_size, scale) {
         panel
             .window()
             .set_position(WindowPosition::Physical(PhysicalPosition::new(

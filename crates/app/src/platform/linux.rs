@@ -106,17 +106,36 @@ pub fn compute_panel_position(
     Some(PhysicalPoint { x, y })
 }
 
+/// 取点击矩形中心所在的显示器；没有显示器包含该点时返回 `None`。
+pub fn monitor_at(click_rect: PhysicalRect, monitors: &[PhysicalRect]) -> Option<PhysicalRect> {
+    let x = click_rect.x + click_rect.width / 2;
+    let y = click_rect.y + click_rect.height / 2;
+    monitors
+        .iter()
+        .copied()
+        .find(|m| x >= m.x && x < m.right() && y >= m.y && y < m.bottom())
+}
+
+/// 经面板窗口查询全部显示器的物理边界（winit 不提供扣除面板后的工作区）。
+/// 面板的 winit 窗口尚未创建时返回 `None`。
 #[cfg(target_os = "linux")]
-pub(super) fn fallback_work_area(
-    click_rect: PhysicalRect,
-    panel_size: PhysicalSize,
-) -> PhysicalRect {
-    PhysicalRect {
-        x: 0,
-        y: 0,
-        width: (click_rect.right() + panel_size.width).max(1920),
-        height: (click_rect.bottom() + panel_size.height).max(1080),
-    }
+pub(super) fn query_monitors(window: &slint::Window) -> Option<Vec<PhysicalRect>> {
+    use slint::winit_030::WinitWindowAccessor;
+
+    window.with_winit_window(|w| {
+        w.available_monitors()
+            .map(|monitor| {
+                let position = monitor.position();
+                let size = monitor.size();
+                PhysicalRect {
+                    x: position.x,
+                    y: position.y,
+                    width: size.width as i32,
+                    height: size.height as i32,
+                }
+            })
+            .collect()
+    })
 }
 
 #[cfg(test)]
@@ -237,6 +256,83 @@ mod tests {
                 .unwrap();
         assert_inside_work_area(pos_right, panel, work_right);
         assert_eq!(pos_right.x, work_right.right() - panel.width - gap);
+    }
+
+    #[test]
+    fn x11_bottom_right_click_keeps_panel_inside_monitor() {
+        let monitors = [PhysicalRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }];
+        let click = PhysicalRect {
+            x: 1900,
+            y: 1070,
+            width: 0,
+            height: 0,
+        };
+        let panel = scaled_panel(1.0);
+        let monitor = monitor_at(click, &monitors).unwrap();
+        let pos = compute_panel_position(DisplayServer::X11, click, monitor, panel, 1.0).unwrap();
+        assert_inside_work_area(pos, panel, monitor);
+    }
+
+    #[test]
+    fn x11_multi_monitor_uses_monitor_under_click() {
+        let left = PhysicalRect {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let primary = PhysicalRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let right = PhysicalRect {
+            x: 1920,
+            y: -360,
+            width: 2560,
+            height: 1440,
+        };
+        let monitors = [left, primary, right];
+        let scale = 1.5_f32;
+        let panel = scaled_panel(scale);
+
+        let click_right = PhysicalRect {
+            x: 4460,
+            y: 1060,
+            width: 0,
+            height: 0,
+        };
+        let monitor = monitor_at(click_right, &monitors).unwrap();
+        assert_eq!(monitor, right);
+        let pos =
+            compute_panel_position(DisplayServer::X11, click_right, monitor, panel, scale).unwrap();
+        assert_inside_work_area(pos, panel, right);
+
+        let click_left = PhysicalRect {
+            x: -20,
+            y: 4,
+            width: 0,
+            height: 0,
+        };
+        let monitor = monitor_at(click_left, &monitors).unwrap();
+        assert_eq!(monitor, left);
+        let pos =
+            compute_panel_position(DisplayServer::X11, click_left, monitor, panel, scale).unwrap();
+        assert_inside_work_area(pos, panel, left);
+
+        let outside = PhysicalRect {
+            x: 0,
+            y: 2000,
+            width: 0,
+            height: 0,
+        };
+        assert_eq!(monitor_at(outside, &monitors), None);
     }
 
     #[test]
