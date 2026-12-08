@@ -1,10 +1,19 @@
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::{FileStamp, IngestError, Item, ReadResult, ReadStatus, read_decompressed};
+use crate::{
+    FileStamp, IngestError, Item, MAX_COMPRESSED_JSONL_BYTES, ReadResult, ReadStatus,
+    read_decompressed_limited,
+};
 
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) enum JsonlEvent<'a> {
+    Reset,
+    Item(Item<'a>),
+}
 
 pub fn read_jsonl(
     path: &Path,
@@ -14,6 +23,30 @@ pub fn read_jsonl(
     accept: &dyn Fn(&[u8]) -> bool,
     visit: &mut dyn FnMut(Item<'_>) -> Result<(), IngestError>,
 ) -> Result<ReadResult, IngestError> {
+    read_jsonl_inner(
+        path,
+        compressed,
+        prev,
+        file_key,
+        None,
+        accept,
+        &mut |event| match event {
+            JsonlEvent::Reset => Ok(()),
+            JsonlEvent::Item(item) => visit(item),
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_jsonl_inner(
+    path: &Path,
+    compressed: bool,
+    prev: Option<&FileStamp>,
+    file_key: &str,
+    cancel: Option<&AtomicBool>,
+    accept: &dyn Fn(&[u8]) -> bool,
+    visit: &mut dyn FnMut(JsonlEvent<'_>) -> Result<(), IngestError>,
+) -> Result<ReadResult, IngestError> {
     let mut file = File::open(path)?;
     let metadata = file.metadata()?;
     let size = metadata.len();
@@ -21,9 +54,13 @@ pub fn read_jsonl(
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let resume =
         prev.filter(|prev| !compressed && prev.file_key == file_key && size >= prev.offset);
+    let reset = resume.is_none();
+    if reset {
+        visit(JsonlEvent::Reset)?;
+    }
     let mut result = ReadResult {
         status: ReadStatus::Done,
-        reset: resume.is_none(),
+        reset,
         size,
         mtime,
         offset: resume.map_or(0, |prev| prev.offset),
@@ -36,7 +73,7 @@ pub fn read_jsonl(
     let mut buffered;
     let mut bytes;
     let reader: &mut dyn BufRead = if compressed {
-        decompressed = read_decompressed(path, true)?;
+        decompressed = read_decompressed_limited(path, true, MAX_COMPRESSED_JSONL_BYTES)?;
         bytes = decompressed.as_slice();
         &mut bytes
     } else {
@@ -50,6 +87,9 @@ pub fn read_jsonl(
     let mut line = Vec::new();
     let mut offset = result.offset;
     while let Some(line_bytes) = read_complete_line(reader, &mut line)? {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(IngestError::Cancelled);
+        }
         let start = offset;
         offset += line_bytes + 1;
         if !compressed {
@@ -62,12 +102,12 @@ pub fn read_jsonl(
         } else if raw.is_empty() || !accept(raw) {
             continue;
         } else if let Ok(value) = serde_json::from_slice(raw) {
-            visit(Item {
+            visit(JsonlEvent::Item(Item {
                 value: &value,
                 raw: Some(raw),
                 end_offset: result.offset,
                 cursor: None,
-            })?;
+            }))?;
             continue;
         } else {
             "非法 JSON"

@@ -191,3 +191,46 @@ fn invalid_glob_is_reported_and_disabled_plugins_are_skipped() {
             .is_empty()
     );
 }
+
+#[test]
+fn broken_root_in_one_plugin_does_not_block_other_plugins() {
+    let dir = TestDir::new();
+    let good_dir = dir.0.join("good");
+    fs::create_dir(&good_dir).unwrap();
+    fs::write(good_dir.join("a.jsonl"), b"{}\n").unwrap();
+    fs::write(dir.0.join("broken.json"), b"{").unwrap();
+
+    let broken_manifest = "[plugin]\napi_version=1\nid='broken'\nname='Broken'\nversion='1.0.0'\nkind='agent'\n[[root]]\njson_file='broken.json'\npointer='/dir'\n[[stream]]\nid='logs'\nglobs=['*.jsonl']\nformat='jsonl'\nrule=[]\n";
+    let good_manifest = "[plugin]\napi_version=1\nid='good'\nname='Good'\nversion='1.0.0'\nkind='agent'\n[[root]]\npath='good'\n[[stream]]\nid='logs'\nglobs=['*.jsonl']\nformat='jsonl'\nrule=[]\n";
+    let make = |id: &str, text: &str| LoadedPlugin {
+        id: id.into(),
+        source: PluginSource::Builtin,
+        manifest_path: PathBuf::new(),
+        status: PluginStatus::Enabled,
+        manifest: Some(plugin::parse_manifest(text).unwrap()),
+        access: None,
+        digests: None,
+        extra_roots: vec![],
+        errors: vec![],
+    };
+    let env = Environment {
+        home: dir.0.clone(),
+        config: None,
+        data: None,
+        local_data: None,
+        cache: None,
+        variables: BTreeMap::new(),
+        platform: OperatingSystem::Windows,
+    };
+    let discovery = Discovery::new(
+        &[make("broken", broken_manifest), make("good", good_manifest)],
+        &env,
+        &HashMap::new(),
+    )
+    .unwrap();
+    let errors = discovery.take_errors();
+    assert_eq!(errors.len(), 1);
+    let files = discovery.list_files().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].plugin_id, "good");
+}

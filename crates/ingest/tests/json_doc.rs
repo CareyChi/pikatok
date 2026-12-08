@@ -124,3 +124,23 @@ fn invalid_escape_returns_error_even_if_literal_key_exists() {
         ));
     }
 }
+
+#[test]
+fn rejects_compressed_json_document_over_64_mib() {
+    use std::io::Write as _;
+
+    let dir = TestDir::new();
+    let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+    encoder.write_all(b"{\"pad\":\"").unwrap();
+    let chunk = vec![b'a'; 1024 * 1024];
+    for _ in 0..64 {
+        encoder.write_all(&chunk).unwrap();
+    }
+    encoder.write_all(b"\"}").unwrap();
+    let compressed = encoder.finish().unwrap();
+
+    assert!(matches!(
+        dir.load(&compressed, true),
+        Err(IngestError::TooLarge { limit }) if limit == ingest::MAX_JSON_DOC_BYTES as u64
+    ));
+}

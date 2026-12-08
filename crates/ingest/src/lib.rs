@@ -6,7 +6,9 @@ mod jsonl;
 mod sqlite_reader;
 mod types;
 
-pub use decompress::read_decompressed;
+pub use decompress::{
+    MAX_COMPRESSED_JSONL_BYTES, MAX_JSON_DOC_BYTES, read_decompressed, read_decompressed_limited,
+};
 pub use json_doc::{load_json_document, select_records};
 pub use jsonl::read_jsonl;
 pub use sqlite_reader::read_sqlite;

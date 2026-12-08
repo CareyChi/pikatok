@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -306,6 +307,8 @@ pub struct UsageThread {
     /// 运行中增量读取失败的原因。
     pub errors: Receiver<IngestError>,
     pub control: UsageControl,
+    busy: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
     thread: JoinHandle<Result<(), UsageError>>,
 }
 
@@ -345,34 +348,90 @@ impl UsageControl {
 impl UsageThread {
     /// 停止监听并等待线程退出，返回线程的失败原因。
     pub fn stop(self) -> Result<(), UsageError> {
+        if self.busy.load(Ordering::Acquire) {
+            self.stop.store(true, Ordering::Release);
+        }
         // 若线程已经退出，直接取回退出原因。
         let _ = self.control.send(Command::Stop);
         self.thread.join().map_err(|_| UsageError::Panicked)?
     }
 }
 
+struct BusyGuard<'a>(&'a AtomicBool);
+
+impl<'a> BusyGuard<'a> {
+    fn enter(busy: &'a AtomicBool) -> Self {
+        busy.store(true, Ordering::Release);
+        Self(busy)
+    }
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub fn spawn_usage(config: UsageConfig) -> Result<UsageThread, UsageError> {
     let progress = Arc::new(ScanProgress::default());
+    let busy = Arc::new(AtomicBool::new(true));
+    let stop = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready) = unbounded();
     let (errors_tx, errors) = unbounded();
     let (control, commands) = unbounded();
     let thread_progress = Arc::clone(&progress);
+    let thread_busy = Arc::clone(&busy);
+    let thread_stop = Arc::clone(&stop);
     let thread = thread::Builder::new()
         .name("pikatok-usage".into())
-        .spawn(move || run(&config, &thread_progress, &ready_tx, &errors_tx, &commands))
+        .spawn(move || {
+            run(
+                &config,
+                &thread_progress,
+                &thread_busy,
+                &thread_stop,
+                &ready_tx,
+                &errors_tx,
+                &commands,
+            )
+        })
         .map_err(UsageError::Spawn)?;
     Ok(UsageThread {
         progress,
         ready,
         errors,
         control: UsageControl(control),
+        busy,
+        stop,
         thread,
     })
+}
+
+fn drain_discovery_errors(discovery: &ingest::Discovery, errors: &Sender<IngestError>) {
+    for error in discovery.take_errors() {
+        let _ = errors.send(error);
+    }
+}
+
+fn start_watcher(
+    discovery: &ingest::Discovery,
+    events_tx: Sender<Vec<PathBuf>>,
+    errors: &Sender<IngestError>,
+) -> Option<Watcher> {
+    match Watcher::start_with_errors(discovery, events_tx, errors.clone()) {
+        Ok(watcher) => Some(watcher),
+        Err(error) => {
+            let _ = errors.send(error);
+            None
+        }
+    }
 }
 
 fn run(
     config: &UsageConfig,
     progress: &Arc<ScanProgress>,
+    busy: &Arc<AtomicBool>,
+    cancel: &Arc<AtomicBool>,
     ready: &Sender<StartupReport>,
     errors: &Sender<IngestError>,
     commands: &Receiver<Command>,
@@ -408,16 +467,37 @@ fn run(
         platform::file_key,
     )?;
     engine.set_progress(Arc::clone(progress));
+    engine.set_cancel(Arc::clone(cancel));
+    drain_discovery_errors(engine.discovery(), errors);
 
     // 先开始监听再读取：读取期间产生的写入照常进入事件队列，读完后处理。
     let (events_tx, events) = unbounded();
-    let mut watcher = Watcher::start(engine.discovery(), events_tx.clone())?;
-    let report = import(&mut engine, &mut sink, &rereads);
+    let mut watcher = start_watcher(engine.discovery(), events_tx.clone(), errors);
+    let report = import(&mut engine, &mut sink, &rereads, cancel);
+    drain_discovery_errors(engine.discovery(), errors);
     if sink.closed() {
         return Err(UsageError::WriterClosed);
     }
-    // 接收方已丢弃表示调用方不再关心启动结果。
-    let _ = ready.send(report?);
+    match report {
+        Ok(report) => {
+            // 接收方已丢弃表示调用方不再关心启动结果。
+            let _ = ready.send(report);
+        }
+        Err(UsageError::Ingest(IngestError::Cancelled)) => return Ok(()),
+        Err(UsageError::Ingest(error)) => {
+            let _ = errors.send(error);
+            let _ = ready.send(StartupReport {
+                scan: ScanReport::default(),
+                reread_failures: Vec::new(),
+            });
+        }
+        Err(error) => return Err(error),
+    }
+    if cancel.load(Ordering::Acquire) {
+        busy.store(false, Ordering::Release);
+        return Ok(());
+    }
+    busy.store(false, Ordering::Release);
 
     let mut paused = false;
     let mut pending_rereads = Vec::new();
@@ -425,45 +505,92 @@ fn run(
         select_biased! {
             recv(commands) -> message => match message {
                 Ok(Command::Pause) if !paused => {
-                    watcher.pause();
+                    if let Some(watcher) = &watcher {
+                        watcher.pause();
+                    }
                     paused = true;
                 }
                 Ok(Command::Resume) if paused => {
                     for _ in events.try_iter() {}
-                    watcher.resume();
+                    if let Some(watcher) = &watcher {
+                        watcher.resume();
+                    }
                     paused = false;
+                    let _busy = BusyGuard::enter(busy);
                     if pending_rereads.is_empty() {
                         scan_now(&mut engine, &mut sink, errors);
                     } else {
-                        report_reload(import(&mut engine, &mut sink, &pending_rereads)?, errors);
-                        pending_rereads.clear();
+                        let result = import(&mut engine, &mut sink, &pending_rereads, cancel);
+                        drain_discovery_errors(engine.discovery(), errors);
+                        match result {
+                            Ok(report) => {
+                                report_reload(report, errors);
+                                pending_rereads.clear();
+                            }
+                            Err(UsageError::Ingest(IngestError::Cancelled)) => break,
+                            Err(UsageError::Ingest(error)) => {
+                                let _ = errors.send(error);
+                            }
+                            Err(error) => return Err(error),
+                        }
                     }
                 }
-                Ok(Command::ScanNow) => scan_now(&mut engine, &mut sink, errors),
+                Ok(Command::ScanNow) => {
+                    let _busy = BusyGuard::enter(busy);
+                    scan_now(&mut engine, &mut sink, errors);
+                }
                 Ok(Command::ReloadPlugins) => {
-                    drop(watcher);
+                    let _busy = BusyGuard::enter(busy);
+                    drop(watcher.take());
                     for _ in events.try_iter() {}
                     let (plugins, rows) = load_usage_plugins(config)?;
-                    engine = UsageEngine::new(
+                    match UsageEngine::new(
                         &plugins,
                         &config.env,
                         &plugin_user_roots(&plugins),
                         read_file_states(&config.db_path)?,
                         platform::file_key,
-                    )?;
-                    engine.set_progress(Arc::clone(progress));
-                    watcher = Watcher::start(engine.discovery(), events_tx.clone())?;
-                    pending_rereads = compare_digests(&plugins, &rows);
-                    if let Some(quota) = &config.passive
-                        && let Err(error) = quota.reload_plugins(plugins)
-                    {
-                        eprintln!("向额度服务下发插件失败：{error}");
-                    }
-                    if paused {
-                        watcher.pause();
-                    } else {
-                        report_reload(import(&mut engine, &mut sink, &pending_rereads)?, errors);
-                        pending_rereads.clear();
+                    ) {
+                        Ok(next) => {
+                            engine = next;
+                            engine.set_progress(Arc::clone(progress));
+                            engine.set_cancel(Arc::clone(cancel));
+                            drain_discovery_errors(engine.discovery(), errors);
+                            watcher = start_watcher(engine.discovery(), events_tx.clone(), errors);
+                            pending_rereads = compare_digests(&plugins, &rows);
+                            if let Some(quota) = &config.passive
+                                && let Err(error) = quota.reload_plugins(plugins)
+                            {
+                                eprintln!("向额度服务下发插件失败：{error}");
+                            }
+                            if paused {
+                                if let Some(watcher) = &watcher {
+                                    watcher.pause();
+                                }
+                            } else {
+                                let result =
+                                    import(&mut engine, &mut sink, &pending_rereads, cancel);
+                                drain_discovery_errors(engine.discovery(), errors);
+                                match result {
+                                    Ok(report) => {
+                                        report_reload(report, errors);
+                                        pending_rereads.clear();
+                                    }
+                                    Err(UsageError::Ingest(IngestError::Cancelled)) => break,
+                                    Err(UsageError::Ingest(error)) => {
+                                        let _ = errors.send(error);
+                                    }
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            let _ = errors.send(error);
+                            watcher = start_watcher(engine.discovery(), events_tx.clone(), errors);
+                            if paused && let Some(watcher) = &watcher {
+                                watcher.pause();
+                            }
+                        }
                     }
                 }
                 Ok(Command::Pause | Command::Resume) => {}
@@ -471,8 +598,15 @@ fn run(
             },
             recv(events) -> message => {
                 let Ok(paths) = message else { break };
-                if !paused && let Err(error) = engine.on_fs_events(&paths, &mut sink) {
-                    let _ = errors.send(error);
+                if !paused {
+                    let _busy = BusyGuard::enter(busy);
+                    match engine.on_fs_events(&paths, &mut sink) {
+                        Ok(()) => {}
+                        Err(IngestError::Cancelled) => break,
+                        Err(error) => {
+                            let _ = errors.send(error);
+                        }
+                    }
                 }
             }
         }
@@ -515,12 +649,14 @@ fn scan_now(engine: &mut UsageEngine, sink: &mut WriterSink, errors: &Sender<Ing
         .discovery()
         .refresh()
         .and_then(|()| engine.scan_all(sink));
+    drain_discovery_errors(engine.discovery(), errors);
     match report {
         Ok(report) => {
             for failure in report.failures {
                 let _ = errors.send(failure.error);
             }
         }
+        Err(IngestError::Cancelled) => {}
         Err(error) => {
             let _ = errors.send(error);
         }
@@ -532,13 +668,14 @@ fn import(
     engine: &mut UsageEngine,
     sink: &mut WriterSink,
     rereads: &[RereadAction],
+    cancel: &AtomicBool,
 ) -> Result<StartupReport, UsageError> {
     let bulk = !rereads.is_empty() || engine.first_import_pending()?;
     if bulk {
         sink.request(WriteRequest::DropIndexes);
         engine.set_bulk_import(true);
     }
-    let report = read_all(engine, sink, rereads);
+    let report = read_all(engine, sink, rereads, cancel);
     if bulk {
         engine.set_bulk_import(false);
         sink.request(WriteRequest::EnsureIndexes);
@@ -550,16 +687,27 @@ fn read_all(
     engine: &mut UsageEngine,
     sink: &mut WriterSink,
     rereads: &[RereadAction],
+    cancel: &AtomicBool,
 ) -> Result<StartupReport, UsageError> {
     let mut reread_failures = Vec::new();
     // 重读读过的文件，扫描时已是最新状态，不会再计入扫描的读取数，须单独累计。
     let mut reread = ScanReport::default();
     for action in rereads {
-        if let Err(error) =
-            engine.reread_plugin(&action.id, action.drop_vanished, sink, &mut reread)
-        {
-            reread_failures.push((action.id.clone(), error));
+        if cancel.load(Ordering::Acquire) {
+            return Err(UsageError::Ingest(IngestError::Cancelled));
         }
+        match engine.reread_plugin(&action.id, action.drop_vanished, sink, &mut reread) {
+            Ok(()) => {}
+            Err(IngestError::Cancelled) => {
+                return Err(UsageError::Ingest(IngestError::Cancelled));
+            }
+            Err(error) => {
+                reread_failures.push((action.id.clone(), error));
+            }
+        }
+    }
+    if cancel.load(Ordering::Acquire) {
+        return Err(UsageError::Ingest(IngestError::Cancelled));
     }
     let mut scan = engine.scan_all(sink)?;
     scan.files_read += reread.files_read;
@@ -650,5 +798,134 @@ mod tests {
         writer.join().unwrap();
         assert!(startup.reread_failures.is_empty() && startup.scan.failures.is_empty());
         assert_eq!(startup.scan.files_read, 3);
+    }
+
+    /// 某个插件根目录解析失败时，用量线程不得退出，错误经 errors 通道上报，其余插件照常导入；ReloadPlugins 同理。
+    #[test]
+    fn broken_root_does_not_exit_usage_thread_on_startup_or_reload() {
+        let dir = TestDir::new();
+        let logs = dir.0.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let line = r#"{"kind":"sample","request":"ok1","finished":1767225600,"engine":"paper-kite","project":"/synthetic/project-01","incoming":1,"outgoing_total":2}"#;
+        fs::write(logs.join("a.jsonl"), format!("{line}\n")).unwrap();
+        let bad_json = dir.0.join("broken.json");
+        fs::write(&bad_json, "{").unwrap();
+
+        let broken_manifest = format!(
+            "[plugin]\napi_version = 1\nid = \"broken-root\"\nname = \"Broken\"\nversion = \"1.0.0\"\nkind = \"agent\"\n\
+             [[root]]\njson_file = \"{}\"\npointer = \"/dir\"\n\
+             [[stream]]\nid = \"logs\"\nglobs = [\"*.jsonl\"]\nformat = \"jsonl\"\nrule = []\n",
+            bad_json.to_str().unwrap().replace('\\', "/")
+        );
+
+        let db = dir.0.join("pikatok.db");
+        let prices = Arc::new(pricing::builtin_price_table().unwrap());
+        let writer = store::spawn_writer(
+            store::open(&db).unwrap(),
+            pricing::make_pricer(prices),
+            TimeZone::UTC,
+        )
+        .unwrap();
+        let mut env = Environment::current().unwrap();
+        env.variables.clear();
+        env.variables.insert(
+            "PIKATOK_SYNTHETIC_LOG_DIR".into(),
+            logs.to_str().unwrap().into(),
+        );
+        let usage = spawn_usage(UsageConfig {
+            db_path: db,
+            builtin: vec![
+                ("broken-root".into(), broken_manifest),
+                (
+                    "paper-observatory".into(),
+                    MANIFEST.replace("synthetic.jsonl", "*.jsonl"),
+                ),
+            ],
+            user_plugin_dir: dir.0.join("plugins"),
+            env,
+            sender: writer.sender.clone(),
+            passive: None,
+        })
+        .unwrap();
+
+        let startup = usage.ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(startup.scan.files_read, 1);
+        let first_err = usage.errors.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(first_err.to_string().contains("broken-root"));
+
+        usage.control.reload_plugins().unwrap();
+        let reload_err = usage.errors.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(reload_err.to_string().contains("broken-root"));
+
+        usage.stop().unwrap();
+        writer.join().unwrap();
+    }
+
+    /// 导入期间调用 stop() 时，用量线程应在当前批之后尽快退出，且中途取消重读不发 reread_done。
+    #[test]
+    fn stop_interrupts_in_progress_import_without_reread_done() {
+        let dir = TestDir::new();
+        let logs = dir.0.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let mut content = String::new();
+        for i in 0..2000u64 {
+            content.push_str(&format!(
+                "{{\"kind\":\"sample\",\"request\":\"r{i}\",\"finished\":1767225600,\"engine\":\"paper-kite\",\"project\":\"/synthetic/project-01\",\"incoming\":1,\"outgoing_total\":2}}\n"
+            ));
+        }
+        // 写入多个文件，确保首次重读有多个批次可被中途取消。
+        for n in 0..50 {
+            fs::write(logs.join(format!("f{n:02}.jsonl")), &content).unwrap();
+        }
+        let db = dir.0.join("pikatok.db");
+        drop(store::open(&db).unwrap());
+
+        let (tx, rx) = unbounded::<WriteRequest>();
+        let (first_batch_tx, first_batch_rx) = unbounded::<()>();
+        let consumer = thread::spawn(move || {
+            let mut reread_done_sent = false;
+            let mut usage_batches = 0usize;
+            for req in rx {
+                match req {
+                    WriteRequest::Usage { .. } => {
+                        usage_batches += 1;
+                        if usage_batches == 1 {
+                            let _ = first_batch_tx.send(());
+                        }
+                    }
+                    WriteRequest::PluginState { patch, .. } if patch.usage_digest.is_some() => {
+                        reread_done_sent = true;
+                    }
+                    _ => {}
+                }
+            }
+            (usage_batches, reread_done_sent)
+        });
+
+        let mut env = Environment::current().unwrap();
+        env.variables.clear();
+        env.variables.insert(
+            "PIKATOK_SYNTHETIC_LOG_DIR".into(),
+            logs.to_str().unwrap().into(),
+        );
+        let usage = spawn_usage(UsageConfig {
+            db_path: db,
+            builtin: vec![(
+                "paper-observatory".into(),
+                MANIFEST.replace("synthetic.jsonl", "*.jsonl"),
+            )],
+            user_plugin_dir: dir.0.join("plugins"),
+            env,
+            sender: tx,
+            passive: None,
+        })
+        .unwrap();
+
+        first_batch_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        usage.stop().unwrap();
+        let (usage_batches, reread_done_sent) = consumer.join().unwrap();
+        assert!(usage_batches >= 1);
+        assert!(usage_batches < 50);
+        assert!(!reread_done_sent);
     }
 }

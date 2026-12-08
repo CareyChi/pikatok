@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ingest::{IngestError, read_decompressed};
+use ingest::{IngestError, read_decompressed, read_decompressed_limited};
 
 struct TestDir(PathBuf);
 
@@ -93,5 +93,41 @@ fn rejects_a_corrupt_middle_frame() {
     assert!(matches!(
         TestDir::new().read(&bytes, true),
         Err(IngestError::Zstd(_))
+    ));
+}
+
+#[test]
+fn rejects_uncompressed_and_compressed_inputs_exceeding_limit() {
+    let dir = TestDir::new();
+    let limit = 1024;
+    let exact = vec![b'x'; limit];
+    let over = vec![b'x'; limit + 1];
+
+    let plain_ok = dir.0.join("plain_ok");
+    fs::write(&plain_ok, &exact).unwrap();
+    assert_eq!(
+        read_decompressed_limited(&plain_ok, false, limit).unwrap(),
+        exact
+    );
+
+    let plain_over = dir.0.join("plain_over");
+    fs::write(&plain_over, &over).unwrap();
+    assert!(matches!(
+        read_decompressed_limited(&plain_over, false, limit),
+        Err(IngestError::TooLarge { limit: 1024 })
+    ));
+
+    let zst_ok = dir.0.join("zst_ok.zst");
+    fs::write(&zst_ok, frame(&exact)).unwrap();
+    assert_eq!(
+        read_decompressed_limited(&zst_ok, true, limit).unwrap(),
+        exact
+    );
+
+    let zst_over = dir.0.join("zst_over.zst");
+    fs::write(&zst_over, frame(&over)).unwrap();
+    assert!(matches!(
+        read_decompressed_limited(&zst_over, true, limit),
+        Err(IngestError::TooLarge { limit: 1024 })
     ));
 }

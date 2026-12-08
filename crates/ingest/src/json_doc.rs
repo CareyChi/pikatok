@@ -1,9 +1,9 @@
 use std::path::Path;
 
-use crate::{IngestError, read_decompressed};
+use crate::{IngestError, MAX_JSON_DOC_BYTES, read_decompressed_limited};
 
 pub fn load_json_document(path: &Path, compressed: bool) -> Result<serde_json::Value, IngestError> {
-    let bytes = read_decompressed(path, compressed)?;
+    let bytes = read_decompressed_limited(path, compressed, MAX_JSON_DOC_BYTES)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 

@@ -54,4 +54,8 @@ pub enum IngestError {
         pointer: String,
         reason: &'static str,
     },
+    #[error("文件超过大小上限（{limit} 字节）")]
+    TooLarge { limit: u64 },
+    #[error("导入已取消")]
+    Cancelled,
 }

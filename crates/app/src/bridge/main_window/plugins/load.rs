@@ -294,6 +294,16 @@ fn describe(
                 .into_iter()
                 .map(|root| (root.id, root.path.display().to_string()))
                 .collect();
+            if !resolution.errors.is_empty() {
+                entry.root_error = Some(
+                    resolution
+                        .errors
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("；"),
+                );
+            }
         }
         Err(error) => entry.root_error = Some(error),
     }

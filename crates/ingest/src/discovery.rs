@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -38,10 +39,15 @@ struct Source {
     streams: Vec<Matcher>,
 }
 
+struct Inner {
+    sources: Vec<Source>,
+    errors: Vec<IngestError>,
+}
+
 #[derive(Clone)]
 pub struct Discovery {
     env: Environment,
-    sources: Arc<RwLock<Vec<Source>>>,
+    inner: Arc<RwLock<Inner>>,
 }
 
 fn glob_set(patterns: &[String]) -> Result<GlobSet, IngestError> {
@@ -63,6 +69,10 @@ fn root_error(error: &plugin::RootError) -> IngestError {
     IngestError::Manifest(error.to_string())
 }
 
+fn plugin_root_error(plugin_id: &str, error: &plugin::RootError) -> IngestError {
+    IngestError::Manifest(format!("插件 {plugin_id} 根目录解析失败：{error}"))
+}
+
 impl Discovery {
     pub fn new(
         plugins: &[LoadedPlugin],
@@ -70,6 +80,7 @@ impl Discovery {
         user_roots: &HashMap<String, Vec<UserRoot>>,
     ) -> Result<Self, IngestError> {
         let mut sources = Vec::new();
+        let mut errors = Vec::new();
         for plugin in plugins {
             if plugin.status != PluginStatus::Enabled {
                 continue;
@@ -77,9 +88,6 @@ impl Discovery {
             let Some(manifest) = &plugin.manifest else {
                 continue;
             };
-            let user_roots = user_roots.get(&plugin.id).cloned().unwrap_or_default();
-            let resolved = plugin::resolve_roots(&manifest.root, &user_roots, env)
-                .map_err(|e| root_error(&e))?;
             let streams = manifest
                 .stream
                 .iter()
@@ -93,53 +101,111 @@ impl Discovery {
                     })
                 })
                 .collect::<Result<Vec<_>, IngestError>>()?;
+            let user_roots = user_roots.get(&plugin.id).cloned().unwrap_or_default();
+            let (roots, missing) = match plugin::resolve_roots(&manifest.root, &user_roots, env) {
+                Ok(resolved) => {
+                    for err in resolved.errors {
+                        errors.push(plugin_root_error(&plugin.id, &err));
+                    }
+                    (resolved.roots, resolved.missing)
+                }
+                Err(err) => {
+                    errors.push(plugin_root_error(&plugin.id, &err));
+                    (Vec::new(), Vec::new())
+                }
+            };
             sources.push(Source {
                 id: plugin.id.clone(),
                 declarations: manifest.root.clone(),
                 user_roots,
-                roots: resolved.roots,
-                missing: resolved.missing,
+                roots,
+                missing,
                 streams,
             });
         }
         Ok(Self {
             env: env.clone(),
-            sources: Arc::new(RwLock::new(sources)),
+            inner: Arc::new(RwLock::new(Inner { sources, errors })),
         })
     }
 
+    /// 取出最近一次初始化、刷新或列举过程中累计的根目录错误。
+    pub fn take_errors(&self) -> Vec<IngestError> {
+        let mut inner = self.inner.write().expect("根目录锁被破坏");
+        std::mem::take(&mut inner.errors)
+    }
+
     pub fn list_files(&self) -> Result<Vec<DiscoveredFile>, IngestError> {
-        let sources = self.sources.read().expect("根目录锁被破坏");
+        self.list_files_inner(None)
+    }
+
+    pub(crate) fn list_files_until(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<DiscoveredFile>, IngestError> {
+        self.list_files_inner(Some(cancel))
+    }
+
+    fn list_files_inner(
+        &self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<DiscoveredFile>, IngestError> {
         let mut files = Vec::new();
-        for source in sources.iter() {
-            for root in &source.roots {
-                if !root.path.exists() {
-                    continue;
-                }
-                if root.file {
-                    add_file(&mut files, source, root, &root.path, Path::new("."))?;
-                } else {
-                    // 同一目录内按文件名排序，使扫描与输出顺序不依赖操作系统的目录遍历顺序。
-                    for entry in WalkDir::new(&root.path)
-                        .follow_links(false)
-                        .sort_by_file_name()
-                    {
-                        let entry = entry.map_err(|e| {
-                            IngestError::Io(
-                                e.into_io_error()
-                                    .unwrap_or_else(|| io::Error::other("遍历目录失败")),
-                            )
-                        })?;
-                        if entry.file_type().is_file() || entry.file_type().is_symlink() {
-                            let relative = entry
-                                .path()
-                                .strip_prefix(&root.path)
-                                .expect("遍历路径在根目录内");
-                            add_file(&mut files, source, root, entry.path(), relative)?;
+        let mut list_errors = Vec::new();
+        {
+            let inner = self.inner.read().expect("根目录锁被破坏");
+            for source in &inner.sources {
+                for root in &source.roots {
+                    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                        return Err(IngestError::Cancelled);
+                    }
+                    if !root.path.exists() {
+                        continue;
+                    }
+                    if root.file {
+                        if let Err(err) =
+                            add_file(&mut files, source, root, &root.path, Path::new("."))
+                        {
+                            list_errors.push(err);
+                        }
+                    } else {
+                        // 同一目录内按文件名排序，使扫描与输出顺序不依赖操作系统的目录遍历顺序。
+                        for entry in WalkDir::new(&root.path)
+                            .follow_links(false)
+                            .sort_by_file_name()
+                        {
+                            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                                return Err(IngestError::Cancelled);
+                            }
+                            let entry = match entry {
+                                Ok(entry) => entry,
+                                Err(err) => {
+                                    list_errors.push(IngestError::Io(
+                                        err.into_io_error()
+                                            .unwrap_or_else(|| io::Error::other("遍历目录失败")),
+                                    ));
+                                    continue;
+                                }
+                            };
+                            if entry.file_type().is_file() || entry.file_type().is_symlink() {
+                                let relative = entry
+                                    .path()
+                                    .strip_prefix(&root.path)
+                                    .expect("遍历路径在根目录内");
+                                if let Err(err) =
+                                    add_file(&mut files, source, root, entry.path(), relative)
+                                {
+                                    list_errors.push(err);
+                                }
+                            }
                         }
                     }
                 }
             }
+        }
+        if !list_errors.is_empty() {
+            let mut inner = self.inner.write().expect("根目录锁被破坏");
+            inner.errors.extend(list_errors);
         }
         Ok(files)
     }
@@ -152,9 +218,9 @@ impl Discovery {
     }
 
     pub(crate) fn match_paths(&self, path: &Path) -> Vec<(String, String, PathBuf, PathBuf)> {
-        let sources = self.sources.read().expect("根目录锁被破坏");
+        let inner = self.inner.read().expect("根目录锁被破坏");
         let mut matches = Vec::new();
-        for source in sources.iter() {
+        for source in &inner.sources {
             for root in &source.roots {
                 for stream in &source.streams {
                     let (candidate, wal) = if stream.sqlite {
@@ -194,20 +260,31 @@ impl Discovery {
 
     /// 恢复采集时重新解析根目录。
     pub fn refresh(&self) -> Result<(), IngestError> {
-        let mut sources = self.sources.write().expect("根目录锁被破坏");
+        let mut inner = self.inner.write().expect("根目录锁被破坏");
+        let Inner { sources, errors } = &mut *inner;
         for source in sources.iter_mut() {
-            let resolved =
-                plugin::resolve_roots(&source.declarations, &source.user_roots, &self.env)
-                    .map_err(|e| root_error(&e))?;
-            source.roots = resolved.roots;
-            source.missing = resolved.missing;
+            match plugin::resolve_roots(&source.declarations, &source.user_roots, &self.env) {
+                Ok(resolved) => {
+                    for err in resolved.errors {
+                        errors.push(plugin_root_error(&source.id, &err));
+                    }
+                    source.roots = resolved.roots;
+                    source.missing = resolved.missing;
+                }
+                Err(err) => {
+                    errors.push(plugin_root_error(&source.id, &err));
+                    source.roots.clear();
+                    source.missing.clear();
+                }
+            }
         }
         Ok(())
     }
 
     pub(crate) fn watch_roots(&self) -> Vec<ResolvedRoot> {
-        let sources = self.sources.read().expect("根目录锁被破坏");
-        sources
+        let inner = self.inner.read().expect("根目录锁被破坏");
+        inner
+            .sources
             .iter()
             .flat_map(|s| s.roots.iter().chain(&s.missing))
             .cloned()

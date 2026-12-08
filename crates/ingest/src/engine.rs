@@ -5,7 +5,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use jiff::Timestamp;
 use model::{DuplicatePolicy, FileState, QuotaWindow, UsageRecord};
@@ -14,9 +14,10 @@ use plugin::{
 };
 use serde_json::Map;
 
+use crate::jsonl::{JsonlEvent, read_jsonl_inner};
 use crate::{
     DiscoveredFile, Discovery, FileContext, FileStamp, IngestError, Item, Output, Prefilter,
-    ReadStatus, StreamRunner, load_json_document, read_jsonl, read_sqlite, select_records,
+    ReadStatus, StreamRunner, load_json_document, read_sqlite, select_records,
 };
 
 const BATCH_LIMIT: usize = 1000;
@@ -77,6 +78,7 @@ pub struct UsageEngine {
     file_key: FileKeyFn,
     batch_limit: usize,
     progress: Arc<ScanProgress>,
+    cancel: Arc<AtomicBool>,
 }
 
 impl UsageEngine {
@@ -137,6 +139,7 @@ impl UsageEngine {
             file_key,
             batch_limit: BATCH_LIMIT,
             progress: Arc::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -154,6 +157,15 @@ impl UsageEngine {
         self.progress = progress;
     }
 
+    /// 设置取消标志；置为 `true` 后，扫描、重读与事件读取会尽快中止并返回 `IngestError::Cancelled`。
+    pub fn set_cancel(&mut self, cancel: Arc<AtomicBool>) {
+        self.cancel = cancel;
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
     /// 批量导入模式：每批上限 64000 条（写线程须已进入批量导入模式），否则 1000 条。
     pub fn set_bulk_import(&mut self, on: bool) {
         self.batch_limit = if on { BULK_BATCH_LIMIT } else { BATCH_LIMIT };
@@ -164,14 +176,14 @@ impl UsageEngine {
         let known: HashSet<&str> = self.states.keys().map(|key| key.0.as_str()).collect();
         Ok(self
             .discovery
-            .list_files()?
+            .list_files_until(&self.cancel)?
             .iter()
             .any(|file| !known.contains(file.plugin_id.as_str())))
     }
 
     pub fn scan_all(&mut self, sink: &mut dyn UsageSink) -> Result<ScanReport, IngestError> {
-        let files = self.discovery.list_files()?;
-        Ok(self.read_files(&files, sink, true))
+        let files = self.discovery.list_files_until(&self.cancel)?;
+        self.read_files(&files, sink, true)
     }
 
     pub fn on_fs_events(
@@ -179,6 +191,9 @@ impl UsageEngine {
         paths: &[PathBuf],
         sink: &mut dyn UsageSink,
     ) -> Result<(), IngestError> {
+        if self.is_cancelled() {
+            return Err(IngestError::Cancelled);
+        }
         let mut seen = HashSet::new();
         let mut files = Vec::new();
         for path in paths {
@@ -204,7 +219,7 @@ impl UsageEngine {
                 });
             }
         }
-        let report = self.read_files(&files, sink, false);
+        let report = self.read_files(&files, sink, false)?;
         report
             .failures
             .into_iter()
@@ -215,7 +230,7 @@ impl UsageEngine {
     }
 
     /// 清除该插件的全部读取状态与已有记录后，按当前清单从头读取。读取了内容的文件数累计到 `report.files_read`；
-    /// 某个文件读取失败时，已读文件的计数仍保留，返回第一个失败。
+    /// 某个文件读取失败时，已读文件的计数仍保留，返回第一个失败。中途取消时返回 `IngestError::Cancelled` 且不发 `reread_done`。
     pub fn reread_plugin(
         &mut self,
         plugin_id: &str,
@@ -233,6 +248,9 @@ impl UsageEngine {
         let mut owned: Vec<&StateKey> = self.states.keys().filter(|k| k.0 == plugin_id).collect();
         owned.sort();
         for (plugin, stream, path) in owned {
+            if self.is_cancelled() {
+                return Err(IngestError::Cancelled);
+            }
             let exists = match fs::metadata(path) {
                 Ok(_) => true,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -243,16 +261,22 @@ impl UsageEngine {
             }
         }
         self.states.retain(|key, _| key.0 != plugin_id);
+        if self.is_cancelled() {
+            return Err(IngestError::Cancelled);
+        }
 
         // 阶段二：按当前清单的根目录与数据流重新发现并读取。
         let files: Vec<_> = self
             .discovery
-            .list_files()?
+            .list_files_until(&self.cancel)?
             .into_iter()
             .filter(|file| file.plugin_id == plugin_id)
             .collect();
-        let scan = self.read_files(&files, sink, true);
+        let scan = self.read_files(&files, sink, true)?;
         report.files_read += scan.files_read;
+        if self.is_cancelled() {
+            return Err(IngestError::Cancelled);
+        }
         sink.reread_done(plugin_id, &usage, &dedup);
         scan.failures.into_iter().next().map_or(Ok(()), |failure| {
             Err(with_path(&failure.path, failure.error))
@@ -264,7 +288,7 @@ impl UsageEngine {
         files: &[DiscoveredFile],
         sink: &mut dyn UsageSink,
         track: bool,
-    ) -> ScanReport {
+    ) -> Result<ScanReport, IngestError> {
         let progress = Arc::clone(&self.progress);
         if track {
             progress
@@ -278,8 +302,12 @@ impl UsageEngine {
         }
         let mut report = ScanReport::default();
         for file in files {
+            if self.is_cancelled() {
+                return Err(IngestError::Cancelled);
+            }
             match self.read_one(file, sink, track.then_some(&*progress)) {
                 Ok(read) => report.files_read += usize::from(read),
+                Err(IngestError::Cancelled) => return Err(IngestError::Cancelled),
                 Err(error) => report.failures.push(FileFailure {
                     plugin_id: file.plugin_id.clone(),
                     stream_id: file.stream_id.clone(),
@@ -291,7 +319,7 @@ impl UsageEngine {
                 progress.files_done.fetch_add(1, Ordering::Relaxed);
             }
         }
-        report
+        Ok(report)
     }
 
     /// 返回是否读取了内容。
@@ -334,10 +362,9 @@ impl UsageEngine {
             }
             return Ok(false);
         }
+        // jsonl 是否从头重读由打开文件时的实际大小决定（read_jsonl_inner 在处理首条记录前通知重置）。
         let resume = match format {
-            StreamFormat::Jsonl => prev
-                .as_ref()
-                .filter(|p| !compressed && p.file_key == key && file.size >= p.offset),
+            StreamFormat::Jsonl => prev.as_ref().filter(|p| !compressed && p.file_key == key),
             StreamFormat::Json => None,
             StreamFormat::Sqlite => prev.as_ref().filter(|p| p.file_key == key),
         };
@@ -345,6 +372,7 @@ impl UsageEngine {
             sink,
             &mut self.states,
             progress,
+            &self.cancel,
             entry,
             file,
             compressed,
@@ -407,6 +435,7 @@ struct Run<'a> {
     sink: &'a mut dyn UsageSink,
     states: &'a mut HashMap<StateKey, FileState>,
     progress: Option<&'a ScanProgress>,
+    cancel: &'a AtomicBool,
     entry: &'a StreamEntry,
     file: &'a DiscoveredFile,
     compressed: bool,
@@ -432,6 +461,7 @@ impl<'a> Run<'a> {
         sink: &'a mut dyn UsageSink,
         states: &'a mut HashMap<StateKey, FileState>,
         progress: Option<&'a ScanProgress>,
+        cancel: &'a AtomicBool,
         entry: &'a StreamEntry,
         file: &'a DiscoveredFile,
         compressed: bool,
@@ -462,6 +492,7 @@ impl<'a> Run<'a> {
             sink,
             states,
             progress,
+            cancel,
             entry,
             file,
             compressed,
@@ -477,6 +508,24 @@ impl<'a> Run<'a> {
             bad: 0,
             reported: 0,
         })
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// 实际发生从头重读时清空上下文、错误计数与偏移，须在处理第一条记录前调用。
+    fn reset_state(&mut self) {
+        self.ctx = FileContext::default();
+        self.base_bad = 0;
+        self.bad = 0;
+        self.last_error = None;
+        self.committed.offset = 0;
+        self.committed.cursor = None;
+        self.committed.context.clear();
+        self.committed.bad_records = 0;
+        self.committed.last_error = None;
+        self.reported = 0;
     }
 
     fn read(&mut self, prev: Option<&FileState>) -> Result<(), IngestError> {
@@ -497,15 +546,29 @@ impl<'a> Run<'a> {
         });
         let key = self.committed.file_key.clone();
         let prefilter = entry.prefilter.as_ref();
-        let result = read_jsonl(
+        let cancel = self.cancel;
+        let result = read_jsonl_inner(
             &file.path,
             self.compressed,
             stamp.as_ref(),
             &key,
+            Some(cancel),
             &|raw| prefilter.is_none_or(|filter| filter.accepts(raw)),
-            &mut |item| {
-                self.item(&item);
-                Ok(())
+            &mut |event| match event {
+                JsonlEvent::Reset => {
+                    self.reset_state();
+                    Ok(())
+                }
+                JsonlEvent::Item(item) => {
+                    if self.is_cancelled() {
+                        return Err(IngestError::Cancelled);
+                    }
+                    self.item(&item);
+                    if self.is_cancelled() {
+                        return Err(IngestError::Cancelled);
+                    }
+                    Ok(())
+                }
             },
         );
         let result = match result {
@@ -525,6 +588,9 @@ impl<'a> Run<'a> {
     }
 
     fn read_json(&mut self, prev: Option<&FileState>) -> Result<(), IngestError> {
+        if self.is_cancelled() {
+            return Err(IngestError::Cancelled);
+        }
         let (file, entry) = (self.file, self.entry);
         let info = FileInfo {
             path: &file.path,
@@ -541,12 +607,18 @@ impl<'a> Run<'a> {
         };
         entry.runner.document_context(&doc, &mut self.ctx, info)?;
         for value in records {
+            if self.is_cancelled() {
+                return Err(IngestError::Cancelled);
+            }
             self.item(&Item {
                 value,
                 raw: None,
                 end_offset: 0,
                 cursor: None,
             });
+            if self.is_cancelled() {
+                return Err(IngestError::Cancelled);
+            }
         }
         let mut state = self.snapshot();
         state.size = file.size;
@@ -556,6 +628,9 @@ impl<'a> Run<'a> {
     }
 
     fn read_sqlite(&mut self, prev: Option<&FileState>) -> Result<(), IngestError> {
+        if self.is_cancelled() {
+            return Err(IngestError::Cancelled);
+        }
         let (file, entry) = (self.file, self.entry);
         let stream = &entry.stream;
         let query = stream
@@ -574,7 +649,13 @@ impl<'a> Run<'a> {
             stream.json_columns.as_deref().unwrap_or(&[]),
             cursor.as_ref(),
             &mut |item| {
+                if self.is_cancelled() {
+                    return Err(IngestError::Cancelled);
+                }
                 self.item(&item);
+                if self.is_cancelled() {
+                    return Err(IngestError::Cancelled);
+                }
                 Ok(())
             },
         )?;
@@ -600,7 +681,7 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    /// 内容本身无法解析（非法 JSON、压缩数据损坏）：记入文件状态，文件变化后再读。
+    /// 内容本身无法解析（非法 JSON、压缩数据损坏、超过大小上限）：记入文件状态，文件变化后再读。
     fn content_error(
         &mut self,
         error: IngestError,
@@ -609,10 +690,14 @@ impl<'a> Run<'a> {
     ) -> Result<(), IngestError> {
         if !matches!(
             error,
-            IngestError::Json(_) | IngestError::Zstd(_) | IngestError::RecordPointer { .. }
+            IngestError::Json(_)
+                | IngestError::Zstd(_)
+                | IngestError::RecordPointer { .. }
+                | IngestError::TooLarge { .. }
         ) {
             return Err(error);
         }
+        self.ctx = FileContext::default();
         self.base_bad = 0;
         self.bad = 1;
         self.last_error = Some(error.to_string());

@@ -120,6 +120,7 @@ pub struct ResolvedRoot {
 pub struct RootResolution {
     pub roots: Vec<ResolvedRoot>,
     pub missing: Vec<ResolvedRoot>,
+    pub errors: Vec<RootError>,
 }
 
 fn io_error(path: &Path, source: std::io::Error) -> RootError {
@@ -263,7 +264,7 @@ fn candidate(root: &Root, env: &Environment) -> Result<Option<ResolvedRoot>, Roo
         .transpose()
 }
 
-/// 按声明顺序解析根目录和需要监听的缺失路径。
+/// 按声明顺序解析根目录和需要监听的缺失路径。单个根目录访问或 JSON 解析失败记入 `errors`，不影响其余根目录。
 pub fn resolve_roots(
     roots: &[Root],
     user_roots: &[UserRoot],
@@ -271,21 +272,32 @@ pub fn resolve_roots(
 ) -> Result<RootResolution, RootError> {
     let mut result = RootResolution::default();
     for root in user_roots {
-        let entry = inspect(root.id.clone(), absolute(&root.path, &env.home), false)?;
-        if entry.exists {
-            result.roots.push(entry);
-        } else {
-            result.missing.push(entry);
+        match inspect(root.id.clone(), absolute(&root.path, &env.home), false) {
+            Ok(entry) => {
+                if entry.exists {
+                    result.roots.push(entry);
+                } else {
+                    result.missing.push(entry);
+                }
+            }
+            Err(error) => result.errors.push(error),
         }
     }
     let mut candidates = Vec::new();
     let mut exclusive_ids = HashSet::new();
     for root in roots {
-        if let Some(entry) = candidate(root, env)? {
-            if entry.exists && root.exclusive.unwrap_or(false) {
-                exclusive_ids.insert(entry.id.clone());
+        match candidate(root, env) {
+            Ok(Some(entry)) => {
+                if entry.exists && root.exclusive.unwrap_or(false) {
+                    exclusive_ids.insert(entry.id.clone());
+                }
+                candidates.push((entry, root.exclusive.unwrap_or(false)));
             }
-            candidates.push((entry, root.exclusive.unwrap_or(false)));
+            Ok(None) => {}
+            Err(error @ (RootError::InvalidRoot | RootError::InvalidTemplate(_))) => {
+                return Err(error);
+            }
+            Err(error) => result.errors.push(error),
         }
     }
     let mut selected = HashSet::new();

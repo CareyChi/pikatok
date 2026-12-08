@@ -31,6 +31,22 @@ pub struct Watcher {
 
 impl Watcher {
     pub fn start(discovery: &Discovery, tx: Sender<Vec<PathBuf>>) -> Result<Self, IngestError> {
+        Self::start_inner(discovery, tx, None)
+    }
+
+    pub fn start_with_errors(
+        discovery: &Discovery,
+        tx: Sender<Vec<PathBuf>>,
+        errors: Sender<IngestError>,
+    ) -> Result<Self, IngestError> {
+        Self::start_inner(discovery, tx, Some(errors))
+    }
+
+    fn start_inner(
+        discovery: &Discovery,
+        tx: Sender<Vec<PathBuf>>,
+        errors: Option<Sender<IngestError>>,
+    ) -> Result<Self, IngestError> {
         let (control, rx) = unbounded();
         let paused = Arc::new(AtomicBool::new(false));
         let generation = Arc::new(AtomicU64::new(0));
@@ -49,7 +65,9 @@ impl Watcher {
         .map_err(|e| IngestError::Watch(e.to_string()))?;
         let roots = discovery.watch_roots();
         let mut watches = HashMap::new();
-        install(&mut watcher, &roots, &mut watches, &limited)?;
+        for error in install(&mut watcher, &roots, &mut watches, &limited) {
+            report_error(&errors, error);
+        }
         let discovery = discovery.clone();
         let thread_limited = Arc::clone(&limited);
         let thread_paused = Arc::clone(&paused);
@@ -78,6 +96,7 @@ impl Watcher {
                 &mut watcher,
                 &discovery,
                 &tx,
+                &errors,
                 &rx,
                 &request_tx,
                 &mut watches,
@@ -156,21 +175,30 @@ fn desired(roots: &[ResolvedRoot]) -> Watches {
     watches
 }
 
+fn report_error(errors: &Option<Sender<IngestError>>, error: IngestError) {
+    if let Some(tx) = errors {
+        let _ = tx.send(error);
+    } else {
+        eprintln!("{error}");
+    }
+}
+
 fn install(
     watcher: &mut notify::RecommendedWatcher,
     roots: &[ResolvedRoot],
     watches: &mut Watches,
     limited: &Mutex<BTreeSet<PathBuf>>,
-) -> Result<(), IngestError> {
+) -> Vec<IngestError> {
+    let mut errors = Vec::new();
     let wanted = desired(roots);
     for (path, (mode, affected)) in &wanted {
         if watches.get(path).is_some_and(|(old, _)| old == mode) {
             continue;
         }
         if watches.contains_key(path) {
-            watcher
-                .unwatch(path)
-                .map_err(|e| IngestError::Watch(e.to_string()))?;
+            if let Err(error) = watcher.unwatch(path) {
+                errors.push(IngestError::Watch(format!("{}：{error}", path.display())));
+            }
             watches.remove(path);
         }
         match watcher.watch(path, *mode) {
@@ -183,7 +211,9 @@ fn install(
                     .expect("监听状态锁被破坏")
                     .extend(affected.iter().cloned());
             }
-            Err(error) => return Err(IngestError::Watch(error.to_string())),
+            Err(error) => {
+                errors.push(IngestError::Watch(format!("{}：{error}", path.display())));
+            }
         }
     }
     let obsolete: Vec<_> = watches
@@ -192,9 +222,9 @@ fn install(
         .cloned()
         .collect();
     for path in obsolete {
-        watcher
-            .unwatch(&path)
-            .map_err(|e| IngestError::Watch(e.to_string()))?;
+        if let Err(error) = watcher.unwatch(&path) {
+            errors.push(IngestError::Watch(format!("{}：{error}", path.display())));
+        }
         watches.remove(&path);
     }
     for (path, (_, affected)) in &wanted {
@@ -202,7 +232,7 @@ fn install(
             entry.1.clone_from(affected);
         }
     }
-    Ok(())
+    errors
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -210,6 +240,7 @@ fn run(
     watcher: &mut notify::RecommendedWatcher,
     discovery: &Discovery,
     tx: &Sender<Vec<PathBuf>>,
+    errors: &Option<Sender<IngestError>>,
     rx: &Receiver<Message>,
     refresh: &Sender<(u64, bool, bool)>,
     watches: &mut Watches,
@@ -283,19 +314,22 @@ fn run(
                             }
                         }
                     }
-                    Err(error) => eprintln!("文件监听失败：{error}"),
+                    Err(error) => report_error(errors, IngestError::Watch(error.to_string())),
                 }
             }
             Ok(Message::Refreshed(refresh_generation, emit, resolved, result)) => {
                 refreshing = false;
+                for error in discovery.take_errors() {
+                    report_error(errors, error);
+                }
                 match result {
                     Ok(paths) => {
                         let roots = discovery.watch_roots();
                         let changed = desired(&roots).iter().any(|(path, (mode, _))| {
                             !watches.get(path).is_some_and(|(old, _)| old == mode)
                         });
-                        if let Err(error) = install(watcher, &roots, watches, limited) {
-                            eprintln!("{error}");
+                        for error in install(watcher, &roots, watches, limited) {
+                            report_error(errors, error);
                         }
                         if emit
                             && refresh_generation == generation.load(Ordering::SeqCst)
@@ -316,7 +350,7 @@ fn run(
                             refreshing = true;
                         }
                     }
-                    Err(error) => eprintln!("根目录解析失败：{error}"),
+                    Err(error) => report_error(errors, error),
                 }
                 if refresh_again && !refreshing && !paused.load(Ordering::SeqCst) {
                     refresh_again = false;

@@ -161,15 +161,16 @@ fn json_candidates_and_anchors() {
             .is_empty()
     );
     std::fs::write(&file, "{\"path\": 1}").unwrap();
+    let result = resolve_roots(&[r.clone()], &[], &env).unwrap();
+    assert!(result.roots.is_empty());
     assert!(matches!(
-        resolve_roots(&[r.clone()], &[], &env),
-        Err(RootError::JsonPathNotString(_))
+        result.errors.as_slice(),
+        [RootError::JsonPathNotString(_)]
     ));
     std::fs::write(&file, "{").unwrap();
-    assert!(matches!(
-        resolve_roots(&[r.clone()], &[], &env),
-        Err(RootError::Json { .. })
-    ));
+    let result = resolve_roots(&[r.clone()], &[], &env).unwrap();
+    assert!(result.roots.is_empty());
+    assert!(matches!(result.errors.as_slice(), [RootError::Json { .. }]));
     std::fs::write(&file, "{\"path\": \"nested/absent/deeper\"}").unwrap();
     let result = resolve_roots(&[r.clone()], &[], &env).unwrap();
     assert_eq!(
@@ -261,4 +262,48 @@ fn symlink_escape_is_rejected() {
         }
         Err(error) => panic!("创建符号链接失败：{error}"),
     }
+}
+
+#[test]
+fn failing_root_does_not_block_other_roots() {
+    let tmp = Temp::new();
+    let env = environment(tmp.path(), OperatingSystem::Linux);
+    let good = tmp.path().join("good");
+    std::fs::create_dir(&good).unwrap();
+    let bad_json = tmp.path().join("bad.json");
+    std::fs::write(&bad_json, "{").unwrap();
+    let bad_type = tmp.path().join("bad_type.json");
+    std::fs::write(&bad_type, "{\"path\": 123}").unwrap();
+
+    let mut json_corrupt = root("");
+    json_corrupt.path = None;
+    json_corrupt.json_file = Some("bad.json".into());
+    json_corrupt.pointer = Some("/path".into());
+
+    let mut json_wrong_type = root("");
+    json_wrong_type.path = None;
+    json_wrong_type.json_file = Some("bad_type.json".into());
+    json_wrong_type.pointer = Some("/path".into());
+
+    let bad_user = UserRoot {
+        id: None,
+        path: PathBuf::from("bad\0path"),
+    };
+    let good_user = UserRoot {
+        id: None,
+        path: good.clone(),
+    };
+
+    let result = resolve_roots(
+        &[json_corrupt, json_wrong_type, root("good")],
+        &[bad_user, good_user],
+        &env,
+    )
+    .unwrap();
+    assert_eq!(result.roots.len(), 2);
+    assert!(result.roots.iter().all(|r| r.path == good));
+    assert_eq!(result.errors.len(), 3);
+    assert!(matches!(result.errors[0], RootError::Io { .. }));
+    assert!(matches!(result.errors[1], RootError::Json { .. }));
+    assert!(matches!(result.errors[2], RootError::JsonPathNotString(_)));
 }

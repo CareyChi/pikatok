@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ingest::{ScanReport, UsageEngine, UsageSink};
+use ingest::{IngestError, ScanReport, UsageEngine, UsageSink};
 use jiff::Timestamp;
 use model::{DuplicatePolicy, FileState, QuotaWindow, UsageRecord};
 use plugin::{
@@ -542,4 +543,228 @@ fn unparsable_document_is_recorded_in_the_file_state() {
     let bad = batches.iter().find(|(r, _)| r.is_empty()).unwrap();
     assert_eq!(bad.1.bad_records, 1);
     assert!(bad.1.last_error.is_some());
+}
+
+#[test]
+fn oversized_compressed_jsonl_counts_as_one_parse_failure_without_importing() {
+    let dir = TestDir::new();
+    let valid_line = line(1, 10);
+    let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+    // 超过 512 MiB 的压缩 jsonl：开头写入合法记录，验证不会被截断导入。
+    encoder.write_all(valid_line.as_bytes()).unwrap();
+    let chunk = vec![b' '; 1024 * 1024];
+    for _ in 0..512 {
+        encoder.write_all(&chunk).unwrap();
+    }
+    encoder.write_all(b"\n").unwrap();
+    fs::write(dir.path("huge.jsonl.zst"), encoder.finish().unwrap()).unwrap();
+    append(&dir.path("small.jsonl"), &line(2, 20));
+
+    let mut sink = Recorder::default();
+    let report = engine(&dir, JSONL, vec![]).scan_all(&mut sink).unwrap();
+    assert!(report.failures.is_empty());
+    let batches = sink.batches();
+    assert_eq!(batches.len(), 2);
+
+    let huge = batches
+        .iter()
+        .find(|(_, s)| s.path.ends_with("huge.jsonl.zst"))
+        .unwrap();
+    assert!(huge.0.is_empty());
+    assert_eq!(huge.1.bad_records, 1);
+    assert!(huge.1.last_error.is_some());
+
+    let small = batches
+        .iter()
+        .find(|(_, s)| s.path.ends_with("small.jsonl"))
+        .unwrap();
+    assert_eq!(ids(small.0), ["r2"]);
+}
+
+#[test]
+fn truncate_between_discovery_and_open_resets_context_and_bad_records_before_first_record() {
+    const CTX_JSONL: &str = r#"
+[[stream]]
+id = "requests"
+globs = ["*.jsonl"]
+format = "jsonl"
+
+[[stream.rule]]
+when = [{ path = "/kind", eq = "model" }]
+set = { model = { path = "/name" } }
+
+[[stream.rule]]
+when = [{ path = "/kind", eq = "sample" }]
+[stream.rule.emit]
+timestamp = { path = "/t", time = "unix_s" }
+model = { first = [{ ctx = "model" }, { const = "default-model" }] }
+dedup = [{ path = "/id" }]
+input = { path = "/in" }
+output = { delta = { path = "/total" } }
+"#;
+
+    let dir = TestDir::new();
+    let log = dir.path("session.jsonl");
+    let initial = format!(
+        "{{not-json \"sample\"\n{{\"kind\":\"model\",\"name\":\"stale-model\"}}\n{}",
+        line(1, 100)
+    );
+    fs::write(&log, &initial).unwrap();
+
+    let mut first = Recorder::default();
+    engine(&dir, CTX_JSONL, vec![])
+        .scan_all(&mut first)
+        .unwrap();
+    let prev_state = first.states().pop().unwrap();
+    assert_eq!(prev_state.bad_records, 1);
+    assert_eq!(prev_state.offset, initial.len() as u64);
+    assert_eq!(first.batches()[0].0[0].0.model, "stale-model");
+    assert_eq!(first.batches()[0].0[0].0.tokens.output, 100);
+
+    // 发现阶段先看到比上次偏移更大的文件，使引擎以为可以续读；随后在打开前截断为更短的新内容。
+    append(&log, "                                        \n");
+    let truncated_content = line(2, 50);
+    assert!((truncated_content.len() as u64) < prev_state.offset);
+
+    static HOOK: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+    *HOOK.lock().unwrap() = Some((log.clone(), truncated_content.clone()));
+    fn truncating_key(path: &Path) -> io::Result<String> {
+        if let Some((target, replacement)) = HOOK.lock().unwrap().take()
+            && target == path
+        {
+            fs::write(path, replacement)?;
+        }
+        file_key(path)
+    }
+
+    let mut second = Recorder::default();
+    let mut engine_two = UsageEngine::new(
+        &plugins(CTX_JSONL),
+        &env(&dir),
+        &Default::default(),
+        vec![prev_state],
+        truncating_key,
+    )
+    .unwrap();
+    engine_two.scan_all(&mut second).unwrap();
+
+    let batches = second.batches();
+    assert_eq!(batches.len(), 1);
+    let (records, state) = batches[0];
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].0.model, "default-model");
+    assert_eq!(records[0].0.tokens.output, 50);
+    assert_eq!(state.bad_records, 0);
+    assert!(state.last_error.is_none());
+    assert_eq!(state.offset, truncated_content.len() as u64);
+}
+
+struct CancellingSink {
+    inner: Recorder,
+    cancel: Arc<AtomicBool>,
+    cancel_after_batches: usize,
+    batches_seen: AtomicUsize,
+}
+
+impl UsageSink for CancellingSink {
+    fn batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState) {
+        self.inner.batch(records, file);
+        if self.batches_seen.fetch_add(1, Ordering::Relaxed) + 1 >= self.cancel_after_batches {
+            self.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    fn reset_file(&mut self, plugin_id: &str, stream_id: &str, path: &Path) {
+        self.inner.reset_file(plugin_id, stream_id, path);
+    }
+
+    fn reread_done(&mut self, plugin_id: &str, usage_digest: &str, dedup_digest: &str) {
+        self.inner
+            .reread_done(plugin_id, usage_digest, dedup_digest);
+    }
+
+    fn passive_quota(&mut self, plugin_id: &str, windows: Vec<QuotaWindow>, at: Timestamp) {
+        self.inner.passive_quota(plugin_id, windows, at);
+    }
+}
+
+#[test]
+fn cancel_during_scan_preserves_batch_offset_consistency() {
+    let dir = TestDir::new();
+    let log = dir.path("many.jsonl");
+    let mut content = String::new();
+    let mut offset_after_1000 = 0u64;
+    for i in 0..2500u64 {
+        content.push_str(&line(i, i + 1));
+        if i == 999 {
+            offset_after_1000 = content.len() as u64;
+        }
+    }
+    fs::write(&log, &content).unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut engine_one = engine(&dir, JSONL, vec![]);
+    engine_one.set_cancel(Arc::clone(&cancel));
+    let mut sink = CancellingSink {
+        inner: Recorder::default(),
+        cancel: Arc::clone(&cancel),
+        cancel_after_batches: 1,
+        batches_seen: AtomicUsize::new(0),
+    };
+    let result = engine_one.scan_all(&mut sink);
+    assert!(matches!(result, Err(IngestError::Cancelled)));
+
+    let batches = sink.inner.batches();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].0.len(), 1000);
+    assert_eq!(batches[0].1.offset, offset_after_1000);
+
+    // 从已提交状态继续扫描，其余 1500 条无缝续读。
+    let committed_state = batches[0].1.clone();
+    let mut resumed = Recorder::default();
+    engine(&dir, JSONL, vec![committed_state])
+        .scan_all(&mut resumed)
+        .unwrap();
+    let remaining: usize = resumed.batches().iter().map(|(r, _)| r.len()).sum();
+    assert_eq!(remaining, 1500);
+    assert_eq!(
+        resumed.batches().last().unwrap().1.offset,
+        content.len() as u64
+    );
+}
+
+#[test]
+fn cancel_during_reread_does_not_emit_reread_done() {
+    let dir = TestDir::new();
+    append(&dir.path("a.jsonl"), &line(1, 10));
+    append(&dir.path("b.jsonl"), &line(2, 20));
+
+    let mut initial = Recorder::default();
+    engine(&dir, JSONL, vec![]).scan_all(&mut initial).unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut engine_reread = engine(&dir, JSONL, initial.states());
+    engine_reread.set_cancel(Arc::clone(&cancel));
+    let mut sink = CancellingSink {
+        inner: Recorder::default(),
+        cancel: Arc::clone(&cancel),
+        cancel_after_batches: 1,
+        batches_seen: AtomicUsize::new(0),
+    };
+    let mut report = ScanReport::default();
+    let result = engine_reread.reread_plugin("fictional", false, &mut sink, &mut report);
+    assert!(matches!(result, Err(IngestError::Cancelled)));
+    assert!(
+        sink.inner
+            .0
+            .iter()
+            .any(|event| matches!(event, Event::Reset(_)))
+    );
+    assert!(
+        !sink
+            .inner
+            .0
+            .iter()
+            .any(|event| matches!(event, Event::Done(_, _, _)))
+    );
 }
