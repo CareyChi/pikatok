@@ -13,13 +13,13 @@ use pricing::{
 };
 use store::{ChangeSignal, StoreError, open_read_only, query_pricing_combos, query_pricing_state};
 
+use crate::resources::builtin_prices;
+
 /// 每次 `WriteRequest::Reprice` 携带的默认 `(provider, model)` 组合数上限。
 pub const DEFAULT_REPRICE_BATCH_SIZE: usize = 32;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PricingSyncError {
-    #[error("加载内置价格表失败: {0}")]
-    Builtin(#[source] PriceError),
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error("写线程已关闭")]
@@ -69,9 +69,9 @@ pub fn load_effective_table_with_builtin(
     }
 }
 
-/// 读取数据目录对应的内置层：程序内置表叠加价格更新文件（pricing.md §8.1）。
-pub fn load_builtin(data_dir: &Path) -> Result<BuiltinLayer, PricingSyncError> {
-    load_builtin_layer(data_dir.join(UPDATE_FILE)).map_err(PricingSyncError::Builtin)
+/// 读取数据目录对应的内置层：内置价格表叠加价格更新文件（pricing.md §8.1）。
+pub fn load_builtin(data_dir: &Path) -> BuiltinLayer {
+    load_builtin_layer(builtin_prices(), data_dir.join(UPDATE_FILE))
 }
 
 /// 数据目录下的生效价格表及两个价格文件各自的错误。
@@ -83,14 +83,14 @@ pub struct EffectiveTable {
 }
 
 /// 读取内置层并与数据目录下的用户覆盖文件合并。
-pub fn load_effective_table(data_dir: &Path) -> Result<EffectiveTable, PricingSyncError> {
-    let builtin = load_builtin(data_dir)?;
+pub fn load_effective_table(data_dir: &Path) -> EffectiveTable {
+    let builtin = load_builtin(data_dir);
     let (table, override_error) = load_effective_table_with_builtin(data_dir, &builtin.table);
-    Ok(EffectiveTable {
+    EffectiveTable {
         table,
         override_error,
         update_error: builtin.update_error,
-    })
+    }
 }
 
 /// 启动时比对与价格文件变更共用的价格同步入口（使用数据目录对应的内置层）。
@@ -111,7 +111,7 @@ pub fn sync_pricing_with_progress(
     signals: &Receiver<ChangeSignal>,
     progress: impl FnMut(u64, u64),
 ) -> Result<PricingSyncReport, PricingSyncError> {
-    let builtin = load_builtin(data_dir)?;
+    let builtin = load_builtin(data_dir);
     let mut report = sync_pricing_with_builtin_and_progress(
         data_dir,
         db_path,

@@ -809,7 +809,8 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
     }
 
     fn writer(db: &Path) -> WriterHandle {
-        let prices = Arc::new(pricing::builtin_price_table().unwrap());
+        crate::resources::init_from_repository();
+        let prices = Arc::new(crate::resources::builtin_prices().clone());
         spawn_writer(
             store::open(db).unwrap(),
             pricing::make_pricer(prices),

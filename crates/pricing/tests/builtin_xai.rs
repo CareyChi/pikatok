@@ -1,7 +1,9 @@
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use model::{Granularity, PricingStatus, ServiceTier, TokenCounts, UsageRecord};
 use pricing::{builtin_price_table, make_pricer};
+
+const PRICES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/prices.json");
 
 fn xai_record(
     model: &str,
@@ -38,7 +40,7 @@ fn xai_record(
 
 #[test]
 fn xai_prompt_threshold_199999_vs_200000() {
-    let pricer = make_pricer(Arc::new(builtin_price_table().unwrap()));
+    let pricer = make_pricer(Arc::new(builtin_price_table(Path::new(PRICES)).unwrap()));
 
     let low = pricer(&xai_record(
         "grok-4.7",
@@ -69,7 +71,7 @@ fn xai_prompt_threshold_199999_vs_200000() {
 
 #[test]
 fn xai_priority_tier_is_double_standard() {
-    let pricer = make_pricer(Arc::new(builtin_price_table().unwrap()));
+    let pricer = make_pricer(Arc::new(builtin_price_table(Path::new(PRICES)).unwrap()));
 
     let prio = pricer(&xai_record(
         "grok-4.5",
@@ -87,7 +89,7 @@ fn xai_priority_tier_is_double_standard() {
 
 #[test]
 fn xai_matches_provider_prefix_and_alias() {
-    let pricer = make_pricer(Arc::new(builtin_price_table().unwrap()));
+    let pricer = make_pricer(Arc::new(builtin_price_table(Path::new(PRICES)).unwrap()));
 
     let aliased = pricer(&xai_record(
         "grok-4.7-latest",

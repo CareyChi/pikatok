@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use app::platform::file_key;
+use app::resources;
 use app::usage::{UsageConfig, WriterSink, read_file_states, read_plugin_rows, spawn_usage};
 use ingest::{ScanReport, UsageEngine, UsageSink};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
@@ -28,7 +29,7 @@ use plugin::{
     BuiltinPlugin, Environment, HostInfo, InputType, Manifest, PluginKind, PluginSource,
     PluginStatus, UserRoot, compare_digests, load_plugins, parse_manifest, validate,
 };
-use pricing::{PriceTable, UPDATE_FILE, builtin_price_table, load_builtin_layer, make_pricer};
+use pricing::{PriceTable, UPDATE_FILE, load_builtin_layer, make_pricer};
 use quota::{FetchCtx, QuotaEngine, SecretError, SecretStore, SystemCredentialReader, UreqClient};
 use serde_json::{Map, Value, json};
 use store::spawn_writer;
@@ -129,8 +130,17 @@ struct Context {
 
 impl Context {
     fn current() -> Result<Self, Box<dyn Error>> {
+        let exe = std::env::current_exe()?;
+        let builtin_dir = exe
+            .parent()
+            .expect("可执行文件路径含父目录")
+            .join(resources::BUILTIN_DIR);
+        resources::init(
+            &builtin_dir.join("plugins"),
+            &builtin_dir.join("prices.json"),
+        )?;
         Ok(Self {
-            prices: Arc::new(builtin_price_table()?),
+            prices: Arc::new(resources::builtin_prices().clone()),
             tz: TimeZone::system(),
             env: Environment::current()?,
         })
@@ -405,7 +415,7 @@ fn summary(
     // 数据目录带有价格更新文件时按其内置层计价
     let update = data.path.join(UPDATE_FILE);
     let prices = if update.try_exists()? {
-        let layer = load_builtin_layer(&update)?;
+        let layer = load_builtin_layer(&context.prices, &update);
         if let Some(error) = layer.update_error {
             writeln!(err, "价格更新文件无效：{error}")?;
         }
@@ -2066,26 +2076,20 @@ mod tests {
     );
 
     /// 虚构价格：paper-kite 有价格（每百万 token 输入 3.00、输出 15.00 美元），paper-moon 没有。
-    const PRICES: &str = r#"
-[[model]]
-id = "paper-kite"
-provider = "example"
-currency = "USD"
-basis = "input_only"
-match = ["paper-kite"]
-source_url = "https://example.com/pricing"
-checked = "2026-01-01"
-
-[[price]]
-model = "paper-kite"
-from = "2026-01-01"
-service_tier = "standard"
-input = "3.00"
-output = "15.00"
-cache_read = "0.30"
-cache_write_5m = "3.75"
-cache_write_1h = "6.00"
-"#;
+    const PRICES: &str = r#"{"models": [{
+  "id": "paper-kite",
+  "name": "Paper Kite",
+  "match": ["paper-kite"],
+  "provider": "example",
+  "currency": "USD",
+  "basis": "input_only",
+  "source_url": "https://example.com/pricing",
+  "checked": "2026-01-01",
+  "prices": [
+    {"from": "2026-01-01", "service_tier": "standard", "input": "3.00", "output": "15.00",
+     "cache_read": "0.30", "cache_write_5m": "3.75", "cache_write_1h": "6.00"}
+  ]
+}]}"#;
 
     /// 虚构日志：r2 重复一次；`kind` 不是 sample 的行被跳过。累计输出依次为 300、500、40、500。
     const LOG: [&str; 5] = [

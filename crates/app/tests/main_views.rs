@@ -1,5 +1,7 @@
 //! 主窗口视图装配：页面切换与范围尺选择能到达视图层。
 
+mod common;
+
 use std::{fs, rc::Rc};
 
 use app::bridge::Bridge;
@@ -25,6 +27,7 @@ impl Platform for Offscreen {
 
 #[test]
 fn attached_views_follow_window_pages_and_ruler_selection() {
+    common::init_resources();
     let dir = std::env::temp_dir().join(format!("pikatok-main-views-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("pikatok.db");

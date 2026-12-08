@@ -18,7 +18,7 @@ $memGb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemor
 
 测量脚本在启动 `pikatok.exe` 时采用两层隔离，确保不触碰本机真实数据、CLI 日志与凭据：
 
-1. **数据目录隔离（便携模式）**：将 `target\release\pikatok.exe` 复制到系统临时目录下的独立目录，同级放置空文件 `portable.flag`。按 `crates/app/src/data_dir.rs` 的解析顺序，应用将数据目录固定为 `<临时目录>\isolated-app\data`，不读写 `%APPDATA%\pikatok`。
+1. **数据目录隔离（便携模式）**：将 `target\release\` 下的 `pikatok.exe` 与 `data\builtin\` 复制到系统临时目录下的独立目录（程序从可执行文件旁的 `data\builtin\` 读取内置插件与价格表，`data\` 下的运行数据不复制），同级放置空文件 `portable.flag`。按 `crates/app/src/data_dir.rs` 的解析顺序，应用将数据目录固定为 `<临时目录>\isolated-app\data`，不读写 `%APPDATA%\pikatok`。
 2. **插件根目录与环境变量隔离**：按 `crates/plugin/src/roots.rs` 的 `Environment::current()`，Windows 下 `{home}`、`{data}`/`{config}`、`{local_data}`/`{cache}` 分别取 `USERPROFILE`、`APPDATA`、`LOCALAPPDATA`。脚本启动子进程时将这三个环境变量指向临时空目录，并移除全部内置插件可能读取的自定义环境变量（`CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`GEMINI_CLI_HOME`、`OPENCODE_DB`、`XDG_*` 等）。临时数据库中不含手动账户，因此不会访问 Windows 凭据管理器。
 
 所有临时目录在脚本结束（含异常退出）时自动删除。
@@ -28,7 +28,7 @@ $memGb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemor
 统一入口为 `scripts/perf/measure.ps1`：
 
 ```powershell
-# 运行全部非图形指标（发行文件大小、1 GiB 首次导入、百万条账本首屏查询）
+# 运行全部非图形指标（发行目录大小、1 GiB 首次导入、百万条账本首屏查询）
 pwsh -File scripts/perf/measure.ps1
 
 # 仅运行隔离环境下的空闲内存与空闲 CPU（会启动并随后结束 pikatok.exe）
@@ -51,7 +51,7 @@ pwsh -File scripts/perf/measure.ps1 -Metrics import,ledger -LogBytes 1048576 -Db
 
 | 指标 | `-Metrics` 项 | 底层工具 | 输出读法 | 目标 |
 | --- | --- | --- | --- | --- |
-| 发行文件大小 | `size` | `target\release\pikatok.exe` | 读取 `MiB` 数值 | ≤ 26 MB |
+| 解压后的发行目录大小 | `size` | `target\release\` 下的 `pikatok.exe` 与 `data\builtin\` | 读取 `MiB` 数值（两者之和） | ≤ 26 MB |
 | 首次导入 1 GB 历史日志 | `import` | `synthetic_log` + `import_bench` | 读取“含写入与重建索引共 …”耗时 | ≤ 20 s |
 | 百万条请求账本首屏查询 | `ledger` | `synthetic_db --bulk` + `ledger_bench` | 读取 8 种筛选的“最慢场景中位耗时” | ≤ 100 ms |
 | 空闲内存（工作集） | `runtime` | 隔离启动 `pikatok.exe` | 读取“空闲内存工作集（采样后）” | ≤ 50 MB |

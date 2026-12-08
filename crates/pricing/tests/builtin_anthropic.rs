@@ -1,7 +1,10 @@
-use pricing::{Basis, parse_price_table};
+mod common;
+
+use common::vendor_table;
+use pricing::Basis;
 
 fn anthropic_table() -> pricing::PriceTable {
-    parse_price_table(include_str!("../data/anthropic.toml")).expect("Anthropic 价格表应可加载")
+    vendor_table("anthropic")
 }
 
 #[test]

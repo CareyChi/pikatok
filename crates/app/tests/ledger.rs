@@ -3,6 +3,8 @@
 //!
 //! 环境变量 `PIKATOK_SHOT_DIR`：把各状态的浅色、深色画面写入该目录。
 
+mod common;
+
 use std::{
     collections::VecDeque,
     fs,
@@ -267,38 +269,25 @@ fn adler32(data: &[u8]) -> u32 {
 }
 
 fn write_test_price_override(data_dir: &Path) {
-    let toml = r#"
-[[model]]
-id = "example-sonnet-4"
-provider = "example"
-currency = "USD"
-basis = "prompt_total"
-match = ["example-sonnet-4", "example-sonnet-4-very-long-model-identifier-for-elide-test"]
-source_url = "https://example.com/pricing"
-checked = "2026-12-07"
-
-[[price]]
-model = "example-sonnet-4"
-from = "2025-01-01"
-service_tier = "standard"
-prompt_max = 200000
-input = "3.00"
-output = "15.00"
-cache_read = "0.30"
-cache_write_5m = "3.75"
-cache_write_1h = "6.00"
-
-[[price]]
-model = "example-sonnet-4"
-from = "2025-01-01"
-service_tier = "standard"
-input = "6.00"
-output = "22.50"
-cache_read = "0.60"
-cache_write_5m = "7.50"
-cache_write_1h = "12.00"
+    let table = r#"
+{"models": [
+  {
+   "id": "example-sonnet-4",
+   "name": "Example Sonnet 4",
+   "provider": "example",
+   "currency": "USD",
+   "basis": "prompt_total",
+   "match": ["example-sonnet-4", "example-sonnet-4-very-long-model-identifier-for-elide-test"],
+   "source_url": "https://example.com/pricing",
+   "checked": "2026-12-07",
+   "prices": [
+    {"from": "2025-01-01", "service_tier": "standard", "prompt_max": 200000, "input": "3.00", "output": "15.00", "cache_read": "0.30", "cache_write_5m": "3.75", "cache_write_1h": "6.00"},
+    {"from": "2025-01-01", "service_tier": "standard", "input": "6.00", "output": "22.50", "cache_read": "0.60", "cache_write_5m": "7.50", "cache_write_1h": "12.00"}
+   ]
+  }
+]}
 "#;
-    fs::write(data_dir.join(pricing::OVERRIDES_FILE), toml).unwrap();
+    fs::write(data_dir.join(pricing::OVERRIDES_FILE), table).unwrap();
 }
 
 fn seed_ledger_db(db_path: &Path, data_dir: &Path, plugin_id: &str) {
@@ -306,7 +295,7 @@ fn seed_ledger_db(db_path: &Path, data_dir: &Path, plugin_id: &str) {
     let tz = TimeZone::system();
     store::rebuild_rollup(&mut conn, None, &tz).unwrap();
 
-    let builtin = pricing::builtin_price_table().unwrap();
+    let builtin = app::resources::builtin_prices().clone();
     let overrides = pricing::load_overrides(data_dir.join(pricing::OVERRIDES_FILE))
         .unwrap()
         .unwrap();
@@ -494,6 +483,7 @@ fn seed_ledger_db(db_path: &Path, data_dir: &Path, plugin_id: &str) {
 
 #[test]
 fn ledger_view_end_to_end_and_offscreen_screenshots() {
+    common::init_resources();
     let sw_win = ensure_offscreen_platform();
     let dir = TempDir::new("u06-ledger");
     let db_path = dir.path().join("pikatok.db");
@@ -567,6 +557,19 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
     assert!(second.unpriced);
     assert!(!second.cost_text.as_str().contains('0'));
 
+    // 日志原名按价格条目的展示名称显示，匹配不到时为原名
+    assert_eq!(first.model_text.as_str(), "Example Sonnet 4");
+    assert_eq!(second.model_text.as_str(), "example-unknown-preview-202612");
+    let options: Vec<_> = data.get_model_options().iter().collect();
+    assert_eq!(
+        options,
+        [
+            "全部模型",
+            "Example Sonnet 4",
+            "example-unknown-preview-202612"
+        ]
+    );
+
     // 验证同名项目附上级目录区分
     assert_eq!(first.project_text.as_str(), "team-a/service-core");
     let third = data.get_requests().row_data(2).unwrap();
@@ -592,6 +595,8 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
     assert!(data.get_drawer_open());
     let detail = data.get_detail();
     assert!(detail.is_priced);
+    assert_eq!(detail.model_text.as_str(), "example-sonnet-4");
+    assert_eq!(detail.price_model_text.as_str(), "Example Sonnet 4");
     assert!(detail.has_reported_cost);
     assert_eq!(detail.reported_cost_text.as_str(), "$0.240000");
     assert_eq!(detail.total_text.as_str(), "$0.244290");
@@ -645,9 +650,25 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
     );
     let child_row = data.get_sessions().row_data(1).unwrap();
     assert_eq!(child_row.row_kind, 1);
+    assert_eq!(child_row.project_text.as_str(), "Example Sonnet 4");
 
     // 截屏：按会话（含展开子请求）
     shoot(&window, &sw_win, shots.as_deref(), "ledger-sessions");
+
+    // 按展示名称跳转：包含它对应的两个日志原名（214 条中除未计价模型外全部）
+    views.navigate(Navigation::Ledger(NavLedgerFilter::Model(
+        "Example Sonnet 4".into(),
+    )));
+    pump_until(
+        || !data.get_loading() && data.get_requests().row_count() == 200,
+        Duration::from_secs(5),
+    );
+    assert_eq!(data.get_selected_model_idx(), 1);
+    data.invoke_load_more_requested();
+    pump_until(
+        || !data.get_loading_more() && data.get_requests().row_count() == 213,
+        Duration::from_secs(5),
+    );
 
     // 7. 从别处跳转带入筛选：仅高档位
     views.navigate(Navigation::Ledger(NavLedgerFilter::HighTier));
@@ -742,7 +763,7 @@ fn verify_multiplied_column(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
 
     let profiles_writer = store::spawn_writer(
         store::open(&db_path).unwrap(),
-        pricing::make_pricer(Arc::new(pricing::builtin_price_table().unwrap())),
+        pricing::make_pricer(Arc::new(app::resources::builtin_prices().clone())),
         TimeZone::system(),
     )
     .unwrap();

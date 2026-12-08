@@ -442,7 +442,8 @@ pub fn build_formula(
         });
 
     if row.priced.status != PricingStatus::Priced {
-        let unpriced_reason = build_unpriced_reason(row, explanation.tier_rule.as_deref());
+        let name = matched_model.map_or(row.model.as_str(), |model| model.name.as_str());
+        let unpriced_reason = build_unpriced_reason(row, name, explanation.tier_rule.as_deref());
         let source_text = matched_model
             .map(|m| {
                 crate::tr!(
@@ -624,12 +625,13 @@ fn format_tier_decision_line(
     crate::tr!("第 {} 档", tier_num)
 }
 
-fn build_unpriced_reason(row: &LedgerRow, explain_rule: Option<&str>) -> String {
+/// `name` 是命中价格条目的展示名称。
+fn build_unpriced_reason(row: &LedgerRow, name: &str, explain_rule: Option<&str>) -> String {
     match row.priced.status {
         PricingStatus::UnpricedModel => crate::tr!("价格表中未找到模型「{}」", row.model),
         PricingStatus::UnpricedVariant => crate::tr!(
             "模型「{}」在当前生效期缺少 {} 层级价格",
-            row.model,
+            name,
             row.service_tier.as_str()
         ),
         PricingStatus::UnpricedComponent => explain_rule
@@ -740,35 +742,22 @@ mod tests {
     #[test]
     fn formula_matches_pricing_example() {
         let table = pricing::parse_price_table(
-            r#"
-[[model]]
-id = "example-sonnet"
-provider = "example"
-currency = "USD"
-basis = "prompt_total"
-match = ["example-sonnet"]
-source_url = "https://example.com/pricing"
-checked = "2026-12-07"
-
-[[price]]
-model = "example-sonnet"
-from = "2025-09-29"
-service_tier = "standard"
-prompt_max = 200000
-input = "3.00"
-output = "15.00"
-cache_read = "0.30"
-cache_write_5m = "3.75"
-
-[[price]]
-model = "example-sonnet"
-from = "2025-09-29"
-service_tier = "standard"
-input = "6.00"
-output = "22.50"
-cache_read = "0.60"
-cache_write_5m = "7.50"
-"#,
+            r#"{"models": [{
+  "id": "example-sonnet",
+  "name": "Example Sonnet",
+  "match": ["example-sonnet"],
+  "provider": "example",
+  "currency": "USD",
+  "basis": "prompt_total",
+  "source_url": "https://example.com/pricing",
+  "checked": "2026-12-07",
+  "prices": [
+    {"from": "2025-09-29", "service_tier": "standard", "prompt_max": 200000,
+     "input": "3.00", "output": "15.00", "cache_read": "0.30", "cache_write_5m": "3.75"},
+    {"from": "2025-09-29", "service_tier": "standard",
+     "input": "6.00", "output": "22.50", "cache_read": "0.60", "cache_write_5m": "7.50"}
+  ]
+}]}"#,
         )
         .unwrap();
         let matcher = PriceMatcher::new(std::sync::Arc::new(table.clone()));

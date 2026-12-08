@@ -87,7 +87,10 @@ pub struct Ledger {
 
     // 当前筛选与分组
     filter_plugin: Option<String>,
+    /// 所选模型的展示名称。
     filter_model: Option<String>,
+    /// `filter_model` 对应的日志原名，随首屏查询一起得到。
+    filter_model_names: Option<Vec<String>>,
     filter_project: Option<Option<i64>>,
     filter_status: StoreStatusFilter,
     group_mode: UiGroupMode,
@@ -148,6 +151,7 @@ impl Ledger {
             tz: TimeZone::system(),
             filter_plugin: None,
             filter_model: None,
+            filter_model_names: None,
             filter_project: None,
             filter_status: StoreStatusFilter::All,
             group_mode: UiGroupMode::Requests,
@@ -303,7 +307,7 @@ impl Ledger {
             self.context.range(),
             &self.tz,
             self.filter_plugin.clone(),
-            self.filter_model.clone(),
+            self.filter_model_names.clone(),
             self.filter_project,
             None,
             self.filter_status,
@@ -342,6 +346,7 @@ impl Ledger {
         let range = self.context.range();
         let tz = self.tz.clone();
         let by_sessions = self.group_mode == UiGroupMode::Sessions;
+        let selected_model = self.filter_model.clone();
         let queue = Arc::clone(&self.bg_queue);
         let win_weak = self.context.window.clone();
 
@@ -349,7 +354,15 @@ impl Ledger {
         let spawned = thread::Builder::new()
             .name("pikatok-ledger-query".into())
             .spawn(move || {
-                let result = load_initial(&db_path, &data_dir, range, &tz, &filter, by_sessions);
+                let result = load_initial(
+                    &db_path,
+                    &data_dir,
+                    range,
+                    &tz,
+                    &filter,
+                    selected_model.as_deref(),
+                    by_sessions,
+                );
                 if let Ok(mut q) = queue.lock() {
                     q.push_back(BgResponse::Initial { generation, result });
                 }
@@ -500,6 +513,7 @@ impl Ledger {
     fn apply_initial(&mut self, loaded: InitialLoadResult) {
         self.plugin_metas = loaded.plugin_metas;
         self.pricing = loaded.pricing;
+        self.filter_model_names = loaded.models;
         self.apply_filter_options(loaded.options);
 
         let now = Timestamp::now();
@@ -688,7 +702,11 @@ impl Ledger {
             row_id: row.id as i32,
             time_text: time_text.into(),
             project_text: self.project_display(row.project_path.as_deref()).into(),
-            model_text: row.model.clone().into(),
+            model_text: self
+                .pricing
+                .matcher
+                .display_name(row.provider.as_deref(), &row.model)
+                .into(),
             input_text: format_u64_commas(row.tokens.input).into(),
             cache_read_text: format_u64_commas(row.tokens.cache_read).into(),
             cache_write_text: format_u64_commas(cache_write).into(),
@@ -763,7 +781,11 @@ impl Ledger {
             request_id: row.id as i32,
             expanded: false,
             time_text: time_text.into(),
-            project_text: row.model.clone().into(),
+            project_text: self
+                .pricing
+                .matcher
+                .display_name(row.provider.as_deref(), &row.model)
+                .into(),
             duration_text: SharedString::new(),
             requests_text: SharedString::new(),
             tokens_text: format!("{} tok", format_u64_commas(total_tokens)).into(),
@@ -872,7 +894,7 @@ impl Ledger {
             self.context.range(),
             &self.tz,
             Some(plugin_id),
-            self.filter_model.clone(),
+            self.filter_model_names.clone(),
             self.filter_project,
             Some(session),
             self.filter_status,
@@ -950,6 +972,14 @@ impl Ledger {
         let is_priced = row.priced.status == PricingStatus::Priced && row.priced.cost.is_some();
         let status_phrase = pricing_status_phrase(row.priced.status);
         let formula = build_formula(&row, &self.pricing.table, &self.pricing.matcher);
+        let price_model_name = row.priced.price_model.as_deref().map(|id| {
+            self.pricing
+                .table
+                .models
+                .iter()
+                .find(|model| model.id == id)
+                .map_or(id, |model| model.name.as_str())
+        });
 
         let (has_reported_cost, reported_cost_text) = match row.reported_cost {
             Some(money) => (true, format_reported_cost(money)),
@@ -974,7 +1004,7 @@ impl Ledger {
                 .unwrap_or_else(|| "—".to_owned())
                 .into(),
             model_text: row.model.clone().into(),
-            price_model_text: row.priced.price_model.clone().unwrap_or_default().into(),
+            price_model_text: price_model_name.unwrap_or_default().into(),
             provider_text: row
                 .provider
                 .clone()

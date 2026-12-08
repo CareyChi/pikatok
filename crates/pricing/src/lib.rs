@@ -21,8 +21,7 @@ pub use update::{
 
 use std::{
     collections::{HashMap, HashSet},
-    fmt, fs,
-    ops::Range,
+    fs,
     path::Path,
 };
 
@@ -31,18 +30,6 @@ use model::{Currency, Decimal, ServiceTier};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Location {
-    pub line: usize,
-    pub column: usize,
-}
-
-impl fmt::Display for Location {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:{}", self.line, self.column)
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum PriceError {
     #[error("读取价格表 {path} 失败：{source}")]
@@ -50,57 +37,41 @@ pub enum PriceError {
         path: String,
         source: std::io::Error,
     },
-    #[error("价格表 TOML 解析失败：{source}")]
-    Toml { source: toml::de::Error },
-    #[error("模型 {id:?} 在 {location} 的 id 重复")]
-    DuplicateId { id: String, location: Location },
-    #[error("模型 {id:?} 在 {location} 的匹配规则 {pattern:?} 无效")]
-    InvalidMatch {
-        id: String,
-        pattern: String,
-        location: Location,
-    },
-    #[error("模型 {id:?} 在 {location} 的匹配规则 {pattern:?} 与模型 {other_id:?} 冲突")]
+    /// 语法与类型错误，位置（行列）由 `source` 给出。
+    #[error("价格表 JSON 解析失败：{source}")]
+    Json { source: serde_json::Error },
+    #[error("模型 {id:?} 的 id 重复")]
+    DuplicateId { id: String },
+    #[error("模型 {id:?} 的匹配规则 {pattern:?} 无效")]
+    InvalidMatch { id: String, pattern: String },
+    #[error("模型 {id:?} 的匹配规则 {pattern:?} 与模型 {other_id:?} 冲突")]
     MatchConflict {
         id: String,
         other_id: String,
         pattern: String,
-        location: Location,
     },
-    #[error("模型 {id:?} 在 {location} 的 {field} 值 {value:?} 无效")]
+    #[error("模型 {id:?} 的 {field} 值 {value:?} 无效")]
     InvalidValue {
         id: String,
         field: &'static str,
         value: String,
-        location: Location,
     },
-    #[error("模型 {id:?} 在 {location} 缺少字段 {field}")]
-    MissingField {
-        id: String,
-        field: &'static str,
-        location: Location,
-    },
-    #[error("价格行在 {location} 引用不存在的模型 {id:?}")]
-    UnknownModel { id: String, location: Location },
-    #[error("模型 {id:?} 在 {location} 的档位 ({prompt_max:?}, {output_max:?}) 重复")]
+    #[error("模型 {id:?} 缺少字段 {field}")]
+    MissingField { id: String, field: &'static str },
+    #[error("模型 {id:?} 的档位 ({prompt_max:?}, {output_max:?}) 重复")]
     DuplicateTier {
         id: String,
         prompt_max: Option<u64>,
         output_max: Option<u64>,
-        location: Location,
     },
-    #[error("模型 {id:?} 在 {location} 的 prompt_max {prompt_max:?} 缺少无 output_max 的档位")]
-    MissingOutputUnbounded {
-        id: String,
-        prompt_max: Option<u64>,
-        location: Location,
-    },
+    #[error("模型 {id:?} 的 prompt_max {prompt_max:?} 缺少无 output_max 的档位")]
+    MissingOutputUnbounded { id: String, prompt_max: Option<u64> },
     #[error("价格表更新内容 {size} 字节超过上限 {limit} 字节")]
     UpdateTooLarge { size: usize, limit: usize },
     #[error("价格表更新内容不是 UTF-8：{source}")]
     NotUtf8 { source: std::str::Utf8Error },
     #[error("价格表序列化失败：{source}")]
-    Serialize { source: toml::ser::Error },
+    Serialize { source: serde_json::Error },
     #[error("内置价格表 {file} 加载失败：{source}")]
     BuiltinFile { file: String, source: Box<Self> },
 }
@@ -119,6 +90,8 @@ pub struct PriceTable {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PriceModel {
     pub id: String,
+    /// 界面显示名称；不参与匹配、计价与条目摘要。
+    pub name: String,
     pub provider: String,
     pub currency: Currency,
     pub basis: Basis,
@@ -149,29 +122,27 @@ pub struct PriceTier {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawTable {
-    #[serde(default)]
-    model: Vec<toml::Spanned<RawModel>>,
-    #[serde(default)]
-    price: Vec<toml::Spanned<RawPrice>>,
+    models: Vec<RawModel>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawModel {
     id: String,
+    name: String,
+    #[serde(rename = "match")]
+    matches: Vec<String>,
     provider: String,
     currency: String,
     basis: String,
-    #[serde(rename = "match")]
-    matches: Vec<String>,
     source_url: Option<String>,
     checked: Option<String>,
+    prices: Vec<RawPrice>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPrice {
-    model: String,
     from: String,
     #[serde(default = "standard")]
     service_tier: String,
@@ -188,49 +159,25 @@ fn standard() -> String {
     "standard".into()
 }
 
-fn location(text: &str, span: Range<usize>) -> Location {
-    let prefix = &text[..span.start];
-    Location {
-        line: prefix.bytes().filter(|&byte| byte == b'\n').count() + 1,
-        column: prefix
-            .rsplit('\n')
-            .next()
-            .map_or(1, |s| s.chars().count() + 1),
-    }
-}
-
-fn invalid(id: &str, field: &'static str, value: &str, location: Location) -> PriceError {
+fn invalid(id: &str, field: &'static str, value: &str) -> PriceError {
     PriceError::InvalidValue {
         id: id.into(),
         field,
         value: value.into(),
-        location,
     }
 }
 
-fn date(
-    id: &str,
-    field: &'static str,
-    value: &str,
-    location: Location,
-) -> Result<Date, PriceError> {
-    value
-        .parse()
-        .map_err(|_| invalid(id, field, value, location))
+fn date(id: &str, field: &'static str, value: &str) -> Result<Date, PriceError> {
+    value.parse().map_err(|_| invalid(id, field, value))
 }
 
-fn limit(
-    id: &str,
-    field: &'static str,
-    value: Option<i64>,
-    location: Location,
-) -> Result<Option<u64>, PriceError> {
+fn limit(id: &str, field: &'static str, value: Option<i64>) -> Result<Option<u64>, PriceError> {
     value
         .map(|n| {
             u64::try_from(n)
                 .ok()
                 .filter(|&v| v > 0)
-                .ok_or_else(|| invalid(id, field, &n.to_string(), location))
+                .ok_or_else(|| invalid(id, field, &n.to_string()))
         })
         .transpose()
 }
@@ -239,11 +186,10 @@ fn unit_price(
     id: &str,
     field: &'static str,
     value: Option<String>,
-    location: Location,
 ) -> Result<Option<i64>, PriceError> {
     value
         .map(|s| {
-            let fail = || invalid(id, field, &s, location);
+            let fail = || invalid(id, field, &s);
             if s.starts_with('-')
                 || s.split_once('.')
                     .is_some_and(|(_, fraction)| fraction.len() > 6)
@@ -261,123 +207,24 @@ fn unit_price(
         .transpose()
 }
 
-/// 解析完整价格表；位置以输入文本的行列表示。
-pub fn parse_price_table(text: &str) -> Result<PriceTable, PriceError> {
-    parse_price_file(text, &mut ModelValidation::default())
-}
-
-#[derive(Default)]
-struct ModelValidation {
-    ids: HashSet<String>,
-    patterns: HashMap<String, String>,
-}
-
-fn parse_price_file(
-    text: &str,
-    validation: &mut ModelValidation,
-) -> Result<PriceTable, PriceError> {
-    let raw: RawTable = toml::from_str(text).map_err(|source| PriceError::Toml { source })?;
-    let mut models = Vec::new();
-    let mut ids = HashMap::new();
-    for item in raw.model {
-        let loc = location(text, item.span());
-        let raw = item.into_inner();
-        if !validation.ids.insert(raw.id.clone()) {
-            return Err(PriceError::DuplicateId {
-                id: raw.id,
-                location: loc,
-            });
-        }
-        if raw.matches.is_empty() {
-            return Err(invalid(&raw.id, "match", "[]", loc));
-        }
-        for pattern in &raw.matches {
-            if pattern.is_empty()
-                || pattern
-                    .find('*')
-                    .is_some_and(|index| index == 0 || index != pattern.len() - 1)
-            {
-                return Err(PriceError::InvalidMatch {
-                    id: raw.id,
-                    pattern: pattern.clone(),
-                    location: loc,
-                });
-            }
-            let key = pattern.to_lowercase();
-            if let Some(other_id) = validation.patterns.get(&key) {
-                if other_id != &raw.id {
-                    return Err(PriceError::MatchConflict {
-                        id: raw.id,
-                        other_id: other_id.clone(),
-                        pattern: pattern.clone(),
-                        location: loc,
-                    });
-                }
-            } else {
-                validation.patterns.insert(key, raw.id.clone());
-            }
-        }
-        let currency = match raw.currency.as_str() {
-            "USD" => Currency::Usd,
-            "CNY" => Currency::Cny,
-            _ => return Err(invalid(&raw.id, "currency", &raw.currency, loc)),
-        };
-        let basis = match raw.basis.as_str() {
-            "prompt_total" => Basis::PromptTotal,
-            "input_only" => Basis::InputOnly,
-            _ => return Err(invalid(&raw.id, "basis", &raw.basis, loc)),
-        };
-        let source_url = raw.source_url.ok_or_else(|| PriceError::MissingField {
-            id: raw.id.clone(),
-            field: "source_url",
-            location: loc,
-        })?;
-        let checked = raw.checked.ok_or_else(|| PriceError::MissingField {
-            id: raw.id.clone(),
-            field: "checked",
-            location: loc,
-        })?;
-        if source_url.is_empty() {
-            return Err(invalid(&raw.id, "source_url", &source_url, loc));
-        }
-        let checked = date(&raw.id, "checked", &checked, loc)?;
-        ids.insert(raw.id.clone(), models.len());
-        models.push(PriceModel {
-            id: raw.id,
-            provider: raw.provider,
-            currency,
-            basis,
-            matches: raw.matches,
-            source_url,
-            checked,
-            groups: Vec::new(),
-        });
-    }
-    let mut group_locations: Vec<Vec<Location>> = vec![Vec::new(); models.len()];
-    for item in raw.price {
-        let loc = location(text, item.span());
-        let raw = item.into_inner();
-        let Some(&index) = ids.get(&raw.model) else {
-            return Err(PriceError::UnknownModel {
-                id: raw.model,
-                location: loc,
-            });
-        };
-        let from = date(&raw.model, "from", &raw.from, loc)?;
+/// 把一个模型的价格行按（生效日期、服务层级）分组并校验档位。
+fn price_groups(id: &str, prices: Vec<RawPrice>) -> Result<Vec<PriceGroup>, PriceError> {
+    let mut groups: Vec<PriceGroup> = Vec::new();
+    for raw in prices {
+        let from = date(id, "from", &raw.from)?;
         let service_tier = raw
             .service_tier
             .parse()
-            .map_err(|_| invalid(&raw.model, "service_tier", &raw.service_tier, loc))?;
+            .map_err(|_| invalid(id, "service_tier", &raw.service_tier))?;
         let tier = PriceTier {
-            prompt_max: limit(&raw.model, "prompt_max", raw.prompt_max, loc)?,
-            output_max: limit(&raw.model, "output_max", raw.output_max, loc)?,
-            input: unit_price(&raw.model, "input", raw.input, loc)?,
-            output: unit_price(&raw.model, "output", raw.output, loc)?,
-            cache_read: unit_price(&raw.model, "cache_read", raw.cache_read, loc)?,
-            cache_write_5m: unit_price(&raw.model, "cache_write_5m", raw.cache_write_5m, loc)?,
-            cache_write_1h: unit_price(&raw.model, "cache_write_1h", raw.cache_write_1h, loc)?,
+            prompt_max: limit(id, "prompt_max", raw.prompt_max)?,
+            output_max: limit(id, "output_max", raw.output_max)?,
+            input: unit_price(id, "input", raw.input)?,
+            output: unit_price(id, "output", raw.output)?,
+            cache_read: unit_price(id, "cache_read", raw.cache_read)?,
+            cache_write_5m: unit_price(id, "cache_write_5m", raw.cache_write_5m)?,
+            cache_write_1h: unit_price(id, "cache_write_1h", raw.cache_write_1h)?,
         };
-        let groups = &mut models[index].groups;
         let group_index = match groups
             .iter()
             .position(|group| group.from == from && group.service_tier == service_tier)
@@ -389,7 +236,6 @@ fn parse_price_file(
                     service_tier,
                     tiers: Vec::new(),
                 });
-                group_locations[index].push(loc);
                 groups.len() - 1
             }
         };
@@ -398,46 +244,114 @@ fn parse_price_file(
             existing.prompt_max == tier.prompt_max && existing.output_max == tier.output_max
         }) {
             return Err(PriceError::DuplicateTier {
-                id: raw.model,
+                id: id.into(),
                 prompt_max: tier.prompt_max,
                 output_max: tier.output_max,
-                location: loc,
             });
         }
         group.tiers.push(tier);
     }
-    for (index, model) in models.iter_mut().enumerate() {
-        for (group_index, group) in model.groups.iter_mut().enumerate() {
-            for tier in &group.tiers {
-                if !group
-                    .tiers
-                    .iter()
-                    .any(|other| other.prompt_max == tier.prompt_max && other.output_max.is_none())
-                {
-                    return Err(PriceError::MissingOutputUnbounded {
-                        id: model.id.clone(),
-                        prompt_max: tier.prompt_max,
-                        location: group_locations[index][group_index],
+    for group in &mut groups {
+        for tier in &group.tiers {
+            if !group
+                .tiers
+                .iter()
+                .any(|other| other.prompt_max == tier.prompt_max && other.output_max.is_none())
+            {
+                return Err(PriceError::MissingOutputUnbounded {
+                    id: id.into(),
+                    prompt_max: tier.prompt_max,
+                });
+            }
+        }
+        group.tiers.sort_by_key(|tier| {
+            (
+                tier.prompt_max.unwrap_or(u64::MAX),
+                tier.output_max.unwrap_or(u64::MAX),
+            )
+        });
+    }
+    groups
+        .sort_by(|a, b| (a.from, a.service_tier.as_str()).cmp(&(b.from, b.service_tier.as_str())));
+    Ok(groups)
+}
+
+/// 解析并校验完整价格表（pricing.md §8.2、§8.3）。
+pub fn parse_price_table(text: &str) -> Result<PriceTable, PriceError> {
+    let raw: RawTable = serde_json::from_str(text).map_err(|source| PriceError::Json { source })?;
+    let mut models = Vec::with_capacity(raw.models.len());
+    let mut ids = HashSet::new();
+    let mut patterns: HashMap<String, String> = HashMap::new();
+    for raw in raw.models {
+        if !ids.insert(raw.id.clone()) {
+            return Err(PriceError::DuplicateId { id: raw.id });
+        }
+        if raw.name.is_empty() {
+            return Err(invalid(&raw.id, "name", &raw.name));
+        }
+        if raw.matches.is_empty() {
+            return Err(invalid(&raw.id, "match", "[]"));
+        }
+        for pattern in &raw.matches {
+            if pattern.is_empty()
+                || pattern
+                    .find('*')
+                    .is_some_and(|index| index == 0 || index != pattern.len() - 1)
+            {
+                return Err(PriceError::InvalidMatch {
+                    id: raw.id,
+                    pattern: pattern.clone(),
+                });
+            }
+            let key = pattern.to_lowercase();
+            if let Some(other_id) = patterns.get(&key) {
+                if other_id != &raw.id {
+                    return Err(PriceError::MatchConflict {
+                        id: raw.id,
+                        other_id: other_id.clone(),
+                        pattern: pattern.clone(),
                     });
                 }
+            } else {
+                patterns.insert(key, raw.id.clone());
             }
-            group.tiers.sort_by_key(|tier| {
-                (
-                    tier.prompt_max.unwrap_or(u64::MAX),
-                    tier.output_max.unwrap_or(u64::MAX),
-                )
-            });
         }
-        model.groups.sort_by(|a, b| {
-            (a.from, a.service_tier.as_str()).cmp(&(b.from, b.service_tier.as_str()))
+        let currency = match raw.currency.as_str() {
+            "USD" => Currency::Usd,
+            "CNY" => Currency::Cny,
+            _ => return Err(invalid(&raw.id, "currency", &raw.currency)),
+        };
+        let basis = match raw.basis.as_str() {
+            "prompt_total" => Basis::PromptTotal,
+            "input_only" => Basis::InputOnly,
+            _ => return Err(invalid(&raw.id, "basis", &raw.basis)),
+        };
+        let source_url = raw.source_url.ok_or_else(|| PriceError::MissingField {
+            id: raw.id.clone(),
+            field: "source_url",
+        })?;
+        let checked = raw.checked.ok_or_else(|| PriceError::MissingField {
+            id: raw.id.clone(),
+            field: "checked",
+        })?;
+        if source_url.is_empty() {
+            return Err(invalid(&raw.id, "source_url", &source_url));
+        }
+        let checked = date(&raw.id, "checked", &checked)?;
+        let groups = price_groups(&raw.id, raw.prices)?;
+        models.push(PriceModel {
+            id: raw.id,
+            name: raw.name,
+            provider: raw.provider,
+            currency,
+            basis,
+            matches: raw.matches,
+            source_url,
+            checked,
+            groups,
         });
     }
     Ok(PriceTable { models })
-}
-
-/// 加载编译进程序的价格表。
-pub fn load_builtin() -> Result<PriceTable, PriceError> {
-    builtin_price_table()
 }
 
 /// 加载用户覆盖文件，失败时保留解析错误的位置。
@@ -465,7 +379,7 @@ fn hash_optional(hash: &mut Sha256, value: Option<u64>) {
     }
 }
 
-/// 对一个模型及其所有价格行计算稳定的 SHA-256 摘要。
+/// 对一个模型及其所有价格行计算稳定的 SHA-256 摘要；`name` 不计入。
 pub fn model_digest(model: &PriceModel) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"pikatok-price-model-v1");

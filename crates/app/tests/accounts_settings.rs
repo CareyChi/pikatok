@@ -2,6 +2,8 @@
 //!
 //! 环境变量 `PIKATOK_SHOT_DIR`：把各状态的浅色、深色画面写入该目录。
 
+mod common;
+
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -422,6 +424,7 @@ fn seed(quota: &QuotaControl, job: impl FnOnce(&mut app::accounts::Accounts) + S
 
 #[test]
 fn accounts_and_alerts_sections() {
+    common::init_resources();
     let dir = std::env::temp_dir().join(format!("pikatok-accounts-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("pikatok.db");
@@ -452,7 +455,7 @@ fn accounts_and_alerts_sections() {
         shots,
     };
 
-    let pricer = pricing::make_pricer(Arc::new(pricing::builtin_price_table().unwrap()));
+    let pricer = pricing::make_pricer(Arc::new(app::resources::builtin_prices().clone()));
     let writer =
         store::spawn_writer(store::open(&db_path).unwrap(), pricer, TimeZone::UTC).unwrap();
     let (signals, account_changes) = split_account_signals(writer.signals.clone()).unwrap();
@@ -961,7 +964,7 @@ fn views_flows(
     screen.shot("navigate-add");
 
     // —— 打开指定账户的编辑 ——
-    let plugin_id = app::BUILTIN_PLUGINS
+    let plugin_id = app::resources::builtin_plugins()
         .iter()
         .find_map(|(_, text)| {
             let manifest = plugin::parse_manifest(text).unwrap();

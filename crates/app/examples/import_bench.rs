@@ -30,7 +30,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 fn run(logs: &Path, work: &Path) -> Result<(), Box<dyn Error>> {
     let db_path = work.join("pikatok.db");
     let connection = store::open(&db_path)?;
-    let table = Arc::new(pricing::builtin_price_table()?);
+    let prices = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pricing/data/prices.json");
+    let table = Arc::new(pricing::builtin_price_table(&prices)?);
     let writer = store::spawn_writer(connection, pricing::make_pricer(table), TimeZone::system())?;
 
     let mut env = Environment::current()?;

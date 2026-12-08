@@ -42,6 +42,7 @@ fn sample_builtin_table() -> PriceTable {
         models: vec![
             PriceModel {
                 id: "example-pro-long-context-202612".into(),
+                name: "Example Pro 长上下文".into(),
                 provider: "example".into(),
                 currency: Currency::Usd,
                 basis: Basis::PromptTotal,
@@ -108,6 +109,7 @@ fn sample_builtin_table() -> PriceTable {
             },
             PriceModel {
                 id: "example-mini".into(),
+                name: "Example Mini".into(),
                 provider: "example-cn".into(),
                 currency: Currency::Cny,
                 basis: Basis::InputOnly,
@@ -254,6 +256,7 @@ fn draft_validation_reports_per_field_errors() {
     let bad = EditDraft {
         is_new: true,
         id: "".into(),
+        name: String::new(),
         provider: "example".into(),
         currency: Currency::Usd,
         basis: Basis::PromptTotal,
@@ -291,6 +294,7 @@ fn draft_validation_reports_per_field_errors() {
     let missing_unbounded = EditDraft {
         is_new: true,
         id: "example-custom".into(),
+        name: String::new(),
         provider: "example".into(),
         currency: Currency::Usd,
         basis: Basis::PromptTotal,
@@ -317,6 +321,7 @@ fn draft_validation_reports_per_field_errors() {
     let conflict = EditDraft {
         is_new: true,
         id: "example-other".into(),
+        name: String::new(),
         provider: "example".into(),
         currency: Currency::Usd,
         basis: Basis::PromptTotal,
@@ -341,6 +346,7 @@ fn draft_validation_reports_per_field_errors() {
     let valid = EditDraft {
         is_new: true,
         id: "example-new".into(),
+        name: String::new(),
         provider: "example".into(),
         currency: Currency::Usd,
         basis: Basis::PromptTotal,
@@ -362,6 +368,7 @@ fn draft_validation_reports_per_field_errors() {
     assert!(!errs.has_any());
     let model = model.expect("合法草稿应生成模型");
     assert_eq!(model.id, "example-new");
+    assert_eq!(model.name, "example-new", "新建条目的展示名称取 id");
     assert_eq!(model.groups[0].tiers[0].input, Some(1_500_000));
 }
 
@@ -407,13 +414,14 @@ fn state_machine_covers_navigation_override_restore_and_reprice() {
 
     let (overrides, effective, saved_id) = state.prepare_save().expect("保存准备应成功");
     let dir = temp_dir("override-roundtrip");
-    let path = dir.join("pricing-overrides.toml");
+    let path = dir.join("pricing-overrides.json");
     save_overrides(&path, &overrides).expect("写入覆盖文件");
     let reloaded = load_overrides(&path)
         .expect("读取覆盖文件")
         .expect("文件存在");
     assert_eq!(reloaded.models.len(), 1);
     assert_eq!(reloaded.models[0].id, "example-unpriced-x");
+    assert_eq!(reloaded.models[0].name, "example-unpriced-x");
     let _ = fs::remove_dir_all(&dir);
 
     state.commit_saved(overrides, effective, Some(saved_id));
@@ -422,6 +430,18 @@ fn state_machine_covers_navigation_override_restore_and_reprice() {
         state.model_origin("example-unpriced-x"),
         ModelOrigin::Custom
     );
+
+    // 搜索对展示名称与 id 都生效
+    for query in ["长上下文", "long-context"] {
+        state.set_search_query(query.into());
+        let ids: Vec<_> = state
+            .filtered_models()
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(ids, ["example-pro-long-context-202612"], "{query}");
+    }
+    state.set_search_query(String::new());
 
     // 键盘移动选中项
     state.selection = Selection::Unpriced("example-unpriced-x".into());
@@ -441,6 +461,12 @@ fn state_machine_covers_navigation_override_restore_and_reprice() {
     state.start_edit_selected();
     state.editor.as_mut().unwrap().groups[0].tiers[0].input = "0.80".into();
     let (overrides2, effective2, id2) = state.prepare_save().expect("覆盖内置模型");
+    let saved = overrides2
+        .models
+        .iter()
+        .find(|model| model.id == "example-mini")
+        .unwrap();
+    assert_eq!(saved.name, "Example Mini", "编辑保存保留原展示名称");
     state.commit_saved(overrides2, effective2, Some(id2));
     assert_eq!(state.model_origin("example-mini"), ModelOrigin::Overridden);
 

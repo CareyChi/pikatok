@@ -4,8 +4,10 @@
 
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     path::Path,
     rc::{Rc, Weak},
+    sync::Arc,
     thread,
 };
 
@@ -13,6 +15,7 @@ use crossbeam_channel::{Receiver, TryRecvError, bounded};
 use jiff::{ToSpan, civil::Date};
 use model::{Currency, TokenCounts};
 use plugin::RegistryError;
+use pricing::PriceMatcher;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use store::{
     ChangeSignal, CurrencyTotals, DateRange, OverviewReport, StoreError, query_overview_report,
@@ -20,7 +23,9 @@ use store::{
 use thiserror::Error;
 
 use super::{
-    converted_nano, format_currency_totals, format_tokens_short, money_conversion,
+    converted_nano, format_currency_totals, format_tokens_short,
+    ledger::query::EffectivePricing,
+    money_conversion,
     plugin_meta::{PluginMetas, read_plugin_metas},
     ui::{MainWindow, OverviewData, OverviewDimension, OverviewProject, OverviewShare},
     views::{LedgerFilter, Navigation, ViewContext, ViewModule},
@@ -41,6 +46,7 @@ enum LoadError {
 struct Load {
     report: OverviewReport,
     plugins: PluginMetas,
+    matcher: Arc<PriceMatcher>,
 }
 
 fn load(db_path: &Path, data_dir: &Path, range: DateRange) -> Result<Load, LoadError> {
@@ -48,6 +54,7 @@ fn load(db_path: &Path, data_dir: &Path, range: DateRange) -> Result<Load, LoadE
     Ok(Load {
         report: query_overview_report(&connection, range, previous_range(range))?,
         plugins: read_plugin_metas(data_dir)?,
+        matcher: EffectivePricing::load(data_dir).matcher,
     })
 }
 
@@ -108,7 +115,6 @@ struct Frame {
     has_requests: bool,
     cost: String,
     tokens: String,
-    cache_share: String,
     requests: String,
     hit_rate: String,
     cost_delta: String,
@@ -200,9 +206,6 @@ fn build_frame(load: &Load, exchange: Exchange) -> Frame {
         requests_delta: change_text(i128::from(totals.requests), i128::from(previous.requests)),
         ..Frame::default()
     };
-    if tokens > 0 {
-        frame.cache_share = share_text(cache_read, i128::from(tokens));
-    }
     if priced && previous_priced {
         frame.cost_delta = change_text(exchange.nano(totals.cost), exchange.nano(previous.cost));
     }
@@ -226,14 +229,23 @@ fn build_frame(load: &Load, exchange: Exchange) -> Frame {
         share_text(exchange.nano(high.cost), exchange.nano(totals.cost))
     };
 
-    let models = summary.by_model.iter().map(|item| Group {
-        name: item.model.clone(),
-        filter: LedgerFilter::Model(item.model.clone()),
-        cost: item.totals.cost,
-        requests: item.totals.requests,
-        unpriced: unpriced.by_model.get(&item.model).copied().unwrap_or(0),
-    });
-    (frame.model_shares, frame.model_filters) = shares(models.collect(), exchange);
+    // 模型维度按展示名称合并日志原名（pricing.md §8.2）。
+    let mut models: BTreeMap<&str, Group> = BTreeMap::new();
+    for item in &summary.by_model {
+        let name = load.matcher.display_name(None, &item.model);
+        let group = models.entry(name).or_insert_with(|| Group {
+            name: name.to_owned(),
+            filter: LedgerFilter::Model(name.to_owned()),
+            cost: CurrencyTotals::default(),
+            requests: 0,
+            unpriced: 0,
+        });
+        group.cost.usd_nano += item.totals.cost.usd_nano;
+        group.cost.cny_nano += item.totals.cost.cny_nano;
+        group.requests += item.totals.requests;
+        group.unpriced += unpriced.by_model.get(&item.model).copied().unwrap_or(0);
+    }
+    (frame.model_shares, frame.model_filters) = shares(models.into_values().collect(), exchange);
     let clients = summary.by_plugin.iter().map(|item| Group {
         name: load.plugins.get(&item.plugin_id).name,
         filter: LedgerFilter::Plugin(item.plugin_id.clone()),
@@ -594,7 +606,6 @@ impl Overview {
         data.set_has_requests(frame.has_requests);
         data.set_cost(frame.cost.into());
         data.set_tokens(frame.tokens.into());
-        data.set_cache_share(frame.cache_share.into());
         data.set_requests(frame.requests.into());
         data.set_hit_rate(frame.hit_rate.into());
         data.set_cost_delta(frame.cost_delta.into());
@@ -702,6 +713,7 @@ mod tests {
                 previous_unpriced: 0,
             },
             plugins: PluginMetas::default(),
+            matcher: matcher(r#"{"models": []}"#),
         };
         let frame = build_frame(&load, USD);
         assert_eq!(frame.cost, "—");
@@ -712,6 +724,67 @@ mod tests {
         assert_eq!(frame.projects[0].cost, "—");
         assert!(frame.projects[0].unknown);
         assert_eq!(frame.unpriced_count, "3");
+    }
+
+    fn matcher(table: &str) -> Arc<PriceMatcher> {
+        Arc::new(PriceMatcher::new(Arc::new(
+            pricing::parse_price_table(table).unwrap(),
+        )))
+    }
+
+    #[test]
+    fn model_shares_merge_log_names_with_the_same_display_name() {
+        let breakdown = |model: &str, requests, usd_nano| ModelBreakdown {
+            model: model.into(),
+            totals: totals(requests, usd_nano, 0),
+        };
+        let load = Load {
+            report: OverviewReport {
+                summary: OverviewSummary {
+                    totals: totals(6, 6_000_000_000, 0),
+                    by_model: vec![
+                        breakdown("example-other", 3, 2_500_000_000),
+                        breakdown("example-model-0101", 2, 3_000_000_000),
+                        breakdown("example-model", 1, 500_000_000),
+                    ],
+                    ..OverviewSummary::default()
+                },
+                ..OverviewReport::default()
+            },
+            plugins: PluginMetas::default(),
+            matcher: matcher(
+                r#"{"models": [{"id": "example-model", "name": "Example Model",
+"match": ["example-model*"], "provider": "example", "currency": "USD",
+"basis": "prompt_total", "source_url": "https://example.com/prices",
+"checked": "2026-01-01", "prices": []}]}"#,
+            ),
+        };
+        let frame = build_frame(&load, USD);
+        let shares: Vec<_> = frame
+            .model_shares
+            .iter()
+            .map(|share| {
+                (
+                    share.name.as_str(),
+                    share.cost.as_str(),
+                    share.requests.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shares,
+            [
+                ("Example Model", "$3.50", "3"),
+                ("example-other", "$2.50", "3"),
+            ]
+        );
+        assert_eq!(
+            frame.model_filters,
+            [
+                Some(LedgerFilter::Model("Example Model".into())),
+                Some(LedgerFilter::Model("example-other".into())),
+            ]
+        );
     }
 
     #[test]

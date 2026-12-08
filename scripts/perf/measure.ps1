@@ -3,7 +3,7 @@
     pikatok Windows 性能测量脚本（C04）。
 .DESCRIPTION
     在不修改应用代码的前提下，测量可由外部观测的指标：
-    - size:    发行可执行文件大小（target\release\pikatok.exe）
+    - size:    发行目录大小（target\release\ 下的 pikatok.exe 与 data\builtin\ 之和）
     - import:  合成日志首次导入耗时（synthetic_log + import_bench）
     - ledger:  合成数据库账本首屏查询耗时（synthetic_db + ledger_bench）
     - runtime: 隔离环境下的空闲内存工作集与空闲 CPU（启动 pikatok.exe）
@@ -104,15 +104,18 @@ function Invoke-Exe {
 }
 
 function Measure-Size {
-    Write-Host "`n=== 1. 发行文件大小 ===" -ForegroundColor Yellow
-    $exePath = Join-Path $repoRoot "target\release\pikatok.exe"
+    Write-Host "`n=== 1. 发行目录大小 ===" -ForegroundColor Yellow
+    $releaseDir = Join-Path $repoRoot "target\release"
+    $exePath = Join-Path $releaseDir "pikatok.exe"
     if (-not (Test-Path -LiteralPath $exePath)) {
         throw "找不到发行文件：$exePath（请先运行 cargo build --release --locked -p app --bin pikatok）"
     }
-    $bytes = (Get-Item -LiteralPath $exePath).Length
-    $mb = $bytes / 1MB
+    # data\ 下只计随版本发布的 builtin\，不含运行数据
+    $files = @(Get-Item -LiteralPath $exePath) +
+        @(Get-ChildItem -LiteralPath (Join-Path $releaseDir "data\builtin") -Recurse -File)
+    $bytes = ($files | Measure-Object -Property Length -Sum).Sum
     $mib = $bytes / 1048576.0
-    Write-Host ("文件：{0}" -f $exePath)
+    Write-Host ("内容：{0} 下的 pikatok.exe 与 data\builtin\（共 {1} 个文件）" -f $releaseDir, $files.Count)
     Write-Host ("大小：{0:N0} 字节（{1:F2} MiB，目标 <= 26 MB）" -f $bytes, $mib)
 }
 
@@ -157,6 +160,8 @@ function Measure-Runtime {
 
     $isolatedExe = Join-Path $appDir "pikatok.exe"
     Copy-Item -LiteralPath $srcExe -Destination $isolatedExe
+    # 程序从可执行文件旁的 data\builtin\ 读取内置插件与价格表；不复制 data\ 下的运行数据
+    Copy-Item -LiteralPath (Join-Path $repoRoot "target\release\data\builtin") -Destination $dataDir -Recurse
     # 启用便携模式，使数据目录固定为 isolated-app\data
     New-Item -ItemType File -Path (Join-Path $appDir "portable.flag") -Force | Out-Null
 

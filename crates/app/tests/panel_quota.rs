@@ -1,5 +1,7 @@
 //! 电量面板额度区与托盘提示（ui.md §3.1、§3.2、§3.3；dev-ui.md U10）。数据全部虚构。
 
+mod common;
+
 use std::{
     cell::Cell,
     collections::BTreeMap,
@@ -345,11 +347,12 @@ impl Drop for TempDir {
 
 #[test]
 fn loads_enabled_accounts_with_state_and_balance_estimate() {
+    common::init_resources();
     let dir = TempDir::new();
     let db = dir.0.join("pikatok.db");
     let writer = store::spawn_writer(
         store::open(&db).unwrap(),
-        pricing::make_pricer(Arc::new(pricing::builtin_price_table().unwrap())),
+        pricing::make_pricer(Arc::new(app::resources::builtin_prices().clone())),
         TimeZone::UTC,
     )
     .unwrap();

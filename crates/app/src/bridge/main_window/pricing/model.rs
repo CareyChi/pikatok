@@ -103,6 +103,8 @@ pub struct EditGroupDraft {
 pub struct EditDraft {
     pub is_new: bool,
     pub id: String,
+    /// 已有条目的展示名称，表单不编辑、保存时原样保留；新建条目取 `id`。
+    pub name: String,
     pub provider: String,
     pub currency: Currency,
     pub basis: Basis,
@@ -309,6 +311,7 @@ impl PricingState {
             .filter(|m| {
                 q.is_empty()
                     || m.id.to_lowercase().contains(&q)
+                    || m.name.to_lowercase().contains(&q)
                     || m.provider.to_lowercase().contains(&q)
                     || m.matches
                         .iter()
@@ -557,6 +560,7 @@ impl EditDraft {
         Self {
             is_new: true,
             id: model_name.to_owned(),
+            name: String::new(),
             provider: provider.to_owned(),
             currency: Currency::Usd,
             basis: Basis::PromptTotal,
@@ -608,6 +612,7 @@ impl EditDraft {
         Self {
             is_new: false,
             id: model.id.clone(),
+            name: model.name.clone(),
             provider: model.provider.clone(),
             currency: model.currency,
             basis: model.basis,
@@ -873,6 +878,11 @@ pub fn validate_draft(
         .sort_by(|a, b| (a.from, a.service_tier.as_str()).cmp(&(b.from, b.service_tier.as_str())));
 
     let model = PriceModel {
+        name: if draft.is_new {
+            id.clone()
+        } else {
+            draft.name.clone()
+        },
         id,
         provider,
         currency: draft.currency,

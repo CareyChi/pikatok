@@ -51,6 +51,7 @@ pub enum Page {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LedgerFilter {
     Plugin(String),
+    /// 模型展示名称。
     Model(String),
     HighTier,
     Unpriced,

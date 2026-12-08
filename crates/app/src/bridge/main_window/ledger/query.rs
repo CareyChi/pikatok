@@ -2,13 +2,13 @@
 //!
 //! 所有数据库打开、只读查询、插件清单与价格表读取都在后台线程完成，不阻塞界面线程。
 
-use std::{path::Path, sync::Arc};
+use std::{cmp::Reverse, collections::BTreeMap, path::Path, sync::Arc};
 
 use jiff::tz::TimeZone;
 use pricing::{PriceMatcher, PriceTable};
 use store::{
-    DateRange, LedgerCursor, LedgerFilter, MultipliedLedgerPage, MultipliedSessionPage,
-    SessionCursor, StoreError, local_date_range_bounds, open_read_only,
+    DateRange, LedgerCursor, LedgerFilter, ModelBreakdown, MultipliedLedgerPage,
+    MultipliedSessionPage, SessionCursor, StoreError, local_date_range_bounds, open_read_only,
     query_ledger_page_with_multiplier, query_overview, query_profile_attribution,
     query_sessions_page_with_multiplier,
 };
@@ -38,6 +38,7 @@ pub struct ProjectOption {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilterOptions {
     pub plugins: Vec<String>,
+    /// 模型展示名称，同名的日志原名合并为一项。
     pub models: Vec<String>,
     pub projects: Vec<ProjectOption>,
 }
@@ -50,12 +51,9 @@ pub struct EffectivePricing {
 }
 
 impl EffectivePricing {
-    /// 读取内置层并合并 `data_dir/pricing-overrides.toml`（若存在且有效）。
+    /// 读取内置层并合并 `data_dir/pricing-overrides.json`（若存在且有效）。
     pub fn load(data_dir: &Path) -> Self {
-        let table = load_effective_table(data_dir).map_or_else(
-            |_| Arc::new(PriceTable { models: Vec::new() }),
-            |effective| effective.table,
-        );
+        let table = load_effective_table(data_dir).table;
         let matcher = Arc::new(PriceMatcher::new(Arc::clone(&table)));
         Self { table, matcher }
     }
@@ -66,6 +64,8 @@ pub struct InitialLoadResult {
     pub options: FilterOptions,
     pub plugin_metas: PluginMetas,
     pub pricing: EffectivePricing,
+    /// 所选展示名称对应的日志原名，续页与会话展开沿用。
+    pub models: Option<Vec<String>>,
     pub data: InitialPageData,
 }
 
@@ -84,7 +84,7 @@ pub fn build_store_filter(
     range: DateRange,
     tz: &TimeZone,
     plugin_id: Option<String>,
-    model: Option<String>,
+    models: Option<Vec<String>>,
     project_id: Option<Option<i64>>,
     session: Option<String>,
     status: store::LedgerStatusFilter,
@@ -94,11 +94,25 @@ pub fn build_store_filter(
         start: Some(start),
         end: Some(end),
         plugin_id,
-        model,
+        model: None,
+        models,
         project_id,
         session,
         status,
     })
+}
+
+/// 按展示名称合并日志原名，请求数多者在前（pricing.md §8.2）。
+fn model_names(by_model: &[ModelBreakdown], matcher: &PriceMatcher) -> Vec<String> {
+    let mut requests: BTreeMap<&str, u64> = BTreeMap::new();
+    for item in by_model {
+        *requests
+            .entry(matcher.display_name(None, &item.model))
+            .or_default() += item.totals.requests;
+    }
+    let mut names: Vec<_> = requests.into_iter().collect();
+    names.sort_by_key(|&(_, count)| Reverse(count));
+    names.into_iter().map(|(name, _)| name.to_owned()).collect()
 }
 
 /// 后台执行初始加载：同时读取筛选选项（走 `daily_rollup` 主键范围扫描）、插件元信息、生效价格表与首页数据。
@@ -108,21 +122,31 @@ pub fn load_initial(
     range: DateRange,
     tz: &TimeZone,
     filter: &LedgerFilter,
+    selected_model: Option<&str>,
     by_sessions: bool,
 ) -> Result<InitialLoadResult, StoreError> {
     let conn = open_read_only(db_path)?;
     let overview = query_overview(&conn, range)?;
+    let pricing = EffectivePricing::load(data_dir);
+    let models = selected_model.map(|selected| {
+        overview
+            .by_model
+            .iter()
+            .filter(|item| pricing.matcher.display_name(None, &item.model) == selected)
+            .map(|item| item.model.clone())
+            .collect::<Vec<_>>()
+    });
+    let filter = &LedgerFilter {
+        models: models.clone(),
+        ..filter.clone()
+    };
     let options = FilterOptions {
         plugins: overview
             .by_plugin
             .into_iter()
             .map(|item| item.plugin_id)
             .collect(),
-        models: overview
-            .by_model
-            .into_iter()
-            .map(|item| item.model)
-            .collect(),
+        models: model_names(&overview.by_model, &pricing.matcher),
         projects: overview
             .by_project
             .into_iter()
@@ -151,12 +175,12 @@ pub fn load_initial(
         )?)
     };
     let plugin_metas = read_plugin_metas(data_dir).unwrap_or_default();
-    let pricing = EffectivePricing::load(data_dir);
     let _ = tz;
     Ok(InitialLoadResult {
         options,
         plugin_metas,
         pricing,
+        models,
         data,
     })
 }

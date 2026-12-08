@@ -32,7 +32,7 @@ use super::{
     },
     views::{ViewContext, ViewModule},
 };
-use crate::{BUILTIN_PLUGINS, platform};
+use crate::{platform, resources::builtin_plugins};
 
 /// 插件配置已变化，用量与额度线程需要重新加载插件。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,7 +116,7 @@ impl PluginSettings {
                 data_dir: env.data_dir.clone(),
                 db_path: env.db_path.clone(),
                 writer: env.writer.clone(),
-                builtins: BUILTIN_PLUGINS,
+                builtins: builtin_plugins(),
                 environment: Environment::current(),
                 pick_folder: platform::pick_folder,
                 open_folder: open_in_file_manager,

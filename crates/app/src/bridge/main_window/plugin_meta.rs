@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, path::Path};
 
 use plugin::{BuiltinPlugin, HostInfo, Manifest, RegistryError, load_plugins};
 
-use crate::BUILTIN_PLUGINS;
+use crate::resources::builtin_plugins;
 
 /// 本体支持的插件接口版本（plugin-spec.md §11），与用量线程保持一致。
 use crate::usage::PLUGIN_API_VERSION;
@@ -62,7 +62,7 @@ impl PluginMetas {
 ///
 /// 只收录清单加载成功的插件；加载失败的插件由 [`PluginMetas::get`] 以标识显示。
 pub fn read_plugin_metas(data_dir: &Path) -> Result<PluginMetas, RegistryError> {
-    let builtin: Vec<_> = BUILTIN_PLUGINS
+    let builtin: Vec<_> = builtin_plugins()
         .iter()
         .map(|&(directory, manifest)| BuiltinPlugin {
             directory,
@@ -113,11 +113,13 @@ mod tests {
     };
 
     use super::*;
+    use crate::resources::init_from_repository;
 
     struct TestDir(PathBuf);
 
     impl TestDir {
         fn new() -> Self {
+            init_from_repository();
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
                 "pikatok-plugin-meta-{}-{}-{}",
@@ -147,7 +149,8 @@ mod tests {
     }
 
     fn first_builtin() -> (&'static str, &'static str) {
-        BUILTIN_PLUGINS
+        init_from_repository();
+        builtin_plugins()
             .first()
             .copied()
             .expect("至少有一个内置插件")
@@ -176,7 +179,7 @@ mod tests {
     fn every_builtin_manifest_supplies_its_name_and_badge() {
         let dir = TestDir::new();
         let metas = read_plugin_metas(&dir.0).unwrap();
-        for &(directory, text) in BUILTIN_PLUGINS {
+        for &(directory, text) in builtin_plugins() {
             let plugin = plugin::parse_manifest(text).unwrap().plugin;
             let expected = PluginMeta {
                 name: plugin.name.clone(),

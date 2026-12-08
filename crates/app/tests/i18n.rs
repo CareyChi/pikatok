@@ -2,6 +2,8 @@
 //!
 //! 用虚构的语言插件夹具；离屏平台按线程设置，不创建系统窗口。
 
+mod common;
+
 use std::{collections::BTreeMap, rc::Rc, sync::Mutex};
 
 use app::i18n::{self, LanguagePlugin};
@@ -85,6 +87,7 @@ fn switching_language_takes_effect_immediately_and_falls_back_to_chinese() {
 /// 价格页的错误短语、表单校验短语与托盘提示都按原文整串查找，且可被枚举（plugin-spec.md §13）。
 #[test]
 fn pricing_and_settings_texts_go_through_the_catalog() {
+    common::init_resources();
     use app::bridge::main_window::pricing::model::{EditDraft, validate_draft};
     use jiff::civil::date;
     use pricing::PriceTable;

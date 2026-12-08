@@ -1,3 +1,5 @@
+mod common;
+
 use std::{
     fs,
     path::PathBuf,
@@ -14,7 +16,7 @@ use app::{
 };
 use crossbeam_channel::{Receiver, unbounded};
 use model::WriteRequest;
-use pricing::{builtin_price_table, make_pricer};
+use pricing::make_pricer;
 use store::ChangeSignal;
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -76,6 +78,7 @@ fn config(
 
 #[test]
 fn requests_during_reprice_are_combined_and_stop_waits_for_completion() {
+    common::init_resources();
     let dir = TestDir::new();
     drop(store::open(dir.0.join("pikatok.db")).unwrap());
     let (writer, writes) = unbounded();
@@ -133,6 +136,7 @@ fn requests_during_reprice_are_combined_and_stop_waits_for_completion() {
 
 #[test]
 fn writer_failure_is_reported_and_service_stops() {
+    common::init_resources();
     let dir = TestDir::new();
     let (writer, writes) = unbounded();
     drop(writes);
@@ -151,11 +155,12 @@ fn writer_failure_is_reported_and_service_stops() {
 
 #[test]
 fn real_writer_reports_noop_and_invalid_overrides() {
+    common::init_resources();
     let dir = TestDir::new();
     let db = dir.0.join("pikatok.db");
     let writer = store::spawn_writer(
         store::open(&db).unwrap(),
-        make_pricer(Arc::new(builtin_price_table().unwrap())),
+        make_pricer(Arc::new(app::resources::builtin_prices().clone())),
         jiff::tz::TimeZone::UTC,
     )
     .unwrap();

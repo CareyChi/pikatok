@@ -1,3 +1,5 @@
+mod common;
+
 use std::{
     fs,
     path::PathBuf,
@@ -48,10 +50,11 @@ impl Drop for TempDir {
 
 #[test]
 fn daily_series_loader_sync_and_background_query_real_sqlite() {
+    common::init_resources();
     let dir = TempDir::new("u04-loader");
     let db = dir.path().join("pikatok.db");
     let mut write_conn = store::open(&db).unwrap();
-    let pricer = pricing::make_pricer(Arc::new(pricing::builtin_price_table().unwrap()));
+    let pricer = pricing::make_pricer(Arc::new(app::resources::builtin_prices().clone()));
 
     let today = date(2026, 12, 7);
     let ts_dec7 = Timestamp::from_second(1_796_644_800).unwrap(); // 2026-12-07T12:00:00Z

@@ -1,21 +1,14 @@
-use std::sync::Arc;
+mod common;
 
+use std::{path::Path, sync::Arc};
+
+use common::vendor_table;
 use model::{Currency, ServiceTier};
-use pricing::{PriceMatcher, PriceModel, PriceTable, builtin_price_table, parse_price_table};
+use pricing::{PriceMatcher, PriceModel, PriceTable, builtin_price_table};
 
-const ZHIPU: &str = include_str!("../data/zhipu.toml");
-const MOONSHOT: &str = include_str!("../data/moonshot.toml");
-const MINIMAX: &str = include_str!("../data/minimax.toml");
-const QWEN: &str = include_str!("../data/qwen.toml");
-const MIMO: &str = include_str!("../data/mimo.toml");
+const PRICES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/prices.json");
 
-const DOMESTIC: [(&str, &str); 5] = [
-    ("zhipu", ZHIPU),
-    ("moonshot", MOONSHOT),
-    ("minimax", MINIMAX),
-    ("qwen", QWEN),
-    ("mimo", MIMO),
-];
+const DOMESTIC: [&str; 5] = ["zhipu", "moonshot", "minimax", "qwen", "mimo"];
 
 fn model<'a>(table: &'a PriceTable, id: &str) -> &'a PriceModel {
     table
@@ -27,9 +20,8 @@ fn model<'a>(table: &'a PriceTable, id: &str) -> &'a PriceModel {
 
 #[test]
 fn domestic_files_are_cny_with_source_and_checked_date() {
-    for (name, text) in DOMESTIC {
-        let table =
-            parse_price_table(text).unwrap_or_else(|error| panic!("{name} 应加载成功：{error}"));
+    for provider in DOMESTIC {
+        let table = vendor_table(provider);
         for model in &table.models {
             assert_eq!(model.currency, Currency::Cny, "{}", model.id);
             assert!(!model.source_url.is_empty(), "{} 缺少来源链接", model.id);
@@ -40,9 +32,8 @@ fn domestic_files_are_cny_with_source_and_checked_date() {
 
 #[test]
 fn domestic_price_groups_start_no_later_than_2025_01_01() {
-    for (name, text) in DOMESTIC {
-        let table =
-            parse_price_table(text).unwrap_or_else(|error| panic!("{name} 应加载成功：{error}"));
+    for provider in DOMESTIC {
+        let table = vendor_table(provider);
         for model in &table.models {
             for group in &model.groups {
                 assert!(
@@ -57,7 +48,7 @@ fn domestic_price_groups_start_no_later_than_2025_01_01() {
 
 #[test]
 fn zhipu_glm_51_upper_bound_of_32k_half_open_range_is_31999() {
-    let table = parse_price_table(ZHIPU).expect("智谱价格表应加载成功");
+    let table = vendor_table("zhipu");
     let tiers = &model(&table, "glm-5.1").groups[0].tiers;
 
     assert_eq!(tiers.len(), 2);
@@ -67,7 +58,7 @@ fn zhipu_glm_51_upper_bound_of_32k_half_open_range_is_31999() {
 
 #[test]
 fn zhipu_glm_47_splits_output_below_0_2k_in_the_first_32k_tier() {
-    let table = parse_price_table(ZHIPU).expect("智谱价格表应加载成功");
+    let table = vendor_table("zhipu");
     let tiers = &model(&table, "glm-4.7").groups[0].tiers;
 
     assert_eq!(tiers.len(), 3);
@@ -80,7 +71,7 @@ fn zhipu_glm_47_splits_output_below_0_2k_in_the_first_32k_tier() {
 
 #[test]
 fn minimax_m3_priority_tier_is_one_and_a_half_times_standard() {
-    let table = parse_price_table(MINIMAX).expect("MiniMax 价格表应加载成功");
+    let table = vendor_table("minimax");
     let model = model(&table, "MiniMax-M3");
     let standard = model
         .groups
@@ -111,7 +102,7 @@ fn minimax_m3_priority_tier_is_one_and_a_half_times_standard() {
 #[test]
 fn minimax_matches_official_name_and_provider_prefixed_names() {
     let matcher = PriceMatcher::new(Arc::new(
-        builtin_price_table().expect("内置价格表应加载成功"),
+        builtin_price_table(Path::new(PRICES)).expect("内置价格表应加载成功"),
     ));
 
     for (provider, name) in [
@@ -129,7 +120,7 @@ fn minimax_matches_official_name_and_provider_prefixed_names() {
 #[test]
 fn excluded_models_do_not_match_any_builtin_rule() {
     let matcher = PriceMatcher::new(Arc::new(
-        builtin_price_table().expect("内置价格表应加载成功"),
+        builtin_price_table(Path::new(PRICES)).expect("内置价格表应加载成功"),
     ));
 
     for (provider, name) in [

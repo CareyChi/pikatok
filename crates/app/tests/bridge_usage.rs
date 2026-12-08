@@ -1,3 +1,5 @@
+mod common;
+
 use std::{
     collections::VecDeque,
     fs,
@@ -81,6 +83,7 @@ fn pump_until<T>(
 
 #[test]
 fn imported_usage_reaches_refresh_callback() {
+    common::init_resources();
     let dir = std::env::temp_dir().join(format!("pikatok-bridge-test-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let logs = dir.join("logs");
@@ -99,7 +102,7 @@ fn imported_usage_reaches_refresh_callback() {
     let db = dir.join("pikatok.db");
     let writer = store::spawn_writer(
         store::open(&db).unwrap(),
-        pricing::make_pricer(Arc::new(pricing::builtin_price_table().unwrap())),
+        pricing::make_pricer(Arc::new(app::resources::builtin_prices().clone())),
         TimeZone::UTC,
     )
     .unwrap();

@@ -3,6 +3,8 @@
 //!
 //! 环境变量 `PIKATOK_SHOT_DIR`：把各状态的浅色、深色画面写入该目录。
 
+mod common;
+
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -376,6 +378,7 @@ impl Fixture {
 
 #[test]
 fn profiles_section_and_switch_dialog() {
+    common::init_resources();
     let dir = std::env::temp_dir().join(format!("pikatok-profiles-ui-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("pikatok.db");
@@ -405,7 +408,7 @@ fn profiles_section_and_switch_dialog() {
         .dispatch_event(WindowEvent::WindowActiveChanged(true));
     window.global::<Theme>().set_mode(ThemeMode::Light);
 
-    let pricer = pricing::make_pricer(Arc::new(pricing::builtin_price_table().unwrap()));
+    let pricer = pricing::make_pricer(Arc::new(app::resources::builtin_prices().clone()));
     let writer =
         store::spawn_writer(store::open(&db_path).unwrap(), pricer, TimeZone::UTC).unwrap();
     let (signals, confirmations) = split_profile_signals(writer.signals.clone()).unwrap();

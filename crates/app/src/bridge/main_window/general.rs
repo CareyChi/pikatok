@@ -33,10 +33,10 @@ use super::{
     views::{ViewContext, ViewModule},
 };
 use crate::{
-    BUILTIN_PLUGINS,
     bridge::SettingsResult,
     i18n::{self, BUILTIN_LANGUAGE, LanguagePlugin},
     platform, price_update,
+    resources::builtin_plugins,
     settings::{self, Currency, Language, Settings},
     update_check::{self, CheckFailure, UpdateCheck},
     usage::read_plugin_rows,
@@ -734,7 +734,7 @@ fn nothing_before(db_path: &Path, before: Date) -> Result<bool, Box<dyn Error>> 
 
 fn load_hosts(data_dir: &Path, db_path: &Path) -> Result<Vec<String>, Box<dyn Error>> {
     let rows = read_plugin_rows(db_path)?;
-    let builtin: Vec<_> = BUILTIN_PLUGINS
+    let builtin: Vec<_> = builtin_plugins()
         .iter()
         .map(|&(directory, manifest)| BuiltinPlugin {
             directory,

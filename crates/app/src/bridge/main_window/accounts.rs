@@ -35,10 +35,10 @@ use super::{
     views::{Navigation, SharedSettings, ViewContext, ViewModule},
 };
 use crate::{
-    BUILTIN_PLUGINS,
     accounts::{AccountForm, Accounts},
     bridge::panel_quota::quota_error_phrase,
     quota_service::{QuotaControl, QuotaServiceError},
+    resources::builtin_plugins,
     secrets::Secret,
     settings::QuotaOrder,
     usage::{PLUGIN_API_VERSION, read_plugin_rows},
@@ -186,7 +186,7 @@ impl AccountSettings {
             AccountsConfig {
                 data_dir: context.env.data_dir.clone(),
                 db_path: context.env.db_path.clone(),
-                builtins: BUILTIN_PLUGINS,
+                builtins: builtin_plugins(),
             },
         );
         module
@@ -1231,7 +1231,8 @@ amount = { response = "balance", path = "/remaining" }
     #[test]
     fn toggle_form_preserves_required_non_secret_inputs() {
         let dir = TestDir::new();
-        let prices = Arc::new(pricing::builtin_price_table().unwrap());
+        crate::resources::init_from_repository();
+        let prices = Arc::new(crate::resources::builtin_prices().clone());
         let writer = store::spawn_writer(
             store::open(dir.db()).unwrap(),
             pricing::make_pricer(prices),

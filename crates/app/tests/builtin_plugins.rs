@@ -1,19 +1,22 @@
+mod common;
+
 use std::path::Path;
 
-use app::BUILTIN_PLUGINS;
+use app::resources::builtin_plugins;
 use plugin::{BuiltinPlugin, HostInfo, PluginStatus, load_plugins};
 
 #[test]
-fn embedded_plugins_match_repository_and_load() {
+fn builtin_plugins_match_repository_and_load() {
+    common::init_resources();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
     let count = std::fs::read_dir(root)
         .unwrap()
         .map(Result::unwrap)
         .filter(|entry| entry.path().is_dir() && entry.path().join("plugin.toml").is_file())
         .count();
-    assert_eq!(BUILTIN_PLUGINS.len(), count);
+    assert_eq!(builtin_plugins().len(), count);
 
-    let builtins = BUILTIN_PLUGINS
+    let builtins = builtin_plugins()
         .iter()
         .map(|(directory, manifest)| BuiltinPlugin {
             directory,

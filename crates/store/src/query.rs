@@ -189,6 +189,8 @@ pub struct LedgerFilter {
     pub end: Option<Timestamp>,
     pub plugin_id: Option<String>,
     pub model: Option<String>,
+    /// 模型原名属于其中任一个（一个展示名称对应多个日志原名）；空列表不匹配任何请求。
+    pub models: Option<Vec<String>>,
     /// `Some(Some(id))` 筛选指定项目；`Some(None)` 筛选无项目；`None` 不限。
     pub project_id: Option<Option<i64>>,
     /// 按会话筛选（用于会话行展开其请求）。
@@ -576,20 +578,48 @@ pub fn query_ledger_page(
     );
     let mut conditions = Vec::new();
     let mut values = Vec::new();
-    append_ledger_filters(filter, &mut conditions, &mut values);
+    // 多个模型原名时逐名取一页再合并：每个分支按 (model, ts) 索引顺序读取，
+    // 避免 `IN` 对全部命中行排序。
+    let per_model = filter.models.as_ref().filter(|models| models.len() > 1);
+    if per_model.is_some() {
+        let rest = LedgerFilter {
+            models: None,
+            ..filter.clone()
+        };
+        append_ledger_filters(&rest, &mut conditions, &mut values);
+    } else {
+        append_ledger_filters(filter, &mut conditions, &mut values);
+    }
     if let Some(cursor) = cursor {
         let ts_param = push_param(&mut values, SqlValue::Integer(cursor.ts.as_millisecond()));
         let id_param = push_param(&mut values, SqlValue::Integer(cursor.id));
         conditions.push(format!("(u.ts, u.id) < ({ts_param}, {id_param})"));
     }
+    let limit_param = push_param(&mut values, SqlValue::Integer(fetch_limit));
+    let mut order = "u.ts DESC, u.id DESC";
+    if let Some(models) = per_model {
+        let branches: Vec<_> = models
+            .iter()
+            .map(|model| {
+                let param = push_param(&mut values, SqlValue::Text(model.clone()));
+                let mut branch = conditions.clone();
+                branch.push(format!("u.model = {param}"));
+                format!(
+                    "SELECT id FROM (SELECT u.id FROM usage_events u WHERE {}
+                     ORDER BY u.ts DESC, u.id DESC LIMIT {limit_param})",
+                    branch.join(" AND ")
+                )
+            })
+            .collect();
+        conditions = vec![format!("u.id IN ({})", branches.join(" UNION ALL "))];
+        // 外层只按分支选出的 id 取行，不改走时间索引。
+        order = "+u.ts DESC, u.id DESC";
+    }
     if !conditions.is_empty() {
         sql.push_str(" WHERE ");
         sql.push_str(&conditions.join(" AND "));
     }
-    let limit_param = push_param(&mut values, SqlValue::Integer(fetch_limit));
-    sql.push_str(&format!(
-        " ORDER BY u.ts DESC, u.id DESC LIMIT {limit_param}"
-    ));
+    sql.push_str(&format!(" ORDER BY {order} LIMIT {limit_param}"));
 
     let mut statement = connection.prepare(&sql)?;
     let mut rows = statement
@@ -976,6 +1006,13 @@ pub(crate) fn append_ledger_filters(
     if let Some(model) = &filter.model {
         let param = push_param(values, SqlValue::Text(model.clone()));
         conditions.push(format!("u.model = {param}"));
+    }
+    if let Some(models) = &filter.models {
+        let params: Vec<_> = models
+            .iter()
+            .map(|model| push_param(values, SqlValue::Text(model.clone())))
+            .collect();
+        conditions.push(format!("u.model IN ({})", params.join(", ")));
     }
     if let Some(project_id) = filter.project_id {
         match project_id {

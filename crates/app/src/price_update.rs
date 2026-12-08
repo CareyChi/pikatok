@@ -7,13 +7,10 @@ use std::{
 };
 
 use model::QuotaErrorKind;
-use pricing::{
-    BuiltinLayer, ModelChange, PendingUpdate, PriceError, PriceTable, UPDATE_FILE,
-    load_builtin_layer, save_update,
-};
+use pricing::{ModelChange, PendingUpdate, PriceError, PriceTable, UPDATE_FILE, save_update};
 use quota::{HttpClient, HttpRequest};
 
-use crate::update_check::CheckFailure;
+use crate::{pricing_sync::load_builtin, update_check::CheckFailure};
 
 /// 价格表下载访问的主机：附件地址所在主机与其重定向到的附件存储主机。
 /// 列入设置页的出站主机（architecture.md §6.2），重定向只跟随到这些主机。
@@ -60,7 +57,7 @@ pub fn check_price_update(http: &dyn HttpClient, data_dir: &Path) -> PriceCheck 
         Ok(bytes) => bytes,
         Err(result) => return result,
     };
-    let layer = builtin_layer(data_dir);
+    let layer = load_builtin(data_dir);
     match layer.check_update(&bytes) {
         Ok(pending) if pending.changes.is_empty() => PriceCheck::NoChanges,
         Ok(pending) => PriceCheck::Available(Box::new(AvailableUpdate {
@@ -79,22 +76,18 @@ pub fn apply_price_update(
     data_dir: &Path,
     update: &AvailableUpdate,
 ) -> Result<PriceApply, PriceError> {
-    if builtin_layer(data_dir).table != update.base {
+    if load_builtin(data_dir).table != update.base {
         return Ok(PriceApply::Stale);
     }
     save_update(data_dir.join(UPDATE_FILE), &update.pending)?;
     Ok(PriceApply::Saved)
 }
 
-fn builtin_layer(data_dir: &Path) -> BuiltinLayer {
-    load_builtin_layer(data_dir.join(UPDATE_FILE)).expect("编译进程序的价格表须可加载")
-}
-
 /// 响应体上限由传输层执行，内容上限由 `check_update` 执行。
 fn download(http: &dyn HttpClient) -> Result<Vec<u8>, PriceCheck> {
     let mut request = HttpRequest {
         method: "GET".into(),
-        url: format!("{REPOSITORY}/releases/latest/download/prices.toml"),
+        url: format!("{REPOSITORY}/releases/latest/download/prices.json"),
         headers: BTreeMap::from([("User-Agent".into(), "pikatok".into())]),
         body: None,
         allow_http: false,
@@ -147,8 +140,8 @@ mod tests {
 
     use super::*;
 
-    const LATEST: &str = "https://github.com/CareyChi/pikatok/releases/latest/download/prices.toml";
-    const TAGGED: &str = "https://github.com/CareyChi/pikatok/releases/download/v9.0.0/prices.toml";
+    const LATEST: &str = "https://github.com/CareyChi/pikatok/releases/latest/download/prices.json";
+    const TAGGED: &str = "https://github.com/CareyChi/pikatok/releases/download/v9.0.0/prices.json";
     const STORED: &str = "https://release-assets.githubusercontent.com/example?sig=fictional";
 
     type Reply = Result<(u16, Option<&'static str>, Vec<u8>), QuotaErrorKind>;
@@ -209,6 +202,7 @@ mod tests {
 
     impl TempDir {
         fn new() -> Self {
+            crate::resources::init_from_repository();
             static COUNTER: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
                 "pikatok-price-update-{}-{}",
@@ -228,22 +222,19 @@ mod tests {
 
     fn prices(checked: &str, input: &str) -> String {
         format!(
-            r#"[[model]]
-id = "example-alpha"
-provider = "example"
-currency = "USD"
-basis = "prompt_total"
-match = ["example-alpha"]
-source_url = "https://example.com/pricing"
-checked = "{checked}"
-
-[[price]]
-model = "example-alpha"
-from = "2026-01-01"
-service_tier = "standard"
-input = "{input}"
-output = "2.00"
-"#
+            r#"{{"models": [{{
+  "id": "example-alpha",
+  "name": "Example Alpha",
+  "match": ["example-alpha"],
+  "provider": "example",
+  "currency": "USD",
+  "basis": "prompt_total",
+  "source_url": "https://example.com/pricing",
+  "checked": "{checked}",
+  "prices": [
+    {{"from": "2026-01-01", "service_tier": "standard", "input": "{input}", "output": "2.00"}}
+  ]
+}}]}}"#
         )
     }
 
@@ -264,6 +255,7 @@ output = "2.00"
             update.changes(),
             [ModelChange::Added {
                 id: "example-alpha".into(),
+                name: "Example Alpha".into(),
                 checked: date(2026, 1, 1),
             }]
         );
@@ -282,6 +274,7 @@ output = "2.00"
             available(&newer, &dir.0).changes(),
             [ModelChange::Replaced {
                 id: "example-alpha".into(),
+                name: "Example Alpha".into(),
                 previous: date(2026, 1, 1),
                 checked: date(2026, 2, 1),
             }]
@@ -335,11 +328,11 @@ output = "2.00"
         let dir = TempDir::new();
         for location in [
             None,
-            Some("https://example.com/prices.toml"),
-            Some("http://github.com/prices.toml"),
-            Some("https://github.com.example.com/prices.toml"),
-            Some("https://github.com@example.com/prices.toml"),
-            Some("/prices.toml"),
+            Some("https://example.com/prices.json"),
+            Some("http://github.com/prices.json"),
+            Some("https://github.com.example.com/prices.json"),
+            Some("https://github.com@example.com/prices.json"),
+            Some("/prices.json"),
         ] {
             let http = FakeHttp::new([Ok((302, location, Vec::new()))]);
             assert_eq!(

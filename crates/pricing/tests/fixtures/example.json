@@ -1,0 +1,22 @@
+{
+  "models": [
+    {
+      "id": "example-model",
+      "name": "Example Model",
+      "match": ["example-model"],
+      "provider": "example",
+      "currency": "USD",
+      "basis": "prompt_total",
+      "source_url": "https://example.com/pricing",
+      "checked": "2026-12-07",
+      "prices": [
+        {
+          "from": "2026-01-01",
+          "service_tier": "standard",
+          "input": "0.075",
+          "output": "1.00"
+        }
+      ]
+    }
+  ]
+}

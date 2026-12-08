@@ -1,74 +1,45 @@
-use super::{ModelValidation, PriceError, PriceTable, parse_price_file};
+use std::path::Path;
 
-/// 加载并校验编译进程序的所有价格文件。
-pub fn builtin_price_table() -> Result<PriceTable, PriceError> {
-    // 新增内置价格文件时，在此数组追加一行。
-    merge_price_files(&[
-        ("anthropic.toml", include_str!("../data/anthropic.toml")),
-        ("openai.toml", include_str!("../data/openai.toml")),
-        ("google.toml", include_str!("../data/google.toml")),
-        ("zhipu.toml", include_str!("../data/zhipu.toml")),
-        ("moonshot.toml", include_str!("../data/moonshot.toml")),
-        ("minimax.toml", include_str!("../data/minimax.toml")),
-        ("qwen.toml", include_str!("../data/qwen.toml")),
-        ("mimo.toml", include_str!("../data/mimo.toml")),
-        ("xai.toml", include_str!("../data/xai.toml")),
-    ])
-}
+use super::{PriceError, PriceTable, load_override};
 
-fn merge_price_files(files: &[(&str, &str)]) -> Result<PriceTable, PriceError> {
-    let mut models = Vec::new();
-    let mut validation = ModelValidation::default();
-    for &(file, text) in files {
-        let table =
-            parse_price_file(text, &mut validation).map_err(|source| PriceError::BuiltinFile {
-                file: file.into(),
-                source: Box::new(source),
-            })?;
-        models.extend(table.models);
-    }
-    Ok(PriceTable { models })
+/// 读取并校验内置价格文件。
+pub fn builtin_price_table(path: &Path) -> Result<PriceTable, PriceError> {
+    load_override(path).map_err(|source| PriceError::BuiltinFile {
+        file: path.display().to_string(),
+        source: Box::new(source),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const EXAMPLE: &str = include_str!("../tests/fixtures/example.toml");
-
     #[test]
-    fn merges_distinct_models() {
-        let other = EXAMPLE.replace("example-model", "other-model");
-        let table = merge_price_files(&[("first.toml", EXAMPLE), ("second.toml", &other)]).unwrap();
-        assert_eq!(table.models.len(), 2);
+    fn reads_the_given_file() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/example.json");
+        let table = builtin_price_table(&path).unwrap();
         assert_eq!(table.models[0].id, "example-model");
-        assert_eq!(table.models[1].id, "other-model");
     }
 
     #[test]
-    fn rejects_duplicate_id_across_files() {
-        let error =
-            merge_price_files(&[("first.toml", EXAMPLE), ("second.toml", EXAMPLE)]).unwrap_err();
-        assert!(error.to_string().contains("second.toml"));
+    fn missing_file_reports_its_path() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/absent.json");
+        let error = builtin_price_table(&path).unwrap_err();
+        assert!(error.to_string().contains("absent.json"));
         assert!(matches!(
             error,
-            PriceError::BuiltinFile { source, .. }
-                if matches!(*source, PriceError::DuplicateId { .. })
+            PriceError::BuiltinFile { source, .. } if matches!(*source, PriceError::Io { .. })
         ));
     }
 
     #[test]
-    fn rejects_conflicting_match_across_files() {
-        let other = EXAMPLE
-            .replace("example-model", "other-model")
-            .replace("match = [\"other-model\"]", "match = [\"EXAMPLE-MODEL\"]");
-        let error =
-            merge_price_files(&[("first.toml", EXAMPLE), ("second.toml", &other)]).unwrap_err();
-        assert!(error.to_string().contains("second.toml"));
+    fn invalid_file_reports_its_path() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let error = builtin_price_table(&path).unwrap_err();
+        assert!(error.to_string().contains("Cargo.toml"));
         assert!(matches!(
             error,
-            PriceError::BuiltinFile { source, .. }
-                if matches!(*source, PriceError::MatchConflict { .. })
+            PriceError::BuiltinFile { source, .. } if matches!(*source, PriceError::Json { .. })
         ));
     }
 }

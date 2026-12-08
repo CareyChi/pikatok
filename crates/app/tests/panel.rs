@@ -1,3 +1,5 @@
+mod common;
+
 use std::{
     cell::Cell,
     collections::BTreeSet,
@@ -313,10 +315,11 @@ fn slow_queries_move_to_background_and_coalesce_requests() {
 
 #[test]
 fn loads_panel_data_from_sqlite_and_counts_unpriced_requests() {
+    common::init_resources();
     let dir = TempDir::new("u03-panel");
     let db = dir.0.join("pikatok.db");
     let mut write_conn = store::open(&db).unwrap();
-    let pricer = pricing::make_pricer(Arc::new(pricing::builtin_price_table().unwrap()));
+    let pricer = pricing::make_pricer(Arc::new(app::resources::builtin_prices().clone()));
 
     let ts_today = Timestamp::from_second(1_796_644_800).unwrap(); // 2026-12-07T12:00Z
     let ts_older = Timestamp::from_second(1_796_472_000).unwrap(); // 2026-12-05T12:00Z

@@ -1,4 +1,4 @@
-// 唯一组件 app（整个 Rust workspace，含编译进程序的 plugins/）的改动判定。docs/ 与 *.md 不算改动。
+// 唯一组件 app（整个 Rust workspace，含随发行包分发的 plugins/）的改动判定。docs/ 与 *.md 不算改动。
 const APP_FILES = ['Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'];
 
 function isDoc(path) {

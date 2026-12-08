@@ -47,7 +47,7 @@ export enum PricingUpdateFailure {
 }
 
 export struct PricingChangeItem {
-    id: string,
+    name: string,
     // 假表示已有模型的价格变化
     added: bool,
 }
@@ -60,6 +60,7 @@ export struct PricingUnpricedItem {
 
 export struct PricingModelItem {
     id: string,
+    name: string,
     provider: string,
     source: PricingModelSource,
     selected: bool,
@@ -96,7 +97,7 @@ export struct PricingGroupCard {
 }
 
 export struct PricingModelDetail {
-    id: string,
+    name: string,
     provider: string,
     source: PricingModelSource,
     currency: string,
@@ -452,7 +453,7 @@ component PriceUpdatePanel inherits Rectangle {
             for item in PricingData.update_changes : Rectangle {
                 height: Theme.row_height_table;
                 accessible-role: list-item;
-                accessible-label: item.id;
+                accessible-label: item.name;
                 accessible-description: item.added ? @tr("新增") : @tr("变化");
 
                 HorizontalLayout {
@@ -461,7 +462,7 @@ component PriceUpdatePanel inherits Rectangle {
                     spacing: Theme.space_8;
 
                     Text {
-                        text: item.id;
+                        text: item.name;
                         color: Theme.text;
                         font-size: Theme.font_size_sm;
                         font-family: Theme.font_ui;
@@ -1574,7 +1575,7 @@ export component PricingView inherits Rectangle {
                         }
 
                         for item[idx] in PricingData.models : ModelRow {
-                            title: item.id;
+                            title: item.name;
                             subtitle: item.provider;
                             source: item.source;
                             show_source_tag: item.source != PricingModelSource.builtin;
@@ -1791,7 +1792,7 @@ export component PricingView inherits Rectangle {
                                 horizontal-stretch: 1;
 
                                 Text {
-                                    text: PricingData.detail.id;
+                                    text: PricingData.detail.name;
                                     color: Theme.text;
                                     font-size: Theme.font_size_lg;
                                     font-family: Theme.font_ui;

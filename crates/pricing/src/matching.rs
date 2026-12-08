@@ -56,6 +56,12 @@ impl PriceMatcher {
         self.find_form(&model.to_lowercase())
     }
 
+    /// 日志模型名的展示名称：命中条目的 `name`，匹配不到时为原名（pricing.md §8.2）。
+    pub fn display_name<'a>(&'a self, provider: Option<&str>, model: &'a str) -> &'a str {
+        self.find(provider, model)
+            .map_or(model, |(found, _)| &found.name)
+    }
+
     fn find_form(&self, value: &str) -> Option<(&PriceModel, &str)> {
         self.exact
             .get(value)

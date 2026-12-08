@@ -605,6 +605,72 @@ fn ledger_keyset_pagination_and_filters() {
 }
 
 #[test]
+fn ledger_and_sessions_filter_by_several_models() {
+    let tz = TimeZone::get("Asia/Shanghai").unwrap();
+    let (_dir, conn) = setup_populated_db(&tz);
+    let all = query_ledger_page(&conn, &LedgerFilter::default(), None, 20)
+        .unwrap()
+        .rows;
+    let names = ["model-usd-t0", "model-cny-t2"];
+    let filtered = |models: &[&str]| LedgerFilter {
+        models: Some(models.iter().map(|&name| name.to_owned()).collect()),
+        ..Default::default()
+    };
+    let expected: Vec<_> = all
+        .iter()
+        .filter(|row| names.contains(&row.model.as_str()))
+        .map(|row| row.id)
+        .collect();
+    assert!(
+        names
+            .iter()
+            .all(|name| all.iter().any(|r| r.model == *name))
+    );
+
+    // 逐页续读得到两个原名的全部请求，顺序仍为 (ts DESC, id DESC)。
+    for limit in [1, 2, 20] {
+        let mut ids = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = query_ledger_page(&conn, &filtered(&names), cursor, limit).unwrap();
+            ids.extend(page.rows.iter().map(|row| row.id));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(ids, expected, "limit {limit}");
+    }
+
+    // 与其他条件同时生效。
+    let mut combined = filtered(&names);
+    combined.status = LedgerStatusFilter::HighTier;
+    let rows = query_ledger_page(&conn, &combined, None, 20).unwrap().rows;
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|row| row.model == "model-cny-t2"));
+
+    let one = query_ledger_page(&conn, &filtered(&names[..1]), None, 20).unwrap();
+    assert!(one.rows.iter().all(|row| row.model == "model-usd-t0"));
+    let none = query_ledger_page(&conn, &filtered(&[]), None, 20).unwrap();
+    assert!(none.rows.is_empty());
+
+    let sessions = query_sessions_page(&conn, &filtered(&names), None, 20).unwrap();
+    let in_sessions = all
+        .iter()
+        .filter(|row| names.contains(&row.model.as_str()) && row.session.is_some())
+        .count();
+    assert!(in_sessions > 0);
+    assert_eq!(
+        sessions
+            .rows
+            .iter()
+            .map(|row| row.totals.requests)
+            .sum::<u64>(),
+        in_sessions as u64
+    );
+}
+
+#[test]
 fn sessions_grouping_and_keyset_pagination() {
     let tz = TimeZone::get("Asia/Shanghai").unwrap();
     let (_dir, conn) = setup_populated_db(&tz);
@@ -852,6 +918,8 @@ fn query_plans_use_indexes_without_scanning_usage_events() {
         "SELECT u.id FROM usage_events u WHERE u.plugin_id = 'plugin-alpha' AND u.ts >= 1000 ORDER BY u.ts DESC, u.id DESC LIMIT 50",
         // Ledger by model + time
         "SELECT u.id FROM usage_events u WHERE u.model = 'model-usd-t0' AND u.ts >= 1000 ORDER BY u.ts DESC, u.id DESC LIMIT 50",
+        // Ledger by several models: one indexed page per model, merged by id
+        "SELECT u.id FROM usage_events u WHERE u.id IN (SELECT id FROM (SELECT u.id FROM usage_events u WHERE u.model = 'model-usd-t0' ORDER BY u.ts DESC, u.id DESC LIMIT 50) UNION ALL SELECT id FROM (SELECT u.id FROM usage_events u WHERE u.model = 'model-cny-t2' ORDER BY u.ts DESC, u.id DESC LIMIT 50)) ORDER BY +u.ts DESC, u.id DESC LIMIT 50",
         // Ledger by project + time
         "SELECT u.id FROM usage_events u WHERE u.project_id = 1 AND u.ts >= 1000 ORDER BY u.ts DESC, u.id DESC LIMIT 50",
         // Ledger by session + time
@@ -863,6 +931,34 @@ fn query_plans_use_indexes_without_scanning_usage_events() {
         // Stream stats per file (covering index)
         "SELECT COUNT(*) FROM usage_events u WHERE u.file_id = 1",
     ];
+
+    let merged = explain(queries[5]);
+    assert_eq!(
+        merged
+            .iter()
+            .filter(|line| line.contains("usage_events_model_ts"))
+            .count(),
+        2,
+        "{merged:?}"
+    );
+    assert!(
+        merged
+            .iter()
+            .any(|line| line.contains("INTEGER PRIMARY KEY")),
+        "{merged:?}"
+    );
+
+    // 单个原名的 `IN` 与等号一样按 (model, ts) 索引顺序读取，不另排序。
+    let single = explain(
+        "SELECT u.id FROM usage_events u WHERE u.model IN ('model-usd-t0') AND u.ts >= 1000 ORDER BY u.ts DESC, u.id DESC LIMIT 50",
+    );
+    assert!(
+        single
+            .iter()
+            .any(|line| line.contains("usage_events_model_ts"))
+            && !single.iter().any(|line| line.contains("TEMP B-TREE")),
+        "{single:?}"
+    );
 
     for sql in queries {
         let plan = explain(sql);

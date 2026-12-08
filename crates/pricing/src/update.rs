@@ -5,23 +5,23 @@ use std::path::Path;
 use jiff::civil::Date;
 
 use crate::{
-    PriceError, PriceTable, builtin_price_table, load_overrides,
+    PriceError, PriceTable, load_overrides,
     overrides::{check_matches, save_overrides},
     parse_price_table,
 };
 
 /// 更新文件名，位于应用数据目录根下。
-pub const UPDATE_FILE: &str = "pricing-update.toml";
+pub const UPDATE_FILE: &str = "pricing-update.json";
 
 /// 下载的价格表内容大小上限（pricing.md §8.1）。
 pub const UPDATE_MAX_BYTES: usize = 1024 * 1024;
 
-/// 生效的内置层：编译进程序的价格表叠加更新文件后的结果。用户覆盖应在其之上合并。
+/// 生效的内置层：内置价格表叠加更新文件后的结果。用户覆盖应在其之上合并。
 #[derive(Debug)]
 pub struct BuiltinLayer {
     /// 生效的内置层。
     pub table: PriceTable,
-    /// 更新文件读取、解析或合并失败时的错误；此时更新文件被忽略，`table` 为程序内置表。
+    /// 更新文件读取、解析或合并失败时的错误；此时更新文件被忽略，`table` 为内置价格表。
     pub update_error: Option<PriceError>,
     builtin: PriceTable,
     /// 已生效的更新文件内容；无文件或文件无效时为空表。
@@ -32,10 +32,15 @@ pub struct BuiltinLayer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelChange {
     /// 内置层中原先没有的模型。
-    Added { id: String, checked: Date },
-    /// 核对日期更晚，整体替换原模型。
+    Added {
+        id: String,
+        name: String,
+        checked: Date,
+    },
+    /// 核对日期更晚，整体替换原模型；`name` 取新条目的展示名称。
     Replaced {
         id: String,
+        name: String,
         previous: Date,
         checked: Date,
     },
@@ -49,19 +54,19 @@ pub struct PendingUpdate {
     file: PriceTable,
 }
 
-/// 加载内置层：编译进程序的价格表叠加 `update_path` 指向的更新文件。
+/// 加载内置层：已读取的内置价格表 `builtin` 叠加 `update_path` 指向的更新文件。
 ///
-/// 更新文件不存在时内置层即程序内置表。读取、解析或合并失败时报告错误并忽略该文件，
-/// 与用户覆盖文件的处理一致。只有编译进程序的内置表自身加载失败时返回 `Err`。
-pub fn load_builtin_layer(update_path: impl AsRef<Path>) -> Result<BuiltinLayer, PriceError> {
-    let builtin = builtin_price_table()?;
+/// 更新文件不存在时内置层即内置价格表。读取、解析或合并失败时报告错误并忽略该文件，
+/// 与用户覆盖文件的处理一致。
+pub fn load_builtin_layer(builtin: &PriceTable, update_path: impl AsRef<Path>) -> BuiltinLayer {
+    let builtin = builtin.clone();
     let empty = PriceTable { models: Vec::new() };
     let applied = load_overrides(update_path).and_then(|update| {
         let update = update.unwrap_or_else(|| empty.clone());
         let table = merge_newer(&builtin, &update)?;
         Ok((table, update))
     });
-    Ok(match applied {
+    match applied {
         Ok((table, update)) => BuiltinLayer {
             table,
             update_error: None,
@@ -74,7 +79,7 @@ pub fn load_builtin_layer(update_path: impl AsRef<Path>) -> Result<BuiltinLayer,
             builtin,
             update: empty,
         },
-    })
+    }
 }
 
 /// 保存待确认的更新为更新文件，原子替换，写入前按 §8.3 再次校验。
@@ -83,7 +88,7 @@ pub fn save_update(path: impl AsRef<Path>, pending: &PendingUpdate) -> Result<()
 }
 
 impl BuiltinLayer {
-    /// 校验下载到的 `prices.toml` 内容，并求出相对当前生效内置层的差异。
+    /// 校验下载到的 `prices.json` 内容，并求出相对当前生效内置层的差异。
     ///
     /// 内容超过 [`UPDATE_MAX_BYTES`]、不是 UTF-8、未通过 §8.3 校验或与内置表的 `match` 冲突时返回错误，整体不生效。
     pub fn check_update(&self, bytes: &[u8]) -> Result<PendingUpdate, PriceError> {
@@ -134,10 +139,12 @@ fn diff_models(current: &PriceTable, next: &PriceTable) -> Vec<ModelChange> {
             {
                 None => Some(ModelChange::Added {
                     id: model.id.clone(),
+                    name: model.name.clone(),
                     checked: model.checked,
                 }),
                 Some(existing) if existing != model => Some(ModelChange::Replaced {
                     id: model.id.clone(),
+                    name: model.name.clone(),
                     previous: existing.checked,
                     checked: model.checked,
                 }),

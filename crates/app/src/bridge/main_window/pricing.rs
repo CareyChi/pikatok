@@ -425,8 +425,7 @@ impl ViewModule for Pricing {
 
 /// 在后台线程加载内置层、用户覆盖文件与未定价模型列表。
 fn load_pricing_snapshot(data_dir: &Path, db_path: &Path) -> Result<LoadedPricingData, String> {
-    let layer =
-        load_builtin(data_dir).map_err(|error| crate::tr!("读取价格数据失败：{}", error))?;
+    let layer = load_builtin(data_dir);
     let update_error = layer.update_error.map(|error| error.to_string());
     let builtin = layer.table;
     let path: PathBuf = overrides_path(data_dir);
@@ -1002,6 +1001,7 @@ pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor:
         .iter()
         .map(|model| PricingModelItem {
             id: model.id.as_str().into(),
+            name: model.name.as_str().into(),
             provider: model.provider.as_str().into(),
             source: to_slint_source(state.model_origin(&model.id)),
             selected: matches!(&state.selection, Selection::Model(id) if id == &model.id),
@@ -1140,12 +1140,12 @@ fn sync_update(window: &MainWindow, status: &UpdateStatus) {
                 .changes()
                 .iter()
                 .map(|change| {
-                    let (id, added) = match change {
-                        ModelChange::Added { id, .. } => (id, true),
-                        ModelChange::Replaced { id, .. } => (id, false),
+                    let (name, added) = match change {
+                        ModelChange::Added { name, .. } => (name, true),
+                        ModelChange::Replaced { name, .. } => (name, false),
                     };
                     PricingChangeItem {
-                        id: id.as_str().into(),
+                        name: name.as_str().into(),
                         added,
                     }
                 })
@@ -1284,7 +1284,7 @@ fn build_detail(model: &pricing::PriceModel, origin: ModelOrigin) -> PricingMode
         .collect();
 
     PricingModelDetail {
-        id: model.id.as_str().into(),
+        name: model.name.as_str().into(),
         provider: if model.provider.is_empty() {
             "—".into()
         } else {

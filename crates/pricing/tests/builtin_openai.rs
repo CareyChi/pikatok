@@ -1,10 +1,10 @@
-use model::ServiceTier;
-use pricing::parse_price_table;
+mod common;
 
-const OPENAI: &str = include_str!("../data/openai.toml");
+use common::vendor_table;
+use model::ServiceTier;
 
 fn openai_table() -> pricing::PriceTable {
-    parse_price_table(OPENAI).expect("OpenAI 价格表应加载成功")
+    vendor_table("openai")
 }
 #[test]
 fn every_model_has_a_source_and_checked_date() {

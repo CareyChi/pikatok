@@ -18,7 +18,7 @@ use i_slint_core::translations::Translator;
 use plugin::{BuiltinPlugin, HostInfo, PluginStatus, StringExpr, load_plugins};
 
 use crate::{
-    BUILTIN_PLUGINS,
+    resources::builtin_plugins,
     usage::{PLUGIN_API_VERSION, read_plugin_rows},
 };
 
@@ -78,7 +78,7 @@ pub fn load_language_plugins(
     db_path: &Path,
 ) -> Result<Vec<LanguagePlugin>, Box<dyn Error>> {
     let rows = read_plugin_rows(db_path)?;
-    let builtin: Vec<_> = BUILTIN_PLUGINS
+    let builtin: Vec<_> = builtin_plugins()
         .iter()
         .map(|&(directory, manifest)| BuiltinPlugin {
             directory,
@@ -197,7 +197,7 @@ pub fn source_texts() -> BTreeSet<String> {
     for dir in ["ui", "src"] {
         collect_literals(&root.join(dir), &mut texts);
     }
-    for &(_, manifest) in BUILTIN_PLUGINS {
+    for &(_, manifest) in builtin_plugins() {
         manifest_display_texts(manifest, &mut texts);
     }
     texts.extend(quota::ALERT_TEMPLATES.iter().map(|text| (*text).to_owned()));
@@ -394,6 +394,7 @@ mod tests {
 
     #[test]
     fn enumeration_covers_slint_rust_and_manifest_display_text() {
+        crate::resources::init_from_repository();
         let texts = source_texts();
         // .slint 的 @tr()
         assert!(texts.contains("外观"), ".slint");

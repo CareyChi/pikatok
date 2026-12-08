@@ -45,6 +45,7 @@ use app::profiles::split_profile_signals;
 use app::quota_service::{
     QuotaControl, QuotaIo, QuotaService, QuotaServiceConfig, spawn_quota_service,
 };
+use app::resources;
 use app::secrets::SystemSecretStore;
 use app::settings::{Settings, Theme as SettingsTheme};
 use app::single_instance::{SingleInstance, Stopper};
@@ -1562,11 +1563,8 @@ fn run(instance: SingleInstance) -> Result<(), Box<dyn Error>> {
     } else {
         Platform::Linux
     };
-    let data_dir = resolve_data_dir(
-        &env,
-        exe.parent().expect("可执行文件路径含父目录"),
-        platform,
-    )?;
+    let program_dir = exe.parent().expect("可执行文件路径含父目录");
+    let data_dir = resolve_data_dir(&env, program_dir, platform)?;
     let settings_path = data_dir.join("settings.toml");
     let settings = Settings::load(&settings_path);
     let logger = Arc::new(Logger::init(&data_dir)?);
@@ -1578,6 +1576,11 @@ fn run(instance: SingleInstance) -> Result<(), Box<dyn Error>> {
                 issue.line, issue.column
             ))?;
         }
+        let builtin_dir = program_dir.join(resources::BUILTIN_DIR);
+        resources::init(
+            &builtin_dir.join("plugins"),
+            &builtin_dir.join("prices.json"),
+        )?;
         assemble(instance, &data_dir, &settings, &logger)
     })();
     if let Err(error) = &result {
@@ -1607,7 +1610,7 @@ fn assemble(
     let env = plugin::Environment::current()?;
     let writer = store::spawn_writer(
         store::open(&db_path)?,
-        pricing::make_pricer(Arc::new(load_builtin(data_dir)?.table)),
+        pricing::make_pricer(Arc::new(load_builtin(data_dir).table)),
         jiff::tz::TimeZone::system(),
     )?;
     let mut bridge = None;
@@ -1673,7 +1676,7 @@ fn assemble(
         )?);
         let mut usage_config = UsageConfig {
             db_path: db_path.clone(),
-            builtin: app::BUILTIN_PLUGINS
+            builtin: resources::builtin_plugins()
                 .iter()
                 .map(|&(directory, manifest)| (directory.to_owned(), manifest.to_owned()))
                 .collect(),

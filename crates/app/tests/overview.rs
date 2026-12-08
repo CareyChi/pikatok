@@ -2,6 +2,8 @@
 //!
 //! 设置环境变量 `PIKATOK_SCREENSHOT_DIR` 时把离屏渲染的画面写到该目录。数据全部为虚构。
 
+mod common;
+
 use std::{
     collections::{BTreeSet, VecDeque},
     fs,
@@ -397,6 +399,7 @@ fn samples() -> Vec<Sample> {
 
 #[test]
 fn overview_follows_range_and_data_and_links_to_the_ledger() {
+    common::init_resources();
     let dir = std::env::temp_dir().join(format!("pikatok-overview-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("pikatok.db");

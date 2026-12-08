@@ -2,6 +2,8 @@
 //!
 //! 环境变量 `PIKATOK_SHOT_DIR`：把各状态的浅色、深色画面写入该目录。
 
+mod common;
+
 use std::{
     cell::Cell,
     fs,
@@ -203,7 +205,7 @@ impl Screen {
         self.data()
             .get_update_changes()
             .iter()
-            .map(|item| (item.id.into(), item.added))
+            .map(|item| (item.name.into(), item.added))
             .collect()
     }
 
@@ -262,33 +264,32 @@ fn write_png(path: &Path, (width, height, pixels): (u32, u32, Vec<Rgb>)) {
 
 /// 虚构价格表：每个 id 一个模型。
 fn prices(ids: &[String], checked: &str) -> String {
-    ids.iter()
+    let models: Vec<_> = ids
+        .iter()
         .map(|id| {
             format!(
-                r#"[[model]]
-id = "{id}"
-provider = "example"
-currency = "USD"
-basis = "prompt_total"
-match = ["{id}"]
-source_url = "https://example.com/pricing"
-checked = "{checked}"
-
-[[price]]
-model = "{id}"
-from = "2026-01-01"
-service_tier = "standard"
-input = "1.00"
-output = "2.00"
-
-"#
+                r#"{{
+  "id": "{id}",
+  "name": "Display {id}",
+  "match": ["{id}"],
+  "provider": "example",
+  "currency": "USD",
+  "basis": "prompt_total",
+  "source_url": "https://example.com/pricing",
+  "checked": "{checked}",
+  "prices": [
+    {{"from": "2026-01-01", "service_tier": "standard", "input": "1.00", "output": "2.00"}}
+  ]
+}}"#
             )
         })
-        .collect()
+        .collect();
+    format!(r#"{{"models": [{}]}}"#, models.join(","))
 }
 
 #[test]
 fn price_update_states_apply_and_recheck() {
+    common::init_resources();
     let dir = std::env::temp_dir().join(format!("pikatok-price-ui-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("pikatok.db");
@@ -405,8 +406,8 @@ fn price_update_states_apply_and_recheck() {
     screen.check(PricingUpdateState::Available);
     let changes = screen.changes();
     assert_eq!(changes.len(), 32);
-    assert_eq!(changes[0], ("example-existing".into(), false));
-    assert_eq!(changes[2], ("example-new-model-01".into(), true));
+    assert_eq!(changes[0], ("Display example-existing".into(), false));
+    assert_eq!(changes[2], ("Display example-new-model-01".into(), true));
     screen.shot("price-update-available");
     screen.scroll(130.0, 460.0, -2000.0);
     screen.shot("price-update-available-scrolled");

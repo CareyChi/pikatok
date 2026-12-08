@@ -19,54 +19,36 @@ use pricing::{
 };
 
 const BUILTIN: &str = r#"
-[[model]]
-id = "alpha"
-provider = "example"
-currency = "USD"
-basis = "prompt_total"
-match = ["alpha", "example/alpha-*"]
-source_url = "https://example.com/pricing"
-checked = "2026-01-01"
-
-[[price]]
-model = "alpha"
-from = "2025-01-01"
-service_tier = "standard"
-prompt_max = 200000
-input = "3.00"
-output = "15.00"
-cache_read = "0.30"
-
-[[price]]
-model = "alpha"
-from = "2025-01-01"
-service_tier = "standard"
-input = "6.00"
-output = "22.50"
-cache_read = "0.60"
-
-[[price]]
-model = "alpha"
-from = "2025-06-01"
-service_tier = "priority"
-input = "5.00"
-output = "20.00"
-
-[[model]]
-id = "beta"
-provider = "example"
-currency = "CNY"
-basis = "input_only"
-match = ["beta"]
-source_url = "https://example.com/pricing"
-checked = "2026-01-01"
-
-[[price]]
-model = "beta"
-from = "2025-01-01"
-service_tier = "standard"
-input = "1.50"
-output = "4.00"
+{"models": [
+  {
+   "id": "alpha",
+   "name": "Display alpha",
+   "provider": "example",
+   "currency": "USD",
+   "basis": "prompt_total",
+   "match": ["alpha", "example/alpha-*"],
+   "source_url": "https://example.com/pricing",
+   "checked": "2026-01-01",
+   "prices": [
+    {"from": "2025-01-01", "service_tier": "standard", "prompt_max": 200000, "input": "3.00", "output": "15.00", "cache_read": "0.30"},
+    {"from": "2025-01-01", "service_tier": "standard", "input": "6.00", "output": "22.50", "cache_read": "0.60"},
+    {"from": "2025-06-01", "service_tier": "priority", "input": "5.00", "output": "20.00"}
+   ]
+  },
+  {
+   "id": "beta",
+   "name": "Display beta",
+   "provider": "example",
+   "currency": "CNY",
+   "basis": "input_only",
+   "match": ["beta"],
+   "source_url": "https://example.com/pricing",
+   "checked": "2026-01-01",
+   "prices": [
+    {"from": "2025-01-01", "service_tier": "standard", "input": "1.50", "output": "4.00"}
+   ]
+  }
+]}
 "#;
 
 struct TempDir(PathBuf);
@@ -131,47 +113,30 @@ fn load_overrides_returns_none_when_missing_and_roundtrips_saved_file() {
     assert_eq!(load_overrides(&path).unwrap(), None);
 
     let input = r#"
-[[model]]
-id = "custom-cny"
-provider = "example"
-currency = "CNY"
-basis = "input_only"
-match = ["custom-cny", "example/custom-*"]
-source_url = "https://example.com/custom"
-checked = "2026-03-15"
-
-[[price]]
-model = "custom-cny"
-from = "2026-01-01"
-service_tier = "standard"
-prompt_max = 32000
-output_max = 200
-input = "0.000001"
-output = "2.5"
-
-[[price]]
-model = "custom-cny"
-from = "2026-01-01"
-service_tier = "standard"
-prompt_max = 32000
-input = "0.075"
-output = "3.75"
-cache_read = "0"
-cache_write_5m = "1.25"
-cache_write_1h = "2"
-
-[[price]]
-model = "custom-cny"
-from = "2026-01-01"
-service_tier = "standard"
-input = "10"
-output = "20"
+{"models": [
+  {
+   "id": "custom-cny",
+   "name": "Display custom-cny",
+   "provider": "example",
+   "currency": "CNY",
+   "basis": "input_only",
+   "match": ["custom-cny", "example/custom-*"],
+   "source_url": "https://example.com/custom",
+   "checked": "2026-03-15",
+   "prices": [
+    {"from": "2026-01-01", "service_tier": "standard", "prompt_max": 32000, "output_max": 200, "input": "0.000001", "output": "2.5"},
+    {"from": "2026-01-01", "service_tier": "standard", "prompt_max": 32000, "input": "0.075", "output": "3.75", "cache_read": "0", "cache_write_5m": "1.25", "cache_write_1h": "2"},
+    {"from": "2026-01-01", "service_tier": "standard", "input": "10", "output": "20"}
+   ]
+  }
+]}
 "#;
     let parsed = parse_overrides(input).unwrap();
     save_overrides(&path, &parsed).unwrap();
 
     let reloaded = load_overrides(&path).unwrap().expect("覆盖文件应存在");
     assert_eq!(reloaded, parsed);
+    assert_eq!(reloaded.models[0].name, "Display custom-cny");
     assert_eq!(table_digests(&reloaded), table_digests(&parsed));
 
     let empty = PriceTable { models: Vec::new() };
@@ -202,45 +167,35 @@ fn merge_overrides_replaces_whole_model_and_appends_new_models() {
     let builtin = parse_price_table(BUILTIN).unwrap();
     let overrides = parse_overrides(
         r#"
-[[model]]
-id = "alpha"
-provider = "example"
-currency = "USD"
-basis = "prompt_total"
-match = ["alpha-new"]
-source_url = "https://example.com/override"
-checked = "2026-03-01"
-
-[[price]]
-model = "alpha"
-from = "2026-01-01"
-service_tier = "standard"
-prompt_max = 200000
-input = "4.00"
-output = "16.00"
-
-[[price]]
-model = "alpha"
-from = "2026-01-01"
-service_tier = "standard"
-input = "8.00"
-output = "24.00"
-
-[[model]]
-id = "gamma"
-provider = "example"
-currency = "USD"
-basis = "prompt_total"
-match = ["alpha", "gamma"]
-source_url = "https://example.com/gamma"
-checked = "2026-03-01"
-
-[[price]]
-model = "gamma"
-from = "2026-01-01"
-service_tier = "standard"
-input = "1.00"
-output = "2.00"
+{"models": [
+  {
+   "id": "alpha",
+   "name": "Display alpha",
+   "provider": "example",
+   "currency": "USD",
+   "basis": "prompt_total",
+   "match": ["alpha-new"],
+   "source_url": "https://example.com/override",
+   "checked": "2026-03-01",
+   "prices": [
+    {"from": "2026-01-01", "service_tier": "standard", "prompt_max": 200000, "input": "4.00", "output": "16.00"},
+    {"from": "2026-01-01", "service_tier": "standard", "input": "8.00", "output": "24.00"}
+   ]
+  },
+  {
+   "id": "gamma",
+   "name": "Display gamma",
+   "provider": "example",
+   "currency": "USD",
+   "basis": "prompt_total",
+   "match": ["alpha", "gamma"],
+   "source_url": "https://example.com/gamma",
+   "checked": "2026-03-01",
+   "prices": [
+    {"from": "2026-01-01", "service_tier": "standard", "input": "1.00", "output": "2.00"}
+   ]
+  }
+]}
 "#,
     )
     .unwrap();
@@ -283,21 +238,21 @@ fn merge_overrides_rejects_match_conflict_against_unreplaced_builtin() {
     let builtin = parse_price_table(BUILTIN).unwrap();
     let conflicting = parse_overrides(
         r#"
-[[model]]
-id = "conflict-model"
-provider = "example"
-currency = "USD"
-basis = "prompt_total"
-match = ["BETA"]
-source_url = "https://example.com/conflict"
-checked = "2026-03-01"
-
-[[price]]
-model = "conflict-model"
-from = "2026-01-01"
-service_tier = "standard"
-input = "1.00"
-output = "2.00"
+{"models": [
+  {
+   "id": "conflict-model",
+   "name": "Display conflict-model",
+   "provider": "example",
+   "currency": "USD",
+   "basis": "prompt_total",
+   "match": ["BETA"],
+   "source_url": "https://example.com/conflict",
+   "checked": "2026-03-01",
+   "prices": [
+    {"from": "2026-01-01", "service_tier": "standard", "input": "1.00", "output": "2.00"}
+   ]
+  }
+]}
 "#,
     )
     .unwrap();
@@ -321,37 +276,34 @@ fn plan_reprice_selects_changed_and_newly_matched_and_skips_unchanged() {
     // 覆盖：修改 alpha 价格；新增 delta 匹配原先未定价的 "delta-v1"；beta 不变。
     let overrides = parse_overrides(
         r#"
-[[model]]
-id = "alpha"
-provider = "example"
-currency = "USD"
-basis = "prompt_total"
-match = ["alpha", "example/alpha-*"]
-source_url = "https://example.com/pricing"
-checked = "2026-02-01"
-
-[[price]]
-model = "alpha"
-from = "2025-01-01"
-service_tier = "standard"
-input = "4.00"
-output = "18.00"
-
-[[model]]
-id = "delta"
-provider = "example"
-currency = "USD"
-basis = "prompt_total"
-match = ["delta-*"]
-source_url = "https://example.com/delta"
-checked = "2026-02-01"
-
-[[price]]
-model = "delta"
-from = "2025-01-01"
-service_tier = "standard"
-input = "2.00"
-output = "6.00"
+{"models": [
+  {
+   "id": "alpha",
+   "name": "Display alpha",
+   "provider": "example",
+   "currency": "USD",
+   "basis": "prompt_total",
+   "match": ["alpha", "example/alpha-*"],
+   "source_url": "https://example.com/pricing",
+   "checked": "2026-02-01",
+   "prices": [
+    {"from": "2025-01-01", "service_tier": "standard", "input": "4.00", "output": "18.00"}
+   ]
+  },
+  {
+   "id": "delta",
+   "name": "Display delta",
+   "provider": "example",
+   "currency": "USD",
+   "basis": "prompt_total",
+   "match": ["delta-*"],
+   "source_url": "https://example.com/delta",
+   "checked": "2026-02-01",
+   "prices": [
+    {"from": "2025-01-01", "service_tier": "standard", "input": "2.00", "output": "6.00"}
+   ]
+  }
+]}
 "#,
     )
     .unwrap();
@@ -456,7 +408,8 @@ fn plan_reprice_detects_builtin_upgrade_and_removed_model() {
     let stored = table_digests(&v1);
 
     // 模拟程序升级：beta 涨价，且新增了模型但数据库中尚无该模型请求。
-    let v2 = parse_price_table(&BUILTIN.replace("input = \"1.50\"", "input = \"2.00\"")).unwrap();
+    let v2 =
+        parse_price_table(&BUILTIN.replace(r#""input": "1.50""#, r#""input": "2.00""#)).unwrap();
     let plan = plan_reprice(
         &v2,
         &stored,

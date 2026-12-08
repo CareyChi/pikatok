@@ -2,6 +2,8 @@
 //!
 //! 设置环境变量 `PIKATOK_SCREENSHOT_DIR` 时把离屏渲染的画面写到该目录。数据全部为虚构。
 
+mod common;
+
 use std::{
     collections::{BTreeMap, VecDeque},
     fs,
@@ -448,6 +450,7 @@ fn seed(writer: &Sender<WriteRequest>) {
 
 #[test]
 fn quota_view_shows_states_and_follows_refresh() {
+    common::init_resources();
     let dir = std::env::temp_dir().join(format!("pikatok-quota-view-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("pikatok.db");
@@ -467,7 +470,7 @@ fn quota_view_shows_states_and_follows_refresh() {
         fs::create_dir_all(directory).unwrap();
     }
 
-    let pricer = pricing::make_pricer(Arc::new(pricing::builtin_price_table().unwrap()));
+    let pricer = pricing::make_pricer(Arc::new(app::resources::builtin_prices().clone()));
     let writer =
         store::spawn_writer(store::open(&db_path).unwrap(), pricer, TimeZone::UTC).unwrap();
     let (signals, account_changes) = split_account_signals(writer.signals.clone()).unwrap();

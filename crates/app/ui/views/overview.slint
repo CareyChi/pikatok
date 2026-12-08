@@ -37,7 +37,6 @@ export global OverviewData {
 
     in property <string> cost;
     in property <string> tokens;
-    in property <string> cache_share;
     in property <string> requests;
     in property <string> hit_rate;
     // 与上一个等长范围比较的增减；无可比数据时为空
@@ -137,7 +136,6 @@ component OverviewNumber inherits Text {
 component OverviewMetric {
     in property <string> label;
     in property <string> value;
-    in property <string> unit;
     in property <string> delta;
     in property <ReadoutSize> size;
     // 首个读数与下方内容左对齐
@@ -155,7 +153,6 @@ component OverviewMetric {
 
         Readout {
             value: root.value;
-            unit: root.unit;
             size: root.size;
         }
 
@@ -447,7 +444,6 @@ export component OverviewView inherits Rectangle {
                     width: i-readouts.column;
                     label: @tr("token");
                     value: OverviewData.tokens;
-                    unit: OverviewData.cache_share == "" ? "" : "(" + OverviewData.cache_share + ")";
                     delta: OverviewData.tokens_delta;
                     size: i-readouts.size;
                 }

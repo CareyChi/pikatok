@@ -39,6 +39,8 @@ env:
   GH_REPO: ${{ github.repository }}
   RUST_VERSION: "1.100.1"
   NODE_VERSION: "24.22.3"
+  # 关闭增量编译，使 Cargo 缓存留在仓库缓存上限之内
+  CARGO_INCREMENTAL: "0"
   # Linux 构建与检查所需的开发包（Slint、托盘、密钥存储），空格分隔，可增删
   LINUX_DEV_PACKAGES: "libfontconfig1-dev libxkbcommon-dev libdbus-1-dev pkg-config"
   # Linux 发行二进制允许的动态库（readelf -d 的 NEEDED），空格分隔，可调整
@@ -153,6 +155,9 @@ jobs:
           - { target: linux-x64, label: "Linux x64", os: linux, runner: ubuntu-22.04, fmt: true }
           - { target: linux-arm64, label: "Linux arm64", os: linux, runner: ubuntu-22.04-arm, fmt: false }
     runs-on: ${{ matrix.runner }}
+    env:
+      # 检查作业的 dev 编译不输出调试信息，使缓存留在仓库缓存上限之内
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - name: 检出
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -194,7 +199,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-check-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-check-v2-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
 
       - name: fmt
         if: ${{ !cancelled() && steps.rust.outcome == 'success' && matrix.fmt }}
@@ -216,8 +221,8 @@ jobs:
 
   draft:
     name: 创建草稿
-    needs: [prepare, check]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.check.result == 'success' && needs.prepare.outputs.release == 'true' }}
+    needs: prepare
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.release == 'true' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -266,8 +271,8 @@ jobs:
 
   build:
     name: 构建（${{ matrix.label }}）
-    needs: [prepare, check, draft]
-    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.check.result == 'success' && (needs.prepare.outputs.release != 'true' || needs.draft.result == 'success') }}
+    needs: [prepare, draft]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.prepare.outputs.release != 'true' || needs.draft.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
@@ -392,7 +397,7 @@ jobs:
             exit 1
           fi
 
-      - name: 打包（pikatok.exe 与空文件 portable.flag）
+      - name: 打包（pikatok.exe、data/builtin 与空文件 portable.flag）
         if: ${{ matrix.os == 'windows' }}
         shell: pwsh
         run: |
@@ -402,6 +407,16 @@ jobs:
           New-Item -ItemType Directory -Path $dist, $stage | Out-Null
           Copy-Item -LiteralPath 'target\release\pikatok.exe' -Destination $stage
           New-Item -ItemType File -Path (Join-Path $stage 'portable.flag') | Out-Null
+          $builtin = New-Item -ItemType Directory -Path (Join-Path $stage 'data' 'builtin')
+          Copy-Item -LiteralPath 'crates\pricing\data\prices.json' -Destination $builtin
+          # 期望清单按仓库内容生成；插件目录只带 plugin.toml
+          $expected = @('pikatok.exe', 'portable.flag', 'data/builtin/prices.json')
+          foreach ($manifest in Get-ChildItem -Path 'plugins\*\plugin.toml') {
+            $id = $manifest.Directory.Name
+            $pluginDir = New-Item -ItemType Directory -Path (Join-Path $builtin 'plugins' $id)
+            Copy-Item -LiteralPath $manifest.FullName -Destination $pluginDir
+            $expected += "data/builtin/plugins/$id/plugin.toml"
+          }
           $zip = Join-Path $dist $env:ASSET_NAME
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
           Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -411,11 +426,14 @@ jobs:
           } finally {
             $archive.Dispose()
           }
-          $names = @($entries | ForEach-Object { $_.Name } | Sort-Object) -join ','
-          if ($names -ne 'pikatok.exe,portable.flag') { throw "发行包内容不符：$names" }
+          # 压缩包清单只比较文件：Compress-Archive 会为只含子目录的目录写入以 / 结尾的条目
+          $names = @($entries | ForEach-Object { $_.Name } | Where-Object { -not $_.EndsWith('/') } | Sort-Object) -join ','
+          $want = @($expected | Sort-Object) -join ','
+          if ($names -cne $want) { throw "发行包内容不符：$names；应为：$want" }
           if (($entries | Where-Object { $_.Name -eq 'portable.flag' }).Length -ne 0) { throw 'portable.flag 必须为空文件' }
+          Write-Output "发行包内容核对通过：$names"
 
-      - name: 打包（pikatok、portable.flag、pikatok.desktop、pikatok.png）
+      - name: 打包（pikatok、data/builtin、portable.flag、pikatok.desktop、pikatok.png）
         if: ${{ matrix.os == 'linux' }}
         run: |
           set -euo pipefail
@@ -426,12 +444,28 @@ jobs:
           : > "$stage/portable.flag"
           install -m 644 crates/app/assets/linux/pikatok.desktop "$stage/pikatok.desktop"
           install -m 644 crates/app/assets/linux/pikatok.png "$stage/pikatok.png"
-          tar --owner=0 --group=0 --numeric-owner -C "$stage" -czf "$dist/$ASSET_NAME" pikatok portable.flag pikatok.desktop pikatok.png
-          listing=$(tar -tzf "$dist/$ASSET_NAME" | LC_ALL=C sort | paste -sd,)
-          if [[ "$listing" != "pikatok,pikatok.desktop,pikatok.png,portable.flag" ]]; then
-            echo "::error::发行包内容不符：$listing" >&2
+          install -D -m 644 crates/pricing/data/prices.json "$stage/data/builtin/prices.json"
+          # 插件目录只带 plugin.toml
+          for manifest in plugins/*/plugin.toml; do
+            install -D -m 644 "$manifest" "$stage/data/builtin/$manifest"
+          done
+          tar --owner=0 --group=0 --numeric-owner -C "$stage" -czf "$dist/$ASSET_NAME" pikatok portable.flag pikatok.desktop pikatok.png data
+          # 期望清单按仓库内容生成；压缩包清单只比较文件，不含目录条目
+          expected=$({
+            printf '%s\n' pikatok portable.flag pikatok.desktop pikatok.png data/builtin/prices.json
+            printf 'data/builtin/%s\n' plugins/*/plugin.toml
+          } | LC_ALL=C sort)
+          listing=$(tar -tzf "$dist/$ASSET_NAME" | sed '/\/$/d' | LC_ALL=C sort)
+          if [[ "$listing" != "$expected" ]]; then
+            echo "::error::发行包内容不符：$(paste -sd, <<< "$listing")；应为：$(paste -sd, <<< "$expected")" >&2
             exit 1
           fi
+          flag_size=$(tar -xzOf "$dist/$ASSET_NAME" portable.flag | wc -c)
+          if (( flag_size != 0 )); then
+            echo "::error::portable.flag 必须为空文件" >&2
+            exit 1
+          fi
+          echo "发行包内容核对通过：$(paste -sd, <<< "$listing")"
 
       # 同一矩阵的各个构建没有各自的 job 输出，故在这里核对上传结果（状态、大小、摘要）；
       # 发布 job 再按资产名与 GitHub 记录的摘要生成 SHA256SUMS。
@@ -495,31 +529,25 @@ jobs:
           fi
           echo "release_id=$ids" >> "$GITHUB_OUTPUT"
 
-      - name: 生成并上传 prices.toml
+      - name: 上传 prices.json
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.draft.outputs.tag }}
           RELEASE_ID: ${{ steps.find.outputs.release_id }}
         run: |
           set -euo pipefail
-          export LC_ALL=C
-          out="$RUNNER_TEMP/prices.toml"
-          : > "$out"
-          for f in crates/pricing/data/*.toml; do
-            cat "$f" >> "$out"
-            echo >> "$out"
-          done
+          out=crates/pricing/data/prices.json
           sha=$(sha256sum "$out" | cut -d' ' -f1)
           size=$(stat -c %s "$out")
           gh release upload "$TAG" "$out"
           assets=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '.assets[] | [.name, .state, .size, (.digest // "")] | @tsv' | tr -d '\r')
-          line=$(awk -F '\t' '$1 == "prices.toml"' <<< "$assets")
-          if [[ -z "$line" ]]; then echo "::error::草稿中没有资产：prices.toml" >&2; exit 1; fi
+          line=$(awk -F '\t' '$1 == "prices.json"' <<< "$assets")
+          if [[ -z "$line" ]]; then echo "::error::草稿中没有资产：prices.json" >&2; exit 1; fi
           IFS=$'\t' read -r _ state got_size digest <<< "$line"
-          if [[ "$state" != uploaded ]]; then echo "::error::资产状态异常：prices.toml=$state" >&2; exit 1; fi
-          if [[ "$got_size" != "$size" ]]; then echo "::error::资产大小与构建结果不一致：prices.toml" >&2; exit 1; fi
-          if [[ "$digest" != "sha256:$sha" ]]; then echo "::error::资产摘要与构建结果不一致：prices.toml" >&2; exit 1; fi
-          echo "已上传 prices.toml（sha256:$sha，$size 字节）"
+          if [[ "$state" != uploaded ]]; then echo "::error::资产状态异常：prices.json=$state" >&2; exit 1; fi
+          if [[ "$got_size" != "$size" ]]; then echo "::error::资产大小与构建结果不一致：prices.json" >&2; exit 1; fi
+          if [[ "$digest" != "sha256:$sha" ]]; then echo "::error::资产摘要与构建结果不一致：prices.json" >&2; exit 1; fi
+          echo "已上传 prices.json（sha256:$sha，$size 字节）"
 
       - name: 生成期望资产清单
         env:
@@ -527,8 +555,8 @@ jobs:
           RELEASE_ID: ${{ steps.find.outputs.release_id }}
         run: |
           set -euo pipefail
-          # 资产名来自版本检查（四个包）与 prices.toml；大小与摘要取自草稿（各构建已逐个与本地结果核对）
-          names=$(jq -r '.[]' <<< "$ASSETS_JSON"; echo prices.toml)
+          # 资产名来自版本检查（四个包）与 prices.json；大小与摘要取自草稿（各构建已逐个与本地结果核对）
+          names=$(jq -r '.[]' <<< "$ASSETS_JSON"; echo prices.json)
           assets=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '.assets[] | [.name, .size, (.digest // "")] | @tsv')
           : > "$RUNNER_TEMP/expected.tsv"
           while IFS= read -r name; do

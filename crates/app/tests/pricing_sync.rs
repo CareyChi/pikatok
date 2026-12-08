@@ -108,82 +108,71 @@ fn synthetic_record(
 }
 
 const BUILTIN_V1: &str = r#"
-[[model]]
-id = "example-alpha"
-provider = "example-cloud"
-currency = "USD"
-basis = "prompt_total"
-match = ["example-alpha"]
-source_url = "https://example.com/pricing"
-checked = "2026-06-01"
-
-[[price]]
-model = "example-alpha"
-from = "2026-01-01"
-service_tier = "standard"
-input = "2.00"
-output = "10.00"
+{"models": [
+  {
+   "id": "example-alpha",
+   "name": "Example Alpha",
+   "provider": "example-cloud",
+   "currency": "USD",
+   "basis": "prompt_total",
+   "match": ["example-alpha"],
+   "source_url": "https://example.com/pricing",
+   "checked": "2026-06-01",
+   "prices": [
+    {"from": "2026-01-01", "service_tier": "standard", "input": "2.00", "output": "10.00"}
+   ]
+  }
+]}
 "#;
 
 const BUILTIN_V2: &str = r#"
-[[model]]
-id = "example-alpha"
-provider = "example-cloud"
-currency = "USD"
-basis = "prompt_total"
-match = ["example-alpha"]
-source_url = "https://example.com/pricing"
-checked = "2026-06-15"
-
-[[price]]
-model = "example-alpha"
-from = "2026-01-01"
-service_tier = "standard"
-input = "4.00"
-output = "20.00"
+{"models": [
+  {
+   "id": "example-alpha",
+   "name": "Example Alpha",
+   "provider": "example-cloud",
+   "currency": "USD",
+   "basis": "prompt_total",
+   "match": ["example-alpha"],
+   "source_url": "https://example.com/pricing",
+   "checked": "2026-06-15",
+   "prices": [
+    {"from": "2026-01-01", "service_tier": "standard", "input": "4.00", "output": "20.00"}
+   ]
+  }
+]}
 "#;
 
 const OVERRIDE_ADD_MODELS: &str = r#"
-[[model]]
-id = "example-beta"
-provider = "example-cloud"
-currency = "USD"
-basis = "prompt_total"
-match = ["example-beta"]
-source_url = "https://example.com/override"
-checked = "2026-06-15"
-
-[[price]]
-model = "example-beta"
-from = "2026-01-01"
-service_tier = "standard"
-prompt_max = 100000
-input = "3.00"
-output = "15.00"
-
-[[price]]
-model = "example-beta"
-from = "2026-01-01"
-service_tier = "standard"
-input = "6.00"
-output = "30.00"
-
-[[model]]
-id = "example-gamma"
-provider = "example-cloud"
-currency = "USD"
-basis = "prompt_total"
-match = ["example-gamma"]
-source_url = "https://example.com/override"
-checked = "2026-06-15"
-
-[[price]]
-model = "example-gamma"
-from = "2026-01-01"
-service_tier = "standard"
-prompt_max = 100000
-input = "1.00"
-output = "5.00"
+{"models": [
+  {
+   "id": "example-beta",
+   "name": "Example Beta",
+   "provider": "example-cloud",
+   "currency": "USD",
+   "basis": "prompt_total",
+   "match": ["example-beta"],
+   "source_url": "https://example.com/override",
+   "checked": "2026-06-15",
+   "prices": [
+    {"from": "2026-01-01", "service_tier": "standard", "prompt_max": 100000, "input": "3.00", "output": "15.00"},
+    {"from": "2026-01-01", "service_tier": "standard", "input": "6.00", "output": "30.00"}
+   ]
+  },
+  {
+   "id": "example-gamma",
+   "name": "Example Gamma",
+   "provider": "example-cloud",
+   "currency": "USD",
+   "basis": "prompt_total",
+   "match": ["example-gamma"],
+   "source_url": "https://example.com/override",
+   "checked": "2026-06-15",
+   "prices": [
+    {"from": "2026-01-01", "service_tier": "standard", "prompt_max": 100000, "input": "1.00", "output": "5.00"}
+   ]
+  }
+]}
 "#;
 
 #[test]

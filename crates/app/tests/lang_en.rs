@@ -1,5 +1,7 @@
 //! 内置英文语言插件覆盖与占位符校验（plugin-spec.md §13）。
 
+mod common;
+
 use std::{collections::BTreeSet, fs, path::Path};
 
 use app::i18n;
@@ -40,6 +42,7 @@ fn placeholder_indices(template: &str) -> Result<BTreeSet<usize>, String> {
 
 #[test]
 fn lang_en_covers_all_source_texts_with_matching_placeholders() {
+    common::init_resources();
     let manifest_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/lang-en/plugin.toml");
     let content = fs::read_to_string(&manifest_path)

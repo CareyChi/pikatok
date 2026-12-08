@@ -1,11 +1,11 @@
-use model::ServiceTier;
-use pricing::parse_price_table;
+mod common;
 
-const GOOGLE: &str = include_str!("../data/google.toml");
+use common::vendor_table;
+use model::ServiceTier;
 
 #[test]
 fn google_price_table_loads_with_provenance() {
-    let table = parse_price_table(GOOGLE).expect("Google 价格表应加载成功");
+    let table = vendor_table("google");
 
     for model in table.models {
         assert!(!model.source_url.is_empty(), "{} 缺少来源链接", model.id);
@@ -19,7 +19,7 @@ fn google_price_table_loads_with_provenance() {
 
 #[test]
 fn gemini_31_pro_has_two_standard_context_tiers() {
-    let table = parse_price_table(GOOGLE).expect("Google 价格表应加载成功");
+    let table = vendor_table("google");
     let model = table
         .models
         .iter()
@@ -37,7 +37,7 @@ fn gemini_31_pro_has_two_standard_context_tiers() {
 
 #[test]
 fn models_with_segmented_prices_have_2027_group() {
-    let table = parse_price_table(GOOGLE).expect("Google 价格表应加载成功");
+    let table = vendor_table("google");
 
     for id in ["gemini-3.8-flash", "gemini-3.6-flash"] {
         let model = table
@@ -57,7 +57,7 @@ fn models_with_segmented_prices_have_2027_group() {
 
 #[test]
 fn gemini_4_carbon_and_argon_effective_dates() {
-    let table = parse_price_table(GOOGLE).expect("Google 价格表应加载成功");
+    let table = vendor_table("google");
 
     let carbon = table
         .models

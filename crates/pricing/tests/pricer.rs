@@ -4,25 +4,24 @@ use model::{Granularity, PricingStatus, ServiceTier, TokenCounts, UsageRecord};
 use pricing::{PriceMatcher, PriceTable, explain, make_pricer, parse_price_table, price};
 
 const MODEL: &str = r#"
-[[model]]
-id = "fictional"
-provider = "vendor"
-currency = "USD"
-basis = "prompt_total"
-match = ["fictional-*"]
-source_url = "https://example.com/prices"
-checked = "2026-01-01"
+"id": "fictional",
+"name": "Fictional",
+"match": ["fictional-*"],
+"provider": "vendor",
+"currency": "USD",
+"basis": "prompt_total",
+"source_url": "https://example.com/prices",
+"checked": "2026-01-01"
 "#;
-const ROW: &str = r#"
-[[price]]
-model = "fictional"
-from = "2026-01-01"
-input = "1"
-output = "2"
-"#;
+const ROW: &str = r#"{"from": "2026-01-01", "input": "1", "output": "2"}"#;
 
 fn table(rows: &str) -> PriceTable {
-    parse_price_table(&format!("{MODEL}{rows}")).unwrap()
+    let text = format!(r#"{{"models": [{{{MODEL}, "prices": [{rows}]}}]}}"#);
+    parse_price_table(&text).unwrap()
+}
+
+fn bounded_row(prompt_max: u32) -> String {
+    ROW.replace('}', &format!(r#", "prompt_max": {prompt_max}}}"#))
 }
 
 fn record() -> UsageRecord {
@@ -91,7 +90,7 @@ fn verify(
 
 #[test]
 fn priced_includes_formula_and_selected_tier() {
-    let table = table(&format!("{ROW}prompt_max = 10\n"));
+    let table = table(&bounded_row(10));
     verify(
         &record(),
         &table,
@@ -168,7 +167,7 @@ fn missing_component() {
 fn unmatched_tier() {
     verify(
         &record(),
-        &table(&format!("{ROW}prompt_max = 4\n")),
+        &table(&bounded_row(4)),
         PricingStatus::TierUnmatched,
         Some("fictional"),
         Some("2026-01-01"),
@@ -183,7 +182,7 @@ fn aggregate_tier_unknown() {
     usage.granularity = Granularity::Aggregate;
     verify(
         &usage,
-        &table(&format!("{ROW}prompt_max = 10\n")),
+        &table(&bounded_row(10)),
         PricingStatus::TierUnknown,
         Some("fictional"),
         Some("2026-01-01"),
@@ -195,7 +194,7 @@ fn aggregate_tier_unknown() {
 #[test]
 fn injected_pricer_keeps_its_table() {
     let old = Arc::new(table(ROW));
-    let new = Arc::new(table(&ROW.replace("input = \"1\"", "input = \"3\"")));
+    let new = Arc::new(table(&ROW.replace(r#""input": "1""#, r#""input": "3""#)));
     let first = make_pricer(old.clone());
     let second = make_pricer(new);
     assert_eq!(first(&record()), price(&record(), &PriceMatcher::new(old)));
@@ -252,13 +251,8 @@ fn overflow_is_not_priced() {
 
 #[test]
 fn tier_index_above_u8_range_is_not_priced() {
-    use std::fmt::Write;
-
-    let mut rows = String::new();
-    for limit in 1..=257 {
-        writeln!(rows, "{ROW}prompt_max = {limit}").unwrap();
-    }
-    let table = table(&rows);
+    let rows: Vec<_> = (1..=257).map(bounded_row).collect();
+    let table = table(&rows.join(","));
     let mut usage = record();
     usage.tokens.input = 256;
     verify(
@@ -284,7 +278,7 @@ fn tier_index_above_u8_range_is_not_priced() {
 
 #[test]
 fn component_rounding_past_i64_max_is_not_priced() {
-    let table = table(&ROW.replace("input = \"1\"", "input = \"0.000500\""));
+    let table = table(&ROW.replace(r#""input": "1""#, r#""input": "0.000500""#));
     let mut usage = record();
     usage.tokens.output = 0;
     usage.tokens.input = u64::MAX - 1;

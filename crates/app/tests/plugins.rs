@@ -2,6 +2,8 @@
 //!
 //! 截图写到 `PIKATOK_SHOTS` 指定的目录，未指定时写到系统临时目录。
 
+mod common;
+
 use std::{
     cell::RefCell,
     collections::VecDeque,
@@ -376,7 +378,7 @@ fn module(
 fn writer(db_path: &Path) -> WriterHandle {
     store::spawn_writer(
         store::open(db_path).unwrap(),
-        pricing::make_pricer(Arc::new(pricing::builtin_price_table().unwrap())),
+        pricing::make_pricer(Arc::new(app::resources::builtin_prices().clone())),
         jiff::tz::TimeZone::UTC,
     )
     .unwrap()
@@ -412,6 +414,7 @@ fn write_user_plugin(data_dir: &Path, id: &str, manifest: &str) {
 
 #[test]
 fn plugin_section_and_consent_dialog() {
+    common::init_resources();
     let harness = Harness::new();
     let root = harness.root.clone();
     fs::create_dir_all(root.join("home/.example-agent")).unwrap();

@@ -689,7 +689,8 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
     impl Fixture {
         fn new() -> Self {
             let dir = TestDir::new();
-            let prices = Arc::new(pricing::builtin_price_table().unwrap());
+            crate::resources::init_from_repository();
+            let prices = Arc::new(crate::resources::builtin_prices().clone());
             let writer = spawn_writer(
                 store::open(dir.db()).unwrap(),
                 pricing::make_pricer(prices),

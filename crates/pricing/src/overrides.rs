@@ -15,12 +15,11 @@ use model::{Currency, WriteRequest};
 use serde::Serialize;
 
 use crate::{
-    Basis, Location, PriceError, PriceMatcher, PriceModel, PriceTable, model_digest,
-    parse_price_table,
+    Basis, PriceError, PriceMatcher, PriceModel, PriceTable, model_digest, parse_price_table,
 };
 
 /// 用户覆盖文件名，位于应用数据目录根下。
-pub const OVERRIDES_FILE: &str = "pricing-overrides.toml";
+pub const OVERRIDES_FILE: &str = "pricing-overrides.json";
 
 /// 请求表中去重后的（服务商，原始模型名，当前命中的价格模型 id）组合。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -72,7 +71,7 @@ impl RepricePlan {
     }
 }
 
-/// 解析用户覆盖 TOML 文本，校验规则与内置价格表一致。
+/// 解析用户覆盖 JSON 文本，校验规则与内置价格表一致。
 pub fn parse_overrides(text: &str) -> Result<PriceTable, PriceError> {
     parse_price_table(text)
 }
@@ -95,27 +94,25 @@ pub fn load_overrides(path: impl AsRef<Path>) -> Result<Option<PriceTable>, Pric
 
 #[derive(Serialize)]
 struct SerializedTable<'a> {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    model: Vec<SerializedModel<'a>>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    price: Vec<SerializedPrice<'a>>,
+    models: Vec<SerializedModel<'a>>,
 }
 
 #[derive(Serialize)]
 struct SerializedModel<'a> {
     id: &'a str,
+    name: &'a str,
+    #[serde(rename = "match")]
+    matches: &'a [String],
     provider: &'a str,
     currency: &'static str,
     basis: &'static str,
-    #[serde(rename = "match")]
-    matches: &'a [String],
     source_url: &'a str,
     checked: String,
+    prices: Vec<SerializedPrice>,
 }
 
 #[derive(Serialize)]
-struct SerializedPrice<'a> {
-    model: &'a str,
+struct SerializedPrice {
     from: String,
     service_tier: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -125,13 +122,13 @@ struct SerializedPrice<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     input: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    output: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cache_read: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     cache_write_5m: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cache_write_1h: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_read: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<String>,
 }
 
 fn format_unit_price(
@@ -146,7 +143,6 @@ fn format_unit_price(
                     id: model_id.to_owned(),
                     field,
                     value: micro.to_string(),
-                    location: Location { line: 1, column: 1 },
                 });
             }
             let whole = micro / 1_000_000;
@@ -164,34 +160,16 @@ fn format_unit_price(
 
 fn serialize_table(table: &PriceTable) -> Result<String, PriceError> {
     let mut models = Vec::with_capacity(table.models.len());
-    let mut prices = Vec::new();
     for model in &table.models {
-        models.push(SerializedModel {
-            id: &model.id,
-            provider: &model.provider,
-            currency: match model.currency {
-                Currency::Usd => "USD",
-                Currency::Cny => "CNY",
-            },
-            basis: match model.basis {
-                Basis::PromptTotal => "prompt_total",
-                Basis::InputOnly => "input_only",
-            },
-            matches: &model.matches,
-            source_url: &model.source_url,
-            checked: model.checked.to_string(),
-        });
+        let mut prices = Vec::new();
         for group in &model.groups {
             for tier in &group.tiers {
                 prices.push(SerializedPrice {
-                    model: &model.id,
                     from: group.from.to_string(),
                     service_tier: group.service_tier.as_str(),
                     prompt_max: tier.prompt_max,
                     output_max: tier.output_max,
                     input: format_unit_price(&model.id, "input", tier.input)?,
-                    output: format_unit_price(&model.id, "output", tier.output)?,
-                    cache_read: format_unit_price(&model.id, "cache_read", tier.cache_read)?,
                     cache_write_5m: format_unit_price(
                         &model.id,
                         "cache_write_5m",
@@ -202,15 +180,32 @@ fn serialize_table(table: &PriceTable) -> Result<String, PriceError> {
                         "cache_write_1h",
                         tier.cache_write_1h,
                     )?,
+                    cache_read: format_unit_price(&model.id, "cache_read", tier.cache_read)?,
+                    output: format_unit_price(&model.id, "output", tier.output)?,
                 });
             }
         }
+        models.push(SerializedModel {
+            id: &model.id,
+            name: &model.name,
+            matches: &model.matches,
+            provider: &model.provider,
+            currency: match model.currency {
+                Currency::Usd => "USD",
+                Currency::Cny => "CNY",
+            },
+            basis: match model.basis {
+                Basis::PromptTotal => "prompt_total",
+                Basis::InputOnly => "input_only",
+            },
+            source_url: &model.source_url,
+            checked: model.checked.to_string(),
+            prices,
+        });
     }
-    let raw = SerializedTable {
-        model: models,
-        price: prices,
-    };
-    let text = toml::to_string_pretty(&raw).map_err(|source| PriceError::Serialize { source })?;
+    let mut text = serde_json::to_string_pretty(&SerializedTable { models })
+        .map_err(|source| PriceError::Serialize { source })?;
+    text.push('\n');
     parse_overrides(&text)?;
     Ok(text)
 }
@@ -258,14 +253,12 @@ pub fn merge_overrides(
     builtin: &PriceTable,
     overrides: &PriceTable,
 ) -> Result<PriceTable, PriceError> {
-    let default_loc = Location { line: 1, column: 1 };
     let mut override_map: HashMap<&str, &PriceModel> =
         HashMap::with_capacity(overrides.models.len());
     for model in &overrides.models {
         if override_map.insert(model.id.as_str(), model).is_some() {
             return Err(PriceError::DuplicateId {
                 id: model.id.clone(),
-                location: default_loc,
             });
         }
     }
@@ -278,7 +271,6 @@ pub fn merge_overrides(
         if !seen_ids.insert(model.id.as_str()) {
             return Err(PriceError::DuplicateId {
                 id: model.id.clone(),
-                location: default_loc,
             });
         }
         if let Some(&replacement) = override_map.get(model.id.as_str()) {
@@ -302,7 +294,6 @@ pub fn merge_overrides(
 
 /// 检查每个模型的 `match` 规则非空、格式合法，且不同模型之间不冲突（不区分大小写）。
 pub(crate) fn check_matches(models: &[PriceModel]) -> Result<(), PriceError> {
-    let default_loc = Location { line: 1, column: 1 };
     let mut patterns: HashMap<String, String> = HashMap::new();
     for model in models {
         if model.matches.is_empty() {
@@ -310,7 +301,6 @@ pub(crate) fn check_matches(models: &[PriceModel]) -> Result<(), PriceError> {
                 id: model.id.clone(),
                 field: "match",
                 value: "[]".into(),
-                location: default_loc,
             });
         }
         for pattern in &model.matches {
@@ -322,7 +312,6 @@ pub(crate) fn check_matches(models: &[PriceModel]) -> Result<(), PriceError> {
                 return Err(PriceError::InvalidMatch {
                     id: model.id.clone(),
                     pattern: pattern.clone(),
-                    location: default_loc,
                 });
             }
             let key = pattern.to_lowercase();
@@ -332,7 +321,6 @@ pub(crate) fn check_matches(models: &[PriceModel]) -> Result<(), PriceError> {
                         id: model.id.clone(),
                         other_id: other_id.clone(),
                         pattern: pattern.clone(),
-                        location: default_loc,
                     });
                 }
             } else {

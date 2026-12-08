@@ -5,6 +5,8 @@
 //! - `PIKATOK_AUTOSTART_VERIFY=1`：实机写入当前用户的启动项并在结束时移除，
 //!   启动项已存在时中止。
 
+mod common;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -270,11 +272,12 @@ fn requests(db_path: &Path) -> u64 {
 
 #[test]
 fn general_settings_sections() {
+    common::init_resources();
     let dir = std::env::temp_dir().join(format!("pikatok-general-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("pikatok.db");
     let settings_path = dir.join("settings.toml");
-    let pricer = pricing::make_pricer(Arc::new(pricing::builtin_price_table().unwrap()));
+    let pricer = pricing::make_pricer(Arc::new(app::resources::builtin_prices().clone()));
     seed(&dir, &db_path, &pricer);
 
     let (tasks_sender, tasks) = unbounded();
@@ -353,7 +356,7 @@ fn general_settings_sections() {
     assert_eq!(about.get_update_state(), AboutUpdateState::Idle);
 
     // —— 账户变化后重读出站主机 ——
-    let (plugin_id, mut expected) = app::BUILTIN_PLUGINS
+    let (plugin_id, mut expected) = app::resources::builtin_plugins()
         .iter()
         .find_map(|(_, text)| {
             let manifest = plugin::parse_manifest(text).unwrap();

@@ -3,7 +3,7 @@ const { test } = require('node:test');
 const { touchesApp, touchesCi, isDoc } = require('./ci-components.cjs');
 
 test('app 改动：crates、plugins、根 Cargo 文件与工具链文件', () => {
-  for (const file of ['crates/app/src/main.rs', 'crates/pricing/data/claude.toml', 'plugins/claude/plugin.toml', 'plugins/claude/samples/session.jsonl', 'plugins/codex/manifest.json', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml']) {
+  for (const file of ['crates/app/src/main.rs', 'crates/pricing/data/prices.json', 'plugins/claude/plugin.toml', 'plugins/claude/samples/session.jsonl', 'plugins/codex/manifest.json', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml']) {
     assert.equal(touchesApp(file), true, file);
   }
 });

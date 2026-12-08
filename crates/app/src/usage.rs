@@ -751,7 +751,8 @@ mod tests {
             fs::write(logs.join(format!("{name}.jsonl")), line + "\n").unwrap();
         }
         let db = dir.0.join("pikatok.db");
-        let prices = Arc::new(pricing::builtin_price_table().unwrap());
+        crate::resources::init_from_repository();
+        let prices = Arc::new(crate::resources::builtin_prices().clone());
         let writer = store::spawn_writer(
             store::open(&db).unwrap(),
             pricing::make_pricer(prices),
@@ -802,7 +803,8 @@ mod tests {
         );
 
         let db = dir.0.join("pikatok.db");
-        let prices = Arc::new(pricing::builtin_price_table().unwrap());
+        crate::resources::init_from_repository();
+        let prices = Arc::new(crate::resources::builtin_prices().clone());
         let writer = store::spawn_writer(
             store::open(&db).unwrap(),
             pricing::make_pricer(prices),

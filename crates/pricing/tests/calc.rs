@@ -5,14 +5,14 @@ use model::{TokenCounts, UsageRecord};
 use pricing::{CalcError, CalculatedPrice, PriceMatcher, calculate, parse_price_table};
 
 const MODEL: &str = r#"
-[[model]]
-id = "example"
-provider = "example-vendor"
-currency = "USD"
-basis = "prompt_total"
-match = ["example-model"]
-source_url = "https://example.com/prices"
-checked = "2026-01-01"
+"id": "example",
+"name": "Example",
+"match": ["example-model"],
+"provider": "example-vendor",
+"currency": "USD",
+"basis": "prompt_total",
+"source_url": "https://example.com/prices",
+"checked": "2026-01-01"
 "#;
 
 fn usage(input: u64, output: u64) -> UsageRecord {
@@ -41,35 +41,25 @@ fn usage(input: u64, output: u64) -> UsageRecord {
     }
 }
 
-fn price(usage: &UsageRecord, model: &str, rows: &str) -> Result<CalculatedPrice, CalcError> {
-    let table = parse_price_table(&format!("{model}{rows}")).unwrap();
+fn model_json(model: &str, rows: &str) -> String {
+    format!(r#"{{{model}, "prices": [{rows}]}}"#)
+}
+
+fn price_models(usage: &UsageRecord, models: &str) -> Result<CalculatedPrice, CalcError> {
+    let table = parse_price_table(&format!(r#"{{"models": [{models}]}}"#)).unwrap();
     calculate(usage, &PriceMatcher::new(Arc::new(table)))
+}
+
+fn price(usage: &UsageRecord, model: &str, rows: &str) -> Result<CalculatedPrice, CalcError> {
+    price_models(usage, &model_json(model, rows))
 }
 
 #[test]
 fn selects_input_and_output_tiers_in_sorted_order() {
     let rows = r#"
-[[price]]
-model = "example"
-from = "2026-01-01"
-prompt_max = 128000
-input = "3"
-output = "3"
-
-[[price]]
-model = "example"
-from = "2026-01-01"
-prompt_max = 32000
-input = "2"
-output = "2"
-
-[[price]]
-model = "example"
-from = "2026-01-01"
-prompt_max = 32000
-output_max = 200
-input = "1"
-output = "1"
+{"from": "2026-01-01", "prompt_max": 128000, "input": "3", "output": "3"},
+{"from": "2026-01-01", "prompt_max": 32000, "input": "2", "output": "2"},
+{"from": "2026-01-01", "prompt_max": 32000, "output_max": 200, "input": "1", "output": "1"}
 "#;
     for (input, output, tier, nano) in [
         (10_000, 500, 1, 21_000_000),
@@ -90,22 +80,8 @@ output = "1"
 #[test]
 fn prices_every_component_at_the_selected_tier() {
     let rows = r#"
-[[price]]
-model = "example"
-from = "2026-01-01"
-prompt_max = 200000
-input = "3"
-cache_read = "0.30"
-cache_write_5m = "3.75"
-output = "15"
-
-[[price]]
-model = "example"
-from = "2026-01-01"
-input = "6"
-cache_read = "0.60"
-cache_write_5m = "7.50"
-output = "22.50"
+{"from": "2026-01-01", "prompt_max": 200000, "input": "3", "cache_read": "0.30", "cache_write_5m": "3.75", "output": "15"},
+{"from": "2026-01-01", "input": "6", "cache_read": "0.60", "cache_write_5m": "7.50", "output": "22.50"}
 "#;
     let mut request = usage(1_200, 2_000);
     request.tokens.cache_read = 230_000;
@@ -143,21 +119,9 @@ output = "22.50"
 #[test]
 fn selects_effective_date_in_utc_within_service_tier() {
     let rows = r#"
-[[price]]
-model = "example"
-from = "2026-02-01"
-input = "2"
-
-[[price]]
-model = "example"
-from = "2026-01-01"
-input = "1"
-
-[[price]]
-model = "example"
-from = "2026-01-01"
-service_tier = "priority"
-input = "3"
+{"from": "2026-02-01", "input": "2"},
+{"from": "2026-01-01", "input": "1"},
+{"from": "2026-01-01", "service_tier": "priority", "input": "3"}
 "#;
     let mut request = usage(1, 0);
     request.ts = "2025-12-31T23:59:59.999999999Z".parse().unwrap();
@@ -186,16 +150,8 @@ input = "3"
 #[test]
 fn newer_standard_price_does_not_replace_priority_price() {
     let rows = r#"
-[[price]]
-model = "example"
-from = "2025-01-01"
-service_tier = "priority"
-input = "3"
-
-[[price]]
-model = "example"
-from = "2026-06-01"
-input = "2"
+{"from": "2025-01-01", "service_tier": "priority", "input": "3"},
+{"from": "2026-06-01", "input": "2"}
 "#;
     let mut request = usage(1, 0);
     request.ts = "2026-07-01T00:00:00Z".parse().unwrap();
@@ -208,16 +164,8 @@ input = "2"
 #[test]
 fn distinguishes_future_prices_from_missing_service_tier() {
     let rows = r#"
-[[price]]
-model = "example"
-from = "2026-01-01"
-input = "1"
-
-[[price]]
-model = "example"
-from = "2026-06-01"
-service_tier = "priority"
-input = "3"
+{"from": "2026-01-01", "input": "1"},
+{"from": "2026-06-01", "service_tier": "priority", "input": "3"}
 "#;
     let mut request = usage(1, 0);
     request.service_tier = ServiceTier::Priority;
@@ -235,24 +183,17 @@ input = "3"
 #[test]
 fn matches_provider_before_falling_back_to_model_name() {
     let qualified = MODEL
-        .replace("id = \"example\"", "id = \"qualified\"")
+        .replace("\"id\": \"example\"", "\"id\": \"qualified\"")
         .replace("example-model", "example-vendor/example-*")
         .replace("USD", "CNY");
-    let rows = r#"
-[[price]]
-model = "example"
-from = "2026-01-01"
-input = "1"
-
-[[price]]
-model = "qualified"
-from = "2026-01-01"
-input = "2"
-"#;
-    let models = format!("{MODEL}{qualified}");
+    let models = format!(
+        "{},{}",
+        model_json(MODEL, r#"{"from": "2026-01-01", "input": "1"}"#),
+        model_json(&qualified, r#"{"from": "2026-01-01", "input": "2"}"#)
+    );
     let mut request = usage(1, 0);
     request.provider = Some("Example-Vendor".into());
-    let result = price(&request, &models, rows).unwrap();
+    let result = price_models(&request, &models).unwrap();
     assert_eq!(result.price_model, "qualified");
     assert_eq!(
         result.cost,
@@ -262,7 +203,7 @@ input = "2"
         }
     );
     request.provider = Some("other-vendor".into());
-    let result = price(&request, &models, rows).unwrap();
+    let result = price_models(&request, &models).unwrap();
     assert_eq!(result.price_model, "example");
     assert_eq!(
         result.cost,
@@ -273,20 +214,19 @@ input = "2"
     );
     request.model = "unknown-model".into();
     assert_eq!(
-        price(&request, &models, rows),
+        price_models(&request, &models),
         Err(CalcError::UnpricedModel)
     );
 }
 
-const SINGLE: &str = r#"
-[[price]]
-model = "example"
-from = "2026-01-01"
-"#;
+/// 自 2026-01-01 起生效、字段为 `fields` 的一条价格行。
+fn row(fields: &str) -> String {
+    format!(r#"{{"from": "2026-01-01", {fields}}}"#)
+}
 
 #[test]
 fn missing_price_is_allowed_only_for_zero_tokens() {
-    let rows = format!("{SINGLE}input = \"1\"\n");
+    let rows = row(r#""input": "1""#);
     let mut request = usage(2, 0);
     let result = price(&request, MODEL, &rows).unwrap();
     assert_eq!(result.cost.nano, 2_000);
@@ -310,8 +250,9 @@ fn missing_price_is_allowed_only_for_zero_tokens() {
 
 #[test]
 fn rounds_each_component_to_even_before_summing() {
-    let rows = format!(
-        "{SINGLE}input = \"0.000500\"\ncache_read = \"0.001500\"\ncache_write_5m = \"0.002500\"\ncache_write_1h = \"0.000499\"\noutput = \"0.000501\""
+    let rows = row(
+        r#""input": "0.000500", "cache_read": "0.001500", "cache_write_5m": "0.002500",
+"cache_write_1h": "0.000499", "output": "0.000501""#,
     );
     let mut request = usage(1, 1);
     request.tokens.cache_read = 1;
@@ -327,12 +268,12 @@ fn rounds_each_component_to_even_before_summing() {
 fn aggregate_requires_a_single_unbounded_tier() {
     let mut request = usage(100, 0);
     request.granularity = Granularity::Aggregate;
-    let linear = format!("{SINGLE}input = \"1\"\n");
+    let linear = row(r#""input": "1""#);
     let result = price(&request, MODEL, &linear).unwrap();
     assert_eq!((result.tier, result.cost.nano), (0, 100_000));
 
-    let bounded = format!("{linear}prompt_max = 1000\n");
-    let output_tiered = format!("{linear}{linear}output_max = 1000\n");
+    let bounded = row(r#""input": "1", "prompt_max": 1000"#);
+    let output_tiered = format!("{linear},{}", row(r#""input": "1", "output_max": 1000"#));
     for rows in [bounded, output_tiered] {
         assert_eq!(price(&request, MODEL, &rows), Err(CalcError::TierUnknown));
     }
@@ -340,7 +281,7 @@ fn aggregate_requires_a_single_unbounded_tier() {
 
 #[test]
 fn reports_component_and_total_overflow() {
-    let rows = format!("{SINGLE}input = \"1\"\noutput = \"1\"");
+    let rows = row(r#""input": "1", "output": "1""#);
     let max_tokens = (i64::MAX as u64) / 1_000;
     assert_eq!(
         price(&usage(max_tokens, 0), MODEL, &rows)
