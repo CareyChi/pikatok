@@ -533,6 +533,11 @@ fn resume_backfills_a_root_created_while_paused() {
     append(&late_root.join("a.jsonl"), &request("r1", 1));
     usage.control.resume().unwrap();
 
+    let deadline = Instant::now() + WAIT;
+    while !matches!(
+        writer.signals.recv_deadline(deadline).unwrap(),
+        ChangeSignal::Usage { .. }
+    ) {}
     usage.stop().unwrap();
     writer.join().unwrap();
     assert_eq!(number(&dir, "SELECT COUNT(*) FROM usage_events"), 1);

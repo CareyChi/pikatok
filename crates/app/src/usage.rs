@@ -307,7 +307,6 @@ pub struct UsageThread {
     /// 运行中增量读取失败的原因。
     pub errors: Receiver<IngestError>,
     pub control: UsageControl,
-    busy: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: JoinHandle<Result<(), UsageError>>,
 }
@@ -348,39 +347,21 @@ impl UsageControl {
 impl UsageThread {
     /// 停止监听并等待线程退出，返回线程的失败原因。
     pub fn stop(self) -> Result<(), UsageError> {
-        if self.busy.load(Ordering::Acquire) {
-            self.stop.store(true, Ordering::Release);
-        }
+        // 先置位再发命令：排在 `Stop` 之前的命令引发的读取同样取消。
+        self.stop.store(true, Ordering::Release);
         // 若线程已经退出，直接取回退出原因。
         let _ = self.control.send(Command::Stop);
         self.thread.join().map_err(|_| UsageError::Panicked)?
     }
 }
 
-struct BusyGuard<'a>(&'a AtomicBool);
-
-impl<'a> BusyGuard<'a> {
-    fn enter(busy: &'a AtomicBool) -> Self {
-        busy.store(true, Ordering::Release);
-        Self(busy)
-    }
-}
-
-impl Drop for BusyGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 pub fn spawn_usage(config: UsageConfig) -> Result<UsageThread, UsageError> {
     let progress = Arc::new(ScanProgress::default());
-    let busy = Arc::new(AtomicBool::new(true));
     let stop = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready) = unbounded();
     let (errors_tx, errors) = unbounded();
     let (control, commands) = unbounded();
     let thread_progress = Arc::clone(&progress);
-    let thread_busy = Arc::clone(&busy);
     let thread_stop = Arc::clone(&stop);
     let thread = thread::Builder::new()
         .name("pikatok-usage".into())
@@ -388,7 +369,6 @@ pub fn spawn_usage(config: UsageConfig) -> Result<UsageThread, UsageError> {
             run(
                 &config,
                 &thread_progress,
-                &thread_busy,
                 &thread_stop,
                 &ready_tx,
                 &errors_tx,
@@ -401,7 +381,6 @@ pub fn spawn_usage(config: UsageConfig) -> Result<UsageThread, UsageError> {
         ready,
         errors,
         control: UsageControl(control),
-        busy,
         stop,
         thread,
     })
@@ -430,7 +409,6 @@ fn start_watcher(
 fn run(
     config: &UsageConfig,
     progress: &Arc<ScanProgress>,
-    busy: &Arc<AtomicBool>,
     cancel: &Arc<AtomicBool>,
     ready: &Sender<StartupReport>,
     errors: &Sender<IngestError>,
@@ -494,10 +472,8 @@ fn run(
         Err(error) => return Err(error),
     }
     if cancel.load(Ordering::Acquire) {
-        busy.store(false, Ordering::Release);
         return Ok(());
     }
-    busy.store(false, Ordering::Release);
 
     let mut paused = false;
     let mut pending_rereads = Vec::new();
@@ -516,7 +492,6 @@ fn run(
                         watcher.resume();
                     }
                     paused = false;
-                    let _busy = BusyGuard::enter(busy);
                     if pending_rereads.is_empty() {
                         scan_now(&mut engine, &mut sink, errors);
                     } else {
@@ -535,12 +510,8 @@ fn run(
                         }
                     }
                 }
-                Ok(Command::ScanNow) => {
-                    let _busy = BusyGuard::enter(busy);
-                    scan_now(&mut engine, &mut sink, errors);
-                }
+                Ok(Command::ScanNow) => scan_now(&mut engine, &mut sink, errors),
                 Ok(Command::ReloadPlugins) => {
-                    let _busy = BusyGuard::enter(busy);
                     drop(watcher.take());
                     for _ in events.try_iter() {}
                     let (plugins, rows) = load_usage_plugins(config)?;
@@ -599,7 +570,6 @@ fn run(
             recv(events) -> message => {
                 let Ok(paths) = message else { break };
                 if !paused {
-                    let _busy = BusyGuard::enter(busy);
                     match engine.on_fs_events(&paths, &mut sink) {
                         Ok(()) => {}
                         Err(IngestError::Cancelled) => break,
@@ -927,5 +897,61 @@ mod tests {
         assert!(usage_batches >= 1);
         assert!(usage_batches < 50);
         assert!(!reread_done_sent);
+    }
+
+    /// 线程空闲时先排入扫描命令再调用 stop()，随后的扫描应被取消。
+    #[test]
+    fn stop_cancels_a_scan_queued_while_idle() {
+        let dir = TestDir::new();
+        let logs = dir.0.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let db = dir.0.join("pikatok.db");
+        drop(store::open(&db).unwrap());
+
+        let (tx, rx) = unbounded::<WriteRequest>();
+        let consumer = thread::spawn(move || {
+            rx.into_iter()
+                .filter(|request| matches!(request, WriteRequest::Usage { .. }))
+                .count()
+        });
+
+        let mut env = Environment::current().unwrap();
+        env.variables.clear();
+        env.variables.insert(
+            "PIKATOK_SYNTHETIC_LOG_DIR".into(),
+            logs.to_str().unwrap().into(),
+        );
+        let usage = spawn_usage(UsageConfig {
+            db_path: db,
+            builtin: vec![(
+                "paper-observatory".into(),
+                MANIFEST.replace("synthetic.jsonl", "*.jsonl"),
+            )],
+            user_plugin_dir: dir.0.join("plugins"),
+            env,
+            sender: tx,
+            passive: None,
+        })
+        .unwrap();
+        usage.ready.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // 暂停监听后写入日志，只有扫描命令会读到它们。
+        usage.control.pause().unwrap();
+        let mut content = String::new();
+        for i in 0..2000u64 {
+            content.push_str(&format!(
+                "{{\"kind\":\"sample\",\"request\":\"r{i}\",\"finished\":1767225600,\"engine\":\"paper-kite\",\"project\":\"/synthetic/project-01\",\"incoming\":1,\"outgoing_total\":2}}\n"
+            ));
+        }
+        for n in 0..50 {
+            fs::write(logs.join(format!("f{n:02}.jsonl")), &content).unwrap();
+        }
+        // 等线程处理完启动阶段与暂停命令，回到空闲。
+        thread::sleep(Duration::from_millis(200));
+
+        usage.control.scan_now().unwrap();
+        usage.stop().unwrap();
+        let usage_batches = consumer.join().unwrap();
+        assert!(usage_batches < 50, "扫描未被取消：{usage_batches} 批");
     }
 }
