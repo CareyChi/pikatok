@@ -90,5 +90,6 @@
 | D90 | 2026-12-08 | 表达式拼装的标签不写需要翻译的文字：MiniMax 窗口去掉 `label`（显示窗口 id），Ollama 包含额度余额用固定标签“包含额度” | 词条按原文整串匹配，拼出的整串无法翻译；不为此扩展规范 | [plugin-spec.md](plugin-spec.md) §13 |
 | D91 | 2026-12-08 | Gemini 4 优惠期（至 2026-11-30）只录官方写明的价：`gemini-4-argon` 价格行改从 2026-12-01 起，之前的请求显示未定价；`gemini-4-carbon` 增 2026-11-10 起的优惠段，只含输入与输出价 | 官方更新日志写明两个模型有优惠期，现价不适用于该期间；argon 优惠价与 carbon 优惠期缓存、priority 价未公布，价格未经核实不入表 | [pricing.md](pricing.md) §6、§8.4 |
 | D92 | 2026-12-08 | Linux X11 上面板按点击点所在显示器的边界定位，不扣除任务栏；查不到显示器时不定位 | 取工作区需要为此新增 X11 直接依赖；面板贴图标上下方弹出，显示器边界已能保证不出屏 | [ui.md](ui.md) §3.2、U02 |
+| D93 | 2026-12-08 | 日志内的被动额度按提交批次合并为一个写请求、一个事务，逐条按原顺序落库；不做批内取最新值 | 逐条写入让批量导入时写队列大量积压、拖慢退出；额度历史图、回满标记、每日消耗与可用天数估算用到中间值，只留最新值会丢历史 | [dev-core.md](dev-core.md) §4、[data-model.md](data-model.md) |
 | D70 | 2026-12-07 | P5 切换只改 `settings.toml` 类配置文件，不读写任何登录凭据文件；Codex 自定义接口写独立的 `model_providers.pikatok` 表，密钥用 `experimental_bearer_token`；上次写入的模型与额外键记在 `switch_log.written_keys` 以便下次清除 | 官方登录状态不受影响；用户自己的 provider 条目不改；删除范围可确定 | [dev-core.md](dev-core.md) §8.1、W02–W04 |
 | D12 | 2026-12-07 | `claude-code` 与 `codex` 的新增核实点（过滤合成记录、不使用 `iterations` 与 `token_usage_record`、服务层级取自 `thread_settings_applied`）写入 sources.md，由 G01、G02 按其实现 | 本机真实数据核实结果 | G01、G02 |

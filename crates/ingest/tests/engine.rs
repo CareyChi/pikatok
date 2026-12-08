@@ -150,6 +150,7 @@ enum Event {
     Batch(Vec<(UsageRecord, DuplicatePolicy)>, Box<FileState>),
     Reset(PathBuf),
     Done(String, String, String),
+    Quota(Vec<(Vec<QuotaWindow>, Timestamp)>),
 }
 
 #[derive(Default)]
@@ -169,6 +170,17 @@ impl Recorder {
     fn states(&self) -> Vec<FileState> {
         self.batches().iter().map(|(_, s)| (*s).clone()).collect()
     }
+
+    /// 每次 `passive_quota` 调用收到的条目。
+    fn quota_calls(&self) -> Vec<&[(Vec<QuotaWindow>, Timestamp)]> {
+        self.0
+            .iter()
+            .filter_map(|event| match event {
+                Event::Quota(reports) => Some(reports.as_slice()),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 impl UsageSink for Recorder {
@@ -185,7 +197,9 @@ impl UsageSink for Recorder {
             dedup_digest.to_owned(),
         ));
     }
-    fn passive_quota(&mut self, _: &str, _: Vec<QuotaWindow>, _: Timestamp) {}
+    fn passive_quota(&mut self, _: &str, reports: Vec<(Vec<QuotaWindow>, Timestamp)>) {
+        self.0.push(Event::Quota(reports));
+    }
 }
 
 /// 第 `row` 行，累计值为 `total`。
@@ -391,6 +405,7 @@ fn reread_clears_everything_first_then_reads_from_the_start() {
             }
             Event::Batch(records, _) => format!("batch {}", records.len()),
             Event::Done(..) => "done".into(),
+            Event::Quota(reports) => format!("quota {}", reports.len()),
         })
         .collect();
     // 仍存在的文件（含已不属于任何数据流的）清除，已消失的保留；全部清除后才读取。
@@ -683,9 +698,51 @@ impl UsageSink for CancellingSink {
             .reread_done(plugin_id, usage_digest, dedup_digest);
     }
 
-    fn passive_quota(&mut self, plugin_id: &str, windows: Vec<QuotaWindow>, at: Timestamp) {
-        self.inner.passive_quota(plugin_id, windows, at);
+    fn passive_quota(&mut self, plugin_id: &str, reports: Vec<(Vec<QuotaWindow>, Timestamp)>) {
+        self.inner.passive_quota(plugin_id, reports);
     }
+}
+
+const LIMIT_RULE: &str = r#"
+[[stream.rule]]
+when = [{ path = "/kind", eq = "limit" }]
+quota_time = { path = "/t", time = "unix_s" }
+quota = [{ id = "primary", used_percent = { path = "/used" } }]
+"#;
+
+#[test]
+fn passive_quota_is_handed_over_once_per_batch_in_read_order() {
+    let dir = TestDir::new();
+    let log = dir.path("a.jsonl");
+    let limit = |t: i64, used: u32| format!("{{\"kind\":\"limit\",\"t\":{t},\"used\":{used}}}\n");
+    // 时间乱序且含重复项：引擎原样交出。
+    append(
+        &log,
+        &(limit(1700000200, 20) + &line(0, 10) + &limit(1700000100, 10) + &limit(1700000100, 10)),
+    );
+    let mut sink = Recorder::default();
+    let mut engine_one = engine(&dir, &format!("{JSONL}{LIMIT_RULE}"), vec![]);
+    engine_one.scan_all(&mut sink).unwrap();
+    let calls = sink.quota_calls();
+    assert_eq!(calls.len(), 1);
+    let read: Vec<(i64, u32)> = calls[0]
+        .iter()
+        .map(|(windows, at)| (at.as_second(), windows[0].used_ppm))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (1700000200, 200_000),
+            (1700000100, 100_000),
+            (1700000100, 100_000)
+        ]
+    );
+
+    // 批内没有额度时不调用。
+    append(&log, &line(1, 25));
+    engine_one.scan_all(&mut sink).unwrap();
+    assert_eq!(sink.batches().len(), 2);
+    assert_eq!(sink.quota_calls().len(), 1);
 }
 
 #[test]

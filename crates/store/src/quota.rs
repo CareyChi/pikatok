@@ -231,8 +231,7 @@ impl QuotaSnapshot {
 pub(crate) fn passive_quota(
     connection: &mut Connection,
     plugin_id: &str,
-    windows: Vec<QuotaWindow>,
-    at: Timestamp,
+    reports: Vec<(Vec<QuotaWindow>, Timestamp)>,
 ) -> Result<Option<i64>, StoreError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let account_id = tx
@@ -247,8 +246,10 @@ pub(crate) fn passive_quota(
         return Ok(None);
     };
     let mut changed = false;
-    for window in windows {
-        changed |= QuotaSnapshot::window(window, at).insert(&tx, account_id)?;
+    for (windows, at) in reports {
+        for window in windows {
+            changed |= QuotaSnapshot::window(window, at).insert(&tx, account_id)?;
+        }
     }
     tx.commit()?;
     Ok(changed.then_some(account_id))

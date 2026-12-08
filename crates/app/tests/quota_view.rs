@@ -427,8 +427,10 @@ fn seed(writer: &Sender<WriteRequest>) {
     writer
         .send(WriteRequest::PassiveQuota {
             plugin_id: "example-passive".into(),
-            windows: vec![window("short", "5 小时", 44, 300, Some(ago(-3)))],
-            at: ago(1),
+            reports: vec![(
+                vec![window("short", "5 小时", 44, 300, Some(ago(-3)))],
+                ago(1),
+            )],
         })
         .unwrap();
 

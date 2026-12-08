@@ -229,8 +229,7 @@ pub enum WriteRequest {
     },
     PassiveQuota {
         plugin_id: String,
-        windows: Vec<QuotaWindow>,
-        at: jiff::Timestamp,
+        reports: Vec<(Vec<QuotaWindow>, jiff::Timestamp)>,
     },
     QuotaResult {
         account_id: i64,

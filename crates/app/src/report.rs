@@ -741,8 +741,8 @@ impl UsageSink for Collect<'_> {
         // 同上。
     }
 
-    fn passive_quota(&mut self, _plugin_id: &str, _windows: Vec<QuotaWindow>, _at: Timestamp) {
-        self.quota += 1;
+    fn passive_quota(&mut self, _plugin_id: &str, reports: Vec<(Vec<QuotaWindow>, Timestamp)>) {
+        self.quota += reports.len() as u64;
     }
 }
 
@@ -1080,8 +1080,12 @@ impl UsageSink for Recording {
             .reread_done(plugin_id, usage_digest, dedup_digest);
     }
 
-    fn passive_quota(&mut self, _plugin_id: &str, windows: Vec<QuotaWindow>, at: Timestamp) {
-        self.quota.push(QuotaGroup { at, windows });
+    fn passive_quota(&mut self, _plugin_id: &str, reports: Vec<(Vec<QuotaWindow>, Timestamp)>) {
+        self.quota.extend(
+            reports
+                .into_iter()
+                .map(|(windows, at)| QuotaGroup { at, windows }),
+        );
     }
 }
 
@@ -1721,7 +1725,7 @@ fn compare<T: PartialEq>(
 // 被动额度（expected-quota.jsonl）
 // ---------------------------------------------------------------------------
 
-/// 一组被动额度：`expected-quota.jsonl` 的一行，或引擎的一次 `passive_quota` 输出。
+/// 一组被动额度：`expected-quota.jsonl` 的一行，或引擎 `passive_quota` 输出中的一项。
 #[derive(Debug, PartialEq, Eq)]
 struct QuotaGroup {
     at: Timestamp,

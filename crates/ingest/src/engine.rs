@@ -32,7 +32,8 @@ pub trait UsageSink {
     fn batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState);
     fn reset_file(&mut self, plugin_id: &str, stream_id: &str, path: &Path);
     fn reread_done(&mut self, plugin_id: &str, usage_digest: &str, dedup_digest: &str);
-    fn passive_quota(&mut self, plugin_id: &str, windows: Vec<QuotaWindow>, at: Timestamp);
+    /// 一个提交批次内的被动额度按读取顺序一次交出，在同一事务落库；批内没有额度时不调用。
+    fn passive_quota(&mut self, plugin_id: &str, reports: Vec<(Vec<QuotaWindow>, Timestamp)>);
 }
 
 /// 全量扫描与插件重读的进度；每次开始时清零并写入总量。
@@ -774,8 +775,9 @@ impl<'a> Run<'a> {
             records = rest;
         }
         self.sink.batch(records, state.clone());
-        for (windows, at) in std::mem::take(&mut self.quota) {
-            self.sink.passive_quota(&state.plugin_id, windows, at);
+        if !self.quota.is_empty() {
+            let reports = std::mem::take(&mut self.quota);
+            self.sink.passive_quota(&state.plugin_id, reports);
         }
         self.states.insert(
             (

@@ -125,9 +125,9 @@ impl UsageSink for WriterSink {
         });
     }
 
-    fn passive_quota(&mut self, plugin_id: &str, windows: Vec<QuotaWindow>, at: Timestamp) {
+    fn passive_quota(&mut self, plugin_id: &str, reports: Vec<(Vec<QuotaWindow>, Timestamp)>) {
         if let Some(control) = &self.passive {
-            let _ = control.passive_quota(plugin_id, windows, at);
+            let _ = control.passive_quota(plugin_id, reports);
         }
     }
 }

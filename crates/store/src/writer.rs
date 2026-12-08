@@ -227,12 +227,8 @@ fn apply_request(
             let days = purge(connection, before, tz)?;
             Ok(ChangeSignal::Purged { days })
         }
-        WriteRequest::PassiveQuota {
-            plugin_id,
-            windows,
-            at,
-        } => {
-            return Ok(passive_quota(connection, &plugin_id, windows, at)?
+        WriteRequest::PassiveQuota { plugin_id, reports } => {
+            return Ok(passive_quota(connection, &plugin_id, reports)?
                 .map(|account_id| ChangeSignal::QuotaChanged { account_id }));
         }
         WriteRequest::QuotaResult { account_id, result } => {

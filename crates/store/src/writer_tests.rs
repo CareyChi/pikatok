@@ -862,6 +862,71 @@ fn quota_window(used_ppm: u32) -> model::QuotaWindow {
 }
 
 #[test]
+fn passive_quota_batch_applies_every_report_in_read_order() {
+    let dir = TestDir::new();
+    let writer = spawn_writer(open(dir.db()).unwrap(), fixed_price(1), TimeZone::UTC).unwrap();
+    assert_eq!(
+        writer.signals.recv_timeout(WAIT).unwrap(),
+        ChangeSignal::RollupRebuilt
+    );
+    let account_id = save_and_wait(
+        &writer,
+        Account {
+            auto: true,
+            ..account()
+        },
+    );
+    let report = |ms, ppm| {
+        (
+            vec![quota_window(ppm)],
+            Timestamp::from_millisecond(ms).unwrap(),
+        )
+    };
+    let send = |reports| {
+        writer
+            .sender
+            .send(WriteRequest::PassiveQuota {
+                plugin_id: account().plugin_id,
+                reports,
+            })
+            .unwrap();
+    };
+    send(vec![
+        report(100, 12),
+        report(200, 12), // 与已存最新一条相同
+        report(50, 13),  // 早于已存最新一条
+        report(300, 14),
+        report(300, 15), // 同一时间、不同值
+        report(300, 15),
+        report(400, 12),
+        report(250, 16), // 末项被跳过，整批仍发信号
+    ]);
+    // 全部被跳过的批不发信号。
+    send(vec![report(350, 17), report(500, 12)]);
+    let signals = writer.signals.clone();
+    writer.join().unwrap();
+    assert_eq!(
+        signals.try_recv(),
+        Ok(ChangeSignal::QuotaChanged { account_id })
+    );
+    assert_eq!(
+        signals.try_recv(),
+        Err(crossbeam_channel::TryRecvError::Disconnected)
+    );
+
+    let reader = open_read_only(dir.db()).unwrap();
+    let mut statement = reader
+        .prepare("SELECT ts, used_ppm FROM quota_snapshots WHERE account_id = ?1 ORDER BY id")
+        .unwrap();
+    let rows: Vec<(i64, u32)> = statement
+        .query_map([account_id], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows, [(100, 12), (300, 14), (300, 15), (400, 12)]);
+}
+
+#[test]
 fn quota_snapshots_merge_and_prune_after_commit() {
     use crate::{query_quota_snapshots, query_quota_state};
 
@@ -882,8 +947,7 @@ fn quota_snapshots_merge_and_prune_after_commit() {
     let at = |ms| Timestamp::from_millisecond(ms).unwrap();
     let passive = |ms, ppm| WriteRequest::PassiveQuota {
         plugin_id: account().plugin_id,
-        windows: vec![quota_window(ppm)],
-        at: at(ms),
+        reports: vec![(vec![quota_window(ppm)], at(ms))],
     };
     let send = |request| writer.sender.send(request).unwrap();
     send(passive(100, 12));
@@ -1161,8 +1225,7 @@ fn writes_for_a_deleted_account_are_discarded() {
     });
     send(WriteRequest::PassiveQuota {
         plugin_id: auto.plugin_id,
-        windows: vec![quota_window(30)],
-        at: Timestamp::UNIX_EPOCH,
+        reports: vec![(vec![quota_window(30)], Timestamp::UNIX_EPOCH)],
     });
     let set = |account_id| WriteRequest::AlertSet {
         account_id,

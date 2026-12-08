@@ -119,8 +119,7 @@ enum Message {
     },
     Passive {
         plugin_id: String,
-        windows: Vec<QuotaWindow>,
-        at: Timestamp,
+        reports: Vec<(Vec<QuotaWindow>, Timestamp)>,
     },
     Outcome(QuotaOutcome),
     Stop,
@@ -177,17 +176,15 @@ impl QuotaControl {
         })
     }
 
-    /// 提交一组被动额度；服务先确保插件的自动账户存在，再交给写线程。
+    /// 提交一批被动额度；服务先确保插件的自动账户存在，再交给写线程。
     pub fn passive_quota(
         &self,
         plugin_id: &str,
-        windows: Vec<QuotaWindow>,
-        at: Timestamp,
+        reports: Vec<(Vec<QuotaWindow>, Timestamp)>,
     ) -> Result<(), QuotaServiceError> {
         self.send(Message::Passive {
             plugin_id: plugin_id.to_owned(),
-            windows,
-            at,
+            reports,
         })
     }
 
@@ -347,11 +344,9 @@ impl Worker {
                     self.trial(&engine, &plugin_id, &form, done)?;
                     continue;
                 }
-                Message::Passive {
-                    plugin_id,
-                    windows,
-                    at,
-                } => self.passive(&engine, plugin_id, windows, at)?,
+                Message::Passive { plugin_id, reports } => {
+                    self.passive(&engine, plugin_id, reports)?;
+                }
                 Message::Outcome(outcome) => self.outcome(outcome)?,
                 Message::Stop => break,
             }
@@ -497,8 +492,7 @@ impl Worker {
         &mut self,
         engine: &Engine,
         plugin_id: String,
-        windows: Vec<QuotaWindow>,
-        at: Timestamp,
+        reports: Vec<(Vec<QuotaWindow>, Timestamp)>,
     ) -> Result<(), QuotaServiceError> {
         if let Some(manifest) = self
             .plugins
@@ -516,11 +510,7 @@ impl Worker {
                 self.configure(engine)?;
             }
         }
-        self.write(WriteRequest::PassiveQuota {
-            plugin_id,
-            windows,
-            at,
-        })
+        self.write(WriteRequest::PassiveQuota { plugin_id, reports })
     }
 
     fn outcome(&mut self, outcome: QuotaOutcome) -> Result<(), QuotaServiceError> {
@@ -1103,8 +1093,7 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
             .control
             .passive_quota(
                 "example-passive",
-                vec![window(100_000)],
-                Timestamp::now() - day * 181,
+                vec![(vec![window(100_000)], Timestamp::now() - day * 181)],
             )
             .unwrap();
         // 停止前提交的被动额度须落库。

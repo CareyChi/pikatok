@@ -189,7 +189,7 @@ pub enum WriteRequest {                // 写线程的输入，覆盖全部写�
               digests: Option<BTreeMap<String, String>> },                    // 最后一批携带，同一事务写入 pricing_state（R06）
     Purge { before: jiff::civil::Date },                                     // K09
     // 额度（P3）
-    PassiveQuota { plugin_id: String, windows: Vec<QuotaWindow>, at: jiff::Timestamp },  // 写入该插件的自动账户；不存在时 app 先发 AccountSave（label 为插件名）
+    PassiveQuota { plugin_id: String, reports: Vec<(Vec<QuotaWindow>, jiff::Timestamp)> },  // 写入该插件的自动账户；不存在时 app 先发 AccountSave（label 为插件名）
     QuotaResult { account_id: i64, result: Result<QuotaReport, (QuotaErrorKind, String)> },
     AccountSave(Account),                                                    // 新建或更新（Q01、U12）
     AccountDelete { id: i64 },
@@ -275,7 +275,8 @@ pub trait UsageSink {                  // app 实现，各方法转为 WriteRequ
     fn batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState);
     fn reset_file(&mut self, plugin_id: &str, stream_id: &str, path: &Path);   // → ResetFile
     fn reread_done(&mut self, plugin_id: &str, usage_digest: &str, dedup_digest: &str);  // → PluginState
-    fn passive_quota(&mut self, plugin_id: &str, windows: Vec<QuotaWindow>, at: jiff::Timestamp);
+    // 一个提交批次内的被动额度按读取顺序一次交出，在同一事务落库；批内没有额度时不调用
+    fn passive_quota(&mut self, plugin_id: &str, reports: Vec<(Vec<QuotaWindow>, jiff::Timestamp)>);
 }
 ```
 
