@@ -4,7 +4,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use jiff::{Timestamp, civil::date, tz::TimeZone};
+use jiff::{
+    SignedDuration, Timestamp,
+    civil::{Date, date},
+    tz::TimeZone,
+};
 use model::{
     Currency, DuplicatePolicy, FileState, Granularity, Money, Priced, Pricer, PricingStatus,
     ServiceTier, TokenCounts, UsageRecord, dedup_key,
@@ -13,11 +17,12 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::{
-    CurrencyTotals, DateRange, LedgerFilter, LedgerStatusFilter, StoreError, UsageFile,
-    local_date_range_bounds, open, open_read_only, query_daily_series, query_high_tier_stats,
-    query_ledger_page, query_overview, query_overview_report, query_panel_summary,
-    query_sessions_page, query_stream_stats, query_unpriced_models, query_unpriced_summary,
-    query_usage_plugin_ids, query_usage_totals, rebuild_rollup, write_usage,
+    CurrencyTotals, DateRange, LedgerFilter, LedgerStatusFilter, StoreError, UsageDimension,
+    UsageFile, UsageGroup, UsageGroupKey, UsageRange, local_date_range_bounds, open,
+    open_read_only, query_daily_series, query_first_usage_day, query_ledger_page, query_overview,
+    query_overview_range_report, query_panel_summary, query_sessions_page, query_stream_stats,
+    query_unpriced_models, query_unpriced_summary, query_usage_groups, query_usage_plugin_ids,
+    query_usage_totals, rebuild_rollup, write_usage,
 };
 
 struct TestDir(PathBuf);
@@ -394,13 +399,6 @@ fn empty_database_and_inverted_range_return_zeroed_results() {
         query_overview(&conn, range, None).unwrap().totals.requests,
         0
     );
-    assert_eq!(
-        query_high_tier_stats(&conn, range, None)
-            .unwrap()
-            .total
-            .requests,
-        0
-    );
     assert!(query_usage_plugin_ids(&conn).unwrap().is_empty());
     assert_eq!(
         query_ledger_page(&conn, &LedgerFilter::default(), None, 10)
@@ -427,7 +425,7 @@ fn empty_database_and_inverted_range_return_zeroed_results() {
 }
 
 #[test]
-fn daily_series_overview_and_high_tier_stats() {
+fn daily_series_and_overview_summary() {
     let tz = TimeZone::get("Asia/Shanghai").unwrap();
     let (_dir, conn) = setup_populated_db(&tz);
 
@@ -456,32 +454,12 @@ fn daily_series_overview_and_high_tier_stats() {
     let overview = query_overview(&conn, range, None).unwrap();
     assert_eq!(overview.totals, totals);
     assert_eq!(overview.unpriced_requests, 2); // r4 (Dec 5) + r8 (Dec 7)
-    // High tier in Dec 1..=Dec 7: r2 (t1, USD 5M), r3 (t2, CNY 7M), r6 (t2, CNY 7M)
-    assert_eq!(overview.high_tier.requests, 3);
-    assert_eq!(overview.high_tier.cost.usd_nano, 5_000_000);
-    assert_eq!(overview.high_tier.cost.cny_nano, 14_000_000);
 
     assert_eq!(overview.by_plugin.len(), 2);
     assert_eq!(overview.by_plugin[0].plugin_id, "plugin-alpha");
     assert_eq!(overview.by_plugin[0].totals.requests, 5);
     assert_eq!(overview.by_plugin[1].plugin_id, "plugin-beta");
     assert_eq!(overview.by_plugin[1].totals.requests, 2);
-
-    assert_eq!(overview.by_model.len(), 5);
-    // Projects: proj-a (r1, r2, r5 = 3), proj-b (r4, r6 = 2), None (r3, r8 = 2)
-    assert_eq!(overview.by_project.len(), 3);
-    assert_eq!(overview.by_project[0].path.as_deref(), Some("/work/proj-a"));
-    assert_eq!(overview.by_project[0].totals.requests, 3);
-    assert!(
-        overview
-            .by_project
-            .iter()
-            .any(|p| p.project_id.is_none() && p.path.is_none() && p.totals.requests == 2)
-    );
-
-    let ht = query_high_tier_stats(&conn, range, None).unwrap();
-    assert_eq!(ht.total, overview.totals);
-    assert_eq!(ht.high_tier, overview.high_tier);
 }
 
 #[test]
@@ -498,23 +476,26 @@ fn plugin_filter_limits_every_aggregate_to_that_plugin() {
     };
     let beta = Some("plugin-beta");
 
-    let all = query_overview_report(&conn, range, previous, None).unwrap();
+    let report = |previous: DateRange, plugin_id| {
+        query_overview_range_report(&conn, range.into(), Some(previous.into()), plugin_id).unwrap()
+    };
+
+    let all = report(previous, None);
     assert_eq!(all.summary.totals.requests, 5);
     assert_eq!(all.unpriced.total, 2);
     assert_eq!(all.previous.requests, 1);
 
     // 范围内 plugin-beta 只有今天的一条未计价请求 r8。
-    let only_beta = query_overview_report(&conn, range, previous, beta).unwrap();
+    let only_beta = report(previous, beta);
     assert_eq!(only_beta.summary.totals.requests, 1);
     assert_eq!(only_beta.summary.unpriced_requests, 1);
     assert_eq!(only_beta.summary.by_plugin.len(), 1);
-    assert_eq!(only_beta.summary.by_model[0].model, "model-tier-unknown");
     assert_eq!(only_beta.unpriced.total, 1);
     assert_eq!(only_beta.unpriced.by_plugin["plugin-beta"], 1);
     assert_eq!(only_beta.previous.requests, 0);
 
     // 上一范围内只有 plugin-alpha 的 r5。
-    let only_alpha = query_overview_report(&conn, range, previous, Some("plugin-alpha")).unwrap();
+    let only_alpha = report(previous, Some("plugin-alpha"));
     assert_eq!(only_alpha.summary.totals.requests, 4);
     assert_eq!(only_alpha.unpriced.total, 1);
     assert_eq!(only_alpha.previous.requests, 1);
@@ -526,32 +507,12 @@ fn plugin_filter_limits_every_aggregate_to_that_plugin() {
         start: date(2026, 12, 5),
         end: date(2026, 12, 5),
     };
-    assert_eq!(
-        query_overview_report(&conn, range, dec5, Some("plugin-alpha"))
-            .unwrap()
-            .previous_unpriced,
-        1
-    );
-    assert_eq!(
-        query_overview_report(&conn, range, dec5, beta)
-            .unwrap()
-            .previous_unpriced,
-        0
-    );
+    assert_eq!(report(dec5, Some("plugin-alpha")).previous_unpriced, 1);
+    assert_eq!(report(dec5, beta).previous_unpriced, 0);
 
     assert_eq!(
         query_usage_totals(&conn, range, beta).unwrap(),
         only_beta.summary.totals
-    );
-    let tiers = query_high_tier_stats(&conn, range, Some("plugin-alpha")).unwrap();
-    assert_eq!(tiers.total, only_alpha.summary.totals);
-    assert_eq!(tiers.high_tier.requests, 2); // r2、r3
-    assert_eq!(
-        query_high_tier_stats(&conn, range, beta)
-            .unwrap()
-            .high_tier
-            .requests,
-        0
     );
     assert_eq!(
         query_overview(&conn, range, Some("plugin-missing")).unwrap(),
@@ -605,6 +566,231 @@ fn daily_series_carries_metric_inputs_and_marks_unpriced_days() {
     assert_eq!(beta[1].totals.tokens.input, 800);
 }
 
+/// 分组的可比较摘要：键名、请求数、输入、USD、CNY、未计价数、最近请求时间。
+type GroupSummary = (String, u64, u64, i64, i64, u64, String);
+
+fn summarize(groups: &[UsageGroup]) -> Vec<GroupSummary> {
+    let mut summaries: Vec<_> = groups
+        .iter()
+        .map(|group| {
+            let name = match &group.key {
+                UsageGroupKey::Model(model) => model.clone(),
+                UsageGroupKey::Plugin(id) => id.clone(),
+                UsageGroupKey::Project { path, .. } => path.clone().unwrap_or_default(),
+            };
+            (
+                name,
+                group.totals.requests,
+                group.totals.tokens.input,
+                group.totals.cost.usd_nano,
+                group.totals.cost.cny_nano,
+                group.unpriced_requests,
+                group.last_ts.to_string(),
+            )
+        })
+        .collect();
+    summaries.sort();
+    summaries
+}
+
+fn group(
+    name: &str,
+    requests: u64,
+    input: u64,
+    usd: i64,
+    cny: i64,
+    unpriced: u64,
+    last: &str,
+) -> GroupSummary {
+    (
+        name.into(),
+        requests,
+        input,
+        usd,
+        cny,
+        unpriced,
+        last.into(),
+    )
+}
+
+#[test]
+fn usage_groups_by_dimension_and_status() {
+    let tz = TimeZone::get("Asia/Shanghai").unwrap();
+    let (_dir, db) = setup_populated_db(&tz);
+    let range = DateRange {
+        start: date(2026, 11, 29),
+        end: date(2026, 12, 7),
+    };
+    let groups = |dimension, plugin_id, status| {
+        summarize(&query_usage_groups(&db, dimension, range, &tz, plugin_id, status).unwrap())
+    };
+    const M: i64 = 1_000_000;
+
+    assert_eq!(
+        groups(UsageDimension::Model, None, LedgerStatusFilter::All),
+        [
+            group("model-cny-t2", 2, 900, 0, 14 * M, 0, "2026-12-06T16:30:00Z"),
+            group(
+                "model-tier-unknown",
+                1,
+                800,
+                0,
+                0,
+                1,
+                "2026-12-07T02:00:00Z"
+            ),
+            group("model-unknown", 1, 400, 0, 0, 1, "2026-12-05T10:00:00Z"),
+            group("model-usd-t0", 2, 600, 2 * M, 0, 0, "2026-12-07T01:15:00Z"),
+            group("model-usd-t1", 2, 900, 10 * M, 0, 0, "2026-12-07T01:15:00Z"),
+        ]
+    );
+    assert_eq!(
+        groups(UsageDimension::Plugin, None, LedgerStatusFilter::All),
+        [
+            group(
+                "plugin-alpha",
+                5,
+                1500,
+                7 * M,
+                7 * M,
+                1,
+                "2026-12-07T01:15:00Z"
+            ),
+            group(
+                "plugin-beta",
+                3,
+                2100,
+                5 * M,
+                7 * M,
+                1,
+                "2026-12-07T02:00:00Z"
+            ),
+        ]
+    );
+    assert_eq!(
+        groups(UsageDimension::Project, None, LedgerStatusFilter::All),
+        [
+            group("", 2, 1100, 0, 7 * M, 1, "2026-12-07T02:00:00Z"),
+            group("/work/proj-a", 3, 800, 7 * M, 0, 0, "2026-12-07T01:15:00Z"),
+            group(
+                "/work/proj-b",
+                3,
+                1700,
+                5 * M,
+                7 * M,
+                1,
+                "2026-12-05T10:00:00Z"
+            ),
+        ]
+    );
+    // 最近请求时间只取符合状态与插件条件的请求。
+    assert_eq!(
+        groups(UsageDimension::Model, None, LedgerStatusFilter::Unpriced),
+        [
+            group(
+                "model-tier-unknown",
+                1,
+                800,
+                0,
+                0,
+                1,
+                "2026-12-07T02:00:00Z"
+            ),
+            group("model-unknown", 1, 400, 0, 0, 1, "2026-12-05T10:00:00Z"),
+        ]
+    );
+    assert_eq!(
+        groups(
+            UsageDimension::Model,
+            Some("plugin-beta"),
+            LedgerStatusFilter::All
+        ),
+        [
+            group("model-cny-t2", 1, 600, 0, 7 * M, 0, "2026-12-01T03:00:00Z"),
+            group(
+                "model-tier-unknown",
+                1,
+                800,
+                0,
+                0,
+                1,
+                "2026-12-07T02:00:00Z"
+            ),
+            group("model-usd-t1", 1, 700, 5 * M, 0, 0, "2026-11-29T03:00:00Z"),
+        ]
+    );
+    let inverted = DateRange {
+        start: range.end,
+        end: range.start,
+    };
+    assert!(
+        query_usage_groups(
+            &db,
+            UsageDimension::Model,
+            inverted,
+            &tz,
+            None,
+            LedgerStatusFilter::All
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
+fn every_usage_group_has_matching_ledger_rows() {
+    let tz = TimeZone::get("Asia/Shanghai").unwrap();
+    let (_dir, db) = setup_populated_db(&tz);
+    // 范围起点排除 11 月 29 日的请求。
+    let range = DateRange {
+        start: date(2026, 12, 1),
+        end: date(2026, 12, 7),
+    };
+    let (start, end) = local_date_range_bounds(range, &tz).unwrap();
+    let mut unknown_project_seen = false;
+    for dimension in [
+        UsageDimension::Model,
+        UsageDimension::Plugin,
+        UsageDimension::Project,
+    ] {
+        for plugin_id in [None, Some("plugin-alpha")] {
+            for status in [LedgerStatusFilter::All, LedgerStatusFilter::Unpriced] {
+                let groups =
+                    query_usage_groups(&db, dimension, range, &tz, plugin_id, status).unwrap();
+                assert!(!groups.is_empty());
+                for group in groups {
+                    let mut filter = LedgerFilter {
+                        start: Some(start),
+                        end: Some(end),
+                        plugin_id: plugin_id.map(str::to_owned),
+                        status,
+                        ..LedgerFilter::default()
+                    };
+                    match &group.key {
+                        UsageGroupKey::Model(model) => {
+                            filter.models = Some(vec![model.clone()]);
+                        }
+                        UsageGroupKey::Plugin(id) => filter.plugin_id = Some(id.clone()),
+                        UsageGroupKey::Project { id, path } => {
+                            assert_eq!(id.is_none(), path.is_none());
+                            unknown_project_seen |= id.is_none();
+                            filter.project_id = Some(*id);
+                        }
+                    }
+                    let rows = query_ledger_page(&db, &filter, None, 100).unwrap().rows;
+                    assert_eq!(rows.len() as u64, group.totals.requests, "{filter:?}");
+                    assert_eq!(rows[0].ts, group.last_ts, "{filter:?}");
+                    assert_eq!(
+                        rows.iter().filter(|row| row.priced.cost.is_none()).count() as u64,
+                        group.unpriced_requests
+                    );
+                }
+            }
+        }
+    }
+    assert!(unknown_project_seen);
+}
+
 #[test]
 fn usage_plugin_ids_cover_all_time() {
     let tz = TimeZone::get("Asia/Shanghai").unwrap();
@@ -640,20 +826,6 @@ fn ledger_keyset_pagination_and_filters() {
     for pair in all_ts_id.windows(2) {
         assert!(pair[0] > pair[1], "order violated: {pair:?}");
     }
-
-    // Filter by HighTier
-    let ht_page = query_ledger_page(
-        &conn,
-        &LedgerFilter {
-            status: LedgerStatusFilter::HighTier,
-            ..Default::default()
-        },
-        None,
-        20,
-    )
-    .unwrap();
-    assert_eq!(ht_page.rows.len(), 4); // r2, r3, r6, r7
-    assert!(ht_page.rows.iter().all(|r| r.priced.tier.unwrap() >= 1));
 
     // Filter by Unpriced
     let unpriced_page = query_ledger_page(
@@ -786,7 +958,7 @@ fn ledger_and_sessions_filter_by_several_models() {
 
     // 与其他条件同时生效。
     let mut combined = filtered(&names);
-    combined.status = LedgerStatusFilter::HighTier;
+    combined.plugin_id = Some("plugin-beta".into());
     let rows = query_ledger_page(&conn, &combined, None, 20).unwrap().rows;
     assert!(!rows.is_empty());
     assert!(rows.iter().all(|row| row.model == "model-cny-t2"));
@@ -1036,6 +1208,247 @@ fn invalid_stored_values_return_error() {
     ));
 }
 
+/// 按给定时间写入请求，输入 token 依次为 1、2、4……，合计值即可指认计入了哪几条。
+fn db_with_requests(tz: &TimeZone, stamps: &[&str]) -> (TestDir, Connection) {
+    let dir = TestDir::new();
+    let mut db = open(dir.db()).unwrap();
+    rebuild_rollup(&mut db, None, tz).unwrap();
+    let records: Vec<_> = stamps
+        .iter()
+        .enumerate()
+        .map(|(index, ts)| {
+            let record = record(
+                &format!("b{index}"),
+                "plugin-alpha",
+                "main",
+                ts,
+                "model-usd-t0",
+                None,
+                None,
+                1 << index,
+            );
+            (record, DuplicatePolicy::Ignore)
+        })
+        .collect();
+    let file = file_state(
+        "plugin-alpha",
+        "main",
+        "range.jsonl",
+        0,
+        None,
+        false,
+        "2026-12-07T00:00:00Z",
+    );
+    write_usage(
+        &mut db,
+        &records,
+        UsageFile::State(&file),
+        &test_pricer(),
+        tz,
+    )
+    .unwrap();
+    (dir, db)
+}
+
+/// 范围内各查询入口读到的输入 token 合计须一致，返回该值与按日序列。
+fn range_inputs(db: &Connection, range: UsageRange, tz: &TimeZone) -> (u64, Vec<(Date, u64)>) {
+    let totals = query_usage_totals(db, range, None).unwrap();
+    let input = totals.tokens.input;
+    assert_eq!(query_overview(db, range, None).unwrap().totals, totals);
+    let report = query_overview_range_report(db, range, None, None).unwrap();
+    assert_eq!(report.summary.totals, totals);
+    assert_eq!(report.previous.requests, 0);
+    let (start, end) = range.bounds(tz).unwrap();
+    let filter = LedgerFilter {
+        start: Some(start),
+        end: Some(end),
+        ..LedgerFilter::default()
+    };
+    let rows = query_ledger_page(db, &filter, None, 100).unwrap().rows;
+    assert_eq!(rows.iter().map(|row| row.tokens.input).sum::<u64>(), input);
+    let groups = query_usage_groups(
+        db,
+        UsageDimension::Model,
+        range,
+        tz,
+        None,
+        LedgerStatusFilter::All,
+    )
+    .unwrap();
+    assert_eq!(
+        groups
+            .iter()
+            .map(|group| group.totals.tokens.input)
+            .sum::<u64>(),
+        input
+    );
+    assert_eq!(
+        groups.first().map(|group| group.last_ts),
+        rows.first().map(|row| row.ts)
+    );
+    let series = query_daily_series(db, range, None)
+        .unwrap()
+        .iter()
+        .map(|point| (point.day, point.totals.tokens.input))
+        .collect();
+    (input, series)
+}
+
+fn between(start: &str, end: &str, tz: &TimeZone) -> UsageRange {
+    UsageRange::between(start.parse().unwrap(), end.parse().unwrap(), tz).unwrap()
+}
+
+#[test]
+fn partial_range_counts_requests_by_minute_boundaries() {
+    let tz = TimeZone::get("Asia/Shanghai").unwrap();
+    // 本地 12-07 10:29:59.999、10:30、10:59:59.999、11:00。
+    let (_dir, db) = db_with_requests(
+        &tz,
+        &[
+            "2026-12-07T02:29:59.999Z",
+            "2026-12-07T02:30:00Z",
+            "2026-12-07T02:59:59.999Z",
+            "2026-12-07T03:00:00Z",
+        ],
+    );
+    let range = between("2026-12-07T02:30:00Z", "2026-12-07T03:00:00Z", &tz);
+    assert_eq!(
+        range_inputs(&db, range, &tz),
+        (2 + 4, vec![(date(2026, 12, 7), 2 + 4)])
+    );
+    let empty = between("2026-12-07T02:30:00Z", "2026-12-07T02:30:00Z", &tz);
+    assert_eq!(range_inputs(&db, empty, &tz), (0, Vec::new()));
+}
+
+#[test]
+fn partial_head_and_tail_days_combine_with_whole_days() {
+    let tz = TimeZone::get("Asia/Shanghai").unwrap();
+    // 本地：12-01 17:59、18:00，12-02 00:00，12-03 23:59，12-04 00:00、08:59、09:00。
+    let (_dir, db) = db_with_requests(
+        &tz,
+        &[
+            "2026-12-01T09:59:00Z",
+            "2026-12-01T10:00:00Z",
+            "2026-12-01T16:00:00Z",
+            "2026-12-03T15:59:00Z",
+            "2026-12-03T16:00:00Z",
+            "2026-12-04T00:59:00Z",
+            "2026-12-04T01:00:00Z",
+        ],
+    );
+    let range = between("2026-12-01T10:00:00Z", "2026-12-04T01:00:00Z", &tz);
+    assert_eq!(
+        range_inputs(&db, range, &tz),
+        (
+            2 + 4 + 8 + 16 + 32,
+            vec![
+                (date(2026, 12, 1), 2),
+                (date(2026, 12, 2), 4),
+                (date(2026, 12, 3), 8),
+                (date(2026, 12, 4), 16 + 32),
+            ]
+        )
+    );
+    // 起点恰为零点时首日整日计入。
+    let from_midnight = between("2026-12-01T16:00:00Z", "2026-12-04T01:00:00Z", &tz);
+    assert_eq!(range_inputs(&db, from_midnight, &tz).0, 4 + 8 + 16 + 32);
+
+    // 首尾部分时段同样按插件筛选，未计价与项目为空的明细行与汇总口径一致。
+    assert_eq!(
+        query_usage_totals(&db, range, Some("plugin-beta"))
+            .unwrap()
+            .requests,
+        0
+    );
+    let report =
+        query_overview_range_report(&db, range, Some(from_midnight), Some("plugin-alpha")).unwrap();
+    assert_eq!(report.summary.totals.requests, 5);
+    assert_eq!(report.summary.totals.cost.usd_nano, 5_000_000);
+    assert_eq!(report.previous.requests, 4);
+}
+
+#[test]
+fn partial_ranges_read_unpriced_and_projects_like_the_rollup() {
+    let tz = TimeZone::get("Asia/Shanghai").unwrap();
+    let (_dir, db) = setup_populated_db(&tz);
+    let whole = DateRange {
+        start: date(2026, 11, 29),
+        end: date(2026, 12, 7),
+    };
+    let (start, end) = local_date_range_bounds(whole, &tz).unwrap();
+    // 首尾各缩进一分钟：没有请求落在缩掉的时段，但首尾两天改从明细读取。
+    let partial = UsageRange::between(
+        start.checked_add(SignedDuration::from_mins(1)).unwrap(),
+        end.checked_sub(SignedDuration::from_mins(1)).unwrap(),
+        &tz,
+    )
+    .unwrap();
+    for plugin_id in [None, Some("plugin-beta")] {
+        let expected =
+            query_overview_range_report(&db, whole.into(), Some(whole.into()), plugin_id).unwrap();
+        assert_eq!(
+            query_overview_range_report(&db, partial, Some(partial), plugin_id).unwrap(),
+            expected
+        );
+        assert_eq!(
+            query_daily_series(&db, partial, plugin_id).unwrap(),
+            query_daily_series(&db, whole, plugin_id).unwrap()
+        );
+    }
+}
+
+#[test]
+fn day_boundaries_follow_daylight_saving_changes() {
+    let tz = TimeZone::get("America/Los_Angeles").unwrap();
+    // 2026-03-08 只有 23 小时：本地 03-07 23:59，03-08 00:00、23:59，03-09 00:00。
+    let (_dir, db) = db_with_requests(
+        &tz,
+        &[
+            "2026-03-08T07:59:00Z",
+            "2026-03-08T08:00:00Z",
+            "2026-03-09T06:59:00Z",
+            "2026-03-09T07:00:00Z",
+        ],
+    );
+    let whole_day = between("2026-03-08T08:00:00Z", "2026-03-09T07:00:00Z", &tz);
+    assert_eq!(
+        whole_day,
+        UsageRange::from(DateRange {
+            start: date(2026, 3, 8),
+            end: date(2026, 3, 8),
+        })
+    );
+    assert_eq!(
+        range_inputs(&db, whole_day, &tz),
+        (2 + 4, vec![(date(2026, 3, 8), 2 + 4)])
+    );
+
+    // 2026-11-01 有 25 小时，本地 01:30 出现两次。
+    let (_dir, db) = db_with_requests(
+        &tz,
+        &[
+            "2026-11-01T08:30:00Z",
+            "2026-11-01T09:30:00Z",
+            "2026-11-02T07:59:00Z",
+            "2026-11-02T08:00:00Z",
+        ],
+    );
+    let from_second_pass = between("2026-11-01T09:00:00Z", "2026-11-02T08:00:00Z", &tz);
+    assert_eq!(
+        range_inputs(&db, from_second_pass, &tz),
+        (2 + 4, vec![(date(2026, 11, 1), 2 + 4)])
+    );
+}
+
+#[test]
+fn first_usage_day_is_the_earliest_local_day() {
+    let tz = TimeZone::get("Asia/Shanghai").unwrap();
+    let (_dir, db) = db_with_requests(&tz, &[]);
+    assert_eq!(query_first_usage_day(&db).unwrap(), None);
+    let (_dir, db) = db_with_requests(&tz, &["2026-12-07T00:00:00Z", "2025-12-31T16:00:00Z"]);
+    assert_eq!(query_first_usage_day(&db).unwrap(), Some(date(2026, 1, 1)));
+}
+
 #[test]
 fn query_plans_use_indexes_without_scanning_usage_events() {
     let tz = TimeZone::get("Asia/Shanghai").unwrap();
@@ -1083,6 +1496,20 @@ fn query_plans_use_indexes_without_scanning_usage_events() {
             .iter()
             .any(|line| line.starts_with("SEARCH daily_rollup") && line.contains("day>")),
         "{filtered:?}"
+    );
+
+    // 非整日首尾与整日部分拼接时，两部分各走自己的索引范围。
+    let partial = explain(
+        "WITH usage_rows(day, requests) AS (SELECT day, requests FROM daily_rollup WHERE day >= '2026-12-02' AND day <= '2026-12-06' AND (NULL IS NULL OR plugin_id = NULL) UNION ALL SELECT '2026-12-07', 1 FROM usage_events WHERE ts >= 1000 AND ts < 2000 AND ('plugin-alpha' IS NULL OR plugin_id = 'plugin-alpha')) SELECT day, SUM(requests) FROM usage_rows GROUP BY day",
+    );
+    assert!(
+        partial
+            .iter()
+            .any(|line| line.starts_with("SEARCH daily_rollup") && line.contains("day>"))
+            && partial
+                .iter()
+                .any(|line| line.contains("usage_events_ts") && line.contains("ts>")),
+        "{partial:?}"
     );
 
     // 插件列表逐个跳读索引，不扫描用量表。

@@ -5,6 +5,8 @@ pub use eval::{
     DeltaState, EvalError, FieldType, FileInfo, Position, Scope, Value, eval_condition, eval_expr,
     eval_field,
 };
+mod icon;
+pub use icon::{IconError, PluginIconRgba, decode_icon};
 mod registry;
 pub use registry::{
     BuiltinPlugin, LoadedPlugin, PluginDigests, PluginLoadError, PluginSource, PluginStateRow,
@@ -47,6 +49,8 @@ pub struct Manifest {
     #[serde(default)]
     pub credential: Vec<Credential>,
     #[serde(default)]
+    pub user_env: Vec<UserEnvVar>,
+    #[serde(default)]
     pub stream: Vec<Stream>,
     pub quota: Option<Quota>,
     pub language: Option<Language>,
@@ -59,6 +63,8 @@ pub struct PluginInfo {
     pub id: String,
     pub name: String,
     pub badge: Option<String>,
+    /// PNG 文件的 base64，约束见 plugin-spec.md §3.1。
+    pub icon: Option<String>,
     pub version: String,
     pub kind: PluginKind,
     pub homepage: Option<String>,
@@ -157,6 +163,16 @@ pub enum OperatingSystem {
 pub enum CredentialFormat {
     Json,
     Text,
+}
+
+/// `[[user_env]]`：用户级环境变量，只有内置插件可以声明，见 plugin-spec.md §3.5。
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UserEnvVar {
+    #[schemars(regex(pattern = r"^[A-Z][A-Z0-9_]*$"))]
+    pub name: String,
+    #[schemars(length(min = 1))]
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]

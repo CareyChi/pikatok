@@ -140,10 +140,10 @@ fn windows_get_tone_tick_percent_and_reset_text() {
     assert_eq!(
         rows,
         [
-            ("1h", "0%", Tone::Low, "0:30 后"),
-            ("5h", "38%", Tone::Ahead, "2:14 后"),
-            ("7d", "71%", Tone::Charge, "周四"),
-            ("30d", "90%", Tone::Charge, "12月27日"),
+            ("1小时", "0%", Tone::Low, "0:30 后"),
+            ("5小时", "38%", Tone::Ahead, "2:14 后"),
+            ("周", "71%", Tone::Charge, "周四"),
+            ("30天", "90%", Tone::Charge, "12月27日"),
         ]
     );
     let fills = group.windows[1].fills();
@@ -176,7 +176,7 @@ fn elapsed_window_is_stale_and_leaves_sorting_and_tray() {
     assert_eq!(tray.level, Some((40_000, Tone::Low)));
     assert_eq!(
         tray.tooltip,
-        "紧张账户 5h 4% · 宽裕账户 5h 90% · 今日 $12.48"
+        "紧张账户 5小时 4% · 宽裕账户 5小时 90% · 今日 $12.48"
     );
 }
 
@@ -242,34 +242,21 @@ fn tray_tooltip_fits_the_system_limit_with_long_names() {
 }
 
 #[test]
-fn detail_source_follows_snapshot_and_fetch_time() {
-    let mut passive = window("7d", 100_000, 10_080, 600);
-    passive.at = after(-1);
-    let mut accounts = [data(
+fn only_names_generated_from_the_duration_are_rewritten() {
+    let accounts = [data(
         1,
         "示例账户",
-        vec![window("5h", 100_000, 300, 60), passive],
+        vec![
+            window("90m", 0, 90, 60),
+            window("2d", 0, 2_880, 60),
+            window("Sonnet", 0, 10_080, 60),
+        ],
     )];
 
     let group = quota_groups(&accounts, &now(), QuotaOrder::Remaining).remove(0);
-    assert!(
-        group.windows[0]
-            .detail
-            .ends_with("获取 12月7日 11:55\n来源 查询")
-    );
-    assert!(
-        group.windows[1]
-            .detail
-            .ends_with("获取 12月7日 11:59\n来源 本机日志")
-    );
 
-    accounts[0].state = None;
-    let group = quota_groups(&accounts, &now(), QuotaOrder::Remaining).remove(0);
-    assert!(
-        group.windows[0]
-            .detail
-            .ends_with("获取 12月7日 11:50\n来源 本机日志")
-    );
+    let labels: Vec<_> = group.windows.iter().map(|row| row.label.as_str()).collect();
+    assert_eq!(labels, ["90m", "2天", "Sonnet"]);
 }
 
 #[test]
@@ -277,8 +264,6 @@ fn failed_account_keeps_values_and_shows_a_fixed_phrase() {
     let mut accounts = [data(1, "示例账户", vec![window("5h", 100_000, 300, 60)])];
     let state = accounts[0].state.as_mut().unwrap();
     state.error_kind = Some(QuotaErrorKind::CredentialExpired);
-    state.error_message = Some("x".repeat(500));
-    state.error_at = Some(after(-1));
     accounts[0].account.inputs =
         BTreeMap::from([("url".into(), "HTTP://relay.example.com".into())]);
 
@@ -287,9 +272,6 @@ fn failed_account_keeps_values_and_shows_a_fixed_phrase() {
     assert_eq!(group.error, "凭据已过期");
     assert!(group.unencrypted);
     assert_eq!(group.windows.len(), 1);
-    let lines: Vec<_> = group.error_detail.lines().collect();
-    assert_eq!(lines[0].chars().count(), 201);
-    assert_eq!(&lines[1..], ["失败 12月7日 11:59", "获取 12月7日 11:55"]);
     assert_eq!(
         quota_error_phrase(QuotaErrorKind::CredentialMissing),
         "凭据缺失"
@@ -437,7 +419,7 @@ fn add_account_is_offered_only_once_the_account_list_is_known_to_be_empty() {
     panel.on_add_account_requested(move || count.set(count.get() + 1));
     let without = panel.get_panel_height();
 
-    show_quota(&panel, true, false, false, Some(&[]));
+    show_quota(&panel, true, false, Some(&[]));
     assert!(panel.get_panel_height() > without);
     press(&window, Key::Tab);
     press(&window, Key::Return);
@@ -465,7 +447,6 @@ fn many_accounts_stop_growing_the_panel_at_its_maximum_height() {
     show_quota(
         &panel,
         true,
-        false,
         false,
         Some(&quota_groups(&accounts, &now(), QuotaOrder::Remaining)),
     );
@@ -506,10 +487,6 @@ fn charge_pixels(panel: &PanelWindow, window: &MinimalSoftwareWindow) -> usize {
 #[test]
 fn failed_account_keeps_values_but_is_drawn_grey_in_both_themes() {
     let (panel, software) = offscreen_panel();
-    // 面板内容在可见时才绘制；减少动画让淡入立即完成。
-    panel.global::<Theme>().set_reduce_motion(true);
-    panel.set_panel_visible(true);
-    slint::platform::update_timers_and_animations();
     let account = |failed: bool| {
         let mut item = data(1, "示例账户", vec![window("5h", 380_000, 300, 134)]);
         if failed {
@@ -524,12 +501,11 @@ fn failed_account_keeps_values_but_is_drawn_grey_in_both_themes() {
         panel.global::<Theme>().set_mode(mode);
 
         // 没有账户组时的同色像素是面板其他元素的基线，从各组计数中扣除。
-        show_quota(&panel, false, false, false, Some(&[]));
+        show_quota(&panel, false, false, Some(&[]));
         let baseline = charge_pixels(&panel, &software);
         show_quota(
             &panel,
             true,
-            false,
             false,
             Some(&quota_groups(
                 &account(false),
@@ -541,7 +517,6 @@ fn failed_account_keeps_values_but_is_drawn_grey_in_both_themes() {
         show_quota(
             &panel,
             true,
-            false,
             false,
             Some(&quota_groups(&account(true), &now(), QuotaOrder::Remaining)),
         );

@@ -323,6 +323,7 @@ component PluginSummary inherits Rectangle {
             alignment: center;
             LetterMark {
                 text: root.info.badge;
+                plugin-id: root.info.id;
                 color: root.info.color_index == 0 ? Theme.cat_1
                     : root.info.color_index == 1 ? Theme.cat_2
                     : root.info.color_index == 2 ? Theme.cat_3

@@ -14,15 +14,14 @@ use std::{
 };
 
 use app::bridge::Bridge;
-use app::bridge::main_window::RangeRulerState;
 use app::bridge::main_window::ui::{
     MainView, MainWindow, PricingData, PricingUpdateFailure, PricingUpdateState, Theme, ThemeMode,
 };
 use app::bridge::main_window::views::{MainViews, SharedSettings, ViewEnv};
+use app::bridge::main_window::{RangeRulerState, range_model::RangeSelection};
 use app::settings::Settings;
 use app::usage::{UsageConfig, spawn_usage};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use jiff::civil::date;
 use model::QuotaErrorKind;
 use pricing::UPDATE_FILE;
 use quota::{HttpClient, HttpRequest, HttpResponse, QuotaError};
@@ -334,7 +333,7 @@ fn price_update_states_apply_and_recheck() {
     })
     .unwrap();
     let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
-    let mut ruler = RangeRulerState::new(date(2026, 12, 8), &settings.get().money);
+    let mut ruler = RangeRulerState::new(RangeSelection::Last7Days, &settings.get().money);
     let views = MainViews::attach(
         &window,
         &bridge,
@@ -375,7 +374,7 @@ fn price_update_states_apply_and_recheck() {
     screen.shot("price-update-idle");
 
     // 按钮位于左栏底部，鼠标点击发起检查
-    screen.click(330.0, 640.0 - 26.0);
+    screen.click(130.0, 640.0 - 26.0);
     assert_eq!(data.get_update_state(), PricingUpdateState::Checking);
     screen.shot("price-update-checking");
     screen.pump_until("暂无发布", || {

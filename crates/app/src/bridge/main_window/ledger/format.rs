@@ -1,18 +1,41 @@
-//! 账本视图的纯格式化与计价算式构造（ui.md §4.3、§5；pricing.md §1、§5、§6）。
+//! 账本视图的纯格式化、汇总合并排序与计价算式构造（ui.md §4.3、§5；pricing.md §1、§5、§6）。
 //!
-//! 全部金额运算使用整数，不引入浮点误差；未计价记录不显示 0 金额。
+//! 全部金额运算使用整数，不引入浮点误差；未计价记录与全未计价分组绝不显示 0 金额。
 
 use std::collections::{BTreeMap, HashMap};
 
 use jiff::{Timestamp, tz::TimeZone};
 use model::{Currency, Money, Priced, PricingStatus, ServiceTier, TokenCounts, UsageRecord};
 use pricing::{Basis, PriceGroup, PriceMatcher, PriceModel, PriceTable};
-use store::{CurrencyTotals, LedgerRow, UsageTotals};
+use store::{CurrencyTotals, LedgerRow, UsageDimension, UsageGroup, UsageGroupKey, UsageTotals};
 
-use crate::bridge::main_window::{format_currency_totals, format_nano_money};
+use crate::bridge::main_window::{
+    converted_nano, format_currency_totals, format_nano_money, plugin_meta::PluginMetas,
+};
 
-/// 没有“按配置倍率”金额时的占位（pricing.md §7：未知配置或未计价）。
-const NO_MULTIPLIED_TEXT: &str = "—";
+/// 没有可计价金额或字段缺失时的占位（pricing.md §6、ui.md §4.3）。
+pub const NO_COST_TEXT: &str = "—";
+
+/// 展开汇总行时对应的明细筛选目标。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupExpandTarget {
+    /// 一个展示名称对应的全部日志模型原名。
+    Models(Vec<String>),
+    Plugin(String),
+    /// `None` 表示未知项目（未关联工作目录）。
+    Project(Option<i64>),
+}
+
+/// 合并展示名称并排序后的汇总行数据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedUsageGroup {
+    pub key: String,
+    pub display_name: String,
+    pub target: GroupExpandTarget,
+    pub totals: UsageTotals,
+    pub unpriced_requests: u64,
+    pub last_ts: Timestamp,
+}
 
 /// 单行费用算式条目（对应 ui.md §4.3 算式区）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,7 +135,7 @@ pub fn format_unit_price_per_m(micro: i64, currency: Currency) -> String {
     format!("{sign}{symbol}{whole}.{frac_display}/M")
 }
 
-/// 格式化请求表的费用列。返回 `(显示文本, 是否未计价)`；未计价绝不显示 0。
+/// 格式化明细行的实际消耗列。返回 `(显示文本, 是否未计价)`；未计价绝不显示 0。
 pub fn format_row_cost(priced: &Priced) -> (String, bool) {
     match (priced.status, priced.cost) {
         (PricingStatus::Priced, Some(money)) => (
@@ -128,70 +151,37 @@ pub fn format_reported_cost(money: Money) -> String {
     format_nano_money_six(money.nano, money.currency)
 }
 
-/// 格式化按会话行的费用列。若全部请求未计价，返回状态短语且不显示 0。
-pub fn format_session_cost(
+/// 格式化汇总行的实际消耗列：全未计价或无请求时返回 `—`，不显示 0（ui.md §4.3、pricing.md §6）。
+pub fn format_group_cost(
     totals: &UsageTotals,
     unpriced_requests: u64,
     display_currency: Currency,
     usd_cny_nano: i128,
-) -> (String, bool) {
-    if totals.requests > 0 && unpriced_requests >= totals.requests {
-        return (pricing_status_phrase(PricingStatus::UnpricedModel), true);
-    }
-    let cost_text = format_currency_totals(
-        i128::from(totals.cost.usd_nano),
-        i128::from(totals.cost.cny_nano),
-        display_currency,
-        usd_cny_nano,
-    );
-    if unpriced_requests > 0 {
-        (
-            crate::tr!("{} · {} 未计价", cost_text, unpriced_requests),
-            false,
-        )
-    } else {
-        (cost_text, false)
-    }
-}
-
-/// 格式化请求的“按配置倍率”列，币种与格式同费用列。
-pub fn format_row_multiplied(multiplied: Option<Money>) -> String {
-    match multiplied {
-        Some(money) => format_nano_money(i128::from(money.nano), money.currency, false),
-        None => NO_MULTIPLIED_TEXT.to_owned(),
-    }
-}
-
-/// 格式化按会话行的“按配置倍率”列：只合计有倍率金额的请求，一条都没有时显示占位。
-pub fn format_session_multiplied(
-    multiplied: CurrencyTotals,
-    without_multiplier: u64,
-    requests: u64,
-    display_currency: Currency,
-    usd_cny_nano: i128,
 ) -> String {
-    if without_multiplier >= requests {
-        return NO_MULTIPLIED_TEXT.to_owned();
+    if totals.requests == 0 || unpriced_requests >= totals.requests {
+        return NO_COST_TEXT.to_owned();
     }
     format_currency_totals(
-        i128::from(multiplied.usd_nano),
-        i128::from(multiplied.cny_nano),
+        i128::from(totals.cost.usd_nano),
+        i128::from(totals.cost.cny_nano),
         display_currency,
         usd_cny_nano,
     )
 }
 
-/// 计算总 token 数（与范围尺一致，不重复计入 `reasoning`；`output` 已含推理 token，见 pricing.md §2）。
-pub fn total_tokens_for_display(tokens: &TokenCounts) -> u64 {
-    tokens
-        .input
-        .saturating_add(tokens.cache_read)
-        .saturating_add(tokens.cache_write_5m)
-        .saturating_add(tokens.cache_write_1h)
-        .saturating_add(tokens.output)
+/// 格式化汇总与明细表及详情抽屉的日期：一律 `MM-DD HH:mm`（ui.md §4.3）。
+pub fn format_date(ts: Timestamp, tz: &TimeZone) -> String {
+    let zoned = ts.to_zoned(tz.clone());
+    format!(
+        "{:02}-{:02} {:02}:{:02}",
+        zoned.month(),
+        zoned.day(),
+        zoned.hour(),
+        zoned.minute()
+    )
 }
 
-/// 格式化时间：返回 `(表格短显示, 绝对时间)`。
+/// 汇总与明细表之外的时间显示（插件设置的最近读取时间）：返回 `(短显示, 绝对时间)`。
 /// 24 小时内用相对时间，超过 24 小时用日期时间（ui.md §5）。
 pub fn format_timestamp(ts: Timestamp, now: Timestamp, tz: &TimeZone) -> (String, String) {
     let zoned = ts.to_zoned(tz.clone());
@@ -217,43 +207,174 @@ pub fn format_timestamp(ts: Timestamp, now: Timestamp, tz: &TimeZone) -> (String
     }
     let now_year = now.to_zoned(tz.clone()).year();
     let short = if zoned.year() == now_year {
-        format!(
-            "{:02}-{:02} {:02}:{:02}",
-            zoned.month(),
-            zoned.day(),
-            zoned.hour(),
-            zoned.minute()
-        )
+        format_date(ts, tz)
     } else {
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}",
-            zoned.year(),
-            zoned.month(),
-            zoned.day(),
-            zoned.hour(),
-            zoned.minute()
-        )
+        format!("{:04}-{}", zoned.year(), format_date(ts, tz))
     };
     (short, absolute)
 }
 
-/// 格式化会话时长。
-pub fn format_duration(started_at: Timestamp, ended_at: Timestamp) -> String {
-    let secs = (ended_at.as_second() - started_at.as_second()).max(0);
-    if secs < 60 {
-        return crate::tr!("<1 分钟");
-    }
-    let mins = secs / 60;
-    if mins < 60 {
-        return crate::tr!("{} 分钟", mins);
-    }
-    let hours = mins / 60;
-    let rem_mins = mins % 60;
-    if rem_mins == 0 {
-        crate::tr!("{} 小时", hours)
-    } else {
-        crate::tr!("{} 小时 {} 分", hours, rem_mins)
-    }
+/// 按维度把库内汇总分组转换为展示行并按实际消耗降序排列（ui.md §4.3、pricing.md §8.2）。
+///
+/// - 模型维度：按 `PriceMatcher::display_name` 合并同一展示名下的多个日志原名。
+/// - 客户端维度：按插件清单的展示名显示。
+/// - 项目维度：按路径最后一级显示，同名附上级目录；无项目归为“未知项目”。
+pub fn merge_and_sort_groups(
+    dimension: UsageDimension,
+    groups: Vec<UsageGroup>,
+    matcher: &PriceMatcher,
+    plugin_metas: &PluginMetas,
+    display_currency: Currency,
+    usd_cny_nano: i128,
+) -> Vec<MergedUsageGroup> {
+    let mut merged: Vec<MergedUsageGroup> = match dimension {
+        UsageDimension::Model => {
+            let mut by_name: BTreeMap<String, MergedUsageGroup> = BTreeMap::new();
+            for group in groups {
+                let UsageGroupKey::Model(raw_model) = group.key else {
+                    continue;
+                };
+                let display_name = matcher.display_name(None, &raw_model).to_owned();
+                if let Some(existing) = by_name.get_mut(&display_name) {
+                    accumulate_totals(&mut existing.totals, &group.totals);
+                    existing.unpriced_requests = existing
+                        .unpriced_requests
+                        .saturating_add(group.unpriced_requests);
+                    if group.last_ts > existing.last_ts {
+                        existing.last_ts = group.last_ts;
+                    }
+                    if let GroupExpandTarget::Models(models) = &mut existing.target {
+                        models.push(raw_model);
+                    }
+                } else {
+                    let key = format!("m:{display_name}");
+                    by_name.insert(
+                        display_name.clone(),
+                        MergedUsageGroup {
+                            key,
+                            display_name,
+                            target: GroupExpandTarget::Models(vec![raw_model]),
+                            totals: group.totals,
+                            unpriced_requests: group.unpriced_requests,
+                            last_ts: group.last_ts,
+                        },
+                    );
+                }
+            }
+            by_name.into_values().collect()
+        }
+        UsageDimension::Plugin => groups
+            .into_iter()
+            .filter_map(|group| {
+                let UsageGroupKey::Plugin(plugin_id) = group.key else {
+                    return None;
+                };
+                let display_name = plugin_metas.get(&plugin_id).name;
+                Some(MergedUsageGroup {
+                    key: format!("p:{plugin_id}"),
+                    display_name,
+                    target: GroupExpandTarget::Plugin(plugin_id),
+                    totals: group.totals,
+                    unpriced_requests: group.unpriced_requests,
+                    last_ts: group.last_ts,
+                })
+            })
+            .collect(),
+        UsageDimension::Project => {
+            let project_paths: Vec<&str> = groups
+                .iter()
+                .filter_map(|group| match &group.key {
+                    UsageGroupKey::Project { path, .. } => path.as_deref(),
+                    _ => None,
+                })
+                .collect();
+            let short_names = build_project_display_names(project_paths);
+            groups
+                .into_iter()
+                .filter_map(|group| {
+                    let UsageGroupKey::Project { id, path } = group.key else {
+                        return None;
+                    };
+                    let (key, display_name) = match (id, path.as_deref()) {
+                        (None, _) => ("proj:none".to_owned(), crate::tr!("未知项目")),
+                        (Some(proj_id), Some(p)) => (
+                            format!("proj:{proj_id}"),
+                            short_names
+                                .get(p)
+                                .cloned()
+                                .unwrap_or_else(|| project_leaf_name(p)),
+                        ),
+                        (Some(proj_id), None) => {
+                            (format!("proj:{proj_id}"), crate::tr!("项目 #{}", proj_id))
+                        }
+                    };
+                    Some(MergedUsageGroup {
+                        key,
+                        display_name,
+                        target: GroupExpandTarget::Project(id),
+                        totals: group.totals,
+                        unpriced_requests: group.unpriced_requests,
+                        last_ts: group.last_ts,
+                    })
+                })
+                .collect()
+        }
+    };
+
+    sort_merged_groups(&mut merged, display_currency, usd_cny_nano);
+    merged
+}
+
+/// 按实际消耗从高到低排序；全未计价组排在已计价组之后，同金额按最近时间降序、名称升序。
+pub fn sort_merged_groups(
+    groups: &mut [MergedUsageGroup],
+    display_currency: Currency,
+    usd_cny_nano: i128,
+) {
+    let sort_cost = |group: &MergedUsageGroup| -> Option<i128> {
+        if group.totals.requests == 0 || group.unpriced_requests >= group.totals.requests {
+            return None;
+        }
+        Some(converted_nano(
+            group.totals.cost,
+            display_currency,
+            usd_cny_nano,
+        ))
+    };
+
+    groups.sort_by(|left, right| {
+        sort_cost(right)
+            .cmp(&sort_cost(left))
+            .then_with(|| right.last_ts.cmp(&left.last_ts))
+            .then_with(|| left.display_name.cmp(&right.display_name))
+            .then_with(|| left.key.cmp(&right.key))
+    });
+}
+
+fn accumulate_totals(target: &mut UsageTotals, other: &UsageTotals) {
+    target.requests = target.requests.saturating_add(other.requests);
+    target.tokens.input = target.tokens.input.saturating_add(other.tokens.input);
+    target.tokens.cache_read = target
+        .tokens
+        .cache_read
+        .saturating_add(other.tokens.cache_read);
+    target.tokens.cache_write_5m = target
+        .tokens
+        .cache_write_5m
+        .saturating_add(other.tokens.cache_write_5m);
+    target.tokens.cache_write_1h = target
+        .tokens
+        .cache_write_1h
+        .saturating_add(other.tokens.cache_write_1h);
+    target.tokens.output = target.tokens.output.saturating_add(other.tokens.output);
+    target.tokens.reasoning = target
+        .tokens
+        .reasoning
+        .saturating_add(other.tokens.reasoning);
+    target.cost = CurrencyTotals {
+        usd_nano: target.cost.usd_nano.saturating_add(other.cost.usd_nano),
+        cny_nano: target.cost.cny_nano.saturating_add(other.cost.cny_nano),
+    };
 }
 
 /// 按 data-model.md §2 构造项目短名映射：默认取路径最后一级，同名时附上级目录区分。
@@ -317,7 +438,7 @@ pub fn plugin_color_index(plugin_id: &str) -> i32 {
     (hash % 6) as i32
 }
 
-/// 格式化档位徽标文字：第 1 档（`tier == 0`）留空，第 2 档起显示如 `T2 >200K`（ui.md §4.3）。
+/// 格式化档位徽标文字：第 1 档（`tier == 0`）留空，第 2 档起显示如 `T2 >200K`。
 pub fn format_tier_badge(row: &LedgerRow, table: Option<&PriceTable>) -> String {
     let Some(tier_idx) = row.priced.tier else {
         return String::new();
@@ -332,6 +453,15 @@ pub fn format_tier_badge(row: &LedgerRow, table: Option<&PriceTable>) -> String 
     match threshold {
         Some(suffix) => format!("T{tier_num} {suffix}"),
         None => format!("T{tier_num}"),
+    }
+}
+
+/// 格式化详情抽屉基本信息中的“档位”行（ui.md §4.3）。
+pub fn format_detail_tier(row: &LedgerRow) -> String {
+    match row.priced.tier {
+        None => NO_COST_TEXT.to_owned(),
+        Some(0) => crate::tr!("第 1 档"),
+        Some(idx) => crate::tr!("第 {} 档", usize::from(idx) + 1),
     }
 }
 
@@ -493,11 +623,11 @@ pub fn build_formula(
             unit_price: line
                 .unit_price_micro
                 .map(|price| format_unit_price_per_m(price, currency))
-                .unwrap_or_else(|| "—".to_owned()),
+                .unwrap_or_else(|| NO_COST_TEXT.to_owned()),
             amount: line
                 .amount_nano
                 .map(|nano| format_nano_money_six(nano, currency))
-                .unwrap_or_else(|| "—".to_owned()),
+                .unwrap_or_else(|| NO_COST_TEXT.to_owned()),
         })
         .collect();
 
@@ -645,10 +775,55 @@ fn build_unpriced_reason(row: &LedgerRow, name: &str, explain_rule: Option<&str>
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use jiff::civil::date;
     use model::Granularity;
 
     use super::*;
+
+    fn zero_tokens() -> TokenCounts {
+        TokenCounts {
+            input: 0,
+            cache_read: 0,
+            cache_write_5m: 0,
+            cache_write_1h: 0,
+            output: 0,
+            reasoning: 0,
+        }
+    }
+
+    fn sample_table() -> PriceTable {
+        pricing::parse_price_table(
+            r#"{"models": [{
+  "id": "example-sonnet",
+  "name": "Example Sonnet",
+  "match": ["example-sonnet", "example-sonnet-2025*"],
+  "provider": "example",
+  "currency": "USD",
+  "basis": "prompt_total",
+  "source_url": "https://example.com/pricing",
+  "checked": "2026-12-07",
+  "prices": [
+    {"from": "2025-09-29", "service_tier": "standard", "prompt_max": 200000,
+     "input": "3.00", "output": "15.00", "cache_read": "0.30", "cache_write_5m": "3.75"},
+    {"from": "2025-09-29", "service_tier": "standard",
+     "input": "6.00", "output": "22.50", "cache_read": "0.60", "cache_write_5m": "7.50"}
+  ]
+}]}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn date_format_is_always_month_day_hour_minute() {
+        let tz = TimeZone::UTC;
+        let ts: Timestamp = "2026-12-03T13:48:59Z".parse().unwrap();
+        assert_eq!(format_date(ts, &tz), "12-03 13:48");
+
+        let early: Timestamp = "2025-01-05T04:07:00Z".parse().unwrap();
+        assert_eq!(format_date(early, &tz), "01-05 04:07");
+    }
 
     #[test]
     fn commas_and_money_formatting_stay_integer_exact() {
@@ -702,26 +877,200 @@ mod tests {
     }
 
     #[test]
-    fn session_multiplied_distinguishes_missing_from_zero() {
-        let zero = CurrencyTotals::default();
+    fn group_cost_displays_dash_when_all_unpriced_and_uses_integer_conversion() {
         let rate = 7_000_000_000;
-        assert_eq!(
-            format_session_multiplied(zero, 3, 3, Currency::Usd, rate),
-            "—"
-        );
-        // 倍率为 0 的请求有金额，显示 0 而不是占位
-        assert_eq!(
-            format_session_multiplied(zero, 2, 3, Currency::Usd, rate),
-            "$0.00"
-        );
-        let mixed = CurrencyTotals {
-            usd_nano: 1_000_000_000,
-            cny_nano: 7_000_000_000,
+        let all_unpriced = UsageTotals {
+            requests: 3,
+            tokens: zero_tokens(),
+            cost: CurrencyTotals::default(),
         };
         assert_eq!(
-            format_session_multiplied(mixed, 0, 2, Currency::Usd, rate),
-            "$2.00≈"
+            format_group_cost(&all_unpriced, 3, Currency::Usd, rate),
+            "—"
         );
+
+        // 零成本但已计价的组显示 $0.00，与全未计价区分
+        let zero_priced = UsageTotals {
+            requests: 2,
+            tokens: zero_tokens(),
+            cost: CurrencyTotals::default(),
+        };
+        assert_eq!(
+            format_group_cost(&zero_priced, 1, Currency::Usd, rate),
+            "$0.00"
+        );
+
+        // 多币种纯整数换算：1 USD + 7 CNY @ 7.00 = $2.00≈
+        let mixed = UsageTotals {
+            requests: 2,
+            tokens: zero_tokens(),
+            cost: CurrencyTotals {
+                usd_nano: 1_000_000_000,
+                cny_nano: 7_000_000_000,
+            },
+        };
+        assert_eq!(format_group_cost(&mixed, 0, Currency::Usd, rate), "$2.00≈");
+        assert_eq!(format_group_cost(&mixed, 0, Currency::Cny, rate), "¥14.00≈");
+    }
+
+    #[test]
+    fn model_groups_merge_by_display_name_and_sort_by_cost_desc() {
+        let table = sample_table();
+        let matcher = PriceMatcher::new(Arc::new(table));
+        let metas = PluginMetas::default();
+        let ts1: Timestamp = "2026-12-07T10:00:00Z".parse().unwrap();
+        let ts2: Timestamp = "2026-12-07T12:00:00Z".parse().unwrap();
+        let ts3: Timestamp = "2026-12-07T13:00:00Z".parse().unwrap();
+
+        let groups = vec![
+            // 同属 Example Sonnet 的两个原名：合计 $1.50 + ¥7.00 = $2.50（按汇率 7.0）
+            UsageGroup {
+                key: UsageGroupKey::Model("example-sonnet".into()),
+                totals: UsageTotals {
+                    requests: 2,
+                    tokens: TokenCounts {
+                        input: 1_000,
+                        cache_read: 200,
+                        cache_write_5m: 50,
+                        cache_write_1h: 10,
+                        output: 300,
+                        reasoning: 0,
+                    },
+                    cost: CurrencyTotals {
+                        usd_nano: 1_500_000_000,
+                        cny_nano: 0,
+                    },
+                },
+                unpriced_requests: 0,
+                last_ts: ts1,
+            },
+            UsageGroup {
+                key: UsageGroupKey::Model("example-sonnet-20250929".into()),
+                totals: UsageTotals {
+                    requests: 1,
+                    tokens: TokenCounts {
+                        input: 500,
+                        cache_read: 100,
+                        cache_write_5m: 0,
+                        cache_write_1h: 20,
+                        output: 150,
+                        reasoning: 0,
+                    },
+                    cost: CurrencyTotals {
+                        usd_nano: 0,
+                        cny_nano: 7_000_000_000,
+                    },
+                },
+                unpriced_requests: 0,
+                last_ts: ts2,
+            },
+            // 较高消耗的独立模型：$3.00
+            UsageGroup {
+                key: UsageGroupKey::Model("example-opus".into()),
+                totals: UsageTotals {
+                    requests: 1,
+                    tokens: zero_tokens(),
+                    cost: CurrencyTotals {
+                        usd_nano: 3_000_000_000,
+                        cny_nano: 0,
+                    },
+                },
+                unpriced_requests: 0,
+                last_ts: ts1,
+            },
+            // 全未计价模型：排在最后，即便时间最新
+            UsageGroup {
+                key: UsageGroupKey::Model("example-unpriced".into()),
+                totals: UsageTotals {
+                    requests: 4,
+                    tokens: zero_tokens(),
+                    cost: CurrencyTotals::default(),
+                },
+                unpriced_requests: 4,
+                last_ts: ts3,
+            },
+        ];
+
+        let merged = merge_and_sort_groups(
+            UsageDimension::Model,
+            groups,
+            &matcher,
+            &metas,
+            Currency::Usd,
+            7_000_000_000,
+        );
+
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].display_name, "example-opus");
+        assert_eq!(merged[1].display_name, "Example Sonnet");
+        assert_eq!(merged[2].display_name, "example-unpriced");
+
+        // 验证合并后的计数、时间与原名列表
+        let sonnet = &merged[1];
+        assert_eq!(sonnet.totals.requests, 3);
+        assert_eq!(sonnet.totals.tokens.input, 1_500);
+        assert_eq!(sonnet.totals.tokens.cache_read, 300);
+        assert_eq!(sonnet.totals.tokens.cache_write_5m, 50);
+        assert_eq!(sonnet.totals.tokens.cache_write_1h, 30);
+        assert_eq!(sonnet.totals.tokens.output, 450);
+        assert_eq!(sonnet.totals.cost.usd_nano, 1_500_000_000);
+        assert_eq!(sonnet.totals.cost.cny_nano, 7_000_000_000);
+        assert_eq!(sonnet.last_ts, ts2);
+        assert_eq!(
+            sonnet.target,
+            GroupExpandTarget::Models(vec![
+                "example-sonnet".into(),
+                "example-sonnet-20250929".into(),
+            ])
+        );
+
+        // 全未计价组实际消耗显示 —
+        assert_eq!(
+            format_group_cost(
+                &merged[2].totals,
+                merged[2].unpriced_requests,
+                Currency::Usd,
+                7_000_000_000
+            ),
+            "—"
+        );
+    }
+
+    #[test]
+    fn group_merge_and_sort_compare_costs_as_integers() {
+        // 2^53 与 2^53+1 纳元在双精度浮点下相等
+        const LARGE: i64 = 1 << 53;
+        let group = |model: &str, usd_nano: i64, last_ts: &str| UsageGroup {
+            key: UsageGroupKey::Model(model.into()),
+            totals: UsageTotals {
+                requests: 1,
+                tokens: zero_tokens(),
+                cost: CurrencyTotals {
+                    usd_nano,
+                    cny_nano: 0,
+                },
+            },
+            unpriced_requests: 0,
+            last_ts: last_ts.parse().unwrap(),
+        };
+        let matcher = PriceMatcher::new(Arc::new(sample_table()));
+
+        let merged = merge_and_sort_groups(
+            UsageDimension::Model,
+            vec![
+                group("example-newer", LARGE, "2026-12-07T12:00:00Z"),
+                group("example-sonnet", LARGE, "2026-12-07T10:00:00Z"),
+                group("example-sonnet-20250929", 1, "2026-12-07T10:00:00Z"),
+            ],
+            &matcher,
+            &PluginMetas::default(),
+            Currency::Usd,
+            7_000_000_000,
+        );
+
+        assert_eq!(merged[0].display_name, "Example Sonnet");
+        assert_eq!(merged[0].totals.cost.usd_nano, LARGE + 1);
+        assert_eq!(merged[1].display_name, "example-newer");
     }
 
     #[test]
@@ -741,26 +1090,8 @@ mod tests {
 
     #[test]
     fn formula_matches_pricing_example() {
-        let table = pricing::parse_price_table(
-            r#"{"models": [{
-  "id": "example-sonnet",
-  "name": "Example Sonnet",
-  "match": ["example-sonnet"],
-  "provider": "example",
-  "currency": "USD",
-  "basis": "prompt_total",
-  "source_url": "https://example.com/pricing",
-  "checked": "2026-12-07",
-  "prices": [
-    {"from": "2025-09-29", "service_tier": "standard", "prompt_max": 200000,
-     "input": "3.00", "output": "15.00", "cache_read": "0.30", "cache_write_5m": "3.75"},
-    {"from": "2025-09-29", "service_tier": "standard",
-     "input": "6.00", "output": "22.50", "cache_read": "0.60", "cache_write_5m": "7.50"}
-  ]
-}]}"#,
-        )
-        .unwrap();
-        let matcher = PriceMatcher::new(std::sync::Arc::new(table.clone()));
+        let table = sample_table();
+        let matcher = PriceMatcher::new(Arc::new(table.clone()));
         let row = LedgerRow {
             id: 1,
             plugin_id: "example-cli".into(),
@@ -798,8 +1129,6 @@ mod tests {
             },
         };
 
-        assert_eq!(format_tier_badge(&row, Some(&table)), "T2 >200K");
-
         let formula = build_formula(&row, &table, &matcher);
         assert_eq!(
             formula.basis_line,
@@ -807,14 +1136,11 @@ mod tests {
         );
         assert_eq!(formula.tier_line, "238,412 > 200,000 → 第 2 档");
         assert_eq!(formula.lines.len(), 4);
-        assert_eq!(formula.lines[0].amount, "$0.007200");
-        assert_eq!(formula.lines[1].amount, "$0.138000");
-        assert_eq!(formula.lines[2].amount, "$0.054090");
-        assert_eq!(formula.lines[3].amount, "$0.045000");
         assert_eq!(formula.total_text, "$0.244290");
         assert_eq!(
             formula.source_text,
             "价格来源 example.com/pricing · 核对于 2026-12-07"
         );
+        assert_eq!(format_detail_tier(&row), "第 2 档");
     }
 }

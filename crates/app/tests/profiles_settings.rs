@@ -19,19 +19,19 @@ use std::{
 };
 
 use app::bridge::Bridge;
-use app::bridge::main_window::RangeRulerState;
 use app::bridge::main_window::ui::{
     MainWindow, ProfileFailure, ProfileFieldError, ProfileSwitchPhase, ProfilesData,
     ProfilesListError, ProfilesLoadState, StorageData, Theme, ThemeMode,
 };
 use app::bridge::main_window::views::{MainViews, SharedSettings, ViewEnv};
+use app::bridge::main_window::{RangeRulerState, range_model::RangeSelection};
 use app::profiles::split_profile_signals;
 use app::secrets::{Secret, SecretError, SecretStore};
 use app::settings::Settings;
 use app::tray::TrayProfile;
 use app::usage::{UsageConfig, spawn_usage};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use jiff::{civil::date, tz::TimeZone};
+use jiff::tz::TimeZone;
 use model::Profile;
 use plugin::Environment;
 use slint::platform::software_renderer::{
@@ -423,7 +423,7 @@ fn profiles_section_and_switch_dialog() {
     })
     .unwrap();
     let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
-    let mut ruler = RangeRulerState::new(date(2026, 12, 7), &settings.get().money);
+    let mut ruler = RangeRulerState::new(RangeSelection::Last7Days, &settings.get().money);
     let views = MainViews::attach(
         &window,
         &bridge,

@@ -45,6 +45,8 @@ export enum AccountsListError {
 export struct AccountRow {
     id: int,
     badge: string,
+    // 插件标识：清单里有图标时字母标改画图标
+    plugin_id: string,
     color_index: int,
     name: string,
     plugin: string,
@@ -60,6 +62,8 @@ export struct AccountRow {
 
 export struct AccountPluginChoice {
     badge: string,
+    // 插件标识：清单里有图标时字母标改画图标
+    plugin_id: string,
     color_index: int,
     name: string,
 }
@@ -144,6 +148,8 @@ component DimText inherits FieldText {
 component Mark {
     in property <string> badge;
     in property <int> color_index;
+    // 插件标识：清单里有图标时字母标改画图标
+    in property <string> plugin_id;
 
     width: i-mark.width;
     horizontal-stretch: 0;
@@ -151,6 +157,7 @@ component Mark {
     i-mark := LetterMark {
         y: (root.height - self.height) / 2;
         text: root.badge;
+        plugin-id: root.plugin_id;
         color: root.color_index == 0 ? Theme.cat_1
             : root.color_index == 1 ? Theme.cat_2
             : root.color_index == 2 ? Theme.cat_3
@@ -169,6 +176,7 @@ component RowName inherits HorizontalLayout {
     Mark {
         badge: root.info.badge;
         color_index: root.info.color_index;
+        plugin_id: root.info.plugin_id;
     }
 
     // 文字与字母标记、按钮同在行高内居中
@@ -432,6 +440,7 @@ component PluginChoice {
         Mark {
             badge: root.info.badge;
             color_index: root.info.color_index;
+            plugin_id: root.info.plugin_id;
         }
 
         FieldText {

@@ -7,11 +7,19 @@ use std::ops::Range;
 
 use crate::platform::PhysicalRect;
 
-/// 托盘左键点击与右键菜单产出的动作。
+/// 托盘左键点击、悬停与右键菜单产出的动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
-    /// 左键点击托盘图标；附带物理像素矩形（若平台提供）。
-    TogglePanel(Option<PhysicalRect>),
+    /// 左键点击托盘图标：显示或隐藏主窗口，同时收起电量面板。
+    ToggleMainWindow,
+    /// Windows 指针进入或在托盘图标上移动：弹出电量面板（附带物理像素矩形）。
+    HoverEnter(PhysicalRect),
+    /// Windows 指针离开托盘图标。
+    HoverLeave,
+    /// Windows 右键菜单打开时收起电量面板。
+    DismissPanel,
+    /// Linux 右键菜单：打开电量面板。
+    OpenPanel,
     /// 右键菜单：打开主窗口。
     OpenMainWindow,
     /// 右键菜单：立即刷新。
@@ -60,7 +68,7 @@ pub enum TrayError {
 pub enum TrayIconArt {
     /// 没有额度窗口数据时的静态标志（几何边框与内条，不含任何平台或服务商标志）。
     Mark { frame: [u8; 3], accent: [u8; 3] },
-    /// 电池外形，内部按剩余比例填充。
+    /// 带小圆角的矩形，内部按剩余比例从左填充。
     Battery {
         remaining_ppm: u32,
         frame: [u8; 3],
@@ -102,18 +110,11 @@ pub fn build_icon_rgba(art: TrayIconArt, size: u32) -> Vec<u8> {
             fill,
         } => {
             let line = (size / 12).max(1);
-            let nub = (size / 8).max(2);
-            let width = size - nub;
             let top = size * 3 / 16;
             let bottom = size - top;
-            paint(0..width, top..top + line, frame);
-            paint(0..width, bottom - line..bottom, frame);
-            paint(0..line, top..bottom, frame);
-            paint(width - line..width, top..bottom, frame);
-            let nub_height = (bottom - top) / 2;
-            let nub_top = top + (bottom - top - nub_height) / 2;
-            paint(width..size, nub_top..nub_top + nub_height, frame);
-            let inner = width - line * 4;
+
+            let pad = line * 2;
+            let inner = size - pad * 2;
             let remaining = u64::from(remaining_ppm.min(1_000_000));
             // 非零剩余至少点亮一列，与耗尽区分。
             let filled = if remaining == 0 {
@@ -121,11 +122,34 @@ pub fn build_icon_rgba(art: TrayIconArt, size: u32) -> Vec<u8> {
             } else {
                 ((remaining * u64::from(inner) + 500_000) / 1_000_000).max(1) as u32
             };
-            paint(
-                line * 2..line * 2 + filled,
-                top + line * 2..bottom - line * 2,
-                fill,
-            );
+            paint(pad..pad + filled, top + pad..bottom - pad, fill);
+
+            // 外框：8×8 超采样得到圆角处各像素的覆盖率。
+            const SAMPLES: u32 = 8;
+            let radius = (size as f32 * 0.15).clamp(2.0, 5.0);
+            let inside = |px: f32, py: f32, inset: f32| {
+                let radius = (radius - inset).max(0.0);
+                let dx = px - px.clamp(inset + radius, size as f32 - inset - radius);
+                let dy = py - py.clamp(top as f32 + inset + radius, bottom as f32 - inset - radius);
+                dx * dx + dy * dy <= radius * radius
+            };
+            for y in top..bottom {
+                for x in 0..size {
+                    let hits = (0..SAMPLES * SAMPLES)
+                        .filter(|sample| {
+                            let px = x as f32 + ((sample % SAMPLES) as f32 + 0.5) / SAMPLES as f32;
+                            let py = y as f32 + ((sample / SAMPLES) as f32 + 0.5) / SAMPLES as f32;
+                            inside(px, py, 0.0) && !inside(px, py, line as f32)
+                        })
+                        .count() as u32;
+                    if hits > 0 {
+                        let alpha = (hits * 255 / (SAMPLES * SAMPLES)) as u8;
+                        let index = ((y * size + x) * 4) as usize;
+                        rgba[index..index + 4]
+                            .copy_from_slice(&[frame[0], frame[1], frame[2], alpha]);
+                    }
+                }
+            }
         }
     }
     rgba
@@ -223,16 +247,13 @@ mod imp {
             self.profiles_menu.set_text(profiles_label());
         }
 
-        /// 更换图标与悬停提示。系统提示最多显示 127 个 UTF-16 单元。
-        pub fn set_status(&self, art: TrayIconArt, tooltip: &str) -> Result<(), TrayError> {
+        /// 更换图标。Windows 上指针悬停弹出电量面板，不显示系统悬停提示（ui.md §3.1）。
+        pub fn set_status(&self, art: TrayIconArt, _tooltip: &str) -> Result<(), TrayError> {
             let size = icon_size();
             let icon = tray_icon::Icon::from_rgba(build_icon_rgba(art, size), size, size)
                 .map_err(|e| TrayError::Update(e.to_string()))?;
             self.tray
                 .set_icon(Some(icon))
-                .map_err(|e| TrayError::Update(e.to_string()))?;
-            self.tray
-                .set_tooltip(Some(tooltip))
                 .map_err(|e| TrayError::Update(e.to_string()))
         }
     }
@@ -279,7 +300,6 @@ mod imp {
             .map_err(|e| TrayError::Build(e.to_string()))?;
 
         let tray = TrayIconBuilder::new()
-            .with_tooltip("pikatok")
             .with_icon(icon)
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
@@ -292,25 +312,41 @@ mod imp {
 
         let tray_cb = Arc::clone(&callback);
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                position,
-                rect,
-                ..
-            } = event
-            {
-                let anchor = if rect.size.width > 0 && rect.size.height > 0 {
-                    Some(rect_to_physical(rect))
+            let anchor_from = |rect: Rect, position: tray_icon::dpi::PhysicalPosition<f64>| {
+                if rect.size.width > 0 && rect.size.height > 0 {
+                    rect_to_physical(rect)
                 } else {
-                    fallback_rect.or(Some(PhysicalRect {
+                    fallback_rect.unwrap_or(PhysicalRect {
                         x: position.x.round() as i32,
                         y: position.y.round() as i32,
                         width: 1,
                         height: 1,
-                    }))
-                };
-                tray_cb(TrayAction::TogglePanel(anchor));
+                    })
+                }
+            };
+            match event {
+                TrayIconEvent::Enter { position, rect, .. }
+                | TrayIconEvent::Move { position, rect, .. } => {
+                    tray_cb(TrayAction::HoverEnter(anchor_from(rect, position)));
+                }
+                TrayIconEvent::Leave { .. } => {
+                    tray_cb(TrayAction::HoverLeave);
+                }
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } => {
+                    tray_cb(TrayAction::ToggleMainWindow);
+                }
+                TrayIconEvent::Click {
+                    button: MouseButton::Right,
+                    button_state: MouseButtonState::Down | MouseButtonState::Up,
+                    ..
+                } => {
+                    tray_cb(TrayAction::DismissPanel);
+                }
+                _ => {}
             }
         }));
 
@@ -476,13 +512,8 @@ mod imp {
             }
         }
 
-        fn activate(&mut self, x: i32, y: i32) {
-            (self.on_action)(TrayAction::TogglePanel(Some(PhysicalRect {
-                x,
-                y,
-                width: 0,
-                height: 0,
-            })));
+        fn activate(&mut self, _x: i32, _y: i32) {
+            (self.on_action)(TrayAction::ToggleMainWindow);
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -496,6 +527,7 @@ mod imp {
             }
 
             vec![
+                item(&crate::tr!("电量面板"), TrayAction::OpenPanel),
                 item(&crate::tr!("打开主窗口"), TrayAction::OpenMainWindow),
                 item(&crate::tr!("立即刷新"), TrayAction::RefreshNow),
                 item(
@@ -569,12 +601,8 @@ mod imp {
             assert_eq!(
                 receive.try_iter().collect::<Vec<_>>(),
                 [
-                    TrayAction::TogglePanel(Some(PhysicalRect {
-                        x: -120,
-                        y: 42,
-                        width: 0,
-                        height: 0,
-                    })),
+                    TrayAction::ToggleMainWindow,
+                    TrayAction::OpenPanel,
                     TrayAction::OpenMainWindow,
                     TrayAction::RefreshNow,
                     TrayAction::TogglePauseIngest,
@@ -632,8 +660,8 @@ mod tests {
     fn battery_fill_follows_remaining_at_every_size() {
         const FRAME: [u8; 3] = [1, 2, 3];
         const FILL: [u8; 3] = [4, 5, 6];
-        // 中线上填充色的列数；内腔宽度随尺寸变化。
-        for (size, inner) in [(16_u32, 10_u32), (20, 14), (24, 13), (32, 20)] {
+        // 中线上填充色的列数；去掉凸起后内腔宽度为 size - line * 4。
+        for (size, inner) in [(16_u32, 12_u32), (20, 16), (24, 16), (32, 24)] {
             let filled = |remaining_ppm| {
                 let rgba = build_icon_rgba(
                     TrayIconArt::Battery {
@@ -646,7 +674,7 @@ mod tests {
                 (0..size)
                     .filter(|&x| {
                         let index = ((size / 2 * size + x) * 4) as usize;
-                        rgba[index..index + 3] == FILL
+                        rgba[index..index + 3] == FILL && rgba[index + 3] == 0xff
                     })
                     .count() as u32
             };
@@ -654,6 +682,67 @@ mod tests {
             assert_eq!(filled(1), 1, "{size}px 极低");
             assert_eq!(filled(500_000), inner.div_ceil(2), "{size}px 半量");
             assert_eq!(filled(1_000_000), inner, "{size}px 全满");
+        }
+    }
+
+    #[test]
+    fn rounded_rect_icon_has_antialiased_corners_and_no_nub() {
+        const FRAME: [u8; 3] = [10, 20, 30];
+        const FILL: [u8; 3] = [40, 50, 60];
+        for size in [16_u32, 20, 24, 32] {
+            let rgba = build_icon_rgba(
+                TrayIconArt::Battery {
+                    remaining_ppm: 500_000,
+                    frame: FRAME,
+                    fill: FILL,
+                },
+                size,
+            );
+            let pixel = |x: u32, y: u32| {
+                let i = ((y * size + x) * 4) as usize;
+                [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+            };
+            let top = size * 3 / 16;
+            let bottom = size - top;
+
+            // 矩形上下外侧全透明
+            for x in 0..size {
+                assert_eq!(pixel(x, 0)[3], 0, "{size}px 顶外侧 x={x}");
+                assert_eq!(pixel(x, size - 1)[3], 0, "{size}px 底外侧 x={x}");
+            }
+
+            // 四个外角像素受圆角裁切，不是实心；且对称一致
+            let corners = [
+                pixel(0, top)[3],
+                pixel(size - 1, top)[3],
+                pixel(0, bottom - 1)[3],
+                pixel(size - 1, bottom - 1)[3],
+            ];
+            for alpha in corners {
+                assert!(alpha < 0xff, "{size}px 外角不应是实心：{corners:?}");
+            }
+            assert!(
+                corners.windows(2).all(|w| w[0] == w[1]),
+                "{size}px 四角应对称：{corners:?}"
+            );
+
+            // 外框存在抗锯齿半透明像素（0 < alpha < 255）
+            let antialiased = (top..bottom)
+                .flat_map(|y| (0..size).map(move |x| (x, y)))
+                .any(|(x, y)| {
+                    let p = pixel(x, y);
+                    p[0..3] == FRAME && p[3] > 0 && p[3] < 0xff
+                });
+            assert!(antialiased, "{size}px 圆角缺少抗锯齿像素");
+
+            // 左右边框在垂直中线对称（无电池凸起）
+            let mid_y = size / 2;
+            assert_eq!(
+                pixel(0, mid_y),
+                pixel(size - 1, mid_y),
+                "{size}px 左右边框应对称无凸起"
+            );
+            assert_eq!(pixel(size - 1, mid_y), [FRAME[0], FRAME[1], FRAME[2], 0xff]);
         }
     }
 }

@@ -1,12 +1,12 @@
-//! U06 账本视图模块级测试与离屏渲染截图（dev-ui.md U06；ui.md §4.3、§6），
-//! 以及 U13 的“按配置倍率”列（pricing.md §7）。
+//! U23 汇总与明细表的模块级测试与离屏渲染截图（ui.md §4.2、§4.3、§6）。
 //!
 //! 环境变量 `PIKATOK_SHOT_DIR`：把各状态的浅色、深色画面写入该目录。
 
 mod common;
 
 use std::{
-    collections::VecDeque,
+    cell::Cell,
+    collections::{BTreeSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -20,14 +20,11 @@ use app::{
         main_window::{
             RangeRulerState,
             ledger::ledger_error_text,
+            range_model::RangeSelection,
             ui::{
-                LedgerData, LedgerGroupMode, LedgerStatusFilter, MainView, MainWindow, RangeBar,
-                Theme, ThemeMode,
+                ClientBarData, LedgerData, MainWindow, OverviewData, PluginsData, Theme, ThemeMode,
             },
-            views::{
-                LedgerFilter as NavLedgerFilter, MainViews, Navigation, Page, SharedSettings,
-                ViewEnv,
-            },
+            views::{MainViews, Page, SharedSettings, ViewEnv},
         },
     },
     settings::Settings,
@@ -36,17 +33,37 @@ use app::{
 use crossbeam_channel::unbounded;
 use jiff::{Timestamp, civil::date, tz::TimeZone};
 use model::{
-    Currency, DuplicatePolicy, FileState, Granularity, Money, Profile, ServiceTier, SwitchLogEntry,
-    TokenCounts, UsageRecord, WriteRequest,
+    Currency, DuplicatePolicy, FileState, Granularity, Money, ServiceTier, TokenCounts, UsageRecord,
 };
 use slint::{
-    ComponentHandle, EventLoopError, LogicalSize, Model, ModelRc, VecModel,
+    ComponentHandle, EventLoopError, LogicalPosition, LogicalSize, Model, ModelRc, VecModel,
     platform::{
-        EventLoopProxy, Platform, PlatformError, WindowAdapter,
+        EventLoopProxy, Platform, PlatformError, WindowAdapter, WindowEvent,
         software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
     },
 };
-use switch::Target;
+use store::ChangeSignal;
+
+// 单独编译表格组件，模拟父级提供可收起区域（ui.md §4.2）。
+mod probe {
+    slint::slint! {
+        #[edition = "1.19"]
+        import { LedgerData, LedgerView } from "../ui/views/ledger.slint";
+        export { LedgerData }
+        export component CollapseProbe inherits Window {
+            out property <length> collapsed: view.collapsed;
+            out property <length> offset: view.scroll_offset;
+
+            VerticalLayout {
+                Rectangle { height: 104px - view.collapsed; }
+                view := LedgerView {
+                    vertical-stretch: 1;
+                    collapse_range: 104px;
+                }
+            }
+        }
+    }
+}
 
 struct TempDir(PathBuf);
 
@@ -290,187 +307,85 @@ fn write_test_price_override(data_dir: &Path) {
     fs::write(data_dir.join(pricing::OVERRIDES_FILE), table).unwrap();
 }
 
-fn seed_ledger_db(db_path: &Path, data_dir: &Path, plugin_id: &str) {
+/// 覆盖种子数据的固定范围，结果不随运行日期变化。
+fn seed_range() -> RangeSelection {
+    RangeSelection::Custom {
+        start: date(2026, 12, 1).at(0, 0, 0, 0),
+        end: Some(date(2026, 12, 8).at(0, 0, 0, 0)),
+    }
+}
+
+/// 种子数据的基准时刻：本地 2026-12-07 14:30。
+fn base_ts() -> Timestamp {
+    date(2026, 12, 7)
+        .at(14, 30, 0, 0)
+        .to_zoned(TimeZone::system())
+        .unwrap()
+        .timestamp()
+}
+
+/// 相对基准时刻 `offset` 秒的虚构请求。
+fn record(
+    id: u32,
+    offset: i64,
+    model: &str,
+    cwd: Option<&str>,
+    [input, cache_read, cache_write_5m, output]: [u64; 4],
+) -> UsageRecord {
+    let mut dedup = [0u8; 32];
+    dedup[..4].copy_from_slice(&id.to_be_bytes());
+    UsageRecord {
+        plugin_id: "example-alpha".into(),
+        stream_id: "main".into(),
+        dedup,
+        dedup_parts: Vec::new(),
+        ts: Timestamp::from_second(base_ts().as_second() + offset).unwrap(),
+        model: model.into(),
+        provider: Some("example".into()),
+        service_tier: ServiceTier::Standard,
+        session: Some("sess-alpha-01".into()),
+        cwd: cwd.map(str::to_owned),
+        subagent: false,
+        granularity: Granularity::Request,
+        tokens: TokenCounts {
+            input,
+            cache_read,
+            cache_write_5m,
+            cache_write_1h: 0,
+            output,
+            reasoning: 0,
+        },
+        reported_cost: None,
+    }
+}
+
+fn write_records(db_path: &Path, data_dir: &Path, records: Vec<UsageRecord>) {
     let mut conn = store::open(db_path).unwrap();
     let tz = TimeZone::system();
-    store::rebuild_rollup(&mut conn, None, &tz).unwrap();
-
-    let builtin = app::resources::builtin_prices().clone();
     let overrides = pricing::load_overrides(data_dir.join(pricing::OVERRIDES_FILE))
         .unwrap()
         .unwrap();
-    let merged = pricing::merge_overrides(&builtin, &overrides).unwrap();
+    let merged = pricing::merge_overrides(app::resources::builtin_prices(), &overrides).unwrap();
     let pricer = pricing::make_pricer(Arc::new(merged));
-
-    let base_ts = date(2026, 12, 7)
-        .at(14, 30, 0, 0)
-        .to_zoned(tz.clone())
-        .unwrap()
-        .timestamp();
-
     let file = FileState {
-        plugin_id: plugin_id.into(),
+        plugin_id: "example-alpha".into(),
         stream_id: "main".into(),
         path: data_dir.join("alpha.jsonl"),
         file_key: "alpha-1".into(),
         size: 1024,
-        mtime: base_ts,
+        mtime: base_ts(),
         offset: 1024,
         cursor: None,
         context: Default::default(),
         bad_records: 0,
         last_error: None,
         inapplicable: false,
-        read_at: base_ts,
+        read_at: base_ts(),
     };
-
-    let mut records = vec![
-        // 1. 高档位（T2 >200K）+ 自报费用对照
-        (
-            UsageRecord {
-                plugin_id: plugin_id.into(),
-                stream_id: "main".into(),
-                dedup: [1; 32],
-                dedup_parts: Vec::new(),
-                ts: base_ts,
-                model: "example-sonnet-4".into(),
-                provider: Some("example".into()),
-                service_tier: ServiceTier::Standard,
-                session: Some("sess-alpha-01".into()),
-                cwd: Some("/workspace/team-a/service-core".into()),
-                subagent: false,
-                granularity: Granularity::Request,
-                tokens: TokenCounts {
-                    input: 1_200,
-                    cache_read: 230_000,
-                    cache_write_5m: 7_212,
-                    cache_write_1h: 0,
-                    output: 2_000,
-                    reasoning: 0,
-                },
-                reported_cost: Some(Money {
-                    nano: 240_000_000,
-                    currency: Currency::Usd,
-                }),
-            },
-            DuplicatePolicy::Ignore,
-        ),
-        // 2. 未计价模型（UnpricedModel）
-        (
-            UsageRecord {
-                plugin_id: plugin_id.into(),
-                stream_id: "main".into(),
-                dedup: [2; 32],
-                dedup_parts: Vec::new(),
-                ts: Timestamp::from_second(base_ts.as_second() - 120).unwrap(),
-                model: "example-unknown-preview-202612".into(),
-                provider: Some("example".into()),
-                service_tier: ServiceTier::Standard,
-                session: Some("sess-alpha-01".into()),
-                cwd: Some("/workspace/team-a/service-core".into()),
-                subagent: false,
-                granularity: Granularity::Request,
-                tokens: TokenCounts {
-                    input: 4_500,
-                    cache_read: 12_000,
-                    cache_write_5m: 0,
-                    cache_write_1h: 0,
-                    output: 1_300,
-                    reasoning: 400,
-                },
-                reported_cost: None,
-            },
-            DuplicatePolicy::Ignore,
-        ),
-        // 3. 长模型名 + 同名不同上级目录项目 + 大数值
-        (
-            UsageRecord {
-                plugin_id: plugin_id.into(),
-                stream_id: "main".into(),
-                dedup: [3; 32],
-                dedup_parts: Vec::new(),
-                ts: Timestamp::from_second(base_ts.as_second() - 900).unwrap(),
-                model: "example-sonnet-4-very-long-model-identifier-for-elide-test".into(),
-                provider: Some("example".into()),
-                service_tier: ServiceTier::Standard,
-                session: Some("sess-alpha-02".into()),
-                cwd: Some("/workspace/team-b/service-core".into()),
-                subagent: false,
-                granularity: Granularity::Request,
-                tokens: TokenCounts {
-                    input: 12_345_678,
-                    cache_read: 98_765_432,
-                    cache_write_5m: 0,
-                    cache_write_1h: 0,
-                    output: 654_321,
-                    reasoning: 0,
-                },
-                reported_cost: None,
-            },
-            DuplicatePolicy::Ignore,
-        ),
-        // 4. 第 1 档正常请求 + 超长项目名
-        (
-            UsageRecord {
-                plugin_id: plugin_id.into(),
-                stream_id: "main".into(),
-                dedup: [4; 32],
-                dedup_parts: Vec::new(),
-                ts: Timestamp::from_second(base_ts.as_second() - 3600).unwrap(),
-                model: "example-sonnet-4".into(),
-                provider: Some("example".into()),
-                service_tier: ServiceTier::Standard,
-                session: Some("sess-alpha-03".into()),
-                cwd: Some("/workspace/very-long-organization-name/super-long-project-repository-name-for-truncation".into()),
-                subagent: false,
-                granularity: Granularity::Request,
-                tokens: TokenCounts {
-                    input: 8_400,
-                    cache_read: 42_000,
-                    cache_write_5m: 3_100,
-                    cache_write_1h: 0,
-                    output: 1_850,
-                    reasoning: 0,
-                },
-                reported_cost: None,
-            },
-            DuplicatePolicy::Ignore,
-        ),
-    ];
-
-    // 追加 210 条分页数据验证按需加载（总计 214 条 > REQUEST_PAGE_SIZE 200）
-    for i in 0u32..210 {
-        let mut dedup = [0u8; 32];
-        dedup[0] = 0xAA;
-        dedup[1..5].copy_from_slice(&i.to_be_bytes());
-        records.push((
-            UsageRecord {
-                plugin_id: plugin_id.into(),
-                stream_id: "main".into(),
-                dedup,
-                dedup_parts: Vec::new(),
-                ts: Timestamp::from_second(base_ts.as_second() - 4000 - i64::from(i) * 10).unwrap(),
-                model: "example-sonnet-4".into(),
-                provider: Some("example".into()),
-                service_tier: ServiceTier::Standard,
-                session: Some(format!("sess-page-{:02}", i / 30)),
-                cwd: Some("/workspace/team-a/service-core".into()),
-                subagent: false,
-                granularity: Granularity::Request,
-                tokens: TokenCounts {
-                    input: 1_000 + u64::from(i),
-                    cache_read: 5_000,
-                    cache_write_5m: 0,
-                    cache_write_1h: 0,
-                    output: 500,
-                    reasoning: 0,
-                },
-                reported_cost: None,
-            },
-            DuplicatePolicy::Ignore,
-        ));
-    }
-
+    let records: Vec<_> = records
+        .into_iter()
+        .map(|record| (record, DuplicatePolicy::Ignore))
+        .collect();
     store::write_usage(
         &mut conn,
         &records,
@@ -481,29 +396,149 @@ fn seed_ledger_db(db_path: &Path, data_dir: &Path, plugin_id: &str) {
     .unwrap();
 }
 
+/// 215 条请求：`Example Sonnet 4` 214 条（两个日志原名）、未定价模型 1 条。
+fn seed_ledger_db(db_path: &Path, data_dir: &Path) {
+    let mut conn = store::open(db_path).unwrap();
+    store::rebuild_rollup(&mut conn, None, &TimeZone::system()).unwrap();
+    drop(conn);
+
+    let team_a = Some("/workspace/team-a/service-core");
+    // 高档位 + 自报费用对照
+    let mut high_tier = record(
+        1,
+        0,
+        "example-sonnet-4",
+        team_a,
+        [1_200, 230_000, 7_212, 2_000],
+    );
+    high_tier.reported_cost = Some(Money {
+        nano: 240_000_000,
+        currency: Currency::Usd,
+    });
+    let mut records = vec![
+        high_tier,
+        record(
+            2,
+            -120,
+            "example-unknown-preview-202612",
+            team_a,
+            [4_500, 12_000, 0, 1_300],
+        ),
+        // 长模型名 + 同名不同上级目录项目 + 大数值
+        record(
+            3,
+            -900,
+            "example-sonnet-4-very-long-model-identifier-for-elide-test",
+            Some("/workspace/team-b/service-core"),
+            [12_345_678, 98_765_432, 0, 654_321],
+        ),
+        // 超长项目名
+        record(
+            4,
+            -3_600,
+            "example-sonnet-4",
+            Some(
+                "/workspace/example-organization/super-long-project-repository-name-for-truncation",
+            ),
+            [8_400, 42_000, 3_100, 1_850],
+        ),
+        // 没有工作目录
+        record(5, -60, "example-sonnet-4", None, [1_000, 0, 0, 100]),
+    ];
+    records.extend((0u32..210).map(|i| {
+        record(
+            100 + i,
+            -4_000 - i64::from(i) * 10,
+            "example-sonnet-4",
+            team_a,
+            [1_000 + u64::from(i), 5_000, 0, 500],
+        )
+    }));
+    write_records(db_path, data_dir, records);
+}
+
+fn names(data: &LedgerData) -> Vec<String> {
+    data.get_requests()
+        .iter()
+        .map(|row| row.name_text.to_string())
+        .collect()
+}
+
+fn wait_rows(data: &LedgerData, count: usize) {
+    pump_until(
+        || {
+            !data.get_loading()
+                && !data.get_loading_more()
+                && data.get_requests().row_count() == count
+        },
+        Duration::from_secs(5),
+    );
+}
+
+/// 等窗口显示时概览、客户端按钮与插件列表发起的后台读取结束。
+/// 这些读取各开一条 `pikatok.db` 的只读连接，Windows 上连接未关时该文件不能移动；
+/// 读取结果回到界面线程时连接已关闭。
+fn wait_view_reads_settled(window: &MainWindow) {
+    let overview = window.global::<OverviewData>();
+    let client_bar = window.global::<ClientBarData>();
+    let plugins = window.global::<PluginsData>();
+    let unsettled = || {
+        let mut names = Vec::new();
+        if !(overview.get_loaded() || overview.get_failed()) {
+            names.push("概览读数");
+        }
+        if !(overview.get_quota_loaded() || overview.get_quota_failed()) {
+            names.push("概览订阅额度");
+        }
+        if client_bar.get_items().row_count() == 0 {
+            names.push("客户端按钮");
+        }
+        if plugins.get_loading() {
+            names.push("插件列表");
+        }
+        names
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        drain_offscreen_events();
+        slint::platform::update_timers_and_animations();
+        let names = unsettled();
+        if names.is_empty() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "后台读取未在 5 秒内结束，只读连接可能仍占用数据库：{names:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// 筛选或维度刚切换、结果未返回：加载中，无行，无错误（不得显示“无记录”）。
+fn assert_loading_before_results(data: &LedgerData) {
+    assert!(data.get_loading());
+    assert_eq!(data.get_requests().row_count(), 0);
+    assert!(data.get_error_text().is_empty());
+}
+
 #[test]
 fn ledger_view_end_to_end_and_offscreen_screenshots() {
     common::init_resources();
     let sw_win = ensure_offscreen_platform();
-    let dir = TempDir::new("u06-ledger");
+    let shots = std::env::var_os("PIKATOK_SHOT_DIR").map(PathBuf::from);
+    verify_summary_and_details(&sw_win, shots.as_deref());
+    verify_load_more_failure_preserves_rows();
+    verify_error_state_when_database_missing();
+    verify_scroll_collapse(&sw_win);
+}
+
+fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) {
+    let dir = TempDir::new("u23-ledger");
     let db_path = dir.path().join("pikatok.db");
     write_test_price_override(dir.path());
-    seed_ledger_db(&db_path, dir.path(), "example-alpha");
+    seed_ledger_db(&db_path, dir.path());
 
     let window = MainWindow::new().unwrap();
-    let bars: Vec<RangeBar> = (0..7)
-        .map(|i| RangeBar {
-            day_label: format!("12/{:02}", 7 - i).into(),
-            tooltip_date: String::new().into(),
-            value_text: String::new().into(),
-            ratio: 0.4 + i as f32 * 0.08,
-        })
-        .collect();
-    window.set_chart_bars(ModelRc::new(VecModel::from(bars)));
-    window.set_chart_axis_zero("$0.00".into());
-    window.set_chart_axis_half("$74.31".into());
-    window.set_chart_axis_max("$148.62".into());
-
     let (signals_tx, signals) = unbounded();
     let bridge = Bridge::new((), dir.path().join("settings.toml"), None, signals).unwrap();
     let (writer, writes) = unbounded();
@@ -516,9 +551,8 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
         passive: None,
     })
     .unwrap();
-
     let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
-    let mut ruler = RangeRulerState::new(date(2026, 12, 7), &settings.get().money);
+    let mut ruler = RangeRulerState::new(seed_range(), &settings.get().money);
     let views = MainViews::attach(
         &window,
         &bridge,
@@ -534,184 +568,197 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
 
     window.show().unwrap();
     views.window_shown();
-    window.invoke_switch_view(MainView::Ledger);
-    assert_eq!(views.page(), Some(Page::Ledger));
+    assert_eq!(views.page(), Some(Page::Overview));
 
+    // 1. 模型维度汇总：日志原名按展示名合并，按实际消耗降序，全未计价组显示 —
     let data = window.global::<LedgerData>();
-    pump_until(
-        || !data.get_loading() && data.get_requests().row_count() == 200,
-        Duration::from_secs(5),
-    );
-
-    // 1. 验证分页与首屏内容
-    assert!(data.get_has_more());
-    let first = data.get_requests().row_data(0).unwrap();
-    assert_eq!(first.tier_badge.as_str(), "T2 >200K");
-    assert_eq!(first.cost_text.as_str(), "$0.24");
-    assert!(!first.unpriced);
-
-    let second = data.get_requests().row_data(1).unwrap();
-    assert_eq!(second.cost_text.as_str(), "未定价");
-    assert!(second.unpriced);
-    assert!(!second.cost_text.as_str().contains('0'));
-
-    // 日志原名按价格条目的展示名称显示，匹配不到时为原名
-    assert_eq!(first.model_text.as_str(), "Example Sonnet 4");
-    assert_eq!(second.model_text.as_str(), "example-unknown-preview-202612");
-    let options: Vec<_> = data.get_model_options().iter().collect();
+    wait_rows(&data, 2);
     assert_eq!(
-        options,
-        [
-            "全部模型",
-            "Example Sonnet 4",
-            "example-unknown-preview-202612"
-        ]
+        names(&data),
+        ["Example Sonnet 4", "example-unknown-preview-202612"]
     );
+    let sonnet = data.get_requests().row_data(0).unwrap();
+    assert_eq!(sonnet.date_text.as_str(), "12-07 14:30");
+    assert_eq!(sonnet.cost_text.as_str(), "$150.97");
+    assert_eq!(sonnet.requests_text.as_str(), "214");
+    assert_eq!(sonnet.input_text.as_str(), "12,588,223");
+    let unknown = data.get_requests().row_data(1).unwrap();
+    assert_eq!(unknown.cost_text.as_str(), "—");
+    assert_eq!(data.get_unpriced_count().as_str(), "1");
+    shoot(&window, sw_win, shots, "ledger-groups-model");
 
-    // 验证同名项目附上级目录区分
-    assert_eq!(first.project_text.as_str(), "team-a/service-core");
-    let third = data.get_requests().row_data(2).unwrap();
-    assert_eq!(third.project_text.as_str(), "team-b/service-core");
+    // 2. 展开：汇总行、200 条明细、加载行、下一个汇总行
+    data.invoke_group_toggled(sonnet.group_key.clone());
+    wait_rows(&data, 203);
+    assert!(data.get_has_more());
+    assert_eq!(data.get_load_more_row(), 201);
+    let first = data.get_requests().row_data(1).unwrap();
+    assert_eq!(first.row_kind, 1);
+    assert_eq!(first.date_text.as_str(), "12-07 14:30");
+    assert_eq!(first.name_text.as_str(), "Example Sonnet 4");
+    assert_eq!(first.cost_text.as_str(), "$0.24");
+    assert_eq!(first.requests_text.as_str(), "");
+    assert_eq!(first.cache_write_text.as_str(), "7,212");
+    shoot(&window, sw_win, shots, "ledger-expanded");
 
-    // 没有任何配置时该列常驻，显示占位
-    assert_eq!(first.multiplied_text.as_str(), "—");
-
-    // 截屏：按请求
-    let shots = std::env::var_os("PIKATOK_SHOT_DIR").map(PathBuf::from);
-    shoot(&window, &sw_win, shots.as_deref(), "ledger-requests");
-
-    // 2. 验证增量分页加载（200 -> 214）
-    data.invoke_load_more_requested();
-    pump_until(
-        || !data.get_loading_more() && data.get_requests().row_count() == 214,
-        Duration::from_secs(5),
-    );
-    assert!(!data.get_has_more());
-
-    // 3. 点击高档位行打开详情抽屉（含计价算式与自报费用对照）
+    // 3. 详情抽屉：日期、档位、算式与自报费用
     data.invoke_request_selected(first.row_id);
     assert!(data.get_drawer_open());
     let detail = data.get_detail();
-    assert!(detail.is_priced);
+    assert_eq!(detail.date_text.as_str(), "12-07 14:30");
+    assert_eq!(detail.tier_text.as_str(), "第 2 档");
     assert_eq!(detail.model_text.as_str(), "example-sonnet-4");
     assert_eq!(detail.price_model_text.as_str(), "Example Sonnet 4");
     assert!(detail.has_reported_cost);
     assert_eq!(detail.reported_cost_text.as_str(), "$0.240000");
     assert_eq!(detail.total_text.as_str(), "$0.244290");
-    assert_eq!(
-        detail.basis_line.as_str(),
-        "计档量 238,412 = 输入 1,200 + 缓存读 230,000 + 缓存写 7,212"
-    );
     assert_eq!(detail.tier_line.as_str(), "238,412 > 200,000 → 第 2 档");
     assert_eq!(data.get_formula_lines().row_count(), 4);
+    shoot(&window, sw_win, shots, "ledger-drawer-priced");
 
-    // 截屏：已计价详情抽屉
-    shoot(&window, &sw_win, shots.as_deref(), "ledger-drawer-priced");
+    // 4. 数据变更原地刷新：保留展开组与抽屉，表格不复位
+    let reset_seq = data.get_view_reset_seq();
+    write_records(
+        &db_path,
+        dir.path(),
+        vec![record(
+            6,
+            60,
+            "example-sonnet-4",
+            Some("/workspace/team-a/service-core"),
+            [1_000, 0, 0, 100],
+        )],
+    );
+    signals_tx
+        .send(ChangeSignal::Usage {
+            plugin_id: "example-alpha".into(),
+            days: BTreeSet::from([date(2026, 12, 7)]),
+        })
+        .unwrap();
+    pump_until(
+        || {
+            !data.get_loading_more()
+                && data
+                    .get_requests()
+                    .row_data(1)
+                    .is_some_and(|row| row.date_text.as_str() == "12-07 14:31")
+        },
+        Duration::from_secs(5),
+    );
+    assert_eq!(data.get_requests().row_count(), 203);
+    assert!(data.get_requests().row_data(0).unwrap().expanded);
+    assert!(data.get_drawer_open());
+    assert_eq!(data.get_selected_request_id(), first.row_id);
+    assert_eq!(data.get_view_reset_seq(), reset_seq);
 
-    // 4. 键盘操作：下移选中到未计价行
+    // 5. 键盘移动选中与 Esc
     data.invoke_step_selected_row(1);
-    let unpriced_detail = data.get_detail();
-    assert!(!unpriced_detail.is_priced);
-    assert_eq!(unpriced_detail.status_phrase.as_str(), "未定价");
-    assert!(unpriced_detail.can_add_price);
-
-    // 截屏：未计价详情抽屉
-    shoot(&window, &sw_win, shots.as_deref(), "ledger-drawer-unpriced");
-
-    // 5. Ctrl+F 聚焦筛选与 Esc 关闭抽屉
-    let before_seq = data.get_focus_filter_seq();
-    window.invoke_focus_ledger_filter();
-    assert_eq!(data.get_focus_filter_seq(), before_seq + 1);
+    assert_eq!(data.get_detail().date_text.as_str(), "12-07 14:29");
     assert!(data.invoke_handle_escape());
     assert!(!data.get_drawer_open());
     assert!(!data.invoke_handle_escape());
 
-    // 6. 按会话分组 + 展开显示其请求
-    data.invoke_group_mode_changed(LedgerGroupMode::Sessions);
-    pump_until(
-        || !data.get_loading() && data.get_sessions().row_count() > 0,
-        Duration::from_secs(5),
-    );
-    let first_session = data.get_sessions().row_data(0).unwrap();
-    assert_eq!(first_session.row_kind, 0);
-    let base_count = data.get_sessions().row_count();
-    data.invoke_session_toggled(first_session.session_key.clone());
-    pump_until(
-        || {
-            data.get_sessions().row_count() > base_count
-                && data
-                    .get_sessions()
-                    .row_data(1)
-                    .is_some_and(|r| r.row_kind == 1)
-        },
-        Duration::from_secs(5),
-    );
-    let child_row = data.get_sessions().row_data(1).unwrap();
-    assert_eq!(child_row.row_kind, 1);
-    assert_eq!(child_row.project_text.as_str(), "Example Sonnet 4");
-
-    // 截屏：按会话（含展开子请求）
-    shoot(&window, &sw_win, shots.as_deref(), "ledger-sessions");
-
-    // 按展示名称跳转：包含它对应的两个日志原名（214 条中除未计价模型外全部）
-    views.navigate(Navigation::Ledger(NavLedgerFilter::Model(
-        "Example Sonnet 4".into(),
-    )));
-    pump_until(
-        || !data.get_loading() && data.get_requests().row_count() == 200,
-        Duration::from_secs(5),
-    );
-    assert_eq!(data.get_selected_model_idx(), 1);
+    // 6. 键集分页取下一页
     data.invoke_load_more_requested();
-    pump_until(
-        || !data.get_loading_more() && data.get_requests().row_count() == 213,
-        Duration::from_secs(5),
-    );
+    wait_rows(&data, 217);
+    assert!(!data.get_has_more());
+    assert_eq!(data.get_load_more_row(), -1);
 
-    // 7. 从别处跳转带入筛选：仅高档位
-    views.navigate(Navigation::Ledger(NavLedgerFilter::HighTier));
-    pump_until(
-        || {
-            data.get_status_filter() == LedgerStatusFilter::HighTier
-                && !data.get_loading()
-                && data.get_requests().row_count() == 2
-        },
-        Duration::from_secs(5),
-    );
-    assert_eq!(data.get_group_mode(), LedgerGroupMode::Requests);
+    // 7. 同时只展开一组；未计价明细显示状态短语
+    data.invoke_group_toggled(unknown.group_key.clone());
+    wait_rows(&data, 3);
+    assert!(!data.get_requests().row_data(0).unwrap().expanded);
+    let unpriced = data.get_requests().row_data(2).unwrap();
+    assert_eq!(unpriced.cost_text.as_str(), "未定价");
+    assert!(unpriced.unpriced);
+    data.invoke_request_selected(unpriced.row_id);
+    assert!(!data.get_detail().is_priced);
+    assert!(data.get_detail().can_add_price);
+    shoot(&window, sw_win, shots, "ledger-drawer-unpriced");
 
-    // 8. 从别处跳转带入筛选：未计价 -> 点击“为该模型添加价格”跳价格视图
-    views.navigate(Navigation::Ledger(NavLedgerFilter::Unpriced));
+    // 再点收起
+    data.invoke_group_toggled(unknown.group_key);
+    assert_eq!(data.get_requests().row_count(), 2);
+    assert!(!data.get_drawer_open());
+
+    // 8. 客户端与项目维度：展开并滚动收起后切维度，切换瞬间进入加载态，结果返回前不显示“无记录”
+    data.invoke_group_toggled(sonnet.group_key.clone());
+    wait_rows(&data, 203);
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(400.0, 500.0),
+            delta_x: 0.0,
+            delta_y: -300.0,
+        });
+    settle(sw_win);
+    data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Project);
+    assert_loading_before_results(&data);
+    shoot(&window, sw_win, shots, "ledger-project-loading-scrolled");
+    wait_rows(&data, 4);
+    data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Client);
+    assert_ne!(data.get_view_reset_seq(), reset_seq);
+    assert_loading_before_results(&data);
+    wait_rows(&data, 1);
+    let client = data.get_requests().row_data(0).unwrap();
+    assert_eq!(client.name_text.as_str(), "example-alpha");
+    assert_eq!(client.requests_text.as_str(), "216");
+
+    data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Project);
+    assert_loading_before_results(&data);
+    shoot(&window, sw_win, shots, "ledger-project-loading");
+    wait_rows(&data, 4);
+    assert_eq!(
+        names(&data),
+        [
+            "team-b/service-core",
+            "team-a/service-core",
+            "super-long-project-repository-name-for-truncation",
+            "未知项目",
+        ]
+    );
+    data.invoke_group_toggled(data.get_requests().row_data(3).unwrap().group_key);
+    wait_rows(&data, 5);
+    shoot(&window, sw_win, shots, "ledger-groups-project");
+
+    // 9. 状态切换：“查看”未计价在概览内生效
+    use app::bridge::main_window::ui::LedgerStatusFilter;
+    data.invoke_status_filter_changed(LedgerStatusFilter::Unpriced);
+    assert_loading_before_results(&data);
     pump_until(
-        || {
-            data.get_status_filter() == LedgerStatusFilter::Unpriced
-                && !data.get_loading()
-                && data.get_requests().row_count() == 1
-        },
+        || data.get_status_filter() == LedgerStatusFilter::Unpriced,
         Duration::from_secs(5),
     );
-    let only_unpriced = data.get_requests().row_data(0).unwrap();
-    data.invoke_request_selected(only_unpriced.row_id);
+    wait_rows(&data, 1);
+    // 同名项目不在当前列表时只显示末级目录名
+    assert_eq!(names(&data), ["service-core"]);
+    assert_eq!(
+        data.get_requests().row_data(0).unwrap().cost_text.as_str(),
+        "—"
+    );
+    shoot(&window, sw_win, shots, "ledger-unpriced");
+
+    data.invoke_status_filter_changed(LedgerStatusFilter::All);
+    wait_rows(&data, 4);
+    data.invoke_status_filter_changed(LedgerStatusFilter::Unpriced);
+    wait_rows(&data, 1);
+
+    // 10. 未计价详情“为该模型添加价格”跳到价格视图
+    data.invoke_group_toggled(data.get_requests().row_data(0).unwrap().group_key);
+    wait_rows(&data, 2);
+    data.invoke_request_selected(data.get_requests().row_data(1).unwrap().row_id);
     data.invoke_add_price_for_selected();
     pump_until(
         || views.page() == Some(Page::Pricing),
         Duration::from_secs(5),
     );
 
-    // 清理资源
     views.window_hidden();
     drop(views);
     drop(settings);
     usage.stop().unwrap();
     drop((signals_tx, writes));
     bridge.join().unwrap();
-    drop(window);
-
-    // 9. “按配置倍率”列与切换记录、配置变化后的刷新
-    verify_multiplied_column(&sw_win, shots.as_deref());
-
-    // 10. 验证数据库不可用时显示固定错误短语“读取失败”
-    verify_error_state_when_database_missing();
 }
 
 fn shoot(window: &MainWindow, sw: &Rc<MinimalSoftwareWindow>, dir: Option<&Path>, name: &str) {
@@ -724,59 +771,22 @@ fn shoot(window: &MainWindow, sw: &Rc<MinimalSoftwareWindow>, dir: Option<&Path>
     }
 }
 
-/// 在默认与最小窗口尺寸下各截一组，结束时恢复默认尺寸。
-fn shoot_both_sizes(
-    window: &MainWindow,
-    sw: &Rc<MinimalSoftwareWindow>,
-    dir: Option<&Path>,
-    name: &str,
-) {
-    shoot(window, sw, dir, &format!("{name}-1160x640"));
-    sw.set_size(LogicalSize::new(960.0, 520.0));
-    shoot(window, sw, dir, &format!("{name}-960x520"));
-    sw.set_size(LogicalSize::new(1160.0, 640.0));
-}
-
-/// 等到条件连续成立：一次写入可能引发多次重载，单次成立后模型仍可能被清空。
-fn pump_until_stable(mut predicate: impl FnMut() -> bool) {
-    let mut since = None;
-    pump_until(
-        || {
-            if !predicate() {
-                since = None;
-                return false;
-            }
-            since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(200)
-        },
-        Duration::from_secs(5),
-    );
-}
-
-fn verify_multiplied_column(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) {
-    let target = Target::ALL[0];
-    let dir = TempDir::new("u13-ledger-multiplied");
+/// 翻页加载失败只把哨兵行置为失败态，不写全局错误，保留已加载明细与展开态，点击可重试。
+fn verify_load_more_failure_preserves_rows() {
+    let dir = TempDir::new("u23-ledger-page-err");
+    let usage_db = dir.path().join("usage.db");
+    drop(store::open(&usage_db).unwrap());
     let db_path = dir.path().join("pikatok.db");
+    let moved_db = dir.path().join("pikatok.db.away");
     write_test_price_override(dir.path());
-    seed_ledger_db(&db_path, dir.path(), target.plugin_id());
-
-    let profiles_writer = store::spawn_writer(
-        store::open(&db_path).unwrap(),
-        pricing::make_pricer(Arc::new(app::resources::builtin_prices().clone())),
-        TimeZone::system(),
-    )
-    .unwrap();
+    seed_ledger_db(&db_path, dir.path());
 
     let window = MainWindow::new().unwrap();
-    let bridge = Bridge::new(
-        (),
-        dir.path().join("settings.toml"),
-        None,
-        profiles_writer.signals.clone(),
-    )
-    .unwrap();
+    let (signals_tx, signals) = unbounded();
+    let bridge = Bridge::new((), dir.path().join("settings.toml"), None, signals).unwrap();
     let (writer, writes) = unbounded();
     let usage = spawn_usage(UsageConfig {
-        db_path: db_path.clone(),
+        db_path: usage_db,
         builtin: Vec::new(),
         user_plugin_dir: dir.path().join("plugins"),
         env: plugin::Environment::current().unwrap(),
@@ -784,8 +794,9 @@ fn verify_multiplied_column(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
         passive: None,
     })
     .unwrap();
+
     let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
-    let mut ruler = RangeRulerState::new(date(2026, 12, 7), &settings.get().money);
+    let mut ruler = RangeRulerState::new(seed_range(), &settings.get().money);
     let views = MainViews::attach(
         &window,
         &bridge,
@@ -798,129 +809,52 @@ fn verify_multiplied_column(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
         Rc::clone(&settings),
         &mut ruler,
     );
+
     window.show().unwrap();
     views.window_shown();
-    window.invoke_switch_view(MainView::Ledger);
 
     let data = window.global::<LedgerData>();
-    let multiplied = |index: usize| {
-        data.get_requests()
-            .row_data(index)
-            .map(|row| row.multiplied_text.to_string())
-    };
-    pump_until_stable(|| !data.get_loading() && data.get_requests().row_count() == 200);
-    assert_eq!(multiplied(0).as_deref(), Some("—"));
+    wait_rows(&data, 2);
+    let sonnet = data.get_requests().row_data(0).unwrap();
+    data.invoke_group_toggled(sonnet.group_key);
+    wait_rows(&data, 203);
+    assert!(data.get_has_more());
+    assert!(!data.get_load_more_failed());
+    assert_eq!(data.get_load_more_row(), 201);
 
-    // 配置与切换记录经写线程落库，账本靠变更信号刷新
-    let mut profile = Profile {
-        id: 0,
-        target: target.as_str().into(),
-        name: "示例配置".into(),
-        base_url: None,
-        secret_ref: None,
-        models: Default::default(),
-        extra: Default::default(),
-        multiplier_ppm: 600_000,
-        sort: 0,
-    };
-    profiles_writer
-        .sender
-        .send(WriteRequest::ProfileSave(profile.clone()))
-        .unwrap();
-    let reader = store::open_read_only(&db_path).unwrap();
+    // 移走数据库，触发下一页加载失败；先等其他视图的只读连接关闭
+    wait_view_reads_settled(&window);
+    fs::rename(&db_path, &moved_db).unwrap();
+    data.invoke_load_more_requested();
     pump_until(
-        || !store::query_profiles(&reader).unwrap().is_empty(),
+        || !data.get_loading_more() && data.get_load_more_failed(),
         Duration::from_secs(5),
     );
-    profile.id = store::query_profiles(&reader).unwrap()[0].id;
+    assert!(data.get_error_text().is_empty());
+    assert_eq!(data.get_requests().row_count(), 203);
+    assert!(data.get_requests().row_data(0).unwrap().expanded);
+    assert!(data.get_has_more());
+    assert_eq!(data.get_load_more_row(), 201);
 
-    // 时间线：全部归属该配置，其间一段为外部修改（未知配置）
-    let base = date(2026, 12, 7)
-        .at(14, 30, 0, 0)
-        .to_zoned(TimeZone::system())
-        .unwrap()
-        .timestamp()
-        .as_second();
-    for (offset, profile_id) in [
-        (7_000, Some(profile.id)),
-        (3_700, None),
-        (1_000, Some(profile.id)),
-    ] {
-        profiles_writer
-            .sender
-            .send(WriteRequest::SwitchLog(SwitchLogEntry {
-                target: target.as_str().into(),
-                profile_id,
-                ts: Timestamp::from_second(base - offset).unwrap(),
-                hash_before: String::new(),
-                hash_after: String::new(),
-                written_keys: Vec::new(),
-            }))
-            .unwrap();
-    }
-    pump_until_stable(|| {
-        multiplied(0).as_deref() == Some("$0.15") && multiplied(3).as_deref() == Some("—")
-    });
-    let rows = data.get_requests();
-    let row = |index| rows.row_data(index).unwrap();
-    assert_eq!(row(0).cost_text.as_str(), "$0.24");
-    // 未计价：不显示原价或 0
-    assert_eq!(row(1).cost_text.as_str(), "未定价");
-    assert_eq!(row(1).multiplied_text.as_str(), "—");
-    assert_eq!(row(2).multiplied_text.as_str(), "$88.83");
-    // 外部修改期间：只有官方等价
-    assert_eq!(row(3).multiplied_text.as_str(), "—");
-    assert_ne!(row(3).cost_text.as_str(), "—");
-    assert_eq!(row(4).multiplied_text.as_str(), "$0.0072");
-    shoot_both_sizes(&window, sw_win, shots, "multiplied-requests");
-
+    // 放回数据库，重试加载下一页成功
+    fs::rename(&moved_db, &db_path).unwrap();
     data.invoke_load_more_requested();
-    pump_until_stable(|| !data.get_loading_more() && data.get_requests().row_count() == 214);
-    assert_eq!(multiplied(213).as_deref(), Some("$0.0076"));
-
-    data.invoke_group_mode_changed(LedgerGroupMode::Sessions);
-    pump_until_stable(|| !data.get_loading() && data.get_sessions().row_count() > 0);
-    let session = |index| data.get_sessions().row_data(index).unwrap();
-    // 会话只合计有倍率金额的请求
-    assert_eq!(session(0).cost_text.as_str(), "$0.24 · 1 未计价");
-    assert_eq!(session(0).multiplied_text.as_str(), "$0.15");
-    assert_eq!(session(1).multiplied_text.as_str(), "$88.83");
-    assert_eq!(session(2).multiplied_text.as_str(), "—");
-    assert_ne!(session(2).cost_text.as_str(), "—");
-
-    data.invoke_session_toggled(session(0).session_key);
-    pump_until_stable(|| {
-        data.get_sessions()
-            .row_data(2)
-            .is_some_and(|row| row.row_kind == 1)
-    });
-    assert_eq!(session(1).multiplied_text.as_str(), "$0.15");
-    assert_eq!(session(2).multiplied_text.as_str(), "—");
-    shoot_both_sizes(&window, sw_win, shots, "multiplied-sessions");
-
-    // 修改倍率后历史金额随之重算
-    profile.multiplier_ppm = 2_000_000;
-    profiles_writer
-        .sender
-        .send(WriteRequest::ProfileSave(profile))
-        .unwrap();
-    pump_until_stable(|| {
-        data.get_sessions()
-            .row_data(0)
-            .is_some_and(|row| row.multiplied_text.as_str() == "$0.49")
-    });
+    wait_rows(&data, 216);
+    assert!(!data.get_load_more_failed());
+    assert!(!data.get_has_more());
+    assert_eq!(data.get_load_more_row(), -1);
+    assert!(data.get_error_text().is_empty());
 
     views.window_hidden();
     drop(views);
     drop(settings);
     usage.stop().unwrap();
-    drop((reader, writes));
-    profiles_writer.join().unwrap();
+    drop((signals_tx, writes));
     bridge.join().unwrap();
 }
 
 fn verify_error_state_when_database_missing() {
-    let dir = TempDir::new("u06-ledger-err");
+    let dir = TempDir::new("u23-ledger-err");
     let usage_db = dir.path().join("usage.db");
     drop(store::open(&usage_db).unwrap());
     let missing_db = dir.path().join("does-not-exist.db");
@@ -940,7 +874,7 @@ fn verify_error_state_when_database_missing() {
     .unwrap();
 
     let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
-    let mut ruler = RangeRulerState::new(date(2026, 12, 7), &settings.get().money);
+    let mut ruler = RangeRulerState::new(seed_range(), &settings.get().money);
     let views = MainViews::attach(
         &window,
         &bridge,
@@ -955,7 +889,6 @@ fn verify_error_state_when_database_missing() {
     );
 
     views.window_shown();
-    window.invoke_switch_view(MainView::Ledger);
 
     let data = window.global::<LedgerData>();
     pump_until(
@@ -969,4 +902,81 @@ fn verify_error_state_when_database_missing() {
     usage.stop().unwrap();
     drop((signals_tx, writes));
     bridge.join().unwrap();
+}
+
+/// 执行挂起的变更回调并按新状态布局一帧。
+fn settle(sw: &Rc<MinimalSoftwareWindow>) {
+    let size = sw.size();
+    let mut buffer =
+        vec![PremultipliedRgbaColor::default(); size.width as usize * size.height as usize];
+    for _ in 0..2 {
+        slint::platform::update_timers_and_animations();
+        sw.request_redraw();
+        sw.draw_if_needed(|renderer| {
+            renderer.render(&mut buffer, size.width as usize);
+        });
+    }
+}
+
+/// 滚轮与父级收起区域的联动（ui.md §4.2）。
+fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>) {
+    sw.set_size(LogicalSize::new(960.0, 400.0));
+    let window = probe::CollapseProbe::new().unwrap();
+    window.show().unwrap();
+    let data = window.global::<probe::LedgerData>();
+    let set_rows = |count: usize| {
+        data.set_requests(ModelRc::new(VecModel::from(vec![
+            Default::default();
+            count
+        ])));
+        settle(sw);
+    };
+    // 负值向后翻。位置落在表格的行上。
+    let wheel = |delta_y: f32| {
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(400.0, 190.0),
+                delta_x: 0.0,
+                delta_y,
+            });
+        settle(sw);
+        (window.get_collapsed(), window.get_offset())
+    };
+    let loads = Rc::new(Cell::new(0));
+    let counter = Rc::clone(&loads);
+    data.on_load_more_requested(move || counter.set(counter.get() + 1));
+
+    // 内容放得下时不收起
+    set_rows(5);
+    assert_eq!(wheel(-60.0), (0.0, 0.0));
+
+    // 先收起，收满后滚动表格；回到顶部后按同样距离归还
+    set_rows(40);
+    data.set_has_more(true);
+    data.set_load_more_row(39);
+    assert_eq!(wheel(-60.0), (60.0, 0.0));
+    assert_eq!(wheel(-60.0), (104.0, 16.0));
+    assert_eq!(wheel(-60.0), (104.0, 76.0));
+    assert_eq!(loads.get(), 0);
+    assert_eq!(wheel(60.0), (104.0, 16.0));
+    assert_eq!(wheel(60.0), (60.0, 0.0));
+    assert_eq!(wheel(60.0), (0.0, 0.0));
+
+    // 滚到加载行时取下一页
+    wheel(-10_000.0);
+    assert!(loads.get() > 0);
+
+    // 内容变少到放得下时收起距离归零
+    set_rows(5);
+    assert_eq!(window.get_collapsed(), 0.0);
+    assert_eq!(window.get_offset(), 0.0);
+
+    // 整表重读时回到顶部
+    set_rows(40);
+    assert_eq!(wheel(-300.0).0, 104.0);
+    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
+    settle(sw);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
+    window.hide().unwrap();
 }

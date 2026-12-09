@@ -24,7 +24,6 @@
 | 文档 | 内容 |
 | --- | --- |
 | [requirements.md](docs/requirements.md) | 产品目标、功能范围、不做的事、性能指标 |
-| [milestones.md](docs/milestones.md) | 开发批次与各批任务清单 |
 | [architecture.md](docs/architecture.md) | 技术栈选型、线程模型、代码布局、安全 |
 | [pricing.md](docs/pricing.md) | 计价规则、阶梯计价、价格表格式 |
 | [plugin-spec.md](docs/plugin-spec.md) | 插件开发规范 |
@@ -39,3 +38,5 @@
 ## 许可证
 
 [MIT](LICENSE)
+
+`plugins/` 清单中内嵌的软件与平台图标商标归各自所有者，不在 MIT 许可范围内。

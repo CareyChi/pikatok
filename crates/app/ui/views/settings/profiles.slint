@@ -61,6 +61,8 @@ export struct ProfileRow {
 
 export struct ProfileGroup {
     badge: string,
+    // 插件标识：清单里有图标时字母标改画图标
+    plugin_id: string,
     color_index: int,
     client: string,
     rows: [ProfileRow],
@@ -190,6 +192,7 @@ component GroupHeading inherits HorizontalLayout {
 
         LetterMark {
             text: root.info.badge;
+            plugin-id: root.info.plugin_id;
             color: root.info.color_index == 0 ? Theme.cat_1
                 : root.info.color_index == 1 ? Theme.cat_2
                 : root.info.color_index == 2 ? Theme.cat_3

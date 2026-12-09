@@ -1,6 +1,6 @@
 // 概览读数单元（ui.md §4.2 第 1 条「读数行」）：标签在上，大字读数与增减小字在同一行、
 // 小字紧跟大字右侧；单元放不下时缩小大字字号，大字与小字不重叠、不截断。
-// 整个单元可点击，悬停为 surface 底，选中效果同 §4.1 侧边栏列表项；单元之间的细分隔线由调用方画。
+// 整个单元可点击，悬停为 surface 底，选中为 charge-off 底色加左侧 charge 竖条；单元之间的细分隔线由调用方画。
 // 颜色、字号、间距只引用 Theme。
 //
 // 内部用隐藏探针量出文字的自然尺寸，再显式定位：字号依赖单元宽度，若让内部布局反过来决定
@@ -14,11 +14,12 @@ export component MetricCell inherits Rectangle {
     in property <string> delta;
     in property <ReadoutSize> size;
     // 首个读数与下方内容左对齐
-    in property <length> lead: Theme.space_12;
+    in property <length> lead: Theme.space_8;
     in property <bool> selected;
 
     callback clicked();
 
+    clip: true;
     forward-focus: i-focus;
     accessible-role: button;
     accessible-label: root.label + " " + root.value + (root.delta == "" ? "" : " " + root.delta);
@@ -33,7 +34,7 @@ export component MetricCell inherits Rectangle {
     // 缩小后的下限：仍大于增减小字的字号
     private property <length> min_size: Theme.font_size_md;
     // 大字与小字共用一行的可用宽度：扣掉左右留白与小字
-    private property <length> row_space: root.width - root.lead - Theme.space_12
+    private property <length> row_space: root.width - root.lead - Theme.space_8
         - (root.delta == "" ? Theme.zero : i-delta-probe.preferred-width + Theme.space_4);
     // 放不下时按可用宽度等比缩小大字字号
     private property <length> value_size: i-value-probe.preferred-width <= root.row_space
@@ -43,6 +44,7 @@ export component MetricCell inherits Rectangle {
     private property <length> row_height: max(i-value-fit.preferred-height, i-delta-probe.preferred-height);
     // 单元高度：标签一行 + 间距 + 读数行
     private property <length> content_height: i-label-probe.preferred-height + Theme.space_4 + root.row_height;
+    private property <length> top_pad: max(Theme.zero, (root.height - root.content_height) / 2);
 
     // 调用方按 min-height 定高，与现有读数单元一致
     min-height: root.content_height;
@@ -104,8 +106,8 @@ export component MetricCell inherits Rectangle {
 
     Text {
         x: root.lead;
-        y: Theme.zero;
-        width: max(Theme.zero, root.width - root.lead - Theme.space_12);
+        y: root.top_pad;
+        width: max(Theme.zero, root.width - root.lead - Theme.space_8);
         height: i-label-probe.preferred-height;
         text: root.label;
         color: Theme.text_dim;
@@ -119,7 +121,7 @@ export component MetricCell inherits Rectangle {
     // 大字读数
     Text {
         x: root.lead;
-        y: i-label-probe.preferred-height + Theme.space_4;
+        y: root.top_pad + i-label-probe.preferred-height + Theme.space_4;
         width: i-value-fit.preferred-width;
         height: i-value-fit.preferred-height;
         text: root.value;
@@ -132,14 +134,15 @@ export component MetricCell inherits Rectangle {
     // 增减小字：紧跟大字右侧，与大字底对齐，数字与文字的基线落在同一线上
     if root.delta != "" : Text {
         x: root.lead + i-value-fit.preferred-width + Theme.space_4;
-        y: i-label-probe.preferred-height + Theme.space_4 + root.row_height - i-delta-probe.preferred-height;
-        width: i-delta-probe.preferred-width;
+        y: root.top_pad + i-label-probe.preferred-height + Theme.space_4 + root.row_height - i-delta-probe.preferred-height;
+        width: max(Theme.zero, min(i-delta-probe.preferred-width, root.width - self.x - Theme.space_4));
         height: i-delta-probe.preferred-height;
         text: root.delta;
         color: Theme.text_dim;
         font-size: Theme.font_size_sm;
         font-family: Theme.font_ui;
         wrap: no-wrap;
+        overflow: elide;
     }
 
     i-touch := TouchArea {

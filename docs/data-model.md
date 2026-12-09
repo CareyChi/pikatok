@@ -8,13 +8,13 @@
 - 只有升级迁移，没有降级迁移。执行迁移前用 `VACUUM INTO` 把数据库备份到 `backups/pikatok-v<旧版本>.db`（WAL 模式下不直接复制文件），保留最近 3 份；回退依靠该备份。
 - 程序遇到高于自身的数据库版本时拒绝打开并提示，不尝试读写。
 - 连接参数：`journal_mode=WAL`、`synchronous=NORMAL`、`foreign_keys=ON`、`busy_timeout=5000`。
-- 各批次新增的表在该批次以新迁移加入，不修改已发布的迁移。
+- 新增的表以新迁移加入，不修改已发布的迁移。
 
 ## 2. 数据表
 
 时间一律存 UTC Unix 毫秒（`INTEGER`）。金额存纳元（`INTEGER`），附币种。token 计数存 `INTEGER`。例外：额度来源返回的数值（`quota_snapshots` 的 `used`、`limit`、`amount`、`total` 与提醒阈值 `alerts_sent.threshold`）单位与精度由来源决定，存十进制字符串（`TEXT`）。插件 id、数据流 id 为插件清单中的字符串。
 
-### `plugins`（P1）
+### `plugins`
 
 每个已发现插件（内置或用户）一行，记录用户侧状态。
 
@@ -30,7 +30,7 @@
 
 插件版本、来源（内置或用户）、加载错误只在内存中，不入库。
 
-### `files`（P1）
+### `files`
 
 | 列 | 类型 | 说明 |
 | --- | --- | --- |
@@ -50,7 +50,7 @@
 
 `UNIQUE(plugin_id, stream_id, path)`。插件被删除后其行保留，重新出现时继续使用。
 
-### `projects`（P1）
+### `projects`
 
 | 列 | 类型 | 说明 |
 | --- | --- | --- |
@@ -59,7 +59,7 @@
 
 项目名缺省取路径最后一级，同名时界面附上级目录区分。
 
-### `usage_events`（P1）
+### `usage_events`
 
 | 列 | 类型 | 说明 |
 | --- | --- | --- |
@@ -89,7 +89,7 @@
 
 批量导入：首次导入大批量历史数据时，写入前删除除 `UNIQUE(plugin_id, dedup)` 外的全部二级索引（逐条维护它们占写入耗时的约三分之二），导入结束后一次性重建；增量写入不删索引。每次打开数据库时都以 `CREATE INDEX IF NOT EXISTS` 补齐全部索引，导入中途退出或崩溃后下次启动即恢复。索引定义只有一份，迁移与重建共用。
 
-### `daily_rollup`（P1）
+### `daily_rollup`
 
 概览与图表读这张表，不扫描请求表。
 
@@ -103,15 +103,15 @@
 
 主键为全部维度列。写线程在写入、替换、合并、重算请求的同一事务内增减；系统时区变化后按日期重建。
 
-### `pricing_state`（P2）
+### `pricing_state`
 
 `model_id` TEXT PK、`digest` TEXT：每个价格模型条目在上次重算完成时的摘要（[pricing.md](pricing.md) §9）。
 
-### `app_state`（P1）
+### `app_state`
 
-`key` TEXT PK、`value` TEXT。键 `rollup_tz`：`daily_rollup` 所依据的系统时区（IANA 名），由 `RebuildRollup` 在同一事务写入。键 `purge_before`（P2 起写入）：数据清理的截止日期（本地日期 `YYYY-MM-DD`，与 `daily_rollup.day` 同口径），此后入库的早于该日期的记录直接丢弃，避免整体重读的文件把已清理的记录恢复（K09）。
+`key` TEXT PK、`value` TEXT。键 `rollup_tz`：`daily_rollup` 所依据的系统时区（IANA 名），由 `RebuildRollup` 在同一事务写入。键 `purge_before`（数据清理时写入）：数据清理的截止日期（本地日期 `YYYY-MM-DD`，与 `daily_rollup.day` 同口径），此后入库的早于该日期的记录直接丢弃，避免整体重读的文件把已清理的记录恢复（K09）。
 
-### `quota_accounts`（P3）
+### `quota_accounts`
 
 | 列 | 类型 | 说明 |
 | --- | --- | --- |
@@ -126,7 +126,7 @@
 
 自动账户每个插件至多一个：`UNIQUE(plugin_id) WHERE auto = 1`。
 
-### `quota_snapshots`（P3）
+### `quota_snapshots`
 
 | 列 | 类型 | 说明 |
 | --- | --- | --- |
@@ -145,15 +145,15 @@
 
 索引 `(account_id, item, ts)`。只在与同账户同项目的上一条不同时插入；同账户同项目时间早于已存最新一条的数据不插入（被动与主动来源合并时以较新为准）。保留 180 天，每日清理一次。
 
-### `quota_state`（P3）
+### `quota_state`
 
 每个账户一行：`account_id` PK（→ `quota_accounts.id`，级联删除）、`plan`、`fetched_at`、`error_kind`、`error_message`、`error_at`。`error_kind` 存 [plugin-spec.md](plugin-spec.md) §7.3 的错误种类标识。主动查询成功时清除三个错误列；失败时只写错误列，保留 `plan`、`fetched_at` 与快照。被动额度只写快照，不写本表。
 
-### `alerts_sent`（P3）
+### `alerts_sent`
 
 `account_id`、`item`、`threshold`、`period` 为主键；`account_id` → `quota_accounts.id`，级联删除。`item` 与 `quota_snapshots.item` 取值相同。`period` 是通知时窗口的 `resets_at`；窗口没有回满时间、以及余额阈值，记 0。同一周期内同一阈值只通知一次：存在 `period = 0` 或 `period` 尚未到达的记录时不通知（回满时间的小幅漂移不会造成重复通知）。记录在以下情况删除，阈值重新生效：`period` 非 0 且已到达；已用比例回落到阈值以下（余额回升到阈值以上），且 `period = 0` 或当前 `resets_at` 与 `period` 不同。
 
-### `profiles`（P5）
+### `profiles`
 
 | 列 | 类型 | 说明 |
 | --- | --- | --- |
@@ -167,7 +167,7 @@
 | `multiplier_ppm` | INTEGER | 计价倍率，百万分比；1 000 000 为原价 |
 | `sort` | INTEGER | — |
 
-### `switch_log`（P5）
+### `switch_log`
 
 `id`、`target`、`profile_id`（NULL 为“外部修改，配置未知”）、`ts`、`hash_before`、`hash_after`、`written_keys`（本次切换写入的键路径，JSON 数组，见 [dev-core.md](dev-core.md) §8.1）。请求按时间归属配置依据此表。
 
@@ -177,16 +177,24 @@
 
 ```toml
 [general]
-language = "zh-CN"          # zh-CN（内置）或语言插件 id（P6）；所选插件不可用时界面用简体中文，设置值保留
+language = "zh-CN"          # zh-CN（内置）或语言插件 id；所选插件不可用时界面用简体中文，设置值保留
 theme = "system"            # system | light | dark
+usage_refresh_secs = 5      # 本机用量刷新间隔（秒）：2 | 5 | 10 | 30 | 60
 autostart = false
 
 [money]
 display = "USD"             # 展示币种：USD | CNY
 usd_cny = "7.20"            # 固定汇率，用户填写；不联网获取
 
+[overview]
+range = "7d"                # today | 7d | 30d | month | all | custom
+# custom_start = "2026-11-10T00:00"   # 本地时间，精确到分钟
+# custom_end = "2026-12-09T02:14"
+# custom_end_now = false    # 为 true 时终点随当前时刻，忽略 custom_end
+
 [quota]
-default_refresh_secs = 300  # 插件与账户都未设置刷新间隔时使用，最小 60
+default_refresh_secs = 300  # 插件、账户与下一项都未设置刷新间隔时使用，最小 60
+# quota_refresh_secs = 900  # 额度查询间隔；缺省按插件建议值；0 仅手动，其他值最小 60；账户自己的设置优先
 order = "remaining"         # 账户排序：remaining（剩余比例升序）| manual（按 quota_accounts.sort）
 
 [alerts]

@@ -228,6 +228,7 @@ pub fn spawn_quota_service(config: QuotaServiceConfig) -> Result<QuotaService, Q
         plugins: config.plugins,
         env: config.env,
         default_refresh_secs: config.settings.quota.default_refresh_secs,
+        quota_refresh_secs: config.settings.quota.quota_refresh_secs,
         alerts: config.settings.alerts,
         http: config.io.http,
         query_secrets: config.io.query_secrets,
@@ -282,6 +283,8 @@ struct Worker {
     plugins: Vec<LoadedPlugin>,
     env: Environment,
     default_refresh_secs: u64,
+    /// 设置中的额度查询间隔，见 [`settings::Quota`]。
+    quota_refresh_secs: Option<u32>,
     alerts: settings::Alerts,
     http: Arc<dyn HttpClient>,
     query_secrets: Arc<dyn quota::SecretStore + Send + Sync>,
@@ -329,6 +332,7 @@ impl Worker {
                 }
                 Message::Settings { quota, alerts } => {
                     self.default_refresh_secs = quota.default_refresh_secs;
+                    self.quota_refresh_secs = quota.quota_refresh_secs;
                     self.alerts = alerts;
                     self.configure(&engine)?;
                 }
@@ -463,7 +467,11 @@ impl Worker {
         let mut scheduled = Vec::new();
         for account in accounts.iter().filter(|account| account.enabled) {
             scheduled.push(ScheduledAccount {
-                account: account.clone(),
+                // 账户自己的间隔优先于设置；两者都没有时由刷新计划取插件建议值或缺省值。
+                account: Account {
+                    refresh_secs: account.refresh_secs.or(self.quota_refresh_secs),
+                    ..account.clone()
+                },
                 fetched_at: query_quota_state(&db, account.id)?.and_then(|state| state.fetched_at),
             });
         }
@@ -844,8 +852,48 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
         notifications: Receiver<(String, String)>,
     }
 
+    fn interval_settings(quota_refresh_secs: Option<u32>) -> Settings {
+        let mut settings = Settings::default();
+        settings.quota.quota_refresh_secs = quota_refresh_secs;
+        settings
+    }
+
     impl Fixture {
         fn new(dir: &TestDir, plugins: Vec<LoadedPlugin>, secrets: &MemorySecrets) -> Self {
+            Self::with_settings(dir, plugins, secrets, Settings::default())
+        }
+
+        /// 新建示例账户，返回账户 id。
+        fn save_account(&self, refresh_secs: Option<u32>) -> i64 {
+            let (saved, result) = unbounded();
+            self.service
+                .control
+                .accounts(move |accounts| {
+                    let form = AccountForm {
+                        id: 0,
+                        label: "示例账户".into(),
+                        values: BTreeMap::from([("key".into(), Secret::new("fictional-key"))]),
+                        refresh_secs,
+                        enabled: true,
+                        sort: 0,
+                    };
+                    let manifest = plugin::parse_manifest(MANUAL).unwrap();
+                    saved
+                        .send(accounts.save(&manifest, &form).unwrap().id)
+                        .unwrap();
+                })
+                .unwrap();
+            let id = result.recv_timeout(WAIT).unwrap();
+            self.barrier();
+            id
+        }
+
+        fn with_settings(
+            dir: &TestDir,
+            plugins: Vec<LoadedPlugin>,
+            secrets: &MemorySecrets,
+            settings: Settings,
+        ) -> Self {
             let writer = writer(&dir.db());
             let (signals, account_changes) = split_account_signals(writer.signals.clone()).unwrap();
             let (request_tx, requests) = unbounded();
@@ -857,7 +905,7 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
                 account_changes,
                 plugins,
                 env: dir.env(),
-                settings: Settings::default(),
+                settings,
                 io: QuotaIo {
                     http: Arc::new(FakeHttp(request_tx)),
                     query_secrets: Arc::new(secrets.clone()),
@@ -1039,6 +1087,75 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
         assert_eq!(fixture.quota_changed(), id);
         fixture.barrier();
         assert!(fixture.notifications.try_recv().is_err());
+        fixture.shutdown();
+    }
+
+    /// 间隔优先级：账户 > 设置 > 插件建议值；未设置时按插件建议值。
+    #[test]
+    fn quota_interval_setting_ranks_between_account_and_plugin() {
+        let dir = TestDir::new();
+        let secrets = MemorySecrets::default();
+        let manifest = MANUAL.replace(
+            "account = \"manual\"",
+            "account = \"manual\"\nrefresh_secs = 600",
+        );
+        let plugins = || load("example-manual", &manifest);
+        let start =
+            |setting| Fixture::with_settings(&dir, plugins(), &secrets, interval_settings(setting));
+
+        // 设置的“仅手动”优先于插件建议值：从未查询过的账户也不查询。
+        let fixture = start(Some(0));
+        let id = fixture.save_account(None);
+        assert!(fixture.started.recv_timeout(QUIET).is_err());
+        // 账户自己的间隔优先于设置。
+        let own = fixture.save_account(Some(900));
+        assert_eq!(fixture.started.recv_timeout(WAIT).unwrap(), own);
+        assert_eq!(fixture.quota_changed(), own);
+
+        // 为尚未查询过的账户写入 100 秒前的数据：只有短于它的间隔会让它到期。
+        let (done, report) = unbounded();
+        let form = AccountForm {
+            id,
+            label: "示例账户".into(),
+            values: BTreeMap::new(),
+            refresh_secs: None,
+            enabled: true,
+            sort: 0,
+        };
+        fixture
+            .service
+            .control
+            .trial("example-manual".into(), form, move |result| {
+                done.send(result).unwrap();
+            })
+            .unwrap();
+        let mut report = report.recv_timeout(WAIT).unwrap().unwrap();
+        report.fetched_at = Timestamp::now() - SignedDuration::from_secs(100);
+        fixture
+            .writer
+            .sender
+            .send(WriteRequest::QuotaResult {
+                account_id: id,
+                result: Ok(report),
+            })
+            .unwrap();
+        assert_eq!(fixture.quota_changed(), id);
+        fixture.shutdown();
+
+        // 未设置时按插件建议的 600 秒，尚未到期；改为 60 秒后立即到期。
+        let fixture = start(None);
+        fixture.barrier();
+        assert!(fixture.started.recv_timeout(QUIET).is_err());
+        fixture
+            .service
+            .control
+            .apply_settings(&interval_settings(Some(60)))
+            .unwrap();
+        assert_eq!(fixture.started.recv_timeout(WAIT).unwrap(), id);
+        assert_eq!(fixture.quota_changed(), id);
+        // 账户的“仅手动”优先于设置。
+        fixture.save_account(Some(0));
+        assert!(fixture.started.recv_timeout(QUIET).is_err());
         fixture.shutdown();
     }
 

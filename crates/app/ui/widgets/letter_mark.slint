@@ -1,25 +1,50 @@
-// 字母标：圆角方块内的两个字母。底色由调用方按插件 id 摘要从分类板取，
-// 字母颜色取与底色对比度达标的一侧（浅色板用面板色，深色板用底色）。
+// 字母标：圆角方块内的两个字母，或插件清单里的图标。
+// 底色由调用方按插件 id 摘要从分类板取，字母颜色取与底色对比度达标的一侧
+// （浅色板用面板色，深色板用底色）。清单里有图标时改画白底圆角板（icon-plate）加图标。
 import { Theme } from "../theme.slint";
+import { PluginIcons } from "./plugin_icons.slint";
 
 export component LetterMark {
     in property <string> text: "";
     // 分类板色值：cat_1…cat_6
     in property <color> color: Theme.cat_1;
+    // 插件标识：清单里有图标时显示图标，否则显示字母标
+    in property <string> plugin-id: "";
+    // 边长；客户端按钮等处可放大到 28 px
+    in property <length> size: 20px;
 
-    width: 20px;
-    height: 20px;
+    width: root.size;
+    height: root.size;
     horizontal-stretch: 0;
     vertical-stretch: 0;
 
     accessible-role: image;
+
+    // 插件图标；插件没有图标时是空图（宽高为 0）
+    private property <image> icon: PluginIcons.icon-at(PluginIcons.revision, root.plugin-id);
+    private property <bool> has-icon: root.icon.width > 0;
 
     i-bg := Rectangle {
         border-radius: Theme.radius_control;
         background: root.color;
     }
 
-    Text {
+    // 有图标时用白底圆角板托着图标，图标按比例缩放居中
+    if root.has-icon : Rectangle {
+        border-radius: Theme.radius_control;
+        background: Theme.icon_plate;
+
+        Image {
+            x: Theme.space_4;
+            y: Theme.space_4;
+            width: root.size - Theme.space_8;
+            height: root.size - Theme.space_8;
+            source: root.icon;
+            image-fit: contain;
+        }
+    }
+
+    if !root.has-icon : Text {
         text: root.text;
         color: Theme.dark ? Theme.bg : Theme.surface;
         font-size: Theme.font_size_xs;

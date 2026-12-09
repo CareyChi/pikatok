@@ -1,6 +1,63 @@
-//! 窗口圆角与外边框（ui.md §4）：Windows 11 交给系统合成器绘制，其他系统由界面绘制。
+//! 窗口圆角与外边框（ui.md §4）：Windows 11 交给系统合成器绘制，其他系统由界面绘制；
+//! 以及 Windows 上的整窗不透明度与不抢焦点置顶。
 
 use std::io;
+
+#[cfg(target_os = "windows")]
+fn win32_handle(window: &slint::Window) -> io::Result<*mut std::ffi::c_void> {
+    use slint::winit_030::{
+        WinitWindowAccessor,
+        winit::raw_window_handle::{HasWindowHandle, RawWindowHandle},
+    };
+
+    window
+        .with_winit_window(
+            |w| match w.window_handle().map_err(io::Error::other)?.as_raw() {
+                RawWindowHandle::Win32(win32) => Ok(win32.hwnd.get() as *mut _),
+                _ => Err(io::Error::other("窗口句柄不是 Win32 类型")),
+            },
+        )
+        .ok_or_else(|| io::Error::other("原生窗口尚未创建"))?
+}
+
+/// 整个窗口（含系统画的边框）的不透明度，用于电量面板渐显渐隐（ui.md §2.3）。
+///
+/// 显示窗口时扩展样式会被重写，须在 `show` 之后调用。
+#[cfg(target_os = "windows")]
+pub fn set_window_alpha(window: &slint::Window, alpha: u8) -> io::Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongW, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongW,
+        WS_EX_LAYERED,
+    };
+
+    let hwnd = win32_handle(window)?;
+    // SAFETY: 句柄属于界面线程上存活的窗口，调用不涉及指针参数。
+    let ok = unsafe {
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED as i32);
+        SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA)
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// 把置顶窗口提到最上层，不改变焦点。
+#[cfg(target_os = "windows")]
+pub fn raise_window(window: &slint::Window) -> io::Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    };
+
+    let hwnd = win32_handle(window)?;
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    // SAFETY: 句柄属于界面线程上存活的窗口，调用不涉及指针参数。
+    if unsafe { SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 /// 让系统合成器给窗口画圆角和 `border` 色的 1 px 外边框；`border` 的透明度不生效。
 ///
@@ -9,10 +66,6 @@ use std::io;
 /// 须在界面线程、原生窗口创建之后调用，取不到窗口句柄时返回错误。
 #[cfg(target_os = "windows")]
 pub fn apply_window_frame(window: &slint::Window, border: slint::Color) -> io::Result<bool> {
-    use slint::winit_030::{
-        WinitWindowAccessor,
-        winit::raw_window_handle::{HasWindowHandle, RawWindowHandle},
-    };
     use windows::Win32::{
         Foundation::{E_INVALIDARG, HWND},
         Graphics::Dwm::{
@@ -37,14 +90,7 @@ pub fn apply_window_frame(window: &slint::Window, border: slint::Color) -> io::R
         }
     }
 
-    let hwnd = window
-        .with_winit_window(
-            |w| match w.window_handle().map_err(io::Error::other)?.as_raw() {
-                RawWindowHandle::Win32(win32) => Ok(HWND(win32.hwnd.get() as *mut _)),
-                _ => Err(io::Error::other("窗口句柄不是 Win32 类型")),
-            },
-        )
-        .ok_or_else(|| io::Error::other("原生窗口尚未创建"))??;
+    let hwnd = HWND(win32_handle(window)?);
 
     // Windows 11 之前的系统不认识圆角与边框色属性，对有效窗口返回 E_INVALIDARG。
     match set_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND) {

@@ -1,3 +1,0 @@
-{"timestamp":"2026-12-01T10:10:00.000Z","model":"dfmodel","dedup":["msg_g1"],"session":"00000000-0000-4000-8000-000000000004","cwd":"/synthetic/project-gamma","subagent":false,"input":1000,"output":120,"cache_read":8000}
-{"timestamp":"2026-12-01T10:10:30.000Z","model":"dfmodel","dedup":["msg_g2"],"session":"00000000-0000-4000-8000-000000000004","cwd":"/synthetic/project-gamma","subagent":false,"input":3000,"output":260,"cache_read":12000}
-{"timestamp":"2026-12-01T10:11:00.000Z","model":"qfmodel","dedup":["msg_g3"],"session":"00000000-0000-4000-8000-000000000004","cwd":"/synthetic/project-gamma","subagent":false,"input":2000,"output":200}

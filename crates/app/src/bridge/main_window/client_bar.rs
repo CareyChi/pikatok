@@ -1,4 +1,4 @@
-//! 软件侧边栏的数据接入（ui.md §4.1；dev-ui.md U17）。
+//! 客户端按钮行的数据接入（ui.md §4.1）。
 //!
 //! 读取（插件清单、插件标识与聚合查询）始终在后台线程进行；同时只有一个读取，期间合并为结束后的一次。
 
@@ -9,23 +9,24 @@ use std::{
     thread,
 };
 
-use crossbeam_channel::{Receiver, TryRecvError, bounded};
+use crossbeam_channel::bounded;
 use model::Currency;
 use plugin::RegistryError;
 use slint::{ComponentHandle, ModelRc, VecModel};
-use store::{ChangeSignal, CurrencyTotals, DateRange, OverviewReport, StoreError};
+use store::{ChangeSignal, CurrencyTotals, OverviewReport, StoreError};
 use thiserror::Error;
 
 use super::{
     format_currency_totals_plain,
     ledger::format::plugin_color_index,
     money_conversion,
-    overview::sync_rows,
+    overview::{LoadSlot, PollOutcome, sync_rows},
     plugin_meta::{PluginMetas, read_plugin_metas},
-    ui::{MainWindow, SidebarData, SidebarItem},
+    range_model::RangeSelection,
+    ui::{ClientBarData, ClientItem, MainWindow},
     views::ViewContext,
 };
-use crate::bridge::panel::PANEL_EMPTY_VALUE;
+use crate::{bridge::panel::PANEL_EMPTY_VALUE, settings::Money as MoneySettings};
 
 #[derive(Debug, Error)]
 enum LoadError {
@@ -42,12 +43,13 @@ struct Load {
     plugins: PluginMetas,
 }
 
-fn load(db_path: &Path, data_dir: &Path, range: DateRange) -> Result<Load, LoadError> {
+fn load(db_path: &Path, data_dir: &Path, selection: RangeSelection) -> Result<Load, LoadError> {
     let connection = store::open_read_only(db_path)?;
+    let resolved = selection.resolve_now(|| store::query_first_usage_day(&connection))?;
     Ok(Load {
         ids: store::query_usage_plugin_ids(&connection)?,
-        // 只取所选范围的数据，比较范围不用，传入同一范围。
-        report: store::query_overview_report(&connection, range, range, None)?,
+        // 按钮金额不与上一范围比较。
+        report: store::query_overview_range_report(&connection, resolved.range, None, None)?,
         plugins: read_plugin_metas(data_dir)?,
     })
 }
@@ -86,9 +88,9 @@ fn cost_text(
 }
 
 /// 首项为“全部”，其后是有用量记录的软件插件，按名称固定排序（ui.md §4.1）。
-fn build_items(load: &Load, display: Currency, usd_cny_nano: i128) -> Vec<SidebarItem> {
+fn build_items(load: &Load, display: Currency, usd_cny_nano: i128) -> Vec<ClientItem> {
     let summary = &load.report.summary;
-    let mut items = vec![SidebarItem {
+    let mut items = vec![ClientItem {
         plugin_id: String::new().into(),
         name: crate::tr!("全部").into(),
         badge: String::new().into(),
@@ -103,7 +105,7 @@ fn build_items(load: &Load, display: Currency, usd_cny_nano: i128) -> Vec<Sideba
         .into(),
     }];
 
-    let mut plugins: Vec<SidebarItem> = load
+    let mut plugins: Vec<ClientItem> = load
         .ids
         .iter()
         .map(|id| {
@@ -114,7 +116,7 @@ fn build_items(load: &Load, display: Currency, usd_cny_nano: i128) -> Vec<Sideba
                 .find(|item| &item.plugin_id == id)
                 .map(|item| &item.totals);
             let unpriced = load.report.unpriced.by_plugin.get(id).copied().unwrap_or(0);
-            SidebarItem {
+            ClientItem {
                 plugin_id: id.clone().into(),
                 name: meta.name.into(),
                 badge: meta.badge.into(),
@@ -138,26 +140,28 @@ fn build_items(load: &Load, display: Currency, usd_cny_nano: i128) -> Vec<Sideba
     items
 }
 
-pub struct Sidebar {
+pub struct ClientBar {
     context: ViewContext,
-    items: Rc<VecModel<SidebarItem>>,
-    pending: Option<Receiver<Result<Load, LoadError>>>,
+    items: Rc<VecModel<ClientItem>>,
+    load_slot: LoadSlot<Result<Load, LoadError>>,
     /// 正在进行的读取线程；释放前等它结束，避免数据库连接在模块消失后仍被占用。
     worker: Option<thread::JoinHandle<()>>,
-    queued: bool,
+    /// 上次用于换算金额的展示币种与汇率；仅其变化时由设置监听触发重算。
+    money: (Currency, i128),
 }
 
-impl Sidebar {
-    /// 在此注册 `SidebarData` 上的回调。
+impl ClientBar {
+    /// 在此注册 `ClientBarData` 上的回调。
     pub fn attach(window: &MainWindow, context: ViewContext) -> Rc<RefCell<Self>> {
+        let money = money_conversion(&context.settings.get().money);
         let module = Rc::new(RefCell::new(Self {
             context,
             items: Rc::default(),
-            pending: None,
+            load_slot: LoadSlot::default(),
             worker: None,
-            queued: false,
+            money,
         }));
-        let data = window.global::<SidebarData>();
+        let data = window.global::<ClientBarData>();
         {
             let this = module.borrow();
             data.set_items(ModelRc::from(Rc::clone(&this.items)));
@@ -176,53 +180,61 @@ impl Sidebar {
             }
         });
 
-        // 展示币种与汇率变化后金额重新换算
+        // 仅展示币种与汇率变化时重算，避免时间范围等其他设置写入与 views.rs 的 range_changed 重复查询
         let weak = Rc::downgrade(&module);
         let settings = Rc::clone(&module.borrow().context.settings);
-        settings.on_change(move |_| {
+        settings.on_change(move |settings| {
             if let Some(module) = weak.upgrade() {
-                module.borrow_mut().reload();
+                module.borrow_mut().on_money_changed(&settings.money);
             }
         });
 
         module
     }
 
-    /// 侧边栏选中软件；空标识为“全部”。
+    fn on_money_changed(&mut self, money: &MoneySettings) {
+        let next = money_conversion(money);
+        if self.money == next {
+            return;
+        }
+        self.money = next;
+        self.reload();
+    }
+
+    /// 按钮选中软件；空标识为“全部”。
     fn select(&self, plugin_id: &str) {
         let plugin = (!plugin_id.is_empty()).then(|| plugin_id.to_owned());
         self.context.select_plugin(plugin);
     }
 
     pub fn reload(&mut self) {
-        if self.pending.is_some() {
-            self.queued = true;
+        let Some(generation) = self.load_slot.begin() else {
             return;
-        }
+        };
         let (sender, receiver) = bounded(1);
         let db_path = self.context.env.db_path.clone();
         let data_dir = self.context.env.data_dir.clone();
-        let range = self.context.range();
+        let selection = self.context.range();
         let window = self.context.window.clone();
         let spawned = thread::Builder::new()
-            .name("pikatok-sidebar-query".into())
+            .name("pikatok-client-bar-query".into())
             .spawn(move || {
-                // 接收端随侧边栏释放时结果丢弃。
-                let _ = sender.send(load(&db_path, &data_dir, range));
+                // 接收端随本模块释放时结果丢弃。
+                let _ = sender.send((generation, load(&db_path, &data_dir, selection)));
                 if let Err(error) = window.upgrade_in_event_loop(|window| {
-                    window.global::<SidebarData>().invoke_results_ready();
+                    window.global::<ClientBarData>().invoke_results_ready();
                 }) {
-                    eprintln!("回填侧边栏列表失败：{error}");
+                    eprintln!("回填客户端按钮失败：{error}");
                 }
             });
         match spawned {
             Ok(worker) => {
-                self.pending = Some(receiver);
+                self.load_slot.attach(receiver);
                 self.worker = Some(worker);
             }
             Err(error) => {
-                eprintln!("启动侧边栏后台查询失败：{error}");
-                self.pending = None;
+                eprintln!("启动客户端按钮后台查询失败：{error}");
+                self.load_slot.clear_pending();
             }
         }
     }
@@ -235,38 +247,34 @@ impl Sidebar {
     }
 
     fn poll(&mut self) {
-        let Some(pending) = &self.pending else {
+        let (outcome, need_reload) = self.load_slot.poll();
+        if matches!(outcome, PollOutcome::Empty) {
             return;
-        };
-        let result = match pending.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => None,
-        };
-        self.pending = None;
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        match result {
-            Some(Ok(load)) => self.apply(&load),
-            Some(Err(error)) => eprintln!("查询侧边栏列表失败：{error}"),
-            None => {}
+        match outcome {
+            PollOutcome::Ready(Ok(load)) => self.apply(&load),
+            PollOutcome::Ready(Err(error)) => eprintln!("查询客户端按钮失败：{error}"),
+            PollOutcome::Stale | PollOutcome::Disconnected | PollOutcome::Empty => {}
         }
-        if std::mem::take(&mut self.queued) {
+        if need_reload {
             self.reload();
         }
     }
 
     fn apply(&mut self, load: &Load) {
         let (display, usd_cny_nano) = money_conversion(&self.context.settings.get().money);
+        self.money = (display, usd_cny_nano);
         sync_rows(&self.items, build_items(load, display, usd_cny_nano));
     }
 }
 
-impl Drop for Sidebar {
+impl Drop for ClientBar {
     fn drop(&mut self) {
         // 先放掉接收端，线程发送失败后立即结束；再等它关掉只读连接。
-        self.pending = None;
+        self.load_slot.clear_pending();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -365,12 +373,10 @@ mod tests {
                         totals: totals(1, 0, 0),
                     },
                 ],
-                ..OverviewSummary::default()
             },
             OverviewUnpriced {
                 total: 1,
                 by_plugin: [("example-unpriced".to_string(), 1)].into(),
-                ..OverviewUnpriced::default()
             },
         );
         let items = build_items(&load, USD, RATE);
@@ -404,5 +410,59 @@ mod tests {
         assert!(!affects(&ChangeSignal::SwitchLogged {
             target: "example".into(),
         }));
+    }
+
+    #[test]
+    fn stale_client_bar_result_does_not_overwrite_items() {
+        use slint::Model;
+
+        let items = VecModel::<ClientItem>::default();
+        let mut slot: LoadSlot<Load> = LoadSlot::default();
+
+        // 发起第一次查询（近 7 天）
+        let gen1 = slot.begin().unwrap();
+        let (tx1, rx1) = bounded(1);
+        slot.attach(rx1);
+
+        // 返回前发起第二次查询（全部）
+        assert_eq!(slot.begin(), None);
+
+        // 旧结果先到：丢弃且不写模型
+        let stale = load(
+            &["example-a"],
+            OverviewSummary {
+                totals: totals(1, 10_000_000_000, 0),
+                ..OverviewSummary::default()
+            },
+            OverviewUnpriced::default(),
+        );
+        tx1.send((gen1, stale)).unwrap();
+        let (outcome, need_reload) = slot.poll();
+        if let PollOutcome::Ready(loaded) = outcome {
+            sync_rows(&items, build_items(&loaded, USD, RATE));
+        }
+        assert!(need_reload);
+        assert_eq!(items.row_count(), 0);
+
+        // 第二次查询返回最新结果并写入模型
+        let gen2 = slot.begin().unwrap();
+        let (tx2, rx2) = bounded(1);
+        slot.attach(rx2);
+        let latest = load(
+            &["example-a"],
+            OverviewSummary {
+                totals: totals(2, 50_000_000_000, 0),
+                ..OverviewSummary::default()
+            },
+            OverviewUnpriced::default(),
+        );
+        tx2.send((gen2, latest)).unwrap();
+        let (outcome, need_reload) = slot.poll();
+        assert!(!need_reload);
+        match outcome {
+            PollOutcome::Ready(loaded) => sync_rows(&items, build_items(&loaded, USD, RATE)),
+            _ => panic!("最新代次应写入模型"),
+        }
+        assert_eq!(items.row_data(0).unwrap().cost, "$50.00");
     }
 }

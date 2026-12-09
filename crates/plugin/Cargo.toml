@@ -4,9 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+base64 = "0.23"
 globset = "0.4"
 jiff = "0.2"
 model = { path = "../model" }
+png = "0.18"
 regex = "1"
 schemars = "1"
 semver = "1"

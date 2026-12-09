@@ -437,6 +437,7 @@ impl AccountSettings {
             .map(|(id, entry)| {
                 let row = AccountPluginChoice {
                     badge: entry.badge.as_str().into(),
+                    plugin_id: id.clone().into(),
                     color_index: plugin_color_index(id),
                     name: entry.name.as_str().into(),
                 };
@@ -814,6 +815,7 @@ impl AccountSettings {
                 let row = AccountRow {
                     id: account.id as i32,
                     badge: badge.into(),
+                    plugin_id: account.plugin_id.clone().into(),
                     color_index: plugin_color_index(&account.plugin_id),
                     name: account.label.as_str().into(),
                     plugin: name.into(),

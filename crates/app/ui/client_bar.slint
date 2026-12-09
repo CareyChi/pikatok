@@ -1,0 +1,213 @@
+// 客户端按钮行（ui.md §4.1）：最左为“全部”，其后各软件插件；每个按钮图标在上、金额在下，
+// 整体是一个按钮。超出一行时横向滚动。
+// 数据与回调放在 ClientBarData，由 src/bridge/main_window/client_bar.rs 接入。
+import { Theme } from "theme.slint";
+import { LetterMark } from "widgets/letter_mark.slint";
+
+// 按钮项：plugin_id 为空串表示“全部”，此时上方写名称而非图标。
+export struct ClientItem {
+    plugin_id: string,
+    name: string,
+    badge: string,
+    color_idx: int,
+    cost: string,
+}
+
+export global ClientBarData {
+    in property <[ClientItem]> items: [];
+    // 选中的插件标识；空串为“全部”。
+    in-out property <string> selected_plugin_id: "";
+
+    callback plugin_selected(string);
+    // 后台读取结束，由 Rust 侧取走结果
+    callback results_ready();
+
+    pure public function cat_color(idx: int) -> color {
+        if idx == 1 { return Theme.cat_2; }
+        if idx == 2 { return Theme.cat_3; }
+        if idx == 3 { return Theme.cat_4; }
+        if idx == 4 { return Theme.cat_5; }
+        if idx == 5 { return Theme.cat_6; }
+        return Theme.cat_1;
+    }
+}
+
+component ClientButton {
+    in property <ClientItem> item;
+    in property <bool> selected: false;
+    out property <bool> hovered: i-touch.has-hover;
+
+    // 键盘焦点落到本按钮上
+    callback focused();
+
+    width: max(Theme.client_button_min_width, i-column.preferred-width);
+    forward-focus: i-focus;
+
+    accessible-role: button;
+    accessible-label: root.item.name + " " + root.item.cost;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    accessible-action-default => {
+        root.activate();
+    }
+
+    function activate() {
+        ClientBarData.plugin_selected(root.item.plugin_id);
+    }
+
+    Rectangle {
+        background: root.selected ? Theme.charge_off
+            : i-touch.has-hover ? Theme.surface
+            : Theme.transparent_color;
+    }
+
+    // 选中项底部强调条
+    if root.selected : Rectangle {
+        y: parent.height - self.height;
+        height: Theme.selected_bar_width;
+        background: Theme.charge;
+    }
+
+    i-column := VerticalLayout {
+        padding: Theme.space_4;
+        padding-left: Theme.space_8;
+        padding-right: Theme.space_8;
+        alignment: center;
+
+        HorizontalLayout {
+            height: Theme.client_icon_size;
+            alignment: center;
+
+            if root.item.plugin_id != "" : LetterMark {
+                text: root.item.badge;
+                color: ClientBarData.cat_color(root.item.color_idx);
+                plugin-id: root.item.plugin_id;
+                size: Theme.client_icon_size;
+            }
+
+            if root.item.plugin_id == "" : Text {
+                text: root.item.name;
+                color: Theme.text;
+                font-size: Theme.font_size_md;
+                font-family: Theme.font_ui;
+                font-weight: 600;
+                wrap: no-wrap;
+                vertical-alignment: center;
+            }
+        }
+
+        Text {
+            text: root.item.cost;
+            color: Theme.text_dim;
+            font-size: Theme.font_size_xs;
+            font-family: Theme.font_mono;
+            horizontal-alignment: center;
+            wrap: no-wrap;
+        }
+    }
+
+    i-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.activate();
+        }
+    }
+
+    i-focus := FocusScope {
+        x: Theme.zero;
+        width: Theme.zero;
+        changed has-focus => {
+            if self.has-focus {
+                root.focused();
+            }
+        }
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.activate();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if i-focus.has-focus : Rectangle {
+        border-width: Theme.focus_ring_width;
+        border-color: Theme.focus_ring;
+        border-radius: Theme.radius_control;
+    }
+}
+
+// 软件名悬停提示。它伸出按钮行下缘，须声明在下方各行之后才不被盖住。
+export component ClientTip inherits Rectangle {
+    in property <string> text;
+
+    width: i-text.preferred-width + Theme.space_8 * 2;
+    height: i-text.preferred-height + Theme.space_4 * 2;
+    background: Theme.surface;
+    border-width: Theme.border_width;
+    border-color: Theme.hairline;
+    border-radius: Theme.radius_control;
+
+    i-text := Text {
+        x: Theme.space_8;
+        y: Theme.space_4;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        text: root.text;
+        color: Theme.text;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_ui;
+        wrap: no-wrap;
+    }
+}
+
+export component ClientBar {
+    height: Theme.client_bar_height;
+
+    // 悬停提示的软件名与它指向的按钮中心，由调用方用 ClientTip 画出
+    out property <string> tip-text: "";
+    out property <length> tip-center: Theme.zero;
+    private property <string> tip-id: "";
+
+    // 只能横向滚动的列表不消费纵向滚轮，在外层换算成横向滚动
+    TouchArea {
+        scroll-event(event) => {
+            if i-flick.content-width <= i-flick.width || event.delta-y == 0 {
+                return reject;
+            }
+            root.tip-text = "";
+            i-flick.content-x = clamp(i-flick.content-x + event.delta-y, i-flick.width - i-flick.content-width, Theme.zero);
+            return accept;
+        }
+
+        i-flick := Flickable {
+            content-width: max(i-row.preferred-width, self.width);
+
+            i-row := HorizontalLayout {
+                padding-left: Theme.space_16;
+                padding-right: Theme.space_16;
+                spacing: Theme.space_4;
+                alignment: start;
+
+                for item in ClientBarData.items : ClientButton {
+                    item: item;
+                    selected: item.plugin_id == ClientBarData.selected_plugin_id;
+                    changed hovered => {
+                        // “全部”的名称已写在按钮上
+                        if self.hovered && item.plugin_id != "" {
+                            root.tip-id = item.plugin_id;
+                            root.tip-text = item.name;
+                            root.tip-center = self.absolute-position.x - root.absolute-position.x + self.width / 2;
+                        } else if root.tip-id == item.plugin_id {
+                            root.tip-text = "";
+                        }
+                    }
+                    focused => {
+                        i-flick.content-x = clamp(i-flick.content-x, -self.x, i-flick.width - self.x - self.width);
+                    }
+                }
+            }
+        }
+    }
+
+}

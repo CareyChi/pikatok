@@ -17,24 +17,24 @@ pub use multiplier::{
     MultipliedLedgerPage, MultipliedLedgerRow, MultipliedSessionPage, MultipliedSessionSummary,
     query_ledger_page_with_multiplier, query_sessions_page_with_multiplier,
 };
-pub use overview_query::{OverviewReport, OverviewUnpriced, query_overview_report};
+pub use overview_query::{OverviewReport, OverviewUnpriced};
 pub use pricing_state::{PricingCombo, query_pricing_combos, query_pricing_state};
 pub use profiles::{
     ProfileAttribution, query_latest_switch, query_profile_attribution, query_profiles,
 };
 pub use query::{
-    CurrencyTotals, DailySeriesPoint, DateRange, HighTierStats, LedgerCursor, LedgerFilter,
-    LedgerPage, LedgerRow, LedgerStatusFilter, ModelBreakdown, OverviewSummary, PanelSummary,
-    PluginBreakdown, ProjectBreakdown, SessionCursor, SessionPage, SessionSummary, StreamStats,
-    UnpricedModelCount, UnpricedSummary, UsageTotals, local_date_range_bounds, query_daily_series,
-    query_high_tier_stats, query_ledger_page, query_overview, query_panel_summary,
-    query_sessions_page, query_stream_stats, query_unpriced_models, query_unpriced_summary,
-    query_usage_plugin_ids, query_usage_totals,
+    CurrencyTotals, DailySeriesPoint, DateRange, LedgerCursor, LedgerFilter, LedgerPage, LedgerRow,
+    LedgerStatusFilter, OverviewSummary, PanelSummary, PluginBreakdown, SessionCursor, SessionPage,
+    SessionSummary, StreamStats, UnpricedModelCount, UnpricedSummary, UsageDimension, UsageGroup,
+    UsageGroupKey, UsageRange, UsageTotals, local_date_range_bounds, query_daily_series,
+    query_first_usage_day, query_ledger_page, query_overview, query_overview_range_report,
+    query_panel_summary, query_sessions_page, query_stream_stats, query_unpriced_models,
+    query_unpriced_summary, query_usage_groups, query_usage_plugin_ids, query_usage_totals,
 };
 pub use quota::{
     QuotaSnapshot, QuotaState, query_alert_sent, query_quota_snapshots, query_quota_state,
 };
-pub use quota_history::{query_balance_days_left, query_quota_history};
+pub use quota_history::query_balance_days_left;
 pub use rollup::rebuild_rollup;
 pub use write::{UsageFile, WriteStats, reprice, reprice_with_state, reset_file, write_usage};
 pub use writer::{ChangeSignal, WriterHandle, spawn_writer};

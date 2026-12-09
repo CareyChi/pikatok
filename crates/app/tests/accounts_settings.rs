@@ -19,21 +19,21 @@ use std::{
 
 use app::accounts::{AccountForm, manual_order, split_account_signals};
 use app::bridge::Bridge;
-use app::bridge::main_window::RangeRulerState;
 use app::bridge::main_window::accounts::{AccountSettings, AccountsConfig, AccountsTarget};
 use app::bridge::main_window::ui::{
     AccountFieldError, AccountsData, AccountsListError, AccountsLoadState, AccountsStep,
-    AccountsTrialState, AlertsData, MainView, MainWindow, QuotaData, Theme, ThemeMode,
+    AccountsTrialState, AlertsData, MainWindow, Theme, ThemeMode,
 };
 use app::bridge::main_window::views::{
     MainViews, Navigation, Page, SharedSettings, ViewEnv, ViewModule,
 };
+use app::bridge::main_window::{RangeRulerState, range_model::RangeSelection};
 use app::quota_service::{QuotaControl, QuotaIo, QuotaServiceConfig, spawn_quota_service};
 use app::secrets::{Secret, SecretError, SecretStore};
 use app::settings::{Currency, QuotaOrder, Settings};
 use app::usage::{PLUGIN_API_VERSION, UsageConfig, spawn_usage};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use jiff::{civil::date, tz::TimeZone};
+use jiff::tz::TimeZone;
 use model::{Account, WriteRequest};
 use plugin::{BuiltinPlugin, Environment, HostInfo, load_plugins};
 use quota::{HttpClient, HttpRequest, HttpResponse, QuotaError, SystemCredentialReader};
@@ -331,7 +331,7 @@ impl Screen {
     /// 单击左侧锚点目录：0 插件、1 账户、2 提醒。
     fn anchor(&self, index: u8) {
         self.render();
-        let position = LogicalPosition::new(260.0, 80.0 + 8.0 + f32::from(index) * 32.0 + 14.0);
+        let position = LogicalPosition::new(60.0, 80.0 + 8.0 + f32::from(index) * 32.0 + 14.0);
         let button = PointerEventButton::Left;
         let window = self.window.window();
         window.dispatch_event(WindowEvent::PointerPressed { position, button });
@@ -936,7 +936,7 @@ fn views_flows(
     })
     .unwrap();
     let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
-    let mut ruler = RangeRulerState::new(date(2026, 12, 7), &settings.get().money);
+    let mut ruler = RangeRulerState::new(RangeSelection::Last7Days, &settings.get().money);
     let views = MainViews::attach(
         &screen.window,
         &bridge,
@@ -1009,14 +1009,14 @@ fn views_flows(
     screen.anchor(2);
     screen.shot("alerts");
     // 单击输入框一次即可编辑，回车保存
-    screen.click(LogicalPosition::new(549.0, 122.0));
+    screen.click(LogicalPosition::new(349.0, 122.0));
     screen.replace_text("70");
     screen.press(Key::Return);
     assert_eq!(alerts.get_thresholds_text(), "70");
     assert_eq!(settings.get().alerts.thresholds, [70]);
     // 单击框内左侧留白同样聚焦，Tab 移走焦点时保存
     screen.press(Key::Tab);
-    screen.click(LogicalPosition::new(473.0, 122.0));
+    screen.click(LogicalPosition::new(273.0, 122.0));
     screen.replace_text("95, 80");
     screen.press(Key::Tab);
     assert_eq!(alerts.get_thresholds_text(), "80, 95");
@@ -1065,48 +1065,6 @@ fn views_flows(
     alerts.invoke_remove_requested(0);
     assert!(settings.get().alerts.balance_below.is_empty());
     assert_eq!(alerts.get_balances().row_count(), 0);
-
-    // —— 额度视图：手动顺序下自动账户在前 ——
-    writer
-        .sender
-        .send(WriteRequest::AccountSave(Account {
-            id: 0,
-            plugin_id: "example-other".into(),
-            auto: true,
-            label: "排序示例".into(),
-            inputs: Default::default(),
-            secret_refs: Default::default(),
-            refresh_secs: None,
-            enabled: true,
-            sort: 100,
-        }))
-        .unwrap();
-    screen.pump_until("写入自动账户", || {
-        accounts_in(db_path)
-            .iter()
-            .any(|account| account.sort == 100)
-    });
-    let quota_view = screen.window.global::<QuotaData>();
-    let position = || {
-        quota_view
-            .get_accounts()
-            .iter()
-            .position(|row| row.name == "排序示例")
-    };
-    let enabled = accounts_in(db_path)
-        .iter()
-        .filter(|account| account.enabled)
-        .count();
-    screen.set_settings_open(false);
-    screen.window.invoke_switch_view(MainView::Quota);
-    assert_eq!(views.page(), Some(Page::Quota));
-    screen.pump_until("额度视图读取", || position() == Some(enabled - 1));
-    settings
-        .update(|settings| settings.quota.order = QuotaOrder::Manual)
-        .unwrap();
-    screen.set_settings_open(true);
-    screen.set_settings_open(false);
-    screen.pump_until("手动顺序", || position() == Some(0));
 
     views.window_hidden();
     drop(views);

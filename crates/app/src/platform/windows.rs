@@ -13,7 +13,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    GetCursorPos, SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
 };
 
 use super::{PANEL_GAP_LOGICAL, PhysicalPoint, PhysicalRect, PhysicalSize, clamp_axis};
@@ -146,188 +146,17 @@ pub(super) fn reduce_motion_enabled() -> bool {
     ok != 0 && animations_enabled == 0
 }
 
-/// 点是否落在矩形内（右、下边界不含，与 Win32 屏幕坐标一致）。
-fn rect_contains(rect: PhysicalRect, point: PhysicalPoint) -> bool {
-    point.x >= rect.x && point.x < rect.right() && point.y >= rect.y && point.y < rect.bottom()
-}
-
-/// 这次鼠标按下是否应隐藏面板：落在面板外，且不在忽略矩形（托盘图标）内。
-pub fn is_dismiss_click(
-    panel: PhysicalRect,
-    ignore: Option<PhysicalRect>,
-    point: PhysicalPoint,
-) -> bool {
-    !rect_contains(panel, point) && !ignore.is_some_and(|rect| rect_contains(rect, point))
-}
-
-/// 面板显示期间的“点击面板以外”监听（bugs.md B02）。
-///
-/// 面板没拿到前台时收不到失去焦点事件，因此在面板显示期间安装低级鼠标钩子；
-/// 监听句柄丢弃时卸载钩子并结束监听线程，面板隐藏后不保留钩子与线程。
+/// 光标的屏幕物理坐标；系统取不到时（如锁屏）为 `None`。
 #[cfg(target_os = "windows")]
-mod outside_click {
-    use std::{
-        io,
-        ptr::null_mut,
-        sync::{Arc, Mutex, mpsc},
-        thread::{self, JoinHandle},
-    };
-
-    use windows_sys::Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-        System::Threading::GetCurrentThreadId,
-        UI::WindowsAndMessaging::{
-            CallNextHookEx, GetMessageW, GetWindowRect, HC_ACTION, MSG, MSLLHOOKSTRUCT,
-            PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
-            WH_MOUSE_LL, WM_APP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
-        },
-    };
-
-    use super::{PhysicalPoint, PhysicalRect, is_dismiss_click};
-
-    /// 发给监听线程的结束消息。
-    const STOP_MESSAGE: u32 = WM_APP;
-
-    type Callback = Arc<dyn Fn() + Send + Sync>;
-
-    struct Watch {
-        panel: isize,
-        ignore: Option<PhysicalRect>,
-        on_outside: Callback,
-    }
-
-    /// 钩子过程没有用户参数，监听参数放在全局；同一时刻只监听一个面板。
-    static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
-
-    /// 读取监听参数，判断这次按下是否落在面板外；是则返回回调。
-    fn dismiss_callback(lparam: LPARAM) -> Option<Callback> {
-        // SAFETY: lparam 指向系统传入的 MSLLHOOKSTRUCT，在本次钩子调用期间有效。
-        let point = unsafe { (*(lparam as *const MSLLHOOKSTRUCT)).pt };
-        let watch = WATCH.lock().ok()?;
-        let watch = watch.as_ref()?;
-        let mut rect = RECT::default();
-        // SAFETY: 面板窗口在监听期间常驻（隐藏时不销毁），rect 可写。
-        if unsafe { GetWindowRect(watch.panel as HWND, &raw mut rect) } == 0 {
-            return None;
-        }
-        let panel = PhysicalRect {
-            x: rect.left,
-            y: rect.top,
-            width: rect.right - rect.left,
-            height: rect.bottom - rect.top,
-        };
-        let point = PhysicalPoint {
-            x: point.x,
-            y: point.y,
-        };
-        is_dismiss_click(panel, watch.ignore, point).then(|| Arc::clone(&watch.on_outside))
-    }
-
-    unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if code == HC_ACTION as i32
-            && matches!(
-                wparam as u32,
-                WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN
-            )
-            && let Some(callback) = dismiss_callback(lparam)
-        {
-            callback();
-        }
-        // SAFETY: 钩子链上的下一个过程由系统接管，参数原样转交。
-        unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
-    }
-
-    /// 面板显示期间的监听句柄；丢弃时卸载钩子并结束监听线程。
-    pub struct OutsideClickWatch {
-        thread_id: u32,
-        thread: Option<JoinHandle<()>>,
-    }
-
-    impl OutsideClickWatch {
-        /// 安装低级鼠标钩子并启动监听线程。
-        ///
-        /// `panel` 为面板窗口句柄，每次按下时按窗口当前矩形判断；
-        /// `ignore` 为不触发隐藏的矩形（托盘图标，它的点击由切换逻辑处理）；
-        /// `on_outside` 在监听线程上调用，须立即返回（如投递到界面线程）。
-        /// 同一时刻只应存在一个监听句柄。
-        pub fn start(
-            panel: isize,
-            ignore: Option<PhysicalRect>,
-            on_outside: impl Fn() + Send + Sync + 'static,
-        ) -> io::Result<Self> {
-            let (ready, installed) = mpsc::channel::<io::Result<u32>>();
-            let thread = thread::Builder::new()
-                .name("pikatok-panel-click-watch".into())
-                .spawn(move || {
-                    // SAFETY: 低级鼠标钩子是全局钩子，模块句柄与线程 id 传 0。
-                    let hook =
-                        unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), null_mut(), 0) };
-                    if hook.is_null() {
-                        let _ = ready.send(Err(io::Error::last_os_error()));
-                        return;
-                    }
-                    let Ok(mut watch) = WATCH.lock() else {
-                        // SAFETY: 钩子由本线程安装，在本线程卸载。
-                        unsafe { UnhookWindowsHookEx(hook) };
-                        let _ = ready.send(Err(io::Error::other("面板点击监听状态不可用")));
-                        return;
-                    };
-                    *watch = Some(Watch {
-                        panel,
-                        ignore,
-                        on_outside: Arc::new(on_outside),
-                    });
-                    drop(watch);
-                    // 建立本线程的消息队列，之后的结束消息才能投递到本线程。
-                    let mut primed = MSG::default();
-                    // SAFETY: primed 可写，PM_NOREMOVE 只查询消息队列。
-                    unsafe { PeekMessageW(&raw mut primed, null_mut(), 0, 0, PM_NOREMOVE) };
-                    // SAFETY: 查询当前线程 id。
-                    let thread_id = unsafe { GetCurrentThreadId() };
-                    let _ = ready.send(Ok(thread_id));
-                    // 钩子回调在安装线程取消息时触发；线程阻塞在 GetMessageW 上，空闲时不占 CPU。
-                    let mut message = MSG::default();
-                    loop {
-                        // SAFETY: message 可写；本线程没有窗口，取到的消息只用于驱动钩子回调。
-                        let status = unsafe { GetMessageW(&raw mut message, null_mut(), 0, 0) };
-                        if status <= 0 || message.message == STOP_MESSAGE {
-                            break;
-                        }
-                    }
-                    // SAFETY: 钩子由本线程安装，在本线程卸载。
-                    unsafe { UnhookWindowsHookEx(hook) };
-                    if let Ok(mut watch) = WATCH.lock() {
-                        *watch = None;
-                    }
-                })?;
-            let thread_id = installed
-                .recv()
-                .map_err(|_| io::Error::other("监听线程未返回安装结果"))??;
-            Ok(Self {
-                thread_id,
-                thread: Some(thread),
-            })
-        }
-    }
-
-    impl Drop for OutsideClickWatch {
-        fn drop(&mut self) {
-            // SAFETY: 线程 id 来自监听线程，且该线程已建立消息队列。
-            if unsafe { PostThreadMessageW(self.thread_id, STOP_MESSAGE, 0, 0) } == 0 {
-                eprintln!("结束面板点击监听失败：{}", io::Error::last_os_error());
-                return;
-            }
-            if let Some(thread) = self.thread.take()
-                && let Err(error) = thread.join()
-            {
-                eprintln!("面板点击监听线程异常退出：{error:?}");
-            }
-        }
-    }
+pub fn cursor_position() -> Option<PhysicalPoint> {
+    let mut point = POINT { x: 0, y: 0 };
+    // SAFETY: `point` 是调用期间有效的输出缓冲。
+    let ok = unsafe { GetCursorPos(&raw mut point) } != 0;
+    ok.then_some(PhysicalPoint {
+        x: point.x,
+        y: point.y,
+    })
 }
-
-#[cfg(target_os = "windows")]
-pub use outside_click::OutsideClickWatch;
 
 #[cfg(test)]
 mod tests {
@@ -587,85 +416,6 @@ mod tests {
         let pos_upper = compute_panel_position(upper_icon, work, panel, 1.0);
         assert_inside_work_area(pos_upper, panel, work);
         assert_eq!(pos_upper.y, upper_icon.bottom() + gap);
-    }
-
-    #[test]
-    fn click_inside_panel_keeps_it_visible() {
-        let panel = PhysicalRect {
-            x: 1500,
-            y: 700,
-            width: 360,
-            height: 240,
-        };
-        for point in [
-            PhysicalPoint { x: 1500, y: 700 },
-            PhysicalPoint { x: 1859, y: 939 },
-            PhysicalPoint { x: 1680, y: 820 },
-        ] {
-            assert!(!is_dismiss_click(panel, None, point), "{point:?}");
-        }
-    }
-
-    #[test]
-    fn click_outside_panel_dismisses_it() {
-        let panel = PhysicalRect {
-            x: 1500,
-            y: 700,
-            width: 360,
-            height: 240,
-        };
-        // 右、下边界不含：紧贴面板外侧的点算面板外。
-        for point in [
-            PhysicalPoint { x: 1499, y: 800 },
-            PhysicalPoint { x: 1860, y: 800 },
-            PhysicalPoint { x: 1680, y: 699 },
-            PhysicalPoint { x: 1680, y: 940 },
-            // 副显示器上的负坐标
-            PhysicalPoint { x: -1200, y: -400 },
-        ] {
-            assert!(is_dismiss_click(panel, None, point), "{point:?}");
-        }
-    }
-
-    #[test]
-    fn click_on_tray_icon_is_left_to_toggle() {
-        let panel = PhysicalRect {
-            x: 1500,
-            y: 700,
-            width: 360,
-            height: 240,
-        };
-        let icon = PhysicalRect {
-            x: 1880,
-            y: 1032,
-            width: 24,
-            height: 48,
-        };
-        assert!(!is_dismiss_click(
-            panel,
-            Some(icon),
-            PhysicalPoint { x: 1890, y: 1050 }
-        ));
-        assert!(is_dismiss_click(
-            panel,
-            Some(icon),
-            PhysicalPoint { x: 1879, y: 1050 }
-        ));
-        // 面板外、图标外仍隐藏
-        assert!(is_dismiss_click(
-            panel,
-            Some(icon),
-            PhysicalPoint { x: 400, y: 300 }
-        ));
-    }
-
-    /// 安装并卸载钩子：面板隐藏时钩子与监听线程都不保留。
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn outside_click_watch_installs_and_unloads() {
-        // 句柄 0 不是窗口，GetWindowRect 失败，钩子过程不会触发回调。
-        let watch = OutsideClickWatch::start(0, None, || {}).expect("安装低级鼠标钩子");
-        drop(watch);
     }
 
     #[test]

@@ -415,7 +415,6 @@ fn purge_request_is_committed_in_queue_order_and_signals_removed_days() {
         ChangeSignal::Purged {
             days: BTreeSet::from([date(2026, 1, 1)]),
         },
-        usage_signal(&[]),
         usage_signal(&[date(2026, 1, 3)]),
     ] {
         assert_eq!(signals.recv_timeout(WAIT).unwrap(), expected);

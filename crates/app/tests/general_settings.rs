@@ -16,12 +16,12 @@ use std::{
 };
 
 use app::bridge::Bridge;
-use app::bridge::main_window::RangeRulerState;
 use app::bridge::main_window::ui::{
     AboutData, AboutUpdateFailure, AboutUpdateState, AppearanceData, CurrencyData, MainWindow,
-    StartupData, StorageData, StoragePurgeState, Theme, ThemeMode,
+    RefreshData, StartupData, StorageData, StoragePurgeState, Theme, ThemeMode,
 };
 use app::bridge::main_window::views::{MainViews, SharedSettings, ViewEnv};
+use app::bridge::main_window::{RangeRulerState, range_model::RangeSelection};
 use app::settings::{Currency, Settings, Theme as SettingsTheme};
 use app::usage::{UsageConfig, spawn_usage};
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -180,11 +180,11 @@ fn press(window: &MainWindow, key: Key) {
 }
 
 /// 单击左侧锚点目录：0 插件、1 币种、2 外观、3 启动、4 数据、5 关于。
-/// 插件与币种之间还有账户、提醒、配置三项锚点。
+/// 插件与币种之间还有账户、提醒、刷新、配置四项锚点。
 fn scroll_to(window: &MainWindow, adapter: &MinimalSoftwareWindow, anchor: u8) {
     render(adapter);
-    let row = if anchor == 0 { 0 } else { anchor + 3 };
-    let position = LogicalPosition::new(260.0, 80.0 + 8.0 + f32::from(row) * 32.0 + 14.0);
+    let row = if anchor == 0 { 0 } else { anchor + 4 };
+    let position = LogicalPosition::new(60.0, 80.0 + 8.0 + f32::from(row) * 32.0 + 14.0);
     let button = PointerEventButton::Left;
     window
         .window()
@@ -311,7 +311,7 @@ fn general_settings_sections() {
     })
     .unwrap();
     let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
-    let mut ruler = RangeRulerState::new(date(2026, 12, 7), &settings.get().money);
+    let mut ruler = RangeRulerState::new(RangeSelection::Last7Days, &settings.get().money);
     let views = MainViews::attach(
         &window,
         &bridge,
@@ -424,6 +424,26 @@ fn general_settings_sections() {
     assert_eq!(settings.get().general.theme, SettingsTheme::Dark);
     assert_eq!(window.global::<Theme>().get_mode(), ThemeMode::Dark);
     assert_eq!(appearance.get_theme_index(), 2);
+
+    // —— 刷新间隔：选择即写入设置 ——
+    let refresh = window.global::<RefreshData>();
+    assert_eq!(refresh.get_usage_index(), 1);
+    assert_eq!(refresh.get_quota_index(), 0);
+    refresh.invoke_usage_selected(2);
+    assert_eq!(settings.get().general.usage_refresh_secs, 10);
+    refresh.invoke_quota_selected(6);
+    assert_eq!(settings.get().quota.quota_refresh_secs, Some(0));
+    pump_until(&tasks, "刷新间隔落盘", || {
+        fs::read_to_string(&settings_path).is_ok_and(|text| {
+            text.contains("usage_refresh_secs = 10") && text.contains("quota_refresh_secs = 0")
+        })
+    });
+    // 选回缺省：按插件建议，不再写该键
+    refresh.invoke_quota_selected(0);
+    assert_eq!(settings.get().quota.quota_refresh_secs, None);
+    pump_until(&tasks, "清除额度查询间隔", || {
+        fs::read_to_string(&settings_path).is_ok_and(|text| !text.contains("quota_refresh_secs"))
+    });
 
     // 未回车直接离开设置时提交输入框内容
     currency.set_rate_text("7.10".into());

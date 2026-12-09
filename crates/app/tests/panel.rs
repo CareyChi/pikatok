@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use app::bridge::panel::{
@@ -20,7 +20,7 @@ use app::bridge::panel::{
 };
 use app::settings::Money;
 use ingest::ScanProgress;
-use jiff::{Timestamp, Zoned, civil::date, tz::TimeZone};
+use jiff::{Timestamp, civil::date, tz::TimeZone};
 use model::{DuplicatePolicy, FileState, Granularity, ServiceTier, TokenCounts, UsageRecord};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Key, Platform, PlatformError, WindowAdapter, WindowEvent};
@@ -59,27 +59,26 @@ fn usd(nano: i64) -> CurrencyTotals {
     }
 }
 
-fn data(today_cost: CurrencyTotals, average: CurrencyTotals, total_requests: u64) -> PanelData {
+fn data(today_cost: CurrencyTotals, total_requests: u64) -> PanelData {
     PanelData {
         summary: PanelSummary {
             today: date(2026, 12, 7),
             today_requests: 12,
             today_cost,
             hourly_cost: [CurrencyTotals::default(); 24],
-            prev_7d_total_cost: average,
-            prev_7d_daily_avg_cost: average,
-            prev_7d_active_days: 7,
+            prev_7d_total_cost: CurrencyTotals::default(),
+            prev_7d_daily_avg_cost: CurrencyTotals::default(),
+            prev_7d_active_days: 0,
         },
         unpriced_count: 3,
         total_requests,
     }
 }
 
-fn loaded(data: PanelData) -> (PanelState, Instant) {
+fn loaded(data: PanelData) -> PanelState {
     let mut state = PanelState::new(&Money::default());
-    let now = Instant::now();
-    state.apply_data(data, now, Zoned::now());
-    (state, now)
+    state.apply_data(data);
+    state
 }
 
 fn progress(files_total: u64, files_done: u64, bytes_total: u64, bytes_done: u64) -> ScanProgress {
@@ -92,25 +91,22 @@ fn progress(files_total: u64, files_done: u64, bytes_total: u64, bytes_done: u64
 }
 
 #[test]
-fn readout_shows_today_cost_comparison_and_unpriced_count() {
-    let (state, now) = loaded(data(usd(12_480_000_000), usd(10_400_000_000), 128));
+fn readout_shows_today_cost_and_current_hour() {
+    let state = loaded(data(usd(12_480_000_000), 128));
 
-    let frame = state.frame(now, 14);
+    let frame = state.frame(14);
     assert_eq!(frame.today_value, "$12.48");
-    assert_eq!(frame.comparison, "+20%");
-    assert_eq!(frame.unpriced_count, "3");
     assert_eq!(frame.highlight_hour, 14);
     assert!(frame.error_text.is_empty());
 }
 
 #[test]
 fn changing_currency_reformats_existing_data_without_reloading() {
-    let (mut state, now) = loaded(data(
+    let mut state = loaded(data(
         CurrencyTotals {
             usd_nano: 1_000_000_000,
             cny_nano: 7_200_000_000,
         },
-        usd(500_000_000),
         12,
     ));
     let money = Money {
@@ -118,129 +114,79 @@ fn changing_currency_reformats_existing_data_without_reloading() {
         usd_cny: "7.20".into(),
     };
     state.update_money_settings(&money);
-    let frame = state.frame(now, 14);
-    assert_eq!(frame.today_value, "¥14.40≈");
-    assert_eq!(frame.comparison, "+300%");
+    assert_eq!(state.frame(14).today_value, "¥14.40≈");
 }
 
 #[test]
 fn amount_is_a_placeholder_only_when_every_request_today_is_unpriced() {
-    let mut input = data(usd(0), usd(10_000_000_000), 128);
+    let mut input = data(usd(0), 128);
     input.unpriced_count = input.summary.today_requests;
-    let (state, now) = loaded(input.clone());
-    let frame = state.frame(now, 9);
+    let frame = loaded(input.clone()).frame(9);
     assert_eq!(frame.today_value, PANEL_EMPTY_VALUE);
-    assert!(frame.comparison.is_empty());
-    assert_eq!(frame.unpriced_count, "12");
     assert_eq!(frame.hourly_ratios.len(), 24);
 
     // 有一条可计价（金额可以为 0）就显示金额。
     input.unpriced_count -= 1;
-    let (state, now) = loaded(input.clone());
-    assert_eq!(state.frame(now, 9).today_value, "$0.00");
+    assert_eq!(loaded(input.clone()).frame(9).today_value, "$0.00");
 
     // 今日没有请求时仍显示 0。
     input.summary.today_requests = 0;
     input.unpriced_count = 0;
-    let (state, now) = loaded(input);
-    assert_eq!(state.frame(now, 9).today_value, "$0.00");
-}
-
-#[test]
-fn comparison_rounds_half_away_from_zero_and_needs_an_average() {
-    let percent = |today, average| {
-        let (state, now) = loaded(data(usd(today), usd(average), 1));
-        state.frame(now, 0).comparison
-    };
-    assert_eq!(percent(995, 1000), "-1%");
-    assert_eq!(percent(1005, 1000), "+1%");
-    assert_eq!(percent(1000, 1000), "0%");
-    assert_eq!(percent(0, 1000), "-100%");
-    assert_eq!(percent(1000, 0), "");
+    assert_eq!(loaded(input).frame(9).today_value, "$0.00");
 }
 
 #[test]
 fn multi_currency_totals_are_converted_and_marked() {
-    let (state, now) = loaded(data(
+    let state = loaded(data(
         CurrencyTotals {
             usd_nano: 10_000_000_000,
             cny_nano: 7_200_000_000,
         },
-        usd(0),
         9,
     ));
-    assert_eq!(state.frame(now, 9).today_value, "$11.00≈");
+    assert_eq!(state.frame(9).today_value, "$11.00≈");
 }
 
 #[test]
 fn hourly_bars_scale_against_the_busiest_hour() {
-    let mut input = data(usd(5_000_000_000), usd(0), 5);
+    let mut input = data(usd(5_000_000_000), 5);
     input.summary.hourly_cost[3] = usd(1_000_000_000);
     input.summary.hourly_cost[9] = usd(4_000_000_000);
-    let (state, now) = loaded(input);
 
-    let ratios = state.frame(now, 9).hourly_ratios;
+    let ratios = loaded(input).frame(9).hourly_ratios;
     assert_eq!(ratios.len(), 24);
     assert_eq!((ratios[0], ratios[3], ratios[9]), (0.0, 0.25, 1.0));
 }
 
 #[test]
-fn placeholder_only_when_no_plugin_found_data() {
-    let (mut state, now) = loaded(data(usd(0), usd(0), 0));
-    let frame = state.frame(now, 9);
+fn placeholder_when_no_plugin_found_data() {
+    let frame = loaded(data(usd(0), 0)).frame(9);
     assert_eq!(frame.today_value, PANEL_EMPTY_VALUE);
-    assert!(frame.comparison.is_empty());
     assert!(frame.hourly_ratios.is_empty());
-    assert!(state.has_no_data());
-
-    // 首次导入进行中还不能判定没有数据。
-    state.set_scan(false, &progress(2, 0, 100, 25));
-    assert!(!state.has_no_data());
 }
 
 #[test]
-fn startup_scan_shows_import_progress_and_later_scans_only_refresh() {
-    let (mut state, now) = loaded(data(usd(1_000_000_000), usd(0), 12_345));
+fn only_the_startup_scan_shows_import_progress() {
+    let mut state = loaded(data(usd(1_000_000_000), 12_345));
 
     state.set_scan(false, &progress(4, 1, 200, 50));
-    let frame = state.frame(now, 9);
+    let frame = state.frame(9);
     assert!(frame.importing);
-    assert!(!frame.refreshing);
     assert_eq!(frame.import_ratio, 0.25);
     assert_eq!(frame.imported_requests, "12,345");
 
     state.set_scan(true, &progress(4, 1, 200, 50));
-    let frame = state.frame(now, 9);
-    assert!(!frame.importing);
-    assert!(frame.refreshing);
-
-    state.set_scan(true, &progress(4, 4, 200, 200));
-    assert!(!state.frame(now, 9).refreshing);
+    assert!(!state.frame(9).importing);
 }
 
 #[test]
 fn read_failure_keeps_the_last_readout() {
-    let (mut state, now) = loaded(data(usd(12_480_000_000), usd(0), 1));
+    let mut state = loaded(data(usd(12_480_000_000), 1));
     state.apply_error();
 
-    let frame = state.frame(now, 9);
+    let frame = state.frame(9);
     assert_eq!(frame.error_text, panel_error_text());
     assert_eq!(frame.today_value, "$12.48");
-    assert!(!frame.refreshing);
-}
-
-#[test]
-fn footer_reports_relative_time_and_pause() {
-    let (mut state, now) = loaded(data(usd(1), usd(0), 1));
-    let text =
-        |state: &PanelState, secs| state.frame(now + Duration::from_secs(secs), 9).updated_text;
-    assert_eq!(text(&state, 0), "刚刚");
-    assert_eq!(text(&state, 90), "1 分钟前");
-    assert_eq!(text(&state, 7200), "2 小时前");
-    assert!(!state.frame(now, 9).updated_absolute.is_empty());
-
-    state.set_paused(true);
-    assert!(state.frame(now, 9).paused);
 }
 
 #[test]
@@ -253,8 +199,8 @@ fn change_signals_reload_only_when_the_readout_can_change() {
         })
         .unwrap()
     };
-    let recent = usage(date(2026, 11, 30));
-    let old = usage(date(2026, 11, 29));
+    let current = usage(today);
+    let old = usage(date(2026, 12, 6));
     assert_eq!(
         PanelSignal::from_change(&ChangeSignal::Repriced),
         Some(PanelSignal::Full)
@@ -264,8 +210,8 @@ fn change_signals_reload_only_when_the_readout_can_change() {
         None
     );
 
-    let (mut state, _) = loaded(data(usd(1), usd(0), 1));
-    assert!(state.needs_reload(&recent, today));
+    let mut state = loaded(data(usd(1), 1));
+    assert!(state.needs_reload(&current, today));
     assert!(!state.needs_reload(&old, today));
     assert!(state.needs_reload(&PanelSignal::Full, today));
 
@@ -274,7 +220,7 @@ fn change_signals_reload_only_when_the_readout_can_change() {
     assert!(state.needs_reload(&old, today));
 
     // 尚无数据时，任何日期的首批写入都要读出来。
-    let (empty, _) = loaded(data(usd(0), usd(0), 0));
+    let empty = loaded(data(usd(0), 0));
     assert!(empty.needs_reload(&old, today));
 }
 
@@ -286,10 +232,10 @@ fn slow_queries_move_to_background_and_coalesce_requests() {
     let mut controller = PanelController::new(&Money::default(), move || {
         let call = counter.fetch_add(1, Ordering::SeqCst) as u64 + 1;
         thread::sleep(Duration::from_millis(30));
-        Ok(data(usd(1_000_000_000), usd(0), call))
+        Ok(data(usd(1_000_000_000), call))
     })
     .with_notify(move || notified.send(()).unwrap());
-    let frame = |controller: &PanelController| controller.state.frame(Instant::now(), 0);
+    let frame = |controller: &PanelController| controller.state.frame(0);
 
     // 首次在调用线程读取。
     controller.reload();
@@ -299,16 +245,13 @@ fn slow_queries_move_to_background_and_coalesce_requests() {
     controller.reload();
     controller.reload();
     controller.reload();
-    let pending = frame(&controller);
-    assert!(pending.refreshing);
-    assert_eq!(pending.imported_requests, "1");
+    assert_eq!(frame(&controller).imported_requests, "1");
 
     // 每次通知时结果已可取走：第一次回填并发出合并后的查询，第二次回填后者。
     for _ in 0..2 {
         notifications.recv_timeout(Duration::from_secs(5)).unwrap();
         controller.poll();
     }
-    assert!(!frame(&controller).refreshing);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert_eq!(frame(&controller).imported_requests, "3");
 }
@@ -410,9 +353,9 @@ fn press(window: &MinimalSoftwareWindow, key: impl Into<slint::SharedString>) {
 }
 
 #[test]
-fn footer_actions_are_reachable_by_keyboard() {
+fn panel_actions_are_reachable_by_keyboard() {
     let (panel, window) = offscreen_panel();
-    panel.set_unpriced_count("3".into());
+    panel.set_quota_ready(true);
     let log = Rc::new(Cell::new(Vec::<&str>::new()));
     let record = |name: &'static str| {
         let log = Rc::clone(&log);
@@ -422,38 +365,54 @@ fn footer_actions_are_reachable_by_keyboard() {
             log.set(entries);
         }
     };
-    panel.on_unpriced_requested(record("unpriced"));
-    panel.on_refresh_requested(record("refresh"));
-    panel.on_expand_requested(record("expand"));
+    panel.on_add_account_requested(record("add"));
     panel.on_close_requested(record("close"));
 
-    for _ in 0..3 {
-        press(&window, Key::Tab);
-        press(&window, Key::Return);
-    }
+    press(&window, Key::Tab);
+    press(&window, Key::Return);
     press(&window, Key::Escape);
 
-    assert_eq!(log.take(), ["unpriced", "refresh", "expand", "close"]);
+    assert_eq!(log.take(), ["add", "close"]);
+}
+
+/// 条件元素在渲染时实例化，渲染后读到的高度才包含它们。
+fn rendered_height(panel: &PanelWindow, window: &MinimalSoftwareWindow) -> f32 {
+    window.request_redraw();
+    window.draw_if_needed(|renderer| {
+        let mut buffer = vec![slint::Rgb8Pixel::default(); 360 * 560];
+        renderer.render(&mut buffer, 360);
+    });
+    panel.get_panel_height()
 }
 
 #[test]
-fn panel_height_follows_content_and_stays_put_while_importing() {
-    let (panel, _window) = offscreen_panel();
-    let height = panel.get_panel_height();
-    assert!(height > 100.0 && height <= 560.0, "高度 {height}");
+fn panel_height_follows_content() {
+    let (panel, window) = offscreen_panel();
+    window.set_size(slint::PhysicalSize::new(360, 560));
+    let height = || rendered_height(&panel, &window);
+    let readout_only = height();
+    assert!(
+        readout_only > 0.0 && readout_only < 100.0,
+        "高度 {readout_only}"
+    );
 
+    // 导入进度行与读取失败短语只在出现时占位。
     panel.set_importing(true);
     panel.set_imported_requests("12,345,678".into());
-    assert_eq!(panel.get_panel_height(), height);
-
+    let importing = height();
+    assert!(importing > readout_only, "{importing} <= {readout_only}");
     panel.set_importing(false);
     panel.set_error_text(panel_error_text().into());
-    panel.set_unpriced_count("12,345,678".into());
-    assert_eq!(panel.get_panel_height(), height);
+    assert!(height() > readout_only);
+    panel.set_error_text("".into());
+    assert_eq!(height(), readout_only);
 
-    // 放不下的大金额改用小一档字号，面板高度仍不变。
+    // 放不下的大金额改用小一档字号，面板高度不变。
     panel.set_today_value("$123456789.12≈".into());
-    assert_eq!(panel.get_panel_height(), height);
+    assert_eq!(height(), readout_only);
+
+    panel.set_quota_ready(true);
+    assert!(height() > readout_only);
 }
 
 #[test]

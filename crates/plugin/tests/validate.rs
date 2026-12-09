@@ -23,6 +23,31 @@ fn check(text: &str, rule: R, location: &str) {
 }
 
 #[test]
+fn user_env_rules() {
+    let var = |name: &str, value: &str| format!("[[user_env]]\nname='{name}'\nvalue='{value}'\n");
+    let valid = format!("{BASE}{}{}", var("EXAMPLE_FLAG", "1"), var("A2_B", "x y"));
+    assert_eq!(validate(&parse_manifest(&valid).unwrap(), &host()), vec![]);
+    for name in ["", "example", "1FLAG", "_FLAG", "EXAMPLE-FLAG", "EXAMPLE=1"] {
+        check(
+            &format!("{BASE}{}", var(name, "1")),
+            R::UserEnv,
+            "user_env[0].name",
+        );
+    }
+    check(
+        &format!("{BASE}{}", var("EXAMPLE_FLAG", "")),
+        R::UserEnv,
+        "user_env[0].value",
+    );
+    let twice = var("EXAMPLE_FLAG", "1").repeat(2);
+    check(
+        &format!("{BASE}{twice}"),
+        R::DuplicateId,
+        "user_env[1].name",
+    );
+}
+
+#[test]
 fn specification_examples_are_valid() {
     for text in [
         include_str!("fixtures/example-1.toml"),

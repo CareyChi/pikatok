@@ -96,7 +96,21 @@ enum DayValue {
     Share(u64, u64),
 }
 
+/// 超过该天数时柱状图按月聚合一根（ui.md §4.2）。
+const MONTHLY_AGGREGATE_DAYS: usize = 92;
+
+/// 一根柱的原始数据：柱下标签、悬停标签里的日期与取值。
+struct Bucket {
+    /// 柱下标签：每日为月/日（`04/09`），按月聚合为年/月（`26/09`）。
+    label: String,
+    /// 悬停标签里的日期。
+    tooltip: String,
+    /// 柱的取值。
+    value: DayValue,
+}
+
 /// 按所选范围生成柱数据：最近的日期在最左，没有记录的日期补零位（ui.md §4.1）。
+/// 所选范围超过 92 天时按月聚合一根（ui.md §4.2）。
 pub fn build_chart(
     series: &[DailySeriesPoint],
     range: DateRange,
@@ -108,37 +122,29 @@ pub fn build_chart(
         series.iter().map(|point| (point.day, point)).collect();
     let days = days_between(range.start, range.end).max(0) as usize + 1;
 
-    let values: Vec<DayValue> = (0..days)
-        .map(|offset| {
-            let day = subtract_days(range.end, offset as i64);
-            match by_day.get(&day) {
-                Some(point) => day_value(point, metric, display, usd_cny_nano),
-                None => missing_value(metric),
-            }
-        })
-        .collect();
+    let buckets = if days > MONTHLY_AGGREGATE_DAYS {
+        monthly_buckets(&by_day, range, metric, display, usd_cny_nano)
+    } else {
+        daily_buckets(&by_day, range, metric, display, usd_cny_nano)
+    };
 
-    let max_value = values
+    let max_value = buckets
         .iter()
-        .filter_map(|value| match value {
-            DayValue::Money(nano) => Some(*nano),
-            DayValue::Count(count) => Some(i128::from(*count)),
+        .filter_map(|bucket| match bucket.value {
+            DayValue::Money(nano) => Some(nano),
+            DayValue::Count(count) => Some(i128::from(count)),
             DayValue::Unknown | DayValue::Share(..) => None,
         })
         .max()
         .unwrap_or(0);
 
-    let bars = values
-        .iter()
-        .enumerate()
-        .map(|(offset, value)| {
-            let day = subtract_days(range.end, offset as i64);
-            ChartBarData {
-                day_label: format!("{:02}/{:02}", day.month(), day.day()),
-                tooltip_date: crate::tr!("{}年{}月{}日", day.year(), day.month(), day.day()),
-                value_text: value_text(value, metric, display),
-                ratio: ratio(value, max_value),
-            }
+    let bars = buckets
+        .into_iter()
+        .map(|bucket| ChartBarData {
+            day_label: bucket.label,
+            tooltip_date: bucket.tooltip,
+            value_text: value_text(&bucket.value, metric, display),
+            ratio: ratio(&bucket.value, max_value),
         })
         .collect();
 
@@ -146,7 +152,7 @@ pub fn build_chart(
     let (axis_zero, axis_half, axis_max) = if metric.is_share() {
         ("0".to_string(), "50%".to_string(), "100%".to_string())
     } else {
-        (axis(0), axis(max_value / 2), axis(max_value))
+        (axis(0), axis((max_value + 1) / 2), axis(max_value))
     };
 
     ChartData {
@@ -155,6 +161,151 @@ pub fn build_chart(
         axis_zero,
         axis_half,
         axis_max,
+    }
+}
+
+/// 每天一根柱：日期由近到远，没有记录的日期补零位（ui.md §4.1）。
+fn daily_buckets(
+    by_day: &BTreeMap<Date, &DailySeriesPoint>,
+    range: DateRange,
+    metric: ChartMetric,
+    display: Currency,
+    usd_cny_nano: i128,
+) -> Vec<Bucket> {
+    let days = days_between(range.start, range.end).max(0) as usize + 1;
+    (0..days)
+        .map(|offset| {
+            let day = subtract_days(range.end, offset as i64);
+            Bucket {
+                label: format!("{:02}/{:02}", day.month(), day.day()),
+                tooltip: crate::tr!("{}年{}月{}日", day.year(), day.month(), day.day()),
+                value: day_bucket_value(by_day, day, metric, display, usd_cny_nano),
+            }
+        })
+        .collect()
+}
+
+/// 按自然月聚合一根柱：最近的月份在最左（ui.md §4.2）。
+fn monthly_buckets(
+    by_day: &BTreeMap<Date, &DailySeriesPoint>,
+    range: DateRange,
+    metric: ChartMetric,
+    display: Currency,
+    usd_cny_nano: i128,
+) -> Vec<Bucket> {
+    let days = days_between(range.start, range.end).max(0) as usize + 1;
+    let mut buckets: Vec<Bucket> = Vec::new();
+    let mut current: Option<MonthAccum> = None;
+    for offset in 0..days {
+        let day = subtract_days(range.end, offset as i64);
+        let value = day_bucket_value(by_day, day, metric, display, usd_cny_nano);
+        let same_month = current
+            .as_ref()
+            .is_some_and(|accum| accum.year == day.year() && accum.month == day.month());
+        if same_month {
+            if let Some(accum) = current.as_mut() {
+                accum.agg.add_day(value);
+            }
+        } else {
+            if let Some(accum) = current.take() {
+                buckets.push(accum.into_bucket(metric));
+            }
+            let mut agg = Agg::default();
+            agg.add_day(value);
+            current = Some(MonthAccum {
+                year: day.year(),
+                month: day.month(),
+                agg,
+            });
+        }
+    }
+    if let Some(accum) = current {
+        buckets.push(accum.into_bucket(metric));
+    }
+    buckets
+}
+
+/// 某一天的取值：有记录按指标算，没有记录补零位（比例指标分母为零时没有值）。
+fn day_bucket_value(
+    by_day: &BTreeMap<Date, &DailySeriesPoint>,
+    day: Date,
+    metric: ChartMetric,
+    display: Currency,
+    usd_cny_nano: i128,
+) -> DayValue {
+    match by_day.get(&day) {
+        Some(point) => day_value(point, metric, display, usd_cny_nano),
+        None => missing_value(metric),
+    }
+}
+
+/// 按月聚合时的累计值。
+struct MonthAccum {
+    year: i16,
+    month: i8,
+    /// 该月的合计值。
+    agg: Agg,
+}
+
+impl MonthAccum {
+    /// 转成柱数据：柱下标签写年/月（`26/09`），悬停标签写“YYYY年M月”。
+    fn into_bucket(self, metric: ChartMetric) -> Bucket {
+        Bucket {
+            label: format!("{:02}/{:02}", self.year.rem_euclid(100), self.month),
+            tooltip: crate::tr!("{}年{}月", self.year, self.month),
+            value: self.agg.into_value(metric),
+        }
+    }
+}
+
+/// 按月聚合的合计值：金额、计数与比例各自累计（ui.md §4.2）。
+#[derive(Default)]
+struct Agg {
+    /// 金额合计（纳元）。
+    money: i128,
+    /// 计数合计。
+    count: u64,
+    /// 比例的分子合计。
+    share_part: u64,
+    /// 比例的分母合计。
+    share_whole: u64,
+    /// 该月有没有已知的取值。
+    known: bool,
+}
+
+impl Agg {
+    /// 并入一天的取值：未知的取值不参与合计。
+    fn add_day(&mut self, value: DayValue) {
+        match value {
+            DayValue::Unknown => {}
+            DayValue::Money(nano) => {
+                self.money = self.money.saturating_add(nano);
+                self.known = true;
+            }
+            DayValue::Count(count) => {
+                self.count = self.count.saturating_add(count);
+                self.known = true;
+            }
+            DayValue::Share(part, whole) => {
+                self.share_part = self.share_part.saturating_add(part);
+                self.share_whole = self.share_whole.saturating_add(whole);
+                self.known = true;
+            }
+        }
+    }
+
+    /// 转成柱的取值：该月没有已知取值时为未知。
+    fn into_value(self, metric: ChartMetric) -> DayValue {
+        if !self.known {
+            return DayValue::Unknown;
+        }
+        match metric {
+            ChartMetric::Cost => DayValue::Money(self.money),
+            ChartMetric::Tokens | ChartMetric::Requests => DayValue::Count(self.count),
+            ChartMetric::CacheHitRate | ChartMetric::OutputShare => {
+                DayValue::Share(self.share_part, self.share_whole)
+            }
+        }
     }
 }
 
@@ -390,7 +541,67 @@ mod tests {
         );
         assert_eq!(chart.bars.len(), 1);
         assert_eq!(chart.bars[0].value_text, "1");
-        assert_eq!(chart.axis_max, "1");
+        assert_eq!(
+            (
+                chart.axis_zero.as_str(),
+                chart.axis_half.as_str(),
+                chart.axis_max.as_str()
+            ),
+            ("0", "1", "1")
+        );
+    }
+
+    #[test]
+    fn axis_half_rounds_up_for_odd_and_minimal_values() {
+        let today = date(2026, 12, 7);
+        let single = DateRange {
+            start: today,
+            end: today,
+        };
+        // 计数 max_value = 1 时三档为 0 / 1 / 1，而非 0 / 0 / 1
+        let tokens_one = build_chart(
+            &[point(today, 1, 0, tokens(1, 0, 0, 0), 0, 0)],
+            single,
+            ChartMetric::Tokens,
+            Currency::Usd,
+            RATE,
+        );
+        assert_eq!(
+            (
+                tokens_one.axis_zero.as_str(),
+                tokens_one.axis_half.as_str(),
+                tokens_one.axis_max.as_str()
+            ),
+            ("0", "1", "1")
+        );
+
+        // 金额指标使用整数向上取整：(30_000_000 + 1) / 2 = 15_000_000（$0.03 -> $0.02）
+        let odd_cents = build_chart(
+            &[point(today, 1, 0, tokens(0, 0, 0, 0), 30_000_000, 0)],
+            single,
+            ChartMetric::Cost,
+            Currency::Usd,
+            RATE,
+        );
+        assert_eq!(
+            (
+                odd_cents.axis_zero.as_str(),
+                odd_cents.axis_half.as_str(),
+                odd_cents.axis_max.as_str()
+            ),
+            ("$0.00", "$0.02", "$0.03")
+        );
+
+        // max_value = 0 时中间档仍为 0
+        let empty = build_chart(&[], single, ChartMetric::Requests, Currency::Usd, RATE);
+        assert_eq!(
+            (
+                empty.axis_zero.as_str(),
+                empty.axis_half.as_str(),
+                empty.axis_max.as_str()
+            ),
+            ("0", "0", "0")
+        );
     }
 
     #[test]

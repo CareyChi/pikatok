@@ -1,87 +1,8 @@
 use jiff::{SignedDuration, Timestamp};
-use model::{Currency, Decimal, Unit};
-use rusqlite::{Connection, Row, params};
+use model::Decimal;
+use rusqlite::{Connection, params};
 
-use crate::{QuotaSnapshot, StoreError};
-
-/// 返回闭区间内的快照，以及每个项目在区间之前的最后一条快照。
-pub fn query_quota_history(
-    connection: &Connection,
-    account_id: i64,
-    from: Timestamp,
-    to: Timestamp,
-) -> Result<Vec<QuotaSnapshot>, StoreError> {
-    let mut statement = connection.prepare_cached(
-        "WITH items AS (SELECT DISTINCT item FROM quota_snapshots WHERE account_id = ?1)
-         SELECT * FROM (
-         SELECT snapshot.item, snapshot.ts, label, used_ppm, used, \"limit\", unit,
-                window_minutes, resets_at, amount, total, currency, snapshot.id
-         FROM items
-         CROSS JOIN quota_snapshots AS snapshot
-         WHERE snapshot.account_id = ?1 AND snapshot.item = items.item
-           AND snapshot.ts BETWEEN ?2 AND ?3
-         UNION ALL
-         SELECT snapshot.item, snapshot.ts, label, used_ppm, used, \"limit\", unit,
-                window_minutes, resets_at, amount, total, currency, snapshot.id
-         FROM items
-         JOIN quota_snapshots AS snapshot ON snapshot.id = (
-             SELECT id FROM quota_snapshots
-             WHERE account_id = ?1 AND item = items.item AND ts < ?2
-             ORDER BY ts DESC, id DESC LIMIT 1
-         )
-         ) ORDER BY item, ts, id",
-    )?;
-    let mut rows = statement.query(params![
-        account_id,
-        from.as_millisecond(),
-        to.as_millisecond()
-    ])?;
-    let mut snapshots = Vec::new();
-    while let Some(row) = rows.next()? {
-        snapshots.push(read_snapshot(row)?);
-    }
-    Ok(snapshots)
-}
-
-fn read_snapshot(row: &Row<'_>) -> Result<QuotaSnapshot, StoreError> {
-    let unit = row.get::<_, String>(6)?;
-    let currency = row.get::<_, Option<String>>(11)?;
-    let unit = match (unit.as_str(), currency.as_deref()) {
-        ("percent", None) => Unit::Percent,
-        ("tokens", None) => Unit::Tokens,
-        ("requests", None) => Unit::Requests,
-        ("credits", None) => Unit::Credits,
-        ("money", Some("USD")) => Unit::Money(Currency::Usd),
-        ("money", Some("CNY")) => Unit::Money(Currency::Cny),
-        _ => return Err(StoreError::InvalidStoredValue("unit / currency")),
-    };
-    Ok(QuotaSnapshot {
-        item: row.get(0)?,
-        at: Timestamp::from_millisecond(row.get(1)?)?,
-        label: row.get(2)?,
-        used_ppm: row.get(3)?,
-        used: decimal(row.get(4)?, "used")?,
-        limit: decimal(row.get(5)?, "limit")?,
-        unit,
-        window_minutes: row.get(7)?,
-        resets_at: row
-            .get::<_, Option<i64>>(8)?
-            .map(Timestamp::from_millisecond)
-            .transpose()?,
-        amount: decimal(row.get(9)?, "amount")?,
-        total: decimal(row.get(10)?, "total")?,
-    })
-}
-
-fn decimal(value: Option<String>, column: &'static str) -> Result<Option<Decimal>, StoreError> {
-    value
-        .map(|value| {
-            value
-                .parse()
-                .map_err(|_| StoreError::InvalidStoredValue(column))
-        })
-        .transpose()
-}
+use crate::StoreError;
 
 /// 使用最近七天的余额下降量估算可用的整天数，充值不抵扣消耗。
 pub fn query_balance_days_left(
@@ -163,26 +84,6 @@ mod tests {
             params![item, at, amount],
         )
         .unwrap();
-    }
-
-    #[test]
-    fn history_includes_each_predecessor_and_both_endpoints() {
-        let db = database();
-        for (item, at) in [("b", 2), ("a", 1), ("a", 2), ("a", 3), ("a", 4), ("a", 5)] {
-            point(&db, item, at, "1");
-        }
-        let snapshots = query_quota_history(
-            &db,
-            1,
-            Timestamp::from_millisecond(3).unwrap(),
-            Timestamp::from_millisecond(4).unwrap(),
-        )
-        .unwrap();
-        let points: Vec<_> = snapshots
-            .iter()
-            .map(|row| (row.item.as_str(), row.at.as_millisecond()))
-            .collect();
-        assert_eq!(points, [("a", 2), ("a", 3), ("a", 4), ("b", 2)]);
     }
 
     #[test]

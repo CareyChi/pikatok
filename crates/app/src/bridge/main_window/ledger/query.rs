@@ -1,46 +1,26 @@
-//! 账本视图的后台只读查询与元数据加载（dev-ui.md U06）。
+//! 账本视图的后台只读查询与元数据加载（ui.md §4.3；dev-ui.md U23）。
 //!
 //! 所有数据库打开、只读查询、插件清单与价格表读取都在后台线程完成，不阻塞界面线程。
 
-use std::{cmp::Reverse, collections::BTreeMap, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 use jiff::tz::TimeZone;
 use pricing::{PriceMatcher, PriceTable};
 use store::{
-    DateRange, LedgerCursor, LedgerFilter, ModelBreakdown, MultipliedLedgerPage,
-    MultipliedSessionPage, SessionCursor, StoreError, local_date_range_bounds, open_read_only,
-    query_ledger_page_with_multiplier, query_overview, query_profile_attribution,
-    query_sessions_page_with_multiplier,
+    LedgerCursor, LedgerFilter, LedgerPage, LedgerStatusFilter, StoreError, UsageDimension,
+    UsageGroup, UsageRange, open_read_only, query_first_usage_day, query_ledger_page,
+    query_usage_groups,
 };
-use switch::Target;
 
-use crate::bridge::main_window::plugin_meta::{PluginMetas, read_plugin_metas};
+use super::format::GroupExpandTarget;
+use crate::bridge::main_window::{
+    plugin_meta::{PluginMetas, read_plugin_metas},
+    range_model::RangeSelection,
+};
 use crate::pricing_sync::load_effective_table;
 
-/// 请求表每页条数：键集分页按需加载，避免整表载入。
-pub const REQUEST_PAGE_SIZE: usize = 200;
-
-/// 会话列表每页条数。
-pub const SESSION_PAGE_SIZE: usize = 100;
-
-/// 会话展开后每页加载的子请求条数。
-pub const SESSION_CHILDREN_PAGE_SIZE: usize = 100;
-
-/// 账本筛选下拉所需的项目选项。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectOption {
-    /// `None` 表示“无项目”记录。
-    pub project_id: Option<i64>,
-    pub path: Option<String>,
-}
-
-/// 账本筛选下拉选项（来自当前时间范围与所选软件的 `daily_rollup`）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct FilterOptions {
-    /// 模型展示名称，同名的日志原名合并为一项。
-    pub models: Vec<String>,
-    pub projects: Vec<ProjectOption>,
-}
+/// 展开组的明细每页条数：键集分页按需加载，避免整表载入。
+pub const DETAIL_PAGE_SIZE: usize = 200;
 
 /// 生效价格表及其匹配器（内置层与用户覆盖合并）。
 #[derive(Clone)]
@@ -58,168 +38,81 @@ impl EffectivePricing {
     }
 }
 
-/// 首屏或筛选变更时的一次性查询包。
-pub struct InitialLoadResult {
-    pub options: FilterOptions,
+/// 汇总查询结果包。
+pub struct GroupsLoadResult {
+    /// 本次汇总按它读取；展开组的明细沿用同一范围。
+    pub range: UsageRange,
+    pub groups: Vec<UsageGroup>,
+    pub unpriced_total: u64,
     pub plugin_metas: PluginMetas,
     pub pricing: EffectivePricing,
-    /// 所选展示名称对应的日志原名，续页与会话展开沿用。
-    pub models: Option<Vec<String>>,
-    pub data: InitialPageData,
 }
 
-pub enum InitialPageData {
-    Requests(MultipliedLedgerPage),
-    Sessions(MultipliedSessionPage),
-}
-
-/// 配置归属所需的（切换目标, 插件 id）对应（pricing.md §7）。
-fn attribution_targets() -> [(&'static str, &'static str); Target::ALL.len()] {
-    Target::ALL.map(|target| (target.as_str(), target.plugin_id()))
-}
-
-/// 将 `DateRange` 与筛选维度组装为 `store::LedgerFilter`。
-pub fn build_store_filter(
-    range: DateRange,
+/// 构造展开组明细所用的 `store::LedgerFilter`。
+pub fn build_detail_filter(
+    range: UsageRange,
     tz: &TimeZone,
-    plugin_id: Option<String>,
-    models: Option<Vec<String>>,
-    project_id: Option<Option<i64>>,
-    session: Option<String>,
-    status: store::LedgerStatusFilter,
+    context_plugin: Option<String>,
+    target: &GroupExpandTarget,
+    status: LedgerStatusFilter,
 ) -> Result<LedgerFilter, StoreError> {
-    let (start, end) = local_date_range_bounds(range, tz)?;
-    Ok(LedgerFilter {
+    let (start, end) = range.bounds(tz)?;
+    let mut filter = LedgerFilter {
         start: Some(start),
         end: Some(end),
-        plugin_id,
-        model: None,
-        models,
-        project_id,
-        session,
+        plugin_id: context_plugin,
         status,
-    })
-}
-
-/// 按展示名称合并日志原名，请求数多者在前（pricing.md §8.2）。
-fn model_names(by_model: &[ModelBreakdown], matcher: &PriceMatcher) -> Vec<String> {
-    let mut requests: BTreeMap<&str, u64> = BTreeMap::new();
-    for item in by_model {
-        *requests
-            .entry(matcher.display_name(None, &item.model))
-            .or_default() += item.totals.requests;
+        ..LedgerFilter::default()
+    };
+    match target {
+        GroupExpandTarget::Models(models) => {
+            filter.models = Some(models.clone());
+        }
+        GroupExpandTarget::Plugin(plugin_id) => {
+            filter.plugin_id = Some(plugin_id.clone());
+        }
+        GroupExpandTarget::Project(project_id) => {
+            filter.project_id = Some(*project_id);
+        }
     }
-    let mut names: Vec<_> = requests.into_iter().collect();
-    names.sort_by_key(|&(_, count)| Reverse(count));
-    names.into_iter().map(|(name, _)| name.to_owned()).collect()
+    Ok(filter)
 }
 
-/// 后台执行初始加载：同时读取筛选选项（走 `daily_rollup` 主键范围扫描）、插件元信息、生效价格表与首页数据。
-pub fn load_initial(
+/// 后台执行汇总查询：读取当前维度汇总、插件元信息与生效价格表。
+pub fn load_groups(
     db_path: &Path,
     data_dir: &Path,
-    range: DateRange,
+    dimension: UsageDimension,
+    selection: RangeSelection,
     tz: &TimeZone,
-    filter: &LedgerFilter,
-    selected_model: Option<&str>,
-    by_sessions: bool,
-) -> Result<InitialLoadResult, StoreError> {
+    plugin_id: Option<&str>,
+    status: LedgerStatusFilter,
+) -> Result<GroupsLoadResult, StoreError> {
     let conn = open_read_only(db_path)?;
-    let overview = query_overview(&conn, range, filter.plugin_id.as_deref())?;
+    let range = selection
+        .resolve_now(|| query_first_usage_day(&conn))?
+        .range;
+    let groups = query_usage_groups(&conn, dimension, range, tz, plugin_id, status)?;
+    let unpriced_total = groups.iter().map(|group| group.unpriced_requests).sum();
     let pricing = EffectivePricing::load(data_dir);
-    let models = selected_model.map(|selected| {
-        overview
-            .by_model
-            .iter()
-            .filter(|item| pricing.matcher.display_name(None, &item.model) == selected)
-            .map(|item| item.model.clone())
-            .collect::<Vec<_>>()
-    });
-    let filter = &LedgerFilter {
-        models: models.clone(),
-        ..filter.clone()
-    };
-    let options = FilterOptions {
-        models: model_names(&overview.by_model, &pricing.matcher),
-        projects: overview
-            .by_project
-            .into_iter()
-            .map(|item| ProjectOption {
-                project_id: item.project_id,
-                path: item.path,
-            })
-            .collect(),
-    };
-    let attribution = query_profile_attribution(&conn, &attribution_targets())?;
-    let data = if by_sessions {
-        InitialPageData::Sessions(query_sessions_page_with_multiplier(
-            &conn,
-            filter,
-            None,
-            SESSION_PAGE_SIZE,
-            &attribution,
-        )?)
-    } else {
-        InitialPageData::Requests(query_ledger_page_with_multiplier(
-            &conn,
-            filter,
-            None,
-            REQUEST_PAGE_SIZE,
-            &attribution,
-        )?)
-    };
     let plugin_metas = read_plugin_metas(data_dir).unwrap_or_default();
-    let _ = tz;
-    Ok(InitialLoadResult {
-        options,
+    Ok(GroupsLoadResult {
+        range,
+        groups,
+        unpriced_total,
         plugin_metas,
         pricing,
-        models,
-        data,
     })
 }
 
-/// 后台加载下一页请求（键集分页，走 `usage_events` 对应索引）。
-pub fn load_more_requests(
-    db_path: &Path,
-    filter: &LedgerFilter,
-    cursor: LedgerCursor,
-) -> Result<MultipliedLedgerPage, StoreError> {
-    let conn = open_read_only(db_path)?;
-    let attribution = query_profile_attribution(&conn, &attribution_targets())?;
-    query_ledger_page_with_multiplier(&conn, filter, Some(cursor), REQUEST_PAGE_SIZE, &attribution)
-}
-
-/// 后台加载下一页会话（键集分页）。
-pub fn load_more_sessions(
-    db_path: &Path,
-    filter: &LedgerFilter,
-    cursor: &SessionCursor,
-) -> Result<MultipliedSessionPage, StoreError> {
-    let conn = open_read_only(db_path)?;
-    let attribution = query_profile_attribution(&conn, &attribution_targets())?;
-    query_sessions_page_with_multiplier(
-        &conn,
-        filter,
-        Some(cursor),
-        SESSION_PAGE_SIZE,
-        &attribution,
-    )
-}
-
-/// 后台加载指定会话下的请求页（走 `usage_events_session_ts` 索引）。
-pub fn load_session_children(
+/// 后台加载展开组的明细页（键集分页，走 `usage_events` 对应索引）。
+/// `limit` 为一页 [`DETAIL_PAGE_SIZE`]；原地刷新时为已加载的条数。
+pub fn load_group_details(
     db_path: &Path,
     filter: &LedgerFilter,
     cursor: Option<LedgerCursor>,
-) -> Result<MultipliedLedgerPage, StoreError> {
+    limit: usize,
+) -> Result<LedgerPage, StoreError> {
     let conn = open_read_only(db_path)?;
-    let attribution = query_profile_attribution(&conn, &attribution_targets())?;
-    query_ledger_page_with_multiplier(
-        &conn,
-        filter,
-        cursor,
-        SESSION_CHILDREN_PAGE_SIZE,
-        &attribution,
-    )
+    query_ledger_page(&conn, filter, cursor, limit)
 }

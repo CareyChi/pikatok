@@ -1,9 +1,9 @@
-//! 概览订阅额度块的数据（ui.md §4.2）。不依赖界面类型，不随时间范围与软件选择变化。
+//! 概览订阅额度块的数据（ui.md §4.4）。不依赖界面类型，不随时间范围与软件选择变化。
 
 use jiff::{Timestamp, Zoned};
 use store::QuotaSnapshot;
 
-use crate::bridge::panel_quota::{AccountData, quota_groups, remaining_ppm, window_expired};
+use crate::bridge::panel_quota::{AccountData, Tone, quota_groups, remaining_ppm, window_expired};
 use crate::settings::QuotaOrder;
 
 /// 5 小时与每周两个通用窗口的时长（分钟）及其按时长生成的标签。
@@ -11,46 +11,34 @@ use crate::settings::QuotaOrder;
 const FIVE_HOUR: (u32, &str) = (300, "5h");
 const WEEKLY: (u32, &str) = (10_080, "7d");
 
-/// 进度条颜色档，对应 `level-*`（ui.md §2.1）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuotaLevel {
-    /// 剩余不低于 75%。
-    High,
-    /// 剩余 50% 至不足 75%。
-    Mid,
-    /// 剩余 25% 至不足 50%。
-    Warn,
-    /// 剩余不足 25%。
-    Low,
-}
+/// 满额比例。
+const FULL_PPM: u32 = 1_000_000;
+/// 剩余不足 10% 用 `low` 色；与电量面板的 LOW_PPM 同值。
+const LOW_PPM: u32 = 100_000;
+/// 一格电量的比例；与电量面板的 CELL_PPM 同值。
+const CELL_PPM: u32 = 100_000;
+/// 电量格的格数。
+const CELLS: usize = 10;
 
-impl QuotaLevel {
-    fn of(remaining_ppm: u32) -> Self {
-        match remaining_ppm {
-            750_000.. => Self::High,
-            500_000.. => Self::Mid,
-            250_000.. => Self::Warn,
-            _ => Self::Low,
-        }
-    }
-}
-
-/// 一个窗口的进度条。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QuotaBar {
-    /// 剩余比例（`0..=1_000_000`），即填充长度。
-    pub remaining_ppm: u32,
-    /// 周期与剩余百分比，如 `5h 62%`、`周 71%`。
-    pub title: String,
-    pub level: QuotaLevel,
+/// 一个窗口的额度数据。颜色档位与节奏刻度的口径与电量面板一致。
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuotaWindow {
+    /// 周期，如 `5小时`、`周`。
+    pub label: String,
+    /// 剩余百分比，如 `62%`。
+    pub percent: String,
     /// 刷新倒计时；没有重置时间或已过期时为 `None`。
     pub countdown: Option<String>,
-    /// 已过重置时间、尚无新数据，填充用 `text-dim`。
-    pub expired: bool,
+    /// 10 格各自的点亮比例，左起点亮。
+    pub fills: Vec<f32>,
+    /// 颜色档位。
+    pub tone: Tone,
+    /// 窗口剩余时间比例；没有重置时间或已过期时为 `None`。
+    pub tick: Option<f32>,
 }
 
-/// 一个订阅账户行。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 一个订阅账户组。
+#[derive(Debug, Clone, PartialEq)]
 pub struct QuotaBlockRow {
     pub plugin_id: String,
     /// 字母标文字与分类板颜色序号，与电量面板一致。
@@ -59,14 +47,14 @@ pub struct QuotaBlockRow {
     pub name: String,
     /// 没有套餐信息时为空。
     pub plan: String,
-    pub five_hour: Option<QuotaBar>,
-    pub weekly: Option<QuotaBar>,
-    /// 账户查询出错的原因短语；有值时整行变灰。
+    pub five_hour: Option<QuotaWindow>,
+    pub weekly: Option<QuotaWindow>,
+    /// 账户查询出错的原因短语；有值时整组变灰。
     pub error: Option<String>,
 }
 
 /// 订阅额度块。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct QuotaBlock {
     /// 是否有启用的额度账户（与电量面板同一口径）；没有时块内只放“添加账户”按钮。
     pub has_accounts: bool,
@@ -83,10 +71,11 @@ pub fn quota_block(accounts: &[AccountData], now: &Zoned, order: QuotaOrder) -> 
             let data = accounts
                 .iter()
                 .find(|data| data.account.id == group.account_id)?;
-            let five_hour = bar(&data.snapshots, FIVE_HOUR, at)
-                .map(|bar| bar.build(|percent| crate::tr!("5h {}%", percent), at));
+            let five_hour = bar(&data.snapshots, FIVE_HOUR, at).map(|selected| {
+                selected.build(crate::tr!("{}小时", FIVE_HOUR.0 / 60), FIVE_HOUR.0, at)
+            });
             let weekly = bar(&data.snapshots, WEEKLY, at)
-                .map(|bar| bar.build(|percent| crate::tr!("周 {}%", percent), at));
+                .map(|selected| selected.build(crate::tr!("周"), WEEKLY.0, at));
             if five_hour.is_none() && weekly.is_none() {
                 return None;
             }
@@ -141,22 +130,53 @@ fn bar<'a>(
 }
 
 impl Selected<'_> {
-    fn build(self, title: impl FnOnce(u32) -> String, now: Timestamp) -> QuotaBar {
+    fn build(self, label: String, minutes: u32, now: Timestamp) -> QuotaWindow {
         let remaining = remaining_ppm(self.used_ppm);
         let expired = window_expired(self.snapshot, now);
-        QuotaBar {
-            remaining_ppm: remaining,
-            // 百分比向下取整，不高报剩余量；颜色档用未取整的值。
-            title: title(remaining / 10_000),
-            level: QuotaLevel::of(remaining),
+        // 节奏刻度的位置：窗口剩余时间比例，与电量面板同口径
+        let tick = match (self.snapshot.resets_at, expired) {
+            (Some(reset), false) => {
+                let left = reset.duration_since(now).as_secs_f32();
+                Some((left / (minutes as f32 * 60.0)).clamp(0.0, 1.0))
+            }
+            _ => None,
+        };
+        // 颜色档位：已过期最优先，其次剩余不足 10%，再次剩余少于时间剩余比例
+        let tone = if expired {
+            Tone::Stale
+        } else if remaining < LOW_PPM {
+            Tone::Low
+        } else if tick.is_some_and(|tick| (remaining as f32) < tick * FULL_PPM as f32) {
+            Tone::Ahead
+        } else {
+            Tone::Charge
+        };
+        QuotaWindow {
+            label,
+            // 百分比向下取整，不高报剩余量。
+            percent: format!("{}%", remaining / 10_000),
             countdown: self
                 .snapshot
                 .resets_at
                 .filter(|_| !expired)
                 .map(|reset| countdown(reset, now)),
-            expired,
+            fills: fills(remaining),
+            tone,
+            tick,
         }
     }
+}
+
+/// 10 格各自的点亮比例，左起点亮；与电量面板同口径。
+fn fills(remaining_ppm: u32) -> Vec<f32> {
+    (0..CELLS)
+        .map(|cell| {
+            remaining_ppm
+                .saturating_sub(cell as u32 * CELL_PPM)
+                .min(CELL_PPM) as f32
+                / CELL_PPM as f32
+        })
+        .collect()
 }
 
 /// 距 `reset`（晚于 `now`）的倒计时：分钟向上取整，省略为零的高位单位。
@@ -272,10 +292,15 @@ mod tests {
         assert_eq!(first.plugin_id, "synthetic-plugin");
         assert_eq!(first.plan, "示例套餐");
         assert_eq!(first.error, None);
-        assert_eq!(first.five_hour.as_ref().unwrap().title, "5h 80%");
-        assert_eq!(first.weekly.as_ref().unwrap().title, "周 70%");
+        let five_hour = first.five_hour.as_ref().unwrap();
+        assert_eq!(five_hour.label, "5小时");
+        assert_eq!(five_hour.percent, "80%");
+        let weekly = first.weekly.as_ref().unwrap();
+        assert_eq!(weekly.label, "周");
+        assert_eq!(weekly.percent, "70%");
         assert_eq!(block.rows[1].five_hour, None);
-        assert_eq!(block.rows[1].weekly.as_ref().unwrap().title, "周 90%");
+        assert_eq!(block.rows[1].weekly.as_ref().unwrap().label, "周");
+        assert_eq!(block.rows[1].weekly.as_ref().unwrap().percent, "90%");
 
         let manual = quota_block(&accounts, &now(), QuotaOrder::Manual);
         assert_eq!(manual.rows[0].name, "示例账户 2");
@@ -293,21 +318,51 @@ mod tests {
     }
 
     #[test]
-    fn level_uses_unrounded_remaining() {
-        for (used, level, title) in [
-            (0, QuotaLevel::High, "5h 100%"),
-            (250_000, QuotaLevel::High, "5h 75%"),
-            (250_001, QuotaLevel::Mid, "5h 74%"),
-            (500_000, QuotaLevel::Mid, "5h 50%"),
-            (500_001, QuotaLevel::Warn, "5h 49%"),
-            (750_000, QuotaLevel::Warn, "5h 25%"),
-            (750_001, QuotaLevel::Low, "5h 24%"),
-            (1_200_000, QuotaLevel::Low, "5h 0%"),
+    fn percent_is_floored_and_never_overstates_remaining() {
+        for (used, percent) in [
+            (0, "100%"),
+            (250_000, "75%"),
+            (250_001, "74%"),
+            (500_000, "50%"),
+            (750_001, "24%"),
+            (1_200_000, "0%"),
         ] {
             let accounts = [account(1, vec![window("5h", "5h", 300, used)])];
             let block = quota_block(&accounts, &now(), QuotaOrder::Remaining);
-            let bar = block.rows[0].five_hour.as_ref().unwrap();
-            assert_eq!((bar.level, bar.title.as_str()), (level, title), "{used}");
+            let window = block.rows[0].five_hour.as_ref().unwrap();
+            assert_eq!(window.percent, percent, "{used}");
+        }
+    }
+
+    #[test]
+    fn cells_light_up_from_the_left_with_a_partial_boundary_cell() {
+        // 剩余 35%：前三格满、第四格半亮，其余熄灭
+        let accounts = [account(1, vec![window("5h", "5h", 300, 650_000)])];
+        let block = quota_block(&accounts, &now(), QuotaOrder::Remaining);
+        let fills = &block.rows[0].five_hour.as_ref().unwrap().fills;
+        assert_eq!(fills.len(), 10);
+        assert_eq!(&fills[..5], &[1.0, 1.0, 1.0, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn tone_and_rhythm_match_the_battery_panel() {
+        // 剩余 100% 为 charge，剩余 15% 快于时间为 ahead，剩余 5% 为 low
+        for (used, tone) in [
+            (0, Tone::Charge),
+            (850_000, Tone::Ahead),
+            (950_000, Tone::Low),
+        ] {
+            let accounts = [account(1, vec![window("5h", "5h", 300, used)])];
+            let block = quota_block(&accounts, &now(), QuotaOrder::Remaining);
+            let mine = block.rows[0].five_hour.as_ref().unwrap();
+            let panel = &quota_groups(&accounts, &now(), QuotaOrder::Remaining)[0].windows[0];
+
+            assert_eq!(mine.tone, tone, "{used}");
+            assert_eq!(mine.tone, panel.tone, "{used}");
+            assert_eq!(mine.label, panel.label);
+            assert_eq!(mine.percent, panel.percent);
+            assert_eq!(mine.tick, panel.tick, "{used}");
+            assert_eq!(mine.fills, panel.fills(), "{used}");
         }
     }
 
@@ -338,11 +393,13 @@ mod tests {
             .rows
             .remove(0);
         let five_hour = row.five_hour.unwrap();
-        assert!(five_hour.expired);
+        assert_eq!(five_hour.tone, Tone::Stale);
         assert_eq!(five_hour.countdown, None);
+        assert_eq!(five_hour.tick, None);
         let weekly = row.weekly.unwrap();
-        assert!(!weekly.expired);
+        assert_eq!(weekly.tone, Tone::Charge);
         assert_eq!(weekly.countdown, None);
+        assert_eq!(weekly.tick, None);
         assert_eq!(row.error.as_deref(), Some("凭据已过期"));
     }
 
@@ -355,6 +412,8 @@ mod tests {
         let accounts = [account(1, vec![old, current])];
 
         let block = quota_block(&accounts, &now(), QuotaOrder::Remaining);
-        assert_eq!(block.rows[0].weekly.as_ref().unwrap().title, "周 40%");
+        let weekly = block.rows[0].weekly.as_ref().unwrap();
+        assert_eq!(weekly.label, "周");
+        assert_eq!(weekly.percent, "40%");
     }
 }

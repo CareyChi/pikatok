@@ -23,18 +23,18 @@ export struct QuotaWindowRow {
     percent: string,
     reset: string,
     exhausted: bool,
-    detail: string,
 }
 
 export struct QuotaBalanceRow {
     amount: string,
     // 可用天数估算；为空时不显示
     estimate: string,
-    detail: string,
 }
 
 export struct QuotaGroup {
     badge: string,
+    // 插件标识：清单里有图标时字母标改画图标
+    plugin_id: string,
     // 分类板序号 0…5
     color_index: int,
     name: string,
@@ -42,28 +42,12 @@ export struct QuotaGroup {
     unencrypted: bool,
     // 出错原因短语；非空时整组变灰
     error: string,
-    error_detail: string,
     // 还没有任何额度数据
     empty: bool,
     // 只有一项余额而没有窗口时，余额写在账户名同一行
     inline_balance: bool,
     windows: [QuotaWindowRow],
     balances: [QuotaBalanceRow],
-}
-
-// 悬停详情的触发区：进入时报告内容与所在行的上下沿
-component HoverArea inherits TouchArea {
-    in property <string> detail;
-    callback show_tip(string, length, length);
-    callback hide_tip();
-
-    changed has-hover => {
-        if (self.has-hover && root.detail != "") {
-            root.show_tip(root.detail, self.absolute-position.y, self.absolute-position.y + self.height);
-        } else {
-            root.hide_tip();
-        }
-    }
 }
 
 component Cell inherits Text {
@@ -78,8 +62,6 @@ component Cell inherits Text {
 component WindowRow {
     in property <QuotaWindowRow> entry;
     in property <bool> dimmed;
-    callback show_tip(string, length, length);
-    callback hide_tip();
 
     private property <length> cell_width: 8px;
     private property <length> cell_gap: Theme.space_4;
@@ -94,7 +76,6 @@ component WindowRow {
 
     accessible-role: text;
     accessible-label: root.entry.label + " " + root.entry.percent + " " + root.entry.reset;
-    accessible-description: root.entry.detail;
 
     HorizontalLayout {
         padding-left: Theme.space_24 + Theme.space_4;
@@ -146,18 +127,9 @@ component WindowRow {
         Cell {
             width: 56px;
             text: root.entry.reset;
-            color: !root.dimmed && root.entry.exhausted ? Theme.low_text : Theme.text_dim;
+            color: root.dimmed ? Theme.text_dim : root.entry.exhausted ? Theme.low_text : Theme.text;
+            font-weight: 600;
             horizontal-alignment: right;
-        }
-    }
-
-    HoverArea {
-        detail: root.entry.detail;
-        show_tip(detail, top, bottom) => {
-            root.show_tip(detail, top, bottom);
-        }
-        hide_tip => {
-            root.hide_tip();
         }
     }
 }
@@ -192,13 +164,9 @@ component BalanceRow {
     in property <bool> dimmed;
     // 金额已写在账户名一行
     in property <bool> amount_hidden;
-    callback show_tip(string, length, length);
-    callback hide_tip();
 
     accessible-role: text;
     accessible-label: root.entry.amount + " " + root.entry.estimate;
-    accessible-description: root.entry.detail;
-
     VerticalLayout {
         if !root.amount_hidden : BalanceText {
             amount: root.entry.amount;
@@ -211,22 +179,10 @@ component BalanceRow {
             horizontal-alignment: right;
         }
     }
-
-    HoverArea {
-        detail: root.entry.detail;
-        show_tip(detail, top, bottom) => {
-            root.show_tip(detail, top, bottom);
-        }
-        hide_tip => {
-            root.hide_tip();
-        }
-    }
 }
 
 component Group inherits VerticalLayout {
     in property <QuotaGroup> group;
-    callback show_tip(string, length, length);
-    callback hide_tip();
 
     private property <bool> dimmed: root.group.error != "";
 
@@ -240,6 +196,7 @@ component Group inherits VerticalLayout {
 
             LetterMark {
                 text: root.group.badge;
+                plugin-id: root.group.plugin_id;
                 color: root.dimmed ? Theme.text_dim
                     : root.group.color_index == 0 ? Theme.cat_1
                     : root.group.color_index == 1 ? Theme.cat_2
@@ -294,28 +251,11 @@ component Group inherits VerticalLayout {
                 horizontal-stretch: 0;
             }
         }
-
-        // 只有出错账户带详情
-        HoverArea {
-            detail: root.group.error_detail;
-            show_tip(detail, top, bottom) => {
-                root.show_tip(detail, top, bottom);
-            }
-            hide_tip => {
-                root.hide_tip();
-            }
-        }
     }
 
     for data in root.group.windows : WindowRow {
         entry: data;
         dimmed: root.dimmed;
-        show_tip(detail, top, bottom) => {
-            root.show_tip(detail, top, bottom);
-        }
-        hide_tip => {
-            root.hide_tip();
-        }
     }
 
     for data in root.group.balances : BalanceRow {
@@ -323,12 +263,6 @@ component Group inherits VerticalLayout {
         dimmed: root.dimmed;
         // 出错时账户名一行让给原因短语，金额回到下方
         amount_hidden: root.group.inline_balance && !root.dimmed;
-        show_tip(detail, top, bottom) => {
-            root.show_tip(detail, top, bottom);
-        }
-        hide_tip => {
-            root.hide_tip();
-        }
     }
 }
 
@@ -338,8 +272,6 @@ export component QuotaSection inherits VerticalLayout {
     in property <[QuotaGroup]> groups;
     in property <string> error_text;
     callback add_account_requested();
-    callback show_tip(string, length, length);
-    callback hide_tip();
 
     padding-left: Theme.space_16;
     padding-right: Theme.space_16;
@@ -365,11 +297,5 @@ export component QuotaSection inherits VerticalLayout {
 
     for group in root.groups : Group {
         group: group;
-        show_tip(detail, top, bottom) => {
-            root.show_tip(detail, top, bottom);
-        }
-        hide_tip => {
-            root.hide_tip();
-        }
     }
 }

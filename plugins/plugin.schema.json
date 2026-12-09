@@ -49,6 +49,12 @@
       "items": {
         "$ref": "#/$defs/Stream"
       }
+    },
+    "user_env": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/UserEnvVar"
+      }
     }
   },
   "additionalProperties": false,
@@ -873,6 +879,13 @@
             "null"
           ]
         },
+        "icon": {
+          "description": "PNG 文件的 base64，约束见 plugin-spec.md §3.1。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "id": {
           "type": "string"
         },
@@ -1383,6 +1396,25 @@
         "rfc3339",
         "unix_s",
         "unix_ms"
+      ]
+    },
+    "UserEnvVar": {
+      "description": "`[[user_env]]`：用户级环境变量，只有内置插件可以声明，见 plugin-spec.md §3.5。",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Z][A-Z0-9_]*$"
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "value"
       ]
     },
     "Window": {

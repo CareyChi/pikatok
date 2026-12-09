@@ -1,0 +1,717 @@
+// 自定义时间范围按钮与悬停展开浮层（ui.md §4.1「时间范围」「自定义浮层」）。
+//
+// 月历数据、日期运算、时间解析与范围校验由 Rust 侧经 DateRangeData 提供。
+import { Theme } from "../theme.slint";
+import { Button } from "button.slint";
+
+export struct CalendarDayCell {
+    // 完整日期 "YYYY-MM-DD"，供读屏
+    date: string,
+    label: string,
+    in-month: bool,
+    disabled: bool,
+    is-start: bool,
+    is-end: bool,
+    in-range: bool,
+}
+
+export global DateRangeData {
+    in property <string> month-title;
+    // 6 行 × 7 列，周日起始
+    in property <[CalendarDayCell]> days;
+
+    in property <string> start-date;
+    in-out property <string> start-time;
+    in property <bool> start-time-valid;
+    in property <string> end-date;
+    in-out property <string> end-time;
+    in property <bool> end-time-valid;
+    in property <bool> end-now;
+    // 日历正在编辑的一端：false 为开始，true 为结束
+    in property <bool> editing-end;
+    // 开始早于结束且时间输入合法
+    in property <bool> can-apply;
+    // can-apply 时的起止，格式 "YYYY-MM-DD HH:MM"
+    in property <string> resolved-start;
+    in property <string> resolved-end;
+
+    callback open(string, string, bool);
+    callback shift-month(int);
+    callback select-day(int);
+    callback set-editing-end(bool);
+    callback start-time-edited(string);
+    callback end-time-edited(string);
+    callback end-now-toggled(bool);
+    // 按当前时刻重算（“结束时间为现在”的终点随当前时刻）
+    callback refresh();
+}
+
+// 16px 网格的线性图标
+component LineIcon inherits Path {
+    width: Theme.icon_size;
+    height: Theme.icon_size;
+    viewbox-width: 16;
+    viewbox-height: 16;
+    stroke-width: Theme.icon_stroke;
+    fill: Theme.transparent_color;
+}
+
+// 可点击、可聚焦的方块：日期框、翻月、日期格
+component Pressable inherits Rectangle {
+    in property <bool> enabled: true;
+    in property <string> label;
+    callback activated();
+    out property <bool> hovered: root.enabled && i-touch.has-hover;
+
+    forward-focus: i-focus;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.activated();
+        }
+    }
+
+    @children
+
+    i-touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.activated();
+        }
+    }
+
+    i-focus := FocusScope {
+        x: 0px;
+        width: 0px;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if i-focus.has-focus : Rectangle {
+        border-width: Theme.focus_ring_width;
+        border-color: Theme.focus_ring;
+        border-radius: Theme.radius_control;
+    }
+}
+
+component CheckRow {
+    in property <string> label;
+    in property <bool> checked;
+    callback toggled();
+
+    height: Theme.control_height;
+    forward-focus: i-focus;
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        root.toggled();
+    }
+
+    HorizontalLayout {
+        spacing: Theme.space_8;
+        alignment: start;
+
+        VerticalLayout {
+            alignment: center;
+
+            Rectangle {
+                width: Theme.icon_size;
+                height: Theme.icon_size;
+                border-radius: Theme.radius_control;
+                border-width: i-focus.has-focus ? Theme.focus_ring_width : Theme.border_width;
+                border-color: i-focus.has-focus ? Theme.focus_ring
+                    : root.checked ? Theme.charge
+                    : i-touch.has-hover ? Theme.text_dim
+                    : Theme.hairline;
+                background: root.checked ? Theme.charge : Theme.surface;
+
+                if root.checked : LineIcon {
+                    stroke: Theme.on_charge;
+                    commands: "M 3.5 8.5 L 6.8 11.5 L 12.5 4.8";
+                }
+            }
+        }
+
+        Text {
+            text: root.label;
+            color: Theme.text;
+            font-size: Theme.font_size_sm;
+            font-family: Theme.font_ui;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+    }
+
+    i-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.toggled();
+        }
+    }
+
+    i-focus := FocusScope {
+        x: 0px;
+        width: 0px;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.toggled();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+// 左栏一组：日期 + 可输入的时:分。不加强调色外框，正在编辑的一端日期用 charge-ink
+component DateTimeGroup {
+    in property <string> title;
+    in property <string> date-text;
+    in-out property <string> time-text;
+    in property <bool> time-valid;
+    in property <bool> editing;
+    in property <bool> enabled: true;
+
+    // 用户点了日期框，或让时间框获得焦点
+    callback date-activated();
+    callback time-focused();
+    callback time-edited(string);
+
+    private property <color> date-color: !root.enabled ? Theme.disabled_text
+        : root.editing ? Theme.charge_ink
+        : Theme.text;
+
+    VerticalLayout {
+        spacing: Theme.space_4;
+
+        Text {
+            text: root.title;
+            color: Theme.text_dim;
+            font-size: Theme.font_size_xs;
+            font-family: Theme.font_ui;
+            overflow: elide;
+        }
+
+        Pressable {
+            height: Theme.control_height;
+            enabled: root.enabled;
+            label: root.title + " " + root.date-text;
+            border-radius: Theme.radius_control;
+            border-width: Theme.border_width;
+            border-color: self.hovered ? Theme.text_dim : Theme.hairline;
+            background: root.enabled ? Theme.surface : Theme.disabled_surface;
+            activated => {
+                root.date-activated();
+            }
+
+            HorizontalLayout {
+                padding-left: Theme.space_8;
+                padding-right: Theme.space_8;
+                spacing: Theme.space_8;
+                alignment: start;
+
+                VerticalLayout {
+                    alignment: center;
+
+                    LineIcon {
+                        stroke: root.date-color;
+                        commands: "M 2.5 4 L 13.5 4 L 13.5 13.5 L 2.5 13.5 Z M 2.5 7 L 13.5 7 M 5.5 2.5 L 5.5 5 M 10.5 2.5 L 10.5 5";
+                    }
+                }
+
+                Text {
+                    text: root.date-text;
+                    color: root.date-color;
+                    font-size: Theme.font_size_sm;
+                    font-family: Theme.font_mono;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        Rectangle {
+            height: Theme.control_height;
+            border-radius: Theme.radius_control;
+            border-width: Theme.border_width;
+            border-color: !root.enabled ? Theme.hairline
+                : !root.time-valid ? Theme.low
+                : (i-input.has-focus || i-time-touch.has-hover) ? Theme.text_dim
+                : Theme.hairline;
+            background: root.enabled ? Theme.surface : Theme.disabled_surface;
+            clip: true;
+
+            i-time-touch := TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: root.enabled ? text : default;
+                clicked => {
+                    i-input.focus();
+                }
+
+                HorizontalLayout {
+                    padding-left: Theme.space_8;
+                    padding-right: Theme.space_8;
+                    spacing: Theme.space_8;
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        LineIcon {
+                            stroke: root.enabled ? Theme.text_dim : Theme.disabled_text;
+                            commands: "M 8 2.5 A 5.5 5.5 0 1 0 8 13.5 A 5.5 5.5 0 1 0 8 2.5 M 8 5 L 8 8.2 L 10.5 9.5";
+                        }
+                    }
+
+                    i-input := TextInput {
+                        text <=> root.time-text;
+                        enabled: root.enabled;
+                        horizontal-stretch: 1;
+                        font-size: Theme.font_size_sm;
+                        font-family: Theme.font_mono;
+                        vertical-alignment: center;
+                        color: !root.enabled ? Theme.disabled_text
+                            : !root.time-valid ? Theme.low_text
+                            : Theme.text;
+                        selection-background-color: Theme.charge;
+                        selection-foreground-color: Theme.on_charge;
+                        accessible-label: root.title;
+                        changed has-focus => {
+                            if self.has-focus {
+                                root.time-focused();
+                            }
+                        }
+                        edited => {
+                            root.time-edited(self.text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// “自定义”按钮的外观，与其他时间范围按钮一致；open 时下缘与浮层相连
+component RangeChip inherits Rectangle {
+    in property <bool> active;
+    in property <bool> hovered;
+    in property <bool> open;
+
+    border-top-left-radius: Theme.radius_control;
+    border-top-right-radius: Theme.radius_control;
+    border-bottom-left-radius: root.open ? Theme.zero : Theme.radius_control;
+    border-bottom-right-radius: root.open ? Theme.zero : Theme.radius_control;
+    border-width: Theme.border_width;
+    border-color: root.active ? Theme.charge
+        : (root.open || root.hovered) ? Theme.text_dim
+        : Theme.hairline;
+    background: (root.active || root.open) ? Theme.surface
+        : root.hovered ? Theme.charge_off
+        : Theme.transparent_color;
+
+    HorizontalLayout {
+        padding-left: Theme.space_8;
+        padding-right: Theme.space_8;
+        alignment: center;
+
+        Text {
+            text: @tr("自定义");
+            color: root.active ? Theme.charge_ink : Theme.text_dim;
+            font-size: Theme.font_size_sm;
+            font-family: Theme.font_ui;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component CustomRangeButton {
+    in property <bool> active;
+    // 打开浮层时的初始值，本地时间 "YYYY-MM-DD HH:MM"；空串表示尚无自定义范围
+    in property <string> start;
+    in property <string> end;
+    in property <bool> end-now;
+    out property <bool> popup-open: i-popup.is-open;
+
+    callback applied(string, string, bool);
+
+    // 点击或按键打开时直接固定；悬停打开时不固定
+    private property <bool> open-pinned;
+
+    height: Theme.preset_height;
+    horizontal-stretch: 0;
+    forward-focus: i-focus;
+    accessible-role: button;
+    accessible-label: @tr("自定义");
+    accessible-action-default => {
+        root.open(true);
+    }
+
+    function open(pinned: bool) {
+        DateRangeData.open(root.start, root.end, root.end-now);
+        root.open-pinned = pinned;
+        i-popup.show();
+    }
+
+    function dismiss() {
+        i-popup.close();
+    }
+
+    RangeChip {
+        active: root.active;
+        hovered: i-touch.has-hover;
+    }
+
+    i-touch := TouchArea {
+        mouse-cursor: pointer;
+        changed has-hover => {
+            if self.has-hover {
+                root.open(false);
+            }
+        }
+        clicked => {
+            root.open(true);
+        }
+    }
+
+    i-focus := FocusScope {
+        x: 0px;
+        width: 0px;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.open(true);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if i-focus.has-focus : Rectangle {
+        border-width: Theme.focus_ring_width;
+        border-color: Theme.focus_ring;
+        border-radius: Theme.radius_control;
+    }
+
+    // 弹窗打开期间指针事件只送给弹窗。尺寸超出主窗口时会被摆到窗口原点并覆盖整窗，
+    // 因此“移开按钮与浮层”“点击浮层外”都由下面的底层 TouchArea 判定。
+    // 8000px 在 400% 缩放下仍不超出软件渲染器的坐标范围。
+    i-popup := PopupWindow {
+        x: 0px;
+        y: 0px;
+        width: 8000px;
+        height: 8000px;
+        close-policy: PopupClosePolicy.no-auto-close;
+
+        // 弹窗每次打开都新建实例，下列状态随之复位
+        property <bool> pinned: root.open-pinned;
+        property <bool> expanded: false;
+        property <bool> inside: i-tab-touch.has-hover || i-panel-touch.has-hover;
+
+        changed inside => {
+            if !self.inside && !self.pinned {
+                root.dismiss();
+            }
+        }
+
+        init => {
+            i-keys.focus();
+        }
+
+        // 首帧之后再展开，使高度从 0 开始过渡
+        Timer {
+            interval: 1ms;
+            running: !i-popup.expanded;
+            triggered => {
+                i-popup.expanded = true;
+            }
+        }
+
+        i-keys := FocusScope {
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.dismiss();
+                    return accept;
+                }
+                return reject;
+            }
+
+            // 浮层之外
+            TouchArea {
+                changed has-hover => {
+                    if self.has-hover && !i-popup.pinned {
+                        root.dismiss();
+                    }
+                }
+                clicked => {
+                    root.dismiss();
+                }
+            }
+
+            Rectangle {
+                x: root.absolute-position.x;
+                y: root.absolute-position.y;
+                width: root.width;
+                height: root.height;
+
+                RangeChip {
+                    active: root.active;
+                    open: true;
+                }
+
+                i-tab-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        i-popup.pinned = true;
+                    }
+                }
+            }
+
+            i-panel := Rectangle {
+                x: root.absolute-position.x;
+                y: root.absolute-position.y + root.height - Theme.border_width;
+                width: i-content.preferred-width;
+                height: (i-popup.expanded || Theme.reduce_motion) ? i-content.preferred-height : Theme.zero;
+                clip: true;
+                background: Theme.surface;
+                border-width: Theme.border_width;
+                border-color: root.active ? Theme.charge : Theme.text_dim;
+                border-top-right-radius: Theme.radius_panel;
+                border-bottom-left-radius: Theme.radius_panel;
+                border-bottom-right-radius: Theme.radius_panel;
+
+                animate height {
+                    duration: Theme.reduce_motion ? Theme.motion_instant : 160ms;
+                    easing: ease-out;
+                }
+
+                i-panel-touch := TouchArea {
+                    x: 0px;
+                    y: 0px;
+                    width: i-content.preferred-width;
+                    height: i-content.preferred-height;
+                    clicked => {
+                        i-popup.pinned = true;
+                    }
+
+                    i-content := HorizontalLayout {
+                        padding: Theme.space_12;
+                        spacing: Theme.space_12;
+
+                        VerticalLayout {
+                            width: Theme.control_height * 6;
+                            spacing: Theme.space_8;
+                            alignment: space-between;
+
+                            VerticalLayout {
+                                spacing: Theme.space_8;
+
+                                DateTimeGroup {
+                                    title: @tr("开始时间");
+                                    date-text: DateRangeData.start-date;
+                                    time-text <=> DateRangeData.start-time;
+                                    time-valid: DateRangeData.start-time-valid;
+                                    editing: !DateRangeData.editing-end;
+                                    date-activated => {
+                                        i-popup.pinned = true;
+                                        DateRangeData.set-editing-end(false);
+                                    }
+                                    time-focused => {
+                                        i-popup.pinned = true;
+                                        DateRangeData.set-editing-end(false);
+                                    }
+                                    time-edited(text) => {
+                                        DateRangeData.start-time-edited(text);
+                                    }
+                                }
+
+                                DateTimeGroup {
+                                    title: @tr("结束时间");
+                                    date-text: DateRangeData.end-date;
+                                    time-text <=> DateRangeData.end-time;
+                                    time-valid: DateRangeData.end-time-valid;
+                                    editing: DateRangeData.editing-end;
+                                    enabled: !DateRangeData.end-now;
+                                    date-activated => {
+                                        i-popup.pinned = true;
+                                        DateRangeData.set-editing-end(true);
+                                    }
+                                    time-focused => {
+                                        i-popup.pinned = true;
+                                        DateRangeData.set-editing-end(true);
+                                    }
+                                    time-edited(text) => {
+                                        DateRangeData.end-time-edited(text);
+                                    }
+                                }
+
+                                CheckRow {
+                                    label: @tr("结束时间为现在");
+                                    checked: DateRangeData.end-now;
+                                    toggled => {
+                                        i-popup.pinned = true;
+                                        DateRangeData.end-now-toggled(!DateRangeData.end-now);
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: Theme.space_8;
+                                // 组件自身有 start、end 属性，此处的对齐值须写全名
+                                alignment: LayoutAlignment.end;
+
+                                Button {
+                                    text: @tr("取消");
+                                    clicked => {
+                                        root.dismiss();
+                                    }
+                                }
+
+                                Button {
+                                    text: @tr("确定");
+                                    primary: true;
+                                    enabled: DateRangeData.can-apply;
+                                    clicked => {
+                                        DateRangeData.refresh();
+                                        if DateRangeData.can-apply {
+                                            root.applied(
+                                                DateRangeData.resolved-start,
+                                                DateRangeData.resolved-end,
+                                                DateRangeData.end-now,
+                                            );
+                                            root.dismiss();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: Theme.border_width;
+                            background: Theme.hairline;
+                        }
+
+                        VerticalLayout {
+                            width: Theme.control_height * 7;
+                            spacing: Theme.space_4;
+                            alignment: LayoutAlignment.start;
+
+                            HorizontalLayout {
+                                height: Theme.control_height;
+
+                                Pressable {
+                                    width: Theme.control_height;
+                                    label: @tr("上个月");
+                                    border-radius: Theme.radius_control;
+                                    background: self.hovered ? Theme.charge_off : Theme.transparent_color;
+                                    activated => {
+                                        i-popup.pinned = true;
+                                        DateRangeData.shift-month(-1);
+                                    }
+
+                                    LineIcon {
+                                        stroke: Theme.text;
+                                        commands: "M 10 3.5 L 5.5 8 L 10 12.5";
+                                    }
+                                }
+
+                                Text {
+                                    text: DateRangeData.month-title;
+                                    horizontal-stretch: 1;
+                                    color: Theme.text;
+                                    font-size: Theme.font_size_md;
+                                    font-family: Theme.font_ui;
+                                    font-weight: 600;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                Pressable {
+                                    width: Theme.control_height;
+                                    label: @tr("下个月");
+                                    border-radius: Theme.radius_control;
+                                    background: self.hovered ? Theme.charge_off : Theme.transparent_color;
+                                    activated => {
+                                        i-popup.pinned = true;
+                                        DateRangeData.shift-month(1);
+                                    }
+
+                                    LineIcon {
+                                        stroke: Theme.text;
+                                        commands: "M 6 3.5 L 10.5 8 L 6 12.5";
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                height: Theme.space_24;
+
+                                for weekday in [@tr("日"), @tr("一"), @tr("二"), @tr("三"), @tr("四"), @tr("五"), @tr("六")] : Text {
+                                    width: Theme.control_height;
+                                    text: weekday;
+                                    color: Theme.text_dim;
+                                    font-size: Theme.font_size_xs;
+                                    font-family: Theme.font_ui;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            Rectangle {
+                                height: Theme.control_height * 6;
+
+                                for day[index] in DateRangeData.days : Pressable {
+                                    x: Math.mod(index, 7) * Theme.control_height;
+                                    y: Math.floor(index / 7) * Theme.control_height;
+                                    width: Theme.control_height;
+                                    height: Theme.control_height;
+                                    enabled: !day.disabled;
+                                    label: day.date;
+                                    border-radius: (day.is-start || day.is-end || !day.in-range) ? Theme.radius_control : Theme.zero;
+                                    background: (day.is-start || day.is-end) ? Theme.charge
+                                        : (day.in-range || self.hovered) ? Theme.charge_off
+                                        : Theme.transparent_color;
+                                    activated => {
+                                        i-popup.pinned = true;
+                                        DateRangeData.select-day(index);
+                                    }
+
+                                    Text {
+                                        width: 100%;
+                                        height: 100%;
+                                        text: day.label;
+                                        color: (day.is-start || day.is-end) ? Theme.on_charge
+                                            : day.in-month ? Theme.text
+                                            : Theme.text_dim;
+                                        // 不可选的日子整体淡化，与可选的邻月日子区分
+                                        opacity: day.disabled ? 0.4 : 1;
+                                        font-size: Theme.font_size_sm;
+                                        font-family: Theme.font_mono;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 盖住按钮底边与浮层顶边，使两者边框连成一体
+            Rectangle {
+                x: root.absolute-position.x + Theme.border_width;
+                y: i-panel.y;
+                width: root.width - Theme.border_width * 2;
+                height: min(i-panel.height, Theme.border_width);
+                background: Theme.surface;
+            }
+        }
+    }
+}

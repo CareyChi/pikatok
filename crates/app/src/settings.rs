@@ -1,6 +1,7 @@
 use std::{fs, io, path::Path, str::Utf8Error};
 
-use serde::{Deserialize, Deserializer, Serialize, de};
+use jiff::civil::DateTime;
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use toml_edit::{DocumentMut, Item, de::Error as DecodeError, ser};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -8,9 +9,86 @@ use toml_edit::{DocumentMut, Item, de::Error as DecodeError, ser};
 pub struct Settings {
     pub general: General,
     pub money: Money,
+    #[serde(deserialize_with = "overview")]
+    pub overview: Overview,
     pub quota: Quota,
     pub alerts: Alerts,
     pub window: WindowSettings,
+}
+
+/// 概览所选的时间范围（data-model.md §3）。切到其他选项时保留自定义起止。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Overview {
+    pub range: OverviewRange,
+    /// 自定义起点：本地时间，精确到分钟。
+    #[serde(
+        deserialize_with = "read_local_minute",
+        serialize_with = "write_local_minute",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub custom_start: Option<DateTime>,
+    #[serde(
+        deserialize_with = "read_local_minute",
+        serialize_with = "write_local_minute",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub custom_end: Option<DateTime>,
+    /// 终点随当前时刻，忽略 `custom_end`。
+    pub custom_end_now: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub enum OverviewRange {
+    #[serde(rename = "today")]
+    Today,
+    #[default]
+    #[serde(rename = "7d")]
+    Last7Days,
+    #[serde(rename = "30d")]
+    Last30Days,
+    #[serde(rename = "month")]
+    ThisMonth,
+    #[serde(rename = "all")]
+    All,
+    #[serde(rename = "custom")]
+    Custom,
+}
+
+const LOCAL_MINUTE: &str = "%Y-%m-%dT%H:%M";
+
+fn read_local_minute<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<DateTime>, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    DateTime::strptime(LOCAL_MINUTE, &value)
+        .map(Some)
+        .map_err(de::Error::custom)
+}
+
+fn write_local_minute<S: Serializer>(
+    value: &Option<DateTime>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    value
+        .map(|value| value.strftime(LOCAL_MINUTE).to_string())
+        .serialize(serializer)
+}
+
+/// 选中自定义范围时起止必须齐全且开始早于结束。
+fn overview<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Overview, D::Error> {
+    let overview = Overview::deserialize(deserializer)?;
+    let complete = match (overview.custom_start, overview.custom_end) {
+        (Some(_), _) if overview.custom_end_now => true,
+        (Some(start), Some(end)) => start < end,
+        _ => false,
+    };
+    if overview.range == OverviewRange::Custom && !complete {
+        return Err(de::Error::custom(
+            "自定义时间范围需要开始时间与晚于它的结束时间（或结束时间为现在）",
+        ));
+    }
+    Ok(overview)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -23,12 +101,26 @@ pub struct WindowSettings {
     pub maximized: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct General {
     pub language: Language,
     pub theme: Theme,
     pub autostart: bool,
+    /// 本机用量的定时重扫间隔（秒），取 2、5、10、30、60。
+    #[serde(deserialize_with = "usage_refresh_secs")]
+    pub usage_refresh_secs: u64,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self {
+            language: Language::default(),
+            theme: Theme::default(),
+            autostart: false,
+            usage_refresh_secs: 5,
+        }
+    }
 }
 
 /// 界面语言：内置简体中文 `zh-CN` 或某个语言插件的 id（plugin-spec.md §13、data-model.md §3）。
@@ -97,6 +189,10 @@ pub enum Currency {
 pub struct Quota {
     #[serde(deserialize_with = "refresh_secs")]
     pub default_refresh_secs: u64,
+    /// 未单独设置间隔的账户使用的额度查询间隔（秒），优先于插件建议值；0 为仅手动，
+    /// `None` 时按插件建议值与 `default_refresh_secs`。
+    #[serde(deserialize_with = "quota_refresh_secs")]
+    pub quota_refresh_secs: Option<u32>,
     pub order: QuotaOrder,
 }
 
@@ -104,6 +200,7 @@ impl Default for Quota {
     fn default() -> Self {
         Self {
             default_refresh_secs: 300,
+            quota_refresh_secs: None,
             order: QuotaOrder::default(),
         }
     }
@@ -153,6 +250,24 @@ fn refresh_secs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Er
     let secs = u64::deserialize(deserializer)?;
     if secs < 60 {
         return Err(de::Error::custom("刷新间隔不能少于 60 秒"));
+    }
+    Ok(secs)
+}
+
+fn quota_refresh_secs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u32>, D::Error> {
+    let secs = u32::deserialize(deserializer)?;
+    if (1..60).contains(&secs) {
+        return Err(de::Error::custom("刷新间隔不能少于 60 秒，0 表示仅手动"));
+    }
+    Ok(Some(secs))
+}
+
+fn usage_refresh_secs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let secs = u64::deserialize(deserializer)?;
+    if ![2, 5, 10, 30, 60].contains(&secs) {
+        return Err(de::Error::custom(
+            "本机用量刷新间隔只能是 2、5、10、30、60 秒",
+        ));
     }
     Ok(secs)
 }
@@ -256,6 +371,21 @@ impl Settings {
             }
         }
 
+        // 值变回“未设置”的键从文件中删除。
+        for (section, values) in old.iter() {
+            for (key, _) in values
+                .as_table_like()
+                .into_iter()
+                .flat_map(|table| table.iter())
+            {
+                if new.get(section).and_then(|table| table.get(key)).is_none()
+                    && let Some(table) = edited.get_mut(section).and_then(Item::as_table_like_mut)
+                {
+                    changed |= table.remove(key).is_some();
+                }
+            }
+        }
+
         if changed {
             let updated = edited.to_string();
             decode_settings(&updated)?;
@@ -298,7 +428,13 @@ mod tests {
         assert!(!settings.general.autostart);
         assert!(matches!(settings.money.display, Currency::Usd));
         assert_eq!(settings.money.usd_cny, "7.20");
+        assert_eq!(settings.overview.range, OverviewRange::Last7Days);
+        assert_eq!(settings.overview.custom_start, None);
+        assert_eq!(settings.overview.custom_end, None);
+        assert!(!settings.overview.custom_end_now);
+        assert_eq!(settings.general.usage_refresh_secs, 5);
         assert_eq!(settings.quota.default_refresh_secs, 300);
+        assert_eq!(settings.quota.quota_refresh_secs, None);
         assert_eq!(settings.quota.order, QuotaOrder::Remaining);
         assert_eq!(settings.alerts.thresholds, [80, 95]);
         assert!(settings.alerts.balance_below.is_empty());
@@ -342,6 +478,123 @@ mod tests {
             assert!(matches!(settings.save(&path), Err(SettingsError::Parse(_))));
             assert_eq!(fs::read(&path).unwrap(), text);
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn refresh_intervals_are_validated() {
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.toml");
+        for secs in [2, 5, 10, 30, 60] {
+            fs::write(&path, format!("[general]\nusage_refresh_secs = {secs}\n")).unwrap();
+            let (settings, issue) = Settings::load(&path).unwrap();
+            assert!(issue.is_none());
+            assert_eq!(settings.general.usage_refresh_secs, secs);
+        }
+        for secs in [0, 60, 900] {
+            fs::write(&path, format!("[quota]\nquota_refresh_secs = {secs}\n")).unwrap();
+            let (settings, issue) = Settings::load(&path).unwrap();
+            assert!(issue.is_none());
+            assert_eq!(settings.quota.quota_refresh_secs, Some(secs));
+        }
+        for text in [
+            "[general]\nusage_refresh_secs = 0\n",
+            "[general]\nusage_refresh_secs = 3\n",
+            "[quota]\nquota_refresh_secs = 1\n",
+            "[quota]\nquota_refresh_secs = 59\n",
+        ] {
+            fs::write(&path, text).unwrap();
+            let (settings, issue) = Settings::load(&path).unwrap();
+            assert_eq!(issue.unwrap().line, 2, "{text}");
+            assert_eq!(settings, Settings::default());
+        }
+    }
+
+    #[test]
+    fn clearing_the_quota_interval_removes_its_key() {
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.toml");
+        let text = "[quota]\norder = \"manual\"\ncustom = 2\n";
+        fs::write(&path, text).unwrap();
+        let (mut settings, _) = Settings::load(&path).unwrap();
+        settings.quota.quota_refresh_secs = Some(0);
+        settings.save(&path).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{text}quota_refresh_secs = 0\n")
+        );
+        settings.quota.quota_refresh_secs = None;
+        settings.save(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn overview_range_round_trips_and_drops_cleared_end() {
+        use jiff::civil::date;
+
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.toml");
+        let (mut settings, _) = Settings::load(&path).unwrap();
+        settings.overview = Overview {
+            range: OverviewRange::Custom,
+            custom_start: Some(date(2026, 11, 10).at(0, 0, 0, 0)),
+            custom_end: Some(date(2026, 12, 9).at(2, 14, 0, 0)),
+            custom_end_now: false,
+        };
+        settings.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("range = \"custom\""), "{text}");
+        assert!(
+            text.contains("custom_start = \"2026-11-10T00:00\""),
+            "{text}"
+        );
+        assert!(text.contains("custom_end = \"2026-12-09T02:14\""), "{text}");
+        let (reloaded, issue) = Settings::load(&path).unwrap();
+        assert!(issue.is_none());
+        assert_eq!(reloaded.overview, settings.overview);
+
+        settings.overview.custom_end = None;
+        settings.overview.custom_end_now = true;
+        settings.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("custom_end ="), "{text}");
+        assert_eq!(Settings::load(&path).unwrap().0.overview, settings.overview);
+
+        // 不完整的自定义范围不写入文件。
+        settings.overview.custom_start = None;
+        assert!(matches!(settings.save(&path), Err(SettingsError::Parse(_))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn overview_range_values_are_validated() {
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.toml");
+        for (value, range) in [
+            ("today", OverviewRange::Today),
+            ("7d", OverviewRange::Last7Days),
+            ("30d", OverviewRange::Last30Days),
+            ("month", OverviewRange::ThisMonth),
+            ("all", OverviewRange::All),
+        ] {
+            fs::write(&path, format!("[overview]\nrange = \"{value}\"\n")).unwrap();
+            let (settings, issue) = Settings::load(&path).unwrap();
+            assert!(issue.is_none());
+            assert_eq!(settings.overview.range, range);
+        }
+        for body in [
+            "range = \"week\"",
+            "custom_start = \"2026-11-10 00:00\"",
+            "custom_start = \"2026-11-31T00:00\"",
+            "custom_end = \"2026-11-10\"",
+            "range = \"custom\"",
+            "range = \"custom\"\ncustom_start = \"2026-11-10T00:00\"",
+            "range = \"custom\"\ncustom_start = \"2026-11-10T08:00\"\ncustom_end = \"2026-11-10T08:00\"",
+        ] {
+            fs::write(&path, format!("[overview]\n{body}\n")).unwrap();
+            let (settings, issue) = Settings::load(&path).unwrap();
+            assert!(issue.is_some(), "{body}");
+            assert_eq!(settings, Settings::default());
         }
     }
 

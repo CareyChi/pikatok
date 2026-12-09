@@ -1,0 +1,67 @@
+// 设置：刷新分段（ui.md §4.6；dev-ui.md U25）。
+// 数据与回调放在 RefreshData，由 src/bridge/main_window/general.rs 接入。
+import { Theme } from "../../theme.slint";
+import { Select } from "../../widgets/select.slint";
+import { SectionHeading, FieldRow, ErrorText } from "currency.slint";
+
+export global RefreshData {
+    // 本机用量刷新间隔的选项序号：0 为 2 秒，1 为 5 秒（缺省），2 为 10 秒，3 为 30 秒，4 为 60 秒
+    in-out property <int> usage_index: 1;
+    // 额度查询间隔的选项序号：0 为默认（按插件建议），1 至 5 为 1、5、15、30、60 分钟，6 为仅手动
+    in-out property <int> quota_index: 0;
+    in property <bool> save_failed;
+
+    callback usage_selected(int);
+    callback quota_selected(int);
+}
+
+export component RefreshSection inherits VerticalLayout {
+    spacing: Theme.space_8;
+
+    // 选项顺序与 general.rs 中的取值表一致
+    private property <[string]> usage_intervals: [
+        @tr("2 秒"), @tr("5 秒"), @tr("10 秒"), @tr("30 秒"), @tr("60 秒"),
+    ];
+    private property <[string]> quota_intervals: [
+        @tr("默认（按插件建议）"), @tr("1 分钟"), @tr("5 分钟"), @tr("15 分钟"),
+        @tr("30 分钟"), @tr("60 分钟"), @tr("仅手动"),
+    ];
+
+    SectionHeading {
+        text: @tr("刷新");
+    }
+
+    FieldRow {
+        label: @tr("本机用量刷新间隔");
+
+        Select {
+            width: 160px;
+            options: root.usage_intervals;
+            selected_index <=> RefreshData.usage_index;
+            text: self.options[self.selected_index];
+            accessible-label: @tr("本机用量刷新间隔");
+            activated(index) => {
+                RefreshData.usage_selected(index);
+            }
+        }
+    }
+
+    FieldRow {
+        label: @tr("额度查询间隔");
+
+        Select {
+            width: 160px;
+            options: root.quota_intervals;
+            selected_index <=> RefreshData.quota_index;
+            text: self.options[self.selected_index];
+            accessible-label: @tr("额度查询间隔");
+            activated(index) => {
+                RefreshData.quota_selected(index);
+            }
+        }
+    }
+
+    if RefreshData.save_failed : ErrorText {
+        text: @tr("保存失败");
+    }
+}

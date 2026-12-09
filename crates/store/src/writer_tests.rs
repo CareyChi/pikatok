@@ -175,7 +175,7 @@ fn index_requests_follow_usage_queue_order_and_are_idempotent() {
     ] {
         writer.sender.send(request).unwrap();
     }
-    for signal in [usage_signal([2]), usage_signal([]), usage_signal([2])] {
+    for signal in [usage_signal([2]), usage_signal([2])] {
         expect(&writer, &signal);
     }
     let signals = writer.signals.clone();
@@ -332,7 +332,6 @@ fn commits_in_queue_order_and_reports_old_and_new_days() {
         usage_signal([1]),
         usage_signal([1, 2]),
         usage_signal([2, 3]),
-        usage_signal([]),
     ] {
         assert_eq!(signals.recv_timeout(WAIT).unwrap(), expected);
     }
@@ -351,6 +350,99 @@ fn commits_in_queue_order_and_reports_old_and_new_days() {
         .query_row("SELECT count(*) FROM daily_rollup", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 1);
+}
+
+/// 数据库类来源每次增量扫描都重发游标边界行，库内记录与文件状态都未变时不发用量变更信号；
+/// 文件状态变化（新文件、坏记录数、最近错误、不适用）时即使没有记录也发空日期信号。
+#[test]
+fn resent_boundary_rows_do_not_signal_usage() {
+    let dir = TestDir::new();
+    let mut db = open(dir.db()).unwrap();
+    rebuild_rollup(&mut db, None, &TimeZone::UTC).unwrap();
+    let writer = spawn_writer(db, fixed_price(1), TimeZone::UTC).unwrap();
+    let ts = "2026-01-02T00:30:00Z";
+    for policy in [Ignore, Ignore, Replace, Max] {
+        writer.sender.send(usage(1, ts, policy)).unwrap();
+    }
+    // 空批次只推进读取位置与时间，文件状态不变。
+    let mut advanced = file();
+    advanced.offset = 20;
+    advanced.read_at = Timestamp::from_second(60).unwrap();
+    writer
+        .sender
+        .send(WriteRequest::Usage {
+            records: Vec::new(),
+            file: advanced,
+        })
+        .unwrap();
+    // 内容变化的重发照常发信号。
+    let mut grown = record(1, ts);
+    grown.tokens.output = 2;
+    writer
+        .sender
+        .send(WriteRequest::Usage {
+            records: vec![(grown.clone(), Max)],
+            file: file(),
+        })
+        .unwrap();
+    // 记录相同但计价结果不同也是更新。
+    writer
+        .sender
+        .send(WriteRequest::SetPricer(fixed_price(2)))
+        .unwrap();
+    writer
+        .sender
+        .send(WriteRequest::Usage {
+            records: vec![(grown, Replace)],
+            file: file(),
+        })
+        .unwrap();
+    // 没有记录但出现坏记录与最近错误：文件状态变化照常发信号，重复提交同一状态不再发。
+    let mut failing = file();
+    failing.bad_records = 1;
+    failing.last_error = Some("example error".into());
+    for _ in 0..2 {
+        writer
+            .sender
+            .send(WriteRequest::Usage {
+                records: Vec::new(),
+                file: failing.clone(),
+            })
+            .unwrap();
+    }
+    // 新文件即使没有记录也发信号。
+    let mut fresh = file();
+    fresh.path = fresh.path.with_file_name("fresh.jsonl");
+    writer
+        .sender
+        .send(WriteRequest::Usage {
+            records: Vec::new(),
+            file: fresh,
+        })
+        .unwrap();
+    let signals = writer.signals.clone();
+    writer.join().unwrap();
+
+    assert_eq!(
+        signals.iter().collect::<Vec<_>>(),
+        [
+            usage_signal([2]),
+            usage_signal([2]),
+            ChangeSignal::PricerApplied,
+            usage_signal([2]),
+            usage_signal([]),
+            usage_signal([]),
+        ]
+    );
+    let (requests, output, cost): (i64, i64, i64) = open_read_only(dir.db())
+        .unwrap()
+        .query_row(
+            "SELECT requests, output, cost FROM daily_rollup",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((requests, output, cost), (1, 2, 2));
 }
 
 #[test]

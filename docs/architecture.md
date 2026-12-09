@@ -11,7 +11,7 @@ pikatok 是单进程桌面程序。本体只实现通用功能；每个 Agent �
 | 额度引擎（quota） | 按插件声明读取凭据、发送请求、映射为标准额度报告；刷新计划 |
 | 计价（pricing） | 加载价格表，按档位计算每条请求的费用 |
 | 存储（store） | SQLite：请求、文件读取状态、额度快照、账户、插件状态、切换记录 |
-| 切换（switch，P5） | 读写 CLI 配置文件 |
+| 切换（switch） | 读写 CLI 配置文件 |
 | 界面（app） | 托盘、电量面板、主窗口；线程编排 |
 
 本体中不出现任何具体客户端或平台的名称、路径、字段名与接口地址；它们只出现在 `plugins/` 下的插件清单里。
@@ -23,7 +23,7 @@ pikatok 是单进程桌面程序。本体只实现通用功能；每个 Agent �
 | 用途 | 选择 | 理由 | 备选 |
 | --- | --- | --- | --- |
 | 语言 | Rust（版本见 `rust-toolchain.toml`） | 原生性能、发行包无需安装运行时 | — |
-| 界面 | Slint 1.x，软件渲染（四个目标同一种，X01 选定，见 §2.3） | 声明式 `.slint` 标记便于实现自有视觉；无浏览器内核；ListView 自带虚拟化；软件渲染不依赖显卡驱动、体积与内存最小 | iced（P0 验证不过时改用） |
+| 界面 | Slint 1.x，软件渲染（四个目标同一种，X01 选定，见 §2.3） | 声明式 `.slint` 标记便于实现自有视觉；无浏览器内核；ListView 自带虚拟化；软件渲染不依赖显卡驱动、体积与内存最小 | iced（技术验证不过时改用） |
 | 界面语言 | `i-slint-core` 的外部翻译器接口（`tr` 特性）加载语言插件词条；版本固定为与 `slint` 相同的精确版本 | 运行时加载词条、切换即时生效；`slint` 内置的打包翻译只能编译期打入，gettext 方式在 Windows 上不生效。该接口属内部接口，升级 Slint 时重新核对 | — |
 | 托盘与菜单 | Windows：`tray-icon` + `muda`；Linux：`ksni` 0.3，依赖声明 `default-features = false, features = ["async-io", "blocking"]`（StatusNotifierItem，经 D-Bus，不依赖 GTK 与 tokio） | 提供图标点击位置用于弹窗定位；Linux 不引入 GTK 以保持轻量 | Windows 直接调用 Win32 `Shell_NotifyIcon` |
 | 数据库 | `rusqlite`（bundled），WAL 模式；也用于只读打开插件声明的 SQLite 来源 | 无服务、单文件 | — |
@@ -31,7 +31,7 @@ pikatok 是单进程桌面程序。本体只实现通用功能；每个 Agent �
 | 文件匹配 | `globset` + `walkdir` | — | — |
 | 压缩 | `zstd` | 读取压缩日志 | — |
 | HTTP | `ureq` 3 + rustls | 同步客户端，体积小；不引入异步运行时 | — |
-| JSON / TOML | `serde_json`、`toml`、`toml_edit`（P5 保序改写） | — | — |
+| JSON / TOML | `serde_json`、`toml`、`toml_edit`（保序改写） | — | — |
 | 正则 | `regex`（RE2 语义，无回溯爆炸） | 插件中的正则来自外部，必须线性时间 | — |
 | 清单结构描述 | `schemars` | 由清单类型生成 `plugin.schema.json` | — |
 | 时间 | `jiff` | 时区与本地日界线计算 | — |
@@ -50,7 +50,7 @@ pikatok 是单进程桌面程序。本体只实现通用功能；每个 Agent �
 
 Slint 采用多重许可。本项目以 MIT 发布源码，二进制分发使用 Slint 的免版税许可（Royalty-free License），须在“关于”页显示 Slint 署名（`AboutSlint` 组件或等效标识）。X01 核对当时的许可条款，结论写入本节。
 
-### 2.3 P0 技术验证的放行条件
+### 2.3 技术验证的放行条件
 
 X01 在 Windows x64 上做最小原型并实测，同一原型在 CI 的四个目标上编译通过；下列 Windows 条目全部满足才沿用 §2.1，否则在本节记录原因并改用备选。Linux 条目不做实机验证，X01 只确认 Linux 所用 crate 能编译且满足依赖约束：
 
@@ -94,7 +94,7 @@ pikatok/
 │   ├── store/              SQLite 连接、迁移、查询
 │   ├── ingest/             用量引擎：文件发现、监听、格式读取、规则执行
 │   ├── quota/              额度引擎：凭据、请求、映射、刷新计划
-│   ├── switch/             （P5）CLI 配置读写
+│   ├── switch/             CLI 配置读写
 │   └── app/                二进制 pikatok 与开发用 pikatok-report；托盘、窗口、线程编排
 │       └── ui/             .slint 文件；theme.slint 为设计变量
 ├── plugins/                内置插件（每个插件一个目录）与 plugin.schema.json
@@ -134,7 +134,7 @@ pikatok/
 
 可执行文件同目录存在 `portable.flag` 时为便携模式，数据目录为可执行文件旁的 `data/`。程序目录的 `data/builtin/` 是随版本发布的只读数据（§4），升级时整个替换，不属于用户数据；便携模式下它与用户数据同在 `data/` 下。
 
-目录内容：`pikatok.db`、`settings.toml`、`pricing-overrides.json`、`plugins/`（用户插件）、`backups/`（数据库迁移前备份与 P5 配置备份）、`logs/`。格式见 [data-model.md](data-model.md)。
+目录内容：`pikatok.db`、`settings.toml`、`pricing-overrides.json`、`plugins/`（用户插件）、`backups/`（数据库迁移前备份与配置切换前备份）、`logs/`。格式见 [data-model.md](data-model.md)。
 
 ## 6. 安全与隐私
 
@@ -148,27 +148,28 @@ pikatok/
 - 正则使用线性时间引擎；单行、单个响应、单个 JSON 文档都有大小上限。
 - 用户插件首次启用及访问声明变化时须用户批准。
 - 程序目录中的内置插件与可执行文件同属程序本体，免授权。
+- 写用户级环境变量（[plugin-spec.md](plugin-spec.md) §3.5）只对内置插件开放。
 
 ### 6.2 数据与凭据
 
 - 插件规则只能提取标准记录中的字段，消息正文不进入长期结构，也不写库、不写日志。
 - 用户填写的密钥只存系统凭据管理器，数据库只存凭据引用名。
 - 客户端已有凭据按需读取、用后丢弃，从不写回、从不刷新。
-- 网络请求只发往：已启用账户的额度查询；用户手动触发的价格表更新与版本检查（P6）。设置页列出全部出站主机。
+- 网络请求只发往：已启用账户的额度查询；用户手动触发的价格表更新与版本检查。设置页列出全部出站主机。
 - 程序日志不记录令牌、密钥、请求头与请求体；错误信息中的凭据脱敏。
 - 单实例：再次启动时通知已运行实例显示主窗口后退出（Windows 用命名互斥量 + 命名管道；Linux 用 `$XDG_RUNTIME_DIR` 下的 Unix 域套接字）。
 
 ## 7. 支持平台
 
-| 平台 | 架构 | 批次 | 说明 |
-| --- | --- | --- | --- |
-| Windows 10 1809+ / 11 | x64 | P0 起 | 首发 |
-| Windows 11 | arm64 | P0 起 | 首发 |
-| Linux（glibc ≥ 2.35，X11 或 Wayland） | x64 | P0 起 | 首发 |
-| Linux（glibc ≥ 2.35，X11 或 Wayland） | arm64 | P0 起 | 首发 |
+| 平台 | 架构 | 说明 |
+| --- | --- | --- |
+| Windows 10 1809+ / 11 | x64 | 首发 |
+| Windows 11 | arm64 | 首发 |
+| Linux（glibc ≥ 2.35，X11 或 Wayland） | x64 | 首发 |
+| Linux（glibc ≥ 2.35，X11 或 Wayland） | arm64 | 首发 |
 
 - 四个首发目标在 CI 中原生编译并运行全部测试（[dev-core.md](dev-core.md) §9.2），每次发版都产出四个包。
-- 实机验证只在 Windows x64 上进行，随开发批次验收。Linux 与 Windows arm64 不做实机验证，以 CI 的编译与测试为准。
+- 实机验证只在 Windows x64 上进行，随各功能验收进行。Linux 与 Windows arm64 不做实机验证，以 CI 的编译与测试为准。
 - 插件中的分平台路径一律写全 Windows、Linux 两项。
 
 ### 7.1 Linux 说明

@@ -1,11 +1,15 @@
 // 电量格：一格与一排格子。每格的点亮比例由调用方（Rust）按剩余比例算出，
-// 边界格按比例部分点亮。
+// 边界格按比例部分点亮。整条两端为 4 px 圆角：首格的左上、左下与末格的右上、
+// 右下为圆角，其余角为直角（ui.md §3.2）。
 import { Theme } from "../theme.slint";
 
 export component BatteryCell {
     // 0..1 的点亮比例
     in property <float> fill: 0;
     in property <color> color: Theme.charge;
+    // 是否是整条的首格、末格：决定哪一端为圆角
+    in property <bool> first: false;
+    in property <bool> last: false;
 
     width: 8px;
     height: 12px;
@@ -14,17 +18,34 @@ export component BatteryCell {
 
     accessible-role: image;
 
-    i-off := Rectangle {
-        border-radius: Theme.radius_small;
-        background: Theme.charge_off;
-    }
+    // 外框把不需要圆角的一端裁掉，剩下的就是该格应保留的形状
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        clip: true;
 
-    i-on := Rectangle {
-        x: 0px;
-        y: 0px;
-        border-radius: Theme.radius_small;
-        background: root.color;
-        width: parent.width * max(0, min(1, root.fill));
+        Rectangle {
+            // 内层矩形比本格宽出一段，多出的部分由外框裁掉：首格多出的在右端，
+            // 其余格多出的在左端，于是只有该保留圆角的一端留在框内。
+            x: root.first ? Theme.zero : -Theme.space_8;
+            width: parent.width + Theme.space_8;
+            height: parent.height;
+            border-radius: root.first || root.last ? Theme.radius_control : Theme.zero;
+            clip: true;
+
+            i-off := Rectangle {
+                width: parent.width;
+                height: parent.height;
+                background: Theme.charge_off;
+            }
+
+            i-on := Rectangle {
+                x: root.first ? Theme.zero : Theme.space_8;
+                width: root.width * max(0, min(1, root.fill));
+                height: parent.height;
+                background: root.color;
+            }
+        }
     }
 }
 
@@ -34,15 +55,24 @@ export component BatteryCells {
     in property <color> color: Theme.charge;
     in property <length> cell_width: 8px;
     in property <length> cell_gap: Theme.space_4;
+    // 按给定宽度拉伸：格宽由组件宽度分摊，格间距不变
+    in property <bool> stretch: false;
+
+    // 实际格宽；拉伸时按组件宽度与格数均分
+    out property <length> used-cell-width: root.stretch
+        ? max(Theme.zero, (root.width - root.cell_gap * max(0, root.fills.length - 1)) / max(1, root.fills.length))
+        : root.cell_width;
 
     height: 12px;
     horizontal-stretch: 0;
     vertical-stretch: 0;
 
     for fill[index] in root.fills : BatteryCell {
-        x: index * (root.cell_width + root.cell_gap);
-        width: root.cell_width;
+        x: index * (root.used-cell-width + root.cell_gap);
+        width: root.used-cell-width;
         fill: fill;
         color: root.color;
+        first: index == 0;
+        last: index == root.fills.length - 1;
     }
 }

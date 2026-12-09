@@ -5,7 +5,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     io,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
@@ -36,8 +36,6 @@ const FULL_PPM: u32 = 1_000_000;
 /// 剩余不足 10% 用 `low` 色。
 const LOW_PPM: u32 = 100_000;
 const CELL_PPM: u32 = FULL_PPM / 10;
-/// 悬停详情里错误原文的最大字符数。
-const ERROR_DETAIL_CHARS: usize = 200;
 /// 托盘提示里账户名与窗口名的最大字符数。
 const TOOLTIP_NAME_CHARS: usize = 16;
 
@@ -125,7 +123,6 @@ pub struct WindowView {
     pub tick: Option<f32>,
     pub percent: String,
     pub reset: String,
-    pub detail: String,
 }
 
 impl WindowView {
@@ -147,7 +144,6 @@ impl WindowView {
 pub struct BalanceView {
     pub amount: String,
     pub estimate: String,
-    pub detail: String,
 }
 
 /// 额度区一个账户组。
@@ -155,13 +151,14 @@ pub struct BalanceView {
 pub struct GroupView {
     pub account_id: i64,
     pub badge: String,
+    /// 插件标识：清单里有图标时字母标改画图标。
+    pub plugin_id: String,
     pub color_index: i32,
     pub name: String,
     pub plan: String,
     /// 账户使用 `http://` 地址（plugin-spec.md §6.4）。
     pub unencrypted: bool,
     pub error: String,
-    pub error_detail: String,
     pub windows: Vec<WindowView>,
     pub balances: Vec<BalanceView>,
 }
@@ -199,44 +196,30 @@ pub fn quota_groups(accounts: &[AccountData], now: &Zoned, order: QuotaOrder) ->
 
 fn group_view(data: &AccountData, now: &Zoned) -> GroupView {
     let state = data.state.as_ref();
-    let fetched = state.and_then(|state| state.fetched_at);
     let mut snapshots: Vec<_> = data.snapshots.iter().collect();
     snapshots.sort_by_key(|snapshot| (snapshot.window_minutes.unwrap_or(u32::MAX), &snapshot.item));
     let mut windows = Vec::new();
     let mut balances = Vec::new();
     for snapshot in snapshots {
-        // 来源按 decisions.md D58 判定：快照只在变化时写入，晚于最近一次成功查询的来自本机日志。
-        let (at, source) = match fetched {
-            Some(fetched) if snapshot.at <= fetched => (fetched, crate::tr!("查询")),
-            _ => (snapshot.at, crate::tr!("本机日志")),
-        };
-        let origin = crate::tr!("获取 {}\n来源 {}", absolute(at, now), source);
         if let Some(used) = snapshot.used_ppm {
-            windows.push(window_view(snapshot, used, &origin, now));
+            windows.push(window_view(snapshot, used, now));
         } else if let Some(amount) = snapshot.amount {
-            // 余额名是清单中的显示文字，同样按原文整串查找。
-            let label = snapshot
-                .label
-                .as_deref()
-                .map_or_else(String::new, |label| format!("{}\n", crate::tr!(label)));
             balances.push(BalanceView {
                 amount: amount_text(amount, snapshot.unit),
                 estimate: data
                     .days_left
                     .get(&snapshot.item)
                     .map_or_else(String::new, |days| crate::tr!("按 7 日均约 {} 天", days)),
-                detail: format!("{label}{origin}"),
             });
         }
     }
-    let (error, error_detail) = state
-        .and_then(|state| Some((state.error_kind?, state)))
-        .map_or_else(Default::default, |(kind, state)| {
-            (quota_error_phrase(kind), error_detail(state, now))
-        });
+    let error = state
+        .and_then(|state| state.error_kind)
+        .map_or_else(String::new, quota_error_phrase);
     GroupView {
         account_id: data.account.id,
         badge: data.meta.badge.clone(),
+        plugin_id: data.account.plugin_id.clone(),
         color_index: plugin_color_index(&data.account.plugin_id),
         name: data.account.label.clone(),
         plan: state
@@ -248,7 +231,6 @@ fn group_view(data: &AccountData, now: &Zoned) -> GroupView {
                 .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
         }),
         error,
-        error_detail,
         windows,
         balances,
     }
@@ -264,9 +246,24 @@ pub(crate) fn window_expired(snapshot: &QuotaSnapshot, now: Timestamp) -> bool {
     snapshot.resets_at.is_some_and(|reset| reset <= now)
 }
 
-fn window_view(snapshot: &QuotaSnapshot, used: u32, origin: &str, now: &Zoned) -> WindowView {
-    // 窗口名是清单中的显示文字，同样按原文整串查找。
-    let label = crate::tr!(snapshot.label.as_deref().unwrap_or(&snapshot.item));
+/// 引擎按时长生成的窗口名（`5h`、`7d`）换成界面写法；清单给出的名称按原文整串查找。
+fn window_label(snapshot: &QuotaSnapshot) -> String {
+    let name = snapshot.label.as_deref().unwrap_or(&snapshot.item);
+    match snapshot.window_minutes {
+        Some(minutes) if minutes > 0 && name == format!("{}d", minutes / 1440) => {
+            match minutes / 1440 {
+                7 => crate::tr!("周"),
+                days => crate::tr!("{}天", days),
+            }
+        }
+        Some(minutes) if minutes > 0 && name == format!("{}h", minutes / 60) => {
+            crate::tr!("{}小时", minutes / 60)
+        }
+        _ => crate::tr!(name),
+    }
+}
+
+fn window_view(snapshot: &QuotaSnapshot, used: u32, now: &Zoned) -> WindowView {
     let remaining = remaining_ppm(used);
     let now_at = now.timestamp();
     let expired = window_expired(snapshot, now_at);
@@ -286,10 +283,8 @@ fn window_view(snapshot: &QuotaSnapshot, used: u32, origin: &str, now: &Zoned) -
     } else {
         Tone::Charge
     };
-    let reset_line = snapshot.resets_at.map_or_else(String::new, |reset| {
-        format!("{}\n", crate::tr!("回满 {}", absolute(reset, now)))
-    });
     WindowView {
+        label: window_label(snapshot),
         remaining_ppm: remaining,
         tone,
         tick,
@@ -299,27 +294,7 @@ fn window_view(snapshot: &QuotaSnapshot, used: u32, origin: &str, now: &Zoned) -
             .resets_at
             .filter(|_| !expired)
             .map_or_else(String::new, |reset| reset_text(reset, now)),
-        detail: format!("{label}\n{reset_line}{origin}"),
-        label,
     }
-}
-
-fn error_detail(state: &QuotaState, now: &Zoned) -> String {
-    let mut lines = Vec::new();
-    if let Some(message) = state
-        .error_message
-        .as_deref()
-        .filter(|text| !text.is_empty())
-    {
-        lines.push(clip(message, ERROR_DETAIL_CHARS));
-    }
-    if let Some(at) = state.error_at {
-        lines.push(crate::tr!("失败 {}", absolute(at, now)));
-    }
-    if let Some(at) = state.fetched_at {
-        lines.push(crate::tr!("获取 {}", absolute(at, now)));
-    }
-    lines.join("\n")
 }
 
 fn clip(text: &str, limit: usize) -> String {
@@ -330,16 +305,6 @@ fn clip(text: &str, limit: usize) -> String {
     } else {
         head
     }
-}
-
-fn absolute(at: Timestamp, now: &Zoned) -> String {
-    let at = at.to_zoned(now.time_zone().clone());
-    crate::tr!(
-        "{}月{}日 {}",
-        at.month(),
-        at.day(),
-        format!("{:02}:{:02}", at.hour(), at.minute())
-    )
 }
 
 /// 24 小时内显示倒计时，7 天内显示星期，更远显示日期。
@@ -452,41 +417,11 @@ pub fn tray_summary(groups: &[GroupView], today_cost: &str) -> TraySummary {
 }
 
 enum Request {
-    /// 账户或快照变化。
+    /// 账户或插件变化：连同插件清单重读。
     Reload,
-    /// 用量或价格变化，今日费用需要重算。
-    Cost,
-    Started(i64),
-    Finished(i64),
+    /// 额度、用量或价格变化。
+    Read,
     Money(MoneySettings),
-}
-
-/// 额度服务与界面之间的请求通道；在启动额度服务之前创建。
-pub struct QuotaFeed {
-    sender: Sender<Request>,
-    requests: Receiver<Request>,
-}
-
-impl Default for QuotaFeed {
-    fn default() -> Self {
-        let (sender, requests) = unbounded();
-        Self { sender, requests }
-    }
-}
-
-impl QuotaFeed {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 交给 `QuotaServiceConfig::on_started`。
-    pub fn on_started(&self) -> Box<dyn FnMut(i64) + Send> {
-        let sender = self.sender.clone();
-        Box::new(move |id| {
-            // 接收端随界面退出释放。
-            let _ = sender.send(Request::Started(id));
-        })
-    }
 }
 
 /// 装配参数。
@@ -501,14 +436,12 @@ struct Update {
     /// 读取失败时为 `None`，界面保留上一次的内容。
     accounts: Option<Vec<AccountData>>,
     today_cost: String,
-    refreshing: bool,
 }
 
 struct Loader {
     data_dir: PathBuf,
     db_path: PathBuf,
     money: MoneySettings,
-    refreshing: HashSet<i64>,
     metas: Option<PluginMetas>,
 }
 
@@ -522,7 +455,7 @@ impl Loader {
                 (Some(request), _) => request,
                 (None, Some(deadline)) => match requests.recv_deadline(deadline) {
                     Ok(request) => request,
-                    Err(RecvTimeoutError::Timeout) => Request::Cost,
+                    Err(RecvTimeoutError::Timeout) => Request::Read,
                     Err(RecvTimeoutError::Disconnected) => break,
                 },
                 (None, None) => match requests.recv() {
@@ -542,14 +475,8 @@ impl Loader {
 
     fn handle(&mut self, request: Request) {
         match request {
-            Request::Cost => {}
+            Request::Read => {}
             Request::Reload => self.metas = None,
-            Request::Started(id) => {
-                self.refreshing.insert(id);
-            }
-            Request::Finished(id) => {
-                self.refreshing.remove(&id);
-            }
             Request::Money(money) => self.money = money,
         }
     }
@@ -566,15 +493,9 @@ impl Loader {
         let accounts = load_accounts(&self.db_path, &metas, now.timestamp())
             .inspect_err(|error| eprintln!("查询额度失败：{error}"))
             .ok();
-        if let Some(accounts) = &accounts {
-            // 查询途中删除或停用的账户不会再有结束信号。
-            self.refreshing
-                .retain(|id| accounts.iter().any(|data| data.account.id == *id));
-        }
         let next = next_wake(accounts.as_deref().unwrap_or_default(), now);
         let update = Update {
             today_cost: self.today_cost(now),
-            refreshing: !self.refreshing.is_empty(),
             accounts,
         };
         (update, next)
@@ -585,9 +506,8 @@ impl Loader {
         match load_panel_data(&self.db_path, now.date(), now.time_zone()) {
             Ok(data) => {
                 let mut state = PanelState::new(&self.money);
-                let instant = Instant::now();
-                state.apply_data(data, instant, now.clone());
-                state.frame(instant, 0).today_value
+                state.apply_data(data);
+                state.frame(0).today_value
             }
             Err(error) => {
                 eprintln!("查询今日费用失败：{error}");
@@ -626,7 +546,6 @@ struct UiState {
     ready: bool,
     failed: bool,
     today_cost: String,
-    refreshing: bool,
     order: QuotaOrder,
     anchor: Option<PhysicalRect>,
     shown: Option<Vec<GroupView>>,
@@ -641,7 +560,6 @@ impl UiState {
             self.ready = true;
         }
         self.today_cost = update.today_cost;
-        self.refreshing = update.refreshing;
         self.render();
     }
 
@@ -654,8 +572,7 @@ impl UiState {
             &panel,
             self.ready,
             self.failed,
-            self.refreshing,
-            // 与上次相同则不换模型，保住悬停与滚动位置。
+            // 与上次相同则不换模型，保住滚动位置。
             (self.shown.as_ref() != Some(&groups)).then_some(groups.as_slice()),
         );
         self.render_tray(&panel, &groups);
@@ -703,13 +620,7 @@ pub fn tray_art(theme: &Theme<'_>, level: Option<(u32, Tone)>) -> TrayIconArt {
 }
 
 /// 把额度区写入面板；`groups` 为 `None` 时保留现有账户组。
-pub fn show_quota(
-    panel: &PanelWindow,
-    ready: bool,
-    failed: bool,
-    refreshing: bool,
-    groups: Option<&[GroupView]>,
-) {
+pub fn show_quota(panel: &PanelWindow, ready: bool, failed: bool, groups: Option<&[GroupView]>) {
     if let Some(groups) = groups {
         let rows: Vec<_> = groups.iter().map(slint_group).collect();
         panel.set_quota_groups(ModelRc::new(VecModel::from(rows)));
@@ -723,7 +634,6 @@ pub fn show_quota(
         }
         .into(),
     );
-    panel.set_quota_refreshing(refreshing);
 }
 
 fn slint_group(group: &GroupView) -> QuotaGroup {
@@ -743,7 +653,6 @@ fn slint_group(group: &GroupView) -> QuotaGroup {
             percent: window.percent.as_str().into(),
             reset: window.reset.as_str().into(),
             exhausted: window.remaining_ppm == 0,
-            detail: window.detail.as_str().into(),
         })
         .collect();
     let balances: Vec<_> = group
@@ -752,17 +661,16 @@ fn slint_group(group: &GroupView) -> QuotaGroup {
         .map(|balance| QuotaBalanceRow {
             amount: balance.amount.as_str().into(),
             estimate: balance.estimate.as_str().into(),
-            detail: balance.detail.as_str().into(),
         })
         .collect();
     QuotaGroup {
         badge: group.badge.as_str().into(),
+        plugin_id: group.plugin_id.as_str().into(),
         color_index: group.color_index,
         name: group.name.as_str().into(),
         plan: group.plan.as_str().into(),
         unencrypted: group.unencrypted,
         error: group.error.as_str().into(),
-        error_detail: group.error_detail.as_str().into(),
         empty: group.windows.is_empty() && group.balances.is_empty(),
         inline_balance: group.inline_balance(),
         windows: ModelRc::new(VecModel::from(windows)),
@@ -834,10 +742,9 @@ pub fn attach<C>(
     panel: &PanelWindow,
     tray: Option<Rc<TrayHandle>>,
     bridge: &Bridge<C>,
-    feed: QuotaFeed,
     config: QuotaUiConfig,
 ) -> io::Result<QuotaUi> {
-    let QuotaFeed { sender, requests } = feed;
+    let (sender, requests) = unbounded();
     let ui = QuotaUi(Rc::new(RefCell::new(UiState {
         panel: panel.as_weak(),
         tray,
@@ -846,7 +753,6 @@ pub fn attach<C>(
         ready: false,
         failed: false,
         today_cost: String::new(),
-        refreshing: false,
         order: QuotaOrder::default(),
         anchor: None,
         shown: None,
@@ -880,16 +786,16 @@ pub fn attach<C>(
             {
                 return;
             }
-            ChangeSignal::QuotaChanged { account_id } => Request::Finished(*account_id),
             ChangeSignal::AccountChanged { .. }
             | ChangeSignal::SnapshotsPruned
             | ChangeSignal::PluginChanged { .. } => Request::Reload,
-            ChangeSignal::Usage { .. }
+            ChangeSignal::QuotaChanged { .. }
+            | ChangeSignal::Usage { .. }
             | ChangeSignal::Purged { .. }
             | ChangeSignal::FileReset { .. }
             | ChangeSignal::PricerApplied
             | ChangeSignal::Repriced
-            | ChangeSignal::RollupRebuilt => Request::Cost,
+            | ChangeSignal::RollupRebuilt => Request::Read,
             // 提醒去重记录不影响面板；信号类型允许扩展。
             _ => return,
         };
@@ -900,7 +806,6 @@ pub fn attach<C>(
         data_dir: config.data_dir,
         db_path: config.db_path,
         money: config.money,
-        refreshing: HashSet::new(),
         metas: None,
     };
     thread::Builder::new()

@@ -9,9 +9,11 @@ use jiff::{Span, Timestamp, civil::Date, tz::TimeZone};
 use model::{
     Currency, Granularity, ModelError, Money, Priced, PricingStatus, ServiceTier, TokenCounts,
 };
-use rusqlite::{Connection, Row, params, params_from_iter, types::Value as SqlValue};
+use rusqlite::{
+    Connection, OptionalExtension, Row, params, params_from_iter, types::Value as SqlValue,
+};
 
-use crate::StoreError;
+use crate::{OverviewReport, OverviewUnpriced, StoreError};
 
 const ZERO_TOKENS: TokenCounts = TokenCounts {
     input: 0,
@@ -27,6 +29,139 @@ const ZERO_TOKENS: TokenCounts = TokenCounts {
 pub struct DateRange {
     pub start: Date,
     pub end: Date,
+}
+
+const ROLLUP_COLUMNS: &str = "day, plugin_id, model, project_id, status, tier, currency, requests, \
+     input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, cost";
+
+/// 汇总类查询的时间范围，即半开区间 `[start, end)`：其中的整日读 `daily_rollup`，首尾不足
+/// 整日的部分按请求时间读 `usage_events`。[`DateRange`] 可直接转换为整日范围。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsageRange {
+    days: Option<DateRange>,
+    partial: [Option<PartialDay>; 2],
+}
+
+/// 某个本地日期内的部分时段 `[start, end)`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PartialDay {
+    day: Date,
+    start: Timestamp,
+    end: Timestamp,
+}
+
+impl From<DateRange> for UsageRange {
+    fn from(range: DateRange) -> Self {
+        Self {
+            days: Some(range).filter(|range| range.start <= range.end),
+            partial: [None; 2],
+        }
+    }
+}
+
+impl UsageRange {
+    /// `tz` 须为日汇总所用时区。`start >= end` 时为空范围。
+    pub fn between(start: Timestamp, end: Timestamp, tz: &TimeZone) -> Result<Self, StoreError> {
+        if start >= end {
+            return Ok(Self::default());
+        }
+        let midnight = |day: Date| day.to_zoned(tz.clone()).map(|zoned| zoned.timestamp());
+        let first = start.to_zoned(tz.clone()).date();
+        let last = end.to_zoned(tz.clone()).date();
+        let mut full_start = first;
+        let mut head = None;
+        if start > midnight(first)? {
+            full_start = first.tomorrow()?;
+            head = Some(PartialDay {
+                day: first,
+                start,
+                end: end.min(midnight(full_start)?),
+            });
+        }
+        let mut days = None;
+        let mut tail = None;
+        if full_start <= last {
+            if full_start < last {
+                days = Some(DateRange {
+                    start: full_start,
+                    end: last.yesterday()?,
+                });
+            }
+            let last_start = midnight(last)?;
+            if end > last_start {
+                tail = Some(PartialDay {
+                    day: last,
+                    start: last_start,
+                    end,
+                });
+            }
+        }
+        Ok(Self {
+            days,
+            partial: [head, tail],
+        })
+    }
+
+    /// 范围的 UTC 半开区间，用于 [`LedgerFilter`]；空范围返回相等的两端。
+    pub fn bounds(&self, tz: &TimeZone) -> Result<(Timestamp, Timestamp), StoreError> {
+        let days = self
+            .days
+            .map(|days| local_date_range_bounds(days, tz))
+            .transpose()?;
+        Ok(self
+            .partial
+            .iter()
+            .flatten()
+            .map(|part| (part.start, part.end))
+            .chain(days)
+            .reduce(|(start, end), (other_start, other_end)| {
+                (start.min(other_start), end.max(other_end))
+            })
+            .unwrap_or((Timestamp::UNIX_EPOCH, Timestamp::UNIX_EPOCH)))
+    }
+
+    /// 公共表表达式 `usage_rows`（列同 `daily_rollup`）及其参数；空范围返回 `None`。
+    ///
+    /// 整日部分走 `daily_rollup` 主键首列 `day` 的范围，部分时段走 `usage_events_ts` 范围，
+    /// 后者读取的行数不超过首尾两个本地日的请求数。插件条件在范围内逐行过滤。
+    fn rows(&self, plugin_id: Option<&str>) -> Option<(String, Vec<SqlValue>)> {
+        let mut values = Vec::new();
+        let plugin = push_param(
+            &mut values,
+            plugin_id.map_or(SqlValue::Null, |id| SqlValue::Text(id.to_owned())),
+        );
+        let mut branches = Vec::new();
+        if let Some(days) = self.days {
+            let start = push_param(&mut values, SqlValue::Text(days.start.to_string()));
+            let end = push_param(&mut values, SqlValue::Text(days.end.to_string()));
+            branches.push(format!(
+                "SELECT {ROLLUP_COLUMNS} FROM daily_rollup
+                 WHERE day >= {start} AND day <= {end}
+                   AND ({plugin} IS NULL OR plugin_id = {plugin})"
+            ));
+        }
+        for part in self.partial.iter().flatten() {
+            let day = push_param(&mut values, SqlValue::Text(part.day.to_string()));
+            let start = push_param(&mut values, SqlValue::Integer(part.start.as_millisecond()));
+            let end = push_param(&mut values, SqlValue::Integer(part.end.as_millisecond()));
+            branches.push(format!(
+                "SELECT {day}, plugin_id, model, IFNULL(project_id, 0), status, IFNULL(tier, -1),
+                        IFNULL(currency, ''), 1, input, cache_read, cache_write_5m,
+                        cache_write_1h, output, reasoning, IFNULL(cost, 0)
+                 FROM usage_events
+                 WHERE ts >= {start} AND ts < {end}
+                   AND ({plugin} IS NULL OR plugin_id = {plugin})"
+            ));
+        }
+        if branches.is_empty() {
+            return None;
+        }
+        let sql = format!(
+            "WITH usage_rows({ROLLUP_COLUMNS}) AS ({})",
+            branches.join(" UNION ALL ")
+        );
+        Some((sql, values))
+    }
 }
 
 /// 按币种分开累计的金额（纳元）。
@@ -140,48 +275,54 @@ pub struct PluginBreakdown {
     pub totals: UsageTotals,
 }
 
-/// 概览页按模型的分布项。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelBreakdown {
-    pub model: String,
-    pub totals: UsageTotals,
-}
-
-/// 概览页按项目的分布项。`project_id` 为 `None` 表示未关联工作目录的请求。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectBreakdown {
-    pub project_id: Option<i64>,
-    pub path: Option<String>,
-    pub totals: UsageTotals,
-}
-
-/// 高档位统计（档位序号 ≥ 1，即第 2 档及以上）。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HighTierStats {
-    pub total: UsageTotals,
-    pub high_tier: UsageTotals,
-}
-
-/// 概览页单次查询结果：总读数、高档位统计、未计价请求数及三类分布。
+/// 概览页单次查询结果：总读数、未计价请求数及按客户端插件的分布。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OverviewSummary {
     pub totals: UsageTotals,
-    pub high_tier: UsageTotals,
     pub unpriced_requests: u64,
     pub by_plugin: Vec<PluginBreakdown>,
-    pub by_model: Vec<ModelBreakdown>,
-    pub by_project: Vec<ProjectBreakdown>,
 }
 
-/// 账本状态筛选。
+/// 汇总与明细表状态筛选。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LedgerStatusFilter {
     #[default]
     All,
-    /// 仅高档位（`tier >= 1`）。
-    HighTier,
     /// 仅未计价（`status <> 0`）。
     Unpriced,
+}
+
+/// 用量汇总的分组维度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageDimension {
+    Model,
+    Plugin,
+    Project,
+}
+
+/// 用量汇总的分组键。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UsageGroupKey {
+    /// 库内模型原名。
+    Model(String),
+    Plugin(String),
+    /// `id` 为 `None` 表示未关联工作目录的请求，此时 `path` 同为 `None`。
+    Project {
+        id: Option<i64>,
+        path: Option<String>,
+    },
+}
+
+/// 用量汇总中的一组。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageGroup {
+    pub key: UsageGroupKey,
+    /// `totals.cost` 只含已计价请求。
+    pub totals: UsageTotals,
+    /// 本组未计价请求数；等于 `totals.requests` 时本组金额未知，不能当作 0。
+    pub unpriced_requests: u64,
+    /// 本组符合筛选条件的最近一条请求时间。
+    pub last_ts: Timestamp,
 }
 
 /// 账本与会话列表的筛选条件。
@@ -319,31 +460,27 @@ pub fn local_date_range_bounds(
 
 /// 范围尺日序列：按本地日期返回每日请求数、token、分币种费用与未计价请求数。
 ///
-/// 只返回有记录的日期（升序），其余日期由调用方按零请求补齐。`plugin_id` 为 `None` 时统计全部插件。
-/// 走 `daily_rollup` 主键 `(day, ...)` 范围扫描，插件条件在范围内逐行过滤；输出行数不超过所选天数。
+/// 只返回有记录的日期（升序），其余日期由调用方按零请求补齐；首尾不足整日时该日只含范围内的
+/// 请求。`plugin_id` 为 `None` 时统计全部插件。读取路径见 [`UsageRange`]；输出行数不超过所选天数。
 pub fn query_daily_series(
     connection: &Connection,
-    range: DateRange,
+    range: impl Into<UsageRange>,
     plugin_id: Option<&str>,
 ) -> Result<Vec<DailySeriesPoint>, StoreError> {
-    if range.start > range.end {
+    let Some((source, values)) = range.into().rows(plugin_id) else {
         return Ok(Vec::new());
-    }
-    let mut statement = connection.prepare_cached(
-        "SELECT day, currency,
+    };
+    let mut statement = connection.prepare_cached(&format!(
+        "{source}
+         SELECT day, currency,
                 SUM(requests), SUM(input), SUM(cache_read), SUM(cache_write_5m),
                 SUM(cache_write_1h), SUM(output), SUM(reasoning), SUM(cost),
                 SUM(CASE WHEN status <> 0 THEN requests ELSE 0 END)
-         FROM daily_rollup
-         WHERE day >= ?1 AND day <= ?2 AND (?3 IS NULL OR plugin_id = ?3)
+         FROM usage_rows
          GROUP BY day, currency
-         ORDER BY day ASC",
-    )?;
-    let mut rows = statement.query(params![
-        range.start.to_string(),
-        range.end.to_string(),
-        plugin_id
-    ])?;
+         ORDER BY day ASC"
+    ))?;
+    let mut rows = statement.query(params_from_iter(values))?;
     let mut series: Vec<DailySeriesPoint> = Vec::new();
     while let Some(row) = rows.next()? {
         let day: Date = row
@@ -375,31 +512,26 @@ pub fn query_daily_series(
     Ok(series)
 }
 
-/// 日期范围内的聚合读数（可用于概览页与上一等长范围对比）。
+/// 范围内的聚合读数（可用于概览页与上一等长范围对比）。
 ///
-/// `plugin_id` 为 `None` 时统计全部插件。走 `daily_rollup` 主键 `(day, ...)` 范围扫描，
-/// 插件条件在范围内逐行过滤。
+/// `plugin_id` 为 `None` 时统计全部插件。读取路径见 [`UsageRange`]。
 pub fn query_usage_totals(
     connection: &Connection,
-    range: DateRange,
+    range: impl Into<UsageRange>,
     plugin_id: Option<&str>,
 ) -> Result<UsageTotals, StoreError> {
-    if range.start > range.end {
+    let Some((source, values)) = range.into().rows(plugin_id) else {
         return Ok(UsageTotals::default());
-    }
-    let mut statement = connection.prepare_cached(
-        "SELECT currency,
+    };
+    let mut statement = connection.prepare_cached(&format!(
+        "{source}
+         SELECT currency,
                 SUM(requests), SUM(input), SUM(cache_read), SUM(cache_write_5m),
                 SUM(cache_write_1h), SUM(output), SUM(reasoning), SUM(cost)
-         FROM daily_rollup
-         WHERE day >= ?1 AND day <= ?2 AND (?3 IS NULL OR plugin_id = ?3)
-         GROUP BY currency",
-    )?;
-    let mut rows = statement.query(params![
-        range.start.to_string(),
-        range.end.to_string(),
-        plugin_id
-    ])?;
+         FROM usage_rows
+         GROUP BY currency"
+    ))?;
+    let mut rows = statement.query(params_from_iter(values))?;
     let mut totals = UsageTotals::default();
     while let Some(row) = rows.next()? {
         let currency: String = row.get(0)?;
@@ -411,86 +543,85 @@ pub fn query_usage_totals(
     Ok(totals)
 }
 
-/// 概览页汇总：读数、高档位统计（`tier >= 1`）、未计价请求数与按客户端/模型/项目分布。
+/// 概览页汇总：总读数、未计价请求数与按客户端插件的分布（见 [`OverviewSummary`]）。
 ///
-/// `plugin_id` 为 `None` 时统计全部插件。走 `daily_rollup` 主键 `(day, ...)` 范围扫描
-/// （插件条件在范围内逐行过滤）并按 `projects.id` 主键关联项目路径。
+/// `plugin_id` 为 `None` 时统计全部插件。读取路径见 [`UsageRange`]。
 pub fn query_overview(
     connection: &Connection,
-    range: DateRange,
+    range: impl Into<UsageRange>,
     plugin_id: Option<&str>,
 ) -> Result<OverviewSummary, StoreError> {
-    if range.start > range.end {
-        return Ok(OverviewSummary::default());
-    }
-    let mut statement = connection.prepare_cached(
-        "SELECT r.plugin_id, r.model, r.project_id, p.path,
+    Ok(overview_with_unpriced(connection, range.into(), plugin_id)?.0)
+}
+
+/// 在同一个读事务内读取概览所需数据，导入进行中各项读数仍来自同一时刻。
+///
+/// `plugin_id` 为 `None` 时统计全部插件，否则两个范围都只统计该插件。
+/// `previous` 为 `None` 表示没有可比较的范围，两个上期读数为零，调用方不应显示增减。
+pub fn query_overview_range_report(
+    connection: &Connection,
+    range: UsageRange,
+    previous: Option<UsageRange>,
+    plugin_id: Option<&str>,
+) -> Result<OverviewReport, StoreError> {
+    let transaction = connection.unchecked_transaction()?;
+    let (summary, unpriced) = overview_with_unpriced(&transaction, range, plugin_id)?;
+    let (before, before_unpriced) =
+        overview_with_unpriced(&transaction, previous.unwrap_or_default(), plugin_id)?;
+    Ok(OverviewReport {
+        summary,
+        unpriced,
+        previous: before.totals,
+        previous_unpriced: before_unpriced.total,
+    })
+}
+
+fn overview_with_unpriced(
+    connection: &Connection,
+    range: UsageRange,
+    plugin_id: Option<&str>,
+) -> Result<(OverviewSummary, OverviewUnpriced), StoreError> {
+    let Some((source, values)) = range.rows(plugin_id) else {
+        return Ok(Default::default());
+    };
+    let mut statement = connection.prepare_cached(&format!(
+        "{source}
+         SELECT r.plugin_id,
                 (r.status <> 0) AS unpriced,
-                (r.tier >= 1) AS high_tier,
                 r.currency,
                 SUM(r.requests), SUM(r.input), SUM(r.cache_read), SUM(r.cache_write_5m),
                 SUM(r.cache_write_1h), SUM(r.output), SUM(r.reasoning), SUM(r.cost)
-         FROM daily_rollup r
-         LEFT JOIN projects p ON p.id = r.project_id
-         WHERE r.day >= ?1 AND r.day <= ?2 AND (?3 IS NULL OR r.plugin_id = ?3)
-         GROUP BY r.plugin_id, r.model, r.project_id, (r.status <> 0), (r.tier >= 1), r.currency",
-    )?;
-    let mut rows = statement.query(params![
-        range.start.to_string(),
-        range.end.to_string(),
-        plugin_id
-    ])?;
+         FROM usage_rows r
+         GROUP BY r.plugin_id, (r.status <> 0), r.currency"
+    ))?;
+    let mut rows = statement.query(params_from_iter(values))?;
     let mut summary = OverviewSummary::default();
+    let mut breakdown = OverviewUnpriced::default();
     let mut plugins: BTreeMap<String, UsageTotals> = BTreeMap::new();
-    let mut models: BTreeMap<String, UsageTotals> = BTreeMap::new();
-    let mut projects: BTreeMap<Option<i64>, (Option<String>, UsageTotals)> = BTreeMap::new();
 
     while let Some(row) = rows.next()? {
         let plugin_id: String = row.get(0)?;
-        let model: String = row.get(1)?;
-        let raw_project_id: i64 = row.get(2)?;
-        let project_id = if raw_project_id == 0 {
-            None
-        } else if raw_project_id > 0 {
-            Some(raw_project_id)
-        } else {
-            return Err(StoreError::InvalidStoredValue("project_id"));
-        };
-        let project_path: Option<String> = row.get(3)?;
-        let unpriced: bool = row.get(4)?;
-        let high_tier: bool = row.get(5)?;
-        let currency: String = row.get(6)?;
-        let requests = non_negative_u64(row.get(7)?, "requests")?;
-        let tokens = read_tokens(row, 8)?;
-        let cost: i64 = row.get(14)?;
+        let unpriced: bool = row.get(1)?;
+        let currency: String = row.get(2)?;
+        let requests = non_negative_u64(row.get(3)?, "requests")?;
+        let tokens = read_tokens(row, 4)?;
+        let cost: i64 = row.get(10)?;
 
         summary
             .totals
             .add_rollup_row(requests, &tokens, &currency, cost)?;
-        if high_tier {
-            summary
-                .high_tier
-                .add_rollup_row(requests, &tokens, &currency, cost)?;
-        }
         if unpriced {
             summary.unpriced_requests = summary
                 .unpriced_requests
                 .checked_add(requests)
                 .ok_or(ModelError::Overflow)?;
+            // 分项之和不超过刚做过溢出检查的总数。
+            breakdown.total += requests;
+            *breakdown.by_plugin.entry(plugin_id.clone()).or_default() += requests;
         }
         plugins
             .entry(plugin_id)
             .or_default()
-            .add_rollup_row(requests, &tokens, &currency, cost)?;
-        models
-            .entry(model)
-            .or_default()
-            .add_rollup_row(requests, &tokens, &currency, cost)?;
-        let project_entry = projects
-            .entry(project_id)
-            .or_insert_with(|| (project_path, UsageTotals::default()));
-        project_entry
-            .1
             .add_rollup_row(requests, &tokens, &currency, cost)?;
     }
 
@@ -506,79 +637,117 @@ pub fn query_overview(
             .then_with(|| left.plugin_id.cmp(&right.plugin_id))
     });
 
-    summary.by_model = models
-        .into_iter()
-        .map(|(model, totals)| ModelBreakdown { model, totals })
-        .collect();
-    summary.by_model.sort_by(|left, right| {
-        right
-            .totals
-            .requests
-            .cmp(&left.totals.requests)
-            .then_with(|| left.model.cmp(&right.model))
-    });
-
-    summary.by_project = projects
-        .into_iter()
-        .map(|(project_id, (path, totals))| ProjectBreakdown {
-            project_id,
-            path,
-            totals,
-        })
-        .collect();
-    summary.by_project.sort_by(|left, right| {
-        right
-            .totals
-            .requests
-            .cmp(&left.totals.requests)
-            .then_with(|| left.project_id.cmp(&right.project_id))
-    });
-
-    Ok(summary)
+    Ok((summary, breakdown))
 }
 
-/// 高档位统计（`tier >= 1`）及同范围总计。
+/// 按模型、客户端插件或项目分组的用量汇总，按分组键升序；展示名合并、排序与换算由调用方完成。
 ///
-/// `plugin_id` 为 `None` 时统计全部插件。走 `daily_rollup` 主键 `(day, ...)` 范围扫描，
-/// 插件条件在范围内逐行过滤。
-pub fn query_high_tier_stats(
+/// `tz` 须为日汇总所用时区。时间范围、插件与状态的含义同账本明细：把 [`UsageRange::bounds`]
+/// 连同分组键填入 [`LedgerFilter`] 即得各组的请求。
+///
+/// 计数与金额的读取路径见 [`UsageRange`]；最近请求时间按组在 `usage_events` 上沿分组键与
+/// 时间倒序取第一条。两步在同一个读事务内。
+pub fn query_usage_groups(
     connection: &Connection,
-    range: DateRange,
+    dimension: UsageDimension,
+    range: impl Into<UsageRange>,
+    tz: &TimeZone,
     plugin_id: Option<&str>,
-) -> Result<HighTierStats, StoreError> {
-    if range.start > range.end {
-        return Ok(HighTierStats::default());
-    }
-    let mut statement = connection.prepare_cached(
-        "SELECT (tier >= 1) AS high_tier, currency,
-                SUM(requests), SUM(input), SUM(cache_read), SUM(cache_write_5m),
-                SUM(cache_write_1h), SUM(output), SUM(reasoning), SUM(cost)
-         FROM daily_rollup
-         WHERE day >= ?1 AND day <= ?2 AND (?3 IS NULL OR plugin_id = ?3)
-         GROUP BY (tier >= 1), currency",
-    )?;
-    let mut rows = statement.query(params![
-        range.start.to_string(),
-        range.end.to_string(),
-        plugin_id
-    ])?;
-    let mut stats = HighTierStats::default();
+    status: LedgerStatusFilter,
+) -> Result<Vec<UsageGroup>, StoreError> {
+    let range: UsageRange = range.into();
+    let Some((source, values)) = range.rows(plugin_id) else {
+        return Ok(Vec::new());
+    };
+    let (key_column, path_column) = match dimension {
+        UsageDimension::Model => ("r.model", "NULL"),
+        UsageDimension::Plugin => ("r.plugin_id", "NULL"),
+        UsageDimension::Project => ("r.project_id", "p.path"),
+    };
+    let status_condition = match status {
+        LedgerStatusFilter::All => "",
+        LedgerStatusFilter::Unpriced => "WHERE r.status <> 0",
+    };
+    let transaction = connection.unchecked_transaction()?;
+    let mut statement = transaction.prepare_cached(&format!(
+        "{source}
+         SELECT {key_column}, {path_column}, (r.status <> 0), r.currency,
+                SUM(r.requests), SUM(r.input), SUM(r.cache_read), SUM(r.cache_write_5m),
+                SUM(r.cache_write_1h), SUM(r.output), SUM(r.reasoning), SUM(r.cost)
+         FROM usage_rows r
+         LEFT JOIN projects p ON p.id = r.project_id
+         {status_condition}
+         GROUP BY {key_column}, (r.status <> 0), r.currency"
+    ))?;
+    let mut rows = statement.query(params_from_iter(values))?;
+    let mut groups: BTreeMap<UsageGroupKey, (UsageTotals, u64)> = BTreeMap::new();
     while let Some(row) = rows.next()? {
-        let high_tier: bool = row.get(0)?;
-        let currency: String = row.get(1)?;
-        let requests = non_negative_u64(row.get(2)?, "requests")?;
-        let tokens = read_tokens(row, 3)?;
-        let cost: i64 = row.get(9)?;
-        stats
-            .total
-            .add_rollup_row(requests, &tokens, &currency, cost)?;
-        if high_tier {
-            stats
-                .high_tier
-                .add_rollup_row(requests, &tokens, &currency, cost)?;
+        let key = match dimension {
+            UsageDimension::Model => UsageGroupKey::Model(row.get(0)?),
+            UsageDimension::Plugin => UsageGroupKey::Plugin(row.get(0)?),
+            UsageDimension::Project => {
+                // `daily_rollup.project_id` 用 0 表示没有项目。
+                let id: i64 = row.get(0)?;
+                UsageGroupKey::Project {
+                    id: Some(id).filter(|&id| id != 0),
+                    path: row.get(1)?,
+                }
+            }
+        };
+        let unpriced: bool = row.get(2)?;
+        let currency: String = row.get(3)?;
+        let requests = non_negative_u64(row.get(4)?, "requests")?;
+        let tokens = read_tokens(row, 5)?;
+        let cost: i64 = row.get(11)?;
+        let (totals, unpriced_requests) = groups.entry(key).or_default();
+        totals.add_rollup_row(requests, &tokens, &currency, cost)?;
+        if unpriced {
+            // 不超过刚做过溢出检查的请求总数。
+            *unpriced_requests += requests;
         }
     }
-    Ok(stats)
+
+    let (start, end) = range.bounds(tz)?;
+    groups
+        .into_iter()
+        .map(|(key, (totals, unpriced_requests))| {
+            let mut filter = LedgerFilter {
+                start: Some(start),
+                end: Some(end),
+                status,
+                ..LedgerFilter::default()
+            };
+            match &key {
+                UsageGroupKey::Model(model) => filter.model = Some(model.clone()),
+                UsageGroupKey::Plugin(id) => filter.plugin_id = Some(id.clone()),
+                UsageGroupKey::Project { id, .. } => filter.project_id = Some(*id),
+            }
+            let mut conditions = Vec::new();
+            let mut values = Vec::new();
+            append_ledger_filters(&filter, &mut conditions, &mut values);
+            if dimension != UsageDimension::Plugin
+                && let Some(plugin_id) = plugin_id
+            {
+                let param = push_param(&mut values, SqlValue::Text(plugin_id.to_owned()));
+                // 一元加号使插件条件不参与选索引，仍按分组键的索引读取。
+                conditions.push(format!("+u.plugin_id = {param}"));
+            }
+            let last_ts = transaction
+                .prepare_cached(&format!(
+                    "SELECT u.ts FROM usage_events u WHERE {} ORDER BY u.ts DESC LIMIT 1",
+                    conditions.join(" AND ")
+                ))?
+                .query_row(params_from_iter(values), |row| row.get::<_, i64>(0))
+                .optional()?
+                .ok_or(StoreError::InconsistentRollup)?;
+            Ok(UsageGroup {
+                key,
+                totals,
+                unpriced_requests,
+                last_ts: Timestamp::from_millisecond(last_ts)?,
+            })
+        })
+        .collect()
 }
 
 /// 有用量记录（任意时间）的插件标识，按标识升序。
@@ -599,6 +768,19 @@ pub fn query_usage_plugin_ids(connection: &Connection) -> Result<Vec<String>, St
         .query_map([], |row| row.get(0))?
         .collect::<Result<Vec<String>, _>>()?;
     Ok(ids)
+}
+
+/// 最早一条用量记录的本地日期；没有记录时为 `None`。取 `daily_rollup` 主键首列的最小值，
+/// 一次定位。
+pub fn query_first_usage_day(connection: &Connection) -> Result<Option<Date>, StoreError> {
+    let day: Option<String> = connection
+        .prepare_cached("SELECT MIN(day) FROM daily_rollup")?
+        .query_row([], |row| row.get(0))?;
+    day.map(|day| {
+        day.parse()
+            .map_err(|_| StoreError::InvalidStoredValue("day"))
+    })
+    .transpose()
 }
 
 /// 账本键集分页查询，按 `(ts DESC, id DESC)` 排序，不使用 `OFFSET`。
@@ -1084,7 +1266,6 @@ pub(crate) fn append_ledger_filters(
     }
     match filter.status {
         LedgerStatusFilter::All => {}
-        LedgerStatusFilter::HighTier => conditions.push(String::from("u.tier >= 1")),
         LedgerStatusFilter::Unpriced => conditions.push(String::from("u.status <> 0")),
     }
 }

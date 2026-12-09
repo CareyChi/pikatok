@@ -75,6 +75,8 @@ fn read_tokens(theme: &Theme) -> Tokens {
         ("charge", rgb(theme.get_charge())),
         ("charge_ink", rgb(theme.get_charge_ink())),
         ("charge_off", rgb(theme.get_charge_off())),
+        ("window_border", rgb(theme.get_window_border())),
+        ("chart_bar", rgb(theme.get_chart_bar())),
         ("ahead", rgb(theme.get_ahead())),
         ("low", rgb(theme.get_low())),
         ("ok", rgb(theme.get_ok())),
@@ -212,6 +214,38 @@ fn 结构令牌_圆角与间隙取设计值() {
     assert_eq!(theme.get_bar_gap(), 1.0);
     // 电量格间隙复用 4px 间距
     assert_eq!(theme.get_space_4(), 4.0);
+}
+
+#[test]
+fn 主题令牌_与设计文档一致() {
+    let binding = probe();
+    let theme = Theme::get(&binding);
+    // ui.md §2.1：窗口边框与柱状图柱色
+    theme.set_mode(ThemeMode::Light);
+    assert_eq!(
+        theme.get_window_border(),
+        slint::Color::from_argb_u8(0xFF, 0xD3, 0xCE, 0xC3)
+    );
+    assert_eq!(
+        theme.get_chart_bar(),
+        slint::Color::from_argb_u8(0xFF, 0xD9, 0xA9, 0x4A)
+    );
+    theme.set_mode(ThemeMode::Dark);
+    assert_eq!(
+        theme.get_window_border(),
+        slint::Color::from_argb_u8(0xFF, 0x45, 0x42, 0x3C)
+    );
+    assert_eq!(
+        theme.get_chart_bar(),
+        slint::Color::from_argb_u8(0xFF, 0xC9, 0xA4, 0x5C)
+    );
+    // ui.md §2.2：标题栏名称字号
+    assert_eq!(theme.get_font_size_title(), 17.0);
+    // ui.md §4：主窗口默认与最小尺寸
+    assert_eq!(theme.get_main_default_width(), 986.0);
+    assert_eq!(theme.get_main_default_height(), 616.0);
+    assert_eq!(theme.get_main_min_width(), 960.0);
+    assert_eq!(theme.get_main_min_height(), 600.0);
 }
 
 #[test]

@@ -18,7 +18,7 @@ use std::{
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use jiff::{Timestamp, tz::TimeZone};
 use model::{ExtraRoot, PluginPatch, WriteRequest};
-use plugin::{Environment, PluginStatus, RootError};
+use plugin::{Environment, PluginStatus, RootError, parse_manifest};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use store::{ChangeSignal, StreamStats};
 
@@ -27,8 +27,8 @@ use super::{
     ledger::format::{format_timestamp, format_u64_commas},
     ui::{
         MainWindow, PluginAccess, PluginConsent, PluginErrorRow, PluginGroup, PluginHostRow,
-        PluginInputRow, PluginPathKind, PluginPathRow, PluginRootRow, PluginRow, PluginStreamRow,
-        PluginsData,
+        PluginInputRow, PluginOrigin, PluginPathKind, PluginPathRow, PluginRootRow, PluginRow,
+        PluginStreamRow, PluginsData,
     },
     views::{ViewContext, ViewModule},
 };
@@ -79,6 +79,7 @@ type Listener = Box<dyn Fn(PluginsChanged)>;
 pub struct PluginSettings {
     window: slint::Weak<MainWindow>,
     writer: Sender<WriteRequest>,
+    builtins: &'static [(&'static str, &'static str)],
     pick_folder: fn() -> io::Result<Option<PathBuf>>,
     jobs: Option<Sender<Job>>,
     worker: Option<JoinHandle<()>>,
@@ -96,6 +97,9 @@ pub struct PluginSettings {
     ask_on_load: bool,
     consent: Option<String>,
     queue: VecDeque<String>,
+    /// 已发给写线程、尚未收到提交确认的界面写入，按发出顺序；
+    /// `Some(id)` 表示确认后删除该插件声明的用户级环境变量。
+    unconfirmed: VecDeque<Option<String>>,
 
     rows: Rc<VecModel<PluginRow>>,
     roots: Rc<VecModel<PluginRootRow>>,
@@ -128,11 +132,13 @@ impl PluginSettings {
         let (jobs, queue) = unbounded();
         let (reply_sender, replies) = unbounded();
         let writer = config.writer.clone();
+        let builtins = config.builtins;
         let pick_folder = config.pick_folder;
         let worker = spawn_worker(window.as_weak(), config, queue, reply_sender.clone());
         let module = Rc::new(RefCell::new(Self {
             window: window.as_weak(),
             writer,
+            builtins,
             pick_folder,
             jobs: Some(jobs),
             worker: Some(worker),
@@ -146,6 +152,7 @@ impl PluginSettings {
             ask_on_load: false,
             consent: None,
             queue: VecDeque::new(),
+            unconfirmed: VecDeque::new(),
             rows: Rc::default(),
             roots: Rc::default(),
             root_ids: Rc::default(),
@@ -161,6 +168,14 @@ impl PluginSettings {
     /// 订阅插件配置变化；装配时用它通知用量与额度线程。
     pub fn on_changed(&mut self, listener: impl Fn(PluginsChanged) + 'static) {
         self.listener = Some(Box::new(listener));
+    }
+
+    /// 写线程提交了一条界面发出的写入；装配层对每个界面写入的 `PluginChanged` 确认调用一次，
+    /// 顺序与写入发出的顺序一致。关闭插件的写入确认后，才删除其声明的用户级环境变量。
+    pub fn write_confirmed(&mut self) {
+        if let Some(id) = self.unconfirmed.pop_front().flatten() {
+            self.clear_user_env(&id);
+        }
     }
 
     fn notify(&self, change: PluginsChanged) {
@@ -405,7 +420,14 @@ impl PluginSettings {
     }
 
     /// 向写线程发送插件状态；发送失败时显示“保存失败”。
-    fn save(&self, window: &MainWindow, id: &str, patch: PluginPatch) -> bool {
+    /// `clears_env` 为真时，写入确认后删除该插件声明的用户级环境变量（见 [`Self::write_confirmed`]）。
+    fn save(
+        &mut self,
+        window: &MainWindow,
+        id: &str,
+        patch: PluginPatch,
+        clears_env: bool,
+    ) -> bool {
         let sent = self
             .writer
             .send(WriteRequest::PluginState {
@@ -413,6 +435,10 @@ impl PluginSettings {
                 patch,
             })
             .is_ok();
+        if sent {
+            self.unconfirmed
+                .push_back(clears_env.then(|| id.to_owned()));
+        }
         window.global::<PluginsData>().set_save_failed(!sent);
         sent
     }
@@ -462,7 +488,7 @@ impl PluginSettings {
             usage_digest: None,
             dedup_digest: None,
         };
-        if !self.save(window, id, patch) {
+        if !self.save(window, id, patch, !wanted) {
             return;
         }
         if let Some(entry) = self.entry_mut(id) {
@@ -473,6 +499,28 @@ impl PluginSettings {
         // 行会换组并重建，让新开关取回焦点。
         window.global::<PluginsData>().set_focus_id(id.into());
         self.saved(window, id.to_owned());
+    }
+
+    /// 用户手动关闭插件的写入确认后删除其声明的用户级环境变量，与根目录是否存在无关（plugin-spec.md §3.5）。
+    /// 只有内置插件可以声明；启用时的设置由用量线程在重新加载插件时完成。
+    fn clear_user_env(&self, id: &str) {
+        if self
+            .entry(id)
+            .is_none_or(|entry| entry.origin != PluginOrigin::Builtin)
+        {
+            return;
+        }
+        let Some((_, text)) = self.builtins.iter().find(|(builtin, _)| *builtin == id) else {
+            return;
+        };
+        match parse_manifest(text) {
+            Ok(manifest) => {
+                for var in &manifest.user_env {
+                    platform::user_env::clear(&var.name);
+                }
+            }
+            Err(error) => platform::user_env::report(&format!("读取内置插件 {id} 失败：{error}")),
+        }
     }
 
     fn accept_consent(&mut self, window: &MainWindow) {
@@ -493,7 +541,7 @@ impl PluginSettings {
             usage_digest: None,
             dedup_digest: None,
         };
-        if !self.save(window, &id, patch) {
+        if !self.save(window, &id, patch, false) {
             return;
         }
         if let Some(entry) = self.entry_mut(&id) {
@@ -520,7 +568,7 @@ impl PluginSettings {
             usage_digest: None,
             dedup_digest: None,
         };
-        if !self.save(window, &id, patch) {
+        if !self.save(window, &id, patch, false) {
             return;
         }
         if let Some(entry) = self.entry_mut(&id) {
@@ -558,7 +606,7 @@ impl PluginSettings {
     fn confirm_root_id(&mut self, window: &MainWindow) {
         let data = window.global::<PluginsData>();
         let index = data.get_root_id_index() as usize;
-        let root_id = self
+        let root_id: Option<String> = self
             .expanded_entry()
             .and_then(|entry| entry.root_ids.get(index))
             .cloned();
@@ -628,7 +676,7 @@ impl PluginSettings {
             usage_digest: None,
             dedup_digest: None,
         };
-        if !self.save(window, id, patch) {
+        if !self.save(window, id, patch, false) {
             return;
         }
         if let Some(entry) = self.entry_mut(id) {

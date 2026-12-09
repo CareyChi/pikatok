@@ -51,6 +51,11 @@ export component RangeChart inherits Rectangle {
     private property <length> hover-h: root.bar_height(root.bars[root.hover-index].ratio, root.plot-h);
     private property <length> hover-center-x: root.plot-x + root.hover-index * root.step + root.step / 2;
 
+    // 柱顶圆角半径：不超过柱高的一半，矮柱不至于被圆角吃掉
+    pure function bar_radius(h: length) -> length {
+        return min(Theme.radius_bar_top, h / 2);
+    }
+
     // 柱高：值为 0 的日期不画柱，槽位仍然保留
     pure function bar_height(ratio: float, plot_h: length) -> length {
         if ratio <= 0 {
@@ -132,15 +137,25 @@ export component RangeChart inherits Rectangle {
         wrap: no-wrap;
     }
 
-    // —— 柱：每项一根，槽位内居中 ——
+    // —— 柱：每项一根，槽位内居中；柱顶两角 3 px 圆角、底部直角（ui.md §4.2）——
     for bar[index] in root.bars : Rectangle {
         private property <length> h: root.bar_height(bar.ratio, root.plot-h);
         x: root.plot-x + index * root.step + (root.step - root.bar-w) / 2;
         y: root.plot-bottom - self.h;
         width: root.bar-w;
         height: self.h;
-        border-radius: Theme.radius_small;
-        background: Theme.text_dim;
+        border-radius: root.bar_radius(self.h);
+        // 指针所在的柱用强调色，其余用柱色（ui.md §4.2）
+        background: index == root.hover-index ? Theme.charge : Theme.chart_bar;
+
+        // 矩形四角都是圆角：底部补一层同色直角，柱顶留圆角
+        Rectangle {
+            x: Theme.zero;
+            y: parent.height - root.bar_radius(parent.height);
+            width: parent.width;
+            height: root.bar_radius(parent.height);
+            background: parent.background;
+        }
     }
 
     // —— 日期标签：第 0 根起按间隔标注，放不下时加大间隔 ——

@@ -160,13 +160,6 @@ fn build_cases(db: &Connection) -> Result<Vec<BenchCase>, Box<dyn Error>> {
     }
 
     cases.push(BenchCase {
-        name: "仅高档位",
-        filter: LedgerFilter {
-            status: LedgerStatusFilter::HighTier,
-            ..LedgerFilter::default()
-        },
-    });
-    cases.push(BenchCase {
         name: "仅未计价",
         filter: LedgerFilter {
             status: LedgerStatusFilter::Unpriced,

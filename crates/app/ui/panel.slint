@@ -1,5 +1,5 @@
-// 电量面板：读数区、额度区与底栏（ui.md §3.2、§3.3；dev-ui.md U03、U10）。
-// 无边框、圆角、失焦隐藏、120ms 淡入（系统减少动画时取消）；额度区见 panel_quota.slint。
+// 电量面板：读数区与额度区（ui.md §3.2、§3.3；dev-ui.md U03、U10）。
+// 无边框、圆角；弹出、收起与渐显渐隐由宿主控制；额度区见 panel_quota.slint。
 import { Palette } from "std-widgets.slint";
 import { Theme, ThemeMode } from "theme.slint";
 import { QuotaBalanceRow, QuotaGroup, QuotaSection, QuotaTone, QuotaWindowRow } from "panel_quota.slint";
@@ -8,177 +8,6 @@ import { ProgressBar } from "widgets/progress_bar.slint";
 import { Readout, ReadoutSize } from "widgets/readout.slint";
 
 export { Theme, ThemeMode, QuotaBalanceRow, QuotaGroup, QuotaTone, QuotaWindowRow }
-
-// 底栏图标按钮：悬停铺底色，键盘聚焦显示聚焦环，Space / Return 触发。
-component PanelIconButton {
-    in property <string> label;
-    callback clicked();
-
-    width: Theme.control_height;
-    height: Theme.control_height;
-    horizontal-stretch: 0;
-    vertical-stretch: 0;
-    forward-focus: i-focus;
-
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-action-default => {
-        root.clicked();
-    }
-
-    Rectangle {
-        border-radius: Theme.radius_control;
-        background: i-touch.has-hover ? Theme.charge_off : Theme.transparent_color;
-    }
-
-    // 图标居中
-    HorizontalLayout {
-        alignment: center;
-
-        VerticalLayout {
-            alignment: center;
-
-            @children
-        }
-    }
-
-    i-touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            root.clicked();
-        }
-    }
-
-    i-focus := FocusScope {
-        x: 0;
-        width: 0;
-        key-pressed(event) => {
-            if (event.text == Key.Space || event.text == Key.Return) {
-                root.clicked();
-                return accept;
-            }
-            reject
-        }
-    }
-
-    if i-focus.has-focus : Rectangle {
-        border-radius: Theme.radius_control;
-        border-width: Theme.focus_ring_width;
-        border-color: Theme.focus_ring;
-    }
-}
-
-// 底栏文字链接：未计价提示。
-component PanelLink {
-    in property <string> text;
-    callback clicked();
-
-    height: Theme.control_height;
-    horizontal-stretch: 0;
-    vertical-stretch: 0;
-    forward-focus: i-focus;
-
-    accessible-role: button;
-    accessible-label: root.text;
-    accessible-action-default => {
-        root.clicked();
-    }
-
-    Rectangle {
-        border-radius: Theme.radius_control;
-        background: i-touch.has-hover ? Theme.charge_off : Theme.transparent_color;
-    }
-
-    HorizontalLayout {
-        padding-left: Theme.space_4;
-        padding-right: Theme.space_4;
-
-        Text {
-            text: root.text;
-            color: Theme.low_text;
-            font-size: Theme.font_size_sm;
-            font-family: Theme.font_ui;
-            wrap: no-wrap;
-            overflow: elide;
-            vertical-alignment: center;
-        }
-    }
-
-    i-touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => {
-            root.clicked();
-        }
-    }
-
-    i-focus := FocusScope {
-        x: 0;
-        width: 0;
-        key-pressed(event) => {
-            if (event.text == Key.Space || event.text == Key.Return) {
-                root.clicked();
-                return accept;
-            }
-            reject
-        }
-    }
-
-    if i-focus.has-focus : Rectangle {
-        border-radius: Theme.radius_control;
-        border-width: Theme.focus_ring_width;
-        border-color: Theme.focus_ring;
-    }
-}
-
-// 16px 线性图标（ui.md §2.4）
-component LineIcon inherits Path {
-    width: Theme.icon_size;
-    height: Theme.icon_size;
-    viewbox-x: 0;
-    viewbox-y: 0;
-    viewbox-width: 16;
-    viewbox-height: 16;
-    stroke: Theme.text;
-    stroke-width: Theme.icon_stroke;
-    fill: Theme.transparent_color;
-}
-
-// 刷新图标：顺时针圆弧，箭头在弧的末端。
-// 软件渲染器不支持元素旋转，转动由各端点绕中心 (8, 8) 计算得出。
-component RefreshIcon inherits LineIcon {
-    in property <angle> turn;
-    private property <float> tip_x: 8 + 5 * cos(root.turn - 90deg);
-    private property <float> tip_y: 8 + 5 * sin(root.turn - 90deg);
-
-    MoveTo {
-        x: 8 + 5 * cos(root.turn - 25deg);
-        y: 8 + 5 * sin(root.turn - 25deg);
-    }
-
-    ArcTo {
-        radius-x: 5;
-        radius-y: 5;
-        large-arc: true;
-        sweep: true;
-        x: root.tip_x;
-        y: root.tip_y;
-    }
-
-    LineTo {
-        x: 8 + 7.5 * cos(root.turn - 109deg);
-        y: 8 + 7.5 * sin(root.turn - 109deg);
-    }
-
-    MoveTo {
-        x: root.tip_x;
-        y: root.tip_y;
-    }
-
-    LineTo {
-        x: 8 + 3.5 * cos(root.turn - 130deg);
-        y: 8 + 3.5 * sin(root.turn - 130deg);
-    }
-}
 
 export component PanelWindow inherits Window {
     width: 360px;
@@ -191,16 +20,16 @@ export component PanelWindow inherits Window {
     // 高随内容、最高 560（ui.md §3.2）；宿主据此定位
     out property <length> panel_height: min(i-body.preferred-height, 560px);
 
-    // 宿主控制显隐与淡入；隐藏时即时归零，显示时按 Theme.motion_panel_fade 淡入
+    // 宿主置位：面板可见；渐隐开始即为假
     in property <bool> panel_visible: false;
+    // 内容不透明度：整窗不能调透明度的系统上由宿主驱动渐显渐隐
+    in property <float> fade: 1.0;
 
     // 系统合成器已画圆角与边框时由宿主置真，界面不再画外框（ui.md §4）
     in property <bool> compositor-frame;
 
     // —— 读数区 ——
     in property <string> today_value;
-    // 与过去 7 日日均的比较，如 +18%
-    in property <string> comparison;
     // 24 根小时柱的高度比例
     in property <[float]> hourly_ratios;
     in property <int> highlight_hour: -1;
@@ -216,23 +45,8 @@ export component PanelWindow inherits Window {
     in property <bool> quota_ready;
     in property <[QuotaGroup]> quota_groups;
     in property <string> quota_error;
-    // 有账户正在查询额度：刷新图标转动
-    in property <bool> quota_refreshing;
-
-    // —— 底栏 ——
-    // 今日未计价请求数；为空时不显示
-    in property <string> unpriced_count;
-    in property <string> updated_text;
-    // 悬停时显示的绝对时间
-    in property <string> updated_absolute;
-    in property <bool> paused;
-    // 正在读取或扫描：刷新图标转动
-    in property <bool> refreshing;
 
     callback close_requested();
-    callback refresh_requested();
-    callback expand_requested();
-    callback unpriced_requested();
     callback add_account_requested();
     // 深浅色变化时通知宿主重画托盘图标
     callback theme_changed();
@@ -253,17 +67,6 @@ export component PanelWindow inherits Window {
     changed theme_dark => {
         root.sync_color_scheme();
         root.theme_changed();
-    }
-
-    // 悬停详情；面板隐藏与额度数据更换时撤下
-    private property <string> tip_text;
-    private property <length> tip_top;
-    private property <length> tip_bottom;
-    changed panel_visible => {
-        root.tip_text = "";
-    }
-    changed quota_groups => {
-        root.tip_text = "";
     }
 
     // 金额放不下 hero 字号时改用 xl，整串金额保持可见
@@ -311,11 +114,7 @@ export component PanelWindow inherits Window {
             background: Theme.surface;
             clip: true;
 
-            opacity: root.panel_visible ? 1.0 : 0.0;
-            animate opacity {
-                duration: root.panel_visible ? Theme.motion_panel_fade : Theme.motion_instant;
-                easing: ease-out;
-            }
+            opacity: root.fade;
 
             i-body := VerticalLayout {
                 // —— ① 读数区 ——
@@ -326,6 +125,7 @@ export component PanelWindow inherits Window {
                     VerticalLayout {
                         spacing: Theme.space_4;
                         horizontal-stretch: 1;
+                        alignment: center;
 
                         HorizontalLayout {
                             height: i-value-measure.preferred-height;
@@ -351,43 +151,35 @@ export component PanelWindow inherits Window {
                             }
                         }
 
-                        // 说明行；导入时换成进度条与已导入请求数，面板高度不变
-                        Rectangle {
-                            height: i-caption.preferred-height;
+                        // 读取失败时的短语；导入历史时的进度条与已导入请求数
+                        if root.error_text != "" : Text {
+                            text: root.error_text;
+                            color: Theme.low_text;
+                            font-size: Theme.font_size_sm;
+                            font-family: Theme.font_ui;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
 
-                            i-caption := Text {
-                                width: parent.width;
-                                visible: !root.importing || root.error_text != "";
-                                text: root.error_text != "" ? root.error_text
-                                    : root.comparison != "" ? @tr("等价费用 · 较 7 日均 {}", root.comparison)
-                                    : @tr("等价费用");
-                                color: root.error_text != "" ? Theme.low_text : Theme.text_dim;
+                        if root.importing && root.error_text == "" : HorizontalLayout {
+                            spacing: Theme.space_8;
+
+                            VerticalLayout {
+                                alignment: center;
+                                horizontal-stretch: 1;
+
+                                ProgressBar {
+                                    value: root.import_ratio;
+                                }
+                            }
+
+                            Text {
+                                text: @tr("已导入 {} 个请求", root.imported_requests);
+                                color: Theme.text_dim;
                                 font-size: Theme.font_size_sm;
                                 font-family: Theme.font_ui;
                                 wrap: no-wrap;
-                                overflow: elide;
-                            }
-
-                            if root.importing && root.error_text == "" : HorizontalLayout {
-                                spacing: Theme.space_8;
-
-                                VerticalLayout {
-                                    alignment: center;
-                                    horizontal-stretch: 1;
-
-                                    ProgressBar {
-                                        value: root.import_ratio;
-                                    }
-                                }
-
-                                Text {
-                                    text: @tr("已导入 {} 个请求", root.imported_requests);
-                                    color: Theme.text_dim;
-                                    font-size: Theme.font_size_sm;
-                                    font-family: Theme.font_ui;
-                                    wrap: no-wrap;
-                                    vertical-alignment: center;
-                                }
+                                vertical-alignment: center;
                             }
                         }
                     }
@@ -401,7 +193,7 @@ export component PanelWindow inherits Window {
                     }
                 }
 
-                Rectangle {
+                if root.quota_ready || root.quota_error != "" : Rectangle {
                     height: Theme.border_width;
                     background: Theme.hairline;
                 }
@@ -427,102 +219,6 @@ export component PanelWindow inherits Window {
                         add_account_requested => {
                             root.add_account_requested();
                         }
-                        show_tip(detail, top, bottom) => {
-                            root.tip_text = detail;
-                            root.tip_top = top;
-                            root.tip_bottom = bottom;
-                        }
-                        hide_tip => {
-                            root.tip_text = "";
-                        }
-                    }
-                }
-
-                if root.quota_ready || root.quota_error != "" : Rectangle {
-                    height: Theme.border_width;
-                    background: Theme.hairline;
-                }
-
-                // —— ③ 底栏 ——
-                HorizontalLayout {
-                    padding-left: Theme.space_12;
-                    padding-right: Theme.space_12;
-                    padding-top: Theme.space_8;
-                    padding-bottom: Theme.space_8;
-                    spacing: Theme.space_8;
-
-                    if root.unpriced_count != "" : PanelLink {
-                        text: @tr("另有 {} 条未计价 ›", root.unpriced_count);
-                        clicked => {
-                            root.unpriced_requested();
-                        }
-                    }
-
-                    Rectangle {
-                        horizontal-stretch: 1;
-                    }
-
-                    // 最近一次刷新的相对时间，悬停显示绝对时间
-                    Text {
-                        text: i-time-hover.has-hover && root.updated_absolute != "" ? root.updated_absolute
-                            : root.paused ? @tr("已暂停")
-                            : root.updated_text;
-                        color: Theme.text_dim;
-                        font-size: Theme.font_size_sm;
-                        font-family: Theme.font_ui;
-                        wrap: no-wrap;
-                        horizontal-stretch: 0;
-                        vertical-alignment: center;
-
-                        i-time-hover := TouchArea { }
-                    }
-
-                    PanelIconButton {
-                        label: @tr("刷新");
-                        clicked => {
-                            root.refresh_requested();
-                        }
-
-                        RefreshIcon {
-                            turn: (root.refreshing || root.quota_refreshing) && root.panel_visible
-                                ? mod(animation-tick() / 1s, 1.0) * 360deg
-                                : 0deg;
-                        }
-                    }
-
-                    PanelIconButton {
-                        label: @tr("展开");
-                        clicked => {
-                            root.expand_requested();
-                        }
-
-                        LineIcon {
-                            commands: "M 3 13 L 13 3 M 8.5 3 L 13 3 L 13 7.5 M 3 8.5 L 3 13 L 7.5 13";
-                        }
-                    }
-                }
-            }
-
-            // 悬停详情浮层：行下方放不下时放到行上方
-            if root.tip_text != "" : Rectangle {
-                x: Theme.space_16;
-                y: root.tip_bottom + self.height <= parent.height ? root.tip_bottom : max(0px, root.tip_top - self.height);
-                width: parent.width - Theme.space_16 * 2;
-                height: i-tip.preferred-height;
-                background: Theme.surface;
-                border-radius: Theme.radius_control;
-                border-width: Theme.border_width;
-                border-color: Theme.text_dim;
-
-                i-tip := VerticalLayout {
-                    padding: Theme.space_8;
-
-                    Text {
-                        text: root.tip_text;
-                        color: Theme.text;
-                        font-size: Theme.font_size_sm;
-                        font-family: Theme.font_ui;
-                        wrap: word-wrap;
                     }
                 }
             }

@@ -22,11 +22,13 @@ pub enum Rule {
     Id,
     DuplicateId,
     Badge,
+    Icon,
     Root,
     InputChoices,
     InputDefault,
     CredentialSource,
     CredentialPointer,
+    UserEnv,
     Glob,
     Sql,
     Condition,
@@ -654,6 +656,11 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
             "字母标必须是 1 至 2 个大写 ASCII 字母或数字",
         );
     }
+    if let Some(icon) = &info.icon
+        && let Err(error) = decode_icon(icon)
+    {
+        v.error(Rule::Icon, "plugin.icon", &error.to_string());
+    }
     for (i, root) in manifest.root.iter().enumerate() {
         let p = format!("root[{i}]");
         let platforms = root.windows.is_some() || root.macos.is_some() || root.linux.is_some();
@@ -762,6 +769,24 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
                 &format!("{p}.expires_at.time"),
                 "过期时间须带 time",
             );
+        }
+    }
+    let env_name = regex::Regex::new(r"^[A-Z][A-Z0-9_]*$").unwrap();
+    let mut env_names = HashSet::new();
+    for (i, var) in manifest.user_env.iter().enumerate() {
+        let p = format!("user_env[{i}]");
+        if !env_name.is_match(&var.name) {
+            v.error(
+                Rule::UserEnv,
+                &format!("{p}.name"),
+                "变量名须以大写字母开头，只含大写字母、数字与下划线",
+            );
+        }
+        if !env_names.insert(&var.name) {
+            v.error(Rule::DuplicateId, &format!("{p}.name"), "变量名重复");
+        }
+        if var.value.is_empty() {
+            v.error(Rule::UserEnv, &format!("{p}.value"), "变量值不能为空");
         }
     }
     let mut stream_ids = HashSet::new();
@@ -1020,6 +1045,7 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
             (!manifest.root.is_empty(), "root"),
             (!manifest.input.is_empty(), "input"),
             (!manifest.credential.is_empty(), "credential"),
+            (!manifest.user_env.is_empty(), "user_env"),
             (!manifest.stream.is_empty(), "stream"),
             (manifest.quota.is_some(), "quota"),
         ] {

@@ -574,6 +574,7 @@ impl ProfileSettings {
                     .collect();
                 ProfileGroup {
                     badge: meta.badge.into(),
+                    plugin_id: target.plugin_id().into(),
                     color_index: plugin_color_index(target.plugin_id()),
                     client: meta.name.into(),
                     rows: ModelRc::new(VecModel::from(rows)),

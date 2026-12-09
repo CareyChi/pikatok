@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, select_biased, unbounded};
+use crossbeam_channel::{Receiver, Sender, at, never, select_biased, unbounded};
 use ingest::{IngestError, ScanProgress, ScanReport, UsageEngine, UsageSink, Watcher};
 use jiff::Timestamp;
 use model::{
@@ -16,7 +16,7 @@ use model::{
 };
 use plugin::{
     BuiltinPlugin, Environment, HostInfo, LoadedPlugin, PluginSource, PluginStateRow, PluginStatus,
-    RereadAction, UserRoot, compare_digests, load_plugins,
+    RereadAction, UserRoot, compare_digests, load_plugins, resolve_roots,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -331,6 +331,7 @@ enum Command {
     Resume,
     ScanNow,
     ReloadPlugins,
+    RefreshInterval(Duration),
     Stop,
 }
 
@@ -349,6 +350,12 @@ impl UsageControl {
 
     pub fn reload_plugins(&self) -> Result<(), UsageError> {
         self.send(Command::ReloadPlugins)
+    }
+
+    /// 设置定时重扫间隔，自上一次扫描结束起计，扫描方式同 [`scan_now`](Self::scan_now)；
+    /// 暂停期间不扫。设置前没有定时重扫。
+    pub fn set_refresh_interval(&self, interval: Duration) -> Result<(), UsageError> {
+        self.send(Command::RefreshInterval(interval))
     }
 
     fn send(&self, command: Command) -> Result<(), UsageError> {
@@ -426,7 +433,9 @@ fn run(
     errors: &Sender<IngestError>,
     commands: &Receiver<Command>,
 ) -> Result<(), UsageError> {
+    let generation = platform::user_env::generation();
     let (plugins, rows) = load_usage_plugins(config)?;
+    ensure_user_env(&plugins, &config.env, generation);
     let mut sink = WriterSink::new(config.sender.clone());
     sink.passive = config.passive.clone();
     sink.stop = Arc::clone(cancel);
@@ -490,7 +499,13 @@ fn run(
 
     let mut paused = false;
     let mut pending_rereads = Vec::new();
+    let mut interval: Option<Duration> = None;
+    let mut last_scan = Instant::now();
     loop {
+        // 下一次定时重扫自上一次扫描结束起计，慢扫描不会堆积。
+        let timer = interval
+            .filter(|_| !paused)
+            .map_or_else(never, |interval| at(last_scan + interval));
         select_biased! {
             recv(commands) -> message => match message {
                 Ok(Command::Pause) if !paused => {
@@ -522,12 +537,19 @@ fn run(
                             Err(error) => return Err(error),
                         }
                     }
+                    last_scan = Instant::now();
                 }
-                Ok(Command::ScanNow) => scan_now(&mut engine, &mut sink, errors),
+                Ok(Command::ScanNow) => {
+                    scan_now(&mut engine, &mut sink, errors);
+                    last_scan = Instant::now();
+                }
+                Ok(Command::RefreshInterval(next)) => interval = Some(next),
                 Ok(Command::ReloadPlugins) => {
                     drop(watcher.take());
                     for _ in events.try_iter() {}
+                    let generation = platform::user_env::generation();
                     let (plugins, rows) = load_usage_plugins(config)?;
+                    ensure_user_env(&plugins, &config.env, generation);
                     match UsageEngine::new(
                         &plugins,
                         &config.env,
@@ -566,6 +588,7 @@ fn run(
                                     }
                                     Err(error) => return Err(error),
                                 }
+                                last_scan = Instant::now();
                             }
                         }
                         Err(error) => {
@@ -580,6 +603,11 @@ fn run(
                 Ok(Command::Pause | Command::Resume) => {}
                 Ok(Command::Stop) | Err(_) => break,
             },
+            // 排在文件事件之前，持续的事件不会推迟到期的重扫。
+            recv(timer) -> _ => {
+                scan_now(&mut engine, &mut sink, errors);
+                last_scan = Instant::now();
+            }
             recv(events) -> message => {
                 let Ok(paths) = message else { break };
                 if !paused {
@@ -616,6 +644,28 @@ fn plugin_user_roots(plugins: &[LoadedPlugin]) -> HashMap<String, Vec<UserRoot>>
             (plugin.id.clone(), roots)
         })
         .collect()
+}
+
+/// 启用且任一根目录存在的插件，其声明的用户级环境变量交给后台线程设置（plugin-spec.md §3.5）。
+/// `generation` 须在读取插件状态之前取得：此后用户手动关闭插件时，删除优先于这次的设置。
+fn ensure_user_env(plugins: &[LoadedPlugin], env: &Environment, generation: u64) {
+    let user_roots = plugin_user_roots(plugins);
+    for plugin in plugins {
+        let Some(manifest) = &plugin.manifest else {
+            continue;
+        };
+        if plugin.status != PluginStatus::Enabled || manifest.user_env.is_empty() {
+            continue;
+        }
+        // 解析失败的原因由用量引擎上报。
+        let found = resolve_roots(&manifest.root, &user_roots[&plugin.id], env)
+            .is_ok_and(|resolution| !resolution.roots.is_empty());
+        if found {
+            for var in &manifest.user_env {
+                platform::user_env::ensure(&var.name, &var.value, generation);
+            }
+        }
+    }
 }
 
 fn report_reload(report: StartupReport, errors: &Sender<IngestError>) {
@@ -844,6 +894,95 @@ mod tests {
 
         usage.stop().unwrap();
         writer.join().unwrap();
+    }
+
+    /// 定时重扫按间隔进行、暂停时停止、新间隔立即生效，未变化的文件不重读。
+    #[test]
+    fn periodic_rescan_follows_interval_and_pause() {
+        let dir = TestDir::new();
+        let logs = dir.0.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let line = r#"{"kind":"sample","request":"ok1","finished":1767225600,"engine":"paper-kite","project":"/synthetic/project-01","incoming":1,"outgoing_total":2}"#;
+        fs::write(logs.join("a.jsonl"), format!("{line}\n")).unwrap();
+        // 根目录解析失败的插件使每次重扫都上报一条错误，用来观察扫描次数。
+        let bad_json = dir.0.join("broken.json");
+        fs::write(&bad_json, "{").unwrap();
+        let broken_manifest = format!(
+            "[plugin]\napi_version = 1\nid = \"broken-root\"\nname = \"Broken\"\nversion = \"1.0.0\"\nkind = \"agent\"\n\
+             [[root]]\njson_file = \"{}\"\npointer = \"/dir\"\n\
+             [[stream]]\nid = \"logs\"\nglobs = [\"*.jsonl\"]\nformat = \"jsonl\"\nrule = []\n",
+            bad_json.to_str().unwrap().replace('\\', "/")
+        );
+        let db = dir.0.join("pikatok.db");
+        drop(store::open(&db).unwrap());
+        let (tx, rx) = unbounded::<WriteRequest>();
+        let (batch_tx, batches) = unbounded();
+        let consumer = thread::spawn(move || {
+            for request in rx {
+                if matches!(request, WriteRequest::Usage { .. }) {
+                    let _ = batch_tx.send(());
+                }
+            }
+        });
+        let mut env = Environment::current().unwrap();
+        env.variables.clear();
+        env.variables.insert(
+            "PIKATOK_SYNTHETIC_LOG_DIR".into(),
+            logs.to_str().unwrap().into(),
+        );
+        let usage = spawn_usage(UsageConfig {
+            db_path: db,
+            builtin: vec![
+                ("broken-root".into(), broken_manifest),
+                (
+                    "paper-observatory".into(),
+                    MANIFEST.replace("synthetic.jsonl", "*.jsonl"),
+                ),
+            ],
+            user_plugin_dir: dir.0.join("plugins"),
+            env,
+            sender: tx,
+            passive: None,
+        })
+        .unwrap();
+        let wait = Duration::from_secs(5);
+        let quiet = Duration::from_millis(300);
+        usage.ready.recv_timeout(wait).unwrap();
+        usage.errors.recv_timeout(wait).unwrap();
+        batches.recv_timeout(wait).unwrap();
+        // 没有设置间隔时不重扫。
+        assert!(usage.errors.recv_timeout(quiet).is_err());
+
+        let short = Duration::from_millis(20);
+        usage.control.set_refresh_interval(short).unwrap();
+        usage.errors.recv_timeout(wait).unwrap();
+        usage.errors.recv_timeout(wait).unwrap();
+
+        // 暂停后至多还有一次已在进行的扫描。
+        let settle = || {
+            thread::sleep(quiet);
+            for _ in usage.errors.try_iter() {}
+        };
+        usage.control.pause().unwrap();
+        settle();
+        assert!(usage.errors.recv_timeout(quiet).is_err());
+        usage.control.resume().unwrap();
+        usage.errors.recv_timeout(wait).unwrap();
+        usage.errors.recv_timeout(wait).unwrap();
+
+        usage
+            .control
+            .set_refresh_interval(Duration::from_secs(60))
+            .unwrap();
+        settle();
+        assert!(usage.errors.recv_timeout(quiet).is_err());
+        // 改回短间隔时不必等原来的 60 秒。
+        usage.control.set_refresh_interval(short).unwrap();
+        usage.errors.recv_timeout(wait).unwrap();
+
+        usage.stop().unwrap();
+        consumer.join().unwrap();
+        assert!(batches.try_recv().is_err(), "未变化的文件被重读");
     }
 
     /// 导入期间调用 stop() 时，用量线程应在当前批之后尽快退出，且中途取消重读不发 reread_done。

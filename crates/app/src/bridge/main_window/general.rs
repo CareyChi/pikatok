@@ -28,7 +28,7 @@ use super::{
     parse_rate_nano,
     ui::{
         AboutData, AboutUpdateFailure, AboutUpdateState, AlertsData, AppearanceData, CurrencyData,
-        MainWindow, StartupData, StorageData, StoragePurgeState, Theme, ThemeMode,
+        MainWindow, RefreshData, StartupData, StorageData, StoragePurgeState, Theme, ThemeMode,
     },
     views::{ViewContext, ViewModule},
 };
@@ -50,6 +50,19 @@ const THEMES: [(settings::Theme, ThemeMode); 3] = [
     (settings::Theme::System, ThemeMode::Auto),
     (settings::Theme::Light, ThemeMode::Light),
     (settings::Theme::Dark, ThemeMode::Dark),
+];
+
+/// “本机用量”刷新间隔的选项顺序，与 refresh.slint 中的选项一致：2、5（缺省）、10、30、60 秒。
+const USAGE_REFRESH_CHOICES: [u64; 5] = [2, 5, 10, 30, 60];
+/// “额度查询”间隔的选项顺序，与 refresh.slint 中的选项一致：缺省（按插件建议）、1、5、15、30、60 分钟、仅手动。
+const QUOTA_REFRESH_CHOICES: [Option<u32>; 7] = [
+    None,
+    Some(60),
+    Some(300),
+    Some(900),
+    Some(1800),
+    Some(3600),
+    Some(0),
 ];
 
 enum Job {
@@ -200,6 +213,24 @@ impl GeneralSettings {
             });
 
         let this = weak.clone();
+        window
+            .global::<RefreshData>()
+            .on_usage_selected(move |index| {
+                with(&this, |module, window| {
+                    module.select_usage_refresh(window, index);
+                });
+            });
+
+        let this = weak.clone();
+        window
+            .global::<RefreshData>()
+            .on_quota_selected(move |index| {
+                with(&this, |module, window| {
+                    module.select_quota_refresh(window, index);
+                });
+            });
+
+        let this = weak.clone();
         about.on_check_requested(move || with(&this, Self::check_update));
         let this = weak.clone();
         about.on_download_page_requested(move || with(&this, Self::open_download_page));
@@ -255,6 +286,20 @@ impl GeneralSettings {
         let theme = THEMES[index as usize].0;
         let failed = self.save(|settings| settings.general.theme = theme);
         window.global::<AppearanceData>().set_save_failed(failed);
+    }
+
+    /// 写入本机用量的刷新间隔；设置更新后用量线程按新间隔重扫。
+    fn select_usage_refresh(&mut self, window: &MainWindow, index: i32) {
+        let secs = usage_refresh_secs(index);
+        let failed = self.save(|settings| settings.general.usage_refresh_secs = secs);
+        window.global::<RefreshData>().set_save_failed(failed);
+    }
+
+    /// 写入额度查询间隔；缺省按插件建议，仅手动为 0。
+    fn select_quota_refresh(&mut self, window: &MainWindow, index: i32) {
+        let secs = quota_refresh_secs(index);
+        let failed = self.save(|settings| settings.quota.quota_refresh_secs = secs);
+        window.global::<RefreshData>().set_save_failed(failed);
     }
 
     /// 标题栏深浅色切换：切到与当前实际显示相反的颜色，并写成对应的固定颜色（ui.md §4.1）。
@@ -535,6 +580,11 @@ impl ViewModule for GeneralSettings {
             .global::<AlertsData>()
             .set_save_failed(self.file_save_failed);
 
+        let refresh = window.global::<RefreshData>();
+        refresh.set_usage_index(usage_refresh_index(settings.general.usage_refresh_secs));
+        refresh.set_quota_index(quota_refresh_index(settings.quota.quota_refresh_secs));
+        refresh.set_save_failed(self.file_save_failed);
+
         let storage = window.global::<StorageData>();
         storage.set_open_failed(false);
         storage.set_purge_failed(false);
@@ -610,6 +660,32 @@ fn show_theme_index(window: &MainWindow, theme: settings::Theme) {
         .set_theme_index(index as i32);
 }
 
+/// 本机用量刷新间隔的选项序号；缺省为 5 秒。
+fn usage_refresh_index(secs: u64) -> i32 {
+    USAGE_REFRESH_CHOICES
+        .iter()
+        .position(|choice| *choice == secs)
+        .unwrap_or(1) as i32
+}
+
+/// 选项序号对应的本机用量刷新间隔（秒）。
+fn usage_refresh_secs(index: i32) -> u64 {
+    USAGE_REFRESH_CHOICES[index as usize]
+}
+
+/// 额度查询间隔的选项序号；缺省按插件建议。
+fn quota_refresh_index(secs: Option<u32>) -> i32 {
+    QUOTA_REFRESH_CHOICES
+        .iter()
+        .position(|choice| *choice == secs)
+        .unwrap_or(0) as i32
+}
+
+/// 选项序号对应的额度查询间隔；第 0 项为缺省，第 6 项为仅手动。
+fn quota_refresh_secs(index: i32) -> Option<u32> {
+    QUOTA_REFRESH_CHOICES[index as usize]
+}
+
 fn apply_theme(window: &MainWindow, settings: &Settings) {
     if let Some(&(_, mode)) = THEMES
         .iter()
@@ -632,6 +708,7 @@ fn show_file_save(window: &MainWindow, failed: bool) {
     window.global::<CurrencyData>().set_save_failed(failed);
     window.global::<AppearanceData>().set_save_failed(failed);
     window.global::<AlertsData>().set_save_failed(failed);
+    window.global::<RefreshData>().set_save_failed(failed);
     if failed {
         window.global::<StartupData>().set_save_failed(true);
     }
@@ -962,7 +1039,28 @@ used_percent = { response = "usage", path = "/used" }
             save_reply(SettingsResult::Saved(Err(failed))),
             Some(Reply::SettingsSaved(true))
         ));
-        let loaded = SettingsResult::Loaded(Ok((Settings::default(), None)));
+        let loaded = SettingsResult::Loaded(Box::new(Ok((Settings::default(), None))));
         assert!(save_reply(loaded).is_none());
+    }
+
+    #[test]
+    fn refresh_intervals_map_to_settings_both_ways() {
+        // 本机用量：2、5（缺省）、10、30、60 秒
+        assert_eq!(usage_refresh_index(5), 1);
+        assert_eq!(usage_refresh_secs(1), 5);
+        for (index, secs) in [2u64, 5, 10, 30, 60].into_iter().enumerate() {
+            assert_eq!(usage_refresh_index(secs), index as i32);
+            assert_eq!(usage_refresh_secs(index as i32), secs);
+        }
+
+        // 额度查询：缺省（按插件建议）、1、5、15、30、60 分钟、仅手动
+        assert_eq!(quota_refresh_index(None), 0);
+        assert_eq!(quota_refresh_secs(0), None);
+        assert_eq!(quota_refresh_index(Some(0)), 6);
+        assert_eq!(quota_refresh_secs(6), Some(0));
+        for (index, secs) in [60u32, 300, 900, 1800, 3600].into_iter().enumerate() {
+            assert_eq!(quota_refresh_index(Some(secs)), index as i32 + 1);
+            assert_eq!(quota_refresh_secs(index as i32 + 1), Some(secs));
+        }
     }
 }

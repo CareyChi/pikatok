@@ -94,6 +94,27 @@ fn user_override_has_its_own_approval() {
 }
 
 #[test]
+fn only_builtin_plugins_declare_user_env() {
+    let dir = Temp::new();
+    let manifest = format!("{BASE}[[user_env]]\nname='EXAMPLE_FLAG'\nvalue='1'\n");
+    let builtins = [builtin("example", &manifest)];
+    let plugins = dir.load(&builtins, &[]);
+    assert_eq!(plugins[0].status, PluginStatus::Enabled);
+    assert_eq!(plugins[0].manifest.as_ref().unwrap().user_env.len(), 1);
+
+    // 与内置插件同 id 的用户插件同样不能声明
+    dir.write("example", &manifest);
+    let plugins = dir.load(&builtins, &[]);
+    assert_eq!(plugins[0].source, PluginSource::User);
+    assert_eq!(plugins[0].status, PluginStatus::LoadFailed);
+    assert!(plugins[0].manifest.is_none());
+    assert!(matches!(
+        plugins[0].errors.as_slice(),
+        [PluginLoadError::UserEnvNotBuiltin]
+    ));
+}
+
+#[test]
 fn invalid_plugins_are_isolated() {
     let dir = Temp::new();
     let invalid = [

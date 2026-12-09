@@ -1,0 +1,15 @@
+// 插件图标（ui.md §2.4）：按插件标识取图标。
+// 图像由宿主解码插件清单里的 PNG 后提供；插件没有图标时返回空图（宽高为 0），
+// 界面据此改画字母标。
+export global PluginIcons {
+    // 插件清单重新加载后递增；图标随它重新取，避免沿用旧清单里的图像。
+    in property <int> revision: 0;
+
+    // 按插件标识取图标；没有图标时返回空图。
+    pure callback icon(string) -> image;
+
+    // 取图标；修订号作为参数参与依赖，修订号变化时重新取图。
+    pure public function icon-at(revision: int, id: string) -> image {
+        return PluginIcons.icon(id);
+    }
+}

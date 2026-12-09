@@ -9,7 +9,9 @@ use std::{
 };
 
 use app::bridge::main_window::range_chart::ChartMetric;
-use app::bridge::main_window::{DailySeriesLoader, QuickRange, RangeRulerState};
+use app::bridge::main_window::{
+    DailySeriesLoader, RangeRulerState, RangeSeries, range_model::RangeSelection,
+};
 use app::settings::Money;
 use crossbeam_channel::bounded;
 use jiff::{Timestamp, civil::date, tz::TimeZone};
@@ -57,7 +59,6 @@ fn daily_series_loader_sync_and_background_query_real_sqlite() {
     let mut write_conn = store::open(&db).unwrap();
     let pricer = pricing::make_pricer(Arc::new(app::resources::builtin_prices().clone()));
 
-    let today = date(2026, 12, 7);
     let ts_dec7 = Timestamp::from_second(1_796_644_800).unwrap(); // 2026-12-07T12:00:00Z
     let ts_dec5 = Timestamp::from_second(1_796_472_000).unwrap(); // 2026-12-05T12:00:00Z
 
@@ -142,15 +143,20 @@ fn daily_series_loader_sync_and_background_query_real_sqlite() {
     drop(write_conn);
 
     let read_conn = store::open_read_only(&db).unwrap();
-    let mut state = RangeRulerState::new(today, &Money::default());
+    // 固定的自定义范围，结果不随运行日期变化
+    let selection = RangeSelection::Custom {
+        start: date(2026, 12, 1).at(0, 0, 0, 0),
+        end: Some(date(2026, 12, 8).at(0, 0, 0, 0)),
+    };
+    let mut state = RangeRulerState::new(selection, &Money::default());
     let mut loader = DailySeriesLoader::new(Some(db.clone()));
 
-    let range = state.selected_range();
-    let (series, _elapsed) = loader
-        .query_sync(|| store::query_daily_series(&read_conn, range, None))
+    let resolved = selection.resolve(ts_dec7, &TimeZone::UTC, None).unwrap();
+    let (points, _elapsed) = loader
+        .query_sync(|| store::query_daily_series(&read_conn, resolved.range, None))
         .unwrap();
-    assert_eq!(series.len(), 2);
-    state.apply_series(series);
+    assert_eq!(points.len(), 2);
+    state.apply_series(RangeSeries { resolved, points });
 
     // 所选范围内每天一根柱，最近的日期在最左
     let chart = state.chart();
@@ -164,19 +170,19 @@ fn daily_series_loader_sync_and_background_query_real_sqlite() {
     // 验证后台线程查询路径与请求序号匹配
     let (tx, rx) = bounded(1);
     let req_id = loader
-        .spawn_background(state.selected_range(), None, move |id, res| {
+        .spawn_background(state.selection(), None, move |id, res| {
             let _ = tx.send((id, res));
         })
         .unwrap();
     let (done_id, bg_series) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(done_id, req_id);
-    assert_eq!(bg_series.unwrap().len(), 2);
+    assert_eq!(bg_series.unwrap().points.len(), 2);
 
     // 按软件取数：只返回该插件的日序列
     let (tx, rx) = bounded(1);
     let req_id = loader
         .spawn_background(
-            state.selected_range(),
+            state.selection(),
             Some("synthetic-plugin".into()),
             move |id, res| {
                 let _ = tx.send((id, res));
@@ -185,12 +191,12 @@ fn daily_series_loader_sync_and_background_query_real_sqlite() {
         .unwrap();
     let (done_id, bg_series) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(done_id, req_id);
-    assert_eq!(bg_series.unwrap().len(), 2);
+    assert_eq!(bg_series.unwrap().points.len(), 2);
 
     let (tx, rx) = bounded(1);
     loader
         .spawn_background(
-            state.selected_range(),
+            state.selection(),
             Some("synthetic-other".into()),
             move |id, res| {
                 let _ = tx.send((id, res));
@@ -198,10 +204,15 @@ fn daily_series_loader_sync_and_background_query_real_sqlite() {
         )
         .unwrap();
     let (_, other_series) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(other_series.unwrap().is_empty());
+    assert!(other_series.unwrap().points.is_empty());
 
     // 时间范围只由按钮决定：收窄到“今天”后只剩一根柱
-    assert!(state.select_preset(QuickRange::Today));
+    assert!(state.select(RangeSelection::Today));
+    let resolved = RangeSelection::Today
+        .resolve(ts_dec7, &TimeZone::UTC, None)
+        .unwrap();
+    let points = store::query_daily_series(&read_conn, resolved.range, None).unwrap();
+    state.apply_series(RangeSeries { resolved, points });
     let today_chart = state.chart();
     assert_eq!(today_chart.bars.len(), 1);
     assert_eq!(today_chart.bars[0].value_text, "28.0K");
@@ -235,10 +246,9 @@ fn main_window_view_switch_stays_under_50ms() {
     win.set_chart_axis_max("$84.10".into());
 
     let views = [
-        MainView::Ledger,
         MainView::Pricing,
         MainView::Overview,
-        MainView::Ledger,
+        MainView::Pricing,
         MainView::Overview,
     ];
     let mut max_switch = Duration::ZERO;

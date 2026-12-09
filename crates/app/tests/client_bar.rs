@@ -1,4 +1,4 @@
-//! 软件侧边栏与按软件筛选（dev-ui.md U17；ui.md §4.1、§4.2）。数据全部为虚构。
+//! 客户端按钮行与按软件筛选（ui.md §4.1、§4.2）。数据全部为虚构。
 
 mod common;
 
@@ -12,11 +12,11 @@ use std::{
 };
 
 use app::bridge::Bridge;
-use app::bridge::main_window::RangeRulerState;
 use app::bridge::main_window::ui::{
-    LedgerData, MainView, MainWindow, OverviewData, SidebarData, Theme, ThemeMode,
+    ClientBarData, LedgerData, MainView, MainWindow, OverviewData, Theme, ThemeMode,
 };
-use app::bridge::main_window::views::{MainViews, Page, SharedSettings, ViewEnv};
+use app::bridge::main_window::views::{MainViews, SharedSettings, ViewEnv};
+use app::bridge::main_window::{RangeRulerState, range_model::RangeSelection};
 use app::settings::Settings;
 use app::usage::{UsageConfig, spawn_usage};
 use crossbeam_channel::unbounded;
@@ -163,9 +163,9 @@ fn write(db: &Path, samples: &[Sample]) {
 }
 
 #[test]
-fn sidebar_lists_plugins_and_filters_overview_and_ledger() {
+fn client_bar_lists_plugins_and_filters_overview_and_ledger() {
     common::init_resources();
-    let dir = std::env::temp_dir().join(format!("pikatok-sidebar-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("pikatok-client-bar-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("pikatok.db");
     drop(store::open(&db_path).unwrap());
@@ -193,7 +193,12 @@ fn sidebar_lists_plugins_and_filters_overview_and_ledger() {
     })
     .unwrap();
     let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
-    let mut ruler = RangeRulerState::new(date(2026, 12, 7), &settings.get().money);
+    // 固定的自定义范围，结果不随运行日期变化
+    let selection = RangeSelection::Custom {
+        start: date(2026, 12, 1).at(0, 0, 0, 0),
+        end: Some(date(2026, 12, 8).at(0, 0, 0, 0)),
+    };
+    let mut ruler = RangeRulerState::new(selection, &settings.get().money);
     let views = MainViews::attach(
         &window,
         &bridge,
@@ -233,17 +238,17 @@ fn sidebar_lists_plugins_and_filters_overview_and_ledger() {
     window.show().unwrap();
     views.window_shown();
 
-    let sidebar = window.global::<SidebarData>();
+    let client_bar = window.global::<ClientBarData>();
     let overview = window.global::<OverviewData>();
     let ledger = window.global::<LedgerData>();
 
     // 启动时选中“全部”；首项为“全部”，其后按名称排序
-    pump_until(&events, || sidebar.get_items().row_count() == 3);
+    pump_until(&events, || client_bar.get_items().row_count() == 3);
     assert_eq!(views.plugin(), None);
-    assert_eq!(sidebar.get_selected_plugin_id(), "");
+    assert_eq!(client_bar.get_selected_plugin_id(), "");
     let rows: Vec<_> = (0..3)
         .map(|index| {
-            let item = sidebar.get_items().row_data(index).unwrap();
+            let item = client_bar.get_items().row_data(index).unwrap();
             (
                 item.plugin_id.to_string(),
                 item.name.to_string(),
@@ -275,28 +280,26 @@ fn sidebar_lists_plugins_and_filters_overview_and_ledger() {
     });
     assert_eq!(overview.get_cost(), "$10.00");
 
-    // 侧边栏选中软件后概览只统计它
-    sidebar.invoke_plugin_selected("example-alpha".into());
+    // 选中客户端按钮后概览只统计它
+    client_bar.invoke_plugin_selected("example-alpha".into());
     pump_until(&events, || views.plugin().is_some());
-    assert_eq!(sidebar.get_selected_plugin_id(), "example-alpha");
+    assert_eq!(client_bar.get_selected_plugin_id(), "example-alpha");
     pump_until(&events, || overview.get_requests() == "1");
     assert_eq!(overview.get_cost(), "$10.00");
 
-    // 账本同样只统计所选软件，且没有客户端下拉
-    window.invoke_switch_view(MainView::Ledger);
-    assert_eq!(views.page(), Some(Page::Ledger));
+    // 概览下方的汇总与明细表同样只统计所选软件
     pump_until(&events, || {
         !ledger.get_loading() && ledger.get_requests().row_count() == 1
     });
 
-    // 在额度视图点击软件：切到概览并应用筛选
-    window.invoke_switch_view(MainView::Quota);
-    sidebar.invoke_plugin_selected("example-beta".into());
+    // 在定价视图选中软件：切到概览并应用筛选
+    window.invoke_switch_view(MainView::Pricing);
+    client_bar.invoke_plugin_selected("example-beta".into());
     pump_until(&events, || {
         window.get_active_view() == MainView::Overview
             && views.plugin().as_deref() == Some("example-beta")
     });
-    assert_eq!(sidebar.get_selected_plugin_id(), "example-beta");
+    assert_eq!(client_bar.get_selected_plugin_id(), "example-beta");
     // 读数在上一次加载完成前保持旧值，因此等到金额真的变成未知
     pump_until(&events, || {
         overview.get_requests() == "1" && overview.get_cost() == "—"
@@ -305,7 +308,7 @@ fn sidebar_lists_plugins_and_filters_overview_and_ledger() {
     assert_eq!(overview.get_cost(), "—");
 
     // 回到“全部”
-    sidebar.invoke_plugin_selected("".into());
+    client_bar.invoke_plugin_selected("".into());
     pump_until(&events, || views.plugin().is_none());
     pump_until(&events, || overview.get_requests() == "2");
 

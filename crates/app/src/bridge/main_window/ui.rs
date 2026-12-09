@@ -1,6 +1,8 @@
 //! 主窗口与电量面板的 Slint 类型。视图模块与程序入口共用这一份生成结果。
 //!
 //! 全局对象须在 `main.slint` 中导出；结构体与枚举经全局对象的属性或回调引用后自动可见。
+//! `RefreshData` 例外：`main.slint` 间接引入了它的定义文件，Rust 侧从该文件直接引入，
+//! 以免改动 `main.slint`。
 
 slint::slint! {
     #[edition = "1.19"]
@@ -10,7 +12,11 @@ slint::slint! {
         AccountsData,
         AlertsData,
         AppearanceData,
+        CalendarDayCell,
+        ClientBarData,
+        ClientItem,
         CurrencyData,
+        DateRangeData,
         LedgerData,
         MainView,
         MainWindow,
@@ -18,37 +24,39 @@ slint::slint! {
         PluginsData,
         PricingData,
         ProfilesData,
-        QuotaData,
         RangePreset,
         ResizeEdge,
         RangeBar,
-        SidebarData,
-        SidebarItem,
         StartupData,
         StorageData,
         Theme,
         ThemeMode,
     } from "../../../ui/main.slint";
+    import { RefreshData } from "../../../ui/views/settings/refresh.slint";
+    import { PluginIcons } from "../../../ui/widgets/plugin_icons.slint";
     export {
         AboutData,
         AccountsData,
         AlertsData,
         AppearanceData,
+        CalendarDayCell,
+        ClientBarData,
+        ClientItem,
         CurrencyData,
+        DateRangeData,
         LedgerData,
         MainView,
         MainWindow,
         OverviewData,
         PanelWindow,
+        PluginIcons,
         PluginsData,
         PricingData,
         ProfilesData,
-        QuotaData,
         RangePreset,
         ResizeEdge,
         RangeBar,
-        SidebarData,
-        SidebarItem,
+        RefreshData,
         StartupData,
         StorageData,
         Theme,

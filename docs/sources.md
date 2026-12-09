@@ -11,26 +11,25 @@
 
 ## 2. 用量插件
 
-| 插件 id | Agent 客户端 | 格式 | 被动额度 | 批次 | 状态 |
-| --- | --- | --- | --- | --- | --- |
-| `claude-code` | Claude Code | jsonl | — | P1 | 已核实（2026-12-07，2.1.316–2.1.337） |
-| `codex` | Codex CLI | jsonl（含 zstd） | 有 | P1 | 已核实（2026-12-07，0.166.0–0.172.0） |
-| `gemini-cli` | Gemini CLI | jsonl、json（旧版） | — | P1 | 部分核实（2026-12-07，无本机数据，依据上游源码） |
-| `opencode` | OpenCode | sqlite | — | P1 | 已核实（2026-12-07，2.2.6，仅新版表结构） |
-| `grok-build` | Grok Build | jsonl | — | P4 | 已核实（2026-12-08，官方仓库，无本机数据，仅样本验证） |
-| `pi` | Pi | jsonl | — | P4 | 已核实（2026-12-07，本机会话数据，客户端版本未记录） |
-| `oh-my-pi` | Oh My Pi | jsonl | — | P4 | 已核实（2026-12-08，官方仓库，无本机数据，仅样本验证） |
-| `mcode` | MCode | sqlite | — | P4 | 已核实（2026-12-07，本机数据，客户端版本未记录） |
-| `antigravity` | Antigravity（agy） | jsonl | — | P4 | 已核实（2026-12-07，agy 1.5.25，仅 `antigravity-cli` 目录） |
-| `kimi-code` | Kimi Code | jsonl | — | P4 | 已核实（2026-12-07，kimi-code 2.5.2） |
-| `zcode` | ZCode | sqlite | — | P4 | 已核实（2026-12-08，官方仓库，无本机数据，仅样本验证） |
-| `qoder` | Qoder CLI（国际版） | jsonl | — | P4 | 仅样本验证（2026-12-07，本机无数据，与 `qoder-cn` 同格式） |
-| `qoder-cn` | Qoder CLI（国内版） | jsonl | — | P4 | 已核实（2026-12-07，客户端 1.1.69–1.1.106） |
-| `copilot-cli` | GitHub Copilot CLI | jsonl | — | P4 | 暂缓（[pending.md](pending.md) P11） |
-| `workbuddy` | WorkBuddy | jsonl | — | P4 | 已核实（2026-12-07，客户端版本未核实） |
-| `codebuddy` | CodeBuddy CLI | jsonl | — | P4 | 已核实（2026-12-07，CodeBuddy CLI 2.189.0） |
-| `codebuddy-ide` | CodeBuddy IDE 插件 | json | — | P4 | 已核实（2026-12-07，Windows；Linux 路径未核实） |
-| `deepseek-harness` | DeepSeek Harness | jsonl（含 zstd） | — | P4 | 已核实（2026-12-07，客户端版本未核实） |
+| 插件 id | Agent 客户端 | 格式 | 被动额度 | 状态 |
+| --- | --- | --- | --- | --- |
+| `claude-code` | Claude Code | jsonl | — | 已核实（2026-12-07，2.1.316–2.1.337） |
+| `codex` | Codex CLI | jsonl（含 zstd） | 有 | 已核实（2026-12-07，0.166.0–0.172.0） |
+| `gemini-cli` | Gemini CLI | jsonl、json（旧版） | — | 部分核实（2026-12-07，无本机数据，依据上游源码） |
+| `opencode` | OpenCode | sqlite | — | 已核实（2026-12-07，2.2.6，仅新版表结构） |
+| `grok-build` | Grok Build | jsonl | — | 已核实（2026-12-08，官方仓库，无本机数据，仅样本验证） |
+| `pi` | Pi | jsonl | — | 已核实（2026-12-07，本机会话数据，客户端版本未记录） |
+| `oh-my-pi` | Oh My Pi | jsonl | — | 已核实（2026-12-08，官方仓库，无本机数据，仅样本验证） |
+| `mcode` | MCode | sqlite | — | 已核实（2026-12-07，本机数据，客户端版本未记录） |
+| `antigravity` | Antigravity（agy） | jsonl | — | 已核实（2026-12-07，agy 1.5.25，仅 `antigravity-cli` 目录） |
+| `kimi-code` | Kimi Code | jsonl | — | 已核实（2026-12-07，kimi-code 2.5.2） |
+| `zcode` | ZCode | sqlite | — | 已核实（2026-12-08，官方仓库，无本机数据，仅样本验证） |
+| `qoder-cn` | Qoder CLI（国内版） | jsonl | — | 已核实（2026-12-07，客户端 1.1.69–1.1.106） |
+| `copilot-cli` | GitHub Copilot CLI | jsonl | — | 暂缓（[pending.md](pending.md) P11） |
+| `workbuddy` | WorkBuddy | jsonl | — | 已核实（2026-12-07，客户端版本未核实） |
+| `codebuddy` | CodeBuddy CLI | jsonl | — | 已核实（2026-12-07，CodeBuddy CLI 2.189.0） |
+| `codebuddy-ide` | CodeBuddy IDE 插件 | json | — | 已核实（2026-12-07，Windows；Linux 路径未核实） |
+| `deepseek-harness` | DeepSeek Harness | jsonl（含 zstd） | — | 已核实（2026-12-07，客户端版本未核实） |
 
 ### 2.1 `claude-code`
 
@@ -157,10 +156,11 @@
 - 其他：模型 `model_id`，服务商 `provider_id`，会话 `session_id`，工作目录 `session.directory`。去重：`id`，`replace`。
 - 待核实：`output_tokens` 是否包含推理（官方设计文档称视服务商而定）；`error`、`cancelled` 行是否带可计费 token（当前除 `running` 外均计入）；`completed_at` 为空的非运行行；游标依赖完成时间与提交顺序一致，多进程并发写入时理论上可能漏读。
 
-### 2.11 `qoder` 与 `qoder-cn`
+### 2.11 `qoder-cn`
 
-- 状态：`qoder-cn` 已核实（2026-12-07，客户端 1.1.69–1.1.106）；`qoder` 仅样本验证（2026-12-07，本机无 `{home}/.qoder` 数据，格式与 `qoder-cn` 相同）。
-- 根目录：国际版 `QODER_CONFIG_DIR`（独占）或 `{home}/.qoder`；国内版 `QODERCN_CONFIG_DIR`（独占）或 `{home}/.qoder-cn`。本机 `{home}/.qoder-cn` 存在，`{home}/.qoder` 不存在；两个环境变量未设置，覆盖行为未核实。
+- 状态：已核实（2026-12-07，客户端 1.1.69–1.1.106）。
+- 根目录：`QODERCN_CONFIG_DIR`（独占）或 `{home}/.qoder-cn`。环境变量覆盖行为未核实。
+- 用量开关：用户级环境变量 `QODERCN_EXPOSE_TOKEN_USAGE` = `1` 时客户端才记录 token 用量，由清单的 `[[user_env]]` 声明。依据为用户在本机的使用结论（2026-12-09），客户端可执行文件中含 `EXPOSE_TOKEN_USAGE` 字样；开关前后的日志差异未单独对照。
 - 文件：`projects/**/*.jsonl`，子代理文件位于 `projects/*/<会话>/subagents/`。同目录的 `.json` 文件（会话状态、子代理元数据）不含用量，不接入。
 - 记录：`/type` = `assistant`，`/isApiErrorMessage` ≠ `true`，`/message/usage` 为对象，且 token 非零（全为 0 的用量行不产出）。错误消息的模型为 `<synthetic>`，无 `usage`。
 - 时间：`timestamp`（ISO 字符串，毫秒，UTC，以 `Z` 结尾）。数值型时间戳只出现在非用量记录中。
@@ -258,32 +258,32 @@
 
 额度接入写在对应的 Agent 插件中（同一插件同时提供用量与额度），或作为独立的服务插件（`kind = "service"`）。
 
-| 插件 id | 内容 | 账户 | 批次 | 状态 |
-| --- | --- | --- | --- | --- |
-| `claude-code` | Claude 订阅窗口 | auto | P3 | 待核实（第三方实现为据，仅样本验证，不做真实查询） |
-| `codex` | ChatGPT 订阅窗口与额度点数（补充被动额度） | auto | P3 | 已核实（2026-12-07，官方客户端源码与真实账户查询；点数余额非空的情形未实测） |
-| `gemini-cli` | Gemini Code Assist 配额 | auto | P3 | 已核实（2026-12-07，官方客户端源码；未经真实账户验证） |
-| `deepseek` | DeepSeek 余额 | manual | P3 | 已核实（2026-12-07，官方文档；未经真实账户验证） |
-| `openrouter` | OpenRouter 余额 | manual | P3 | 已核实（2026-12-07，官方文档；未经真实账户验证） |
-| `siliconflow` | 硅基流动余额（国内、国际站） | manual | P3 | 暂缓（[pending.md](pending.md) P01） |
-| `zhipu-coding` | 智谱 GLM 编程套餐 | manual | P3 | 已核实（2026-12-07，官方客户端源码；未经真实账户验证） |
-| `kimi-coding` | Kimi 编程套餐 | manual | P3 | 暂缓（[pending.md](pending.md) P02） |
-| `minimax-coding` | MiniMax 编程套餐 | manual | P3 | 已核实（2026-12-07，官方文档与样本；未经真实账户验证） |
-| `newapi` | New API 兼容中转站 | manual | P3 | 已核实（2026-12-07，官方服务端源码；未经真实账户验证） |
-| `sub2api` | Sub2API 兼容中转站 | manual | P3 | 已核实（2026-12-07，官方服务端源码；未经真实账户验证） |
-| `relay-balance` | 通用 `/user/balance` 中转站 | manual | P3 | 暂缓（[pending.md](pending.md) P04） |
-| `copilot-cli` | Copilot 配额 | 待调研 | P4 | 暂缓（[pending.md](pending.md) P12）：无官方额度接口 |
-| `codebuddy` | CodeBuddy 套餐用量 | 待调研 | P4 | 不做：没有额度接口 |
-| `deepseek-harness` | DeepSeek 平台账户 | 待调研 | P4 | 不另做插件：额度由 `deepseek` 插件覆盖 |
-| `stepfun` | 阶跃星辰余额 | manual | P4 | 已核实（2026-12-07，官方文档与样本；未经真实账户验证） |
-| `novita` | Novita 余额 | manual | P4 | 已核实（2026-12-07，官方文档与样本；未经真实账户验证） |
-| `xiaomi-mimo` | 小米 MiMo 按量余额 | manual | P4 | 已核实（2026-12-07，官方文档与样本；未经真实账户验证） |
-| `xiaomi-mimo-token-plan` | 小米 MiMo Token 套餐 | manual | P4 | 已核实（2026-12-07，官方文档与样本；未经真实账户验证） |
-| `zhipu-balance` | 智谱账户余额 | manual | P4 | 暂缓（[pending.md](pending.md) P05）：官方文档没有账户余额接口 |
-| `zenmux` | ZenMux 订阅窗口 | manual | P4 | 已核实（2026-12-07，官方文档与样本；未经真实账户验证） |
-| `opencode-go` | OpenCode Go 用量窗口 | manual | P4 | 暂缓（[pending.md](pending.md) P13） |
-| `ollama-cloud` | Ollama Cloud 余额与窗口 | manual | P4 | 已核实（2026-12-07，官方文档与样本；未经真实账户验证） |
-| `command-code` | Command Code 额度 | manual | P4 | 暂缓（[pending.md](pending.md) P14） |
+| 插件 id | 内容 | 账户 | 状态 |
+| --- | --- | --- | --- |
+| `claude-code` | Claude 订阅窗口 | auto | 待核实（第三方实现为据，仅样本验证，不做真实查询） |
+| `codex` | ChatGPT 订阅窗口与额度点数（补充被动额度） | auto | 已核实（2026-12-07，官方客户端源码与真实账户查询；点数余额非空的情形未实测） |
+| `gemini-cli` | Gemini Code Assist 配额 | auto | 已核实（2026-12-07，官方客户端源码；未经真实账户验证） |
+| `deepseek` | DeepSeek 余额 | manual | 已核实（2026-12-07，官方文档；未经真实账户验证） |
+| `openrouter` | OpenRouter 余额 | manual | 已核实（2026-12-07，官方文档；未经真实账户验证） |
+| `siliconflow` | 硅基流动余额（国内、国际站） | manual | 暂缓（[pending.md](pending.md) P01） |
+| `zhipu-coding` | 智谱 GLM 编程套餐 | manual | 已核实（2026-12-07，官方客户端源码；未经真实账户验证） |
+| `kimi-coding` | Kimi 编程套餐 | manual | 暂缓（[pending.md](pending.md) P02） |
+| `minimax-coding` | MiniMax 编程套餐 | manual | 已核实（2026-12-07，官方文档与样本；未经真实账户验证） |
+| `newapi` | New API 兼容中转站 | manual | 已核实（2026-12-07，官方服务端源码；未经真实账户验证） |
+| `sub2api` | Sub2API 兼容中转站 | manual | 已核实（2026-12-07，官方服务端源码；未经真实账户验证） |
+| `relay-balance` | 通用 `/user/balance` 中转站 | manual | 暂缓（[pending.md](pending.md) P04） |
+| `copilot-cli` | Copilot 配额 | 待调研 | 暂缓（[pending.md](pending.md) P12）：无官方额度接口 |
+| `codebuddy` | CodeBuddy 套餐用量 | 待调研 | 不做：没有额度接口 |
+| `deepseek-harness` | DeepSeek 平台账户 | 待调研 | 不另做插件：额度由 `deepseek` 插件覆盖 |
+| `stepfun` | 阶跃星辰余额 | manual | 已核实（2026-12-07，官方文档与样本；未经真实账户验证） |
+| `novita` | Novita 余额 | manual | 已核实（2026-12-07，官方文档与样本；未经真实账户验证） |
+| `xiaomi-mimo` | 小米 MiMo 按量余额 | manual | 已核实（2026-12-07，官方文档与样本；未经真实账户验证） |
+| `xiaomi-mimo-token-plan` | 小米 MiMo Token 套餐 | manual | 已核实（2026-12-07，官方文档与样本；未经真实账户验证） |
+| `zhipu-balance` | 智谱账户余额 | manual | 暂缓（[pending.md](pending.md) P05）：官方文档没有账户余额接口 |
+| `zenmux` | ZenMux 订阅窗口 | manual | 已核实（2026-12-07，官方文档与样本；未经真实账户验证） |
+| `opencode-go` | OpenCode Go 用量窗口 | manual | 暂缓（[pending.md](pending.md) P13） |
+| `ollama-cloud` | Ollama Cloud 余额与窗口 | manual | 已核实（2026-12-07，官方文档与样本；未经真实账户验证） |
+| `command-code` | Command Code 额度 | manual | 暂缓（[pending.md](pending.md) P14） |
 
 ### 3.1 订阅（复用客户端登录凭据）
 
@@ -358,3 +358,38 @@
 | 通过子进程运行 `agy`、`claude` 读取用量 | 插件不能执行程序 |
 | 火山方舟编程套餐 | 需要 AK/SK 签名算法，属于为单一平台定制的代码 |
 | 任何需要刷新 OAuth 令牌的查询 | 刷新会使客户端登录失效（[plugin-spec.md](plugin-spec.md) §3.4） |
+
+## 4. 图标来源
+
+内置插件 `icon` 取自下表官方来源，缩放为 64 px PNG（官方源本身小于 64 px 的保持原尺寸，如 novita 为 33 px）。图标的商标归各自所有者，仅用于识别对应软件，不在本仓库的 MIT 许可范围内。
+
+| 插件 id | 来源链接 | 核对日期 |
+| --- | --- | --- |
+| `antigravity` | [直链](https://antigravity.google/assets/image/antigravity-logo.png)；[来源页](https://antigravity.google/) | 2026-12-09 |
+| `claude-code` | [直链](https://code.claude.com/docs/mintlify-assets/_mintlify/favicons/claude-code/pLsy-mRpNksna2sx/_generated/favicon/apple-touch-icon.png)；[来源页](https://code.claude.com/docs/en/overview) | 2026-12-09 |
+| `codebuddy` | [直链](https://download.codebuddy.cn/web/website/946a8a71f9985f34f0bfdc87ce1af2c8d9635b9a/assets/logo.svg)；[来源页](https://www.codebuddy.cn/) | 2026-12-09 |
+| `codebuddy-ide` | [直链](https://download.codebuddy.cn/web/website/946a8a71f9985f34f0bfdc87ce1af2c8d9635b9a/assets/logo.svg)；[来源页](https://www.codebuddy.cn/) | 2026-12-09 |
+| `workbuddy` | [直链](https://assets.workbuddy.cn/web/workbuddy/8d3761213ef021b070a846bbf2be3aa044f7dcd0/assets/logo.svg)；[来源页](https://www.workbuddy.cn/) | 2026-12-09 |
+| `codex` | [直链](https://avatars.githubusercontent.com/u/14957082?v=4)；[来源页](https://developers.openai.com/codex/cli)（OpenAI 组织头像） | 2026-12-09 |
+| `deepseek` | [直链](https://www.deepseek.com/favicon.ico)；[来源页](https://www.deepseek.com/) | 2026-12-09 |
+| `deepseek-harness` | [直链](https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/master/apps/web/public/icon-512.png) | 2026-12-09 |
+| `gemini-cli` | [直链](https://raw.githubusercontent.com/google-gemini/gemini-cli/main/packages/vscode-ide-companion/assets/icon.png) | 2026-12-09 |
+| `grok-build` | [直链](https://avatars.githubusercontent.com/u/130314967?v=4)（xai-org 组织头像） | 2026-12-09 |
+| `kimi-code` | [直链](https://www.kimi.com/pwa-192.png) | 2026-12-09 |
+| `mcode` | [直链](https://agent.minimaxi.com/assets/logo/apple-touch_v2.png) | 2026-12-09 |
+| `minimax-coding` | [直链](https://avatars.githubusercontent.com/u/194880281?v=4)（MiniMax-AI 组织头像） | 2026-12-09 |
+| `newapi` | [直链](https://raw.githubusercontent.com/QuantumNous/new-api/main/web/public/logo.png) | 2026-12-09 |
+| `novita` | [直链](https://novita.ai/favicon.ico) | 2026-12-09 |
+| `oh-my-pi` | [直链](https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/browser-relay/extension/icons/omp-128.png) | 2026-12-09 |
+| `ollama-cloud` | [直链](https://ollama.com/public/apple-touch-icon.png) | 2026-12-09 |
+| `opencode` | [直链](https://opencode.ai/apple-touch-icon-v3.png) | 2026-12-09 |
+| `openrouter` | [直链](https://openrouter.ai/apple-touch-icon.png) | 2026-12-09 |
+| `pi` | [直链](https://pi.dev/favicon.svg) | 2026-12-09 |
+| `qoder-cn` | [直链](https://img.alicdn.com/imgextra/i4/O1CN01QkSxiCocd3D0prc8_!!6000000008124-2-tps-412-412.png)；[来源页](https://qoder.com/) | 2026-12-09 |
+| `stepfun` | [直链](https://www.stepfun.com/step_favicon.svg) | 2026-12-09 |
+| `sub2api` | [直链](https://raw.githubusercontent.com/Wei-Shaw/sub2api/main/assets/logo.svg) | 2026-12-09 |
+| `xiaomi-mimo` | [直链](https://mimo.mi.com/favicon.png) | 2026-12-09 |
+| `xiaomi-mimo-token-plan` | [直链](https://mimo.mi.com/favicon.png) | 2026-12-09 |
+| `zcode` | [直链](https://raw.githubusercontent.com/zai-org/ZCode/main/packages/desktop/build/icons/512x512.png) | 2026-12-09 |
+| `zenmux` | [直链](https://avatars.githubusercontent.com/u/234901775?v=4) | 2026-12-09 |
+| `zhipu-coding` | [直链](https://bigmodel.cn/static/images/favicon.png) | 2026-12-09 |

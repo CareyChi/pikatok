@@ -1,14 +1,14 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
     error::Error,
     io,
     path::{Path, PathBuf},
     process::ExitCode,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::Arc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -17,24 +17,29 @@ use app::accounts::split_account_signals;
 use app::bridge::{
     Bridge,
     main_window::{
-        DailySeriesLoader, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, QuickRange, RangeRulerState,
+        DailySeriesLoader, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, RangeRulerState, RangeSeries,
         WindowGeometry,
         accounts::AccountsTarget,
+        date_range::{format_local_minute, parse_local_minute},
         plugins::PluginsChanged,
-        quota::QuotaViewFeed,
         range_chart::{apply_chart_metric, sync_chart},
-        ruler_error_text,
-        ui::{MainWindow, PanelWindow, RangePreset, ResizeEdge, StartupData, Theme, ThemeMode},
-        views::{LedgerFilter, MainViews, Navigation, SharedSettings, ViewEnv},
+        range_model::RangeSelection,
+        range_series_reader, ruler_error_text,
+        ui::{
+            MainWindow, PanelWindow, PluginIcons, RangePreset, ResizeEdge, StartupData, Theme,
+            ThemeMode,
+        },
+        views::{MainViews, Navigation, SharedSettings, ViewEnv},
     },
     panel::{PanelController, PanelFrame, PanelSignal, database_query},
-    panel_quota::{self, QuotaFeed, QuotaUiConfig},
+    panel_quota::{self, QuotaUiConfig},
+    plugin_icons::{self, PluginIconCache},
 };
 use app::data_dir::{Platform, resolve_data_dir};
 use app::logging::Logger;
 use app::platform::{
-    PANEL_LOGICAL_WIDTH, PhysicalRect, PhysicalSize, apply_window_frame, reduce_motion_enabled,
-    resolve_panel_position,
+    PANEL_LOGICAL_WIDTH, PanelHover, PhysicalRect, PhysicalSize, apply_window_frame,
+    reduce_motion_enabled, resolve_panel_position,
 };
 use app::pricing_service::{
     PricingService, PricingServiceConfig, spawn_pricing_service, split_pricing_signals,
@@ -58,7 +63,7 @@ use slint::{
     CloseRequestResponse, ComponentHandle, LogicalSize, ModelRc, PhysicalPosition, VecModel,
     WindowPosition, WindowSize,
 };
-use store::{ChangeSignal, DailySeriesPoint, StoreError};
+use store::{ChangeSignal, StoreError};
 
 enum PricingEvent {
     Progress(u64, u64),
@@ -161,15 +166,18 @@ fn watch_writer_signals(
     Ok((forwarded, closed))
 }
 
-const TOGGLE_DEBOUNCE: Duration = Duration::from_millis(120);
-const FOCUS_HIDE_SUPPRESS: Duration = Duration::from_millis(180);
 const GEOMETRY_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
-/// 面板可见时读取扫描进度与更新相对时间的间隔。
+/// 面板可见时读取扫描进度、更新倒计时与判定指针离开的间隔。
 const PANEL_TICK: Duration = Duration::from_millis(100);
+/// 电量面板渐显渐隐的时长与帧间隔（ui.md §2.3）。
+const PANEL_FADE: Duration = Duration::from_millis(160);
+const PANEL_FADE_FRAME: Duration = Duration::from_millis(16);
 
 thread_local! {
     /// 界面线程的事件处理：各事件源把数据放进通道后唤醒它。
     static UI_PUMP: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    /// 正在创建电量面板：它的原生窗口显示时不抢焦点（ui.md §3.2）。
+    static CREATING_PANEL: Cell<bool> = const { Cell::new(false) };
 }
 
 fn run_ui_pump() {
@@ -220,25 +228,14 @@ fn forward_usage_events(
     Ok(())
 }
 
-struct PanelState {
+/// 电量面板的显隐状态（ui.md §3.2）。
+#[derive(Default)]
+struct PanelPopup {
+    /// 渐隐开始即为 `false`。
     visible: bool,
-    last_toggle: Instant,
-    last_focus_hide: Option<Instant>,
-    /// 面板显示期间的“点击面板以外”监听句柄；隐藏时丢弃以卸载钩子。
-    #[cfg(target_os = "windows")]
-    click_watch: Option<app::platform::windows::OutsideClickWatch>,
-}
-
-impl PanelState {
-    fn new() -> Self {
-        Self {
-            visible: false,
-            last_toggle: Instant::now() - Duration::from_secs(1),
-            last_focus_hide: None,
-            #[cfg(target_os = "windows")]
-            click_watch: None,
-        }
-    }
+    opacity: f32,
+    fade: slint::Timer,
+    hover: PanelHover,
 }
 
 fn apply_winit_theme(
@@ -255,21 +252,32 @@ fn apply_winit_theme(
     }
 }
 
-/// 把圆角与边框交给系统合成器；返回 `false`（系统不支持或调用失败）时由界面自画边框（ui.md §4）。
-async fn compositor_frame(window: &slint::Window, border: impl FnOnce() -> slint::Color) -> bool {
-    let result = match window.winit_window().await {
-        Ok(_) => apply_window_frame(window, border()),
-        Err(error) => Err(std::io::Error::other(error.to_string())),
-    };
-    result.unwrap_or_else(|error| {
+fn apply_frame_now(window: &slint::Window, border: slint::Color) -> bool {
+    apply_window_frame(window, border).unwrap_or_else(|error| {
         eprintln!("设置窗口圆角与边框失败：{error}");
         false
     })
 }
 
-// 两个 `apply_*_frame` 只在 `show` 之后或原生窗口已存在时调用：等待期间持有组件，
-// 对从未显示的窗口会一直等下去，使它与其回调持有的资源无法释放。
+/// 把圆角与边框交给系统合成器；返回 `false`（系统不支持或调用失败）时由界面自画边框（ui.md §4）。
+async fn compositor_frame(window: &slint::Window, border: impl FnOnce() -> slint::Color) -> bool {
+    match window.winit_window().await {
+        Ok(_) => apply_frame_now(window, border()),
+        Err(error) => {
+            eprintln!("设置窗口圆角与边框失败：{error}");
+            false
+        }
+    }
+}
+
+// 两个 `apply_*_frame` 在原生窗口已存在时同步应用，避免退出时在事件循环里遗留未轮询的异步任务；
+// 首次显示尚未建出原生窗口时才异步等待。
 fn apply_panel_frame(panel: &PanelWindow) {
+    if panel.window().has_winit_window() {
+        let border = panel.global::<Theme>().get_window_border();
+        panel.set_compositor_frame(apply_frame_now(panel.window(), border));
+        return;
+    }
     let panel = panel.clone_strong();
     let spawned = slint::spawn_local(async move {
         let handled = compositor_frame(panel.window(), || {
@@ -284,6 +292,11 @@ fn apply_panel_frame(panel: &PanelWindow) {
 }
 
 fn apply_main_frame(main_window: &MainWindow) {
+    if main_window.window().has_winit_window() {
+        let border = main_window.global::<Theme>().get_window_border();
+        main_window.set_compositor_frame(apply_frame_now(main_window.window(), border));
+        return;
+    }
     let main_window = main_window.clone_strong();
     let spawned = slint::spawn_local(async move {
         let handled = compositor_frame(main_window.window(), || {
@@ -329,86 +342,105 @@ fn configure_native_window(panel: &PanelWindow, main_window: Option<&MainWindow>
     }
 }
 
-fn hide_panel(panel: &PanelWindow, state: &Arc<Mutex<PanelState>>, from_focus_loss: bool) {
-    let should_hide = {
-        let Ok(mut st) = state.lock() else {
-            return;
-        };
-        if !st.visible {
-            return;
-        }
-        st.visible = false;
-        // 卸载钩子并结束监听线程；监听线程不取 state 锁，不会死锁。
-        #[cfg(target_os = "windows")]
-        {
-            st.click_watch = None;
-        }
-        if from_focus_loss {
-            st.last_focus_hide = Some(Instant::now());
-        }
-        true
-    };
-    if should_hide {
-        panel.set_panel_visible(false);
-        let _ = panel.hide();
+/// 把不透明度写到面板：Windows 为整个窗口（含系统画的边框），其他系统为界面内容。
+fn apply_panel_opacity(panel: &PanelWindow, opacity: f32) {
+    #[cfg(target_os = "windows")]
+    if let Err(error) =
+        app::platform::set_window_alpha(panel.window(), (opacity * 255.0).round() as u8)
+    {
+        eprintln!("设置面板不透明度失败：{error}");
+    }
+    #[cfg(not(target_os = "windows"))]
+    panel.set_fade(opacity);
+}
+
+fn panel_fade_duration() -> Duration {
+    if reduce_motion_enabled() {
+        Duration::ZERO
+    } else {
+        PANEL_FADE
     }
 }
 
-fn toggle_panel(
+/// 从当前不透明度渐变到显示或隐藏，渐隐结束后撤下窗口；`duration` 为零时直接到终点。
+fn fade_panel(
+    panel: &PanelWindow,
+    popup: &Rc<RefCell<PanelPopup>>,
+    visible: bool,
+    duration: Duration,
+) {
+    panel.set_panel_visible(visible);
+    let from = {
+        let mut popup = popup.borrow_mut();
+        popup.visible = visible;
+        popup.fade.stop();
+        popup.opacity
+    };
+    let to = if visible { 1.0 } else { 0.0 };
+    if duration.is_zero() {
+        fade_step(panel, popup, from, to, 1.0);
+        return;
+    }
+    fade_step(panel, popup, from, to, 0.0);
+    let started = Instant::now();
+    let panel_weak = panel.as_weak();
+    let popup_weak = Rc::downgrade(popup);
+    popup
+        .borrow()
+        .fade
+        .start(slint::TimerMode::Repeated, PANEL_FADE_FRAME, move || {
+            if let (Some(panel), Some(popup)) = (panel_weak.upgrade(), popup_weak.upgrade()) {
+                let progress = started.elapsed().as_secs_f32() / duration.as_secs_f32();
+                fade_step(&panel, &popup, from, to, progress.min(1.0));
+            }
+        });
+}
+
+fn fade_step(
+    panel: &PanelWindow,
+    popup: &Rc<RefCell<PanelPopup>>,
+    from: f32,
+    to: f32,
+    progress: f32,
+) {
+    let opacity = from + (to - from) * progress;
+    let finished = progress >= 1.0;
+    {
+        let mut popup = popup.borrow_mut();
+        popup.opacity = opacity;
+        if finished {
+            popup.fade.stop();
+        }
+    }
+    apply_panel_opacity(panel, opacity);
+    if finished
+        && to == 0.0
+        && let Err(error) = panel.hide()
+    {
+        eprintln!("隐藏面板失败：{error}");
+    }
+}
+
+fn hide_panel(panel: &PanelWindow, popup: &Rc<RefCell<PanelPopup>>, duration: Duration) {
+    let on_screen = {
+        let popup = popup.borrow();
+        popup.visible || popup.fade.running()
+    };
+    if on_screen {
+        fade_panel(panel, popup, false, duration);
+    }
+}
+
+fn show_panel(
     panel: &PanelWindow,
     main_window: &MainWindow,
-    state: &Arc<Mutex<PanelState>>,
+    popup: &Rc<RefCell<PanelPopup>>,
     anchor: Option<PhysicalRect>,
     quota: &QuotaControl,
 ) {
-    let action = {
-        let Ok(mut st) = state.lock() else {
-            return;
-        };
-        if st.last_toggle.elapsed() < TOGGLE_DEBOUNCE {
-            return;
-        }
-        if !st.visible
-            && st
-                .last_focus_hide
-                .is_some_and(|t| t.elapsed() < FOCUS_HIDE_SUPPRESS)
-        {
-            st.last_focus_hide = None;
-            return;
-        }
-        st.last_toggle = Instant::now();
-        if st.visible {
-            st.visible = false;
-            // 托盘图标切换隐藏面板时同样卸载钩子。
-            #[cfg(target_os = "windows")]
-            {
-                st.click_watch = None;
-            }
-            false
-        } else {
-            st.visible = true;
-            true
-        }
-    };
-
-    if !action {
-        panel.set_panel_visible(false);
-        let _ = panel.hide();
-        return;
-    }
-
     if let Err(error) = quota.panel_opened() {
         eprintln!("请求刷新额度失败：{error}");
     }
-    show_panel(panel, main_window, anchor);
-    // 面板显示期间监听面板以外的点击（bugs.md B02）；点击托盘图标仍由切换逻辑处理。
-    #[cfg(target_os = "windows")]
-    if let Ok(mut st) = state.lock() {
-        st.click_watch = start_outside_click_watch(panel, anchor, state);
-    }
-}
-
-fn show_panel(panel: &PanelWindow, main_window: &MainWindow, anchor: Option<PhysicalRect>) {
     let scale = panel.window().scale_factor().max(1.0);
     let panel_size = PhysicalSize {
         width: (PANEL_LOGICAL_WIDTH * scale).round() as i32,
@@ -428,48 +460,31 @@ fn show_panel(panel: &PanelWindow, main_window: &MainWindow, anchor: Option<Phys
     main_window
         .global::<Theme>()
         .set_reduce_motion(reduce_motion);
-    panel.set_panel_visible(false);
     if let Err(error) = panel.show() {
         eprintln!("显示面板失败：{error}");
     }
+    fade_panel(panel, popup, true, panel_fade_duration());
     configure_native_window(panel, Some(main_window));
     apply_panel_frame(panel);
-    panel.set_panel_visible(true);
+    // Windows 上指针停留弹出，不抢焦点；其他系统从菜单打开，靠失焦隐藏。
+    #[cfg(target_os = "windows")]
+    if let Err(error) = app::platform::raise_window(panel.window()) {
+        eprintln!("置顶面板失败：{error}");
+    }
+    #[cfg(not(target_os = "windows"))]
     panel.window().with_winit_window(|w| w.focus_window());
 }
 
-/// 面板显示期间监听面板以外的点击（bugs.md B02）；点击托盘图标仍由切换逻辑处理。
+/// 面板窗口的屏幕物理矩形。
 #[cfg(target_os = "windows")]
-fn start_outside_click_watch(
-    panel: &PanelWindow,
-    anchor: Option<PhysicalRect>,
-    state: &Arc<Mutex<PanelState>>,
-) -> Option<app::platform::windows::OutsideClickWatch> {
-    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    let hwnd = panel.window().with_winit_window(|w| {
-        let handle = w.window_handle().ok()?;
-        match handle.as_raw() {
-            RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
-            _ => None,
-        }
-    })??;
-    let panel_weak = panel.as_weak();
-    let state = Arc::clone(state);
-    match app::platform::windows::OutsideClickWatch::start(hwnd, anchor, move || {
-        let panel_weak = panel_weak.clone();
-        let state = Arc::clone(&state);
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(panel) = panel_weak.upgrade() {
-                hide_panel(&panel, &state, false);
-            }
-        });
-    }) {
-        Ok(watch) => Some(watch),
-        Err(error) => {
-            eprintln!("安装面板点击监听失败：{error}");
-            None
-        }
+fn panel_rect(panel: &PanelWindow) -> PhysicalRect {
+    let position = panel.window().position();
+    let size = panel.window().size();
+    PhysicalRect {
+        x: position.x,
+        y: position.y,
+        width: size.width as i32,
+        height: size.height as i32,
     }
 }
 
@@ -478,12 +493,13 @@ enum RulerSignal {
     Full,
 }
 
-type AsyncSeriesResult = (u64, Result<Vec<DailySeriesPoint>, StoreError>);
+type AsyncSeriesResult = (u64, Result<RangeSeries, StoreError>);
 
-struct MainWindowController<C> {
+struct MainWindowController<R> {
     ruler: RangeRulerState,
     loader: DailySeriesLoader,
-    read_conn: C,
+    /// 界面线程上直接读取范围柱状图日序列。
+    read: R,
     settings: Rc<SharedSettings>,
     geometry: WindowGeometry,
     geometry_dirty: bool,
@@ -493,17 +509,21 @@ struct MainWindowController<C> {
     async_rx: Receiver<AsyncSeriesResult>,
 }
 
-impl<C> MainWindowController<C> {
-    fn new(db_path: PathBuf, read_conn: C, settings: Rc<SharedSettings>) -> Self {
-        let today = jiff::Zoned::now().date();
+impl<R> MainWindowController<R>
+where
+    R: Fn(RangeSelection, Option<&str>) -> Result<RangeSeries, StoreError>,
+{
+    fn new(db_path: PathBuf, read: R, settings: Rc<SharedSettings>) -> Self {
         let current = settings.get();
-        let ruler = RangeRulerState::new(today, &current.money);
+        let selection =
+            RangeSelection::from_settings(&current.overview).expect("读入的设置已校验过自定义起止");
+        let ruler = RangeRulerState::new(selection, &current.money);
         let geometry = WindowGeometry::from_settings(&current.window);
         let (async_tx, async_rx) = unbounded();
         Self {
             ruler,
             loader: DailySeriesLoader::new(Some(db_path)),
-            read_conn,
+            read,
             settings,
             geometry,
             geometry_dirty: false,
@@ -517,23 +537,37 @@ impl<C> MainWindowController<C> {
     fn sync_ruler_to_ui(&self, main_window: &MainWindow) {
         sync_chart(main_window, &self.ruler);
 
-        main_window.set_active_preset(match self.ruler.active_preset() {
-            QuickRange::Today => RangePreset::Today,
-            QuickRange::Last7Days => RangePreset::Last7d,
-            QuickRange::Last30Days => RangePreset::Last30d,
-            QuickRange::ThisMonth => RangePreset::ThisMonth,
+        main_window.set_active_preset(match self.ruler.selection() {
+            RangeSelection::Today => RangePreset::Today,
+            RangeSelection::Last7Days => RangePreset::Last7d,
+            RangeSelection::Last30Days => RangePreset::Last30d,
+            RangeSelection::ThisMonth => RangePreset::ThisMonth,
+            RangeSelection::All => RangePreset::All,
+            RangeSelection::Custom { .. } => RangePreset::Custom,
         });
+        // 自定义浮层以已保存的起止为初始值，与当前是否选中自定义无关
+        let overview = self.settings.get().overview;
+        main_window.set_custom_start(
+            overview
+                .custom_start
+                .map(format_local_minute)
+                .unwrap_or_default()
+                .into(),
+        );
+        main_window.set_custom_end(
+            overview
+                .custom_end
+                .map(format_local_minute)
+                .unwrap_or_default()
+                .into(),
+        );
+        main_window.set_custom_end_now(overview.custom_end_now);
         main_window.set_ruler_loading(self.ruler.is_loading());
         main_window.set_ruler_error(self.ruler.error().unwrap_or("").into());
     }
 
-    fn reload_series<F>(&mut self, main_window: &MainWindow, query_fn: F)
-    where
-        F: FnOnce(&C, store::DateRange, Option<&str>) -> Result<Vec<DailySeriesPoint>, StoreError>,
-    {
-        let today = jiff::Zoned::now().date();
-        let _ = self.ruler.set_today(today);
-        let range = self.ruler.selected_range();
+    fn reload_series(&mut self, main_window: &MainWindow) {
+        let selection = self.ruler.selection();
         let plugin = self.ruler.plugin_id().map(str::to_owned);
 
         if self.loader.should_use_background() {
@@ -542,7 +576,7 @@ impl<C> MainWindowController<C> {
             let tx = self.async_tx.clone();
             if let Err(error) =
                 self.loader
-                    .spawn_background(range, plugin, move |req_id, result| {
+                    .spawn_background(selection, plugin, move |req_id, result| {
                         let _ = tx.send((req_id, result));
                         wake_ui();
                     })
@@ -555,10 +589,10 @@ impl<C> MainWindowController<C> {
         }
 
         let _ = self.loader.bump_request_id();
-        let read_conn = &self.read_conn;
+        let read = &self.read;
         match self
             .loader
-            .query_sync(|| query_fn(read_conn, range, plugin.as_deref()))
+            .query_sync(|| read(selection, plugin.as_deref()))
         {
             Ok((series, _elapsed)) => self.ruler.apply_series(series),
             Err(error) => {
@@ -589,10 +623,7 @@ impl<C> MainWindowController<C> {
         }
     }
 
-    fn handle_signal<F>(&mut self, signal: RulerSignal, main_window: &MainWindow, query_fn: F)
-    where
-        F: FnOnce(&C, store::DateRange, Option<&str>) -> Result<Vec<DailySeriesPoint>, StoreError>,
-    {
+    fn handle_signal(&mut self, signal: RulerSignal, main_window: &MainWindow) {
         let change = match signal {
             RulerSignal::Days(days) => ChangeSignal::Usage {
                 plugin_id: String::new(),
@@ -601,7 +632,7 @@ impl<C> MainWindowController<C> {
             RulerSignal::Full => ChangeSignal::Repriced,
         };
         if self.ruler.should_refresh(&change) {
-            self.reload_series(main_window, query_fn);
+            self.reload_series(main_window);
         }
     }
 
@@ -641,10 +672,7 @@ impl<C> MainWindowController<C> {
         }
     }
 
-    fn show<F>(&mut self, main_window: &MainWindow, panel: &PanelWindow, query_fn: F)
-    where
-        F: FnOnce(&C, store::DateRange, Option<&str>) -> Result<Vec<DailySeriesPoint>, StoreError>,
-    {
+    fn show(&mut self, main_window: &MainWindow, panel: &PanelWindow) {
         self.apply_initial_geometry(main_window);
 
         let reduce_motion = reduce_motion_enabled();
@@ -676,7 +704,7 @@ impl<C> MainWindowController<C> {
         apply_main_frame(main_window);
         main_window.set_is_maximized(self.geometry.maximized);
         self.visible = true;
-        self.reload_series(main_window, query_fn);
+        self.reload_series(main_window);
     }
 
     fn hide(&mut self, main_window: &MainWindow) {
@@ -686,28 +714,20 @@ impl<C> MainWindowController<C> {
     }
 }
 
-/// 把读数与底栏状态写入面板；与上次相同则不写，避免重建小时柱。
+/// 把读数写入面板；与上次相同则不写，避免重建小时柱。
 fn sync_panel(panel: &PanelWindow, shown: &mut PanelFrame, controller: &PanelController) {
-    let frame = controller
-        .state
-        .frame(Instant::now(), i32::from(jiff::Zoned::now().hour()));
+    let frame = controller.state.frame(i32::from(jiff::Zoned::now().hour()));
     if frame == *shown {
         return;
     }
     *shown = frame.clone();
     panel.set_today_value(frame.today_value.into());
-    panel.set_comparison(frame.comparison.into());
     panel.set_hourly_ratios(ModelRc::new(VecModel::from(frame.hourly_ratios)));
     panel.set_highlight_hour(frame.highlight_hour);
     panel.set_error_text(frame.error_text.into());
-    panel.set_refreshing(frame.refreshing);
     panel.set_importing(frame.importing);
     panel.set_import_ratio(frame.import_ratio);
     panel.set_imported_requests(frame.imported_requests.into());
-    panel.set_unpriced_count(frame.unpriced_count.into());
-    panel.set_updated_text(frame.updated_text.into());
-    panel.set_updated_absolute(frame.updated_absolute.into());
-    panel.set_paused(frame.paused);
 }
 
 fn apply_resized_event(
@@ -827,264 +847,97 @@ struct UiContext<'a, C> {
     writer: crossbeam_channel::Sender<model::WriteRequest>,
     /// 写线程意外退出时在界面线程收到通知。
     writer_closed: Receiver<()>,
-    quota_feed: QuotaFeed,
-    quota_view_feed: QuotaViewFeed,
     logger: Arc<Logger>,
 }
 
-fn run_ui<C>(
-    context: UiContext<'_, C>,
-    instance: SingleInstance,
-    activation: &mut Option<ActivationThread>,
-) -> Result<(), Box<dyn Error>> {
-    let UiContext {
-        data_dir,
-        db_path,
-        settings,
-        bridge,
-        usage,
-        quota,
-        pricing,
-        pricing_events_tx,
-        pricing_events,
-        plugin_confirmations,
-        profile_confirmations,
-        env,
-        writer,
-        writer_closed,
-        quota_feed,
-        quota_view_feed,
-        logger,
-    } = context;
-    let panel = PanelWindow::new()?;
-    let main_window = MainWindow::new()?;
-    let reduce_motion = reduce_motion_enabled();
-    let theme_mode = to_theme_mode(settings.general.theme);
-
-    panel.global::<Theme>().set_reduce_motion(reduce_motion);
-    panel.global::<Theme>().set_mode(theme_mode);
-    main_window
-        .global::<Theme>()
-        .set_reduce_motion(reduce_motion);
-    main_window.global::<Theme>().set_mode(theme_mode);
-
-    // 界面语言：外部翻译器须在平台与首个组件创建之后设置
-    match app::i18n::load_language_plugins(data_dir, db_path) {
-        Ok(plugins) => app::i18n::set_plugins(plugins),
-        Err(error) => eprintln!("读取语言插件失败：{error}"),
-    }
-    app::i18n::apply_language(settings.general.language.as_str());
-
-    let state = Arc::new(Mutex::new(PanelState::new()));
-    let shared_settings = SharedSettings::new(settings.clone(), bridge.settings_saver());
-    let main_ctrl = Rc::new(RefCell::new(MainWindowController::new(
-        db_path.to_path_buf(),
-        store::open_read_only(db_path)?,
-        Rc::clone(&shared_settings),
-    )));
-    main_ctrl.borrow_mut().apply_initial_geometry(&main_window);
-
-    let panel_ctrl = Rc::new(RefCell::new(
-        PanelController::new(
-            &settings.money,
-            database_query(db_path.to_path_buf(), jiff::tz::TimeZone::system()),
-        )
-        .with_notify(wake_ui),
-    ));
-    let views = Rc::new(MainViews::attach(
-        &main_window,
-        bridge,
-        ViewEnv {
-            data_dir: data_dir.to_path_buf(),
-            db_path: db_path.to_path_buf(),
-            writer,
-            usage: usage.control.clone(),
-        },
-        Rc::clone(&shared_settings),
-        &mut main_ctrl.borrow_mut().ruler,
-    ));
-    views
-        .quota()
-        .borrow_mut()
-        .connect_feed(&quota_view_feed, bridge);
-    views.set_quota_control(quota.control.clone());
-    // 侧边栏所选软件变化后，范围尺按该软件重查日序列（ui.md §4.1）
-    {
-        let main_weak = main_window.as_weak();
-        let ctrl = Rc::clone(&main_ctrl);
-        views.on_plugin_changed(move |plugin| {
-            let Some(main) = main_weak.upgrade() else {
-                return;
-            };
-            let mut c = ctrl.borrow_mut();
-            if c.ruler.set_plugin_id(plugin.map(str::to_owned)) {
-                c.reload_series(&main, |conn, range, plugin| {
-                    store::query_daily_series(conn, range, plugin)
-                });
-            }
-        });
-    }
-    {
-        let control = pricing.control.clone();
-        let events = pricing_events_tx;
-        views
-            .pricing()
-            .borrow_mut()
-            .set_reprice_trigger(Box::new(move || {
-                if let Err(error) = control.request_reprice() {
-                    eprintln!("请求价格重算失败：{error}");
-                    let _ = events.send(PricingEvent::Finished(Err(error.to_string())));
-                    wake_ui();
-                }
-            }));
-        let control = usage.control.clone();
-        // `Saved` 只表示写请求已发出，重新加载由写线程的 `PluginChanged` 确认触发（见事件循环中的 `plugin_confirmations`）。
-        views
-            .plugin_settings()
-            .borrow_mut()
-            .on_changed(move |change| {
-                if matches!(change, PluginsChanged::Reload)
-                    && let Err(error) = control.reload_plugins()
-                {
-                    eprintln!("请求重新加载插件失败：{error}");
-                }
-            });
-    }
-    {
-        let main_weak = main_window.as_weak();
-        let panel_weak = panel.as_weak();
-        let main_ctrl = Rc::downgrade(&main_ctrl);
-        let panel_ctrl = Rc::downgrade(&panel_ctrl);
-        let quota = quota.control.clone();
-        shared_settings.on_change(move |settings| {
-            let mode = to_theme_mode(settings.general.theme);
-            if let Some(main) = main_weak.upgrade() {
-                main.global::<Theme>().set_mode(mode);
-                if let Some(ctrl) = main_ctrl.upgrade() {
-                    let mut ctrl = ctrl.borrow_mut();
-                    ctrl.ruler.update_money_settings(&settings.money);
-                    ctrl.sync_ruler_to_ui(&main);
-                }
-            }
-            if let Some(panel) = panel_weak.upgrade() {
-                panel.global::<Theme>().set_mode(mode);
-                if let Some(ctrl) = panel_ctrl.upgrade() {
-                    ctrl.borrow_mut()
-                        .state
-                        .update_money_settings(&settings.money);
-                    wake_ui();
-                }
-            }
-            // 设置里切换主题与标题栏深浅色按钮都走到这里
-            if let (Some(panel), Some(main)) = (panel_weak.upgrade(), main_weak.upgrade()) {
-                refresh_window_frames(&panel, &main);
-            }
-            if let Err(error) = quota.apply_settings(settings) {
-                eprintln!("更新额度设置失败：{error}");
-            }
-        });
-    }
-
-    // 托盘“打开主窗口”、单实例唤起与面板“展开”共用主窗口打开动作
-    let open_main_tx = {
-        let main_weak = main_window.as_weak();
-        let panel_weak = panel.as_weak();
-        let ctrl = Rc::clone(&main_ctrl);
-        let views = Rc::clone(&views);
-        move || {
-            if let (Some(main_win), Some(panel)) = (main_weak.upgrade(), panel_weak.upgrade()) {
-                ctrl.borrow_mut()
-                    .show(&main_win, &panel, |conn, range, plugin| {
-                        store::query_daily_series(conn, range, plugin)
-                    });
-                let visible = ctrl.borrow().visible;
-                if visible {
-                    views.window_shown();
-                }
-            }
+/// 界面语言变化：切换词条并让由 Rust 拼装文字的界面重新推送。
+fn register_language_listener<R>(
+    shared_settings: &SharedSettings,
+    views: &Rc<MainViews>,
+    quota_ui: panel_quota::QuotaUi,
+    tray: Option<Rc<app::tray::TrayHandle>>,
+    main_window: &MainWindow,
+    main_ctrl: &Rc<RefCell<MainWindowController<R>>>,
+    initial_language: app::settings::Language,
+) where
+    R: Fn(RangeSelection, Option<&str>) -> Result<RangeSeries, StoreError> + 'static,
+{
+    // 视图模块经 ViewContext 持有 SharedSettings，此处须用弱引用避免循环引用阻止退出。
+    let views = Rc::downgrade(views);
+    let main_weak = main_window.as_weak();
+    let main_ctrl = Rc::downgrade(main_ctrl);
+    let applied = RefCell::new(initial_language);
+    shared_settings.on_change(move |settings| {
+        if *applied.borrow() == settings.general.language {
+            return;
         }
-    };
+        *applied.borrow_mut() = settings.general.language.clone();
+        app::i18n::apply_language(settings.general.language.as_str());
+        if let Some(views) = views.upgrade() {
+            views.language_changed();
+        }
+        if let (Some(main), Some(ctrl)) = (main_weak.upgrade(), main_ctrl.upgrade()) {
+            ctrl.borrow_mut().sync_ruler_to_ui(&main);
+        }
+        quota_ui.update_language();
+        if let Some(tray) = &tray {
+            tray.set_language();
+        }
+        wake_ui();
+    });
+}
 
-    // 面板底栏动作（ui.md 3.2 底栏）
+/// 绑定面板与主窗口的交互回调；所有回调对控制器、视图与设置均只持弱引用，
+/// 避免事件循环退出后仍有挂起任务持有窗口时拖住写转发与设置线程。
+fn register_window_callbacks<R>(
+    panel: &PanelWindow,
+    main_window: &MainWindow,
+    popup: &Rc<RefCell<PanelPopup>>,
+    main_ctrl: &Rc<RefCell<MainWindowController<R>>>,
+    views: &Rc<MainViews>,
+    shared_settings: &Rc<SharedSettings>,
+    open_main: impl Fn() + Clone + 'static,
+) where
+    R: Fn(RangeSelection, Option<&str>) -> Result<RangeSeries, StoreError> + 'static,
+{
     {
-        let ctrl = Rc::clone(&panel_ctrl);
-        let control = usage.control.clone();
-        let quota = quota.control.clone();
-        panel.on_refresh_requested(move || {
-            if let Err(error) = control.scan_now() {
-                eprintln!("请求立即刷新失败：{error}");
-            }
-            if let Err(error) = quota.refresh_all() {
-                eprintln!("请求刷新额度失败：{error}");
-            }
-            ctrl.borrow_mut().reload();
-            wake_ui();
-        });
-    }
-    {
-        let open_main = open_main_tx.clone();
-        let main_weak = main_window.as_weak();
+        let open_main = open_main.clone();
         let panel_weak = panel.as_weak();
-        let ctrl = Rc::clone(&panel_ctrl);
-        let state = Arc::clone(&state);
-        panel.on_expand_requested(move || {
-            if let (Some(main_win), Some(panel)) = (main_weak.upgrade(), panel_weak.upgrade()) {
-                // 没有插件发现数据时打开设置（插件是首个分段）。
-                if ctrl.borrow().state.has_no_data() {
-                    main_win.set_settings_open(true);
-                }
-                open_main();
-                hide_panel(&panel, &state, false);
-            }
-        });
-    }
-    {
-        let open_main = open_main_tx.clone();
-        let panel_weak = panel.as_weak();
-        let state = Arc::clone(&state);
-        let views = Rc::clone(&views);
-        panel.on_unpriced_requested(move || {
-            // 未计价请求在账本视图里核对。
-            if let Some(panel) = panel_weak.upgrade() {
-                open_main();
-                views.navigate(Navigation::Ledger(LedgerFilter::Unpriced));
-                hide_panel(&panel, &state, false);
-            }
-        });
-    }
-    {
-        let open_main = open_main_tx.clone();
-        let panel_weak = panel.as_weak();
-        let state = Arc::clone(&state);
-        let views = Rc::clone(&views);
+        let popup = Rc::downgrade(popup);
+        let views = Rc::downgrade(views);
         panel.on_add_account_requested(move || {
-            if let Some(panel) = panel_weak.upgrade() {
+            if let (Some(panel), Some(popup), Some(views)) =
+                (panel_weak.upgrade(), popup.upgrade(), views.upgrade())
+            {
                 open_main();
                 views.navigate(Navigation::Accounts(AccountsTarget::Add));
-                hide_panel(&panel, &state, false);
+                hide_panel(&panel, &popup, panel_fade_duration());
             }
         });
     }
 
     {
-        let state = Arc::clone(&state);
+        let popup = Rc::downgrade(popup);
         let panel_weak = panel.as_weak();
         panel.on_close_requested(move || {
-            if let Some(p) = panel_weak.upgrade() {
-                hide_panel(&p, &state, false);
+            if let (Some(p), Some(popup)) = (panel_weak.upgrade(), popup.upgrade()) {
+                hide_panel(&p, &popup, panel_fade_duration());
             }
         });
     }
 
     {
-        let state = Arc::clone(&state);
+        // Windows 上面板按指针位置收起，不看焦点。
+        #[cfg(not(target_os = "windows"))]
+        let popup = Rc::downgrade(popup);
         let panel_weak = panel.as_weak();
         let main_weak = main_window.as_weak();
         panel.window().on_winit_window_event(move |_win, event| {
             match event {
+                #[cfg(not(target_os = "windows"))]
                 winit::event::WindowEvent::Focused(false) => {
-                    if let Some(p) = panel_weak.upgrade() {
-                        hide_panel(&p, &state, true);
+                    if let (Some(p), Some(popup)) = (panel_weak.upgrade(), popup.upgrade()) {
+                        hide_panel(&p, &popup, panel_fade_duration());
                     }
                 }
                 winit::event::WindowEvent::ThemeChanged(theme) => {
@@ -1102,7 +955,7 @@ fn run_ui<C>(
     // 单次定时器随每次尺寸或位置变化重新计时，停止变化后保存一次。
     let schedule_geometry_save = {
         let timer = Rc::new(slint::Timer::default());
-        let ctrl = Rc::downgrade(&main_ctrl);
+        let ctrl = Rc::downgrade(main_ctrl);
         move || {
             let ctrl = ctrl.clone();
             timer.start(
@@ -1149,10 +1002,10 @@ fn run_ui<C>(
     }
     {
         let main_weak = main_window.as_weak();
-        let ctrl = Rc::clone(&main_ctrl);
+        let ctrl = Rc::downgrade(main_ctrl);
         let schedule_save = schedule_geometry_save.clone();
         main_window.on_toggle_maximize_requested(move || {
-            if let Some(m) = main_weak.upgrade() {
+            if let (Some(m), Some(ctrl)) = (main_weak.upgrade(), ctrl.upgrade()) {
                 let next_max = m
                     .window()
                     .with_winit_window(|w| {
@@ -1171,10 +1024,12 @@ fn run_ui<C>(
     }
     {
         let main_weak = main_window.as_weak();
-        let ctrl = Rc::clone(&main_ctrl);
-        let views = Rc::clone(&views);
+        let ctrl = Rc::downgrade(main_ctrl);
+        let views = Rc::downgrade(views);
         main_window.on_close_requested(move || {
-            if let Some(m) = main_weak.upgrade() {
+            if let (Some(m), Some(ctrl), Some(views)) =
+                (main_weak.upgrade(), ctrl.upgrade(), views.upgrade())
+            {
                 ctrl.borrow_mut().hide(&m);
                 views.window_hidden();
             }
@@ -1182,10 +1037,12 @@ fn run_ui<C>(
     }
     {
         let main_weak = main_window.as_weak();
-        let ctrl = Rc::clone(&main_ctrl);
-        let views = Rc::clone(&views);
+        let ctrl = Rc::downgrade(main_ctrl);
+        let views = Rc::downgrade(views);
         main_window.window().on_close_requested(move || {
-            if let Some(m) = main_weak.upgrade() {
+            if let (Some(m), Some(ctrl), Some(views)) =
+                (main_weak.upgrade(), ctrl.upgrade(), views.upgrade())
+            {
                 ctrl.borrow_mut().hide(&m);
                 views.window_hidden();
             }
@@ -1195,7 +1052,7 @@ fn run_ui<C>(
     {
         let panel_weak = panel.as_weak();
         let main_weak = main_window.as_weak();
-        let ctrl = Rc::clone(&main_ctrl);
+        let ctrl = Rc::downgrade(main_ctrl);
         main_window
             .window()
             .on_winit_window_event(move |_win, event| {
@@ -1207,7 +1064,7 @@ fn run_ui<C>(
                         }
                     }
                     winit::event::WindowEvent::Resized(size) => {
-                        if let Some(m) = main_weak.upgrade() {
+                        if let (Some(m), Some(ctrl)) = (main_weak.upgrade(), ctrl.upgrade()) {
                             let (maximized, minimized) = m
                                 .window()
                                 .with_winit_window(|w| {
@@ -1233,7 +1090,7 @@ fn run_ui<C>(
                         }
                     }
                     winit::event::WindowEvent::Moved(pos) => {
-                        if let Some(m) = main_weak.upgrade() {
+                        if let (Some(m), Some(ctrl)) = (main_weak.upgrade(), ctrl.upgrade()) {
                             let (maximized, minimized) = m
                                 .window()
                                 .with_winit_window(|w| {
@@ -1261,38 +1118,263 @@ fn run_ui<C>(
             });
     }
     {
+        // 选中的时间范围写入设置并重读柱状图
         let main_weak = main_window.as_weak();
-        let ctrl = Rc::clone(&main_ctrl);
-        main_window.on_preset_selected(move |preset| {
-            let quick = match preset {
-                RangePreset::Today => QuickRange::Today,
-                RangePreset::Last7d => QuickRange::Last7Days,
-                RangePreset::Last30d => QuickRange::Last30Days,
-                RangePreset::ThisMonth => QuickRange::ThisMonth,
+        let ctrl = Rc::downgrade(main_ctrl);
+        let settings = Rc::downgrade(shared_settings);
+        let select_range = Rc::new(move |selection: RangeSelection| {
+            let (Some(m), Some(ctrl), Some(settings)) =
+                (main_weak.upgrade(), ctrl.upgrade(), settings.upgrade())
+            else {
+                return;
             };
-            if let Some(m) = main_weak.upgrade() {
-                let mut c = ctrl.borrow_mut();
-                if c.ruler.select_preset(quick) {
-                    c.reload_series(&m, |conn, range, plugin| {
-                        store::query_daily_series(conn, range, plugin)
-                    });
-                } else {
-                    c.sync_ruler_to_ui(&m);
-                }
+            if !ctrl.borrow_mut().ruler.select(selection) {
+                return;
             }
+            // 设置监听会借用控制器，写设置期间不能持有借用
+            if let Err(error) = settings.update(|s| selection.write_to(&mut s.overview)) {
+                eprintln!("保存时间范围失败：{error}");
+            }
+            ctrl.borrow_mut().reload_series(&m);
+        });
+        let select = Rc::clone(&select_range);
+        main_window.on_preset_selected(move |preset| {
+            select(match preset {
+                RangePreset::Today => RangeSelection::Today,
+                RangePreset::Last7d => RangeSelection::Last7Days,
+                RangePreset::Last30d => RangeSelection::Last30Days,
+                RangePreset::ThisMonth => RangeSelection::ThisMonth,
+                RangePreset::All => RangeSelection::All,
+                // “自定义”只经浮层的确定选中
+                RangePreset::Custom => return,
+            });
+        });
+        main_window.on_custom_range_applied(move |start, end, end_now| {
+            let parse = |text: &str| parse_local_minute(text).expect("浮层只在起止有效时应用");
+            select_range(RangeSelection::Custom {
+                start: parse(&start),
+                end: (!end_now).then(|| parse(&end)),
+            });
         });
     }
     {
         // 概览读数点击后切换柱状图指标（ui.md §4.2 第 1 条）
         let main_weak = main_window.as_weak();
-        let ctrl = Rc::clone(&main_ctrl);
+        let ctrl = Rc::downgrade(main_ctrl);
         main_window.on_chart_metric_selected(move |metric| {
-            if let Some(m) = main_weak.upgrade() {
+            if let (Some(m), Some(ctrl)) = (main_weak.upgrade(), ctrl.upgrade()) {
                 let mut c = ctrl.borrow_mut();
                 apply_chart_metric(&m, &mut c.ruler, metric);
             }
         });
     }
+}
+
+fn run_ui<C>(
+    context: UiContext<'_, C>,
+    instance: SingleInstance,
+    activation: &mut Option<ActivationThread>,
+) -> Result<(), Box<dyn Error>> {
+    let UiContext {
+        data_dir,
+        db_path,
+        settings,
+        bridge,
+        usage,
+        quota,
+        pricing,
+        pricing_events_tx,
+        pricing_events,
+        plugin_confirmations,
+        profile_confirmations,
+        env,
+        writer,
+        writer_closed,
+        logger,
+    } = context;
+    CREATING_PANEL.set(true);
+    let panel = PanelWindow::new()?;
+    CREATING_PANEL.set(false);
+    let main_window = MainWindow::new()?;
+    let reduce_motion = reduce_motion_enabled();
+    let theme_mode = to_theme_mode(settings.general.theme);
+
+    panel.global::<Theme>().set_reduce_motion(reduce_motion);
+    panel.global::<Theme>().set_mode(theme_mode);
+    main_window
+        .global::<Theme>()
+        .set_reduce_motion(reduce_motion);
+    main_window.global::<Theme>().set_mode(theme_mode);
+
+    // 插件图标：主窗口与电量面板各接一次，两个窗口各有自己的全局单例实例。
+    let icons = Rc::new(PluginIconCache::new(data_dir.to_path_buf()));
+    plugin_icons::attach(&main_window.global::<PluginIcons>(), Rc::clone(&icons));
+    plugin_icons::attach(&panel.global::<PluginIcons>(), Rc::clone(&icons));
+    // 插件清单重新加载后：图标缓存作废，两个窗口的图标重新取。
+    let refresh_icons = {
+        let icons = Rc::clone(&icons);
+        let main_weak = main_window.as_weak();
+        let panel_weak = panel.as_weak();
+        move || {
+            if let Some(main) = main_weak.upgrade() {
+                plugin_icons::invalidate(&main.global::<PluginIcons>(), &icons);
+            }
+            if let Some(panel) = panel_weak.upgrade() {
+                plugin_icons::invalidate(&panel.global::<PluginIcons>(), &icons);
+            }
+        }
+    };
+    let refresh_icons_pump = refresh_icons.clone();
+
+    // 界面语言：外部翻译器须在平台与首个组件创建之后设置
+    match app::i18n::load_language_plugins(data_dir, db_path) {
+        Ok(plugins) => app::i18n::set_plugins(plugins),
+        Err(error) => eprintln!("读取语言插件失败：{error}"),
+    }
+    app::i18n::apply_language(settings.general.language.as_str());
+
+    let popup = Rc::new(RefCell::new(PanelPopup::default()));
+    let shared_settings = SharedSettings::new(settings.clone(), bridge.settings_saver());
+    let main_ctrl = Rc::new(RefCell::new(MainWindowController::new(
+        db_path.to_path_buf(),
+        range_series_reader(db_path)?,
+        Rc::clone(&shared_settings),
+    )));
+    main_ctrl.borrow_mut().apply_initial_geometry(&main_window);
+
+    let panel_ctrl = Rc::new(RefCell::new(
+        PanelController::new(
+            &settings.money,
+            database_query(db_path.to_path_buf(), jiff::tz::TimeZone::system()),
+        )
+        .with_notify(wake_ui),
+    ));
+    let views = Rc::new(MainViews::attach(
+        &main_window,
+        bridge,
+        ViewEnv {
+            data_dir: data_dir.to_path_buf(),
+            db_path: db_path.to_path_buf(),
+            writer,
+            usage: usage.control.clone(),
+        },
+        Rc::clone(&shared_settings),
+        &mut main_ctrl.borrow_mut().ruler,
+    ));
+    views.set_quota_control(quota.control.clone());
+    // 所选客户端变化后，范围柱状图按该软件重查日序列（ui.md §4.1）
+    {
+        let main_weak = main_window.as_weak();
+        let ctrl = Rc::clone(&main_ctrl);
+        views.on_plugin_changed(move |plugin| {
+            let Some(main) = main_weak.upgrade() else {
+                return;
+            };
+            let mut c = ctrl.borrow_mut();
+            if c.ruler.set_plugin_id(plugin.map(str::to_owned)) {
+                c.reload_series(&main);
+            }
+        });
+    }
+    {
+        let control = pricing.control.clone();
+        let events = pricing_events_tx;
+        views
+            .pricing()
+            .borrow_mut()
+            .set_reprice_trigger(Box::new(move || {
+                if let Err(error) = control.request_reprice() {
+                    eprintln!("请求价格重算失败：{error}");
+                    let _ = events.send(PricingEvent::Finished(Err(error.to_string())));
+                    wake_ui();
+                }
+            }));
+        let control = usage.control.clone();
+        // `Saved` 只表示写请求已发出，重新加载由写线程的 `PluginChanged` 确认触发（见事件循环中的 `plugin_confirmations`）。
+        views
+            .plugin_settings()
+            .borrow_mut()
+            .on_changed(move |change| {
+                if matches!(change, PluginsChanged::Reload) {
+                    refresh_icons();
+                    if let Err(error) = control.reload_plugins() {
+                        eprintln!("请求重新加载插件失败：{error}");
+                    }
+                }
+            });
+    }
+    {
+        let main_weak = main_window.as_weak();
+        let panel_weak = panel.as_weak();
+        let main_ctrl = Rc::downgrade(&main_ctrl);
+        let panel_ctrl = Rc::downgrade(&panel_ctrl);
+        let quota = quota.control.clone();
+        let usage = usage.control.clone();
+        shared_settings.on_change(move |settings| {
+            let mode = to_theme_mode(settings.general.theme);
+            if let Some(main) = main_weak.upgrade() {
+                main.global::<Theme>().set_mode(mode);
+                if let Some(ctrl) = main_ctrl.upgrade() {
+                    let mut ctrl = ctrl.borrow_mut();
+                    ctrl.ruler.update_money_settings(&settings.money);
+                    ctrl.sync_ruler_to_ui(&main);
+                }
+            }
+            if let Some(panel) = panel_weak.upgrade() {
+                panel.global::<Theme>().set_mode(mode);
+                if let Some(ctrl) = panel_ctrl.upgrade() {
+                    ctrl.borrow_mut()
+                        .state
+                        .update_money_settings(&settings.money);
+                    wake_ui();
+                }
+            }
+            // 设置里切换主题与标题栏深浅色按钮都走到这里
+            if let (Some(panel), Some(main)) = (panel_weak.upgrade(), main_weak.upgrade()) {
+                refresh_window_frames(&panel, &main);
+            }
+            if let Err(error) = quota.apply_settings(settings) {
+                eprintln!("更新额度设置失败：{error}");
+            }
+            let interval = Duration::from_secs(settings.general.usage_refresh_secs);
+            if let Err(error) = usage.set_refresh_interval(interval) {
+                eprintln!("更新用量刷新间隔失败：{error}");
+            }
+        });
+    }
+
+    // 托盘、单实例唤起与面板“添加账户”共用主窗口打开动作；窗口回调统一只持弱引用，
+    // 避免事件循环退出后仍有挂起任务持有窗口时拖住视图与设置线程。
+    let open_main_tx = {
+        let main_weak = main_window.as_weak();
+        let panel_weak = panel.as_weak();
+        let ctrl = Rc::downgrade(&main_ctrl);
+        let views = Rc::downgrade(&views);
+        move || {
+            if let (Some(main_win), Some(panel), Some(ctrl), Some(views)) = (
+                main_weak.upgrade(),
+                panel_weak.upgrade(),
+                ctrl.upgrade(),
+                views.upgrade(),
+            ) {
+                ctrl.borrow_mut().show(&main_win, &panel);
+                let visible = ctrl.borrow().visible;
+                if visible {
+                    views.window_shown();
+                }
+            }
+        }
+    };
+
+    register_window_callbacks(
+        &panel,
+        &main_window,
+        &popup,
+        &main_ctrl,
+        &views,
+        &shared_settings,
+        open_main_tx.clone(),
+    );
     {
         let control = usage.control.clone();
         let quota = quota.control.clone();
@@ -1338,11 +1420,7 @@ fn run_ui<C>(
             main_window
                 .global::<StartupData>()
                 .set_tray_unavailable(true);
-            main_ctrl
-                .borrow_mut()
-                .show(&main_window, &panel, |conn, range, plugin| {
-                    store::query_daily_series(conn, range, plugin)
-                });
+            main_ctrl.borrow_mut().show(&main_window, &panel);
             let visible = main_ctrl.borrow().visible;
             if visible {
                 views.window_shown();
@@ -1373,7 +1451,6 @@ fn run_ui<C>(
         &panel,
         tray.clone(),
         bridge,
-        quota_feed,
         QuotaUiConfig {
             data_dir: data_dir.to_path_buf(),
             db_path: db_path.to_path_buf(),
@@ -1388,31 +1465,15 @@ fn run_ui<C>(
             quota_ui.update_order(settings.quota.order);
         });
     }
-    {
-        // 界面语言变化：切换词条并让由 Rust 拼装文字的界面重新推送
-        let views = Rc::clone(&views);
-        let quota_ui = quota_ui.clone();
-        let tray = tray.clone();
-        let main_weak = main_window.as_weak();
-        let main_ctrl = Rc::downgrade(&main_ctrl);
-        let applied = RefCell::new(settings.general.language.clone());
-        shared_settings.on_change(move |settings| {
-            if *applied.borrow() == settings.general.language {
-                return;
-            }
-            *applied.borrow_mut() = settings.general.language.clone();
-            app::i18n::apply_language(settings.general.language.as_str());
-            views.language_changed();
-            if let (Some(main), Some(ctrl)) = (main_weak.upgrade(), main_ctrl.upgrade()) {
-                ctrl.borrow_mut().sync_ruler_to_ui(&main);
-            }
-            quota_ui.update_language();
-            if let Some(tray) = &tray {
-                tray.set_language();
-            }
-            wake_ui();
-        });
-    }
+    register_language_listener(
+        &shared_settings,
+        &views,
+        quota_ui.clone(),
+        tray.clone(),
+        &main_window,
+        &main_ctrl,
+        settings.general.language.clone(),
+    );
 
     let (activate_tx, activate_rx) = unbounded::<()>();
     *activation = Some(ActivationThread::start(instance, move || {
@@ -1455,6 +1516,7 @@ fn run_ui<C>(
     let progress = usage.progress.clone();
     let pricing_view = Rc::clone(views.pricing());
     let profiles_view = Rc::clone(views.profiles());
+    let views_pump = Rc::clone(&views);
     let quota_ui_pump = quota_ui.clone();
     let mut paused = false;
     let mut startup_done = false;
@@ -1468,6 +1530,9 @@ fn run_ui<C>(
             }
         }
         for () in plugin_confirmations.try_iter() {
+            // 关闭插件的写入已提交：此后才删除其用户级环境变量，随后的重新加载读到的是关闭后的状态。
+            views_pump.plugin_settings().borrow_mut().write_confirmed();
+            refresh_icons_pump();
             if let Err(error) = control.reload_plugins() {
                 eprintln!("请求重新加载插件失败：{error}");
             }
@@ -1512,9 +1577,7 @@ fn run_ui<C>(
             c.drain_async_results(&main_win);
             for signal in ruler_signals_rx.try_iter() {
                 if c.visible {
-                    c.handle_signal(signal, &main_win, |conn, range, plugin| {
-                        store::query_daily_series(conn, range, plugin)
-                    });
+                    c.handle_signal(signal, &main_win);
                 }
             }
         }
@@ -1523,20 +1586,54 @@ fn run_ui<C>(
         }
         for action in actions.try_iter() {
             match action {
-                TrayAction::TogglePanel(anchor) => {
+                TrayAction::HoverEnter(_) | TrayAction::OpenPanel => {
+                    let (anchor, wanted) = match action {
+                        TrayAction::HoverEnter(icon) => {
+                            (Some(icon), popup.borrow_mut().hover.enter(icon))
+                        }
+                        _ => (None, true),
+                    };
+                    let hidden = !popup.borrow().visible;
+                    if wanted
+                        && hidden
+                        && let (Some(panel), Some(main_win)) =
+                            (panel_weak.upgrade(), main_weak.upgrade())
+                    {
+                        // 显示前读取并写入界面，面板出现时即为最新读数。
+                        let mut p = panel_ctrl_pump.borrow_mut();
+                        p.state.set_scan(startup_done, &progress);
+                        p.reload();
+                        sync_panel(&panel, &mut panel_shown, &p);
+                        // 额度区按当前时间排版，面板据此定高，须先于 show_panel 完成。
+                        quota_ui_pump.panel_shown(anchor);
+                        show_panel(&panel, &main_win, &popup, anchor, &quota_control);
+                    }
+                }
+                TrayAction::HoverLeave => popup.borrow_mut().hover.leave(),
+                TrayAction::DismissPanel => {
+                    popup.borrow_mut().hover.click();
+                    // 右键菜单是模态循环，渐隐定时器在其中不推进，直接撤下。
+                    if let Some(panel) = panel_weak.upgrade() {
+                        hide_panel(&panel, &popup, Duration::ZERO);
+                    }
+                }
+                TrayAction::ToggleMainWindow => {
+                    popup.borrow_mut().hover.click();
                     if let (Some(panel), Some(main_win)) =
                         (panel_weak.upgrade(), main_weak.upgrade())
                     {
-                        // 显示前读取并写入界面，面板出现时即为最新读数。
-                        if !state.lock().map(|st| st.visible).unwrap_or(false) {
-                            let mut p = panel_ctrl_pump.borrow_mut();
-                            p.state.set_scan(startup_done, &progress);
-                            p.reload();
-                            sync_panel(&panel, &mut panel_shown, &p);
-                            // 额度区按当前时间排版，面板据此定高，须先于 toggle_panel 完成。
-                            quota_ui_pump.panel_shown(anchor);
+                        hide_panel(&panel, &popup, panel_fade_duration());
+                        // 主窗口可见且未最小化时隐藏，否则显示到前台。
+                        let minimized = main_win
+                            .window()
+                            .with_winit_window(|w| w.is_minimized())
+                            .flatten();
+                        if ctrl_pump.borrow().visible && minimized != Some(true) {
+                            ctrl_pump.borrow_mut().hide(&main_win);
+                            views_pump.window_hidden();
+                        } else {
+                            open_main_tx();
                         }
-                        toggle_panel(&panel, &main_win, &state, anchor, &quota_control);
                     }
                 }
                 TrayAction::OpenMainWindow => open_main_tx(),
@@ -1560,7 +1657,6 @@ fn run_ui<C>(
                             if let Some(tray) = &tray {
                                 tray.set_ingest_paused(paused);
                             }
-                            panel_ctrl_pump.borrow_mut().state.set_paused(paused);
                         }
                         Err(error) => eprintln!("请求切换采集状态失败：{error}"),
                     }
@@ -1577,7 +1673,20 @@ fn run_ui<C>(
         }
         // 面板：扫描进度、后台查询结果与变更信号
         if let Some(panel_win) = panel_weak.upgrade() {
-            let visible = state.lock().map(|st| st.visible).unwrap_or(false);
+            // 指针离开面板与托盘图标一段时间后收起。
+            #[cfg(target_os = "windows")]
+            {
+                let rect = popup.borrow().visible.then(|| panel_rect(&panel_win));
+                let cursor = app::platform::windows::cursor_position();
+                let expired = popup.borrow_mut().hover.tick(rect, cursor, Instant::now());
+                if expired {
+                    hide_panel(&panel_win, &popup, panel_fade_duration());
+                }
+            }
+            let (visible, awaiting_leave) = {
+                let popup = popup.borrow();
+                (popup.visible, popup.hover.awaiting_leave())
+            };
             let mut p = panel_ctrl_pump.borrow_mut();
             p.state.set_scan(startup_done, &progress);
             p.poll();
@@ -1585,17 +1694,30 @@ fn run_ui<C>(
                 p.on_signals(panel_signals_rx.try_iter(), jiff::Zoned::now().date());
                 sync_panel(&panel_win, &mut panel_shown, &p);
                 quota_ui_pump.sync();
-                if !panel_timer.running() {
-                    panel_timer.start(slint::TimerMode::Repeated, PANEL_TICK, run_ui_pump);
-                }
             } else {
                 // 面板显示前会重新读取，隐藏期间的变更信号丢弃。
                 for _ in panel_signals_rx.try_iter() {}
+            }
+            if !(visible || awaiting_leave) {
                 panel_timer.stop();
+            } else if !panel_timer.running() {
+                panel_timer.start(slint::TimerMode::Repeated, PANEL_TICK, run_ui_pump);
             }
         }
     };
     UI_PUMP.set(Some(Box::new(pump)));
+    // 面板的原生窗口随事件循环启动以隐藏状态建好，首次弹出即可从全透明渐显。
+    #[cfg(target_os = "windows")]
+    {
+        let panel_weak = panel.as_weak();
+        slint::invoke_from_event_loop(move || {
+            if let Some(panel) = panel_weak.upgrade()
+                && let Err(error) = panel.show().and_then(|()| panel.hide())
+            {
+                eprintln!("创建面板窗口失败：{error}");
+            }
+        })?;
+    }
     let result = slint::run_event_loop_until_quit();
     // 释放处理闭包持有的托盘与设置保存句柄，设置线程才能退出。
     drop(UI_PUMP.take());
@@ -1686,10 +1808,6 @@ fn assemble(
         let (signals, profile_confirmations) = split_profile_signals(signals)?;
         let (signals, plugin_confirmations) = split_plugin_signals(signals, plugin_requests)?;
         let (signals, writer_closed) = watch_writer_signals(signals, wake_ui)?;
-        let quota_feed = QuotaFeed::new();
-        let quota_view_feed = QuotaViewFeed::new();
-        let mut panel_started = quota_feed.on_started();
-        let mut view_started = quota_view_feed.on_started();
         let (pricing_events_tx, pricing_events) = unbounded();
         let progress_tx = pricing_events_tx.clone();
         let finished_tx = pricing_events_tx.clone();
@@ -1714,9 +1832,12 @@ fn assemble(
         if pricing.update_error.is_some() {
             logger.write_line("价格更新文件无效，忽略该文件")?;
         }
-        slint::BackendSelector::new()
-            .backend_name("winit".into())
-            .select()?;
+        let backend = slint::BackendSelector::new().backend_name("winit".into());
+        #[cfg(target_os = "windows")]
+        let backend = backend.with_winit_window_attributes_hook(|attributes| {
+            attributes.with_active(!CREATING_PANEL.get())
+        });
+        backend.select()?;
         let bridge_ref = bridge.insert(Bridge::new(
             store::open_read_only(&db_path)?,
             data_dir.join("settings.toml"),
@@ -1743,13 +1864,14 @@ fn assemble(
             env: env.clone(),
             settings: settings.clone(),
             io: QuotaIo::system(),
-            on_started: Box::new(move |account_id| {
-                panel_started(account_id);
-                view_started(account_id);
-            }),
+            on_started: Box::new(|_| {}),
         })?);
         usage_config.passive = Some(quota.control.clone());
+        app::platform::user_env::start_system(Arc::clone(logger))?;
         let usage = usage.insert(spawn_usage(usage_config)?);
+        usage
+            .control
+            .set_refresh_interval(Duration::from_secs(settings.general.usage_refresh_secs))?;
         run_ui(
             UiContext {
                 data_dir,
@@ -1766,8 +1888,6 @@ fn assemble(
                 env: env.clone(),
                 writer: ui_sender.clone(),
                 writer_closed,
-                quota_feed,
-                quota_view_feed,
                 logger: Arc::clone(logger),
             },
             instance,
@@ -1826,26 +1946,6 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn panel_state_initial_is_hidden_and_ready() {
-        let state = PanelState::new();
-        assert!(!state.visible);
-        assert!(state.last_toggle.elapsed() >= TOGGLE_DEBOUNCE);
-        assert!(state.last_focus_hide.is_none());
-    }
-
-    #[test]
-    fn focus_hide_suppress_window_prevents_immediate_reopen() {
-        let mut state = PanelState::new();
-        state.visible = false;
-        state.last_focus_hide = Some(Instant::now());
-        assert!(
-            state
-                .last_focus_hide
-                .is_some_and(|t| t.elapsed() < FOCUS_HIDE_SUPPRESS)
-        );
-    }
 
     #[test]
     fn usage_events_are_forwarded_until_the_thread_exits() {
@@ -1967,5 +2067,130 @@ mod tests {
         assert!(geo.maximized);
         assert_eq!(geo.width, 1080);
         assert_eq!(geo.height, 720);
+    }
+
+    #[test]
+    fn language_listener_does_not_block_shutdown_after_ui_drops() {
+        use slint::platform::{
+            Platform, PlatformError, WindowAdapter,
+            software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+        };
+
+        struct Offscreen(Rc<MinimalSoftwareWindow>);
+
+        impl Platform for Offscreen {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        resources::init(
+            &root.join("../../plugins"),
+            &root.join("../pricing/data/prices.json"),
+        )
+        .unwrap();
+
+        let dir =
+            std::env::temp_dir().join(format!("pikatok-main-shutdown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("pikatok.db");
+        drop(store::open(&db_path).unwrap());
+
+        let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Offscreen(adapter))).unwrap();
+
+        let (writer_tx, _writer_rx) = unbounded();
+        let WriteForwarder {
+            sender,
+            ui_sender,
+            plugin_requests: _plugin_requests,
+            thread: forwarder,
+        } = forward_writes(writer_tx).unwrap();
+        let (signals_tx, signals) = unbounded();
+        let bridge = Bridge::new((), dir.join("settings.toml"), None, signals).unwrap();
+        let usage = spawn_usage(UsageConfig {
+            db_path: db_path.clone(),
+            builtin: Vec::new(),
+            user_plugin_dir: dir.join("plugins"),
+            env: plugin::Environment::current().unwrap(),
+            sender: sender.clone(),
+            passive: None,
+        })
+        .unwrap();
+
+        // 模拟事件循环退出后仍有挂起任务持有窗口强引用（如 `apply_*_frame` 尚未轮询完）：
+        // 窗口回调只持弱引用，不应阻止视图与设置线程释放。
+        let (_retained_panel, _retained_main) = {
+            let panel = PanelWindow::new().unwrap();
+            let main_window = MainWindow::new().unwrap();
+            let popup = Rc::new(RefCell::new(PanelPopup::default()));
+            let settings = Settings::default();
+            let shared_settings = SharedSettings::new(settings.clone(), bridge.settings_saver());
+            let main_ctrl = Rc::new(RefCell::new(MainWindowController::new(
+                db_path.clone(),
+                range_series_reader(&db_path).unwrap(),
+                Rc::clone(&shared_settings),
+            )));
+            let views = Rc::new(MainViews::attach(
+                &main_window,
+                &bridge,
+                ViewEnv {
+                    data_dir: dir.clone(),
+                    db_path: db_path.clone(),
+                    writer: ui_sender.clone(),
+                    usage: usage.control.clone(),
+                },
+                Rc::clone(&shared_settings),
+                &mut main_ctrl.borrow_mut().ruler,
+            ));
+            register_window_callbacks(
+                &panel,
+                &main_window,
+                &popup,
+                &main_ctrl,
+                &views,
+                &shared_settings,
+                || {},
+            );
+            let quota_ui = panel_quota::attach(
+                &panel,
+                None,
+                &bridge,
+                QuotaUiConfig {
+                    data_dir: dir.clone(),
+                    db_path: db_path.clone(),
+                    money: settings.money.clone(),
+                },
+            )
+            .unwrap();
+            register_language_listener(
+                &shared_settings,
+                &views,
+                quota_ui,
+                None,
+                &main_window,
+                &main_ctrl,
+                settings.general.language,
+            );
+            (panel.clone_strong(), main_window.clone_strong())
+        };
+
+        usage.stop().unwrap();
+        drop(sender);
+        drop(ui_sender);
+        drop(signals_tx);
+
+        let (done_tx, done_rx) = unbounded();
+        thread::spawn(move || {
+            forwarder.join().unwrap();
+            bridge.join().unwrap();
+            let _ = done_tx.send(());
+        });
+
+        let finished = done_rx.recv_timeout(Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(&dir);
+        finished.expect("界面释放后写转发线程与桥接线程应在超时前退出");
     }
 }

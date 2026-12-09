@@ -15,17 +15,21 @@ use std::{
 };
 
 use app::bridge::Bridge;
-use app::bridge::main_window::range_chart::apply_chart_metric;
+use app::bridge::main_window::range_chart::{apply_chart_metric, sync_chart};
 use app::bridge::main_window::ui::{
-    AccountsData, AccountsStep, MainView, MainWindow, OverviewData, OverviewDimension, SidebarData,
-    Theme, ThemeMode,
+    AccountsData, AccountsStep, ClientBarData, LedgerData, LedgerStatusFilter, MainView,
+    MainWindow, OverviewData, QuotaBlockTone, Theme, ThemeMode,
 };
 use app::bridge::main_window::views::{MainViews, Page, SharedSettings, ViewEnv};
-use app::bridge::main_window::{QuickRange, RangeRulerState};
+use app::bridge::main_window::{RangeRulerState, range_model::RangeSelection, range_series_reader};
 use app::settings::Settings;
 use app::usage::{UsageConfig, spawn_usage};
 use crossbeam_channel::{Sender, unbounded};
-use jiff::{SignedDuration, Timestamp, civil::date, tz::TimeZone};
+use jiff::{
+    SignedDuration, Timestamp,
+    civil::{Date, date},
+    tz::TimeZone,
+};
 use model::{
     Account, Currency, DuplicatePolicy, FileState, Granularity, Money, Priced, Pricer,
     PricingStatus, QuotaErrorKind, QuotaReport, QuotaWindow, ServiceTier, TokenCounts, Unit,
@@ -472,14 +476,86 @@ fn samples() -> Vec<Sample> {
     ]
 }
 
+// 单独编译 OverviewView，验证柱状图容器高度随表格滚动等量收起与恢复（ui.md §4.2）。
+mod overview_collapse_probe {
+    slint::slint! {
+        #[edition = "1.19"]
+        import { OverviewData, OverviewView } from "../ui/views/overview.slint";
+        import { LedgerData } from "../ui/views/ledger.slint";
+        export { OverviewData, LedgerData }
+        export component OverviewCollapseProbe inherits Window {
+            out property <length> collapsed: view.chart-collapsed;
+            out property <length> chart-height: view.chart-container-height;
+
+            view := OverviewView {
+                width: 100%;
+                height: 100%;
+            }
+        }
+    }
+}
+
+fn verify_overview_chart_collapse(adapter: &Rc<MinimalSoftwareWindow>) {
+    let size = PhysicalSize::new(986, 616);
+    adapter.set_size(size);
+    let probe = overview_collapse_probe::OverviewCollapseProbe::new().unwrap();
+    probe.show().unwrap();
+    let overview = probe.global::<overview_collapse_probe::OverviewData>();
+    overview.set_loaded(true);
+    let ledger = probe.global::<overview_collapse_probe::LedgerData>();
+    let settle = || {
+        let mut buf = vec![PremultipliedRgbaColor::default(); (size.width * size.height) as usize];
+        for _ in 0..2 {
+            slint::platform::update_timers_and_animations();
+            adapter.request_redraw();
+            adapter.draw_if_needed(|renderer| {
+                renderer.render(&mut buf, size.width as usize);
+            });
+        }
+    };
+    let wheel = |delta_y: f32| {
+        probe.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(400.0, 360.0),
+            delta_x: 0.0,
+            delta_y,
+        });
+        settle();
+        (probe.get_collapsed(), probe.get_chart_height())
+    };
+
+    // 内容放得下时不收起，柱状图容器保持 104px
+    ledger.set_requests(slint::ModelRc::new(slint::VecModel::from(vec![
+        Default::default();
+        3
+    ])));
+    settle();
+    assert_eq!(
+        (probe.get_collapsed(), probe.get_chart_height()),
+        (0.0, 104.0)
+    );
+    assert_eq!(wheel(-60.0), (0.0, 104.0));
+
+    // 表格内容超出高度：向后翻时柱状图容器按 104 - collapsed 等量收起，翻回顶部恢复
+    ledger.set_requests(slint::ModelRc::new(slint::VecModel::from(vec![
+        Default::default();
+        40
+    ])));
+    settle();
+    assert_eq!(wheel(-40.0), (40.0, 64.0));
+    assert_eq!(wheel(-80.0), (104.0, 0.0));
+    assert_eq!(wheel(80.0), (40.0, 64.0));
+    assert_eq!(wheel(60.0), (0.0, 104.0));
+    probe.hide().unwrap();
+}
+
 #[test]
-fn overview_follows_range_and_data_and_links_to_the_ledger() {
+fn overview_follows_range_and_data_and_embeds_ledger() {
     common::init_resources();
     let dir = std::env::temp_dir().join(format!("pikatok-overview-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("pikatok.db");
     drop(store::open(&db_path).unwrap());
-    // 插件目录位置放一个文件，使首次读取失败。
+    // 插件目录位置放一个文件，使首次额度读取失败。
     let blocked_plugins = dir.join("plugins");
     fs::write(&blocked_plugins, "").unwrap();
 
@@ -490,6 +566,7 @@ fn overview_follows_range_and_data_and_links_to_the_ledger() {
         events: Arc::clone(&events),
     }))
     .unwrap();
+    verify_overview_chart_collapse(&adapter);
     let screen = Screen {
         adapter,
         directory: std::env::var_os("PIKATOK_SCREENSHOT_DIR").map(PathBuf::from),
@@ -499,7 +576,7 @@ fn overview_follows_range_and_data_and_links_to_the_ledger() {
     }
 
     let window = MainWindow::new().unwrap();
-    window.window().set_size(LogicalSize::new(1160.0, 640.0));
+    window.window().set_size(LogicalSize::new(986.0, 616.0));
     let (signals_tx, signals) = unbounded();
     let bridge = Bridge::new((), dir.join("settings.toml"), None, signals).unwrap();
     let (writer, writes) = unbounded();
@@ -513,7 +590,13 @@ fn overview_follows_range_and_data_and_links_to_the_ledger() {
     })
     .unwrap();
     let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
-    let mut ruler = RangeRulerState::new(date(2026, 12, 7), &settings.get().money);
+    // 范围用固定的自定义起止，结果不随运行日期变化
+    let days = |first: Date, end: Date| RangeSelection::Custom {
+        start: first.at(0, 0, 0, 0),
+        end: Some(end.at(0, 0, 0, 0)),
+    };
+    let week = days(date(2026, 12, 1), date(2026, 12, 8));
+    let mut ruler = RangeRulerState::new(week, &settings.get().money);
     let views = MainViews::attach(
         &window,
         &bridge,
@@ -527,9 +610,10 @@ fn overview_follows_range_and_data_and_links_to_the_ledger() {
         &mut ruler,
     );
     let data = window.global::<OverviewData>();
+    let ledger = window.global::<LedgerData>();
     // 指标切换回调按主程序的接法写回窗口。
     let chart = Rc::new(RefCell::new(RangeRulerState::new(
-        date(2026, 12, 7),
+        week,
         &settings.get().money,
     )));
     let selected = Rc::new(RefCell::new(Vec::new()));
@@ -544,35 +628,39 @@ fn overview_follows_range_and_data_and_links_to_the_ledger() {
     });
 
     window.show().unwrap();
-    screen.shoot(&window, "loading", 1160, 640, 1.0);
+    screen.shoot(&window, "loading", 986, 616, 1.0);
     views.window_shown();
-    pump_until(&events, || data.get_failed() && data.get_quota_failed());
-    assert!(!data.get_loaded());
+    pump_until(&events, || data.get_loaded() && data.get_quota_failed());
     assert!(!data.get_quota_loaded());
-    screen.shoot(&window, "error", 1160, 640, 1.0);
+    screen.shoot(&window, "error", 986, 616, 1.0);
 
-    // 数据变更信号触发重读。
+    // 数据变更信号触发重读，同步柱状图日序列。
     fs::remove_file(&blocked_plugins).unwrap();
     write(&db_path, &samples());
+    let read_series = range_series_reader(&db_path).unwrap();
+    {
+        let mut c = chart.borrow_mut();
+        c.apply_series(read_series(week, None).unwrap());
+        sync_chart(&window, &c);
+    }
     signals_tx
         .send(ChangeSignal::Usage {
             plugin_id: "example-agent".into(),
             days: BTreeSet::from([date(2026, 12, 7)]),
         })
         .unwrap();
-    pump_until(&events, || data.get_loaded());
+    pump_until(&events, || {
+        data.get_requests() == "8" && !ledger.get_loading() && ledger.get_requests().row_count() > 0
+    });
     assert!(!data.get_failed());
-    assert_eq!(data.get_requests(), "8");
     // 读数行的折算金额不带 `≈`。
     assert!(data.get_cost().starts_with('$'));
     assert!(!data.get_cost().contains('≈'));
     // 输出 82400 / 总量 1874400；上一范围 50000 / 750000。
     assert_eq!(data.get_output_share(), "4%");
     assert_eq!(data.get_output_share_delta(), "-2");
-    assert_eq!(data.get_unpriced_count(), "1");
-    assert_eq!(data.get_model_shares().row_count(), 6);
-    assert_eq!(data.get_client_shares().row_count(), 2);
     assert!(!data.get_cost_delta().is_empty());
+    assert_eq!(ledger.get_unpriced_count(), "1");
 
     // 订阅额度块：没有账户。
     signals_tx
@@ -582,7 +670,7 @@ fn overview_follows_range_and_data_and_links_to_the_ledger() {
     assert!(!data.get_quota_failed());
     assert!(!data.get_has_accounts());
     assert_eq!(data.get_quota_rows().row_count(), 0);
-    screen.shoot(&window, "quota-no-account", 1160, 640, 1.0);
+    screen.shoot(&window, "quota-no-account", 986, 616, 1.0);
 
     // 只有专用窗口的账户不占行。
     write_accounts(&db_path, |writer| {
@@ -594,7 +682,7 @@ fn overview_follows_range_and_data_and_links_to_the_ledger() {
         .unwrap();
     pump_until(&events, || data.get_has_accounts());
     assert_eq!(data.get_quota_rows().row_count(), 0);
-    screen.shoot(&window, "quota-no-window", 1160, 640, 1.0);
+    screen.shoot(&window, "quota-no-window", 986, 616, 1.0);
 
     // 正常账户与出错且过期的账户。
     write_accounts(&db_path, |writer| {
@@ -630,42 +718,63 @@ fn overview_follows_range_and_data_and_links_to_the_ledger() {
     assert_eq!(normal.hover_text, "示例订阅 · Example Pro");
     assert_eq!(normal.error, "");
     let five_hour = normal.five_hour;
-    assert!(five_hour.present && !five_hour.expired);
-    assert_eq!(five_hour.title, "5h 62%");
+    assert!(five_hour.present);
+    assert_eq!(five_hour.label, "5小时");
+    assert_eq!(five_hour.percent, "62%");
     assert_eq!(five_hour.countdown, "2h 30min 后刷新");
-    assert_eq!((five_hour.ratio, five_hour.level), (0.62, 1));
+    // 剩余 62% 高于时间剩余比例，颜色为 charge。
+    assert_eq!(five_hour.tone, QuotaBlockTone::Charge);
+    // 10 格自左点亮：前六格满、第七格两成。
+    let fills: Vec<f32> = five_hour.fills.iter().collect();
+    assert_eq!(
+        fills,
+        vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.2, 0.0, 0.0, 0.0]
+    );
+    // 节奏刻度在 5 小时窗口剩余时间过半处。
+    assert!((0.4..0.5).contains(&five_hour.tick));
     let weekly = normal.weekly;
-    assert_eq!(weekly.title, "周 20%");
-    assert_eq!((weekly.ratio, weekly.level), (0.2, 3));
+    assert_eq!(weekly.label, "周");
+    assert_eq!(weekly.percent, "20%");
+    // 剩余 20% 低于时间剩余比例（约 43%），颜色为 ahead。
+    assert_eq!(weekly.tone, QuotaBlockTone::Ahead);
+    assert!((0.4..0.45).contains(&weekly.tick));
     let failed = quota_row("示例出错账户");
     assert_eq!(failed.error, "网络错误");
     assert_eq!(failed.hover_text, "示例出错账户 · Example Pro · 网络错误");
-    assert!(failed.five_hour.expired);
+    // 回满时间已过的窗口用电量格用 text-dim，且不写倒计时。
+    assert_eq!(failed.five_hour.tone, QuotaBlockTone::Dim);
     assert_eq!(failed.five_hour.countdown, "");
     assert!(!failed.weekly.present);
 
-    screen.shoot(&window, "normal", 1160, 640, 1.0);
-    // 指针沿额度块的字母标列下移，悬停详情浮层出现并排版。
-    screen.shoot(&window, "pre-hover", 1160, 640, 1.0);
-    let size = PhysicalSize::new(1160, 640);
+    screen.shoot(&window, "normal-986x616", 986, 616, 1.0);
+    screen.shoot(&window, "normal-960x600", 960, 600, 1.0);
+    screen.shoot(&window, "normal-150", 986, 616, 1.5);
+
+    // 指针沿右 1/3 额度块的字母标列下移，悬停详情浮层出现并排版。
+    let size = PhysicalSize::new(986, 616);
+    window
+        .window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    screen.adapter.set_size(size);
+    window.global::<Theme>().set_mode(ThemeMode::Light);
+    let _ = screen.render(size);
     let idle = screen.render(size);
-    let hovered = (200..630).step_by(8).any(|y| {
+    let hovered = (165..315).step_by(8).any(|y| {
         window.window().dispatch_event(WindowEvent::PointerMoved {
-            position: LogicalPosition::new(698.0, y as f32),
+            position: LogicalPosition::new(669.0, y as f32),
         });
         pump(&events);
         screen.render(size) != idle
     });
     assert!(hovered);
-    screen.shoot(&window, "quota-hover", 1160, 640, 1.0);
     window.window().dispatch_event(WindowEvent::PointerExited);
-    screen.shoot(&window, "normal-150", 1160, 640, 1.5);
-    screen.shoot(&window, "normal-min", 960, 520, 1.0);
-    data.set_dimension(OverviewDimension::Client);
-    screen.shoot(&window, "client", 1160, 640, 1.0);
-    data.set_dimension(OverviewDimension::Model);
 
-    // 键盘：先是五个读数，逐个切换柱状图指标。
+    // 键盘：先经过客户端按钮与六个时间范围按钮，其后是五个读数，逐个切换柱状图指标。
+    let client_bar = window.global::<ClientBarData>();
+    let header_stops = client_bar.get_items().row_count() + 6;
+    for _ in 0..header_stops {
+        press(&window, Key::Tab);
+    }
     for metric in 0..5 {
         press(&window, Key::Tab);
         press(&window, Key::Return);
@@ -673,80 +782,95 @@ fn overview_follows_range_and_data_and_links_to_the_ledger() {
         assert_eq!(window.get_chart_metric(), metric);
     }
     // 指针点击第三个读数（请求数）。
-    click(&window, 680.0, 170.0);
+    click(&window, 310.0, 180.0);
     assert_eq!(selected.borrow().last(), Some(&2));
     assert_eq!(window.get_chart_metric(), 2);
-    screen.shoot(&window, "metric", 1160, 640, 1.0);
 
-    // 读数之后是“模型”“客户端”与同一行右侧的未计价“查看”。
-    window.invoke_switch_view(MainView::Ledger);
-    window.invoke_switch_view(MainView::Overview);
-    for _ in 0..8 {
-        press(&window, Key::Tab);
-    }
-    screen.shoot(&window, "focus", 1160, 640, 1.0);
-    press(&window, Key::Return);
-    pump_until(&events, || window.get_active_view() == MainView::Ledger);
-
-    window.invoke_switch_view(MainView::Overview);
-    data.invoke_high_tier_activated();
-    pump_until(&events, || window.get_active_view() == MainView::Ledger);
-    // 客户端段：在侧边栏选中该软件，不跳账本（ui.md §4.2）
-    window.invoke_switch_view(MainView::Overview);
-    let sidebar = window.global::<SidebarData>();
-    data.invoke_share_activated(OverviewDimension::Client, 0);
-    pump_until(&events, || views.plugin().is_some());
-    assert_eq!(
-        sidebar.get_selected_plugin_id(),
-        views.plugin().unwrap_or_default()
-    );
+    // 概览内展开表格明细并打开抽屉，按 Esc 关闭抽屉而不离开概览（ui.md §4.8）。
+    let first_group = ledger.get_requests().row_data(0).unwrap().group_key;
+    ledger.invoke_group_toggled(first_group);
+    pump_until(&events, || {
+        !ledger.get_loading_more()
+            && ledger
+                .get_requests()
+                .row_data(1)
+                .is_some_and(|row| row.row_kind == 1)
+    });
+    let detail_id = ledger.get_requests().row_data(1).unwrap().row_id;
+    ledger.invoke_request_selected(detail_id);
+    assert!(ledger.get_drawer_open());
+    window.invoke_focus_shortcuts();
+    press(&window, Key::Escape);
+    assert!(!ledger.get_drawer_open());
     assert_eq!(window.get_active_view(), MainView::Overview);
-    views.select_plugin(None);
-    pump_until(&events, || views.plugin().is_none());
-    assert_eq!(sidebar.get_selected_plugin_id(), "");
-    pump(&events);
 
-    // 单日范围：范围只由按钮决定，跨日推进到指定日期后选“今天”。
-    ruler.set_today(date(2026, 11, 1));
-    ruler.select_preset(QuickRange::Today);
+    // 未计价“查看”在概览内生效（不跳离概览）。
+    ledger.invoke_status_filter_changed(LedgerStatusFilter::Unpriced);
+    pump_until(&events, || {
+        !ledger.get_loading() && ledger.get_status_filter() == LedgerStatusFilter::Unpriced
+    });
+    assert_eq!(window.get_active_view(), MainView::Overview);
+    ledger.invoke_status_filter_changed(LedgerStatusFilter::All);
+    pump_until(&events, || !ledger.get_loading());
+
+    // 单日范围。
+    let single_day = days(date(2026, 11, 1), date(2026, 11, 2));
+    ruler.select(single_day);
+    {
+        let mut c = chart.borrow_mut();
+        c.select(single_day);
+        c.apply_series(read_series(single_day, None).unwrap());
+        sync_chart(&window, &c);
+    }
     pump_until(&events, || data.get_requests() == "1");
-    assert_eq!(data.get_unpriced_count(), "");
-    screen.shoot(&window, "large", 1160, 640, 1.0);
-    screen.shoot(&window, "large-min", 960, 520, 1.0);
+    assert_eq!(ledger.get_unpriced_count(), "");
 
     // 全部未计价的范围：金额未知。
-    ruler.set_today(date(2026, 10, 20));
-    ruler.select_preset(QuickRange::Today);
-    pump_until(&events, || data.get_unpriced_count() == "1");
-    assert_eq!(data.get_cost(), "—");
-    screen.shoot(&window, "unpriced", 1160, 640, 1.0);
+    let unpriced_day = days(date(2026, 10, 20), date(2026, 10, 21));
+    ruler.select(unpriced_day);
+    pump_until(&events, || {
+        data.get_cost() == "—" && data.get_requests() == "1"
+    });
 
-    ruler.set_today(date(2026, 12, 8));
-    ruler.select_preset(QuickRange::Today);
-    pump_until(&events, || !data.get_has_requests());
+    // 空范围：读数均为 —，订阅额度块不受影响。
+    let empty_day = days(date(2026, 12, 8), date(2026, 12, 9));
+    ruler.select(empty_day);
+    pump_until(&events, || data.get_requests() == "—");
     assert_eq!(data.get_cost(), "—");
     assert_eq!(data.get_output_share(), "—");
     assert_eq!(data.get_output_share_delta(), "");
-    // 订阅额度块不随时间范围与软件选择变化。
     assert_eq!(data.get_quota_rows().row_count(), 2);
-    screen.shoot(&window, "empty", 1160, 640, 1.0);
 
-    // 订阅行数超过可用高度时在块内滚动。
+    // 恢复近 7 天，订阅行数超过可用高度时在块内滚动，且滚动条不压住文字。
+    ruler.select(week);
+    {
+        let mut c = chart.borrow_mut();
+        c.select(week);
+        c.set_chart_metric(app::bridge::main_window::range_chart::ChartMetric::Cost);
+        c.apply_series(read_series(week, None).unwrap());
+        sync_chart(&window, &c);
+    }
     write_accounts(&db_path, |writer| {
         for id in 4..10 {
-            save_account(writer, "示例备用订阅", id);
+            save_account(writer, "示例超长账户名称用于验证滚动与截断显示", id);
             report(
                 writer,
                 i64::from(id),
-                vec![quota_window("5h", 300, 50, 3_600)],
+                vec![
+                    quota_window("5h", 300, 45, 2 * 3_600 + 30 * 60),
+                    quota_window("7d", 10_080, 30, 5 * 86_400 + 2 * 3_600 + 30 * 60),
+                ],
             );
         }
     });
     signals_tx
         .send(ChangeSignal::AccountChanged { id: 4 })
         .unwrap();
-    pump_until(&events, || data.get_quota_rows().row_count() == 8);
-    screen.shoot(&window, "quota-many-min", 960, 520, 1.0);
+    pump_until(&events, || {
+        data.get_quota_rows().row_count() == 8 && data.get_requests() == "8"
+    });
+    screen.shoot(&window, "quota-many-986x616", 986, 616, 1.0);
+    screen.shoot(&window, "quota-many-960x600", 960, 600, 1.0);
 
     // “添加账户”直接打开添加账户表单，同电量面板。
     let accounts = window.global::<AccountsData>();
@@ -755,6 +879,7 @@ fn overview_follows_range_and_data_and_links_to_the_ledger() {
     assert!(window.get_settings_open());
     assert_eq!(views.page(), Some(Page::Settings));
 
+    drop(read_series);
     drop(views);
     drop(settings);
     usage.stop().unwrap();

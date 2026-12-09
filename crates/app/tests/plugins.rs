@@ -23,9 +23,10 @@ use app::{
         },
         views::ViewModule,
     },
+    platform::user_env::{self, UserEnvStore},
     usage::read_plugin_rows,
 };
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Receiver, Sender};
 use model::{ExtraRoot, PluginPatch, WriteRequest};
 use plugin::{Environment, OperatingSystem};
 use serde_json::{Value, json};
@@ -84,6 +85,10 @@ kind = "agent"
 
 [[root]]
 path = "{home}/.absent-agent"
+
+[[user_env]]
+name = "EXAMPLE_FLAG"
+value = "1"
 
 [[stream]]
 id = "sessions"
@@ -219,6 +224,37 @@ fn fake_pick() -> io::Result<Option<PathBuf>> {
 
 fn fake_open(_: &Path) -> io::Result<()> {
     Err(io::Error::other("测试中不打开文件夹"))
+}
+
+type EnvWrite = (String, Option<String>);
+
+/// 用户级环境变量的替身：只记录写入与删除，不接触本机环境。
+struct FakeUserEnv(Sender<EnvWrite>);
+
+impl UserEnvStore for FakeUserEnv {
+    fn read(&mut self, _: &str) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn write(&mut self, name: &str, value: Option<&str>) -> io::Result<()> {
+        self.0
+            .send((name.into(), value.map(str::to_owned)))
+            .map_err(io::Error::other)
+    }
+}
+
+/// 此前提交的写入与删除；读写按提交顺序执行，以删除哨兵变量为界。
+fn env_writes(writes: &Receiver<EnvWrite>) -> Vec<EnvWrite> {
+    const SENTINEL: &str = "EXAMPLE_SENTINEL";
+    user_env::clear(SENTINEL);
+    let mut seen = Vec::new();
+    loop {
+        let write = writes.recv_timeout(Duration::from_secs(10)).unwrap();
+        if write.0 == SENTINEL {
+            return seen;
+        }
+        seen.push(write);
+    }
 }
 
 struct Harness {
@@ -384,8 +420,20 @@ fn writer(db_path: &Path) -> WriterHandle {
     .unwrap()
 }
 
-/// 等写线程提交该插件的状态，并按页面可见时的行为交给模块。
+/// 等写线程提交该插件的状态，并按页面可见时的行为交给模块，随后确认这次界面写入已提交
+/// （装配层对每个界面写入确认一次）。
 fn committed(
+    harness: &Harness,
+    writer: &WriterHandle,
+    module: &Rc<RefCell<PluginSettings>>,
+    id: &str,
+) {
+    signalled(harness, writer, module, id);
+    module.borrow_mut().write_confirmed();
+}
+
+/// 同 [`committed`]，但不发出界面写入的提交确认；也用于不经模块发出的写入。
+fn signalled(
     harness: &Harness,
     writer: &WriterHandle,
     module: &Rc<RefCell<PluginSettings>>,
@@ -415,6 +463,8 @@ fn write_user_plugin(data_dir: &Path, id: &str, manifest: &str) {
 #[test]
 fn plugin_section_and_consent_dialog() {
     common::init_resources();
+    let (env_sender, env_received) = crossbeam_channel::unbounded();
+    user_env::start(FakeUserEnv(env_sender), |_| {}).unwrap();
     let harness = Harness::new();
     let root = harness.root.clone();
     fs::create_dir_all(root.join("home/.example-agent")).unwrap();
@@ -628,6 +678,33 @@ fn plugin_section_and_consent_dialog() {
     assert!(stored().approved_digest.is_none() && stored().approved_access.is_none());
     harness.data().invoke_expand_toggled("example-agent".into());
 
+    // 手动关闭时删除声明的用户级环境变量，根目录不存在也删除；启用时的设置不由界面完成。
+    // 此前对未声明变量的插件的启停与保持停用没有任何写入。
+    assert!(env_writes(&env_received).is_empty());
+    harness
+        .data()
+        .invoke_enable_toggled("absent-agent".into(), false);
+    // 删除排在关闭状态的写入确认之后：发出写入与写线程提交之后、确认之前都不删除。
+    assert!(env_writes(&env_received).is_empty());
+    signalled(&harness, &writer, &plugins, "absent-agent");
+    let absent = read_plugin_rows(&db_path)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == "absent-agent")
+        .unwrap();
+    assert!(!absent.enabled);
+    assert!(env_writes(&env_received).is_empty());
+    plugins.borrow_mut().write_confirmed();
+    assert_eq!(env_writes(&env_received), [("EXAMPLE_FLAG".into(), None)]);
+    // 较早发出的读取结果可能晚到，等界面回到刚提交的状态再继续操作。
+    harness.pump_until(|| !harness.row("absent-agent").unwrap().enabled);
+    harness
+        .data()
+        .invoke_enable_toggled("absent-agent".into(), true);
+    assert!(env_writes(&env_received).is_empty());
+    committed(&harness, &writer, &plugins, "absent-agent");
+    harness.pump_until(|| harness.row("absent-agent").unwrap().enabled);
+
     // 打开插件文件夹失败
     harness.data().invoke_open_folder_requested();
     harness.pump_until(|| harness.data().get_open_failed());
@@ -747,7 +824,7 @@ fn plugin_section_and_consent_dialog() {
             },
         })
         .unwrap();
-    committed(&harness, &writer, &plugins, "sample-user");
+    signalled(&harness, &writer, &plugins, "sample-user");
     harness.pump_until(|| added(&harness.data().get_consent().access).is_empty());
     assert!(harness.data().get_consent_open());
     harness.data().invoke_consent_dismissed();
@@ -770,6 +847,12 @@ fn plugin_section_and_consent_dialog() {
     assert!(harness.data().get_save_failed());
     assert!(harness.row("example-agent").unwrap().enabled);
     harness.shot("save-failed");
+    // 关闭没有保存成功时不删除变量
+    harness
+        .data()
+        .invoke_enable_toggled("absent-agent".into(), false);
+    assert!(harness.row("absent-agent").unwrap().enabled);
+    assert!(env_writes(&env_received).is_empty());
     harness
         .data()
         .invoke_enable_toggled("sample-user".into(), true);

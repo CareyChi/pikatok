@@ -12,7 +12,7 @@ use crate::{
     profiles::{append_switch_log, delete_profile, save_profile},
     quota::{clear_alert, passive_quota, prune_snapshots, quota_result, set_alert},
     rebuild_rollup, reprice_with_state, reset_file, restore_missing_indexes,
-    write::{purge, write_usage_batch},
+    write::{file_status_changed, purge, write_usage_batch},
 };
 
 #[cfg(test)]
@@ -167,6 +167,7 @@ fn apply_request(
 ) -> Result<Option<ChangeSignal>, StoreError> {
     let signal = match request {
         WriteRequest::Usage { records, file } => {
+            let status_changed = file_status_changed(connection, &file)?;
             let stats = write_usage_batch(
                 connection,
                 &records,
@@ -175,6 +176,10 @@ fn apply_request(
                 tz,
                 original_pragmas.is_some(),
             )?;
+            // 记录与文件状态都没有变化（重发已有记录、只推进读取位置）时不发信号。
+            if stats.affected_days.is_empty() && !status_changed {
+                return Ok(None);
+            }
             Ok(ChangeSignal::Usage {
                 plugin_id: file.plugin_id,
                 days: stats.affected_days,

@@ -125,27 +125,18 @@ pub(crate) fn write_usage_batch(
             continue;
         }
 
-        if let Some(old) = old {
-            rollup.flush(&tx)?;
-            let day = old.day(tz);
-            old.remove(&tx, day)?;
-            stats.affected_days.insert(day);
-            if *policy == DuplicatePolicy::Max {
-                let record = record.to_mut();
-                record.tokens.input = record.tokens.input.max(old.tokens.input);
-                record.tokens.cache_read = record.tokens.cache_read.max(old.tokens.cache_read);
-                record.tokens.cache_write_5m =
-                    record.tokens.cache_write_5m.max(old.tokens.cache_write_5m);
-                record.tokens.cache_write_1h =
-                    record.tokens.cache_write_1h.max(old.tokens.cache_write_1h);
-                record.tokens.output = record.tokens.output.max(old.tokens.output);
-                record.tokens.reasoning = record.tokens.reasoning.max(old.tokens.reasoning);
-                stats.merged += 1;
-            } else {
-                stats.replaced += 1;
-            }
-        } else {
-            stats.inserted += 1;
+        if let Some(old) = &old
+            && *policy == DuplicatePolicy::Max
+        {
+            let record = record.to_mut();
+            record.tokens.input = record.tokens.input.max(old.tokens.input);
+            record.tokens.cache_read = record.tokens.cache_read.max(old.tokens.cache_read);
+            record.tokens.cache_write_5m =
+                record.tokens.cache_write_5m.max(old.tokens.cache_write_5m);
+            record.tokens.cache_write_1h =
+                record.tokens.cache_write_1h.max(old.tokens.cache_write_1h);
+            record.tokens.output = record.tokens.output.max(old.tokens.output);
+            record.tokens.reasoning = record.tokens.reasoning.max(old.tokens.reasoning);
         }
         let project = if let Some(path) = cwd {
             let id = match projects.get(path) {
@@ -161,13 +152,30 @@ pub(crate) fn write_usage_batch(
             None
         };
         let price = checked_price(pricer, &record)?;
-        save_record(
+        let saved = save_record(
             batch_statement(&tx, &mut save, SAVE_RECORD_SQL)?,
             &record,
             file_id,
             project,
             &price,
         )?;
+        if let Some(old) = old {
+            if *policy == DuplicatePolicy::Max {
+                stats.merged += 1;
+            } else {
+                stats.replaced += 1;
+            }
+            // 重发的记录与库内逐列相同：不改汇总，所在日期不算受影响。
+            if !saved {
+                continue;
+            }
+            rollup.flush(&tx)?;
+            let day = old.day(tz);
+            old.remove(&tx, day)?;
+            stats.affected_days.insert(day);
+        } else {
+            stats.inserted += 1;
+        }
         let item = Contribution {
             ts: record.ts,
             plugin_id: record.plugin_id.clone(),
@@ -194,6 +202,28 @@ fn file_path(path: &Path) -> Result<&str, StoreError> {
         return Err(StoreError::InvalidFilePath);
     }
     path.to_str().ok_or(StoreError::InvalidFilePath)
+}
+
+/// 文件行不存在，或插件页展示的状态（坏记录数、最近错误、不适用）与 `state` 不同。
+pub(crate) fn file_status_changed(
+    connection: &Connection,
+    state: &FileState,
+) -> Result<bool, StoreError> {
+    let path = file_path(&state.path)?;
+    let stored: Option<(u64, Option<String>, bool)> = connection
+        .query_row(
+            "SELECT bad_records, last_error, inapplicable FROM files
+             WHERE plugin_id = ?1 AND stream_id = ?2 AND path = ?3",
+            params![state.plugin_id, state.stream_id, path],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    Ok(stored
+        != Some((
+            state.bad_records,
+            state.last_error.clone(),
+            state.inapplicable,
+        )))
 }
 
 fn upsert_file(tx: &Transaction<'_>, state: &FileState) -> Result<i64, StoreError> {
@@ -296,21 +326,31 @@ const SAVE_RECORD_SQL: &str = "INSERT INTO usage_events
            cache_write_1h = excluded.cache_write_1h, output = excluded.output, reasoning = excluded.reasoning,
            reported_cost = excluded.reported_cost, reported_currency = excluded.reported_currency,
            status = excluded.status, price_model = excluded.price_model, price_from = excluded.price_from,
-           tier = excluded.tier, currency = excluded.currency, cost = excluded.cost";
+           tier = excluded.tier, currency = excluded.currency, cost = excluded.cost
+         WHERE (file_id, ts, model, provider, service_tier, session, project_id, subagent, granularity,
+                input, cache_read, cache_write_5m, cache_write_1h, output, reasoning,
+                reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost)
+           IS NOT (excluded.file_id, excluded.ts, excluded.model, excluded.provider,
+                excluded.service_tier, excluded.session, excluded.project_id, excluded.subagent,
+                excluded.granularity, excluded.input, excluded.cache_read, excluded.cache_write_5m,
+                excluded.cache_write_1h, excluded.output, excluded.reasoning, excluded.reported_cost,
+                excluded.reported_currency, excluded.status, excluded.price_model,
+                excluded.price_from, excluded.tier, excluded.currency, excluded.cost)";
 
+/// 返回是否插入或改动了行。
 fn save_record(
     statement: &mut Statement<'_>,
     record: &UsageRecord,
     file_id: i64,
     project: Option<i64>,
     price: &Priced,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
     let tokens = &record.tokens;
     let granularity = match record.granularity {
         Granularity::Request => 0,
         Granularity::Aggregate => 1,
     };
-    statement.execute(params![
+    let changed = statement.execute(params![
         record.plugin_id,
         file_id,
         record.dedup,
@@ -339,7 +379,7 @@ fn save_record(
         price.cost.map(|money| currency_name(money.currency)),
         price.cost.map(|money| money.nano),
     ])?;
-    Ok(())
+    Ok(changed > 0)
 }
 
 /// 删除指定文件当前归属的请求及其读取状态，返回受影响的本地日期。

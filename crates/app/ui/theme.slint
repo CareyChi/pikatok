@@ -6,7 +6,7 @@
 // ui.md 用连字符命名，Slint 标识符只能含下划线，对照如下：
 //   text-dim → text_dim   charge-ink → charge_ink   charge-off → charge_off
 //   cat-1…cat-6 → cat_1…cat_6
-//   level-high、level-mid、level-warn、level-low、level-tick → level_*   window-border → window_border
+//   window-border → window_border   chart-bar → chart_bar
 //
 // 分类板（cat_1…cat_6）由 U01 定值：与浅色/深色的 bg、surface 对比度均 ≥ 3:1，
 // 第 6 色为中性灰，对应“其他”桶。
@@ -36,13 +36,12 @@ export global LightTokens {
     // 也用作填充标签的底色（状态色直接做底色时与浅色文字的对比度不足）。
     out property <color> low_text: #B93A3A;
     out property <color> ok_text: #2E7A54;
-    // 订阅额度进度条的四档剩余与刻度线、窗口外缘边框
-    out property <color> level_high: #5E9E6E;
-    out property <color> level_mid: #93A94F;
-    out property <color> level_warn: #C98A4B;
-    out property <color> level_low: #BF5F5F;
-    out property <color> level_tick: #FFFFFF73;
-    out property <color> window_border: #9C9284;
+    // 窗口外缘边框
+    out property <color> window_border: #D3CEC3;
+    // 概览柱状图的柱色
+    out property <color> chart_bar: #D9A94A;
+    // 图标底板：两种主题都是白色，图标画在它上面
+    out property <color> icon_plate: #FFFFFF;
     // 分类板
     out property <color> cat_1: #3C77B3;
     out property <color> cat_2: #297573;
@@ -67,12 +66,11 @@ export global DarkTokens {
     out property <color> ok: #5CC08F;
     out property <color> low_text: #F06A6A;
     out property <color> ok_text: #5CC08F;
-    out property <color> level_high: #7BB88A;
-    out property <color> level_mid: #AFC36C;
-    out property <color> level_warn: #D9A066;
-    out property <color> level_low: #D58080;
-    out property <color> level_tick: #FFFFFF4D;
-    out property <color> window_border: #BDB8AE;
+    out property <color> window_border: #45423C;
+    // 概览柱状图的柱色
+    out property <color> chart_bar: #C9A45C;
+    // 图标底板：两种主题都是白色，图标画在它上面
+    out property <color> icon_plate: #FFFFFF;
     out property <color> cat_1: #7FAAD4;
     out property <color> cat_2: #6FB8B0;
     out property <color> cat_3: #79C093;
@@ -108,12 +106,10 @@ export global Theme {
     out property <color> ok: dark ? DarkTokens.ok : LightTokens.ok;
     out property <color> low_text: dark ? DarkTokens.low_text : LightTokens.low_text;
     out property <color> ok_text: dark ? DarkTokens.ok_text : LightTokens.ok_text;
-    out property <color> level_high: dark ? DarkTokens.level_high : LightTokens.level_high;
-    out property <color> level_mid: dark ? DarkTokens.level_mid : LightTokens.level_mid;
-    out property <color> level_warn: dark ? DarkTokens.level_warn : LightTokens.level_warn;
-    out property <color> level_low: dark ? DarkTokens.level_low : LightTokens.level_low;
-    out property <color> level_tick: dark ? DarkTokens.level_tick : LightTokens.level_tick;
     out property <color> window_border: dark ? DarkTokens.window_border : LightTokens.window_border;
+    out property <color> chart_bar: dark ? DarkTokens.chart_bar : LightTokens.chart_bar;
+    // 图标底板（ui.md §2.4）
+    out property <color> icon_plate: dark ? DarkTokens.icon_plate : LightTokens.icon_plate;
     out property <color> cat_1: dark ? DarkTokens.cat_1 : LightTokens.cat_1;
     out property <color> cat_2: dark ? DarkTokens.cat_2 : LightTokens.cat_2;
     out property <color> cat_3: dark ? DarkTokens.cat_3 : LightTokens.cat_3;
@@ -146,6 +142,7 @@ export global Theme {
     out property <length> font_size_sm: 12px;
     out property <length> font_size_md: 13px;
     out property <length> font_size_lg: 15px;
+    out property <length> font_size_title: 17px;
     out property <length> font_size_xl: 20px;
     out property <length> font_size_hero: 28px;
 
@@ -161,6 +158,8 @@ export global Theme {
     out property <length> radius_panel: 8px;
     // 小圆角：电量格
     out property <length> radius_small: 1px;
+    // 柱状图柱顶两角的圆角（底部为直角，ui.md §4.2）
+    out property <length> radius_bar_top: 3px;
     // 开关滑块圆角（滑块直径的一半）
     out property <length> radius_toggle: 7px;
 
@@ -185,19 +184,27 @@ export global Theme {
     out property <length> row_height_list: 36px;
 
     // —— 主窗口与范围尺尺寸（ui.md §4、§4.1）——
-    out property <length> main_default_width: 1160px;
-    out property <length> main_default_height: 640px;
+    out property <length> main_default_width: 986px;
+    out property <length> main_default_height: 616px;
     out property <length> main_min_width: 960px;
-    out property <length> main_min_height: 520px;
-    // 软件侧边栏宽度与选中项左侧强调条宽度（ui.md §4.1）
-    out property <length> sidebar_width: 200px;
+    out property <length> main_min_height: 600px;
+    // 选中项强调条宽度（ui.md §4.1）
     out property <length> selected_bar_width: 2px;
     out property <length> titlebar_height: 40px;
     out property <length> window_btn_width: 40px;
     out property <length> resize_border: 4px;
-    // 范围带：带内柱状图的高度与其宽度占带宽的比例（ui.md §4.1）
-    out property <length> range_band_height: 72px;
-    out property <float> range_chart_width_ratio: 0.46;
+    // 客户端按钮行：行高、图标边长与按钮最小宽度（ui.md §4.1）
+    out property <length> client_bar_height: 56px;
+    out property <length> client_icon_size: 28px;
+    out property <length> client_button_min_width: 64px;
+    // 时间范围行高与“自定义”按钮宽度（ui.md §4.1）
+    out property <length> range_row_height: 36px;
+    out property <length> custom_range_width: 64px;
+    // 概览读数行与柱状图高度（ui.md §4.2）
+    out property <length> overview_readout_height: 72px;
+    // 读数单元格采用 hero 字号的最小宽度（ui.md §4.2）
+    out property <length> overview_readout_hero_min_width: 120px;
+    out property <length> overview_chart_height: 104px;
     // 柱宽：每天所占宽度的六成，上限 32（ui.md §4.1）
     out property <float> range_bar_width_ratio: 0.6;
     out property <length> range_bar_max_width: 32px;

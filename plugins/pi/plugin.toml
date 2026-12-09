@@ -3,6 +3,7 @@
 api_version = 1
 id = "pi"
 name = "Pi"
+icon = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAACXBIWXMAAAFEAAABRAFNDLVcAAAAcklEQVR42u3Y0QkAIBQCwLeC+w9bQwRGdIL/cp9OkvVy5zQAAAAAAAAAAAAAAAAAAAAAgPoAAAAAAAAAAAAAAAAAAAAAAMB/h8h1QAAAAAAAAAAAAAAAAAAAAABA/5AAAAAAAAAAAAAAAAAAAAAAALQBNhwv9KZqxT3NAAAAAElFTkSuQmCC"
 version = "1.0.0"
 kind = "agent"
 notes = "适配本机 pi 会话 jsonl（核实 2026-12-07）：只计 assistant 消息；toolResult 的子代理汇总用量与子会话重复，不计；压缩与分支摘要记录没有模型字段，沿用同文件最近的 model_change"

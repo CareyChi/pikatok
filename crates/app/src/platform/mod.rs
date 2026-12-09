@@ -1,4 +1,8 @@
-use std::{io, path::Path};
+use std::{
+    io,
+    path::Path,
+    time::{Duration, Instant},
+};
 
 #[cfg(any(target_os = "linux", test))]
 pub mod linux;
@@ -18,6 +22,8 @@ pub const PANEL_LOGICAL_WIDTH: f32 = 360.0;
 pub const PANEL_DEFAULT_LOGICAL_HEIGHT: f32 = 240.0;
 /// 电量面板与任务栏/屏幕边缘的逻辑像素间距。
 pub const PANEL_GAP_LOGICAL: f32 = 8.0;
+/// 指针离开面板与托盘图标后到收起面板的等待时间（ui.md §3.2）。
+pub const PANEL_LEAVE_DELAY: Duration = Duration::from_millis(300);
 
 /// 物理像素矩形（屏幕坐标，副显示器可为负）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +42,11 @@ impl PhysicalRect {
     pub const fn bottom(self) -> i32 {
         self.y + self.height
     }
+
+    /// 右、下边界不含。
+    pub const fn contains(self, point: PhysicalPoint) -> bool {
+        point.x >= self.x && point.x < self.right() && point.y >= self.y && point.y < self.bottom()
+    }
 }
 
 /// 物理像素尺寸。
@@ -50,6 +61,101 @@ pub struct PhysicalSize {
 pub struct PhysicalPoint {
     pub x: i32,
     pub y: i32,
+}
+
+/// 面板与托盘图标相对两边之间的空隙；横向跨度取两者的并集（左右分开时纵向同理）。
+fn gap_between(panel: PhysicalRect, icon: PhysicalRect) -> Option<PhysicalRect> {
+    let x = panel.x.min(icon.x);
+    let y = panel.y.min(icon.y);
+    let width = panel.right().max(icon.right()) - x;
+    let height = panel.bottom().max(icon.bottom()) - y;
+    let rows = |top: i32, bottom: i32| PhysicalRect {
+        x,
+        y: top,
+        width,
+        height: bottom - top,
+    };
+    let columns = |left: i32, right: i32| PhysicalRect {
+        x: left,
+        y,
+        width: right - left,
+        height,
+    };
+    if icon.y >= panel.bottom() {
+        Some(rows(panel.bottom(), icon.y))
+    } else if panel.y >= icon.bottom() {
+        Some(rows(icon.bottom(), panel.y))
+    } else if icon.x >= panel.right() {
+        Some(columns(panel.right(), icon.x))
+    } else if panel.x >= icon.right() {
+        Some(columns(icon.right(), panel.x))
+    } else {
+        None
+    }
+}
+
+/// 指针是否仍在面板、托盘图标或两者之间的空隙内。
+pub fn pointer_keeps_panel(panel: PhysicalRect, icon: PhysicalRect, point: PhysicalPoint) -> bool {
+    panel.contains(point)
+        || icon.contains(point)
+        || gap_between(panel, icon).is_some_and(|gap| gap.contains(point))
+}
+
+/// 指针停留弹出电量面板的状态（ui.md §3.2）。
+#[derive(Debug, Default)]
+pub struct PanelHover {
+    icon: Option<PhysicalRect>,
+    /// 点击图标后置真，指针离开图标之前不再弹出。
+    clicked: bool,
+    outside_since: Option<Instant>,
+}
+
+impl PanelHover {
+    /// 指针停在托盘图标上：记下图标位置，返回是否应弹出面板。
+    pub fn enter(&mut self, icon: PhysicalRect) -> bool {
+        self.icon = Some(icon);
+        self.outside_since = None;
+        !self.clicked
+    }
+
+    /// 托盘报告指针离开图标。
+    pub fn leave(&mut self) {
+        self.clicked = false;
+    }
+
+    /// 点击了托盘图标。
+    pub fn click(&mut self) {
+        self.clicked = self.icon.is_some();
+    }
+
+    /// 点击后仍在等指针离开图标。
+    pub fn awaiting_leave(&self) -> bool {
+        self.clicked
+    }
+
+    /// 按光标位置推进状态，返回面板是否应收起；`panel` 只在面板可见时给出。
+    pub fn tick(
+        &mut self,
+        panel: Option<PhysicalRect>,
+        cursor: Option<PhysicalPoint>,
+        now: Instant,
+    ) -> bool {
+        let Some(icon) = self.icon else {
+            return false;
+        };
+        // 指针只在图标上停一下就离开时托盘不报告离开，按光标位置解除。
+        if !cursor.is_some_and(|point| icon.contains(point)) {
+            self.clicked = false;
+        }
+        let outside = panel.is_some_and(|panel| {
+            !cursor.is_some_and(|point| pointer_keeps_panel(panel, icon, point))
+        });
+        if !outside {
+            self.outside_since = None;
+            return false;
+        }
+        now.duration_since(*self.outside_since.get_or_insert(now)) >= PANEL_LEAVE_DELAY
+    }
 }
 
 pub(crate) fn clamp_axis(
@@ -174,3 +280,105 @@ pub use notify::send_notification;
 mod window_frame;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use window_frame::apply_window_frame;
+#[cfg(target_os = "windows")]
+pub use window_frame::{raise_window, set_window_alpha};
+
+pub mod user_env;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn rect(x: i32, y: i32, width: i32, height: i32) -> PhysicalRect {
+        PhysicalRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    const fn at(x: i32, y: i32) -> PhysicalPoint {
+        PhysicalPoint { x, y }
+    }
+
+    /// 底部任务栏：面板右缘 1912、下缘 1032，图标在其下方 8 px。
+    const PANEL: PhysicalRect = rect(1552, 792, 360, 240);
+    const ICON: PhysicalRect = rect(1700, 1040, 24, 32);
+
+    #[test]
+    fn pointer_stays_on_panel_icon_and_the_gap_between_them() {
+        for point in [
+            at(1552, 792),
+            at(1911, 1031),
+            at(1700, 1040),
+            at(1723, 1071),
+            // 空隙：纵向在两者相对的边之间，横向在两者的跨度内
+            at(1712, 1032),
+            at(1712, 1039),
+            at(1560, 1036),
+        ] {
+            assert!(pointer_keeps_panel(PANEL, ICON, point), "{point:?}");
+        }
+        for point in [
+            at(1712, 791),
+            at(1551, 900),
+            at(1912, 900),
+            // 空隙两侧与图标四周
+            at(1551, 1036),
+            at(1912, 1036),
+            at(1699, 1050),
+            at(1724, 1050),
+            at(1712, 1072),
+        ] {
+            assert!(!pointer_keeps_panel(PANEL, ICON, point), "{point:?}");
+        }
+    }
+
+    #[test]
+    fn gap_follows_the_side_the_icon_is_on() {
+        let panel = rect(100, 100, 360, 240);
+        // (图标, 空隙内的点, 空隙外的点)：图标在上、左、右
+        let cases = [
+            (rect(260, 60, 24, 24), at(120, 90), at(120, 80)),
+            (rect(60, 200, 24, 24), at(90, 110), at(90, 341)),
+            (rect(480, 200, 24, 24), at(470, 330), at(470, 99)),
+        ];
+        for (icon, inside, outside) in cases {
+            assert!(pointer_keeps_panel(panel, icon, inside), "{icon:?}");
+            assert!(!pointer_keeps_panel(panel, icon, outside), "{icon:?}");
+        }
+    }
+
+    #[test]
+    fn panel_hides_only_after_the_pointer_stays_away() {
+        let start = Instant::now();
+        let ms = |value| start + Duration::from_millis(value);
+        let away = Some(at(100, 100));
+        let mut hover = PanelHover::default();
+        assert!(hover.enter(ICON));
+        assert!(!hover.tick(Some(PANEL), away, ms(0)));
+        assert!(!hover.tick(Some(PANEL), away, ms(299)));
+        // 回到面板内重新计时
+        assert!(!hover.tick(Some(PANEL), Some(at(1600, 900)), ms(300)));
+        assert!(!hover.tick(Some(PANEL), away, ms(400)));
+        assert!(hover.tick(Some(PANEL), away, ms(700)));
+    }
+
+    #[test]
+    fn clicking_the_icon_blocks_the_panel_until_the_pointer_leaves() {
+        let now = Instant::now();
+        let mut hover = PanelHover::default();
+        assert!(hover.enter(ICON));
+        hover.click();
+        assert!(!hover.enter(ICON));
+        assert!(!hover.tick(None, Some(at(1712, 1050)), now));
+        assert!(hover.awaiting_leave());
+        hover.leave();
+        assert!(hover.enter(ICON));
+        // 托盘没有报告离开时按光标位置解除
+        hover.click();
+        assert!(!hover.tick(None, Some(at(100, 100)), now));
+        assert!(hover.enter(ICON));
+    }
+}

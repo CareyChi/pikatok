@@ -62,6 +62,20 @@ impl PluginMetas {
 ///
 /// 只收录清单加载成功的插件；加载失败的插件由 [`PluginMetas::get`] 以标识显示。
 pub fn read_plugin_metas(data_dir: &Path) -> Result<PluginMetas, RegistryError> {
+    let by_id = read_plugin_manifests(data_dir)?
+        .into_iter()
+        .map(|(id, manifest)| {
+            let meta = PluginMeta::from_manifest(&manifest);
+            (id, meta)
+        })
+        .collect();
+    Ok(PluginMetas { by_id })
+}
+
+/// 读取内置插件与 `data_dir/plugins` 下的用户插件清单，按插件标识索引。
+///
+/// 只收录清单加载成功的插件；加载失败的插件不在其中。
+pub fn read_plugin_manifests(data_dir: &Path) -> Result<BTreeMap<String, Manifest>, RegistryError> {
     let builtin: Vec<_> = builtin_plugins()
         .iter()
         .map(|&(directory, manifest)| BuiltinPlugin {
@@ -78,14 +92,10 @@ pub fn read_plugin_metas(data_dir: &Path) -> Result<PluginMetas, RegistryError> 
     };
     // 名称与字母标不随启用状态变化，因此不读取插件状态表。
     let plugins = load_plugins(&builtin, &data_dir.join("plugins"), &host, &[])?;
-    let by_id = plugins
+    Ok(plugins
         .into_iter()
-        .filter_map(|plugin| {
-            let meta = PluginMeta::from_manifest(plugin.manifest.as_ref()?);
-            Some((plugin.id, meta))
-        })
-        .collect();
-    Ok(PluginMetas { by_id })
+        .filter_map(|plugin| Some((plugin.id, plugin.manifest?)))
+        .collect())
 }
 
 /// 由名称生成字母标：取前两个单词的首字母；只有一个单词时取前两个字母；结果转大写（ui.md §2.4）。

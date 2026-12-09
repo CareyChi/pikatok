@@ -89,6 +89,8 @@ pub enum PluginLoadError {
     Parse(#[from] ManifestError),
     #[error("清单标识 {manifest_id} 与目录名不一致")]
     DirectoryId { manifest_id: String },
+    #[error("只有内置插件可以声明 user_env")]
+    UserEnvNotBuiltin,
     #[error(transparent)]
     Validation(#[from] Violation),
     #[error("无法序列化摘要输入：{0}")]
@@ -209,6 +211,9 @@ fn prepare_plugin(
         plugin.errors.push(PluginLoadError::DirectoryId {
             manifest_id: manifest.plugin.id.clone(),
         });
+    }
+    if plugin.source == PluginSource::User && !manifest.user_env.is_empty() {
+        plugin.errors.push(PluginLoadError::UserEnvNotBuiltin);
     }
     plugin
         .errors
