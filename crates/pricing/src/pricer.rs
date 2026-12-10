@@ -1,10 +1,10 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use jiff::tz::TimeZone;
 use model::{Explanation, Granularity, Priced, Pricer, PricingStatus, UsageRecord};
 
 use crate::calc::{calculate_cost, select_group, select_tier};
-use crate::{Basis, CalcError, PriceMatcher, PriceTable, PriceTier, calculate};
+use crate::{Basis, CalcError, PriceMatcher, PriceModel, PriceTable, PriceTier, calculate};
 
 fn basis(record: &UsageRecord, basis: Basis) -> Option<u64> {
     record
@@ -56,6 +56,13 @@ fn reason(error: &CalcError, record: &UsageRecord, basis_tokens: Option<u64>) ->
 
 /// 对记录计价，未计价时保留已确定的模型、价格生效期和档位。
 pub fn price(record: &UsageRecord, matcher: &PriceMatcher) -> Priced {
+    let matched = matcher
+        .find(record.provider.as_deref(), &record.model)
+        .map(|(model, _)| model);
+    price_matched(record, matched)
+}
+
+fn price_matched(record: &UsageRecord, model: Option<&PriceModel>) -> Priced {
     let mut priced = Priced {
         status: PricingStatus::UnpricedModel,
         price_model: None,
@@ -64,9 +71,7 @@ pub fn price(record: &UsageRecord, matcher: &PriceMatcher) -> Priced {
         cost: None,
     };
     let result = (|| {
-        let (model, _) = matcher
-            .find(record.provider.as_deref(), &record.model)
-            .ok_or(CalcError::UnpricedModel)?;
+        let model = model.ok_or(CalcError::UnpricedModel)?;
         priced.price_model = Some(model.id.clone());
         let group = select_group(record, model)?;
         priced.price_from = Some(group.from);
@@ -94,8 +99,30 @@ pub fn explain(record: &UsageRecord, matcher: &PriceMatcher) -> Explanation {
 
 /// 将价格表注入写线程；更换价格表时重新构造。
 pub fn make_pricer(table: Arc<PriceTable>) -> Pricer {
-    let matcher = Arc::new(PriceMatcher::new(table));
+    let matcher = PriceMatcher::new(table);
     Arc::new(move |record| price(record, &matcher))
+}
+
+/// 优先匹配请求所属插件的价格表，仅在没有匹配模型时查询全局价格表。
+pub fn make_pricer_with_plugin_prices(
+    table: Arc<PriceTable>,
+    plugin_prices: BTreeMap<String, Arc<PriceTable>>,
+) -> Pricer {
+    let matcher = PriceMatcher::new(table);
+    let plugin_matchers: BTreeMap<_, _> = plugin_prices
+        .into_iter()
+        .map(|(id, table)| (id, PriceMatcher::new(table)))
+        .collect();
+    Arc::new(move |record| {
+        let provider = record.provider.as_deref();
+        let model = &record.model;
+        let matched = plugin_matchers
+            .get(&record.plugin_id)
+            .and_then(|matcher| matcher.find(provider, model))
+            .or_else(|| matcher.find(provider, model))
+            .map(|(model, _)| model);
+        price_matched(record, matched)
+    })
 }
 
 fn evaluate(record: &UsageRecord, matcher: &PriceMatcher) -> Explanation {

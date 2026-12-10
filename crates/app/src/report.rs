@@ -2,7 +2,7 @@
 //!
 //! 控制台程序，不进发行包。
 //! - 汇总：把本机日志导入临时库（或 `--data-dir` 指定的目录），按日、插件、模型、档位、计价状态输出。导入走
-//!   [`app::usage`] 与写线程，计价经 [`pricing::make_pricer`]。
+//!   [`app::usage`] 与写线程，计价经 [`pricing::make_pricer_with_plugin_prices`]。
 //! - `plugin check`、`plugin test`、`plugin run --usage`、`plugin run --quota`：只读地校验、运行一个插件目录；不写用户数据库。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -29,7 +29,9 @@ use plugin::{
     BuiltinPlugin, Environment, HostInfo, InputType, Manifest, PluginKind, PluginSource,
     PluginStatus, UserRoot, compare_digests, load_plugins, parse_manifest, validate,
 };
-use pricing::{PriceTable, UPDATE_FILE, load_builtin_layer, make_pricer};
+use pricing::{
+    PriceTable, UPDATE_FILE, load_builtin_layer, make_pricer_with_plugin_prices, parse_price_table,
+};
 use quota::{FetchCtx, QuotaEngine, SecretError, SecretStore, SystemCredentialReader, UreqClient};
 use serde_json::{Map, Value, json};
 use store::spawn_writer;
@@ -320,15 +322,45 @@ fn read_manifest_text(dir: &Path) -> Result<String, Box<dyn Error>> {
         .map_err(|error| format!("无法读取 {}：{error}", path.display()).into())
 }
 
-/// 清单的解析与校验问题；为空表示通过。
-fn manifest_problems(text: &str) -> Vec<String> {
-    match parse_manifest(text) {
-        Err(error) => vec![error.to_string()],
-        Ok(manifest) => validate(&manifest, &host_info())
-            .iter()
-            .map(ToString::to_string)
-            .collect(),
+fn plugin_price_table(manifest: &Manifest) -> Result<Option<Arc<PriceTable>>, String> {
+    manifest
+        .plugin
+        .prices_json
+        .as_deref()
+        .map(|text| {
+            parse_price_table(text)
+                .map(Arc::new)
+                .map_err(|error| format!("plugin.prices_json：{error}"))
+        })
+        .transpose()
+}
+
+/// 解析清单，同时收集清单字段与内嵌价格表的校验问题。
+fn checked_manifest(text: &str) -> Result<(Manifest, Option<Arc<PriceTable>>), Vec<String>> {
+    let manifest = parse_manifest(text).map_err(|error| vec![error.to_string()])?;
+    let mut problems: Vec<String> = validate(&manifest, &host_info())
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    match plugin_price_table(&manifest) {
+        Ok(prices) if problems.is_empty() => Ok((manifest, prices)),
+        Ok(_) => Err(problems),
+        Err(problem) => {
+            problems.push(problem);
+            Err(problems)
+        }
     }
+}
+
+fn single_plugin_pricer(
+    context: &Context,
+    id: &str,
+    plugin_prices: Option<Arc<PriceTable>>,
+) -> Pricer {
+    let prices = plugin_prices
+        .into_iter()
+        .map(|table| (id.to_owned(), table));
+    make_pricer_with_plugin_prices(Arc::clone(&context.prices), prices.collect())
 }
 
 fn report_problems(out: &mut dyn Write, dir: &Path, problems: &[String]) -> io::Result<()> {
@@ -346,13 +378,16 @@ fn report_problems(out: &mut dyn Write, dir: &Path, problems: &[String]) -> io::
 
 fn plugin_check(dir: &Path, out: &mut dyn Write) -> Result<bool, Box<dyn Error>> {
     let text = read_manifest_text(dir)?;
-    let problems = manifest_problems(&text);
-    if problems.is_empty() {
-        writeln!(out, "{}：通过", dir.join(MANIFEST_FILE).display())?;
-        return Ok(true);
+    match checked_manifest(&text) {
+        Ok(_) => {
+            writeln!(out, "{}：通过", dir.join(MANIFEST_FILE).display())?;
+            Ok(true)
+        }
+        Err(problems) => {
+            report_problems(out, dir, &problems)?;
+            Ok(false)
+        }
     }
-    report_problems(out, dir, &problems)?;
-    Ok(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -393,16 +428,28 @@ fn summary(
     err: &mut dyn Write,
 ) -> Result<bool, Box<dyn Error>> {
     let mut builtin = Vec::new();
+    let mut plugin_prices = BTreeMap::new();
     let mut valid = true;
     for dir in &args.plugins {
         let text = read_manifest_text(dir)?;
-        let problems = manifest_problems(&text);
-        if problems.is_empty() {
-            builtin.push((parse_manifest(&text)?.plugin.id, text));
-        } else {
-            valid = false;
-            for problem in &problems {
-                writeln!(err, "{}：{problem}", dir.join(MANIFEST_FILE).display())?;
+        match checked_manifest(&text) {
+            Ok((manifest, prices)) => {
+                let id = manifest.plugin.id;
+                match prices {
+                    Some(table) => {
+                        plugin_prices.insert(id.clone(), table);
+                    }
+                    None => {
+                        plugin_prices.remove(&id);
+                    }
+                }
+                builtin.push((id, text));
+            }
+            Err(problems) => {
+                valid = false;
+                for problem in &problems {
+                    writeln!(err, "{}：{problem}", dir.join(MANIFEST_FILE).display())?;
+                }
             }
         }
     }
@@ -423,11 +470,45 @@ fn summary(
     } else {
         Arc::clone(&context.prices)
     };
-    let writer = spawn_writer(store::open(&db)?, make_pricer(prices), context.tz.clone())?;
+    let user_plugin_dir = data.path.join("plugins");
+    let connection = store::open(&db)?;
+    if args.data_dir.is_some() {
+        let rows = read_plugin_rows(&db)?;
+        let entries: Vec<_> = builtin
+            .iter()
+            .map(|(directory, manifest)| BuiltinPlugin {
+                directory,
+                manifest,
+            })
+            .collect();
+        for plugin in load_plugins(&entries, &user_plugin_dir, &host_info(), &rows)? {
+            if plugin.source == PluginSource::User {
+                plugin_prices.remove(&plugin.id);
+                if plugin.status == PluginStatus::Enabled {
+                    let manifest = plugin.manifest.as_ref().expect("启用的插件有清单");
+                    match plugin_price_table(manifest) {
+                        Ok(Some(table)) => {
+                            plugin_prices.insert(plugin.id, table);
+                        }
+                        Ok(None) => {}
+                        Err(problem) => {
+                            valid = false;
+                            writeln!(err, "{}：{problem}", plugin.manifest_path.display())?;
+                        }
+                    }
+                }
+            }
+        }
+        if !valid {
+            return Ok(false);
+        }
+    }
+    let pricer = make_pricer_with_plugin_prices(prices, plugin_prices);
+    let writer = spawn_writer(connection, pricer, context.tz.clone())?;
     let usage = spawn_usage(UsageConfig {
         db_path: db.clone(),
         builtin,
-        user_plugin_dir: data.path.join("plugins"),
+        user_plugin_dir,
         env: context.env.clone(),
         sender: writer.sender.clone(),
         passive: None,
@@ -772,12 +853,13 @@ fn plugin_run_quota(
     err: &mut dyn Write,
 ) -> Result<bool, Box<dyn Error>> {
     let text = read_manifest_text(dir)?;
-    let problems = manifest_problems(&text);
-    if !problems.is_empty() {
-        report_problems(out, dir, &problems)?;
-        return Ok(false);
-    }
-    let manifest = parse_manifest(&text)?;
+    let (manifest, _) = match checked_manifest(&text) {
+        Ok(checked) => checked,
+        Err(problems) => {
+            report_problems(out, dir, &problems)?;
+            return Ok(false);
+        }
+    };
     let Some(quota) = &manifest.quota else {
         return Err("插件未声明主动额度查询".into());
     };
@@ -842,12 +924,13 @@ fn plugin_run(
     err: &mut dyn Write,
 ) -> Result<bool, Box<dyn Error>> {
     let text = read_manifest_text(&args.plugin)?;
-    let problems = manifest_problems(&text);
-    if !problems.is_empty() {
-        report_problems(out, &args.plugin, &problems)?;
-        return Ok(false);
-    }
-    let manifest = parse_manifest(&text)?;
+    let (manifest, plugin_prices) = match checked_manifest(&text) {
+        Ok(checked) => checked,
+        Err(problems) => {
+            report_problems(out, &args.plugin, &problems)?;
+            return Ok(false);
+        }
+    };
     let scratch = TempDir::new("pikatok-report-run")?;
     let builtin = [BuiltinPlugin {
         directory: &manifest.plugin.id,
@@ -884,7 +967,7 @@ fn plugin_run(
     }
 
     let mut engine = UsageEngine::new(&plugins, &context.env, &user_roots, Vec::new(), file_key)?;
-    let pricer = make_pricer(Arc::clone(&context.prices));
+    let pricer = single_plugin_pricer(context, &manifest.plugin.id, plugin_prices);
     if args.files.is_empty() {
         let streams = manifest
             .stream
@@ -1101,12 +1184,13 @@ impl UsageSink for Recording {
 
 fn plugin_test(dir: &Path, context: &Context, out: &mut dyn Write) -> Result<bool, Box<dyn Error>> {
     let text = read_manifest_text(dir)?;
-    let problems = manifest_problems(&text);
-    if !problems.is_empty() {
-        report_problems(out, dir, &problems)?;
-        return Ok(false);
-    }
-    let manifest = parse_manifest(&text)?;
+    let (manifest, plugin_prices) = match checked_manifest(&text) {
+        Ok(checked) => checked,
+        Err(problems) => {
+            report_problems(out, dir, &problems)?;
+            return Ok(false);
+        }
+    };
     if matches!(manifest.plugin.kind, PluginKind::Language) {
         writeln!(out, "{}：语言插件没有测试样本，清单校验通过", dir.display())?;
         return Ok(true);
@@ -1121,12 +1205,13 @@ fn plugin_test(dir: &Path, context: &Context, out: &mut dyn Write) -> Result<boo
         )?;
         return Ok(false);
     }
+    let pricer = single_plugin_pricer(context, &manifest.plugin.id, plugin_prices);
     let mut passed = 0;
     for case in &cases {
         let name = case
             .file_name()
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-        match run_case(&manifest, &text, case, context) {
+        match run_case(&manifest, &text, case, &pricer) {
             Ok(failures) if failures.is_empty() => {
                 writeln!(out, "用例 {name}：通过")?;
                 passed += 1;
@@ -1221,7 +1306,7 @@ fn run_case(
     manifest: &Manifest,
     text: &str,
     case: &Path,
-    context: &Context,
+    pricer: &Pricer,
 ) -> Result<Vec<String>, Box<dyn Error>> {
     let work = TempDir::new("pikatok-report-case")?;
     let home = work.path().join("home");
@@ -1244,7 +1329,7 @@ fn run_case(
         let number = index + 1;
         sync_roots(manifest, step, work.path())?;
         let expected = read_expected(&manifest.plugin.id, step)?;
-        let round = import_round(&db, &builtin, &user_dir, &env, &user_roots, &context.prices)?;
+        let round = import_round(&db, &builtin, &user_dir, &env, &user_roots, pricer)?;
         failures.extend(
             round
                 .issues
@@ -1373,10 +1458,10 @@ fn import_round(
     user_dir: &Path,
     env: &Environment,
     user_roots: &UserRootMap,
-    prices: &Arc<PriceTable>,
+    pricer: &Pricer,
 ) -> Result<Round, Box<dyn Error>> {
     let connection = store::open(db)?;
-    let writer = spawn_writer(connection, make_pricer(Arc::clone(prices)), TimeZone::UTC)?;
+    let writer = spawn_writer(connection, Arc::clone(pricer), TimeZone::UTC)?;
     let mut sink = Recording {
         inner: WriterSink::new(writer.sender.clone()),
         raw: Vec::new(),
@@ -2297,6 +2382,37 @@ quota = [
         );
         // 7 500 000 + 9 000 000 + 12 900 000 纳元。
         assert!(out.contains("金额：USD 0.029400000"), "{out}");
+    }
+
+    #[test]
+    fn run_usage_prefers_the_imported_manifest_prices() {
+        let work = TempDir::new("pikatok-report-test-plugin-prices").expect("临时目录");
+        let manifest_path = work.path().join(MANIFEST_FILE);
+        copy_manifest(work.path());
+        let manifest = fs::read_to_string(&manifest_path).expect("读取合成插件清单");
+        let plugin_prices = PRICES.replace(r#""input": "3.00""#, r#""input": "4.00""#);
+        let manifest = manifest.replacen(
+            "[plugin]",
+            &format!("[plugin]\nprices_json = '''\n{plugin_prices}\n'''"),
+            1,
+        );
+        fs::write(&manifest_path, manifest).expect("写入内嵌价格表");
+        let logs = work.path().join("logs");
+        write_lines(&logs.join("synthetic.jsonl"), &LOG);
+
+        let (code, out, err) = cli(
+            &[
+                "plugin",
+                "run",
+                work.path().to_str().expect("路径为 UTF-8"),
+                "--usage",
+                "--root",
+                logs.to_str().expect("路径为 UTF-8"),
+            ],
+            context(None),
+        );
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(out.contains("金额：USD 0.034400000"), "{out}");
     }
 
     #[test]

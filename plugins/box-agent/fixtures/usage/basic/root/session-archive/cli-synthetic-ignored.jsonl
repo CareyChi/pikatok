@@ -1,0 +1,1 @@
+{"schema_version":"box-agent-session-trace/v1","timestamp":"2026-12-01T10:00:13Z","event":"llm.response","llm_call_id":"call-synthetic-nested-ignored","data":{"model":"model-synthetic-ignored","provider":"provider-synthetic-ignored","usage":{"prompt_tokens":20,"completion_tokens":2}}}

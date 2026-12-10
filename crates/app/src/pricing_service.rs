@@ -119,11 +119,17 @@ pub fn spawn_pricing_service(
                 )
                 .map_err(|error| error.to_string())
                 .and_then(|report| {
-                    let errors: Vec<String> = [report.override_error, report.update_error]
+                    let mut errors: Vec<String> = [report.override_error, report.update_error]
                         .into_iter()
                         .flatten()
                         .map(|error| error.to_string())
                         .collect();
+                    errors.extend(
+                        report
+                            .plugin_price_errors
+                            .into_iter()
+                            .map(|(id, error)| format!("插件 {id} 的价格表无效：{error}")),
+                    );
                     if errors.is_empty() {
                         Ok(())
                     } else {

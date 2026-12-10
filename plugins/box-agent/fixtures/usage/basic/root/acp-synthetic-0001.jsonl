@@ -1,0 +1,1 @@
+{"schema_version":"box-agent-session-trace/v1","timestamp":"2026-12-01T10:00:01Z","event":"llm.response","llm_call_id":"call-synthetic-acp-001","data":{"model":"model-synthetic-acp","provider":"provider-synthetic-acp","usage":{"prompt_tokens":360,"cached_tokens":60,"completion_tokens":20},"response":{"content":"<synthetic>"}}}

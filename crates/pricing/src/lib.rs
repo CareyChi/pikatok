@@ -13,7 +13,7 @@ pub use overrides::{
     OVERRIDES_FILE, RepricePlan, RequestCombo, load_overrides, merge_overrides, parse_overrides,
     plan_reprice, save_overrides, table_digests,
 };
-pub use pricer::{explain, make_pricer, price};
+pub use pricer::{explain, make_pricer, make_pricer_with_plugin_prices, price};
 pub use update::{
     BuiltinLayer, ModelChange, PendingUpdate, UPDATE_FILE, UPDATE_MAX_BYTES, load_builtin_layer,
     save_update,

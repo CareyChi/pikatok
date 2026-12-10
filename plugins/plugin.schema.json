@@ -907,6 +907,12 @@
             "null"
           ]
         },
+        "prices_json": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "version": {
           "type": "string"
         }

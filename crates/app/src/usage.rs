@@ -283,9 +283,22 @@ pub struct UsageConfig {
 pub fn load_usage_plugins(
     config: &UsageConfig,
 ) -> Result<(Vec<LoadedPlugin>, Vec<PluginStateRow>), UsageError> {
-    let rows = read_plugin_rows(&config.db_path)?;
     let builtin: Vec<_> = config
         .builtin
+        .iter()
+        .map(|(directory, manifest)| (directory.as_str(), manifest.as_str()))
+        .collect();
+    load_plugin_registry(&config.db_path, &builtin, &config.user_plugin_dir)
+}
+
+/// 按数据库中的启用与授权状态加载插件清单。
+pub fn load_plugin_registry(
+    db_path: &Path,
+    manifests: &[(&str, &str)],
+    user_plugin_dir: &Path,
+) -> Result<(Vec<LoadedPlugin>, Vec<PluginStateRow>), UsageError> {
+    let rows = read_plugin_rows(db_path)?;
+    let builtin: Vec<_> = manifests
         .iter()
         .map(|(directory, manifest)| BuiltinPlugin {
             directory,
@@ -299,7 +312,7 @@ pub fn load_usage_plugins(
             .expect("包版本号是合法的语义化版本"),
         other_ids: Vec::new(),
     };
-    let plugins = load_plugins(&builtin, &config.user_plugin_dir, &host, &rows)?;
+    let plugins = load_plugins(&builtin, user_plugin_dir, &host, &rows)?;
     Ok((plugins, rows))
 }
 

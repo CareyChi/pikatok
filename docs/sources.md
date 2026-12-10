@@ -30,6 +30,8 @@
 | `codebuddy` | CodeBuddy CLI | jsonl | — | 已核实（2026-12-07，CodeBuddy CLI 2.189.0） |
 | `codebuddy-ide` | CodeBuddy IDE 插件 | json | — | 已核实（2026-12-07，Windows；Linux 路径未核实） |
 | `deepseek-harness` | DeepSeek Harness | jsonl（含 zstd） | — | 已核实（2026-12-07，客户端版本未核实） |
+| `raccoon-work` | 商汤小浣熊 | jsonl | — | 已核实（2026-12-10，Windows 客户端 1.3.0） |
+| `box-agent` | Box-Agent | jsonl | — | 已核实（2026-12-10，Windows CLI，版本未核实） |
 
 ### 2.1 `claude-code`
 
@@ -255,6 +257,24 @@
 - 待核实：`model_usage` 与 `compaction`、`branch_summary` 的用量是否双计（官方代码称两者都会写入，插件以排除 `purpose` 规避，需样本核对）；`toolResult.usage` 是否同时写入 `model_usage`；OpenAI 路径的 `input` 是否包含缓存；分叉复制后条目 `id` 是否保留；`model_change` 的字段名沿用 pi，压缩条目是否自带模型未核实。
 
 ## 3. 额度插件
+### 2.17 `raccoon-work`
+
+- 状态：已核实（2026-12-10，Windows 客户端 1.3.0 本机会话数据）。[商汤小浣熊官方介绍](https://www.sensetime.com/cn/products/raccoon-work)与[客户端下载](https://www.xiaohuanxiong.com/download)确认桌面版产品及平台。日志路径在 Windows 核实。
+- 根目录与文件：`{home}/.office-raccoon/agent/log/sessions` 下的 `*.jsonl`，格式版本为 `box-agent-session-trace/v1`。
+- 记录：`/event` 为 `llm.response`，从 `/data/model` 和 `/data/provider` 取模型与服务商。时间取 `/timestamp`（rfc3339），按 `/llm_call_id` 去重。
+- token：`/data/usage/prompt_tokens` 包含 `cached_tokens`，输入扣除缓存命中，缓存命中与 `/data/usage/completion_tokens` 单独记录。缺省缓存命中字段的响应按 0 记录缓存命中。
+- 模型：本机 `~/.office-raccoon/agent/config/model-profiles.json` 的 `profiles[*].raccoonThinkingModels` 列出 11 个模型 ID。8 个配置档的模型 ID 集合相同；模型项提供思考等级配置。Box-Agent 实测的 `sn-deepseek-v4-1-flash-1017`、`sn-minimax-m4` 均在此表中。
+- 计价：与 `box-agent` 使用同一组公开 API 等价价，单位为 USD/百万 token，按输入、缓存命中、输出排列（2026-12-10 核对及生效）。Qwen4-Max 取 [OpenRouter 的 Alibaba Cloud Int. 标价](https://openrouter.ai/qwen/qwen4-max/)，MiniMax-M4 取 [MiniMax API 价](https://www.minimax.io/blog/m4)，GLM-5.3 和 GLM-5.3-Flash 取 [Z.ai API 价](https://docs.z.ai/guides/overview/pricing)，Kimi K3.1 Pro 取 [Moonshot API 价](https://platform.kimi.ai/)，DeepSeek V4.1 Flash 1017 固定采用 [DeepSeek API 谷价](https://api-docs.deepseek.com/quick_start/pricing/) $0.15 / $0.003 / $0.60。
+- `sn-sensenova-6-8-flash`、`sn-sensenova-6-8-flash-lite` 和三个 `raccoon-*` ID 暂无已核实的公开美元单价。[商汤官方模型列表](https://token.sensetime.com/docs/guides/account/model-list)
+
+### 2.18 `box-agent`
+
+- 状态：已核实（2026-12-10，Windows CLI 本机会话数据）。[官方项目的 trace 说明](https://github.com/Raccoon-Office/Box-Agent#agent-trace-diagnostics)记录了会话 trace 的格式、目录与文件名。
+- 根目录与文件：`{home}/.box-agent/log/sessions` 下的 `*.jsonl`，格式版本为 `box-agent-session-trace/v1`。本机核实 CLI 的 `cli-*.jsonl`，ACP 的同格式 trace 由官方说明记录。
+- 记录：`/event` 为 `llm.response`，从 `/data/model` 和 `/data/provider` 取模型与服务商。时间取 `/timestamp`（rfc3339），按 `/llm_call_id` 去重。
+- token：`/data/usage/prompt_tokens` 包含 `cached_tokens`，输入扣除缓存命中，缓存命中与 `/data/usage/completion_tokens` 单独记录。缺省缓存命中字段的响应按 0 记录缓存命中。Box-Agent 可连接不同模型服务，等价费按实际模型与服务商匹配。
+- 计价：清单内嵌 §2.17 的公开 API 等价美元价格，按精确日志 ID 匹配。
+
 
 额度接入写在对应的 Agent 插件中（同一插件同时提供用量与额度），或作为独立的服务插件（`kind = "service"`）。
 

@@ -219,6 +219,7 @@ pub enum WriteRequest {                // 写线程的输入，覆盖全部写�
 | K08 | 单实例 | [architecture.md](architecture.md) §6.2，Windows 与 Linux 两种实现 | 手动：Windows 上二次启动唤起已运行实例；Linux 实现单测（套接字收发） | ✔ 完成 |
 | K09 | 数据清理 | 按日期删除请求并重建受影响汇总；写入 `app_state.purge_before`，此后入库的早于该日期的记录丢弃（[data-model.md](data-model.md) §2） | 单测：清理后整体重读 `json` 文件不恢复已清理记录 | ✔ 完成 |
 | K10 | 开发工具 `pikatok-report` | app crate 的第二个 bin（控制台，不进发行包）：一次性导入并按日、插件、模型、档位、计价状态输出汇总（可指定范围与数据目录）；`plugin check`、`plugin test`、`plugin run --usage` 子命令（[plugin-spec.md](plugin-spec.md) §9.4）；`plugin run --quota` 由 Q07 补上 | 手动：对本机日志输出合理结果；对示例插件运行三个子命令 | ✔ 完成 |
+| K11 | 插件内嵌价格表 | 清单的 `prices_json` 复用 [pricing.md](pricing.md) §8 的 JSON 格式，按请求的插件选择价格表。价格同步和报表采用相同的匹配顺序，嵌入价变化后重算相关历史请求 | 单测：同名模型按插件隔离，全局匹配与非适用档位。实测：`plugin run --usage` 对日志匹配价格并输出金额 | ✔ 完成 |
 
 ## 3. 插件框架（plugin crate）
 
@@ -529,6 +530,8 @@ pub enum QuotaOutcome {
 
 ## 8. 配置切换（switch）
 
+| G41 | `raccoon-work` | 商汤小浣熊桌面版用量 | ✔ 完成 |
+| G42 | `box-agent` | Box-Agent CLI 用量 | ✔ 完成 |
 ### 8.1 规则
 
 - 只改受管理的键，文件中其他内容（含注释、键顺序）原样保留：JSON 用保序解析写回，TOML 用 `toml_edit`。

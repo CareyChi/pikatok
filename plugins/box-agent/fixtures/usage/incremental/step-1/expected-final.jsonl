@@ -1,0 +1,1 @@
+{"timestamp":"2026-12-01T11:00:00Z","model":"model-synthetic-incremental","provider":"provider-synthetic-incremental","dedup":["call-synthetic-incremental-001"],"input":80,"output":16,"cache_read":0}

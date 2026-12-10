@@ -1523,6 +1523,7 @@ fn run_ui<C>(
     let mut panel_shown = PanelFrame::default();
     let pump = move || {
         for event in pricing_events.try_iter() {
+        let pricing_control = pricing.control.clone();
             let mut pricing = pricing_view.borrow_mut();
             match event {
                 PricingEvent::Progress(done, total) => pricing.report_reprice_progress(done, total),
@@ -1533,6 +1534,9 @@ fn run_ui<C>(
             // 关闭插件的写入已提交：此后才删除其用户级环境变量，随后的重新加载读到的是关闭后的状态。
             views_pump.plugin_settings().borrow_mut().write_confirmed();
             refresh_icons_pump();
+                    if let Err(error) = pricing_control.request_reprice() {
+                        eprintln!("请求价格重算失败：{error}");
+                    }
             if let Err(error) = control.reload_plugins() {
                 eprintln!("请求重新加载插件失败：{error}");
             }
@@ -1764,6 +1768,7 @@ fn run(instance: SingleInstance) -> Result<(), Box<dyn Error>> {
         }
         if let Err(log_error) =
             logger.write_line(&format!("应用出错：{}", details.replace(['\r', '\n'], " ")))
+    let pricing_control = pricing.control.clone();
         {
             eprintln!("写入应用日志失败：{log_error}");
         }
@@ -1790,6 +1795,9 @@ fn assemble(
     let mut pricing_service = None;
     let mut activation = None;
     let mut write_sender = None;
+            if let Err(error) = pricing_control.request_reprice() {
+                eprintln!("请求价格重算失败：{error}");
+            }
     let mut ui_write_sender = None;
     let mut write_forwarder = None;
     let result = (|| {
@@ -2108,6 +2116,9 @@ mod tests {
             plugin_requests: _plugin_requests,
             thread: forwarder,
         } = forward_writes(writer_tx).unwrap();
+        for (id, error) in &pricing.plugin_price_errors {
+            logger.write_line(&format!("插件 {id} 的价格表无效：{error}"))?;
+        }
         let (signals_tx, signals) = unbounded();
         let bridge = Bridge::new((), dir.join("settings.toml"), None, signals).unwrap();
         let usage = spawn_usage(UsageConfig {

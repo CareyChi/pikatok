@@ -1,0 +1,148 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+id = "box-agent"
+name = "Box-Agent"
+version = "1.0.0"
+kind = "agent"
+prices_json = '''
+{
+  "models": [
+    {
+      "id": "sn-qwen4-max",
+      "name": "Qwen4-Max",
+      "match": ["sn-qwen4-max"],
+      "provider": "openrouter",
+      "currency": "USD",
+      "basis": "prompt_total",
+      "source_url": "https://openrouter.ai/qwen/qwen4-max/",
+      "checked": "2026-12-10",
+      "prices": [
+        {
+          "from": "2026-12-10",
+          "input": "1.50",
+          "cache_read": "0.075",
+          "output": "4.50"
+        }
+      ]
+    },
+    {
+      "id": "sn-minimax-m4",
+      "name": "MiniMax-M4",
+      "match": ["sn-minimax-m4"],
+      "provider": "minimax",
+      "currency": "USD",
+      "basis": "prompt_total",
+      "source_url": "https://www.minimax.io/blog/m4",
+      "checked": "2026-12-10",
+      "prices": [
+        {
+          "from": "2026-12-10",
+          "input": "0.80",
+          "cache_read": "0.05",
+          "output": "3.10"
+        }
+      ]
+    },
+    {
+      "id": "sn-glm-5-3",
+      "name": "GLM-5.3",
+      "match": ["sn-glm-5-3"],
+      "provider": "zai",
+      "currency": "USD",
+      "basis": "prompt_total",
+      "source_url": "https://docs.z.ai/guides/overview/pricing",
+      "checked": "2026-12-10",
+      "prices": [
+        {
+          "from": "2026-12-10",
+          "input": "1.40",
+          "cache_read": "0.26",
+          "output": "4.40"
+        }
+      ]
+    },
+    {
+      "id": "sn-kimi-k3-1-pro",
+      "name": "Kimi K3.1 Pro",
+      "match": ["sn-kimi-k3-1-pro"],
+      "provider": "moonshot",
+      "currency": "USD",
+      "basis": "prompt_total",
+      "source_url": "https://platform.kimi.ai/",
+      "checked": "2026-12-10",
+      "prices": [
+        {
+          "from": "2026-12-10",
+          "input": "2.00",
+          "cache_read": "0.20",
+          "output": "10.00"
+        }
+      ]
+    },
+    {
+      "id": "sn-glm-5-3-flash",
+      "name": "GLM-5.3-Flash",
+      "match": ["sn-glm-5-3-flash"],
+      "provider": "zai",
+      "currency": "USD",
+      "basis": "prompt_total",
+      "source_url": "https://docs.z.ai/guides/overview/pricing",
+      "checked": "2026-12-10",
+      "prices": [
+        {
+          "from": "2026-12-10",
+          "input": "0.15",
+          "cache_read": "0.03",
+          "output": "0.50"
+        }
+      ]
+    },
+    {
+      "id": "sn-deepseek-v4-1-flash-1017",
+      "name": "DeepSeek V4.1 Flash 1017",
+      "match": ["sn-deepseek-v4-1-flash-1017"],
+      "provider": "deepseek",
+      "currency": "USD",
+      "basis": "prompt_total",
+      "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "checked": "2026-12-10",
+      "prices": [
+        {
+          "from": "2026-12-10",
+          "input": "0.15",
+          "cache_read": "0.003",
+          "output": "0.60"
+        }
+      ]
+    }
+  ]
+}
+'''
+
+[[root]]
+path = "{home}/.box-agent/log/sessions"
+
+[[stream]]
+id = "sessions"
+globs = ["*.jsonl"]
+format = "jsonl"
+
+[[stream.rule]]
+when = [
+  { path = "/schema_version", eq = "box-agent-session-trace/v1" },
+  { path = "/event", eq = "llm.response" },
+]
+on_duplicate = "ignore"
+
+[stream.rule.emit]
+timestamp = { path = "/timestamp", time = "rfc3339" }
+model = { path = "/data/model" }
+provider = { path = "/data/provider" }
+dedup = [{ path = "/llm_call_id" }]
+input = { sub = [
+  { path = "/data/usage/prompt_tokens" },
+  { path = "/data/usage/cached_tokens", default = 0 },
+] }
+cache_read = { path = "/data/usage/cached_tokens", default = 0 }
+output = { path = "/data/usage/completion_tokens" }

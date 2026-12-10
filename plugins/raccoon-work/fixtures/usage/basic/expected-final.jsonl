@@ -1,0 +1,2 @@
+{"timestamp":"2026-12-10T08:00:01Z","model":"synthetic-model-a","provider":"synthetic-provider","dedup":["call-001"],"input":500,"output":300,"cache_read":700}
+{"timestamp":"2026-12-10T08:00:03Z","model":"synthetic-model-b","provider":"synthetic-provider","dedup":["call-002"],"input":240,"output":80,"cache_read":0}

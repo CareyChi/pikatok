@@ -6,35 +6,37 @@ use rusqlite::{Connection, Transaction, params};
 
 use crate::StoreError;
 
-/// 请求表中去重后的（服务商，原始模型名，当前命中的价格模型 id）组合及其请求数。
+/// 请求表中去重后的（服务商，原始模型名，当前命中的价格模型 id，插件 id）组合及其请求数。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PricingCombo {
     pub provider: Option<String>,
     pub model: String,
     pub price_model: Option<String>,
+    pub plugin_id: String,
     pub requests: u64,
 }
 
-/// 列出当前库内去重的 `(provider, model, price_model)` 组合及其请求数。
+/// 列出当前库内去重的 `(provider, model, price_model, plugin_id)` 组合及其请求数。
 ///
 /// 走 `usage_events_provider_model_price` 覆盖索引，不扫描数据行。
 pub fn query_pricing_combos(connection: &Connection) -> Result<Vec<PricingCombo>, StoreError> {
     let mut statement = connection.prepare_cached(
-        "SELECT provider, model, price_model, COUNT(*)
+        "SELECT provider, model, price_model, plugin_id, COUNT(*)
          FROM usage_events
-         GROUP BY provider, model, price_model
-         ORDER BY provider, model, price_model",
+         GROUP BY provider, model, price_model, plugin_id
+         ORDER BY provider, model, price_model, plugin_id",
     )?;
     let mut rows = statement.query([])?;
     let mut combos = Vec::new();
     while let Some(row) = rows.next()? {
-        let count = row.get::<_, i64>(3)?;
+        let count = row.get::<_, i64>(4)?;
         let requests =
             u64::try_from(count).map_err(|_| StoreError::InvalidStoredValue("requests"))?;
         combos.push(PricingCombo {
             provider: row.get(0)?,
             model: row.get(1)?,
             price_model: row.get(2)?,
+            plugin_id: row.get(3)?,
             requests,
         });
     }

@@ -69,6 +69,7 @@ pub struct PluginInfo {
     pub kind: PluginKind,
     pub homepage: Option<String>,
     pub min_app: Option<String>,
+    pub prices_json: Option<String>,
     pub notes: Option<String>,
 }
 

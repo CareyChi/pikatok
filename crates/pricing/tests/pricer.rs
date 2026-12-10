@@ -1,7 +1,10 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
-use model::{Granularity, PricingStatus, ServiceTier, TokenCounts, UsageRecord};
-use pricing::{PriceMatcher, PriceTable, explain, make_pricer, parse_price_table, price};
+use model::{Currency, Granularity, PricingStatus, ServiceTier, TokenCounts, UsageRecord};
+use pricing::{
+    PriceMatcher, PriceTable, explain, make_pricer, make_pricer_with_plugin_prices,
+    parse_price_table, price,
+};
 
 const MODEL: &str = r#"
 "id": "fictional",
@@ -199,6 +202,66 @@ fn injected_pricer_keeps_its_table() {
     let second = make_pricer(new);
     assert_eq!(first(&record()), price(&record(), &PriceMatcher::new(old)));
     assert_ne!(first(&record()).cost, second(&record()).cost);
+}
+
+#[test]
+fn injected_plugin_prices_are_scoped_and_fall_back_on_model_miss() {
+    let global = Arc::new(table(ROW));
+    let mut qualified = table(&ROW.replace(r#""input": "1""#, r#""input": "3""#));
+    qualified.models[0].matches = vec!["vendor/fictional-one".into()];
+    qualified.models[0].currency = Currency::Cny;
+    let unqualified = table(&ROW.replace(r#""input": "1""#, r#""input": "4""#));
+    let mut unrelated = table(ROW);
+    unrelated.models[0].matches = vec!["unrelated".into()];
+    let pricer = make_pricer_with_plugin_prices(
+        global,
+        BTreeMap::from([
+            ("qualified".into(), Arc::new(qualified)),
+            ("unqualified".into(), Arc::new(unqualified)),
+            ("unrelated".into(), Arc::new(unrelated)),
+        ]),
+    );
+
+    let mut usage = record();
+    usage.provider = Some("vendor".into());
+    for (plugin, currency, nano) in [
+        ("qualified", Currency::Cny, 21_000),
+        ("unqualified", Currency::Usd, 26_000),
+        ("unrelated", Currency::Usd, 11_000),
+        ("without-table", Currency::Usd, 11_000),
+    ] {
+        usage.plugin_id = plugin.into();
+        let priced = pricer(&usage);
+        assert_eq!(priced.status, PricingStatus::Priced);
+        let cost = priced.cost.unwrap();
+        assert_eq!(cost.currency, currency);
+        assert_eq!(cost.nano, nano);
+    }
+}
+
+#[test]
+fn matched_plugin_model_keeps_its_unpriced_status() {
+    let mut plugin = table(&bounded_row(4).replace("2026-01-01", "2026-03-01"));
+    plugin.models[0].id = "plugin-fictional".into();
+    let pricer = make_pricer_with_plugin_prices(
+        Arc::new(table(ROW)),
+        BTreeMap::from([("fixture".into(), Arc::new(plugin))]),
+    );
+    let mut usage = record();
+    let future = pricer(&usage);
+    assert_eq!(future.status, PricingStatus::UnpricedVariant);
+    assert_eq!(future.price_model.as_deref(), Some("plugin-fictional"));
+    assert_eq!(future.price_from, None);
+    assert_eq!(future.tier, None);
+    assert_eq!(future.cost, None);
+
+    usage.ts = "2026-03-01T00:00:00Z".parse().unwrap();
+    let over_limit = pricer(&usage);
+    assert_eq!(over_limit.status, PricingStatus::TierUnmatched);
+    assert_eq!(over_limit.price_model.as_deref(), Some("plugin-fictional"));
+    assert_eq!(over_limit.price_from, Some("2026-03-01".parse().unwrap()));
+    assert_eq!(over_limit.tier, None);
+    assert_eq!(over_limit.cost, None);
 }
 
 #[test]

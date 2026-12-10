@@ -1,6 +1,7 @@
 //! 价格覆盖文件加载与换价重算编排，供启动比对与覆盖文件变更共用。
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -8,12 +9,18 @@ use std::{
 use crossbeam_channel::{Receiver, Sender};
 use model::WriteRequest;
 use pricing::{
-    BuiltinLayer, OVERRIDES_FILE, PriceError, PriceTable, RequestCombo, UPDATE_FILE,
-    load_builtin_layer, load_overrides, make_pricer, merge_overrides, plan_reprice,
+    BuiltinLayer, OVERRIDES_FILE, PriceError, PriceMatcher, PriceTable, RequestCombo, UPDATE_FILE,
+    load_builtin_layer, load_overrides, make_pricer_with_plugin_prices, merge_overrides,
+    parse_price_table, plan_reprice, table_digests,
 };
 use store::{ChangeSignal, StoreError, open_read_only, query_pricing_combos, query_pricing_state};
 
-use crate::resources::builtin_prices;
+use crate::{
+    resources::{builtin_plugins, builtin_prices},
+    usage::{UsageError, load_plugin_registry},
+};
+
+const PLUGIN_PRICES_KEY: &str = "\0plugin-prices";
 
 /// 每次 `WriteRequest::Reprice` 携带的默认 `(provider, model)` 组合数上限。
 pub const DEFAULT_REPRICE_BATCH_SIZE: usize = 32;
@@ -22,6 +29,10 @@ pub const DEFAULT_REPRICE_BATCH_SIZE: usize = 32;
 pub enum PricingSyncError {
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Usage(#[from] UsageError),
+    #[error("插件价格摘要无效：{0}")]
+    PluginDigests(#[from] serde_json::Error),
     #[error("写线程已关闭")]
     WriterClosed,
 }
@@ -36,6 +47,8 @@ pub struct PricingSyncReport {
     /// 价格更新文件加载失败时的错误（该文件被忽略）；`None` 表示无更新文件或更新已生效。
     /// 由读取数据目录内置层的入口填写，指定内置表的入口恒为 `None`。
     pub update_error: Option<PriceError>,
+    /// 无效的内嵌价格表及所属插件标识。
+    pub plugin_price_errors: Vec<(String, PriceError)>,
     /// 本次经写线程重算的 `(provider, model)` 组合。
     pub repriced_groups: Vec<(Option<String>, String)>,
     /// 本次发出的 `WriteRequest::Reprice` 批次数（含仅更新 `pricing_state` 的空组合批次）。
@@ -112,10 +125,11 @@ pub fn sync_pricing_with_progress(
     progress: impl FnMut(u64, u64),
 ) -> Result<PricingSyncReport, PricingSyncError> {
     let builtin = load_builtin(data_dir);
-    let mut report = sync_pricing_with_builtin_and_progress(
+    let mut report = sync_pricing_with_manifests(
         data_dir,
         db_path,
         &builtin.table,
+        builtin_plugins(),
         writer_tx,
         signals,
         DEFAULT_REPRICE_BATCH_SIZE,
@@ -153,10 +167,62 @@ pub fn sync_pricing_with_builtin_and_progress(
     writer_tx: &Sender<WriteRequest>,
     signals: &Receiver<ChangeSignal>,
     batch_size: usize,
+    progress: impl FnMut(u64, u64),
+) -> Result<PricingSyncReport, PricingSyncError> {
+    sync_pricing_with_manifests(
+        data_dir,
+        db_path,
+        builtin,
+        &[],
+        writer_tx,
+        signals,
+        batch_size,
+        progress,
+    )
+}
+
+fn sync_pricing_with_manifests(
+    data_dir: &Path,
+    db_path: &Path,
+    builtin: &PriceTable,
+    manifests: &[(&str, &str)],
+    writer_tx: &Sender<WriteRequest>,
+    signals: &Receiver<ChangeSignal>,
+    batch_size: usize,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<PricingSyncReport, PricingSyncError> {
     let (table, override_error) = load_effective_table_with_builtin(data_dir, builtin);
-    let pricer = make_pricer(Arc::clone(&table));
+    let registry = load_plugin_registry(db_path, manifests, &data_dir.join("plugins"));
+    let mut plugin_prices = BTreeMap::new();
+    let mut plugin_price_errors = Vec::new();
+    if let Ok((plugins, _)) = &registry {
+        for plugin in plugins {
+            if plugin.status != plugin::PluginStatus::Enabled {
+                continue;
+            }
+            if let Some(json) = plugin
+                .manifest
+                .as_ref()
+                .and_then(|manifest| manifest.plugin.prices_json.as_deref())
+            {
+                match parse_price_table(json) {
+                    Ok(prices) => {
+                        plugin_prices.insert(plugin.id.clone(), Arc::new(prices));
+                    }
+                    Err(error) => plugin_price_errors.push((plugin.id.clone(), error)),
+                }
+            }
+        }
+    }
+    let plugin_digests: BTreeMap<_, _> = plugin_prices
+        .iter()
+        .map(|(id, prices)| (id.clone(), table_digests(prices)))
+        .collect();
+    let matchers: BTreeMap<_, _> = plugin_prices
+        .iter()
+        .map(|(id, prices)| (id.clone(), PriceMatcher::new(Arc::clone(prices))))
+        .collect();
+    let pricer = make_pricer_with_plugin_prices(Arc::clone(&table), plugin_prices);
 
     let mut other_signals = Vec::new();
     writer_tx
@@ -167,29 +233,60 @@ pub fn sync_pricing_with_builtin_and_progress(
         |signal| matches!(signal, ChangeSignal::PricerApplied),
         &mut other_signals,
     )?;
+    registry?;
 
-    let (stored_digests, request_combos) = {
+    let (mut stored_digests, combos) = {
         let reader = open_read_only(db_path)?;
-        let stored_digests = query_pricing_state(&reader)?;
-        let combos = query_pricing_combos(&reader)?;
-        let request_combos = combos
-            .into_iter()
-            .map(|combo| RequestCombo {
-                provider: combo.provider,
-                model: combo.model,
-                price_model: combo.price_model,
-            })
-            .collect::<Vec<_>>();
-        (stored_digests, request_combos)
+        (
+            query_pricing_state(&reader)?,
+            query_pricing_combos(&reader)?,
+        )
     };
+    let stored_plugin_digests: BTreeMap<String, BTreeMap<String, String>> = stored_digests
+        .remove(PLUGIN_PRICES_KEY)
+        .map(|json| serde_json::from_str(&json))
+        .transpose()?
+        .unwrap_or_default();
+    let request_combos: Vec<_> = combos
+        .iter()
+        .filter(|combo| {
+            !matchers.get(&combo.plugin_id).is_some_and(|matcher| {
+                matcher
+                    .find(combo.provider.as_deref(), &combo.model)
+                    .is_some()
+            })
+        })
+        .map(|combo| RequestCombo {
+            provider: combo.provider.clone(),
+            model: combo.model.clone(),
+            price_model: combo.price_model.clone(),
+        })
+        .collect();
 
-    let plan = plan_reprice(&table, &stored_digests, &request_combos);
+    let mut plan = plan_reprice(&table, &stored_digests, &request_combos);
+    if stored_plugin_digests != plugin_digests {
+        let mut groups: BTreeSet<_> = plan.groups.into_iter().collect();
+        for combo in &combos {
+            if stored_plugin_digests.get(&combo.plugin_id) != plugin_digests.get(&combo.plugin_id) {
+                groups.insert((combo.provider.clone(), combo.model.clone()));
+            }
+        }
+        plan.groups = groups.into_iter().collect();
+        plan.state_changed = true;
+    }
+    if !plugin_digests.is_empty() {
+        plan.digests.insert(
+            PLUGIN_PRICES_KEY.to_owned(),
+            serde_json::to_string(&plugin_digests)?,
+        );
+    }
     if plan.is_empty() {
         progress(0, 0);
         return Ok(PricingSyncReport {
             table,
             override_error,
             update_error: None,
+            plugin_price_errors,
             repriced_groups: Vec::new(),
             batches: 0,
             other_signals,
@@ -215,6 +312,7 @@ pub fn sync_pricing_with_builtin_and_progress(
         table,
         override_error,
         update_error: None,
+        plugin_price_errors,
         repriced_groups: plan.groups,
         batches,
         other_signals,
