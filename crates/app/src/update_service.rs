@@ -441,6 +441,7 @@ enum RollbackStatus {
     /// 已回滚成功。
     RolledBack,
     /// 回滚失败，须保留备份目录。
+    #[cfg(any(windows, test))]
     RollbackFailed,
 }
 
@@ -790,6 +791,7 @@ fn run_update<O: UpdateOps>(
                     let _ = fs::remove_dir_all(&backup_dir);
                     failure.message
                 }
+                #[cfg(any(windows, test))]
                 RollbackStatus::RollbackFailed => {
                     format!(
                         "{}；备份已保留在：{}",
@@ -818,6 +820,7 @@ fn run_update<O: UpdateOps>(
                     let _ = fs::remove_dir_all(&backup_dir);
                     failure.message
                 }
+                #[cfg(any(windows, test))]
                 RollbackStatus::RollbackFailed => {
                     format!(
                         "{}；备份已保留在：{}",
