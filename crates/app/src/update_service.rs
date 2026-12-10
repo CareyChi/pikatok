@@ -317,7 +317,7 @@ impl UpdateControl {
             .map_err(|_| UpdateServiceError::Closed)
     }
 
-    /// 启动后界面空闲时触发一次自动检查（仅在 `settings.automatic` 开启且空闲时实际请求）。
+    /// 启动后界面空闲时触发一次自动检查（自动检查或模拟更新开启且空闲时实际请求）。
     pub fn trigger_auto_check(&self) -> Result<(), UpdateServiceError> {
         if self.shared.state().is_busy() {
             return Ok(());
@@ -641,10 +641,13 @@ fn spawn_with_ops<O: UpdateOps>(
                     Command::Stop => break,
                     Command::ApplySettings(next, simulate) => {
                         let channel_changed = next.channel != settings.channel;
+                        let simulation_disabled = simulate_update && !simulate;
                         settings = next;
                         simulate_update = simulate;
                         worker_shared.set_channel(settings.channel);
-                        if channel_changed && !worker_shared.state().is_updating() {
+                        if (channel_changed || simulation_disabled)
+                            && !worker_shared.state().is_updating()
+                        {
                             worker_shared.set_available(None);
                             if !worker_shared.state().is_busy() {
                                 worker_shared.set_state(UpdateState::Idle);
@@ -652,7 +655,9 @@ fn spawn_with_ops<O: UpdateOps>(
                         }
                     }
                     Command::AutoCheck => {
-                        if !settings.automatic || worker_shared.state().is_busy() {
+                        if !(settings.automatic || simulate_update)
+                            || worker_shared.state().is_busy()
+                        {
                             continue;
                         }
                         run_check(
@@ -1189,7 +1194,7 @@ mod tests {
         let handle = spawn_with_ops(test_config(&temp), ops).unwrap();
         let rx = attach_recorder(&handle);
 
-        // 自动检查关闭时触发不执行网络检查。
+        // 自动检查和模拟更新均关闭时，触发不执行检查。
         handle.trigger_auto_check().unwrap();
         assert!(rx.recv_timeout(Duration::from_millis(80)).is_err());
         assert_eq!(check_calls.load(Ordering::SeqCst), 0);
@@ -1210,7 +1215,16 @@ mod tests {
         assert_eq!(states, vec![UpdateState::Checking, UpdateState::Idle]);
         assert_eq!(check_calls.load(Ordering::SeqCst), 1);
 
-        // 再次自动检查成功进入 Available。
+        // 仅开启模拟更新时，启动检查仍成功进入 Available。
+        handle
+            .apply_settings(
+                UpdateSettings {
+                    automatic: false,
+                    channel: UpdateChannel::Nightly,
+                },
+                true,
+            )
+            .unwrap();
         handle.trigger_auto_check().unwrap();
         let states = collect_until(&rx, |s| matches!(s, UpdateState::Available(_)));
         assert!(matches!(
@@ -1653,6 +1667,36 @@ mod tests {
             ));
             handle.stop().unwrap();
         }
+    }
+
+    #[test]
+    fn disabling_simulation_clears_available_unless_updating() {
+        let temp = TempDir::new();
+        let available = sample_available("0.2.0");
+        let disable_simulation = |state| {
+            let mut config = test_config(&temp);
+            config.simulate_update = true;
+            let settings = config.settings.clone();
+            let handle = spawn_with_ops(config, FakeOps::new()).unwrap();
+            let control = handle.control();
+            control.shared.set_available(Some(available.clone()));
+            control.shared.set_state(state);
+
+            handle.apply_settings(settings, false).unwrap();
+            handle.stop().unwrap();
+            control.available()
+        };
+
+        assert_eq!(
+            disable_simulation(UpdateState::Available(available.clone())),
+            None
+        );
+        assert_eq!(
+            disable_simulation(UpdateState::Restarting {
+                version: available.version.clone(),
+            }),
+            Some(available.clone())
+        );
     }
 
     #[test]

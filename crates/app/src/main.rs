@@ -1982,7 +1982,7 @@ fn run_ui<C>(
             }
         })?;
     }
-    if !update.is_handoff_launch() {
+    {
         let update = update.control();
         let _ = slint::invoke_from_event_loop(move || {
             if let Err(error) = update.trigger_auto_check() {

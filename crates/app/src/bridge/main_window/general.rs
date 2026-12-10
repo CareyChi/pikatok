@@ -131,9 +131,7 @@ pub fn attach_update_settings(
                 eprintln!("保存设置失败：{error}");
                 return;
             }
-            if enable
-                && let Err(error) = update_for_simulation.check_now(settings.get().update.channel)
-            {
+            if let Err(error) = update_for_simulation.check_now(settings.get().update.channel) {
                 eprintln!("检查更新失败：{error}");
             }
         });
