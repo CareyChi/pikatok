@@ -128,8 +128,10 @@ pub fn sync_pricing_with_progress(
     let mut report = sync_pricing_with_manifests(
         data_dir,
         db_path,
-        &builtin.table,
-        builtin_plugins(),
+        PricingSources {
+            builtin: &builtin.table,
+            manifests: builtin_plugins(),
+        },
         writer_tx,
         signals,
         DEFAULT_REPRICE_BATCH_SIZE,
@@ -172,8 +174,10 @@ pub fn sync_pricing_with_builtin_and_progress(
     sync_pricing_with_manifests(
         data_dir,
         db_path,
-        builtin,
-        &[],
+        PricingSources {
+            builtin,
+            manifests: &[],
+        },
         writer_tx,
         signals,
         batch_size,
@@ -181,18 +185,22 @@ pub fn sync_pricing_with_builtin_and_progress(
     )
 }
 
+struct PricingSources<'a> {
+    builtin: &'a PriceTable,
+    manifests: &'a [(&'a str, &'a str)],
+}
+
 fn sync_pricing_with_manifests(
     data_dir: &Path,
     db_path: &Path,
-    builtin: &PriceTable,
-    manifests: &[(&str, &str)],
+    sources: PricingSources<'_>,
     writer_tx: &Sender<WriteRequest>,
     signals: &Receiver<ChangeSignal>,
     batch_size: usize,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<PricingSyncReport, PricingSyncError> {
-    let (table, override_error) = load_effective_table_with_builtin(data_dir, builtin);
-    let registry = load_plugin_registry(db_path, manifests, &data_dir.join("plugins"));
+    let (table, override_error) = load_effective_table_with_builtin(data_dir, sources.builtin);
+    let registry = load_plugin_registry(db_path, sources.manifests, &data_dir.join("plugins"));
     let mut plugin_prices = BTreeMap::new();
     let mut plugin_price_errors = Vec::new();
     if let Ok((plugins, _)) = &registry {

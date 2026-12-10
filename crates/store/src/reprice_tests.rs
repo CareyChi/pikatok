@@ -497,18 +497,21 @@ fn query_pricing_combos_and_state_support_skipping_unchanged_groups() {
                 provider: None,
                 model: "model-a".into(),
                 price_model: Some("price-a".into()),
+                plugin_id: "example".into(),
                 requests: 2,
             },
             PricingCombo {
                 provider: Some("p1".into()),
                 model: "model-a".into(),
                 price_model: Some("price-a".into()),
+                plugin_id: "example".into(),
                 requests: 1,
             },
             PricingCombo {
                 provider: Some("p1".into()),
                 model: "model-b".into(),
                 price_model: None,
+                plugin_id: "example".into(),
                 requests: 1,
             },
         ]
