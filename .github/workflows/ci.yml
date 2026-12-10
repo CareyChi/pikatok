@@ -199,7 +199,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-check-v2-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-check-v3-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-check-v3-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-
 
       - name: fmt
         if: ${{ !cancelled() && steps.rust.outcome == 'success' && matrix.fmt }}
@@ -286,6 +288,8 @@ jobs:
       contents: write
     env:
       ASSET_NAME: ${{ fromJSON(needs.prepare.outputs.assets)[matrix.target] }}
+      CARGO_PROFILE_RELEASE_LTO: ${{ needs.prepare.outputs.mode == 'stable' && 'fat' || 'thin' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ needs.prepare.outputs.mode == 'stable' && '1' || '16' }}
     steps:
       - name: 检出
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -336,7 +340,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-build-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-build-v3-${{ needs.prepare.outputs.mode == 'stable' && 'stable' || 'dev' }}-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-build-v3-${{ needs.prepare.outputs.mode == 'stable' && 'stable' || 'dev' }}-${{ matrix.target }}-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_VERSION }}-
 
       # 只构建托盘程序 pikatok；开发用的 pikatok-report 不随发行包分发。
       # Windows 发行包是便携 zip，要求解压即用，故静态链接 C 运行时（仅作用于本步骤）。
