@@ -14,6 +14,7 @@ pub struct Settings {
     pub quota: Quota,
     pub plugins: Plugins,
     pub update: UpdateSettings,
+    pub developer: DeveloperSettings,
     pub alerts: Alerts,
     pub window: WindowSettings,
 }
@@ -320,6 +321,14 @@ pub struct Plugins {
 pub struct UpdateSettings {
     pub automatic: bool,
     pub channel: UpdateChannel,
+}
+
+/// 开发者设置（data-model.md §3）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct DeveloperSettings {
+    pub unlocked: bool,
+    pub simulate_update: bool,
 }
 
 /// 软件更新通道。
@@ -790,6 +799,43 @@ mod tests {
         assert_eq!(issue.unwrap().line, 2);
         assert_eq!(fallback, Settings::default());
         assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+    }
+
+    #[test]
+    fn developer_settings_default_and_round_trip() {
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.toml");
+        fs::write(&path, "[general]\n").unwrap();
+
+        let (mut settings, issue) = Settings::load(&path).unwrap();
+        assert!(issue.is_none());
+        assert!(!settings.developer.unlocked);
+        assert!(!settings.developer.simulate_update);
+
+        settings.developer.unlocked = true;
+        settings.developer.simulate_update = true;
+        settings.save(&path).unwrap();
+
+        let (reloaded, issue) = Settings::load(&path).unwrap();
+        assert!(issue.is_none());
+        assert_eq!(reloaded.developer, settings.developer);
+    }
+
+    #[test]
+    fn developer_settings_save_preserves_unknown_keys_and_comments() {
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.toml");
+        let text = "# settings\n[developer]\nunlocked = true\n# toggle\nsimulate_update = true # keep\ncustom = 2\n";
+        fs::write(&path, text).unwrap();
+        let (mut settings, issue) = Settings::load(&path).unwrap();
+        assert!(issue.is_none());
+        settings.developer.simulate_update = false;
+        settings.save(&path).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            text.replace("simulate_update = true", "simulate_update = false")
+        );
     }
 
     #[test]

@@ -169,6 +169,7 @@ pub struct UpdateServiceConfig {
     pub arch: String,
     /// 初始更新设置。
     pub settings: UpdateSettings,
+    pub simulate_update: bool,
     /// 是否允许应用内自动下载与安装（仅 Windows 为 `true`）。
     pub allow_self_update: bool,
     /// 本进程是否由更新交接启动。
@@ -186,6 +187,7 @@ impl Default for UpdateServiceConfig {
             os: std::env::consts::OS.to_owned(),
             arch: std::env::consts::ARCH.to_owned(),
             settings: UpdateSettings::default(),
+            simulate_update: false,
             allow_self_update: cfg!(windows),
             handoff: None,
         }
@@ -272,7 +274,7 @@ impl Shared {
 enum Command {
     AutoCheck,
     ManualCheck(UpdateChannel),
-    ApplySettings(UpdateSettings),
+    ApplySettings(UpdateSettings, bool),
     StartUpdate,
     Stop,
 }
@@ -325,10 +327,14 @@ impl UpdateControl {
             .map_err(|_| UpdateServiceError::Closed)
     }
 
-    /// 同步最新的更新设置（`automatic`、`channel`）。
-    pub fn apply_settings(&self, settings: UpdateSettings) -> Result<(), UpdateServiceError> {
+    /// 同步最新的更新设置与模拟更新开关。
+    pub fn apply_settings(
+        &self,
+        settings: UpdateSettings,
+        simulate_update: bool,
+    ) -> Result<(), UpdateServiceError> {
         self.tx
-            .send(Command::ApplySettings(settings))
+            .send(Command::ApplySettings(settings, simulate_update))
             .map_err(|_| UpdateServiceError::Closed)
     }
 
@@ -406,8 +412,12 @@ impl UpdateHandle {
     }
 
     /// 同步最新的更新设置。
-    pub fn apply_settings(&self, settings: UpdateSettings) -> Result<(), UpdateServiceError> {
-        self.control.apply_settings(settings)
+    pub fn apply_settings(
+        &self,
+        settings: UpdateSettings,
+        simulate_update: bool,
+    ) -> Result<(), UpdateServiceError> {
+        self.control.apply_settings(settings, simulate_update)
     }
 
     /// 开始下载、安装并交接重启。
@@ -470,6 +480,7 @@ trait UpdateOps: Send + 'static {
         current_version: &str,
         os: &str,
         arch: &str,
+        simulate: bool,
     ) -> Result<UpdateCheckOutcome, UpdateCheckError>;
 
     fn download(
@@ -517,8 +528,9 @@ impl UpdateOps for SystemUpdateOps {
         current_version: &str,
         os: &str,
         arch: &str,
+        simulate: bool,
     ) -> Result<UpdateCheckOutcome, UpdateCheckError> {
-        update_check::check_update(&UreqClient, channel, current_version, os, arch)
+        update_check::check_update(&UreqClient, channel, current_version, os, arch, simulate)
     }
 
     fn download(
@@ -623,12 +635,14 @@ fn spawn_with_ops<O: UpdateOps>(
         .name("pikatok-update-service".into())
         .spawn(move || {
             let mut settings = config.settings.clone();
+            let mut simulate_update = config.simulate_update;
             while let Ok(command) = rx.recv() {
                 match command {
                     Command::Stop => break,
-                    Command::ApplySettings(next) => {
+                    Command::ApplySettings(next, simulate) => {
                         let channel_changed = next.channel != settings.channel;
                         settings = next;
+                        simulate_update = simulate;
                         worker_shared.set_channel(settings.channel);
                         if channel_changed && !worker_shared.state().is_updating() {
                             worker_shared.set_available(None);
@@ -641,13 +655,27 @@ fn spawn_with_ops<O: UpdateOps>(
                         if !settings.automatic || worker_shared.state().is_busy() {
                             continue;
                         }
-                        run_check(&worker_shared, &ops, &config, settings.channel, false);
+                        run_check(
+                            &worker_shared,
+                            &ops,
+                            &config,
+                            settings.channel,
+                            false,
+                            simulate_update,
+                        );
                     }
                     Command::ManualCheck(channel) => {
                         if worker_shared.state().is_busy() {
                             continue;
                         }
-                        run_check(&worker_shared, &ops, &config, channel, true);
+                        run_check(
+                            &worker_shared,
+                            &ops,
+                            &config,
+                            channel,
+                            true,
+                            simulate_update,
+                        );
                     }
                     Command::StartUpdate => {
                         if !config.allow_self_update || worker_shared.state().is_busy() {
@@ -672,9 +700,16 @@ fn run_check<O: UpdateOps>(
     config: &UpdateServiceConfig,
     channel: UpdateChannel,
     manual: bool,
+    simulate_update: bool,
 ) {
     shared.set_state(UpdateState::Checking);
-    match ops.check(channel, &config.current_version, &config.os, &config.arch) {
+    match ops.check(
+        channel,
+        &config.current_version,
+        &config.os,
+        &config.arch,
+        simulate_update,
+    ) {
         Ok(UpdateCheckOutcome::Available(available)) => {
             shared.set_available(Some(available.clone()));
             shared.set_state(UpdateState::Available(available));
@@ -945,7 +980,13 @@ mod tests {
     }
 
     type CheckFn = Box<
-        dyn Fn(UpdateChannel, &str, &str, &str) -> Result<UpdateCheckOutcome, UpdateCheckError>
+        dyn Fn(
+                UpdateChannel,
+                &str,
+                &str,
+                &str,
+                bool,
+            ) -> Result<UpdateCheckOutcome, UpdateCheckError>
             + Send
             + Sync,
     >;
@@ -978,7 +1019,7 @@ mod tests {
             Self {
                 check_calls: Arc::new(AtomicUsize::new(0)),
                 rollback_calls: Arc::new(AtomicUsize::new(0)),
-                check_fn: Box::new(|_, _, _, _| Ok(UpdateCheckOutcome::UpToDate)),
+                check_fn: Box::new(|_, _, _, _, _| Ok(UpdateCheckOutcome::UpToDate)),
                 download_fn: Box::new(|_, staging_dir, progress, _| {
                     let dir = staging_dir.join("extracted");
                     fs::create_dir_all(&dir).unwrap();
@@ -1008,9 +1049,10 @@ mod tests {
             current_version: &str,
             os: &str,
             arch: &str,
+            simulate: bool,
         ) -> Result<UpdateCheckOutcome, UpdateCheckError> {
             self.check_calls.fetch_add(1, Ordering::SeqCst);
-            (self.check_fn)(channel, current_version, os, arch)
+            (self.check_fn)(channel, current_version, os, arch, simulate)
         }
 
         fn download(
@@ -1062,6 +1104,7 @@ mod tests {
                 automatic: false,
                 channel: UpdateChannel::Release,
             },
+            simulate_update: false,
             allow_self_update: true,
             handoff: None,
         }
@@ -1092,6 +1135,43 @@ mod tests {
     }
 
     #[test]
+    fn checks_use_initial_and_updated_simulation_setting() {
+        let temp = TempDir::new();
+        let mut config = test_config(&temp);
+        config.settings.automatic = true;
+        config.simulate_update = true;
+        let settings = config.settings.clone();
+        let mut ops = FakeOps::new();
+        ops.check_fn = Box::new(|_, current, _, _, simulate| {
+            if simulate {
+                Ok(UpdateCheckOutcome::Available(sample_available(current)))
+            } else {
+                Ok(UpdateCheckOutcome::UpToDate)
+            }
+        });
+
+        let handle = spawn_with_ops(config, ops).unwrap();
+        let rx = attach_recorder(&handle);
+        handle.trigger_auto_check().unwrap();
+        let states = collect_until(&rx, |s| matches!(s, UpdateState::Available(_)));
+        assert_eq!(
+            states.last(),
+            Some(&UpdateState::Available(sample_available("0.1.0")))
+        );
+
+        handle.apply_settings(settings, false).unwrap();
+        handle.check_now(UpdateChannel::Release).unwrap();
+        let states = collect_until(&rx, |s| matches!(s, UpdateState::UpToDate { .. }));
+        assert!(matches!(
+            states.last(),
+            Some(UpdateState::UpToDate {
+                no_release: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn auto_check_respects_setting_and_hides_errors() {
         let temp = TempDir::new();
         let mut ops = FakeOps::new();
@@ -1101,7 +1181,7 @@ mod tests {
             Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))),
         ])));
         let outcomes_clone = Arc::clone(&outcomes);
-        ops.check_fn = Box::new(move |channel, _, _, _| {
+        ops.check_fn = Box::new(move |channel, _, _, _, _| {
             assert_eq!(channel, UpdateChannel::Nightly);
             outcomes_clone.lock().unwrap().pop_front().unwrap()
         });
@@ -1117,10 +1197,13 @@ mod tests {
 
         // 开启自动检查并切换通道后，首次失败回到 Idle（不提示错误）。
         handle
-            .apply_settings(UpdateSettings {
-                automatic: true,
-                channel: UpdateChannel::Nightly,
-            })
+            .apply_settings(
+                UpdateSettings {
+                    automatic: true,
+                    channel: UpdateChannel::Nightly,
+                },
+                false,
+            )
             .unwrap();
         handle.trigger_auto_check().unwrap();
         let states = collect_until(&rx, |s| matches!(s, UpdateState::Idle));
@@ -1146,7 +1229,7 @@ mod tests {
         let expected_available = sample_available("0.2.0");
         let avail_clone = expected_available.clone();
         ops.check_fn =
-            Box::new(move |_, _, _, _| Ok(UpdateCheckOutcome::Available(avail_clone.clone())));
+            Box::new(move |_, _, _, _, _| Ok(UpdateCheckOutcome::Available(avail_clone.clone())));
 
         let handle = spawn_with_ops(test_config(&temp), ops).unwrap();
         let rx = attach_recorder(&handle);
@@ -1198,10 +1281,13 @@ mod tests {
 
         // Restarting 状态下自动检查与手动检查均被忽略。
         handle
-            .apply_settings(UpdateSettings {
-                automatic: true,
-                channel: UpdateChannel::Release,
-            })
+            .apply_settings(
+                UpdateSettings {
+                    automatic: true,
+                    channel: UpdateChannel::Release,
+                },
+                false,
+            )
             .unwrap();
         handle.trigger_auto_check().unwrap();
         handle.check_now(UpdateChannel::Release).unwrap();
@@ -1216,7 +1302,7 @@ mod tests {
         {
             let temp = TempDir::new();
             let mut ops = FakeOps::new();
-            ops.check_fn = Box::new(|_, _, _, _| Err(UpdateCheckError::Status(503)));
+            ops.check_fn = Box::new(|_, _, _, _, _| Err(UpdateCheckError::Status(503)));
             let handle = spawn_with_ops(test_config(&temp), ops).unwrap();
             let rx = attach_recorder(&handle);
 
@@ -1236,8 +1322,9 @@ mod tests {
         {
             let temp = TempDir::new();
             let mut ops = FakeOps::new();
-            ops.check_fn =
-                Box::new(|_, _, _, _| Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))));
+            ops.check_fn = Box::new(|_, _, _, _, _| {
+                Ok(UpdateCheckOutcome::Available(sample_available("0.2.0")))
+            });
             ops.download_fn = Box::new(|_, _, _, _| Err(DownloadError::ChecksumMismatch));
             let handle = spawn_with_ops(test_config(&temp), ops).unwrap();
             let rx = attach_recorder(&handle);
@@ -1261,8 +1348,9 @@ mod tests {
         {
             let temp = TempDir::new();
             let mut ops = FakeOps::new();
-            ops.check_fn =
-                Box::new(|_, _, _, _| Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))));
+            ops.check_fn = Box::new(|_, _, _, _, _| {
+                Ok(UpdateCheckOutcome::Available(sample_available("0.2.0")))
+            });
             ops.install_fn = Box::new(|_, _, _| {
                 Err(StepFailure {
                     message: "无法替换文件".into(),
@@ -1291,8 +1379,9 @@ mod tests {
             let temp = TempDir::new();
             let mut ops = FakeOps::new();
             let rollback_calls = Arc::clone(&ops.rollback_calls);
-            ops.check_fn =
-                Box::new(|_, _, _, _| Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))));
+            ops.check_fn = Box::new(|_, _, _, _, _| {
+                Ok(UpdateCheckOutcome::Available(sample_available("0.2.0")))
+            });
             ops.handoff_fn = Box::new(|_, _, _| {
                 Err(StepFailure {
                     message: "写入交接文件失败".into(),
@@ -1326,7 +1415,7 @@ mod tests {
         let (entered_tx, entered_rx): (Sender<()>, Receiver<()>) = unbounded();
 
         ops.check_fn =
-            Box::new(|_, _, _, _| Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))));
+            Box::new(|_, _, _, _, _| Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))));
         ops.download_fn = Box::new(move |_, _, progress, cancel| {
             progress(Progress {
                 downloaded: 200,
@@ -1372,7 +1461,7 @@ mod tests {
         avail.asset = None;
         let avail_clone = avail.clone();
         ops.check_fn =
-            Box::new(move |_, _, _, _| Ok(UpdateCheckOutcome::Available(avail_clone.clone())));
+            Box::new(move |_, _, _, _, _| Ok(UpdateCheckOutcome::Available(avail_clone.clone())));
 
         let mut cfg = test_config(&temp);
         cfg.os = "linux".into();
@@ -1401,7 +1490,7 @@ mod tests {
         ])));
         let outcomes_clone = Arc::clone(&outcomes);
         ops.check_fn =
-            Box::new(move |_, _, _, _| outcomes_clone.lock().unwrap().pop_front().unwrap());
+            Box::new(move |_, _, _, _, _| outcomes_clone.lock().unwrap().pop_front().unwrap());
 
         let handle = spawn_with_ops(test_config(&temp), ops).unwrap();
         let rx = attach_recorder(&handle);
@@ -1485,8 +1574,9 @@ mod tests {
             let captured_backup = Arc::new(Mutex::new(PathBuf::new()));
             let pkg_clone = Arc::clone(&captured_package);
             let bak_clone = Arc::clone(&captured_backup);
-            ops.check_fn =
-                Box::new(|_, _, _, _| Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))));
+            ops.check_fn = Box::new(|_, _, _, _, _| {
+                Ok(UpdateCheckOutcome::Available(sample_available("0.2.0")))
+            });
             ops.install_fn = Box::new(move |package_dir, _, backup_dir| {
                 *pkg_clone.lock().unwrap() = package_dir.to_path_buf();
                 *bak_clone.lock().unwrap() = backup_dir.to_path_buf();
@@ -1526,8 +1616,9 @@ mod tests {
             let captured_backup = Arc::new(Mutex::new(PathBuf::new()));
             let pkg_clone = Arc::clone(&captured_package);
             let bak_clone = Arc::clone(&captured_backup);
-            ops.check_fn =
-                Box::new(|_, _, _, _| Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))));
+            ops.check_fn = Box::new(|_, _, _, _, _| {
+                Ok(UpdateCheckOutcome::Available(sample_available("0.2.0")))
+            });
             ops.install_fn = Box::new(move |package_dir, _, backup_dir| {
                 *pkg_clone.lock().unwrap() = package_dir.to_path_buf();
                 *bak_clone.lock().unwrap() = backup_dir.to_path_buf();
@@ -1568,7 +1659,7 @@ mod tests {
     fn channel_change_clears_available_and_start_update_rejects_mismatch() {
         let temp = TempDir::new();
         let mut ops = FakeOps::new();
-        ops.check_fn = Box::new(|channel, _, _, _| {
+        ops.check_fn = Box::new(|channel, _, _, _, _| {
             let mut avail = sample_available("0.2.0");
             avail.channel = channel;
             Ok(UpdateCheckOutcome::Available(avail))
@@ -1584,10 +1675,13 @@ mod tests {
 
         // 切换通道到 Nightly 后，清空上一通道的 available 并同步状态为 Idle。
         handle
-            .apply_settings(UpdateSettings {
-                automatic: false,
-                channel: UpdateChannel::Nightly,
-            })
+            .apply_settings(
+                UpdateSettings {
+                    automatic: false,
+                    channel: UpdateChannel::Nightly,
+                },
+                false,
+            )
             .unwrap();
         collect_until(&rx, |s| matches!(s, UpdateState::Idle));
         assert!(handle.available().is_none());

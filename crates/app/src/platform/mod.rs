@@ -306,9 +306,14 @@ mod notify;
 pub use notify::send_notification;
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
+mod resize_frame;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub use resize_frame::install_resize_frame;
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod window_frame;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-pub use window_frame::apply_window_frame;
+pub use window_frame::{apply_window_frame, set_window_rect};
 #[cfg(target_os = "windows")]
 pub use window_frame::{raise_window, set_window_alpha};
 

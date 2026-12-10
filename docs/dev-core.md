@@ -614,3 +614,4 @@ pub enum QuotaOutcome {
 | C07 | 合成数据 | 自行定义一个虚构的 `jsonl` 格式及其插件清单（按 [plugin-spec.md](plugin-spec.md) 编写，放在 `crates/ingest/tests/fixtures/synthetic/`），生成可指定规模的该格式日志；向数据库填充指定条数的合成请求（分布于多个插件、模型、项目、档位与计价状态） | 生成 1 GB 日志与百万条请求各一次，供 I06、K07 验收 | ✔ 完成 |
 | C08 | 发行目录布局 | 内置插件与价格表移出可执行文件，改为程序目录下的外部文件，价格数据合为单一 `prices.json`（[architecture.md](architecture.md) §4）；构建脚本复制到构建输出目录；§9.2 的打包与产物核对同步；性能测量脚本复制整个布局 | `cargo test --workspace`；本机构建的程序目录含 `data/builtin/` 且启动后插件与价格可用；推送后 CI 通过，产物内容与 §9.2 一致 | 进行中 |
 | C09 | 软件更新 | [ui.md](ui.md) §4.9 的检查、版本比较、下载与校验、安装与回滚、新进程交接（Windows）；设置 `[update]`（[data-model.md](data-model.md) §3）；检查与下载的出站主机进入主机列表；Linux 只检查并打开发行页 | 单测：版本比较、摘要与大小校验、安装与回滚（临时目录，不碰程序自身）；手动：用本机构建与模拟发行页走一遍 | 未开始 |
+| C10 | 模拟更新 | [ui.md](ui.md) §4.6 开发者：设置 `[developer]`（[data-model.md](data-model.md) §3）；`simulate_update` 开启时版本检查把当前通道的最佳候选视为新版本，下载、校验、安装与交接流程不变 | 单测：开启时同版本与更低版本的发行版判为可更新，关闭时行为不变；手动：开启后走完一次真实更新 | 未开始 |

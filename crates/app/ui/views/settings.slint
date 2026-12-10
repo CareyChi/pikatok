@@ -11,6 +11,7 @@ import { AppearanceSection } from "settings/appearance.slint";
 import { StartupSection } from "settings/startup.slint";
 import { StorageSection } from "settings/data.slint";
 import { AboutSection } from "settings/about.slint";
+import { DeveloperData, DeveloperSection } from "settings/developer.slint";
 
 component AnchorItem {
     in property <string> label: "";
@@ -93,6 +94,9 @@ export component SettingsView inherits Rectangle {
 
     // 滚动位置所在的分段：顶部不高于视口顶部的最后一个；滚到页面底部时取末段
     function section_at(top: length) -> int {
+        if DeveloperData.unlocked && top >= i-developer.y {
+            return 10;
+        }
         if top >= i-about.y {
             return 9;
         }
@@ -140,7 +144,7 @@ export component SettingsView inherits Rectangle {
     private property <length> scroll_top: -i-page.content-y;
     private property <int> active_section: i-page.content-height > i-page.height
         && i-page.content-y <= i-page.height - i-page.content-height
-        ? 9
+        ? (DeveloperData.unlocked ? 10 : 9)
         : root.section_at(root.scroll_top);
     // 滚动后提示框不再对着原来的位置
     changed scroll_top => {
@@ -224,6 +228,13 @@ export component SettingsView inherits Rectangle {
                     root.jump_to(i-about.y);
                 }
             }
+            if DeveloperData.unlocked : AnchorItem {
+                label: @tr("开发者");
+                selected: root.active_section == 10;
+                clicked => {
+                    root.jump_to(i-developer.y);
+                }
+            }
         }
 
         Rectangle {
@@ -257,6 +268,10 @@ export component SettingsView inherits Rectangle {
                 i-startup := StartupSection { }
                 i-storage := StorageSection { }
                 i-about := AboutSection { }
+                i-developer := VerticalLayout {
+                    visible: DeveloperData.unlocked;
+                    if DeveloperData.unlocked : DeveloperSection { }
+                }
             }
         }
     }

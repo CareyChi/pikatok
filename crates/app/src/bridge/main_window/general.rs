@@ -1,4 +1,4 @@
-//! 设置的币种、外观、启动、数据、关于分段的数据接入（ui.md §4.6；dev-ui.md U09）。
+//! 设置的币种、外观、启动、数据、关于、开发者分段的数据接入（ui.md §4.6）。
 //!
 //! 文件、注册表与数据库的读取以及启动项写入在一个后台线程按提交顺序执行；
 //! 设置经 `SharedSettings` 写入，清理请求经写线程执行（dev-core.md K09）。
@@ -14,6 +14,7 @@ use std::{
     process::{Child, Command},
     rc::{Rc, Weak},
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -25,8 +26,8 @@ use store::{ChangeSignal, DateRange};
 
 use super::{
     ui::{
-        AboutData, AlertsData, AppearanceData, CurrencyData, MainWindow, RefreshData, StartupData,
-        StorageData, StoragePurgeState, Theme, ThemeMode,
+        AboutData, AlertsData, AppearanceData, CurrencyData, DeveloperData, MainWindow,
+        RefreshData, StartupData, StorageData, StoragePurgeState, Theme, ThemeMode,
     },
     views::{SharedSettings, ViewContext, ViewModule},
 };
@@ -83,9 +84,9 @@ impl UpdateCommands for UpdateControl {
     }
 }
 
-/// 把更新服务接到设置页的“关于”分段（ui.md §4.6）。
+/// 把更新服务接到设置页的“关于”和“开发者”分段（ui.md §4.6）。
 ///
-/// 写入当前状态、订阅后续变化并绑定“检查更新”与通道切换检查；须在界面线程调用一次。
+/// 写入当前状态、订阅后续变化并接入手动检查、通道切换及模拟更新；须在界面线程调用一次。
 pub fn attach_update_settings(
     window: &MainWindow,
     update: Rc<dyn UpdateCommands>,
@@ -115,6 +116,27 @@ pub fn attach_update_settings(
             eprintln!("检查更新失败：{error}");
         }
     });
+
+    let update_for_simulation = Rc::clone(&update);
+    let simulation_settings = Rc::downgrade(settings);
+    window
+        .global::<DeveloperData>()
+        .on_simulate_toggled(move |enable| {
+            let Some(settings) = simulation_settings.upgrade() else {
+                return;
+            };
+            if let Err(error) =
+                settings.update(|settings| settings.developer.simulate_update = enable)
+            {
+                eprintln!("保存设置失败：{error}");
+                return;
+            }
+            if enable
+                && let Err(error) = update_for_simulation.check_now(settings.get().update.channel)
+            {
+                eprintln!("检查更新失败：{error}");
+            }
+        });
 
     let last_channel = Cell::new(settings.get().update.channel);
     settings.on_change(move |current| {
@@ -224,6 +246,37 @@ impl Drop for Worker {
     }
 }
 
+#[derive(Default)]
+struct DeveloperUnlockClicks {
+    count: u8,
+    last_click: Option<Instant>,
+}
+
+impl DeveloperUnlockClicks {
+    fn right_click(&mut self, now: Instant, settings_open: bool, unlocked: bool) -> bool {
+        if !settings_open || unlocked {
+            *self = Self::default();
+            return false;
+        }
+
+        if self
+            .last_click
+            .is_some_and(|last| now.duration_since(last) <= Duration::from_secs(1))
+        {
+            self.count += 1;
+        } else {
+            self.count = 1;
+        }
+        self.last_click = Some(now);
+
+        if self.count == 7 {
+            *self = Self::default();
+            return true;
+        }
+        false
+    }
+}
+
 pub struct GeneralSettings {
     context: ViewContext,
     worker: Worker,
@@ -238,6 +291,7 @@ pub struct GeneralSettings {
     file_save_failed: bool,
     /// 已启用的语言插件，顺序即语言选项的顺序（第 0 项为内置简体中文）。
     languages: Vec<LanguagePlugin>,
+    developer_unlock_clicks: DeveloperUnlockClicks,
 }
 
 impl GeneralSettings {
@@ -276,6 +330,7 @@ impl GeneralSettings {
             purge_before: None,
             file_save_failed: false,
             languages: Vec::new(),
+            developer_unlock_clicks: DeveloperUnlockClicks::default(),
         }));
         let weak = Rc::downgrade(&module);
 
@@ -300,6 +355,9 @@ impl GeneralSettings {
         window.on_theme_toggle_requested(move || {
             with(&this, |module, window| module.toggle_theme(window));
         });
+
+        let this = weak.clone();
+        window.on_title_right_clicked(move || with(&this, Self::unlock_developer));
 
         let this = weak.clone();
         window
@@ -512,6 +570,17 @@ impl GeneralSettings {
         self.save(|settings| settings.update.channel = channel);
     }
 
+    fn unlock_developer(&mut self, window: &MainWindow) {
+        if self.developer_unlock_clicks.right_click(
+            Instant::now(),
+            window.get_settings_open(),
+            self.context.settings.get().developer.unlocked,
+        ) {
+            self.save(|settings| settings.developer.unlocked = true);
+            window.global::<DeveloperData>().set_unlocked(true);
+        }
+    }
+
     fn request_purge(&mut self, window: &MainWindow) {
         let data = window.global::<StorageData>();
         if data.get_purge_state() == StoragePurgeState::Running {
@@ -652,6 +721,10 @@ impl ViewModule for GeneralSettings {
         about.set_update_automatic(settings.update.automatic);
         about.set_update_channel_index(update_channel_index(settings.update.channel));
         about.set_open_failed(false);
+
+        let developer = window.global::<DeveloperData>();
+        developer.set_unlocked(settings.developer.unlocked);
+        developer.set_simulate_update(settings.developer.simulate_update);
 
         let storage = window.global::<StorageData>();
         storage.set_open_failed(false);
@@ -1022,6 +1095,61 @@ mod tests {
 
     use super::*;
     use crate::settings::SettingsError;
+
+    #[test]
+    fn developer_unlock_requires_seven_rapid_right_clicks() {
+        let mut clicks = DeveloperUnlockClicks::default();
+        let start = Instant::now();
+        for index in 0..7 {
+            let now = start + Duration::from_millis(index * 500);
+            assert_eq!(clicks.right_click(now, true, false), index == 6);
+        }
+    }
+
+    #[test]
+    fn developer_unlock_restarts_after_a_long_gap() {
+        let mut clicks = DeveloperUnlockClicks::default();
+        let start = Instant::now();
+        for index in 0..6 {
+            let now = start + Duration::from_millis(index * 500);
+            assert!(!clicks.right_click(now, true, false));
+        }
+        let restart = start + Duration::from_secs(4);
+        for index in 0..7 {
+            let now = restart + Duration::from_secs(index);
+            assert_eq!(clicks.right_click(now, true, false), index == 6);
+        }
+    }
+
+    #[test]
+    fn developer_unlock_discards_clicks_while_settings_are_closed() {
+        let mut clicks = DeveloperUnlockClicks::default();
+        let start = Instant::now();
+        assert!(!clicks.right_click(start, true, false));
+        for index in 1..=7 {
+            let now = start + Duration::from_millis(index * 100);
+            assert!(!clicks.right_click(now, false, false));
+        }
+        let reopened = start + Duration::from_millis(800);
+        for index in 0..7 {
+            let now = reopened + Duration::from_millis(index * 100);
+            assert_eq!(clicks.right_click(now, true, false), index == 6);
+        }
+    }
+
+    #[test]
+    fn developer_unlock_ignores_clicks_once_unlocked() {
+        let mut clicks = DeveloperUnlockClicks::default();
+        let start = Instant::now();
+        for index in 0..7 {
+            let now = start + Duration::from_millis(index * 500);
+            assert_eq!(clicks.right_click(now, true, false), index == 6);
+        }
+        for index in 7..14 {
+            let now = start + Duration::from_millis(index * 500);
+            assert!(!clicks.right_click(now, true, true));
+        }
+    }
 
     const MANIFEST: &str = r#"
 [plugin]

@@ -204,6 +204,10 @@ order = []                # 软件顺序（插件 id 数组），设置的插件
 automatic = false           # 启动时自动检查更新
 channel = "release"        # 更新通道：release（正式版）| nightly（每日构建）
 
+[developer]
+unlocked = false            # 开发者设置已解锁（ui.md §4.6）
+simulate_update = false     # 模拟更新：把当前通道最新的发行版视为新版本
+
 [alerts]
 thresholds = [80, 95]       # 窗口已用百分比
 balance_below = []          # 余额阈值，如 [{ currency = "USD", amount = "5" }]

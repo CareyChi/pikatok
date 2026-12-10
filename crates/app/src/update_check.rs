@@ -154,6 +154,7 @@ pub fn check_update(
     current_version: &str,
     os: &str,
     arch: &str,
+    simulate: bool,
 ) -> Result<UpdateCheckOutcome, UpdateCheckError> {
     let current =
         parse_release_version(current_version).ok_or(UpdateCheckError::InvalidCurrentVersion)?;
@@ -177,7 +178,7 @@ pub fn check_update(
         Err(_) => return Err(UpdateCheckError::Response),
     };
     match response.status {
-        200 => select_update(&response.body, channel, &current, os, arch),
+        200 => select_update(&response.body, channel, &current, os, arch, simulate),
         404 => Ok(UpdateCheckOutcome::NoRelease),
         status => Err(UpdateCheckError::Status(status)),
     }
@@ -215,6 +216,7 @@ fn select_update(
     current: &ParsedVersion,
     os: &str,
     arch: &str,
+    simulate: bool,
 ) -> Result<UpdateCheckOutcome, UpdateCheckError> {
     let items: Vec<ReleaseItem> =
         serde_json::from_slice(body).map_err(|_| UpdateCheckError::Response)?;
@@ -238,7 +240,7 @@ fn select_update(
         return Ok(UpdateCheckOutcome::NoRelease);
     };
 
-    if !is_newer_than_current(&best, current, current_published_at) {
+    if !simulate && !is_newer_than_current(&best, current, current_published_at) {
         return Ok(UpdateCheckOutcome::UpToDate);
     }
 
@@ -530,6 +532,7 @@ mod tests {
             "1.2.3",
             "windows",
             "x86_64",
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -558,6 +561,7 @@ mod tests {
                 current,
                 "windows",
                 "x86_64",
+                false,
             )
             .unwrap();
             assert_eq!(outcome, UpdateCheckOutcome::UpToDate, "{current}");
@@ -583,10 +587,69 @@ mod tests {
                 "1.2.3",
                 "windows",
                 "x86_64",
+                false,
             )
             .unwrap(),
             UpdateCheckOutcome::NoRelease
         );
+    }
+
+    #[test]
+    fn simulate_update_uses_best_candidate_even_when_same_or_older() {
+        let body = serde_json::json!([
+            release_json("v1.2.3", false, false, "2026-12-10T09:00:00Z", &[]),
+            release_json("v1.2.4", false, false, "2026-12-10T10:00:00Z", &[]),
+            release_json("v1.2.5+abcdef12", true, false, "2026-12-10T11:00:00Z", &[]),
+        ])
+        .to_string();
+
+        for current in ["1.2.4", "1.2.5"] {
+            let outcome = check_update(
+                &FakeReleasesHttp::ok(current, &body),
+                UpdateChannel::Release,
+                current,
+                "linux",
+                "x86_64",
+                true,
+            )
+            .unwrap();
+            let UpdateCheckOutcome::Available(available) = outcome else {
+                panic!("模拟更新应返回可用发行版，实际为 {outcome:?}");
+            };
+            assert_eq!(available.version, "1.2.4");
+            assert_eq!(available.asset, None);
+        }
+
+        assert_eq!(
+            check_update(
+                &FakeReleasesHttp::ok("1.2.4", &body),
+                UpdateChannel::Release,
+                "1.2.4",
+                "windows",
+                "x86_64",
+                true,
+            ),
+            Err(UpdateCheckError::AssetMissing(
+                "pikatok-1.2.4-windows-x64.zip".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn empty_release_list_returns_no_release_with_or_without_simulation() {
+        for simulate in [false, true] {
+            assert_eq!(
+                check_update(
+                    &FakeReleasesHttp::ok("1.2.4", "[]"),
+                    UpdateChannel::Release,
+                    "1.2.4",
+                    "windows",
+                    "x86_64",
+                    simulate,
+                ),
+                Ok(UpdateCheckOutcome::NoRelease)
+            );
+        }
     }
 
     #[test]
@@ -625,6 +688,7 @@ mod tests {
             "0.1.3+11111111",
             "windows",
             "x64",
+            false,
         )
         .unwrap();
         assert!(matches!(
@@ -644,6 +708,7 @@ mod tests {
                 "0.1.3+22222222",
                 "windows",
                 "x64",
+                false,
             )
             .unwrap(),
             UpdateCheckOutcome::UpToDate
@@ -662,6 +727,7 @@ mod tests {
                 "0.1.3+22222222",
                 "windows",
                 "x64",
+                false,
             )
             .unwrap(),
             UpdateCheckOutcome::UpToDate
@@ -685,6 +751,7 @@ mod tests {
             "0.1.3+11111111",
             "windows",
             "x64",
+            false,
         )
         .unwrap();
         assert!(matches!(
@@ -720,6 +787,7 @@ mod tests {
                 "0.1.0",
                 "windows",
                 arch,
+                false,
             )
             .unwrap();
             let UpdateCheckOutcome::Available(available) = outcome else {
@@ -738,6 +806,7 @@ mod tests {
             "0.1.0",
             "linux",
             "x86_64",
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -767,6 +836,7 @@ mod tests {
                 "0.1.0",
                 "windows",
                 "aarch64",
+                false,
             ),
             Err(UpdateCheckError::AssetMissing(
                 "pikatok-0.2.0-windows-arm64.zip".into()
@@ -790,6 +860,7 @@ mod tests {
                     "0.1.0",
                     "windows",
                     "x86_64",
+                    false,
                 ),
                 Err(UpdateCheckError::InvalidDigest)
             );
@@ -805,6 +876,7 @@ mod tests {
                 "0.1.0",
                 "windows",
                 "x86_64",
+                false,
             ),
             Ok(UpdateCheckOutcome::NoRelease)
         );
@@ -815,6 +887,7 @@ mod tests {
                 "0.1.0",
                 "windows",
                 "x86_64",
+                false,
             ),
             Err(UpdateCheckError::Status(403))
         );
@@ -825,6 +898,7 @@ mod tests {
                 "0.1.0",
                 "windows",
                 "x86_64",
+                false,
             ),
             Err(UpdateCheckError::Network)
         );
@@ -835,6 +909,7 @@ mod tests {
                 "0.1.0",
                 "windows",
                 "x86_64",
+                false,
             ),
             Err(UpdateCheckError::Response)
         );
@@ -845,6 +920,7 @@ mod tests {
                 "0.1.0",
                 "windows",
                 "x86_64",
+                false,
             ),
             Err(UpdateCheckError::Response)
         );
@@ -855,6 +931,7 @@ mod tests {
                 "bad",
                 "windows",
                 "x86_64",
+                false,
             ),
             Err(UpdateCheckError::InvalidCurrentVersion)
         );

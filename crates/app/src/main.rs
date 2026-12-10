@@ -42,7 +42,7 @@ use app::data_dir::{Platform, resolve_data_dir};
 use app::logging::Logger;
 use app::platform::{
     PANEL_LOGICAL_WIDTH, PanelHover, PhysicalRect, PhysicalSize, apply_window_frame,
-    reduce_motion_enabled, resolve_panel_position,
+    install_resize_frame, reduce_motion_enabled, resolve_panel_position,
 };
 use app::pricing_service::{
     PricingService, PricingServiceConfig, spawn_pricing_service, split_pricing_signals,
@@ -302,16 +302,30 @@ fn apply_panel_frame(panel: &PanelWindow) {
 
 fn apply_main_frame(main_window: &MainWindow) {
     if main_window.window().has_winit_window() {
+        if let Err(error) = install_resize_frame(main_window.window()) {
+            eprintln!("设置主窗口缩放处理失败：{error}");
+        }
         let border = main_window.global::<Theme>().get_window_border();
         main_window.set_compositor_frame(apply_frame_now(main_window.window(), border));
         return;
     }
     let main_window = main_window.clone_strong();
     let spawned = slint::spawn_local(async move {
-        let handled = compositor_frame(main_window.window(), || {
-            main_window.global::<Theme>().get_window_border()
-        })
-        .await;
+        let handled = match main_window.window().winit_window().await {
+            Ok(_) => {
+                if let Err(error) = install_resize_frame(main_window.window()) {
+                    eprintln!("设置主窗口缩放处理失败：{error}");
+                }
+                apply_frame_now(
+                    main_window.window(),
+                    main_window.global::<Theme>().get_window_border(),
+                )
+            }
+            Err(error) => {
+                eprintln!("设置窗口圆角与边框失败：{error}");
+                false
+            }
+        };
         main_window.set_compositor_frame(handled);
     });
     if let Err(error) = spawned {
@@ -1578,7 +1592,9 @@ fn run_ui<C>(
             if let Err(error) = usage.set_refresh_interval(interval) {
                 eprintln!("更新用量刷新间隔失败：{error}");
             }
-            if let Err(error) = update.apply_settings(settings.update.clone()) {
+            if let Err(error) =
+                update.apply_settings(settings.update.clone(), settings.developer.simulate_update)
+            {
                 eprintln!("更新软件更新设置失败：{error}");
             }
         });
@@ -1668,6 +1684,15 @@ fn run_ui<C>(
         wake_ui();
     });
 
+    let handoff = update.startup_handoff();
+    if let Some(handoff) = &handoff {
+        app::bridge::main_window::update_ui::prepare_handoff(
+            &main_window,
+            main_ctrl.borrow().geometry,
+            &handoff.new_version,
+        )?;
+    }
+
     let (actions_tx, actions) = unbounded();
     let attention_tx = actions_tx.clone();
     let tray = match create_tray(move |action| {
@@ -1684,14 +1709,18 @@ fn run_ui<C>(
             main_window
                 .global::<StartupData>()
                 .set_tray_unavailable(true);
-            main_ctrl.borrow_mut().show(&main_window, &panel);
-            let visible = main_ctrl.borrow().visible;
-            if visible {
-                views.window_shown();
-            }
             None
         }
     };
+    if handoff.is_some() || tray.is_none() {
+        main_ctrl.borrow_mut().show(&main_window, &panel);
+        if main_ctrl.borrow().visible {
+            views.window_shown();
+            if handoff.is_some() {
+                app::bridge::main_window::update_ui::show_after_handoff(&main_window);
+            }
+        }
+    }
 
     {
         let mut profiles = views.profiles().borrow_mut();
@@ -1953,7 +1982,7 @@ fn run_ui<C>(
             }
         })?;
     }
-    {
+    if !update.is_handoff_launch() {
         let update = update.control();
         let _ = slint::invoke_from_event_loop(move || {
             if let Err(error) = update.trigger_auto_check() {
@@ -2102,6 +2131,7 @@ fn assemble(
             install_dir: program_dir.to_path_buf(),
             temp_dir: app::update_service::update_root_dir(program_dir),
             settings: settings.update.clone(),
+            simulate_update: settings.developer.simulate_update,
             handoff,
             ..UpdateServiceConfig::default()
         })?);

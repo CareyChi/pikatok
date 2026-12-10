@@ -4,7 +4,7 @@
 use std::io;
 
 #[cfg(target_os = "windows")]
-fn win32_handle(window: &slint::Window) -> io::Result<*mut std::ffi::c_void> {
+pub(super) fn win32_handle(window: &slint::Window) -> io::Result<*mut std::ffi::c_void> {
     use slint::winit_030::{
         WinitWindowAccessor,
         winit::raw_window_handle::{HasWindowHandle, RawWindowHandle},
@@ -18,6 +18,43 @@ fn win32_handle(window: &slint::Window) -> io::Result<*mut std::ffi::c_void> {
             },
         )
         .ok_or_else(|| io::Error::other("原生窗口尚未创建"))?
+}
+
+/// 同时设置窗口的物理位置与尺寸。
+#[cfg(target_os = "windows")]
+pub fn set_window_rect(window: &slint::Window, rect: super::PhysicalRect) -> io::Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+
+    let hwnd = win32_handle(window)?;
+    // SAFETY: 句柄属于界面线程上存活的窗口，调用不涉及指针参数。
+    if unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// 非 Windows 平台依次设置物理尺寸与位置。
+#[cfg(target_os = "linux")]
+pub fn set_window_rect(window: &slint::Window, rect: super::PhysicalRect) -> io::Result<()> {
+    window.set_size(slint::WindowSize::Physical(slint::PhysicalSize::new(
+        rect.width as u32,
+        rect.height as u32,
+    )));
+    window.set_position(slint::WindowPosition::Physical(
+        slint::PhysicalPosition::new(rect.x, rect.y),
+    ));
+    Ok(())
 }
 
 /// 整个窗口（含系统画的边框）的不透明度，用于电量面板渐显渐隐（ui.md §2.3）。

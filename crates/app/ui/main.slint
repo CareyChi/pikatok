@@ -19,6 +19,7 @@ import { AppearanceData } from "views/settings/appearance.slint";
 import { StartupData } from "views/settings/startup.slint";
 import { StorageData } from "views/settings/data.slint";
 import { AboutData } from "views/settings/about.slint";
+import { DeveloperData } from "views/settings/developer.slint";
 import { AccountsData } from "views/settings/accounts.slint";
 import { AlertsData } from "views/settings/alerts.slint";
 import { ProfilesData, ProfileSwitchDialog } from "views/settings/profiles.slint";
@@ -38,6 +39,7 @@ export {
     StartupData,
     StorageData,
     AboutData,
+    DeveloperData,
     AccountsData,
     AlertsData,
     ProfilesData,
@@ -474,6 +476,8 @@ export component MainWindow inherits Window {
     callback update_cancel_requested();
     callback update_retry_requested();
     callback update_dismiss_requested();
+    // 标题栏“Pikatok”名称右键（ui.md §4.6 开发者设置解锁）
+    callback title_right_clicked();
 
     // 标准控件（如 ListView 滚动条）的配色跟随应用主题，本窗口的 Palette 随 Theme.dark 设置
     private property <bool> theme_dark: Theme.dark;
@@ -735,6 +739,27 @@ export component MainWindow inherits Window {
                         }
                     }
 
+                    // 标题栏“Pikatok”名称右键区：未启用更新悬停区时接收右键（ui.md §4.6）
+                    TouchArea {
+                        x: i-name.x;
+                        width: i-name.width;
+                        height: parent.height;
+
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down {
+                                if event.button == PointerEventButton.right {
+                                    root.title_right_clicked();
+                                } else if event.button == PointerEventButton.left {
+                                    root.drag_window();
+                                }
+                            }
+                        }
+
+                        double-clicked => {
+                            root.toggle_maximize_requested();
+                        }
+                    }
+
                     // 悬停区：标题名称与版本号（或 New 标签）；只有存在新版本且不在更新中时才有反应（ui.md §4.1）
                     i-zone := TouchArea {
                         x: i-name.x;
@@ -744,8 +769,12 @@ export component MainWindow inherits Window {
 
                         // 悬停区压在拖动区域之上：按下与双击仍按标题栏拖动与最大化处理
                         pointer-event(event) => {
-                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                                root.drag_window();
+                            if event.kind == PointerEventKind.down {
+                                if event.button == PointerEventButton.left {
+                                    root.drag_window();
+                                } else if event.button == PointerEventButton.right {
+                                    root.title_right_clicked();
+                                }
                             }
                         }
 
@@ -1022,8 +1051,10 @@ export component MainWindow inherits Window {
 
             // —— 更新卡片（窗口收缩后替换主界面，ui.md §4.9）——
             if root.update_card_mode : UpdateCard {
-                width: 100%;
-                height: 100%;
+                width: 380px;
+                height: root.update_stage >= 4 ? 240px : 160px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
                 stage: root.update_stage;
                 version: root.update_new_version;
                 progress: root.update_progress;

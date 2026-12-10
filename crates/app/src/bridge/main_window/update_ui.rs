@@ -15,7 +15,8 @@ use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{ComponentHandle, LogicalSize, PhysicalPosition, WindowPosition, WindowSize};
 
 use super::ui::{MainWindow, Theme};
-use super::{LogicalDimensions, clamp_window_size, effective_min_window_size};
+use super::{LogicalDimensions, WindowGeometry, clamp_window_size, effective_min_window_size};
+use crate::platform::{self, PhysicalRect};
 use crate::update_check::UpdateAvailable;
 use crate::update_service::{UpdateHandle, UpdateStage, UpdateState, current_version};
 
@@ -33,6 +34,7 @@ pub const CONTENT_FADEOUT_DURATION: Duration = Duration::from_millis(280);
 /// 下载进度刷新间隔（ui.md §4.9：每 50 ms 刷新）。
 pub const PROGRESS_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
 const ANIMATION_FRAME: Duration = Duration::from_millis(16);
+const HANDOFF_CARD_DURATION: Duration = Duration::from_millis(600);
 
 /// 更新卡片所处阶段。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,11 +368,61 @@ pub fn interpolate_rect(from: WindowRect, to: WindowRect, progress: f32) -> Wind
     }
 }
 
+fn physical_rect(rect: WindowRect, scale: f32) -> PhysicalRect {
+    PhysicalRect {
+        x: rect.x,
+        y: rect.y,
+        width: (rect.width * scale).round() as i32,
+        height: (rect.height * scale).round() as i32,
+    }
+}
+
+fn handoff_saved_rect(geometry: WindowGeometry, position: PhysicalPosition) -> (WindowRect, bool) {
+    (
+        WindowRect {
+            x: geometry.x.unwrap_or(position.x),
+            y: geometry.y.unwrap_or(position.y),
+            width: geometry.width as f32,
+            height: geometry.height as f32,
+        },
+        geometry.maximized,
+    )
+}
+
+#[cfg(windows)]
+fn handoff_scale(x: i32, y: i32) -> io::Result<f32> {
+    use windows_sys::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
+    };
+
+    #[link(name = "shcore")]
+    unsafe extern "system" {
+        fn GetDpiForMonitor(
+            monitor: *mut std::ffi::c_void,
+            dpi_type: i32,
+            x: *mut u32,
+            y: *mut u32,
+        ) -> i32;
+    }
+
+    // SAFETY: 显示器句柄来自系统；输出指针在调用期间有效。
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    let (mut dpi_x, mut dpi_y) = (0, 0);
+    let result = unsafe { GetDpiForMonitor(monitor, 0, &mut dpi_x, &mut dpi_y) };
+    if result < 0 {
+        return Err(io::Error::other(format!("查询显示器缩放失败：{result:#x}")));
+    }
+    Ok(dpi_x as f32 / 96.0)
+}
+
 /// 窗口收缩/展开动画控制器（仅在界面线程访问）。
 #[derive(Default)]
 struct CardAnimator {
     in_card_mode: bool,
     failed_expanded: bool,
+    handoff: bool,
+    handoff_missing_position: (bool, bool),
     saved_window: Option<(WindowRect, bool)>,
     fade_timer: slint::Timer,
     resize_timer: slint::Timer,
@@ -422,17 +474,10 @@ impl CardAnimator {
     }
 
     fn apply_rect(window: &MainWindow, rect: WindowRect) {
-        window
-            .window()
-            .set_size(WindowSize::Logical(LogicalSize::new(
-                rect.width,
-                rect.height,
-            )));
-        window
-            .window()
-            .set_position(WindowPosition::Physical(PhysicalPosition::new(
-                rect.x, rect.y,
-            )));
+        let scale = window.window().scale_factor().max(1.0);
+        if let Err(error) = platform::set_window_rect(window.window(), physical_rect(rect, scale)) {
+            eprintln!("设置更新窗口位置与尺寸失败：{error}");
+        }
     }
 
     fn set_min_size(window: &MainWindow, width: f32, height: f32) {
@@ -540,6 +585,108 @@ impl CardAnimator {
         );
     }
 
+    /// 交接启动时在首次显示前设置卡片，随后复用窗口展开路径。
+    fn prepare_handoff(
+        animator: &Rc<RefCell<Self>>,
+        window: &MainWindow,
+        geometry: WindowGeometry,
+        version: &str,
+    ) -> io::Result<()> {
+        let position = window.window().position();
+        #[cfg(windows)]
+        let scale = handoff_scale(
+            geometry.x.unwrap_or(position.x),
+            geometry.y.unwrap_or(position.y),
+        )?
+        .max(1.0);
+        #[cfg(not(windows))]
+        let scale = window.window().scale_factor().max(1.0);
+        let (origin, maximized) = handoff_saved_rect(geometry, position);
+        let target = centered_target_rect(origin, UPDATE_CARD_WIDTH, UPDATE_CARD_HEIGHT, scale);
+        {
+            let mut state = animator.borrow_mut();
+            state.in_card_mode = true;
+            state.failed_expanded = false;
+            state.handoff = true;
+            state.handoff_missing_position = (geometry.x.is_none(), geometry.y.is_none());
+            state.saved_window = Some((origin, maximized));
+            state.fade_timer.stop();
+            state.resize_timer.stop();
+        }
+        apply(
+            window,
+            &titlebar_update(
+                &UpdateState::Restarting {
+                    version: version.to_owned(),
+                },
+                None,
+            ),
+        );
+        window.set_update_card_mode(true);
+        window.set_update_content_fading(false);
+        window
+            .window()
+            .set_size(WindowSize::Logical(LogicalSize::new(
+                UPDATE_CARD_WIDTH,
+                UPDATE_CARD_HEIGHT,
+            )));
+        if geometry.x.is_some() && geometry.y.is_some() {
+            window
+                .window()
+                .set_position(WindowPosition::Physical(PhysicalPosition::new(
+                    target.x, target.y,
+                )));
+        }
+        Ok(())
+    }
+
+    fn show_after_handoff(animator: &Rc<RefCell<Self>>, window: &MainWindow) {
+        let win_weak = window.as_weak();
+        let anim_weak = Rc::downgrade(animator);
+        let spawned = slint::spawn_local(async move {
+            let (Some(win), Some(anim)) = (win_weak.upgrade(), anim_weak.upgrade()) else {
+                return;
+            };
+            if let Err(error) = win.window().winit_window().await {
+                eprintln!("获取更新窗口失败：{error}");
+                return;
+            }
+            let missing = anim.borrow().handoff_missing_position;
+            if missing.0 || missing.1 {
+                let position = win.window().position();
+                let scale = win.window().scale_factor().max(1.0);
+                let origin = {
+                    let mut state = anim.borrow_mut();
+                    let (origin, _) = state.saved_window.as_mut().expect("交接窗口保存了原始矩形");
+                    if missing.0 {
+                        origin.x = position.x;
+                    }
+                    if missing.1 {
+                        origin.y = position.y;
+                    }
+                    *origin
+                };
+                let target =
+                    centered_target_rect(origin, UPDATE_CARD_WIDTH, UPDATE_CARD_HEIGHT, scale);
+                Self::apply_rect(&win, target);
+            }
+            let win_weak = win.as_weak();
+            let anim_weak = Rc::downgrade(&anim);
+            anim.borrow().fade_timer.start(
+                slint::TimerMode::SingleShot,
+                HANDOFF_CARD_DURATION,
+                move || {
+                    if let (Some(win), Some(anim)) = (win_weak.upgrade(), anim_weak.upgrade()) {
+                        Self::restore_window(&anim, &win);
+                    }
+                },
+            );
+        });
+        if let Err(error) = spawned {
+            eprintln!("启动更新窗口恢复失败：{error}");
+        }
+    }
+
     /// 更新失败时展开卡片至 380 × 240。
     fn expand_for_failure(animator: &Rc<RefCell<Self>>, window: &MainWindow) {
         let should_expand = {
@@ -616,6 +763,7 @@ impl CardAnimator {
             state.failed_expanded = false;
             state.saved_window.take()
         };
+        let handoff = animator.borrow().handoff;
         let work_area = current_work_area();
         window.set_update_content_fading(false);
         let Some((target, was_maximized)) = saved else {
@@ -633,6 +781,12 @@ impl CardAnimator {
             restored.rect,
             CARD_ANIMATION_DURATION,
             move |win| {
+                if handoff {
+                    win.set_update_in_progress(false);
+                    win.set_update_stage(UpdateCardStage::None.to_slint_code());
+                    win.set_update_has_new_version(false);
+                    with_animator(|anim| anim.borrow_mut().handoff = false);
+                }
                 win.set_update_card_mode(false);
                 Self::restore_min_size(win, restored.min_size);
                 if was_maximized {
@@ -697,6 +851,20 @@ impl ProgressThrottle {
     }
 }
 
+/// 为更新交接启动准备首次显示的卡片。
+pub fn prepare_handoff(
+    window: &MainWindow,
+    geometry: WindowGeometry,
+    version: &str,
+) -> io::Result<()> {
+    with_animator(|animator| CardAnimator::prepare_handoff(animator, window, geometry, version))
+}
+
+/// 卡片显示后等待并展开窗口。
+pub fn show_after_handoff(window: &MainWindow) {
+    with_animator(|animator| CardAnimator::show_after_handoff(animator, window));
+}
+
 /// 把更新服务接到主窗口：写入当前状态、绑定更新交互回调并订阅后续变化（ui.md §4.1、§4.9）。
 pub fn attach(window: &MainWindow, update: &UpdateHandle) {
     let control = update.control();
@@ -706,6 +874,7 @@ pub fn attach(window: &MainWindow, update: &UpdateHandle) {
         state.resize_timer.stop();
         state.in_card_mode = false;
         state.failed_expanded = false;
+        state.handoff = false;
         state.saved_window = None;
     });
 
@@ -805,6 +974,9 @@ pub fn attach(window: &MainWindow, update: &UpdateHandle) {
         // 回调在后台线程触发，属性写入须回到事件循环；事件循环已结束时只丢弃这一次更新。
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(window) = weak.upgrade() {
+                if with_animator(|animator| animator.borrow().handoff) {
+                    return;
+                }
                 let data = titlebar_update(&state, control.available().as_ref());
                 apply(&window, &data);
                 with_animator(|animator| {
@@ -1022,6 +1194,65 @@ mod tests {
         assert_eq!(cubic_ease_in_out(1.0), 1.0);
         assert_eq!(interpolate_rect(origin, target, 0.0), origin);
         assert_eq!(interpolate_rect(origin, target, 1.0), target);
+    }
+
+    #[test]
+    fn handoff_restores_saved_geometry_and_maximized_state() {
+        let mut geometry = WindowGeometry {
+            x: Some(-1200),
+            y: Some(40),
+            width: 1200,
+            height: 800,
+            maximized: true,
+        };
+        let position = PhysicalPosition::new(10, 20);
+        let (origin, maximized) = handoff_saved_rect(geometry, position);
+        assert_eq!(
+            origin,
+            WindowRect {
+                x: -1200,
+                y: 40,
+                width: 1200.0,
+                height: 800.0
+            }
+        );
+        assert!(maximized);
+        let target = centered_target_rect(origin, UPDATE_CARD_WIDTH, UPDATE_CARD_HEIGHT, 1.5);
+        assert_eq!((target.x, target.y), (-585, 520));
+        geometry.x = None;
+        geometry.y = None;
+        geometry.maximized = false;
+        let (origin, maximized) = handoff_saved_rect(geometry, position);
+        assert_eq!((origin.x, origin.y), (10, 20));
+        assert!(!maximized);
+    }
+
+    #[test]
+    fn physical_rect_scales_size_without_changing_screen_position() {
+        let rect = WindowRect {
+            x: -800,
+            y: 35,
+            width: 380.0,
+            height: 160.0,
+        };
+        assert_eq!(
+            physical_rect(rect, 1.25),
+            PhysicalRect {
+                x: -800,
+                y: 35,
+                width: 475,
+                height: 200,
+            }
+        );
+        assert_eq!(
+            physical_rect(rect, 1.5),
+            PhysicalRect {
+                x: -800,
+                y: 35,
+                width: 570,
+                height: 240,
+            }
+        );
     }
 
     #[test]

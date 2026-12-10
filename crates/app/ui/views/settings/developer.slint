@@ -1,0 +1,29 @@
+// 设置：开发者分段（ui.md §4.6；dev-ui.md U40A）。
+import { Theme } from "../../theme.slint";
+import { Toggle } from "../../widgets/toggle.slint";
+import { SectionHeading, FieldRow } from "currency.slint";
+
+export global DeveloperData {
+    in-out property <bool> unlocked;
+    in-out property <bool> simulate_update;
+    callback simulate_toggled(bool);
+}
+
+export component DeveloperSection inherits VerticalLayout {
+    spacing: Theme.space_8;
+
+    SectionHeading {
+        text: @tr("开发者");
+    }
+
+    FieldRow {
+        label: @tr("模拟更新");
+
+        Toggle {
+            checked <=> DeveloperData.simulate_update;
+            toggled => {
+                DeveloperData.simulate_toggled(self.checked);
+            }
+        }
+    }
+}
