@@ -185,6 +185,7 @@ pub fn sync_pricing_with_builtin_and_progress(
     )
 }
 
+#[derive(Clone, Copy)]
 struct PricingSources<'a> {
     builtin: &'a PriceTable,
     manifests: &'a [(&'a str, &'a str)],
