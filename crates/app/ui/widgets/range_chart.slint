@@ -1,8 +1,10 @@
-// 范围带柱状图（ui.md §4.1「范围带与柱状图」）：左侧纵坐标三档、所选范围内每天一根柱、
-// 悬停 0.5 秒弹出日期与数值标签、柱下日期标签。
-// 宽高由调用方给定，柱宽、间距与标签间隔按数量自适应；颜色、字号、间距只引用 Theme。
-// bars 由调用方排好序：第 0 项是最近的日期，画在最左。
+// 范围带柱状图与“全部”范围的热力图（ui.md §4.2）。
+// 柱状图：所选范围内每天一根柱（超过 92 天时每月一根），从左到右由远到近（最右为最近）。
+// 热力图：HeatmapData.active 为真时（时间范围为“全部”）同一位置改画热力图。
+// 宽高由调用方给定；柱宽、间距与标签间隔按数量自适应；颜色、字号、间距只引用 Theme。
+// bars 由调用方排好序：第 0 项是最近的日期，画在最右。
 import { Theme } from "../theme.slint";
+import { HeatmapData } from "heatmap.slint";
 
 export struct RangeBar {
     day-label: string,
@@ -11,19 +13,88 @@ export struct RangeBar {
     ratio: float,
 }
 
+// 悬停标签（ui.md §4.2）：横向对准所在柱（块）中心，在柱（块）之间用 120 ms 滑动；
+// 纵向实时跟随指针上方 12 并夹在图表区域内，不加动画；指针离开图表时淡出。
+component ChartTip inherits Rectangle {
+    in property <string> date;
+    in property <string> value;
+    in property <length> center-x;
+    in property <length> pointer-y;
+    in property <length> area-width;
+    in property <length> area-height;
+    in property <bool> shown;
+
+    visible: root.shown || self.opacity > 0;
+    opacity: root.shown ? 1 : 0;
+    animate opacity {
+        duration: Theme.motion_panel_fade;
+        easing: linear;
+    }
+
+    background: Theme.surface;
+    border-width: Theme.border_width;
+    border-color: Theme.hairline;
+    border-radius: Theme.radius_control;
+    width: i-date.preferred-width + i-value.preferred-width + Theme.space_8 * 3;
+    height: max(i-date.preferred-height, i-value.preferred-height) + Theme.space_4 * 2;
+    x: clamp(root.center-x - self.width / 2, Theme.zero, max(Theme.zero, root.area-width - self.width));
+    y: clamp(root.pointer-y - self.height - Theme.space_12, Theme.zero, max(Theme.zero, root.area-height - self.height));
+    animate x {
+        duration: Theme.motion_panel_fade;
+        easing: linear;
+    }
+
+    i-date := Text {
+        x: Theme.space_8;
+        y: (parent.height - self.height) / 2;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        text: root.date;
+        color: Theme.text_dim;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_ui;
+        wrap: no-wrap;
+    }
+
+    i-value := Text {
+        x: Theme.space_8 * 2 + i-date.preferred-width;
+        y: (parent.height - self.height) / 2;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        text: root.value;
+        color: Theme.text;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_mono;
+        wrap: no-wrap;
+    }
+}
+
 export component RangeChart inherits Rectangle {
-    in property <[RangeBar]> bars;        // 第 0 项是最近的日期，画在最左
+    in property <[RangeBar]> bars;        // 第 0 项是最近的日期，画在最右
     in property <string> axis-zero;
     in property <string> axis-half;
     in property <string> axis-max;
 
     accessible-role: image;
 
+    private property <bool> heat: HeatmapData.active;
     private property <int> count: root.bars.length;
-    // 悬停的柱序号；-1 表示鼠标不在柱上
+
+    // —— 悬停：柱序号（热力图时为块序号）；-1 表示指针不在柱（块）上 ——
     private property <int> hover-index: -1;
-    // 悬停满 0.5 秒后才显示标签
-    private property <bool> tip-visible: false;
+    private property <bool> tip-shown: false;
+    private property <length> tip-center-x: Theme.zero;
+    private property <length> tip-pointer-y: Theme.zero;
+    private property <string> tip-date: root.hover-index < 0 ? "" : (root.heat ? HeatmapData.cells[root.hover-index].tooltip-date : root.bars[root.hover-index].tooltip-date);
+    private property <string> tip-value: root.hover-index < 0 ? "" : (root.heat ? HeatmapData.cells[root.hover-index].value-text : root.bars[root.hover-index].value-text);
+
+    // 切到热力图时柱状图不再接收指针事件，须自行清除悬停状态与标签（ui.md §4.2）
+    changed heat => {
+        if root.heat {
+            root.hover-index = -1;
+            root.tip-shown = false;
+        }
+    }
 
     // 纵坐标三档文字的公共尺寸：取三档中最宽、最高的一档
     private property <length> axis-w: max(i-axis-max.preferred-width, max(i-axis-half.preferred-width, i-axis-zero.preferred-width));
@@ -48,8 +119,23 @@ export component RangeChart inherits Rectangle {
     // 标签可用的最左位置：贴住绘图区左缘；最右不超过绘图区右缘
     private property <length> date-max-x: max(Theme.zero, root.plot-w - root.date-w);
 
-    private property <length> hover-h: root.bar_height(root.bars[root.hover-index].ratio, root.plot-h);
-    private property <length> hover-center-x: root.plot-x + root.hover-index * root.step + root.step / 2;
+    // —— 热力图：左侧星期名、上方月份，块为正方形、间距 2（ui.md §4.2）——
+    private property <length> week-w: i-week-probe.preferred-width;
+    private property <length> month-h: i-month-probe.preferred-height;
+    private property <length> grid-x: root.week-w + Theme.space_4;
+    private property <length> grid-y: root.month-h + Theme.space_4;
+    private property <length> grid-w: max(Theme.zero, root.width - root.grid-x);
+    private property <length> grid-h: max(Theme.zero, root.height - root.grid-y);
+    private property <length> cell-gap: Theme.space_4 / 2;
+    private property <int> weeks: Math.floor(HeatmapData.cells.length / 7);
+    // 边长不小于 4 时放得下的周数；周数再多只显示最近的若干周
+    private property <int> fit-weeks: root.weeks > 0 ? max(1, Math.floor((root.grid-w + root.cell-gap) / (Theme.space_4 + root.cell-gap))) : 0;
+    private property <int> shown-weeks: min(root.weeks, root.fit-weeks);
+    private property <int> first-column: root.weeks - root.shown-weeks;
+    private property <length> cell: root.cell_size(root.shown-weeks, root.grid-w, root.grid-h, root.cell-gap);
+    private property <length> pitch: root.cell + root.cell-gap;
+    // 月份标签放不下时隔几个月标一个：相邻两个标签至少隔开一个标签宽
+    private property <int> month-every: max(1, Math.ceil(i-month-probe.preferred-width / (root.pitch * 4)));
 
     // 柱顶圆角半径：不超过柱高的一半，矮柱不至于被圆角吃掉
     pure function bar_radius(h: length) -> length {
@@ -74,11 +160,49 @@ export component RangeChart inherits Rectangle {
         return max(2, Math.ceil(need / step));
     }
 
+    // 指针所在的柱序号：最右是第 0 项
     pure function index_at(mx: length, step: length, count: int) -> int {
         if count <= 0 || step <= Theme.zero {
             return -1;
         }
-        return clamp(Math.floor(mx / step), 0, count - 1);
+        return count - 1 - clamp(Math.floor(mx / step), 0, count - 1);
+    }
+
+    // 块的边长：不超过 12，同时放得下全部列与 7 行
+    pure function cell_size(weeks: int, grid_w: length, grid_h: length, gap: length) -> length {
+        if weeks <= 0 {
+            return Theme.zero;
+        }
+        return max(Theme.zero, min(Theme.space_12, min((grid_w - gap * (weeks - 1)) / weeks, (grid_h - gap * 6) / 7)));
+    }
+
+    // 指针所在的块序号：按周列与星期行换算，块序号 = 周 * 7 + 星期
+    pure function cell_index_at(mx: length, my: length, pitch: length, first: int, shown: int) -> int {
+        let week = first + clamp(Math.floor(mx / pitch), 0, max(0, shown - 1));
+        let weekday = clamp(Math.floor(my / pitch), 0, 6);
+        return week * 7 + weekday;
+    }
+
+    // 块中心的横坐标
+    pure function cell_center_x(index: int, grid_x: length, pitch: length, cell: length, first: int) -> length {
+        return grid_x + (Math.floor(index / 7) - first) * pitch + cell / 2;
+    }
+
+    // 块的颜色：无数据用 charge_off，有数据按档位取 heat_1…heat_4
+    pure function cell_color(level: int) -> color {
+        if level <= 0 {
+            return Theme.charge_off;
+        }
+        if level == 1 {
+            return Theme.heat_1;
+        }
+        if level == 2 {
+            return Theme.heat_2;
+        }
+        if level == 3 {
+            return Theme.heat_3;
+        }
+        return Theme.heat_4;
     }
 
     // —— 纵坐标三档：最大值、一半、0 ——
@@ -88,7 +212,7 @@ export component RangeChart inherits Rectangle {
         width: root.axis-w;
         height: root.axis-h;
         text: root.axis-max;
-        color: Theme.text_dim;
+        color: Theme.text_mid;
         font-size: Theme.font_size_xs;
         font-family: Theme.font_mono;
         horizontal-alignment: right;
@@ -102,7 +226,7 @@ export component RangeChart inherits Rectangle {
         width: root.axis-w;
         height: root.axis-h;
         text: root.axis-half;
-        color: Theme.text_dim;
+        color: Theme.text_mid;
         font-size: Theme.font_size_xs;
         font-family: Theme.font_mono;
         horizontal-alignment: right;
@@ -116,7 +240,7 @@ export component RangeChart inherits Rectangle {
         width: root.axis-w;
         height: root.axis-h;
         text: root.axis-zero;
-        color: Theme.text_dim;
+        color: Theme.text_mid;
         font-size: Theme.font_size_xs;
         font-family: Theme.font_mono;
         horizontal-alignment: right;
@@ -137,10 +261,36 @@ export component RangeChart inherits Rectangle {
         wrap: no-wrap;
     }
 
-    // —— 柱：每项一根，槽位内居中；柱顶两角 3 px 圆角、底部直角（ui.md §4.2）——
+    // 测量用：热力图星期名与月份标签的尺寸
+    i-week-probe := Text {
+        x: Theme.zero;
+        y: Theme.zero;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        text: @tr("三");
+        color: Theme.transparent_color;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_ui;
+        wrap: no-wrap;
+    }
+
+    i-month-probe := Text {
+        x: root.grid-x;
+        y: Theme.zero;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        text: @tr("{}月", 12);
+        color: Theme.transparent_color;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_ui;
+        wrap: no-wrap;
+    }
+
+    // —— 柱：每项一根，槽位内居中；最右是最近的一天 ——
     for bar[index] in root.bars : Rectangle {
         private property <length> h: root.bar_height(bar.ratio, root.plot-h);
-        x: root.plot-x + index * root.step + (root.step - root.bar-w) / 2;
+        visible: !root.heat;
+        x: root.plot-x + (root.count - 1 - index) * root.step + (root.step - root.bar-w) / 2;
         y: root.plot-bottom - self.h;
         width: root.bar-w;
         height: self.h;
@@ -158,34 +308,112 @@ export component RangeChart inherits Rectangle {
         }
     }
 
-    // —— 日期标签：第 0 根起按间隔标注，放不下时加大间隔 ——
+    // —— 日期标签：从最右起按间隔标注，放不下时加大间隔 ——
     for bar[index] in root.bars : Text {
-        visible: Math.mod(index, root.label-every) == 0 && root.date-w <= root.plot-w;
-        x: root.plot-x + clamp(index * root.step + (root.step - root.date-w) / 2, Theme.zero, root.date-max-x);
+        visible: !root.heat && Math.mod(root.count - 1 - index, root.label-every) == 0 && root.date-w <= root.plot-w;
+        x: root.plot-x + clamp((root.count - 1 - index) * root.step + (root.step - root.date-w) / 2, Theme.zero, root.date-max-x);
         y: root.height - self.height;
         width: root.date-w;
         height: self.preferred-height;
         text: bar.day-label;
-        color: Theme.text_dim;
+        color: Theme.text_mid;
         font-size: Theme.font_size_xs;
         font-family: Theme.font_ui;
         wrap: no-wrap;
         overflow: elide;
     }
 
-    // —— 悬停：按柱所在的槽位判定，移开即消失 ——
-    i-plot-touch := TouchArea {
+    // —— 热力图：每天一块，列为周、行为星期（周日在上）——
+    if root.heat : Rectangle {
+        x: root.grid-x;
+        y: root.grid-y;
+        width: root.shown-weeks * root.pitch;
+        height: 7 * root.pitch;
+
+        for cell[index] in HeatmapData.cells : Rectangle {
+            visible: cell.in-range && cell.week >= root.first-column;
+            x: (cell.week - root.first-column) * root.pitch;
+            y: cell.weekday * root.pitch;
+            width: root.cell;
+            height: root.cell;
+            background: root.cell_color(cell.level);
+        }
+    }
+
+    // 上方月份：含某月 1 日的周列标 M月，放不下时隔几个月标一个
+    if root.heat : Rectangle {
+        for month in HeatmapData.months : Text {
+            visible: month.week >= root.first-column && Math.mod(month.index, root.month-every) == 0;
+            x: root.grid-x + (month.week - root.first-column) * root.pitch;
+            y: Theme.zero;
+            width: self.preferred-width;
+            height: root.month-h;
+            text: month.label;
+            color: Theme.text_mid;
+            font-size: Theme.font_size_xs;
+            font-family: Theme.font_ui;
+            vertical-alignment: center;
+            wrap: no-wrap;
+        }
+    }
+
+    // 左侧星期名：一、三、五
+    if root.heat : Text {
+        x: Theme.zero;
+        y: root.grid-y + 1 * root.pitch + (root.cell - self.height) / 2;
+        width: root.week-w;
+        height: self.preferred-height;
+        text: @tr("一");
+        color: Theme.text_mid;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_ui;
+        horizontal-alignment: right;
+        wrap: no-wrap;
+    }
+
+    if root.heat : Text {
+        x: Theme.zero;
+        y: root.grid-y + 3 * root.pitch + (root.cell - self.height) / 2;
+        width: root.week-w;
+        height: self.preferred-height;
+        text: @tr("三");
+        color: Theme.text_mid;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_ui;
+        horizontal-alignment: right;
+        wrap: no-wrap;
+    }
+
+    if root.heat : Text {
+        x: Theme.zero;
+        y: root.grid-y + 5 * root.pitch + (root.cell - self.height) / 2;
+        width: root.week-w;
+        height: self.preferred-height;
+        text: @tr("五");
+        color: Theme.text_mid;
+        font-size: Theme.font_size_xs;
+        font-family: Theme.font_ui;
+        horizontal-alignment: right;
+        wrap: no-wrap;
+    }
+
+    // —— 悬停：按柱所在的槽位判定，移开即淡出 ——
+    i-bar-touch := TouchArea {
         x: root.plot-x;
         y: root.plot-top;
         width: root.plot-w;
         height: root.plot-h;
+        enabled: !root.heat;
 
         pointer-event(event) => {
             if event.kind == PointerEventKind.move {
                 let idx = root.index_at(self.mouse-x, root.step, root.count);
-                if idx != root.hover-index {
-                    root.hover-index = idx;
-                    root.tip-visible = false;
+                root.hover-index = idx;
+                if idx >= 0 {
+                    root.tip-center-x = root.plot-x + (root.count - 1 - idx) * root.step + root.step / 2;
+                    root.tip-pointer-y = self.y + self.mouse-y;
+                } else {
+                    root.tip-shown = false;
                 }
             }
         }
@@ -193,52 +421,57 @@ export component RangeChart inherits Rectangle {
         changed has-hover => {
             if !self.has-hover {
                 root.hover-index = -1;
-                root.tip-visible = false;
+                root.tip-shown = false;
             }
         }
     }
 
-    i-tip-timer := Timer {
-        interval: 500ms;
-        running: root.hover-index >= 0 && !root.tip-visible;
-        triggered() => {
-            root.tip-visible = true;
+    // —— 悬停：按块所在的格判定，移开即淡出 ——
+    i-heat-touch := TouchArea {
+        x: root.grid-x;
+        y: root.grid-y;
+        width: max(Theme.zero, root.shown-weeks * root.pitch - root.cell-gap);
+        height: max(Theme.zero, 7 * root.pitch - root.cell-gap);
+        enabled: root.heat;
+
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.move {
+                let idx = root.cell_index_at(self.mouse-x, self.mouse-y, root.pitch, root.first-column, root.shown-weeks);
+                if HeatmapData.cells[idx].in-range {
+                    root.hover-index = idx;
+                    root.tip-center-x = root.cell_center_x(idx, root.grid-x, root.pitch, root.cell, root.first-column);
+                    root.tip-pointer-y = self.y + self.mouse-y;
+                } else {
+                    root.hover-index = -1;
+                    root.tip-shown = false;
+                }
+            }
+        }
+
+        changed has-hover => {
+            if !self.has-hover {
+                root.hover-index = -1;
+                root.tip-shown = false;
+            }
         }
     }
 
-    // —— 悬停标签：日期与数值，贴住柱顶并夹在组件边界内 ——
-    if root.tip-visible && root.hover-index >= 0 && root.hover-index < root.count : Rectangle {
-        background: Theme.surface;
-        border-width: Theme.border_width;
-        border-color: Theme.hairline;
-        border-radius: Theme.radius_control;
-        width: i-tip-date.preferred-width + i-tip-value.preferred-width + Theme.space_8 * 3;
-        height: max(i-tip-date.preferred-height, i-tip-value.preferred-height) + Theme.space_4 * 2;
-        x: clamp(root.hover-center-x - self.width / 2, Theme.zero, max(Theme.zero, root.width - self.width));
-        y: clamp(root.plot-bottom - root.hover-h - self.height - Theme.space_4, Theme.zero, max(Theme.zero, root.height - self.height));
-
-        i-tip-date := Text {
-            x: Theme.space_8;
-            y: (parent.height - self.height) / 2;
-            width: self.preferred-width;
-            height: self.preferred-height;
-            text: root.bars[root.hover-index].tooltip-date;
-            color: Theme.text_dim;
-            font-size: Theme.font_size_xs;
-            font-family: Theme.font_ui;
-            wrap: no-wrap;
+    // 指针进入某根柱或某块 0.1 秒后标签淡入；在柱（块）之间移动时不再重新计时
+    i-tip-timer := Timer {
+        interval: 100ms;
+        running: root.hover-index >= 0 && !root.tip-shown;
+        triggered => {
+            root.tip-shown = true;
         }
+    }
 
-        i-tip-value := Text {
-            x: Theme.space_8 * 2 + i-tip-date.preferred-width;
-            y: (parent.height - self.height) / 2;
-            width: self.preferred-width;
-            height: self.preferred-height;
-            text: root.bars[root.hover-index].value-text;
-            color: Theme.text;
-            font-size: Theme.font_size_xs;
-            font-family: Theme.font_mono;
-            wrap: no-wrap;
-        }
+    i-tip := ChartTip {
+        date: root.tip-date;
+        value: root.tip-value;
+        center-x: root.tip-center-x;
+        pointer-y: root.tip-pointer-y;
+        area-width: root.width;
+        area-height: root.height;
+        shown: root.tip-shown;
     }
 }

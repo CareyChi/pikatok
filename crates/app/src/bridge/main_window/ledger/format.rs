@@ -7,21 +7,31 @@ use std::collections::{BTreeMap, HashMap};
 use jiff::{Timestamp, tz::TimeZone};
 use model::{Currency, Money, Priced, PricingStatus, ServiceTier, TokenCounts, UsageRecord};
 use pricing::{Basis, PriceGroup, PriceMatcher, PriceModel, PriceTable};
-use store::{CurrencyTotals, LedgerRow, UsageDimension, UsageGroup, UsageGroupKey, UsageTotals};
+use store::{CurrencyTotals, LedgerRow, UsageGroup, UsageGroupKey, UsageTotals};
 
-use crate::bridge::main_window::{
-    converted_nano, format_currency_totals, format_nano_money, plugin_meta::PluginMetas,
+use crate::{
+    bridge::main_window::{converted_nano, format_currency_totals, format_single_money},
+    rates::{ExchangeRates, format_rate_value},
+    settings::Currency as SettingsCurrency,
 };
 
 /// 没有可计价金额或字段缺失时的占位（pricing.md §6、ui.md §4.3）。
 pub const NO_COST_TEXT: &str = "—";
+
+/// 账本支持的维度（ui.md §4.3：模型、项目、请求）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerDimension {
+    Model,
+    Project,
+    /// 不分组：所选范围内每次请求一行。
+    Request,
+}
 
 /// 展开汇总行时对应的明细筛选目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupExpandTarget {
     /// 一个展示名称对应的全部日志模型原名。
     Models(Vec<String>),
-    Plugin(String),
     /// `None` 表示未知项目（未关联工作目录）。
     Project(Option<i64>),
 }
@@ -98,6 +108,52 @@ pub fn format_u64_commas(value: u64) -> String {
     out
 }
 
+/// token 数量显示（ui.md §4.3、§5）：不小于 10,000 时用 `K`、`M`、`B`，最多两位小数，
+/// 末尾的 0 省略；小于 10,000 时显示带千分位的完整数字。
+pub fn format_token_count(value: u64) -> String {
+    const THOUSAND: u128 = 1_000;
+    const MILLION: u128 = 1_000_000;
+    const BILLION: u128 = 1_000_000_000;
+
+    let value = u128::from(value);
+    if value < 10_000 {
+        return format_u64_commas(value as u64);
+    }
+
+    // 单位按数量级取，数值为百分之一；全部用整数运算
+    let (unit, divisor) = if value < MILLION {
+        ("K", THOUSAND)
+    } else if value < BILLION {
+        ("M", MILLION)
+    } else {
+        ("B", BILLION)
+    };
+    let hundredths = (value * 100 + divisor / 2) / divisor;
+    // 四舍五入后满 1000 时进位到下一级单位（999,999 → 1M）
+    let (unit, hundredths) = if hundredths >= 100_000 && unit != "B" {
+        let (next_unit, next_divisor) = if unit == "K" {
+            ("M", MILLION)
+        } else {
+            ("B", BILLION)
+        };
+        (next_unit, (value * 100 + next_divisor / 2) / next_divisor)
+    } else {
+        (unit, hundredths)
+    };
+
+    let whole = hundredths / 100;
+    let frac = hundredths % 100;
+    // 小数部分末尾的 0 省略
+    let frac_text = if frac == 0 {
+        String::new()
+    } else if frac % 10 == 0 {
+        format!(".{}", frac / 10)
+    } else {
+        format!(".{frac:02}")
+    };
+    format!("{whole}{frac_text}{unit}")
+}
+
 /// 币种符号。
 pub const fn currency_symbol(currency: Currency) -> &'static str {
     match currency {
@@ -111,6 +167,18 @@ pub fn format_nano_money_six(nano: i64, currency: Currency) -> String {
     let symbol = currency_symbol(currency);
     let sign = if nano < 0 { "-" } else { "" };
     let abs = i128::from(nano).unsigned_abs();
+    // 1 纳元 = 10^-9 元，6 位小数即微元（10^-6 元），按 1000 纳元四舍五入
+    let micros = (abs + 500) / 1_000;
+    let whole = micros / 1_000_000;
+    let frac = micros % 1_000_000;
+    format!("{sign}{symbol}{whole}.{frac:06}")
+}
+
+/// 按 ui.md §5 算式规则格式化展示币种的纳元金额：显示 6 位小数，纯整数四舍五入。
+pub fn format_nano_money_six_display(nano: i128, currency: SettingsCurrency) -> String {
+    let symbol = currency.symbol();
+    let sign = if nano < 0 { "-" } else { "" };
+    let abs = nano.unsigned_abs();
     // 1 纳元 = 10^-9 元，6 位小数即微元（10^-6 元），按 1000 纳元四舍五入
     let micros = (abs + 500) / 1_000;
     let whole = micros / 1_000_000;
@@ -136,10 +204,19 @@ pub fn format_unit_price_per_m(micro: i64, currency: Currency) -> String {
 }
 
 /// 格式化明细行的实际消耗列。返回 `(显示文本, 是否未计价)`；未计价绝不显示 0。
-pub fn format_row_cost(priced: &Priced) -> (String, bool) {
+pub fn format_row_cost(
+    priced: &Priced,
+    display_currency: SettingsCurrency,
+    rates: Option<ExchangeRates>,
+) -> (String, bool) {
     match (priced.status, priced.cost) {
         (PricingStatus::Priced, Some(money)) => (
-            format_nano_money(i128::from(money.nano), money.currency, false),
+            format_single_money(
+                i128::from(money.nano),
+                SettingsCurrency::from_model(money.currency),
+                display_currency,
+                rates,
+            ),
             false,
         ),
         (status, _) => (pricing_status_phrase(status), true),
@@ -155,8 +232,8 @@ pub fn format_reported_cost(money: Money) -> String {
 pub fn format_group_cost(
     totals: &UsageTotals,
     unpriced_requests: u64,
-    display_currency: Currency,
-    usd_cny_nano: i128,
+    display_currency: SettingsCurrency,
+    rates: Option<ExchangeRates>,
 ) -> String {
     if totals.requests == 0 || unpriced_requests >= totals.requests {
         return NO_COST_TEXT.to_owned();
@@ -165,7 +242,7 @@ pub fn format_group_cost(
         i128::from(totals.cost.usd_nano),
         i128::from(totals.cost.cny_nano),
         display_currency,
-        usd_cny_nano,
+        rates,
     )
 }
 
@@ -217,18 +294,16 @@ pub fn format_timestamp(ts: Timestamp, now: Timestamp, tz: &TimeZone) -> (String
 /// 按维度把库内汇总分组转换为展示行并按实际消耗降序排列（ui.md §4.3、pricing.md §8.2）。
 ///
 /// - 模型维度：按 `PriceMatcher::display_name` 合并同一展示名下的多个日志原名。
-/// - 客户端维度：按插件清单的展示名显示。
 /// - 项目维度：按路径最后一级显示，同名附上级目录；无项目归为“未知项目”。
 pub fn merge_and_sort_groups(
-    dimension: UsageDimension,
+    dimension: LedgerDimension,
     groups: Vec<UsageGroup>,
     matcher: &PriceMatcher,
-    plugin_metas: &PluginMetas,
-    display_currency: Currency,
-    usd_cny_nano: i128,
+    display_currency: SettingsCurrency,
+    rates: Option<ExchangeRates>,
 ) -> Vec<MergedUsageGroup> {
     let mut merged: Vec<MergedUsageGroup> = match dimension {
-        UsageDimension::Model => {
+        LedgerDimension::Model => {
             let mut by_name: BTreeMap<String, MergedUsageGroup> = BTreeMap::new();
             for group in groups {
                 let UsageGroupKey::Model(raw_model) = group.key else {
@@ -263,24 +338,7 @@ pub fn merge_and_sort_groups(
             }
             by_name.into_values().collect()
         }
-        UsageDimension::Plugin => groups
-            .into_iter()
-            .filter_map(|group| {
-                let UsageGroupKey::Plugin(plugin_id) = group.key else {
-                    return None;
-                };
-                let display_name = plugin_metas.get(&plugin_id).name;
-                Some(MergedUsageGroup {
-                    key: format!("p:{plugin_id}"),
-                    display_name,
-                    target: GroupExpandTarget::Plugin(plugin_id),
-                    totals: group.totals,
-                    unpriced_requests: group.unpriced_requests,
-                    last_ts: group.last_ts,
-                })
-            })
-            .collect(),
-        UsageDimension::Project => {
+        LedgerDimension::Project => {
             let project_paths: Vec<&str> = groups
                 .iter()
                 .filter_map(|group| match &group.key {
@@ -319,27 +377,38 @@ pub fn merge_and_sort_groups(
                 })
                 .collect()
         }
+        // “请求”维度不分组（ui.md §4.3），没有汇总行可合并
+        LedgerDimension::Request => Vec::new(),
     };
 
-    sort_merged_groups(&mut merged, display_currency, usd_cny_nano);
+    sort_merged_groups(&mut merged, display_currency, rates);
     merged
 }
 
 /// 按实际消耗从高到低排序；全未计价组排在已计价组之后，同金额按最近时间降序、名称升序。
+///
+/// 比较键口径（ui.md §4.3「按实际消耗从高到低」）：
+///
+/// - 能折算为展示币种：取折算后的展示币种纳元金额；
+/// - 不能折算（从未取得汇率，且该分组存在与展示币种不同的非零金额）：取该分组各币种
+///   原值（纳元）中的最大值，绝不折成 0——折成 0 会让这些分组的键相同，汇总行退化为
+///   按时间与名称排序；
+/// - 全未计价或没有请求的分组没有比较键，排在已计价分组之后。
 pub fn sort_merged_groups(
     groups: &mut [MergedUsageGroup],
-    display_currency: Currency,
-    usd_cny_nano: i128,
+    display_currency: SettingsCurrency,
+    rates: Option<ExchangeRates>,
 ) {
     let sort_cost = |group: &MergedUsageGroup| -> Option<i128> {
         if group.totals.requests == 0 || group.unpriced_requests >= group.totals.requests {
             return None;
         }
-        Some(converted_nano(
-            group.totals.cost,
-            display_currency,
-            usd_cny_nano,
-        ))
+        match converted_nano(group.totals.cost, display_currency, rates) {
+            Some(converted) => Some(converted),
+            None => Some(
+                i128::from(group.totals.cost.usd_nano).max(i128::from(group.totals.cost.cny_nano)),
+            ),
+        }
     };
 
     groups.sort_by(|left, right| {
@@ -529,10 +598,10 @@ fn format_source_url(url: &str) -> &str {
 
 fn field_display_label(field: &str) -> String {
     match field {
-        "input" => crate::tr!("输入"),
-        "cache_read" => crate::tr!("缓存读"),
-        "cache_write_5m" => crate::tr!("缓存写 5m"),
-        "cache_write_1h" => crate::tr!("缓存写 1h"),
+        "input" => crate::tr!("新增输入"),
+        "cache_read" => crate::tr!("缓存输入"),
+        "cache_write_5m" => crate::tr!("写入缓存 5m"),
+        "cache_write_1h" => crate::tr!("写入缓存 1h"),
         "output" => crate::tr!("输出"),
         _ => crate::tr!("其他"),
     }
@@ -657,10 +726,52 @@ pub fn build_formula(
     }
 }
 
+/// 详情抽屉「合计」下一行的折合信息（ui.md §4.3）：折合展示币种的金额与所用汇率。
+///
+/// - 价格表币种与展示币种相同，或从未取得汇率：返回空串，该行不出现，
+///   也不显示任何折合金额（没有汇率时绝不伪造金额）。
+/// - 所用汇率按 rates 的美元基准报价写出（`1 USD = 6.67 CNY`）：价格表币种为美元时
+///   取展示币种的报价，否则取价格表币种的报价。
+pub fn build_converted_line(
+    priced: &Priced,
+    display_currency: SettingsCurrency,
+    rates: Option<ExchangeRates>,
+    tz: &TimeZone,
+) -> String {
+    let Some(money) = priced.cost else {
+        return String::new();
+    };
+    let price_currency = SettingsCurrency::from_model(money.currency);
+    if price_currency == display_currency {
+        return String::new();
+    }
+    let Some(rates) = rates else {
+        return String::new();
+    };
+
+    let converted = rates.convert_nano(i128::from(money.nano), price_currency, display_currency);
+    let (quote_currency, quote_rate) = if price_currency == SettingsCurrency::Usd {
+        (display_currency, rates.per_usd(display_currency))
+    } else {
+        (price_currency, rates.per_usd(price_currency))
+    };
+    let rate_text = crate::tr!(
+        "1 USD = {} {} · 更新于 {}",
+        format_rate_value(quote_rate),
+        quote_currency.code(),
+        format_date(rates.fetched_at(), tz)
+    );
+    format!(
+        "{} {} · {rate_text}",
+        crate::tr!("折算金额"),
+        format_nano_money_six_display(converted, display_currency)
+    )
+}
+
 fn format_basis_line(basis: Basis, tokens: &TokenCounts) -> String {
     match basis {
         Basis::InputOnly => crate::tr!(
-            "计档量 {} = 输入 {}",
+            "计档量 {} = 新增输入 {}",
             format_u64_commas(tokens.input),
             format_u64_commas(tokens.input)
         ),
@@ -672,16 +783,16 @@ fn format_basis_line(basis: Basis, tokens: &TokenCounts) -> String {
                 .saturating_add(cache_write);
             let mut parts = Vec::new();
             if tokens.input > 0 {
-                parts.push(crate::tr!("输入 {}", format_u64_commas(tokens.input)));
+                parts.push(crate::tr!("新增输入 {}", format_u64_commas(tokens.input)));
             }
             if tokens.cache_read > 0 {
                 parts.push(crate::tr!(
-                    "缓存读 {}",
+                    "缓存输入 {}",
                     format_u64_commas(tokens.cache_read)
                 ));
             }
             if cache_write > 0 {
-                parts.push(crate::tr!("缓存写 {}", format_u64_commas(cache_write)));
+                parts.push(crate::tr!("写入缓存 {}", format_u64_commas(cache_write)));
             }
             if parts.is_empty() {
                 crate::tr!("计档量 {}", format_u64_commas(total))
@@ -854,6 +965,22 @@ mod tests {
     }
 
     #[test]
+    fn token_counts_use_k_m_b_above_ten_thousand() {
+        assert_eq!(format_token_count(0), "0");
+        assert_eq!(format_token_count(999), "999");
+        assert_eq!(format_token_count(9_999), "9,999");
+        assert_eq!(format_token_count(10_000), "10K");
+        assert_eq!(format_token_count(12_345), "12.35K");
+        assert_eq!(format_token_count(100_500), "100.5K");
+        assert_eq!(format_token_count(999_999), "1M");
+        assert_eq!(format_token_count(1_000_000), "1M");
+        assert_eq!(format_token_count(12_588_223), "12.59M");
+        assert_eq!(format_token_count(999_950_000), "999.95M");
+        assert_eq!(format_token_count(1_000_000_000), "1B");
+        assert_eq!(format_token_count(1_500_000_000), "1.5B");
+    }
+
+    #[test]
     fn unpriced_row_never_formats_as_zero() {
         for status in [
             PricingStatus::UnpricedModel,
@@ -869,23 +996,42 @@ mod tests {
                 tier: None,
                 cost: None,
             };
-            let (text, is_unpriced) = format_row_cost(&priced);
+            let (text, is_unpriced) = format_row_cost(&priced, SettingsCurrency::Usd, None);
             assert!(is_unpriced);
             assert!(!text.contains('0'));
             assert!(!text.is_empty());
         }
     }
 
+    fn rates_cny_7() -> Option<ExchangeRates> {
+        Some(
+            ExchangeRates::from_usd_rates(
+                Timestamp::from_millisecond(1_765_326_600_000).unwrap(),
+                &[
+                    (SettingsCurrency::Cny, 7_000_000_000),
+                    (SettingsCurrency::Eur, 950_000_000),
+                    (SettingsCurrency::Jpy, 150_000_000_000),
+                    (SettingsCurrency::Gbp, 780_000_000),
+                    (SettingsCurrency::Hkd, 7_800_000_000),
+                    (SettingsCurrency::Twd, 32_000_000_000),
+                    (SettingsCurrency::Krw, 1_400_000_000_000),
+                    (SettingsCurrency::Sgd, 1_340_000_000),
+                ],
+            )
+            .unwrap(),
+        )
+    }
+
     #[test]
     fn group_cost_displays_dash_when_all_unpriced_and_uses_integer_conversion() {
-        let rate = 7_000_000_000;
+        let rates = rates_cny_7();
         let all_unpriced = UsageTotals {
             requests: 3,
             tokens: zero_tokens(),
             cost: CurrencyTotals::default(),
         };
         assert_eq!(
-            format_group_cost(&all_unpriced, 3, Currency::Usd, rate),
+            format_group_cost(&all_unpriced, 3, SettingsCurrency::Usd, rates),
             "—"
         );
 
@@ -896,11 +1042,11 @@ mod tests {
             cost: CurrencyTotals::default(),
         };
         assert_eq!(
-            format_group_cost(&zero_priced, 1, Currency::Usd, rate),
+            format_group_cost(&zero_priced, 1, SettingsCurrency::Usd, rates),
             "$0.00"
         );
 
-        // 多币种纯整数换算：1 USD + 7 CNY @ 7.00 = $2.00≈
+        // 多币种纯整数换算：1 USD + 7 CNY @ 7.00 = $2.00
         let mixed = UsageTotals {
             requests: 2,
             tokens: zero_tokens(),
@@ -909,15 +1055,20 @@ mod tests {
                 cny_nano: 7_000_000_000,
             },
         };
-        assert_eq!(format_group_cost(&mixed, 0, Currency::Usd, rate), "$2.00≈");
-        assert_eq!(format_group_cost(&mixed, 0, Currency::Cny, rate), "¥14.00≈");
+        assert_eq!(
+            format_group_cost(&mixed, 0, SettingsCurrency::Usd, rates),
+            "$2.00"
+        );
+        assert_eq!(
+            format_group_cost(&mixed, 0, SettingsCurrency::Cny, rates),
+            "¥14.00"
+        );
     }
 
     #[test]
     fn model_groups_merge_by_display_name_and_sort_by_cost_desc() {
         let table = sample_table();
         let matcher = PriceMatcher::new(Arc::new(table));
-        let metas = PluginMetas::default();
         let ts1: Timestamp = "2026-12-07T10:00:00Z".parse().unwrap();
         let ts2: Timestamp = "2026-12-07T12:00:00Z".parse().unwrap();
         let ts3: Timestamp = "2026-12-07T13:00:00Z".parse().unwrap();
@@ -992,12 +1143,11 @@ mod tests {
         ];
 
         let merged = merge_and_sort_groups(
-            UsageDimension::Model,
+            LedgerDimension::Model,
             groups,
             &matcher,
-            &metas,
-            Currency::Usd,
-            7_000_000_000,
+            SettingsCurrency::Usd,
+            rates_cny_7(),
         );
 
         assert_eq!(merged.len(), 3);
@@ -1029,8 +1179,8 @@ mod tests {
             format_group_cost(
                 &merged[2].totals,
                 merged[2].unpriced_requests,
-                Currency::Usd,
-                7_000_000_000
+                SettingsCurrency::Usd,
+                rates_cny_7(),
             ),
             "—"
         );
@@ -1056,21 +1206,126 @@ mod tests {
         let matcher = PriceMatcher::new(Arc::new(sample_table()));
 
         let merged = merge_and_sort_groups(
-            UsageDimension::Model,
+            LedgerDimension::Model,
             vec![
                 group("example-newer", LARGE, "2026-12-07T12:00:00Z"),
                 group("example-sonnet", LARGE, "2026-12-07T10:00:00Z"),
                 group("example-sonnet-20250929", 1, "2026-12-07T10:00:00Z"),
             ],
             &matcher,
-            &PluginMetas::default(),
-            Currency::Usd,
-            7_000_000_000,
+            SettingsCurrency::Usd,
+            rates_cny_7(),
         );
 
         assert_eq!(merged[0].display_name, "Example Sonnet");
         assert_eq!(merged[0].totals.cost.usd_nano, LARGE + 1);
         assert_eq!(merged[1].display_name, "example-newer");
+    }
+
+    #[test]
+    fn summary_rows_sort_by_original_amount_when_no_rate_is_known() {
+        // 展示币种 CNY、从未取得汇率：USD 分组不能折算，比较键取各币种原值的最大值
+        let group = |key: &str, usd_nano: i64, cny_nano: i64, last_ts: &str| MergedUsageGroup {
+            key: key.to_owned(),
+            display_name: key.to_owned(),
+            target: GroupExpandTarget::Models(vec![key.to_owned()]),
+            totals: UsageTotals {
+                requests: 1,
+                tokens: zero_tokens(),
+                cost: CurrencyTotals { usd_nano, cny_nano },
+            },
+            unpriced_requests: 0,
+            last_ts: last_ts.parse().unwrap(),
+        };
+        let mut groups = vec![
+            // $1.00：不能折算，键为 1.00 美元原值
+            group("usd-small", 1_000_000_000, 0, "2026-12-07T12:00:00Z"),
+            // $3.00：键为 3.00 美元原值，排在最前
+            group("usd-large", 3_000_000_000, 0, "2026-12-07T10:00:00Z"),
+            // $1.00 + ¥5.00：键为两种原值的最大值 5.00
+            group(
+                "mixed",
+                1_000_000_000,
+                5_000_000_000,
+                "2026-12-07T11:00:00Z",
+            ),
+        ];
+
+        sort_merged_groups(&mut groups, SettingsCurrency::Cny, None);
+
+        assert_eq!(groups[0].key, "mixed");
+        assert_eq!(groups[1].key, "usd-large");
+        assert_eq!(groups[2].key, "usd-small");
+    }
+
+    #[test]
+    fn summary_rows_sort_by_converted_amount_when_rate_is_known() {
+        let group = |key: &str, usd_nano: i64, cny_nano: i64| MergedUsageGroup {
+            key: key.to_owned(),
+            display_name: key.to_owned(),
+            target: GroupExpandTarget::Models(vec![key.to_owned()]),
+            totals: UsageTotals {
+                requests: 1,
+                tokens: zero_tokens(),
+                cost: CurrencyTotals { usd_nano, cny_nano },
+            },
+            unpriced_requests: 0,
+            last_ts: "2026-12-07T12:00:00Z".parse().unwrap(),
+        };
+        let mut groups = vec![
+            // $2.00：折算为展示币种 USD 后仍是 $2.00
+            group("usd-two", 2_000_000_000, 0),
+            // $1.00 + ¥10.00：按汇率 7.00 折算为 $2.43，排在 $2.00 之前
+            group("mixed", 1_000_000_000, 10_000_000_000),
+        ];
+
+        sort_merged_groups(&mut groups, SettingsCurrency::Usd, rates_cny_7());
+
+        assert_eq!(groups[0].key, "mixed");
+        assert_eq!(groups[1].key, "usd-two");
+    }
+
+    #[test]
+    fn converted_line_appears_only_with_other_currency_and_known_rate() {
+        let tz = TimeZone::UTC;
+        let priced = Priced {
+            status: PricingStatus::Priced,
+            price_model: Some("example-sonnet".into()),
+            price_from: Some(date(2025, 9, 29)),
+            tier: Some(1),
+            cost: Some(Money {
+                nano: 244_290_000,
+                currency: Currency::Usd,
+            }),
+        };
+
+        // 展示币种与价格表币种相同：不出现折合行
+        assert_eq!(
+            build_converted_line(&priced, SettingsCurrency::Usd, rates_cny_7(), &tz),
+            ""
+        );
+        // 没有汇率：不显示伪造金额
+        assert_eq!(
+            build_converted_line(&priced, SettingsCurrency::Cny, None, &tz),
+            ""
+        );
+        // 有汇率且币种不同：折合金额与所用汇率
+        assert_eq!(
+            build_converted_line(&priced, SettingsCurrency::Cny, rates_cny_7(), &tz),
+            "折算金额 ¥1.710030 · 1 USD = 7.00 CNY · 更新于 12-10 00:30"
+        );
+        // 未计价没有金额：不出现折合行
+        let unpriced = Priced {
+            status: PricingStatus::UnpricedModel,
+            price_model: None,
+            price_from: None,
+            tier: None,
+            cost: None,
+        };
+        assert_eq!(
+            build_converted_line(&unpriced, SettingsCurrency::Cny, rates_cny_7(), &tz),
+            ""
+        );
     }
 
     #[test]
@@ -1132,7 +1387,7 @@ mod tests {
         let formula = build_formula(&row, &table, &matcher);
         assert_eq!(
             formula.basis_line,
-            "计档量 238,412 = 输入 1,200 + 缓存读 230,000 + 缓存写 7,212"
+            "计档量 238,412 = 新增输入 1,200 + 缓存输入 230,000 + 写入缓存 7,212"
         );
         assert_eq!(formula.tier_line, "238,412 > 200,000 → 第 2 档");
         assert_eq!(formula.lines.len(), 4);

@@ -125,6 +125,10 @@ pub struct Entry {
     pub takes_roots: bool,
     pub root_error: Option<String>,
     pub streams: Vec<String>,
+    /// 清单中的 `notice`（plugin-spec.md §3.1）。
+    pub notice: Option<String>,
+    /// `[[user_env]]` 的 `clear_prompt`，按声明顺序（plugin-spec.md §3.5）。
+    pub clear_prompts: Vec<String>,
     pub manifest_path: PathBuf,
     /// 行号（0 表示没有）与原因。
     pub errors: Vec<(i32, String)>,
@@ -248,6 +252,8 @@ fn describe(
         takes_roots: false,
         root_error: None,
         streams: Vec::new(),
+        notice: None,
+        clear_prompts: Vec::new(),
         manifest_path: plugin.manifest_path,
         errors,
     };
@@ -257,6 +263,12 @@ fn describe(
 
     entry.usage = !manifest.stream.is_empty();
     entry.quota = manifest.quota.is_some();
+    entry.notice = manifest.plugin.notice.clone();
+    entry.clear_prompts = manifest
+        .user_env
+        .iter()
+        .map(|var| var.clear_prompt.clone())
+        .collect();
     entry.access = access(&manifest);
     entry.streams = manifest.stream.iter().map(|s| s.id.clone()).collect();
     entry.takes_roots = !manifest.root.is_empty() || !manifest.stream.is_empty();

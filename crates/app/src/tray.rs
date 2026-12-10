@@ -1,7 +1,8 @@
-//! 托盘图标与右键菜单（ui.md §3.1、dev-ui.md U02、U10、U13）。
+//! 托盘图标与右键菜单（ui.md §3.1、dev-ui.md U02、U10、U13、U37）。
 //!
 //! 菜单动作以回调暴露给装配层，本模块不直接绑定业务线程。
 //! 图标在运行时绘制；电量档位、颜色与提示文字由装配层给出。
+//! Windows 的右键菜单自绘（`menu` 模块），Linux 的菜单由系统绘制。
 
 use std::ops::Range;
 
@@ -20,30 +21,10 @@ pub enum TrayAction {
     DismissPanel,
     /// Linux 右键菜单：打开电量面板。
     OpenPanel,
-    /// 右键菜单：打开主窗口。
+    /// 右键菜单“打开主界面”。
     OpenMainWindow,
-    /// 右键菜单：立即刷新。
-    RefreshNow,
-    /// 右键菜单：暂停采集。
-    TogglePauseIngest,
-    /// 右键菜单“切换配置”子菜单：配置 id。
-    SwitchProfile(i64),
-    /// 右键菜单：退出。
+    /// 右键菜单“退出”。
     Quit,
-}
-
-/// “切换配置”子菜单中的一项。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrayProfile {
-    pub id: i64,
-    pub label: String,
-    /// 当前生效的配置，显示勾选。
-    pub current: bool,
-}
-
-/// “切换配置”子菜单的标题。
-fn profiles_label() -> String {
-    crate::tr!("切换配置")
 }
 
 /// 托盘初始化结果。
@@ -162,22 +143,18 @@ pub(crate) fn build_placeholder_icon_rgba(size: u32) -> Vec<u8> {
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use std::{cell::Cell, sync::Arc};
+    use std::sync::Arc;
 
-    use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
     use tray_icon::{
         MouseButton, MouseButtonState, Rect, TrayIcon, TrayIconBuilder, TrayIconEvent,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
 
     use super::{
-        TrayAction, TrayError, TrayIconArt, TrayProfile, TrayStartup, build_icon_rgba,
-        build_placeholder_icon_rgba, profiles_label,
+        TrayAction, TrayError, TrayIconArt, TrayStartup, build_icon_rgba,
+        build_placeholder_icon_rgba,
     };
     use crate::platform::PhysicalRect;
-
-    /// 子菜单配置项的菜单标识前缀，其后是配置 id。
-    const PROFILE_ITEM: &str = "profile:";
 
     /// 通知区域小图标的像素尺寸，取不小于系统值的支持尺寸。
     fn icon_size() -> u32 {
@@ -191,60 +168,20 @@ mod imp {
 
     pub struct TrayHandle {
         tray: TrayIcon,
-        open_item: MenuItem,
-        refresh_item: MenuItem,
-        pause_item: MenuItem,
-        quit_item: MenuItem,
-        profiles_menu: Submenu,
-        paused: Cell<bool>,
     }
 
     impl TrayHandle {
-        /// 重建“切换配置”子菜单；各组之间以分隔线隔开，没有配置时子菜单不可用。
-        pub fn set_profiles(&self, groups: &[Vec<TrayProfile>]) -> Result<(), TrayError> {
-            while self.profiles_menu.remove_at(0).is_some() {}
-            for (index, group) in groups.iter().enumerate() {
-                if index > 0 {
-                    self.profiles_menu
-                        .append(&PredefinedMenuItem::separator())
-                        .map_err(|e| TrayError::Update(e.to_string()))?;
-                }
-                for profile in group {
-                    let item = CheckMenuItem::with_id(
-                        format!("{PROFILE_ITEM}{}", profile.id),
-                        // 单个 & 会被当作助记键标记。
-                        profile.label.replace('&', "&&"),
-                        true,
-                        profile.current,
-                        None,
-                    );
-                    self.profiles_menu
-                        .append(&item)
-                        .map_err(|e| TrayError::Update(e.to_string()))?;
-                }
-            }
-            self.profiles_menu.set_enabled(!groups.is_empty());
-            Ok(())
-        }
-
         /// 查询托盘图标当前物理矩形（可用于定位回退或验证）。
         pub fn icon_rect(&self) -> Option<PhysicalRect> {
             self.tray.rect().map(rect_to_physical)
         }
 
-        pub fn set_ingest_paused(&self, paused: bool) {
-            self.paused.set(paused);
-            self.pause_item.set_text(super::pause_label(paused));
-        }
+        /// 界面语言变化：菜单文字由 `.slint` 的 `@tr()` 按当前语言重新求值。
+        pub fn set_language(&self) {}
 
-        /// 界面语言变化：按当前语言重写菜单文字。
-        pub fn set_language(&self) {
-            self.open_item.set_text(crate::tr!("打开主窗口"));
-            self.refresh_item.set_text(crate::tr!("立即刷新"));
-            self.pause_item
-                .set_text(super::pause_label(self.paused.get()));
-            self.quit_item.set_text(crate::tr!("退出"));
-            self.profiles_menu.set_text(profiles_label());
+        /// 同步应用主题（浅色、深色、跟随系统），使自绘菜单跟随设置而非仅跟随系统。
+        pub fn set_theme(&self, theme: crate::settings::Theme) {
+            super::menu::set_theme(theme);
         }
 
         /// 更换图标。Windows 上指针悬停弹出电量面板，不显示系统悬停提示（ui.md §3.1）。
@@ -270,45 +207,20 @@ mod imp {
     pub fn create_tray(
         on_action: impl Fn(TrayAction) + Send + Sync + 'static,
     ) -> Result<TrayStartup, TrayError> {
-        let open_item = MenuItem::new(crate::tr!("打开主窗口"), true, None);
-        let refresh_item = MenuItem::new(crate::tr!("立即刷新"), true, None);
-        let pause_item = MenuItem::new(super::pause_label(false), true, None);
-        let quit_item = MenuItem::new(crate::tr!("退出"), true, None);
-        let profiles_menu = Submenu::new(profiles_label(), false);
-
-        let open_id = open_item.id().clone();
-        let refresh_id = refresh_item.id().clone();
-        let pause_id = pause_item.id().clone();
-        let quit_id = quit_item.id().clone();
-
-        let menu = Menu::new();
-        menu.append(&open_item)
-            .map_err(|e| TrayError::Build(e.to_string()))?;
-        menu.append(&refresh_item)
-            .map_err(|e| TrayError::Build(e.to_string()))?;
-        menu.append(&pause_item)
-            .map_err(|e| TrayError::Build(e.to_string()))?;
-        menu.append(&profiles_menu)
-            .map_err(|e| TrayError::Build(e.to_string()))?;
-        menu.append(&PredefinedMenuItem::separator())
-            .map_err(|e| TrayError::Build(e.to_string()))?;
-        menu.append(&quit_item)
-            .map_err(|e| TrayError::Build(e.to_string()))?;
-
         let size = icon_size();
         let icon = tray_icon::Icon::from_rgba(build_placeholder_icon_rgba(size), size, size)
             .map_err(|e| TrayError::Build(e.to_string()))?;
 
+        // 右键菜单自绘（ui.md §3.1），不挂系统菜单。
         let tray = TrayIconBuilder::new()
             .with_icon(icon)
-            .with_menu(Box::new(menu))
             .with_menu_on_left_click(false)
-            .with_menu_on_right_click(true)
+            .with_menu_on_right_click(false)
             .build()
             .map_err(|e| TrayError::Build(e.to_string()))?;
 
         let fallback_rect = tray.rect().map(rect_to_physical);
-        let callback = Arc::new(on_action);
+        let callback: Arc<dyn Fn(TrayAction) + Send + Sync> = Arc::new(on_action);
 
         let tray_cb = Arc::clone(&callback);
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
@@ -341,54 +253,326 @@ mod imp {
                 }
                 TrayIconEvent::Click {
                     button: MouseButton::Right,
-                    button_state: MouseButtonState::Down | MouseButtonState::Up,
+                    button_state,
+                    rect,
+                    position,
                     ..
                 } => {
                     tray_cb(TrayAction::DismissPanel);
+                    // 按下与抬起各报一次，菜单只在抬起时开合。
+                    if button_state == MouseButtonState::Up {
+                        let anchor = anchor_from(rect, position);
+                        let on_action = Arc::clone(&tray_cb);
+                        // 菜单窗口在界面线程开合。
+                        let _ = slint::invoke_from_event_loop(move || {
+                            super::menu::toggle(anchor, &on_action);
+                        });
+                    }
                 }
                 _ => {}
             }
         }));
 
-        let menu_cb = callback;
-        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-            if event.id == open_id {
-                menu_cb(TrayAction::OpenMainWindow);
-            } else if event.id == refresh_id {
-                menu_cb(TrayAction::RefreshNow);
-            } else if event.id == pause_id {
-                menu_cb(TrayAction::TogglePauseIngest);
-            } else if event.id == quit_id {
-                menu_cb(TrayAction::Quit);
-            } else if let Some(id) = event.id.0.strip_prefix(PROFILE_ITEM) {
-                menu_cb(TrayAction::SwitchProfile(
-                    id.parse().expect("菜单标识由本模块按配置 id 生成"),
-                ));
-            }
-        })));
+        Ok(TrayStartup::Available(TrayHandle { tray }))
+    }
+}
 
-        Ok(TrayStartup::Available(TrayHandle {
-            tray,
-            open_item,
-            refresh_item,
-            pause_item,
-            quit_item,
-            profiles_menu,
-            paused: Cell::new(false),
-        }))
+/// Windows 自绘右键菜单（ui.md §3.1）：两项，贴托盘图标弹出。
+///
+/// 菜单窗口常驻、隐藏时不销毁；开合、定位与主题都在界面线程完成。
+#[cfg(target_os = "windows")]
+mod menu {
+    use std::{
+        cell::{Cell, RefCell},
+        sync::Arc,
+    };
+
+    use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
+    use slint::{ComponentHandle, PhysicalPosition, WindowPosition};
+
+    use super::TrayAction;
+    use crate::platform::{
+        PhysicalRect, PhysicalSize, apply_window_frame, raise_window, reduce_motion_enabled,
+        resolve_panel_position,
+    };
+
+    slint::slint! {
+        #[edition = "1.19"]
+        import { Theme, ThemeMode } from "../ui/theme.slint";
+        import { TrayMenuWindow } from "../ui/tray_menu.slint";
+        export { Theme, ThemeMode, TrayMenuWindow }
+    }
+
+    fn to_theme_mode(theme: crate::settings::Theme) -> ThemeMode {
+        match theme {
+            crate::settings::Theme::System => ThemeMode::Auto,
+            crate::settings::Theme::Light => ThemeMode::Light,
+            crate::settings::Theme::Dark => ThemeMode::Dark,
+        }
+    }
+
+    /// 菜单动作交给装配层。
+    type OnAction = Arc<dyn Fn(TrayAction) + Send + Sync>;
+
+    struct MenuState {
+        window: Option<TrayMenuWindow>,
+        open: Cell<bool>,
+        theme: Cell<crate::settings::Theme>,
+    }
+
+    thread_local! {
+        static MENU: RefCell<MenuState> = const {
+            RefCell::new(MenuState {
+                window: None,
+                open: Cell::new(false),
+                theme: Cell::new(crate::settings::Theme::System),
+            })
+        };
+    }
+
+    /// 同步应用主题设置；窗口已创建时立即更新配色与边框色。
+    pub(super) fn set_theme(theme: crate::settings::Theme) {
+        MENU.with_borrow(|state| state.theme.set(theme));
+        if let Some(menu) = current() {
+            menu.global::<Theme>().set_mode(to_theme_mode(theme));
+            apply_frame(&menu);
+        }
+    }
+
+    /// 当前菜单窗口的强引用；菜单尚未创建时为 `None`。
+    fn current() -> Option<TrayMenuWindow> {
+        MENU.with_borrow(|menu| menu.window.as_ref().map(TrayMenuWindow::clone_strong))
+    }
+
+    /// 右键点击托盘图标：菜单已打开则关闭（点击菜单外），否则贴图标弹出。
+    pub(super) fn toggle(anchor: PhysicalRect, on_action: &OnAction) {
+        if MENU.with_borrow(|menu| menu.open.get()) {
+            close();
+            return;
+        }
+        let Some(menu) = window(on_action) else {
+            return;
+        };
+        show(&menu, anchor);
+    }
+
+    /// 关闭菜单；未打开时无操作。
+    fn close() {
+        let menu = MENU.with_borrow(|menu| {
+            if !menu.open.get() {
+                return None;
+            }
+            menu.open.set(false);
+            menu.window.as_ref().map(TrayMenuWindow::clone_strong)
+        });
+        if let Some(menu) = menu
+            && let Err(error) = menu.hide()
+        {
+            eprintln!("隐藏托盘菜单失败：{error}");
+        }
+    }
+
+    /// 取得菜单窗口；首次右键时创建并绑定回调。
+    fn window(on_action: &OnAction) -> Option<TrayMenuWindow> {
+        if let Some(menu) = current() {
+            return Some(menu);
+        }
+        let menu = match TrayMenuWindow::new() {
+            Ok(menu) => menu,
+            Err(error) => {
+                eprintln!("创建托盘菜单窗口失败：{error}");
+                return None;
+            }
+        };
+        let activated = Arc::clone(on_action);
+        menu.on_activated(move |index| {
+            // 选中一项后关闭，再把动作交给装配层。
+            close();
+            match index {
+                0 => activated(TrayAction::OpenMainWindow),
+                1 => activated(TrayAction::Quit),
+                _ => {}
+            }
+        });
+        menu.on_close_requested(close);
+        menu.window().on_winit_window_event(|_window, event| {
+            match event {
+                // 点击菜单外：菜单失去焦点即关闭。
+                winit::event::WindowEvent::Focused(false) => close(),
+                winit::event::WindowEvent::ThemeChanged(theme) => {
+                    if let Some(menu) = current() {
+                        menu.global::<Theme>()
+                            .set_system_dark(matches!(*theme, winit::window::Theme::Dark));
+                        apply_frame(&menu);
+                    }
+                }
+                _ => {}
+            }
+            EventResult::Propagate
+        });
+        MENU.with_borrow_mut(|state| state.window = Some(menu.clone_strong()));
+        Some(menu)
+    }
+
+    /// 按指定缩放比贴托盘图标定位菜单；靠近屏幕边缘时收进图标所在显示器的工作区。
+    fn position_menu(menu: &TrayMenuWindow, anchor: PhysicalRect, scale: f32) {
+        let size = PhysicalSize {
+            width: (menu.get_menu_width() * scale).round() as i32,
+            height: (menu.get_menu_height() * scale).round() as i32,
+        };
+        if let Some(position) = resolve_panel_position(menu.window(), Some(anchor), size, scale) {
+            menu.window()
+                .set_position(WindowPosition::Physical(PhysicalPosition::new(
+                    position.x, position.y,
+                )));
+        }
+    }
+
+    /// 贴托盘图标定位并弹出菜单。
+    fn show(menu: &TrayMenuWindow, anchor: PhysicalRect) {
+        let scale_before = menu.window().scale_factor().max(1.0);
+        position_menu(menu, anchor, scale_before);
+        let theme = MENU.with_borrow(|state| state.theme.get());
+        menu.global::<Theme>().set_mode(to_theme_mode(theme));
+        menu.global::<Theme>()
+            .set_reduce_motion(reduce_motion_enabled());
+        if let Err(error) = menu.show() {
+            eprintln!("显示托盘菜单失败：{error}");
+            return;
+        }
+        // 首次显示后原生窗口才拿到所在显示器的实际缩放比，变化时按真实缩放重算位置。
+        let scale_after = menu.window().scale_factor().max(1.0);
+        if (scale_after - scale_before).abs() > f32::EPSILON {
+            position_menu(menu, anchor, scale_after);
+        }
+        menu.window().with_winit_window(|window| {
+            use winit::platform::windows::WindowExtWindows;
+            window.set_skip_taskbar(true);
+            menu.global::<Theme>()
+                .set_system_dark(matches!(window.theme(), Some(winit::window::Theme::Dark)));
+            // 菜单靠焦点接收 Esc 与失焦事件。
+            window.focus_window();
+        });
+        if let Err(error) = raise_window(menu.window()) {
+            eprintln!("置顶托盘菜单失败：{error}");
+        }
+        apply_frame(menu);
+        MENU.with_borrow(|state| state.open.set(true));
+    }
+
+    /// 把圆角与边框交给系统合成器；系统不支持时由界面自画边框（ui.md §4）。
+    fn apply_frame(menu: &TrayMenuWindow) {
+        if menu.window().has_winit_window() {
+            menu.set_compositor_frame(apply_frame_now(menu));
+            return;
+        }
+        let menu = menu.clone_strong();
+        let spawned = slint::spawn_local(async move {
+            match menu.window().winit_window().await {
+                Ok(_) => menu.set_compositor_frame(apply_frame_now(&menu)),
+                Err(error) => eprintln!("设置托盘菜单圆角与边框失败：{error}"),
+            }
+        });
+        if let Err(error) = spawned {
+            eprintln!("设置托盘菜单圆角与边框失败：{error}");
+        }
+    }
+
+    fn apply_frame_now(menu: &TrayMenuWindow) -> bool {
+        let border = menu.global::<Theme>().get_window_border();
+        apply_window_frame(menu.window(), border).unwrap_or_else(|error| {
+            eprintln!("设置托盘菜单圆角与边框失败：{error}");
+            false
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::rc::Rc;
+
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use slint::platform::{Platform, PlatformError, WindowAdapter};
+
+        use super::*;
+
+        /// 底部任务栏上的托盘图标矩形。
+        const ICON: PhysicalRect = PhysicalRect {
+            x: 1700,
+            y: 1040,
+            width: 24,
+            height: 32,
+        };
+
+        struct Offscreen(Rc<MinimalSoftwareWindow>);
+
+        impl Platform for Offscreen {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        /// 离屏平台按线程设置，不创建系统窗口；模拟一次右键点击。
+        fn right_click() -> (TrayMenuWindow, crossbeam_channel::Receiver<TrayAction>) {
+            let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+            slint::platform::set_platform(Box::new(Offscreen(window))).unwrap();
+            let (send, receive) = crossbeam_channel::unbounded();
+            let on_action: OnAction = Arc::new(move |action| {
+                let _ = send.send(action);
+            });
+            toggle(ICON, &on_action);
+            (current().expect("右键后菜单窗口已创建"), receive)
+        }
+
+        fn is_open() -> bool {
+            MENU.with_borrow(|menu| menu.open.get())
+        }
+
+        #[test]
+        fn right_click_opens_and_the_next_right_click_closes() {
+            let (_menu, _receive) = right_click();
+            assert!(is_open());
+            let on_action: OnAction = Arc::new(|_| {});
+            toggle(ICON, &on_action);
+            assert!(!is_open());
+        }
+
+        #[test]
+        fn selecting_an_item_closes_the_menu_and_sends_the_action() {
+            let (menu, receive) = right_click();
+
+            menu.invoke_activated(0);
+            assert_eq!(
+                receive.try_iter().collect::<Vec<_>>(),
+                [TrayAction::OpenMainWindow]
+            );
+            assert!(!is_open());
+
+            let on_action: OnAction = Arc::new(|_| {});
+            toggle(ICON, &on_action);
+            assert!(is_open());
+            menu.invoke_activated(1);
+            assert_eq!(receive.try_iter().collect::<Vec<_>>(), [TrayAction::Quit]);
+            assert!(!is_open());
+        }
+
+        #[test]
+        fn set_theme_updates_menu_theme_mode() {
+            let (menu, _receive) = right_click();
+            set_theme(crate::settings::Theme::Dark);
+            assert!(menu.global::<Theme>().get_dark());
+            set_theme(crate::settings::Theme::Light);
+            assert!(!menu.global::<Theme>().get_dark());
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
 mod imp {
     use ksni::blocking::{Handle, TrayMethods};
-    use ksni::menu::{CheckmarkItem, MenuItem, StandardItem, SubMenu};
+    use ksni::menu::{MenuItem, StandardItem};
     use ksni::{Icon, Tray};
 
-    use super::{
-        INITIAL_ART, TrayAction, TrayError, TrayIconArt, TrayProfile, TrayStartup, build_icon_rgba,
-        profiles_label,
-    };
+    use super::{INITIAL_ART, TrayAction, TrayError, TrayIconArt, TrayStartup, build_icon_rgba};
     use crate::platform::PhysicalRect;
 
     pub struct TrayHandle {
@@ -400,22 +584,13 @@ mod imp {
             None
         }
 
-        pub fn set_ingest_paused(&self, paused: bool) {
-            self.tray.update(|tray| tray.paused = paused);
-        }
-
         /// 界面语言变化：菜单在下一次更新时按当前语言重建。
         pub fn set_language(&self) {
             self.tray.update(|_| {});
         }
 
-        /// 更换“切换配置”子菜单内容。
-        pub fn set_profiles(&self, groups: &[Vec<TrayProfile>]) -> Result<(), TrayError> {
-            let groups = groups.to_vec();
-            self.tray
-                .update(move |tray| tray.profiles = groups)
-                .ok_or_else(|| TrayError::Update("托盘服务已停止".into()))
-        }
+        /// Linux 托盘菜单由系统绘制，主题由系统决定。
+        pub fn set_theme(&self, _theme: crate::settings::Theme) {}
 
         /// 更换图标与悬停提示。
         pub fn set_status(&self, art: TrayIconArt, tooltip: &str) -> Result<(), TrayError> {
@@ -437,44 +612,8 @@ mod imp {
 
     struct LinuxTray {
         on_action: Box<dyn Fn(TrayAction) + Send + Sync>,
-        paused: bool,
         art: TrayIconArt,
         tooltip: String,
-        profiles: Vec<Vec<TrayProfile>>,
-    }
-
-    impl LinuxTray {
-        /// “切换配置”子菜单；各组之间以分隔线隔开，没有配置时不可用。
-        fn profiles_menu(&self) -> MenuItem<Self> {
-            let mut entries: Vec<MenuItem<Self>> = Vec::new();
-            for (index, group) in self.profiles.iter().enumerate() {
-                if index > 0 {
-                    entries.push(MenuItem::Separator);
-                }
-                for profile in group {
-                    let id = profile.id;
-                    entries.push(
-                        CheckmarkItem {
-                            // 单个下划线会被当作访问键标记。
-                            label: profile.label.replace('_', "__"),
-                            checked: profile.current,
-                            activate: Box::new(move |tray: &mut Self| {
-                                (tray.on_action)(TrayAction::SwitchProfile(id));
-                            }),
-                            ..Default::default()
-                        }
-                        .into(),
-                    );
-                }
-            }
-            SubMenu {
-                label: profiles_label(),
-                enabled: !self.profiles.is_empty(),
-                submenu: entries,
-                ..Default::default()
-            }
-            .into()
-        }
     }
 
     impl Tray for LinuxTray {
@@ -526,16 +665,10 @@ mod imp {
                 .into()
             }
 
+            // 系统菜单只有文字项：这两项之外增加“电量面板”（ui.md §3.1）。
             vec![
                 item(&crate::tr!("电量面板"), TrayAction::OpenPanel),
-                item(&crate::tr!("打开主窗口"), TrayAction::OpenMainWindow),
-                item(&crate::tr!("立即刷新"), TrayAction::RefreshNow),
-                item(
-                    &super::pause_label(self.paused),
-                    TrayAction::TogglePauseIngest,
-                ),
-                self.profiles_menu(),
-                MenuItem::Separator,
+                item(&crate::tr!("打开主界面"), TrayAction::OpenMainWindow),
                 item(&crate::tr!("退出"), TrayAction::Quit),
             ]
         }
@@ -546,10 +679,8 @@ mod imp {
     ) -> Result<TrayStartup, TrayError> {
         let tray = LinuxTray {
             on_action: Box::new(on_action),
-            paused: false,
             art: INITIAL_ART,
             tooltip: "pikatok".into(),
-            profiles: Vec::new(),
         };
         match tray.assume_sni_available(false).spawn() {
             Ok(tray) => Ok(TrayStartup::Available(TrayHandle { tray })),
@@ -573,29 +704,32 @@ mod imp {
             let (send, receive) = crossbeam_channel::unbounded();
             let mut tray = LinuxTray {
                 on_action: Box::new(move |action| send.send(action).unwrap()),
-                paused: false,
                 art: INITIAL_ART,
                 tooltip: "pikatok".into(),
-                profiles: vec![vec![TrayProfile {
-                    id: 7,
-                    label: "示例_配置".into(),
-                    current: true,
-                }]],
             };
             tray.activate(-120, 42);
-            for entry in tray.menu() {
-                match entry {
-                    MenuItem::Standard(item) => (item.activate)(&mut tray),
-                    MenuItem::SubMenu(menu) => {
-                        for child in menu.submenu {
-                            if let MenuItem::Checkmark(item) = child {
-                                assert!(item.checked);
-                                assert_eq!(item.label, "示例__配置");
-                                (item.activate)(&mut tray);
-                            }
-                        }
-                    }
-                    _ => {}
+
+            // 菜单只有文字项：电量面板、打开主界面、退出（ui.md §3.1）。
+            let entries = tray.menu();
+            let labels: Vec<String> = entries
+                .iter()
+                .map(|entry| match entry {
+                    MenuItem::Standard(item) => item.label.clone(),
+                    _ => panic!("菜单只含文字项"),
+                })
+                .collect();
+            assert_eq!(
+                labels,
+                [
+                    crate::tr!("电量面板"),
+                    crate::tr!("打开主界面"),
+                    crate::tr!("退出"),
+                ]
+            );
+
+            for entry in entries {
+                if let MenuItem::Standard(item) = entry {
+                    (item.activate)(&mut tray);
                 }
             }
             assert_eq!(
@@ -604,9 +738,6 @@ mod imp {
                     TrayAction::ToggleMainWindow,
                     TrayAction::OpenPanel,
                     TrayAction::OpenMainWindow,
-                    TrayAction::RefreshNow,
-                    TrayAction::TogglePauseIngest,
-                    TrayAction::SwitchProfile(7),
                     TrayAction::Quit,
                 ]
             );
@@ -632,14 +763,6 @@ mod imp {
 }
 
 pub use imp::{TrayHandle, create_tray};
-
-fn pause_label(paused: bool) -> String {
-    if paused {
-        crate::tr!("恢复采集")
-    } else {
-        crate::tr!("暂停采集")
-    }
-}
 
 #[cfg(test)]
 mod tests {

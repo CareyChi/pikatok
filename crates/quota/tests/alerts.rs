@@ -368,7 +368,7 @@ fn multiple_thresholds_notify_once_each_and_ignore_other_currencies() {
         &builtin,
     )
     .unwrap();
-    assert_eq!(result.notifications.len(), 3);
+    assert_eq!(result.notifications.len(), 2);
     apply(&mut sent, &result);
     assert_eq!(
         sent,
@@ -376,6 +376,90 @@ fn multiple_thresholds_notify_once_each_and_ignore_other_currencies() {
             ("weekly".into(), "80".into(), 0),
             ("weekly".into(), "95".into(), 0),
             ("balance:credits".into(), "5".into(), 0),
+        ])
+    );
+}
+
+#[test]
+fn crossing_multiple_window_thresholds_notifies_once_and_records_all() {
+    let mut report = report(960_000, None, "10");
+    let mut sent = HashSet::new();
+
+    // 首次评估已用 96%，同时越过 80 与 95：只发一条通知，两个阈值都写入记录。
+    let first = evaluate_alerts(
+        42,
+        "示例账户",
+        &report,
+        &[80, 95],
+        &[],
+        &sent,
+        ts(10),
+        &builtin,
+    )
+    .unwrap();
+    assert_eq!(
+        first.notifications,
+        vec![AlertNotification {
+            title: "示例账户".into(),
+            body: "weekly 已用 96%".into(),
+        }]
+    );
+    assert_eq!(first.set.len(), 2);
+    apply(&mut sent, &first);
+    assert_eq!(
+        sent,
+        HashSet::from([
+            ("weekly".into(), "80".into(), 0),
+            ("weekly".into(), "95".into(), 0),
+        ])
+    );
+
+    // 回落到 85%（低于 95、高于 80）：95 清除重新生效，80 保留。
+    report.windows[0].used_ppm = 850_000;
+    let dropped = evaluate_alerts(
+        42,
+        "示例账户",
+        &report,
+        &[80, 95],
+        &[],
+        &sent,
+        ts(20),
+        &builtin,
+    )
+    .unwrap();
+    assert!(dropped.notifications.is_empty());
+    assert!(dropped.set.is_empty());
+    assert_eq!(dropped.clear.len(), 1);
+    apply(&mut sent, &dropped);
+    assert_eq!(sent, HashSet::from([("weekly".into(), "80".into(), 0)]));
+
+    // 再升到 96%：只对重新生效的 95 通知并记录，仍只发一条。
+    report.windows[0].used_ppm = 960_000;
+    let again = evaluate_alerts(
+        42,
+        "示例账户",
+        &report,
+        &[80, 95],
+        &[],
+        &sent,
+        ts(30),
+        &builtin,
+    )
+    .unwrap();
+    assert_eq!(
+        again.notifications,
+        vec![AlertNotification {
+            title: "示例账户".into(),
+            body: "weekly 已用 96%".into(),
+        }]
+    );
+    assert_eq!(again.set.len(), 1);
+    apply(&mut sent, &again);
+    assert_eq!(
+        sent,
+        HashSet::from([
+            ("weekly".into(), "80".into(), 0),
+            ("weekly".into(), "95".into(), 0),
         ])
     );
 }

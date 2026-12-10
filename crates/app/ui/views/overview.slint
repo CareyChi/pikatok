@@ -3,7 +3,6 @@
 // 下半区为整宽汇总与明细表（LedgerView），表格向后翻时柱状图等量上滑收起。
 // 数据与回调放在 OverviewData，由 src/bridge/main_window/overview.rs 接入。
 import { Theme } from "../theme.slint";
-import { ReadoutSize } from "../widgets/readout.slint";
 import { MetricCell } from "../widgets/metric_cell.slint";
 import { RangeChart, RangeBar } from "../widgets/range_chart.slint";
 import { QuotaBlock, QuotaRowView } from "../widgets/quota_block.slint";
@@ -19,14 +18,6 @@ export global OverviewData {
     in property <string> hit_rate;
     // 输出 token 占 token 总量的比例
     in property <string> output_share;
-    // 与上一个等长范围比较的增减；无可比数据时为空
-    in property <string> cost_delta;
-    in property <string> tokens_delta;
-    in property <string> requests_delta;
-    // 两个百分比读数的百分点差
-    in property <string> hit_rate_delta;
-    in property <string> output_share_delta;
-
     // 订阅额度块：不随时间范围与软件选择变化
     in property <bool> quota_loaded;
     in property <bool> quota_failed;
@@ -100,7 +91,6 @@ export component OverviewView inherits Rectangle {
                     // 读数行：细线分隔，无卡片底色；点击读数切换柱状图指标
                     i-readouts := Rectangle {
                         private property <length> column: self.width / 5;
-                        private property <ReadoutSize> size: self.column >= Theme.overview_readout_hero_min_width ? ReadoutSize.hero : ReadoutSize.large;
 
                         x: Theme.zero;
                         y: Theme.zero;
@@ -125,8 +115,6 @@ export component OverviewView inherits Rectangle {
                             height: i-readouts.height;
                             label: @tr("折算金额");
                             value: OverviewData.cost;
-                            delta: OverviewData.cost_delta;
-                            size: i-readouts.size;
                             selected: root.chart-metric == 0;
                             clicked => {
                                 root.metric-selected(0);
@@ -140,8 +128,6 @@ export component OverviewView inherits Rectangle {
                             height: i-readouts.height;
                             label: @tr("Token 用量");
                             value: OverviewData.tokens;
-                            delta: OverviewData.tokens_delta;
-                            size: i-readouts.size;
                             selected: root.chart-metric == 1;
                             clicked => {
                                 root.metric-selected(1);
@@ -155,8 +141,6 @@ export component OverviewView inherits Rectangle {
                             height: i-readouts.height;
                             label: @tr("请求数");
                             value: OverviewData.requests;
-                            delta: OverviewData.requests_delta;
-                            size: i-readouts.size;
                             selected: root.chart-metric == 2;
                             clicked => {
                                 root.metric-selected(2);
@@ -170,8 +154,6 @@ export component OverviewView inherits Rectangle {
                             height: i-readouts.height;
                             label: @tr("缓存命中率");
                             value: OverviewData.hit_rate;
-                            delta: OverviewData.hit_rate_delta == "" ? "" : @tr("{} 个百分点", OverviewData.hit_rate_delta);
-                            size: i-readouts.size;
                             selected: root.chart-metric == 3;
                             clicked => {
                                 root.metric-selected(3);
@@ -185,8 +167,6 @@ export component OverviewView inherits Rectangle {
                             height: i-readouts.height;
                             label: @tr("输出占比");
                             value: OverviewData.output_share;
-                            delta: OverviewData.output_share_delta == "" ? "" : @tr("{} 个百分点", OverviewData.output_share_delta);
-                            size: i-readouts.size;
                             selected: root.chart-metric == 4;
                             clicked => {
                                 root.metric-selected(4);
@@ -264,8 +244,9 @@ export component OverviewView inherits Rectangle {
                     VerticalLayout {
                         spacing: Theme.space_4;
 
-                        OverviewLabel {
-                            text: @tr("订阅额度");
+                        // 标题画在块外（见 i-title），此处留位，额度块的位置不变
+                        Rectangle {
+                            height: i-title.preferred-height;
                         }
 
                         if OverviewData.quota_failed : Text {
@@ -291,6 +272,15 @@ export component OverviewView inherits Rectangle {
                             min-height: Theme.zero;
                         }
                     }
+                }
+
+                // 块标题：比改版前上移 4（ui.md §4.4）。
+                // 画在块的裁剪区之外，块与额度块的位置不变。
+                i-title := OverviewLabel {
+                    x: i-top.right_x;
+                    y: -Theme.space_4;
+                    width: max(Theme.zero, parent.width - self.x);
+                    text: @tr("订阅额度");
                 }
             }
         }

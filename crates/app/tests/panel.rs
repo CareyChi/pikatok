@@ -18,7 +18,8 @@ use app::bridge::panel::{
     PANEL_EMPTY_VALUE, PanelController, PanelData, PanelSignal, PanelState, format_count,
     load_panel_data, panel_error_text,
 };
-use app::settings::Money;
+use app::rates::ExchangeRates;
+use app::settings::{Currency, Money};
 use ingest::ScanProgress;
 use jiff::{Timestamp, civil::date, tz::TimeZone};
 use model::{DuplicatePolicy, FileState, Granularity, ServiceTier, TokenCounts, UsageRecord};
@@ -100,6 +101,25 @@ fn readout_shows_today_cost_and_current_hour() {
     assert!(frame.error_text.is_empty());
 }
 
+fn sample_rates() -> Option<ExchangeRates> {
+    Some(
+        ExchangeRates::from_usd_rates(
+            Timestamp::from_millisecond(1_765_326_600_000).unwrap(),
+            &[
+                (Currency::Cny, 7_200_000_000),
+                (Currency::Eur, 950_000_000),
+                (Currency::Jpy, 150_000_000_000),
+                (Currency::Gbp, 780_000_000),
+                (Currency::Hkd, 7_800_000_000),
+                (Currency::Twd, 32_000_000_000),
+                (Currency::Krw, 1_400_000_000_000),
+                (Currency::Sgd, 1_340_000_000),
+            ],
+        )
+        .unwrap(),
+    )
+}
+
 #[test]
 fn changing_currency_reformats_existing_data_without_reloading() {
     let mut state = loaded(data(
@@ -110,11 +130,11 @@ fn changing_currency_reformats_existing_data_without_reloading() {
         12,
     ));
     let money = Money {
-        display: app::settings::Currency::Cny,
-        usd_cny: "7.20".into(),
+        display: Currency::Cny,
     };
     state.update_money_settings(&money);
-    assert_eq!(state.frame(14).today_value, "¥14.40≈");
+    state.set_rates(sample_rates());
+    assert_eq!(state.frame(14).today_value, "¥14.40");
 }
 
 #[test]
@@ -136,15 +156,16 @@ fn amount_is_a_placeholder_only_when_every_request_today_is_unpriced() {
 }
 
 #[test]
-fn multi_currency_totals_are_converted_and_marked() {
-    let state = loaded(data(
+fn multi_currency_totals_are_converted_without_approx_marker() {
+    let mut state = loaded(data(
         CurrencyTotals {
             usd_nano: 10_000_000_000,
             cny_nano: 7_200_000_000,
         },
         9,
     ));
-    assert_eq!(state.frame(9).today_value, "$11.00≈");
+    state.set_rates(sample_rates());
+    assert_eq!(state.frame(9).today_value, "$11.00");
 }
 
 #[test]
@@ -156,6 +177,28 @@ fn hourly_bars_scale_against_the_busiest_hour() {
     let ratios = loaded(input).frame(9).hourly_ratios;
     assert_eq!(ratios.len(), 24);
     assert_eq!((ratios[0], ratios[3], ratios[9]), (0.0, 0.25, 1.0));
+}
+
+#[test]
+fn hourly_bars_without_rates_keep_original_amounts_instead_of_zero() {
+    let mut input = data(usd(0), 5);
+    input.summary.hourly_cost[4] = usd(1);
+    input.summary.hourly_cost[15] = usd(2);
+
+    let mut state = loaded(input);
+    state.update_money_settings(&Money {
+        display: Currency::Cny,
+    });
+    state.set_rates(None);
+
+    for (hour, &ratio) in state.frame(9).hourly_ratios.iter().enumerate() {
+        let expected = match hour {
+            4 => 0.5,
+            15 => 1.0,
+            _ => 0.0,
+        };
+        assert_eq!(ratio, expected, "第 {hour} 小时");
+    }
 }
 
 #[test]
@@ -408,7 +451,7 @@ fn panel_height_follows_content() {
     assert_eq!(height(), readout_only);
 
     // 放不下的大金额改用小一档字号，面板高度不变。
-    panel.set_today_value("$123456789.12≈".into());
+    panel.set_today_value("$123456789.12".into());
     assert_eq!(height(), readout_only);
 
     panel.set_quota_ready(true);

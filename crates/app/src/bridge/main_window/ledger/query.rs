@@ -8,8 +8,8 @@ use jiff::tz::TimeZone;
 use pricing::{PriceMatcher, PriceTable};
 use store::{
     LedgerCursor, LedgerFilter, LedgerPage, LedgerStatusFilter, StoreError, UsageDimension,
-    UsageGroup, UsageRange, open_read_only, query_first_usage_day, query_ledger_page,
-    query_usage_groups,
+    UsageGroup, UsageRange, open_read_only, query_daily_series, query_first_usage_day,
+    query_ledger_page, query_usage_groups,
 };
 
 use super::format::GroupExpandTarget;
@@ -68,9 +68,6 @@ pub fn build_detail_filter(
         GroupExpandTarget::Models(models) => {
             filter.models = Some(models.clone());
         }
-        GroupExpandTarget::Plugin(plugin_id) => {
-            filter.plugin_id = Some(plugin_id.clone());
-        }
         GroupExpandTarget::Project(project_id) => {
             filter.project_id = Some(*project_id);
         }
@@ -105,7 +102,7 @@ pub fn load_groups(
     })
 }
 
-/// 后台加载展开组的明细页（键集分页，走 `usage_events` 对应索引）。
+/// 后台加载明细页（键集分页，走 `usage_events` 对应索引）：展开组与“请求”维度共用。
 /// `limit` 为一页 [`DETAIL_PAGE_SIZE`]；原地刷新时为已加载的条数。
 pub fn load_group_details(
     db_path: &Path,
@@ -115,4 +112,62 @@ pub fn load_group_details(
 ) -> Result<LedgerPage, StoreError> {
     let conn = open_read_only(db_path)?;
     query_ledger_page(&conn, filter, cursor, limit)
+}
+
+/// “请求”维度的范围、元信息与一页请求（ui.md §4.3）。
+pub struct RequestsLoadResult {
+    pub range: UsageRange,
+    pub page: LedgerPage,
+    pub unpriced_total: u64,
+    pub plugin_metas: PluginMetas,
+    pub pricing: EffectivePricing,
+}
+
+/// 构造“请求”维度的 `store::LedgerFilter`：只按范围、客户端与状态筛选，不限模型与项目。
+pub fn build_request_filter(
+    range: UsageRange,
+    tz: &TimeZone,
+    context_plugin: Option<String>,
+    status: LedgerStatusFilter,
+) -> Result<LedgerFilter, StoreError> {
+    let (start, end) = range.bounds(tz)?;
+    Ok(LedgerFilter {
+        start: Some(start),
+        end: Some(end),
+        plugin_id: context_plugin,
+        status,
+        ..LedgerFilter::default()
+    })
+}
+
+/// 后台读取“请求”维度的范围、元信息与前 `limit` 条请求（按时间从新到旧）。
+pub fn load_requests(
+    db_path: &Path,
+    data_dir: &Path,
+    selection: RangeSelection,
+    tz: &TimeZone,
+    plugin_id: Option<&str>,
+    status: LedgerStatusFilter,
+    limit: usize,
+) -> Result<RequestsLoadResult, StoreError> {
+    let conn = open_read_only(db_path)?;
+    let range = selection
+        .resolve_now(|| query_first_usage_day(&conn))?
+        .range;
+    let filter = build_request_filter(range, tz, plugin_id.map(str::to_owned), status)?;
+    let page = query_ledger_page(&conn, &filter, None, limit)?;
+    // 工具行的未计价提示按范围内的未计价请求数计；状态筛选为“未计价”时提示不显示
+    let unpriced_total = query_daily_series(&conn, range, plugin_id)?
+        .iter()
+        .map(|point| point.unpriced_requests)
+        .sum();
+    let pricing = EffectivePricing::load(data_dir);
+    let plugin_metas = read_plugin_metas(data_dir).unwrap_or_default();
+    Ok(RequestsLoadResult {
+        range,
+        page,
+        unpriced_total,
+        plugin_metas,
+        pricing,
+    })
 }

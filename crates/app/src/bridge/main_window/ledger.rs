@@ -2,6 +2,7 @@
 //!
 //! 页面可见时收到 `activate` 后在后台线程执行只读汇总查询并回填；
 //! 点击汇总行展开该组逐条请求（同时只展开一组），明细使用键集分页按需加载。
+//! “请求”维度不分组：每次请求一行，按时间从新到旧，键集分页按需加载。
 //! 范围、软件、维度或状态变化时整表重读；数据变更时原地刷新，保留展开组、抽屉与滚动位置。
 
 pub mod format;
@@ -25,14 +26,14 @@ use store::{
 
 use self::{
     format::{
-        GroupExpandTarget, MergedUsageGroup, build_formula, format_date, format_detail_tier,
-        format_group_cost, format_reported_cost, format_row_cost, format_tier_badge,
-        format_u64_commas, merge_and_sort_groups, plugin_color_index, pricing_status_phrase,
-        service_tier_label, sort_merged_groups,
+        GroupExpandTarget, LedgerDimension, MergedUsageGroup, build_converted_line, build_formula,
+        format_date, format_detail_tier, format_group_cost, format_reported_cost, format_row_cost,
+        format_tier_badge, format_token_count, format_u64_commas, merge_and_sort_groups,
+        plugin_color_index, pricing_status_phrase, service_tier_label, sort_merged_groups,
     },
     query::{
-        DETAIL_PAGE_SIZE, EffectivePricing, GroupsLoadResult, build_detail_filter,
-        load_group_details, load_groups,
+        DETAIL_PAGE_SIZE, EffectivePricing, GroupsLoadResult, RequestsLoadResult,
+        build_detail_filter, build_request_filter, load_group_details, load_groups, load_requests,
     },
 };
 use super::{
@@ -41,7 +42,7 @@ use super::{
     range_model::RangeSelection,
     ui::{
         LedgerData, LedgerDetail, LedgerDimension as UiDimension, LedgerFormulaLine,
-        LedgerRequestItem, LedgerStatusFilter as UiStatusFilter, MainWindow,
+        LedgerRequestItem, LedgerStatusFilter as UiStatusFilter, MainWindow, Theme,
     },
     views::{Navigation, ViewContext, ViewModule},
 };
@@ -60,6 +61,15 @@ struct ExpandedGroup {
     load_failed: bool,
 }
 
+/// “请求”维度的键集分页列表（ui.md §4.3）。
+#[derive(Default)]
+struct RequestList {
+    rows: Vec<LedgerRow>,
+    next_cursor: Option<LedgerCursor>,
+    loading: bool,
+    load_failed: bool,
+}
+
 enum BgResponse {
     Groups {
         generation: u64,
@@ -69,6 +79,17 @@ enum BgResponse {
         generation: u64,
         group_key: String,
         append: bool,
+        scan_refresh: bool,
+        result: Result<LedgerPage, StoreError>,
+    },
+    /// “请求”维度的范围、元信息与重读后的前若干条请求。
+    Requests {
+        generation: u64,
+        result: Result<RequestsLoadResult, StoreError>,
+    },
+    /// “请求”维度的下一页。
+    RequestsPage {
+        generation: u64,
         result: Result<LedgerPage, StoreError>,
     },
 }
@@ -83,13 +104,17 @@ pub struct Ledger {
     range: UsageRange,
 
     // 当前维度与状态筛选
-    dimension: UsageDimension,
+    dimension: LedgerDimension,
     filter_status: StoreStatusFilter,
 
     // 汇总与当前展开组（同时只展开一组）
     groups: Vec<MergedUsageGroup>,
     unpriced_total: u64,
     expanded_group: Option<ExpandedGroup>,
+    // “请求”维度的分页列表
+    request_list: RequestList,
+    // 本次读取是否来自定期扫描（数据变更）：只有扫描更新才标记新增行
+    scan_refresh: bool,
     requests_by_id: HashMap<i64, LedgerRow>,
     selected_request_id: Option<i64>,
 
@@ -129,11 +154,13 @@ impl Ledger {
             generation: 0,
             tz: TimeZone::system(),
             range: UsageRange::default(),
-            dimension: UsageDimension::Model,
+            dimension: LedgerDimension::Model,
             filter_status: StoreStatusFilter::All,
             groups: Vec::new(),
             unpriced_total: 0,
             expanded_group: None,
+            request_list: RequestList::default(),
+            scan_refresh: false,
             requests_by_id: HashMap::new(),
             selected_request_id: None,
             plugin_metas: PluginMetas::default(),
@@ -150,10 +177,11 @@ impl Ledger {
         settings.on_change(move |_| {
             if let Some(ledger) = weak.upgrade() {
                 let mut guard = ledger.borrow_mut();
-                if guard.active && !guard.groups.is_empty() {
-                    let (display_currency, usd_cny_nano) =
+                if guard.active && (!guard.groups.is_empty() || !guard.request_list.rows.is_empty())
+                {
+                    let (display_currency, rates) =
                         money_conversion(&guard.context.settings.get().money);
-                    sort_merged_groups(&mut guard.groups, display_currency, usd_cny_nano);
+                    sort_merged_groups(&mut guard.groups, display_currency, rates);
                     guard.rebuild_list_model();
                 }
             }
@@ -241,6 +269,8 @@ impl Ledger {
         self.groups.clear();
         self.unpriced_total = 0;
         self.expanded_group = None;
+        self.request_list = RequestList::default();
+        self.scan_refresh = false;
         self.requests_by_id.clear();
         self.close_detail_ui();
         self.rebuild_list_model();
@@ -258,16 +288,37 @@ impl Ledger {
             data.set_status_filter(to_ui_status(self.filter_status));
         }
 
-        self.spawn_groups();
+        self.spawn_initial();
+    }
+
+    /// 按当前维度读取首屏：汇总维度读分组，“请求”维度读第一页请求。
+    fn spawn_initial(&mut self) {
+        match self.dimension {
+            LedgerDimension::Model => self.spawn_groups(UsageDimension::Model),
+            LedgerDimension::Project => self.spawn_groups(UsageDimension::Project),
+            LedgerDimension::Request => self.spawn_requests(DETAIL_PAGE_SIZE),
+        }
+    }
+
+    /// 数据变更后的重读：保留已加载的条数，并按新增行标记（ui.md §4.3）。
+    fn refresh(&mut self) {
+        self.scan_refresh = true;
+        match self.dimension {
+            LedgerDimension::Model => self.spawn_groups(UsageDimension::Model),
+            LedgerDimension::Project => self.spawn_groups(UsageDimension::Project),
+            LedgerDimension::Request => {
+                let limit = self.request_list.rows.len().max(DETAIL_PAGE_SIZE);
+                self.spawn_requests(limit);
+            }
+        }
     }
 
     /// 在后台读取汇总；此前发出的读取结果随代次作废。
-    fn spawn_groups(&mut self) {
+    fn spawn_groups(&mut self, dimension: UsageDimension) {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         let db_path = self.context.env.db_path.clone();
         let data_dir = self.context.env.data_dir.clone();
-        let dimension = self.dimension;
         let selection = self.context.range();
         let tz = self.tz.clone();
         let plugin_id = self.context.plugin();
@@ -335,11 +386,15 @@ impl Ledger {
         self.close_detail_ui();
         self.sync_paging_ui(false, true, false);
         self.rebuild_list_model();
-        self.spawn_group_details(key, &target, None, DETAIL_PAGE_SIZE);
+        self.spawn_group_details(key, &target, None, DETAIL_PAGE_SIZE, false);
     }
 
     fn spawn_load_more(&mut self) {
         if !self.active {
+            return;
+        }
+        if self.dimension == LedgerDimension::Request {
+            self.spawn_request_more();
             return;
         }
         let (group_key, target, cursor, limit) = {
@@ -361,7 +416,29 @@ impl Ledger {
             (exp.key.clone(), exp.target.clone(), cursor, limit)
         };
         self.sync_paging_ui(cursor.is_some(), true, false);
-        self.spawn_group_details(&group_key, &target, cursor, limit);
+        self.spawn_group_details(&group_key, &target, cursor, limit, false);
+    }
+
+    /// “请求”维度取下一页：有续页游标时取一页，失败后重试时按已加载条数重读。
+    fn spawn_request_more(&mut self) {
+        let (cursor, limit) = {
+            let list = &mut self.request_list;
+            if list.loading {
+                return;
+            }
+            let (cursor, limit) = if let Some(cursor) = list.next_cursor {
+                (Some(cursor), DETAIL_PAGE_SIZE)
+            } else if list.load_failed {
+                (None, list.rows.len().max(DETAIL_PAGE_SIZE))
+            } else {
+                return;
+            };
+            list.loading = true;
+            list.load_failed = false;
+            (cursor, limit)
+        };
+        self.sync_paging_ui(cursor.is_some(), true, false);
+        self.spawn_request_page(cursor, limit);
     }
 
     fn spawn_group_details(
@@ -370,6 +447,7 @@ impl Ledger {
         target: &GroupExpandTarget,
         cursor: Option<LedgerCursor>,
         limit: usize,
+        scan_refresh: bool,
     ) {
         let append = cursor.is_some();
         let Ok(filter) = build_detail_filter(
@@ -398,6 +476,7 @@ impl Ledger {
                         generation,
                         group_key: response_key,
                         append,
+                        scan_refresh,
                         result,
                     });
                 }
@@ -408,6 +487,90 @@ impl Ledger {
         match spawned {
             Ok(handle) => self.bg_threads.push(handle),
             Err(_) => self.mark_group_details_failed(group_key),
+        }
+    }
+
+    /// 在后台读取“请求”维度的范围、元信息与前 `limit` 条请求；此前发出的读取结果随代次作废。
+    fn spawn_requests(&mut self, limit: usize) {
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.request_list.loading = true;
+        let db_path = self.context.env.db_path.clone();
+        let data_dir = self.context.env.data_dir.clone();
+        let selection = self.context.range();
+        let tz = self.tz.clone();
+        let plugin_id = self.context.plugin();
+        let status = self.filter_status;
+        let queue = Arc::clone(&self.bg_queue);
+        let win_weak = self.context.window.clone();
+
+        self.prune_finished_threads();
+        let spawned = thread::Builder::new()
+            .name("pikatok-ledger-requests".into())
+            .spawn(move || {
+                let result = load_requests(
+                    &db_path,
+                    &data_dir,
+                    selection,
+                    &tz,
+                    plugin_id.as_deref(),
+                    status,
+                    limit,
+                );
+                if let Ok(mut q) = queue.lock() {
+                    q.push_back(BgResponse::Requests { generation, result });
+                }
+                let _ = win_weak.upgrade_in_event_loop(|win| {
+                    win.global::<LedgerData>().invoke_poll_results();
+                });
+            });
+        match spawned {
+            Ok(handle) => self.bg_threads.push(handle),
+            Err(_) => self.show_error(),
+        }
+    }
+
+    /// 在后台读取“请求”维度的下一页（键集分页）。
+    fn spawn_request_page(&mut self, cursor: Option<LedgerCursor>, limit: usize) {
+        let Ok(filter) = build_request_filter(
+            self.range,
+            &self.tz,
+            self.context.plugin(),
+            self.filter_status,
+        ) else {
+            self.request_list.loading = false;
+            self.request_list.load_failed = true;
+            let has_more = self.request_list.next_cursor.is_some();
+            self.rebuild_list_model();
+            self.sync_paging_ui(has_more, false, true);
+            return;
+        };
+        let generation = self.generation;
+        let db_path = self.context.env.db_path.clone();
+        let queue = Arc::clone(&self.bg_queue);
+        let win_weak = self.context.window.clone();
+
+        self.prune_finished_threads();
+        let spawned = thread::Builder::new()
+            .name("pikatok-ledger-request-page".into())
+            .spawn(move || {
+                let result = load_group_details(&db_path, &filter, cursor, limit);
+                if let Ok(mut q) = queue.lock() {
+                    q.push_back(BgResponse::RequestsPage { generation, result });
+                }
+                let _ = win_weak.upgrade_in_event_loop(|win| {
+                    win.global::<LedgerData>().invoke_poll_results();
+                });
+            });
+        match spawned {
+            Ok(handle) => self.bg_threads.push(handle),
+            Err(_) => {
+                self.request_list.loading = false;
+                self.request_list.load_failed = true;
+                let has_more = self.request_list.next_cursor.is_some();
+                self.rebuild_list_model();
+                self.sync_paging_ui(has_more, false, true);
+            }
         }
     }
 
@@ -465,12 +628,31 @@ impl Ledger {
                     generation,
                     group_key,
                     append,
+                    scan_refresh,
                     result,
                 } => {
                     if generation != self.generation || !self.active {
                         continue;
                     }
-                    self.apply_group_details(&group_key, append, result);
+                    self.apply_group_details(&group_key, append, scan_refresh, result);
+                }
+                BgResponse::Requests { generation, result } => {
+                    if generation != self.generation || !self.active {
+                        continue;
+                    }
+                    match result {
+                        Ok(loaded) => self.apply_requests(loaded),
+                        Err(_) => {
+                            self.request_list.loading = false;
+                            self.show_error();
+                        }
+                    }
+                }
+                BgResponse::RequestsPage { generation, result } => {
+                    if generation != self.generation || !self.active {
+                        continue;
+                    }
+                    self.apply_request_page(result);
                 }
             }
         }
@@ -482,23 +664,36 @@ impl Ledger {
         self.pricing = loaded.pricing;
         self.unpriced_total = loaded.unpriced_total;
 
-        let (display_currency, usd_cny_nano) = money_conversion(&self.context.settings.get().money);
+        let (display_currency, rates) = money_conversion(&self.context.settings.get().money);
         self.groups = merge_and_sort_groups(
             self.dimension,
             loaded.groups,
             &self.pricing.matcher,
-            &self.plugin_metas,
             display_currency,
-            usd_cny_nano,
+            rates,
         );
         let reload_details = self.keep_expanded_group();
+        let scan_refresh = self.scan_refresh;
         self.rebuild_list_model();
+        self.scan_refresh = false;
 
+        if let Some(win) = self.context.window.upgrade() {
+            win.global::<LedgerData>().set_has_more(false);
+        }
+        self.sync_loaded_ui();
+
+        if let Some((key, target, limit)) = reload_details {
+            self.sync_paging_ui(false, true, false);
+            self.spawn_group_details(&key, &target, None, limit, scan_refresh);
+        }
+    }
+
+    /// 读取成功后的加载、错误状态与工具行的未计价提示。
+    fn sync_loaded_ui(&self) {
         if let Some(win) = self.context.window.upgrade() {
             let data = win.global::<LedgerData>();
             data.set_loading(false);
             data.set_loading_more(false);
-            data.set_has_more(false);
             data.set_load_more_failed(false);
             data.set_error_text(SharedString::new());
             data.set_unpriced_count(if self.unpriced_total > 0 {
@@ -507,10 +702,57 @@ impl Ledger {
                 SharedString::new()
             });
         }
+    }
 
-        if let Some((key, target, limit)) = reload_details {
-            self.sync_paging_ui(false, true, false);
-            self.spawn_group_details(&key, &target, None, limit);
+    /// 回填“请求”维度的范围、元信息与重读后的请求列表。
+    fn apply_requests(&mut self, loaded: RequestsLoadResult) {
+        self.range = loaded.range;
+        self.plugin_metas = loaded.plugin_metas;
+        self.pricing = loaded.pricing;
+        self.unpriced_total = loaded.unpriced_total;
+
+        self.request_list.loading = false;
+        self.request_list.load_failed = false;
+        self.request_list.next_cursor = loaded.page.next_cursor;
+        self.request_list.rows = loaded.page.rows;
+        self.requests_by_id.clear();
+        for row in &self.request_list.rows {
+            self.requests_by_id.insert(row.id, row.clone());
+        }
+        let has_more = self.request_list.next_cursor.is_some();
+        self.rebuild_list_model();
+        self.scan_refresh = false;
+        self.sync_loaded_ui();
+        self.sync_paging_ui(has_more, false, false);
+        // 打开中的抽屉随刷新后的记录更新；记录已不在时关闭。
+        match self.selected_request_id {
+            Some(id) if self.requests_by_id.contains_key(&id) => self.open_detail(id),
+            Some(_) => self.close_detail_ui(),
+            None => {}
+        }
+    }
+
+    /// 回填“请求”维度的下一页。
+    fn apply_request_page(&mut self, result: Result<LedgerPage, StoreError>) {
+        self.request_list.loading = false;
+        match result {
+            Ok(page) => {
+                self.request_list.load_failed = false;
+                self.request_list.next_cursor = page.next_cursor;
+                for row in &page.rows {
+                    self.requests_by_id.insert(row.id, row.clone());
+                }
+                self.request_list.rows.extend(page.rows);
+                let has_more = self.request_list.next_cursor.is_some();
+                self.rebuild_list_model();
+                self.sync_paging_ui(has_more, false, false);
+            }
+            Err(_) => {
+                self.request_list.load_failed = true;
+                let has_more = self.request_list.next_cursor.is_some();
+                self.rebuild_list_model();
+                self.sync_paging_ui(has_more, false, true);
+            }
         }
     }
 
@@ -537,8 +779,10 @@ impl Ledger {
         &mut self,
         group_key: &str,
         append: bool,
+        scan_refresh: bool,
         result: Result<LedgerPage, StoreError>,
     ) {
+        self.scan_refresh = false;
         let Some(exp) = self.expanded_group.as_mut() else {
             return;
         };
@@ -562,7 +806,9 @@ impl Ledger {
                     exp.rows = page.rows;
                 }
                 let has_more = exp.next_cursor.is_some();
+                self.scan_refresh = scan_refresh;
                 self.rebuild_list_model();
+                self.scan_refresh = false;
                 self.sync_paging_ui(has_more, false, false);
                 // 打开中的抽屉随刷新后的记录更新；记录已不在时关闭。
                 match self.selected_request_id {
@@ -580,8 +826,8 @@ impl Ledger {
     fn build_group_item(
         &self,
         group: &MergedUsageGroup,
-        display_currency: model::Currency,
-        usd_cny_nano: i128,
+        display_currency: crate::settings::Currency,
+        rates: Option<crate::rates::ExchangeRates>,
     ) -> LedgerRequestItem {
         let expanded = self
             .expanded_group
@@ -596,7 +842,7 @@ impl Ledger {
             &group.totals,
             group.unpriced_requests,
             display_currency,
-            usd_cny_nano,
+            rates,
         );
         let all_unpriced =
             group.totals.requests > 0 && group.unpriced_requests >= group.totals.requests;
@@ -609,21 +855,28 @@ impl Ledger {
             date_text: format_date(group.last_ts, &self.tz).into(),
             name_text: group.display_name.clone().into(),
             cost_text: cost_text.into(),
-            requests_text: format_u64_commas(group.totals.requests).into(),
-            input_text: format_u64_commas(group.totals.tokens.input).into(),
-            cache_read_text: format_u64_commas(group.totals.tokens.cache_read).into(),
-            cache_write_text: format_u64_commas(cache_write).into(),
-            output_text: format_u64_commas(group.totals.tokens.output).into(),
+            input_text: format_token_count(group.totals.tokens.input).into(),
+            cache_read_text: format_token_count(group.totals.tokens.cache_read).into(),
+            cache_write_text: format_token_count(cache_write).into(),
+            output_text: format_token_count(group.totals.tokens.output).into(),
             unpriced: all_unpriced,
+            new_row: false,
+            shift_rows: 0,
         }
     }
 
-    fn build_detail_item(&self, group_key: &str, row: &LedgerRow) -> LedgerRequestItem {
+    fn build_detail_item(
+        &self,
+        group_key: &str,
+        row: &LedgerRow,
+        display_currency: crate::settings::Currency,
+        rates: Option<crate::rates::ExchangeRates>,
+    ) -> LedgerRequestItem {
         let cache_write = row
             .tokens
             .cache_write_5m
             .saturating_add(row.tokens.cache_write_1h);
-        let (cost_text, unpriced) = format_row_cost(&row.priced);
+        let (cost_text, unpriced) = format_row_cost(&row.priced, display_currency, rates);
 
         LedgerRequestItem {
             row_kind: 1,
@@ -637,50 +890,90 @@ impl Ledger {
                 .display_name(row.provider.as_deref(), &row.model)
                 .into(),
             cost_text: cost_text.into(),
-            requests_text: SharedString::new(),
-            input_text: format_u64_commas(row.tokens.input).into(),
-            cache_read_text: format_u64_commas(row.tokens.cache_read).into(),
-            cache_write_text: format_u64_commas(cache_write).into(),
-            output_text: format_u64_commas(row.tokens.output).into(),
+            input_text: format_token_count(row.tokens.input).into(),
+            cache_read_text: format_token_count(row.tokens.cache_read).into(),
+            cache_write_text: format_token_count(cache_write).into(),
+            output_text: format_token_count(row.tokens.output).into(),
             unpriced,
+            new_row: false,
+            shift_rows: 0,
         }
     }
 
     fn rebuild_list_model(&self) {
-        let (display_currency, usd_cny_nano) = money_conversion(&self.context.settings.get().money);
-        let extra = self
-            .expanded_group
-            .as_ref()
-            .map_or(0, |exp| exp.rows.len() + 1);
-        let mut flat = Vec::with_capacity(self.groups.len() + extra);
+        let (display_currency, rates) = money_conversion(&self.context.settings.get().money);
+        let mut flat = Vec::new();
         let mut load_more_row = -1;
 
-        for group in &self.groups {
-            flat.push(self.build_group_item(group, display_currency, usd_cny_nano));
-            if let Some(exp) = &self.expanded_group
-                && exp.key == group.key
-            {
-                for row in &exp.rows {
-                    flat.push(self.build_detail_item(&exp.key, row));
-                }
-                if exp.next_cursor.is_some()
-                    || exp.load_failed
-                    || (exp.loading && exp.rows.is_empty())
+        if self.dimension == LedgerDimension::Request {
+            // “请求”维度：每次请求一行，末尾是加载行
+            flat.reserve(self.request_list.rows.len() + 1);
+            for row in &self.request_list.rows {
+                flat.push(self.build_detail_item("", row, display_currency, rates));
+            }
+            if self.request_list.next_cursor.is_some() || self.request_list.load_failed {
+                load_more_row = flat.len() as i32;
+                flat.push(LedgerRequestItem {
+                    row_kind: 2,
+                    ..LedgerRequestItem::default()
+                });
+            }
+        } else {
+            let extra = self
+                .expanded_group
+                .as_ref()
+                .map_or(0, |exp| exp.rows.len() + 1);
+            flat.reserve(self.groups.len() + extra);
+            for group in &self.groups {
+                flat.push(self.build_group_item(group, display_currency, rates));
+                if let Some(exp) = &self.expanded_group
+                    && exp.key == group.key
                 {
-                    load_more_row = flat.len() as i32;
-                    flat.push(LedgerRequestItem {
-                        row_kind: 2,
-                        group_key: exp.key.clone().into(),
-                        row_id: -1,
-                        ..LedgerRequestItem::default()
-                    });
+                    for row in &exp.rows {
+                        flat.push(self.build_detail_item(&exp.key, row, display_currency, rates));
+                    }
+                    if exp.next_cursor.is_some()
+                        || exp.load_failed
+                        || (exp.loading && exp.rows.is_empty())
+                    {
+                        load_more_row = flat.len() as i32;
+                        flat.push(LedgerRequestItem {
+                            row_kind: 2,
+                            group_key: exp.key.clone().into(),
+                            row_id: -1,
+                            ..LedgerRequestItem::default()
+                        });
+                    }
                 }
             }
         }
+
+        let inserted = mark_inserted_rows(
+            &self.request_model,
+            &mut flat,
+            self.scan_refresh,
+            self.first_visible_row(),
+        );
         sync_rows(&self.request_model, flat);
         if let Some(win) = self.context.window.upgrade() {
-            win.global::<LedgerData>().set_load_more_row(load_more_row);
+            let data = win.global::<LedgerData>();
+            data.set_load_more_row(load_more_row);
+            if inserted.new_rows > 0 {
+                data.set_insert_new_rows(inserted.new_rows as i32);
+                data.set_insert_compensation_rows(inserted.compensation_rows as i32);
+                data.set_insert_seq(data.get_insert_seq().wrapping_add(1));
+            }
         }
+    }
+
+    /// 刷新前视口首行在列表中的序号（滚动位置不在顶部时用于补偿）。
+    fn first_visible_row(&self) -> usize {
+        let Some(win) = self.context.window.upgrade() else {
+            return 0;
+        };
+        let offset = win.global::<LedgerData>().get_list_offset();
+        let row_height = win.global::<Theme>().get_row_height_table();
+        (offset / row_height).floor().max(0.0) as usize
     }
 
     fn open_detail(&mut self, row_id: i64) {
@@ -694,10 +987,13 @@ impl Ledger {
         let color_idx = plugin_color_index(&row.plugin_id);
         let tier_badge = format_tier_badge(&row, Some(&self.pricing.table));
         let tier_text = format_detail_tier(&row);
-        let (cost_text, _) = format_row_cost(&row.priced);
+        let (display_currency, rates) = money_conversion(&self.context.settings.get().money);
+        let (cost_text, _) = format_row_cost(&row.priced, display_currency, rates);
         let is_priced = row.priced.status == PricingStatus::Priced && row.priced.cost.is_some();
         let status_phrase = pricing_status_phrase(row.priced.status);
         let formula = build_formula(&row, &self.pricing.table, &self.pricing.matcher);
+        // 折合展示币种的金额与所用汇率；币种相同或没有汇率时为空串，不显示该行
+        let converted_line = build_converted_line(&row.priced, display_currency, rates, &self.tz);
         let price_model_name = row.priced.price_model.as_deref().map(|id| {
             self.pricing
                 .table
@@ -752,6 +1048,7 @@ impl Ledger {
             basis_line: formula.basis_line.into(),
             tier_line: formula.tier_line.into(),
             total_text: formula.total_text.into(),
+            converted_line: converted_line.into(),
             source_text: formula.source_text.into(),
             unpriced_reason: formula.unpriced_reason.into(),
             can_add_price,
@@ -794,16 +1091,20 @@ impl Ledger {
     }
 
     fn step_selected_row(&mut self, delta: i32) {
-        let Some(exp) = &self.expanded_group else {
-            return;
+        let rows: &[LedgerRow] = match self.dimension {
+            LedgerDimension::Request => &self.request_list.rows,
+            _ => match &self.expanded_group {
+                Some(exp) => &exp.rows,
+                None => return,
+            },
         };
-        if exp.rows.is_empty() {
+        if rows.is_empty() {
             return;
         }
-        let len = exp.rows.len();
+        let len = rows.len();
         let next_idx = match self
             .selected_request_id
-            .and_then(|id| exp.rows.iter().position(|r| r.id == id))
+            .and_then(|id| rows.iter().position(|r| r.id == id))
         {
             Some(curr) => {
                 if delta >= 0 {
@@ -814,7 +1115,7 @@ impl Ledger {
             }
             None => 0,
         };
-        let target_id = exp.rows[next_idx].id;
+        let target_id = rows[next_idx].id;
         self.open_detail(target_id);
     }
 
@@ -895,8 +1196,84 @@ impl ViewModule for Ledger {
 
     fn data_changed(&mut self, signal: &ChangeSignal) {
         if self.active && self.signal_affects_range(signal) {
-            self.spawn_groups();
+            self.refresh();
         }
+    }
+}
+
+/// 扫描刷新插入新行的标记结果（ui.md §4.3）。
+struct InsertedRows {
+    /// 本次新增的行数。
+    new_rows: usize,
+    /// 视口首行之上插入的行数，滚动位置不在顶部时用于补偿。
+    compensation_rows: usize,
+}
+
+/// 行的身份：汇总行按分组键，请求行按请求 id；加载行不参与。
+fn row_identity(item: &LedgerRequestItem) -> Option<String> {
+    match item.row_kind {
+        0 => Some(format!("group:{}", item.group_key.as_str())),
+        1 => Some(format!("request:{}", item.row_id)),
+        _ => None,
+    }
+}
+
+/// 为扫描刷新后的列表标记新增行与已有行的下移行数（ui.md §4.3）。
+///
+/// `first_visible` 是刷新前视口首行在旧列表中的序号；`scan_refresh` 为假时（首次载入、
+/// 切换维度或范围）不做标记。新行不位移，已有行按新旧序号之差下移，上移的行不标记。
+fn mark_inserted_rows(
+    model: &VecModel<LedgerRequestItem>,
+    flat: &mut [LedgerRequestItem],
+    scan_refresh: bool,
+    first_visible: usize,
+) -> InsertedRows {
+    if !scan_refresh {
+        return InsertedRows {
+            new_rows: 0,
+            compensation_rows: 0,
+        };
+    }
+
+    let previous: Vec<Option<String>> = model.iter().map(|item| row_identity(&item)).collect();
+    let mut old_index: HashMap<&str, usize> = HashMap::new();
+    for (index, key) in previous.iter().enumerate() {
+        if let Some(key) = key {
+            old_index.entry(key.as_str()).or_insert(index);
+        }
+    }
+    let keys: Vec<Option<String>> = flat.iter().map(row_identity).collect();
+    let mut new_index: HashMap<&str, usize> = HashMap::new();
+    for (index, key) in keys.iter().enumerate() {
+        if let Some(key) = key {
+            new_index.entry(key.as_str()).or_insert(index);
+        }
+    }
+
+    let mut new_rows = 0;
+    for (index, item) in flat.iter_mut().enumerate() {
+        let Some(key) = keys[index].as_deref() else {
+            continue;
+        };
+        match old_index.get(key) {
+            Some(&old) => item.shift_rows = index.saturating_sub(old) as i32,
+            None => {
+                item.new_row = true;
+                new_rows += 1;
+            }
+        }
+    }
+
+    // 视口首行若仍在列表中，它的新旧序号之差就是插在它上方的行数
+    let compensation_rows = previous
+        .get(first_visible)
+        .and_then(|key| key.as_deref())
+        .and_then(|key| new_index.get(key))
+        .map_or(0, |&new| new.saturating_sub(first_visible));
+
+    InsertedRows {
+        new_rows,
+        compensation_rows,
     }
 }
 
@@ -914,19 +1291,19 @@ fn sync_rows(model: &VecModel<LedgerRequestItem>, rows: Vec<LedgerRequestItem>) 
     }
 }
 
-fn to_ui_dimension(dim: UsageDimension) -> UiDimension {
+fn to_ui_dimension(dim: LedgerDimension) -> UiDimension {
     match dim {
-        UsageDimension::Model => UiDimension::Model,
-        UsageDimension::Plugin => UiDimension::Client,
-        UsageDimension::Project => UiDimension::Project,
+        LedgerDimension::Model => UiDimension::Model,
+        LedgerDimension::Project => UiDimension::Project,
+        LedgerDimension::Request => UiDimension::Request,
     }
 }
 
-fn from_ui_dimension(dim: UiDimension) -> UsageDimension {
+fn from_ui_dimension(dim: UiDimension) -> LedgerDimension {
     match dim {
-        UiDimension::Model => UsageDimension::Model,
-        UiDimension::Client => UsageDimension::Plugin,
-        UiDimension::Project => UsageDimension::Project,
+        UiDimension::Model => LedgerDimension::Model,
+        UiDimension::Project => LedgerDimension::Project,
+        UiDimension::Request => LedgerDimension::Request,
     }
 }
 

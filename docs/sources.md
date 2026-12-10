@@ -24,7 +24,7 @@
 | `antigravity` | Antigravity（agy） | jsonl | — | 已核实（2026-12-07，agy 1.5.25，仅 `antigravity-cli` 目录） |
 | `kimi-code` | Kimi Code | jsonl | — | 已核实（2026-12-07，kimi-code 2.5.2） |
 | `zcode` | ZCode | sqlite | — | 已核实（2026-12-08，官方仓库，无本机数据，仅样本验证） |
-| `qoder-cn` | Qoder CLI（国内版） | jsonl | — | 已核实（2026-12-07，客户端 1.1.69–1.1.106） |
+| `qoder-cn` | Qoder-CN CLI | jsonl | — | 已核实（2026-12-07，客户端 1.1.69–1.1.106） |
 | `copilot-cli` | GitHub Copilot CLI | jsonl | — | 暂缓（[pending.md](pending.md) P11） |
 | `workbuddy` | WorkBuddy | jsonl | — | 已核实（2026-12-07，客户端版本未核实） |
 | `codebuddy` | CodeBuddy CLI | jsonl | — | 已核实（2026-12-07，CodeBuddy CLI 2.189.0） |
@@ -163,6 +163,7 @@
 - 状态：已核实（2026-12-07，客户端 1.1.69–1.1.106）。
 - 根目录：`QODERCN_CONFIG_DIR`（独占）或 `{home}/.qoder-cn`。环境变量覆盖行为未核实。
 - 用量开关：用户级环境变量 `QODERCN_EXPOSE_TOKEN_USAGE` = `1` 时客户端才记录 token 用量，由清单的 `[[user_env]]` 声明。依据为用户在本机的使用结论（2026-12-09），客户端可执行文件中含 `EXPOSE_TOKEN_USAGE` 字样；开关前后的日志差异未单独对照。
+- 特别提示（清单 `notice`）：“Qoder CLI官方默认不对外暴露用量信息，如果您此前未曾手动修改相关环境变量，则只能记录在本软件中开启开关后的用量数据”。关闭询问语（`clear_prompt`）：“是否同时关闭 Qoder-CN CLI 对外暴露用量信息的能力？”。文案由用户提供（2026-12-10）；显示名“Qoder-CN CLI”同样由用户指定。
 - 文件：`projects/**/*.jsonl`，子代理文件位于 `projects/*/<会话>/subagents/`。同目录的 `.json` 文件（会话状态、子代理元数据）不含用量，不接入。
 - 记录：`/type` = `assistant`，`/isApiErrorMessage` ≠ `true`，`/message/usage` 为对象，且 token 非零（全为 0 的用量行不产出）。错误消息的模型为 `<synthetic>`，无 `usage`。
 - 时间：`timestamp`（ISO 字符串，毫秒，UTC，以 `Z` 结尾）。数值型时间戳只出现在非用量记录中。
@@ -256,7 +257,6 @@
 - 时间：`timestamp`（rfc3339）。去重：条目 `id`，`ignore`。
 - 待核实：`model_usage` 与 `compaction`、`branch_summary` 的用量是否双计（官方代码称两者都会写入，插件以排除 `purpose` 规避，需样本核对）；`toolResult.usage` 是否同时写入 `model_usage`；OpenAI 路径的 `input` 是否包含缓存；分叉复制后条目 `id` 是否保留；`model_change` 的字段名沿用 pi，压缩条目是否自带模型未核实。
 
-## 3. 额度插件
 ### 2.17 `raccoon-work`
 
 - 状态：已核实（2026-12-10，Windows 客户端 1.3.0 本机会话数据）。[商汤小浣熊官方介绍](https://www.sensetime.com/cn/products/raccoon-work)与[客户端下载](https://www.xiaohuanxiong.com/download)确认桌面版产品及平台。日志路径在 Windows 核实。
@@ -275,6 +275,7 @@
 - token：`/data/usage/prompt_tokens` 包含 `cached_tokens`，输入扣除缓存命中，缓存命中与 `/data/usage/completion_tokens` 单独记录。缺省缓存命中字段的响应按 0 记录缓存命中。Box-Agent 可连接不同模型服务，等价费按实际模型与服务商匹配。
 - 计价：清单内嵌 §2.17 的公开 API 等价美元价格，按精确日志 ID 匹配。
 
+## 3. 额度插件
 
 额度接入写在对应的 Agent 插件中（同一插件同时提供用量与额度），或作为独立的服务插件（`kind = "service"`）。
 

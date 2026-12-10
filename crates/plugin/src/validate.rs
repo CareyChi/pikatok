@@ -23,6 +23,7 @@ pub enum Rule {
     DuplicateId,
     Badge,
     Icon,
+    Notice,
     Root,
     InputChoices,
     InputDefault,
@@ -661,6 +662,9 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
     {
         v.error(Rule::Icon, "plugin.icon", &error.to_string());
     }
+    if info.notice.as_ref().is_some_and(|s| s.trim().is_empty()) {
+        v.error(Rule::Notice, "plugin.notice", "特别提示不能为空");
+    }
     for (i, root) in manifest.root.iter().enumerate() {
         let p = format!("root[{i}]");
         let platforms = root.windows.is_some() || root.macos.is_some() || root.linux.is_some();
@@ -787,6 +791,13 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
         }
         if var.value.is_empty() {
             v.error(Rule::UserEnv, &format!("{p}.value"), "变量值不能为空");
+        }
+        if var.clear_prompt.trim().is_empty() {
+            v.error(
+                Rule::UserEnv,
+                &format!("{p}.clear_prompt"),
+                "关闭询问语不能为空",
+            );
         }
     }
     let mut stream_ids = HashSet::new();

@@ -325,7 +325,7 @@ component RangeChip inherits Rectangle {
         Text {
             text: @tr("自定义");
             color: root.active ? Theme.charge_ink : Theme.text_dim;
-            font-size: Theme.font_size_sm;
+            font-size: Theme.font_size_lg;
             font-family: Theme.font_ui;
             overflow: elide;
             vertical-alignment: center;
@@ -628,7 +628,7 @@ export component CustomRangeButton {
                                     color: Theme.text;
                                     font-size: Theme.font_size_md;
                                     font-family: Theme.font_ui;
-                                    font-weight: 600;
+                                    font-weight: Theme.font_weight_strong;
                                     horizontal-alignment: center;
                                     vertical-alignment: center;
                                 }

@@ -27,7 +27,8 @@ use app::{
             views::{MainViews, Page, SharedSettings, ViewEnv},
         },
     },
-    settings::Settings,
+    rates::{ExchangeRates, RatesSnapshot},
+    settings::{Currency as SettingsCurrency, Settings},
     usage::{UsageConfig, spawn_usage},
 };
 use crossbeam_channel::unbounded;
@@ -527,6 +528,7 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
     let sw_win = ensure_offscreen_platform();
     let shots = std::env::var_os("PIKATOK_SHOT_DIR").map(PathBuf::from);
     verify_summary_and_details(&sw_win, shots.as_deref());
+    verify_request_dimension(&sw_win, shots.as_deref());
     verify_load_more_failure_preserves_rows();
     verify_error_state_when_database_missing();
     verify_scroll_collapse(&sw_win);
@@ -580,8 +582,7 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
     let sonnet = data.get_requests().row_data(0).unwrap();
     assert_eq!(sonnet.date_text.as_str(), "12-07 14:30");
     assert_eq!(sonnet.cost_text.as_str(), "$150.97");
-    assert_eq!(sonnet.requests_text.as_str(), "214");
-    assert_eq!(sonnet.input_text.as_str(), "12,588,223");
+    assert_eq!(sonnet.input_text.as_str(), "12.59M");
     let unknown = data.get_requests().row_data(1).unwrap();
     assert_eq!(unknown.cost_text.as_str(), "—");
     assert_eq!(data.get_unpriced_count().as_str(), "1");
@@ -597,7 +598,6 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
     assert_eq!(first.date_text.as_str(), "12-07 14:30");
     assert_eq!(first.name_text.as_str(), "Example Sonnet 4");
     assert_eq!(first.cost_text.as_str(), "$0.24");
-    assert_eq!(first.requests_text.as_str(), "");
     assert_eq!(first.cache_write_text.as_str(), "7,212");
     shoot(&window, sw_win, shots, "ledger-expanded");
 
@@ -612,9 +612,61 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
     assert!(detail.has_reported_cost);
     assert_eq!(detail.reported_cost_text.as_str(), "$0.240000");
     assert_eq!(detail.total_text.as_str(), "$0.244290");
+    // 展示币种与价格表币种相同：不出现折合行（ui.md §4.3）
+    assert_eq!(detail.converted_line.as_str(), "");
     assert_eq!(detail.tier_line.as_str(), "238,412 > 200,000 → 第 2 档");
     assert_eq!(data.get_formula_lines().row_count(), 4);
     shoot(&window, sw_win, shots, "ledger-drawer-priced");
+
+    // 展示币种与账单币种不同且汇率已知：抽屉显示折算金额与汇率文字（ui.md §4.3）
+    {
+        struct RatesGuard(RatesSnapshot);
+        impl Drop for RatesGuard {
+            fn drop(&mut self) {
+                app::rates::set_current_snapshot(self.0);
+            }
+        }
+        let rates_guard = RatesGuard(app::rates::current_snapshot());
+        let rates = ExchangeRates::from_usd_rates(
+            base_ts(),
+            &[
+                (SettingsCurrency::Cny, 7_000_000_000),
+                (SettingsCurrency::Eur, 950_000_000),
+                (SettingsCurrency::Jpy, 150_000_000_000),
+                (SettingsCurrency::Gbp, 780_000_000),
+                (SettingsCurrency::Hkd, 7_800_000_000),
+                (SettingsCurrency::Twd, 32_000_000_000),
+                (SettingsCurrency::Krw, 1_400_000_000_000),
+                (SettingsCurrency::Sgd, 1_340_000_000),
+            ],
+        )
+        .unwrap();
+        app::rates::set_current_snapshot(RatesSnapshot {
+            rates: Some(rates),
+            last_failed: false,
+        });
+        settings
+            .update(|s| s.money.display = SettingsCurrency::Cny)
+            .unwrap();
+        data.invoke_request_selected(first.row_id);
+        let converted = data.get_detail().converted_line;
+        assert!(!converted.is_empty());
+        assert!(
+            converted.contains("¥1.710030"),
+            "折合行应包含折算金额：{converted}"
+        );
+        assert!(
+            converted.contains("1 USD = 7.00 CNY"),
+            "折合行应包含汇率文字：{converted}"
+        );
+        // 先恢复汇率快照，再改回展示币种
+        drop(rates_guard);
+        settings
+            .update(|s| s.money.display = SettingsCurrency::Usd)
+            .unwrap();
+        data.invoke_request_selected(first.row_id);
+        assert_eq!(data.get_detail().converted_line.as_str(), "");
+    }
 
     // 4. 数据变更原地刷新：保留展开组与抽屉，表格不复位
     let reset_seq = data.get_view_reset_seq();
@@ -681,7 +733,7 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
     assert_eq!(data.get_requests().row_count(), 2);
     assert!(!data.get_drawer_open());
 
-    // 8. 客户端与项目维度：展开并滚动收起后切维度，切换瞬间进入加载态，结果返回前不显示“无记录”
+    // 8. 项目维度：展开并滚动收起后切维度，切换瞬间进入加载态，结果返回前不显示“无记录”
     data.invoke_group_toggled(sonnet.group_key.clone());
     wait_rows(&data, 203);
     window
@@ -696,13 +748,11 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
     assert_loading_before_results(&data);
     shoot(&window, sw_win, shots, "ledger-project-loading-scrolled");
     wait_rows(&data, 4);
-    data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Client);
+
+    data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Model);
     assert_ne!(data.get_view_reset_seq(), reset_seq);
     assert_loading_before_results(&data);
-    wait_rows(&data, 1);
-    let client = data.get_requests().row_data(0).unwrap();
-    assert_eq!(client.name_text.as_str(), "example-alpha");
-    assert_eq!(client.requests_text.as_str(), "216");
+    wait_rows(&data, 2);
 
     data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Project);
     assert_loading_before_results(&data);
@@ -853,6 +903,172 @@ fn verify_load_more_failure_preserves_rows() {
     bridge.join().unwrap();
 }
 
+/// “请求”维度：每次请求一行、按时间从新到旧、分页加载、点行开抽屉；扫描新增行带新增标记（ui.md §4.3）。
+fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) {
+    let dir = TempDir::new("u38-ledger-request");
+    let db_path = dir.path().join("pikatok.db");
+    write_test_price_override(dir.path());
+    seed_ledger_db(&db_path, dir.path());
+
+    let window = MainWindow::new().unwrap();
+    let (signals_tx, signals) = unbounded();
+    let bridge = Bridge::new((), dir.path().join("settings.toml"), None, signals).unwrap();
+    let (writer, writes) = unbounded();
+    let usage = spawn_usage(UsageConfig {
+        db_path: db_path.clone(),
+        builtin: Vec::new(),
+        user_plugin_dir: dir.path().join("plugins"),
+        env: plugin::Environment::current().unwrap(),
+        sender: writer.clone(),
+        passive: None,
+    })
+    .unwrap();
+    let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
+    let mut ruler = RangeRulerState::new(seed_range(), &settings.get().money);
+    let views = MainViews::attach(
+        &window,
+        &bridge,
+        ViewEnv {
+            data_dir: dir.path().to_path_buf(),
+            db_path: db_path.clone(),
+            writer,
+            usage: usage.control.clone(),
+        },
+        Rc::clone(&settings),
+        &mut ruler,
+    );
+
+    window.show().unwrap();
+    views.window_shown();
+
+    let data = window.global::<LedgerData>();
+    wait_rows(&data, 2);
+
+    // 切换维度：进入加载态；首次载入不标记新增行
+    let insert_seq = data.get_insert_seq();
+    data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Request);
+    assert_loading_before_results(&data);
+
+    // 1. 第一页 200 条加加载行；按时间从新到旧，名称列为模型名
+    wait_rows(&data, 201);
+    let first = data.get_requests().row_data(0).unwrap();
+    assert_eq!(first.row_kind, 1);
+    assert_eq!(first.date_text.as_str(), "12-07 14:30");
+    assert_eq!(first.name_text.as_str(), "Example Sonnet 4");
+    assert_eq!(first.cost_text.as_str(), "$0.24");
+    assert!(!first.new_row);
+    assert_eq!(first.shift_rows, 0);
+    // 第 2 行是 14:29 的已计价请求；未计价请求（14:28）排第 3 行，显示状态短语
+    let second = data.get_requests().row_data(1).unwrap();
+    assert_eq!(second.date_text.as_str(), "12-07 14:29");
+    assert_eq!(second.cost_text.as_str(), "$0.0045");
+    assert!(!second.unpriced);
+    let unpriced = data.get_requests().row_data(2).unwrap();
+    assert_eq!(unpriced.cost_text.as_str(), "未定价");
+    assert!(unpriced.unpriced);
+    assert!(data.get_has_more());
+    assert_eq!(data.get_load_more_row(), 200);
+    assert_eq!(data.get_unpriced_count().as_str(), "1");
+    assert_eq!(data.get_insert_seq(), insert_seq);
+    shoot(&window, sw_win, shots, "ledger-requests");
+
+    // 2. 点行直接打开详情抽屉，没有展开与收起
+    data.invoke_request_selected(first.row_id);
+    assert!(data.get_drawer_open());
+    assert_eq!(data.get_detail().model_text.as_str(), "example-sonnet-4");
+    assert!(data.invoke_handle_escape());
+    assert!(!data.get_drawer_open());
+
+    // 3. 滚到底继续加载；分页到底后没有加载行
+    data.invoke_load_more_requested();
+    wait_rows(&data, 215);
+    assert!(!data.get_has_more());
+    assert_eq!(data.get_load_more_row(), -1);
+
+    // 4. 扫描新增 1 条：新增行带标记，已有行下移 1 行，表格不复位
+    let reset_seq = data.get_view_reset_seq();
+    write_records(
+        &db_path,
+        dir.path(),
+        vec![record(
+            6,
+            60,
+            "example-sonnet-4",
+            Some("/workspace/team-a/service-core"),
+            [1_000, 0, 0, 100],
+        )],
+    );
+    signals_tx
+        .send(ChangeSignal::Usage {
+            plugin_id: "example-alpha".into(),
+            days: BTreeSet::from([date(2026, 12, 7)]),
+        })
+        .unwrap();
+    pump_until(
+        || data.get_insert_seq() == insert_seq + 1,
+        Duration::from_secs(5),
+    );
+    wait_rows(&data, 216);
+    let newest = data.get_requests().row_data(0).unwrap();
+    assert_eq!(newest.date_text.as_str(), "12-07 14:31");
+    assert!(newest.new_row);
+    assert_eq!(newest.shift_rows, 0);
+    let moved = data.get_requests().row_data(1).unwrap();
+    assert_eq!(moved.row_id, first.row_id);
+    assert!(!moved.new_row);
+    assert_eq!(moved.shift_rows, 1);
+    assert_eq!(data.get_insert_new_rows(), 1);
+    assert_eq!(data.get_view_reset_seq(), reset_seq);
+
+    // 5. 扫描后的分页守卫：加载下一页不标新增行（ui.md §4.3）
+    assert!(data.get_has_more());
+    let load_more_seq = data.get_insert_seq();
+    data.invoke_load_more_requested();
+    pump_until(
+        || !data.get_loading_more() && !data.get_has_more(),
+        Duration::from_secs(5),
+    );
+    assert_eq!(data.get_insert_seq(), load_more_seq);
+    assert!(!data.get_requests().row_data(1).unwrap().new_row);
+
+    // 6. 一次新增 31 条：新增行数超过 30，界面直接显示
+    let records: Vec<_> = (0u32..31)
+        .map(|i| {
+            record(
+                500 + i,
+                120 + i64::from(i),
+                "example-sonnet-4",
+                Some("/workspace/team-a/service-core"),
+                [1_000, 0, 0, 100],
+            )
+        })
+        .collect();
+    write_records(&db_path, dir.path(), records);
+    signals_tx
+        .send(ChangeSignal::Usage {
+            plugin_id: "example-alpha".into(),
+            days: BTreeSet::from([date(2026, 12, 7)]),
+        })
+        .unwrap();
+    pump_until(|| data.get_insert_new_rows() == 31, Duration::from_secs(5));
+    assert_eq!(data.get_insert_seq(), insert_seq + 2);
+    assert!(data.get_requests().row_data(0).unwrap().new_row);
+    assert_eq!(data.get_requests().row_data(31).unwrap().shift_rows, 31);
+
+    // 7. 切回汇总维度：整表重读，不标记新增行
+    data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Model);
+    assert_loading_before_results(&data);
+    wait_rows(&data, 2);
+    assert_eq!(data.get_insert_seq(), insert_seq + 2);
+
+    views.window_hidden();
+    drop(views);
+    drop(settings);
+    usage.stop().unwrap();
+    drop((signals_tx, writes));
+    bridge.join().unwrap();
+}
+
 fn verify_error_state_when_database_missing() {
     let dir = TempDir::new("u23-ledger-err");
     let usage_db = dir.path().join("usage.db");
@@ -891,6 +1107,14 @@ fn verify_error_state_when_database_missing() {
     views.window_shown();
 
     let data = window.global::<LedgerData>();
+    pump_until(
+        || !data.get_loading() && data.get_error_text() == ledger_error_text(),
+        Duration::from_secs(5),
+    );
+
+    // “请求”维度读取失败同样显示错误与重试
+    data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Request);
+    assert_loading_before_results(&data);
     pump_until(
         || !data.get_loading() && data.get_error_text() == ledger_error_text(),
         Duration::from_secs(5),
@@ -978,5 +1202,24 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>) {
     data.set_view_reset_seq(data.get_view_reset_seq() + 1);
     settle(sw);
     assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
+
+    // 滚动位置不在顶部时插入新行：滚动位置按视口上方插入的行数补偿，不播放动画
+    assert_eq!(wheel(-300.0).0, 104.0);
+    let before = window.get_offset();
+    assert!(before > 0.0);
+    data.set_insert_new_rows(2);
+    data.set_insert_compensation_rows(2);
+    data.set_insert_seq(data.get_insert_seq() + 1);
+    settle(sw);
+    assert_eq!(window.get_offset(), before + 68.0);
+
+    // 滚动位置在顶部时插入新行：滚动位置不动
+    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
+    settle(sw);
+    data.set_insert_new_rows(1);
+    data.set_insert_compensation_rows(1);
+    data.set_insert_seq(data.get_insert_seq() + 1);
+    settle(sw);
+    assert_eq!(window.get_offset(), 0.0);
     window.hide().unwrap();
 }

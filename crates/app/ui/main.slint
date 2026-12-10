@@ -22,6 +22,7 @@ import { AboutData } from "views/settings/about.slint";
 import { AccountsData } from "views/settings/accounts.slint";
 import { AlertsData } from "views/settings/alerts.slint";
 import { ProfilesData, ProfileSwitchDialog } from "views/settings/profiles.slint";
+import { UpdateCard } from "views/update_card.slint";
 
 export { Theme, ThemeMode, ClientItem, RangeBar, CustomRangeButton, DateRangeData, CalendarDayCell }
 
@@ -67,34 +68,51 @@ export enum ResizeEdge {
     south_west,
 }
 
-component SegmentTab {
+// 标题栏左侧按钮：与客户端按钮同样式（ui.md §4.1）——无各自的边框与圆角，占满标题栏高度，
+// 悬停为 charge-off 底，选中为 charge_off 底加底部 2 px charge 条；按钮间由调用方用竖分隔线隔开。
+component TitleNavButton {
     in property <string> label: "";
     in property <bool> active: false;
     callback clicked();
 
-    height: Theme.segment_height;
+    height: Theme.titlebar_height;
     horizontal-stretch: 0;
-    accessible-role: tab;
+    forward-focus: i-focus;
+    accessible-role: button;
     accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.active;
+    accessible-action-default => {
+        root.clicked();
+    }
 
     Rectangle {
-        border-radius: Theme.radius_control;
-        background: root.active ? Theme.charge : (i-touch.has-hover ? Theme.charge_off : Theme.transparent_color);
+        background: root.active ? Theme.charge_off
+            : i-touch.has-hover ? Theme.charge_off
+            : Theme.transparent_color;
+    }
 
-        HorizontalLayout {
-            padding-left: Theme.space_12;
-            padding-right: Theme.space_12;
-            alignment: center;
+    // 选中项底部强调条
+    if root.active : Rectangle {
+        y: parent.height - self.height;
+        height: Theme.selected_bar_width;
+        background: Theme.charge;
+    }
 
-            Text {
-                text: root.label;
-                color: root.active ? Theme.on_charge : Theme.text;
-                font-size: Theme.font_size_md;
-                font-family: Theme.font_ui;
-                wrap: no-wrap;
-                overflow: elide;
-                vertical-alignment: center;
-            }
+    HorizontalLayout {
+        padding-left: Theme.space_20;
+        padding-right: Theme.space_20;
+        alignment: center;
+
+        Text {
+            text: root.label;
+            color: Theme.text;
+            font-size: Theme.font_size_title;
+            font-family: Theme.font_ui;
+            font-weight: Theme.font_weight_strong;
+            wrap: no-wrap;
+            overflow: elide;
+            vertical-alignment: center;
         }
     }
 
@@ -103,6 +121,82 @@ component SegmentTab {
         clicked => {
             root.clicked();
         }
+    }
+
+    i-focus := FocusScope {
+        x: Theme.zero;
+        width: Theme.zero;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if i-focus.has-focus : Rectangle {
+        border-width: Theme.focus_ring_width;
+        border-color: Theme.focus_ring;
+    }
+}
+
+// 更新浮窗里的“更新”按钮：高 32（ui.md §4.1）。
+component UpdateActionButton {
+    in property <string> text: "";
+    callback clicked();
+
+    out property <bool> hovered: i-touch.has-hover;
+
+    width: i-label.preferred-width + Theme.space_12 * 2;
+    height: 32px;
+    horizontal-stretch: 0;
+    forward-focus: i-focus;
+    accessible-role: button;
+    accessible-label: root.text;
+
+    Rectangle {
+        border-radius: Theme.radius_control;
+        border-width: Theme.border_width;
+        border-color: i-touch.has-hover ? Theme.text_dim : Theme.hairline;
+        background: Theme.surface;
+    }
+
+    i-label := Text {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        text: root.text;
+        color: Theme.text;
+        font-size: Theme.font_size_lg;
+        font-family: Theme.font_ui;
+        wrap: no-wrap;
+    }
+
+    i-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    i-focus := FocusScope {
+        x: Theme.zero;
+        width: Theme.zero;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if i-focus.has-focus : Rectangle {
+        border-width: Theme.focus_ring_width;
+        border-color: Theme.focus_ring;
+        border-radius: Theme.radius_control;
     }
 }
 
@@ -136,7 +230,7 @@ component PresetChip {
             Text {
                 text: root.label;
                 color: root.active ? Theme.charge_ink : Theme.text_dim;
-                font-size: Theme.font_size_sm;
+                font-size: Theme.font_size_lg;
                 font-family: Theme.font_ui;
                 wrap: no-wrap;
                 overflow: elide;
@@ -316,17 +410,35 @@ component FilterHeader {
 export component MainWindow inherits Window {
     title: "pikatok";
     no-frame: true;
+    // 窗口内文字默认取 regular 字重（ui.md §2.2）
+    default-font-weight: Theme.font_weight_regular;
     background: Theme.bg;
-    preferred-width: Theme.main_default_width;
-    preferred-height: Theme.main_default_height;
-    min-width: Theme.main_min_width;
-    min-height: Theme.main_min_height;
+    // 正常模式下的有效最小尺寸（默认 1085 × 678，工作区更小时由宿主按逻辑工作区更新，ui.md §4）
+    in property <length> window_min_width: 1085px;
+    in property <length> window_min_height: 678px;
+    preferred-width: root.window_min_width;
+    preferred-height: root.window_min_height;
+    min-width: root.update_card_mode ? 380px : root.window_min_width;
+    min-height: root.update_card_mode ? 160px : root.window_min_height;
 
     in-out property <MainView> active_view: MainView.overview;
     in-out property <bool> settings_open: false;
     in property <bool> is_maximized: false;
     // 系统合成器已画圆角与边框时由宿主置真，界面不再画外框（ui.md §4）
     in property <bool> compositor-frame;
+
+    // 标题栏版本号、New 标签与更新浮窗的数据（ui.md §4.1；由 bridge/main_window/update_ui.rs 写入）
+    in property <string> update_current_version: "";
+    in property <bool> update_has_new_version: false;
+    in property <string> update_new_version: "";
+    in property <bool> update_in_progress: false;
+    // 更新卡片状态（ui.md §4.9；由 bridge/main_window/update_ui.rs 写入）
+    in property <bool> update_card_mode: false;
+    in property <bool> update_content_fading: false;
+    in property <int> update_stage: 0;
+    in property <float> update_progress: 0.0;
+    in property <string> update_bytes_text: "";
+    in property <string> update_error_message: "";
 
     in property <[RangeBar]> chart_bars: [];
     in property <string> chart_axis_zero: "";
@@ -357,9 +469,19 @@ export component MainWindow inherits Window {
     callback refresh_requested();
     // 标题栏深浅色切换（ui.md §4.1）
     callback theme_toggle_requested();
+    // 更新浮窗的“更新”按钮与更新卡片交互（ui.md §4.1、§4.9）
+    callback update-requested();
+    callback update_cancel_requested();
+    callback update_retry_requested();
+    callback update_dismiss_requested();
 
     // 标准控件（如 ListView 滚动条）的配色跟随应用主题，本窗口的 Palette 随 Theme.dark 设置
     private property <bool> theme_dark: Theme.dark;
+
+    // 更新浮窗：指针进入悬停区即显示，离开后 150 ms 收起（ui.md §4.1）
+    private property <bool> update_popup_hover: false;
+    private property <bool> update_popup_leaving: false;
+    private property <bool> update_popup_open: root.update_popup_hover && root.update_has_new_version && !root.update_in_progress;
     function sync_color_scheme() {
         Palette.color-scheme = root.theme_dark ? ColorScheme.dark : ColorScheme.light;
     }
@@ -407,6 +529,12 @@ export component MainWindow inherits Window {
         height: 100%;
 
         key-pressed(event) => {
+            if root.update_card_mode {
+                if event.text == Key.Escape && root.update_stage >= 4 {
+                    root.update_dismiss_requested();
+                }
+                return accept;
+            }
             if event.text == Key.Escape {
                 if ProfilesData.handle_escape() {
                     return accept;
@@ -453,6 +581,12 @@ export component MainWindow inherits Window {
             background: Theme.bg;
 
             VerticalLayout {
+                visible: !root.update_card_mode;
+                opacity: root.update_content_fading ? 0 : 1;
+                animate opacity {
+                    duration: Theme.reduce_motion ? Theme.motion_instant : 280ms;
+                    easing: ease-out;
+                }
                 spacing: Theme.zero;
 
                 // —— 自绘标题栏 ——
@@ -476,69 +610,55 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    // 左侧：视图分段切换与设置
+                    // 左侧：概览、定价、设置（按钮之间只用 1 px hairline 竖分隔线隔开，ui.md §4.1）
                     HorizontalLayout {
                         x: Theme.space_16;
                         width: self.preferred-width;
-                        spacing: Theme.space_8;
+                        height: Theme.titlebar_height;
+                        spacing: Theme.zero;
+                        alignment: start;
 
-                        VerticalLayout {
-                            alignment: center;
-
-                            Rectangle {
-                                height: Theme.segment_height;
-                                border-radius: Theme.radius_control;
-                                border-width: Theme.border_width;
-                                border-color: Theme.hairline;
-                                background: Theme.bg;
-
-                                HorizontalLayout {
-                                    spacing: Theme.zero;
-                                    SegmentTab {
-                                        label: @tr("概览");
-                                        active: !root.settings_open && root.active_view == MainView.overview;
-                                        clicked => {
-                                            root.switch_view(MainView.overview);
-                                        }
-                                    }
-                                    SegmentTab {
-                                        label: @tr("定价");
-                                        active: !root.settings_open && root.active_view == MainView.pricing;
-                                        clicked => {
-                                            root.switch_view(MainView.pricing);
-                                        }
-                                    }
-                                }
+                        TitleNavButton {
+                            label: @tr("概览");
+                            active: !root.settings_open && root.active_view == MainView.overview;
+                            clicked => {
+                                root.switch_view(MainView.overview);
                             }
                         }
 
-                        TitleIconButton {
+                        Rectangle {
+                            width: Theme.border_width;
+                            height: parent.height;
+                            horizontal-stretch: 0;
+                            background: Theme.hairline;
+                        }
+
+                        TitleNavButton {
+                            label: @tr("定价");
+                            active: !root.settings_open && root.active_view == MainView.pricing;
+                            clicked => {
+                                root.switch_view(MainView.pricing);
+                            }
+                        }
+
+                        Rectangle {
+                            width: Theme.border_width;
+                            height: parent.height;
+                            horizontal-stretch: 0;
+                            background: Theme.hairline;
+                        }
+
+                        TitleNavButton {
                             label: @tr("设置");
                             active: root.settings_open;
                             clicked => {
                                 root.set_settings(!root.settings_open);
                             }
-
-                            // 16px 线性齿轮图标（1.5px 描边）
-                            Path {
-                                width: Theme.icon_size;
-                                height: Theme.icon_size;
-                                x: (parent.width - self.width) / 2;
-                                y: (parent.height - self.height) / 2;
-                                viewbox-x: 0;
-                                viewbox-y: 0;
-                                viewbox-width: 16;
-                                viewbox-height: 16;
-                                stroke: Theme.text;
-                                stroke-width: Theme.icon_stroke;
-                                fill: Theme.transparent_color;
-                                commands: "M 8 5.5 A 2.5 2.5 0 1 0 8 10.5 A 2.5 2.5 0 1 0 8 5.5 M 8 1.5 L 8 3.2 M 8 12.8 L 8 14.5 M 1.5 8 L 3.2 8 M 12.8 8 L 14.5 8 M 3.4 3.4 L 4.6 4.6 M 11.4 11.4 L 12.6 12.6 M 12.6 3.4 L 11.4 4.6 M 4.6 11.4 L 3.4 12.6";
-                            }
                         }
                     }
 
-                    // 应用名：相对整窗居中
-                    Text {
+                    // 应用名：相对整窗居中，位置不随版本号与标签变化
+                    i-name := Text {
                         x: (parent.width - self.width) / 2;
                         width: self.preferred-width;
                         height: parent.height;
@@ -546,13 +666,105 @@ export component MainWindow inherits Window {
                         color: Theme.text;
                         font-size: Theme.font_size_title;
                         font-family: Theme.font_ui;
-                        font-weight: 600;
+                        font-weight: Theme.font_weight_strong;
                         wrap: no-wrap;
                         vertical-alignment: center;
                     }
 
+                    // 版本号：名称右侧 8；检测到新版本时渐隐（ui.md §4.1、§2.3）
+                    i-version := Text {
+                        x: i-name.x + i-name.width + Theme.space_8;
+                        // 放不下时截断，不压到右侧按钮组
+                        width: min(self.preferred-width, max(Theme.zero, i-right.x - self.x - Theme.space_8));
+                        height: parent.height;
+                        text: root.update_current_version;
+                        color: Theme.text_dim;
+                        font-size: Theme.font_size_sm;
+                        font-family: Theme.font_ui;
+                        wrap: no-wrap;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        opacity: root.update_has_new_version ? 0 : 1;
+                        animate opacity {
+                            duration: Theme.reduce_motion ? Theme.motion_instant : 140ms;
+                            easing: linear;
+                        }
+                    }
+
+                    // New 标签：与版本号同一位置渐显（ui.md §4.1）
+                    i-badge := Rectangle {
+                        x: i-version.x;
+                        y: (parent.height - self.height) / 2;
+                        width: i-badge-text.preferred-width + Theme.icon_size + Theme.space_4 + 5px * 2;
+                        height: max(Theme.icon_size, i-badge-text.preferred-height) + 1px * 2;
+                        background: Theme.badge_new;
+                        border-radius: Theme.radius_control;
+                        opacity: root.update_has_new_version ? 1 : 0;
+                        animate opacity {
+                            duration: Theme.reduce_motion ? Theme.motion_instant : 140ms;
+                            easing: linear;
+                        }
+
+                        // 上箭头图标：16 px 网格、1.5 px 描边，在文字左侧
+                        Path {
+                            x: 5px;
+                            y: (parent.height - self.height) / 2;
+                            width: Theme.icon_size;
+                            height: Theme.icon_size;
+                            viewbox-x: 0;
+                            viewbox-y: 0;
+                            viewbox-width: 16;
+                            viewbox-height: 16;
+                            stroke: Theme.badge_new_text;
+                            stroke-width: Theme.icon_stroke;
+                            fill: Theme.transparent_color;
+                            commands: "M 8 13 L 8 3 M 3.5 7.5 L 8 3 L 12.5 7.5";
+                        }
+
+                        i-badge-text := Text {
+                            x: 5px + Theme.icon_size + Theme.space_4;
+                            y: (parent.height - self.height) / 2;
+                            width: self.preferred-width;
+                            height: self.preferred-height;
+                            text: @tr("New");
+                            color: Theme.badge_new_text;
+                            font-size: Theme.font_size_xs;
+                            font-family: Theme.font_ui;
+                            font-weight: Theme.font_weight_strong;
+                            wrap: no-wrap;
+                        }
+                    }
+
+                    // 悬停区：标题名称与版本号（或 New 标签）；只有存在新版本且不在更新中时才有反应（ui.md §4.1）
+                    i-zone := TouchArea {
+                        x: i-name.x;
+                        width: i-name.width + Theme.space_8 + max(i-version.width, i-badge.width);
+                        height: parent.height;
+                        enabled: root.update_has_new_version && !root.update_in_progress;
+
+                        // 悬停区压在拖动区域之上：按下与双击仍按标题栏拖动与最大化处理
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                root.drag_window();
+                            }
+                        }
+
+                        double-clicked => {
+                            root.toggle_maximize_requested();
+                        }
+
+                        changed has-hover => {
+                            if self.has-hover {
+                                root.update_popup_hover = true;
+                                root.update_popup_leaving = false;
+                            } else {
+                                root.update_popup_leaving = true;
+                            }
+                        }
+                    }
+
                     // 右侧：深浅色切换 + 系统窗口按钮
-                    HorizontalLayout {
+                    i-right := HorizontalLayout {
                         x: parent.width - self.width;
                         width: self.preferred-width;
                         spacing: Theme.zero;
@@ -808,16 +1020,108 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // 外框：合成器未接管时画 1px 直角边框，盖在内容之上；最大化时不画
-            if !root.compositor-frame && !root.is_maximized : Rectangle {
+            // —— 更新卡片（窗口收缩后替换主界面，ui.md §4.9）——
+            if root.update_card_mode : UpdateCard {
+                width: 100%;
+                height: 100%;
+                stage: root.update_stage;
+                version: root.update_new_version;
+                progress: root.update_progress;
+                bytes_text: root.update_bytes_text;
+                error_message: root.update_error_message;
+                compositor_frame: root.compositor-frame;
+
+                drag_window => {
+                    root.drag_window();
+                }
+                cancel_requested => {
+                    root.update_cancel_requested();
+                }
+                retry_requested => {
+                    root.update_retry_requested();
+                }
+                dismiss_requested => {
+                    root.update_dismiss_requested();
+                }
+            }
+
+            // —— 更新浮窗：标题栏在窗口顶部，上方放不下，故位于悬停区下方居中；淡入淡出 100 ms（ui.md §4.1）——
+            i-update-popup := Rectangle {
+                property <bool> inside: i-popup-touch.has-hover || i-update-btn.hovered;
+                changed inside => {
+                    if self.inside {
+                        root.update_popup_hover = true;
+                        root.update_popup_leaving = false;
+                    } else {
+                        root.update_popup_leaving = true;
+                    }
+                }
+
+                visible: root.update_popup_open || self.opacity > 0;
+                opacity: root.update_popup_open ? 1 : 0;
+                animate opacity {
+                    duration: Theme.reduce_motion ? Theme.motion_instant : 100ms;
+                    easing: linear;
+                }
+
+                x: clamp(i-zone.absolute-position.x - i-titlebar.absolute-position.x + i-zone.width / 2 - self.width / 2, Theme.zero, max(Theme.zero, parent.width - self.width));
+                y: i-titlebar.height;
+                width: max(160px, i-popup-row.preferred-width);
+                height: i-popup-row.preferred-height;
+                background: Theme.surface;
+                border-width: Theme.border_width;
+                border-color: Theme.hairline;
+                border-radius: Theme.radius_panel;
+
+                i-popup-touch := TouchArea { }
+
+                i-popup-row := HorizontalLayout {
+                    padding: Theme.space_16;
+                    spacing: Theme.space_16;
+                    alignment: center;
+
+                    Text {
+                        text: @tr("新版本：{}", root.update_new_version);
+                        color: Theme.text;
+                        font-size: Theme.font_size_md;
+                        font-family: Theme.font_ui;
+                        wrap: no-wrap;
+                        vertical-alignment: center;
+                    }
+
+                    i-update-btn := UpdateActionButton {
+                        text: @tr("更新");
+                        clicked => {
+                            root.update_popup_hover = false;
+                            root.update_popup_leaving = false;
+                            root.update-requested();
+                        }
+                    }
+                }
+            }
+
+            // 指针离开悬停区或浮窗后 150 ms 收起
+            Timer {
+                interval: 150ms;
+                running: root.update_popup_leaving;
+                triggered => {
+                    root.update_popup_leaving = false;
+                    if !i-zone.has-hover && !i-update-popup.inside {
+                        root.update_popup_hover = false;
+                    }
+                }
+            }
+
+            // 外框：合成器未接管时画 1px 直角边框，盖在内容之上；最大化与更新卡片时不画
+            if !root.compositor-frame && !root.is_maximized && !root.update_card_mode : Rectangle {
                 width: 100%;
                 height: 100%;
                 border-width: Theme.border_width;
                 border-color: Theme.window_border;
             }
 
-            // —— 无边框窗口四边与四角缩放热区（非最大化时启用）——
-            if !root.is_maximized : TouchArea {
+            // —— 无边框窗口四边与四角缩放热区（非最大化且非更新卡片时启用）——
+            if !root.is_maximized && !root.update_card_mode : TouchArea {
                 x: Theme.resize_border;
                 y: Theme.zero;
                 width: parent.width - Theme.resize_border * 2;
@@ -829,7 +1133,7 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            if !root.is_maximized : TouchArea {
+            if !root.is_maximized && !root.update_card_mode : TouchArea {
                 x: Theme.resize_border;
                 y: parent.height - Theme.resize_border;
                 width: parent.width - Theme.resize_border * 2;
@@ -841,7 +1145,7 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            if !root.is_maximized : TouchArea {
+            if !root.is_maximized && !root.update_card_mode : TouchArea {
                 x: Theme.zero;
                 y: Theme.resize_border;
                 width: Theme.resize_border;
@@ -853,7 +1157,7 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            if !root.is_maximized : TouchArea {
+            if !root.is_maximized && !root.update_card_mode : TouchArea {
                 x: parent.width - Theme.resize_border;
                 y: Theme.resize_border;
                 width: Theme.resize_border;
@@ -865,7 +1169,7 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            if !root.is_maximized : TouchArea {
+            if !root.is_maximized && !root.update_card_mode : TouchArea {
                 x: Theme.zero;
                 y: Theme.zero;
                 width: Theme.resize_border;
@@ -877,7 +1181,7 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            if !root.is_maximized : TouchArea {
+            if !root.is_maximized && !root.update_card_mode : TouchArea {
                 x: parent.width - Theme.resize_border;
                 y: Theme.zero;
                 width: Theme.resize_border;
@@ -889,7 +1193,7 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            if !root.is_maximized : TouchArea {
+            if !root.is_maximized && !root.update_card_mode : TouchArea {
                 x: Theme.zero;
                 y: parent.height - Theme.resize_border;
                 width: Theme.resize_border;
@@ -901,7 +1205,7 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            if !root.is_maximized : TouchArea {
+            if !root.is_maximized && !root.update_card_mode : TouchArea {
                 x: parent.width - Theme.resize_border;
                 y: parent.height - Theme.resize_border;
                 width: Theme.resize_border;

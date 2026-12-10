@@ -10,9 +10,12 @@ use std::{
 
 use app::bridge::main_window::range_chart::ChartMetric;
 use app::bridge::main_window::{
-    DailySeriesLoader, RangeRulerState, RangeSeries, range_model::RangeSelection,
+    DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH, DailySeriesLoader, LogicalDimensions,
+    MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, RangeRulerState, RangeSeries, WindowGeometry,
+    clamp_window_size, effective_min_window_size, range_model::RangeSelection,
+    work_area_logical_size,
 };
-use app::settings::Money;
+use app::settings::{Money, WindowSettings};
 use crossbeam_channel::bounded;
 use jiff::{Timestamp, civil::date, tz::TimeZone};
 use model::{DuplicatePolicy, FileState, Granularity, ServiceTier, TokenCounts, UsageRecord};
@@ -272,5 +275,150 @@ fn main_window_view_switch_stays_under_50ms() {
     assert!(
         max_switch <= Duration::from_millis(50),
         "视图切换耗时 {max_switch:?} 超过 50 ms 上限"
+    );
+
+    // U27：默认最小尺寸为 1085 × 678，可在小工作区下动态下调，且不破坏更新卡片模式
+    assert_eq!(win.get_window_min_width(), DEFAULT_WINDOW_WIDTH as f32);
+    assert_eq!(win.get_window_min_height(), DEFAULT_WINDOW_HEIGHT as f32);
+    win.set_window_min_width(910.0);
+    win.set_window_min_height(485.0);
+    assert_eq!(win.get_window_min_width(), 910.0);
+    assert_eq!(win.get_window_min_height(), 485.0);
+    win.set_update_card_mode(true);
+    assert!(win.get_update_card_mode());
+    win.set_update_card_mode(false);
+    assert!(!win.get_update_card_mode());
+}
+
+#[test]
+fn window_size_defaults_and_work_area_constraints() {
+    assert_eq!(DEFAULT_WINDOW_WIDTH, 1085);
+    assert_eq!(DEFAULT_WINDOW_HEIGHT, 678);
+    assert_eq!(MIN_WINDOW_WIDTH, 1085);
+    assert_eq!(MIN_WINDOW_HEIGHT, 678);
+
+    // 100% 缩放，工作区充足（1920 × 1040 扣任务栏）
+    let work_100 = work_area_logical_size(1920, 1040, 1.0);
+    assert_eq!(
+        work_100,
+        Some(LogicalDimensions {
+            width: 1920,
+            height: 1040,
+        })
+    );
+    assert_eq!(
+        effective_min_window_size(work_100),
+        LogicalDimensions {
+            width: 1085,
+            height: 678,
+        }
+    );
+    let default_geo =
+        WindowGeometry::from_settings_in_work_area(&WindowSettings::default(), work_100);
+    assert_eq!(default_geo.width, 1085);
+    assert_eq!(default_geo.height, 678);
+
+    // 150% 缩放，工作区 1920 × 1040 -> 逻辑 1280 × 693（仍大于 1085 × 678）
+    let work_150_large = work_area_logical_size(1920, 1040, 1.5);
+    assert_eq!(
+        work_150_large,
+        Some(LogicalDimensions {
+            width: 1280,
+            height: 693,
+        })
+    );
+    assert_eq!(
+        effective_min_window_size(work_150_large),
+        LogicalDimensions {
+            width: 1085,
+            height: 678,
+        }
+    );
+
+    // 150% 缩放，小屏工作区 1366 × 728 -> 逻辑 910 × 485（双轴小于 1085 × 678）
+    let work_150_small = work_area_logical_size(1366, 728, 1.5);
+    assert_eq!(
+        work_150_small,
+        Some(LogicalDimensions {
+            width: 910,
+            height: 485,
+        })
+    );
+    assert_eq!(
+        effective_min_window_size(work_150_small),
+        LogicalDimensions {
+            width: 910,
+            height: 485,
+        }
+    );
+    let small_default =
+        WindowGeometry::from_settings_in_work_area(&WindowSettings::default(), work_150_small);
+    assert_eq!(small_default.width, 910);
+    assert_eq!(small_default.height, 485);
+
+    // 单轴小于默认值（1920 × 1040 @ 175% -> 逻辑 1097 × 594）
+    let work_175 = work_area_logical_size(1920, 1040, 1.75);
+    assert_eq!(
+        work_175,
+        Some(LogicalDimensions {
+            width: 1097,
+            height: 594,
+        })
+    );
+    assert_eq!(
+        effective_min_window_size(work_175),
+        LogicalDimensions {
+            width: 1085,
+            height: 594,
+        }
+    );
+
+    // 记住的尺寸小于最小值（例如旧版本记住的 986 × 616）-> 读取时抬升到 1085 × 678
+    let too_small = WindowGeometry::from_settings_in_work_area(
+        &WindowSettings {
+            width: Some(986),
+            height: Some(616),
+            x: Some(100),
+            y: Some(80),
+            maximized: false,
+        },
+        work_100,
+    );
+    assert_eq!(too_small.width, 1085);
+    assert_eq!(too_small.height, 678);
+
+    // 记住的尺寸大于工作区（如从 2K 屏切到 1080p @ 150% 逻辑 1280 × 693）-> 收束到工作区
+    let too_large = WindowGeometry::from_settings_in_work_area(
+        &WindowSettings {
+            width: Some(1600),
+            height: Some(900),
+            x: Some(-1200),
+            y: Some(40),
+            maximized: true,
+        },
+        work_150_large,
+    );
+    assert_eq!(too_large.width, 1280);
+    assert_eq!(too_large.height, 693);
+    assert_eq!(too_large.x, Some(-1200));
+    assert_eq!(too_large.y, Some(40));
+    assert!(too_large.maximized);
+
+    // 多显示器与 DPI 变化：从 100% 大屏移到 150% 小屏再移回 100% 大屏
+    let on_small_monitor = too_large.clamped_for_work_area(work_150_small);
+    assert_eq!(on_small_monitor.width, 910);
+    assert_eq!(on_small_monitor.height, 485);
+    let back_to_large = on_small_monitor.clamped_for_work_area(work_100);
+    assert_eq!(back_to_large.width, 1085);
+    assert_eq!(back_to_large.height, 678);
+
+    // 无效工作区输入返回 None，回退到标准最小尺寸
+    assert_eq!(work_area_logical_size(0, 1080, 1.0), None);
+    assert_eq!(
+        clamp_window_size(800, 500, None),
+        LogicalDimensions {
+            width: 1085,
+            height: 678,
+        }
     );
 }

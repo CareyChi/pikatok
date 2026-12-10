@@ -128,7 +128,7 @@ component WindowRow {
             width: 56px;
             text: root.entry.reset;
             color: root.dimmed ? Theme.text_dim : root.entry.exhausted ? Theme.low_text : Theme.text;
-            font-weight: 600;
+            font-weight: Theme.font_weight_strong;
             horizontal-alignment: right;
         }
     }
@@ -210,7 +210,7 @@ component Group inherits VerticalLayout {
                 text: root.group.name;
                 color: root.dimmed ? Theme.text_dim : Theme.text;
                 font-size: Theme.font_size_md;
-                font-weight: 600;
+                font-weight: Theme.font_weight_strong;
                 horizontal-stretch: 0;
             }
 

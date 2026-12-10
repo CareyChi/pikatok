@@ -11,13 +11,13 @@ use std::{
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
 use ingest::ScanProgress;
 use jiff::{civil::Date, tz::TimeZone};
-use model::Currency;
-use store::{ChangeSignal, DateRange, PanelSummary, StoreError};
+use store::{ChangeSignal, CurrencyTotals, DateRange, PanelSummary, StoreError};
 
 use crate::bridge::main_window::{
     SLOW_QUERY_THRESHOLD, converted_nano, format_currency_totals, money_conversion,
 };
-use crate::settings::Money as MoneySettings;
+use crate::rates::ExchangeRates;
+use crate::settings::{Currency as SettingsCurrency, Money as MoneySettings};
 
 /// 面板读取失败时的固定错误短语，与范围尺同措辞（ui.md §5）。
 pub fn panel_error_text() -> String {
@@ -116,25 +116,30 @@ pub struct PanelState {
     data: Option<PanelData>,
     failed: bool,
     import_ratio: Option<f32>,
-    display_currency: Currency,
-    usd_cny_nano: i128,
+    display_currency: SettingsCurrency,
+    rates: Option<ExchangeRates>,
 }
 
 impl PanelState {
     pub fn new(money: &MoneySettings) -> Self {
-        let (display_currency, usd_cny_nano) = money_conversion(money);
+        let (display_currency, rates) = money_conversion(money);
         Self {
             data: None,
             failed: false,
             import_ratio: None,
             display_currency,
-            usd_cny_nano,
+            rates,
         }
     }
 
-    /// 更新显示币种与汇率。
+    /// 更新显示币种与实时汇率快照。
     pub fn update_money_settings(&mut self, money: &MoneySettings) {
-        (self.display_currency, self.usd_cny_nano) = money_conversion(money);
+        (self.display_currency, self.rates) = money_conversion(money);
+    }
+
+    /// 显式指定汇率快照（供测试或外部快照同步使用）。
+    pub fn set_rates(&mut self, rates: Option<ExchangeRates>) {
+        self.rates = rates;
     }
 
     /// 由扫描进度得出导入状态：只有启动阶段（首次导入、重读与补读）显示导入进度。
@@ -206,7 +211,7 @@ impl PanelState {
             i128::from(summary.today_cost.usd_nano),
             i128::from(summary.today_cost.cny_nano),
             self.display_currency,
-            self.usd_cny_nano,
+            self.rates,
         );
         frame.hourly_ratios = self.hourly_ratios(summary);
         frame
@@ -216,7 +221,7 @@ impl PanelState {
     fn hourly_ratios(&self, summary: &PanelSummary) -> Vec<f32> {
         let values = summary
             .hourly_cost
-            .map(|totals| converted_nano(totals, self.display_currency, self.usd_cny_nano));
+            .map(|totals| hourly_bar_nano(totals, self.display_currency, self.rates));
         let max = values.into_iter().fold(0, i128::max);
         values
             .iter()
@@ -229,6 +234,18 @@ impl PanelState {
             })
             .collect()
     }
+}
+
+/// 小时柱的比较金额：能折算时取展示币种的纳元金额；不能折算（从未取得汇率，且存在与
+/// 展示币种不同的非零金额）时取原币种纳元金额中的较大者，绝不折成 0——与账本汇总排序
+/// 同口径（ui.md §4.3、§4.6）。
+fn hourly_bar_nano(
+    totals: CurrencyTotals,
+    display: SettingsCurrency,
+    rates: Option<ExchangeRates>,
+) -> i128 {
+    converted_nano(totals, display, rates)
+        .unwrap_or_else(|| i128::from(totals.usd_nano).max(i128::from(totals.cny_nano)))
 }
 
 /// 千分位整数。

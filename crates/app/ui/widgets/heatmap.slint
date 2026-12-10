@@ -1,0 +1,36 @@
+// “全部”范围的热力图数据与模式（ui.md §4.2 热力图；dev-ui.md U31）。
+// 每天一块：列为周（从左到右由远到近，最右一列含今天），行为星期（周日在上）。
+// 分档、星期行与月份标签都由 bridge 算好写入，Slint 只按宽度与周数缩放块的大小。
+
+export struct HeatCell {
+    // 所在周列：0 是最远的一周
+    week: int,
+    // 星期行：0 是周日，6 是周六
+    weekday: int,
+    // 是否在所选范围内；范围外的格不画
+    in-range: bool,
+    // 颜色档：0 无数据（charge_off），1…4 为 heat_1…heat_4
+    level: int,
+    // 悬停标签里的日期与数值
+    tooltip-date: string,
+    value-text: string,
+}
+
+export struct HeatMonth {
+    // 标月份的周列：该列含某月 1 日
+    week: int,
+    // 第几个被标注的月份；标签放不下时按间隔取
+    index: int,
+    // 标签文字，如 "12月"
+    label: string,
+}
+
+// 热力图数据与模式，由 Rust 侧写入（时间范围为“全部”时 active 为真）。
+export global HeatmapData {
+    // 模式：真时 RangeChart 在同一位置改画热力图
+    in property <bool> active: false;
+    // 块按列排好序，每列 7 块：序号 = 周 * 7 + 星期
+    in property <[HeatCell]> cells: [];
+    // 需要标月份的列
+    in property <[HeatMonth]> months: [];
+}

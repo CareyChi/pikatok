@@ -1,0 +1,326 @@
+// 软件更新卡片：下载进度、安装与重启阶段切换、失败展开与重试（ui.md §4.9）。
+//
+// 颜色与字体令牌全部引用 Theme，不写散落的颜色值。
+import { Theme } from "../theme.slint";
+
+component CardButton {
+    in property <string> text: "";
+    in property <bool> primary: false;
+    in property <bool> compact: false;
+    callback clicked();
+
+    width: max(root.compact ? 56px : 72px, i-label.preferred-width + Theme.space_16 * 2);
+    height: root.compact ? 26px : 32px;
+    horizontal-stretch: 0;
+    forward-focus: i-focus;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    Rectangle {
+        border-radius: Theme.radius_control;
+        border-width: root.primary ? Theme.zero : Theme.border_width;
+        border-color: i-touch.has-hover ? Theme.text_dim : Theme.hairline;
+        background: root.primary ? Theme.charge
+            : i-touch.has-hover ? Theme.charge_off
+            : Theme.surface;
+    }
+
+    i-label := Text {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: self.preferred-width;
+        height: self.preferred-height;
+        text: root.text;
+        color: root.primary ? Theme.on_charge : Theme.text;
+        font-size: root.compact ? Theme.font_size_sm : Theme.font_size_lg;
+        font-family: Theme.font_ui;
+        font-weight: root.primary ? Theme.font_weight_strong : Theme.font_weight_regular;
+        wrap: no-wrap;
+    }
+
+    i-touch := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    i-focus := FocusScope {
+        x: Theme.zero;
+        width: Theme.zero;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if i-focus.has-focus : Rectangle {
+        border-width: Theme.focus_ring_width;
+        border-color: Theme.focus_ring;
+        border-radius: Theme.radius_control;
+    }
+}
+
+export component UpdateCard inherits Rectangle {
+    // 阶段码：0 无、1 下载中、2 安装中、3 重启中、4 下载失败、5 安装失败、6 重启失败
+    in property <int> stage: 0;
+    in property <string> version: "";
+    in property <float> progress: 0.0;
+    in property <string> bytes_text: "";
+    in property <string> error_message: "";
+    in property <bool> compositor_frame: false;
+
+    callback drag_window();
+    callback cancel_requested();
+    callback retry_requested();
+    callback dismiss_requested();
+
+    private property <bool> is_downloading: root.stage == 1;
+    private property <bool> is_installing: root.stage == 2;
+    private property <bool> is_restarting: root.stage == 3;
+    private property <bool> is_failed: root.stage >= 4;
+    private property <float> effective_progress: root.is_downloading ? clamp(root.progress, 0.0, 1.0) : 1.0;
+
+    private property <string> target_title: root.stage == 1 ? @tr("正在下载：{}", root.version)
+        : root.stage == 2 ? @tr("正在安装：{}", root.version)
+        : root.stage == 3 ? @tr("正在重启：{}", root.version)
+        : root.stage == 4 ? @tr("下载失败")
+        : root.stage == 5 ? @tr("安装失败")
+        : root.stage == 6 ? @tr("重启失败")
+        : "";
+
+    private property <string> display_title: "";
+    private property <string> pending_title: "";
+    private property <int> prev_stage: 0;
+    private property <bool> title_visible: true;
+    private property <bool> waiting_install_delay: false;
+    private property <bool> fading_title_out: false;
+
+    function sync_title() {
+        if root.target_title == root.display_title {
+            root.waiting_install_delay = false;
+            root.fading_title_out = false;
+            root.title_visible = true;
+            root.prev_stage = root.stage;
+            return;
+        }
+        if Theme.reduce_motion || root.display_title == "" || root.target_title == "" {
+            root.waiting_install_delay = false;
+            root.fading_title_out = false;
+            root.display_title = root.target_title;
+            root.title_visible = true;
+            root.prev_stage = root.stage;
+            return;
+        }
+        root.pending_title = root.target_title;
+        // 下载完成切安装前等待 160 ms，再 140 ms 淡出、180 ms 淡入（ui.md §4.9）
+        if root.prev_stage == 1 && root.stage == 2 {
+            root.waiting_install_delay = true;
+            root.fading_title_out = false;
+        } else {
+            root.waiting_install_delay = false;
+            root.title_visible = false;
+            root.fading_title_out = true;
+        }
+        root.prev_stage = root.stage;
+    }
+
+    init => {
+        root.display_title = root.target_title;
+        root.prev_stage = root.stage;
+    }
+
+    changed target_title => {
+        root.sync_title();
+    }
+
+    background: Theme.surface;
+    border-radius: root.compositor_frame ? Theme.zero : 24px;
+    border-width: root.compositor_frame ? Theme.zero : Theme.border_width;
+    border-color: Theme.window_border;
+    clip: true;
+
+    // 下载完成切安装前的 160 ms 停留（ui.md §4.9）
+    Timer {
+        interval: 160ms;
+        running: root.waiting_install_delay;
+        triggered => {
+            root.waiting_install_delay = false;
+            root.title_visible = false;
+            root.fading_title_out = true;
+        }
+    }
+
+    // 标题淡出 140 ms 后替换文字并淡入 180 ms（ui.md §4.9）
+    Timer {
+        interval: 140ms;
+        running: root.fading_title_out;
+        triggered => {
+            root.fading_title_out = false;
+            root.display_title = root.pending_title;
+            root.title_visible = true;
+        }
+    }
+
+    // 卡片可拖动（ui.md §4.9）
+    TouchArea {
+        width: 100%;
+        height: 100%;
+
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.drag_window();
+            }
+        }
+    }
+
+    // —— 更新进行中（380 × 160）——
+    if !root.is_failed : VerticalLayout {
+        padding-left: 32px;
+        padding-right: 32px;
+        padding-top: Theme.space_24;
+        padding-bottom: Theme.space_24;
+        spacing: Theme.space_16;
+        alignment: center;
+
+        Text {
+            text: root.display_title;
+            color: Theme.text;
+            font-size: Theme.font_size_title;
+            font-family: Theme.font_ui;
+            font-weight: Theme.font_weight_strong;
+            horizontal-alignment: center;
+            wrap: no-wrap;
+            overflow: elide;
+            opacity: root.title_visible ? 1 : 0;
+            animate opacity {
+                duration: Theme.reduce_motion ? Theme.motion_instant
+                    : (root.title_visible ? 180ms : 140ms);
+                easing: ease-in-out;
+            }
+        }
+
+        // 进度条：316 × 6，圆角 3，轨道 progress_track、填充 progress_fill_from→progress_fill_to
+        // 渐变并带 progress_glow 柔光，宽度补间 120 ms（ui.md §4.9）
+        Rectangle {
+            height: 6px;
+            border-radius: 3px;
+
+            // 柔光：填充外扩一圈的同色半透明衬底（界面无模糊手段，ui.md §4.9）
+            Rectangle {
+                x: Theme.zero;
+                y: -4px;
+                height: 14px;
+                width: parent.width * root.effective_progress;
+                border-radius: 7px;
+                background: Theme.progress_glow.transparentize(0.7);
+                animate width {
+                    duration: Theme.reduce_motion ? Theme.motion_instant : 120ms;
+                    easing: ease-out;
+                }
+            }
+
+            // 轨道
+            Rectangle {
+                width: 100%;
+                height: 100%;
+                border-radius: 3px;
+                background: Theme.progress_track;
+                clip: true;
+
+                // 填充
+                Rectangle {
+                    x: Theme.zero;
+                    y: Theme.zero;
+                    height: parent.height;
+                    width: parent.width * root.effective_progress;
+                    border-radius: 3px;
+                    background: @linear-gradient(90deg, Theme.progress_fill_from, Theme.progress_fill_to);
+                    animate width {
+                        duration: Theme.reduce_motion ? Theme.motion_instant : 120ms;
+                        easing: ease-out;
+                    }
+                }
+            }
+        }
+
+        // 进度条下一行：下载中显示“已下载 / 总大小”与取消按钮；安装中/重启中显示阶段名（ui.md §4.9）
+        HorizontalLayout {
+            spacing: Theme.space_8;
+            alignment: root.is_downloading ? space-between : center;
+
+            Text {
+                text: root.is_downloading ? root.bytes_text
+                    : root.is_installing ? @tr("安装中")
+                    : root.is_restarting ? @tr("重启中")
+                    : "";
+                color: root.is_downloading ? Theme.progress_text : Theme.text_dim;
+                font-size: Theme.font_size_sm;
+                font-family: root.is_downloading ? Theme.font_mono : Theme.font_ui;
+                vertical-alignment: center;
+                wrap: no-wrap;
+                overflow: elide;
+            }
+
+            if root.is_downloading : CardButton {
+                text: @tr("取消");
+                compact: true;
+                clicked => {
+                    root.cancel_requested();
+                }
+            }
+        }
+    }
+
+    // —— 更新失败展开态（380 × 240）——
+    if root.is_failed : VerticalLayout {
+        padding: Theme.space_24;
+        spacing: Theme.space_12;
+
+        Text {
+            text: root.display_title;
+            color: Theme.low_text;
+            font-size: Theme.font_size_title;
+            font-family: Theme.font_ui;
+            font-weight: Theme.font_weight_strong;
+            wrap: no-wrap;
+            overflow: elide;
+        }
+
+        Text {
+            vertical-stretch: 1;
+            text: root.error_message;
+            color: Theme.text_mid;
+            font-size: Theme.font_size_md;
+            font-family: Theme.font_ui;
+            wrap: word-wrap;
+            overflow: elide;
+        }
+
+        HorizontalLayout {
+            spacing: Theme.space_12;
+            alignment: end;
+
+            CardButton {
+                text: @tr("关闭");
+                clicked => {
+                    root.dismiss_requested();
+                }
+            }
+
+            CardButton {
+                text: @tr("重试");
+                primary: true;
+                clicked => {
+                    root.retry_requested();
+                }
+            }
+        }
+    }
+}

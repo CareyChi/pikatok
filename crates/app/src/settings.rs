@@ -12,6 +12,8 @@ pub struct Settings {
     #[serde(deserialize_with = "overview")]
     pub overview: Overview,
     pub quota: Quota,
+    pub plugins: Plugins,
+    pub update: UpdateSettings,
     pub alerts: Alerts,
     pub window: WindowSettings,
 }
@@ -164,24 +166,112 @@ pub enum Theme {
 #[serde(default)]
 pub struct Money {
     pub display: Currency,
-    #[serde(deserialize_with = "decimal_string")]
-    pub usd_cny: String,
 }
 
 impl Default for Money {
     fn default() -> Self {
         Self {
             display: Currency::Usd,
-            usd_cny: "7.20".into(),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Currency {
     Usd,
     Cny,
+    Eur,
+    Jpy,
+    Gbp,
+    Hkd,
+    Twd,
+    Krw,
+    Sgd,
+}
+
+impl Currency {
+    /// 支持的全部展示币种，顺序与界面下拉选项一致（ui.md §4.6）。
+    pub const ALL: [Self; 9] = [
+        Self::Usd,
+        Self::Cny,
+        Self::Eur,
+        Self::Jpy,
+        Self::Gbp,
+        Self::Hkd,
+        Self::Twd,
+        Self::Krw,
+        Self::Sgd,
+    ];
+
+    /// 在 [`Self::ALL`] 中的固定索引。
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Usd => 0,
+            Self::Cny => 1,
+            Self::Eur => 2,
+            Self::Jpy => 3,
+            Self::Gbp => 4,
+            Self::Hkd => 5,
+            Self::Twd => 6,
+            Self::Krw => 7,
+            Self::Sgd => 8,
+        }
+    }
+
+    /// ISO 4217 大写代码。
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Usd => "USD",
+            Self::Cny => "CNY",
+            Self::Eur => "EUR",
+            Self::Jpy => "JPY",
+            Self::Gbp => "GBP",
+            Self::Hkd => "HKD",
+            Self::Twd => "TWD",
+            Self::Krw => "KRW",
+            Self::Sgd => "SGD",
+        }
+    }
+
+    /// 按大写代码解析展示币种。
+    pub fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "USD" => Some(Self::Usd),
+            "CNY" => Some(Self::Cny),
+            "EUR" => Some(Self::Eur),
+            "JPY" => Some(Self::Jpy),
+            "GBP" => Some(Self::Gbp),
+            "HKD" => Some(Self::Hkd),
+            "TWD" => Some(Self::Twd),
+            "KRW" => Some(Self::Krw),
+            "SGD" => Some(Self::Sgd),
+            _ => None,
+        }
+    }
+
+    /// 界面展示符号（ui.md §5）。
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Usd => "$",
+            Self::Cny => "¥",
+            Self::Eur => "€",
+            Self::Jpy => "円",
+            Self::Gbp => "£",
+            Self::Hkd => "HK$",
+            Self::Twd => "NT$",
+            Self::Krw => "₩",
+            Self::Sgd => "S$",
+        }
+    }
+
+    /// 从领域层币种转换到展示币种。
+    pub const fn from_model(currency: model::Currency) -> Self {
+        match currency {
+            model::Currency::Usd => Self::Usd,
+            model::Currency::Cny => Self::Cny,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -217,6 +307,30 @@ pub enum QuotaOrder {
     Manual,
 }
 
+/// 插件排序设置（data-model.md §3）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Plugins {
+    pub order: Vec<String>,
+}
+
+/// 软件更新设置（data-model.md §3）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct UpdateSettings {
+    pub automatic: bool,
+    pub channel: UpdateChannel,
+}
+
+/// 软件更新通道。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Release,
+    Nightly,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Alerts {
@@ -233,9 +347,17 @@ impl Default for Alerts {
     }
 }
 
+/// 余额阈值币种（data-model.md §3），与额度来源余额币种一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum BalanceCurrency {
+    Usd,
+    Cny,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct BalanceThreshold {
-    pub currency: Currency,
+    pub currency: BalanceCurrency,
     #[serde(deserialize_with = "decimal_string")]
     pub amount: String,
 }
@@ -427,7 +549,6 @@ mod tests {
         assert!(matches!(settings.general.theme, Theme::System));
         assert!(!settings.general.autostart);
         assert!(matches!(settings.money.display, Currency::Usd));
-        assert_eq!(settings.money.usd_cny, "7.20");
         assert_eq!(settings.overview.range, OverviewRange::Last7Days);
         assert_eq!(settings.overview.custom_start, None);
         assert_eq!(settings.overview.custom_end, None);
@@ -436,6 +557,9 @@ mod tests {
         assert_eq!(settings.quota.default_refresh_secs, 300);
         assert_eq!(settings.quota.quota_refresh_secs, None);
         assert_eq!(settings.quota.order, QuotaOrder::Remaining);
+        assert!(settings.plugins.order.is_empty());
+        assert!(!settings.update.automatic);
+        assert_eq!(settings.update.channel, UpdateChannel::Release);
         assert_eq!(settings.alerts.thresholds, [80, 95]);
         assert!(settings.alerts.balance_below.is_empty());
     }
@@ -629,5 +753,119 @@ mod tests {
         let (reloaded, issue) = Settings::load(&path).unwrap();
         assert!(issue.is_none());
         assert_eq!(reloaded.window, settings.window);
+    }
+
+    #[test]
+    fn plugins_and_update_default_for_legacy_file_and_round_trip() {
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.toml");
+        let legacy = "[general]\ntheme = \"dark\"\nkeep = 1\n";
+        fs::write(&path, legacy).unwrap();
+
+        let (mut settings, issue) = Settings::load(&path).unwrap();
+        assert!(issue.is_none());
+        assert!(settings.plugins.order.is_empty());
+        assert!(!settings.update.automatic);
+        assert_eq!(settings.update.channel, UpdateChannel::Release);
+
+        settings.plugins.order = vec!["codex".into(), "claude-code".into()];
+        settings.update.automatic = true;
+        settings.update.channel = UpdateChannel::Nightly;
+        settings.save(&path).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("keep = 1"), "{text}");
+        assert!(text.contains("channel = \"nightly\""), "{text}");
+
+        let (reloaded, issue) = Settings::load(&path).unwrap();
+        assert!(issue.is_none());
+        assert_eq!(reloaded.plugins.order, ["codex", "claude-code"]);
+        assert!(reloaded.update.automatic);
+        assert_eq!(reloaded.update.channel, UpdateChannel::Nightly);
+
+        // 非法更新通道报错且不覆盖原文件。
+        let invalid = "[update]\nchannel = \"beta\"\n";
+        fs::write(&path, invalid).unwrap();
+        let (fallback, issue) = Settings::load(&path).unwrap();
+        assert_eq!(issue.unwrap().line, 2);
+        assert_eq!(fallback, Settings::default());
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+    }
+
+    #[test]
+    fn all_nine_display_currencies_round_trip() {
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.toml");
+        for currency in Currency::ALL {
+            fs::write(&path, "").unwrap();
+            let (mut settings, issue) = Settings::load(&path).unwrap();
+            assert!(issue.is_none());
+            settings.money.display = currency;
+            settings.save(&path).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            if currency != Currency::Usd {
+                assert!(
+                    text.contains(&format!("display = \"{}\"", currency.code())),
+                    "{text}"
+                );
+            }
+            let (reloaded, issue) = Settings::load(&path).unwrap();
+            assert!(issue.is_none());
+            assert_eq!(reloaded.money.display, currency);
+        }
+    }
+
+    #[test]
+    fn legacy_usd_cny_key_is_ignored_and_preserved_as_unknown() {
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.toml");
+        let legacy = "[money]\ndisplay = \"CNY\"\nusd_cny = \"7.15\"\n";
+        fs::write(&path, legacy).unwrap();
+
+        let (mut settings, issue) = Settings::load(&path).unwrap();
+        assert!(issue.is_none());
+        assert_eq!(settings.money.display, Currency::Cny);
+
+        settings.money.display = Currency::Eur;
+        settings.save(&path).unwrap();
+        let updated = fs::read_to_string(&path).unwrap();
+        assert!(updated.contains("display = \"EUR\""), "{updated}");
+        assert!(updated.contains("usd_cny = \"7.15\""), "{updated}");
+    }
+
+    #[test]
+    fn balance_threshold_currency_round_trips_and_rejects_other_currencies() {
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.toml");
+        let (mut settings, issue) = Settings::load(&path).unwrap();
+        assert!(issue.is_none());
+
+        settings.alerts.balance_below = vec![
+            BalanceThreshold {
+                currency: BalanceCurrency::Usd,
+                amount: "5".into(),
+            },
+            BalanceThreshold {
+                currency: BalanceCurrency::Cny,
+                amount: "35.5".into(),
+            },
+        ];
+        settings.save(&path).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("currency = \"USD\""), "{text}");
+        assert!(text.contains("currency = \"CNY\""), "{text}");
+
+        let (reloaded, issue) = Settings::load(&path).unwrap();
+        assert!(issue.is_none());
+        assert_eq!(reloaded.alerts.balance_below, settings.alerts.balance_below);
+
+        // 非 USD/CNY 的余额阈值币种报错且不覆盖原文件。
+        let invalid = "[alerts]\nbalance_below = [{ currency = \"EUR\", amount = \"5\" }]\n";
+        fs::write(&path, invalid).unwrap();
+        let (fallback, issue) = Settings::load(&path).unwrap();
+        assert_eq!(issue.unwrap().line, 2);
+        assert_eq!(fallback, Settings::default());
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
     }
 }

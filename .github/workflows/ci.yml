@@ -116,6 +116,7 @@ jobs:
       release: ${{ needs.detect.outputs.release }}
       release_version: ${{ steps.version.outputs.release_version }}
       tag: ${{ steps.version.outputs.tag }}
+      build_version: ${{ steps.version.outputs.build_version }}
       assets: ${{ steps.version.outputs.assets }}
     steps:
       - name: 检出
@@ -139,6 +140,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MODE: ${{ needs.detect.outputs.mode }}
+          RELEASE: ${{ needs.detect.outputs.release }}
           SELECTION_ERROR: ${{ needs.detect.outputs.error }}
         run: node .github/scripts/ci-version.cjs
 
@@ -350,12 +352,15 @@ jobs:
         if: ${{ matrix.os == 'windows' }}
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
+          PIKATOK_BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
         run: |
           set -euo pipefail
           cargo build --release --locked -p app --bin pikatok
 
       - name: 构建 pikatok
         if: ${{ matrix.os == 'linux' }}
+        env:
+          PIKATOK_BUILD_VERSION: ${{ needs.prepare.outputs.build_version }}
         run: |
           set -euo pipefail
           cargo build --release --locked -p app --bin pikatok

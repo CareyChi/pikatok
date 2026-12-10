@@ -71,6 +71,7 @@ fn read_tokens(theme: &Theme) -> Tokens {
         ("surface", rgb(theme.get_surface())),
         ("hairline", rgb(theme.get_hairline())),
         ("text", rgb(theme.get_text())),
+        ("text_mid", rgb(theme.get_text_mid())),
         ("text_dim", rgb(theme.get_text_dim())),
         ("charge", rgb(theme.get_charge())),
         ("charge_ink", rgb(theme.get_charge_ink())),
@@ -80,6 +81,13 @@ fn read_tokens(theme: &Theme) -> Tokens {
         ("ahead", rgb(theme.get_ahead())),
         ("low", rgb(theme.get_low())),
         ("ok", rgb(theme.get_ok())),
+        ("tier_mid", rgb(theme.get_tier_mid())),
+        ("heat_1", rgb(theme.get_heat_1())),
+        ("heat_2", rgb(theme.get_heat_2())),
+        ("heat_3", rgb(theme.get_heat_3())),
+        ("heat_4", rgb(theme.get_heat_4())),
+        ("badge_new", rgb(theme.get_badge_new())),
+        ("badge_new_text", rgb(theme.get_badge_new_text())),
         ("low_text", rgb(theme.get_low_text())),
         ("ok_text", rgb(theme.get_ok_text())),
         ("cat_1", rgb(theme.get_cat_1())),
@@ -93,6 +101,12 @@ fn read_tokens(theme: &Theme) -> Tokens {
         ("focus_ring", rgb(theme.get_focus_ring())),
         ("disabled_surface", rgb(theme.get_disabled_surface())),
         ("disabled_text", rgb(theme.get_disabled_text())),
+        ("row_new", rgb(theme.get_row_new())),
+        ("progress_track", rgb(theme.get_progress_track())),
+        ("progress_fill_from", rgb(theme.get_progress_fill_from())),
+        ("progress_fill_to", rgb(theme.get_progress_fill_to())),
+        ("progress_glow", rgb(theme.get_progress_glow())),
+        ("progress_text", rgb(theme.get_progress_text())),
     ]
 }
 
@@ -176,6 +190,23 @@ fn 分类板_对背景不低于三比一() {
 }
 
 #[test]
+fn 进度条文字_对更新卡片背景不低于四点五比一() {
+    let binding = probe();
+    let theme = Theme::get(&binding);
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        theme.set_mode(mode);
+        let tokens = read_tokens(&theme);
+        // update_card.slint：卡片根背景为 Theme.surface，进度条下一行的下载量文字用 progress_text
+        let ratio =
+            contrast::contrast_ratio(token(&tokens, "progress_text"), token(&tokens, "surface"));
+        assert!(
+            ratio >= contrast::TEXT_MINIMUM,
+            "{mode:?} progress_text / surface 只有 {ratio:.2}:1"
+        );
+    }
+}
+
+#[test]
 fn 主题模式_浅色与深色给出不同令牌() {
     let binding = probe();
     let theme = Theme::get(&binding);
@@ -233,19 +264,131 @@ fn 主题令牌_与设计文档一致() {
     theme.set_mode(ThemeMode::Dark);
     assert_eq!(
         theme.get_window_border(),
-        slint::Color::from_argb_u8(0xFF, 0x45, 0x42, 0x3C)
+        slint::Color::from_argb_u8(0xFF, 0x40, 0x43, 0x4A)
     );
     assert_eq!(
         theme.get_chart_bar(),
-        slint::Color::from_argb_u8(0xFF, 0xC9, 0xA4, 0x5C)
+        slint::Color::from_argb_u8(0xFF, 0xD3, 0xB0, 0x4E)
     );
-    // ui.md §2.2：标题栏名称字号
-    assert_eq!(theme.get_font_size_title(), 17.0);
-    // ui.md §4：主窗口默认与最小尺寸
-    assert_eq!(theme.get_main_default_width(), 986.0);
-    assert_eq!(theme.get_main_default_height(), 616.0);
-    assert_eq!(theme.get_main_min_width(), 960.0);
-    assert_eq!(theme.get_main_min_height(), 600.0);
+    // ui.md §2.1：深色主题的中性冷灰
+    assert_eq!(
+        theme.get_bg(),
+        slint::Color::from_argb_u8(0xFF, 0x13, 0x14, 0x16)
+    );
+    assert_eq!(
+        theme.get_surface(),
+        slint::Color::from_argb_u8(0xFF, 0x1B, 0x1C, 0x1F)
+    );
+    assert_eq!(
+        theme.get_hairline(),
+        slint::Color::from_argb_u8(0xFF, 0x2C, 0x2E, 0x33)
+    );
+    assert_eq!(
+        theme.get_text(),
+        slint::Color::from_argb_u8(0xFF, 0xED, 0xEE, 0xF0)
+    );
+    assert_eq!(
+        theme.get_text_mid(),
+        slint::Color::from_argb_u8(0xFF, 0xBF, 0xC2, 0xC8)
+    );
+    assert_eq!(
+        theme.get_text_dim(),
+        slint::Color::from_argb_u8(0xFF, 0x94, 0x98, 0xA1)
+    );
+    assert_eq!(
+        theme.get_charge_off(),
+        slint::Color::from_argb_u8(0xFF, 0x2A, 0x2C, 0x31)
+    );
+    assert_eq!(
+        theme.get_cat_6(),
+        slint::Color::from_argb_u8(0xFF, 0x9E, 0xA2, 0xA8)
+    );
+    // ui.md §2.2：字号
+    assert_eq!(theme.get_font_size_xs(), 12.0);
+    assert_eq!(theme.get_font_size_sm(), 13.0);
+    assert_eq!(theme.get_font_size_md(), 14.0);
+    assert_eq!(theme.get_font_size_lg(), 16.0);
+    assert_eq!(theme.get_font_size_title(), 18.0);
+    assert_eq!(theme.get_font_size_xl(), 21.0);
+    assert_eq!(theme.get_font_size_hero(), 30.0);
+    // ui.md §2.2：字重
+    assert_eq!(theme.get_font_weight_regular(), 500);
+    assert_eq!(theme.get_font_weight_strong(), 700);
+    // ui.md §2.2：间距与行高
+    assert_eq!(theme.get_space_20(), 20.0);
+    assert_eq!(theme.get_row_height_table(), 34.0);
+    assert_eq!(theme.get_row_height_list(), 42.0);
+    assert_eq!(theme.get_client_bar_height(), 64.0);
+    // ui.md §4.1：主窗口标题栏与时间范围行高；
+    // 窗口默认与最小尺寸由 Rust 侧的 DEFAULT_WINDOW_* 常量给出，theme.slint 不再保留窗口尺寸令牌
+    assert_eq!(theme.get_titlebar_height(), 40.0);
+    assert_eq!(theme.get_range_row_height(), 36.0);
+}
+
+#[test]
+fn 主题令牌_新增颜色与设计文档一致() {
+    let binding = probe();
+    let theme = Theme::get(&binding);
+    // ui.md §2.1：浅色列
+    theme.set_mode(ThemeMode::Light);
+    assert_eq!(
+        theme.get_text_mid(),
+        slint::Color::from_argb_u8(0xFF, 0x4F, 0x4B, 0x44)
+    );
+    assert_eq!(
+        theme.get_tier_mid(),
+        slint::Color::from_argb_u8(0xFF, 0x8D, 0xB4, 0x3B)
+    );
+    assert_eq!(
+        theme.get_heat_1(),
+        slint::Color::from_argb_u8(0xFF, 0xCD, 0xE7, 0xD6)
+    );
+    assert_eq!(
+        theme.get_heat_2(),
+        slint::Color::from_argb_u8(0xFF, 0x93, 0xCF, 0xAA)
+    );
+    assert_eq!(
+        theme.get_heat_3(),
+        slint::Color::from_argb_u8(0xFF, 0x58, 0xB0, 0x81)
+    );
+    assert_eq!(
+        theme.get_heat_4(),
+        slint::Color::from_argb_u8(0xFF, 0x2E, 0x8B, 0x5B)
+    );
+    // ui.md §2.1：深色列
+    theme.set_mode(ThemeMode::Dark);
+    assert_eq!(
+        theme.get_tier_mid(),
+        slint::Color::from_argb_u8(0xFF, 0xA8, 0xCC, 0x5A)
+    );
+    assert_eq!(
+        theme.get_heat_1(),
+        slint::Color::from_argb_u8(0xFF, 0x23, 0x40, 0x2F)
+    );
+    assert_eq!(
+        theme.get_heat_2(),
+        slint::Color::from_argb_u8(0xFF, 0x2F, 0x6B, 0x4A)
+    );
+    assert_eq!(
+        theme.get_heat_3(),
+        slint::Color::from_argb_u8(0xFF, 0x43, 0xA0, 0x6F)
+    );
+    assert_eq!(
+        theme.get_heat_4(),
+        slint::Color::from_argb_u8(0xFF, 0x66, 0xC8, 0x92)
+    );
+    // “New”标签底色两种主题相同，标签内文字为白色
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        theme.set_mode(mode);
+        assert_eq!(
+            theme.get_badge_new(),
+            slint::Color::from_argb_u8(0xFF, 0xCA, 0x26, 0x3D)
+        );
+        assert_eq!(
+            theme.get_badge_new_text(),
+            slint::Color::from_argb_u8(0xFF, 0xFF, 0xFF, 0xFF)
+        );
+    }
 }
 
 #[test]

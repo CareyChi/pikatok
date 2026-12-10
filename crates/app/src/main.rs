@@ -7,7 +7,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::ExitCode,
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::Arc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -17,10 +17,12 @@ use app::accounts::split_account_signals;
 use app::bridge::{
     Bridge,
     main_window::{
-        DailySeriesLoader, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, RangeRulerState, RangeSeries,
-        WindowGeometry,
+        DailySeriesLoader, LogicalDimensions, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, RangeRulerState,
+        RangeSeries, WindowGeometry,
         accounts::AccountsTarget,
+        clamp_window_size,
         date_range::{format_local_minute, parse_local_minute},
+        effective_min_window_size,
         plugins::PluginsChanged,
         range_chart::{apply_chart_metric, sync_chart},
         range_model::RangeSelection,
@@ -30,6 +32,7 @@ use app::bridge::{
             ThemeMode,
         },
         views::{MainViews, Navigation, SharedSettings, ViewEnv},
+        work_area_logical_size,
     },
     panel::{PanelController, PanelFrame, PanelSignal, database_query},
     panel_quota::{self, QuotaUiConfig},
@@ -49,11 +52,15 @@ use app::profiles::split_profile_signals;
 use app::quota_service::{
     QuotaControl, QuotaIo, QuotaService, QuotaServiceConfig, spawn_quota_service,
 };
+use app::rates::{RatesService, RatesServiceConfig, spawn_rates_service};
 use app::resources;
 use app::secrets::SystemSecretStore;
 use app::settings::{Settings, Theme as SettingsTheme};
 use app::single_instance::{SingleInstance, Stopper};
 use app::tray::{TrayAction, TrayStartup, create_tray};
+use app::update_service::{
+    UpdateHandle, UpdateServiceConfig, UpdateState, spawn as spawn_update_service,
+};
 use app::usage::{StartupReport, UsageConfig, UsageThread, load_usage_plugins, spawn_usage};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use ingest::IngestError;
@@ -176,6 +183,8 @@ const PANEL_FADE_FRAME: Duration = Duration::from_millis(16);
 thread_local! {
     /// 界面线程的事件处理：各事件源把数据放进通道后唤醒它。
     static UI_PUMP: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    /// 界面线程持有的共享设置弱引用，供跨线程事件投递回事件循环时读取。
+    static UI_SETTINGS: RefCell<Weak<SharedSettings>> = const { RefCell::new(Weak::new()) };
     /// 正在创建电量面板：它的原生窗口显示时不抢焦点（ui.md §3.2）。
     static CREATING_PANEL: Cell<bool> = const { Cell::new(false) };
 }
@@ -502,11 +511,84 @@ struct MainWindowController<R> {
     read: R,
     settings: Rc<SharedSettings>,
     geometry: WindowGeometry,
+    current_min_size: LogicalDimensions,
     geometry_dirty: bool,
     geometry_applied: bool,
     visible: bool,
     async_tx: Sender<AsyncSeriesResult>,
     async_rx: Receiver<AsyncSeriesResult>,
+}
+
+/// 查询主窗口当前所在显示器的逻辑工作区（扣除任务栏，按缩放比例换算）。
+fn query_main_window_work_area(
+    main_window: &MainWindow,
+    saved_pos: Option<(i32, i32)>,
+    scale_override: Option<f32>,
+) -> Option<LogicalDimensions> {
+    #[cfg(target_os = "windows")]
+    {
+        let (anchor, detected_scale) = main_window
+            .window()
+            .with_winit_window(|w| {
+                let anchor = match w.outer_position() {
+                    Ok(pos) => {
+                        let size = w.outer_size();
+                        PhysicalRect {
+                            x: pos.x,
+                            y: pos.y,
+                            width: size.width as i32,
+                            height: size.height as i32,
+                        }
+                    }
+                    Err(_) => match saved_pos {
+                        Some((x, y)) => PhysicalRect {
+                            x,
+                            y,
+                            width: 0,
+                            height: 0,
+                        },
+                        None => PhysicalRect {
+                            x: 0,
+                            y: 0,
+                            width: 0,
+                            height: 0,
+                        },
+                    },
+                };
+                (anchor, w.scale_factor() as f32)
+            })
+            .unwrap_or_else(|| {
+                let anchor = match saved_pos {
+                    Some((x, y)) => PhysicalRect {
+                        x,
+                        y,
+                        width: 0,
+                        height: 0,
+                    },
+                    None => PhysicalRect {
+                        x: 0,
+                        y: 0,
+                        width: 0,
+                        height: 0,
+                    },
+                };
+                (anchor, main_window.window().scale_factor())
+            });
+        let work_px = app::platform::windows::query_monitor_work_area(anchor)?;
+        let scale = scale_override.unwrap_or(detected_scale);
+        work_area_logical_size(work_px.width, work_px.height, scale)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = saved_pos;
+        let (size, mon_scale) = main_window.window().with_winit_window(|w| {
+            w.current_monitor()
+                .or_else(|| w.primary_monitor())
+                .map(|m| (m.size(), m.scale_factor() as f32))
+        })??;
+        let scale = scale_override.unwrap_or(mon_scale);
+        work_area_logical_size(size.width as i32, size.height as i32, scale)
+    }
 }
 
 impl<R> MainWindowController<R>
@@ -526,6 +608,10 @@ where
             read,
             settings,
             geometry,
+            current_min_size: LogicalDimensions {
+                width: MIN_WINDOW_WIDTH,
+                height: MIN_WINDOW_HEIGHT,
+            },
             geometry_dirty: false,
             geometry_applied: false,
             visible: false,
@@ -654,22 +740,78 @@ where
         }
     }
 
+    fn apply_min_size(&mut self, main_window: &MainWindow, min_size: LogicalDimensions) {
+        self.current_min_size = min_size;
+        main_window.set_window_min_width(min_size.width as f32);
+        main_window.set_window_min_height(min_size.height as f32);
+        main_window.window().with_winit_window(|w| {
+            w.set_min_inner_size(Some(winit::dpi::LogicalSize::new(
+                min_size.width,
+                min_size.height,
+            )));
+        });
+    }
+
+    fn sync_work_area_constraints(
+        &mut self,
+        main_window: &MainWindow,
+        scale_override: Option<f32>,
+        clamp_window: bool,
+    ) {
+        if main_window.get_update_card_mode() {
+            return;
+        }
+        let saved_pos = self.geometry.x.zip(self.geometry.y);
+        let work_area = query_main_window_work_area(main_window, saved_pos, scale_override);
+        let min_size = effective_min_window_size(work_area);
+        self.apply_min_size(main_window, min_size);
+        if !clamp_window {
+            return;
+        }
+        let target = clamp_window_size(self.geometry.width, self.geometry.height, work_area);
+        self.geometry.width = target.width;
+        self.geometry.height = target.height;
+        let current_size = main_window.window().size();
+        let scale = scale_override
+            .unwrap_or_else(|| main_window.window().scale_factor())
+            .max(1.0);
+        let current_w = (current_size.width as f32 / scale).round() as u32;
+        let current_h = (current_size.height as f32 / scale).round() as u32;
+        if current_w != target.width || current_h != target.height {
+            main_window
+                .window()
+                .set_size(WindowSize::Logical(LogicalSize::new(
+                    target.width as f32,
+                    target.height as f32,
+                )));
+        }
+    }
+
     fn apply_initial_geometry(&mut self, main_window: &MainWindow) {
         if self.geometry_applied {
             return;
         }
         self.geometry_applied = true;
-        main_window
-            .window()
-            .set_size(WindowSize::Logical(LogicalSize::new(
-                self.geometry.width as f32,
-                self.geometry.height as f32,
-            )));
         if let (Some(x), Some(y)) = (self.geometry.x, self.geometry.y) {
             main_window
                 .window()
                 .set_position(WindowPosition::Physical(PhysicalPosition::new(x, y)));
         }
+        let work_area =
+            query_main_window_work_area(main_window, self.geometry.x.zip(self.geometry.y), None);
+        let min_size = effective_min_window_size(work_area);
+        self.current_min_size = min_size;
+        main_window.set_window_min_width(min_size.width as f32);
+        main_window.set_window_min_height(min_size.height as f32);
+        let clamped = clamp_window_size(self.geometry.width, self.geometry.height, work_area);
+        self.geometry.width = clamped.width;
+        self.geometry.height = clamped.height;
+        main_window
+            .window()
+            .set_size(WindowSize::Logical(LogicalSize::new(
+                clamped.width as f32,
+                clamped.height as f32,
+            )));
     }
 
     fn show(&mut self, main_window: &MainWindow, panel: &PanelWindow) {
@@ -686,12 +828,12 @@ where
             return;
         }
 
+        let card_mode = main_window.get_update_card_mode();
+        if !card_mode {
+            self.sync_work_area_constraints(main_window, None, !self.geometry.maximized);
+        }
         let theme = main_window.window().with_winit_window(|w| {
-            w.set_min_inner_size(Some(winit::dpi::LogicalSize::new(
-                MIN_WINDOW_WIDTH,
-                MIN_WINDOW_HEIGHT,
-            )));
-            if self.geometry.maximized && !w.is_maximized() {
+            if !card_mode && self.geometry.maximized && !w.is_maximized() {
                 w.set_maximized(true);
             }
             w.set_minimized(false);
@@ -730,12 +872,19 @@ fn sync_panel(panel: &PanelWindow, shown: &mut PanelFrame, controller: &PanelCon
     panel.set_imported_requests(frame.imported_requests.into());
 }
 
-fn apply_resized_event(
-    geometry: &mut WindowGeometry,
-    visible: bool,
+/// 窗口缩放事件带来的尺寸读数：物理像素宽高、缩放系数与当前有效最小尺寸。
+#[derive(Clone, Copy)]
+struct ResizedSize {
     width_px: u32,
     height_px: u32,
     scale: f32,
+    min_size: LogicalDimensions,
+}
+
+fn apply_resized_event(
+    geometry: &mut WindowGeometry,
+    visible: bool,
+    size: ResizedSize,
     maximized: bool,
     minimized: bool,
 ) -> bool {
@@ -744,10 +893,15 @@ fn apply_resized_event(
     }
     let prev = *geometry;
     geometry.maximized = maximized;
-    if !maximized && width_px > 0 && height_px > 0 {
-        let scale = scale.max(1.0);
-        geometry.width = ((width_px as f32 / scale).round() as u32).max(MIN_WINDOW_WIDTH);
-        geometry.height = ((height_px as f32 / scale).round() as u32).max(MIN_WINDOW_HEIGHT);
+    if !maximized && size.width_px > 0 && size.height_px > 0 {
+        let scale = if size.scale.is_finite() && size.scale > 0.0 {
+            size.scale
+        } else {
+            1.0
+        };
+        geometry.width = ((size.width_px as f32 / scale).round() as u32).max(size.min_size.width);
+        geometry.height =
+            ((size.height_px as f32 / scale).round() as u32).max(size.min_size.height);
     }
     *geometry != prev
 }
@@ -838,6 +992,8 @@ struct UiContext<'a, C> {
     usage: &'a UsageThread,
     quota: &'a QuotaService,
     pricing: &'a PricingService,
+    rates: &'a RatesService,
+    update: &'a UpdateHandle,
     pricing_events_tx: Sender<PricingEvent>,
     pricing_events: Receiver<PricingEvent>,
     plugin_confirmations: Receiver<()>,
@@ -1030,6 +1186,13 @@ fn register_window_callbacks<R>(
             if let (Some(m), Some(ctrl), Some(views)) =
                 (main_weak.upgrade(), ctrl.upgrade(), views.upgrade())
             {
+                if m.get_update_in_progress() {
+                    return;
+                }
+                if m.get_update_card_mode() {
+                    m.invoke_update_dismiss_requested();
+                    return;
+                }
                 ctrl.borrow_mut().hide(&m);
                 views.window_hidden();
             }
@@ -1043,6 +1206,13 @@ fn register_window_callbacks<R>(
             if let (Some(m), Some(ctrl), Some(views)) =
                 (main_weak.upgrade(), ctrl.upgrade(), views.upgrade())
             {
+                if m.get_update_in_progress() {
+                    return CloseRequestResponse::KeepWindowShown;
+                }
+                if m.get_update_card_mode() {
+                    m.invoke_update_dismiss_requested();
+                    return CloseRequestResponse::KeepWindowShown;
+                }
                 ctrl.borrow_mut().hide(&m);
                 views.window_hidden();
             }
@@ -1065,6 +1235,9 @@ fn register_window_callbacks<R>(
                     }
                     winit::event::WindowEvent::Resized(size) => {
                         if let (Some(m), Some(ctrl)) = (main_weak.upgrade(), ctrl.upgrade()) {
+                            if m.get_update_card_mode() {
+                                return EventResult::Propagate;
+                            }
                             let (maximized, minimized) = m
                                 .window()
                                 .with_winit_window(|w| {
@@ -1072,15 +1245,19 @@ fn register_window_callbacks<R>(
                                 })
                                 .unwrap_or((false, false));
                             m.set_is_maximized(maximized);
-                            let scale = m.window().scale_factor().max(1.0);
+                            let scale = m.window().scale_factor();
                             let mut c = ctrl.borrow_mut();
                             let visible = c.visible;
+                            let min_size = c.current_min_size;
                             if apply_resized_event(
                                 &mut c.geometry,
                                 visible,
-                                size.width,
-                                size.height,
-                                scale,
+                                ResizedSize {
+                                    width_px: size.width,
+                                    height_px: size.height,
+                                    scale,
+                                    min_size,
+                                },
                                 maximized,
                                 minimized,
                             ) {
@@ -1091,6 +1268,9 @@ fn register_window_callbacks<R>(
                     }
                     winit::event::WindowEvent::Moved(pos) => {
                         if let (Some(m), Some(ctrl)) = (main_weak.upgrade(), ctrl.upgrade()) {
+                            if m.get_update_card_mode() {
+                                return EventResult::Propagate;
+                            }
                             let (maximized, minimized) = m
                                 .window()
                                 .with_winit_window(|w| {
@@ -1109,6 +1289,34 @@ fn register_window_callbacks<R>(
                             ) {
                                 c.mark_geometry_dirty();
                                 schedule_geometry_save();
+                            }
+                            if visible && !minimized {
+                                let work_area =
+                                    query_main_window_work_area(&m, Some((pos.x, pos.y)), None);
+                                let min_size = effective_min_window_size(work_area);
+                                if min_size != c.current_min_size {
+                                    c.apply_min_size(&m, min_size);
+                                }
+                            }
+                        }
+                    }
+                    winit::event::WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                        if let (Some(m), Some(ctrl)) = (main_weak.upgrade(), ctrl.upgrade()) {
+                            if m.get_update_card_mode() {
+                                return EventResult::Propagate;
+                            }
+                            let (maximized, minimized) = m
+                                .window()
+                                .with_winit_window(|w| {
+                                    (w.is_maximized(), w.is_minimized().unwrap_or(false))
+                                })
+                                .unwrap_or((false, false));
+                            if !minimized {
+                                ctrl.borrow_mut().sync_work_area_constraints(
+                                    &m,
+                                    Some(*scale_factor as f32),
+                                    !maximized,
+                                );
                             }
                         }
                     }
@@ -1183,6 +1391,8 @@ fn run_ui<C>(
         usage,
         quota,
         pricing,
+        rates,
+        update,
         pricing_events_tx,
         pricing_events,
         plugin_confirmations,
@@ -1196,6 +1406,7 @@ fn run_ui<C>(
     let panel = PanelWindow::new()?;
     CREATING_PANEL.set(false);
     let main_window = MainWindow::new()?;
+    app::bridge::main_window::attach_update_ui(&main_window, update);
     let reduce_motion = reduce_motion_enabled();
     let theme_mode = to_theme_mode(settings.general.theme);
 
@@ -1241,6 +1452,28 @@ fn run_ui<C>(
         Rc::clone(&shared_settings),
     )));
     main_ctrl.borrow_mut().apply_initial_geometry(&main_window);
+    // 退出更新卡片模式时按当前工作区恢复窗口约束（ui.md §4、§4.9）
+    {
+        let main_weak = main_window.as_weak();
+        let ctrl = Rc::downgrade(&main_ctrl);
+        app::bridge::main_window::update_ui::set_work_area_query(move || {
+            let (Some(m), Some(c)) = (main_weak.upgrade(), ctrl.upgrade()) else {
+                return None;
+            };
+            let work_area = {
+                let c = c.borrow();
+                let saved_pos = c.geometry.x.zip(c.geometry.y);
+                query_main_window_work_area(&m, saved_pos, None)
+            };
+            // 控制器同步当前有效最小尺寸与记忆尺寸（ui.md §4）
+            let mut c = c.borrow_mut();
+            c.current_min_size = effective_min_window_size(work_area);
+            let target = clamp_window_size(c.geometry.width, c.geometry.height, work_area);
+            c.geometry.width = target.width;
+            c.geometry.height = target.height;
+            work_area
+        });
+    }
 
     let panel_ctrl = Rc::new(RefCell::new(
         PanelController::new(
@@ -1314,6 +1547,7 @@ fn run_ui<C>(
         let panel_ctrl = Rc::downgrade(&panel_ctrl);
         let quota = quota.control.clone();
         let usage = usage.control.clone();
+        let update = update.control();
         shared_settings.on_change(move |settings| {
             let mode = to_theme_mode(settings.general.theme);
             if let Some(main) = main_weak.upgrade() {
@@ -1344,7 +1578,30 @@ fn run_ui<C>(
             if let Err(error) = usage.set_refresh_interval(interval) {
                 eprintln!("更新用量刷新间隔失败：{error}");
             }
+            if let Err(error) = update.apply_settings(settings.update.clone()) {
+                eprintln!("更新软件更新设置失败：{error}");
+            }
         });
+    }
+    // 放在设置同步订阅之后，确保切换通道时先执行 apply_settings 再发起 check_now。
+    UI_SETTINGS.set(Rc::downgrade(&shared_settings));
+    app::bridge::main_window::general::attach_update_settings(
+        &main_window,
+        Rc::new(update.control()),
+        &shared_settings,
+    );
+    {
+        let weak = main_window.as_weak();
+        rates.on_change(Box::new(move || {
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(window) = weak.upgrade()
+                    && let Some(settings) = UI_SETTINGS.with_borrow(Weak::upgrade)
+                {
+                    app::bridge::main_window::general::refresh_rate_text(&window, &settings);
+                }
+            });
+        }));
     }
 
     // 托盘、单实例唤起与面板“添加账户”共用主窗口打开动作；窗口回调统一只持弱引用，
@@ -1418,7 +1675,10 @@ fn run_ui<C>(
         let _ = actions_tx.send(action);
         wake_ui();
     })? {
-        TrayStartup::Available(handle) => Some(Rc::new(handle)),
+        TrayStartup::Available(handle) => {
+            handle.set_theme(settings.general.theme);
+            Some(Rc::new(handle))
+        }
         TrayStartup::Unavailable => {
             // 托盘不可用时以主窗口启动，并在设置页提示（architecture.md §7.1）。
             main_window
@@ -1435,14 +1695,6 @@ fn run_ui<C>(
 
     {
         let mut profiles = views.profiles().borrow_mut();
-        if let Some(tray) = &tray {
-            let tray = Rc::clone(tray);
-            profiles.on_menu(move |groups| {
-                if let Err(error) = tray.set_profiles(&groups) {
-                    eprintln!("更新切换配置菜单失败：{error}");
-                }
-            });
-        }
         // 托盘发起的切换需要用户决定时打开主窗口。
         profiles.on_attention(move || {
             let _ = attention_tx.send(TrayAction::OpenMainWindow);
@@ -1464,9 +1716,13 @@ fn run_ui<C>(
     quota_ui.update_order(settings.quota.order);
     {
         let quota_ui = quota_ui.clone();
+        let tray_theme = tray.clone();
         shared_settings.on_change(move |settings| {
             quota_ui.update_money(&settings.money);
             quota_ui.update_order(settings.quota.order);
+            if let Some(tray) = &tray_theme {
+                tray.set_theme(settings.general.theme);
+            }
         });
     }
     register_language_listener(
@@ -1520,10 +1776,8 @@ fn run_ui<C>(
     let panel_ctrl_pump = Rc::clone(&panel_ctrl);
     let progress = usage.progress.clone();
     let pricing_view = Rc::clone(views.pricing());
-    let profiles_view = Rc::clone(views.profiles());
     let views_pump = Rc::clone(&views);
     let quota_ui_pump = quota_ui.clone();
-    let mut paused = false;
     let mut startup_done = false;
     let mut panel_shown = PanelFrame::default();
     let pump = move || {
@@ -1645,33 +1899,6 @@ fn run_ui<C>(
                     }
                 }
                 TrayAction::OpenMainWindow => open_main_tx(),
-                TrayAction::RefreshNow => {
-                    if let Err(error) = control.scan_now() {
-                        eprintln!("请求立即刷新失败：{error}");
-                    }
-                    if let Err(error) = quota_control.refresh_all() {
-                        eprintln!("请求刷新额度失败：{error}");
-                    }
-                }
-                TrayAction::TogglePauseIngest => {
-                    let result = if paused {
-                        control.resume()
-                    } else {
-                        control.pause()
-                    };
-                    match result {
-                        Ok(()) => {
-                            paused = !paused;
-                            if let Some(tray) = &tray {
-                                tray.set_ingest_paused(paused);
-                            }
-                        }
-                        Err(error) => eprintln!("请求切换采集状态失败：{error}"),
-                    }
-                }
-                TrayAction::SwitchProfile(id) => {
-                    profiles_view.borrow_mut().switch_from_tray(id);
-                }
                 TrayAction::Quit => {
                     ctrl_pump.borrow_mut().flush_geometry();
                     request_quit();
@@ -1726,15 +1953,30 @@ fn run_ui<C>(
             }
         })?;
     }
+    {
+        let update = update.control();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Err(error) = update.trigger_auto_check() {
+                eprintln!("触发自动检查更新失败：{error}");
+            }
+        });
+    }
     let result = slint::run_event_loop_until_quit();
     // 释放处理闭包持有的托盘与设置保存句柄，设置线程才能退出。
     drop(UI_PUMP.take());
+    UI_SETTINGS.set(Weak::new());
     result?;
     main_ctrl.borrow_mut().flush_geometry();
     Ok(())
 }
 
-fn run(instance: SingleInstance) -> Result<(), Box<dyn Error>> {
+enum StartupMode {
+    Normal(SingleInstance),
+    #[cfg(windows)]
+    Handoff(PathBuf),
+}
+
+fn run(startup: StartupMode) -> Result<(), Box<dyn Error>> {
     let env = std::env::vars_os().collect();
     let exe = std::env::current_exe()?;
     let platform = if cfg!(windows) {
@@ -1760,7 +2002,7 @@ fn run(instance: SingleInstance) -> Result<(), Box<dyn Error>> {
             &builtin_dir.join("plugins"),
             &builtin_dir.join("prices.json"),
         )?;
-        assemble(instance, &data_dir, &settings, &logger)
+        assemble(startup, program_dir, &data_dir, &settings, &logger)
     })();
     if let Err(error) = &result {
         let mut chain: &dyn Error = error.as_ref();
@@ -1780,15 +2022,31 @@ fn run(instance: SingleInstance) -> Result<(), Box<dyn Error>> {
 }
 
 fn assemble(
-    instance: SingleInstance,
+    startup: StartupMode,
+    program_dir: &Path,
     data_dir: &Path,
     settings: &Settings,
     logger: &Arc<Logger>,
 ) -> Result<(), Box<dyn Error>> {
     let db_path = data_dir.join("pikatok.db");
     let env = plugin::Environment::current()?;
+    let db = store::open(&db_path)?;
+    // 交接模式：资源与数据库初始化成功后发就绪信号，再等旧进程退出并取得单实例互斥（D136）。
+    let (instance, handoff) = match startup {
+        StartupMode::Normal(instance) => (instance, None),
+        #[cfg(windows)]
+        StartupMode::Handoff(handoff_path) => {
+            let (handoff, cleanup_error) =
+                app::update_service::handle_startup_handoff(&handoff_path)?;
+            if let Some(error) = cleanup_error {
+                logger.write_line(&format!("更新交接清理备份目录失败：{error}"))?;
+            }
+            let instance = app::platform::initialize_after_handoff()?;
+            (instance, handoff)
+        }
+    };
     let writer = store::spawn_writer(
-        store::open(&db_path)?,
+        db,
         pricing::make_pricer(Arc::new(load_builtin(data_dir).table)),
         jiff::tz::TimeZone::system(),
     )?;
@@ -1796,6 +2054,8 @@ fn assemble(
     let mut usage = None;
     let mut quota = None;
     let mut pricing_service = None;
+    let mut rates_service = None;
+    let mut update_service = None;
     let mut activation = None;
     let mut write_sender = None;
     let mut ui_write_sender = None;
@@ -1834,6 +2094,22 @@ fn assemble(
                     wake_ui();
                 }),
             })?);
+        let rates_handle = rates_service.insert(spawn_rates_service(RatesServiceConfig {
+            data_dir: data_dir.to_path_buf(),
+            on_updated: Box::new(wake_ui),
+        })?);
+        let update_handle = update_service.insert(spawn_update_service(UpdateServiceConfig {
+            install_dir: program_dir.to_path_buf(),
+            temp_dir: app::update_service::update_root_dir(program_dir),
+            settings: settings.update.clone(),
+            handoff,
+            ..UpdateServiceConfig::default()
+        })?);
+        update_handle.on_change(Box::new(|state| {
+            if matches!(state, UpdateState::Restarting { .. }) {
+                let _ = slint::invoke_from_event_loop(request_quit);
+            }
+        }));
         if pricing.override_error.is_some() {
             logger.write_line("价格覆盖文件无效，使用内置价格表")?;
         }
@@ -1892,6 +2168,8 @@ fn assemble(
                 usage,
                 quota,
                 pricing: pricing_service,
+                rates: rates_handle,
+                update: update_handle,
                 pricing_events_tx,
                 pricing_events,
                 plugin_confirmations,
@@ -1906,6 +2184,8 @@ fn assemble(
         )
     })();
     let pricing_result = pricing_service.map(PricingService::stop).transpose();
+    let rates_result = rates_service.map(RatesService::stop).transpose();
+    let update_result = update_service.map(UpdateHandle::stop).transpose();
     let usage_result = usage.map(UsageThread::stop).transpose();
     let quota_result = quota.map(QuotaService::stop).transpose();
     drop(write_sender);
@@ -1923,6 +2203,8 @@ fn assemble(
     let mut result = result;
     for cleanup in [
         pricing_result.map(|_| ()).map_err(Into::into),
+        rates_result.map(|_| ()).map_err(Into::into),
+        update_result.map(|_| ()).map_err(Into::into),
         usage_result.map(|_| ()).map_err(Into::into),
         quota_result.map(|_| ()).map_err(Into::into),
         forwarder_result.map(|_| ()).map_err(Into::into),
@@ -1942,10 +2224,21 @@ fn assemble(
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if let Some(handoff_path) = app::update_service::parse_handoff_arg(std::env::args_os()) {
+        return match run(StartupMode::Handoff(handoff_path)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("pikatok 运行失败：{error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     let Some(instance) = app::platform::initialize() else {
         return ExitCode::SUCCESS;
     };
-    match run(instance) {
+    match run(StartupMode::Normal(instance)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("pikatok 运行失败：{error}");
@@ -2020,7 +2313,22 @@ mod tests {
             y: Some(90),
             maximized: false,
         };
-        let dirty = apply_resized_event(&mut geo, false, 1680, 1120, 1.75, false, false);
+        let min_size = LogicalDimensions {
+            width: MIN_WINDOW_WIDTH,
+            height: MIN_WINDOW_HEIGHT,
+        };
+        let dirty = apply_resized_event(
+            &mut geo,
+            false,
+            ResizedSize {
+                width_px: 1680,
+                height_px: 1120,
+                scale: 1.75,
+                min_size,
+            },
+            false,
+            false,
+        );
         assert!(!dirty);
         assert_eq!(geo.width, 1200);
         assert_eq!(geo.height, 800);
@@ -2036,7 +2344,22 @@ mod tests {
             y: Some(90),
             maximized: false,
         };
-        let dirty = apply_resized_event(&mut geo, true, 2100, 1400, 1.75, false, false);
+        let min_size = LogicalDimensions {
+            width: MIN_WINDOW_WIDTH,
+            height: MIN_WINDOW_HEIGHT,
+        };
+        let dirty = apply_resized_event(
+            &mut geo,
+            true,
+            ResizedSize {
+                width_px: 2100,
+                height_px: 1400,
+                scale: 1.75,
+                min_size,
+            },
+            false,
+            false,
+        );
         assert!(!dirty);
         assert_eq!(geo.width, 1200);
         assert_eq!(geo.height, 800);
@@ -2051,8 +2374,21 @@ mod tests {
             y: Some(90),
             maximized: false,
         };
+        let min_size = LogicalDimensions {
+            width: MIN_WINDOW_WIDTH,
+            height: MIN_WINDOW_HEIGHT,
+        };
         assert!(!apply_resized_event(
-            &mut geo, true, 0, 0, 1.75, false, true
+            &mut geo,
+            true,
+            ResizedSize {
+                width_px: 0,
+                height_px: 0,
+                scale: 1.75,
+                min_size,
+            },
+            false,
+            true,
         ));
         assert!(!apply_moved_event(
             &mut geo, true, -32000, -32000, false, true
@@ -2062,22 +2398,74 @@ mod tests {
         assert_eq!(geo.x, Some(120));
         assert_eq!(geo.y, Some(90));
 
+        // 1960 / 1.75 = 1120, 1260 / 1.75 = 720
         assert!(apply_resized_event(
-            &mut geo, true, 1890, 1260, 1.75, false, false
+            &mut geo,
+            true,
+            ResizedSize {
+                width_px: 1960,
+                height_px: 1260,
+                scale: 1.75,
+                min_size,
+            },
+            false,
+            false,
         ));
-        assert_eq!(geo.width, 1080);
+        assert_eq!(geo.width, 1120);
         assert_eq!(geo.height, 720);
 
         assert!(apply_moved_event(&mut geo, true, 200, 150, false, false));
         assert_eq!(geo.x, Some(200));
         assert_eq!(geo.y, Some(150));
 
+        // 最大化保留还原尺寸，还原后按有效最小尺寸记录
         assert!(apply_resized_event(
-            &mut geo, true, 3360, 2100, 1.75, true, false
+            &mut geo,
+            true,
+            ResizedSize {
+                width_px: 3360,
+                height_px: 2100,
+                scale: 1.75,
+                min_size,
+            },
+            true,
+            false,
         ));
         assert!(geo.maximized);
-        assert_eq!(geo.width, 1080);
+        assert_eq!(geo.width, 1120);
         assert_eq!(geo.height, 720);
+
+        assert!(apply_resized_event(
+            &mut geo,
+            true,
+            ResizedSize {
+                width_px: 1960,
+                height_px: 1260,
+                scale: 1.75,
+                min_size,
+            },
+            false,
+            false,
+        ));
+        assert!(!geo.maximized);
+        assert_eq!(geo.width, 1120);
+        assert_eq!(geo.height, 720);
+
+        // 小于最小尺寸的缩放事件抬升到有效最小尺寸（1085 × 678）
+        assert!(apply_resized_event(
+            &mut geo,
+            true,
+            ResizedSize {
+                width_px: 1500,
+                height_px: 900,
+                scale: 1.5,
+                min_size,
+            },
+            false,
+            false,
+        ));
+        assert_eq!(geo.width, MIN_WINDOW_WIDTH);
+        assert_eq!(geo.height, MIN_WINDOW_HEIGHT);
     }
 
     #[test]

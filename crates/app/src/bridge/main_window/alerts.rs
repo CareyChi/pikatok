@@ -16,11 +16,11 @@ use super::{
 };
 use crate::{
     quota_service::QuotaControl,
-    settings::{BalanceThreshold, Currency, Settings},
+    settings::{BalanceCurrency, BalanceThreshold, Settings},
 };
 
 /// 下拉选项的顺序，与 .slint 中的选项一致。
-const CURRENCIES: [Currency; 2] = [Currency::Usd, Currency::Cny];
+const CURRENCIES: [BalanceCurrency; 2] = [BalanceCurrency::Usd, BalanceCurrency::Cny];
 
 pub struct AlertSettings {
     context: ViewContext,
@@ -200,7 +200,7 @@ impl ViewModule for AlertSettings {
                 .balance_below
                 .iter()
                 .map(|threshold| AlertBalanceRow {
-                    currency_index: i32::from(threshold.currency == Currency::Cny),
+                    currency_index: i32::from(threshold.currency == BalanceCurrency::Cny),
                     amount: threshold.amount.as_str().into(),
                     invalid: false,
                 })

@@ -554,6 +554,7 @@ fn read_tokens(theme: &Theme) -> Tokens {
         ("surface", rgb(theme.get_surface())),
         ("hairline", rgb(theme.get_hairline())),
         ("text", rgb(theme.get_text())),
+        ("text_mid", rgb(theme.get_text_mid())),
         ("text_dim", rgb(theme.get_text_dim())),
         ("charge", rgb(theme.get_charge())),
         ("charge_ink", rgb(theme.get_charge_ink())),
@@ -875,7 +876,11 @@ mod tests {
         PreviewGallery::new().expect("创建预览组件")
     }
 
-    /// 找出区域内有墨迹（暗于阈值）的首末行。
+    /// 找出区域内有墨迹（文字覆盖过半）的首末行。
+    ///
+    /// 阈值取区域内最亮（底色）与最暗（文字满覆盖处）亮度的中点。固定亮度阈值会把文字颜色
+    /// 的深浅算进位置：占位文字用 text-dim、填写文字用 text，两者抗锯齿边缘行的深浅不同，
+    /// 首行会差出一行。
     fn ink_rows(
         pixels: &[u8],
         width: usize,
@@ -884,16 +889,29 @@ mod tests {
         y0: usize,
         y1: usize,
     ) -> Option<(usize, usize)> {
+        let luminance = |x: usize, y: usize| {
+            let index = (y * width + x) * 3;
+            0.2126 * pixels[index] as f32
+                + 0.7152 * pixels[index + 1] as f32
+                + 0.0722 * pixels[index + 2] as f32
+        };
+        let mut brightest = f32::NEG_INFINITY;
+        let mut darkest = f32::INFINITY;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let value = luminance(x, y);
+                brightest = brightest.max(value);
+                darkest = darkest.min(value);
+            }
+        }
+        let threshold = (brightest + darkest) / 2.0;
+
         let mut first = None;
         let mut last = None;
         for y in y0..y1 {
             let mut has_ink = false;
             for x in x0..x1 {
-                let index = (y * width + x) * 3;
-                let luminance = 0.2126 * pixels[index] as f32
-                    + 0.7152 * pixels[index + 1] as f32
-                    + 0.0722 * pixels[index + 2] as f32;
-                if luminance < 128.0 {
+                if luminance(x, y) < threshold {
                     has_ink = true;
                     break;
                 }
@@ -904,6 +922,26 @@ mod tests {
             }
         }
         Some((first?, last?))
+    }
+
+    /// 校验项用到的令牌名都要能在令牌表里找到，否则预览会因“令牌齐备”失败。
+    #[test]
+    fn 对比度_校验项所需的令牌名齐备() {
+        install_platform();
+        let gallery = gallery();
+        let theme = Theme::get(&gallery);
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            theme.set_mode(mode);
+            let tokens = read_tokens(&theme);
+            for case in contrast::cases() {
+                for name in [case.foreground.as_str(), case.background.as_str()] {
+                    assert!(
+                        tokens.iter().any(|(key, _)| *key == name),
+                        "{mode:?} 缺少令牌 {name}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

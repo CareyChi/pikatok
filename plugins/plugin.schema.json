@@ -907,6 +907,12 @@
             "null"
           ]
         },
+        "notice": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "prices_json": {
           "type": [
             "string",
@@ -1408,6 +1414,10 @@
       "description": "`[[user_env]]`：用户级环境变量，只有内置插件可以声明，见 plugin-spec.md §3.5。",
       "type": "object",
       "properties": {
+        "clear_prompt": {
+          "type": "string",
+          "minLength": 1
+        },
         "name": {
           "type": "string",
           "pattern": "^[A-Z][A-Z0-9_]*$"
@@ -1420,7 +1430,8 @@
       "additionalProperties": false,
       "required": [
         "name",
-        "value"
+        "value",
+        "clear_prompt"
       ]
     },
     "Window": {

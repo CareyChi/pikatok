@@ -554,8 +554,8 @@ impl Worker {
             .iter()
             .map(|threshold| {
                 let currency = match threshold.currency {
-                    settings::Currency::Usd => Currency::Usd,
-                    settings::Currency::Cny => Currency::Cny,
+                    settings::BalanceCurrency::Usd => Currency::Usd,
+                    settings::BalanceCurrency::Cny => Currency::Cny,
                 };
                 (currency, threshold.amount.as_str())
             })

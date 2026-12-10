@@ -7,6 +7,8 @@
 //   text-dim → text_dim   charge-ink → charge_ink   charge-off → charge_off
 //   cat-1…cat-6 → cat_1…cat_6
 //   window-border → window_border   chart-bar → chart_bar
+//   text-mid → text_mid   tier-mid → tier_mid
+//   heat-1…heat-4 → heat_1…heat_4   badge-new → badge_new
 //
 // 分类板（cat_1…cat_6）由 U01 定值：与浅色/深色的 bg、surface 对比度均 ≥ 3:1，
 // 第 6 色为中性灰，对应“其他”桶。
@@ -25,6 +27,7 @@ export global LightTokens {
     out property <color> surface: #FFFFFF;
     out property <color> hairline: #E6E3DC;
     out property <color> text: #1C1B19;
+    out property <color> text_mid: #4F4B44;
     out property <color> text_dim: #6B675F;
     out property <color> charge: #E8B400;
     out property <color> charge_ink: #7A5E00;
@@ -32,6 +35,16 @@ export global LightTokens {
     out property <color> ahead: #D9822B;
     out property <color> low: #D64545;
     out property <color> ok: #3E9B6E;
+    // 订阅额度条剩余 50%–75%（黄绿）
+    out property <color> tier_mid: #8DB43B;
+    // 热力图四档：由浅到深
+    out property <color> heat_1: #CDE7D6;
+    out property <color> heat_2: #93CFAA;
+    out property <color> heat_3: #58B081;
+    out property <color> heat_4: #2E8B5B;
+    // 标题栏“New”标签底色与标签内文字
+    out property <color> badge_new: #CA263D;
+    out property <color> badge_new_text: #FFFFFF;
     // 状态文字色：同色系加深，使状态词在 bg、surface 上仍满足 4.5:1；
     // 也用作填充标签的底色（状态色直接做底色时与浅色文字的对比度不足）。
     out property <color> low_text: #B93A3A;
@@ -40,6 +53,8 @@ export global LightTokens {
     out property <color> window_border: #D3CEC3;
     // 概览柱状图的柱色
     out property <color> chart_bar: #D9A94A;
+    // 表格新增行的提示底色（ui.md §2.1）：#C85A66，不透明度 30%
+    out property <color> row_new: rgba(200, 90, 102, 0.3);
     // 图标底板：两种主题都是白色，图标画在它上面
     out property <color> icon_plate: #FFFFFF;
     // 分类板
@@ -53,22 +68,35 @@ export global LightTokens {
 
 // —— 深色令牌（ui.md §2.1 深色列）——
 export global DarkTokens {
-    out property <color> bg: #141413;
-    out property <color> surface: #1C1B1A;
-    out property <color> hairline: #2E2C29;
-    out property <color> text: #EDEBE6;
-    out property <color> text_dim: #9A968D;
+    out property <color> bg: #131416;
+    out property <color> surface: #1B1C1F;
+    out property <color> hairline: #2C2E33;
+    out property <color> text: #EDEEF0;
+    out property <color> text_mid: #BFC2C8;
+    out property <color> text_dim: #9498A1;
     out property <color> charge: #FFD23F;
     out property <color> charge_ink: #FFD23F;
-    out property <color> charge_off: #2A2825;
+    out property <color> charge_off: #2A2C31;
     out property <color> ahead: #F0A04B;
     out property <color> low: #F06A6A;
     out property <color> ok: #5CC08F;
+    // 订阅额度条剩余 50%–75%（黄绿）
+    out property <color> tier_mid: #A8CC5A;
+    // 热力图四档：由浅到深
+    out property <color> heat_1: #23402F;
+    out property <color> heat_2: #2F6B4A;
+    out property <color> heat_3: #43A06F;
+    out property <color> heat_4: #66C892;
+    // 标题栏“New”标签底色与标签内文字
+    out property <color> badge_new: #CA263D;
+    out property <color> badge_new_text: #FFFFFF;
     out property <color> low_text: #F06A6A;
     out property <color> ok_text: #5CC08F;
-    out property <color> window_border: #45423C;
+    out property <color> window_border: #40434A;
     // 概览柱状图的柱色
-    out property <color> chart_bar: #C9A45C;
+    out property <color> chart_bar: #D3B04E;
+    // 表格新增行的提示底色（ui.md §2.1）：#B5505B，不透明度 35%
+    out property <color> row_new: rgba(181, 80, 91, 0.35);
     // 图标底板：两种主题都是白色，图标画在它上面
     out property <color> icon_plate: #FFFFFF;
     out property <color> cat_1: #7FAAD4;
@@ -76,7 +104,7 @@ export global DarkTokens {
     out property <color> cat_3: #79C093;
     out property <color> cat_4: #D2A15E;
     out property <color> cat_5: #AE92CC;
-    out property <color> cat_6: #A5A29A;
+    out property <color> cat_6: #9EA2A8;
 }
 
 // —— 主题：按模式解析出的令牌 ——
@@ -97,6 +125,7 @@ export global Theme {
     out property <color> surface: dark ? DarkTokens.surface : LightTokens.surface;
     out property <color> hairline: dark ? DarkTokens.hairline : LightTokens.hairline;
     out property <color> text: dark ? DarkTokens.text : LightTokens.text;
+    out property <color> text_mid: dark ? DarkTokens.text_mid : LightTokens.text_mid;
     out property <color> text_dim: dark ? DarkTokens.text_dim : LightTokens.text_dim;
     out property <color> charge: dark ? DarkTokens.charge : LightTokens.charge;
     out property <color> charge_ink: dark ? DarkTokens.charge_ink : LightTokens.charge_ink;
@@ -104,10 +133,22 @@ export global Theme {
     out property <color> ahead: dark ? DarkTokens.ahead : LightTokens.ahead;
     out property <color> low: dark ? DarkTokens.low : LightTokens.low;
     out property <color> ok: dark ? DarkTokens.ok : LightTokens.ok;
+    // 订阅额度条剩余 50%–75%（黄绿）
+    out property <color> tier_mid: dark ? DarkTokens.tier_mid : LightTokens.tier_mid;
+    // 热力图四档：由浅到深
+    out property <color> heat_1: dark ? DarkTokens.heat_1 : LightTokens.heat_1;
+    out property <color> heat_2: dark ? DarkTokens.heat_2 : LightTokens.heat_2;
+    out property <color> heat_3: dark ? DarkTokens.heat_3 : LightTokens.heat_3;
+    out property <color> heat_4: dark ? DarkTokens.heat_4 : LightTokens.heat_4;
+    // 标题栏“New”标签底色与标签内文字
+    out property <color> badge_new: dark ? DarkTokens.badge_new : LightTokens.badge_new;
+    out property <color> badge_new_text: dark ? DarkTokens.badge_new_text : LightTokens.badge_new_text;
     out property <color> low_text: dark ? DarkTokens.low_text : LightTokens.low_text;
     out property <color> ok_text: dark ? DarkTokens.ok_text : LightTokens.ok_text;
     out property <color> window_border: dark ? DarkTokens.window_border : LightTokens.window_border;
     out property <color> chart_bar: dark ? DarkTokens.chart_bar : LightTokens.chart_bar;
+    // 表格新增行的提示底色（ui.md §2.1、§4.3）
+    out property <color> row_new: dark ? DarkTokens.row_new : LightTokens.row_new;
     // 图标底板（ui.md §2.4）
     out property <color> icon_plate: dark ? DarkTokens.icon_plate : LightTokens.icon_plate;
     out property <color> cat_1: dark ? DarkTokens.cat_1 : LightTokens.cat_1;
@@ -138,19 +179,25 @@ export global Theme {
     // 等宽字体：系统字体数字不等宽时，读数与表格数字列改用它。
     in property <string> font_mono: "Consolas";
 
-    out property <length> font_size_xs: 11px;
-    out property <length> font_size_sm: 12px;
-    out property <length> font_size_md: 13px;
-    out property <length> font_size_lg: 15px;
-    out property <length> font_size_title: 17px;
-    out property <length> font_size_xl: 20px;
-    out property <length> font_size_hero: 28px;
+    out property <length> font_size_xs: 12px;
+    out property <length> font_size_sm: 13px;
+    out property <length> font_size_md: 14px;
+    out property <length> font_size_lg: 16px;
+    out property <length> font_size_title: 18px;
+    out property <length> font_size_xl: 21px;
+    out property <length> font_size_hero: 30px;
+
+    // —— 字重（ui.md §2.2）：正文 500，强调 700 ——
+    // 组件只引用这两个变量，不写字重字面量。
+    out property <int> font_weight_regular: 500;
+    out property <int> font_weight_strong: 700;
 
     // —— 间距：4 的倍数 ——
     out property <length> space_4: 4px;
     out property <length> space_8: 8px;
     out property <length> space_12: 12px;
     out property <length> space_16: 16px;
+    out property <length> space_20: 20px;
     out property <length> space_24: 24px;
 
     // —— 圆角 ——
@@ -180,30 +227,23 @@ export global Theme {
     out property <length> control_height: 28px;
     // 细柱图相邻柱之间的间隙
     out property <length> bar_gap: 1px;
-    out property <length> row_height_table: 28px;
-    out property <length> row_height_list: 36px;
+    out property <length> row_height_table: 34px;
+    out property <length> row_height_list: 42px;
 
     // —— 主窗口与范围尺尺寸（ui.md §4、§4.1）——
-    out property <length> main_default_width: 986px;
-    out property <length> main_default_height: 616px;
-    out property <length> main_min_width: 960px;
-    out property <length> main_min_height: 600px;
     // 选中项强调条宽度（ui.md §4.1）
     out property <length> selected_bar_width: 2px;
     out property <length> titlebar_height: 40px;
     out property <length> window_btn_width: 40px;
     out property <length> resize_border: 4px;
-    // 客户端按钮行：行高、图标边长与按钮最小宽度（ui.md §4.1）
-    out property <length> client_bar_height: 56px;
+    // 客户端按钮行：行高与图标边长（ui.md §4.1）
+    out property <length> client_bar_height: 64px;
     out property <length> client_icon_size: 28px;
-    out property <length> client_button_min_width: 64px;
     // 时间范围行高与“自定义”按钮宽度（ui.md §4.1）
     out property <length> range_row_height: 36px;
     out property <length> custom_range_width: 64px;
     // 概览读数行与柱状图高度（ui.md §4.2）
     out property <length> overview_readout_height: 72px;
-    // 读数单元格采用 hero 字号的最小宽度（ui.md §4.2）
-    out property <length> overview_readout_hero_min_width: 120px;
     out property <length> overview_chart_height: 104px;
     // 柱宽：每天所占宽度的六成，上限 32（ui.md §4.1）
     out property <float> range_bar_width_ratio: 0.6;
@@ -214,7 +254,25 @@ export global Theme {
     out property <length> settings_nav_width: 120px;
     out property <length> zero: 0px;
 
-    // —— 动效（ui.md §2.3）：只有面板淡入 120ms，其余即时；减少动画时取消淡入 ——
+    // —— 动效（ui.md §2.3）：面板淡入 120ms、减少动画时取消淡入；表格新增行动效见下 ——
     out property <duration> motion_panel_fade: reduce_motion ? 0ms : 120ms;
     out property <duration> motion_instant: 0ms;
+    // 表格新增行下移与渐显（ui.md §2.3、§4.3）
+    out property <duration> motion_row_insert: 200ms;
+    // 新增行底色保持
+    out property <duration> hold_row_new: 500ms;
+    // 新增行底色渐隐
+    out property <duration> motion_row_tint_fade: 300ms;
+    // 计时器推到下一拍
+    out property <duration> motion_next_tick: 1ms;
+
+    // —— 进度条（ui.md §4.9）——
+    // 更新卡片的底色随主题变化：深色主题下直接取 ui.md §4.9 的原值；
+    // 浅色主题下轨道、渐变与柔光同值，文字取同色系加深值，保证对浅色底 ≥ 4.5:1（ui.md §2.1）。
+    out property <color> progress_track: #2C313C;
+    out property <color> progress_fill_from: #2077CE;
+    out property <color> progress_fill_to: #5AACF6;
+    out property <color> progress_glow: #3A92EA;
+    out property <color> progress_text: dark ? #A3AAB7 : #5F6A78;
+    out property <length> drag_threshold: 6px;
 }

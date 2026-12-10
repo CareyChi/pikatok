@@ -57,6 +57,18 @@ pub fn cases() -> Vec<ContrastCase> {
             minimum: TEXT_MINIMUM,
         },
         ContrastCase {
+            label: "中间层文字".to_string(),
+            foreground: "text_mid".to_string(),
+            background: "bg".to_string(),
+            minimum: TEXT_MINIMUM,
+        },
+        ContrastCase {
+            label: "中间层文字".to_string(),
+            foreground: "text_mid".to_string(),
+            background: "surface".to_string(),
+            minimum: TEXT_MINIMUM,
+        },
+        ContrastCase {
             label: "次要文字".to_string(),
             foreground: "text_dim".to_string(),
             background: "bg".to_string(),

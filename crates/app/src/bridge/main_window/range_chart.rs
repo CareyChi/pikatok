@@ -4,17 +4,23 @@
 
 use std::collections::BTreeMap;
 
-use jiff::civil::Date;
-use model::Currency;
-use slint::{ModelRc, VecModel};
+use jiff::{
+    ToSpan,
+    civil::{Date, Weekday},
+};
+use slint::{ComponentHandle, ModelRc, VecModel};
 use store::{DailySeriesPoint, DateRange};
 
 use super::{
     RangeRulerState, converted_nano, days_between, format_nano_money, format_tokens_short,
     subtract_days, sum_tokens,
-    ui::{MainWindow, RangeBar},
+    ui::{HeatCell, HeatMonth, HeatmapData as HeatmapGlobal, MainWindow, RangeBar},
 };
-use crate::bridge::panel::{PANEL_EMPTY_VALUE, format_count};
+use crate::{
+    bridge::panel::{PANEL_EMPTY_VALUE, format_count},
+    rates::ExchangeRates,
+    settings::Currency as SettingsCurrency,
+};
 
 /// 柱状图指标（ui.md §4.1、§4.2 第 1 条）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,32 +115,28 @@ struct Bucket {
     value: DayValue,
 }
 
-/// 按所选范围生成柱数据：最近的日期在最左，没有记录的日期补零位（ui.md §4.1）。
+/// 按所选范围生成柱数据：第 0 项是最近的日期（画在最右），没有记录的日期补零位（ui.md §4.1、§4.2）。
 /// 所选范围超过 92 天时按月聚合一根（ui.md §4.2）。
 pub fn build_chart(
     series: &[DailySeriesPoint],
     range: DateRange,
     metric: ChartMetric,
-    display: Currency,
-    usd_cny_nano: i128,
+    display: SettingsCurrency,
+    rates: Option<ExchangeRates>,
 ) -> ChartData {
     let by_day: BTreeMap<Date, &DailySeriesPoint> =
         series.iter().map(|point| (point.day, point)).collect();
     let days = days_between(range.start, range.end).max(0) as usize + 1;
 
     let buckets = if days > MONTHLY_AGGREGATE_DAYS {
-        monthly_buckets(&by_day, range, metric, display, usd_cny_nano)
+        monthly_buckets(&by_day, range, metric, display, rates)
     } else {
-        daily_buckets(&by_day, range, metric, display, usd_cny_nano)
+        daily_buckets(&by_day, range, metric, display, rates)
     };
 
     let max_value = buckets
         .iter()
-        .filter_map(|bucket| match bucket.value {
-            DayValue::Money(nano) => Some(nano),
-            DayValue::Count(count) => Some(i128::from(count)),
-            DayValue::Unknown | DayValue::Share(..) => None,
-        })
+        .filter_map(|bucket| amount(&bucket.value))
         .max()
         .unwrap_or(0);
 
@@ -169,8 +171,8 @@ fn daily_buckets(
     by_day: &BTreeMap<Date, &DailySeriesPoint>,
     range: DateRange,
     metric: ChartMetric,
-    display: Currency,
-    usd_cny_nano: i128,
+    display: SettingsCurrency,
+    rates: Option<ExchangeRates>,
 ) -> Vec<Bucket> {
     let days = days_between(range.start, range.end).max(0) as usize + 1;
     (0..days)
@@ -179,26 +181,26 @@ fn daily_buckets(
             Bucket {
                 label: format!("{:02}/{:02}", day.month(), day.day()),
                 tooltip: crate::tr!("{}年{}月{}日", day.year(), day.month(), day.day()),
-                value: day_bucket_value(by_day, day, metric, display, usd_cny_nano),
+                value: day_bucket_value(by_day, day, metric, display, rates),
             }
         })
         .collect()
 }
 
-/// 按自然月聚合一根柱：最近的月份在最左（ui.md §4.2）。
+/// 按自然月聚合一根柱：最近的月份排在最前（ui.md §4.2）。
 fn monthly_buckets(
     by_day: &BTreeMap<Date, &DailySeriesPoint>,
     range: DateRange,
     metric: ChartMetric,
-    display: Currency,
-    usd_cny_nano: i128,
+    display: SettingsCurrency,
+    rates: Option<ExchangeRates>,
 ) -> Vec<Bucket> {
     let days = days_between(range.start, range.end).max(0) as usize + 1;
     let mut buckets: Vec<Bucket> = Vec::new();
     let mut current: Option<MonthAccum> = None;
     for offset in 0..days {
         let day = subtract_days(range.end, offset as i64);
-        let value = day_bucket_value(by_day, day, metric, display, usd_cny_nano);
+        let value = day_bucket_value(by_day, day, metric, display, rates);
         let same_month = current
             .as_ref()
             .is_some_and(|accum| accum.year == day.year() && accum.month == day.month());
@@ -230,11 +232,11 @@ fn day_bucket_value(
     by_day: &BTreeMap<Date, &DailySeriesPoint>,
     day: Date,
     metric: ChartMetric,
-    display: Currency,
-    usd_cny_nano: i128,
+    display: SettingsCurrency,
+    rates: Option<ExchangeRates>,
 ) -> DayValue {
     match by_day.get(&day) {
-        Some(point) => day_value(point, metric, display, usd_cny_nano),
+        Some(point) => day_value(point, metric, display, rates),
         None => missing_value(metric),
     }
 }
@@ -309,7 +311,7 @@ impl Agg {
     }
 }
 
-/// 把当前指标的柱数据与纵坐标写入窗口。
+/// 把当前指标的柱数据与纵坐标写入窗口；范围为“全部”时同时写入热力图。
 pub fn sync_chart(window: &MainWindow, state: &RangeRulerState) {
     let chart = state.chart();
     let bars: Vec<RangeBar> = chart
@@ -327,6 +329,42 @@ pub fn sync_chart(window: &MainWindow, state: &RangeRulerState) {
     window.set_chart_axis_zero(chart.axis_zero.into());
     window.set_chart_axis_half(chart.axis_half.into());
     window.set_chart_axis_max(chart.axis_max.into());
+
+    sync_heatmap(window, state);
+}
+
+/// 把热力图写入窗口：范围为“全部”时按当前指标生成块与月份标签并把模式置真，
+/// 其他范围把模式置假，图表位置画回柱状图（ui.md §4.2）。
+fn sync_heatmap(window: &MainWindow, state: &RangeRulerState) {
+    let heatmap = window.global::<HeatmapGlobal>();
+    let Some(heat) = state.heatmap() else {
+        heatmap.set_active(false);
+        return;
+    };
+    let cells: Vec<HeatCell> = heat
+        .cells
+        .into_iter()
+        .map(|cell| HeatCell {
+            week: cell.week,
+            weekday: cell.weekday,
+            in_range: cell.in_range,
+            level: cell.level,
+            tooltip_date: cell.tooltip_date.into(),
+            value_text: cell.value_text.into(),
+        })
+        .collect();
+    let months: Vec<HeatMonth> = heat
+        .months
+        .into_iter()
+        .map(|month| HeatMonth {
+            week: month.week,
+            index: month.index,
+            label: month.label.into(),
+        })
+        .collect();
+    heatmap.set_cells(ModelRc::new(VecModel::from(cells)));
+    heatmap.set_months(ModelRc::new(VecModel::from(months)));
+    heatmap.set_active(true);
 }
 
 /// 处理界面发出的 `chart-metric-selected`：切换指标并把指标、柱数据与纵坐标写回窗口。
@@ -340,11 +378,165 @@ pub fn apply_chart_metric(window: &MainWindow, state: &mut RangeRulerState, metr
     true
 }
 
+/// 热力图的一格（ui.md §4.2 热力图）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeatCellData {
+    /// 所在周列：0 是最远的一周，最右一列含范围的终点。
+    pub week: i32,
+    /// 星期行：0 是周日，6 是周六。
+    pub weekday: i32,
+    /// 是否在所选范围内；范围外的格不画。
+    pub in_range: bool,
+    /// 颜色档：0 无数据，1…4 为 heat_1…heat_4。
+    pub level: i32,
+    /// 悬停标签里的日期。
+    pub tooltip_date: String,
+    /// 悬停标签里的数值。
+    pub value_text: String,
+}
+
+/// 热力图上方的一个月份标签。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeatMonthData {
+    /// 标月份的周列：该列含某月 1 日。
+    pub week: i32,
+    /// 第几个被标注的月份；标签放不下时按间隔取。
+    pub index: i32,
+    /// 标签文字，如 `12月`。
+    pub label: String,
+}
+
+/// 热力图的块与月份标签。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeatmapData {
+    /// 按列排好序，每列 7 块：序号 = 周 * 7 + 星期。
+    pub cells: Vec<HeatCellData>,
+    pub months: Vec<HeatMonthData>,
+}
+
+/// 按所选范围生成热力图：每天一块，列为周（从左到右由远到近，最右一列含终点）、
+/// 行为星期（周日在上）；首列起点之前与末列终点之后的格不画（ui.md §4.2）。
+pub fn build_heatmap(
+    series: &[DailySeriesPoint],
+    range: DateRange,
+    metric: ChartMetric,
+    display: SettingsCurrency,
+    rates: Option<ExchangeRates>,
+) -> HeatmapData {
+    let by_day: BTreeMap<Date, &DailySeriesPoint> =
+        series.iter().map(|point| (point.day, point)).collect();
+    let first = week_start(range.start);
+    let weeks = days_between(first, week_start(range.end)).max(0) as usize / 7 + 1;
+
+    let days: Vec<(Date, bool)> = (0..weeks * 7)
+        .map(|offset| {
+            let day = add_days(first, offset as i64);
+            (day, day >= range.start && day <= range.end)
+        })
+        .collect();
+    let values: Vec<DayValue> = days
+        .iter()
+        .map(|&(day, in_range)| {
+            if in_range {
+                day_bucket_value(&by_day, day, metric, display, rates)
+            } else {
+                DayValue::Unknown
+            }
+        })
+        .collect();
+    let max_value = values.iter().filter_map(amount).max().unwrap_or(0);
+
+    let mut cells = Vec::with_capacity(days.len());
+    let mut months = Vec::new();
+    for (offset, (&(day, in_range), value)) in days.iter().zip(&values).enumerate() {
+        let week = (offset / 7) as i32;
+        cells.push(HeatCellData {
+            week,
+            weekday: (offset % 7) as i32,
+            in_range,
+            level: if in_range {
+                heat_level(value, max_value)
+            } else {
+                0
+            },
+            tooltip_date: if in_range {
+                crate::tr!("{}年{}月{}日", day.year(), day.month(), day.day())
+            } else {
+                String::new()
+            },
+            value_text: if in_range {
+                value_text(value, metric, display)
+            } else {
+                String::new()
+            },
+        });
+        if in_range && day.day() == 1 {
+            months.push(HeatMonthData {
+                week,
+                index: months.len() as i32,
+                label: crate::tr!("{}月", day.month()),
+            });
+        }
+    }
+
+    HeatmapData { cells, months }
+}
+
+/// 折算金额或计数；未知与比例没有可比较的量。
+fn amount(value: &DayValue) -> Option<i128> {
+    match value {
+        DayValue::Money(nano) => Some(*nano),
+        DayValue::Count(count) => Some(i128::from(*count)),
+        DayValue::Unknown | DayValue::Share(..) => None,
+    }
+}
+
+/// 颜色档（ui.md §4.2）：无数据为 0；金额与计数按相对最大值的四分位取 1…4；
+/// 缓存命中率与输出占比按 0–100% 均分四档。
+fn heat_level(value: &DayValue, max_value: i128) -> i32 {
+    match value {
+        DayValue::Unknown => 0,
+        DayValue::Share(part, whole) => {
+            let quartile = (u128::from(*part) * 4 / u128::from(*whole)) as i32 + 1;
+            quartile.min(4)
+        }
+        DayValue::Money(nano) => quartile_of(*nano, max_value),
+        DayValue::Count(count) => quartile_of(i128::from(*count), max_value),
+    }
+}
+
+/// 相对最大值的四分位：没有值时为 0 档。
+fn quartile_of(value: i128, max_value: i128) -> i32 {
+    if max_value <= 0 || value <= 0 {
+        return 0;
+    }
+    let scaled = value as f64 / max_value as f64 * 4.0;
+    (scaled.ceil() as i32).clamp(1, 4)
+}
+
+/// 该日期所在周的周日（热力图每列的第一行是周日，ui.md §4.2）。
+fn week_start(date: Date) -> Date {
+    let offset = match date.weekday() {
+        Weekday::Sunday => 0,
+        Weekday::Monday => 1,
+        Weekday::Tuesday => 2,
+        Weekday::Wednesday => 3,
+        Weekday::Thursday => 4,
+        Weekday::Friday => 5,
+        Weekday::Saturday => 6,
+    };
+    subtract_days(date, offset)
+}
+
+fn add_days(date: Date, days: i64) -> Date {
+    date.checked_add(days.days()).unwrap_or(date)
+}
+
 fn day_value(
     point: &DailySeriesPoint,
     metric: ChartMetric,
-    display: Currency,
-    usd_cny_nano: i128,
+    display: SettingsCurrency,
+    rates: Option<ExchangeRates>,
 ) -> DayValue {
     let totals = &point.totals;
     let tokens = &totals.tokens;
@@ -354,7 +546,10 @@ fn day_value(
                 // 当日请求全部未计价：金额未知，不能当作 0。
                 DayValue::Unknown
             } else {
-                DayValue::Money(converted_nano(totals.cost, display, usd_cny_nano).max(0))
+                match converted_nano(totals.cost, display, rates) {
+                    Some(nano) => DayValue::Money(nano.max(0)),
+                    None => DayValue::Unknown,
+                }
             }
         }
         ChartMetric::Tokens => DayValue::Count(sum_tokens(tokens)),
@@ -407,11 +602,10 @@ fn share_of(value: i128, max_value: i128) -> f32 {
     (value as f64 / max_value as f64) as f32
 }
 
-fn value_text(value: &DayValue, metric: ChartMetric, display: Currency) -> String {
+fn value_text(value: &DayValue, metric: ChartMetric, display: SettingsCurrency) -> String {
     match value {
         DayValue::Unknown => PANEL_EMPTY_VALUE.to_string(),
-        // 金额不带 `≈`（ui.md §4.1、§4.2 第 1 条）
-        DayValue::Money(nano) => format_nano_money(*nano, display, false),
+        DayValue::Money(nano) => format_nano_money(*nano, display),
         DayValue::Count(count) => match metric {
             ChartMetric::Tokens => format_tokens_short(*count),
             _ => format_count(*count),
@@ -420,9 +614,9 @@ fn value_text(value: &DayValue, metric: ChartMetric, display: Currency) -> Strin
     }
 }
 
-fn axis_text(value: i128, metric: ChartMetric, display: Currency) -> String {
+fn axis_text(value: i128, metric: ChartMetric, display: SettingsCurrency) -> String {
     match metric {
-        ChartMetric::Cost => format_nano_money(value, display, false),
+        ChartMetric::Cost => format_nano_money(value, display),
         ChartMetric::Tokens => format_tokens_short(value.max(0) as u64),
         _ => format_count(value.max(0) as u64),
     }
@@ -442,7 +636,24 @@ mod tests {
 
     use super::*;
 
-    const RATE: i128 = 7_200_000_000;
+    fn sample_rates() -> Option<ExchangeRates> {
+        Some(
+            ExchangeRates::from_usd_rates(
+                jiff::Timestamp::from_millisecond(1_765_326_600_000).unwrap(),
+                &[
+                    (SettingsCurrency::Cny, 7_200_000_000),
+                    (SettingsCurrency::Eur, 950_000_000),
+                    (SettingsCurrency::Jpy, 150_000_000_000),
+                    (SettingsCurrency::Gbp, 780_000_000),
+                    (SettingsCurrency::Hkd, 7_800_000_000),
+                    (SettingsCurrency::Twd, 32_000_000_000),
+                    (SettingsCurrency::Krw, 1_400_000_000_000),
+                    (SettingsCurrency::Sgd, 1_340_000_000),
+                ],
+            )
+            .unwrap(),
+        )
+    }
 
     fn point(
         day: Date,
@@ -501,7 +712,13 @@ mod tests {
                 0,
             ),
         ];
-        let chart = build_chart(&series, week(), ChartMetric::Cost, Currency::Usd, RATE);
+        let chart = build_chart(
+            &series,
+            week(),
+            ChartMetric::Cost,
+            SettingsCurrency::Usd,
+            sample_rates(),
+        );
 
         assert_eq!(chart.bars.len(), 7);
         assert_eq!(chart.bars[0].day_label, "12/07");
@@ -514,8 +731,6 @@ mod tests {
         assert_eq!(chart.bars[1].ratio, 0.0);
         assert_eq!(chart.bars[6].day_label, "12/01");
         assert!((chart.bars[6].ratio - 1.0 / 6.0).abs() < 1e-6);
-        // 金额不带 ≈
-        assert!(chart.bars.iter().all(|bar| !bar.value_text.contains('≈')));
         assert_eq!(
             (
                 chart.axis_zero.as_str(),
@@ -536,8 +751,8 @@ mod tests {
                 end: today,
             },
             ChartMetric::Requests,
-            Currency::Usd,
-            RATE,
+            SettingsCurrency::Usd,
+            sample_rates(),
         );
         assert_eq!(chart.bars.len(), 1);
         assert_eq!(chart.bars[0].value_text, "1");
@@ -563,8 +778,8 @@ mod tests {
             &[point(today, 1, 0, tokens(1, 0, 0, 0), 0, 0)],
             single,
             ChartMetric::Tokens,
-            Currency::Usd,
-            RATE,
+            SettingsCurrency::Usd,
+            sample_rates(),
         );
         assert_eq!(
             (
@@ -580,8 +795,8 @@ mod tests {
             &[point(today, 1, 0, tokens(0, 0, 0, 0), 30_000_000, 0)],
             single,
             ChartMetric::Cost,
-            Currency::Usd,
-            RATE,
+            SettingsCurrency::Usd,
+            sample_rates(),
         );
         assert_eq!(
             (
@@ -593,7 +808,13 @@ mod tests {
         );
 
         // max_value = 0 时中间档仍为 0
-        let empty = build_chart(&[], single, ChartMetric::Requests, Currency::Usd, RATE);
+        let empty = build_chart(
+            &[],
+            single,
+            ChartMetric::Requests,
+            SettingsCurrency::Usd,
+            sample_rates(),
+        );
         assert_eq!(
             (
                 empty.axis_zero.as_str(),
@@ -617,7 +838,13 @@ mod tests {
                 0,
             ),
         ];
-        let chart = build_chart(&series, week(), ChartMetric::Cost, Currency::Usd, RATE);
+        let chart = build_chart(
+            &series,
+            week(),
+            ChartMetric::Cost,
+            SettingsCurrency::Usd,
+            sample_rates(),
+        );
         assert_eq!(chart.bars[0].value_text, "—");
         assert_eq!(chart.bars[0].ratio, 0.0);
         assert_eq!(chart.bars[1].value_text, "$20.00");
@@ -634,13 +861,24 @@ mod tests {
             0,
             0,
         )];
-        let tokens_chart = build_chart(&series, week(), ChartMetric::Tokens, Currency::Usd, RATE);
+        let tokens_chart = build_chart(
+            &series,
+            week(),
+            ChartMetric::Tokens,
+            SettingsCurrency::Usd,
+            sample_rates(),
+        );
         // 输入 + 缓存读 + 缓存写 + 输出，reasoning 已含在输出中
         assert_eq!(tokens_chart.bars[0].value_text, "201.5K");
         assert_eq!(tokens_chart.axis_max, "201.5K");
 
-        let requests_chart =
-            build_chart(&series, week(), ChartMetric::Requests, Currency::Usd, RATE);
+        let requests_chart = build_chart(
+            &series,
+            week(),
+            ChartMetric::Requests,
+            SettingsCurrency::Usd,
+            sample_rates(),
+        );
         assert_eq!(requests_chart.bars[0].value_text, "1,234");
         assert_eq!(requests_chart.axis_half, "617");
     }
@@ -663,8 +901,8 @@ mod tests {
             &series,
             week(),
             ChartMetric::CacheHitRate,
-            Currency::Usd,
-            RATE,
+            SettingsCurrency::Usd,
+            sample_rates(),
         );
         assert_eq!(
             (
@@ -684,8 +922,8 @@ mod tests {
             &series,
             week(),
             ChartMetric::OutputShare,
-            Currency::Usd,
-            RATE,
+            SettingsCurrency::Usd,
+            sample_rates(),
         );
         assert_eq!(output.bars[0].value_text, "50%");
         assert_eq!(output.bars[1].value_text, "—");
@@ -704,5 +942,154 @@ mod tests {
         }
         assert_eq!(ChartMetric::from_index(-1), None);
         assert_eq!(ChartMetric::from_index(5), None);
+    }
+
+    #[test]
+    fn heatmap_puts_each_day_in_its_week_column_and_weekday_row() {
+        // 2026-12-01 是周二、12-07 是周一：首列从 11-29（周日）起，末列到 12-12（周六）止
+        let heat = build_heatmap(
+            &[],
+            week(),
+            ChartMetric::Cost,
+            SettingsCurrency::Usd,
+            sample_rates(),
+        );
+        assert_eq!(heat.cells.len(), 14);
+        assert_eq!((heat.cells[0].week, heat.cells[0].weekday), (0, 0));
+        assert!(!heat.cells[0].in_range);
+        // 12-01 在首列第 3 行，12-07 在次列第 2 行
+        assert_eq!((heat.cells[2].week, heat.cells[2].weekday), (0, 2));
+        assert_eq!(heat.cells[2].tooltip_date, "2026年12月1日");
+        assert_eq!((heat.cells[8].week, heat.cells[8].weekday), (1, 1));
+        assert_eq!(heat.cells[8].tooltip_date, "2026年12月7日");
+        assert!(!heat.cells[13].in_range);
+        // 范围内没有记录：全部是无数据档
+        assert!(
+            heat.cells
+                .iter()
+                .filter(|cell| cell.in_range)
+                .all(|cell| cell.level == 0)
+        );
+    }
+
+    #[test]
+    fn heatmap_levels_follow_the_quartiles_of_the_maximum() {
+        let series = vec![
+            point(
+                date(2026, 12, 2),
+                1,
+                0,
+                tokens(0, 0, 0, 0),
+                10_000_000_000,
+                0,
+            ),
+            point(
+                date(2026, 12, 3),
+                1,
+                0,
+                tokens(0, 0, 0, 0),
+                20_000_000_000,
+                0,
+            ),
+            point(
+                date(2026, 12, 4),
+                1,
+                0,
+                tokens(0, 0, 0, 0),
+                30_000_000_000,
+                0,
+            ),
+            point(
+                date(2026, 12, 5),
+                1,
+                0,
+                tokens(0, 0, 0, 0),
+                40_000_000_000,
+                0,
+            ),
+        ];
+        // 12-01 到 12-05 落在同一周，序号 2…6
+        let heat = build_heatmap(
+            &series,
+            DateRange {
+                start: date(2026, 12, 1),
+                end: date(2026, 12, 5),
+            },
+            ChartMetric::Cost,
+            SettingsCurrency::Usd,
+            sample_rates(),
+        );
+        assert_eq!(heat.cells.len(), 7);
+        assert_eq!(heat.cells[2].level, 0);
+        assert_eq!(heat.cells[3].level, 1);
+        assert_eq!(heat.cells[4].level, 2);
+        assert_eq!(heat.cells[5].level, 3);
+        assert_eq!(heat.cells[6].level, 4);
+        assert_eq!(heat.cells[6].value_text, "$40.00");
+    }
+
+    #[test]
+    fn heatmap_share_metrics_split_zero_to_one_hundred_into_four_levels() {
+        let series = vec![
+            // 缓存读 0 ÷ 提示 100
+            point(date(2026, 12, 1), 1, 0, tokens(100, 0, 0, 0), 0, 0),
+            // 缓存读 100 ÷ 提示 200
+            point(date(2026, 12, 2), 1, 0, tokens(100, 100, 0, 0), 0, 0),
+            // 缓存读 100 ÷ 提示 100
+            point(date(2026, 12, 3), 1, 0, tokens(0, 100, 0, 0), 0, 0),
+        ];
+        let heat = build_heatmap(
+            &series,
+            DateRange {
+                start: date(2026, 12, 1),
+                end: date(2026, 12, 3),
+            },
+            ChartMetric::CacheHitRate,
+            SettingsCurrency::Usd,
+            sample_rates(),
+        );
+        assert_eq!(heat.cells[2].level, 1);
+        assert_eq!(heat.cells[3].level, 3);
+        assert_eq!(heat.cells[4].level, 4);
+        assert_eq!(heat.cells[4].value_text, "100%");
+    }
+
+    #[test]
+    fn heatmap_treats_unknown_values_as_no_data() {
+        // 当日请求全部未计价：金额未知
+        let series = vec![point(date(2026, 12, 2), 3, 3, tokens(0, 0, 0, 0), 0, 0)];
+        let heat = build_heatmap(
+            &series,
+            DateRange {
+                start: date(2026, 12, 1),
+                end: date(2026, 12, 5),
+            },
+            ChartMetric::Cost,
+            SettingsCurrency::Usd,
+            sample_rates(),
+        );
+        assert_eq!(heat.cells[3].level, 0);
+        assert_eq!(heat.cells[3].value_text, "—");
+    }
+
+    #[test]
+    fn heatmap_labels_the_week_that_holds_the_first_of_a_month() {
+        // 11-30（周一）到 12-13（周日）：首列从 11-29 起，末列到 12-19 止
+        let heat = build_heatmap(
+            &[],
+            DateRange {
+                start: date(2026, 11, 30),
+                end: date(2026, 12, 13),
+            },
+            ChartMetric::Tokens,
+            SettingsCurrency::Usd,
+            sample_rates(),
+        );
+        assert_eq!(heat.cells.len(), 21);
+        assert_eq!(heat.months.len(), 1);
+        // 12-01（周二）落在首列（11-29 至 12-05），标签标在含 1 日的那一列
+        assert_eq!(heat.months[0].week, 0);
+        assert_eq!(heat.months[0].index, 0);
+        assert_eq!(heat.months[0].label, "12月");
     }
 }

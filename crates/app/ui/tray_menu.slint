@@ -1,0 +1,142 @@
+// 托盘右键菜单（ui.md §3.1）：Windows 自绘的两项弹出菜单。
+// 宽 160、菜单项高 40、文字 lg 字号；悬停与按下项为 charge-off 底。
+// 圆角与外边框由宿主交给系统合成器（ui.md §4），合成器不支持时画 1 px window-border 边框。
+import { Theme } from "theme.slint";
+
+// 单个菜单项：悬停与按下为 charge-off 底，键盘可聚焦并用空格或回车激活。
+component TrayMenuItem {
+    in property <string> label;
+    in property <int> index;
+    // 预览与测试用：呈现真实交互才有的悬停态
+    in property <bool> preview_hover: false;
+    callback activated(int);
+
+    height: 40px;
+    forward-focus: i-focus;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => {
+        root.activated(root.index);
+    }
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: (i-touch.has-hover || i-touch.pressed || root.preview_hover) ? Theme.charge_off : Theme.transparent_color;
+
+        Text {
+            x: Theme.space_16;
+            width: parent.width - Theme.space_16 * 2;
+            height: parent.height;
+            text: root.label;
+            color: Theme.text;
+            font-size: Theme.font_size_lg;
+            font-family: Theme.font_ui;
+            wrap: no-wrap;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+
+        i-touch := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.activated(root.index);
+            }
+        }
+
+        // 聚焦环
+        if i-focus.has-focus : Rectangle {
+            width: 100%;
+            height: 100%;
+            border-width: Theme.focus_ring_width;
+            border-color: Theme.focus_ring;
+            border-radius: Theme.radius_control;
+        }
+    }
+
+    i-focus := FocusScope {
+        x: 0;
+        width: 0;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.activated(root.index);
+                return accept;
+            }
+            return reject;
+        }
+    }
+}
+
+export component TrayMenuWindow inherits Window {
+    // 窗口内文字默认取 regular 字重（ui.md §2.2）
+    default-font-weight: Theme.font_weight_regular;
+    no-frame: true;
+    always-on-top: true;
+    background: Theme.transparent_color;
+    title: "pikatok";
+
+    // 菜单逻辑尺寸（ui.md §3.1）：宽 160，两项各高 40；宿主据此贴托盘图标定位
+    out property <length> menu_width: 160px;
+    out property <length> menu_height: 80px;
+    width: root.menu_width;
+    height: root.menu_height;
+
+    // 系统合成器已画圆角与边框时由宿主置真，界面不再画外框（ui.md §4）
+    in property <bool> compositor-frame;
+    // 预览与测试用：呈现真实交互才有的悬停态
+    in property <bool> preview_open_hover: false;
+    in property <bool> preview_quit_hover: false;
+
+    // 0 为“打开主界面”，1 为“退出”
+    callback activated(int);
+    callback close_requested();
+
+    forward-focus: i-focus;
+
+    i-focus := FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.close_requested();
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            background: Theme.surface;
+            clip: true;
+
+            VerticalLayout {
+                TrayMenuItem {
+                    label: @tr("打开主界面");
+                    index: 0;
+                    preview_hover: root.preview_open_hover;
+                    activated(index) => {
+                        root.activated(index);
+                    }
+                }
+
+                TrayMenuItem {
+                    label: @tr("退出");
+                    index: 1;
+                    preview_hover: root.preview_quit_hover;
+                    activated(index) => {
+                        root.activated(index);
+                    }
+                }
+            }
+        }
+
+        // 外框：合成器未接管时画 1px 直角边框，盖在内容之上
+        if !root.compositor-frame : Rectangle {
+            width: 100%;
+            height: 100%;
+            border-width: Theme.border_width;
+            border-color: Theme.window_border;
+        }
+    }
+}

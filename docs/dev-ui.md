@@ -62,9 +62,24 @@ crates/app/
 | U18 | 概览输出占比与订阅额度 | [ui.md](ui.md) §4.2：输出占比读数、项目与订阅额度两块等宽、未计价提示并入分布切换行、额度条与倒计时、`level-*` 变量 | `cargo test -p app`；截图 | 进行中 |
 | U19 | 范围带柱状图 | [ui.md](ui.md) §4.1 范围带与柱状图、§4.2 读数改名与点击切换指标；取消柱上选取与缩放 | `cargo test -p app`、`cargo test -p store`；截图 | 进行中 |
 | U20 | 窗口圆角与边框 | [ui.md](ui.md) §4 开头：Windows 11 经合成器设置圆角与边框色，随主题更新；其他系统画直角边框；主窗口与电量面板 | `cargo test -p app`；Windows 11 截图 | 进行中 |
-| U21 | 托盘与电量面板改版 | [ui.md](ui.md) §2.3、§3：圆角矩形图标、悬停弹出与离开收起、渐显渐隐、左键切换主窗口、去掉说明行、底栏与悬停标签、窗口标签与回满时间样式；Linux 菜单项 | `cargo test -p app`；Windows 实机 | 进行中 |
-| U22 | 主窗口外壳与概览改版 | [ui.md](ui.md) §2.1、§4 开头、§4.1、§4.2、§4.4：标题栏、客户端按钮、时间范围、读数行与柱状图、订阅额度块；移除侧边栏与额度视图；窗口尺寸；切换视图不改尺寸 | `cargo test -p app`；截图 | 进行中 |
-| U23 | 汇总与明细表 | [ui.md](ui.md) §4.3：并入概览，三个维度的汇总、展开明细、未计价筛选、详情抽屉、日期格式；移除账本视图 | `cargo test -p app`、`cargo test -p store`；截图 | 进行中 |
-| U24 | 插件图标 | [plugin-spec.md](plugin-spec.md) §3.1、[ui.md](ui.md) §2.4：清单 `icon` 校验与解码、全部内置插件内嵌图标并记录来源、界面各处显示图标 | `cargo test -p plugin`、`cargo test -p app`；截图 | 进行中 |
-| U25 | 刷新频率设置 | [ui.md](ui.md) §4.6 刷新分段、[data-model.md](data-model.md) §3 | `cargo test -p app`；截图 | 进行中 |
-| U26 | 全部与自定义时间范围 | [ui.md](ui.md) §4.1 时间范围与自定义浮层、§4.2 柱状图按月；所选范围写入设置（[data-model.md](data-model.md) §3） | `cargo test -p app`、`cargo test -p store`；截图 | 进行中 |
+| U21 | 托盘与电量面板改版 | [ui.md](ui.md) §2.3、§3：圆角矩形图标、悬停弹出与离开收起、渐显渐隐、左键切换主窗口、去掉说明行、底栏与悬停标签、窗口标签与回满时间样式；Linux 菜单项 | `cargo test -p app`；Windows 实机 | ✔ 完成 |
+| U22 | 主窗口外壳与概览改版 | [ui.md](ui.md) §2.1、§4 开头、§4.1、§4.2、§4.4：标题栏、客户端按钮、时间范围、读数行与柱状图、订阅额度块；移除侧边栏与额度视图；窗口尺寸；切换视图不改尺寸 | `cargo test -p app`；截图 | ✔ 完成 |
+| U23 | 汇总与明细表 | [ui.md](ui.md) §4.3：并入概览，三个维度的汇总、展开明细、未计价筛选、详情抽屉、日期格式；移除账本视图 | `cargo test -p app`、`cargo test -p store`；截图 | ✔ 完成 |
+| U24 | 插件图标 | [plugin-spec.md](plugin-spec.md) §3.1、[ui.md](ui.md) §2.4：清单 `icon` 校验与解码、全部内置插件内嵌图标并记录来源、界面各处显示图标 | `cargo test -p plugin`、`cargo test -p app`；截图 | ✔ 完成 |
+| U25 | 刷新频率设置 | [ui.md](ui.md) §4.6 刷新分段、[data-model.md](data-model.md) §3 | `cargo test -p app`；截图 | ✔ 完成 |
+| U26 | 全部与自定义时间范围 | [ui.md](ui.md) §4.1 时间范围与自定义浮层、§4.2 柱状图按月；所选范围写入设置（[data-model.md](data-model.md) §3） | `cargo test -p app`、`cargo test -p store`；截图 | ✔ 完成 |
+| U27 | 窗口尺寸与缩放适配 | [ui.md](ui.md) §4 开头：默认与最小 1085 × 678（逻辑像素），工作区更小时取工作区；记住的尺寸不小于最小尺寸 | `cargo test -p app`；Windows 100%、150% 缩放实机 | 未开始 |
+| U28 | 排版、颜色与间距 | [ui.md](ui.md) §2.1、§2.2：字号与字重变量、`text-mid`、深色中性冷灰、`tier-mid`、`heat-*`、`badge-new`、行高与间距变量；全部按钮文字 `lg`；逐屏检查间距协调；全局应用，不改组件逻辑 | `cargo test -p app`；截图（浅色、深色） | 未开始 |
+| U29 | 标题栏与更新标签 | [ui.md](ui.md) §4.1 标题栏：概览、定价、设置三个按钮与客户端按钮同样式；版本号、New 标签、悬停更新浮窗与渐变；设置选中态 | `cargo test -p app`；截图 | 未开始 |
+| U30 | 客户端按钮与读数行 | [ui.md](ui.md) §4.1 客户端按钮（固定尺寸、金额规则、拖动交换顺序）、§4.2 读数行（固定位置、去增减）；使用共用的软件顺序 | `cargo test -p app`；截图 | 未开始 |
+| U31 | 柱状图与热力图 | [ui.md](ui.md) §4.2：时间轴由远到近、坐标亮度、悬停标签（0.1 s、渐变、横向滑动、纵向跟随指针）、“全部”范围的热力图 | `cargo test -p app`；截图 | 未开始 |
+| U31b | 热力图接线 | U31 的热力图组件与数据（`heatmap.slint`、`build_heatmap`）已写好，接通到界面：把热力图数据全局对象导出到 `main.slint` 与 `bridge/main_window/ui.rs`，`RangeRulerState` 提供热力图所需数据，范围为“全部”时 `HeatmapData.active` 为真 | `cargo test -p app`；截图 | 未开始 |
+| U32 | 订阅额度块 | [ui.md](ui.md) §4.4：同行并排的 5 小时与每周、四分块额度条与四档颜色、去百分比、图标居中、标题与滚动条位置 | `cargo test -p app`；截图 | 未开始 |
+| U32b | 额度块档位与标题 | U32 遗留：块标题上移 4（在 `overview.slint`）；四档颜色档位由 `overview_quota.rs` 提供给界面，界面不再解析百分比字符串；倒计时文案“后刷新”由 Rust 侧经 i18n 提供，界面不拼文案 | `cargo test -p app`；截图 | 未开始 |
+| U33 | 汇总与明细表调整 | [ui.md](ui.md) §4.3：去客户端维度与“查看”链接、去请求数列、“输入”列改名“新增输入”（含抽屉算式）、缓存输入与写入缓存数据样式与新增输入一致、工具行两组按钮融合为整体（分隔线）、列改名、`K`/`M`/`B`、字段与日期亮度、滚动条、详情抽屉改名 | `cargo test -p app`；截图 | 未开始 |
+| U34 | 设置页：侧栏、插件页与关闭询问 | [ui.md](ui.md) §4.6：目录选中态；插件分组“已安装/未安装”、关闭不移组；拖动排序（共用顺序）；特别提示标签与悬停提示；关闭声明了环境变量的插件时询问是否清除 | `cargo test -p app`；截图；手动：qoder-cn 关闭询问两个选项 | 未开始 |
+| U35 | 币种与更新设置 | [ui.md](ui.md) §4.6 币种（九种、汇率行、全体金额折算）与关于（自动检查、通道、检查按钮与结果） | `cargo test -p app`；截图 | 未开始 |
+| U36 | 更新卡片 | [ui.md](ui.md) §4.9：窗口收缩为更新卡片、进度、标题切换、失败展开；与 C09 对接 | `cargo test -p app`；手动 | 未开始 |
+| U37 | 托盘右键菜单 | [ui.md](ui.md) §3.1：Windows 自绘两项菜单（字号、行高、悬停、关闭规则）；Linux 系统菜单两项加“电量面板”；删除原有菜单项 | `cargo test -p app`；Windows 实机 | 未开始 |
+| U38 | 请求维度与新增行动画 | [ui.md](ui.md) §4.3「请求」维度与新增数据的显示、§2.1 `row-new`、§2.3：维度按钮加“请求”（每次请求一行、按时间从新到旧、分页加载、点行开抽屉）；扫描新增行时已有行下移、新行渐显并带 `row-new` 底色，0.5 秒后渐隐；已有行数值原地更新；超过 30 条、首次载入、切换维度与滚动不在顶部时不播放。与 U33 改同一批文件，排在 U33 之后 | `cargo test -p app`、`cargo test -p store`（若新增查询）；截图与连续扫描的行为验证 | 未开始 |
+| U39 | 托盘与更新收尾 | 在 `main.rs` 接上设置页的更新句柄（`attach_update_settings`）；删除托盘已无菜单入口的旧动作（`RefreshNow`、`TogglePauseIngest`、`SwitchProfile`、`TrayProfile`、`set_profiles`、`set_ingest_paused`）及其引用与测试 | `cargo test -p app` | 未开始 |

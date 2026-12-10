@@ -15,15 +15,19 @@ use std::{
 };
 
 use app::{
-    bridge::main_window::{
-        plugins::{PluginSettings, PluginsChanged, PluginsConfig},
-        ui::{
-            MainWindow, PluginAccess, PluginGroup, PluginOrigin, PluginRow, PluginsData, Theme,
-            ThemeMode,
+    bridge::{
+        Bridge,
+        main_window::{
+            plugins::{PluginSettings, PluginsChanged, PluginsConfig},
+            ui::{
+                MainWindow, PluginAccess, PluginGroup, PluginOrigin, PluginRow, PluginsData, Theme,
+                ThemeMode,
+            },
+            views::{SharedSettings, ViewModule},
         },
-        views::ViewModule,
     },
     platform::user_env::{self, UserEnvStore},
+    settings::Settings,
     usage::read_plugin_rows,
 };
 use crossbeam_channel::{Receiver, Sender};
@@ -82,6 +86,7 @@ id = "absent-agent"
 name = "Absent Agent"
 version = "0.3.0"
 kind = "agent"
+notice = "示例插件的特别提示。"
 
 [[root]]
 path = "{home}/.absent-agent"
@@ -89,6 +94,7 @@ path = "{home}/.absent-agent"
 [[user_env]]
 name = "EXAMPLE_FLAG"
 value = "1"
+clear_prompt = "是否关闭示例能力？"
 
 [[stream]]
 id = "sessions"
@@ -387,6 +393,7 @@ fn module(
     db_path: &Path,
     writer: Sender<WriteRequest>,
     builtins: &'static [(&'static str, &'static str)],
+    settings: Rc<SharedSettings>,
 ) -> Rc<RefCell<PluginSettings>> {
     let home = harness.root.join("home");
     PluginSettings::new(
@@ -395,6 +402,7 @@ fn module(
             data_dir: data_dir.to_owned(),
             db_path: db_path.to_owned(),
             writer,
+            settings,
             builtins,
             environment: Ok(Environment {
                 home,
@@ -468,6 +476,10 @@ fn plugin_section_and_consent_dialog() {
     let harness = Harness::new();
     let root = harness.root.clone();
     fs::create_dir_all(root.join("home/.example-agent")).unwrap();
+    // 发送端留到用例结束，桥的信号线程才一直等待
+    let (_signals_tx, signals) = crossbeam_channel::unbounded();
+    let bridge = Bridge::new((), root.join("settings.toml"), None, signals).unwrap();
+    let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
 
     // 读取失败与空列表
     let empty_dir = root.join("empty");
@@ -481,6 +493,7 @@ fn plugin_section_and_consent_dialog() {
             &root.join("missing.db"),
             empty_writer.sender.clone(),
             &[],
+            Rc::clone(&settings),
         );
         harness.shot("loading");
         broken.borrow_mut().activate();
@@ -497,6 +510,7 @@ fn plugin_section_and_consent_dialog() {
             &empty_dir.join("data.db"),
             empty_writer.sender.clone(),
             &[],
+            Rc::clone(&settings),
         );
         empty.borrow_mut().activate();
         harness.pump_until(|| !harness.data().get_loading());
@@ -526,6 +540,7 @@ fn plugin_section_and_consent_dialog() {
         &db_path,
         writer.sender.clone(),
         BUILTINS,
+        Rc::clone(&settings),
     );
     let recorded = Rc::clone(&changes);
     plugins
@@ -584,7 +599,8 @@ fn plugin_section_and_consent_dialog() {
     let group = |id: &str| harness.row(id).unwrap().group;
     assert_eq!(group("example-agent"), PluginGroup::Found);
     assert_eq!(group("absent-agent"), PluginGroup::Missing);
-    assert_eq!(group("sample-user"), PluginGroup::Disabled);
+    // 待授权的插件不按声明访问文件系统，无从发现数据
+    assert_eq!(group("sample-user"), PluginGroup::Missing);
     assert_eq!(group("broken-syntax"), PluginGroup::Failed);
     assert_eq!(group("broken-rules"), PluginGroup::Failed);
     assert_eq!(harness.row("broken-rules").unwrap().name, "Broken Rules");
@@ -595,14 +611,74 @@ fn plugin_section_and_consent_dialog() {
     );
     harness.shot("list");
 
-    // 开关所在行换组后焦点跟随，随后全程用键盘操作
+    // 清单的 notice 带到行数据；没有 notice 的插件为空
+    assert_eq!(
+        harness.row("absent-agent").unwrap().notice,
+        "示例插件的特别提示。"
+    );
+    assert_eq!(harness.row("example-agent").unwrap().notice, "");
+
+    // 顺序：未列出的插件排在最后按标识排序；同组内两行交换位置并写入设置
+    let ids = || {
+        harness
+            .data()
+            .get_rows()
+            .iter()
+            .map(|row| row.id.to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(),
+        [
+            "example-agent",
+            "absent-agent",
+            "sample-user",
+            "broken-rules",
+            "broken-syntax"
+        ]
+    );
+    harness
+        .data()
+        .invoke_reorder_requested("sample-user".into(), "absent-agent".into());
+    assert_eq!(
+        ids(),
+        [
+            "example-agent",
+            "sample-user",
+            "absent-agent",
+            "broken-rules",
+            "broken-syntax"
+        ]
+    );
+    let order = settings.get().plugins.order;
+    assert!(
+        order.iter().position(|id| id == "sample-user")
+            < order.iter().position(|id| id == "absent-agent")
+    );
+    // 跨分组拖动不改变顺序
+    harness
+        .data()
+        .invoke_reorder_requested("example-agent".into(), "absent-agent".into());
+    assert_eq!(
+        ids(),
+        [
+            "example-agent",
+            "sample-user",
+            "absent-agent",
+            "broken-rules",
+            "broken-syntax"
+        ]
+    );
+
+    // 关闭开关不换组，条目留在原位；行就地更新，随后全程用键盘操作
     harness.click(1113.0, 178.0);
     committed(&harness, &writer, &plugins, "example-agent");
-    assert_eq!(group("example-agent"), PluginGroup::Disabled);
+    assert_eq!(group("example-agent"), PluginGroup::Found);
     harness.render();
     harness.key(" ");
     committed(&harness, &writer, &plugins, "example-agent");
     assert_eq!(group("example-agent"), PluginGroup::Found);
+    assert!(harness.row("example-agent").unwrap().enabled);
     harness.render();
     harness.key(Key::Backtab);
     harness.key(" ");
@@ -668,7 +744,7 @@ fn plugin_section_and_consent_dialog() {
         .invoke_enable_toggled("example-agent".into(), false);
     committed(&harness, &writer, &plugins, "example-agent");
     assert!(!stored().enabled);
-    assert_eq!(group("example-agent"), PluginGroup::Disabled);
+    assert_eq!(group("example-agent"), PluginGroup::Found);
     harness
         .data()
         .invoke_enable_toggled("example-agent".into(), true);
@@ -678,13 +754,25 @@ fn plugin_section_and_consent_dialog() {
     assert!(stored().approved_digest.is_none() && stored().approved_access.is_none());
     harness.data().invoke_expand_toggled("example-agent".into());
 
-    // 手动关闭时删除声明的用户级环境变量，根目录不存在也删除；启用时的设置不由界面完成。
-    // 此前对未声明变量的插件的启停与保持停用没有任何写入。
+    // 关闭声明了用户级环境变量的插件先询问；此前对未声明变量的插件的启停与保持停用没有任何写入。
     assert!(env_writes(&env_received).is_empty());
     harness
         .data()
         .invoke_enable_toggled("absent-agent".into(), false);
-    // 删除排在关闭状态的写入确认之后：发出写入与写线程提交之后、确认之前都不删除。
+    assert!(harness.data().get_clear_prompt_open());
+    assert_eq!(harness.data().get_clear_prompt_text(), "是否关闭示例能力？");
+    harness.render();
+    harness.shot("clear-prompt");
+    // 询问期间再点开关不改变询问，也不发出写入
+    harness
+        .data()
+        .invoke_enable_toggled("absent-agent".into(), true);
+    assert!(harness.data().get_clear_prompt_open());
+    assert!(env_writes(&env_received).is_empty());
+    // 选“同时关闭”才删除，根目录不存在也删除；删除排在关闭状态的写入确认之后：
+    // 发出写入与写线程提交之后、确认之前都不删除。
+    harness.data().invoke_clear_prompt_accepted();
+    assert!(!harness.data().get_clear_prompt_open());
     assert!(env_writes(&env_received).is_empty());
     signalled(&harness, &writer, &plugins, "absent-agent");
     let absent = read_plugin_rows(&db_path)
@@ -702,6 +790,45 @@ fn plugin_section_and_consent_dialog() {
         .data()
         .invoke_enable_toggled("absent-agent".into(), true);
     assert!(env_writes(&env_received).is_empty());
+    committed(&harness, &writer, &plugins, "absent-agent");
+    harness.pump_until(|| harness.row("absent-agent").unwrap().enabled);
+
+    let absent_enabled = || {
+        read_plugin_rows(&db_path)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == "absent-agent")
+            .unwrap()
+            .enabled
+    };
+    // “保持开启”：插件停用，变量保留
+    harness
+        .data()
+        .invoke_enable_toggled("absent-agent".into(), false);
+    harness.data().invoke_clear_prompt_kept();
+    assert!(!harness.data().get_clear_prompt_open());
+    committed(&harness, &writer, &plugins, "absent-agent");
+    assert!(!absent_enabled());
+    assert!(env_writes(&env_received).is_empty());
+    harness
+        .data()
+        .invoke_enable_toggled("absent-agent".into(), true);
+    committed(&harness, &writer, &plugins, "absent-agent");
+    harness.pump_until(|| harness.row("absent-agent").unwrap().enabled);
+
+    // Esc 等同“保持开启”
+    harness
+        .data()
+        .invoke_enable_toggled("absent-agent".into(), false);
+    harness.render();
+    harness.key(Key::Escape);
+    assert!(!harness.data().get_clear_prompt_open());
+    committed(&harness, &writer, &plugins, "absent-agent");
+    assert!(!absent_enabled());
+    assert!(env_writes(&env_received).is_empty());
+    harness
+        .data()
+        .invoke_enable_toggled("absent-agent".into(), true);
     committed(&harness, &writer, &plugins, "absent-agent");
     harness.pump_until(|| harness.row("absent-agent").unwrap().enabled);
 
@@ -837,7 +964,14 @@ fn plugin_section_and_consent_dialog() {
         &user_manifest("third.example.com"),
     );
     let (dead, _) = crossbeam_channel::unbounded();
-    let plugins = module(&harness, &data_dir, &db_path, dead, BUILTINS);
+    let plugins = module(
+        &harness,
+        &data_dir,
+        &db_path,
+        dead,
+        BUILTINS,
+        Rc::clone(&settings),
+    );
     harness.resize(1160.0, 640.0);
     plugins.borrow_mut().activate();
     harness.pump_until(|| harness.row("example-agent").is_some());
@@ -851,6 +985,9 @@ fn plugin_section_and_consent_dialog() {
     harness
         .data()
         .invoke_enable_toggled("absent-agent".into(), false);
+    assert!(harness.data().get_clear_prompt_open());
+    harness.data().invoke_clear_prompt_accepted();
+    assert!(harness.data().get_save_failed());
     assert!(harness.row("absent-agent").unwrap().enabled);
     assert!(env_writes(&env_received).is_empty());
     harness

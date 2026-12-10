@@ -13,7 +13,7 @@ use std::{
 
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
 use jiff::{Timestamp, Zoned};
-use model::{Currency, TokenCounts};
+use model::TokenCounts;
 use plugin::RegistryError;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use store::{
@@ -23,16 +23,20 @@ use thiserror::Error;
 
 use super::{
     accounts::AccountsTarget,
-    converted_nano, format_currency_totals_plain, format_tokens_short, money_conversion,
-    overview_quota::{QuotaBlockRow, QuotaWindow, quota_block},
+    format_currency_totals_plain, format_tokens_short, money_conversion,
+    overview_quota::{QuotaBlockRow, QuotaTier, QuotaWindow, quota_block},
     plugin_meta::read_plugin_metas,
     range_model::RangeSelection,
-    ui::{MainWindow, OverviewData, QuotaBlockTone, QuotaRowView, QuotaWindowView},
+    ui::{MainWindow, OverviewData, QuotaBlockTier, QuotaBlockTone, QuotaRowView, QuotaWindowView},
     views::{Navigation, ViewContext, ViewModule},
 };
-use crate::bridge::{
-    panel::{PANEL_EMPTY_VALUE, format_count},
-    panel_quota::{AccountData, Tone, load_accounts},
+use crate::{
+    bridge::{
+        panel::{PANEL_EMPTY_VALUE, format_count},
+        panel_quota::{AccountData, Tone, load_accounts},
+    },
+    rates::ExchangeRates,
+    settings::Currency as SettingsCurrency,
 };
 
 #[derive(Debug, Error)]
@@ -50,10 +54,11 @@ fn load(
 ) -> Result<OverviewReport, LoadError> {
     let connection = store::open_read_only(db_path)?;
     let resolved = selection.resolve_now(|| store::query_first_usage_day(&connection))?;
+    // 读数行不再显示与上一个范围的增减（ui.md §4.2），不需要比较范围。
     Ok(query_overview_range_report(
         &connection,
         resolved.range,
-        resolved.previous,
+        None,
         plugin_id,
     )?)
 }
@@ -64,20 +69,33 @@ fn load_quota(db_path: &Path, data_dir: &Path) -> Result<Vec<AccountData>, LoadE
 }
 
 fn quota_window_view(window: Option<QuotaWindow>) -> QuotaWindowView {
-    window.map_or_else(QuotaWindowView::default, |window| QuotaWindowView {
-        present: true,
-        label: window.label.into(),
-        percent: window.percent.into(),
-        countdown: window.countdown.unwrap_or_default().into(),
-        fills: ModelRc::new(VecModel::from(window.fills)),
-        tone: match window.tone {
-            Tone::Charge => QuotaBlockTone::Charge,
-            Tone::Ahead => QuotaBlockTone::Ahead,
-            Tone::Low => QuotaBlockTone::Low,
-            Tone::Stale => QuotaBlockTone::Dim,
-        },
-        // 小于 0 表示不画节奏刻度。
-        tick: window.tick.unwrap_or(-1.0),
+    window.map_or_else(QuotaWindowView::default, |window| {
+        let (countdown, countdown_short) = match &window.countdown {
+            Some(countdown) => (countdown.full.clone(), countdown.short.clone()),
+            None => (String::new(), String::new()),
+        };
+        QuotaWindowView {
+            present: true,
+            label: window.label.into(),
+            percent: window.percent.into(),
+            countdown: countdown.into(),
+            countdown_short: countdown_short.into(),
+            fills: ModelRc::new(VecModel::from(window.fills)),
+            tier: match window.tier {
+                QuotaTier::Ok => QuotaBlockTier::Ok,
+                QuotaTier::Mid => QuotaBlockTier::Mid,
+                QuotaTier::Ahead => QuotaBlockTier::Ahead,
+                QuotaTier::Low => QuotaBlockTier::Low,
+            },
+            tone: match window.tone {
+                Tone::Charge => QuotaBlockTone::Charge,
+                Tone::Ahead => QuotaBlockTone::Ahead,
+                Tone::Low => QuotaBlockTone::Low,
+                Tone::Stale => QuotaBlockTone::Dim,
+            },
+            // 小于 0 表示不画节奏刻度。
+            tick: window.tick.unwrap_or(-1.0),
+        }
     })
 }
 
@@ -112,20 +130,15 @@ fn affects(signal: &ChangeSignal, selection: RangeSelection) -> bool {
     }
 }
 
-/// 展示币种与固定汇率。
+/// 展示币种与实时汇率快照。
 #[derive(Clone, Copy)]
 struct Exchange {
-    display: Currency,
-    usd_cny_nano: i128,
+    display: SettingsCurrency,
+    rates: Option<ExchangeRates>,
 }
 
 impl Exchange {
-    fn nano(self, cost: CurrencyTotals) -> i128 {
-        converted_nano(cost, self.display, self.usd_cny_nano)
-    }
-
-    /// 读数行的折算金额：没有一条已计价请求时金额未知，不显示为 0（pricing.md §1、§6）；
-    /// 多币种换算后不标 `≈`（ui.md §4.2）。
+    /// 读数行的折算金额：没有一条已计价请求时金额未知，不显示为 0（pricing.md §1、§6）。
     fn readout_cost(self, cost: CurrencyTotals, requests: u64, unpriced: u64) -> String {
         if unpriced >= requests {
             return PANEL_EMPTY_VALUE.to_string();
@@ -134,7 +147,7 @@ impl Exchange {
             i128::from(cost.usd_nano),
             i128::from(cost.cny_nano),
             self.display,
-            self.usd_cny_nano,
+            self.rates,
         )
     }
 }
@@ -147,11 +160,6 @@ struct Frame {
     requests: String,
     hit_rate: String,
     output_share: String,
-    cost_delta: String,
-    tokens_delta: String,
-    requests_delta: String,
-    hit_rate_delta: String,
-    output_share_delta: String,
 }
 
 fn prompt_tokens(tokens: &TokenCounts) -> u64 {
@@ -168,39 +176,12 @@ fn rounded(dividend: i128, divisor: i128) -> i128 {
     (dividend + dividend.signum() * (divisor / 2)) / divisor
 }
 
-fn signed(value: i128) -> String {
-    if value > 0 {
-        format!("+{value}")
-    } else {
-        value.to_string()
-    }
-}
-
 /// 占比；分母为零时为 `—`。
 fn share_text(part: i128, whole: i128) -> String {
     if whole <= 0 {
         return PANEL_EMPTY_VALUE.to_string();
     }
     format!("{}%", rounded(part * 100, whole))
-}
-
-/// 两个占比的百分点差；任一范围分母为零时没有可比值。
-fn point_change(part: i128, whole: i128, previous_part: i128, previous_whole: i128) -> String {
-    if whole <= 0 || previous_whole <= 0 {
-        return String::new();
-    }
-    signed(rounded(
-        (part * previous_whole - previous_part * whole) * 100,
-        whole * previous_whole,
-    ))
-}
-
-/// 相对上一范围的增减；上一范围为零时没有可比值。
-fn change_text(current: i128, previous: i128) -> String {
-    if previous <= 0 {
-        return String::new();
-    }
-    format!("{}%", signed(rounded((current - previous) * 100, previous)))
 }
 
 fn build_frame(report: &OverviewReport, exchange: Exchange) -> Frame {
@@ -215,46 +196,21 @@ fn build_frame(report: &OverviewReport, exchange: Exchange) -> Frame {
             requests: empty(),
             hit_rate: empty(),
             output_share: empty(),
-            ..Frame::default()
         };
     }
 
     let tokens = total_tokens(&totals.tokens);
     let prompt = i128::from(prompt_tokens(&totals.tokens));
     let cache_read = i128::from(totals.tokens.cache_read);
-    let previous = &report.previous;
-    let previous_prompt = i128::from(prompt_tokens(&previous.tokens));
-    let previous_tokens = total_tokens(&previous.tokens);
     let output = i128::from(totals.tokens.output);
-    let priced = totals.requests > unpriced.total;
-    let previous_priced = previous.requests > report.previous_unpriced;
 
-    let mut frame = Frame {
+    Frame {
         cost: exchange.readout_cost(totals.cost, totals.requests, unpriced.total),
         tokens: format_tokens_short(tokens),
         requests: format_count(totals.requests),
         hit_rate: share_text(cache_read, prompt),
         output_share: share_text(output, i128::from(tokens)),
-        tokens_delta: change_text(i128::from(tokens), i128::from(previous_tokens)),
-        requests_delta: change_text(i128::from(totals.requests), i128::from(previous.requests)),
-        hit_rate_delta: point_change(
-            cache_read,
-            prompt,
-            i128::from(previous.tokens.cache_read),
-            previous_prompt,
-        ),
-        output_share_delta: point_change(
-            output,
-            i128::from(tokens),
-            i128::from(previous.tokens.output),
-            i128::from(previous_tokens),
-        ),
-        ..Frame::default()
-    };
-    if priced && previous_priced {
-        frame.cost_delta = change_text(exchange.nano(totals.cost), exchange.nano(previous.cost));
     }
-    frame
 }
 
 /// 只改动变化的行，保留列表的滚动位置与键盘焦点。
@@ -597,14 +553,8 @@ impl Overview {
         let Some(window) = self.context.window.upgrade() else {
             return;
         };
-        let (display, usd_cny_nano) = money_conversion(&self.context.settings.get().money);
-        let frame = build_frame(
-            report,
-            Exchange {
-                display,
-                usd_cny_nano,
-            },
-        );
+        let (display, rates) = money_conversion(&self.context.settings.get().money);
+        let frame = build_frame(report, Exchange { display, rates });
         let data = window.global::<OverviewData>();
         data.set_failed(false);
         data.set_cost(frame.cost.into());
@@ -612,11 +562,6 @@ impl Overview {
         data.set_requests(frame.requests.into());
         data.set_hit_rate(frame.hit_rate.into());
         data.set_output_share(frame.output_share.into());
-        data.set_cost_delta(frame.cost_delta.into());
-        data.set_tokens_delta(frame.tokens_delta.into());
-        data.set_requests_delta(frame.requests_delta.into());
-        data.set_hit_rate_delta(frame.hit_rate_delta.into());
-        data.set_output_share_delta(frame.output_share_delta.into());
         data.set_loaded(true);
     }
 }
@@ -668,10 +613,27 @@ mod tests {
 
     use super::*;
 
-    const USD: Exchange = Exchange {
-        display: Currency::Usd,
-        usd_cny_nano: 7_200_000_000,
-    };
+    fn usd_exchange() -> Exchange {
+        Exchange {
+            display: SettingsCurrency::Usd,
+            rates: Some(
+                ExchangeRates::from_usd_rates(
+                    Timestamp::from_millisecond(1_765_326_600_000).unwrap(),
+                    &[
+                        (SettingsCurrency::Cny, 7_200_000_000),
+                        (SettingsCurrency::Eur, 950_000_000),
+                        (SettingsCurrency::Jpy, 150_000_000_000),
+                        (SettingsCurrency::Gbp, 780_000_000),
+                        (SettingsCurrency::Hkd, 7_800_000_000),
+                        (SettingsCurrency::Twd, 32_000_000_000),
+                        (SettingsCurrency::Krw, 1_400_000_000_000),
+                        (SettingsCurrency::Sgd, 1_340_000_000),
+                    ],
+                )
+                .unwrap(),
+            ),
+        }
+    }
 
     fn totals(requests: u64, usd_nano: i64, cny_nano: i64) -> UsageTotals {
         UsageTotals {
@@ -710,16 +672,12 @@ mod tests {
             previous: totals(2, 5_000_000_000, 0),
             previous_unpriced: 0,
         };
-        let frame = build_frame(&report, USD);
+        let frame = build_frame(&report, usd_exchange());
         assert_eq!(frame.cost, "—");
-        assert_eq!(frame.cost_delta, "");
         assert_eq!(frame.requests, "3");
-        assert_eq!(frame.requests_delta, "+50%");
         // 没有 token 时输出占比与命中率无分母。
         assert_eq!(frame.hit_rate, "—");
-        assert_eq!(frame.hit_rate_delta, "");
         assert_eq!(frame.output_share, "—");
-        assert_eq!(frame.output_share_delta, "");
     }
 
     #[test]
@@ -731,7 +689,7 @@ mod tests {
             },
             ..OverviewReport::default()
         };
-        let frame = build_frame(&report, USD);
+        let frame = build_frame(&report, usd_exchange());
         assert_eq!(frame.cost, "$11.00");
     }
 

@@ -183,8 +183,8 @@ usage_refresh_secs = 5      # 本机用量刷新间隔（秒）：2 | 5 | 10 | 3
 autostart = false
 
 [money]
-display = "USD"             # 展示币种：USD | CNY
-usd_cny = "7.20"            # 固定汇率，用户填写；不联网获取
+display = "USD"             # 展示币种（全体金额统一）：USD | CNY | EUR | JPY | GBP | HKD | TWD | KRW | SGD
+# 汇率不在设置文件中：由程序联网取得，缓存在数据目录的 `rates.json`（`fetched_at` 与以 USD 为基准的各币种汇率），无手填项。
 
 [overview]
 range = "7d"                # today | 7d | 30d | month | all | custom
@@ -196,6 +196,13 @@ range = "7d"                # today | 7d | 30d | month | all | custom
 default_refresh_secs = 300  # 插件、账户与下一项都未设置刷新间隔时使用，最小 60
 # quota_refresh_secs = 900  # 额度查询间隔；缺省按插件建议值；0 仅手动，其他值最小 60；账户自己的设置优先
 order = "remaining"         # 账户排序：remaining（剩余比例升序）| manual（按 quota_accounts.sort）
+
+[plugins]
+order = []                # 软件顺序（插件 id 数组），设置的插件列表与概览客户端按钮共用；未列出的插件排在最后，按 id 排序
+
+[update]
+automatic = false           # 启动时自动检查更新
+channel = "release"        # 更新通道：release（正式版）| nightly（每日构建）
 
 [alerts]
 thresholds = [80, 95]       # 窗口已用百分比

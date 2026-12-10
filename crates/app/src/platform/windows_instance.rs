@@ -8,6 +8,8 @@ use std::{
     },
     ptr::null_mut,
     sync::Arc,
+    thread,
+    time::{Duration, Instant},
 };
 
 use windows_sys::Win32::{
@@ -40,6 +42,7 @@ use windows_sys::Win32::{
 };
 
 const STARTUP_TIMEOUT_MS: u32 = 5_000;
+const RELEASE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 struct LocalAllocation(*mut c_void);
 
@@ -80,6 +83,44 @@ impl Stopper {
 
 pub(crate) fn start() -> io::Result<Option<Listener>> {
     start_named("pikatok")
+}
+
+/// 轮询等待旧实例释放单实例互斥量，不向已存在实例转发激活；超时返回 `TimedOut`。
+pub(crate) fn wait_for_release(timeout: Duration) -> io::Result<()> {
+    wait_for_release_named("pikatok", timeout)
+}
+
+fn wait_for_release_named(name: &str, timeout: Duration) -> io::Result<()> {
+    let sid = current_user_sid()?;
+    let security = security_descriptor(&sid)?;
+    let attributes = security.attributes();
+    let mutex_name = wide(&format!(r"Global\{name}-{sid}"));
+    let deadline = Instant::now() + timeout;
+    loop {
+        // SAFETY: 名称以 NUL 结尾，安全描述符在调用期间有效；不请求初始所有权。
+        let (mutex, status) = unsafe {
+            SetLastError(0);
+            let mutex = CreateMutexW(&attributes, 0, mutex_name.as_ptr());
+            (mutex, GetLastError())
+        };
+        if mutex.is_null() {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        // SAFETY: 成功返回的句柄交给 OwnedHandle 在本次探测结束时关闭。
+        let mutex = unsafe { OwnedHandle::from_raw_handle(mutex) };
+        drop(mutex);
+        if status != ERROR_ALREADY_EXISTS {
+            return Ok(());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "等待旧进程释放单实例互斥量超时",
+            ));
+        }
+        thread::sleep(RELEASE_POLL_INTERVAL.min(deadline - now));
+    }
 }
 
 fn start_named(name: &str) -> io::Result<Option<Listener>> {
@@ -348,5 +389,26 @@ mod tests {
             move || stopper.stop(),
             move || primary.wait_for_activation(),
         );
+    }
+
+    #[test]
+    fn single_instance_windows_wait_for_release_succeeds_after_primary_drops() {
+        let name = format!("pikatok-c09k-release-test-{}", std::process::id());
+        let primary = start_named(&name).unwrap().unwrap();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            drop(primary);
+        });
+        wait_for_release_named(&name, Duration::from_secs(2)).unwrap();
+        releaser.join().unwrap();
+        assert!(start_named(&name).unwrap().is_some());
+    }
+
+    #[test]
+    fn single_instance_windows_wait_for_release_times_out_while_primary_held() {
+        let name = format!("pikatok-c09k-timeout-test-{}", std::process::id());
+        let _primary = start_named(&name).unwrap().unwrap();
+        let error = wait_for_release_named(&name, Duration::from_millis(80)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 }

@@ -8,6 +8,7 @@
 mod common;
 
 use std::{
+    cell::RefCell,
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -16,13 +17,18 @@ use std::{
 };
 
 use app::bridge::Bridge;
+use app::bridge::main_window::general::{
+    UpdateCommands, attach_update_settings, refresh_rate_text,
+};
 use app::bridge::main_window::ui::{
-    AboutData, AboutUpdateFailure, AboutUpdateState, AppearanceData, CurrencyData, MainWindow,
-    RefreshData, StartupData, StorageData, StoragePurgeState, Theme, ThemeMode,
+    AboutData, AppearanceData, CurrencyData, MainWindow, RefreshData, StartupData, StorageData,
+    StoragePurgeState, Theme, ThemeMode,
 };
 use app::bridge::main_window::views::{MainViews, SharedSettings, ViewEnv};
 use app::bridge::main_window::{RangeRulerState, range_model::RangeSelection};
-use app::settings::{Currency, Settings, Theme as SettingsTheme};
+use app::rates::{ExchangeRates, RatesSnapshot, format_rate_status, set_current_snapshot};
+use app::settings::{Currency, Settings, Theme as SettingsTheme, UpdateChannel};
+use app::update_service::{UpdateServiceError, UpdateState};
 use app::usage::{UsageConfig, spawn_usage};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use jiff::{Timestamp, civil::date, tz::TimeZone};
@@ -337,7 +343,39 @@ fn general_settings_sections() {
         !storage.get_hosts_loading() && startup.get_ready()
     });
     assert_eq!(currency.get_display_index(), 0);
-    assert_eq!(currency.get_rate_text(), "7.20");
+    // 从未取得汇率时显示提示（ui.md §4.6）
+    assert_eq!(currency.get_rate_text(), "从未取得汇率");
+
+    // 汇率更新后设置页汇率行随之刷新
+    let fetched_at = Timestamp::from_millisecond(1_765_355_400_000).unwrap();
+    let sample_rates = ExchangeRates::from_usd_rates(
+        fetched_at,
+        &[
+            (Currency::Cny, 7_200_000_000),
+            (Currency::Eur, 950_000_000),
+            (Currency::Jpy, 150_000_000_000),
+            (Currency::Gbp, 780_000_000),
+            (Currency::Hkd, 7_800_000_000),
+            (Currency::Twd, 32_000_000_000),
+            (Currency::Krw, 1_400_000_000_000),
+            (Currency::Sgd, 1_340_000_000),
+        ],
+    )
+    .unwrap();
+    let snapshot = RatesSnapshot {
+        rates: Some(sample_rates),
+        last_failed: false,
+    };
+    set_current_snapshot(snapshot);
+    refresh_rate_text(&window, &settings);
+    let expected_rate = format_rate_status(Currency::Usd, &snapshot, &TimeZone::system());
+    assert_eq!(currency.get_rate_text(), expected_rate);
+    assert!(
+        currency
+            .get_rate_text()
+            .starts_with("1 USD = 1.00 USD · 更新于 ")
+    );
+    set_current_snapshot(RatesSnapshot::default());
     assert_eq!(currency.get_file_error_line(), 0);
     assert!(!currency.get_read_failed());
     assert_eq!(appearance.get_theme_index(), 0);
@@ -345,6 +383,7 @@ fn general_settings_sections() {
     assert_eq!(
         storage.get_hosts().iter().collect::<Vec<_>>(),
         [
+            "api.frankfurter.dev",
             "api.github.com",
             "github.com",
             "release-assets.githubusercontent.com"
@@ -353,7 +392,10 @@ fn general_settings_sections() {
     assert!(!storage.get_portable());
     let about = window.global::<AboutData>();
     assert_eq!(about.get_version(), "0.1.0");
-    assert_eq!(about.get_update_state(), AboutUpdateState::Idle);
+    assert_eq!(about.get_update_text(), "");
+    assert!(!about.get_update_busy());
+    assert!(!about.get_update_automatic());
+    assert_eq!(about.get_update_channel_index(), 0);
 
     // —— 账户变化后重读出站主机 ——
     let (plugin_id, mut expected) = app::resources::builtin_plugins()
@@ -366,6 +408,7 @@ fn general_settings_sections() {
         .unwrap();
     expected.extend(
         [
+            "api.frankfurter.dev",
             "api.github.com",
             "github.com",
             "release-assets.githubusercontent.com",
@@ -397,17 +440,12 @@ fn general_settings_sections() {
     );
 
     // —— 币种与主题 ——
+    currency.set_display_index(2);
+    currency.invoke_display_selected(2);
+    assert_eq!(settings.get().money.display, Currency::Eur);
     currency.set_display_index(1);
     currency.invoke_display_selected(1);
     assert_eq!(settings.get().money.display, Currency::Cny);
-    currency.set_rate_text("abc".into());
-    currency.invoke_rate_committed();
-    assert!(currency.get_rate_invalid());
-    assert_eq!(settings.get().money.usd_cny, "7.20");
-    currency.set_rate_text("7.05".into());
-    currency.invoke_rate_committed();
-    assert!(!currency.get_rate_invalid());
-    assert_eq!(settings.get().money.usd_cny, "7.05");
 
     appearance.set_theme_index(2);
     appearance.invoke_theme_selected(2);
@@ -445,13 +483,60 @@ fn general_settings_sections() {
         fs::read_to_string(&settings_path).is_ok_and(|text| !text.contains("quota_refresh_secs"))
     });
 
-    // 未回车直接离开设置时提交输入框内容
-    currency.set_rate_text("7.10".into());
+    // —— 更新设置：自动检查开关与更新通道 ——
+    about.set_update_automatic(true);
+    about.invoke_automatic_toggled(true);
+    assert!(settings.get().update.automatic);
+    about.set_update_channel_index(1);
+    about.invoke_channel_selected(1);
+    assert_eq!(settings.get().update.channel, UpdateChannel::Nightly);
+    pump_until(&tasks, "更新设置落盘", || {
+        fs::read_to_string(&settings_path).is_ok_and(|text| {
+            text.contains("automatic = true") && text.contains("channel = \"nightly\"")
+        })
+    });
+
+    // —— 关于分段：检查更新按钮与通道切换触发 check_now ——
+    struct FakeUpdateCommands {
+        checks: Rc<RefCell<Vec<UpdateChannel>>>,
+    }
+
+    impl UpdateCommands for FakeUpdateCommands {
+        fn state(&self) -> UpdateState {
+            UpdateState::Idle
+        }
+
+        fn check_now(&self, channel: UpdateChannel) -> Result<(), UpdateServiceError> {
+            self.checks.borrow_mut().push(channel);
+            Ok(())
+        }
+
+        fn on_change(&self, _listener: Box<dyn Fn(UpdateState) + Send>) {}
+    }
+
+    let checks = Rc::new(RefCell::new(Vec::new()));
+    attach_update_settings(
+        &window,
+        Rc::new(FakeUpdateCommands {
+            checks: Rc::clone(&checks),
+        }),
+        &settings,
+    );
+    about.invoke_check_requested();
+    assert_eq!(*checks.borrow(), vec![UpdateChannel::Nightly]);
+    about.set_update_channel_index(0);
+    about.invoke_channel_selected(0);
+    assert_eq!(settings.get().update.channel, UpdateChannel::Release);
+    assert_eq!(
+        *checks.borrow(),
+        vec![UpdateChannel::Nightly, UpdateChannel::Release]
+    );
+
+    // 离开设置并确认币种与主题落盘
     set_settings_open(&window, false);
-    assert_eq!(settings.get().money.usd_cny, "7.10");
     pump_until(&tasks, "设置落盘", || {
         fs::read_to_string(&settings_path)
-            .is_ok_and(|text| text.contains("7.10") && text.contains("dark"))
+            .is_ok_and(|text| text.contains("CNY") && text.contains("dark"))
     });
     set_settings_open(&window, true);
     pump_until(&tasks, "再次读取", || startup.get_ready());
@@ -600,19 +685,26 @@ fn screenshots(
 
         let about = window.global::<AboutData>();
         about.set_open_failed(false);
-        about.set_update_failure(AboutUpdateFailure::Status);
-        about.set_update_status(403);
-        for (file, state) in [
-            ("about-checking", AboutUpdateState::Checking),
-            ("about-latest", AboutUpdateState::Latest),
-            ("about-available", AboutUpdateState::Available),
-            ("about-no-release", AboutUpdateState::NoRelease),
-            ("about-failed", AboutUpdateState::Failed),
+        for (file, text) in [
+            ("about-checking", "正在检查更新…"),
+            ("about-latest", "已是最新版本"),
+            ("about-available", "发现新版本 0.2.0"),
+            ("about-no-release", "暂无可用版本"),
+            ("about-failed", "检查更新失败"),
         ] {
-            about.set_update_state(state);
+            about.set_update_text(text.into());
             shot(file, 5);
         }
-        about.set_update_state(AboutUpdateState::Available);
+        // 更新进行中：检查按钮禁用
+        about.set_update_busy(true);
+        shot("about-busy", 5);
+        about.set_update_busy(false);
+        // 没有可安装的更新包时另给“打开发行页”按钮
+        about.set_update_release_url(
+            "https://github.com/CareyChi/pikatok/releases/tag/v0.2.0".into(),
+        );
+        shot("about-release-page", 5);
+        about.set_update_release_url("".into());
         about.set_open_failed(true);
         adapter.set_size(LogicalSize::new(960.0, 520.0));
         shot("about-open-failed-min", 5);
@@ -629,8 +721,7 @@ fn screenshots(
         currency.set_read_failed(true);
         currency.set_file_error_line(2);
         currency.set_file_error_column(9);
-        currency.set_rate_text("7.2.0".into());
-        currency.set_rate_invalid(true);
+        currency.set_rate_text("1 USD = 7.20 CNY · 更新于 12-10 08:30".into());
         currency.set_save_failed(true);
         appearance.set_save_failed(true);
         startup.set_ready(false);
@@ -667,7 +758,6 @@ fn screenshots(
         adapter.set_size(LogicalSize::new(1160.0, 640.0));
         storage.set_portable(false);
         currency.set_read_failed(false);
-        currency.set_rate_invalid(false);
         startup.set_read_failed(false);
     }
 }

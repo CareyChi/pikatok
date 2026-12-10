@@ -1,4 +1,4 @@
-//! 设置的配置分段、切换对话框与托盘子菜单数据（dev-ui.md U13、dev-core.md §8.1）。
+//! 设置的配置分段与切换对话框（dev-ui.md U13、dev-core.md §8.1）。
 //!
 //! 配置的读写、凭据访问与配置文件改写在后台线程完成（[`Profiles`]），结果经通道送回
 //! 界面线程。密钥只随提交内容传递，不读回界面。
@@ -32,13 +32,7 @@ use super::{
 use crate::{
     profiles::{ProfileError, ProfileForm, ProfileList, Profiles, SwitchStep},
     secrets::{SecretError, SecretStore},
-    tray::TrayProfile,
 };
-
-/// 托盘菜单项文字的最大字符数。
-const MENU_LABEL_CHARS: usize = 48;
-
-type MenuListener = Box<dyn Fn(Vec<Vec<TrayProfile>>)>;
 
 enum Command {
     Load,
@@ -191,7 +185,6 @@ pub struct ProfileSettings {
     models: Rc<VecModel<ProfileModelField>>,
     extras: Rc<VecModel<ProfileExtraField>>,
     switching: Option<Switching>,
-    on_menu: Option<MenuListener>,
     on_attention: Option<Box<dyn Fn()>>,
 }
 
@@ -227,7 +220,6 @@ impl ProfileSettings {
             models,
             extras,
             switching: None,
-            on_menu: None,
             on_attention: None,
         }));
 
@@ -382,21 +374,14 @@ impl ProfileSettings {
         self.send(Command::Load);
     }
 
-    /// 订阅托盘子菜单内容：按目标分组，组内按配置顺序。回调中不得再访问本模块。
-    pub fn on_menu(&mut self, listener: impl Fn(Vec<Vec<TrayProfile>>) + 'static) {
-        self.on_menu = Some(Box::new(listener));
-    }
-
     /// 从托盘发起的切换需要用户决定或失败时调用，装配层据此打开主窗口。
     /// 回调中不得再访问本模块。
     pub fn on_attention(&mut self, listener: impl Fn() + 'static) {
         self.on_attention = Some(Box::new(listener));
     }
 
-    /// 托盘子菜单选中配置：直接切换，不再确认。
-    pub fn switch_from_tray(&mut self, id: i64) {
-        // 系统菜单点击时已自行改动勾选，按当前状态还原。
-        self.publish_menu();
+    /// 直接切换配置，不再确认；需用户决定或失败时引起注意。
+    pub fn switch_profile(&mut self, id: i64) {
         match self.switching.as_ref().map(|switching| &switching.phase) {
             // 先让用户处理完正在进行的切换。
             Some(Phase::Running) => {}
@@ -525,7 +510,6 @@ impl ProfileSettings {
                     self.loaded = *loaded;
                     data.set_load_state(ProfilesLoadState::Ready);
                     self.publish_list(window);
-                    self.publish_menu();
                 }
                 Reply::Loaded(Err(error)) => {
                     eprintln!("读取配置失败：{error}");
@@ -601,27 +585,6 @@ impl ProfileSettings {
                     .collect();
                 (!profiles.is_empty()).then_some((target, current, profiles))
             })
-    }
-
-    fn publish_menu(&self) {
-        let Some(listener) = &self.on_menu else {
-            return;
-        };
-        let menu = self
-            .groups()
-            .map(|(target, current, profiles)| {
-                let client = self.client_name(target);
-                profiles
-                    .into_iter()
-                    .map(|profile| TrayProfile {
-                        id: profile.id,
-                        label: menu_label(&client, &profile.name),
-                        current: current == Some(profile.id),
-                    })
-                    .collect()
-            })
-            .collect();
-        listener(menu);
     }
 
     fn add(&mut self, window: &MainWindow) {
@@ -894,13 +857,4 @@ fn failure(error: &ProfileError) -> (ProfileFailure, String) {
             (ProfileFailure::Other, error.to_string())
         }
     }
-}
-
-fn menu_label(client: &str, name: &str) -> String {
-    let label = format!("{client} · {name}");
-    if label.chars().count() <= MENU_LABEL_CHARS {
-        return label;
-    }
-    let kept: String = label.chars().take(MENU_LABEL_CHARS - 1).collect();
-    format!("{kept}…")
 }

@@ -24,27 +24,61 @@ fn check(text: &str, rule: R, location: &str) {
 
 #[test]
 fn user_env_rules() {
-    let var = |name: &str, value: &str| format!("[[user_env]]\nname='{name}'\nvalue='{value}'\n");
-    let valid = format!("{BASE}{}{}", var("EXAMPLE_FLAG", "1"), var("A2_B", "x y"));
+    let var = |name: &str, value: &str, prompt: &str| {
+        format!("[[user_env]]\nname='{name}'\nvalue='{value}'\nclear_prompt='{prompt}'\n")
+    };
+    let valid = format!(
+        "{BASE}{}{}",
+        var("EXAMPLE_FLAG", "1", "是否关闭示例能力？"),
+        var("A2_B", "x y", "关闭？")
+    );
     assert_eq!(validate(&parse_manifest(&valid).unwrap(), &host()), vec![]);
     for name in ["", "example", "1FLAG", "_FLAG", "EXAMPLE-FLAG", "EXAMPLE=1"] {
         check(
-            &format!("{BASE}{}", var(name, "1")),
+            &format!("{BASE}{}", var(name, "1", "关闭？")),
             R::UserEnv,
             "user_env[0].name",
         );
     }
     check(
-        &format!("{BASE}{}", var("EXAMPLE_FLAG", "")),
+        &format!("{BASE}{}", var("EXAMPLE_FLAG", "", "关闭？")),
         R::UserEnv,
         "user_env[0].value",
     );
-    let twice = var("EXAMPLE_FLAG", "1").repeat(2);
+    for prompt in ["", "   ", r"\t\n"] {
+        check(
+            &format!(
+                "{BASE}[[user_env]]\nname='EXAMPLE_FLAG'\nvalue='1'\nclear_prompt=\"{prompt}\"\n"
+            ),
+            R::UserEnv,
+            "user_env[0].clear_prompt",
+        );
+    }
+    assert!(
+        parse_manifest(&format!(
+            "{BASE}[[user_env]]\nname='EXAMPLE_FLAG'\nvalue='1'\n"
+        ))
+        .is_err()
+    );
+    let twice = var("EXAMPLE_FLAG", "1", "关闭？").repeat(2);
     check(
         &format!("{BASE}{twice}"),
         R::DuplicateId,
         "user_env[1].name",
     );
+}
+
+#[test]
+fn notice_rules() {
+    let valid = format!("{BASE}notice='仅记录开启后的用量'\n");
+    assert_eq!(validate(&parse_manifest(&valid).unwrap(), &host()), vec![]);
+    for notice in ["", "   ", r"\t\n"] {
+        check(
+            &format!("{BASE}notice=\"{notice}\"\n"),
+            R::Notice,
+            "plugin.notice",
+        );
+    }
 }
 
 #[test]

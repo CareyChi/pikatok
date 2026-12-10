@@ -12,7 +12,6 @@ import { SectionHeading, FieldText, ErrorText } from "currency.slint";
 export enum PluginGroup {
     found,
     missing,
-    disabled,
     failed,
 }
 
@@ -46,6 +45,8 @@ export struct PluginRow {
     group: PluginGroup,
     // 是否为所在分组的首行
     group_head: bool,
+    // 清单中的 notice；没有时为空串
+    notice: string,
 }
 
 export struct PluginRootRow {
@@ -138,8 +139,22 @@ export global PluginsData {
     in property <bool> consent_open;
     in property <PluginConsent> consent;
 
-    // 开关所在行换组后需要取回焦点的插件
-    in-out property <string> focus_id;
+    // 关闭询问对话框（plugin-spec.md §3.5）
+    in property <bool> clear_prompt_open;
+    in property <string> clear_prompt_text;
+
+    // 拖动排序：按下某一行期间，页面不随鼠标拖动滚动
+    in-out property <bool> row_pressed;
+    in-out property <string> dragging_id;
+    in-out property <PluginGroup> dragging_group: PluginGroup.found;
+    // 指针在窗口中的纵坐标
+    in-out property <length> drag_y;
+    in-out property <string> drop_target_id;
+
+    // 特别提示的悬停提示框，由设置视图画在滚动区之上
+    in-out property <string> notice_tip;
+    in-out property <length> notice_tip_x;
+    in-out property <length> notice_tip_y;
 
     callback reload_requested();
     callback open_folder_requested();
@@ -152,11 +167,30 @@ export global PluginsData {
     callback consent_accepted();
     callback consent_declined();
     callback consent_dismissed();
+    // 拖动的一行与它落在的那一行交换位置
+    callback reorder_requested(string, string);
+    // 关闭询问的回答：同时关闭（清除用户级环境变量）、保持开启（保留）
+    callback clear_prompt_accepted();
+    callback clear_prompt_kept();
     // 后台读取结果到达
     callback deliver();
 
-    // Esc：关闭授权对话框或根目录 id 选择；已处理时返回 true（ui.md §4.8）
+    public function end_drag() {
+        self.row_pressed = false;
+        self.dragging_id = "";
+        self.drop_target_id = "";
+    }
+
+    // Esc：取消拖动、关闭询问、关闭授权对话框或根目录 id 选择；已处理时返回 true（ui.md §4.8）
     public function handle_escape() -> bool {
+        if self.dragging_id != "" {
+            self.end_drag();
+            return true;
+        }
+        if self.clear_prompt_open {
+            self.clear_prompt_kept();
+            return true;
+        }
         if self.consent_open {
             self.consent_dismissed();
             return true;
@@ -185,7 +219,7 @@ component SubHeading inherits Text {
     color: Theme.text_dim;
     font-size: Theme.font_size_sm;
     font-family: Theme.font_ui;
-    font-weight: 600;
+    font-weight: Theme.font_weight_strong;
     wrap: no-wrap;
     overflow: elide;
 }
@@ -277,6 +311,57 @@ export component PluginAccessList inherits VerticalLayout {
     }
 }
 
+// 清单写了 notice 的插件在名称右侧的标签；悬停时由设置视图弹出全文（ui.md §4.6）
+component NoticeTag inherits Rectangle {
+    in property <string> notice;
+
+    height: 20px;
+    horizontal-stretch: 0;
+
+    Rectangle {
+        border-radius: Theme.radius_control;
+        border-width: Theme.border_width;
+        border-color: Theme.low;
+        background: Theme.surface;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space_8;
+        padding-right: Theme.space_8;
+        spacing: Theme.space_4;
+        alignment: center;
+
+        // 三角感叹号：16 px 网格、1.5 px 描边
+        Path {
+            width: Theme.icon_size;
+            height: Theme.icon_size;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            stroke: Theme.low_text;
+            stroke-width: Theme.icon_stroke;
+            fill: Theme.transparent_color;
+            commands: "M 8 2.5 L 14 13.5 L 2 13.5 Z M 8 6.5 L 8 9.5 M 8 11.4 L 8 11.9";
+        }
+
+        Text {
+            text: @tr("特别提示");
+            color: Theme.low_text;
+            font-size: Theme.font_size_xs;
+            font-family: Theme.font_ui;
+            wrap: no-wrap;
+            vertical-alignment: center;
+        }
+    }
+
+    i-tip := TouchArea {
+        changed has-hover => {
+            PluginsData.notice_tip = self.has-hover ? root.notice : "";
+            PluginsData.notice_tip_x = self.absolute-position.x;
+            PluginsData.notice_tip_y = self.absolute-position.y + self.height;
+        }
+    }
+}
+
 // 键盘可操作的行首：展开或收起该插件
 component PluginSummary inherits Rectangle {
     in property <PluginRow> info;
@@ -288,6 +373,8 @@ component PluginSummary inherits Rectangle {
     forward-focus: i-focus;
     accessible-role: button;
     accessible-label: root.info.name;
+    // 特别提示只以悬停提示框呈现，辅助技术从行的描述读取
+    accessible-description: root.info.notice;
     accessible-expandable: true;
     accessible-expanded: root.expanded;
     accessible-action-default => {
@@ -345,6 +432,13 @@ component PluginSummary inherits Rectangle {
             vertical-alignment: center;
         }
 
+        if root.info.notice != "": VerticalLayout {
+            alignment: center;
+            NoticeTag {
+                notice: root.info.notice;
+            }
+        }
+
         if root.info.version != "": DimText {
             max-width: 96px;
             text: root.info.version;
@@ -383,10 +477,41 @@ component PluginSummary inherits Rectangle {
         }
     }
 
+    // 按下后移动超过阈值即开始拖动；松开时与指针所在的那一行交换位置（ui.md §4.6）
+    private property <bool> dragging: false;
+
     i-touch := TouchArea {
         mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                root.dragging = false;
+                PluginsData.row_pressed = true;
+            } else if event.kind == PointerEventKind.move {
+                if !root.dragging && PluginsData.row_pressed
+                    && (abs(self.mouse-x - self.pressed-x) > Theme.space_4
+                        || abs(self.mouse-y - self.pressed-y) > Theme.space_4) {
+                    root.dragging = true;
+                    PluginsData.dragging_id = root.info.id;
+                    PluginsData.dragging_group = root.info.group;
+                }
+                if root.dragging {
+                    PluginsData.drag_y = self.absolute-position.y + self.mouse-y;
+                }
+            } else if event.kind == PointerEventKind.up {
+                if root.dragging {
+                    PluginsData.reorder_requested(root.info.id, PluginsData.drop_target_id);
+                }
+                root.dragging = false;
+                PluginsData.end_drag();
+            } else {
+                root.dragging = false;
+                PluginsData.end_drag();
+            }
+        }
         clicked => {
-            root.clicked();
+            if PluginsData.dragging_id == "" {
+                root.clicked();
+            }
         }
     }
 
@@ -434,13 +559,9 @@ component PluginHeader inherits HorizontalLayout {
             toggled => {
                 let wanted = self.checked;
                 self.checked = root.info.enabled;
+                // 点击开关后焦点留在开关上，随后可直接用键盘操作
+                self.focus();
                 PluginsData.enable_toggled(root.info.id, wanted);
-            }
-            init => {
-                if PluginsData.focus_id == root.info.id {
-                    self.focus();
-                    PluginsData.focus_id = "";
-                }
             }
         }
     }
@@ -679,7 +800,7 @@ component PluginDetail inherits VerticalLayout {
             color: Theme.text;
             font-size: Theme.font_size_md;
             font-family: Theme.font_ui;
-            font-weight: 600;
+            font-weight: Theme.font_weight_strong;
         }
         PluginAccessList {
             access: PluginsData.access;
@@ -737,16 +858,28 @@ export component PluginsSection inherits VerticalLayout {
                 padding-bottom: Theme.space_4;
 
                 SubHeading {
-                    text: item.group == PluginGroup.found ? @tr("有数据")
-                        : item.group == PluginGroup.missing ? @tr("未发现")
-                        : item.group == PluginGroup.disabled ? @tr("已停用")
+                    text: item.group == PluginGroup.found ? @tr("已安装")
+                        : item.group == PluginGroup.missing ? @tr("未安装")
                         : @tr("加载失败");
                     color: item.group == PluginGroup.failed ? Theme.low_text : Theme.text_dim;
                 }
             }
 
-            Rectangle {
-                background: Theme.surface;
+            i-row := Rectangle {
+                // 拖动中的行落在本行上时高亮；拖动只限同一分组内（decisions.md D124）
+                property <bool> drop_target: PluginsData.dragging_id != ""
+                    && PluginsData.dragging_group == item.group
+                    && PluginsData.drag_y >= self.absolute-position.y
+                    && PluginsData.drag_y < self.absolute-position.y + self.height;
+                changed drop_target => {
+                    if self.drop_target {
+                        PluginsData.drop_target_id = item.id;
+                    } else if PluginsData.drop_target_id == item.id {
+                        PluginsData.drop_target_id = "";
+                    }
+                }
+
+                background: self.drop_target ? Theme.charge_off : Theme.surface;
 
                 VerticalLayout {
                     PluginHeader {
@@ -759,6 +892,109 @@ export component PluginsSection inherits VerticalLayout {
                     }
                 }
             }
+        }
+    }
+}
+
+// 关闭声明了用户级环境变量的插件时的询问（plugin-spec.md §3.5）
+component ClearPromptBox inherits FocusScope {
+    init => {
+        i-keep.focus();
+    }
+
+    // 焦点限制在两个按钮之间
+    capture-key-pressed(event) => {
+        if event.text == Key.Tab || event.text == Key.Backtab {
+            if i-keep.focused {
+                i-clear.focus();
+            } else {
+                i-keep.focus();
+            }
+            return accept;
+        }
+        return reject;
+    }
+
+    Rectangle {
+        background: Theme.surface;
+        border-width: Theme.border_width;
+        border-color: Theme.hairline;
+        border-radius: Theme.radius_panel;
+    }
+
+    i-box := VerticalLayout {
+        padding: Theme.space_16;
+        spacing: Theme.space_12;
+
+        Text {
+            text: PluginsData.clear_prompt_text;
+            color: Theme.text;
+            font-size: Theme.font_size_md;
+            font-family: Theme.font_ui;
+            wrap: char-wrap;
+        }
+
+        HorizontalLayout {
+            alignment: end;
+            spacing: Theme.space_8;
+
+            if PluginsData.save_failed: ErrorText {
+                text: @tr("保存失败");
+            }
+            i-keep := Button {
+                text: @tr("保持开启");
+                clicked => {
+                    PluginsData.clear_prompt_kept();
+                }
+            }
+            i-clear := Button {
+                text: @tr("同时关闭");
+                primary: true;
+                clicked => {
+                    PluginsData.clear_prompt_accepted();
+                }
+            }
+        }
+    }
+
+    out property <length> wanted_height: i-box.preferred-height;
+}
+
+// 覆盖整个设置视图，未打开时不拦截输入
+export component PluginClearPromptDialog inherits Rectangle {
+    property <bool> open: PluginsData.clear_prompt_open;
+
+    // 对话框关闭后焦点留在主窗口内，使全局快捷键继续生效
+    changed open => {
+        if !self.open {
+            i-rest.focus();
+        }
+    }
+
+    i-rest := FocusScope {
+        width: 0px;
+        height: 0px;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+    }
+
+    if PluginsData.clear_prompt_open: Rectangle {
+        width: 100%;
+        height: 100%;
+        background: Theme.bg;
+
+        // 拦截指向下层页面的点击与滚动
+        TouchArea {
+            scroll-event(event) => {
+                return accept;
+            }
+        }
+
+        ClearPromptBox {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(parent.width - Theme.space_24 * 2, 560px);
+            height: min(parent.height - Theme.space_24 * 2, self.wanted_height);
         }
     }
 }

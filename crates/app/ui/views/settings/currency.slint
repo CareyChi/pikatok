@@ -3,13 +3,12 @@
 // 本文件同时定义 U09 各分段共用的标题、字段行与错误短语组件。
 import { Theme } from "../../theme.slint";
 import { Select } from "../../widgets/select.slint";
-import { TextField } from "../../widgets/text_field.slint";
 
 export component SectionHeading inherits Text {
     color: Theme.text;
     font-size: Theme.font_size_lg;
     font-family: Theme.font_ui;
-    font-weight: 600;
+    font-weight: Theme.font_weight_strong;
     wrap: no-wrap;
     overflow: elide;
 }
@@ -51,11 +50,10 @@ export component FieldRow inherits HorizontalLayout {
 }
 
 export global CurrencyData {
-    // 0：USD，1：CNY
+    // 展示币种选项序号，顺序与设置里的九种币种一致（ui.md §4.6）
     in-out property <int> display_index;
-    // 输入框中的汇率原文
-    in-out property <string> rate_text;
-    in property <bool> rate_invalid;
+    // 只读汇率行文字：当前汇率与更新时间，由 Rust 侧写入
+    in property <string> rate_text;
     in property <bool> save_failed;
     // 设置文件无法读取
     in property <bool> read_failed;
@@ -64,7 +62,6 @@ export global CurrencyData {
     in property <int> file_error_column;
 
     callback display_selected(int);
-    callback rate_committed();
     // 后台读取结果到达（本视图与其余分段共用 general.rs 的通道）
     callback deliver();
 }
@@ -89,7 +86,17 @@ export component CurrencySection inherits VerticalLayout {
 
         Select {
             width: 160px;
-            options: ["USD", "CNY"];
+            options: [
+                @tr("美元"),
+                @tr("人民币"),
+                @tr("欧元"),
+                @tr("日元"),
+                @tr("英镑"),
+                @tr("港元"),
+                @tr("新台币"),
+                @tr("韩元"),
+                @tr("新加坡元"),
+            ];
             selected_index <=> CurrencyData.display_index;
             text: self.options[self.selected_index];
             accessible-label: @tr("展示币种");
@@ -99,33 +106,14 @@ export component CurrencySection inherits VerticalLayout {
         }
     }
 
+    // 汇率联网获取，没有手填入口（ui.md §4.6）
     FieldRow {
-        label: @tr("固定汇率");
+        label: @tr("汇率");
 
         FieldText {
-            text: "1 USD =";
-        }
-
-        TextField {
-            width: 160px;
-            placeholder: @tr("固定汇率");
-            text <=> CurrencyData.rate_text;
-            accepted => {
-                CurrencyData.rate_committed();
-            }
-            changed focused => {
-                if !self.focused {
-                    CurrencyData.rate_committed();
-                }
-            }
-        }
-
-        FieldText {
-            text: "CNY";
-        }
-
-        if CurrencyData.rate_invalid : ErrorText {
-            text: @tr("汇率无效");
+            text: CurrencyData.rate_text;
+            color: Theme.text_dim;
+            font-size: Theme.font_size_sm;
         }
     }
 

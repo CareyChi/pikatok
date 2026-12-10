@@ -231,7 +231,7 @@ fn money_text(amount: Decimal, currency: Currency) -> String {
         .and_then(|scale| amount.checked_mul(scale))
         .and_then(Decimal::to_integer);
     match nano {
-        Ok(nano) => format_nano_money(nano, currency, false),
+        Ok(nano) => format_nano_money(nano, crate::settings::Currency::from_model(currency)),
         Err(_) => amount.to_string(),
     }
 }

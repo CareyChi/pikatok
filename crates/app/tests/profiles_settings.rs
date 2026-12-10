@@ -6,7 +6,7 @@
 mod common;
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
@@ -28,7 +28,6 @@ use app::bridge::main_window::{RangeRulerState, range_model::RangeSelection};
 use app::profiles::split_profile_signals;
 use app::secrets::{Secret, SecretError, SecretStore};
 use app::settings::Settings;
-use app::tray::TrayProfile;
 use app::usage::{UsageConfig, spawn_usage};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use jiff::tz::TimeZone;
@@ -269,7 +268,6 @@ struct Fixture {
     claude: PathBuf,
     codex: PathBuf,
     secrets: MemorySecrets,
-    menu: Rc<RefCell<Vec<Vec<TrayProfile>>>>,
     attention: Rc<Cell<u32>>,
 }
 
@@ -438,12 +436,9 @@ fn profiles_section_and_switch_dialog() {
     );
 
     let secrets = MemorySecrets::default();
-    let menu = Rc::new(RefCell::new(Vec::new()));
     let attention = Rc::new(Cell::new(0));
     {
         let mut profiles = views.profiles().borrow_mut();
-        let latest = Rc::clone(&menu);
-        profiles.on_menu(move |groups| *latest.borrow_mut() = groups);
         let count = Rc::clone(&attention);
         profiles.on_attention(move || count.set(count.get() + 1));
         profiles.start(confirmations, Box::new(secrets.clone()), environment);
@@ -460,7 +455,6 @@ fn profiles_section_and_switch_dialog() {
         claude,
         codex,
         secrets,
-        menu,
         attention,
     };
 
@@ -492,7 +486,6 @@ fn empty_and_form(fixture: &Fixture) {
         data.get_load_state() == ProfilesLoadState::Ready
     });
     assert_eq!(data.get_groups().row_count(), 0);
-    assert!(fixture.menu.borrow().is_empty());
     fixture.shot_list("profiles-empty");
 
     // —— 新建：官方登录只需名称与倍率；写入位置随客户端变化 ——
@@ -569,7 +562,6 @@ fn list_and_edit(fixture: &Fixture) {
     fixture.save("示例备用");
     assert_eq!(fixture.listed(), ["示例中转", "官方账户", "示例备用"]);
     assert_eq!(data.get_groups().row_count(), 2);
-    assert_eq!(fixture.menu.borrow().len(), 2);
     assert!(fixture.current().is_empty());
     fixture.shot_list("profiles-list");
 
@@ -635,7 +627,6 @@ fn switching(fixture: &Fixture) {
     let written = fs::read_to_string(&fixture.claude).unwrap();
     assert!(written.contains("https://api.example.com/v1"));
     assert!(written.contains("fictional-key"));
-    assert!(fixture.menu.borrow()[0][0].current);
     assert_eq!(fixture.attention.get(), 0);
     fixture.shot_list("profiles-current");
 
@@ -646,7 +637,7 @@ fn switching(fixture: &Fixture) {
         .views
         .profiles()
         .borrow_mut()
-        .switch_from_tray(official.into());
+        .switch_profile(official.into());
     assert_eq!(data.get_switch_phase(), ProfileSwitchPhase::Closed);
     assert!(data.get_switching());
     fixture.wait_phase(ProfileSwitchPhase::External);
@@ -657,7 +648,7 @@ fn switching(fixture: &Fixture) {
         .views
         .profiles()
         .borrow_mut()
-        .switch_from_tray(relay.into());
+        .switch_profile(relay.into());
     assert_eq!(fixture.attention.get(), 2);
     assert_eq!(data.get_switch_name(), "官方账户");
     data.invoke_switch_cancelled();
@@ -691,7 +682,7 @@ fn failures(fixture: &Fixture) {
         .views
         .profiles()
         .borrow_mut()
-        .switch_from_tray(backup.into());
+        .switch_profile(backup.into());
     fixture.wait_phase(ProfileSwitchPhase::Failed);
     assert_eq!(data.get_switch_failure(), ProfileFailure::Parse);
     assert!(!data.get_switch_detail().contains("backup-key"));
@@ -726,9 +717,6 @@ fn long_text_and_delete(fixture: &Fixture) {
     // —— 长名称与长地址：默认与最小窗口 ——
     fixture.fill_new(1, &name, &url, "long-key");
     fixture.save(&name);
-    let label = fixture.menu.borrow()[1][1].label.clone();
-    assert_eq!(label.chars().count(), 48);
-    assert!(label.ends_with('…'));
     fixture.shot_list("profiles-long");
     screen.resize(960.0, 520.0);
     fixture.shot_list("profiles-long-min");

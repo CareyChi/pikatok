@@ -4,7 +4,7 @@
 //! 设置经 `SharedSettings` 写入，清理请求经写线程执行（dev-core.md K09）。
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
     env,
     error::Error,
@@ -20,32 +20,29 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use jiff::{Zoned, civil::Date};
 use model::{Account, WriteRequest};
 use plugin::{BuiltinPlugin, HostInfo, InputType, LoadedPlugin, PluginStatus, load_plugins};
-use quota::UreqClient;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use store::{ChangeSignal, DateRange};
 
 use super::{
-    parse_rate_nano,
     ui::{
-        AboutData, AboutUpdateFailure, AboutUpdateState, AlertsData, AppearanceData, CurrencyData,
-        MainWindow, RefreshData, StartupData, StorageData, StoragePurgeState, Theme, ThemeMode,
+        AboutData, AlertsData, AppearanceData, CurrencyData, MainWindow, RefreshData, StartupData,
+        StorageData, StoragePurgeState, Theme, ThemeMode,
     },
-    views::{ViewContext, ViewModule},
+    views::{SharedSettings, ViewContext, ViewModule},
 };
 use crate::{
     bridge::SettingsResult,
     i18n::{self, BUILTIN_LANGUAGE, LanguagePlugin},
-    platform, price_update,
+    platform, price_update, rates,
     resources::builtin_plugins,
-    settings::{self, Currency, Language, Settings},
-    update_check::{self, CheckFailure, UpdateCheck},
+    settings::{self, Currency, Language, Settings, UpdateChannel},
+    update_check,
+    update_service::{UpdateControl, UpdateServiceError, UpdateStage, UpdateState},
     usage::read_plugin_rows,
 };
 
 const PLUGIN_API_VERSION: i64 = 1;
 
-/// 下拉选项的顺序，与 .slint 中的选项一致。
-const CURRENCIES: [Currency; 2] = [Currency::Usd, Currency::Cny];
 const THEMES: [(settings::Theme, ThemeMode); 3] = [
     (settings::Theme::System, ThemeMode::Auto),
     (settings::Theme::Light, ThemeMode::Light),
@@ -64,6 +61,125 @@ const QUOTA_REFRESH_CHOICES: [Option<u32>; 7] = [
     Some(3600),
     Some(0),
 ];
+
+/// 设置页“关于”分段所需的更新服务操作（ui.md §4.6）。
+pub trait UpdateCommands {
+    fn state(&self) -> UpdateState;
+    fn check_now(&self, channel: UpdateChannel) -> Result<(), UpdateServiceError>;
+    fn on_change(&self, listener: Box<dyn Fn(UpdateState) + Send>);
+}
+
+impl UpdateCommands for UpdateControl {
+    fn state(&self) -> UpdateState {
+        Self::state(self)
+    }
+
+    fn check_now(&self, channel: UpdateChannel) -> Result<(), UpdateServiceError> {
+        Self::check_now(self, channel)
+    }
+
+    fn on_change(&self, listener: Box<dyn Fn(UpdateState) + Send>) {
+        Self::on_change(self, listener);
+    }
+}
+
+/// 把更新服务接到设置页的“关于”分段（ui.md §4.6）。
+///
+/// 写入当前状态、订阅后续变化并绑定“检查更新”与通道切换检查；须在界面线程调用一次。
+pub fn attach_update_settings(
+    window: &MainWindow,
+    update: Rc<dyn UpdateCommands>,
+    settings: &Rc<SharedSettings>,
+) {
+    apply_update_state(window, &update.state());
+
+    let weak = window.as_weak();
+    update.on_change(Box::new(move |state| {
+        let weak = weak.clone();
+        // 状态回调在后台线程触发，属性写入须回到事件循环。
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(window) = weak.upgrade() {
+                apply_update_state(&window, &state);
+            }
+        });
+    }));
+
+    let update_for_check = Rc::clone(&update);
+    let check_settings = Rc::downgrade(settings);
+    window.global::<AboutData>().on_check_requested(move || {
+        let Some(settings) = check_settings.upgrade() else {
+            return;
+        };
+        let channel = settings.get().update.channel;
+        if let Err(error) = update_for_check.check_now(channel) {
+            eprintln!("检查更新失败：{error}");
+        }
+    });
+
+    let last_channel = Cell::new(settings.get().update.channel);
+    settings.on_change(move |current| {
+        let channel = current.update.channel;
+        if last_channel.replace(channel) != channel
+            && let Err(error) = update.check_now(channel)
+        {
+            eprintln!("检查更新失败：{error}");
+        }
+    });
+}
+
+/// 按当前展示币种重算并写入币种分段的汇率状态行（ui.md §4.6）。
+pub fn refresh_rate_text(window: &MainWindow, settings: &SharedSettings) {
+    let currency = settings.get().money.display;
+    window
+        .global::<CurrencyData>()
+        .set_rate_text(rate_line(currency).into());
+}
+
+/// 把更新服务状态映射为“关于”分段的结果文字与按钮状态（ui.md §4.6）。
+fn apply_update_state(window: &MainWindow, state: &UpdateState) {
+    let data = window.global::<AboutData>();
+    data.set_update_busy(state.is_busy());
+    match state {
+        UpdateState::Idle => {
+            data.set_update_text("".into());
+            data.set_update_release_url("".into());
+        }
+        UpdateState::Checking => {
+            data.set_update_text(crate::tr!("正在检查更新…").into());
+            data.set_update_release_url("".into());
+        }
+        UpdateState::UpToDate { no_release, .. } => {
+            data.set_update_text(
+                if *no_release {
+                    crate::tr!("暂无可用版本")
+                } else {
+                    crate::tr!("已是最新版本")
+                }
+                .into(),
+            );
+            data.set_update_release_url("".into());
+        }
+        UpdateState::Available(available) => {
+            data.set_update_text(crate::tr!("发现新版本 {}", available.version).into());
+            // 没有当前平台的更新包时不能应用内更新，改为打开发行页（ui.md §4.9）。
+            data.set_update_release_url(if available.asset.is_some() {
+                "".into()
+            } else {
+                available.release_url.clone().into()
+            });
+        }
+        UpdateState::Downloading { .. }
+        | UpdateState::Installing { .. }
+        | UpdateState::Restarting { .. } => {}
+        UpdateState::Failed { stage, message } => {
+            if *stage == UpdateStage::Check {
+                eprintln!("检查更新失败：{message}");
+                data.set_update_text(crate::tr!("检查更新失败").into());
+                data.set_update_release_url("".into());
+            }
+        }
+    }
+}
 
 enum Job {
     SettingsFile,
@@ -88,7 +204,6 @@ enum Reply {
     Purged(bool),
     /// 设置文件写盘结果，`true` 为写入失败。
     SettingsSaved(bool),
-    UpdateChecked(UpdateCheck),
 }
 
 /// 读取线程；模块销毁时等它做完已提交的任务并退出，之后不再占用数据库。
@@ -113,12 +228,8 @@ pub struct GeneralSettings {
     context: ViewContext,
     worker: Worker,
     replies: Receiver<Reply>,
-    /// 版本检查线程回传结果用。
-    reply_sender: Sender<Reply>,
     /// 打开文件夹或链接启动的进程，下次打开时回收已退出的。
     openers: Vec<Child>,
-    /// 最近一次检查到的新版本的 Release 页面。
-    download_page: Option<String>,
     /// 设置文件当前无法解析或读取，此时写入不会落盘。
     file_broken: bool,
     /// 待确认或进行中的清理截止日期。
@@ -160,9 +271,7 @@ impl GeneralSettings {
             context,
             worker,
             replies,
-            reply_sender,
             openers: Vec::new(),
-            download_page: None,
             file_broken: false,
             purge_before: None,
             file_save_failed: false,
@@ -177,8 +286,6 @@ impl GeneralSettings {
                 module.select_currency(window, index);
             });
         });
-        let this = weak.clone();
-        currency.on_rate_committed(move || with(&this, Self::commit_rate));
         let this = weak.clone();
         currency.on_deliver(move || with(&this, Self::receive));
 
@@ -231,9 +338,15 @@ impl GeneralSettings {
             });
 
         let this = weak.clone();
-        about.on_check_requested(move || with(&this, Self::check_update));
+        about.on_download_page_requested(move || with(&this, Self::open_release_page));
         let this = weak.clone();
-        about.on_download_page_requested(move || with(&this, Self::open_download_page));
+        about.on_automatic_toggled(move |enable| {
+            with(&this, |module, _| module.set_update_automatic(enable));
+        });
+        let this = weak.clone();
+        about.on_channel_selected(move |index| {
+            with(&this, |module, _| module.select_update_channel(index));
+        });
 
         let this = weak.clone();
         storage.on_open_folder_requested(move || with(&this, Self::open_data_dir));
@@ -264,22 +377,13 @@ impl GeneralSettings {
     }
 
     fn select_currency(&mut self, window: &MainWindow, index: i32) {
-        let currency = CURRENCIES[index as usize];
+        let Some(&currency) = Currency::ALL.get(index as usize) else {
+            return;
+        };
         let failed = self.save(|settings| settings.money.display = currency);
-        window.global::<CurrencyData>().set_save_failed(failed);
-    }
-
-    fn commit_rate(&mut self, window: &MainWindow) {
         let data = window.global::<CurrencyData>();
-        let rate = data.get_rate_text().trim().to_owned();
-        if rate == self.context.settings.get().money.usd_cny {
-            data.set_rate_invalid(false);
-        } else if parse_rate_nano(&rate).is_none() {
-            data.set_rate_invalid(true);
-        } else {
-            data.set_rate_invalid(false);
-            data.set_save_failed(self.save(|settings| settings.money.usd_cny = rate));
-        }
+        data.set_save_failed(failed);
+        data.set_rate_text(rate_line(currency).into());
     }
 
     fn select_theme(&mut self, window: &MainWindow, index: i32) {
@@ -380,70 +484,32 @@ impl GeneralSettings {
         Ok(())
     }
 
-    /// 每次点击起一个线程：请求最长等到超时，不占用读取线程，退出时也不等它。
-    fn check_update(&mut self, window: &MainWindow) {
-        let data = window.global::<AboutData>();
-        if data.get_update_state() == AboutUpdateState::Checking {
+    /// 打开发行页：当前平台没有可安装的更新包时由此进入（ui.md §4.9）。
+    fn open_release_page(&mut self, window: &MainWindow) {
+        let url = window.global::<AboutData>().get_update_release_url();
+        if url.is_empty() {
             return;
         }
-        data.set_update_state(AboutUpdateState::Checking);
-        data.set_open_failed(false);
-        let replies = self.reply_sender.clone();
-        let window = self.context.window.clone();
-        thread::Builder::new()
-            .name("pikatok-update-check".into())
-            .spawn(move || {
-                let result = update_check::check_latest(&UreqClient, env!("CARGO_PKG_VERSION"));
-                if replies.send(Reply::UpdateChecked(result)).is_err() {
-                    return;
-                }
-                let delivered = window.upgrade_in_event_loop(|window| {
-                    window.global::<CurrencyData>().invoke_deliver();
-                });
-                if let Err(error) = delivered {
-                    eprintln!("回传版本检查结果失败：{error}");
-                }
-            })
-            .expect("启动版本检查线程失败");
-    }
-
-    fn open_download_page(&mut self, window: &MainWindow) {
-        let Some(page) = self.download_page.clone() else {
-            return;
-        };
-        let opened = self.open(OsStr::new(&page));
+        let opened = self.open(OsStr::new(url.as_str()));
         window
             .global::<AboutData>()
             .set_open_failed(opened.is_err());
         if let Err(error) = opened {
-            eprintln!("打开下载页失败：{error}");
+            eprintln!("打开发行页失败：{error}");
         }
     }
 
-    fn show_update(&mut self, window: &MainWindow, result: UpdateCheck) {
-        let data = window.global::<AboutData>();
-        self.download_page = None;
-        let state = match result {
-            UpdateCheck::Latest => AboutUpdateState::Latest,
-            UpdateCheck::Available(page) => {
-                self.download_page = Some(page);
-                AboutUpdateState::Available
-            }
-            UpdateCheck::NoRelease => AboutUpdateState::NoRelease,
-            UpdateCheck::Failed(failure) => {
-                eprintln!("检查更新失败：{failure:?}");
-                data.set_update_failure(match failure {
-                    CheckFailure::Network => AboutUpdateFailure::Network,
-                    CheckFailure::Status(status) => {
-                        data.set_update_status(status.into());
-                        AboutUpdateFailure::Status
-                    }
-                    CheckFailure::Response => AboutUpdateFailure::Response,
-                });
-                AboutUpdateState::Failed
-            }
+    /// 切换“自动检查更新”：写入设置（更新服务由设置订阅者同步，ui.md §4.6）。
+    fn set_update_automatic(&mut self, enable: bool) {
+        self.save(|settings| settings.update.automatic = enable);
+    }
+
+    /// 切换更新通道：写入设置（更新服务同步与立即检查由设置订阅者触发，ui.md §4.6）。
+    fn select_update_channel(&mut self, index: i32) {
+        let Some(channel) = update_channel(index) else {
+            return;
         };
-        data.set_update_state(state);
+        self.save(|settings| settings.update.channel = channel);
     }
 
     fn request_purge(&mut self, window: &MainWindow) {
@@ -547,7 +613,6 @@ impl GeneralSettings {
                 self.file_save_failed = failed;
                 show_file_save(window, failed);
             }
-            Reply::UpdateChecked(result) => self.show_update(window, result),
         }
     }
 }
@@ -560,10 +625,8 @@ impl ViewModule for GeneralSettings {
         let settings = self.context.settings.get();
 
         let currency = window.global::<CurrencyData>();
-        let display = CURRENCIES.iter().position(|&c| c == settings.money.display);
-        currency.set_display_index(display.unwrap_or_default() as i32);
-        currency.set_rate_text(settings.money.usd_cny.into());
-        currency.set_rate_invalid(false);
+        currency.set_display_index(settings.money.display.index() as i32);
+        currency.set_rate_text(rate_line(settings.money.display).into());
         currency.set_save_failed(self.file_save_failed);
 
         let appearance = window.global::<AppearanceData>();
@@ -584,6 +647,11 @@ impl ViewModule for GeneralSettings {
         refresh.set_usage_index(usage_refresh_index(settings.general.usage_refresh_secs));
         refresh.set_quota_index(quota_refresh_index(settings.quota.quota_refresh_secs));
         refresh.set_save_failed(self.file_save_failed);
+
+        let about = window.global::<AboutData>();
+        about.set_update_automatic(settings.update.automatic);
+        about.set_update_channel_index(update_channel_index(settings.update.channel));
+        about.set_open_failed(false);
 
         let storage = window.global::<StorageData>();
         storage.set_open_failed(false);
@@ -608,8 +676,6 @@ impl ViewModule for GeneralSettings {
         let Some(window) = self.context.window.upgrade() else {
             return;
         };
-        // 输入后直接离开设置时输入框不会失去焦点
-        self.commit_rate(&window);
         let storage = window.global::<StorageData>();
         storage.set_date_invalid(false);
         if storage.get_purge_state() != StoragePurgeState::Running {
@@ -684,6 +750,37 @@ fn quota_refresh_index(secs: Option<u32>) -> i32 {
 /// 选项序号对应的额度查询间隔；第 0 项为缺省，第 6 项为仅手动。
 fn quota_refresh_secs(index: i32) -> Option<u32> {
     QUOTA_REFRESH_CHOICES[index as usize]
+}
+
+/// 汇率状态行文字（ui.md §4.6）：从未取得汇率时给出提示。
+fn rate_line(currency: Currency) -> String {
+    let text = rates::format_rate_status(
+        currency,
+        &rates::current_snapshot(),
+        &jiff::tz::TimeZone::system(),
+    );
+    if text.is_empty() {
+        crate::tr!("从未取得汇率")
+    } else {
+        text
+    }
+}
+
+/// 更新通道选项序号对应的设置值；第 0 项为正式版，第 1 项为每日构建。
+fn update_channel(index: i32) -> Option<UpdateChannel> {
+    match index {
+        0 => Some(UpdateChannel::Release),
+        1 => Some(UpdateChannel::Nightly),
+        _ => None,
+    }
+}
+
+/// 更新通道设置值对应的选项序号。
+fn update_channel_index(channel: UpdateChannel) -> i32 {
+    match channel {
+        UpdateChannel::Release => 0,
+        UpdateChannel::Nightly => 1,
+    }
 }
 
 fn apply_theme(window: &MainWindow, settings: &Settings) {
@@ -853,10 +950,14 @@ fn load_hosts(data_dir: &Path, db_path: &Path) -> Result<Vec<String>, Box<dyn Er
     Ok(outbound_hosts(&accounts, &plugins))
 }
 
-/// 程序可能访问的主机（architecture.md §6.2）：手动版本检查与价格表更新的主机，
+/// 程序可能访问的主机（architecture.md §6.2）：版本检查、更新包下载、价格表更新与汇率查询主机，
 /// 以及已启用账户额度查询的插件声明主机与账户填写的 `url` 输入的主机。
 fn outbound_hosts(accounts: &[Account], plugins: &[LoadedPlugin]) -> Vec<String> {
-    let mut hosts = BTreeSet::from([update_check::API_HOST.to_owned()]);
+    let mut hosts = BTreeSet::from([
+        update_check::API_HOST.to_owned(),
+        rates::API_HOST.to_owned(),
+    ]);
+    hosts.extend(update_check::DOWNLOAD_HOSTS.map(str::to_owned));
     hosts.extend(price_update::DOWNLOAD_HOSTS.map(str::to_owned));
     for account in accounts.iter().filter(|account| account.enabled) {
         let Some(manifest) = plugins
@@ -987,6 +1088,7 @@ used_percent = { response = "usage", path = "/used" }
             outbound_hosts(&accounts, &plugins),
             [
                 "api.example.com",
+                "api.frankfurter.dev",
                 "api.github.com",
                 "github.com",
                 "lan.example.com",
@@ -997,6 +1099,7 @@ used_percent = { response = "usage", path = "/used" }
         assert_eq!(
             outbound_hosts(&accounts[2..], &plugins),
             [
+                "api.frankfurter.dev",
                 "api.github.com",
                 "github.com",
                 "release-assets.githubusercontent.com"

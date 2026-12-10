@@ -1,14 +1,13 @@
-// 订阅额度块（ui.md §4.4；dev-ui.md U22）。
-// 每个账户一组：左侧字母标（悬停显示账户名与套餐），右侧自上而下 5 小时与每周两个窗口。
-// 每个窗口两行：上行是周期与剩余百分比（左）与刷新倒计时（右），下行是与电量面板相同的
-// 10 格电量格与节奏刻度。颜色档位与刻度口径与电量面板一致（ui.md §3.2）。
+// 订阅额度块（ui.md §4.4；dev-ui.md U32）。
+// 每个账户一组：左侧插件图标（在整组内容的垂直正中），右侧 5 小时与每周两个窗口并排成两列。
+// 每列两行：上行是周期标签（左）与刷新倒计时（右），下行是 4 个分块的额度条与节奏刻度。
+// 额度条按剩余比例从左起填充，填充色按剩余比例分四档：ok、tier-mid、ahead、low。
 // 块的高度由调用方给定，账户放不下时在块内滚动并在右缘显示滚动条。
 import { Theme } from "../theme.slint";
 import { Button } from "button.slint";
 import { LetterMark } from "letter_mark.slint";
-import { BatteryCells } from "battery_cell.slint";
 
-// 电量格颜色档位；dim 用于出错账户与回满时间已过的窗口
+// 窗口颜色档位；dim 用于出错账户与回满时间已过的窗口
 export enum QuotaBlockTone {
     charge,
     ahead,
@@ -16,12 +15,28 @@ export enum QuotaBlockTone {
     dim,
 }
 
+// 额度条填充色的四档：按剩余比例分档，由 Rust 给出（ui.md §4.4）
+export enum QuotaBlockTier {
+    // 剩余 ≥ 75%
+    ok,
+    // 剩余 ≥ 50%
+    mid,
+    // 剩余 ≥ 25%
+    ahead,
+    // 剩余 < 25%
+    low,
+}
+
 // 窗口与账户组的固定高度：块内布局与块的下限高度都用它
 export global QuotaBlockMetrics {
-    // 标签行 + 间距 + 电量格 + 节奏刻度
-    out property <length> window-height: Theme.space_16 + Theme.space_4 + Theme.space_12 + Theme.space_4;
-    // 两个窗口 + 组内间距
-    out property <length> group-height: window-height * 2 + Theme.space_8;
+    // 额度条分块的高、块间距与两端圆角（ui.md §4.4）
+    out property <length> bar-height: 6px;
+    out property <length> bar-gap: 3px;
+    out property <length> bar-radius: 3px;
+    // 标签行 + 间距 + 额度条 + 节奏刻度
+    out property <length> window-height: Theme.space_16 + Theme.space_4 + 6px + Theme.space_4;
+    // 两个窗口并排成一行，账户组占一行高
+    out property <length> group-height: window-height;
 }
 
 // 一个窗口的两行内容
@@ -30,12 +45,16 @@ export struct QuotaWindowView {
     present: bool,
     // 周期，如 "5小时"、"周"
     label: string,
-    // 剩余百分比，如 "62%"
+    // 剩余百分比，如 "62%"；只用于读屏，不在界面上显示
     percent: string,
-    // 刷新倒计时，如 "5d 2h 30min 后刷新"；没有重置时间时为空
+    // 刷新倒计时完整文案，如 "5d 2h 30min 后刷新"；没有重置时间时为空
     countdown: string,
-    // 10 格各自的点亮比例，左起点亮
+    // 倒计时的紧凑文案，如 "5d 2h 30min"；整串放不下时用它
+    countdown-short: string,
+    // 4 个分块各自的点亮比例，左起点亮
     fills: [float],
+    // 额度条填充色的四档，按剩余比例由 Rust 给出
+    tier: QuotaBlockTier,
     // 颜色档位
     tone: QuotaBlockTone,
     // 窗口剩余时间比例；小于 0 表示不画节奏刻度
@@ -71,24 +90,96 @@ component QuotaHover inherits TouchArea {
     }
 }
 
-// 一个窗口：上行是周期与剩余百分比、刷新倒计时，下行是电量格与节奏刻度
-component QuotaWindow inherits Rectangle {
+// 额度条的一段：熄灭部分用 charge-off，点亮部分按剩余比例着色。
+// 整条两端圆角 3，由外框裁掉其余各段不需要圆角的一端。
+component QuotaSegment inherits Rectangle {
+    // 0..1 的点亮比例
+    in property <float> fill: 0;
+    in property <color> fill-color: Theme.ok;
+    // 是否是整条的首段、末段：决定哪一端为圆角
+    in property <bool> first: false;
+    in property <bool> last: false;
+
+    // 点亮部分的宽度
+    private property <length> fill-width: root.width * max(0, min(1, root.fill));
+
+    clip: true;
+
+    // 内层矩形比本段宽出一段，多出的部分由外框裁掉：首段多出的在右端，
+    // 其余段多出的在左端，于是只有该保留圆角的一端留在框内。
+    Rectangle {
+        x: root.first ? Theme.zero : -Theme.space_8;
+        width: root.width + Theme.space_8;
+        height: root.height;
+        border-radius: root.first || root.last ? QuotaBlockMetrics.bar-radius : Theme.zero;
+        clip: true;
+
+        Rectangle {
+            width: parent.width;
+            height: parent.height;
+            background: Theme.charge_off;
+        }
+
+        Rectangle {
+            x: root.first ? Theme.zero : Theme.space_8;
+            width: root.fill-width;
+            height: parent.height;
+            background: root.fill-color;
+        }
+    }
+}
+
+// 额度条：4 个分块，每块代表 25%，高 6，块间距 3
+component QuotaBar inherits Rectangle {
+    // 4 个分块各自的点亮比例（0..1），由 Rust 按剩余比例算出
+    in property <[float]> fills: [];
+    in property <color> bar-color: Theme.ok;
+
+    height: QuotaBlockMetrics.bar-height;
+
+    // 分块宽度：条宽减去块间距后均分
+    private property <length> segment-width: max(Theme.zero,
+        (root.width - QuotaBlockMetrics.bar-gap * 3) / 4);
+
+    for fill[index] in root.fills : QuotaSegment {
+        x: index * (root.segment-width + QuotaBlockMetrics.bar-gap);
+        width: root.segment-width;
+        height: root.height;
+        fill: fill;
+        fill-color: root.bar-color;
+        first: index == 0;
+        last: index == root.fills.length - 1;
+    }
+}
+
+// 一个窗口列：上行是周期标签与刷新倒计时，下行是额度条与节奏刻度
+component QuotaColumn inherits Rectangle {
     in property <QuotaWindowView> view;
     // 出错账户整组变灰
     in property <bool> dimmed;
 
-    private property <length> cell_gap: Theme.space_4;
-    private property <color> fill_color: root.dimmed || root.view.tone == QuotaBlockTone.dim ? Theme.text_dim
-        : root.view.tone == QuotaBlockTone.low ? Theme.low
-        : root.view.tone == QuotaBlockTone.ahead ? Theme.ahead
-        : Theme.charge;
-    // 刻度与点亮区用同一套格位换算，两者的左右关系才可比
-    private property <float> tick_cells: max(0, min(1, root.view.tick)) * 10;
-    private property <int> tick_index: min(9, floor(root.tick_cells));
-    private property <length> tick_x: root.tick_index * (i-cells.used-cell-width + root.cell_gap)
-        + (root.tick_cells - root.tick_index) * i-cells.used-cell-width;
+    // 填充色按 Rust 给的档位取（ui.md §4.4）：ok、tier-mid、ahead、low
+    private property <color> tier: root.view.tier == QuotaBlockTier.ok ? Theme.ok
+        : root.view.tier == QuotaBlockTier.mid ? Theme.tier_mid
+        : root.view.tier == QuotaBlockTier.ahead ? Theme.ahead
+        : Theme.low;
+    // 回满时间已过的窗口与出错的账户整条用 text-dim
+    private property <color> bar-color: root.dimmed || root.view.tone == QuotaBlockTone.dim
+        ? Theme.text_dim
+        : root.tier;
 
     height: QuotaBlockMetrics.window-height;
+
+    // 倒计时：整串放不下时先用 Rust 给的紧凑文案，仍放不下时整个不显示（ui.md §4.4）
+    private property <string> countdown: root.view.countdown;
+    private property <string> countdown-short: root.view.countdown-short;
+
+    // 倒计时可用的宽度：列宽减去周期标签与间距
+    private property <length> countdown-width: root.width - i-label.preferred-width - Theme.space_4;
+    // 三档：整串、紧凑文案、都不显示；两档都放不下时倒计时留空
+    private property <string> countdown-text: i-measure.preferred-width <= root.countdown-width
+        ? root.countdown
+        : (i-measure-short.preferred-width <= root.countdown-width ? root.countdown-short : "");
 
     HorizontalLayout {
         x: Theme.zero;
@@ -97,58 +188,72 @@ component QuotaWindow inherits Rectangle {
         height: Theme.space_16;
         spacing: Theme.space_4;
 
-        Text {
+        i-label := Text {
             text: root.view.label;
             color: root.dimmed ? Theme.text_dim : Theme.text;
             font-size: Theme.font_size_sm;
             font-family: Theme.font_ui;
+            font-weight: Theme.font_weight_regular;
             wrap: no-wrap;
             overflow: elide;
             vertical-alignment: center;
-        }
-
-        Text {
-            text: root.view.percent;
-            color: root.dimmed ? Theme.text_dim : Theme.text;
-            font-size: Theme.font_size_sm;
-            font-family: Theme.font_mono;
-            wrap: no-wrap;
-            vertical-alignment: center;
-        }
-
-        Rectangle {
-            horizontal-stretch: 1;
+            horizontal-stretch: 0;
             min-width: Theme.zero;
         }
 
-        // 已过重置时间的窗口不写倒计时
-        if root.view.countdown != "" : Text {
-            min-width: Theme.zero;
-            text: root.view.countdown;
+        i-countdown := Text {
+            text: root.countdown-text;
             color: root.dimmed ? Theme.text_dim : Theme.text;
             font-size: Theme.font_size_sm;
             font-family: Theme.font_ui;
-            font-weight: 600;
+            font-weight: Theme.font_weight_regular;
             wrap: no-wrap;
             overflow: elide;
+            horizontal-alignment: right;
             vertical-alignment: center;
+            horizontal-stretch: 1;
+            min-width: Theme.zero;
         }
     }
 
-    // 电量格按块宽拉伸
-    i-cells := BatteryCells {
+    // 量宽用的文本：不参与布局，只用来比较整串倒计时的宽度
+    i-measure := Text {
+        // 显式绑定 x/y，使该隐藏文本不参与 QuotaColumn 的首选宽度计算
+        x: Theme.zero;
+        y: Theme.zero;
+        opacity: 0;
+        text: root.countdown;
+        font-size: Theme.font_size_sm;
+        font-family: Theme.font_ui;
+        font-weight: Theme.font_weight_regular;
+        wrap: no-wrap;
+    }
+
+    // 量宽用的文本：不参与布局，只用来比较紧凑文案的宽度
+    i-measure-short := Text {
+        // 显式绑定 x/y，使该隐藏文本不参与 QuotaColumn 的首选宽度计算
+        x: Theme.zero;
+        y: Theme.zero;
+        opacity: 0;
+        text: root.countdown-short;
+        font-size: Theme.font_size_sm;
+        font-family: Theme.font_ui;
+        font-weight: Theme.font_weight_regular;
+        wrap: no-wrap;
+    }
+
+    // 额度条：4 个分块按剩余比例从左起填充
+    i-bar := QuotaBar {
         x: Theme.zero;
         y: Theme.space_16 + Theme.space_4;
         width: parent.width;
-        stretch: true;
-        cell_gap: root.cell_gap;
         fills: root.view.fills;
-        color: root.fill_color;
+        bar-color: root.bar-color;
     }
 
-    // 节奏刻度：位于格子下方，位置为窗口剩余时间比例
+    // 节奏刻度：位于额度条下方，位置为窗口剩余时间比例
     if root.view.tick >= 0 : Path {
-        x: root.tick_x - self.width / 2;
+        x: root.view.tick * root.width - self.width / 2;
         y: parent.height - self.height;
         width: 7px;
         height: 4px;
@@ -159,21 +264,18 @@ component QuotaWindow inherits Rectangle {
     }
 }
 
-// 一个账户组：左侧字母标，右侧自上而下两个窗口
+// 一个账户组：左侧插件图标，右侧 5 小时与每周两列并排
 component QuotaGroup inherits Rectangle {
     in property <QuotaRowView> entry;
     callback show_tip(string, length, length);
     callback hide_tip();
 
     private property <bool> dimmed: root.entry.error != "";
-    // 只有两个窗口都在时才有组内间距
-    private property <length> windows-height:
-        (root.entry.five-hour.present ? QuotaBlockMetrics.window-height : Theme.zero)
-        + (root.entry.weekly.present ? QuotaBlockMetrics.window-height : Theme.zero)
-        + (root.entry.five-hour.present && root.entry.weekly.present ? Theme.space_8 : Theme.zero);
+    // 两个窗口都在时排两列，只有一个时它占左列
+    private property <bool> two-columns: root.entry.five-hour.present && root.entry.weekly.present;
 
     // 设了 height 即同时是下限高度，布局按它占位
-    height: root.windows-height;
+    height: QuotaBlockMetrics.group-height;
 
     accessible-role: list-item;
     accessible-label: (root.entry.five-hour.present
@@ -205,7 +307,8 @@ component QuotaGroup inherits Rectangle {
 
     HorizontalLayout {
         spacing: Theme.space_8;
-        cross-axis-alignment: start;
+        // 图标在整组内容的垂直正中
+        cross-axis-alignment: center;
 
         i-mark := LetterMark {
             text: root.entry.badge;
@@ -213,18 +316,27 @@ component QuotaGroup inherits Rectangle {
             color: root.dimmed ? Theme.text_dim : root.category(root.entry.color-index);
         }
 
-        VerticalLayout {
+        HorizontalLayout {
+            spacing: Theme.space_16;
             horizontal-stretch: 1;
-            spacing: Theme.space_8;
 
-            if root.entry.five-hour.present : QuotaWindow {
-                view: root.entry.five-hour;
+            // 左列：5 小时；只有每周窗口时每周占左列
+            if root.entry.five-hour.present || root.entry.weekly.present : QuotaColumn {
+                view: root.entry.five-hour.present ? root.entry.five-hour : root.entry.weekly;
                 dimmed: root.dimmed;
+                horizontal-stretch: 1;
             }
 
-            if root.entry.weekly.present : QuotaWindow {
+            // 右列：每周
+            if root.two-columns : QuotaColumn {
                 view: root.entry.weekly;
                 dimmed: root.dimmed;
+                horizontal-stretch: 1;
+            }
+
+            // 只有一个窗口时右列留空，窗口仍只占左列
+            if !root.two-columns : Rectangle {
+                horizontal-stretch: 1;
             }
         }
     }
@@ -291,9 +403,9 @@ component QuotaScroller inherits Rectangle {
         }
     }
 
-    // 右缘滚动条：内容放不下时显示
+    // 右缘滚动条：内容放不下时显示，轨道距块右缘 4
     if i-scroll.content-height > i-scroll.height : i-track := Rectangle {
-        x: parent.width - Theme.space_4;
+        x: parent.width - Theme.space_8;
         y: Theme.zero;
         width: Theme.space_4;
         height: parent.height;

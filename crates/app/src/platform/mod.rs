@@ -178,6 +178,9 @@ pub(crate) fn clamp_axis(
     pos.clamp(min_pos, max_pos)
 }
 
+/// 交接模式下等待旧进程释放单实例互斥量的上限（D136）。
+pub const HANDOFF_INSTANCE_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub fn initialize() -> Option<crate::single_instance::SingleInstance> {
     use crate::single_instance::{Startup, start};
 
@@ -197,6 +200,32 @@ pub fn initialize() -> Option<crate::single_instance::SingleInstance> {
     windows::initialize();
 
     Some(instance)
+}
+
+/// 交接模式下等待旧进程退出并取得单实例互斥量，再执行平台初始化（D136）。
+///
+/// 等待期间不向已存在的实例转发激活；超时或取得失败时返回错误，不静默继续。
+pub fn initialize_after_handoff() -> io::Result<crate::single_instance::SingleInstance> {
+    use crate::single_instance::{Startup, start};
+
+    instance::wait_for_release(HANDOFF_INSTANCE_WAIT_TIMEOUT)?;
+    let instance = match start()? {
+        Startup::Primary(instance) => instance,
+        Startup::ActivatedExisting => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "单实例互斥量仍被其他进程持有",
+            ));
+        }
+    };
+
+    #[cfg(target_os = "linux")]
+    linux::initialize();
+
+    #[cfg(target_os = "windows")]
+    windows::initialize();
+
+    Ok(instance)
 }
 
 /// 文件标识：Windows 为卷序列号与文件索引号，Unix 为设备号与 inode。
@@ -237,7 +266,7 @@ pub fn resolve_panel_position(
     #[cfg(target_os = "windows")]
     {
         let icon_rect = anchor?;
-        let work_area = windows::query_monitor_work_area(icon_rect);
+        let work_area = windows::query_monitor_work_area(icon_rect)?;
         Some(windows::compute_panel_position(
             icon_rect,
             work_area,

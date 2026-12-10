@@ -57,7 +57,7 @@ pub fn evaluate_alerts(
         *period == 0 || *period > now_ms || clear(item, threshold, *period)
     });
 
-    let mut evaluate = |key: AlertRecord, reached: bool, body| {
+    let mut evaluate = |key: AlertRecord, reached: bool| -> bool {
         let (item, threshold, period) = &key;
         if !reached {
             sent.retain(|(old_item, old_threshold, old_period)| {
@@ -66,14 +66,11 @@ pub fn evaluate_alerts(
                     || (*old_period != 0 && old_period == period)
                     || clear(old_item, old_threshold, *old_period)
             });
+            false
         } else if !sent
             .iter()
             .any(|(old_item, old_threshold, _)| old_item == item && old_threshold == threshold)
         {
-            decision.notifications.push(AlertNotification {
-                title: translate(account_name, &[]),
-                body,
-            });
             decision.set.push(WriteRequest::AlertSet {
                 account_id,
                 item: item.clone(),
@@ -81,21 +78,27 @@ pub fn evaluate_alerts(
                 period: *period,
             });
             sent.insert(key);
+            true
+        } else {
+            false
         }
     };
 
     for window in &report.windows {
         let period = window.resets_at.map_or(0, |time| time.as_millisecond());
-        // 窗口名是清单中的显示文字，同样按原文整串查找。
-        let label = translate(window.label.as_deref().unwrap_or(&window.id), &[]);
+        let mut notify = false;
         for &threshold in window_thresholds {
             // 整数百分比换算成百万分比时无需舍入。
             let reached = u128::from(window.used_ppm) >= u128::from(threshold) * 10_000;
-            evaluate(
-                (window.id.clone(), threshold.to_string(), period),
-                reached,
-                translate(WINDOW_ALERT, &[&label, &(window.used_ppm / 10_000)]),
-            );
+            notify |= evaluate((window.id.clone(), threshold.to_string(), period), reached);
+        }
+        if notify {
+            // 窗口名是清单中的显示文字，同样按原文整串查找。
+            let label = translate(window.label.as_deref().unwrap_or(&window.id), &[]);
+            decision.notifications.push(AlertNotification {
+                title: translate(account_name, &[]),
+                body: translate(WINDOW_ALERT, &[&label, &(window.used_ppm / 10_000)]),
+            });
         }
     }
 
@@ -110,11 +113,15 @@ pub fn evaluate_alerts(
             .iter()
             .filter(|b| b.unit == Unit::Money(currency))
         {
-            evaluate(
+            if evaluate(
                 (format!("balance:{}", balance.id), threshold.into(), 0),
                 balance.amount <= amount,
-                translate(BALANCE_ALERT, &[&code, &threshold]),
-            );
+            ) {
+                decision.notifications.push(AlertNotification {
+                    title: translate(account_name, &[]),
+                    body: translate(BALANCE_ALERT, &[&code, &threshold]),
+                });
+            }
         }
     }
     Ok(decision)

@@ -96,7 +96,9 @@ fn user_override_has_its_own_approval() {
 #[test]
 fn only_builtin_plugins_declare_user_env() {
     let dir = Temp::new();
-    let manifest = format!("{BASE}[[user_env]]\nname='EXAMPLE_FLAG'\nvalue='1'\n");
+    let manifest = format!(
+        "{BASE}[[user_env]]\nname='EXAMPLE_FLAG'\nvalue='1'\nclear_prompt='是否关闭示例能力？'\n"
+    );
     let builtins = [builtin("example", &manifest)];
     let plugins = dir.load(&builtins, &[]);
     assert_eq!(plugins[0].status, PluginStatus::Enabled);

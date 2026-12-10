@@ -119,7 +119,7 @@ fn header(id: &str) -> String {
 
 fn declaring(id: &str, root: &str, variable: &str) -> String {
     format!(
-        "{}[[root]]\npath = \"{{home}}/{root}\"\n[[user_env]]\nname = \"{variable}\"\nvalue = \"1\"\n",
+        "{}[[root]]\npath = \"{{home}}/{root}\"\n[[user_env]]\nname = \"{variable}\"\nvalue = \"1\"\nclear_prompt = \"是否关闭示例能力？\"\n",
         header(id)
     )
 }

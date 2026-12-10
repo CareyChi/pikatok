@@ -61,6 +61,11 @@ const TARGETS = [
   { id: 'linux-arm64', ext: 'tar.gz' },
 ];
 
+// 开发版发布时返回完整发布版本（与标签去掉前缀 v 一致，含 +提交前 8 位）；正式版与不发布时返回空串。
+function buildVersion(mode, release, releaseVersion) {
+  return mode === 'dev' && release ? releaseVersion : '';
+}
+
 // 资产文件名里的版本：+ 换成 -，避免 GitHub 改写资产名使上传校验失败。
 const assetVersion = (releaseVersion) => releaseVersion.replace('+', '-');
 
@@ -106,6 +111,7 @@ function main() {
   const outputs = {
     release_version: releaseVersion,
     tag: TAG_PREFIX + releaseVersion,
+    build_version: buildVersion(mode, process.env.RELEASE === 'true', releaseVersion),
     assets: JSON.stringify(assetNames(releaseVersion)),
   };
   const lines = Object.entries(outputs).map(([key, value]) => `${key}=${value}`);
@@ -114,4 +120,4 @@ function main() {
 }
 
 if (require.main === module) main();
-module.exports = { TARGETS, assetNames, TAG_PREFIX, compare, readTomlString, highestStable, planRelease, assetVersion };
+module.exports = { TARGETS, assetNames, TAG_PREFIX, compare, readTomlString, highestStable, planRelease, buildVersion, assetVersion };

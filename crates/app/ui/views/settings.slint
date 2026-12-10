@@ -1,7 +1,7 @@
 // 设置分段容器：单页滚动，左侧锚点目录（ui.md §4.6）。
 // 分段内容分别在 settings/ 下各自的文件中。
 import { Theme } from "../theme.slint";
-import { PluginsSection } from "settings/plugins.slint";
+import { PluginsData, PluginsSection, PluginClearPromptDialog } from "settings/plugins.slint";
 import { AccountsData, AccountsSection } from "settings/accounts.slint";
 import { AlertsSection } from "settings/alerts.slint";
 import { RefreshSection } from "settings/refresh.slint";
@@ -14,12 +14,15 @@ import { AboutSection } from "settings/about.slint";
 
 component AnchorItem {
     in property <string> label: "";
+    in property <bool> selected: false;
     callback clicked();
 
     height: Theme.control_height;
     forward-focus: i-focus;
     accessible-role: button;
     accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
     accessible-action-default => {
         root.clicked();
     }
@@ -28,7 +31,18 @@ component AnchorItem {
         border-radius: Theme.radius_control;
         border-width: i-focus.has-focus ? Theme.focus_ring_width : Theme.zero;
         border-color: Theme.focus_ring;
-        background: i-touch.has-hover ? Theme.charge_off : Theme.transparent_color;
+        background: root.selected ? Theme.charge_off
+            : i-touch.has-hover ? Theme.surface
+            : Theme.transparent_color;
+    }
+
+    // 选中项左侧强调条（ui.md §4.6）
+    if root.selected: Rectangle {
+        x: Theme.zero;
+        y: Theme.zero;
+        width: Theme.selected_bar_width;
+        height: parent.height;
+        background: Theme.charge;
     }
 
     HorizontalLayout {
@@ -77,6 +91,38 @@ export component SettingsView inherits Rectangle {
         root.scroll_to(top);
     }
 
+    // 滚动位置所在的分段：顶部不高于视口顶部的最后一个；滚到页面底部时取末段
+    function section_at(top: length) -> int {
+        if top >= i-about.y {
+            return 9;
+        }
+        if top >= i-storage.y {
+            return 8;
+        }
+        if top >= i-startup.y {
+            return 7;
+        }
+        if top >= i-appearance.y {
+            return 6;
+        }
+        if top >= i-currency.y {
+            return 5;
+        }
+        if top >= i-profiles.y {
+            return 4;
+        }
+        if top >= i-refresh.y {
+            return 3;
+        }
+        if top >= i-alerts.y {
+            return 2;
+        }
+        if top >= i-accounts.y {
+            return 1;
+        }
+        return 0;
+    }
+
     // 跳到账户分段后，上方分段异步读取完成会把它推下去，此后继续跟随直到用户滚动
     private property <bool> following_accounts: false;
     private property <int> accounts_reveal: AccountsData.reveal_seq;
@@ -91,6 +137,16 @@ export component SettingsView inherits Rectangle {
         }
     }
 
+    private property <length> scroll_top: -i-page.content-y;
+    private property <int> active_section: i-page.content-height > i-page.height
+        && i-page.content-y <= i-page.height - i-page.content-height
+        ? 9
+        : root.section_at(root.scroll_top);
+    // 滚动后提示框不再对着原来的位置
+    changed scroll_top => {
+        PluginsData.notice_tip = "";
+    }
+
     HorizontalLayout {
         VerticalLayout {
             width: Theme.settings_nav_width;
@@ -100,60 +156,70 @@ export component SettingsView inherits Rectangle {
 
             AnchorItem {
                 label: @tr("插件");
+                selected: root.active_section == 0;
                 clicked => {
                     root.jump_to(i-plugins.y);
                 }
             }
             AnchorItem {
                 label: @tr("账户");
+                selected: root.active_section == 1;
                 clicked => {
                     root.jump_to(i-accounts.y);
                 }
             }
             AnchorItem {
                 label: @tr("提醒");
+                selected: root.active_section == 2;
                 clicked => {
                     root.jump_to(i-alerts.y);
                 }
             }
             AnchorItem {
                 label: @tr("刷新");
+                selected: root.active_section == 3;
                 clicked => {
                     root.jump_to(i-refresh.y);
                 }
             }
             AnchorItem {
                 label: @tr("配置");
+                selected: root.active_section == 4;
                 clicked => {
                     root.jump_to(i-profiles.y);
                 }
             }
             AnchorItem {
                 label: @tr("币种");
+                selected: root.active_section == 5;
                 clicked => {
                     root.jump_to(i-currency.y);
                 }
             }
             AnchorItem {
                 label: @tr("外观");
+                selected: root.active_section == 6;
                 clicked => {
                     root.jump_to(i-appearance.y);
                 }
             }
             AnchorItem {
                 label: @tr("启动");
+                selected: root.active_section == 7;
                 clicked => {
                     root.jump_to(i-startup.y);
                 }
             }
             AnchorItem {
                 label: @tr("数据");
+                selected: root.active_section == 8;
                 clicked => {
                     root.jump_to(i-storage.y);
                 }
             }
             AnchorItem {
                 label: @tr("关于");
+                selected: root.active_section == 9;
                 clicked => {
                     root.jump_to(i-about.y);
                 }
@@ -169,6 +235,8 @@ export component SettingsView inherits Rectangle {
             horizontal-stretch: 1;
             content-width: self.width;
             content-height: max(self.height, i-sections.preferred-height);
+            // 按下插件行准备拖动时，页面不抢这次拖动
+            mouse-drag-pan-enabled: !PluginsData.row_pressed;
             flicked => {
                 root.following_accounts = false;
             }
@@ -191,5 +259,36 @@ export component SettingsView inherits Rectangle {
                 i-about := AboutSection { }
             }
         }
+    }
+
+    // 特别提示的悬停提示框：画在滚动区之上，放不下时改到标签上方（ui.md §4.6）
+    if PluginsData.notice_tip != "": Rectangle {
+        x: clamp(PluginsData.notice_tip_x - root.absolute-position.x, Theme.zero, max(Theme.zero, root.width - self.width));
+        y: PluginsData.notice_tip_y - root.absolute-position.y + Theme.space_4 + self.height <= root.height
+            ? PluginsData.notice_tip_y - root.absolute-position.y + Theme.space_4
+            : max(Theme.zero, PluginsData.notice_tip_y - root.absolute-position.y - self.height - Theme.space_4);
+        width: min(360px, root.width - Theme.space_16 * 2);
+        height: i-tip.preferred-height;
+        background: Theme.surface;
+        border-radius: Theme.radius_control;
+        border-width: Theme.border_width;
+        border-color: Theme.text_dim;
+
+        i-tip := VerticalLayout {
+            padding: Theme.space_8;
+
+            Text {
+                text: PluginsData.notice_tip;
+                color: Theme.text;
+                font-size: Theme.font_size_sm;
+                font-family: Theme.font_ui;
+                wrap: char-wrap;
+            }
+        }
+    }
+
+    PluginClearPromptDialog {
+        width: 100%;
+        height: 100%;
     }
 }

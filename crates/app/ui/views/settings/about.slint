@@ -3,33 +3,115 @@
 import { AboutSlint } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { Button } from "../../widgets/button.slint";
+import { Toggle } from "../../widgets/toggle.slint";
 import { SectionHeading, FieldRow, FieldText, ErrorText } from "currency.slint";
 
-export enum AboutUpdateState {
-    idle,
-    checking,
-    latest,
-    available,
-    no_release,
-    failed,
-}
+// 更新通道分段选择：分段宽 220，选中滑块 150 ms 平移（ui.md §4.6）。
+component ChannelPicker inherits Rectangle {
+    in-out property <int> selected_index: 0;
+    callback selected(int);
 
-export enum AboutUpdateFailure {
-    network,
-    status,
-    response,
+    width: 220px;
+    height: Theme.segment_height;
+    border-radius: Theme.radius_control;
+    border-width: Theme.border_width;
+    border-color: Theme.hairline;
+    background: Theme.surface;
+    forward-focus: i-focus;
+
+    accessible-role: AccessibleRole.radio-group;
+    accessible-label: @tr("更新通道");
+
+    // 选中滑块
+    i-slider := Rectangle {
+        x: root.width * root.selected_index / 2;
+        y: 0px;
+        width: root.width / 2;
+        height: root.height;
+        border-radius: Theme.radius_control;
+        background: Theme.charge;
+        animate x {
+            duration: Theme.reduce_motion ? Theme.motion_instant : 150ms;
+            easing: ease-in-out;
+        }
+    }
+
+    for label[index] in [@tr("正式版"), @tr("每日构建")] : Rectangle {
+        x: root.width * index / 2;
+        y: 0px;
+        width: root.width / 2;
+        height: root.height;
+        background: transparent;
+
+        accessible-role: AccessibleRole.radio-button;
+        accessible-label: label;
+        accessible-checkable: true;
+        accessible-checked: index == root.selected_index;
+
+        Text {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            text: label;
+            color: index == root.selected_index ? Theme.on_charge : Theme.text;
+            font-size: Theme.font_size_sm;
+            font-family: Theme.font_ui;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        i-touch := TouchArea {
+            clicked => {
+                root.selected_index = index;
+                root.selected(index);
+            }
+        }
+    }
+
+    i-focus := FocusScope {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        key-pressed(event) => {
+            if (event.text == Key.LeftArrow || event.text == Key.UpArrow) {
+                root.selected_index = 0;
+                root.selected(root.selected_index);
+                return accept;
+            }
+            if (event.text == Key.RightArrow || event.text == Key.DownArrow) {
+                root.selected_index = 1;
+                root.selected(root.selected_index);
+                return accept;
+            }
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.selected(root.selected_index);
+                return accept;
+            }
+            return reject;
+        }
+    }
 }
 
 export global AboutData {
     in property <string> version;
-    in property <AboutUpdateState> update_state;
-    in property <AboutUpdateFailure> update_failure;
-    // 失败原因为 status 时的 HTTP 状态码
-    in property <int> update_status;
+    // 自动检查更新：默认关（ui.md §4.6）
+    in-out property <bool> update_automatic;
+    // 更新通道：0 为正式版，1 为每日构建
+    in-out property <int> update_channel_index;
+    // 检查结果文字
+    in property <string> update_text;
+    // 检查或更新进行中：检查按钮禁用
+    in property <bool> update_busy;
+    // 发行页地址；非空时显示“打开发行页”按钮
+    in property <string> update_release_url;
     in property <bool> open_failed;
 
     callback check_requested();
     callback download_page_requested();
+    callback automatic_toggled(bool);
+    callback channel_selected(int);
 }
 
 export component AboutSection inherits VerticalLayout {
@@ -56,51 +138,54 @@ export component AboutSection inherits VerticalLayout {
     }
 
     FieldRow {
+        label: @tr("自动检查更新");
+
+        Toggle {
+            checked <=> AboutData.update_automatic;
+            toggled => {
+                AboutData.automatic_toggled(self.checked);
+            }
+        }
+    }
+
+    FieldRow {
+        label: @tr("更新通道");
+
+        ChannelPicker {
+            selected_index <=> AboutData.update_channel_index;
+            selected(index) => {
+                AboutData.channel_selected(index);
+            }
+        }
+    }
+
+    FieldRow {
         label: @tr("更新");
 
         Button {
-            text: @tr("检查更新");
-            enabled: AboutData.update_state != AboutUpdateState.checking;
+            text: @tr("检查版本更新");
+            enabled: !AboutData.update_busy;
             clicked => {
                 AboutData.check_requested();
             }
         }
 
-        if AboutData.update_state == AboutUpdateState.checking : FieldText {
-            text: @tr("检查中");
-            color: Theme.text_dim;
-        }
-
-        if AboutData.update_state == AboutUpdateState.latest : FieldText {
-            text: @tr("已是最新");
-            color: Theme.ok_text;
-        }
-
-        if AboutData.update_state == AboutUpdateState.available : FieldText {
-            text: @tr("有新版本");
-        }
-
-        if AboutData.update_state == AboutUpdateState.available : Button {
-            text: @tr("打开下载页");
+        if AboutData.update_release_url != "" : Button {
+            text: @tr("打开发行页");
             clicked => {
                 AboutData.download_page_requested();
             }
         }
 
-        if AboutData.update_state == AboutUpdateState.no_release : FieldText {
-            text: @tr("暂无正式版本");
+        if AboutData.update_text != "" : FieldText {
+            text: AboutData.update_text;
             color: Theme.text_dim;
+            font-size: Theme.font_size_sm;
         }
+    }
 
-        if AboutData.update_state == AboutUpdateState.failed : ErrorText {
-            text: AboutData.update_failure == AboutUpdateFailure.network ? @tr("检查失败 · 请求失败")
-                : AboutData.update_failure == AboutUpdateFailure.status ? @tr("检查失败 · HTTP {}", AboutData.update_status)
-                : @tr("检查失败 · 响应无效");
-        }
-
-        if AboutData.open_failed : ErrorText {
-            text: @tr("打开失败");
-        }
+    if AboutData.open_failed : ErrorText {
+        text: @tr("打开失败");
     }
 
     HorizontalLayout {

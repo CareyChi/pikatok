@@ -7,6 +7,7 @@ mod load;
 
 use std::{
     cell::RefCell,
+    cmp::Ordering,
     collections::VecDeque,
     io,
     path::{Path, PathBuf},
@@ -30,7 +31,7 @@ use super::{
         PluginInputRow, PluginOrigin, PluginPathKind, PluginPathRow, PluginRootRow, PluginRow,
         PluginStreamRow, PluginsData,
     },
-    views::{ViewContext, ViewModule},
+    views::{SharedSettings, ViewContext, ViewModule},
 };
 use crate::{platform, resources::builtin_plugins};
 
@@ -49,6 +50,8 @@ pub struct PluginsConfig {
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
     pub writer: Sender<WriteRequest>,
+    /// 软件顺序（设置 `[plugins] order`）的读写入口。
+    pub settings: Rc<SharedSettings>,
     pub builtins: &'static [(&'static str, &'static str)],
     pub environment: Result<Environment, RootError>,
     /// 阻塞直到用户选定或取消；在独立线程调用。
@@ -79,6 +82,7 @@ type Listener = Box<dyn Fn(PluginsChanged)>;
 pub struct PluginSettings {
     window: slint::Weak<MainWindow>,
     writer: Sender<WriteRequest>,
+    settings: Rc<SharedSettings>,
     builtins: &'static [(&'static str, &'static str)],
     pick_folder: fn() -> io::Result<Option<PathBuf>>,
     jobs: Option<Sender<Job>>,
@@ -96,6 +100,8 @@ pub struct PluginSettings {
     /// 主窗口刚打开：下一次读取成功后逐个询问待授权插件。
     ask_on_load: bool,
     consent: Option<String>,
+    /// 关闭询问正在等待回答的插件。
+    clear_prompt: Option<String>,
     queue: VecDeque<String>,
     /// 已发给写线程、尚未收到提交确认的界面写入，按发出顺序；
     /// `Some(id)` 表示确认后删除该插件声明的用户级环境变量。
@@ -120,6 +126,7 @@ impl PluginSettings {
                 data_dir: env.data_dir.clone(),
                 db_path: env.db_path.clone(),
                 writer: env.writer.clone(),
+                settings: Rc::clone(&context.settings),
                 builtins: builtin_plugins(),
                 environment: Environment::current(),
                 pick_folder: platform::pick_folder,
@@ -131,13 +138,32 @@ impl PluginSettings {
     pub fn new(window: &MainWindow, config: PluginsConfig) -> Rc<RefCell<Self>> {
         let (jobs, queue) = unbounded();
         let (reply_sender, replies) = unbounded();
-        let writer = config.writer.clone();
-        let builtins = config.builtins;
-        let pick_folder = config.pick_folder;
-        let worker = spawn_worker(window.as_weak(), config, queue, reply_sender.clone());
+        let PluginsConfig {
+            data_dir,
+            db_path,
+            writer,
+            settings,
+            builtins,
+            environment,
+            pick_folder,
+            open_folder,
+        } = config;
+        let worker = spawn_worker(
+            window.as_weak(),
+            WorkerConfig {
+                data_dir,
+                db_path,
+                builtins,
+                environment,
+                open_folder,
+            },
+            queue,
+            reply_sender.clone(),
+        );
         let module = Rc::new(RefCell::new(Self {
             window: window.as_weak(),
             writer,
+            settings,
             builtins,
             pick_folder,
             jobs: Some(jobs),
@@ -151,6 +177,7 @@ impl PluginSettings {
             stats: None,
             ask_on_load: false,
             consent: None,
+            clear_prompt: None,
             queue: VecDeque::new(),
             unconfirmed: VecDeque::new(),
             rows: Rc::default(),
@@ -279,15 +306,31 @@ impl PluginSettings {
     fn publish(&mut self, window: &MainWindow) {
         let data = window.global::<PluginsData>();
         data.set_loading(!self.loaded && !data.get_read_failed());
-        self.publish_rows();
+        self.publish_rows(&data);
         self.publish_detail(&data);
         self.publish_consent(&data);
+        self.publish_clear_prompt(&data);
     }
 
     /// 就地更新列表：未换组的行保留其界面实例与键盘焦点。
-    fn publish_rows(&self) {
+    fn publish_rows(&self, data: &PluginsData) {
+        let order = self.settings.get().plugins.order;
         let mut next: Vec<PluginRow> = self.entries.iter().map(row).collect();
-        next.sort_by_key(|row| group_order(row.group));
+        next.sort_by(|left, right| {
+            group_order(left.group)
+                .cmp(&group_order(right.group))
+                .then_with(|| {
+                    match (
+                        position(&order, left.id.as_str()),
+                        position(&order, right.id.as_str()),
+                    ) {
+                        (Some(left), Some(right)) => left.cmp(&right),
+                        (Some(_), None) => Ordering::Less,
+                        (None, Some(_)) => Ordering::Greater,
+                        (None, None) => left.id.cmp(&right.id),
+                    }
+                })
+        });
         let mut previous = None;
         for row in &mut next {
             row.group_head = previous != Some(row.group);
@@ -296,6 +339,7 @@ impl PluginSettings {
 
         let model = &self.rows;
         let mut index = 0;
+        let mut removed = false;
         while let Some(current) = model.row_data(index) {
             if next
                 .iter()
@@ -304,6 +348,7 @@ impl PluginSettings {
                 index += 1;
             } else {
                 model.remove(index);
+                removed = true;
             }
         }
         for (index, row) in next.into_iter().enumerate() {
@@ -313,8 +358,24 @@ impl PluginSettings {
                         model.set_row_data(index, row);
                     }
                 }
-                _ => model.insert(index, row),
+                Some(current) => {
+                    // 换位的行仍在模型里：与它交换位置，不新增行
+                    let moved = (index + 1..model.row_count())
+                        .find(|at| model.row_data(*at).is_some_and(|other| other.id == row.id));
+                    match moved {
+                        Some(at) => {
+                            model.set_row_data(index, row);
+                            model.set_row_data(at, current);
+                        }
+                        None => model.insert(index, row),
+                    }
+                }
+                None => model.insert(index, row),
             }
+        }
+        // 换组的行换了界面实例，按下它的那次拖动无法再完成。
+        if removed {
+            data.invoke_end_drag();
         }
     }
 
@@ -467,6 +528,23 @@ impl PluginSettings {
     }
 
     fn set_enabled(&mut self, window: &MainWindow, id: &str, wanted: bool) {
+        if self.clear_prompt.is_some() {
+            return;
+        }
+        let Some(entry) = self.entry(id) else {
+            return;
+        };
+        // 关闭声明了用户级环境变量的插件：先询问是否同时清除（plugin-spec.md §3.5）。
+        if !wanted && entry.status == PluginStatus::Enabled && !entry.clear_prompts.is_empty() {
+            self.clear_prompt = Some(id.to_owned());
+            self.publish_clear_prompt(&window.global::<PluginsData>());
+            return;
+        }
+        self.save_enabled(window, id, wanted, !wanted);
+    }
+
+    /// `clears_env` 为真时，写入确认后删除该插件声明的用户级环境变量（见 [`Self::write_confirmed`]）。
+    fn save_enabled(&mut self, window: &MainWindow, id: &str, wanted: bool, clears_env: bool) {
         let Some(status) = self.entry(id).map(|entry| entry.status) else {
             return;
         };
@@ -488,7 +566,7 @@ impl PluginSettings {
             usage_digest: None,
             dedup_digest: None,
         };
-        if !self.save(window, id, patch, !wanted) {
+        if !self.save(window, id, patch, clears_env) {
             return;
         }
         if let Some(entry) = self.entry_mut(id) {
@@ -496,9 +574,73 @@ impl PluginSettings {
             entry.has_row = true;
             entry.declined = !wanted;
         }
-        // 行会换组并重建，让新开关取回焦点。
-        window.global::<PluginsData>().set_focus_id(id.into());
         self.saved(window, id.to_owned());
+    }
+
+    /// 关闭询问的回答：“同时关闭”才删除用户级环境变量，两种回答都停用插件（plugin-spec.md §3.5）。
+    fn resolve_clear_prompt(&mut self, window: &MainWindow, clears_env: bool) {
+        let Some(id) = self.clear_prompt.take() else {
+            return;
+        };
+        self.publish_clear_prompt(&window.global::<PluginsData>());
+        self.save_enabled(window, &id, false, clears_env);
+    }
+
+    fn publish_clear_prompt(&mut self, data: &PluginsData) {
+        let text = self
+            .clear_prompt
+            .as_deref()
+            .and_then(|id| self.entry(id))
+            .map(|entry| {
+                entry
+                    .clear_prompts
+                    .iter()
+                    .map(|prompt| crate::tr!(prompt))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+        match text {
+            Some(text) => {
+                data.set_clear_prompt_text(text.into());
+                data.set_clear_prompt_open(true);
+            }
+            None => {
+                self.clear_prompt = None;
+                data.set_clear_prompt_open(false);
+            }
+        }
+    }
+
+    /// 同一分组内两行交换位置，并写入设置的软件顺序（ui.md §4.6、decisions.md D124）。
+    fn reorder(&self, window: &MainWindow, from: &str, to: &str) {
+        let (Some(from_entry), Some(to_entry)) = (self.entry(from), self.entry(to)) else {
+            return;
+        };
+        if from == to || group(from_entry) != group(to_entry) {
+            return;
+        }
+        let mut order = self.settings.get().plugins.order;
+        let mut unlisted: Vec<String> = self
+            .entries
+            .iter()
+            .map(|entry| entry.id.clone())
+            .filter(|id| !order.contains(id))
+            .collect();
+        unlisted.sort();
+        order.extend(unlisted);
+        let (Some(first), Some(second)) = (position(&order, from), position(&order, to)) else {
+            return;
+        };
+        order.swap(first, second);
+        let sent = self
+            .settings
+            .update(|settings| settings.plugins.order = order);
+        if let Err(error) = &sent {
+            eprintln!("保存软件顺序失败：{error}");
+        }
+        let data = window.global::<PluginsData>();
+        data.set_save_failed(sent.is_err());
+        self.publish_rows(&data);
     }
 
     /// 用户手动关闭插件的写入确认后删除其声明的用户级环境变量，与根目录是否存在无关（plugin-spec.md §3.5）。
@@ -704,12 +846,13 @@ impl ViewModule for PluginSettings {
         let Some(window) = self.window.upgrade() else {
             return;
         };
+        // 关闭设置时，询问中的对话框等同“保持开启”
+        self.resolve_clear_prompt(&window, false);
         let data = window.global::<PluginsData>();
         data.set_choosing_root_id(false);
         data.set_pick_failed(false);
         data.set_save_failed(false);
         data.set_open_failed(false);
-        data.set_focus_id(SharedString::new());
     }
 
     fn data_changed(&mut self, signal: &ChangeSignal) {
@@ -804,6 +947,22 @@ fn register(window: &MainWindow, module: &Rc<RefCell<PluginSettings>>) {
     data.on_consent_declined(move || with(&weak, PluginSettings::decline_consent));
     let weak = Rc::downgrade(module);
     data.on_consent_dismissed(move || with(&weak, PluginSettings::dismiss_consent));
+    let weak = Rc::downgrade(module);
+    data.on_reorder_requested(move |from, to| {
+        with(&weak, |module, window| module.reorder(window, &from, &to));
+    });
+    let weak = Rc::downgrade(module);
+    data.on_clear_prompt_accepted(move || {
+        with(&weak, |module, window| {
+            module.resolve_clear_prompt(window, true);
+        });
+    });
+    let weak = Rc::downgrade(module);
+    data.on_clear_prompt_kept(move || {
+        with(&weak, |module, window| {
+            module.resolve_clear_prompt(window, false);
+        });
+    });
 }
 
 /// 在模块与窗口仍存在时执行界面回调。
@@ -820,9 +979,18 @@ fn with(
     }
 }
 
+/// 读取线程用到的配置；软件顺序的读写留在界面线程。
+struct WorkerConfig {
+    data_dir: PathBuf,
+    db_path: PathBuf,
+    builtins: &'static [(&'static str, &'static str)],
+    environment: Result<Environment, RootError>,
+    open_folder: fn(&Path) -> io::Result<()>,
+}
+
 fn spawn_worker(
     window: slint::Weak<MainWindow>,
-    config: PluginsConfig,
+    config: WorkerConfig,
     queue: Receiver<Job>,
     replies: Sender<Reply>,
 ) -> JoinHandle<()> {
@@ -853,7 +1021,7 @@ fn spawn_worker(
         .expect("启动插件设置读取线程失败")
 }
 
-fn run_job(job: Job, config: &PluginsConfig) -> Reply {
+fn run_job(job: Job, config: &WorkerConfig) -> Reply {
     match job {
         Job::Load => Reply::Loaded(
             load::load(
@@ -891,21 +1059,17 @@ fn open_in_file_manager(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// 分组只由是否发现该客户端的数据决定，与是否启用无关（ui.md §4.6）。
 fn group(entry: &Entry) -> PluginGroup {
-    match entry.status {
-        PluginStatus::LoadFailed => PluginGroup::Failed,
-        PluginStatus::Disabled | PluginStatus::NeedsApproval | PluginStatus::NeedsReapproval => {
-            PluginGroup::Disabled
-        }
-        PluginStatus::Enabled => {
-            let found = !entry.auto_roots.is_empty()
-                || entry.manual_roots.iter().any(|manual| manual.exists);
-            if found {
-                PluginGroup::Found
-            } else {
-                PluginGroup::Missing
-            }
-        }
+    if entry.status == PluginStatus::LoadFailed {
+        return PluginGroup::Failed;
+    }
+    let found =
+        !entry.auto_roots.is_empty() || entry.manual_roots.iter().any(|manual| manual.exists);
+    if found {
+        PluginGroup::Found
+    } else {
+        PluginGroup::Missing
     }
 }
 
@@ -913,9 +1077,13 @@ fn group_order(group: PluginGroup) -> u8 {
     match group {
         PluginGroup::Found => 0,
         PluginGroup::Missing => 1,
-        PluginGroup::Disabled => 2,
-        PluginGroup::Failed => 3,
+        PluginGroup::Failed => 2,
     }
+}
+
+/// 插件在设置顺序中的位置；未列出的排在最后，按插件标识排序（ui.md §4.6）。
+fn position(order: &[String], id: &str) -> Option<usize> {
+    order.iter().position(|listed| listed == id)
 }
 
 fn row(entry: &Entry) -> PluginRow {
@@ -932,6 +1100,12 @@ fn row(entry: &Entry) -> PluginRow {
         pending: entry.pending(),
         group: group(entry),
         group_head: false,
+        notice: entry
+            .notice
+            .as_deref()
+            .map(|notice| crate::tr!(notice))
+            .unwrap_or_default()
+            .into(),
     }
 }
 

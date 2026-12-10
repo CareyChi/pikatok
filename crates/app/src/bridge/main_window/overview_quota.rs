@@ -15,23 +15,51 @@ const WEEKLY: (u32, &str) = (10_080, "7d");
 const FULL_PPM: u32 = 1_000_000;
 /// 剩余不足 10% 用 `low` 色；与电量面板的 LOW_PPM 同值。
 const LOW_PPM: u32 = 100_000;
-/// 一格电量的比例；与电量面板的 CELL_PPM 同值。
-const CELL_PPM: u32 = 100_000;
-/// 电量格的格数。
-const CELLS: usize = 10;
+/// 额度条的分块数：每块代表 25%（ui.md §4.4）。
+const SEGMENTS: usize = 4;
+/// 一个分块的比例。
+const SEGMENT_PPM: u32 = FULL_PPM / SEGMENTS as u32;
+/// 额度条四档的边界（ui.md §4.4）：剩余 ≥ 75% 为 ok、≥ 50% 为 tier-mid、≥ 25% 为 ahead、其余 low。
+const TIER_OK_PPM: u32 = FULL_PPM * 3 / 4;
+const TIER_MID_PPM: u32 = FULL_PPM / 2;
+const TIER_AHEAD_PPM: u32 = FULL_PPM / 4;
 
-/// 一个窗口的额度数据。颜色档位与节奏刻度的口径与电量面板一致。
+/// 额度条填充色的四档，按剩余比例分（ui.md §4.4）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaTier {
+    /// 剩余 ≥ 75%，用 ok 色。
+    Ok,
+    /// 剩余 ≥ 50%，用 tier-mid 色。
+    Mid,
+    /// 剩余 ≥ 25%，用 ahead 色。
+    Ahead,
+    /// 剩余 < 25%，用 low 色。
+    Low,
+}
+
+/// 刷新倒计时文案：完整文案与放不下时用的紧凑文案。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Countdown {
+    /// 完整文案，如 `5d 2h 30min 后刷新`。
+    pub full: String,
+    /// 紧凑文案，如 `5d 2h 30min`。
+    pub short: String,
+}
+
+/// 一个窗口的额度数据。节奏刻度的口径与电量面板一致；额度条按剩余比例分四档。
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuotaWindow {
     /// 周期，如 `5小时`、`周`。
     pub label: String,
-    /// 剩余百分比，如 `62%`。
+    /// 剩余百分比，如 `62%`；只用于读屏。
     pub percent: String,
     /// 刷新倒计时；没有重置时间或已过期时为 `None`。
-    pub countdown: Option<String>,
-    /// 10 格各自的点亮比例，左起点亮。
+    pub countdown: Option<Countdown>,
+    /// 4 个分块各自的点亮比例，左起点亮。
     pub fills: Vec<f32>,
-    /// 颜色档位。
+    /// 额度条填充色的档位，按剩余比例分档。
+    pub tier: QuotaTier,
+    /// 颜色档位；回满时间已过的窗口为 `Stale`，额度条用 text-dim。
     pub tone: Tone,
     /// 窗口剩余时间比例；没有重置时间或已过期时为 `None`。
     pub tick: Option<f32>,
@@ -161,36 +189,60 @@ impl Selected<'_> {
                 .filter(|_| !expired)
                 .map(|reset| countdown(reset, now)),
             fills: fills(remaining),
+            tier: tier(remaining),
             tone,
             tick,
         }
     }
 }
 
-/// 10 格各自的点亮比例，左起点亮；与电量面板同口径。
+/// 额度条填充色的档位：按剩余比例分四档（ui.md §4.4）。
+fn tier(remaining_ppm: u32) -> QuotaTier {
+    if remaining_ppm >= TIER_OK_PPM {
+        QuotaTier::Ok
+    } else if remaining_ppm >= TIER_MID_PPM {
+        QuotaTier::Mid
+    } else if remaining_ppm >= TIER_AHEAD_PPM {
+        QuotaTier::Ahead
+    } else {
+        QuotaTier::Low
+    }
+}
+
+/// 4 个分块各自的点亮比例，左起点亮；边界分块按比例部分填充。
 fn fills(remaining_ppm: u32) -> Vec<f32> {
-    (0..CELLS)
-        .map(|cell| {
+    (0..SEGMENTS)
+        .map(|segment| {
             remaining_ppm
-                .saturating_sub(cell as u32 * CELL_PPM)
-                .min(CELL_PPM) as f32
-                / CELL_PPM as f32
+                .saturating_sub(segment as u32 * SEGMENT_PPM)
+                .min(SEGMENT_PPM) as f32
+                / SEGMENT_PPM as f32
         })
         .collect()
 }
 
 /// 距 `reset`（晚于 `now`）的倒计时：分钟向上取整，省略为零的高位单位。
-fn countdown(reset: Timestamp, now: Timestamp) -> String {
+/// 完整文案带“后刷新”，紧凑文案只留时长；两者都由 i18n 给出。
+fn countdown(reset: Timestamp, now: Timestamp) -> Countdown {
     let left = reset.duration_since(now);
     let seconds = left.as_secs() + i64::from(left.subsec_nanos() > 0);
     let total = (seconds + 59) / 60;
     let (days, hours, minutes) = (total / 1_440, total / 60 % 24, total % 60);
     if days > 0 {
-        crate::tr!("{}d {}h {}min 后刷新", days, hours, minutes)
+        Countdown {
+            full: crate::tr!("{}d {}h {}min 后刷新", days, hours, minutes),
+            short: crate::tr!("{}d {}h {}min", days, hours, minutes),
+        }
     } else if hours > 0 {
-        crate::tr!("{}h {}min 后刷新", hours, minutes)
+        Countdown {
+            full: crate::tr!("{}h {}min 后刷新", hours, minutes),
+            short: crate::tr!("{}h {}min", hours, minutes),
+        }
     } else {
-        crate::tr!("{}min 后刷新", minutes)
+        Countdown {
+            full: crate::tr!("{}min 后刷新", minutes),
+            short: crate::tr!("{}min", minutes),
+        }
     }
 }
 
@@ -335,13 +387,31 @@ mod tests {
     }
 
     #[test]
-    fn cells_light_up_from_the_left_with_a_partial_boundary_cell() {
-        // 剩余 35%：前三格满、第四格半亮，其余熄灭
+    fn segments_light_up_from_the_left_with_a_partial_boundary_segment() {
+        // 剩余 35%：第一段满、第二段四成，其余熄灭
         let accounts = [account(1, vec![window("5h", "5h", 300, 650_000)])];
         let block = quota_block(&accounts, &now(), QuotaOrder::Remaining);
         let fills = &block.rows[0].five_hour.as_ref().unwrap().fills;
-        assert_eq!(fills.len(), 10);
-        assert_eq!(&fills[..5], &[1.0, 1.0, 1.0, 0.5, 0.0]);
+        assert_eq!(fills.len(), 4);
+        assert_eq!(&fills[..], &[1.0, 0.4, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn segments_follow_the_quarter_boundaries() {
+        // 每段 25%：剩余正好落在档位边界时该段整亮
+        let cases: [(u32, [f32; 4]); 5] = [
+            (0, [1.0, 1.0, 1.0, 1.0]),
+            (250_000, [1.0, 1.0, 1.0, 0.0]),
+            (500_000, [1.0, 1.0, 0.0, 0.0]),
+            (750_000, [1.0, 0.0, 0.0, 0.0]),
+            (1_000_000, [0.0, 0.0, 0.0, 0.0]),
+        ];
+        for (used, expected) in cases {
+            let accounts = [account(1, vec![window("5h", "5h", 300, used)])];
+            let block = quota_block(&accounts, &now(), QuotaOrder::Remaining);
+            let fills = &block.rows[0].five_hour.as_ref().unwrap().fills;
+            assert_eq!(&fills[..], &expected[..], "{used}");
+        }
     }
 
     #[test]
@@ -362,21 +432,56 @@ mod tests {
             assert_eq!(mine.label, panel.label);
             assert_eq!(mine.percent, panel.percent);
             assert_eq!(mine.tick, panel.tick, "{used}");
-            assert_eq!(mine.fills, panel.fills(), "{used}");
+            // 每个分块按自身宽度（25%）点亮：点亮比例之和除以分块数才是整条的剩余比例，
+            // 与电量面板的剩余比例一致
+            let ratio: f32 = mine.fills.iter().sum::<f32>() / SEGMENTS as f32;
+            let expected = remaining_ppm(used) as f32 / FULL_PPM as f32;
+            assert!((ratio - expected).abs() < 0.001, "{used}");
         }
     }
 
     #[test]
     fn countdown_omits_leading_zero_units_and_rounds_minutes_up() {
-        for (seconds, text) in [
-            (1, "1min 后刷新"),
-            (30 * 60, "30min 后刷新"),
-            (59 * 60 + 1, "1h 0min 后刷新"),
-            (2 * 3_600 + 30 * 60, "2h 30min 后刷新"),
-            (86_400, "1d 0h 0min 后刷新"),
-            (5 * 86_400 + 2 * 3_600 + 29 * 60 + 1, "5d 2h 30min 后刷新"),
+        for (seconds, full, short) in [
+            (1, "1min 后刷新", "1min"),
+            (30 * 60, "30min 后刷新", "30min"),
+            (59 * 60 + 1, "1h 0min 后刷新", "1h 0min"),
+            (2 * 3_600 + 30 * 60, "2h 30min 后刷新", "2h 30min"),
+            (86_400, "1d 0h 0min 后刷新", "1d 0h 0min"),
+            (
+                5 * 86_400 + 2 * 3_600 + 29 * 60 + 1,
+                "5d 2h 30min 后刷新",
+                "5d 2h 30min",
+            ),
         ] {
-            assert_eq!(countdown(after(seconds), now().timestamp()), text);
+            let countdown = countdown(after(seconds), now().timestamp());
+            assert_eq!(countdown.full, full, "{seconds}");
+            assert_eq!(countdown.short, short, "{seconds}");
+        }
+    }
+
+    #[test]
+    fn tier_follows_the_remaining_ratio_boundaries() {
+        // 剩余比例的档位边界：100%、75%、50%、25%、0%
+        for (used, tier) in [
+            (0, QuotaTier::Ok),
+            (249_999, QuotaTier::Ok),
+            (250_000, QuotaTier::Ok),
+            (250_001, QuotaTier::Mid),
+            (499_999, QuotaTier::Mid),
+            (500_000, QuotaTier::Mid),
+            (500_001, QuotaTier::Ahead),
+            (749_999, QuotaTier::Ahead),
+            (750_000, QuotaTier::Ahead),
+            (750_001, QuotaTier::Low),
+            (1_000_000, QuotaTier::Low),
+            // 用量超过上限时剩余为 0
+            (1_200_000, QuotaTier::Low),
+        ] {
+            let accounts = [account(1, vec![window("5h", "5h", 300, used)])];
+            let block = quota_block(&accounts, &now(), QuotaOrder::Remaining);
+            let mine = block.rows[0].five_hour.as_ref().unwrap();
+            assert_eq!(mine.tier, tier, "{used}");
         }
     }
 

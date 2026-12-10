@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { TARGETS, readTomlString, highestStable, planRelease, assetVersion, assetNames } = require('./ci-version.cjs');
+const { TARGETS, readTomlString, highestStable, planRelease, buildVersion, assetVersion, assetNames } = require('./ci-version.cjs');
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 const release = (tag_name, options = {}) => ({ tag_name, draft: false, prerelease: false, published_at: '2026-01-01T00:00:00Z', ...options });
@@ -54,6 +54,15 @@ test('开发版：下一个补丁号加提交前 8 位；Cargo 版本更高时�
   assert.equal(planRelease('dev', '0.1.1', '0.1.0', SHA), '0.1.1+01234567');
   assert.equal(planRelease('dev', '0.2.0', '0.1.0', SHA), '0.2.0+01234567');
   assert.equal(planRelease('pull_request', '0.1.0', undefined, SHA), '0.1.1+01234567');
+});
+
+test('构建版本：仅开发版发布返回与标签一致的完整版本，正式版与不发布为空', () => {
+  const devRelease = planRelease('dev', '0.1.0', undefined, SHA);
+  assert.equal(devRelease, '0.1.1+01234567');
+  assert.equal(buildVersion('dev', true, devRelease), '0.1.1+01234567');
+  assert.equal(buildVersion('dev', false, devRelease), '');
+  assert.equal(buildVersion('stable', true, '0.2.0'), '');
+  assert.equal(buildVersion('pull_request', false, devRelease), '');
 });
 
 test('资产文件名里的版本不含 +', () => {

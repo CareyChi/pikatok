@@ -18,7 +18,7 @@ use app::bridge::Bridge;
 use app::bridge::main_window::range_chart::{apply_chart_metric, sync_chart};
 use app::bridge::main_window::ui::{
     AccountsData, AccountsStep, ClientBarData, LedgerData, LedgerStatusFilter, MainView,
-    MainWindow, OverviewData, QuotaBlockTone, Theme, ThemeMode,
+    MainWindow, OverviewData, QuotaBlockTier, QuotaBlockTone, Theme, ThemeMode,
 };
 use app::bridge::main_window::views::{MainViews, Page, SharedSettings, ViewEnv};
 use app::bridge::main_window::{RangeRulerState, range_model::RangeSelection, range_series_reader};
@@ -495,6 +495,34 @@ mod overview_collapse_probe {
     }
 }
 
+// 单独编译额度块，验证倒计时放不下时整体省略（ui.md §4.4）。
+mod quota_countdown_probe {
+    slint::slint! {
+        #[edition = "1.19"]
+        import {
+            QuotaBlock,
+            QuotaBlockTier,
+            QuotaBlockTone,
+            QuotaRowView,
+            QuotaWindowView,
+        } from "../ui/widgets/quota_block.slint";
+        export { QuotaBlockTier, QuotaBlockTone, QuotaRowView, QuotaWindowView }
+        export component QuotaCountdownProbe inherits Window {
+            in property <[QuotaRowView]> rows: [];
+            // 额度块宽度：窄块放不下倒计时，宽块放得下
+            in property <length> block-width: 240px;
+            width: 700px;
+            height: 120px;
+            block := QuotaBlock {
+                rows: root.rows;
+                has-accounts: true;
+                width: root.block-width;
+                height: 100%;
+            }
+        }
+    }
+}
+
 fn verify_overview_chart_collapse(adapter: &Rc<MinimalSoftwareWindow>) {
     let size = PhysicalSize::new(986, 616);
     adapter.set_size(size);
@@ -548,8 +576,25 @@ fn verify_overview_chart_collapse(adapter: &Rc<MinimalSoftwareWindow>) {
     probe.hide().unwrap();
 }
 
+/// 离屏平台整个进程只能安装一次，且界面窗口只能在安装平台的线程里创建，
+/// 因此这几项放在同一个测试里顺序执行。
 #[test]
-fn overview_follows_range_and_data_and_embeds_ledger() {
+fn overview_behaviour() {
+    let events: Events = Arc::default();
+    let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Offscreen {
+        window: Rc::clone(&adapter),
+        events: Arc::clone(&events),
+    }))
+    .unwrap();
+    overview_follows_range_and_data_and_embeds_ledger(Rc::clone(&adapter), &events);
+    overview_quota_countdown_is_omitted_when_the_short_text_does_not_fit(&adapter);
+}
+
+fn overview_follows_range_and_data_and_embeds_ledger(
+    adapter: Rc<MinimalSoftwareWindow>,
+    events: &Events,
+) {
     common::init_resources();
     let dir = std::env::temp_dir().join(format!("pikatok-overview-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
@@ -559,13 +604,6 @@ fn overview_follows_range_and_data_and_embeds_ledger() {
     let blocked_plugins = dir.join("plugins");
     fs::write(&blocked_plugins, "").unwrap();
 
-    let events: Events = Arc::default();
-    let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    slint::platform::set_platform(Box::new(Offscreen {
-        window: Rc::clone(&adapter),
-        events: Arc::clone(&events),
-    }))
-    .unwrap();
     verify_overview_chart_collapse(&adapter);
     let screen = Screen {
         adapter,
@@ -630,7 +668,7 @@ fn overview_follows_range_and_data_and_embeds_ledger() {
     window.show().unwrap();
     screen.shoot(&window, "loading", 986, 616, 1.0);
     views.window_shown();
-    pump_until(&events, || data.get_loaded() && data.get_quota_failed());
+    pump_until(events, || data.get_loaded() && data.get_quota_failed());
     assert!(!data.get_quota_loaded());
     screen.shoot(&window, "error", 986, 616, 1.0);
 
@@ -649,7 +687,7 @@ fn overview_follows_range_and_data_and_embeds_ledger() {
             days: BTreeSet::from([date(2026, 12, 7)]),
         })
         .unwrap();
-    pump_until(&events, || {
+    pump_until(events, || {
         data.get_requests() == "8" && !ledger.get_loading() && ledger.get_requests().row_count() > 0
     });
     assert!(!data.get_failed());
@@ -658,15 +696,37 @@ fn overview_follows_range_and_data_and_embeds_ledger() {
     assert!(!data.get_cost().contains('≈'));
     // 输出 82400 / 总量 1874400；上一范围 50000 / 750000。
     assert_eq!(data.get_output_share(), "4%");
-    assert_eq!(data.get_output_share_delta(), "-2");
-    assert!(!data.get_cost_delta().is_empty());
     assert_eq!(ledger.get_unpriced_count(), "1");
+
+    // 客户端按钮：没有汇率时按原币种分段显示，每段用按钮的紧凑写法（ui.md §4.1、§4.6）。
+    let bar = window.global::<ClientBarData>();
+    pump_until(events, || {
+        bar.get_items().row_count() > 0
+            && bar
+                .get_items()
+                .row_data(0)
+                .is_some_and(|item| item.cost != "—" && !item.cost.is_empty())
+    });
+    let button_costs: Vec<_> = (0..bar.get_items().row_count())
+        .map(|index| {
+            let item = bar.get_items().row_data(index).unwrap();
+            (item.plugin_id.to_string(), item.cost.to_string())
+        })
+        .collect();
+    assert_eq!(
+        button_costs,
+        [
+            ("".to_owned(), "$67.3 + ¥86.2".to_owned()),
+            ("example-agent".to_owned(), "$62.7".to_owned()),
+            ("example-second-agent".to_owned(), "$4.5 + ¥86.2".to_owned()),
+        ]
+    );
 
     // 订阅额度块：没有账户。
     signals_tx
         .send(ChangeSignal::AccountChanged { id: 0 })
         .unwrap();
-    pump_until(&events, || data.get_quota_loaded());
+    pump_until(events, || data.get_quota_loaded());
     assert!(!data.get_quota_failed());
     assert!(!data.get_has_accounts());
     assert_eq!(data.get_quota_rows().row_count(), 0);
@@ -680,7 +740,7 @@ fn overview_follows_range_and_data_and_embeds_ledger() {
     signals_tx
         .send(ChangeSignal::AccountChanged { id: 1 })
         .unwrap();
-    pump_until(&events, || data.get_has_accounts());
+    pump_until(events, || data.get_has_accounts());
     assert_eq!(data.get_quota_rows().row_count(), 0);
     screen.shoot(&window, "quota-no-window", 986, 616, 1.0);
 
@@ -707,7 +767,7 @@ fn overview_follows_range_and_data_and_embeds_ledger() {
     signals_tx
         .send(ChangeSignal::QuotaChanged { account_id: 2 })
         .unwrap();
-    pump_until(&events, || data.get_quota_rows().row_count() == 2);
+    pump_until(events, || data.get_quota_rows().row_count() == 2);
     let quota_row = |name: &str| {
         data.get_quota_rows()
             .iter()
@@ -722,21 +782,25 @@ fn overview_follows_range_and_data_and_embeds_ledger() {
     assert_eq!(five_hour.label, "5小时");
     assert_eq!(five_hour.percent, "62%");
     assert_eq!(five_hour.countdown, "2h 30min 后刷新");
-    // 剩余 62% 高于时间剩余比例，颜色为 charge。
+    // 放不下时用的紧凑文案由 Rust 一并给出
+    assert_eq!(five_hour.countdown_short, "2h 30min");
+    // 剩余 62% 高于时间剩余比例，与电量面板同口径为 charge。
     assert_eq!(five_hour.tone, QuotaBlockTone::Charge);
-    // 10 格自左点亮：前六格满、第七格两成。
+    // 额度条按剩余比例取档：62% 落在 50%–75% 档
+    assert_eq!(five_hour.tier, QuotaBlockTier::Mid);
+    // 4 个分块自左点亮：前两块满，第三块点 48%。
     let fills: Vec<f32> = five_hour.fills.iter().collect();
-    assert_eq!(
-        fills,
-        vec![1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.2, 0.0, 0.0, 0.0]
-    );
+    assert_eq!(fills, vec![1.0, 1.0, 0.48, 0.0]);
     // 节奏刻度在 5 小时窗口剩余时间过半处。
     assert!((0.4..0.5).contains(&five_hour.tick));
     let weekly = normal.weekly;
     assert_eq!(weekly.label, "周");
     assert_eq!(weekly.percent, "20%");
-    // 剩余 20% 低于时间剩余比例（约 43%），颜色为 ahead。
+    // 剩余 20% 低于时间剩余比例（约 43%），与电量面板同口径为 ahead；
+    // 额度条按剩余比例取档，不看这个档位。
     assert_eq!(weekly.tone, QuotaBlockTone::Ahead);
+    // 额度条按剩余比例取档：20% 落在 25% 以下
+    assert_eq!(weekly.tier, QuotaBlockTier::Low);
     assert!((0.4..0.45).contains(&weekly.tick));
     let failed = quota_row("示例出错账户");
     assert_eq!(failed.error, "网络错误");
@@ -744,6 +808,9 @@ fn overview_follows_range_and_data_and_embeds_ledger() {
     // 回满时间已过的窗口用电量格用 text-dim，且不写倒计时。
     assert_eq!(failed.five_hour.tone, QuotaBlockTone::Dim);
     assert_eq!(failed.five_hour.countdown, "");
+    assert_eq!(failed.five_hour.countdown_short, "");
+    // 档位仍按剩余比例给出（剩余 90%），画不画由界面决定
+    assert_eq!(failed.five_hour.tier, QuotaBlockTier::Ok);
     assert!(!failed.weekly.present);
 
     screen.shoot(&window, "normal-986x616", 986, 616, 1.0);
@@ -763,15 +830,16 @@ fn overview_follows_range_and_data_and_embeds_ledger() {
         window.window().dispatch_event(WindowEvent::PointerMoved {
             position: LogicalPosition::new(669.0, y as f32),
         });
-        pump(&events);
+        pump(events);
         screen.render(size) != idle
     });
     assert!(hovered);
     window.window().dispatch_event(WindowEvent::PointerExited);
 
-    // 键盘：先经过客户端按钮与六个时间范围按钮，其后是五个读数，逐个切换柱状图指标。
+    // 键盘：先经过标题栏三个按钮（概览、定价、设置）、客户端按钮与六个时间范围按钮，
+    // 其后是五个读数，逐个切换柱状图指标。
     let client_bar = window.global::<ClientBarData>();
-    let header_stops = client_bar.get_items().row_count() + 6;
+    let header_stops = 3 + client_bar.get_items().row_count() + 6;
     for _ in 0..header_stops {
         press(&window, Key::Tab);
     }
@@ -789,7 +857,7 @@ fn overview_follows_range_and_data_and_embeds_ledger() {
     // 概览内展开表格明细并打开抽屉，按 Esc 关闭抽屉而不离开概览（ui.md §4.8）。
     let first_group = ledger.get_requests().row_data(0).unwrap().group_key;
     ledger.invoke_group_toggled(first_group);
-    pump_until(&events, || {
+    pump_until(events, || {
         !ledger.get_loading_more()
             && ledger
                 .get_requests()
@@ -806,12 +874,12 @@ fn overview_follows_range_and_data_and_embeds_ledger() {
 
     // 未计价“查看”在概览内生效（不跳离概览）。
     ledger.invoke_status_filter_changed(LedgerStatusFilter::Unpriced);
-    pump_until(&events, || {
+    pump_until(events, || {
         !ledger.get_loading() && ledger.get_status_filter() == LedgerStatusFilter::Unpriced
     });
     assert_eq!(window.get_active_view(), MainView::Overview);
     ledger.invoke_status_filter_changed(LedgerStatusFilter::All);
-    pump_until(&events, || !ledger.get_loading());
+    pump_until(events, || !ledger.get_loading());
 
     // 单日范围。
     let single_day = days(date(2026, 11, 1), date(2026, 11, 2));
@@ -822,23 +890,22 @@ fn overview_follows_range_and_data_and_embeds_ledger() {
         c.apply_series(read_series(single_day, None).unwrap());
         sync_chart(&window, &c);
     }
-    pump_until(&events, || data.get_requests() == "1");
+    pump_until(events, || data.get_requests() == "1");
     assert_eq!(ledger.get_unpriced_count(), "");
 
     // 全部未计价的范围：金额未知。
     let unpriced_day = days(date(2026, 10, 20), date(2026, 10, 21));
     ruler.select(unpriced_day);
-    pump_until(&events, || {
+    pump_until(events, || {
         data.get_cost() == "—" && data.get_requests() == "1"
     });
 
     // 空范围：读数均为 —，订阅额度块不受影响。
     let empty_day = days(date(2026, 12, 8), date(2026, 12, 9));
     ruler.select(empty_day);
-    pump_until(&events, || data.get_requests() == "—");
+    pump_until(events, || data.get_requests() == "—");
     assert_eq!(data.get_cost(), "—");
     assert_eq!(data.get_output_share(), "—");
-    assert_eq!(data.get_output_share_delta(), "");
     assert_eq!(data.get_quota_rows().row_count(), 2);
 
     // 恢复近 7 天，订阅行数超过可用高度时在块内滚动，且滚动条不压住文字。
@@ -866,7 +933,7 @@ fn overview_follows_range_and_data_and_embeds_ledger() {
     signals_tx
         .send(ChangeSignal::AccountChanged { id: 4 })
         .unwrap();
-    pump_until(&events, || {
+    pump_until(events, || {
         data.get_quota_rows().row_count() == 8 && data.get_requests() == "8"
     });
     screen.shoot(&window, "quota-many-986x616", 986, 616, 1.0);
@@ -875,7 +942,7 @@ fn overview_follows_range_and_data_and_embeds_ledger() {
     // “添加账户”直接打开添加账户表单，同电量面板。
     let accounts = window.global::<AccountsData>();
     data.invoke_add_account_activated();
-    pump_until(&events, || accounts.get_step() == AccountsStep::Choose);
+    pump_until(events, || accounts.get_step() == AccountsStep::Choose);
     assert!(window.get_settings_open());
     assert_eq!(views.page(), Some(Page::Settings));
 
@@ -886,4 +953,70 @@ fn overview_follows_range_and_data_and_embeds_ledger() {
     drop((signals_tx, writes));
     bridge.join().unwrap();
     fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 倒计时三档：整串、紧凑文案、整体省略（ui.md §4.4）。
+fn overview_quota_countdown_is_omitted_when_the_short_text_does_not_fit(
+    adapter: &Rc<MinimalSoftwareWindow>,
+) {
+    common::init_resources();
+    let probe = quota_countdown_probe::QuotaCountdownProbe::new().unwrap();
+    probe.show().unwrap();
+    let size = PhysicalSize::new(700, 120);
+    adapter.set_size(size);
+    let render = || -> Vec<u8> {
+        let mut buffer =
+            vec![PremultipliedRgbaColor::default(); (size.width * size.height) as usize];
+        for _ in 0..2 {
+            slint::platform::update_timers_and_animations();
+            adapter.request_redraw();
+            adapter.draw_if_needed(|renderer| {
+                renderer.render(&mut buffer, size.width as usize);
+            });
+        }
+        buffer
+            .iter()
+            .flat_map(|pixel| [pixel.red, pixel.green, pixel.blue])
+            .collect()
+    };
+    let window_view =
+        |present: bool, countdown: &str, short: &str| quota_countdown_probe::QuotaWindowView {
+            present,
+            label: "5小时".into(),
+            percent: "62%".into(),
+            countdown: countdown.into(),
+            countdown_short: short.into(),
+            fills: slint::ModelRc::new(slint::VecModel::from(vec![1.0f32, 1.0, 0.5, 0.0])),
+            tier: quota_countdown_probe::QuotaBlockTier::Mid,
+            tone: quota_countdown_probe::QuotaBlockTone::Charge,
+            tick: 0.5,
+        };
+    let row = |countdown: &str, short: &str| quota_countdown_probe::QuotaRowView {
+        badge: "EX".into(),
+        plugin_id: "".into(),
+        color_index: 0,
+        hover_text: "示例订阅 · Example Pro".into(),
+        error: "".into(),
+        five_hour: window_view(true, countdown, short),
+        weekly: window_view(false, "", ""),
+    };
+    let rows = |countdown: &str, short: &str| {
+        slint::ModelRc::new(slint::VecModel::from(vec![row(countdown, short)]))
+    };
+
+    // 窄块：紧凑文案也放不下，倒计时整体不显示，与没有倒计时时画面相同
+    probe.set_block_width(240.0);
+    probe.set_rows(rows("12d 3h 45min 后刷新", "12d 3h 45min"));
+    let narrow = render();
+    probe.set_rows(rows("", ""));
+    let narrow_without = render();
+    assert_eq!(narrow, narrow_without, "放不下时倒计时应整体省略");
+
+    // 宽块：倒计时仍显示（上一条不是因整块没画出来而通过）
+    probe.set_block_width(600.0);
+    probe.set_rows(rows("12d 3h 45min 后刷新", "12d 3h 45min"));
+    let wide = render();
+    probe.set_rows(rows("", ""));
+    let wide_without = render();
+    assert_ne!(wide, wide_without, "放得下时倒计时应显示");
 }

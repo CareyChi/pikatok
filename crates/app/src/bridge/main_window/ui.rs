@@ -34,6 +34,7 @@ slint::slint! {
     } from "../../../ui/main.slint";
     import { RefreshData } from "../../../ui/views/settings/refresh.slint";
     import { PluginIcons } from "../../../ui/widgets/plugin_icons.slint";
+    import { HeatCell, HeatMonth, HeatmapData } from "../../../ui/widgets/heatmap.slint";
     export {
         AboutData,
         AccountsData,
@@ -44,6 +45,9 @@ slint::slint! {
         ClientItem,
         CurrencyData,
         DateRangeData,
+        HeatCell,
+        HeatMonth,
+        HeatmapData,
         LedgerData,
         MainView,
         MainWindow,

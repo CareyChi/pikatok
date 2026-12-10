@@ -18,7 +18,18 @@ export global ClientBarData {
     // 选中的插件标识；空串为“全部”。
     in-out property <string> selected_plugin_id: "";
 
+    // 按钮固定宽度与按钮间距（ui.md §4.1）
+    out property <length> button_width: 72px;
+    out property <length> button_spacing: Theme.space_4;
+
+    // 拖拽交换：拖动中的按钮序号与落点序号，-1 表示没有；本次按压是否移动过指针。
+    in-out property <int> drag_index: -1;
+    in-out property <int> drop_index: -1;
+    in-out property <bool> drag_moved: false;
+
     callback plugin_selected(string);
+    // 两个软件按钮交换位置；“全部”固定在最左，不参与交换。
+    callback order_swapped(string, string);
     // 后台读取结束，由 Rust 侧取走结果
     callback results_ready();
 
@@ -30,17 +41,32 @@ export global ClientBarData {
         if idx == 5 { return Theme.cat_6; }
         return Theme.cat_1;
     }
+
+    // 指针落在按钮行内的 x 处时，对应的落点按钮序号（就近取按钮中心）。
+    // x 是按钮行坐标，含行内左边距 Theme.space_16；第 i 个按钮从 Theme.space_16 + step * i 开始。
+    pure public function drop_at(x: length) -> int {
+        let step: length = ClientBarData.button_width + ClientBarData.button_spacing;
+        let half: length = ClientBarData.button_width * 0.5;
+        return Math.round((x - Theme.space_16 - half) / step);
+    }
 }
 
 component ClientButton {
     in property <ClientItem> item;
     in property <bool> selected: false;
+    // 在按钮行中的序号；0 是“全部”。
+    in property <int> index: 0;
+    // “全部”固定在最左，不可拖动。
+    in property <bool> draggable: true;
+
     out property <bool> hovered: i-touch.has-hover;
 
     // 键盘焦点落到本按钮上
     callback focused();
 
-    width: max(Theme.client_button_min_width, i-column.preferred-width);
+    width: ClientBarData.button_width;
+    height: Theme.client_bar_height;
+    horizontal-stretch: 0;
     forward-focus: i-focus;
 
     accessible-role: button;
@@ -55,8 +81,25 @@ component ClientButton {
         ClientBarData.plugin_selected(root.item.plugin_id);
     }
 
+    // 结束拖拽：落在另一个软件按钮上时两者交换位置。
+    function commit-drag() {
+        let source = ClientBarData.drag_index;
+        let target = ClientBarData.drop_index;
+        ClientBarData.drag_index = -1;
+        ClientBarData.drop_index = -1;
+        // “全部”固定在最左，既不能拖动，也不能作为落点。
+        // 拖动期间按钮行可能变少（插件被停用），此时下标已越界，取消这次拖拽。
+        if (source <= 0 || target <= 0 || target == source
+            || source >= ClientBarData.items.length || target >= ClientBarData.items.length) {
+            return;
+        }
+        ClientBarData.order_swapped(
+            ClientBarData.items[source].plugin_id,
+            ClientBarData.items[target].plugin_id);
+    }
+
     Rectangle {
-        background: root.selected ? Theme.charge_off
+        background: root.selected || ClientBarData.drop_index == root.index ? Theme.charge_off
             : i-touch.has-hover ? Theme.surface
             : Theme.transparent_color;
     }
@@ -69,9 +112,8 @@ component ClientButton {
     }
 
     i-column := VerticalLayout {
-        padding: Theme.space_4;
-        padding-left: Theme.space_8;
-        padding-right: Theme.space_8;
+        padding: Theme.zero;
+        spacing: Theme.space_8;
         alignment: center;
 
         HorizontalLayout {
@@ -88,9 +130,9 @@ component ClientButton {
             if root.item.plugin_id == "" : Text {
                 text: root.item.name;
                 color: Theme.text;
-                font-size: Theme.font_size_md;
+                font-size: Theme.font_size_lg;
                 font-family: Theme.font_ui;
-                font-weight: 600;
+                font-weight: Theme.font_weight_strong;
                 wrap: no-wrap;
                 vertical-alignment: center;
             }
@@ -98,18 +140,58 @@ component ClientButton {
 
         Text {
             text: root.item.cost;
-            color: Theme.text_dim;
-            font-size: Theme.font_size_xs;
+            color: Theme.text;
+            font-size: Theme.font_size_md;
             font-family: Theme.font_mono;
+            font-weight: Theme.font_weight_strong;
             horizontal-alignment: center;
             wrap: no-wrap;
+            // 多币种拼接后放不下时省略，不改变按钮宽度。
+            overflow: elide;
         }
     }
 
     i-touch := TouchArea {
         mouse-cursor: pointer;
         clicked => {
-            root.activate();
+            // 位移未超过阈值的按压是点击，超过阈值的按压是拖拽（ui.md §4.1）。
+            if (!ClientBarData.drag_moved) {
+                root.activate();
+            }
+        }
+        changed pressed => {
+            if (self.pressed) {
+                ClientBarData.drag_index = root.draggable ? root.index : -1;
+                ClientBarData.drop_index = -1;
+                ClientBarData.drag_moved = false;
+            } else if (ClientBarData.drag_index == root.index) {
+                root.commit-drag();
+            }
+        }
+        moved => {
+            // 只有正在拖动的按钮才记录落点。
+            if (root.draggable && ClientBarData.drag_index == root.index) {
+                // 指针位移超过阈值才算拖拽，未超过时松手仍按点击处理（ui.md §4.1）。
+                let dx = self.mouse-x - self.pressed-x;
+                let dy = self.mouse-y - self.pressed-y;
+                if (!ClientBarData.drag_moved) {
+                    let distance = Math.sqrt((dx / 1px) * (dx / 1px) + (dy / 1px) * (dy / 1px));
+                    if (distance > Theme.drag_threshold / 1px) {
+                        ClientBarData.drag_moved = true;
+                    }
+                }
+                if (ClientBarData.drag_moved) {
+                    // 指针离开按钮行时取消落点。
+                    if (self.mouse-y < Theme.zero || self.mouse-y > Theme.client_bar_height) {
+                        ClientBarData.drop_index = -1;
+                    } else {
+                        let target = ClientBarData.drop_at(root.x + self.mouse-x);
+                        ClientBarData.drop_index = target > 0 && target < ClientBarData.items.length
+                            ? target
+                            : -1;
+                    }
+                }
+            }
         }
     }
 
@@ -117,12 +199,12 @@ component ClientButton {
         x: Theme.zero;
         width: Theme.zero;
         changed has-focus => {
-            if self.has-focus {
+            if (self.has-focus) {
                 root.focused();
             }
         }
         key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
+            if (event.text == Key.Space || event.text == Key.Return) {
                 root.activate();
                 return accept;
             }
@@ -172,7 +254,7 @@ export component ClientBar {
     // 只能横向滚动的列表不消费纵向滚轮，在外层换算成横向滚动
     TouchArea {
         scroll-event(event) => {
-            if i-flick.content-width <= i-flick.width || event.delta-y == 0 {
+            if (i-flick.content-width <= i-flick.width || event.delta-y == 0) {
                 return reject;
             }
             root.tip-text = "";
@@ -189,16 +271,19 @@ export component ClientBar {
                 spacing: Theme.space_4;
                 alignment: start;
 
-                for item in ClientBarData.items : ClientButton {
+                for item[index] in ClientBarData.items : ClientButton {
                     item: item;
+                    index: index;
                     selected: item.plugin_id == ClientBarData.selected_plugin_id;
+                    // “全部”固定在最左，不可拖动
+                    draggable: index > 0;
                     changed hovered => {
                         // “全部”的名称已写在按钮上
-                        if self.hovered && item.plugin_id != "" {
+                        if (self.hovered && item.plugin_id != "") {
                             root.tip-id = item.plugin_id;
                             root.tip-text = item.name;
                             root.tip-center = self.absolute-position.x - root.absolute-position.x + self.width / 2;
-                        } else if root.tip-id == item.plugin_id {
+                        } else if (root.tip-id == item.plugin_id) {
                             root.tip-text = "";
                         }
                     }
@@ -209,5 +294,4 @@ export component ClientBar {
             }
         }
     }
-
 }

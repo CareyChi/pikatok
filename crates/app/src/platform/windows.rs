@@ -84,9 +84,9 @@ pub fn compute_panel_position(
     PhysicalPoint { x, y }
 }
 
-/// 查询托盘图标所在显示器的工作区（不含任务栏），单位为物理像素。
+/// 查询托盘图标所在显示器的工作区（不含任务栏），单位为物理像素；查询失败返回 `None`。
 #[cfg(target_os = "windows")]
-pub fn query_monitor_work_area(icon_rect: PhysicalRect) -> PhysicalRect {
+pub fn query_monitor_work_area(icon_rect: PhysicalRect) -> Option<PhysicalRect> {
     let pt = POINT {
         x: icon_rect.x + icon_rect.width / 2,
         y: icon_rect.y + icon_rect.height / 2,
@@ -113,21 +113,16 @@ pub fn query_monitor_work_area(icon_rect: PhysicalRect) -> PhysicalRect {
         };
         if GetMonitorInfoW(monitor, &raw mut info) != 0 {
             let r = info.rcWork;
-            return PhysicalRect {
+            return Some(PhysicalRect {
                 x: r.left,
                 y: r.top,
                 width: r.right - r.left,
                 height: r.bottom - r.top,
-            };
+            });
         }
     }
 
-    PhysicalRect {
-        x: 0,
-        y: 0,
-        width: 1920,
-        height: 1040,
-    }
+    None
 }
 
 /// 查询 Windows “显示动画”系统开关；关闭动画时返回 `true`（减少动画）。

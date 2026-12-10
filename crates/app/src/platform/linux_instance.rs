@@ -11,7 +11,11 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    thread,
+    time::{Duration, Instant},
 };
+
+const RELEASE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 unsafe extern "C" {
     fn geteuid() -> u32;
@@ -44,7 +48,14 @@ pub(crate) fn start() -> io::Result<Option<Listener>> {
     start_in(Path::new(&runtime_dir))
 }
 
-fn start_in(runtime_dir: &Path) -> io::Result<Option<Listener>> {
+/// 轮询等待旧实例释放单实例套接字，不向已存在实例发送激活信号；超时返回 `TimedOut`。
+pub(crate) fn wait_for_release(timeout: Duration) -> io::Result<()> {
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "未设置 XDG_RUNTIME_DIR"))?;
+    wait_for_release_in(Path::new(&runtime_dir), timeout)
+}
+
+fn validate_runtime_dir(runtime_dir: &Path) -> io::Result<()> {
     if !runtime_dir.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -59,6 +70,40 @@ fn start_in(runtime_dir: &Path) -> io::Result<Option<Listener>> {
             "XDG_RUNTIME_DIR 必须是当前用户独占的目录（0700）",
         ));
     }
+    Ok(())
+}
+
+fn wait_for_release_in(runtime_dir: &Path, timeout: Duration) -> io::Result<()> {
+    validate_runtime_dir(runtime_dir)?;
+    let path = runtime_dir.join("pikatok.sock");
+    let deadline = Instant::now() + timeout;
+    loop {
+        let client = UnixDatagram::unbound()?;
+        match client.connect(&path) {
+            Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "等待旧进程释放单实例互斥量超时",
+            ));
+        }
+        thread::sleep(RELEASE_POLL_INTERVAL.min(deadline - now));
+    }
+}
+
+fn start_in(runtime_dir: &Path) -> io::Result<Option<Listener>> {
+    validate_runtime_dir(runtime_dir)?;
 
     let startup_lock = OpenOptions::new()
         .write(true)
@@ -195,5 +240,28 @@ mod tests {
         fs::write(&path, b"sample").unwrap();
         assert!(start_in(dir.path()).is_err());
         assert_eq!(fs::read(path).unwrap(), b"sample");
+    }
+
+    #[test]
+    fn single_instance_linux_wait_for_release_succeeds_after_primary_drops() {
+        let dir = TempDir::new();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let primary = start_in(dir.path()).unwrap().unwrap();
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            drop(primary);
+        });
+        wait_for_release_in(dir.path(), Duration::from_secs(2)).unwrap();
+        releaser.join().unwrap();
+        assert!(start_in(dir.path()).unwrap().is_some());
+    }
+
+    #[test]
+    fn single_instance_linux_wait_for_release_times_out_while_primary_held() {
+        let dir = TempDir::new();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let _primary = start_in(dir.path()).unwrap().unwrap();
+        let error = wait_for_release_in(dir.path(), Duration::from_millis(80)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 }

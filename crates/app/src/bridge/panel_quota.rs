@@ -22,14 +22,16 @@ use store::{ChangeSignal, QuotaSnapshot, QuotaState};
 use crate::accounts::manual_order;
 use crate::bridge::Bridge;
 use crate::bridge::main_window::{
-    format_nano_money,
+    format_nano_money, format_single_money,
     ledger::format::plugin_color_index,
+    money_conversion,
     plugin_meta::{PluginMeta, PluginMetas, read_plugin_metas},
     ui::{PanelWindow, QuotaBalanceRow, QuotaGroup, QuotaTone, QuotaWindowRow, Theme},
 };
 use crate::bridge::panel::{PanelState, format_count, load_panel_data, panel_error_text};
 use crate::platform::{PANEL_LOGICAL_WIDTH, PhysicalRect, PhysicalSize, resolve_panel_position};
-use crate::settings::{Money as MoneySettings, QuotaOrder};
+use crate::rates::ExchangeRates;
+use crate::settings::{Currency as SettingsCurrency, Money as MoneySettings, QuotaOrder};
 use crate::tray::{TrayHandle, TrayIconArt};
 
 const FULL_PPM: u32 = 1_000_000;
@@ -181,9 +183,18 @@ impl GroupView {
 
 /// 额度区内容：按剩余比例升序（最紧张的在最上）或手动顺序。
 pub fn quota_groups(accounts: &[AccountData], now: &Zoned, order: QuotaOrder) -> Vec<GroupView> {
+    quota_groups_with_money(accounts, now, order, None)
+}
+
+fn quota_groups_with_money(
+    accounts: &[AccountData],
+    now: &Zoned,
+    order: QuotaOrder,
+    money: Option<(SettingsCurrency, Option<ExchangeRates>)>,
+) -> Vec<GroupView> {
     let mut groups: Vec<_> = accounts
         .iter()
-        .map(|data| (manual_order(&data.account), group_view(data, now)))
+        .map(|data| (manual_order(&data.account), group_view(data, now, money)))
         .collect();
     match order {
         QuotaOrder::Remaining => {
@@ -194,7 +205,11 @@ pub fn quota_groups(accounts: &[AccountData], now: &Zoned, order: QuotaOrder) ->
     groups.into_iter().map(|(_, group)| group).collect()
 }
 
-fn group_view(data: &AccountData, now: &Zoned) -> GroupView {
+fn group_view(
+    data: &AccountData,
+    now: &Zoned,
+    money: Option<(SettingsCurrency, Option<ExchangeRates>)>,
+) -> GroupView {
     let state = data.state.as_ref();
     let mut snapshots: Vec<_> = data.snapshots.iter().collect();
     snapshots.sort_by_key(|snapshot| (snapshot.window_minutes.unwrap_or(u32::MAX), &snapshot.item));
@@ -205,7 +220,7 @@ fn group_view(data: &AccountData, now: &Zoned) -> GroupView {
             windows.push(window_view(snapshot, used, now));
         } else if let Some(amount) = snapshot.amount {
             balances.push(BalanceView {
-                amount: amount_text(amount, snapshot.unit),
+                amount: amount_text(amount, snapshot.unit, money),
                 estimate: data
                     .days_left
                     .get(&snapshot.item)
@@ -335,9 +350,13 @@ fn reset_text(reset: Timestamp, now: &Zoned) -> String {
     }
 }
 
-fn amount_text(amount: Decimal, unit: Unit) -> String {
+fn amount_text(
+    amount: Decimal,
+    unit: Unit,
+    money: Option<(SettingsCurrency, Option<ExchangeRates>)>,
+) -> String {
     match unit {
-        Unit::Money(currency) => money_text(amount, currency),
+        Unit::Money(currency) => money_text(amount, currency, money),
         Unit::Credits => crate::tr!("{} 积分", number_text(amount)),
         Unit::Tokens => crate::tr!("{} token", number_text(amount)),
         Unit::Requests => crate::tr!("{} 次", number_text(amount)),
@@ -345,13 +364,23 @@ fn amount_text(amount: Decimal, unit: Unit) -> String {
     }
 }
 
-fn money_text(amount: Decimal, currency: Currency) -> String {
+fn money_text(
+    amount: Decimal,
+    currency: Currency,
+    money: Option<(SettingsCurrency, Option<ExchangeRates>)>,
+) -> String {
     // 定点数的小数位与纳元相同。
     let nano = Decimal::from_integer(1_000_000_000)
         .and_then(|scale| amount.checked_mul(scale))
         .and_then(Decimal::to_integer);
     match nano {
-        Ok(nano) => format_nano_money(nano, currency, false),
+        Ok(nano) => {
+            let from = SettingsCurrency::from_model(currency);
+            match money {
+                Some((display, rates)) => format_single_money(nano, from, display, rates),
+                None => format_nano_money(nano, from),
+            }
+        }
         Err(_) => amount.to_string(),
     }
 }
@@ -546,6 +575,7 @@ struct UiState {
     ready: bool,
     failed: bool,
     today_cost: String,
+    money: MoneySettings,
     order: QuotaOrder,
     anchor: Option<PhysicalRect>,
     shown: Option<Vec<GroupView>>,
@@ -567,7 +597,9 @@ impl UiState {
         let Some(panel) = self.panel.upgrade() else {
             return;
         };
-        let groups = quota_groups(&self.accounts, &Zoned::now(), self.order);
+        let conversion = money_conversion(&self.money);
+        let groups =
+            quota_groups_with_money(&self.accounts, &Zoned::now(), self.order, Some(conversion));
         show_quota(
             &panel,
             self.ready,
@@ -728,7 +760,10 @@ impl QuotaUi {
 
     /// 展示币种或汇率变化。
     pub fn update_money(&self, money: &MoneySettings) {
-        let _ = self.0.borrow().requests.send(Request::Money(money.clone()));
+        let mut state = self.0.borrow_mut();
+        state.money = money.clone();
+        let _ = state.requests.send(Request::Money(money.clone()));
+        state.render();
     }
 
     /// 界面语言变化：按当前语言重排额度区与托盘提示。
@@ -753,6 +788,7 @@ pub fn attach<C>(
         ready: false,
         failed: false,
         today_cost: String::new(),
+        money: config.money.clone(),
         order: QuotaOrder::default(),
         anchor: None,
         shown: None,

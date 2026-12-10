@@ -71,6 +71,7 @@ pub struct PluginInfo {
     pub min_app: Option<String>,
     pub prices_json: Option<String>,
     pub notes: Option<String>,
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -174,6 +175,8 @@ pub struct UserEnvVar {
     pub name: String,
     #[schemars(length(min = 1))]
     pub value: String,
+    #[schemars(length(min = 1))]
+    pub clear_prompt: String,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]

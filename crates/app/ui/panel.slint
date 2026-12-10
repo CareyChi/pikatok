@@ -10,6 +10,8 @@ import { Readout, ReadoutSize } from "widgets/readout.slint";
 export { Theme, ThemeMode, QuotaBalanceRow, QuotaGroup, QuotaTone, QuotaWindowRow }
 
 export component PanelWindow inherits Window {
+    // 窗口内文字默认取 regular 字重（ui.md §2.2）
+    default-font-weight: Theme.font_weight_regular;
     width: 360px;
     height: root.panel_height;
     no-frame: true;

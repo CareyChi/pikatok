@@ -257,7 +257,8 @@ pub fn eval(expr: &Expr, scope: &Scope) -> Result<Value, EvalError>;
 | E05 | 插件加载与授权 | 内置目录与用户目录加载、同 id 覆盖、启停状态（`plugins` 表）、访问声明与摘要、批准状态判断；`api_version` 不同或 `min_app` 高于本体时不启用；`usage_digest`、`dedup_digest` 与 `reread_needed`（表中旧值为空视为不同；`dedup_digest` 不同时删除已消失文件的记录）；读 `plugins` 表、调用比对、经 `WriteRequest::PluginState` 写入由 app 完成（I06 接入），plugin crate 不访问数据库；启动时在用量线程开始扫描之前完成比对，运行中重新加载插件时再次比对；单个插件失败不影响其他 | 单测：覆盖、失败隔离、访问声明变化需重新批准、用量部分变化列为重读、去重键变化附带删除标记 | ✔ 完成 |
 | E06 | 清单结构描述 | 由清单类型生成 `plugins/plugin.schema.json`；测试比对仓库中的文件，不一致时失败并提示重新生成的命令 | 测试通过 | ✔ 完成 |
 | E07 | 语言插件 | [plugin-spec.md](plugin-spec.md) §13：`kind = "language"` 与 `[language]` 的类型、校验、`plugin.schema.json`；加载结果提供语言代码与词条 | 单测：合法清单、每条校验规则一个失败用例；schema 比对 | ✔ 完成 |
-| E08 | 用户级环境变量 | [plugin-spec.md](plugin-spec.md) §3.5：清单类型、校验、仅内置插件、`plugin.schema.json`；app 在启动、重新加载、启用时设置，手动关闭时清除（仅 Windows）；`qoder-cn` 声明 `QODERCN_EXPOSE_TOKEN_USAGE` | 单测：校验规则、用户插件被拒、何时设置与清除（读写用替身，不改本机环境）；手动：Windows 上开关 `qoder-cn` 核对变量 | 进行中 |
+| E08 | 用户级环境变量 | [plugin-spec.md](plugin-spec.md) §3.5：清单类型、校验、仅内置插件、`plugin.schema.json`；app 在启动、重新加载、启用时设置，手动关闭时清除（仅 Windows）；`qoder-cn` 声明 `QODERCN_EXPOSE_TOKEN_USAGE` | 单测：校验规则、用户插件被拒、何时设置与清除（读写用替身，不改本机环境）；手动：Windows 上开关 `qoder-cn` 核对变量 | ✔ 完成 |
+| E09 | 特别提示与关闭询问 | [plugin-spec.md](plugin-spec.md) §3.1 `notice`、§3.5 `clear_prompt`：清单类型、校验（非空）、`plugins/plugin.schema.json`、语言插件词条（`lang-en`）；`qoder-cn` 改名为“Qoder-CN CLI”并写入 `notice` 与 `clear_prompt`（文案见 [sources.md](sources.md) §2.11）；[sources.md](sources.md) 同步 | 单测：校验规则与 schema 一致性；`cargo test -p plugin`、`cargo test -p app --test builtin_plugin_samples` | 未开始 |
 
 ## 4. 用量引擎（ingest crate）
 
@@ -408,6 +409,7 @@ impl PriceBook {
 | R08 | 价格表在线更新 | 用户手动触发，从本仓库发布的价格表文件获取，校验通过后作为新的内置层；显示差异后确认生效 | 手动 | 进行中 |
 | R09 | 内置价格表（其余平台模型） | 录入其余平台的模型：DeepSeek、智谱 GLM、Kimi、MiniMax、通义千问、xAI Grok、小米 MiMo 等，人民币定价的平台按人民币录入 | 同 R05 | 进行中 |
 | R10 | 价格表 JSON 与展示名称 | 内置、覆盖、更新三种价格文件改为 [pricing.md](pricing.md) §8.2 的 JSON；模型加 `name`；界面按 §8.2「展示名称」显示 | `cargo test -p pricing`、`cargo test -p app`；转换前后全部模型的条目摘要一致 | 进行中 |
+| R11 | 展示币种与实时汇率 | [ui.md](ui.md) §4.6 币种、[pricing.md](pricing.md) §5、[architecture.md](architecture.md) §6.2：从 `api.frankfurter.dev` 取以 USD 为基准的汇率（`GET /v2/rates?base=USD&quotes=…`，超时 10 s，响应上限 1 MiB），启动时与运行中每 6 小时一次，成功后写 `rates.json`，失败保留旧值；展示币种九种；全体金额（价格表币种与账户余额币种）折算为展示币种，一律不加 `≈`；取代手填的 `usd_cny` 与 `DEFAULT_USD_CNY_NANO`；出站主机列表加入该主机 | 单测：折算（整数运算、四舍六入五成双）、缓存读写与失败保留旧值、响应校验（模拟服务只绑回环地址）；手动：切换币种 | 未开始 |
 
 ## 6. 额度引擎（quota crate）
 
@@ -471,6 +473,7 @@ pub enum QuotaOutcome {
 | Q05 | 刷新计划与快照 | 刷新间隔取账户设置，未设置时依次取设置 `quota_refresh_secs`、插件 `refresh_secs`、设置 `default_refresh_secs`，计划间隔不小于 60 秒；手动刷新与打开面板触发的刷新对同一账户 30 秒内只执行一次；打开面板时刷新获取时间超过 60 秒的账户；失败保留上次数据并按计划继续（不追加重试）；快照变化才写、保留 180 天；被动与主动来源按时间合并；余额可用天数（过去 7 日余额下降量的日均） | 单测：计划时序、间隔优先级、30 秒去抖、合并、可用天数 | ✔ 完成 |
 | Q06 | 阈值提醒 | 窗口阈值与余额阈值；`alerts_sent` 去重与重新生效（[data-model.md](data-model.md) §2）；系统通知（Windows 与 Linux） | 单测：同周期不重复；手动：Windows 上通知弹出 | 进行中 |
 | Q07 | 额度样本测试与工具 | 遍历 `plugins/*` 运行额度样本（模拟响应、期望请求、期望报告）；`pikatok-report plugin run --quota` | 测试通过；手动运行示例插件 | ✔ 完成 |
+| Q08 | 启动时重复弹出相同的额度提醒 | 现象：启动时有额度不足会连续弹出两次相同的系统通知（[bugs.md](bugs.md) B09）。疑似根因：默认阈值 [80, 95]，启动首查时窗口已用 ≥95% 会对两个阈值各发一条，正文不含阈值而相同（`crates/quota/src/alerts.rs` 的 `evaluate_alerts`，既有测试 `multiple_thresholds_notify_once_each_and_ignore_other_currencies`）。修复：同一窗口一次评估越过多个阈值只发一条通知，各已越过的阈值都写入已通知记录；先写复现测试，改既有测试契约，不改去重与重新生效规则 | 单测复现并修复；`cargo test -p quota`、`cargo test -p app --lib quota_service` | 未开始 |
 
 ## 7. 内置插件（plugins/）
 
@@ -527,11 +530,11 @@ pub enum QuotaOutcome {
 | G38 | `ollama-cloud` | 余额与窗口 | ✔ 完成 |
 | G39 | `command-code` | 额度 | 未开始 |
 | G40 | `lang-en` | 英文语言插件（[plugin-spec.md](plugin-spec.md) §13）：覆盖程序界面、托盘、通知与内置插件清单显示文字的全部原文，仓库测试比对覆盖 | ✔ 完成 |
+| G41 | `raccoon-work` | 商汤小浣熊桌面版用量 | ✔ 完成 |
+| G42 | `box-agent` | Box-Agent CLI 用量 | ✔ 完成 |
 
 ## 8. 配置切换（switch）
 
-| G41 | `raccoon-work` | 商汤小浣熊桌面版用量 | ✔ 完成 |
-| G42 | `box-agent` | Box-Agent CLI 用量 | ✔ 完成 |
 ### 8.1 规则
 
 - 只改受管理的键，文件中其他内容（含注释、键顺序）原样保留：JSON 用保序解析写回，TOML 用 `toml_edit`。
@@ -589,7 +592,7 @@ pub enum QuotaOutcome {
 | 作业顺序 | 检测 → 版本检查；之后“检查”与“草稿 → 构建（四个目标）”并行；两者全部成功才发布 → 清理旧开发版；检查、构建或发布失败时删除本次草稿 |
 | 缓存 | 缓存 Cargo 下载与 `target`。工作流设 `CARGO_INCREMENTAL=0`，检查作业另设 `CARGO_PROFILE_DEV_DEBUG=0`，使全部缓存留在仓库缓存上限（10 GB）之内；改动影响编译产物的环境变量时同时更换缓存键前缀 |
 | 检查 | 四个原生 runner 矩阵：`windows-2025`（x64）、`windows-11-arm`（arm64）、`ubuntu-22.04`（x64）、`ubuntu-22.04-arm`（arm64）；`cargo clippy --locked --workspace --all-targets -- -D warnings` 与 `cargo test --locked --workspace`（含全部内置插件的样本测试与 `plugin.schema.json` 一致性测试）四个都跑，`cargo fmt --all --check` 只在 Linux x64 跑；Linux 先安装工作流中列出的开发包 |
-| 构建 | 四个目标原生构建 `cargo build --release --locked -p app --bin pikatok`，不打包 `pikatok-report`。Windows：静态 C 运行时，dumpbin 检查不依赖 VC++ 运行库。Linux：`readelf` 检查动态依赖只在工作流定义的白名单内（Ubuntu 22.04 构建，glibc ≥ 2.35） |
+| 构建 | 四个目标原生构建 `cargo build --release --locked -p app --bin pikatok`，不打包 `pikatok-report`。开发版构建步骤设置环境变量 `PIKATOK_BUILD_VERSION`（与开发版标签去掉 `v` 后完全一致，即 `X.Y.Z+<提交前 8 位>`，其中 `X.Y.Z` 是发版计划确定的基准版本，可能高于 Cargo 版本），应用据此得到当前版本号，更新检查才能判断每日构建是否已是最新；正式版构建不设，版本号取 Cargo 版本。Windows：静态 C 运行时，dumpbin 检查不依赖 VC++ 运行库。Linux：`readelf` 检查动态依赖只在工作流定义的白名单内（Ubuntu 22.04 构建，glibc ≥ 2.35） |
 | 版本来源 | 根 `Cargo.toml` 的 `[workspace.package] version`（X.Y.Z），全部成员版本一致；app 的包名 `app`、bin `pikatok`；`rust-toolchain.toml` 与工作流中的工具链版本一致 |
 | 正式版 | 标签 `vX.Y.Z`，标题 `Pikatok X.Y.Z`，设为最新版；版本须高于已发布的最高正式版 |
 | 开发版 | 标签 `v<版本>+<提交前 8 位>`，预发布；版本取最高正式版的下一个补丁号（Cargo 版本更高时取 Cargo 版本） |
@@ -606,7 +609,8 @@ pub enum QuotaOutcome {
 | --- | --- | --- | --- | --- |
 | C01 | CI | §9.2 的工作流与脚本（已从 Pikalot-Monitor 适配，脚本测试与 actionlint 本机通过）；Linux 依赖白名单在 X01 定出渲染后端后核定 | 推送后 CI 在 `main` 通过；首个含 `Cargo.toml` 的推送产出四个目标的开发版 | ✔ 完成 |
 | C02 | 首个正式版 | §9.1 图标与版本信息；README 的安装说明与 Linux 运行依赖；按 §9.2 产出首个正式版 | Windows x64 包在未装 VC++ 运行库的系统上解压即可运行；Linux 包通过 CI 的依赖检查，README 注明 Linux 包未经实机验证 | 未开始 |
-| C03 | 版本检查 | 设置中手动检查 GitHub 最新 Release 并打开下载页；不自动下载安装 | 手动 | 进行中 |
+| C03 | 版本检查 | 设置中手动检查 GitHub 最新 Release 并显示结果；自动检查、下载与安装见 C09 | 手动 | 进行中 |
 | C04 | 性能测量 | 启动、内存、导入、查询的测量方法与记录，数据用 C07 生成 | 产出 [requirements.md](requirements.md) §4.1 的一行记录 | 进行中 |
 | C07 | 合成数据 | 自行定义一个虚构的 `jsonl` 格式及其插件清单（按 [plugin-spec.md](plugin-spec.md) 编写，放在 `crates/ingest/tests/fixtures/synthetic/`），生成可指定规模的该格式日志；向数据库填充指定条数的合成请求（分布于多个插件、模型、项目、档位与计价状态） | 生成 1 GB 日志与百万条请求各一次，供 I06、K07 验收 | ✔ 完成 |
 | C08 | 发行目录布局 | 内置插件与价格表移出可执行文件，改为程序目录下的外部文件，价格数据合为单一 `prices.json`（[architecture.md](architecture.md) §4）；构建脚本复制到构建输出目录；§9.2 的打包与产物核对同步；性能测量脚本复制整个布局 | `cargo test --workspace`；本机构建的程序目录含 `data/builtin/` 且启动后插件与价格可用；推送后 CI 通过，产物内容与 §9.2 一致 | 进行中 |
+| C09 | 软件更新 | [ui.md](ui.md) §4.9 的检查、版本比较、下载与校验、安装与回滚、新进程交接（Windows）；设置 `[update]`（[data-model.md](data-model.md) §3）；检查与下载的出站主机进入主机列表；Linux 只检查并打开发行页 | 单测：版本比较、摘要与大小校验、安装与回滚（临时目录，不碰程序自身）；手动：用本机构建与模拟发行页走一遍 | 未开始 |

@@ -281,12 +281,16 @@ fn string_literal(rest: &str) -> Option<String> {
     None
 }
 
-/// 清单中的显示文字：插件 `name`、`[[input]]` 的 `label`、额度窗口与余额的 `label`。
+/// 清单中的显示文字：插件 `name`、`notice`、`[[user_env]]` 的 `clear_prompt`、`[[input]]` 的 `label`、额度窗口与余额的 `label`。
 fn manifest_display_texts(text: &str, out: &mut BTreeSet<String>) {
     let Ok(manifest) = plugin::parse_manifest(text) else {
         return;
     };
     out.insert(manifest.plugin.name.clone());
+    if let Some(notice) = &manifest.plugin.notice {
+        out.insert(notice.clone());
+    }
+    out.extend(manifest.user_env.iter().map(|var| var.clear_prompt.clone()));
     out.extend(manifest.input.iter().map(|input| input.label.clone()));
     let Some(quota) = &manifest.quota else {
         return;

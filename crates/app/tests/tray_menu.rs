@@ -1,0 +1,135 @@
+//! 托盘右键菜单（ui.md §3.1）：Windows 自绘菜单的尺寸、键盘操作与悬停底色。
+//!
+//! 离屏平台按线程设置，不创建系统窗口；数据全部虚构。
+
+use std::{cell::RefCell, rc::Rc};
+
+use slint::ComponentHandle;
+use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+use slint::platform::{Key, Platform, PlatformError, WindowAdapter, WindowEvent};
+
+slint::slint! {
+    #[edition = "1.19"]
+    import { Theme } from "../ui/theme.slint";
+    import { TrayMenuWindow } from "../ui/tray_menu.slint";
+    export { Theme, TrayMenuWindow }
+}
+
+/// 菜单逻辑尺寸：宽 160，两项各高 40（ui.md §3.1）。
+const WIDTH: usize = 160;
+const HEIGHT: usize = 80;
+
+struct Offscreen(Rc<MinimalSoftwareWindow>);
+
+impl Platform for Offscreen {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(self.0.clone())
+    }
+}
+
+fn offscreen_menu() -> (TrayMenuWindow, Rc<MinimalSoftwareWindow>) {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+    let menu = TrayMenuWindow::new().unwrap();
+    menu.show().unwrap();
+    window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+    (menu, window)
+}
+
+fn press(window: &MinimalSoftwareWindow, key: impl Into<slint::SharedString>) {
+    let text = key.into();
+    window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    window.dispatch_event(WindowEvent::KeyReleased { text });
+}
+
+/// 渲染整窗，返回按行排列的像素。
+fn render(window: &MinimalSoftwareWindow) -> Vec<slint::Rgb8Pixel> {
+    window.set_size(slint::PhysicalSize::new(WIDTH as u32, HEIGHT as u32));
+    window.request_redraw();
+    let mut buffer = vec![slint::Rgb8Pixel::default(); WIDTH * HEIGHT];
+    window.draw_if_needed(|renderer| {
+        renderer.render(&mut buffer, WIDTH);
+    });
+    buffer
+}
+
+fn pixel(color: slint::Color) -> slint::Rgb8Pixel {
+    slint::Rgb8Pixel {
+        r: color.red(),
+        g: color.green(),
+        b: color.blue(),
+    }
+}
+
+/// 菜单项右侧的空白处：取行垂直中线，避开文字与 1 px 外框。
+fn item_pixel(buffer: &[slint::Rgb8Pixel], index: usize) -> slint::Rgb8Pixel {
+    let y = index * (HEIGHT / 2) + (HEIGHT / 4);
+    buffer[y * WIDTH + 150]
+}
+
+#[test]
+fn menu_is_160_wide_with_two_40px_items() {
+    let (menu, _window) = offscreen_menu();
+    assert_eq!(menu.get_menu_width(), 160.0);
+    assert_eq!(menu.get_menu_height(), 80.0);
+}
+
+#[test]
+fn keyboard_activates_each_item_and_escape_closes() {
+    let (menu, window) = offscreen_menu();
+    let activated = Rc::new(RefCell::new(Vec::<i32>::new()));
+    let closed = Rc::new(RefCell::new(0_u32));
+    menu.on_activated({
+        let activated = Rc::clone(&activated);
+        move |index| activated.borrow_mut().push(index)
+    });
+    menu.on_close_requested({
+        let closed = Rc::clone(&closed);
+        move || *closed.borrow_mut() += 1
+    });
+
+    press(&window, Key::Tab);
+    press(&window, Key::Return);
+    press(&window, Key::Tab);
+    press(&window, Key::Return);
+    press(&window, Key::Escape);
+
+    // 0 为“打开主界面”，1 为“退出”。
+    assert_eq!(*activated.borrow(), [0, 1]);
+    assert_eq!(*closed.borrow(), 1);
+}
+
+#[test]
+fn hovered_item_uses_charge_off_in_light_and_dark() {
+    let (menu, window) = offscreen_menu();
+    let mut charge_off = Vec::new();
+
+    for dark in [false, true] {
+        menu.global::<Theme>().set_system_dark(dark);
+        let surface = pixel(menu.global::<Theme>().get_surface());
+        let border = pixel(menu.global::<Theme>().get_window_border());
+        charge_off.push(pixel(menu.global::<Theme>().get_charge_off()));
+        let expected_hover = charge_off[charge_off.len() - 1];
+
+        menu.set_preview_open_hover(true);
+        let hovered = render(&window);
+        assert!(item_pixel(&hovered, 0) == expected_hover, "{dark}");
+        assert!(item_pixel(&hovered, 1) == surface, "{dark}");
+        // 未由合成器接管时，窗口最上缘绘制 1 px window-border 边框。
+        assert!(hovered[150] == border, "{dark}");
+
+        menu.set_preview_open_hover(false);
+        menu.set_preview_quit_hover(true);
+        let hovered_quit = render(&window);
+        assert!(item_pixel(&hovered_quit, 0) == surface, "{dark}");
+        assert!(item_pixel(&hovered_quit, 1) == expected_hover, "{dark}");
+
+        menu.set_preview_quit_hover(false);
+        let plain = render(&window);
+        assert!(item_pixel(&plain, 0) == surface, "{dark}");
+        assert!(item_pixel(&plain, 1) == surface, "{dark}");
+    }
+
+    // 两种主题的悬停底色不同，界面没有写死颜色。
+    assert!(charge_off[0] != charge_off[1]);
+}

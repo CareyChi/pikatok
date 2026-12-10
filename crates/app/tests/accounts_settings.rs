@@ -30,7 +30,7 @@ use app::bridge::main_window::views::{
 use app::bridge::main_window::{RangeRulerState, range_model::RangeSelection};
 use app::quota_service::{QuotaControl, QuotaIo, QuotaServiceConfig, spawn_quota_service};
 use app::secrets::{Secret, SecretError, SecretStore};
-use app::settings::{Currency, QuotaOrder, Settings};
+use app::settings::{BalanceCurrency, QuotaOrder, Settings};
 use app::usage::{PLUGIN_API_VERSION, UsageConfig, spawn_usage};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use jiff::tz::TimeZone;
@@ -897,7 +897,7 @@ fn order_and_interval(
 
     // 指针点选展开的选项：单击“5 分钟”行（窗口坐标，与截图中的行位置一致），选中并收起，设置保持打开
     screen.press(Key::Return);
-    screen.click(LogicalPosition::new(876.0, 374.0));
+    screen.click(LogicalPosition::new(852.0, 399.0));
     screen.pump_until("指针选择间隔", || {
         data.get_manual_rows()
             .iter()
@@ -1047,7 +1047,7 @@ fn views_flows(
     let saved = settings.get().alerts.balance_below;
     assert_eq!(
         (saved[0].currency, saved[0].amount.as_str()),
-        (Currency::Cny, "5")
+        (BalanceCurrency::Cny, "5")
     );
     assert!(!alerts.get_save_failed());
     screen.shot("alerts-saved");
