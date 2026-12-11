@@ -85,3 +85,4 @@ crates/app/
 | U39 | 托盘与更新收尾 | 在 `main.rs` 接上设置页的更新句柄（`attach_update_settings`）；删除托盘已无菜单入口的旧动作（`RefreshNow`、`TogglePauseIngest`、`SwitchProfile`、`TrayProfile`、`set_profiles`、`set_ingest_paused`）及其引用与测试 | `cargo test -p app` | 未开始 |
 | U40 | 开发者设置 | [ui.md](ui.md) §4.6 开发者：设置覆盖层打开时在标题栏“Pikatok”上连续右击 7 次解锁并写入设置；目录末尾“开发者”项与分段（“模拟更新”开关，开启时立即检查一次）；依赖 C10 | `cargo test -p app`；手动：解锁、开关、重启后保持 | 未开始 |
 | U41 | 更新卡片不改窗口尺寸 | [ui.md](ui.md) §4.9：更新期间系统窗口尺寸与位置不变、禁止拖边框改尺寸；内容淡出后卡片在窗口中央淡入；重启后按保存的尺寸与位置打开，卡片约 600 ms 后淡出、内容淡入并恢复可调尺寸；失败时同样淡回 | `cargo test -p app update_ui`；手动：模拟更新全程无残影 | 进行中 |
+| U42 | 更新卡片一镜到底 | [ui.md](ui.md) §4.9：用窗口区域裁剪做收缩与展开（系统窗口尺寸与位置不变）；新进程以卡片状态打开、画面呈现后才发就绪信号，旧进程随即退出，交接无空档；托盘与单实例在旧进程退出后创建；失败与取消同样展开；按 D137 | `cargo test -p app update_ui`、`cargo test -p app --test update_card`；手动：模拟更新全程无残影、交接无闪断、单托盘图标 | 进行中 |

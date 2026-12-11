@@ -9,6 +9,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use crossbeam_channel::{Sender, unbounded};
@@ -199,12 +200,14 @@ impl Default for UpdateServiceConfig {
 }
 
 type ChangeListener = Box<dyn Fn(UpdateState) + Send>;
+type HandoffReadyListener = Box<dyn FnOnce() + Send>;
 
 struct Shared {
     state: RwLock<UpdateState>,
     available: RwLock<Option<UpdateAvailable>>,
     channel: RwLock<UpdateChannel>,
     listeners: Mutex<Vec<ChangeListener>>,
+    handoff_ready: Mutex<Option<HandoffReadyListener>>,
     cancel: AtomicBool,
     allow_self_update: bool,
     handoff: Option<StartupHandoff>,
@@ -460,6 +463,11 @@ impl UpdateHandle {
         self.control.on_change(listener);
     }
 
+    /// 新进程确认首帧、发出就绪信号后，只调用一次。
+    pub fn on_handoff_ready(&self, listener: impl FnOnce() + Send + 'static) {
+        *self.control.shared.handoff_ready.lock().unwrap() = Some(Box::new(listener));
+    }
+
     /// 停止后台更新服务线程并等待其退出。
     pub fn stop(self) -> Result<(), UpdateServiceError> {
         self.control.shared.cancel.store(true, Ordering::SeqCst);
@@ -651,6 +659,7 @@ fn spawn_with_ops<O: UpdateOps>(
         available: RwLock::new(None),
         channel: RwLock::new(config.settings.channel),
         listeners: Mutex::new(Vec::new()),
+        handoff_ready: Mutex::new(None),
         cancel: AtomicBool::new(false),
         allow_self_update: config.allow_self_update,
         handoff: config.handoff.clone(),
@@ -885,6 +894,12 @@ fn run_update<O: UpdateOps>(
         }
     };
 
+    shared.set_state(UpdateState::Restarting {
+        version: version.clone(),
+    });
+    // 等待重启标题完成 140 ms 淡出与 180 ms 淡入，再保存几何并启动新进程。
+    thread::sleep(Duration::from_millis(320));
+    let _ = fs::remove_dir_all(&package_dir);
     let handoff = config
         .settings_file
         .save_handoff_geometry(latest_geometry())
@@ -895,12 +910,13 @@ fn run_update<O: UpdateOps>(
         .and_then(|()| ops.handoff(&receipt, &config.current_version, &version));
     match handoff {
         Ok(()) => {
-            let _ = fs::remove_dir_all(&package_dir);
-            shared.set_state(UpdateState::Restarting { version });
+            let listener = shared.handoff_ready.lock().unwrap().take();
+            if let Some(listener) = listener {
+                listener();
+            }
         }
         Err(failure) => {
             config.settings_file.clear_handoff_geometry();
-            let _ = fs::remove_dir_all(&package_dir);
             let message = match failure.rollback {
                 RollbackStatus::RolledBack => {
                     let _ = fs::remove_dir_all(&backup_dir);
@@ -951,45 +967,6 @@ where
         }
     }
     None
-}
-
-/// 新进程启动时的更新交接处理：读取交接文件、向旧进程发就绪信号、等待旧进程退出并清理备份目录。
-///
-/// 须在单实例初始化之前调用，确保旧进程已退出并释放单实例互斥量。
-/// 返回交接信息与非致命的备份清理错误；等待旧进程退出失败时返回错误。
-#[cfg(windows)]
-pub fn handle_startup_handoff(
-    path: &Path,
-) -> Result<(Option<StartupHandoff>, Option<String>), update_check::apply::InstallError> {
-    let Some(install_dir) = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(Path::to_path_buf))
-    else {
-        eprintln!("无法确定当前程序安装目录，忽略更新交接文件");
-        return Ok((None, None));
-    };
-    let handoff = match update_check::apply::read_handoff(path, &install_dir) {
-        Ok(handoff) => handoff,
-        Err(error) => {
-            eprintln!("读取更新交接文件失败：{error}");
-            return Ok((None, None));
-        }
-    };
-    if let Err(error) = update_check::apply::signal_ready(&handoff) {
-        eprintln!("发送更新就绪信号失败：{error}");
-        return Ok((None, None));
-    }
-    update_check::apply::wait_for_old_exit(&handoff, &install_dir)?;
-    let cleanup_error = update_check::apply::cleanup_backup(&handoff, &install_dir)
-        .err()
-        .map(|error| error.to_string());
-    Ok((
-        Some(StartupHandoff {
-            old_version: handoff.old_version,
-            new_version: handoff.new_version,
-        }),
-        cleanup_error,
-    ))
 }
 
 #[cfg(test)]
@@ -1340,6 +1317,46 @@ mod tests {
     }
 
     #[test]
+    fn restart_stage_precedes_ready_and_repeated_update_is_ignored() {
+        let temp = TempDir::new();
+        let mut ops = FakeOps::new();
+        ops.check_fn =
+            Box::new(|_, _, _, _, _| Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))));
+        let (entered_tx, entered_rx) = unbounded();
+        let (release_tx, release_rx) = unbounded();
+        ops.handoff_fn = Box::new(move |_, _, _| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            Ok(())
+        });
+        let handle = spawn_with_ops(test_config(&temp), ops).unwrap();
+        let states = attach_recorder(&handle);
+        let (ready_tx, ready_rx) = unbounded();
+        handle.on_handoff_ready(move || ready_tx.send(()).unwrap());
+
+        handle.check_now(UpdateChannel::Release).unwrap();
+        collect_until(&states, |state| matches!(state, UpdateState::Available(_)));
+        handle.start_update().unwrap();
+        collect_until(&states, |state| {
+            matches!(state, UpdateState::Restarting { .. })
+        });
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(
+            ready_rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            handle.start_update(),
+            Err(UpdateServiceError::Busy)
+        ));
+
+        release_tx.send(()).unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        handle.stop().unwrap();
+        assert!(entered_rx.is_empty());
+    }
+
+    #[test]
     fn failed_geometry_save_rolls_back_without_starting_handoff() {
         let temp = TempDir::new();
         fs::write(temp.path().join("settings.toml"), "invalid [toml").unwrap();
@@ -1532,11 +1549,22 @@ mod tests {
             });
             let handle = spawn_with_ops(test_config(&temp), ops).unwrap();
             let rx = attach_recorder(&handle);
+            let (ready_tx, ready_rx) = unbounded();
+            handle.on_handoff_ready(move || ready_tx.send(()).unwrap());
 
             handle.check_now(UpdateChannel::Release).unwrap();
             collect_until(&rx, |s| matches!(s, UpdateState::Available(_)));
             handle.start_update().unwrap();
             let states = collect_until(&rx, |s| matches!(s, UpdateState::Failed { .. }));
+            assert!(matches!(
+                ready_rx.try_recv(),
+                Err(crossbeam_channel::TryRecvError::Empty)
+            ));
+            assert!(
+                states
+                    .iter()
+                    .any(|state| matches!(state, UpdateState::Restarting { .. }))
+            );
             assert!(matches!(
                 states.last(),
                 Some(UpdateState::Failed {

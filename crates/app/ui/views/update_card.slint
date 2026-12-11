@@ -140,10 +140,7 @@ export component UpdateCard inherits Rectangle {
         root.sync_title();
     }
 
-    background: Theme.surface;
-    border-radius: root.compositor_frame ? Theme.zero : 24px;
-    border-width: root.compositor_frame ? Theme.zero : Theme.border_width;
-    border-color: Theme.window_border;
+    background: Theme.transparent_color;
     clip: true;
 
     // 下载完成切安装前的 160 ms 停留（ui.md §4.9）

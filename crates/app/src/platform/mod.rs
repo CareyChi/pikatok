@@ -202,7 +202,7 @@ pub fn initialize() -> Option<crate::single_instance::SingleInstance> {
     Some(instance)
 }
 
-/// 交接模式下等待旧进程退出并取得单实例互斥量，再执行平台初始化（D136）。
+/// 旧进程已退出后，在后台取得单实例监听器（D137）。
 ///
 /// 等待期间不向已存在的实例转发激活；超时或取得失败时返回错误，不静默继续。
 pub fn initialize_after_handoff() -> io::Result<crate::single_instance::SingleInstance> {
@@ -219,13 +219,13 @@ pub fn initialize_after_handoff() -> io::Result<crate::single_instance::SingleIn
         }
     };
 
-    #[cfg(target_os = "linux")]
-    linux::initialize();
-
-    #[cfg(target_os = "windows")]
-    windows::initialize();
-
     Ok(instance)
+}
+
+/// 新版本已取得单实例监听器，在界面线程完成其余平台初始化（D137）。
+#[cfg(target_os = "windows")]
+pub fn finish_handoff_initialization() {
+    windows::initialize();
 }
 
 /// 文件标识：Windows 为卷序列号与文件索引号，Unix 为设备号与 inode。
@@ -307,17 +307,19 @@ pub use notify::send_notification;
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod resize_frame;
-#[cfg(target_os = "windows")]
-pub use resize_frame::on_update_window_move_finished;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use resize_frame::{install_resize_frame, lock_main_window_resize};
+#[cfg(target_os = "windows")]
+pub use resize_frame::{on_first_handoff_paint, on_update_window_move_finished};
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod window_frame;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-pub use window_frame::apply_window_frame;
+pub use window_frame::{
+    apply_window_frame, clear_window_region, disable_window_transitions, set_window_region,
+};
 #[cfg(target_os = "windows")]
-pub use window_frame::{raise_window, set_window_alpha};
+pub use window_frame::{raise_window, set_window_alpha, set_window_topmost};
 
 pub mod user_env;
 

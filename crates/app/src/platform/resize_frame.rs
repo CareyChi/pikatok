@@ -10,10 +10,11 @@ use std::{
 #[cfg(target_os = "windows")]
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Graphics::Dwm::DwmFlush,
     UI::WindowsAndMessaging::{
         CallWindowProcW, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT,
         HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS, SetWindowLongPtrW,
-        WM_EXITSIZEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WVR_VALIDRECTS,
+        WM_EXITSIZEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WVR_VALIDRECTS,
     },
 };
 
@@ -21,9 +22,13 @@ use windows::Win32::{
 static ORIGINAL_PROC: AtomicIsize = AtomicIsize::new(0);
 
 #[cfg(target_os = "windows")]
+type PaintCallback = Box<dyn FnOnce(io::Result<()>)>;
+
+#[cfg(target_os = "windows")]
 thread_local! {
     static RESIZE_LOCKED: Cell<bool> = const { Cell::new(false) };
     static MOVE_FINISHED: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    static FIRST_PAINT: RefCell<Option<PaintCallback>> = const { RefCell::new(None) };
 }
 
 pub fn lock_main_window_resize(locked: bool) {
@@ -36,6 +41,21 @@ pub fn lock_main_window_resize(locked: bool) {
 #[cfg(target_os = "windows")]
 pub fn on_update_window_move_finished(callback: impl Fn() + 'static) {
     MOVE_FINISHED.with(|slot| *slot.borrow_mut() = Some(Box::new(callback)));
+}
+
+/// 窗口显示并置顶后，等待下一次原生绘制完成。
+#[cfg(target_os = "windows")]
+pub fn on_first_handoff_paint(callback: impl FnOnce(io::Result<()>) + 'static) {
+    FIRST_PAINT.set(Some(Box::new(callback)));
+}
+
+#[cfg(target_os = "windows")]
+fn take_paint_callback(msg: u32) -> Option<PaintCallback> {
+    if msg == WM_PAINT {
+        FIRST_PAINT.take()
+    } else {
+        None
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -92,8 +112,14 @@ unsafe extern "system" fn resize_frame_proc(
             ORIGINAL_PROC.load(Ordering::SeqCst),
         )
     };
+    // 原窗口过程可能重入。先取走本次绘制的回调，等它返回后再确认呈现。
+    let first_paint = take_paint_callback(msg);
     // SAFETY: 窗口消息及参数原样传递给原窗口过程。
     let result = unsafe { CallWindowProcW(Some(original), hwnd, msg, wparam, lparam) };
+    if let Some(callback) = first_paint {
+        // SAFETY: 在绘制线程上同步等待 DWM，调用无指针参数。
+        callback(unsafe { DwmFlush() }.map_err(io::Error::other));
+    }
     if msg == WM_NCCALCSIZE && wparam.0 != 0 {
         // SAFETY: 此消息的非零 wParam 保证 lParam 指向可写的 NCCALCSIZE_PARAMS。
         let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
@@ -131,6 +157,11 @@ pub fn install_resize_frame(_window: &slint::Window) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    thread_local! {
+        static ORIGINAL_PAINTS: Cell<u32> = const { Cell::new(0) };
+        static READY_CALLBACKS: Cell<u32> = const { Cell::new(0) };
+    }
+
     #[test]
     fn hit_test_blocks_only_resize_edges_while_locked() {
         for edge in [
@@ -157,6 +188,9 @@ mod tests {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if msg == WM_PAINT {
+            ORIGINAL_PAINTS.set(ORIGINAL_PAINTS.get() + 1);
+        }
         if msg == WM_NCCALCSIZE && wparam.0 != 0 {
             // SAFETY: 测试传入有效且可写的 NCCALCSIZE_PARAMS。
             let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
@@ -174,6 +208,10 @@ mod tests {
     fn forwards_messages_and_limits_valid_rectangles() {
         assert!(install_on_handle(HWND::default()).is_err());
         ORIGINAL_PROC.store(original_proc as *const () as isize, Ordering::SeqCst);
+        on_first_handoff_paint(|_| {
+            assert_eq!(ORIGINAL_PAINTS.get(), 1);
+            READY_CALLBACKS.set(READY_CALLBACKS.get() + 1);
+        });
         let mut params = NCCALCSIZE_PARAMS::default();
         let ptr = LPARAM(std::ptr::from_mut(&mut params) as isize);
         // SAFETY: 测试窗口过程不使用句柄，消息参数符合所测消息的约定。
@@ -190,6 +228,14 @@ mod tests {
                 resize_frame_proc(HWND::default(), WM_NCCALCSIZE, WPARAM(1), ptr),
                 LRESULT(WVR_VALIDRECTS as isize)
             );
+            assert_eq!(READY_CALLBACKS.get(), 0);
+            assert_eq!(
+                resize_frame_proc(HWND::default(), WM_PAINT, WPARAM(0), LPARAM(0)),
+                LRESULT(42)
+            );
+            assert_eq!(READY_CALLBACKS.get(), 1);
+            resize_frame_proc(HWND::default(), WM_PAINT, WPARAM(0), LPARAM(0));
+            assert_eq!(READY_CALLBACKS.get(), 1);
         }
         assert_eq!(
             params.rgrc[0],

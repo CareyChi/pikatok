@@ -31,6 +31,7 @@ use app::bridge::{
             MainWindow, PanelWindow, PluginIcons, RangePreset, ResizeEdge, StartupData, Theme,
             ThemeMode,
         },
+        update_ui,
         views::{MainViews, Navigation, SharedSettings, ViewEnv},
         work_area_logical_size,
     },
@@ -58,10 +59,13 @@ use app::secrets::SystemSecretStore;
 use app::settings::{Settings, Theme as SettingsTheme};
 use app::single_instance::{SingleInstance, Stopper};
 use app::tray::{TrayAction, TrayStartup, create_tray};
-use app::update_service::{
-    UpdateHandle, UpdateServiceConfig, UpdateState, spawn as spawn_update_service,
-};
+use app::update_service::{UpdateHandle, UpdateServiceConfig, spawn as spawn_update_service};
 use app::usage::{StartupReport, UsageConfig, UsageThread, load_usage_plugins, spawn_usage};
+#[cfg(windows)]
+use app::{
+    update_check::apply::{self, Handoff},
+    update_service::StartupHandoff,
+};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use ingest::IngestError;
 use jiff::civil::Date;
@@ -187,6 +191,10 @@ thread_local! {
     static UI_SETTINGS: RefCell<Weak<SharedSettings>> = const { RefCell::new(Weak::new()) };
     /// 正在创建电量面板：它的原生窗口显示时不抢焦点（ui.md §3.2）。
     static CREATING_PANEL: Cell<bool> = const { Cell::new(false) };
+    #[cfg(windows)]
+    static HANDOFF_PLATFORM_READY: RefCell<Option<HandoffPlatformReady>> = const { RefCell::new(None) };
+    #[cfg(windows)]
+    static HANDOFF_STARTUP_ERROR: RefCell<Option<Box<dyn Error>>> = const { RefCell::new(None) };
 }
 
 fn run_ui_pump() {
@@ -1002,7 +1010,7 @@ struct UiContext<'a, C> {
     data_dir: &'a Path,
     db_path: &'a Path,
     settings: &'a Settings,
-    bridge: &'a Bridge<C>,
+    bridge: &'a Rc<Bridge<C>>,
     usage: &'a UsageThread,
     quota: &'a QuotaService,
     pricing: &'a PricingService,
@@ -1384,9 +1392,50 @@ fn register_window_callbacks<R>(
     }
 }
 
-fn run_ui<C>(
+#[cfg(windows)]
+type HandoffPlatformReady = Box<dyn FnOnce(io::Result<SingleInstance>)>;
+
+enum UiStartup {
+    Normal(SingleInstance),
+    #[cfg(windows)]
+    Handoff {
+        handoff: Handoff,
+        install_dir: PathBuf,
+    },
+}
+
+#[cfg(windows)]
+fn fail_handoff_startup(error: impl Into<Box<dyn Error>>) {
+    HANDOFF_STARTUP_ERROR.set(Some(error.into()));
+    request_quit();
+}
+
+#[cfg(windows)]
+fn notify_handoff_platform(result: io::Result<SingleInstance>) {
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(ready) = HANDOFF_PLATFORM_READY.take() {
+            ready(result);
+        }
+    });
+}
+
+#[cfg(windows)]
+fn wait_for_handoff_platform(handoff: Handoff, install_dir: PathBuf) -> io::Result<()> {
+    apply::signal_ready(&handoff).map_err(io::Error::other)?;
+    thread::Builder::new()
+        .name("pikatok-update-handoff".into())
+        .spawn(move || {
+            let instance = apply::wait_for_old_exit(&handoff, &install_dir)
+                .map_err(io::Error::other)
+                .and_then(|()| app::platform::initialize_after_handoff());
+            notify_handoff_platform(instance);
+        })?;
+    Ok(())
+}
+
+fn run_ui<C: 'static>(
     context: UiContext<'_, C>,
-    instance: SingleInstance,
+    startup: UiStartup,
     activation: &mut Option<ActivationThread>,
 ) -> Result<(), Box<dyn Error>> {
     let UiContext {
@@ -1459,11 +1508,8 @@ fn run_ui<C>(
     )));
     let handoff = update.startup_handoff();
     if let Some(handoff) = &handoff {
-        let (geometry, min_size) = app::bridge::main_window::update_ui::prepare_handoff(
-            &main_window,
-            &settings.window,
-            &handoff.new_version,
-        );
+        let (geometry, min_size) =
+            update_ui::prepare_handoff(&main_window, &settings.window, &handoff.new_version);
         let mut ctrl = main_ctrl.borrow_mut();
         ctrl.geometry = geometry;
         ctrl.current_min_size = min_size;
@@ -1518,7 +1564,7 @@ fn run_ui<C>(
     ));
     let views = Rc::new(MainViews::attach(
         &main_window,
-        bridge,
+        bridge.as_ref(),
         ViewEnv {
             data_dir: data_dir.to_path_buf(),
             db_path: db_path.to_path_buf(),
@@ -1706,33 +1752,6 @@ fn run_ui<C>(
 
     let (actions_tx, actions) = unbounded();
     let attention_tx = actions_tx.clone();
-    let tray = match create_tray(move |action| {
-        // 界面已退出时接收端随之释放。
-        let _ = actions_tx.send(action);
-        wake_ui();
-    })? {
-        TrayStartup::Available(handle) => {
-            handle.set_theme(settings.general.theme);
-            Some(Rc::new(handle))
-        }
-        TrayStartup::Unavailable => {
-            // 托盘不可用时以主窗口启动，并在设置页提示（architecture.md §7.1）。
-            main_window
-                .global::<StartupData>()
-                .set_tray_unavailable(true);
-            None
-        }
-    };
-    if handoff.is_some() || tray.is_none() {
-        main_ctrl.borrow_mut().show(&main_window, &panel);
-        if main_ctrl.borrow().visible {
-            views.window_shown();
-            if handoff.is_some() {
-                app::bridge::main_window::update_ui::show_after_handoff(&main_window);
-            }
-        }
-    }
-
     {
         let mut profiles = views.profiles().borrow_mut();
         // 托盘发起的切换需要用户决定时打开主窗口。
@@ -1743,43 +1762,180 @@ fn run_ui<C>(
         profiles.start(profile_confirmations, Box::new(SystemSecretStore), env);
     }
 
-    let quota_ui = panel_quota::attach(
-        &panel,
-        tray.clone(),
-        bridge,
-        QuotaUiConfig {
+    let quota_ui = Rc::new(RefCell::new(None::<panel_quota::QuotaUi>));
+    let activation_thread = Rc::new(RefCell::new(None));
+    let (activate_tx, activate_rx) = unbounded::<()>();
+    let finish_platform = {
+        let main_window = main_window.clone_strong();
+        let panel = panel.clone_strong();
+        let main_ctrl = Rc::clone(&main_ctrl);
+        let views = Rc::clone(&views);
+        let shared_settings = Rc::clone(&shared_settings);
+        let bridge = Rc::clone(bridge);
+        let quota_ui = Rc::clone(&quota_ui);
+        let activation_thread = Rc::clone(&activation_thread);
+        let update = update.control();
+        let settings = settings.clone();
+        let logger = Arc::clone(&logger);
+        let config = QuotaUiConfig {
             data_dir: data_dir.to_path_buf(),
             db_path: db_path.to_path_buf(),
             money: settings.money.clone(),
-        },
-    )?;
-    quota_ui.update_order(settings.quota.order);
-    {
-        let quota_ui = quota_ui.clone();
-        let tray_theme = tray.clone();
-        shared_settings.on_change(move |settings| {
-            quota_ui.update_money(&settings.money);
-            quota_ui.update_order(settings.quota.order);
-            if let Some(tray) = &tray_theme {
-                tray.set_theme(settings.general.theme);
+        };
+        move |instance, from_handoff| -> Result<(), Box<dyn Error>> {
+            #[cfg(windows)]
+            if from_handoff {
+                app::platform::finish_handoff_initialization();
+                app::platform::user_env::start_system(logger)?;
             }
-        });
-    }
-    register_language_listener(
-        &shared_settings,
-        &views,
-        quota_ui.clone(),
-        tray.clone(),
-        &main_window,
-        &main_ctrl,
-        settings.general.language.clone(),
-    );
+            #[cfg(not(windows))]
+            let _ = logger;
 
-    let (activate_tx, activate_rx) = unbounded::<()>();
-    *activation = Some(ActivationThread::start(instance, move || {
-        let _ = activate_tx.send(());
-        wake_ui();
-    })?);
+            let tray = match create_tray(move |action| {
+                // 界面退出后接收端随之释放。
+                let _ = actions_tx.send(action);
+                wake_ui();
+            })? {
+                TrayStartup::Available(handle) => {
+                    handle.set_theme(settings.general.theme);
+                    Some(Rc::new(handle))
+                }
+                TrayStartup::Unavailable => {
+                    main_window
+                        .global::<StartupData>()
+                        .set_tray_unavailable(true);
+                    None
+                }
+            };
+            if from_handoff {
+                main_ctrl.borrow_mut().reload_series(&main_window);
+                views.window_shown();
+            } else if tray.is_none() {
+                main_ctrl.borrow_mut().show(&main_window, &panel);
+                if main_ctrl.borrow().visible {
+                    views.window_shown();
+                }
+            }
+
+            let quota_panel = panel_quota::attach(&panel, tray.clone(), bridge.as_ref(), config)?;
+            quota_panel.update_order(settings.quota.order);
+            {
+                let quota_panel = quota_panel.clone();
+                let tray_theme = tray.clone();
+                shared_settings.on_change(move |settings| {
+                    quota_panel.update_money(&settings.money);
+                    quota_panel.update_order(settings.quota.order);
+                    if let Some(tray) = &tray_theme {
+                        tray.set_theme(settings.general.theme);
+                    }
+                });
+            }
+            register_language_listener(
+                &shared_settings,
+                &views,
+                quota_panel.clone(),
+                tray,
+                &main_window,
+                &main_ctrl,
+                settings.general.language,
+            );
+            quota_ui.replace(Some(quota_panel));
+            activation_thread.replace(Some(ActivationThread::start(instance, move || {
+                let _ = activate_tx.send(());
+                wake_ui();
+            })?));
+            if !from_handoff {
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Err(error) = update.trigger_auto_check() {
+                        eprintln!("触发自动检查更新失败：{error}");
+                    }
+                });
+            }
+            Ok(())
+        }
+    };
+
+    match startup {
+        UiStartup::Normal(instance) => finish_platform(instance, false)?,
+        #[cfg(windows)]
+        UiStartup::Handoff {
+            handoff,
+            install_dir,
+        } => {
+            let handoff_backup = handoff.clone();
+            let backup_install_dir = install_dir.clone();
+            let cleanup_logger = Arc::clone(&logger);
+            let main = main_window.as_weak();
+            let update = update.control();
+            HANDOFF_PLATFORM_READY.set(Some(Box::new(move |instance| {
+                let result = (|| -> Result<(), Box<dyn Error>> {
+                    finish_platform(instance?, true)?;
+                    thread::Builder::new()
+                        .name("pikatok-update-cleanup".into())
+                        .spawn(move || {
+                            let logged =
+                                apply::cleanup_backup(&handoff_backup, &backup_install_dir)
+                                    .err()
+                                    .map(|error| {
+                                        cleanup_logger.write_line(&format!(
+                                            "更新交接清理备份目录失败：{error}"
+                                        ))
+                                    })
+                                    .transpose();
+                            let _ = main.upgrade_in_event_loop(move |main| {
+                                let result = logged.and_then(|_| {
+                                    app::platform::set_window_topmost(main.window(), false)
+                                });
+                                if let Err(error) = result {
+                                    fail_handoff_startup(error);
+                                    return;
+                                }
+                                update_ui::finish_handoff(&main, move || {
+                                    if let Err(error) = update.trigger_auto_check() {
+                                        eprintln!("触发自动检查更新失败：{error}");
+                                    }
+                                });
+                            });
+                        })?;
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    fail_handoff_startup(error);
+                }
+            })));
+
+            let main = main_window.clone_strong();
+            let panel = panel.clone_strong();
+            let ctrl = Rc::clone(&main_ctrl);
+            slint::spawn_local(async move {
+                let result = async {
+                    let native = main.window().winit_window().await?;
+                    apply_winit_theme(&panel, Some(&main), native.theme());
+                    install_resize_frame(main.window())?;
+                    let border = main.global::<Theme>().get_window_border();
+                    main.set_compositor_frame(apply_frame_now(main.window(), border));
+                    update_ui::apply_handoff_region(&main)?;
+                    main.show()?;
+                    update_ui::mark_handoff_shown();
+                    app::platform::set_window_topmost(main.window(), true)?;
+                    ctrl.borrow_mut().visible = true;
+                    app::platform::on_first_handoff_paint(move |paint| {
+                        if let Err(error) =
+                            paint.and_then(|()| wait_for_handoff_platform(handoff, install_dir))
+                        {
+                            notify_handoff_platform(Err(error));
+                        }
+                    });
+                    native.request_redraw();
+                    Ok::<(), Box<dyn Error>>(())
+                }
+                .await;
+                if let Err(error) = result {
+                    fail_handoff_startup(error);
+                }
+            })?;
+        }
+    }
 
     let (usage_events_tx, usage_events) = unbounded();
     forward_usage_events(
@@ -1817,7 +1973,7 @@ fn run_ui<C>(
     let progress = usage.progress.clone();
     let pricing_view = Rc::clone(views.pricing());
     let views_pump = Rc::clone(&views);
-    let quota_ui_pump = quota_ui.clone();
+    let quota_ui_pump = Rc::clone(&quota_ui);
     let mut startup_done = false;
     let mut panel_shown = PanelFrame::default();
     let pump = move || {
@@ -1907,7 +2063,9 @@ fn run_ui<C>(
                         p.reload();
                         sync_panel(&panel, &mut panel_shown, &p);
                         // 额度区按当前时间排版，面板据此定高，须先于 show_panel 完成。
-                        quota_ui_pump.panel_shown(anchor);
+                        if let Some(quota_ui) = quota_ui_pump.borrow().as_ref() {
+                            quota_ui.panel_shown(anchor);
+                        }
                         show_panel(&panel, &main_win, &popup, anchor, &quota_control);
                     }
                 }
@@ -1968,7 +2126,9 @@ fn run_ui<C>(
             if visible {
                 p.on_signals(panel_signals_rx.try_iter(), jiff::Zoned::now().date());
                 sync_panel(&panel_win, &mut panel_shown, &p);
-                quota_ui_pump.sync();
+                if let Some(quota_ui) = quota_ui_pump.borrow().as_ref() {
+                    quota_ui.sync();
+                }
             } else {
                 // 面板显示前会重新读取，隐藏期间的变更信号丢弃。
                 for _ in panel_signals_rx.try_iter() {}
@@ -1993,18 +2153,18 @@ fn run_ui<C>(
             }
         })?;
     }
-    {
-        let update = update.control();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Err(error) = update.trigger_auto_check() {
-                eprintln!("触发自动检查更新失败：{error}");
-            }
-        });
-    }
     let result = slint::run_event_loop_until_quit();
     // 释放处理闭包持有的托盘与设置保存句柄，设置线程才能退出。
     drop(UI_PUMP.take());
     UI_SETTINGS.set(Weak::new());
+    *activation = activation_thread.take();
+    #[cfg(windows)]
+    {
+        drop(HANDOFF_PLATFORM_READY.take());
+        if let Some(error) = HANDOFF_STARTUP_ERROR.take() {
+            return Err(error);
+        }
+    }
     result?;
     main_ctrl.borrow_mut().flush_geometry();
     Ok(())
@@ -2071,19 +2231,21 @@ fn assemble(
     let db_path = data_dir.join("pikatok.db");
     let env = plugin::Environment::current()?;
     let db = store::open(&db_path)?;
-    // 交接模式：资源与数据库初始化成功后发就绪信号，再等旧进程退出并取得单实例互斥（D136）。
-    let (instance, handoff) = match startup {
-        StartupMode::Normal(instance) => (instance, None),
+    let startup = match startup {
+        StartupMode::Normal(instance) => UiStartup::Normal(instance),
         #[cfg(windows)]
-        StartupMode::Handoff(handoff_path) => {
-            let (handoff, cleanup_error) =
-                app::update_service::handle_startup_handoff(&handoff_path)?;
-            if let Some(error) = cleanup_error {
-                logger.write_line(&format!("更新交接清理备份目录失败：{error}"))?;
-            }
-            let instance = app::platform::initialize_after_handoff()?;
-            (instance, handoff)
-        }
+        StartupMode::Handoff(path) => UiStartup::Handoff {
+            handoff: apply::read_handoff(&path, program_dir)?,
+            install_dir: program_dir.to_path_buf(),
+        },
+    };
+    let handoff = match &startup {
+        UiStartup::Normal(_) => None,
+        #[cfg(windows)]
+        UiStartup::Handoff { handoff, .. } => Some(StartupHandoff {
+            old_version: handoff.old_version.clone(),
+            new_version: handoff.new_version.clone(),
+        }),
     };
     let writer = store::spawn_writer(
         db,
@@ -2148,11 +2310,9 @@ fn assemble(
             handoff,
             ..UpdateServiceConfig::default()
         })?);
-        update_handle.on_change(Box::new(|state| {
-            if matches!(state, UpdateState::Restarting { .. }) {
-                let _ = slint::invoke_from_event_loop(request_quit);
-            }
-        }));
+        update_handle.on_handoff_ready(|| {
+            let _ = slint::invoke_from_event_loop(request_quit);
+        });
         if pricing.override_error.is_some() {
             logger.write_line("价格覆盖文件无效，使用内置价格表")?;
         }
@@ -2168,12 +2328,12 @@ fn assemble(
             attributes.with_active(!CREATING_PANEL.get())
         });
         backend.select()?;
-        let bridge_ref = bridge.insert(Bridge::new_with_settings_file(
+        let bridge_ref = bridge.insert(Rc::new(Bridge::new_with_settings_file(
             store::open_read_only(&db_path)?,
             settings_file,
             pricing.override_error,
             signals,
-        )?);
+        )?));
         let mut usage_config = UsageConfig {
             db_path: db_path.clone(),
             builtin: resources::builtin_plugins()
@@ -2197,7 +2357,9 @@ fn assemble(
             on_started: Box::new(|_| {}),
         })?);
         usage_config.passive = Some(quota.control.clone());
-        app::platform::user_env::start_system(Arc::clone(logger))?;
+        if matches!(&startup, UiStartup::Normal(_)) {
+            app::platform::user_env::start_system(Arc::clone(logger))?;
+        }
         let usage = usage.insert(spawn_usage(usage_config)?);
         usage
             .control
@@ -2222,7 +2384,7 @@ fn assemble(
                 writer_closed,
                 logger: Arc::clone(logger),
             },
-            instance,
+            startup,
             &mut activation,
         )
     })();
@@ -2242,7 +2404,13 @@ fn assemble(
         .transpose();
     let writer_result = writer.join();
     let activation_result = activation.map(ActivationThread::stop).transpose();
-    let bridge_result = bridge.map(Bridge::join).transpose();
+    let bridge_result = bridge
+        .map(|bridge| {
+            Rc::into_inner(bridge)
+                .expect("界面退出时已释放接入句柄")
+                .join()
+        })
+        .transpose();
     let mut result = result;
     for cleanup in [
         pricing_result.map(|_| ()).map_err(Into::into),

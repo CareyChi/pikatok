@@ -682,7 +682,7 @@ fn rollback_after_launch_error(
     }
 }
 
-/// 新进程侧：打开交接信息中的同名事件并置位，通知旧进程可以退出。
+/// 新进程侧：首帧呈现后打开交接信息中的同名事件并置位，通知旧进程可以退出。
 pub fn signal_ready(handoff: &Handoff) -> Result<(), InstallError> {
     let name = wide(&handoff.ready_event);
     // SAFETY: name 以 NUL 结尾，仅请求置位事件所需的最小权限。
@@ -1120,6 +1120,8 @@ mod tests {
                 let install_dir = f.install_dir.clone();
                 thread::spawn(move || {
                     let loaded = read_handoff(&handoff_path, &install_dir).unwrap();
+                    let event = create_named_event(&loaded.ready_event).unwrap();
+                    assert!(!wait_for_handle(&event, Duration::ZERO).unwrap());
                     signal_ready(&loaded).unwrap();
                 });
                 Ok(None)

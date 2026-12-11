@@ -187,6 +187,12 @@ fn update_card_progress_bar_uses_track_and_gradient_tokens() {
     let size = PhysicalSize::new(380, 160);
     window.window().set_size(LogicalSize::new(380.0, 160.0));
     adapter.set_size(size);
+    window.set_update_shape_active(true);
+    window.set_update_shape_x(0.0);
+    window.set_update_shape_y(0.0);
+    window.set_update_shape_width(380.0);
+    window.set_update_shape_height(160.0);
+    window.set_update_shape_radius(24.0);
 
     let directory = std::env::var_os("PIKATOK_SCREENSHOT_DIR").map(PathBuf::from);
     if let Some(directory) = &directory {

@@ -18,11 +18,11 @@ use crate::update_check::UpdateAvailable;
 use crate::update_service::{UpdateHandle, UpdateStage, UpdateState, current_version};
 use crate::{platform, settings::WindowSettings};
 
-// 与 main.slint 的三个主内容区块及卡片淡入淡出的时长一致。
-const FADE_DURATION: Duration = Duration::from_millis(280);
-const CONTENT_FADE_DURATION: Duration = Duration::from_millis(280 + 2 * 28);
+const SHAPE_DURATION: Duration = Duration::from_millis(360);
+const SHAPE_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 /// 下载进度刷新间隔（ui.md §4.9：每 50 ms 刷新）。
 pub const PROGRESS_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
+#[cfg(windows)]
 const HANDOFF_CARD_DURATION: Duration = Duration::from_millis(600);
 
 /// 更新卡片所处阶段。
@@ -267,6 +267,10 @@ type GeometrySource = Box<dyn Fn(&MainWindow) -> WindowSettings>;
 struct CardAnimator {
     handoff: bool,
     restoring: bool,
+    #[cfg(windows)]
+    shown_at: Option<Instant>,
+    #[cfg(windows)]
+    handoff_restored: Option<Box<dyn FnOnce()>>,
     timer: slint::Timer,
 }
 
@@ -307,6 +311,7 @@ fn capture_geometry(window: &MainWindow) -> WindowSettings {
         .with_borrow(|source| source.as_ref().expect("主窗口已注册几何读取")(window))
 }
 
+#[cfg(windows)]
 fn after(window: &MainWindow, delay: Duration, action: impl Fn(&MainWindow) + 'static) {
     let weak = window.as_weak();
     CARD_ANIMATOR.with_borrow(|state| {
@@ -320,20 +325,144 @@ fn after(window: &MainWindow, delay: Duration, action: impl Fn(&MainWindow) + 's
     });
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WindowShape {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+}
+
+impl WindowShape {
+    fn full(window: &MainWindow) -> Self {
+        let w = window.window();
+        let size = w.size().to_logical(w.scale_factor());
+        Self {
+            x: 0.0,
+            y: 0.0,
+            width: size.width,
+            height: size.height,
+            radius: if window.get_compositor_frame() {
+                8.0
+            } else {
+                0.0
+            },
+        }
+    }
+
+    fn card(self) -> Self {
+        Self {
+            x: (self.width - 380.0) / 2.0,
+            y: (self.height - 160.0) / 2.0,
+            width: 380.0,
+            height: 160.0,
+            radius: 24.0,
+        }
+    }
+
+    fn current(window: &MainWindow) -> Self {
+        Self {
+            x: window.get_update_shape_x(),
+            y: window.get_update_shape_y(),
+            width: window.get_update_shape_width(),
+            height: window.get_update_shape_height(),
+            radius: window.get_update_shape_radius(),
+        }
+    }
+
+    fn interpolate(self, end: Self, t: f32) -> Self {
+        let eased = if t < 0.5 {
+            4.0 * t * t * t
+        } else {
+            1.0 - 4.0 * (1.0 - t).powi(3)
+        };
+        let lerp = |start, end| start + (end - start) * eased;
+        Self {
+            x: lerp(self.x, end.x),
+            y: lerp(self.y, end.y),
+            width: lerp(self.width, end.width),
+            height: lerp(self.height, end.height),
+            radius: lerp(self.radius, end.radius),
+        }
+    }
+
+    fn update_properties(self, window: &MainWindow) {
+        window.set_update_shape_x(self.x);
+        window.set_update_shape_y(self.y);
+        window.set_update_shape_width(self.width);
+        window.set_update_shape_height(self.height);
+        window.set_update_shape_radius(self.radius);
+    }
+
+    fn apply(self, window: &MainWindow) -> io::Result<()> {
+        self.update_properties(window);
+        platform::set_window_region(
+            window.window(),
+            self.x,
+            self.y,
+            self.width,
+            self.height,
+            self.radius,
+        )
+    }
+}
+
+fn animate_shape(window: &MainWindow, start: WindowShape, end: WindowShape, restoring: bool) {
+    let weak = window.as_weak();
+    let started = Instant::now();
+    CARD_ANIMATOR.with_borrow(|state| {
+        state.timer.start(
+            slint::TimerMode::Repeated,
+            SHAPE_FRAME_INTERVAL,
+            move || {
+                let Some(window) = weak.upgrade() else {
+                    CARD_ANIMATOR.with_borrow(|state| state.timer.stop());
+                    return;
+                };
+                let elapsed = started.elapsed();
+                let t = (elapsed.as_secs_f32() / SHAPE_DURATION.as_secs_f32()).min(1.0);
+                if let Err(error) = start.interpolate(end, t).apply(&window) {
+                    eprintln!("设置更新窗口裁剪区域失败：{error}");
+                }
+                if !restoring && t >= 0.5 && !window.get_update_card_visible() {
+                    window.set_update_card_visible(true);
+                }
+                if t == 1.0 {
+                    CARD_ANIMATOR.with_borrow(|state| state.timer.stop());
+                    if restoring {
+                        finish_restore(&window);
+                    }
+                }
+            },
+        );
+    });
+}
+
 fn enter_card(window: &MainWindow) {
     if window.get_update_card_mode() {
         return;
     }
+    if let Err(error) = platform::disable_window_transitions(window.window(), true) {
+        eprintln!("禁用更新窗口过渡动画失败：{error}");
+    }
     platform::lock_main_window_resize(true);
     window.set_update_card_mode(true);
     window.invoke_focus_shortcuts();
+    window.set_update_shape_active(true);
+    let full = WindowShape::full(window);
+    let card = full.card();
+    if let Err(error) = full.apply(window) {
+        eprintln!("设置更新窗口裁剪区域失败：{error}");
+    }
     window.set_update_content_fading(true);
     if window.global::<Theme>().get_reduce_motion() {
+        if let Err(error) = card.apply(window) {
+            eprintln!("设置更新窗口裁剪区域失败：{error}");
+        }
         window.set_update_card_visible(true);
     } else {
-        after(window, CONTENT_FADE_DURATION, |window| {
-            window.set_update_card_visible(true);
-        });
+        animate_shape(window, full, card, false);
     }
 }
 
@@ -346,10 +475,21 @@ fn finish_restore(window: &MainWindow) {
         window.set_update_in_progress(false);
         window.set_update_has_new_version(false);
     }
+    window.set_update_shape_active(false);
+    if let Err(error) = platform::clear_window_region(window.window()) {
+        eprintln!("清除更新窗口裁剪区域失败：{error}");
+    }
+    if let Err(error) = platform::disable_window_transitions(window.window(), false) {
+        eprintln!("恢复更新窗口过渡动画失败：{error}");
+    }
+    platform::lock_main_window_resize(false);
     window.set_update_stage(UpdateCardStage::None.to_slint_code());
     window.set_update_card_mode(false);
-    platform::lock_main_window_resize(false);
     window.invoke_focus_shortcuts();
+    #[cfg(windows)]
+    if let Some(restored) = CARD_ANIMATOR.with_borrow_mut(|state| state.handoff_restored.take()) {
+        restored();
+    }
 }
 
 fn restore_content(window: &MainWindow) {
@@ -368,21 +508,17 @@ fn restore_content(window: &MainWindow) {
         return;
     }
 
-    let card_was_visible = window.get_update_card_visible();
     window.set_update_card_visible(false);
+    window.set_update_content_fading(false);
     if window.global::<Theme>().get_reduce_motion() {
-        window.set_update_content_fading(false);
         finish_restore(window);
-        return;
-    }
-    let show_content = |window: &MainWindow| {
-        window.set_update_content_fading(false);
-        after(window, CONTENT_FADE_DURATION, finish_restore);
-    };
-    if card_was_visible {
-        after(window, FADE_DURATION, show_content);
     } else {
-        show_content(window);
+        animate_shape(
+            window,
+            WindowShape::current(window),
+            WindowShape::full(window),
+            true,
+        );
     }
 }
 
@@ -474,6 +610,8 @@ pub fn prepare_handoff(
     window.set_update_card_mode(true);
     window.set_update_content_fading(true);
     window.set_update_card_visible(true);
+    window.set_update_shape_active(true);
+    WindowShape::full(window).card().update_properties(window);
     apply(
         window,
         &titlebar_update(
@@ -486,9 +624,47 @@ pub fn prepare_handoff(
     (geometry, min_size)
 }
 
-/// 卡片显示后停留约 600 ms，再恢复主内容。
-pub fn show_after_handoff(window: &MainWindow) {
-    after(window, HANDOFF_CARD_DURATION, restore_content);
+/// 原生窗口已按保存的几何建好，此时用实际客户区尺寸设置首帧区域。
+#[cfg(windows)]
+pub fn apply_handoff_region(window: &MainWindow) -> io::Result<()> {
+    platform::disable_window_transitions(window.window(), true)?;
+    use slint::winit_030::WinitWindowAccessor;
+
+    let w = window.window();
+    let size = w
+        .with_winit_window(|native| {
+            native
+                .inner_size()
+                .to_logical::<f32>(w.scale_factor().into())
+        })
+        .ok_or_else(|| io::Error::other("原生窗口尚未创建"))?;
+    WindowShape {
+        width: size.width,
+        height: size.height,
+        ..WindowShape::full(window)
+    }
+    .card()
+    .apply(window)
+}
+
+#[cfg(windows)]
+pub fn mark_handoff_shown() {
+    CARD_ANIMATOR.with_borrow_mut(|state| state.shown_at = Some(Instant::now()));
+}
+
+/// 卡片从首次显示起停留约 600 ms，且交接必须先完成。
+#[cfg(windows)]
+pub fn finish_handoff(window: &MainWindow, restored: impl FnOnce() + 'static) {
+    let shown_at = CARD_ANIMATOR.with_borrow_mut(|state| {
+        state.handoff_restored = Some(Box::new(restored));
+        state.shown_at.take().expect("交接窗口已显示")
+    });
+    let remaining = HANDOFF_CARD_DURATION.saturating_sub(shown_at.elapsed());
+    if remaining.is_zero() {
+        restore_content(window);
+    } else {
+        after(window, remaining, restore_content);
+    }
 }
 
 /// 把更新服务接到主窗口：写入当前状态、绑定更新交互回调并订阅后续变化（ui.md §4.1、§4.9）。
@@ -750,6 +926,41 @@ mod tests {
     }
 
     #[test]
+    fn shape_interpolation_preserves_endpoints_and_moves_toward_center() {
+        for radius in [0.0, 8.0] {
+            let full = WindowShape {
+                x: 0.0,
+                y: 0.0,
+                width: 900.0,
+                height: 600.0,
+                radius,
+            };
+            let card = WindowShape {
+                x: 260.0,
+                y: 220.0,
+                width: 380.0,
+                height: 160.0,
+                radius: 24.0,
+            };
+            assert_eq!(full.card(), card);
+            assert_eq!(full.interpolate(card, 0.0), full);
+            assert_eq!(full.interpolate(card, 1.0), card);
+            let middle = full.interpolate(card, 0.5);
+            assert_eq!(middle.x, 130.0);
+            assert_eq!(middle.y, 110.0);
+            assert_eq!(middle.width, 640.0);
+            assert_eq!(middle.height, 380.0);
+            assert_eq!(middle.radius, (radius + 24.0) / 2.0);
+            let before = full.interpolate(card, 0.25);
+            let after = full.interpolate(card, 0.75);
+            assert!(before.x < middle.x && middle.x < after.x);
+            assert!(before.width > middle.width && middle.width > after.width);
+            assert!(before.radius < middle.radius && middle.radius < after.radius);
+            assert_eq!(card.interpolate(full, 0.5), middle);
+        }
+    }
+
+    #[test]
     fn handoff_restores_saved_geometry_and_maximized_state() {
         use std::{cell::Cell, rc::Rc};
 
@@ -833,6 +1044,16 @@ mod tests {
         assert!(window.get_update_card_mode());
         assert!(window.get_update_card_visible());
         assert!(window.get_update_content_fading());
+        assert!(window.get_update_shape_active());
+        assert_eq!(
+            WindowShape::current(&window),
+            WindowShape::full(&window).card()
+        );
+        assert_eq!(
+            window.get_update_stage(),
+            UpdateCardStage::Restarting.to_slint_code()
+        );
+        assert_eq!(window.get_update_progress(), 1.0);
 
         window.global::<Theme>().set_reduce_motion(true);
         restore_content(&window);
@@ -842,6 +1063,7 @@ mod tests {
         assert!(!window.get_update_card_mode());
         assert!(!window.get_update_card_visible());
         assert!(!window.get_update_content_fading());
+        assert!(!window.get_update_shape_active());
     }
 
     #[test]

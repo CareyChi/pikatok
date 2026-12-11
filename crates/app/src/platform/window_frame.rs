@@ -3,6 +3,110 @@
 
 use std::io;
 
+/// 将客户区逻辑坐标转换为相对窗口矩形的物理坐标后设置裁剪区域。
+#[cfg(target_os = "windows")]
+pub fn set_window_region(
+    window: &slint::Window,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+) -> io::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::{POINT, RECT},
+        Graphics::Gdi::{ClientToScreen, CreateRoundRectRgn, DeleteObject, SetWindowRgn},
+        UI::WindowsAndMessaging::GetWindowRect,
+    };
+
+    let hwnd = win32_handle(window)?;
+    let scale = window.scale_factor();
+    let px = |length: f32| (length * scale).round() as i32;
+    let mut frame = RECT::default();
+    let mut client = POINT::default();
+    // SAFETY: 窗口属于当前界面线程，输出指针在调用期间有效。
+    unsafe {
+        if GetWindowRect(hwnd, &mut frame) == 0 || ClientToScreen(hwnd, &mut client) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let dx = client.x - frame.left;
+        let dy = client.y - frame.top;
+        let diameter = px(2.0 * radius);
+        let region = CreateRoundRectRgn(
+            dx + px(x),
+            dy + px(y),
+            dx + px(x + width),
+            dy + px(y + height),
+            diameter,
+            diameter,
+        );
+        if region.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        if SetWindowRgn(hwnd, region, 1) == 0 {
+            let error = io::Error::last_os_error();
+            DeleteObject(region);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub fn clear_window_region(window: &slint::Window) -> io::Result<()> {
+    use windows_sys::Win32::Graphics::Gdi::SetWindowRgn;
+
+    let hwnd = win32_handle(window)?;
+    // SAFETY: 空区域清除窗口裁剪，句柄属于当前界面线程。
+    if unsafe { SetWindowRgn(hwnd, std::ptr::null_mut(), 1) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub fn disable_window_transitions(window: &slint::Window, disabled: bool) -> io::Result<()> {
+    use windows::Win32::{
+        Foundation::HWND,
+        Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute},
+    };
+
+    let hwnd = HWND(win32_handle(window)?);
+    let disabled = windows::core::BOOL::from(disabled);
+    // SAFETY: 系统只在调用期间读取与指定属性匹配的 BOOL。
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            std::ptr::from_ref(&disabled).cast(),
+            size_of_val(&disabled) as u32,
+        )
+    }
+    .map_err(io::Error::other)
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_window_region(
+    _window: &slint::Window,
+    _x: f32,
+    _y: f32,
+    _width: f32,
+    _height: f32,
+    _radius: f32,
+) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn clear_window_region(_window: &slint::Window) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn disable_window_transitions(_window: &slint::Window, _disabled: bool) -> io::Result<()> {
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 pub(super) fn win32_handle(window: &slint::Window) -> io::Result<*mut std::ffi::c_void> {
     use slint::winit_030::{
@@ -46,14 +150,24 @@ pub fn set_window_alpha(window: &slint::Window, alpha: u8) -> io::Result<()> {
 /// 把置顶窗口提到最上层，不改变焦点。
 #[cfg(target_os = "windows")]
 pub fn raise_window(window: &slint::Window) -> io::Result<()> {
+    set_window_topmost(window, true)
+}
+
+#[cfg(target_os = "windows")]
+pub fn set_window_topmost(window: &slint::Window, topmost: bool) -> io::Result<()> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
     };
 
     let hwnd = win32_handle(window)?;
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    let order = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
     // SAFETY: 句柄属于界面线程上存活的窗口，调用不涉及指针参数。
-    if unsafe { SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags) } == 0 {
+    if unsafe { SetWindowPos(hwnd, order, 0, 0, 0, 0, flags) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

@@ -452,6 +452,12 @@ export component MainWindow inherits Window {
     in property <bool> update_card_mode: false;
     in property <bool> update_content_fading: false;
     in property <bool> update_card_visible: false;
+    in property <bool> update-shape-active: false;
+    in property <length> update-shape-x;
+    in property <length> update-shape-y;
+    in property <length> update-shape-width;
+    in property <length> update-shape-height;
+    in property <length> update-shape-radius;
     in property <int> update_stage: 0;
     in property <float> update_progress: 0.0;
     in property <string> update_bytes_text: "";
@@ -595,6 +601,29 @@ export component MainWindow inherits Window {
             width: 100%;
             height: 100%;
             background: Theme.bg;
+
+            // 更新卡片外形矩形：位置、尺寸与圆角由宿主按窗口裁剪区域逐帧写入（ui.md §4.9）。
+            // 位于主内容之下，避免收缩开始时遮挡主内容淡出；底色随卡片显隐在 bg 与 surface 间过渡。
+            if root.update-shape-active : Rectangle {
+                property <float> bg-t: root.update_card_visible ? 1 : 0;
+                animate bg-t {
+                    duration: Theme.reduce_motion ? Theme.motion_instant : 180ms;
+                    easing: linear;
+                }
+                // 三次缓入缓出。
+                property <float> bg-eased: self.bg-t < 0.5
+                    ? 4 * self.bg-t * self.bg-t * self.bg-t
+                    : 1 - 4 * (1 - self.bg-t) * (1 - self.bg-t) * (1 - self.bg-t);
+
+                x: root.update-shape-x;
+                y: root.update-shape-y;
+                width: root.update-shape-width;
+                height: root.update-shape-height;
+                border-radius: root.update-shape-radius;
+                border-width: Theme.border_width;
+                border-color: Theme.window_border;
+                background: Theme.surface.mix(Theme.bg, self.bg-eased);
+            }
 
             VerticalLayout {
                 spacing: Theme.zero;
@@ -932,7 +961,6 @@ export component MainWindow inherits Window {
                 // —— 主体区（筛选区 + 视图内容，或设置覆盖层）——
                 Rectangle {
                     vertical-stretch: 1;
-                    background: Theme.bg;
 
                     VerticalLayout {
                         spacing: Theme.zero;
@@ -1082,16 +1110,22 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // 更新时拦截主内容的指针操作，仍可操作上层卡片。
+            // 更新时拦截主内容的指针操作并允许左键拖动窗口，仍可操作上层卡片。
             if root.update_card_mode : TouchArea {
                 width: 100%;
                 height: 100%;
+
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        root.drag_window();
+                    }
+                }
             }
 
             if root.update_card_mode : UpdateCard {
                 property <float> fade: root.update_card_visible ? 1 : 0;
                 animate fade {
-                    duration: Theme.reduce_motion ? Theme.motion_instant : 280ms;
+                    duration: Theme.reduce_motion ? Theme.motion_instant : 180ms;
                     easing: linear;
                 }
                 // 三次缓入缓出。
