@@ -180,6 +180,9 @@ fn update_card_progress_bar_uses_track_and_gradient_tokens() {
     window.set_update_bytes_text("512.00 KB / 2.00 MB".into());
     // 关掉宽度补间，像素断言才确定。
     window.global::<Theme>().set_reduce_motion(true);
+    // 与减少动态效果时进入更新卡片模式的状态一致，跳过淡出淡入动画。
+    window.set_update_content_fading(true);
+    window.set_update_card_visible(true);
 
     let size = PhysicalSize::new(380, 160);
     window.window().set_size(LogicalSize::new(380.0, 160.0));
