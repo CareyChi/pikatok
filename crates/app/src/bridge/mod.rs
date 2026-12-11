@@ -15,7 +15,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use pricing::PriceError;
 use store::ChangeSignal;
 
-use crate::settings::{ParseIssue, Settings, SettingsError};
+use crate::settings::{ParseIssue, Settings, SettingsError, WindowSettings};
 
 type RefreshCallback = Box<dyn FnMut(&ChangeSignal) + Send>;
 
@@ -27,6 +27,49 @@ pub enum SettingsResult {
 enum SettingsRequest {
     Load,
     Save(Box<Settings>),
+}
+
+/// 设置线程与更新服务共享同一份写入状态。
+#[derive(Clone, Debug)]
+pub struct SettingsFile {
+    path: PathBuf,
+    handoff_geometry: Arc<Mutex<Option<WindowSettings>>>,
+}
+
+impl SettingsFile {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            handoff_geometry: Arc::default(),
+        }
+    }
+
+    fn save(&self, mut settings: Settings) -> Result<(), SettingsError> {
+        let handoff = self.handoff_geometry.lock().unwrap();
+        if let Some(geometry) = &*handoff {
+            settings.window = geometry.clone();
+        }
+        settings.save(&self.path)
+    }
+
+    pub(crate) fn save_handoff_geometry(
+        &self,
+        geometry: Option<WindowSettings>,
+    ) -> Result<(), SettingsError> {
+        let mut handoff = self.handoff_geometry.lock().unwrap();
+        let (mut settings, _) = Settings::load(&self.path)?;
+        if let Some(geometry) = geometry {
+            settings.window = geometry;
+        }
+        settings.save(&self.path)?;
+        // 已经排队的设置快照仍可保存，但不能覆盖新进程即将读到的窗口几何。
+        *handoff = Some(settings.window);
+        Ok(())
+    }
+
+    pub(crate) fn clear_handoff_geometry(&self) {
+        *self.handoff_geometry.lock().unwrap() = None;
+    }
 }
 
 /// 可克隆的设置保存句柄，供界面回调在非界面线程写入 `settings.toml`。
@@ -65,6 +108,20 @@ impl<C> Bridge<C> {
         override_error: Option<PriceError>,
         signals: Receiver<ChangeSignal>,
     ) -> std::io::Result<Self> {
+        Self::new_with_settings_file(
+            connection,
+            SettingsFile::new(settings_path),
+            override_error,
+            signals,
+        )
+    }
+
+    pub fn new_with_settings_file(
+        connection: C,
+        settings_file: SettingsFile,
+        override_error: Option<PriceError>,
+        signals: Receiver<ChangeSignal>,
+    ) -> std::io::Result<Self> {
         let callbacks: Arc<Mutex<Vec<RefreshCallback>>> = Arc::default();
         let (settings_tx, requests) = unbounded();
         let (results, settings_results) = unbounded();
@@ -74,10 +131,10 @@ impl<C> Bridge<C> {
                 for request in requests {
                     let result = match request {
                         SettingsRequest::Load => {
-                            SettingsResult::Loaded(Box::new(Settings::load(&settings_path)))
+                            SettingsResult::Loaded(Box::new(Settings::load(&settings_file.path)))
                         }
                         SettingsRequest::Save(settings) => {
-                            SettingsResult::Saved(settings.save(&settings_path))
+                            SettingsResult::Saved(settings_file.save(*settings))
                         }
                     };
                     if results.send(result).is_err() {

@@ -409,6 +409,20 @@ component FilterHeader {
     }
 }
 
+component UpdateContentLayer inherits Rectangle {
+    in property <bool> fading: false;
+    in property <duration> stagger: 0ms;
+
+    visible: !root.fading || root.opacity > 0;
+    opacity: root.fading ? 0 : 1;
+    transform-scale: root.fading && !Theme.reduce_motion ? 0.97 : 1;
+    animate opacity, transform-scale {
+        duration: Theme.reduce_motion ? Theme.motion_instant : 280ms;
+        delay: Theme.reduce_motion ? Theme.motion_instant : root.stagger;
+        easing: ease-out;
+    }
+}
+
 export component MainWindow inherits Window {
     title: "pikatok";
     no-frame: true;
@@ -420,8 +434,8 @@ export component MainWindow inherits Window {
     in property <length> window_min_height: 678px;
     preferred-width: root.window_min_width;
     preferred-height: root.window_min_height;
-    min-width: root.update_card_mode ? 380px : root.window_min_width;
-    min-height: root.update_card_mode ? 160px : root.window_min_height;
+    min-width: root.window_min_width;
+    min-height: root.window_min_height;
 
     in-out property <MainView> active_view: MainView.overview;
     in-out property <bool> settings_open: false;
@@ -437,6 +451,7 @@ export component MainWindow inherits Window {
     // 更新卡片状态（ui.md §4.9；由 bridge/main_window/update_ui.rs 写入）
     in property <bool> update_card_mode: false;
     in property <bool> update_content_fading: false;
+    in property <bool> update_card_visible: false;
     in property <int> update_stage: 0;
     in property <float> update_progress: 0.0;
     in property <string> update_bytes_text: "";
@@ -485,7 +500,7 @@ export component MainWindow inherits Window {
     // 更新浮窗：指针进入悬停区即显示，离开后 150 ms 收起（ui.md §4.1）
     private property <bool> update_popup_hover: false;
     private property <bool> update_popup_leaving: false;
-    private property <bool> update_popup_open: root.update_popup_hover && root.update_has_new_version && !root.update_in_progress;
+    private property <bool> update_popup_open: root.update_popup_hover && root.update_has_new_version && !root.update_in_progress && !root.update_card_mode;
     function sync_color_scheme() {
         Palette.color-scheme = root.theme_dark ? ColorScheme.dark : ColorScheme.light;
     }
@@ -534,9 +549,6 @@ export component MainWindow inherits Window {
 
         key-pressed(event) => {
             if root.update_card_mode {
-                if event.text == Key.Escape && root.update_stage >= 4 {
-                    root.update_dismiss_requested();
-                }
                 return accept;
             }
             if event.text == Key.Escape {
@@ -585,16 +597,11 @@ export component MainWindow inherits Window {
             background: Theme.bg;
 
             VerticalLayout {
-                visible: !root.update_card_mode;
-                opacity: root.update_content_fading ? 0 : 1;
-                animate opacity {
-                    duration: Theme.reduce_motion ? Theme.motion_instant : 280ms;
-                    easing: ease-out;
-                }
                 spacing: Theme.zero;
 
                 // —— 自绘标题栏 ——
-                i-titlebar := Rectangle {
+                i-titlebar := UpdateContentLayer {
+                    fading: root.update_content_fading;
                     height: Theme.titlebar_height;
                     background: Theme.surface;
 
@@ -765,7 +772,7 @@ export component MainWindow inherits Window {
                         x: i-name.x;
                         width: i-name.width + Theme.space_8 + max(i-version.width, i-badge.width);
                         height: parent.height;
-                        enabled: root.update_has_new_version && !root.update_in_progress;
+                        enabled: root.update_has_new_version && !root.update_in_progress && !root.update_card_mode;
 
                         // 悬停区压在拖动区域之上：按下与双击仍按标题栏拖动与最大化处理
                         pointer-event(event) => {
@@ -931,24 +938,32 @@ export component MainWindow inherits Window {
                         spacing: Theme.zero;
 
                         // 筛选区（客户端按钮与时间范围）：只在概览显示（ui.md §4.1）
-                        if !root.settings_open && root.active_view == MainView.overview : FilterHeader {
-                            active_preset: root.active_preset;
-                            custom_start: root.custom_start;
-                            custom_end: root.custom_end;
-                            custom_end_now: root.custom_end_now;
-                            loading: root.ruler_loading;
-                            error_text: root.ruler_error;
+                        if !root.settings_open && root.active_view == MainView.overview : UpdateContentLayer {
+                            fading: root.update_content_fading;
+                            stagger: 28ms;
+                            height: i-filter.height;
 
-                            preset_selected(preset) => {
-                                root.preset_selected(preset);
-                            }
-                            custom_range_applied(start, end, end-now) => {
-                                root.custom_range_applied(start, end, end-now);
+                            i-filter := FilterHeader {
+                                active_preset: root.active_preset;
+                                custom_start: root.custom_start;
+                                custom_end: root.custom_end;
+                                custom_end_now: root.custom_end_now;
+                                loading: root.ruler_loading;
+                                error_text: root.ruler_error;
+
+                                preset_selected(preset) => {
+                                    root.preset_selected(preset);
+                                }
+                                custom_range_applied(start, end, end-now) => {
+                                    root.custom_range_applied(start, end, end-now);
+                                }
                             }
                         }
 
                         // 视图内容
-                        Rectangle {
+                        UpdateContentLayer {
+                            fading: root.update_content_fading;
+                            stagger: 56ms;
                             vertical-stretch: 1;
                             background: Theme.bg;
 
@@ -973,7 +988,9 @@ export component MainWindow inherits Window {
                     }
 
                     // 设置覆盖层
-                    if root.settings_open : Rectangle {
+                    if root.settings_open : UpdateContentLayer {
+                        fading: root.update_content_fading;
+                        stagger: 28ms;
                         width: 100%;
                         height: 100%;
                         background: Theme.bg;
@@ -1038,21 +1055,52 @@ export component MainWindow inherits Window {
                     }
 
                     PluginConsentDialog {
+                        visible: !root.update_card_mode;
                         width: 100%;
                         height: 100%;
                     }
 
                     ProfileSwitchDialog {
+                        visible: !root.update_card_mode;
                         width: 100%;
                         height: 100%;
                     }
                 }
+                if root.update_error_message != "" : UpdateContentLayer {
+                    fading: root.update_content_fading;
+                    stagger: 56ms;
+                    HorizontalLayout {
+                        padding: Theme.space_8;
+                        padding-left: Theme.space_16;
+                        Text {
+                            text: root.update_error_message;
+                            color: Theme.low_text;
+                            font-size: Theme.font_size_sm;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
             }
 
-            // —— 更新卡片（窗口收缩后替换主界面，ui.md §4.9）——
+            // 更新时拦截主内容的指针操作，仍可操作上层卡片。
+            if root.update_card_mode : TouchArea {
+                width: 100%;
+                height: 100%;
+            }
+
             if root.update_card_mode : UpdateCard {
+                property <float> fade: root.update_card_visible ? 1 : 0;
+                animate fade {
+                    duration: Theme.reduce_motion ? Theme.motion_instant : 280ms;
+                    easing: linear;
+                }
+                // 三次缓入缓出。
+                opacity: self.fade < 0.5
+                    ? 4 * self.fade * self.fade * self.fade
+                    : 1 - 4 * (1 - self.fade) * (1 - self.fade) * (1 - self.fade);
+                visible: self.fade > 0;
                 width: 380px;
-                height: root.update_stage >= 4 ? 240px : 160px;
+                height: 160px;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 stage: root.update_stage;
@@ -1060,7 +1108,7 @@ export component MainWindow inherits Window {
                 progress: root.update_progress;
                 bytes_text: root.update_bytes_text;
                 error_message: root.update_error_message;
-                compositor_frame: root.compositor-frame;
+                compositor_frame: false;
 
                 drag_window => {
                     root.drag_window();
@@ -1143,8 +1191,8 @@ export component MainWindow inherits Window {
                 }
             }
 
-            // 外框：合成器未接管时画 1px 直角边框，盖在内容之上；最大化与更新卡片时不画
-            if !root.compositor-frame && !root.is_maximized && !root.update_card_mode : Rectangle {
+            // 外框：合成器未接管且窗口未最大化时画 1px 直角边框。
+            if !root.compositor-frame && !root.is_maximized : Rectangle {
                 width: 100%;
                 height: 100%;
                 border-width: Theme.border_width;

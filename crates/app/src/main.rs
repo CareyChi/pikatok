@@ -15,7 +15,7 @@ use std::{
 
 use app::accounts::split_account_signals;
 use app::bridge::{
-    Bridge,
+    Bridge, SettingsFile,
     main_window::{
         DailySeriesLoader, LogicalDimensions, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH, RangeRulerState,
         RangeSeries, WindowGeometry,
@@ -1200,11 +1200,7 @@ fn register_window_callbacks<R>(
             if let (Some(m), Some(ctrl), Some(views)) =
                 (main_weak.upgrade(), ctrl.upgrade(), views.upgrade())
             {
-                if m.get_update_in_progress() {
-                    return;
-                }
-                if m.get_update_card_mode() {
-                    m.invoke_update_dismiss_requested();
+                if m.get_update_in_progress() || m.get_update_card_mode() {
                     return;
                 }
                 ctrl.borrow_mut().hide(&m);
@@ -1220,11 +1216,7 @@ fn register_window_callbacks<R>(
             if let (Some(m), Some(ctrl), Some(views)) =
                 (main_weak.upgrade(), ctrl.upgrade(), views.upgrade())
             {
-                if m.get_update_in_progress() {
-                    return CloseRequestResponse::KeepWindowShown;
-                }
-                if m.get_update_card_mode() {
-                    m.invoke_update_dismiss_requested();
+                if m.get_update_in_progress() || m.get_update_card_mode() {
                     return CloseRequestResponse::KeepWindowShown;
                 }
                 ctrl.borrow_mut().hide(&m);
@@ -1465,28 +1457,56 @@ fn run_ui<C>(
         range_series_reader(db_path)?,
         Rc::clone(&shared_settings),
     )));
-    main_ctrl.borrow_mut().apply_initial_geometry(&main_window);
-    // 退出更新卡片模式时按当前工作区恢复窗口约束（ui.md §4、§4.9）
+    let handoff = update.startup_handoff();
+    if let Some(handoff) = &handoff {
+        let (geometry, min_size) = app::bridge::main_window::update_ui::prepare_handoff(
+            &main_window,
+            &settings.window,
+            &handoff.new_version,
+        );
+        let mut ctrl = main_ctrl.borrow_mut();
+        ctrl.geometry = geometry;
+        ctrl.current_min_size = min_size;
+        ctrl.geometry_applied = true;
+    } else {
+        main_ctrl.borrow_mut().apply_initial_geometry(&main_window);
+    }
     {
-        let main_weak = main_window.as_weak();
         let ctrl = Rc::downgrade(&main_ctrl);
-        app::bridge::main_window::update_ui::set_work_area_query(move || {
-            let (Some(m), Some(c)) = (main_weak.upgrade(), ctrl.upgrade()) else {
-                return None;
-            };
-            let work_area = {
-                let c = c.borrow();
-                let saved_pos = c.geometry.x.zip(c.geometry.y);
-                query_main_window_work_area(&m, saved_pos, None)
-            };
-            // 控制器同步当前有效最小尺寸与记忆尺寸（ui.md §4）
-            let mut c = c.borrow_mut();
-            c.current_min_size = effective_min_window_size(work_area);
-            let target = clamp_window_size(c.geometry.width, c.geometry.height, work_area);
-            c.geometry.width = target.width;
-            c.geometry.height = target.height;
-            work_area
-        });
+        app::bridge::main_window::update_ui::set_geometry_source(
+            &main_window,
+            update,
+            move |window| {
+                let ctrl = ctrl
+                    .upgrade()
+                    .expect("几何回调与主窗口控制器在同一事件循环中");
+                let mut ctrl = ctrl.borrow_mut();
+                let previous = ctrl.geometry;
+                let w = window.window();
+                let (size, maximized) = w
+                    .with_winit_window(|native| {
+                        (
+                            native.inner_size().to_logical::<u32>(native.scale_factor()),
+                            native.is_maximized(),
+                        )
+                    })
+                    .expect("点击更新或结束拖动时原生主窗口已创建");
+                window.set_is_maximized(maximized);
+                ctrl.geometry.maximized = maximized;
+                // 最大化时保留恢复到普通窗口所需的位置及逻辑尺寸。
+                if !maximized {
+                    let position = w.position();
+                    ctrl.geometry.x = Some(position.x);
+                    ctrl.geometry.y = Some(position.y);
+                    ctrl.geometry.width = size.width;
+                    ctrl.geometry.height = size.height;
+                }
+                if ctrl.geometry != previous {
+                    ctrl.mark_geometry_dirty();
+                }
+                ctrl.geometry.to_settings()
+            },
+        );
     }
 
     let panel_ctrl = Rc::new(RefCell::new(
@@ -1683,15 +1703,6 @@ fn run_ui<C>(
         }
         wake_ui();
     });
-
-    let handoff = update.startup_handoff();
-    if let Some(handoff) = &handoff {
-        app::bridge::main_window::update_ui::prepare_handoff(
-            &main_window,
-            main_ctrl.borrow().geometry,
-            &handoff.new_version,
-        )?;
-    }
 
     let (actions_tx, actions) = unbounded();
     let attention_tx = actions_tx.clone();
@@ -2127,7 +2138,9 @@ fn assemble(
             data_dir: data_dir.to_path_buf(),
             on_updated: Box::new(wake_ui),
         })?);
+        let settings_file = SettingsFile::new(data_dir.join("settings.toml"));
         let update_handle = update_service.insert(spawn_update_service(UpdateServiceConfig {
+            settings_file: settings_file.clone(),
             install_dir: program_dir.to_path_buf(),
             temp_dir: app::update_service::update_root_dir(program_dir),
             settings: settings.update.clone(),
@@ -2155,9 +2168,9 @@ fn assemble(
             attributes.with_active(!CREATING_PANEL.get())
         });
         backend.select()?;
-        let bridge_ref = bridge.insert(Bridge::new(
+        let bridge_ref = bridge.insert(Bridge::new_with_settings_file(
             store::open_read_only(&db_path)?,
-            data_dir.join("settings.toml"),
+            settings_file,
             pricing.override_error,
             signals,
         )?);

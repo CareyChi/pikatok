@@ -1,6 +1,7 @@
 //! 软件更新后台服务：串联检查、下载、安装、交接与启动交接处理（C09d；ui.md §4.1、§4.9）。
 
 use std::{
+    collections::VecDeque,
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -15,7 +16,8 @@ use jiff::Timestamp;
 use quota::UreqClient;
 
 use crate::{
-    settings::{UpdateChannel, UpdateSettings},
+    bridge::SettingsFile,
+    settings::{UpdateChannel, UpdateSettings, WindowSettings},
     update_check::{
         self, UpdateAvailable, UpdateCheckError, UpdateCheckOutcome,
         download::{self, DownloadError, Progress},
@@ -157,6 +159,7 @@ pub enum UpdateServiceError {
 
 /// 更新服务配置。
 pub struct UpdateServiceConfig {
+    pub settings_file: SettingsFile,
     /// 当前程序安装目录（含 `pikatok.exe` 与 `data/builtin/`）。
     pub install_dir: PathBuf,
     /// 下载暂存与备份的根目录；默认位于安装目录下的 `.pikatok-update`。
@@ -181,6 +184,7 @@ impl Default for UpdateServiceConfig {
         let install_dir = default_install_dir();
         let temp_dir = update_root_dir(&install_dir);
         Self {
+            settings_file: SettingsFile::new(install_dir.join("data").join("settings.toml")),
             install_dir,
             temp_dir,
             current_version: current_version(),
@@ -275,7 +279,8 @@ enum Command {
     AutoCheck,
     ManualCheck(UpdateChannel),
     ApplySettings(UpdateSettings, bool),
-    StartUpdate,
+    StartUpdate(Option<WindowSettings>),
+    WindowGeometry(WindowSettings),
     Stop,
 }
 
@@ -340,6 +345,17 @@ impl UpdateControl {
 
     /// 开始下载、安装并交接重启（仅 Windows 支持；Linux 返回 `UnsupportedPlatform`）。
     pub fn start_update(&self) -> Result<(), UpdateServiceError> {
+        self.queue_update(None)
+    }
+
+    pub fn start_update_with_geometry(
+        &self,
+        geometry: WindowSettings,
+    ) -> Result<(), UpdateServiceError> {
+        self.queue_update(Some(geometry))
+    }
+
+    fn queue_update(&self, geometry: Option<WindowSettings>) -> Result<(), UpdateServiceError> {
         if !self.shared.allow_self_update {
             return Err(UpdateServiceError::UnsupportedPlatform);
         }
@@ -354,7 +370,16 @@ impl UpdateControl {
         }
         self.shared.cancel.store(false, Ordering::SeqCst);
         self.tx
-            .send(Command::StartUpdate)
+            .send(Command::StartUpdate(geometry))
+            .map_err(|_| UpdateServiceError::Closed)
+    }
+
+    pub fn update_window_geometry(
+        &self,
+        geometry: WindowSettings,
+    ) -> Result<(), UpdateServiceError> {
+        self.tx
+            .send(Command::WindowGeometry(geometry))
             .map_err(|_| UpdateServiceError::Closed)
     }
 
@@ -636,7 +661,8 @@ fn spawn_with_ops<O: UpdateOps>(
         .spawn(move || {
             let mut settings = config.settings.clone();
             let mut simulate_update = config.simulate_update;
-            while let Ok(command) = rx.recv() {
+            let mut pending = VecDeque::new();
+            while let Some(command) = pending.pop_front().or_else(|| rx.recv().ok()) {
                 match command {
                     Command::Stop => break,
                     Command::ApplySettings(next, simulate) => {
@@ -682,12 +708,22 @@ fn spawn_with_ops<O: UpdateOps>(
                             simulate_update,
                         );
                     }
-                    Command::StartUpdate => {
+                    Command::StartUpdate(mut geometry) => {
                         if !config.allow_self_update || worker_shared.state().is_busy() {
                             continue;
                         }
-                        run_update(&worker_shared, &ops, &config, settings.channel);
+                        run_update(&worker_shared, &ops, &config, settings.channel, || {
+                            // 下载与安装在此线程执行，交接前取走期间收到的最新几何。
+                            for command in rx.try_iter() {
+                                match command {
+                                    Command::WindowGeometry(next) => geometry = Some(next),
+                                    other => pending.push_back(other),
+                                }
+                            }
+                            geometry
+                        });
                     }
+                    Command::WindowGeometry(_) => {}
                 }
             }
         })
@@ -752,6 +788,7 @@ fn run_update<O: UpdateOps>(
     ops: &O,
     config: &UpdateServiceConfig,
     current_channel: UpdateChannel,
+    latest_geometry: impl FnOnce() -> Option<WindowSettings>,
 ) {
     let Some(available) = shared.available() else {
         return;
@@ -848,12 +885,21 @@ fn run_update<O: UpdateOps>(
         }
     };
 
-    match ops.handoff(&receipt, &config.current_version, &version) {
+    let handoff = config
+        .settings_file
+        .save_handoff_geometry(latest_geometry())
+        .map_err(|error| StepFailure {
+            message: format!("保存更新窗口几何失败：{error}"),
+            rollback: RollbackStatus::NotMoved,
+        })
+        .and_then(|()| ops.handoff(&receipt, &config.current_version, &version));
+    match handoff {
         Ok(()) => {
             let _ = fs::remove_dir_all(&package_dir);
             shared.set_state(UpdateState::Restarting { version });
         }
         Err(failure) => {
+            config.settings_file.clear_handoff_geometry();
             let _ = fs::remove_dir_all(&package_dir);
             let message = match failure.rollback {
                 RollbackStatus::RolledBack => {
@@ -1100,6 +1146,7 @@ mod tests {
 
     fn test_config(temp: &TempDir) -> UpdateServiceConfig {
         UpdateServiceConfig {
+            settings_file: SettingsFile::new(temp.path().join("settings.toml")),
             install_dir: temp.path().join("install"),
             temp_dir: temp.path().join("temp"),
             current_version: "0.1.0".into(),
@@ -1233,6 +1280,87 @@ mod tests {
         ));
         assert_eq!(check_calls.load(Ordering::SeqCst), 2);
 
+        handle.stop().unwrap();
+    }
+
+    #[test]
+    fn latest_window_geometry_is_on_disk_before_handoff() {
+        let temp = TempDir::new();
+        let path = temp.path().join("settings.toml");
+        fs::write(&path, "[update]\nautomatic = true\n").unwrap();
+        let mut ops = FakeOps::new();
+        ops.check_fn =
+            Box::new(|_, _, _, _, _| Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))));
+        let (installing_tx, installing_rx) = unbounded();
+        let (installed_tx, installed_rx) = unbounded();
+        ops.install_fn = Box::new(move |_, _, _| {
+            installing_tx.send(()).unwrap();
+            installed_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            Ok(42)
+        });
+        let initial = WindowSettings {
+            x: Some(20),
+            y: Some(40),
+            width: Some(1200),
+            height: Some(800),
+            maximized: false,
+        };
+        let moved = WindowSettings {
+            x: Some(-900),
+            y: Some(100),
+            ..initial.clone()
+        };
+        let snapped = WindowSettings {
+            maximized: true,
+            ..moved.clone()
+        };
+        let expected = snapped.clone();
+        ops.handoff_fn = Box::new(move |_, _, _| {
+            let (settings, issue) = crate::settings::Settings::load(&path).unwrap();
+            assert!(issue.is_none());
+            assert_eq!(settings.window, expected);
+            assert!(settings.update.automatic);
+            Ok(())
+        });
+        let handle = spawn_with_ops(test_config(&temp), ops).unwrap();
+        let rx = attach_recorder(&handle);
+        handle.check_now(UpdateChannel::Release).unwrap();
+        collect_until(&rx, |state| matches!(state, UpdateState::Available(_)));
+
+        handle
+            .control()
+            .start_update_with_geometry(initial)
+            .unwrap();
+        installing_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        handle.control().update_window_geometry(moved).unwrap();
+        handle.control().update_window_geometry(snapped).unwrap();
+        installed_tx.send(()).unwrap();
+        collect_until(&rx, |state| matches!(state, UpdateState::Restarting { .. }));
+        handle.stop().unwrap();
+    }
+
+    #[test]
+    fn failed_geometry_save_rolls_back_without_starting_handoff() {
+        let temp = TempDir::new();
+        fs::write(temp.path().join("settings.toml"), "invalid [toml").unwrap();
+        let mut ops = FakeOps::new();
+        ops.check_fn =
+            Box::new(|_, _, _, _, _| Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))));
+        ops.handoff_fn = Box::new(|_, _, _| panic!("设置写盘失败后不能启动交接"));
+        let rollback_calls = Arc::clone(&ops.rollback_calls);
+        let handle = spawn_with_ops(test_config(&temp), ops).unwrap();
+        let rx = attach_recorder(&handle);
+        handle.check_now(UpdateChannel::Release).unwrap();
+        collect_until(&rx, |state| matches!(state, UpdateState::Available(_)));
+
+        handle.start_update().unwrap();
+        let states = collect_until(&rx, |state| matches!(state, UpdateState::Failed { .. }));
+        assert!(matches!(
+            states.last(),
+            Some(UpdateState::Failed { stage: UpdateStage::Handoff, message })
+                if message.contains("保存更新窗口几何失败")
+        ));
+        assert_eq!(rollback_calls.load(Ordering::SeqCst), 1);
         handle.stop().unwrap();
     }
 

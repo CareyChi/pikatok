@@ -3,18 +3,60 @@
 use std::io;
 
 #[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::{
+    cell::{Cell, RefCell},
+    sync::atomic::{AtomicIsize, Ordering},
+};
 #[cfg(target_os = "windows")]
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     UI::WindowsAndMessaging::{
-        CallWindowProcW, GWLP_WNDPROC, NCCALCSIZE_PARAMS, SetWindowLongPtrW, WM_NCCALCSIZE,
-        WVR_VALIDRECTS,
+        CallWindowProcW, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT,
+        HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS, SetWindowLongPtrW,
+        WM_EXITSIZEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WVR_VALIDRECTS,
     },
 };
 
 #[cfg(target_os = "windows")]
 static ORIGINAL_PROC: AtomicIsize = AtomicIsize::new(0);
+
+#[cfg(target_os = "windows")]
+thread_local! {
+    static RESIZE_LOCKED: Cell<bool> = const { Cell::new(false) };
+    static MOVE_FINISHED: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
+pub fn lock_main_window_resize(locked: bool) {
+    #[cfg(target_os = "windows")]
+    RESIZE_LOCKED.set(locked);
+    #[cfg(target_os = "linux")]
+    let _ = locked;
+}
+
+#[cfg(target_os = "windows")]
+pub fn on_update_window_move_finished(callback: impl Fn() + 'static) {
+    MOVE_FINISHED.with(|slot| *slot.borrow_mut() = Some(Box::new(callback)));
+}
+
+#[cfg(target_os = "windows")]
+fn resize_hit_test(result: LRESULT, locked: bool) -> LRESULT {
+    if locked
+        && matches!(
+            result.0 as u32,
+            HTLEFT
+                | HTRIGHT
+                | HTTOP
+                | HTTOPLEFT
+                | HTTOPRIGHT
+                | HTBOTTOM
+                | HTBOTTOMLEFT
+                | HTBOTTOMRIGHT
+        )
+    {
+        return LRESULT(HTCLIENT as isize);
+    }
+    result
+}
 
 #[cfg(target_os = "windows")]
 pub fn install_resize_frame(window: &slint::Window) -> io::Result<()> {
@@ -67,6 +109,16 @@ unsafe extern "system" fn resize_frame_proc(
         params.rgrc[2] = valid;
         return LRESULT(WVR_VALIDRECTS as isize);
     }
+    if msg == WM_NCHITTEST {
+        return resize_hit_test(result, RESIZE_LOCKED.get());
+    }
+    if msg == WM_EXITSIZEMOVE && RESIZE_LOCKED.get() {
+        MOVE_FINISHED.with(|slot| {
+            if let Some(callback) = slot.borrow().as_ref() {
+                callback();
+            }
+        });
+    }
     result
 }
 
@@ -78,6 +130,26 @@ pub fn install_resize_frame(_window: &slint::Window) -> io::Result<()> {
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hit_test_blocks_only_resize_edges_while_locked() {
+        for edge in [
+            HTLEFT,
+            HTRIGHT,
+            HTTOP,
+            HTTOPLEFT,
+            HTTOPRIGHT,
+            HTBOTTOM,
+            HTBOTTOMLEFT,
+            HTBOTTOMRIGHT,
+        ] {
+            let edge = LRESULT(edge as isize);
+            assert_eq!(resize_hit_test(edge, true), LRESULT(HTCLIENT as isize));
+            assert_eq!(resize_hit_test(edge, false), edge);
+        }
+        let caption = LRESULT(windows::Win32::UI::WindowsAndMessaging::HTCAPTION as isize);
+        assert_eq!(resize_hit_test(caption, true), caption);
+    }
 
     unsafe extern "system" fn original_proc(
         _hwnd: HWND,

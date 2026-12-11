@@ -6,34 +6,23 @@ use std::{
     cell::RefCell,
     io,
     process::Command,
-    rc::Rc,
     sync::Mutex,
     time::{Duration, Instant},
 };
 
-use slint::winit_030::{WinitWindowAccessor, winit};
 use slint::{ComponentHandle, LogicalSize, PhysicalPosition, WindowPosition, WindowSize};
 
 use super::ui::{MainWindow, Theme};
-use super::{LogicalDimensions, WindowGeometry, clamp_window_size, effective_min_window_size};
-use crate::platform::{self, PhysicalRect};
+use super::{LogicalDimensions, WindowGeometry, effective_min_window_size};
 use crate::update_check::UpdateAvailable;
 use crate::update_service::{UpdateHandle, UpdateStage, UpdateState, current_version};
+use crate::{platform, settings::WindowSettings};
 
-/// 更新卡片尺寸（ui.md §4.9）。
-pub const UPDATE_CARD_WIDTH: f32 = 380.0;
-pub const UPDATE_CARD_HEIGHT: f32 = 160.0;
-/// 失败态展开后的卡片高度（完整容纳失败原因与“重试”“关闭”按钮）。
-pub const UPDATE_CARD_FAILED_HEIGHT: f32 = 240.0;
-/// 窗口收缩与展开动画时长（ui.md §4.9）。
-pub const CARD_ANIMATION_DURATION: Duration = Duration::from_millis(700);
-/// 失败态高度展开与重试收缩时长。
-pub const CARD_FAILED_RESIZE_DURATION: Duration = Duration::from_millis(240);
-/// 点击更新后主内容淡出时长（ui.md §4.9）。
-pub const CONTENT_FADEOUT_DURATION: Duration = Duration::from_millis(280);
+// 与 main.slint 的三个主内容区块及卡片淡入淡出的时长一致。
+const FADE_DURATION: Duration = Duration::from_millis(280);
+const CONTENT_FADE_DURATION: Duration = Duration::from_millis(280 + 2 * 28);
 /// 下载进度刷新间隔（ui.md §4.9：每 50 ms 刷新）。
 pub const PROGRESS_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
-const ANIMATION_FRAME: Duration = Duration::from_millis(16);
 const HANDOFF_CARD_DURATION: Duration = Duration::from_millis(600);
 
 /// 更新卡片所处阶段。
@@ -73,13 +62,6 @@ impl UpdateCardStage {
         matches!(
             self,
             Self::Downloading | Self::Installing | Self::Restarting
-        )
-    }
-
-    pub const fn is_failed(self) -> bool {
-        matches!(
-            self,
-            Self::DownloadFailed | Self::InstallFailed | Self::HandoffFailed
         )
     }
 }
@@ -279,522 +261,128 @@ pub fn open_release_page(url: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// 窗口物理位置与逻辑尺寸矩形，用于收缩/展开动画插值。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct WindowRect {
-    pub x: i32,
-    pub y: i32,
-    pub width: f32,
-    pub height: f32,
-}
+type GeometrySource = Box<dyn Fn(&MainWindow) -> WindowSettings>;
 
-/// 退出更新卡片模式后恢复的窗口约束（ui.md §4、§4.9）。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RestoredConstraints {
-    /// 还原后的窗口矩形（物理位置 + 逻辑宽高）。
-    pub rect: WindowRect,
-    /// 还原后写入窗口的最小尺寸（逻辑宽高）。
-    pub min_size: LogicalDimensions,
-}
-
-/// 退出更新卡片模式后写入窗口的最小尺寸（逻辑宽高，ui.md §4）。
-///
-/// 取工作区约束后的有效最小尺寸：工作区小于 1085 × 678 时取工作区对应轴，
-/// 否则最小宽大于屏幕，窗口无法缩回屏幕内；工作区未知时取默认最小尺寸。
-pub fn restored_min_size(work_area: Option<LogicalDimensions>) -> LogicalDimensions {
-    effective_min_window_size(work_area)
-}
-
-/// 按当前工作区计算退出更新卡片模式后的窗口约束（ui.md §4、§4.9）。
-///
-/// 还原的窗口尺寸收束到工作区内，最小尺寸取工作区约束后的有效值。
-pub fn restored_constraints(
-    saved: WindowRect,
-    work_area: Option<LogicalDimensions>,
-) -> RestoredConstraints {
-    let clamped = clamp_window_size(
-        saved.width.round() as u32,
-        saved.height.round() as u32,
-        work_area,
-    );
-    RestoredConstraints {
-        rect: WindowRect {
-            x: saved.x,
-            y: saved.y,
-            width: clamped.width as f32,
-            height: clamped.height as f32,
-        },
-        min_size: restored_min_size(work_area),
-    }
-}
-
-/// 三次缓入缓出曲线（ui.md §4.9：`CubicEase InOut`）。
-pub fn cubic_ease_in_out(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    if t < 0.5 {
-        4.0 * t * t * t
-    } else {
-        let f = -2.0 * t + 2.0;
-        1.0 - (f * f * f) / 2.0
-    }
-}
-
-/// 计算居中于 `origin` 中心的目标矩形（物理坐标 + 逻辑宽高），适配任意 DPI 缩放。
-pub fn centered_target_rect(
-    origin: WindowRect,
-    target_w: f32,
-    target_h: f32,
-    scale: f32,
-) -> WindowRect {
-    let scale = scale.max(1.0);
-    let cx = origin.x as f32 + (origin.width * scale) / 2.0;
-    let cy = origin.y as f32 + (origin.height * scale) / 2.0;
-    WindowRect {
-        x: (cx - (target_w * scale) / 2.0).round() as i32,
-        y: (cy - (target_h * scale) / 2.0).round() as i32,
-        width: target_w,
-        height: target_h,
-    }
-}
-
-/// 按 `CubicEase InOut` 在起止矩形之间插值。
-pub fn interpolate_rect(from: WindowRect, to: WindowRect, progress: f32) -> WindowRect {
-    let k = cubic_ease_in_out(progress);
-    WindowRect {
-        x: (from.x as f32 + (to.x - from.x) as f32 * k).round() as i32,
-        y: (from.y as f32 + (to.y - from.y) as f32 * k).round() as i32,
-        width: from.width + (to.width - from.width) * k,
-        height: from.height + (to.height - from.height) * k,
-    }
-}
-
-fn physical_rect(rect: WindowRect, scale: f32) -> PhysicalRect {
-    PhysicalRect {
-        x: rect.x,
-        y: rect.y,
-        width: (rect.width * scale).round() as i32,
-        height: (rect.height * scale).round() as i32,
-    }
-}
-
-fn handoff_saved_rect(geometry: WindowGeometry, position: PhysicalPosition) -> (WindowRect, bool) {
-    (
-        WindowRect {
-            x: geometry.x.unwrap_or(position.x),
-            y: geometry.y.unwrap_or(position.y),
-            width: geometry.width as f32,
-            height: geometry.height as f32,
-        },
-        geometry.maximized,
-    )
-}
-
-#[cfg(windows)]
-fn handoff_scale(x: i32, y: i32) -> io::Result<f32> {
-    use windows_sys::Win32::{
-        Foundation::POINT,
-        Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint},
-    };
-
-    #[link(name = "shcore")]
-    unsafe extern "system" {
-        fn GetDpiForMonitor(
-            monitor: *mut std::ffi::c_void,
-            dpi_type: i32,
-            x: *mut u32,
-            y: *mut u32,
-        ) -> i32;
-    }
-
-    // SAFETY: 显示器句柄来自系统；输出指针在调用期间有效。
-    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
-    let (mut dpi_x, mut dpi_y) = (0, 0);
-    let result = unsafe { GetDpiForMonitor(monitor, 0, &mut dpi_x, &mut dpi_y) };
-    if result < 0 {
-        return Err(io::Error::other(format!("查询显示器缩放失败：{result:#x}")));
-    }
-    Ok(dpi_x as f32 / 96.0)
-}
-
-/// 窗口收缩/展开动画控制器（仅在界面线程访问）。
 #[derive(Default)]
 struct CardAnimator {
-    in_card_mode: bool,
-    failed_expanded: bool,
     handoff: bool,
-    handoff_missing_position: (bool, bool),
-    saved_window: Option<(WindowRect, bool)>,
-    fade_timer: slint::Timer,
-    resize_timer: slint::Timer,
+    restoring: bool,
+    timer: slint::Timer,
 }
 
 thread_local! {
-    /// 界面线程持有的更新卡片动画控制器；不持有窗口强引用，避免阻止退出。
-    static CARD_ANIMATOR: Rc<RefCell<CardAnimator>> = Rc::new(RefCell::new(CardAnimator::default()));
+    static CARD_ANIMATOR: RefCell<CardAnimator> = RefCell::default();
+    static GEOMETRY_SOURCE: RefCell<Option<GeometrySource>> = const { RefCell::new(None) };
 }
 
-/// 主程序提供的当前工作区查询（逻辑像素，ui.md §4）。
-///
-/// 退出更新卡片模式时调用一次：主程序按显示器与缩放比例给出工作区，
-/// 更新卡片侧据此重算最小尺寸与窗口尺寸。
-type WorkAreaQuery = Rc<dyn Fn() -> Option<LogicalDimensions>>;
+pub fn set_geometry_source(
+    window: &MainWindow,
+    update: &UpdateHandle,
+    capture: impl Fn(&MainWindow) -> WindowSettings + 'static,
+) {
+    GEOMETRY_SOURCE.with(|source| *source.borrow_mut() = Some(Box::new(capture)));
 
-thread_local! {
-    /// 界面线程持有的当前工作区查询；未注册时按工作区未知处理。
-    static WORK_AREA_QUERY: RefCell<Option<WorkAreaQuery>> = RefCell::new(None);
-}
-
-/// 注册当前工作区查询（主程序在界面线程调用一次）。
-pub fn set_work_area_query(query: impl Fn() -> Option<LogicalDimensions> + 'static) {
-    WORK_AREA_QUERY.with(|cell| *cell.borrow_mut() = Some(Rc::new(query)));
-}
-
-/// 查询当前工作区（未注册查询时返回 None）。
-fn current_work_area() -> Option<LogicalDimensions> {
-    let query = WORK_AREA_QUERY.with(|cell| cell.borrow().as_ref().cloned())?;
-    query()
-}
-
-fn with_animator<R>(f: impl FnOnce(&Rc<RefCell<CardAnimator>>) -> R) -> R {
-    CARD_ANIMATOR.with(f)
-}
-
-impl CardAnimator {
-    fn current_rect(window: &MainWindow) -> (WindowRect, f32) {
-        let scale = window.window().scale_factor().max(1.0);
-        let pos = window.window().position();
-        let size = window.window().size();
-        let rect = WindowRect {
-            x: pos.x,
-            y: pos.y,
-            width: (size.width as f32 / scale).max(UPDATE_CARD_WIDTH),
-            height: (size.height as f32 / scale).max(UPDATE_CARD_HEIGHT),
-        };
-        (rect, scale)
-    }
-
-    fn apply_rect(window: &MainWindow, rect: WindowRect) {
-        let scale = window.window().scale_factor().max(1.0);
-        if let Err(error) = platform::set_window_rect(window.window(), physical_rect(rect, scale)) {
-            eprintln!("设置更新窗口位置与尺寸失败：{error}");
-        }
-    }
-
-    fn set_min_size(window: &MainWindow, width: f32, height: f32) {
-        window.window().with_winit_window(|w| {
-            w.set_min_inner_size(Some(winit::dpi::LogicalSize::new(width, height)));
-        });
-    }
-
-    fn animate_rect(
-        animator: &Rc<RefCell<Self>>,
-        window: &MainWindow,
-        from: WindowRect,
-        to: WindowRect,
-        duration: Duration,
-        on_finished: impl FnOnce(&MainWindow) + 'static,
-    ) {
-        let reduce_motion = window.global::<Theme>().get_reduce_motion();
-        animator.borrow_mut().resize_timer.stop();
-        if reduce_motion || duration.is_zero() {
-            Self::apply_rect(window, to);
-            on_finished(window);
-            return;
-        }
-        let started = Instant::now();
-        let win_weak = window.as_weak();
-        let anim_weak = Rc::downgrade(animator);
-        let on_finished = RefCell::new(Some(on_finished));
-        animator.borrow().resize_timer.start(
-            slint::TimerMode::Repeated,
-            ANIMATION_FRAME,
-            move || {
-                let (Some(win), Some(anim)) = (win_weak.upgrade(), anim_weak.upgrade()) else {
-                    return;
-                };
-                let progress = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
-                let rect = interpolate_rect(from, to, progress);
-                Self::apply_rect(&win, rect);
-                if progress >= 1.0 {
-                    anim.borrow_mut().resize_timer.stop();
-                    if let Some(cb) = on_finished.borrow_mut().take() {
-                        cb(&win);
-                    }
-                }
-            },
-        );
-    }
-
-    /// 进入更新卡片模式：主内容淡出（280 ms），窗口收缩为 380 × 160（700 ms CubicEase InOut）。
-    fn enter_card(animator: &Rc<RefCell<Self>>, window: &MainWindow) {
-        let already_in_card = animator.borrow().in_card_mode;
-        if already_in_card {
-            Self::shrink_for_retry(animator, window);
-            return;
-        }
-        let was_maximized = window
-            .window()
-            .with_winit_window(|w| {
-                let max = w.is_maximized();
-                if max {
-                    w.set_maximized(false);
-                }
-                max
-            })
-            .unwrap_or_else(|| window.get_is_maximized());
-        if was_maximized {
-            window.set_is_maximized(false);
-        }
-        let (origin, scale) = Self::current_rect(window);
-        let target = centered_target_rect(origin, UPDATE_CARD_WIDTH, UPDATE_CARD_HEIGHT, scale);
-        {
-            let mut state = animator.borrow_mut();
-            state.in_card_mode = true;
-            state.failed_expanded = false;
-            state.saved_window = Some((origin, was_maximized));
-            state.fade_timer.stop();
-            state.resize_timer.stop();
-        }
-        Self::set_min_size(window, UPDATE_CARD_WIDTH, UPDATE_CARD_HEIGHT);
-
-        let reduce_motion = window.global::<Theme>().get_reduce_motion();
-        if reduce_motion {
-            window.set_update_content_fading(false);
-            window.set_update_card_mode(true);
-            Self::apply_rect(window, target);
-            return;
-        }
-
-        window.set_update_content_fading(true);
-        let win_weak = window.as_weak();
-        let anim_weak = Rc::downgrade(animator);
-        animator.borrow().fade_timer.start(
-            slint::TimerMode::SingleShot,
-            CONTENT_FADEOUT_DURATION,
-            move || {
-                let (Some(win), Some(anim)) = (win_weak.upgrade(), anim_weak.upgrade()) else {
-                    return;
-                };
-                if !anim.borrow().in_card_mode {
-                    return;
-                }
-                win.set_update_card_mode(true);
-                win.set_update_content_fading(false);
-                Self::animate_rect(&anim, &win, origin, target, CARD_ANIMATION_DURATION, |_| {});
-            },
-        );
-    }
-
-    /// 交接启动时在首次显示前设置卡片，随后复用窗口展开路径。
-    fn prepare_handoff(
-        animator: &Rc<RefCell<Self>>,
-        window: &MainWindow,
-        geometry: WindowGeometry,
-        version: &str,
-    ) -> io::Result<()> {
-        let position = window.window().position();
-        #[cfg(windows)]
-        let scale = handoff_scale(
-            geometry.x.unwrap_or(position.x),
-            geometry.y.unwrap_or(position.y),
-        )?
-        .max(1.0);
-        #[cfg(not(windows))]
-        let scale = window.window().scale_factor().max(1.0);
-        let (origin, maximized) = handoff_saved_rect(geometry, position);
-        let target = centered_target_rect(origin, UPDATE_CARD_WIDTH, UPDATE_CARD_HEIGHT, scale);
-        {
-            let mut state = animator.borrow_mut();
-            state.in_card_mode = true;
-            state.failed_expanded = false;
-            state.handoff = true;
-            state.handoff_missing_position = (geometry.x.is_none(), geometry.y.is_none());
-            state.saved_window = Some((origin, maximized));
-            state.fade_timer.stop();
-            state.resize_timer.stop();
-        }
-        apply(
-            window,
-            &titlebar_update(
-                &UpdateState::Restarting {
-                    version: version.to_owned(),
-                },
-                None,
-            ),
-        );
-        window.set_update_card_mode(true);
-        window.set_update_content_fading(false);
-        window
-            .window()
-            .set_size(WindowSize::Logical(LogicalSize::new(
-                UPDATE_CARD_WIDTH,
-                UPDATE_CARD_HEIGHT,
-            )));
-        if geometry.x.is_some() && geometry.y.is_some() {
-            window
-                .window()
-                .set_position(WindowPosition::Physical(PhysicalPosition::new(
-                    target.x, target.y,
-                )));
-        }
-        Ok(())
-    }
-
-    fn show_after_handoff(animator: &Rc<RefCell<Self>>, window: &MainWindow) {
-        let win_weak = window.as_weak();
-        let anim_weak = Rc::downgrade(animator);
-        let spawned = slint::spawn_local(async move {
-            let (Some(win), Some(anim)) = (win_weak.upgrade(), anim_weak.upgrade()) else {
+    #[cfg(target_os = "windows")]
+    {
+        let weak = window.as_weak();
+        let control = update.control();
+        platform::on_update_window_move_finished(move || {
+            let Some(window) = weak.upgrade() else {
                 return;
             };
-            if let Err(error) = win.window().winit_window().await {
-                eprintln!("获取更新窗口失败：{error}");
-                return;
+            let geometry = capture_geometry(&window);
+            if control.state().is_updating()
+                && let Err(error) = control.update_window_geometry(geometry)
+            {
+                eprintln!("发送更新窗口几何失败：{error}");
             }
-            let missing = anim.borrow().handoff_missing_position;
-            if missing.0 || missing.1 {
-                let position = win.window().position();
-                let scale = win.window().scale_factor().max(1.0);
-                let origin = {
-                    let mut state = anim.borrow_mut();
-                    let (origin, _) = state.saved_window.as_mut().expect("交接窗口保存了原始矩形");
-                    if missing.0 {
-                        origin.x = position.x;
-                    }
-                    if missing.1 {
-                        origin.y = position.y;
-                    }
-                    *origin
-                };
-                let target =
-                    centered_target_rect(origin, UPDATE_CARD_WIDTH, UPDATE_CARD_HEIGHT, scale);
-                Self::apply_rect(&win, target);
-            }
-            let win_weak = win.as_weak();
-            let anim_weak = Rc::downgrade(&anim);
-            anim.borrow().fade_timer.start(
-                slint::TimerMode::SingleShot,
-                HANDOFF_CARD_DURATION,
-                move || {
-                    if let (Some(win), Some(anim)) = (win_weak.upgrade(), anim_weak.upgrade()) {
-                        Self::restore_window(&anim, &win);
-                    }
-                },
-            );
         });
-        if let Err(error) = spawned {
-            eprintln!("启动更新窗口恢复失败：{error}");
-        }
     }
+    #[cfg(target_os = "linux")]
+    let _ = (window, update);
+}
 
-    /// 更新失败时展开卡片至 380 × 240。
-    fn expand_for_failure(animator: &Rc<RefCell<Self>>, window: &MainWindow) {
-        let should_expand = {
-            let mut state = animator.borrow_mut();
-            if !state.in_card_mode || state.failed_expanded {
-                false
-            } else {
-                state.failed_expanded = true;
-                state.fade_timer.stop();
-                true
-            }
-        };
-        if !should_expand {
-            return;
-        }
-        window.set_update_content_fading(false);
-        window.set_update_card_mode(true);
-        let (current, scale) = Self::current_rect(window);
-        let target =
-            centered_target_rect(current, UPDATE_CARD_WIDTH, UPDATE_CARD_FAILED_HEIGHT, scale);
-        Self::animate_rect(
-            animator,
-            window,
-            current,
-            target,
-            CARD_FAILED_RESIZE_DURATION,
-            |_| {},
-        );
-    }
+fn capture_geometry(window: &MainWindow) -> WindowSettings {
+    GEOMETRY_SOURCE
+        .with_borrow(|source| source.as_ref().expect("主窗口已注册几何读取")(window))
+}
 
-    /// 失败态点击“重试”时收缩回 380 × 160。
-    fn shrink_for_retry(animator: &Rc<RefCell<Self>>, window: &MainWindow) {
-        let should_shrink = {
-            let mut state = animator.borrow_mut();
-            if !state.in_card_mode || !state.failed_expanded {
-                false
-            } else {
-                state.failed_expanded = false;
-                true
-            }
-        };
-        if !should_shrink {
-            return;
-        }
-        let (current, scale) = Self::current_rect(window);
-        let target = centered_target_rect(current, UPDATE_CARD_WIDTH, UPDATE_CARD_HEIGHT, scale);
-        Self::animate_rect(
-            animator,
-            window,
-            current,
-            target,
-            CARD_FAILED_RESIZE_DURATION,
-            |_| {},
-        );
-    }
-
-    /// 退出卡片模式后恢复窗口最小尺寸：按当前工作区取有效最小尺寸（ui.md §4）。
-    fn restore_min_size(window: &MainWindow, min_size: LogicalDimensions) {
-        window.set_window_min_width(min_size.width as f32);
-        window.set_window_min_height(min_size.height as f32);
-        Self::set_min_size(window, min_size.width as f32, min_size.height as f32);
-    }
-
-    /// 关闭更新卡片并展开恢复原窗口尺寸、位置与布局。
-    fn restore_window(animator: &Rc<RefCell<Self>>, window: &MainWindow) {
-        let saved = {
-            let mut state = animator.borrow_mut();
-            state.fade_timer.stop();
-            state.resize_timer.stop();
-            if !state.in_card_mode {
-                return;
-            }
-            state.in_card_mode = false;
-            state.failed_expanded = false;
-            state.saved_window.take()
-        };
-        let handoff = animator.borrow().handoff;
-        let work_area = current_work_area();
-        window.set_update_content_fading(false);
-        let Some((target, was_maximized)) = saved else {
-            window.set_update_card_mode(false);
-            Self::restore_min_size(window, restored_min_size(work_area));
-            return;
-        };
-        // 还原的窗口尺寸按当前工作区收束，最小尺寸用工作区约束后的有效值（ui.md §4）。
-        let restored = restored_constraints(target, work_area);
-        let (current, _) = Self::current_rect(window);
-        Self::animate_rect(
-            animator,
-            window,
-            current,
-            restored.rect,
-            CARD_ANIMATION_DURATION,
-            move |win| {
-                if handoff {
-                    win.set_update_in_progress(false);
-                    win.set_update_stage(UpdateCardStage::None.to_slint_code());
-                    win.set_update_has_new_version(false);
-                    with_animator(|anim| anim.borrow_mut().handoff = false);
+fn after(window: &MainWindow, delay: Duration, action: impl Fn(&MainWindow) + 'static) {
+    let weak = window.as_weak();
+    CARD_ANIMATOR.with_borrow(|state| {
+        state
+            .timer
+            .start(slint::TimerMode::SingleShot, delay, move || {
+                if let Some(window) = weak.upgrade() {
+                    action(&window);
                 }
-                win.set_update_card_mode(false);
-                Self::restore_min_size(win, restored.min_size);
-                if was_maximized {
-                    win.window().with_winit_window(|w| w.set_maximized(true));
-                    win.set_is_maximized(true);
-                }
-            },
-        );
+            });
+    });
+}
+
+fn enter_card(window: &MainWindow) {
+    if window.get_update_card_mode() {
+        return;
+    }
+    platform::lock_main_window_resize(true);
+    window.set_update_card_mode(true);
+    window.invoke_focus_shortcuts();
+    window.set_update_content_fading(true);
+    if window.global::<Theme>().get_reduce_motion() {
+        window.set_update_card_visible(true);
+    } else {
+        after(window, CONTENT_FADE_DURATION, |window| {
+            window.set_update_card_visible(true);
+        });
+    }
+}
+
+fn finish_restore(window: &MainWindow) {
+    let handoff = CARD_ANIMATOR.with_borrow_mut(|state| {
+        state.restoring = false;
+        std::mem::take(&mut state.handoff)
+    });
+    if handoff {
+        window.set_update_in_progress(false);
+        window.set_update_has_new_version(false);
+    }
+    window.set_update_stage(UpdateCardStage::None.to_slint_code());
+    window.set_update_card_mode(false);
+    platform::lock_main_window_resize(false);
+    window.invoke_focus_shortcuts();
+}
+
+fn restore_content(window: &MainWindow) {
+    if !window.get_update_card_mode() {
+        return;
+    }
+    let already_restoring = CARD_ANIMATOR.with_borrow_mut(|state| {
+        if state.restoring {
+            return true;
+        }
+        state.timer.stop();
+        state.restoring = true;
+        false
+    });
+    if already_restoring {
+        return;
+    }
+
+    let card_was_visible = window.get_update_card_visible();
+    window.set_update_card_visible(false);
+    if window.global::<Theme>().get_reduce_motion() {
+        window.set_update_content_fading(false);
+        finish_restore(window);
+        return;
+    }
+    let show_content = |window: &MainWindow| {
+        window.set_update_content_fading(false);
+        after(window, CONTENT_FADE_DURATION, finish_restore);
+    };
+    if card_was_visible {
+        after(window, FADE_DURATION, show_content);
+    } else {
+        show_content(window);
     }
 }
 
@@ -851,33 +439,61 @@ impl ProgressThrottle {
     }
 }
 
-/// 为更新交接启动准备首次显示的卡片。
+/// 按设置直接打开窗口，同时准备首次显示的更新卡片。
 pub fn prepare_handoff(
     window: &MainWindow,
-    geometry: WindowGeometry,
+    settings: &WindowSettings,
     version: &str,
-) -> io::Result<()> {
-    with_animator(|animator| CardAnimator::prepare_handoff(animator, window, geometry, version))
+) -> (WindowGeometry, LogicalDimensions) {
+    let mut geometry = WindowGeometry::from_settings(settings);
+    // 旧窗口可能已用较小工作区的最小尺寸，交接时保留其实际逻辑宽高。
+    geometry.width = settings.width.unwrap_or(geometry.width);
+    geometry.height = settings.height.unwrap_or(geometry.height);
+    let min_size = effective_min_window_size(Some(LogicalDimensions {
+        width: geometry.width,
+        height: geometry.height,
+    }));
+    window.set_window_min_width(min_size.width as f32);
+    window.set_window_min_height(min_size.height as f32);
+    if let Some((x, y)) = geometry.x.zip(geometry.y) {
+        window
+            .window()
+            .set_position(WindowPosition::Physical(PhysicalPosition::new(x, y)));
+    }
+    window
+        .window()
+        .set_size(WindowSize::Logical(LogicalSize::new(
+            geometry.width as f32,
+            geometry.height as f32,
+        )));
+    window.window().set_maximized(geometry.maximized);
+    window.set_is_maximized(geometry.maximized);
+
+    CARD_ANIMATOR.with_borrow_mut(|state| state.handoff = true);
+    platform::lock_main_window_resize(true);
+    window.set_update_card_mode(true);
+    window.set_update_content_fading(true);
+    window.set_update_card_visible(true);
+    apply(
+        window,
+        &titlebar_update(
+            &UpdateState::Restarting {
+                version: version.to_owned(),
+            },
+            None,
+        ),
+    );
+    (geometry, min_size)
 }
 
-/// 卡片显示后等待并展开窗口。
+/// 卡片显示后停留约 600 ms，再恢复主内容。
 pub fn show_after_handoff(window: &MainWindow) {
-    with_animator(|animator| CardAnimator::show_after_handoff(animator, window));
+    after(window, HANDOFF_CARD_DURATION, restore_content);
 }
 
 /// 把更新服务接到主窗口：写入当前状态、绑定更新交互回调并订阅后续变化（ui.md §4.1、§4.9）。
 pub fn attach(window: &MainWindow, update: &UpdateHandle) {
     let control = update.control();
-    with_animator(|animator| {
-        let mut state = animator.borrow_mut();
-        state.fade_timer.stop();
-        state.resize_timer.stop();
-        state.in_card_mode = false;
-        state.failed_expanded = false;
-        state.handoff = false;
-        state.saved_window = None;
-    });
-
     apply(
         window,
         &titlebar_update(&control.state(), control.available().as_ref()),
@@ -894,16 +510,16 @@ pub fn attach(window: &MainWindow, update: &UpdateHandle) {
                 control.available().as_ref(),
             );
             match action {
-                UpdateClickAction::StartSelfUpdate => match control.start_update() {
-                    Ok(()) => {
-                        if let Some(win) = weak.upgrade() {
-                            with_animator(|animator| CardAnimator::enter_card(animator, &win));
+                UpdateClickAction::StartSelfUpdate => {
+                    if let Some(window) = weak.upgrade()
+                        && !window.get_update_card_mode()
+                    {
+                        match control.start_update_with_geometry(capture_geometry(&window)) {
+                            Ok(()) => enter_card(&window),
+                            Err(error) => eprintln!("启动软件更新失败：{error}"),
                         }
                     }
-                    Err(error) => {
-                        eprintln!("启动软件更新失败：{error}");
-                    }
-                },
+                }
                 UpdateClickAction::OpenReleasePage(url) => {
                     if let Err(error) = open_release_page(&url) {
                         eprintln!("打开发行页失败：{error}");
@@ -922,43 +538,6 @@ pub fn attach(window: &MainWindow, update: &UpdateHandle) {
         });
     }
 
-    // 失败态点击“重试”。
-    {
-        let control = control.clone();
-        let weak = window.as_weak();
-        window.on_update_retry_requested(move || {
-            if !cfg!(windows) || control.state().is_updating() {
-                return;
-            }
-            match control.start_update() {
-                Ok(()) => {
-                    if let Some(win) = weak.upgrade() {
-                        with_animator(|animator| CardAnimator::shrink_for_retry(animator, &win));
-                    }
-                }
-                Err(error) => {
-                    eprintln!("重试软件更新失败：{error}");
-                }
-            }
-        });
-    }
-
-    // 失败态点击“关闭”：恢复原窗口大小与布局，保留标题栏 New 标签。
-    {
-        let control = control.clone();
-        let weak = window.as_weak();
-        window.on_update_dismiss_requested(move || {
-            if control.state().is_updating() {
-                return;
-            }
-            if let Some(win) = weak.upgrade() {
-                win.set_update_stage(UpdateCardStage::None.to_slint_code());
-                win.set_update_error_message("".into());
-                with_animator(|animator| CardAnimator::restore_window(animator, &win));
-            }
-        });
-    }
-
     let weak = window.as_weak();
     let throttle = Mutex::new(ProgressThrottle::new());
     update.on_change(Box::new(move |state| {
@@ -974,20 +553,22 @@ pub fn attach(window: &MainWindow, update: &UpdateHandle) {
         // 回调在后台线程触发，属性写入须回到事件循环；事件循环已结束时只丢弃这一次更新。
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(window) = weak.upgrade() {
-                if with_animator(|animator| animator.borrow().handoff) {
+                if CARD_ANIMATOR.with_borrow(|state| state.handoff) {
                     return;
                 }
                 let data = titlebar_update(&state, control.available().as_ref());
-                apply(&window, &data);
-                with_animator(|animator| {
+                if window.get_update_card_mode() && !data.stage.is_active() {
+                    // 淡出时沿用卡片最后一帧的阶段，失败消息随主内容显示。
+                    window.set_update_in_progress(false);
+                    window.set_update_has_new_version(data.new_version.is_some());
+                    window.set_update_error_message(data.error_message.into());
+                    restore_content(&window);
+                } else {
+                    apply(&window, &data);
                     if data.stage.is_active() {
-                        CardAnimator::enter_card(animator, &window);
-                    } else if data.stage.is_failed() {
-                        CardAnimator::expand_for_failure(animator, &window);
-                    } else if animator.borrow().in_card_mode {
-                        CardAnimator::restore_window(animator, &window);
+                        enter_card(&window);
                     }
-                });
+                }
             }
         });
     }));
@@ -997,7 +578,6 @@ pub fn attach(window: &MainWindow, update: &UpdateHandle) {
 mod tests {
     use super::*;
     use crate::{
-        bridge::main_window::work_area_logical_size,
         settings::UpdateChannel,
         update_check::{UpdateAsset, download::Progress},
     };
@@ -1170,89 +750,98 @@ mod tests {
     }
 
     #[test]
-    fn centered_target_rect_and_easing_handle_high_dpi_and_negative_coords() {
-        let origin = WindowRect {
-            x: -1600,
-            y: 100,
-            width: 1085.0,
-            height: 678.0,
-        };
-        // 150% 缩放：原窗口物理宽 1627.5、高 1017；目标物理宽 570、高 240
-        let target = centered_target_rect(origin, UPDATE_CARD_WIDTH, UPDATE_CARD_HEIGHT, 1.5);
-        assert_eq!(target.width, 380.0);
-        assert_eq!(target.height, 160.0);
-        let origin_cx = origin.x as f32 + origin.width * 1.5 / 2.0;
-        let target_cx = target.x as f32 + target.width * 1.5 / 2.0;
-        assert!((origin_cx - target_cx).abs() <= 1.0);
-
-        let origin_cy = origin.y as f32 + origin.height * 1.5 / 2.0;
-        let target_cy = target.y as f32 + target.height * 1.5 / 2.0;
-        assert!((origin_cy - target_cy).abs() <= 1.0);
-
-        assert_eq!(cubic_ease_in_out(0.0), 0.0);
-        assert_eq!(cubic_ease_in_out(0.5), 0.5);
-        assert_eq!(cubic_ease_in_out(1.0), 1.0);
-        assert_eq!(interpolate_rect(origin, target, 0.0), origin);
-        assert_eq!(interpolate_rect(origin, target, 1.0), target);
-    }
-
-    #[test]
     fn handoff_restores_saved_geometry_and_maximized_state() {
-        let mut geometry = WindowGeometry {
+        use std::{cell::Cell, rc::Rc};
+
+        use slint::platform::{
+            Platform, PlatformError, Renderer, WindowAdapter, WindowEvent,
+            software_renderer::{RepaintBufferType, SoftwareRenderer},
+        };
+
+        struct TestWindow {
+            window: slint::Window,
+            renderer: SoftwareRenderer,
+            position: Cell<PhysicalPosition>,
+            size: Cell<slint::PhysicalSize>,
+        }
+
+        impl WindowAdapter for TestWindow {
+            fn window(&self) -> &slint::Window {
+                &self.window
+            }
+
+            fn renderer(&self) -> &dyn Renderer {
+                &self.renderer
+            }
+
+            fn position(&self) -> Option<PhysicalPosition> {
+                Some(self.position.get())
+            }
+
+            fn set_position(&self, position: WindowPosition) {
+                self.position
+                    .set(position.to_physical(self.window.scale_factor()));
+            }
+
+            fn size(&self) -> slint::PhysicalSize {
+                self.size.get()
+            }
+
+            fn set_size(&self, size: WindowSize) {
+                let scale = self.window.scale_factor();
+                self.size.set(size.to_physical(scale));
+                self.window.dispatch_event(WindowEvent::Resized {
+                    size: size.to_logical(scale),
+                });
+            }
+        }
+
+        struct Offscreen(Rc<TestWindow>);
+
+        impl Platform for Offscreen {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let adapter = Rc::new_cyclic(|weak: &std::rc::Weak<TestWindow>| TestWindow {
+            window: slint::Window::new(weak.clone()),
+            renderer: SoftwareRenderer::new_with_repaint_buffer_type(RepaintBufferType::NewBuffer),
+            position: Cell::default(),
+            size: Cell::default(),
+        });
+        slint::platform::set_platform(Box::new(Offscreen(adapter))).unwrap();
+        let window = MainWindow::new().unwrap();
+        window
+            .window()
+            .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.5 });
+        let settings = WindowSettings {
             x: Some(-1200),
             y: Some(40),
-            width: 1200,
-            height: 800,
+            width: Some(910),
+            height: Some(480),
             maximized: true,
         };
-        let position = PhysicalPosition::new(10, 20);
-        let (origin, maximized) = handoff_saved_rect(geometry, position);
-        assert_eq!(
-            origin,
-            WindowRect {
-                x: -1200,
-                y: 40,
-                width: 1200.0,
-                height: 800.0
-            }
-        );
-        assert!(maximized);
-        let target = centered_target_rect(origin, UPDATE_CARD_WIDTH, UPDATE_CARD_HEIGHT, 1.5);
-        assert_eq!((target.x, target.y), (-585, 520));
-        geometry.x = None;
-        geometry.y = None;
-        geometry.maximized = false;
-        let (origin, maximized) = handoff_saved_rect(geometry, position);
-        assert_eq!((origin.x, origin.y), (10, 20));
-        assert!(!maximized);
-    }
 
-    #[test]
-    fn physical_rect_scales_size_without_changing_screen_position() {
-        let rect = WindowRect {
-            x: -800,
-            y: 35,
-            width: 380.0,
-            height: 160.0,
-        };
-        assert_eq!(
-            physical_rect(rect, 1.25),
-            PhysicalRect {
-                x: -800,
-                y: 35,
-                width: 475,
-                height: 200,
-            }
-        );
-        assert_eq!(
-            physical_rect(rect, 1.5),
-            PhysicalRect {
-                x: -800,
-                y: 35,
-                width: 570,
-                height: 240,
-            }
-        );
+        let (geometry, _) = prepare_handoff(&window, &settings, "0.2.0");
+        assert_eq!(geometry.to_settings(), settings);
+        let expected_position = PhysicalPosition::new(-1200, 40);
+        let expected_size = slint::PhysicalSize::new(1365, 720);
+        assert_eq!(window.window().position(), expected_position);
+        assert_eq!(window.window().size(), expected_size);
+        assert!(window.window().is_maximized());
+        assert!(window.get_update_card_mode());
+        assert!(window.get_update_card_visible());
+        assert!(window.get_update_content_fading());
+
+        window.global::<Theme>().set_reduce_motion(true);
+        restore_content(&window);
+        assert_eq!(window.window().position(), expected_position);
+        assert_eq!(window.window().size(), expected_size);
+        assert!(window.window().is_maximized());
+        assert!(!window.get_update_card_mode());
+        assert!(!window.get_update_card_visible());
+        assert!(!window.get_update_content_fading());
     }
 
     #[test]
@@ -1292,64 +881,5 @@ mod tests {
             },
             t0 + Duration::from_millis(56)
         ));
-    }
-
-    #[test]
-    fn exiting_card_mode_restores_min_size_constrained_by_work_area() {
-        // 150% 缩放、1366 × 728 物理工作区 -> 逻辑 910 × 485（双轴小于 1085 × 678）
-        let work = work_area_logical_size(1366, 728, 1.5);
-        assert_eq!(
-            work,
-            Some(LogicalDimensions {
-                width: 910,
-                height: 485,
-            })
-        );
-        let saved = WindowRect {
-            x: 120,
-            y: 60,
-            width: 1085.0,
-            height: 678.0,
-        };
-
-        // 退出卡片模式后写入窗口的最小尺寸等于工作区约束值，而不是 1085 × 678
-        let restored = restored_constraints(saved, work);
-        assert_eq!(
-            restored.min_size,
-            LogicalDimensions {
-                width: 910,
-                height: 485,
-            }
-        );
-        assert!(restored.min_size.width < 1085);
-        assert!(restored.min_size.height < 678);
-
-        // 还原的窗口尺寸同样收束到工作区内，位置不变
-        assert_eq!(restored.rect.x, 120);
-        assert_eq!(restored.rect.y, 60);
-        assert_eq!(restored.rect.width, 910.0);
-        assert_eq!(restored.rect.height, 485.0);
-
-        // 工作区足够大时保持默认最小尺寸与原尺寸
-        let large = work_area_logical_size(1920, 1040, 1.0);
-        let restored = restored_constraints(saved, large);
-        assert_eq!(
-            restored.min_size,
-            LogicalDimensions {
-                width: 1085,
-                height: 678,
-            }
-        );
-        assert_eq!(restored.rect.width, 1085.0);
-        assert_eq!(restored.rect.height, 678.0);
-
-        // 工作区未知时退回默认最小尺寸
-        assert_eq!(
-            restored_min_size(None),
-            LogicalDimensions {
-                width: 1085,
-                height: 678,
-            }
-        );
     }
 }
