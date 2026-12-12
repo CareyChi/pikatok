@@ -72,6 +72,7 @@
 | `provider` | TEXT NULL | — |
 | `service_tier` | TEXT | 缺省 `standard` |
 | `session` | TEXT NULL | — |
+| `session_title` | TEXT NULL | 会话标题（迁移 6 新增，[plugin-spec.md](plugin-spec.md) §5）；不参与去重键 |
 | `project_id` | INTEGER NULL | → `projects.id` |
 | `subagent` | INTEGER | 0 / 1 |
 | `granularity` | INTEGER | 0 请求、1 汇总 |
@@ -196,6 +197,7 @@ range = "7d"                # today | 7d | 30d | month | all | custom
 default_refresh_secs = 300  # 插件、账户与下一项都未设置刷新间隔时使用，最小 60
 # quota_refresh_secs = 900  # 额度查询间隔；缺省按插件建议值；0 仅手动，其他值最小 60；账户自己的设置优先
 order = "remaining"         # 账户排序：remaining（剩余比例升序）| manual（按 quota_accounts.sort）
+# last_refresh_at = "2026-12-12T11:30:05+08:00"  # 程序写入：最近一轮额度查询开始的本地时间（RFC 3339，带本机 UTC 偏移）；启动时距此不足 60 秒则首轮推迟到此后 60 秒
 
 [plugins]
 order = []                # 软件顺序（插件 id 数组），设置的插件列表与概览客户端按钮共用；未列出的插件排在最后，按 id 排序

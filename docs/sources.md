@@ -275,6 +275,22 @@
 - token：`/data/usage/prompt_tokens` 包含 `cached_tokens`，输入扣除缓存命中，缓存命中与 `/data/usage/completion_tokens` 单独记录。缺省缓存命中字段的响应按 0 记录缓存命中。Box-Agent 可连接不同模型服务，等价费按实际模型与服务商匹配。
 - 计价：清单内嵌 §2.17 的公开 API 等价美元价格，按精确日志 ID 匹配。
 
+### 2.19 会话标题（`session_title`）
+
+核实日期 2026-12-12，依据本机真实日志的键名与计数（只看键名，不入库）。标题只取客户端写成“标题”的字段；来源是否为模型生成或用户命名，除键名外未确认。
+
+| 插件 | 标题来源 | 说明 |
+| --- | --- | --- |
+| `claude-code` | 主会话文件中 `type = "ai-title"` 记录的 `aiTitle`；`type = "custom-title"` 记录的 `customTitle` | 同一文件后出现的覆盖先出现的；不取 `agent-name`、`last-prompt`、`slug`；标题记录须在用量行之前 |
+| `codebuddy`、`workbuddy` | `type = "ai-title"` 记录的 `aiTitle` | 不取 `session-meta` 内的标题（出现在首条用量行之后）与 `summary` |
+| `qoder-cn` | `type = "ai-title"` 记录的 `aiTitle` | 本机 78 个文件中仅 1 个有该记录 |
+| `pi` | `type = "session_info"` 记录的 `name` | 不取 `compaction.summary` |
+| `deepseek-harness` | `type = "session/title"` 记录的 `data.title`（同一文件多条时后者覆盖；39 个文件中 38 个有，其中 36 个的标题在首条用量之前） | 不取 `session/title-llm-request` |
+| `opencode` | 表 `session_v2` 的列 `title` | 经 `LEFT JOIN` 在查询中取出；不取 `slug` |
+| `mcode` | 表 `local_runtime_sessions` 的列 `title`，按 `session_id` 关联 | 本机 134 行中 129 行非空；不取 `agent_name` 与 JSON 列 |
+
+暂不提供：`codex`（标题在根目录 `session_index.jsonl` 与状态库，不在同一文件）、`kimi-code`（会话目录的 `state.json`）、`antigravity`（`conversation_summaries.db` 在访问根目录之外）、`codebuddy-ide`（会话列表文件不在插件的 glob 内）——均需跨文件读取；`raccoon-work`、`box-agent` 没有会话标识；`gemini-cli`、`grok-build`、`zcode`、`oh-my-pi` 无本机数据，无标题键记载。
+
 ## 3. 额度插件
 
 额度接入写在对应的 Agent 插件中（同一插件同时提供用量与额度），或作为独立的服务插件（`kind = "service"`）。

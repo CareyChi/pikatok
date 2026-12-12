@@ -220,6 +220,7 @@ pub enum WriteRequest {                // 写线程的输入，覆盖全部写�
 | K09 | 数据清理 | 按日期删除请求并重建受影响汇总；写入 `app_state.purge_before`，此后入库的早于该日期的记录丢弃（[data-model.md](data-model.md) §2） | 单测：清理后整体重读 `json` 文件不恢复已清理记录 | ✔ 完成 |
 | K10 | 开发工具 `pikatok-report` | app crate 的第二个 bin（控制台，不进发行包）：一次性导入并按日、插件、模型、档位、计价状态输出汇总（可指定范围与数据目录）；`plugin check`、`plugin test`、`plugin run --usage` 子命令（[plugin-spec.md](plugin-spec.md) §9.4）；`plugin run --quota` 由 Q07 补上 | 手动：对本机日志输出合理结果；对示例插件运行三个子命令 | ✔ 完成 |
 | K11 | 插件内嵌价格表 | 清单的 `prices_json` 复用 [pricing.md](pricing.md) §8 的 JSON 格式，按请求的插件选择价格表。价格同步和报表采用相同的匹配顺序，嵌入价变化后重算相关历史请求 | 单测：同名模型按插件隔离，全局匹配与非适用档位。实测：`plugin run --usage` 对日志匹配价格并输出金额 | ✔ 完成 |
+| K12 | 会话标题字段 | [plugin-spec.md](plugin-spec.md) §5 `session_title`：model `UsageRecord`、plugin `Emit` 与校验、`plugins/plugin.schema.json`、ingest 映射（空串视为未提供，超过 200 字符截取）、store 迁移 6（`usage_events.session_title`）与写入读回、会话维度分组查询带出组内时间最新且非空的标题；新增可选字段属向后兼容扩展，不改 `api_version` | 单测：映射（空串、超长、缺失）、迁移 6、写入读回、会话分组取最新非空标题；`cargo test -p model -p plugin -p ingest -p store` | ✔ 完成 |
 
 ## 3. 插件框架（plugin crate）
 
@@ -470,7 +471,7 @@ pub enum QuotaOutcome {
 | Q02 | 凭据读取 | `root_file`/`path`/钥匙串候选、平台限定、`json`/`text` 格式、`fields`（值须为字符串或数字；`text` 内容为 JSON 对象或数组时拒绝）、`expires_at`；每次重新读取、不缓存 | 单测：候选顺序、过期、字段缺失、字段取到对象 | ✔ 完成 |
 | Q03 | 请求执行 | 模板（输入、凭据、前序响应引用）、`query` 与 `if_input`、`body` 序列化、代入编码与控制字符检查、可选输入省略、主机与端口规则、凭据只发往 `hosts`、HTTPS 与不降级的同主机重定向、超时与大小上限、日志脱敏（[plugin-spec.md](plugin-spec.md) §6.2、§6.4） | 单测（替换 `HttpClient`）：每条规则一个用例 | ✔ 完成 |
 | Q04 | 错误分类与报告映射 | [plugin-spec.md](plugin-spec.md) §6.3 错误规则与缺省分类；§7 窗口与余额映射（`each`/`where`/`optional`、比例计算、单位与币种、`id` 重复） | 单测 | ✔ 完成 |
-| Q05 | 刷新计划与快照 | 刷新间隔取账户设置，未设置时依次取设置 `quota_refresh_secs`、插件 `refresh_secs`、设置 `default_refresh_secs`，计划间隔不小于 60 秒；手动刷新与打开面板触发的刷新对同一账户 30 秒内只执行一次；打开面板时刷新获取时间超过 60 秒的账户；失败保留上次数据并按计划继续（不追加重试）；快照变化才写、保留 180 天；被动与主动来源按时间合并；余额可用天数（过去 7 日余额下降量的日均） | 单测：计划时序、间隔优先级、30 秒去抖、合并、可用天数 | ✔ 完成 |
+| Q05 | 刷新计划与快照 | 刷新间隔取账户设置，未设置时依次取设置 `quota_refresh_secs`、插件 `refresh_secs`、设置 `default_refresh_secs`，计划间隔不小于 60 秒；查询轮次之间有全局最小间隔 60 秒：每轮开始时把本地时间记入设置文件 `quota.last_refresh_at`，启动时若距记录不足 60 秒，首轮推迟到“记录时间 + 60 秒”，手动与面板触发的刷新在下限内保持待处理、到点执行一次；打开面板时刷新获取时间超过 60 秒的账户；失败保留上次数据并按计划继续（不追加重试）；快照变化才写、保留 180 天；被动与主动来源按时间合并；余额可用天数（过去 7 日余额下降量的日均） | 单测：计划时序、间隔优先级、全局下限与记录、合并、可用天数 | ✔ 完成 |
 | Q06 | 阈值提醒 | 窗口阈值与余额阈值；`alerts_sent` 去重与重新生效（[data-model.md](data-model.md) §2）；系统通知（Windows 与 Linux） | 单测：同周期不重复；手动：Windows 上通知弹出 | 进行中 |
 | Q07 | 额度样本测试与工具 | 遍历 `plugins/*` 运行额度样本（模拟响应、期望请求、期望报告）；`pikatok-report plugin run --quota` | 测试通过；手动运行示例插件 | ✔ 完成 |
 | Q08 | 启动时重复弹出相同的额度提醒 | 现象：启动时有额度不足会连续弹出两次相同的系统通知（[bugs.md](bugs.md) B09）。疑似根因：默认阈值 [80, 95]，启动首查时窗口已用 ≥95% 会对两个阈值各发一条，正文不含阈值而相同（`crates/quota/src/alerts.rs` 的 `evaluate_alerts`，既有测试 `multiple_thresholds_notify_once_each_and_ignore_other_currencies`）。修复：同一窗口一次评估越过多个阈值只发一条通知，各已越过的阈值都写入已通知记录；先写复现测试，改既有测试契约，不改去重与重新生效规则 | 单测复现并修复；`cargo test -p quota`、`cargo test -p app --lib quota_service` | 未开始 |
@@ -524,6 +525,7 @@ pub enum QuotaOutcome {
 | G32 | `novita` | 余额 | ✔ 完成 |
 | G33 | `xiaomi-mimo` | 余额 | ✔ 完成 |
 | G34 | `xiaomi-mimo-token-plan` | 套餐 | ✔ 完成 |
+| G43 | `claude-code`、`codebuddy`、`workbuddy`、`qoder-cn`、`pi`、`deepseek-harness`、`opencode`、`mcode` | 会话标题 `session_title`（只取客户端的标题字段；标题在另一个文件的 `codex`、`kimi-code`、`antigravity`、`codebuddy-ide` 与没有会话标识的 `raccoon-work`、`box-agent` 暂不提供，仍显示会话标识或“未知会话”） | ✔ 完成 |
 | G35 | `zhipu-balance` | 余额 | 未开始 |
 | G36 | `zenmux` | 订阅窗口 | ✔ 完成 |
 | G37 | `opencode-go` | 用量窗口 | 未开始 |
