@@ -271,7 +271,7 @@ fn expected_heatmap_months(
     let mut expected = Vec::new();
     while month <= end {
         let days = first.until(month).unwrap().get_days();
-        expected.push((days.div_euclid(7) as i32, 0, format!("{}月", month.month())));
+        expected.push((days.div_euclid(7), 0, format!("{}月", month.month())));
         month = month.checked_add(1.months()).unwrap();
     }
     let count = expected.len();

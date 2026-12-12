@@ -390,13 +390,12 @@ pub fn merge_and_sort_groups(
                 };
                 let title = group.session_title.filter(|title| !title.is_empty());
                 if let Some((existing, title_ts)) = by_session.get_mut(&session) {
-                    if session.is_some() {
-                        if let Some(title) = title {
-                            if title_ts.is_none_or(|ts| group.last_ts > ts) {
-                                existing.display_name = title;
-                                *title_ts = Some(group.last_ts);
-                            }
-                        }
+                    if session.is_some()
+                        && let Some(title) = title
+                        && title_ts.is_none_or(|ts| group.last_ts > ts)
+                    {
+                        existing.display_name = title;
+                        *title_ts = Some(group.last_ts);
                     }
                     accumulate_totals(&mut existing.totals, &group.totals);
                     existing.unpriced_requests = existing
