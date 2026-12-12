@@ -13,7 +13,9 @@ mod engine;
 pub use engine::{FetchCtx, QuotaEngine, SecretError, SecretStore};
 
 mod schedule;
-pub use schedule::{Clock, QuotaCommand, QuotaOutcome, RefreshIo, ScheduledAccount, SystemClock};
+pub use schedule::{
+    AttemptLog, Clock, QuotaCommand, QuotaOutcome, RefreshIo, ScheduledAccount, SystemClock,
+};
 
 mod sample;
 pub use sample::{QuotaSample, SampleError, SampleResponse, SampleRun, run_sample};

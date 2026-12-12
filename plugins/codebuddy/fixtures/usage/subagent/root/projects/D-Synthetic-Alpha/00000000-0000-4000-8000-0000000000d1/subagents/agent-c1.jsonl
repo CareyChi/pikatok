@@ -1,1 +1,2 @@
 {"type":"function_call","id":"c-sub-1","timestamp":1796112005000,"sessionId":"00000000-0000-4000-8000-0000000000e2","cwd":"/synthetic/alpha","providerData":{"model":"minimax-m4","messageId":"cm-s1","stepSeq":1,"rawUsage":{"prompt_tokens":900,"completion_tokens":40,"total_tokens":940,"prompt_cache_hit_tokens":400,"prompt_cache_miss_tokens":500,"completion_thinking_tokens":5,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens_details":{"cached_tokens":400}}}}
+{"type":"ai-title","aiTitle":"Synthetic late title"}

@@ -34,7 +34,7 @@ globs = [".", "opencode.db"]
 format = "sqlite"
 query = """
 SELECT m.id AS id, m.session_id AS session_id, m.type AS type, m.time_updated AS time_updated,
-       m.data AS data, s.directory AS directory
+       m.data AS data, s.directory AS directory, s.title AS session_title
 FROM session_message AS m
 LEFT JOIN session_v2 AS s ON s.id = m.session_id
 WHERE m.time_updated >= :cursor AND m.type IN ('assistant', 'compaction')
@@ -62,6 +62,7 @@ emit.reasoning = { path = "/data/tokens/reasoning" }
 emit.cache_read = { path = "/data/tokens/cache/read" }
 emit.cache_write_5m = { path = "/data/tokens/cache/write" }
 emit.session = { path = "/session_id" }
+emit.session_title = { path = "/session_title" }
 emit.cwd = { path = "/directory" }
 
 # 上下文压缩请求：tokens 在 data 根下，没有完成时间，取创建时间；
@@ -83,4 +84,5 @@ emit.reasoning = { path = "/data/tokens/reasoning" }
 emit.cache_read = { path = "/data/tokens/cache/read" }
 emit.cache_write_5m = { path = "/data/tokens/cache/write" }
 emit.session = { path = "/session_id" }
+emit.session_title = { path = "/session_title" }
 emit.cwd = { path = "/directory" }

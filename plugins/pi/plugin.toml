@@ -35,6 +35,11 @@ format = "jsonl"
 when = [{ path = "/type", eq = "session" }]
 set = { session = { path = "/id" }, cwd = { path = "/cwd" } }
 
+# 会话标题供后续用量记录使用。
+[[stream.rule]]
+when = [{ path = "/type", eq = "session_info" }]
+set = { session_title = { path = "/name" } }
+
 # 模型切换：之后的压缩与分支摘要记录（没有模型字段）沿用这里的模型与服务商。
 [[stream.rule]]
 when = [{ path = "/type", eq = "model_change" }]
@@ -57,6 +62,7 @@ emit.cache_read = { path = "/message/usage/cacheRead" }
 emit.cache_write_5m = { path = "/message/usage/cacheWrite" }
 emit.reasoning = { path = "/message/usage/reasoning" }
 emit.session = { ctx = "session" }
+emit.session_title = { ctx = "session_title" }
 emit.cwd = { ctx = "cwd" }
 emit.reported_cost = { path = "/message/usage/cost/total" }
 
@@ -77,5 +83,6 @@ emit.cache_read = { path = "/usage/cacheRead" }
 emit.cache_write_5m = { path = "/usage/cacheWrite" }
 emit.reasoning = { path = "/usage/reasoning" }
 emit.session = { ctx = "session" }
+emit.session_title = { ctx = "session_title" }
 emit.cwd = { ctx = "cwd" }
 emit.reported_cost = { path = "/usage/cost/total" }

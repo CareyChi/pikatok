@@ -73,7 +73,7 @@ fn cell_center(index: usize) -> (usize, usize) {
 fn every_cell_including_the_last_one_is_drawn() {
     let pixels = render();
     let at = |(x, y): (usize, usize)| pixels[y * WIDTH + x];
-    let charge = Rgb8Pixel::new(0xE8, 0xB4, 0x00);
+    let charge = Rgb8Pixel::new(0xFF, 0xC9, 0x1F);
     let background = Rgb8Pixel::new(0xF7, 0xF6, 0xF3);
 
     // 首格、中间格与末格都要画出来；末格曾经整格落在裁剪区外而不显示。

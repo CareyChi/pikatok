@@ -32,6 +32,11 @@ when = [
 ]
 set = { subagent = { const = true } }
 
+# 会话标题供后续用量记录使用。
+[[stream.rule]]
+when = [{ path = "/type", eq = "session/title" }]
+set = { session_title = { path = "/data/title" } }
+
 # 只有 data/usage 存在的助手消息是一次模型调用；输入不含缓存，缓存读写与输入互不重叠。
 [[stream.rule]]
 when = [
@@ -50,5 +55,6 @@ output = { path = "/data/usage/outputTokens" }
 cache_read = { path = "/data/usage/cacheReadTokens", default = 0 }
 cache_write_5m = { path = "/data/usage/cacheWriteTokens", default = 0 }
 session = { ctx = "session" }
+session_title = { ctx = "session_title" }
 cwd = { ctx = "cwd" }
 subagent = { ctx = "subagent", default = false }

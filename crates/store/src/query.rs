@@ -320,6 +320,7 @@ pub enum UsageGroupKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageGroup {
     pub key: UsageGroupKey,
+    pub session_title: Option<String>,
     /// `totals.cost` 只含已计价请求。
     pub totals: UsageTotals,
     /// 本组未计价请求数；等于 `totals.requests` 时本组金额未知，不能当作 0。
@@ -752,6 +753,7 @@ pub fn query_usage_groups(
                 .ok_or(StoreError::InconsistentRollup)?;
             Ok(UsageGroup {
                 key,
+                session_title: None,
                 totals,
                 unpriced_requests,
                 last_ts: Timestamp::from_millisecond(last_ts)?,
@@ -823,8 +825,20 @@ fn query_session_usage_groups(
     groups
         .into_iter()
         .map(|(key, (totals, unpriced_requests, last_ts))| {
+            let session_title = match &key {
+                UsageGroupKey::Session(Some(session)) => transaction.query_row(
+                    "SELECT (SELECT t.session_title FROM usage_events t
+                             WHERE t.session IS u.session AND t.session_title IS NOT NULL
+                             ORDER BY t.ts DESC LIMIT 1)
+                     FROM usage_events u WHERE u.session IS ?1 LIMIT 1",
+                    [session],
+                    |row| row.get(0),
+                )?,
+                _ => None,
+            };
             Ok(UsageGroup {
                 key,
+                session_title,
                 totals,
                 unpriced_requests,
                 last_ts: Timestamp::from_millisecond(last_ts)?,

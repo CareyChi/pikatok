@@ -1031,6 +1031,7 @@ struct Canon {
     provider: Option<String>,
     service_tier: ServiceTier,
     session: Option<String>,
+    session_title: Option<String>,
     cwd: Option<String>,
     subagent: bool,
     /// 依次为 input、cache_read、cache_write_5m、cache_write_1h、output、reasoning。
@@ -1051,6 +1052,7 @@ impl Canon {
             provider: record.provider.clone(),
             service_tier: record.service_tier,
             session: record.session.clone(),
+            session_title: record.session_title.clone(),
             cwd: record.cwd.clone(),
             subagent: record.subagent,
             tokens: [
@@ -1076,6 +1078,7 @@ impl Canon {
             "provider": self.provider,
             "service_tier": self.service_tier.as_str(),
             "session": self.session,
+            "session_title": self.session_title,
             "cwd": self.cwd,
             "subagent": self.subagent,
             "tokens": {
@@ -1106,6 +1109,7 @@ struct DbRow {
     tokens: [i64; 6],
     reported_cost: Option<i64>,
     reported_currency: Option<String>,
+    session_title: Option<String>,
 }
 
 impl DbRow {
@@ -1128,6 +1132,7 @@ impl DbRow {
             provider: self.provider,
             service_tier: self.service_tier.parse()?,
             session: self.session,
+            session_title: self.session_title,
             cwd: self.cwd,
             subagent: self.subagent != 0,
             tokens,
@@ -1549,7 +1554,7 @@ fn final_rows(db: &Path, plugin_id: &str) -> Result<Vec<Canon>, Box<dyn Error>> 
     let mut statement = connection.prepare(
         "SELECT u.plugin_id, u.dedup, u.ts, u.model, u.provider, u.service_tier, u.session,
                 p.path, u.subagent, u.input, u.cache_read, u.cache_write_5m, u.cache_write_1h,
-                u.output, u.reasoning, u.reported_cost, u.reported_currency
+                u.output, u.reasoning, u.reported_cost, u.reported_currency, u.session_title
          FROM usage_events AS u LEFT JOIN projects AS p ON p.id = u.project_id",
     )?;
     let rows = statement
@@ -1574,6 +1579,7 @@ fn final_rows(db: &Path, plugin_id: &str) -> Result<Vec<Canon>, Box<dyn Error>> 
                 ],
                 reported_cost: row.get(15)?,
                 reported_currency: row.get(16)?,
+                session_title: row.get(17)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1627,13 +1633,14 @@ fn read_lines(path: &Path) -> Result<Vec<Value>, Box<dyn Error>> {
     Ok(values)
 }
 
-const EXPECTED_KEYS: [&str; 17] = [
+const EXPECTED_KEYS: [&str; 18] = [
     "timestamp",
     "model",
     "dedup",
     "provider",
     "service_tier",
     "session",
+    "session_title",
     "cwd",
     "subagent",
     "input",
@@ -1718,6 +1725,7 @@ fn expected_canon(plugin_id: &str, value: &Value, raw: bool) -> Result<Canon, St
         provider: text_field(object, "provider")?,
         service_tier,
         session: text_field(object, "session")?,
+        session_title: text_field(object, "session_title")?,
         cwd: text_field(object, "cwd")?,
         subagent,
         tokens: [
@@ -2153,6 +2161,56 @@ impl Drop for TempDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expected_session_title_matches_record() {
+        let mut expected = json!({
+            "timestamp": "2026-01-01T00:00:00Z",
+            "model": "paper-kite",
+            "dedup": ["r1"],
+            "input": 10,
+            "output": 5,
+            "session_title": "测试会话",
+            "on_duplicate": "ignore",
+        });
+        let parts = vec![json!("r1")];
+        let mut record = UsageRecord {
+            plugin_id: "example".to_owned(),
+            stream_id: "usage".to_owned(),
+            dedup: dedup_key("example", &[Some(parts[0].clone())]).unwrap(),
+            dedup_parts: parts,
+            ts: "2026-01-01T00:00:00Z".parse().unwrap(),
+            model: "paper-kite".to_owned(),
+            provider: None,
+            service_tier: ServiceTier::Standard,
+            session: None,
+            session_title: Some("测试会话".to_owned()),
+            cwd: None,
+            subagent: false,
+            granularity: model::Granularity::Request,
+            tokens: model::TokenCounts {
+                input: 10,
+                cache_read: 0,
+                cache_write_5m: 0,
+                cache_write_1h: 0,
+                output: 5,
+                reasoning: 0,
+            },
+            reported_cost: None,
+        };
+        assert_eq!(
+            expected_canon("example", &expected, true).unwrap(),
+            Canon::from_record(&record, DuplicatePolicy::Ignore),
+        );
+        expected.as_object_mut().unwrap().remove("session_title");
+        record.session_title = None;
+        assert_eq!(
+            expected_canon("example", &expected, true).unwrap(),
+            Canon::from_record(&record, DuplicatePolicy::Ignore),
+        );
+        expected["session_title"] = json!(42);
+        assert!(expected_canon("example", &expected, true).is_err());
+    }
 
     /// 不走本体的 Environment::current 取值，只把测试需要的变量放进去。
     const SYNTHETIC: &str = concat!(

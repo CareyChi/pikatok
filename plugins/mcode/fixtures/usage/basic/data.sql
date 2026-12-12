@@ -1,3 +1,7 @@
+INSERT INTO local_runtime_sessions (session_id, title) VALUES
+  ('00000000-0000-4000-8000-000000000001', '示例标题'),
+  ('00000000-0000-4000-8000-000000000002', NULL);
+
 -- 基准时间 T = 1767571200000（2026-01-05T00:00:00Z）。raw 列为虚构的用量对象，只作结构占位。
 INSERT INTO local_runtime_token_usage (id, session_id, agent_name, framework_type, turn_id, model, ts, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, cost_usd, raw) VALUES
   -- 带推理与缓存读取的一次调用。

@@ -499,6 +499,7 @@ fn accounts_and_alerts_sections() {
             notify: Box::new(|_, _| Ok(())),
         },
         on_started: Box::new(|_| {}),
+        on_attempt: Arc::new(|_| {}),
     })
     .unwrap();
 

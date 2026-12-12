@@ -14,7 +14,7 @@ use app::bridge::main_window::range_chart::{
 use app::bridge::main_window::ui::{HeatmapData, MainWindow};
 use app::bridge::main_window::{RangeRulerState, RangeSeries, range_model::RangeSelection};
 use app::settings::{Currency, Money};
-use jiff::{civil::date, tz::TimeZone};
+use jiff::{ToSpan, civil::date, tz::TimeZone};
 use model::TokenCounts;
 use slint::platform::{
     Platform, PlatformError, WindowAdapter, WindowEvent,
@@ -258,6 +258,29 @@ fn monthly_aggregation_pools_ratio_numerator_and_denominator() {
     assert_eq!(output.bars[0].value_text, "25%");
     assert!((output.bars[0].ratio - 100.0 / 400.0).abs() < 1e-6);
 }
+// 逐月推算展示范围内的月初及其相对首列的周偏移。
+fn expected_heatmap_months(
+    first: jiff::civil::Date,
+    end: jiff::civil::Date,
+) -> Vec<(i32, i32, String)> {
+    let pad_start = first.checked_sub((156 * 7).days()).unwrap();
+    let mut month = pad_start.first_of_month();
+    if month < pad_start {
+        month = month.checked_add(1.months()).unwrap();
+    }
+    let mut expected = Vec::new();
+    while month <= end {
+        let days = first.until(month).unwrap().get_days();
+        expected.push((days.div_euclid(7) as i32, 0, format!("{}月", month.month())));
+        month = month.checked_add(1.months()).unwrap();
+    }
+    let count = expected.len();
+    for (index, entry) in expected.iter_mut().enumerate() {
+        entry.1 = (count - index - 1) as i32;
+    }
+    expected
+}
+
 /// “全部”范围改画热力图、切回其他范围恢复柱状图（ui.md §4.2 热力图）。
 #[test]
 fn all_range_shows_the_heatmap_and_other_ranges_restore_the_bars() {
@@ -301,11 +324,25 @@ fn all_range_shows_the_heatmap_and_other_ranges_restore_the_bars() {
     let dec7 = cells.row_data(8).unwrap();
     assert_eq!((dec7.week, dec7.weekday, dec7.level), (1, 1, 2));
     assert_eq!(dec7.value_text, "$10.00");
-    // 含 12 月 1 日的周列标月份
+    // 首列从 11-29 起，标签覆盖其前 156 周至终点所在月。
     let months = heatmap.get_months();
-    assert_eq!(months.row_count(), 1);
-    assert_eq!(months.row_data(0).unwrap().week, 0);
-    assert_eq!(months.row_data(0).unwrap().label, "12月");
+    let actual: Vec<_> = (0..months.row_count())
+        .map(|index| {
+            let month = months.row_data(index).unwrap();
+            (month.week, month.index, month.label.to_string())
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        expected_heatmap_months(date(2026, 11, 29), date(2026, 12, 7))
+    );
+    assert!(actual.iter().any(|month| month.0 < 0));
+    assert_eq!(actual.last().unwrap(), &(0, 0, "12月".to_string()));
+    assert!(
+        actual
+            .windows(2)
+            .all(|pair| pair[0].0 < pair[1].0 && pair[0].1 == pair[1].1 + 1)
+    );
 
     // 读数行的指标选择对热力图同样有效
     assert!(apply_chart_metric(&window, &mut state, 1));
@@ -370,9 +407,6 @@ fn heatmap_covers_no_data_single_day_and_many_weeks() {
     assert_eq!(last.tooltip_date, "2026年12月7日");
     assert_eq!(last.value_text, "$10.00");
     assert_eq!(last.level, 4);
-    // 2025-12-01 至 2026-12-01 共 13 个月的第一周被标注
-    assert_eq!(heatmap.get_months().row_count(), 13);
-
     let cells: Vec<_> = (0..cells.row_count())
         .map(|index| {
             let cell = cells.row_data(index).unwrap();
@@ -393,6 +427,10 @@ fn heatmap_covers_no_data_single_day_and_many_weeks() {
             (month.week, month.index, month.label.to_string())
         })
         .collect();
+    assert_eq!(
+        months,
+        expected_heatmap_months(date(2025, 11, 30), date(2026, 12, 7))
+    );
     verify_many_weeks_rendering(
         cells,
         months,

@@ -27,11 +27,12 @@ id = "token-usage"
 globs = ["v2/sqlite/runtime-state.sqlite"]
 format = "sqlite"
 query = """
-SELECT id, session_id, model, ts, input_tokens, output_tokens, reasoning_tokens,
-       cache_read_tokens, cache_write_tokens, cost_usd
-FROM local_runtime_token_usage
-WHERE id >= :cursor
-ORDER BY id ASC
+SELECT u.id, u.session_id, u.model, u.ts, u.input_tokens, u.output_tokens, u.reasoning_tokens,
+       u.cache_read_tokens, u.cache_write_tokens, u.cost_usd, s.title AS session_title
+FROM local_runtime_token_usage AS u
+LEFT JOIN local_runtime_sessions AS s ON s.session_id = u.session_id
+WHERE u.id >= :cursor
+ORDER BY u.id ASC
 """
 cursor = "id"
 
@@ -46,4 +47,5 @@ emit.reasoning = { path = "/reasoning_tokens" }
 emit.cache_read = { path = "/cache_read_tokens" }
 emit.cache_write_5m = { path = "/cache_write_tokens" }
 emit.session = { path = "/session_id" }
+emit.session_title = { path = "/session_title" }
 emit.reported_cost = { path = "/cost_usd" }

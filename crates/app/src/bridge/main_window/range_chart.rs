@@ -400,7 +400,7 @@ pub struct HeatCellData {
 pub struct HeatMonthData {
     /// 标月份的周列：该列含某月 1 日。
     pub week: i32,
-    /// 第几个被标注的月份；标签放不下时按间隔取。
+    /// 距离最近标签的月份数；标签放不下时按间隔取。
     pub index: i32,
     /// 标签文字，如 `12月`。
     pub label: String,
@@ -413,6 +413,9 @@ pub struct HeatmapData {
     pub cells: Vec<HeatCellData>,
     pub months: Vec<HeatMonthData>,
 }
+
+/// 大于任何窗口宽度下 Slint 能补出的空列数。
+const HEATMAP_PAD_WEEKS: i32 = 156;
 
 /// 按所选范围生成热力图：每天一块，列为周（从左到右由远到近，最右一列含终点）、
 /// 行为星期（周日在上）；首列起点之前与末列终点之后的格不画（ui.md §4.2）。
@@ -447,7 +450,6 @@ pub fn build_heatmap(
     let max_value = values.iter().filter_map(amount).max().unwrap_or(0);
 
     let mut cells = Vec::with_capacity(days.len());
-    let mut months = Vec::new();
     for (offset, (&(day, in_range), value)) in days.iter().zip(&values).enumerate() {
         let week = (offset / 7) as i32;
         cells.push(HeatCellData {
@@ -470,13 +472,23 @@ pub fn build_heatmap(
                 String::new()
             },
         });
-        if in_range && day.day() == 1 {
+    }
+
+    let mut months = Vec::new();
+    let pad_days = i64::from(HEATMAP_PAD_WEEKS) * 7;
+    let label_start = subtract_days(first, pad_days);
+    for offset in 0..(pad_days + (weeks * 7) as i64) {
+        let day = add_days(label_start, offset);
+        if day.day() == 1 && day <= range.end {
             months.push(HeatMonthData {
-                week,
-                index: months.len() as i32,
+                week: (offset / 7) as i32 - HEATMAP_PAD_WEEKS,
+                index: 0,
                 label: crate::tr!("{}月", day.month()),
             });
         }
+    }
+    for (index, month) in months.iter_mut().rev().enumerate() {
+        month.index = index as i32;
     }
 
     HeatmapData { cells, months }
@@ -1086,10 +1098,32 @@ mod tests {
             sample_rates(),
         );
         assert_eq!(heat.cells.len(), 21);
-        assert_eq!(heat.months.len(), 1);
-        // 12-01（周二）落在首列（11-29 至 12-05），标签标在含 1 日的那一列
-        assert_eq!(heat.months[0].week, 0);
-        assert_eq!(heat.months[0].index, 0);
-        assert_eq!(heat.months[0].label, "12月");
+        // 12-01（周二）落在首列，且是距终点最近的月份。
+        let latest = heat.months.last().unwrap();
+        assert_eq!(
+            (latest.week, latest.index, latest.label.as_str()),
+            (0, 0, "12月")
+        );
+        assert!(heat.months.iter().any(|month| month.week < 0));
+        assert!(
+            heat.months
+                .windows(2)
+                .all(|pair| { pair[0].week < pair[1].week && pair[0].index == pair[1].index + 1 })
+        );
+
+        // 终点为 11-30 时，末列中的未来日期 12-01 不得生成标签。
+        let before_december = build_heatmap(
+            &[],
+            DateRange {
+                start: date(2026, 11, 30),
+                end: date(2026, 11, 30),
+            },
+            ChartMetric::Tokens,
+            SettingsCurrency::Usd,
+            sample_rates(),
+        );
+        let latest = before_december.months.last().unwrap();
+        assert_eq!((latest.index, latest.label.as_str()), (0, "11月"));
+        assert!(before_december.months.iter().all(|month| month.week < 0));
     }
 }

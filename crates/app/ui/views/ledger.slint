@@ -769,6 +769,9 @@ component TableRow inherits Rectangle {
     private property <bool> retry_row: root.loading_row && LedgerData.load_more_failed;
     private property <bool> selected: root.item.row_kind == 1 && root.item.row_id == LedgerData.selected_request_id;
 
+    // 表格右边距：由 LedgerView 统一算出后传入，与表头一致（定义见 LedgerView 的 table_pad_right）。
+    in property <length> table_pad_right;
+
     height: Theme.row_height_table;
     background: Theme.transparent_color;
     // 新增行画在其他行之上：下移中的已有行内容不会盖住正在渐显的新增行（ui.md §4.3）
@@ -806,7 +809,7 @@ component TableRow inherits Rectangle {
 
     if !root.loading_row : HorizontalLayout {
         padding-left: Theme.space_12;
-        padding-right: Theme.space_12;
+        padding-right: root.table_pad_right;
         spacing: Theme.space_8;
 
         Rectangle {
@@ -822,6 +825,8 @@ component TableRow inherits Rectangle {
                 stroke: Theme.text_dim;
                 stroke-width: Theme.icon_stroke;
                 fill: Theme.transparent_color;
+                // 展开态是 V 形（跨 8 单位网格），收起态是“>”形（跨 4 单位网格）；
+                // 表格左右留白按收起态的墨迹宽计算，定义见 LedgerView 的 table_pad_right。
                 commands: root.item.expanded ? "M 4 6 L 8 10 L 12 6" : "M 6 4 L 10 8 L 6 12";
             }
         }
@@ -954,6 +959,14 @@ export component LedgerView inherits Rectangle {
         }
     }
 
+    // 表格左右留白（ui.md §4.3）：第一列是 16 px 宽的展开箭头列，箭头墨迹在列内居中，
+    // 其左缘到表格左缘的距离为 padding + (列宽 − 箭头墨迹宽) / 2；
+    // 右侧取同一距离，使最后一列文字右缘与箭头左缘左右对称。
+    // 箭头墨迹宽：数据行平时显示收起态的“>”形箭头（commands 见 TableRow 的箭头路径），
+    // 其几何宽为 16 单位图标网格的四分之一，再加描边宽。
+    private property <length> arrow_ink_width: Theme.icon_size * 0.25 + Theme.icon_stroke;
+    private property <length> table_pad_right: Theme.space_12 + (Theme.icon_size - arrow_ink_width) * 0.5;
+
     private property <length> content_y: i-list.content-y;
     changed content_y => {
         root.load_more_if_visible();
@@ -1067,7 +1080,7 @@ export component LedgerView inherits Rectangle {
                 // 左侧：维度按钮（请求 / 模型 / 项目 / 会话），融合为一个整体
                 Rectangle {
                     height: Theme.control_height;
-                    border-radius: Theme.radius_control;
+                    border-radius: Theme.radius_group;
                     background: Theme.bg;
                     // 外框圆角裁切内部按钮：选中按钮的 charge 底在四角被裁掉
                     clip: true;
@@ -1136,7 +1149,7 @@ export component LedgerView inherits Rectangle {
                         background: Theme.transparent_color;
                         border-width: Theme.border_width;
                         border-color: Theme.hairline;
-                        border-radius: Theme.radius_control;
+                        border-radius: Theme.radius_group;
                     }
                 }
 
@@ -1156,7 +1169,7 @@ export component LedgerView inherits Rectangle {
 
                     Rectangle {
                         height: Theme.control_height;
-                        border-radius: Theme.radius_control;
+                        border-radius: Theme.radius_group;
                         background: Theme.bg;
                         // 外框圆角裁切内部按钮
                         clip: true;
@@ -1195,7 +1208,7 @@ export component LedgerView inherits Rectangle {
                             background: Theme.transparent_color;
                             border-width: Theme.border_width;
                             border-color: Theme.hairline;
-                            border-radius: Theme.radius_control;
+                            border-radius: Theme.radius_group;
                         }
                     }
                 }
@@ -1209,15 +1222,12 @@ export component LedgerView inherits Rectangle {
             }
 
             // 回到顶部按钮（ui.md §4.3）：表格已向上滚动（含柱状图已收起）时显示；
-            // 绝对定位在工具行正中，画在两组按钮之上
+            // 绝对定位在工具行正中，与工具行同高（下沿止于行底分隔线之上），画在两组按钮之上
             if root.scroll_offset > Theme.zero || root.collapsed > Theme.zero : Rectangle {
                 x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
+                y: Theme.zero;
                 width: Theme.space_12 + 14px + Theme.space_4 + i-top-label.preferred-width + Theme.space_12;
-                height: Theme.control_height;
-                border-radius: Theme.radius_control;
-                border-width: Theme.border_width;
-                border-color: Theme.hairline;
+                height: parent.height - Theme.border_width;
                 background: i-top-touch.has-hover ? Theme.charge_off : Theme.surface;
                 forward-focus: i-top-focus;
                 accessible-role: button;
@@ -1259,6 +1269,21 @@ export component LedgerView inherits Rectangle {
                     }
                 }
 
+                // 只有左右两条 1 px hairline 边线，无上下边框、无圆角
+                Rectangle {
+                    x: Theme.zero;
+                    width: Theme.border_width;
+                    height: 100%;
+                    background: Theme.hairline;
+                }
+
+                Rectangle {
+                    x: parent.width - Theme.border_width;
+                    width: Theme.border_width;
+                    height: 100%;
+                    background: Theme.hairline;
+                }
+
                 i-top-touch := TouchArea {
                     mouse-cursor: pointer;
                     clicked => {
@@ -1279,7 +1304,7 @@ export component LedgerView inherits Rectangle {
                 }
 
                 if i-top-focus.has-focus : Rectangle {
-                    border-radius: Theme.radius_control;
+                    border-radius: Theme.zero;
                     border-width: Theme.focus_ring_width;
                     border-color: Theme.focus_ring;
                 }
@@ -1311,7 +1336,7 @@ export component LedgerView inherits Rectangle {
 
                     HorizontalLayout {
                         padding-left: Theme.space_12;
-                        padding-right: Theme.space_12;
+                        padding-right: root.table_pad_right;
                         spacing: Theme.space_8;
 
                         // 日期固定窄列（前面是展开箭头占位）
@@ -1356,6 +1381,7 @@ export component LedgerView inherits Rectangle {
 
                         for item in LedgerData.requests : TableRow {
                             item: item;
+                            table_pad_right: root.table_pad_right;
                             row_shift: root.insert_shift;
                             row_appear: root.insert_appear;
                             row_tint: root.insert_tint;

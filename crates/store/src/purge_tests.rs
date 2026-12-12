@@ -68,6 +68,7 @@ impl Drop for TestDir {
 fn memory_db() -> Connection {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(MIGRATIONS[0]).unwrap();
+    db.execute_batch(MIGRATIONS[5]).unwrap();
     db.pragma_update(None, "foreign_keys", true).unwrap();
     db
 }
@@ -105,6 +106,7 @@ fn record(key: u64, ts: &str) -> UsageRecord {
         provider: None,
         service_tier: ServiceTier::Standard,
         session: None,
+        session_title: None,
         cwd: None,
         subagent: false,
         granularity: Granularity::Request,

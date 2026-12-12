@@ -117,6 +117,7 @@ fn record(
         provider: Some("example".into()),
         service_tier: ServiceTier::Standard,
         session: session.map(str::to_owned),
+        session_title: None,
         cwd: cwd.map(str::to_owned),
         subagent: false,
         granularity: Granularity::Request,
@@ -1627,4 +1628,64 @@ fn query_plans_use_indexes_without_scanning_usage_events() {
             }
         }
     }
+}
+
+#[test]
+fn session_groups_show_latest_non_null_title() {
+    let dir = TestDir::new();
+    let mut db = open(dir.db()).unwrap();
+    let state = file_state(
+        "example",
+        "main",
+        "source.jsonl",
+        0,
+        None,
+        false,
+        "2026-01-01T00:00:00Z",
+    );
+    let mut records = Vec::new();
+    for (id, session, title, ts) in [
+        ("1", Some("one"), None, "2026-01-01T01:00:00Z"),
+        ("2", Some("one"), Some("A"), "2026-01-01T02:00:00Z"),
+        ("3", Some("one"), Some("B"), "2026-01-01T03:00:00Z"),
+        ("4", Some("one"), None, "2026-01-01T04:00:00Z"),
+        ("5", Some("empty"), None, "2026-01-01T05:00:00Z"),
+        ("6", None, Some("unknown"), "2026-01-01T06:00:00Z"),
+    ] {
+        let mut item = record(id, "example", "main", ts, "model-usd-t0", session, None, 10);
+        item.session_title = title.map(str::to_owned);
+        records.push((item, DuplicatePolicy::Ignore));
+    }
+    write_usage(
+        &mut db,
+        &records,
+        UsageFile::State(&state),
+        &test_pricer(),
+        &TimeZone::UTC,
+    )
+    .unwrap();
+    let groups = query_usage_groups(
+        &db,
+        UsageDimension::Session,
+        DateRange {
+            start: date(2026, 1, 1),
+            end: date(2026, 1, 1),
+        },
+        &TimeZone::UTC,
+        None,
+        LedgerStatusFilter::All,
+    )
+    .unwrap();
+    let titles: Vec<_> = groups
+        .into_iter()
+        .map(|group| (group.key, group.session_title))
+        .collect();
+    assert_eq!(
+        titles,
+        vec![
+            (UsageGroupKey::Session(None), None),
+            (UsageGroupKey::Session(Some("empty".into())), None),
+            (UsageGroupKey::Session(Some("one".into())), Some("B".into())),
+        ]
+    );
 }

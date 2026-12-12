@@ -315,9 +315,9 @@ fn checked_price(pricer: &Pricer, record: &UsageRecord) -> Result<Priced, StoreE
 const SAVE_RECORD_SQL: &str = "INSERT INTO usage_events
            (plugin_id, file_id, dedup, ts, model, provider, service_tier, session, project_id,
             subagent, granularity, input, cache_read, cache_write_5m, cache_write_1h, output,
-            reasoning, reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost)
+            reasoning, reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
          ON CONFLICT(plugin_id, dedup) DO UPDATE SET
            file_id = excluded.file_id, ts = excluded.ts, model = excluded.model,
            provider = excluded.provider, service_tier = excluded.service_tier, session = excluded.session,
@@ -326,16 +326,17 @@ const SAVE_RECORD_SQL: &str = "INSERT INTO usage_events
            cache_write_1h = excluded.cache_write_1h, output = excluded.output, reasoning = excluded.reasoning,
            reported_cost = excluded.reported_cost, reported_currency = excluded.reported_currency,
            status = excluded.status, price_model = excluded.price_model, price_from = excluded.price_from,
-           tier = excluded.tier, currency = excluded.currency, cost = excluded.cost
+           tier = excluded.tier, currency = excluded.currency, cost = excluded.cost,
+           session_title = excluded.session_title
          WHERE (file_id, ts, model, provider, service_tier, session, project_id, subagent, granularity,
                 input, cache_read, cache_write_5m, cache_write_1h, output, reasoning,
-                reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost)
+                reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title)
            IS NOT (excluded.file_id, excluded.ts, excluded.model, excluded.provider,
                 excluded.service_tier, excluded.session, excluded.project_id, excluded.subagent,
                 excluded.granularity, excluded.input, excluded.cache_read, excluded.cache_write_5m,
                 excluded.cache_write_1h, excluded.output, excluded.reasoning, excluded.reported_cost,
                 excluded.reported_currency, excluded.status, excluded.price_model,
-                excluded.price_from, excluded.tier, excluded.currency, excluded.cost)";
+                excluded.price_from, excluded.tier, excluded.currency, excluded.cost, excluded.session_title)";
 
 /// 返回是否插入或改动了行。
 fn save_record(
@@ -378,6 +379,7 @@ fn save_record(
         price.tier,
         price.cost.map(|money| currency_name(money.currency)),
         price.cost.map(|money| money.nano),
+        record.session_title,
     ])?;
     Ok(changed > 0)
 }
@@ -540,7 +542,8 @@ fn reprice_group(
         let page = tx
             .prepare_cached(&format!(
                 "SELECT {CONTRIBUTION_COLUMNS}, usage_events.id, stream_id, dedup, provider, service_tier,
-                        session, projects.path, subagent, granularity, reported_cost, reported_currency
+                        session, projects.path, subagent, granularity, reported_cost, reported_currency,
+                        usage_events.session_title
                  FROM usage_events
                  JOIN files ON files.id = file_id
                  LEFT JOIN projects ON projects.id = project_id
@@ -603,6 +606,7 @@ fn read_for_reprice(row: &Row<'_>) -> Result<(i64, Contribution, UsageRecord), S
         provider: row.get(17)?,
         service_tier: row.get::<_, String>(18)?.parse()?,
         session: row.get(19)?,
+        session_title: row.get(25)?,
         cwd: row.get(20)?,
         subagent: row.get(21)?,
         granularity,

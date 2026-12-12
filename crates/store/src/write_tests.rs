@@ -22,6 +22,7 @@ use crate::{
 fn memory_db() -> Connection {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(MIGRATIONS[0]).unwrap();
+    db.execute_batch(MIGRATIONS[5]).unwrap();
     db.pragma_update(None, "foreign_keys", true).unwrap();
     db
 }
@@ -61,6 +62,7 @@ fn record(key: u64, input: u64, cache_read: u64) -> UsageRecord {
         provider: None,
         service_tier: ServiceTier::Standard,
         session: None,
+        session_title: None,
         cwd: None,
         subagent: false,
         granularity: Granularity::Request,
@@ -1442,5 +1444,38 @@ fn rolled_back_batch_leaves_no_project_for_the_next_batch_to_reuse() {
             ["example/kept", "example/lost", "example/kept"].map(|path| Some(path.to_owned()))
         );
         compare_with_events(&db, &TimeZone::UTC);
+    }
+}
+
+#[test]
+fn session_title_obeys_duplicate_policy_and_survives_reprice() {
+    for (policy, expected) in [(Ignore, "first"), (Replace, "second"), (Max, "second")] {
+        let mut db = memory_db();
+        let mut first = record(1, 10, 0);
+        first.session_title = Some("first".into());
+        let mut second = first.clone();
+        second.session_title = Some("second".into());
+        write_usage(
+            &mut db,
+            &[(first, Ignore), (second, policy)],
+            UsageFile::State(&file("source.jsonl")),
+            &fixed_price(5),
+            &TimeZone::UTC,
+        )
+        .unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let captured = Arc::clone(&seen);
+        let pricer: Pricer = Arc::new(move |record| {
+            *captured.lock().unwrap() = record.session_title.clone();
+            priced("example-price", 0, 5)
+        });
+        reprice(
+            &mut db,
+            &[(None, "example-model".into())],
+            &pricer,
+            &TimeZone::UTC,
+        )
+        .unwrap();
+        assert_eq!(seen.lock().unwrap().as_deref(), Some(expected));
     }
 }

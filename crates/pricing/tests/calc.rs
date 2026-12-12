@@ -26,6 +26,7 @@ fn usage(input: u64, output: u64) -> UsageRecord {
         provider: None,
         service_tier: ServiceTier::Standard,
         session: None,
+        session_title: None,
         cwd: None,
         subagent: false,
         granularity: Granularity::Request,

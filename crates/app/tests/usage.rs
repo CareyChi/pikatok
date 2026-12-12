@@ -181,6 +181,7 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
             settings: Settings::default(),
             io: QuotaIo::system(),
             on_started: Box::new(|_| {}),
+            on_attempt: Arc::new(|_| {}),
         })
         .unwrap();
         usage_config.passive = Some(service.control.clone());

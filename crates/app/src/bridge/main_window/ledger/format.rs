@@ -298,7 +298,7 @@ pub fn format_timestamp(ts: Timestamp, now: Timestamp, tz: &TimeZone) -> (String
 ///
 /// - 模型维度：按 `PriceMatcher::display_name` 合并同一展示名下的多个日志原名。
 /// - 项目维度：按路径最后一级显示，同名附上级目录；无项目归为“未知项目”。
-/// - 会话维度：显示会话标识；无会话标识归为“未知会话”。
+/// - 会话维度：优先显示最新的非空标题，否则显示会话标识；无标识归为“未知会话”。
 pub fn merge_and_sort_groups(
     dimension: LedgerDimension,
     groups: Vec<UsageGroup>,
@@ -381,26 +381,55 @@ pub fn merge_and_sort_groups(
                 })
                 .collect()
         }
-        LedgerDimension::Session => groups
-            .into_iter()
-            .filter_map(|group| {
+        LedgerDimension::Session => {
+            let mut by_session: BTreeMap<Option<String>, (MergedUsageGroup, Option<Timestamp>)> =
+                BTreeMap::new();
+            for group in groups {
                 let UsageGroupKey::Session(session) = group.key else {
-                    return None;
+                    continue;
                 };
+                let title = group.session_title.filter(|title| !title.is_empty());
+                if let Some((existing, title_ts)) = by_session.get_mut(&session) {
+                    if session.is_some() {
+                        if let Some(title) = title {
+                            if title_ts.is_none_or(|ts| group.last_ts > ts) {
+                                existing.display_name = title;
+                                *title_ts = Some(group.last_ts);
+                            }
+                        }
+                    }
+                    accumulate_totals(&mut existing.totals, &group.totals);
+                    existing.unpriced_requests = existing
+                        .unpriced_requests
+                        .saturating_add(group.unpriced_requests);
+                    existing.last_ts = existing.last_ts.max(group.last_ts);
+                    continue;
+                }
+                let title_ts = title.as_ref().map(|_| group.last_ts);
                 let (key, display_name) = match &session {
-                    Some(id) => (format!("session:some:{id}"), id.clone()),
+                    Some(id) => (
+                        format!("session:some:{id}"),
+                        title.unwrap_or_else(|| id.clone()),
+                    ),
                     None => ("session:none".to_owned(), crate::tr!("未知会话")),
                 };
-                Some(MergedUsageGroup {
-                    key,
-                    display_name,
-                    target: GroupExpandTarget::Session(session),
-                    totals: group.totals,
-                    unpriced_requests: group.unpriced_requests,
-                    last_ts: group.last_ts,
-                })
-            })
-            .collect(),
+                by_session.insert(
+                    session.clone(),
+                    (
+                        MergedUsageGroup {
+                            key,
+                            display_name,
+                            target: GroupExpandTarget::Session(session),
+                            totals: group.totals,
+                            unpriced_requests: group.unpriced_requests,
+                            last_ts: group.last_ts,
+                        },
+                        title_ts,
+                    ),
+                );
+            }
+            by_session.into_values().map(|(group, _)| group).collect()
+        }
         // “请求”维度不分组（ui.md §4.3），没有汇总行可合并
         LedgerDimension::Request => Vec::new(),
     };
@@ -606,6 +635,7 @@ fn ledger_row_to_usage_record(row: &LedgerRow) -> UsageRecord {
         provider: row.provider.clone(),
         service_tier: row.service_tier,
         session: row.session.clone(),
+        session_title: None,
         cwd: row.project_path.clone(),
         subagent: row.subagent,
         granularity: row.granularity,
@@ -1101,6 +1131,7 @@ mod tests {
             // 同属 Example Sonnet 的两个原名：合计 $1.50 + ¥7.00 = $2.50（按汇率 7.0）
             UsageGroup {
                 key: UsageGroupKey::Model("example-sonnet".into()),
+                session_title: None,
                 totals: UsageTotals {
                     requests: 2,
                     tokens: TokenCounts {
@@ -1121,6 +1152,7 @@ mod tests {
             },
             UsageGroup {
                 key: UsageGroupKey::Model("example-sonnet-20250929".into()),
+                session_title: None,
                 totals: UsageTotals {
                     requests: 1,
                     tokens: TokenCounts {
@@ -1142,6 +1174,7 @@ mod tests {
             // 较高消耗的独立模型：$3.00
             UsageGroup {
                 key: UsageGroupKey::Model("example-opus".into()),
+                session_title: None,
                 totals: UsageTotals {
                     requests: 1,
                     tokens: zero_tokens(),
@@ -1156,6 +1189,7 @@ mod tests {
             // 全未计价模型：排在最后，即便时间最新
             UsageGroup {
                 key: UsageGroupKey::Model("example-unpriced".into()),
+                session_title: None,
                 totals: UsageTotals {
                     requests: 4,
                     tokens: zero_tokens(),
@@ -1210,49 +1244,99 @@ mod tests {
         );
     }
 
-    #[test]
-    fn session_groups_preserve_identifiers_and_distinguish_unknown() {
-        let group = |session: Option<&str>, usd_nano| UsageGroup {
+    fn session_group(session: Option<&str>, title: Option<&str>, ts: &str) -> UsageGroup {
+        UsageGroup {
             key: UsageGroupKey::Session(session.map(str::to_owned)),
+            session_title: title.map(str::to_owned),
             totals: UsageTotals {
                 requests: 1,
                 tokens: zero_tokens(),
                 cost: CurrencyTotals {
-                    usd_nano,
+                    usd_nano: 1,
                     cny_nano: 0,
                 },
             },
             unpriced_requests: 0,
-            last_ts: "2026-12-07T12:00:00Z".parse().unwrap(),
-        };
+            last_ts: ts.parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn session_groups_show_titles_and_preserve_identifiers() {
         let matcher = PriceMatcher::new(Arc::new(sample_table()));
         let merged = merge_and_sort_groups(
             LedgerDimension::Session,
             vec![
-                group(Some("session-example-1"), 3),
-                group(Some("none"), 2),
-                group(None, 1),
+                session_group(
+                    Some("session-example-1"),
+                    Some("标题"),
+                    "2026-12-07T12:00:00Z",
+                ),
+                session_group(Some("none"), None, "2026-12-07T12:00:00Z"),
+                session_group(None, Some("忽略"), "2026-12-07T12:00:00Z"),
             ],
             &matcher,
             SettingsCurrency::Usd,
             None,
         );
-
-        assert_eq!(merged.len(), 3);
-        assert_eq!(merged[0].display_name, "session-example-1");
+        let titled = merged
+            .iter()
+            .find(|group| group.key == "session:some:session-example-1")
+            .unwrap();
+        assert_eq!(titled.display_name, "标题");
         assert_eq!(
-            merged[0].target,
+            titled.target,
             GroupExpandTarget::Session(Some("session-example-1".into()))
         );
-        assert_eq!(merged[1].display_name, "none");
+        let untitled = merged
+            .iter()
+            .find(|group| group.key == "session:some:none")
+            .unwrap();
+        assert_eq!(untitled.display_name, "none");
         assert_eq!(
-            merged[1].target,
+            untitled.target,
             GroupExpandTarget::Session(Some("none".into()))
         );
-        assert_eq!(merged[2].display_name, crate::tr!("未知会话"));
-        assert_eq!(merged[2].target, GroupExpandTarget::Session(None));
-        assert_ne!(merged[0].key, merged[1].key);
-        assert_ne!(merged[1].key, merged[2].key);
+        let unknown = merged
+            .iter()
+            .find(|group| group.key == "session:none")
+            .unwrap();
+        assert_eq!(unknown.display_name, crate::tr!("未知会话"));
+        assert_eq!(unknown.target, GroupExpandTarget::Session(None));
+    }
+
+    #[test]
+    fn session_groups_merge_using_latest_nonempty_title() {
+        let matcher = PriceMatcher::new(Arc::new(sample_table()));
+        let merged = merge_and_sort_groups(
+            LedgerDimension::Session,
+            vec![
+                session_group(Some("one"), None, "2026-12-07T13:00:00Z"),
+                session_group(Some("one"), Some("标题"), "2026-12-07T10:00:00Z"),
+                session_group(Some("two"), Some("较新标题"), "2026-12-07T12:00:00Z"),
+                session_group(Some("two"), Some("较旧标题"), "2026-12-07T10:00:00Z"),
+                session_group(Some("two"), Some(""), "2026-12-07T14:00:00Z"),
+                session_group(Some("two"), Some("最新标题"), "2026-12-07T13:00:00Z"),
+            ],
+            &matcher,
+            SettingsCurrency::Usd,
+            None,
+        );
+        assert_eq!(merged.len(), 2);
+        let one = merged
+            .iter()
+            .find(|group| group.key == "session:some:one")
+            .unwrap();
+        assert_eq!(one.display_name, "标题");
+        assert_eq!(one.totals.requests, 2);
+        assert_eq!(one.last_ts, "2026-12-07T13:00:00Z".parse().unwrap());
+        let two = merged
+            .iter()
+            .find(|group| group.key == "session:some:two")
+            .unwrap();
+        assert_eq!(two.display_name, "最新标题");
+        assert_eq!(two.totals.requests, 4);
+        assert_eq!(two.target, GroupExpandTarget::Session(Some("two".into())));
     }
 
     #[test]
@@ -1261,6 +1345,7 @@ mod tests {
         const LARGE: i64 = 1 << 53;
         let group = |model: &str, usd_nano: i64, last_ts: &str| UsageGroup {
             key: UsageGroupKey::Model(model.into()),
+            session_title: None,
             totals: UsageTotals {
                 requests: 1,
                 tokens: zero_tokens(),

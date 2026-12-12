@@ -8,7 +8,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -97,6 +97,19 @@ pub struct QuotaServiceConfig {
     pub io: QuotaIo,
     /// 开始查询某账户时在服务线程调用；查询结束以写线程的 `QuotaChanged` 信号为准。
     pub on_started: Box<dyn FnMut(i64) + Send>,
+    pub on_attempt: Arc<dyn Fn(Timestamp) + Send + Sync>,
+}
+
+struct AttemptLog {
+    last: Arc<Mutex<Option<Timestamp>>>,
+    on_attempt: Arc<dyn Fn(Timestamp) + Send + Sync>,
+}
+
+impl quota::AttemptLog for AttemptLog {
+    fn record(&self, at: Timestamp) {
+        *self.last.lock().unwrap() = Some(at);
+        (self.on_attempt)(at);
+    }
 }
 
 type AccountJob = Box<dyn FnOnce(&mut Accounts) + Send>;
@@ -235,6 +248,8 @@ pub fn spawn_quota_service(config: QuotaServiceConfig) -> Result<QuotaService, Q
         credentials: config.io.credentials,
         notify: config.io.notify,
         on_started: config.on_started,
+        last: Arc::new(Mutex::new(config.settings.quota.last_refresh_at())),
+        on_attempt: config.on_attempt,
         messages: sender.clone(),
         warnings: warnings_tx,
         known: Vec::new(),
@@ -291,6 +306,8 @@ struct Worker {
     credentials: Arc<dyn CredentialReader + Send + Sync>,
     notify: Notify,
     on_started: Box<dyn FnMut(i64) + Send>,
+    last: Arc<Mutex<Option<Timestamp>>>,
+    on_attempt: Arc<dyn Fn(Timestamp) + Send + Sync>,
     messages: Sender<Message>,
     warnings: Sender<QuotaWarning>,
     /// 最近一次下发时的全部账户。
@@ -411,7 +428,13 @@ impl Worker {
     }
 
     fn start_engine(&self) -> Result<Engine, QuotaServiceError> {
-        let engine = QuotaEngine::new(&self.plugins, self.env.clone());
+        let engine = QuotaEngine::new(&self.plugins, self.env.clone()).with_attempt_log(
+            *self.last.lock().unwrap(),
+            Arc::new(AttemptLog {
+                last: Arc::clone(&self.last),
+                on_attempt: Arc::clone(&self.on_attempt),
+            }),
+        );
         let (commands, command_queue) = mpsc::channel();
         let (outcome_sender, outcomes) = mpsc::channel();
         let messages = self.messages.clone();
@@ -638,7 +661,6 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
@@ -918,6 +940,7 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
                     }),
                 },
                 on_started: Box::new(move |id| started_tx.send(id).unwrap()),
+                on_attempt: Arc::new(|_| {}),
             })
             .unwrap();
             Self {
@@ -955,6 +978,38 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
             // 服务仍持有写请求发送端时这里不会返回。
             self.writer.join().unwrap();
         }
+    }
+
+    #[test]
+    fn recent_attempt_delays_first_query() {
+        let dir = TestDir::new();
+        let secrets = MemorySecrets::default();
+        let mut settings = Settings::default();
+        settings.quota.set_last_refresh_at(Some(Timestamp::now()));
+        let fixture =
+            Fixture::with_settings(&dir, load("example-manual", MANUAL), &secrets, settings);
+        fixture.save_account(None);
+        assert!(matches!(
+            fixture.requests.recv_timeout(QUIET),
+            Err(crossbeam_channel::RecvTimeoutError::Timeout)
+        ));
+        fixture.shutdown();
+    }
+
+    #[test]
+    fn attempt_log_records_and_notifies_once() {
+        use quota::AttemptLog as _;
+        let last = Arc::new(Mutex::new(None));
+        let (tx, rx) = unbounded();
+        let log = AttemptLog {
+            last: Arc::clone(&last),
+            on_attempt: Arc::new(move |at| tx.send(at).unwrap()),
+        };
+        let at: Timestamp = "2026-12-12T03:30:05Z".parse().unwrap();
+        log.record(at);
+        assert_eq!(*last.lock().unwrap(), Some(at));
+        assert_eq!(rx.try_recv().unwrap(), at);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -1063,9 +1118,16 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
             ("示例账户".to_owned(), "示例窗口 已用 85%".to_owned())
         );
 
-        // 同一周期的再次查询不重复通知。
+        // 下限内的手动刷新保持待处理，同一周期的再次查询不重复通知。
         fixture.service.control.refresh(id).unwrap();
-        assert_eq!(fixture.started.recv_timeout(WAIT).unwrap(), id);
+        assert!(fixture.started.recv_timeout(QUIET).is_err());
+        assert_eq!(
+            fixture
+                .started
+                .recv_timeout(Duration::from_secs(65))
+                .unwrap(),
+            id
+        );
         assert_eq!(fixture.quota_changed(), id);
         fixture.barrier();
         assert!(fixture.notifications.try_recv().is_err());

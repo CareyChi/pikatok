@@ -91,6 +91,7 @@ fn record(provider: Option<&str>, model: &str, input: u64, output: u64) -> Usage
         provider: provider.map(str::to_owned),
         service_tier: ServiceTier::Standard,
         session: None,
+        session_title: None,
         cwd: None,
         subagent: false,
         granularity: Granularity::Request,

@@ -295,7 +295,7 @@ export component RangeChart inherits Rectangle {
         y: Theme.zero;
         width: self.preferred-width;
         height: self.preferred-height;
-        text: @tr("三");
+        text: @tr("周三");
         color: Theme.transparent_color;
         font-size: Theme.font_size_xs;
         font-family: Theme.font_ui;
@@ -401,13 +401,13 @@ export component RangeChart inherits Rectangle {
         }
     }
 
-    // 左侧星期名：一、三、五
+    // 左侧星期名：周一、周三、周五
     if root.heat : Text {
         x: Theme.zero;
         y: root.grid-y + 1 * root.pitch + (root.cell - self.height) / 2;
         width: root.week-w;
         height: self.preferred-height;
-        text: @tr("一");
+        text: @tr("周一");
         color: Theme.text_mid;
         font-size: Theme.font_size_xs;
         font-family: Theme.font_ui;
@@ -420,7 +420,7 @@ export component RangeChart inherits Rectangle {
         y: root.grid-y + 3 * root.pitch + (root.cell - self.height) / 2;
         width: root.week-w;
         height: self.preferred-height;
-        text: @tr("三");
+        text: @tr("周三");
         color: Theme.text_mid;
         font-size: Theme.font_size_xs;
         font-family: Theme.font_ui;
@@ -433,7 +433,7 @@ export component RangeChart inherits Rectangle {
         y: root.grid-y + 5 * root.pitch + (root.cell - self.height) / 2;
         width: root.week-w;
         height: self.preferred-height;
-        text: @tr("五");
+        text: @tr("周五");
         color: Theme.text_mid;
         font-size: Theme.font_size_xs;
         font-family: Theme.font_ui;

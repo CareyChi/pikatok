@@ -317,6 +317,7 @@ fn write(db: &Path, samples: &[Sample]) {
             provider: None,
             service_tier: ServiceTier::Standard,
             session: None,
+            session_title: None,
             cwd: sample.project.map(Into::into),
             subagent: false,
             granularity: Granularity::Request,
@@ -851,7 +852,7 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     }
     // 指针点击第三个读数（请求数）。
     let readout_width = (986.0 - 2.0 * 16.0 - 16.0) * 2.0 / 3.0;
-    click(&window, 16.0 + readout_width * 11.0 / 18.0, 180.0);
+    click(&window, 16.0 + readout_width * 7.0 / 12.0, 180.0);
     assert_eq!(selected.borrow().last(), Some(&2));
     assert_eq!(window.get_chart_metric(), 2);
 

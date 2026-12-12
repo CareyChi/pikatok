@@ -2,7 +2,7 @@
 // 每个账户一组：左侧插件图标（在整组内容的垂直正中），右侧 5 小时与每周两个窗口并排成两列。
 // 每列两行：上行是周期标签（左）与刷新倒计时（右），下行是 4 个分块的额度条。
 // 额度条按剩余比例从左起填充，填充色按剩余比例分四档：ok、tier-mid、ahead、low。
-// 块的高度由调用方给定，账户放不下时在块内滚动并在右缘显示滚动条。
+// 块的高度由调用方给定，账户放不下时在块内滚动；滚动条画在块右侧的留白里。
 import { Theme } from "../theme.slint";
 import { Button } from "button.slint";
 import { LetterMark } from "letter_mark.slint";
@@ -357,7 +357,7 @@ component QuotaGroup inherits Rectangle {
     }
 }
 
-// 块内滚动区：高度由父级给定，账户放不下时在块内滚动并在右缘显示滚动条
+// 块内滚动区：高度由父级给定，账户放不下时在块内滚动；滚动条画在块右侧的留白里
 component QuotaScroller inherits Rectangle {
     in property <[QuotaRowView]> rows;
     callback show_tip(string, length, length);
@@ -376,7 +376,7 @@ component QuotaScroller inherits Rectangle {
         accessible-role: list;
 
         i-content := VerticalLayout {
-            // 内容宽度恒为可视宽度减 4 px：右侧留出滚动条轨道的空位，滚动条不盖住倒计时
+            // 内容宽度恒为可视宽度减 4 px：内容右缘与滚动条移到块外之前一致，可滚动与不可滚动时相同
             width: i-scroll.width - Theme.space_4;
             spacing: Theme.space_8;
 
@@ -392,9 +392,11 @@ component QuotaScroller inherits Rectangle {
         }
     }
 
-    // 右缘滚动条：内容放不下时显示，浮在内容上方并贴住块右缘（声明在 Flickable 之后，故绘制在其上）
+    // 右缘滚动条：内容放不下时显示，浮在内容上方（声明在 Flickable 之后，故绘制在其上）。
+    // 轨道画在块右侧的留白里：留白宽 16 px（概览上半区 padding-right），
+    // 轨道右缘距窗口内容区右缘 4 px，故轨道 x = 块右缘 + 16 − 4 − 轨道宽。
     if i-scroll.content-height > i-scroll.height : i-track := Rectangle {
-        x: parent.width - self.width;
+        x: parent.width + Theme.space_16 - Theme.space_4 - self.width;
         y: Theme.zero;
         width: Theme.space_4;
         height: parent.height;

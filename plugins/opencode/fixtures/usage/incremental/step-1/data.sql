@@ -1,6 +1,6 @@
 -- 基准时间 D = 1767657600000（2026-01-06T00:00:00Z）。
-INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES
-  ('ses_inc_a', 'prj_example', 'slug-inc', '/synthetic/project-a', '2.2.6', 1767657600000, 1767657781000);
+INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES
+  ('ses_inc_a', 'prj_example', 'slug-inc', '/synthetic/project-a', '示例标题', '2.2.6', 1767657600000, 1767657781000);
 
 INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES
   ('msg_inc_01', 'ses_inc_a', 'assistant', 1, 1767657655000, 1767657661000,

@@ -883,6 +883,7 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
                     ("cache_write_1h", &emit.cache_write_1h),
                     ("reasoning", &emit.reasoning),
                     ("session", &emit.session),
+                    ("session_title", &emit.session_title),
                     ("cwd", &emit.cwd),
                     ("provider", &emit.provider),
                     ("service_tier", &emit.service_tier),

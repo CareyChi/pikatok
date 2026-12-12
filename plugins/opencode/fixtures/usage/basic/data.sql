@@ -1,7 +1,7 @@
 -- 基准时间 T = 1767571200000（2026-01-05T00:00:00Z），行按 time_updated 升序排列。
-INSERT INTO session_v2 (id, project_id, slug, directory, version, time_created, time_updated) VALUES
-  ('ses_basic_a', 'prj_example', 'slug-a', '/synthetic/project-a', '2.2.6', 1767571200000, 1767571800000),
-  ('ses_basic_b', 'prj_example', 'slug-b', '/synthetic/project-b', '2.2.6', 1767571200000, 1767571800000);
+INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES
+  ('ses_basic_a', 'prj_example', 'slug-a', '/synthetic/project-a', '示例标题', '2.2.6', 1767571200000, 1767571800000),
+  ('ses_basic_b', 'prj_example', 'slug-b', '/synthetic/project-b', NULL, '2.2.6', 1767571200000, 1767571800000);
 
 INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES
   -- 用户消息与空闲、合成记录：没有用量，由查询的 type 条件排除。

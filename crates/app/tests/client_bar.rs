@@ -162,6 +162,7 @@ fn write(db: &Path, samples: &[Sample]) {
             provider: None,
             service_tier: ServiceTier::Standard,
             session: None,
+            session_title: None,
             cwd: None,
             subagent: false,
             granularity: Granularity::Request,
@@ -389,6 +390,8 @@ fn client_bar_lists_plugins_and_filters_overview_and_ledger() {
 }
 
 /// 客户端按钮行的离屏夹具：窗口里只放按钮行，按钮位置固定（ui.md §4.1）。
+/// 夹具最多 4 个按钮（“全部”加 3 个软件），行宽 108 + 72*3 = 324 正好等于窗口宽度；
+/// 按钮更多时窗口要按 108 + 72*(n-1) 加宽。
 mod harness {
     slint::slint! {
         #[edition = "1.19"]
@@ -404,9 +407,15 @@ mod harness {
     }
 }
 
-/// 按钮行里第 index 个按钮的中心：行内左边距 0、按钮宽 108、间距 0；首项是“全部”。
+/// 按钮行里第 index 个按钮的中心：行内左边距 0、按钮间距 0；首项“全部”宽 108，
+/// 其余按钮宽 72，第 i（i≥1）项占 [108 + 72*(i-1), 108 + 72*i)。
 fn button_center(index: f32) -> LogicalPosition {
-    LogicalPosition::new(108.0 * index + 54.0, 32.0)
+    let x = if index <= 0.0 {
+        54.0
+    } else {
+        108.0 + 72.0 * (index - 1.0) + 36.0
+    };
+    LogicalPosition::new(x, 32.0)
 }
 
 /// 客户端按钮行：首项是“全部”，其后是有用量记录的软件（ui.md §4.1）。
@@ -525,7 +534,7 @@ fn small_pointer_movement_is_still_a_click() {
     assert_eq!(selected.borrow().len(), 1, "拖拽不再触发选中");
     assert!(swapped.borrow().is_empty(), "落在同一个按钮上不交换");
 
-    // 落点按按钮行坐标计算：指针停在目标按钮中心右侧 30 px（仍在该按钮内）时，
+    // 落点按按钮行坐标计算：指针停在目标按钮中心右侧 30 px（仍在 72 宽的按钮内）时，
     // 落点与拖到该按钮中心相同，交换的是同一对按钮
     press(&window, button_center(1.0));
     move_pointer(

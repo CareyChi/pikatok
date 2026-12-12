@@ -241,6 +241,7 @@ fn sample(file: &FileState, row: u64, now: Timestamp) -> Result<UsageRecord, Box
             ServiceTier::Standard
         },
         session: Some(format!("paper-session-{}", row / 8)),
+        session_title: None,
         cwd: Some(format!("{root}/project-{project:02}")),
         subagent: row.is_multiple_of(11),
         granularity: Granularity::Request,

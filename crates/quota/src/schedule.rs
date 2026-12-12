@@ -1,8 +1,11 @@
 //! 刷新计划与额度线程的循环。
 
 use std::{
-    collections::BTreeMap,
-    sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError},
+    collections::{BTreeMap, VecDeque},
+    sync::{
+        Arc,
+        mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError},
+    },
     time::Duration,
 };
 
@@ -12,8 +15,11 @@ use model::{Account, QuotaReport};
 use crate::{CredentialReader, FetchCtx, HttpClient, QuotaEngine, QuotaError, SecretStore};
 
 const MIN_INTERVAL_SECS: u64 = 60;
-const TRIGGER_WINDOW: Duration = Duration::from_secs(30);
 const PANEL_FRESH: Duration = Duration::from_secs(60);
+
+pub trait AttemptLog: Send + Sync {
+    fn record(&self, at: Timestamp);
+}
 
 pub trait Clock {
     fn now(&self) -> Timestamp;
@@ -83,7 +89,11 @@ impl QuotaEngine {
         commands: &Receiver<QuotaCommand>,
         outcomes: &Sender<QuotaOutcome>,
     ) {
-        let mut plan = Plan::default();
+        let mut plan = Plan {
+            last: self.last_attempt,
+            log: self.attempt_log.clone(),
+            ..Plan::default()
+        };
         loop {
             // 每次查询前先收完已到达的命令，停止请求不必等排队中的账户查完。
             let command = match commands.try_recv() {
@@ -137,8 +147,8 @@ impl QuotaEngine {
                 } => plan.configure(accounts, default_refresh_secs, |plugin_id| {
                     self.suggested_refresh(plugin_id)
                 }),
-                QuotaCommand::Refresh(id) => plan.trigger(Some(id), io.clock.now()),
-                QuotaCommand::RefreshAll => plan.trigger(None, io.clock.now()),
+                QuotaCommand::Refresh(id) => plan.trigger(Some(id)),
+                QuotaCommand::RefreshAll => plan.trigger(None),
                 QuotaCommand::PanelOpened => plan.panel_opened(io.clock.now()),
                 QuotaCommand::Trial {
                     account,
@@ -177,7 +187,6 @@ struct Entry {
     interval: Option<Duration>,
     attempted_at: Option<Timestamp>,
     fetched_at: Option<Timestamp>,
-    triggered_at: Option<Timestamp>,
     pending: bool,
 }
 
@@ -186,17 +195,14 @@ impl Entry {
         let interval = self.interval?;
         Some(remaining(self.attempted_at, now, interval).unwrap_or_default())
     }
-
-    fn trigger(&mut self, now: Timestamp) {
-        if remaining(self.triggered_at, now, TRIGGER_WINDOW).is_none() {
-            self.pending = true;
-        }
-    }
 }
 
 #[derive(Default)]
 struct Plan {
     entries: BTreeMap<i64, Entry>,
+    last: Option<Timestamp>,
+    log: Option<Arc<dyn AttemptLog>>,
+    round: VecDeque<i64>,
 }
 
 impl Plan {
@@ -231,7 +237,6 @@ impl Plan {
                     interval,
                     attempted_at: fetched_at,
                     fetched_at,
-                    triggered_at: None,
                     pending: false,
                 },
             };
@@ -239,10 +244,10 @@ impl Plan {
         }
     }
 
-    fn trigger(&mut self, id: Option<i64>, now: Timestamp) {
+    fn trigger(&mut self, id: Option<i64>) {
         for entry in self.entries.values_mut() {
             if id.is_none_or(|id| id == entry.account.id) {
-                entry.trigger(now);
+                entry.pending = true;
             }
         }
     }
@@ -251,29 +256,49 @@ impl Plan {
     fn panel_opened(&mut self, now: Timestamp) {
         for entry in self.entries.values_mut() {
             if entry.interval.is_some() && remaining(entry.fetched_at, now, PANEL_FRESH).is_none() {
-                entry.trigger(now);
+                entry.pending = true;
             }
         }
     }
 
-    /// 取下一个要查询的账户：触发的优先，其次是最久未查询的到期账户。
+    /// 取当前轮次的下一个账户；新轮次优先处理触发的账户。
     fn take(&mut self, now: Timestamp) -> Option<Account> {
-        let entry = self
+        while let Some(id) = self.round.pop_front() {
+            if let Some(entry) = self.entries.get_mut(&id) {
+                entry.attempted_at = Some(now);
+                return Some(entry.account.clone());
+            }
+        }
+        if remaining(self.last, now, Duration::from_secs(MIN_INTERVAL_SECS)).is_some() {
+            return None;
+        }
+        let mut due: Vec<_> = self
             .entries
-            .values_mut()
+            .values()
             .filter(|entry| entry.pending || entry.due_in(now) == Some(Duration::ZERO))
-            .min_by_key(|entry| {
+            .map(|entry| {
                 (
                     !entry.pending,
                     entry.attempted_at,
                     entry.account.sort,
                     entry.account.id,
                 )
-            })?;
-        if entry.pending {
-            entry.pending = false;
-            entry.triggered_at = Some(now);
+            })
+            .collect();
+        due.sort_unstable();
+        if due.is_empty() {
+            return None;
         }
+        for (_, _, _, id) in due {
+            self.entries.get_mut(&id).unwrap().pending = false;
+            self.round.push_back(id);
+        }
+        self.last = Some(now);
+        if let Some(log) = &self.log {
+            log.record(now);
+        }
+        let id = self.round.pop_front().unwrap();
+        let entry = self.entries.get_mut(&id).unwrap();
         entry.attempted_at = Some(now);
         Some(entry.account.clone())
     }
@@ -286,10 +311,23 @@ impl Plan {
 
     /// 距下一次计划查询的时间；没有计划查询时为 `None`。
     fn wait(&self, now: Timestamp) -> Option<Duration> {
-        self.entries
+        if !self.round.is_empty() {
+            return Some(Duration::ZERO);
+        }
+        let due = self
+            .entries
             .values()
-            .filter_map(|entry| entry.due_in(now))
-            .min()
+            .filter_map(|entry| {
+                if entry.pending {
+                    Some(Duration::ZERO)
+                } else {
+                    entry.due_in(now)
+                }
+            })
+            .min()?;
+        Some(due.max(
+            remaining(self.last, now, Duration::from_secs(MIN_INTERVAL_SECS)).unwrap_or_default(),
+        ))
     }
 }
 
@@ -349,7 +387,8 @@ mod tests {
         assert_eq!(take(&mut plan, 59), None);
         assert_eq!(take(&mut plan, 60), Some(1));
         assert_eq!(take(&mut plan, 199), Some(1));
-        assert_eq!(take(&mut plan, 200), Some(2));
+        assert_eq!(take(&mut plan, 200), None);
+        assert_eq!(take(&mut plan, 259), Some(2));
     }
 
     #[test]
@@ -361,22 +400,6 @@ mod tests {
     }
 
     #[test]
-    fn triggers_run_once_per_thirty_seconds_per_account() {
-        let mut plan = plan(vec![account(1, Some(0)), account(2, Some(0))]);
-        assert_eq!(take(&mut plan, 0), None);
-        assert_eq!(plan.wait(at(0)), None);
-        plan.trigger(Some(1), at(0));
-        plan.trigger(Some(1), at(0));
-        assert_eq!(take(&mut plan, 0), Some(1));
-        assert_eq!(take(&mut plan, 0), None);
-        plan.trigger(None, at(29));
-        assert_eq!(take(&mut plan, 29), Some(2));
-        assert_eq!(take(&mut plan, 29), None);
-        plan.trigger(Some(1), at(30));
-        assert_eq!(take(&mut plan, 30), Some(1));
-    }
-
-    #[test]
     fn panel_refreshes_only_data_older_than_sixty_seconds() {
         let mut plan = plan(vec![account(1, None), account(2, Some(0))]);
         assert_eq!(take(&mut plan, 0), Some(1));
@@ -385,11 +408,12 @@ mod tests {
         assert_eq!(take(&mut plan, 59), None);
         plan.panel_opened(at(61));
         assert_eq!(take(&mut plan, 61), Some(1));
-        // 上一次失败后数据仍旧，30 秒内的再次打开不重复查询。
+        // 下限内再次打开保留待处理，数据仍旧时到点再查。
         plan.panel_opened(at(80));
         assert_eq!(take(&mut plan, 80), None);
         plan.panel_opened(at(91));
-        assert_eq!(take(&mut plan, 91), Some(1));
+        assert_eq!(take(&mut plan, 120), None);
+        assert_eq!(take(&mut plan, 121), Some(1));
     }
 
     #[test]
@@ -403,18 +427,73 @@ mod tests {
         plan.configure(vec![account(1, Some(120)), disabled, passive], 300, |id| {
             (id == "example").then_some(None)
         });
-        plan.trigger(None, at(0));
-        assert_eq!(take(&mut plan, 0), Some(1));
+        plan.trigger(None);
         assert_eq!(take(&mut plan, 0), None);
-        assert_eq!(plan.wait(at(0)), Some(Duration::from_secs(120)));
+        assert_eq!(take(&mut plan, 60), Some(1));
+        assert_eq!(plan.wait(at(60)), Some(Duration::from_secs(120)));
+    }
+
+    #[derive(Default)]
+    struct Attempts(std::sync::Mutex<Vec<Timestamp>>);
+
+    impl AttemptLog for Attempts {
+        fn record(&self, at: Timestamp) {
+            self.0.lock().unwrap().push(at);
+        }
+    }
+
+    #[test]
+    fn floor_batches_due_accounts_and_preserves_account_intervals() {
+        let log = Arc::new(Attempts::default());
+        let mut plan = plan(vec![account(1, Some(60)), account(2, Some(120))]);
+        plan.last = Some(at(0));
+        plan.log = Some(log.clone());
+        assert_eq!(plan.wait(at(30)), Some(Duration::from_secs(30)));
+        assert_eq!(take(&mut plan, 30), None);
+        assert_eq!(take(&mut plan, 59), None);
+        assert_eq!(take(&mut plan, 60), Some(1));
+        assert_eq!(take(&mut plan, 60), Some(2));
+        assert_eq!(take(&mut plan, 60), None);
+        assert_eq!(*log.0.lock().unwrap(), vec![at(60)]);
+        assert_eq!(plan.wait(at(60)), Some(Duration::from_secs(60)));
+        assert_eq!(take(&mut plan, 119), None);
+        assert_eq!(take(&mut plan, 120), Some(1));
+        assert_eq!(take(&mut plan, 179), None);
+        assert_eq!(take(&mut plan, 180), Some(2));
+        assert_eq!(take(&mut plan, 180), Some(1));
+        assert_eq!(*log.0.lock().unwrap(), vec![at(60), at(120), at(180)]);
+    }
+
+    #[test]
+    fn expired_floor_queries_immediately_and_pending_triggers_coalesce() {
+        let mut plan = plan(vec![account(1, Some(0))]);
+        plan.last = Some(at(0));
+        assert_eq!(plan.wait(at(20)), None);
+        plan.trigger(Some(1));
+        plan.trigger(Some(1));
+        assert_eq!(plan.wait(at(20)), Some(Duration::from_secs(40)));
+        assert_eq!(take(&mut plan, 59), None);
+        plan.configure(vec![account(1, Some(0))], 300, |_| Some(None));
+        assert_eq!(take(&mut plan, 60), Some(1));
+        assert_eq!(take(&mut plan, 60), None);
+        plan.trigger(Some(1));
+        assert_eq!(take(&mut plan, 121), Some(1));
+        assert_eq!(take(&mut plan, 121), None);
+    }
+
+    #[test]
+    fn expired_initial_floor_does_not_delay_due_accounts() {
+        let mut plan = plan(vec![account(1, Some(60))]);
+        plan.last = Some(at(0));
+        assert_eq!(take(&mut plan, 61), Some(1));
     }
 
     #[test]
     fn clock_moved_back_does_not_block_refresh() {
         let mut plan = plan(vec![account(1, Some(60))]);
-        plan.trigger(None, at(1000));
+        plan.trigger(None);
         assert_eq!(take(&mut plan, 1000), Some(1));
-        plan.trigger(None, at(0));
+        plan.trigger(None);
         assert_eq!(take(&mut plan, 0), Some(1));
     }
 }

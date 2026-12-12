@@ -1018,6 +1018,7 @@ struct UiContext<'a, C> {
     update: &'a UpdateHandle,
     pricing_events_tx: Sender<PricingEvent>,
     pricing_events: Receiver<PricingEvent>,
+    quota_attempts: Receiver<jiff::Timestamp>,
     plugin_confirmations: Receiver<()>,
     /// 配置与切换记录的写入确认。
     profile_confirmations: Receiver<()>,
@@ -1450,6 +1451,7 @@ fn run_ui<C: 'static>(
         update,
         pricing_events_tx,
         pricing_events,
+        quota_attempts,
         plugin_confirmations,
         profile_confirmations,
         env,
@@ -1974,9 +1976,15 @@ fn run_ui<C: 'static>(
     let pricing_view = Rc::clone(views.pricing());
     let views_pump = Rc::clone(&views);
     let quota_ui_pump = Rc::clone(&quota_ui);
+    let settings_pump = Rc::clone(&shared_settings);
     let mut startup_done = false;
     let mut panel_shown = PanelFrame::default();
     let pump = move || {
+        for at in quota_attempts.try_iter() {
+            if let Err(error) = settings_pump.record_quota_attempt(at) {
+                eprintln!("保存额度查询时间失败：{error}");
+            }
+        }
         for event in pricing_events.try_iter() {
             let mut pricing = pricing_view.borrow_mut();
             match event {
@@ -2346,6 +2354,7 @@ fn assemble(
             passive: None,
         };
         let (plugins, _) = load_usage_plugins(&usage_config)?;
+        let (quota_attempts_tx, quota_attempts) = unbounded();
         let quota = quota.insert(spawn_quota_service(QuotaServiceConfig {
             db_path: db_path.clone(),
             writer: sender.clone(),
@@ -2355,6 +2364,10 @@ fn assemble(
             settings: settings.clone(),
             io: QuotaIo::system(),
             on_started: Box::new(|_| {}),
+            on_attempt: Arc::new(move |at| {
+                let _ = quota_attempts_tx.send(at);
+                wake_ui();
+            }),
         })?);
         usage_config.passive = Some(quota.control.clone());
         if matches!(&startup, UiStartup::Normal(_)) {
@@ -2377,6 +2390,7 @@ fn assemble(
                 update: update_handle,
                 pricing_events_tx,
                 pricing_events,
+                quota_attempts,
                 plugin_confirmations,
                 profile_confirmations,
                 env: env.clone(),

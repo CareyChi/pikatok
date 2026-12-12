@@ -18,8 +18,9 @@ export global ClientBarData {
     // 选中的插件标识；空串为“全部”。
     in-out property <string> selected_plugin_id: "";
 
-    // 按钮固定宽度与按钮间距（ui.md §4.1）：宽 108，按钮之间不留空隙
-    out property <length> button_width: 108px;
+    // 按钮固定宽度与按钮间距（ui.md §4.1）：普通按钮宽 72，“全部”按钮宽 108，按钮之间不留空隙
+    out property <length> button_width: 72px;
+    out property <length> all_button_width: 108px;
     out property <length> button_spacing: Theme.zero;
 
     // 拖拽交换：拖动中的按钮序号与落点序号，-1 表示没有；本次按压是否移动过指针。
@@ -43,11 +44,17 @@ export global ClientBarData {
     }
 
     // 指针落在按钮行内的 x 处时，对应的落点按钮序号（就近取按钮中心）。
-    // x 是按钮行坐标，按钮行不留左边距；第 i 个按钮从 step * i 开始。
+    // x 是按钮行坐标，按钮行不留左边距；第 0 项宽 108，其余按钮宽 72。
     pure public function drop_at(x: length) -> int {
+        // 第 0 项中心 54，第 1 项中心 144；两个中心的中点是 99，越过它就近第 1 项。
+        let first_center: length = ClientBarData.all_button_width * 0.5;
+        let second_center: length = ClientBarData.all_button_width + ClientBarData.button_width * 0.5;
+        if (x < (first_center + second_center) * 0.5) {
+            return 0;
+        }
+        // 其余按钮等宽，中心间距与步长相同：第 i 项中心 108 + 72*(i-1) + 36。
         let step: length = ClientBarData.button_width + ClientBarData.button_spacing;
-        let half: length = ClientBarData.button_width * 0.5;
-        return Math.round((x - half) / step);
+        return 1 + max(0, Math.floor((x - second_center + step * 0.5) / step));
     }
 }
 
@@ -64,7 +71,7 @@ component ClientButton {
     // 键盘焦点落到本按钮上
     callback focused();
 
-    width: ClientBarData.button_width;
+    width: root.item.plugin_id == "" ? ClientBarData.all_button_width : ClientBarData.button_width;
     height: Theme.client_bar_height;
     horizontal-stretch: 0;
     forward-focus: i-focus;
@@ -98,13 +105,18 @@ component ClientButton {
             ClientBarData.items[target].plugin_id);
     }
 
-    // 选中时整块按钮底色为 charge、文字用 on_charge（ui.md §4.1），不画底部亮条；
-    // 拖动落点提示仍用 charge_off
+    // 选中时为浅底加下缘亮条，文字仍用 text 色（ui.md §4.1）；拖动落点提示用 charge_off
     Rectangle {
-        background: root.selected ? Theme.charge
-            : ClientBarData.drop_index == root.index ? Theme.charge_off
+        background: root.selected || ClientBarData.drop_index == root.index ? Theme.charge_off
             : i-touch.has-hover ? Theme.surface
             : Theme.transparent_color;
+    }
+
+    // 选中项底部强调条
+    if root.selected : Rectangle {
+        y: parent.height - self.height;
+        height: Theme.selected_bar_width;
+        background: Theme.charge;
     }
 
     i-column := VerticalLayout {
@@ -125,7 +137,7 @@ component ClientButton {
 
             if root.item.plugin_id == "" : Text {
                 text: root.item.name;
-                color: root.selected ? Theme.on_charge : Theme.text;
+                color: Theme.text;
                 font-size: Theme.font_size_lg;
                 font-family: Theme.font_ui;
                 font-weight: Theme.font_weight_strong;
@@ -136,7 +148,7 @@ component ClientButton {
 
         Text {
             text: root.item.cost;
-            color: root.selected ? Theme.on_charge : Theme.text;
+            color: Theme.text;
             font-size: Theme.font_size_md;
             font-family: Theme.font_mono;
             font-weight: Theme.font_weight_strong;

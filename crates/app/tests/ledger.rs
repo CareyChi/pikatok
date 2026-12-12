@@ -356,6 +356,7 @@ fn record(
         provider: Some("example".into()),
         service_tier: ServiceTier::Standard,
         session: Some("sess-alpha-01".into()),
+        session_title: None,
         cwd: cwd.map(str::to_owned),
         subagent: false,
         granularity: Granularity::Request,

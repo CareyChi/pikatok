@@ -23,6 +23,7 @@ fn xai_record(
         provider: provider.map(Into::into),
         service_tier,
         session: None,
+        session_title: None,
         cwd: None,
         subagent: false,
         granularity: Granularity::Request,

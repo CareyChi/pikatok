@@ -50,7 +50,7 @@ fn new_database_has_current_schema_and_connection_settings() {
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let mut statement = connection
         .prepare(
             "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
@@ -153,21 +153,21 @@ fn reopening_preserves_data_and_read_only_cannot_write() {
 fn newer_database_is_rejected_without_changing_file() {
     let dir = TestDir::new();
     let connection = Connection::open(dir.db()).unwrap();
-    connection.execute_batch("CREATE TABLE example (value TEXT); INSERT INTO example VALUES ('kept'); PRAGMA user_version = 6;").unwrap();
+    connection.execute_batch("CREATE TABLE example (value TEXT); INSERT INTO example VALUES ('kept'); PRAGMA user_version = 7;").unwrap();
     drop(connection);
     let before = fs::read(dir.db()).unwrap();
     assert!(matches!(
         open(dir.db()),
         Err(StoreError::NewerVersion {
-            found: 6,
-            supported: 5
+            found: 7,
+            supported: 6
         })
     ));
     assert!(matches!(
         open_read_only(dir.db()),
         Err(StoreError::NewerVersion {
-            found: 6,
-            supported: 5
+            found: 7,
+            supported: 6
         })
     ));
     assert_eq!(before, fs::read(dir.db()).unwrap());
@@ -187,7 +187,7 @@ fn upgrades_from_v1_and_creates_pricing_state() {
     let version: i64 = upgraded
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     assert!(dir.0.join("backups/pikatok-v1.db").exists());
     let has_table: bool = upgraded
         .query_row(
@@ -336,7 +336,7 @@ fn upgrade_from_v4_adds_profile_tables_and_keeps_data() {
     let version: i64 = upgraded
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     assert!(dir.0.join("backups/pikatok-v4.db").exists());
     let usage: String = upgraded
         .query_row("SELECT usage_digest FROM plugins", [], |row| row.get(0))
@@ -508,4 +508,27 @@ fn competing_write_lock_returns_error_without_partial_drop() {
     lock.commit().unwrap();
     drop_secondary_indexes(&mut second).unwrap();
     ensure_indexes(&mut second).unwrap();
+}
+
+#[test]
+fn upgrade_from_v5_adds_nullable_session_title() {
+    let dir = TestDir::new();
+    let mut connection = Connection::open(dir.db()).unwrap();
+    migrate(&mut connection, &dir.db(), &crate::MIGRATIONS[..5]).unwrap();
+    connection.execute_batch(
+        "INSERT INTO files (id, plugin_id, stream_id, path, file_key, size, mtime, offset, bad_records, inapplicable, read_at)
+         VALUES (1, 'example', 'stream', '/example', 'key', 0, 0, 0, 0, 0, 0);
+         INSERT INTO usage_events (plugin_id, file_id, dedup, ts, model, subagent, granularity, input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, status)
+         VALUES ('example', 1, X'01', 0, 'model', 0, 0, 0, 0, 0, 0, 0, 0, 0);",
+    ).unwrap();
+    drop(connection);
+
+    let upgraded = open(dir.db()).unwrap();
+    let title: Option<String> = upgraded
+        .query_row("SELECT session_title FROM usage_events", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(title, None);
+    assert!(dir.0.join("backups/pikatok-v5.db").exists());
 }

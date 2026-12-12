@@ -1,6 +1,6 @@
 //! 单账户的一次额度查询：读密钥与凭据、执行请求、映射报告。
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use jiff::Timestamp;
 use model::{Account, QuotaErrorKind, QuotaReport};
@@ -10,7 +10,8 @@ use plugin::{
 };
 
 use crate::{
-    CredentialReader, HttpClient, QuotaError, QuotaExecutor, read_credential, request::error,
+    AttemptLog, CredentialReader, HttpClient, QuotaError, QuotaExecutor, read_credential,
+    request::error,
 };
 
 /// 系统凭据管理器访问失败。
@@ -38,6 +39,8 @@ struct QuotaPlugin {
 pub struct QuotaEngine {
     env: Environment,
     plugins: BTreeMap<String, QuotaPlugin>,
+    pub(crate) last_attempt: Option<Timestamp>,
+    pub(crate) attempt_log: Option<Arc<dyn AttemptLog>>,
 }
 
 impl QuotaEngine {
@@ -66,7 +69,18 @@ impl QuotaEngine {
                 ))
             })
             .collect();
-        Self { env, plugins }
+        Self {
+            env,
+            plugins,
+            last_attempt: None,
+            attempt_log: None,
+        }
+    }
+
+    pub fn with_attempt_log(mut self, last: Option<Timestamp>, log: Arc<dyn AttemptLog>) -> Self {
+        self.last_attempt = last;
+        self.attempt_log = Some(log);
+        self
     }
 
     /// 查询一个账户。凭据与密钥每次重新读取，返回前丢弃。

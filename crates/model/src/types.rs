@@ -35,6 +35,8 @@ pub struct UsageRecord {
     pub provider: Option<String>,
     pub service_tier: ServiceTier,
     pub session: Option<String>,
+    /// 客户端记录的会话标题。
+    pub session_title: Option<String>,
     pub cwd: Option<String>,
     pub subagent: bool,
     pub granularity: Granularity,

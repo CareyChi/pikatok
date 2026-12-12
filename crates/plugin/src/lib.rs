@@ -286,6 +286,8 @@ pub struct Emit {
     pub cache_write_1h: Option<Expr>,
     pub reasoning: Option<Expr>,
     pub session: Option<Expr>,
+    /// 客户端记录的会话标题。
+    pub session_title: Option<Expr>,
     pub cwd: Option<Expr>,
     pub provider: Option<Expr>,
     pub service_tier: Option<Expr>,

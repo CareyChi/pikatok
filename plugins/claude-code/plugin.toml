@@ -24,6 +24,14 @@ id = "sessions"
 globs = ["projects/**/*.jsonl"]
 format = "jsonl"
 
+[[stream.rule]]
+when = [{ path = "/type", eq = "ai-title" }]
+set = { session_title = { path = "/aiTitle" } }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "custom-title" }]
+set = { session_title = { path = "/customTitle" } }
+
 # 一条助手消息会按内容块拆成多行，各行带相同的消息 id 与请求 id；用量取各行的最大值。
 # 合成记录（本地生成的错误提示，没有真实请求）的模型为 <synthetic>，token 全 0，须过滤。
 # usage/iterations 与顶层用量重复，不使用。
@@ -53,6 +61,7 @@ cache_write_5m = { first = [
 cache_write_1h = { path = "/message/usage/cache_creation/ephemeral_1h_input_tokens" }
 reasoning = { path = "/message/usage/output_tokens_details/thinking_tokens" }
 session = { path = "/sessionId" }
+session_title = { ctx = "session_title" }
 cwd = { path = "/cwd" }
 subagent = { path = "/isSidechain" }
 service_tier = { first = [

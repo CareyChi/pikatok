@@ -497,6 +497,17 @@
             }
           ]
         },
+        "session_title": {
+          "description": "客户端记录的会话标题。",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "subagent": {
           "anyOf": [
             {

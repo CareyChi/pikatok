@@ -13,6 +13,7 @@ use std::{
 };
 
 use crossbeam_channel::{SendError, Sender};
+use jiff::Timestamp;
 use model::WriteRequest;
 use slint::ComponentHandle;
 use store::ChangeSignal;
@@ -131,6 +132,16 @@ impl SharedSettings {
     #[allow(clippy::result_large_err)]
     pub fn save_window(&self, window: WindowSettings) -> Result<(), SendError<Settings>> {
         self.current.borrow_mut().window = window;
+        self.saver.save(self.get())
+    }
+
+    /// 保存额度查询时间，不通知订阅者。
+    #[allow(clippy::result_large_err)]
+    pub fn record_quota_attempt(&self, at: Timestamp) -> Result<(), SendError<Settings>> {
+        self.current
+            .borrow_mut()
+            .quota
+            .set_last_refresh_at(Some(at));
         self.saver.save(self.get())
     }
 }
@@ -530,6 +541,26 @@ impl MainViews {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_attempt_is_saved_without_notifying_listeners() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let settings = SharedSettings::new(Settings::default(), SettingsSaver { tx });
+        let calls = Rc::new(Cell::new(0));
+        let listener_calls = Rc::clone(&calls);
+        settings.on_change(move |_| listener_calls.set(listener_calls.get() + 1));
+        let at: Timestamp = "2026-12-12T03:30:05Z".parse().unwrap();
+
+        settings.record_quota_attempt(at).unwrap();
+
+        assert_eq!(settings.get().quota.last_refresh_at(), Some(at));
+        let crate::bridge::SettingsRequest::Save(saved) = rx.try_recv().unwrap() else {
+            panic!("预期保存设置请求");
+        };
+        assert_eq!(saved.quota.last_refresh_at(), Some(at));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(calls.get(), 0);
+    }
 
     struct Recorder {
         name: &'static str,

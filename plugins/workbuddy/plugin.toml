@@ -25,6 +25,10 @@ format = "jsonl"
 
 # 模型记录（type = model-usage）没有 sessionId，取同文件内此前记录的会话。
 [[stream.rule]]
+when = [{ path = "/type", eq = "ai-title" }]
+set = { session_title = { path = "/aiTitle" } }
+
+[[stream.rule]]
 when = [{ path = "/sessionId", exists = true }]
 set = { session = { path = "/sessionId" } }
 
@@ -68,6 +72,7 @@ reasoning = { first = [
   { path = "/providerData/rawUsage/completion_tokens_details/reasoning_tokens" },
 ], default = 0 }
 session = { ctx = "session" }
+session_title = { ctx = "session_title" }
 cwd = { path = "/cwd" }
 subagent = { const = false }
 
@@ -75,6 +80,10 @@ subagent = { const = false }
 id = "subagents"
 globs = ["projects/*/*/subagents/*.jsonl"]
 format = "jsonl"
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "ai-title" }]
+set = { session_title = { path = "/aiTitle" } }
 
 [[stream.rule]]
 when = [{ path = "/sessionId", exists = true }]
@@ -119,5 +128,6 @@ reasoning = { first = [
   { path = "/providerData/rawUsage/completion_tokens_details/reasoning_tokens" },
 ], default = 0 }
 session = { ctx = "session" }
+session_title = { ctx = "session_title" }
 cwd = { path = "/cwd" }
 subagent = { const = true }

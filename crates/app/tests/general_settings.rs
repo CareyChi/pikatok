@@ -217,6 +217,7 @@ fn usage_record(dedup: u8, seconds: i64) -> (UsageRecord, DuplicatePolicy) {
         provider: None,
         service_tier: ServiceTier::Standard,
         session: None,
+        session_title: None,
         cwd: None,
         subagent: false,
         granularity: Granularity::Request,

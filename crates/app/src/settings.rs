@@ -1,6 +1,6 @@
 use std::{fs, io, path::Path, str::Utf8Error};
 
-use jiff::civil::DateTime;
+use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use toml_edit::{DocumentMut, Item, de::Error as DecodeError, ser};
 
@@ -285,6 +285,12 @@ pub struct Quota {
     #[serde(deserialize_with = "quota_refresh_secs")]
     pub quota_refresh_secs: Option<u32>,
     pub order: QuotaOrder,
+    #[serde(
+        deserialize_with = "read_last_refresh_at",
+        serialize_with = "write_last_refresh_at",
+        skip_serializing_if = "Option::is_none"
+    )]
+    last_refresh_at: Option<Timestamp>,
 }
 
 impl Default for Quota {
@@ -293,8 +299,39 @@ impl Default for Quota {
             default_refresh_secs: 300,
             quota_refresh_secs: None,
             order: QuotaOrder::default(),
+            last_refresh_at: None,
         }
     }
+}
+
+impl Quota {
+    pub fn last_refresh_at(&self) -> Option<Timestamp> {
+        self.last_refresh_at
+    }
+
+    pub fn set_last_refresh_at(&mut self, at: Option<Timestamp>) {
+        self.last_refresh_at = at;
+    }
+}
+
+fn read_last_refresh_at<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Timestamp>, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    value.parse().map(Some).map_err(de::Error::custom)
+}
+
+fn write_last_refresh_at<S: Serializer>(
+    value: &Option<Timestamp>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    value
+        .map(|at| {
+            at.to_zoned(TimeZone::system())
+                .strftime("%Y-%m-%dT%H:%M:%S%:z")
+                .to_string()
+        })
+        .serialize(serializer)
 }
 
 /// 额度账户的排序方式。
@@ -566,11 +603,69 @@ mod tests {
         assert_eq!(settings.quota.default_refresh_secs, 300);
         assert_eq!(settings.quota.quota_refresh_secs, None);
         assert_eq!(settings.quota.order, QuotaOrder::Remaining);
+        assert_eq!(settings.quota.last_refresh_at(), None);
         assert!(settings.plugins.order.is_empty());
         assert!(!settings.update.automatic);
         assert_eq!(settings.update.channel, UpdateChannel::Release);
         assert_eq!(settings.alerts.thresholds, [80, 95]);
         assert!(settings.alerts.balance_below.is_empty());
+    }
+
+    #[test]
+    fn last_refresh_at_round_trips_with_local_offset_and_can_be_cleared() {
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.toml");
+        let at: Timestamp = "2026-12-12T03:30:05Z".parse().unwrap();
+        let mut settings = Settings::default();
+        settings.quota.set_last_refresh_at(Some(at));
+        settings.save(&path).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        let document: DocumentMut = text.parse().unwrap();
+        let written = document["quota"]["last_refresh_at"].as_str().unwrap();
+        let expected = at
+            .to_zoned(TimeZone::system())
+            .strftime("%Y-%m-%dT%H:%M:%S%:z")
+            .to_string();
+        assert_eq!(written, expected);
+        let bytes = written.as_bytes();
+        assert_eq!(bytes.len(), 25);
+        for (index, separator) in [
+            (4, b'-'),
+            (7, b'-'),
+            (10, b'T'),
+            (13, b':'),
+            (16, b':'),
+            (22, b':'),
+        ] {
+            assert_eq!(bytes[index], separator);
+        }
+        assert!(matches!(bytes[19], b'+' | b'-'));
+        assert!(bytes.iter().enumerate().all(|(index, byte)| {
+            [4, 7, 10, 13, 16, 19, 22].contains(&index) || byte.is_ascii_digit()
+        }));
+        let (loaded, issue) = Settings::load(&path).unwrap();
+        assert!(issue.is_none());
+        assert_eq!(loaded.quota.last_refresh_at(), Some(at));
+
+        settings.quota.set_last_refresh_at(None);
+        settings.save(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        let document: DocumentMut = text.parse().unwrap();
+        assert!(document["quota"].get("last_refresh_at").is_none());
+    }
+
+    #[test]
+    fn invalid_last_refresh_at_reports_parse_issue() {
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.toml");
+        let text = "[quota]\nlast_refresh_at = \"invalid\"\n";
+        fs::write(&path, text).unwrap();
+        let (settings, issue) = Settings::load(&path).unwrap();
+        assert_eq!(settings.quota.last_refresh_at(), None);
+        assert_eq!(issue.unwrap().line, 2);
+        assert!(matches!(settings.save(&path), Err(SettingsError::Parse(_))));
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
 
     #[test]

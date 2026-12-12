@@ -3,7 +3,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicI64, AtomicU64, Ordering},
         mpsc,
     },
@@ -17,9 +17,10 @@ use plugin::{
     Environment, LoadedPlugin, OperatingSystem, PluginSource, PluginStatus, parse_manifest,
 };
 use quota::{
-    Clock, CredentialError, CredentialReader, FetchCtx, HttpClient, HttpRequest, HttpResponse,
-    QuotaCommand, QuotaEngine, QuotaError, QuotaOutcome, QuotaSample, RefreshIo, SampleError,
-    SampleResponse, ScheduledAccount, SecretError, SecretStore, SystemCredentialReader, run_sample,
+    AttemptLog, Clock, CredentialError, CredentialReader, FetchCtx, HttpClient, HttpRequest,
+    HttpResponse, QuotaCommand, QuotaEngine, QuotaError, QuotaOutcome, QuotaSample, RefreshIo,
+    SampleError, SampleResponse, ScheduledAccount, SecretError, SecretStore,
+    SystemCredentialReader, run_sample,
 };
 
 const MANIFEST: &str = r#"
@@ -280,13 +281,61 @@ fn run_follows_the_injected_clock_and_stops() {
         assert_eq!(query(&outcomes).unwrap().fetched_at, clock.now());
 
         commands.send(QuotaCommand::Refresh(7)).unwrap();
-        assert!(query(&outcomes).is_ok());
         commands.send(QuotaCommand::RefreshAll).unwrap();
         commands.send(QuotaCommand::PanelOpened).unwrap();
+        clock.0.fetch_add(60, Ordering::SeqCst);
+        commands.send(configure()).unwrap();
+        assert_eq!(query(&outcomes).unwrap().fetched_at, clock.now());
         commands.send(QuotaCommand::Stop).unwrap();
     });
     assert!(outcomes.try_recv().is_err());
     assert_eq!(http.0.lock().unwrap().len(), 3);
+}
+
+#[derive(Default)]
+struct Attempts(Mutex<Vec<Timestamp>>);
+
+impl AttemptLog for Attempts {
+    fn record(&self, at: Timestamp) {
+        self.0.lock().unwrap().push(at);
+    }
+}
+
+#[test]
+fn run_uses_persisted_attempt_time_for_first_round() {
+    let fixture = Fixture::new();
+    let start: Timestamp = NOW.parse().unwrap();
+    let log = Arc::new(Attempts::default());
+    let engine = fixture.engine().with_attempt_log(Some(start), log.clone());
+    let http = Http::default();
+    let clock = FakeClock(AtomicI64::new(start.as_second() + 30));
+    let (commands, receiver) = mpsc::channel();
+    let (sender, outcomes) = mpsc::channel();
+    thread::scope(|scope| {
+        let commands = commands;
+        let (engine, http, clock) = (&engine, &http, &clock);
+        scope.spawn(move || {
+            engine.run(
+                &RefreshIo {
+                    http,
+                    secrets: &Secrets(Ok(Some("fake-key"))),
+                    fs: &Files,
+                    clock,
+                },
+                &receiver,
+                &sender,
+            );
+        });
+        commands.send(configure()).unwrap();
+        commands.send(QuotaCommand::Refresh(7)).unwrap();
+        assert!(outcomes.recv_timeout(Duration::from_millis(50)).is_err());
+        clock.0.store(start.as_second() + 60, Ordering::SeqCst);
+        commands.send(configure()).unwrap();
+        assert_eq!(query(&outcomes).unwrap().fetched_at, clock.now());
+        commands.send(QuotaCommand::Stop).unwrap();
+    });
+    assert_eq!(*log.0.lock().unwrap(), vec![clock.now()]);
+    assert_eq!(http.0.lock().unwrap().len(), 1);
 }
 
 #[test]
