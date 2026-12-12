@@ -218,7 +218,8 @@ impl<'a, 'd> Fields<'a, 'd> {
         let cache_write_1h = self.field("emit.cache_write_1h", emit.cache_write_1h.as_ref(), false);
         let reasoning = self.field("emit.reasoning", emit.reasoning.as_ref(), false);
         let session = self.field("emit.session", emit.session.as_ref(), false);
-        let session_title = self.field("emit.session_title", emit.session_title.as_ref(), false);
+        let session_title =
+            self.field::<String>("emit.session_title", emit.session_title.as_ref(), false);
         let cwd = self.field("emit.cwd", emit.cwd.as_ref(), false);
         let provider = self.field("emit.provider", emit.provider.as_ref(), false);
         let tier = self.field::<String>("emit.service_tier", emit.service_tier.as_ref(), false);
@@ -270,7 +271,7 @@ impl<'a, 'd> Fields<'a, 'd> {
             provider: provider?,
             service_tier,
             session: session?,
-            session_title: session_title?.and_then(normalize_session_title),
+            session_title: session_title?.as_deref().and_then(normalize_session_title),
             cwd: cwd?,
             subagent: subagent?.unwrap_or_default(),
             granularity: stream.granularity.unwrap_or(Granularity::Request),
@@ -402,7 +403,7 @@ impl<'a, 'd> Fields<'a, 'd> {
     }
 }
 
-fn normalize_session_title(title: String) -> Option<String> {
+fn normalize_session_title(title: &str) -> Option<String> {
     if title.is_empty() {
         None
     } else {
