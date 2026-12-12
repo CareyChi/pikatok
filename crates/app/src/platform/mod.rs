@@ -316,7 +316,8 @@ pub use resize_frame::{on_first_handoff_paint, on_update_window_move_finished};
 mod window_frame;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use window_frame::{
-    apply_window_frame, clear_window_region, disable_window_transitions, set_window_region,
+    apply_window_frame, clear_window_region, disable_window_transitions, set_window_chrome,
+    set_window_region,
 };
 #[cfg(target_os = "windows")]
 pub use window_frame::{raise_window, set_window_alpha, set_window_topmost};

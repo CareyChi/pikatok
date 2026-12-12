@@ -90,7 +90,11 @@ export component OverviewView inherits Rectangle {
 
                     // 读数行：细线分隔，无卡片底色；点击读数切换柱状图指标
                     i-readouts := Rectangle {
-                        private property <length> column: self.width / 5;
+                        // 读数列宽按 11 : 11 : 11 : 6 : 6 分配（ui.md §4.2 读数行）
+                        private property <length> x1: self.width * 11 / 45;
+                        private property <length> x2: self.width * 22 / 45;
+                        private property <length> x3: self.width * 33 / 45;
+                        private property <length> x4: self.width * 39 / 45;
 
                         x: Theme.zero;
                         y: Theme.zero;
@@ -111,7 +115,7 @@ export component OverviewView inherits Rectangle {
                         if OverviewData.loaded : MetricCell {
                             x: Theme.zero;
                             y: Theme.zero;
-                            width: i-readouts.column;
+                            width: i-readouts.x1;
                             height: i-readouts.height;
                             label: @tr("折算金额");
                             value: OverviewData.cost;
@@ -122,9 +126,9 @@ export component OverviewView inherits Rectangle {
                         }
 
                         if OverviewData.loaded : MetricCell {
-                            x: i-readouts.column;
+                            x: i-readouts.x1;
                             y: Theme.zero;
-                            width: i-readouts.column;
+                            width: i-readouts.x2 - i-readouts.x1;
                             height: i-readouts.height;
                             label: @tr("Token 用量");
                             value: OverviewData.tokens;
@@ -135,9 +139,9 @@ export component OverviewView inherits Rectangle {
                         }
 
                         if OverviewData.loaded : MetricCell {
-                            x: i-readouts.column * 2;
+                            x: i-readouts.x2;
                             y: Theme.zero;
-                            width: i-readouts.column;
+                            width: i-readouts.x3 - i-readouts.x2;
                             height: i-readouts.height;
                             label: @tr("请求数");
                             value: OverviewData.requests;
@@ -148,9 +152,9 @@ export component OverviewView inherits Rectangle {
                         }
 
                         if OverviewData.loaded : MetricCell {
-                            x: i-readouts.column * 3;
+                            x: i-readouts.x3;
                             y: Theme.zero;
-                            width: i-readouts.column;
+                            width: i-readouts.x4 - i-readouts.x3;
                             height: i-readouts.height;
                             label: @tr("缓存命中率");
                             value: OverviewData.hit_rate;
@@ -161,9 +165,9 @@ export component OverviewView inherits Rectangle {
                         }
 
                         if OverviewData.loaded : MetricCell {
-                            x: i-readouts.column * 4;
+                            x: i-readouts.x4;
                             y: Theme.zero;
-                            width: i-readouts.column;
+                            width: i-readouts.width - i-readouts.x4;
                             height: i-readouts.height;
                             label: @tr("输出占比");
                             value: OverviewData.output_share;
@@ -174,28 +178,28 @@ export component OverviewView inherits Rectangle {
                         }
 
                         if OverviewData.loaded : Rectangle {
-                            x: i-readouts.column;
+                            x: i-readouts.x1;
                             y: Theme.zero;
                             width: Theme.border_width;
                             height: i-readouts.height;
                             background: Theme.hairline;
                         }
                         if OverviewData.loaded : Rectangle {
-                            x: i-readouts.column * 2;
+                            x: i-readouts.x2;
                             y: Theme.zero;
                             width: Theme.border_width;
                             height: i-readouts.height;
                             background: Theme.hairline;
                         }
                         if OverviewData.loaded : Rectangle {
-                            x: i-readouts.column * 3;
+                            x: i-readouts.x3;
                             y: Theme.zero;
                             width: Theme.border_width;
                             height: i-readouts.height;
                             background: Theme.hairline;
                         }
                         if OverviewData.loaded : Rectangle {
-                            x: i-readouts.column * 4;
+                            x: i-readouts.x4;
                             y: Theme.zero;
                             width: Theme.border_width;
                             height: i-readouts.height;

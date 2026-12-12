@@ -695,7 +695,7 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     assert!(data.get_cost().starts_with('$'));
     assert!(!data.get_cost().contains('≈'));
     // 输出 82400 / 总量 1874400；上一范围 50000 / 750000。
-    assert_eq!(data.get_output_share(), "4%");
+    assert_eq!(data.get_output_share(), "4.4%");
     assert_eq!(ledger.get_unpriced_count(), "1");
 
     // 客户端按钮：没有汇率时按原币种分段显示，每段用按钮的紧凑写法（ui.md §4.1、§4.6）。
@@ -850,7 +850,8 @@ fn overview_follows_range_and_data_and_embeds_ledger(
         assert_eq!(window.get_chart_metric(), metric);
     }
     // 指针点击第三个读数（请求数）。
-    click(&window, 310.0, 180.0);
+    let readout_width = (986.0 - 2.0 * 16.0 - 16.0) * 2.0 / 3.0;
+    click(&window, 16.0 + readout_width * 11.0 / 18.0, 180.0);
     assert_eq!(selected.borrow().last(), Some(&2));
     assert_eq!(window.get_chart_metric(), 2);
 

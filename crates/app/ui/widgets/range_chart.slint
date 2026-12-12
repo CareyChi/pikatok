@@ -128,14 +128,19 @@ export component RangeChart inherits Rectangle {
     private property <length> grid-h: max(Theme.zero, root.height - root.grid-y);
     private property <length> cell-gap: Theme.space_4 / 2;
     private property <int> weeks: Math.floor(HeatmapData.cells.length / 7);
-    // 边长不小于 4 时放得下的周数；周数再多只显示最近的若干周
-    private property <int> fit-weeks: root.weeks > 0 ? max(1, Math.floor((root.grid-w + root.cell-gap) / (Theme.space_4 + root.cell-gap))) : 0;
-    private property <int> shown-weeks: min(root.weeks, root.fit-weeks);
-    private property <int> first-column: root.weeks - root.shown-weeks;
-    private property <length> cell: root.cell_size(root.shown-weeks, root.grid-w, root.grid-h, root.cell-gap);
+    // 边长不小于 4 时横向最多放得下的周数；周数再多只显示最近的若干周
+    private property <int> max-weeks: root.grid-w > Theme.zero ? max(1, Math.floor((root.grid-w + root.cell-gap) / (Theme.space_4 + root.cell-gap))) : 0;
+    private property <int> data-weeks: min(root.weeks, root.max-weeks);
+    // 块的边长：最大 12，按可用宽高与数据周数缩放；数据不足时不为了铺满而放大块
+    private property <length> cell: root.cell_size(max(1, root.data-weeks), root.grid-w, root.grid-h, root.cell-gap);
     private property <length> pitch: root.cell + root.cell-gap;
+    // 当前块边长下横向可容纳的列数；有记录周数不足时在左侧补出更早的列以铺满图表区
+    private property <int> fit-weeks: root.cell > Theme.zero && root.pitch > Theme.zero ? max(root.data-weeks, Math.floor((root.grid-w + root.cell-gap) / root.pitch)) : 0;
+    private property <int> shown-weeks: root.fit-weeks;
+    private property <int> first-column: root.weeks - root.shown-weeks;
+    private property <int> pad-weeks: max(0, -root.first-column);
     // 月份标签放不下时隔几个月标一个：相邻两个标签至少隔开一个标签宽
-    private property <int> month-every: max(1, Math.ceil(i-month-probe.preferred-width / (root.pitch * 4)));
+    private property <int> month-every: root.pitch > Theme.zero ? max(1, Math.ceil(i-month-probe.preferred-width / (root.pitch * 4))) : 1;
 
     // 柱顶圆角半径：不超过柱高的一半，矮柱不至于被圆角吃掉
     pure function bar_radius(h: length) -> length {
@@ -176,11 +181,31 @@ export component RangeChart inherits Rectangle {
         return max(Theme.zero, min(Theme.space_12, min((grid_w - gap * (weeks - 1)) / weeks, (grid_h - gap * 6) / 7)));
     }
 
-    // 指针所在的块序号：按周列与星期行换算，块序号 = 周 * 7 + 星期
-    pure function cell_index_at(mx: length, my: length, pitch: length, first: int, shown: int) -> int {
-        let week = first + clamp(Math.floor(mx / pitch), 0, max(0, shown - 1));
+    // 指针所在的块序号：按显示列换算数据周与星期行，块序号 = 周 * 7 + 星期；早于数据范围返回 -1
+    pure function cell_index_at(mx: length, my: length, pitch: length, first: int, shown: int, weeks: int) -> int {
+        if shown <= 0 || pitch <= Theme.zero {
+            return -1;
+        }
+        let week = first + clamp(Math.floor(mx / pitch), 0, shown - 1);
+        if week < 0 || week >= weeks {
+            return -1;
+        }
         let weekday = clamp(Math.floor(my / pitch), 0, 6);
         return week * 7 + weekday;
+    }
+
+    // 数据列中的块是否画出：范围内的格、以及早于最早记录的格都画出，最右列晚于终点的格不画
+    pure function cell_visible(week: int, weekday: int, weeks: int, in_range: bool) -> bool {
+        if in_range || week < weeks - 1 {
+            return true;
+        }
+        let base = week * 7;
+        return (weekday < 1 && HeatmapData.cells[base + 1].in-range)
+            || (weekday < 2 && HeatmapData.cells[base + 2].in-range)
+            || (weekday < 3 && HeatmapData.cells[base + 3].in-range)
+            || (weekday < 4 && HeatmapData.cells[base + 4].in-range)
+            || (weekday < 5 && HeatmapData.cells[base + 5].in-range)
+            || (weekday < 6 && HeatmapData.cells[base + 6].in-range);
     }
 
     // 块中心的横坐标
@@ -205,8 +230,9 @@ export component RangeChart inherits Rectangle {
         return Theme.heat_4;
     }
 
-    // —— 纵坐标三档：最大值、一半、0 ——
+    // —— 纵坐标三档：最大值、一半、0（仅柱状图显示）——
     i-axis-max := Text {
+        visible: !root.heat;
         x: Theme.zero;
         y: root.plot-top - root.axis-h / 2;
         width: root.axis-w;
@@ -221,6 +247,7 @@ export component RangeChart inherits Rectangle {
     }
 
     i-axis-half := Text {
+        visible: !root.heat;
         x: Theme.zero;
         y: root.plot-top + root.plot-h / 2 - root.axis-h / 2;
         width: root.axis-w;
@@ -235,6 +262,7 @@ export component RangeChart inherits Rectangle {
     }
 
     i-axis-zero := Text {
+        visible: !root.heat;
         x: Theme.zero;
         y: root.plot-bottom - root.axis-h / 2;
         width: root.axis-w;
@@ -327,11 +355,27 @@ export component RangeChart inherits Rectangle {
     if root.heat : Rectangle {
         x: root.grid-x;
         y: root.grid-y;
-        width: root.shown-weeks * root.pitch;
-        height: 7 * root.pitch;
+        width: max(Theme.zero, root.shown-weeks * root.pitch - root.cell-gap);
+        height: max(Theme.zero, 7 * root.pitch - root.cell-gap);
+
+        // 早于最早记录的补齐列（week < 0）：按无请求底色铺满左侧，不响应悬停
+        for col in root.pad-weeks : Rectangle {
+            x: col * root.pitch;
+            y: Theme.zero;
+            width: root.cell;
+            height: max(Theme.zero, 7 * root.pitch - root.cell-gap);
+
+            for row in 7 : Rectangle {
+                x: Theme.zero;
+                y: row * root.pitch;
+                width: root.cell;
+                height: root.cell;
+                background: Theme.charge_off;
+            }
+        }
 
         for cell[index] in HeatmapData.cells : Rectangle {
-            visible: cell.in-range && cell.week >= root.first-column;
+            visible: cell.week >= root.first-column && root.cell_visible(cell.week, cell.weekday, root.weeks, cell.in-range);
             x: (cell.week - root.first-column) * root.pitch;
             y: cell.weekday * root.pitch;
             width: root.cell;
@@ -399,6 +443,7 @@ export component RangeChart inherits Rectangle {
 
     // —— 悬停：按柱所在的槽位判定，移开即淡出 ——
     i-bar-touch := TouchArea {
+        visible: !root.heat;
         x: root.plot-x;
         y: root.plot-top;
         width: root.plot-w;
@@ -436,8 +481,8 @@ export component RangeChart inherits Rectangle {
 
         pointer-event(event) => {
             if event.kind == PointerEventKind.move {
-                let idx = root.cell_index_at(self.mouse-x, self.mouse-y, root.pitch, root.first-column, root.shown-weeks);
-                if HeatmapData.cells[idx].in-range {
+                let idx = root.cell_index_at(self.mouse-x, self.mouse-y, root.pitch, root.first-column, root.shown-weeks, root.weeks);
+                if idx >= 0 && HeatmapData.cells[idx].in-range {
                     root.hover-index = idx;
                     root.tip-center-x = root.cell_center_x(idx, root.grid-x, root.pitch, root.cell, root.first-column);
                     root.tip-pointer-y = self.y + self.mouse-y;

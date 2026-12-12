@@ -2,7 +2,11 @@
 
 mod common;
 
-use std::rc::Rc;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use app::bridge::main_window::range_chart::{
     ChartMetric, apply_chart_metric, build_chart, sync_chart,
@@ -29,10 +33,11 @@ impl Platform for Offscreen {
 }
 
 /// 离屏平台按线程设置（Slint 的平台是线程局部的），每个用例在自己的线程里各装一次。
-fn offscreen_window() -> MainWindow {
+fn offscreen_window() -> (MainWindow, Rc<MinimalSoftwareWindow>) {
     let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    slint::platform::set_platform(Box::new(Offscreen(adapter))).expect("安装离屏软件渲染平台");
-    MainWindow::new().unwrap()
+    slint::platform::set_platform(Box::new(Offscreen(Rc::clone(&adapter))))
+        .expect("安装离屏软件渲染平台");
+    (MainWindow::new().unwrap(), adapter)
 }
 
 fn point(
@@ -68,7 +73,7 @@ fn point(
 #[test]
 fn chart_metric_selection_switches_metric_property_and_bars() {
     common::init_resources();
-    let window = offscreen_window();
+    let (window, _) = offscreen_window();
 
     let today = date(2026, 12, 7);
     let mut state = RangeRulerState::new(RangeSelection::Last7Days, &Money::default());
@@ -257,7 +262,7 @@ fn monthly_aggregation_pools_ratio_numerator_and_denominator() {
 #[test]
 fn all_range_shows_the_heatmap_and_other_ranges_restore_the_bars() {
     common::init_resources();
-    let window = offscreen_window();
+    let (window, _) = offscreen_window();
     let heatmap = window.global::<HeatmapData>();
 
     let mut state = RangeRulerState::new(RangeSelection::All, &Money::default());
@@ -321,7 +326,7 @@ fn all_range_shows_the_heatmap_and_other_ranges_restore_the_bars() {
 #[test]
 fn heatmap_covers_no_data_single_day_and_many_weeks() {
     common::init_resources();
-    let window = offscreen_window();
+    let (window, _) = offscreen_window();
     let heatmap = window.global::<HeatmapData>();
     let now = "2026-12-07T12:00:00Z".parse().unwrap();
 
@@ -367,6 +372,32 @@ fn heatmap_covers_no_data_single_day_and_many_weeks() {
     assert_eq!(last.level, 4);
     // 2025-12-01 至 2026-12-01 共 13 个月的第一周被标注
     assert_eq!(heatmap.get_months().row_count(), 13);
+
+    let cells: Vec<_> = (0..cells.row_count())
+        .map(|index| {
+            let cell = cells.row_data(index).unwrap();
+            (
+                cell.week,
+                cell.weekday,
+                cell.in_range,
+                cell.level,
+                cell.tooltip_date.to_string(),
+                cell.value_text.to_string(),
+            )
+        })
+        .collect();
+    let months = heatmap.get_months();
+    let months: Vec<_> = (0..months.row_count())
+        .map(|index| {
+            let month = months.row_data(index).unwrap();
+            (month.week, month.index, month.label.to_string())
+        })
+        .collect();
+    verify_many_weeks_rendering(
+        cells,
+        months,
+        std::env::var_os("PIKATOK_SHOT_DIR").map(PathBuf::from),
+    );
 }
 
 // 单独编译范围图，验证切到热力图时清除柱状图的悬停（ui.md §4.2）。
@@ -374,11 +405,13 @@ mod range_chart_probe {
     slint::slint! {
         #[edition = "1.19"]
         import { RangeBar, RangeChart } from "../ui/widgets/range_chart.slint";
-        import { HeatCell, HeatmapData } from "../ui/widgets/heatmap.slint";
-        export { HeatCell, HeatmapData, RangeBar }
+        import { HeatCell, HeatmapData, HeatMonth } from "../ui/widgets/heatmap.slint";
+        import { Theme, ThemeMode } from "../ui/theme.slint";
+        export { HeatCell, HeatmapData, HeatMonth, RangeBar, Theme, ThemeMode }
         export component RangeChartProbe inherits Window {
             in property <[RangeBar]> bars: [];
-            width: 600px;
+            in property <length> chart_width: 600px;
+            width: root.chart_width;
             height: 200px;
             chart := RangeChart {
                 bars: root.bars;
@@ -387,6 +420,266 @@ mod range_chart_probe {
             }
         }
     }
+}
+
+/// 在独立离屏窗口中渲染多周热力图，核对补位列颜色与最新周列位置，并按需输出截图。
+fn verify_many_weeks_rendering(
+    cells: Vec<(i32, i32, bool, i32, String, String)>,
+    months: Vec<(i32, i32, String)>,
+    shots: Option<PathBuf>,
+) {
+    std::thread::spawn(move || {
+        let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Offscreen(Rc::clone(&adapter))))
+            .expect("安装热力图离屏软件渲染平台");
+        let probe = range_chart_probe::RangeChartProbe::new().unwrap();
+        let size = PhysicalSize::new(1200, 200);
+        adapter.set_size(size);
+        probe.set_chart_width(size.width as f32);
+        probe.show().unwrap();
+
+        let heatmap = probe.global::<range_chart_probe::HeatmapData>();
+        let cells = cells
+            .into_iter()
+            .map(
+                |(week, weekday, in_range, level, tooltip_date, value_text)| {
+                    range_chart_probe::HeatCell {
+                        week,
+                        weekday,
+                        in_range,
+                        level,
+                        tooltip_date: tooltip_date.into(),
+                        value_text: value_text.into(),
+                    }
+                },
+            )
+            .collect::<Vec<_>>();
+        let months = months
+            .into_iter()
+            .map(|(week, index, label)| range_chart_probe::HeatMonth {
+                week,
+                index,
+                label: label.into(),
+            })
+            .collect::<Vec<_>>();
+        heatmap.set_cells(slint::ModelRc::new(slint::VecModel::from(cells)));
+        heatmap.set_months(slint::ModelRc::new(slint::VecModel::from(months)));
+        heatmap.set_active(true);
+
+        let theme = probe.global::<range_chart_probe::Theme>();
+        for (mode, suffix) in [
+            (range_chart_probe::ThemeMode::Light, "light"),
+            (range_chart_probe::ThemeMode::Dark, "dark"),
+        ] {
+            theme.set_mode(mode);
+            let pixels = render_pixels(&adapter, size);
+            assert_many_weeks_layout(
+                &pixels,
+                size,
+                color_rgb(theme.get_charge_off()),
+                [
+                    color_rgb(theme.get_heat_1()),
+                    color_rgb(theme.get_heat_2()),
+                    color_rgb(theme.get_heat_3()),
+                    color_rgb(theme.get_heat_4()),
+                ],
+                theme.get_space_4(),
+                heatmap.get_cells().row_count(),
+            );
+            if let Some(dir) = &shots {
+                write_png(
+                    &pixels,
+                    size,
+                    &dir.join(format!("heatmap-many-weeks-{suffix}.png")),
+                );
+            }
+        }
+    })
+    .join()
+    .unwrap();
+}
+
+fn assert_many_weeks_layout(
+    pixels: &[PremultipliedRgbaColor],
+    size: PhysicalSize,
+    charge_off: [u8; 3],
+    heat_colors: [[u8; 3]; 4],
+    space_4: f32,
+    cell_count: usize,
+) {
+    let width = size.width as usize;
+    let height = size.height as usize;
+    let palette = [
+        charge_off,
+        heat_colors[0],
+        heat_colors[1],
+        heat_colors[2],
+        heat_colors[3],
+    ];
+    let heat_4 = heat_colors[3];
+    let mut grid_x = usize::MAX;
+    let mut heat_4_bounds = (usize::MAX, usize::MAX, 0, 0);
+    for (index, pixel) in pixels.iter().enumerate() {
+        let rgb = [pixel.red, pixel.green, pixel.blue];
+        let x = index % width;
+        let y = index / width;
+        if palette.contains(&rgb) {
+            grid_x = grid_x.min(x);
+        }
+        if rgb == heat_4 {
+            heat_4_bounds.0 = heat_4_bounds.0.min(x);
+            heat_4_bounds.1 = heat_4_bounds.1.min(y);
+            heat_4_bounds.2 = heat_4_bounds.2.max(x);
+            heat_4_bounds.3 = heat_4_bounds.3.max(y);
+        }
+    }
+    assert_ne!(grid_x, usize::MAX, "热力图格子应有可识别的颜色");
+    assert_ne!(heat_4_bounds.0, usize::MAX, "最新一天应绘出 heat_4 格子");
+
+    let cell_size = heat_4_bounds.2 - heat_4_bounds.0 + 1;
+    let cell_gap = (space_4 / 2.0).round() as usize;
+    let pitch = cell_size + cell_gap;
+    let grid_y = heat_4_bounds.1 - pitch;
+    let grid_width = width - grid_x;
+    let space_4 = space_4.round() as usize;
+    let weeks = cell_count / 7;
+    let max_weeks = ((grid_width + cell_gap) / (space_4 + cell_gap)).max(1);
+    let data_weeks = weeks.min(max_weeks);
+    let shown_weeks = data_weeks.max((grid_width + cell_gap) / pitch);
+    assert!(shown_weeks > weeks, "测试窗口应产生左侧补位列");
+
+    // 第 0 列是全部补位格；每一行都使用 charge_off。
+    let first_cell_x = grid_x + cell_size / 2;
+    for weekday in 0..7 {
+        let y = grid_y + weekday * pitch + cell_size / 2;
+        let pixel = pixels[y * width + first_cell_x];
+        assert_eq!(
+            [pixel.red, pixel.green, pixel.blue],
+            charge_off,
+            "最左侧补位列第 {weekday} 行应使用 charge_off 色"
+        );
+    }
+
+    // 12 月 7 日是周一（第 1 行）；它所在的最新周必须是最右侧数据列。
+    let latest_week_x = heat_4_bounds.0;
+    let rightmost_column_x = grid_x + (shown_weeks - 1) * pitch;
+    assert_eq!(latest_week_x, rightmost_column_x, "最新一周应位于最右侧列");
+    assert!(
+        width - (rightmost_column_x + cell_size) < pitch,
+        "最右侧数据列应贴近图表可绘区域右缘"
+    );
+    assert!(heat_4_bounds.1 >= grid_y + pitch);
+    assert!(heat_4_bounds.3 < height);
+}
+
+fn render_pixels(
+    adapter: &Rc<MinimalSoftwareWindow>,
+    size: PhysicalSize,
+) -> Vec<PremultipliedRgbaColor> {
+    let mut pixels = vec![PremultipliedRgbaColor::default(); (size.width * size.height) as usize];
+    for _ in 0..2 {
+        slint::platform::update_timers_and_animations();
+        adapter.request_redraw();
+        adapter.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, size.width as usize);
+        });
+    }
+    pixels
+}
+
+fn color_rgb(color: slint::Color) -> [u8; 3] {
+    let color = color.to_argb_u8();
+    [color.red, color.green, color.blue]
+}
+
+fn write_png(pixels: &[PremultipliedRgbaColor], size: PhysicalSize, path: &Path) {
+    let mut rgb = Vec::with_capacity(pixels.len() * 3);
+    for pixel in pixels {
+        rgb.extend_from_slice(&[pixel.red, pixel.green, pixel.blue]);
+    }
+    let png = encode_png(size.width, size.height, &rgb);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, png).unwrap();
+}
+
+fn encode_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    let stride = width as usize * 3;
+    let mut raw = Vec::with_capacity((stride + 1) * height as usize);
+    for row in 0..height as usize {
+        raw.push(0);
+        raw.extend_from_slice(&rgb[row * stride..(row + 1) * stride]);
+    }
+    let zlib = zlib_store(&raw);
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    push_chunk(&mut out, b"IHDR", &ihdr);
+    push_chunk(&mut out, b"IDAT", &zlib);
+    push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_buf = Vec::with_capacity(4 + data.len());
+    crc_buf.extend_from_slice(kind);
+    crc_buf.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
+}
+
+fn zlib_store(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + data.len() / 65_535 * 5 + 16);
+    out.extend_from_slice(&[0x78, 0x01]);
+    let mut chunks = data.chunks(65_535).peekable();
+    if chunks.peek().is_none() {
+        out.push(1);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(!0u16).to_le_bytes());
+    } else {
+        while let Some(chunk) = chunks.next() {
+            let last = chunks.peek().is_none();
+            out.push(u8::from(last));
+            let len = chunk.len() as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+    }
+    out.extend_from_slice(&adler32(data).to_be_bytes());
+    out
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in data {
+        a = (a + u32::from(byte)) % MOD;
+        b = (b + a) % MOD;
+    }
+    (b << 16) | a
 }
 
 /// 切到热力图时柱状图的悬停状态与悬停标签一并清除（ui.md §4.2）。

@@ -296,6 +296,7 @@ impl Ledger {
         match self.dimension {
             LedgerDimension::Model => self.spawn_groups(UsageDimension::Model),
             LedgerDimension::Project => self.spawn_groups(UsageDimension::Project),
+            LedgerDimension::Session => self.spawn_groups(UsageDimension::Session),
             LedgerDimension::Request => self.spawn_requests(DETAIL_PAGE_SIZE),
         }
     }
@@ -306,6 +307,7 @@ impl Ledger {
         match self.dimension {
             LedgerDimension::Model => self.spawn_groups(UsageDimension::Model),
             LedgerDimension::Project => self.spawn_groups(UsageDimension::Project),
+            LedgerDimension::Session => self.spawn_groups(UsageDimension::Session),
             LedgerDimension::Request => {
                 let limit = self.request_list.rows.len().max(DETAIL_PAGE_SIZE);
                 self.spawn_requests(limit);
@@ -1295,6 +1297,7 @@ fn to_ui_dimension(dim: LedgerDimension) -> UiDimension {
     match dim {
         LedgerDimension::Model => UiDimension::Model,
         LedgerDimension::Project => UiDimension::Project,
+        LedgerDimension::Session => UiDimension::Session,
         LedgerDimension::Request => UiDimension::Request,
     }
 }
@@ -1303,6 +1306,7 @@ fn from_ui_dimension(dim: UiDimension) -> LedgerDimension {
     match dim {
         UiDimension::Model => LedgerDimension::Model,
         UiDimension::Project => LedgerDimension::Project,
+        UiDimension::Session => LedgerDimension::Session,
         UiDimension::Request => LedgerDimension::Request,
     }
 }

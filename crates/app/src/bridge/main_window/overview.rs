@@ -23,7 +23,7 @@ use thiserror::Error;
 
 use super::{
     accounts::AccountsTarget,
-    format_currency_totals_plain, format_tokens_short, money_conversion,
+    format_currency_totals_plain, money_conversion,
     overview_quota::{QuotaBlockRow, QuotaTier, QuotaWindow, quota_block},
     plugin_meta::read_plugin_metas,
     range_model::RangeSelection,
@@ -181,7 +181,31 @@ fn share_text(part: i128, whole: i128) -> String {
     if whole <= 0 {
         return PANEL_EMPTY_VALUE.to_string();
     }
-    format!("{}%", rounded(part * 100, whole))
+    let tenths = rounded(part * 1_000, whole);
+    let sign = if tenths < 0 { "-" } else { "" };
+    let absolute = tenths.abs();
+    format!("{sign}{}.{:01}%", absolute / 10, absolute % 10)
+}
+
+/// 概览读数中的 token 总量；M 档保留两位小数，所有档位均用整数四舍五入。
+fn format_tokens_readout(tokens: u64) -> String {
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    if tokens < 1_000_000 {
+        let tenths = (u128::from(tokens) + 50) / 100;
+        if tenths < 10_000 {
+            return format!("{}.{}K", tenths / 10, tenths % 10);
+        }
+    }
+    if tokens < 1_000_000_000 {
+        let hundredths = (u128::from(tokens) + 5_000) / 10_000;
+        if hundredths < 100_000 {
+            return format!("{}.{:02}M", hundredths / 100, hundredths % 100);
+        }
+    }
+    let tenths = (u128::from(tokens) + 50_000_000) / 100_000_000;
+    format!("{}.{}B", tenths / 10, tenths % 10)
 }
 
 fn build_frame(report: &OverviewReport, exchange: Exchange) -> Frame {
@@ -206,7 +230,7 @@ fn build_frame(report: &OverviewReport, exchange: Exchange) -> Frame {
 
     Frame {
         cost: exchange.readout_cost(totals.cost, totals.requests, unpriced.total),
-        tokens: format_tokens_short(tokens),
+        tokens: format_tokens_readout(tokens),
         requests: format_count(totals.requests),
         hit_rate: share_text(cache_read, prompt),
         output_share: share_text(output, i128::from(tokens)),
@@ -691,6 +715,30 @@ mod tests {
         };
         let frame = build_frame(&report, usd_exchange());
         assert_eq!(frame.cost, "$11.00");
+    }
+
+    #[test]
+    fn shares_show_one_decimal_and_keep_nonpositive_denominators_empty() {
+        assert_eq!(share_text(9_725, 10_000), "97.3%");
+        assert_eq!(share_text(1, 100), "1.0%");
+        assert_eq!(share_text(0, 100), "0.0%");
+        assert_eq!(share_text(0, 0), "—");
+        assert_eq!(share_text(0, -1), "—");
+        // 半个十分之一百分点按现有规则远离零取整。
+        assert_eq!(share_text(-1, 2_000), "-0.1%");
+    }
+
+    #[test]
+    fn token_readout_uses_two_decimals_for_millions_and_carries_tiers() {
+        assert_eq!(format_tokens_readout(999), "999");
+        assert_eq!(format_tokens_readout(1_000), "1.0K");
+        assert_eq!(format_tokens_readout(999_949), "999.9K");
+        assert_eq!(format_tokens_readout(999_950), "1.00M");
+        assert_eq!(format_tokens_readout(1_000_000), "1.00M");
+        assert_eq!(format_tokens_readout(5_500_000), "5.50M");
+        assert_eq!(format_tokens_readout(999_994_999), "999.99M");
+        assert_eq!(format_tokens_readout(999_995_000), "1.0B");
+        assert_eq!(format_tokens_readout(5_500_000_000), "5.5B");
     }
 
     #[test]

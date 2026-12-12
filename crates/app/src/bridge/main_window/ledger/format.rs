@@ -18,11 +18,12 @@ use crate::{
 /// 没有可计价金额或字段缺失时的占位（pricing.md §6、ui.md §4.3）。
 pub const NO_COST_TEXT: &str = "—";
 
-/// 账本支持的维度（ui.md §4.3：模型、项目、请求）。
+/// 账本支持的维度（ui.md §4.3：模型、项目、会话、请求）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LedgerDimension {
     Model,
     Project,
+    Session,
     /// 不分组：所选范围内每次请求一行。
     Request,
 }
@@ -34,6 +35,8 @@ pub enum GroupExpandTarget {
     Models(Vec<String>),
     /// `None` 表示未知项目（未关联工作目录）。
     Project(Option<i64>),
+    /// `None` 表示无会话标识。
+    Session(Option<String>),
 }
 
 /// 合并展示名称并排序后的汇总行数据。
@@ -295,6 +298,7 @@ pub fn format_timestamp(ts: Timestamp, now: Timestamp, tz: &TimeZone) -> (String
 ///
 /// - 模型维度：按 `PriceMatcher::display_name` 合并同一展示名下的多个日志原名。
 /// - 项目维度：按路径最后一级显示，同名附上级目录；无项目归为“未知项目”。
+/// - 会话维度：显示会话标识；无会话标识归为“未知会话”。
 pub fn merge_and_sort_groups(
     dimension: LedgerDimension,
     groups: Vec<UsageGroup>,
@@ -377,6 +381,26 @@ pub fn merge_and_sort_groups(
                 })
                 .collect()
         }
+        LedgerDimension::Session => groups
+            .into_iter()
+            .filter_map(|group| {
+                let UsageGroupKey::Session(session) = group.key else {
+                    return None;
+                };
+                let (key, display_name) = match &session {
+                    Some(id) => (format!("session:some:{id}"), id.clone()),
+                    None => ("session:none".to_owned(), crate::tr!("未知会话")),
+                };
+                Some(MergedUsageGroup {
+                    key,
+                    display_name,
+                    target: GroupExpandTarget::Session(session),
+                    totals: group.totals,
+                    unpriced_requests: group.unpriced_requests,
+                    last_ts: group.last_ts,
+                })
+            })
+            .collect(),
         // “请求”维度不分组（ui.md §4.3），没有汇总行可合并
         LedgerDimension::Request => Vec::new(),
     };
@@ -1184,6 +1208,51 @@ mod tests {
             ),
             "—"
         );
+    }
+
+    #[test]
+    fn session_groups_preserve_identifiers_and_distinguish_unknown() {
+        let group = |session: Option<&str>, usd_nano| UsageGroup {
+            key: UsageGroupKey::Session(session.map(str::to_owned)),
+            totals: UsageTotals {
+                requests: 1,
+                tokens: zero_tokens(),
+                cost: CurrencyTotals {
+                    usd_nano,
+                    cny_nano: 0,
+                },
+            },
+            unpriced_requests: 0,
+            last_ts: "2026-12-07T12:00:00Z".parse().unwrap(),
+        };
+        let matcher = PriceMatcher::new(Arc::new(sample_table()));
+        let merged = merge_and_sort_groups(
+            LedgerDimension::Session,
+            vec![
+                group(Some("session-example-1"), 3),
+                group(Some("none"), 2),
+                group(None, 1),
+            ],
+            &matcher,
+            SettingsCurrency::Usd,
+            None,
+        );
+
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].display_name, "session-example-1");
+        assert_eq!(
+            merged[0].target,
+            GroupExpandTarget::Session(Some("session-example-1".into()))
+        );
+        assert_eq!(merged[1].display_name, "none");
+        assert_eq!(
+            merged[1].target,
+            GroupExpandTarget::Session(Some("none".into()))
+        );
+        assert_eq!(merged[2].display_name, crate::tr!("未知会话"));
+        assert_eq!(merged[2].target, GroupExpandTarget::Session(None));
+        assert_ne!(merged[0].key, merged[1].key);
+        assert_ne!(merged[1].key, merged[2].key);
     }
 
     #[test]

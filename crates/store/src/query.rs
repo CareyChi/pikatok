@@ -298,6 +298,7 @@ pub enum UsageDimension {
     Model,
     Plugin,
     Project,
+    Session,
 }
 
 /// 用量汇总的分组键。
@@ -311,6 +312,8 @@ pub enum UsageGroupKey {
         id: Option<i64>,
         path: Option<String>,
     },
+    /// `None` 表示请求没有会话标识。
+    Session(Option<String>),
 }
 
 /// 用量汇总中的一组。
@@ -337,6 +340,8 @@ pub struct LedgerFilter {
     pub models: Option<Vec<String>>,
     /// `Some(Some(id))` 筛选指定项目；`Some(None)` 筛选无项目；`None` 不限。
     pub project_id: Option<Option<i64>>,
+    /// `Some(Some(value))` 筛选指定会话；`Some(None)` 筛选无会话；`None` 不限。
+    pub session_value: Option<Option<String>>,
     /// 按会话筛选（用于会话行展开其请求）。
     pub session: Option<String>,
     pub status: LedgerStatusFilter,
@@ -640,7 +645,7 @@ fn overview_with_unpriced(
     Ok((summary, breakdown))
 }
 
-/// 按模型、客户端插件或项目分组的用量汇总，按分组键升序；展示名合并、排序与换算由调用方完成。
+/// 按模型、客户端插件、项目或会话分组的用量汇总，按分组键升序；展示名合并、排序与换算由调用方完成。
 ///
 /// `tz` 须为日汇总所用时区。时间范围、插件与状态的含义同账本明细：把 [`UsageRange::bounds`]
 /// 连同分组键填入 [`LedgerFilter`] 即得各组的请求。
@@ -663,6 +668,9 @@ pub fn query_usage_groups(
         UsageDimension::Model => ("r.model", "NULL"),
         UsageDimension::Plugin => ("r.plugin_id", "NULL"),
         UsageDimension::Project => ("r.project_id", "p.path"),
+        UsageDimension::Session => {
+            return query_session_usage_groups(connection, range, tz, plugin_id, status);
+        }
     };
     let status_condition = match status {
         LedgerStatusFilter::All => "",
@@ -693,6 +701,7 @@ pub fn query_usage_groups(
                     path: row.get(1)?,
                 }
             }
+            UsageDimension::Session => unreachable!("会话维度在上方已提前返回"),
         };
         let unpriced: bool = row.get(2)?;
         let currency: String = row.get(3)?;
@@ -721,6 +730,7 @@ pub fn query_usage_groups(
                 UsageGroupKey::Model(model) => filter.model = Some(model.clone()),
                 UsageGroupKey::Plugin(id) => filter.plugin_id = Some(id.clone()),
                 UsageGroupKey::Project { id, .. } => filter.project_id = Some(*id),
+                UsageGroupKey::Session(session) => filter.session_value = Some(session.clone()),
             }
             let mut conditions = Vec::new();
             let mut values = Vec::new();
@@ -740,6 +750,79 @@ pub fn query_usage_groups(
                 .query_row(params_from_iter(values), |row| row.get::<_, i64>(0))
                 .optional()?
                 .ok_or(StoreError::InconsistentRollup)?;
+            Ok(UsageGroup {
+                key,
+                totals,
+                unpriced_requests,
+                last_ts: Timestamp::from_millisecond(last_ts)?,
+            })
+        })
+        .collect()
+}
+
+/// 会话列不在 `daily_rollup` 中，故直接按所选时间范围扫描 `usage_events` 聚合，经
+/// `usage_events_session_ts` 索引且不设额外行数上界；组内最近时间随分组查询计算，展开明细最多取账本页 `limit + 1` 行。
+fn query_session_usage_groups(
+    connection: &Connection,
+    range: UsageRange,
+    tz: &TimeZone,
+    plugin_id: Option<&str>,
+    status: LedgerStatusFilter,
+) -> Result<Vec<UsageGroup>, StoreError> {
+    let (start, end) = range.bounds(tz)?;
+    if start >= end {
+        return Ok(Vec::new());
+    }
+
+    let mut values = Vec::new();
+    let start_param = push_param(&mut values, SqlValue::Integer(start.as_millisecond()));
+    let end_param = push_param(&mut values, SqlValue::Integer(end.as_millisecond()));
+    let mut conditions = vec![
+        format!("u.ts >= {start_param}"),
+        format!("u.ts < {end_param}"),
+    ];
+    if let Some(plugin_id) = plugin_id {
+        let param = push_param(&mut values, SqlValue::Text(plugin_id.to_owned()));
+        conditions.push(format!("u.plugin_id = {param}"));
+    }
+    if status == LedgerStatusFilter::Unpriced {
+        conditions.push(String::from("u.status <> 0"));
+    }
+
+    let transaction = connection.unchecked_transaction()?;
+    let mut statement = transaction.prepare_cached(&format!(
+        "SELECT u.session, (u.status <> 0), IFNULL(u.currency, ''), COUNT(*),
+                SUM(u.input), SUM(u.cache_read), SUM(u.cache_write_5m),
+                SUM(u.cache_write_1h), SUM(u.output), SUM(u.reasoning), SUM(IFNULL(u.cost, 0)),
+                MAX(u.ts)
+         FROM usage_events u
+         WHERE {}
+         GROUP BY u.session, (u.status <> 0), IFNULL(u.currency, '')",
+        conditions.join(" AND ")
+    ))?;
+    let mut rows = statement.query(params_from_iter(values))?;
+    let mut groups: BTreeMap<UsageGroupKey, (UsageTotals, u64, i64)> = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let key = UsageGroupKey::Session(row.get(0)?);
+        let unpriced: bool = row.get(1)?;
+        let currency: String = row.get(2)?;
+        let requests = non_negative_u64(row.get(3)?, "requests")?;
+        let tokens = read_tokens(row, 4)?;
+        let cost: i64 = row.get(10)?;
+        let group_last_ts: i64 = row.get(11)?;
+        let (totals, unpriced_requests, last_ts) = groups
+            .entry(key)
+            .or_insert_with(|| (UsageTotals::default(), 0, group_last_ts));
+        totals.add_rollup_row(requests, &tokens, &currency, cost)?;
+        *last_ts = (*last_ts).max(group_last_ts);
+        if unpriced {
+            *unpriced_requests += requests;
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|(key, (totals, unpriced_requests, last_ts))| {
             Ok(UsageGroup {
                 key,
                 totals,
@@ -1258,6 +1341,15 @@ pub(crate) fn append_ledger_filters(
                 conditions.push(format!("u.project_id = {param}"));
             }
             None => conditions.push(String::from("u.project_id IS NULL")),
+        }
+    }
+    if let Some(session) = &filter.session_value {
+        match session {
+            Some(value) => {
+                let param = push_param(values, SqlValue::Text(value.clone()));
+                conditions.push(format!("u.session = {param}"));
+            }
+            None => conditions.push(String::from("u.session IS NULL")),
         }
     }
     if let Some(session) = &filter.session {

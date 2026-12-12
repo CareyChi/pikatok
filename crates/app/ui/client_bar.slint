@@ -18,9 +18,9 @@ export global ClientBarData {
     // 选中的插件标识；空串为“全部”。
     in-out property <string> selected_plugin_id: "";
 
-    // 按钮固定宽度与按钮间距（ui.md §4.1）
-    out property <length> button_width: 72px;
-    out property <length> button_spacing: Theme.space_4;
+    // 按钮固定宽度与按钮间距（ui.md §4.1）：宽 108，按钮之间不留空隙
+    out property <length> button_width: 108px;
+    out property <length> button_spacing: Theme.zero;
 
     // 拖拽交换：拖动中的按钮序号与落点序号，-1 表示没有；本次按压是否移动过指针。
     in-out property <int> drag_index: -1;
@@ -43,11 +43,11 @@ export global ClientBarData {
     }
 
     // 指针落在按钮行内的 x 处时，对应的落点按钮序号（就近取按钮中心）。
-    // x 是按钮行坐标，含行内左边距 Theme.space_16；第 i 个按钮从 Theme.space_16 + step * i 开始。
+    // x 是按钮行坐标，按钮行不留左边距；第 i 个按钮从 step * i 开始。
     pure public function drop_at(x: length) -> int {
         let step: length = ClientBarData.button_width + ClientBarData.button_spacing;
         let half: length = ClientBarData.button_width * 0.5;
-        return Math.round((x - Theme.space_16 - half) / step);
+        return Math.round((x - half) / step);
     }
 }
 
@@ -98,17 +98,13 @@ component ClientButton {
             ClientBarData.items[target].plugin_id);
     }
 
+    // 选中时整块按钮底色为 charge、文字用 on_charge（ui.md §4.1），不画底部亮条；
+    // 拖动落点提示仍用 charge_off
     Rectangle {
-        background: root.selected || ClientBarData.drop_index == root.index ? Theme.charge_off
+        background: root.selected ? Theme.charge
+            : ClientBarData.drop_index == root.index ? Theme.charge_off
             : i-touch.has-hover ? Theme.surface
             : Theme.transparent_color;
-    }
-
-    // 选中项底部强调条
-    if root.selected : Rectangle {
-        y: parent.height - self.height;
-        height: Theme.selected_bar_width;
-        background: Theme.charge;
     }
 
     i-column := VerticalLayout {
@@ -129,7 +125,7 @@ component ClientButton {
 
             if root.item.plugin_id == "" : Text {
                 text: root.item.name;
-                color: Theme.text;
+                color: root.selected ? Theme.on_charge : Theme.text;
                 font-size: Theme.font_size_lg;
                 font-family: Theme.font_ui;
                 font-weight: Theme.font_weight_strong;
@@ -140,7 +136,7 @@ component ClientButton {
 
         Text {
             text: root.item.cost;
-            color: Theme.text;
+            color: root.selected ? Theme.on_charge : Theme.text;
             font-size: Theme.font_size_md;
             font-family: Theme.font_mono;
             font-weight: Theme.font_weight_strong;
@@ -266,9 +262,9 @@ export component ClientBar {
             content-width: max(i-row.preferred-width, self.width);
 
             i-row := HorizontalLayout {
-                padding-left: Theme.space_16;
+                padding-left: Theme.zero;
                 padding-right: Theme.space_16;
-                spacing: Theme.space_4;
+                spacing: Theme.zero;
                 alignment: start;
 
                 for item[index] in ClientBarData.items : ClientButton {

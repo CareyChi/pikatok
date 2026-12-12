@@ -3,6 +3,12 @@
 
 use std::io;
 
+#[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicIsize, Ordering};
+
+#[cfg(target_os = "windows")]
+static SUPPRESSED_HWND: AtomicIsize = AtomicIsize::new(0);
+
 /// 将客户区逻辑坐标转换为相对窗口矩形的物理坐标后设置裁剪区域。
 #[cfg(target_os = "windows")]
 pub fn set_window_region(
@@ -173,6 +179,69 @@ pub fn set_window_topmost(window: &slint::Window, topmost: bool) -> io::Result<(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn set_attribute<T>(
+    hwnd: windows::Win32::Foundation::HWND,
+    attribute: windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE,
+    value: &T,
+) -> windows::core::Result<()> {
+    // SAFETY: 指针与长度来自同一个存活的引用，系统只在调用期间读取。
+    unsafe {
+        windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+            hwnd,
+            attribute,
+            std::ptr::from_ref(value).cast(),
+            size_of::<T>() as u32,
+        )
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn set_window_chrome(
+    window: &slint::Window,
+    enabled: bool,
+    border: slint::Color,
+) -> io::Result<()> {
+    use windows::Win32::{
+        Foundation::{E_INVALIDARG, HWND},
+        Graphics::Dwm::{
+            DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+            DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+        },
+    };
+
+    let hwnd = HWND(win32_handle(window)?);
+    if enabled {
+        SUPPRESSED_HWND.store(0, Ordering::SeqCst);
+        set_attribute(hwnd, DWMWA_NCRENDERING_POLICY, &DWMNCRP_USEWINDOWSTYLE)
+            .map_err(io::Error::other)?;
+        apply_window_frame(window, border)?;
+    } else {
+        set_attribute(hwnd, DWMWA_NCRENDERING_POLICY, &DWMNCRP_DISABLED)
+            .map_err(io::Error::other)?;
+        // Windows 10 没有边框色与圆角属性，设置返回 E_INVALIDARG 时忽略。
+        match set_attribute(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE) {
+            Err(error) if error.code() == E_INVALIDARG => {}
+            result => result.map_err(io::Error::other)?,
+        }
+        match set_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_DONOTROUND) {
+            Err(error) if error.code() == E_INVALIDARG => {}
+            result => result.map_err(io::Error::other)?,
+        }
+        SUPPRESSED_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_window_chrome(
+    _window: &slint::Window,
+    _enabled: bool,
+    _border: slint::Color,
+) -> io::Result<()> {
+    Ok(())
+}
+
 /// 让系统合成器给窗口画圆角和 `border` 色的 1 px 外边框；`border` 的透明度不生效。
 ///
 /// 返回 `Ok(true)` 表示合成器已接管，界面不再自画边框；`Ok(false)` 表示当前系统版本
@@ -182,29 +251,13 @@ pub fn set_window_topmost(window: &slint::Window, topmost: bool) -> io::Result<(
 pub fn apply_window_frame(window: &slint::Window, border: slint::Color) -> io::Result<bool> {
     use windows::Win32::{
         Foundation::{E_INVALIDARG, HWND},
-        Graphics::Dwm::{
-            DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
-            DwmSetWindowAttribute,
-        },
+        Graphics::Dwm::{DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND},
     };
 
-    fn set_attribute<T>(
-        hwnd: HWND,
-        attribute: DWMWINDOWATTRIBUTE,
-        value: &T,
-    ) -> windows::core::Result<()> {
-        // SAFETY: 指针与长度来自同一个存活的引用，系统只在调用期间读取。
-        unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                attribute,
-                std::ptr::from_ref(value).cast(),
-                size_of::<T>() as u32,
-            )
-        }
-    }
-
     let hwnd = HWND(win32_handle(window)?);
+    if hwnd.0 as isize == SUPPRESSED_HWND.load(Ordering::SeqCst) {
+        return Ok(true);
+    }
 
     // Windows 11 之前的系统不认识圆角与边框色属性，对有效窗口返回 E_INVALIDARG。
     match set_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND) {

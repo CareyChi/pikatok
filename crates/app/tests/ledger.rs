@@ -39,7 +39,7 @@ use model::{
 use slint::{
     ComponentHandle, EventLoopError, LogicalPosition, LogicalSize, Model, ModelRc, VecModel,
     platform::{
-        EventLoopProxy, Platform, PlatformError, WindowAdapter, WindowEvent,
+        EventLoopProxy, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
         software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
     },
 };
@@ -50,7 +50,8 @@ mod probe {
     slint::slint! {
         #[edition = "1.19"]
         import { LedgerData, LedgerView } from "../ui/views/ledger.slint";
-        export { LedgerData }
+        import { Theme, ThemeMode } from "../ui/theme.slint";
+        export { LedgerData, Theme, ThemeMode }
         export component CollapseProbe inherits Window {
             out property <length> collapsed: view.collapsed;
             out property <length> offset: view.scroll_offset;
@@ -187,19 +188,29 @@ fn pump_until(mut predicate: impl FnMut() -> bool, timeout: Duration) {
 }
 
 fn render_png(win: &Rc<MinimalSoftwareWindow>, path: &Path) {
-    win.request_redraw();
+    let (width, height, buffer) = render_frame(win);
+    write_png(&buffer, width, height, path);
+}
+
+fn render_frame(win: &Rc<MinimalSoftwareWindow>) -> (usize, usize, Vec<PremultipliedRgbaColor>) {
     let size = win.size();
     let width = size.width as usize;
     let height = size.height as usize;
     let mut buffer = vec![PremultipliedRgbaColor::default(); width * height];
-    win.draw_if_needed(|renderer| {
-        renderer.render(&mut buffer, width);
-    });
+    for _ in 0..2 {
+        slint::platform::update_timers_and_animations();
+        win.request_redraw();
+        win.draw_if_needed(|renderer| {
+            renderer.render(&mut buffer, width);
+        });
+    }
+    (width, height, buffer)
+}
+
+fn write_png(buffer: &[PremultipliedRgbaColor], width: usize, height: usize, path: &Path) {
     let mut rgb = Vec::with_capacity(width * height * 3);
     for px in buffer {
-        rgb.push(px.red);
-        rgb.push(px.green);
-        rgb.push(px.blue);
+        rgb.extend_from_slice(&[px.red, px.green, px.blue]);
     }
     let png = encode_png(width as u32, height as u32, &rgb);
     if let Some(parent) = path.parent() {
@@ -531,7 +542,8 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
     verify_request_dimension(&sw_win, shots.as_deref());
     verify_load_more_failure_preserves_rows();
     verify_error_state_when_database_missing();
-    verify_scroll_collapse(&sw_win);
+    verify_session_dimension(&sw_win, shots.as_deref());
+    verify_scroll_collapse(&sw_win, shots.as_deref());
 }
 
 fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) {
@@ -1069,6 +1081,77 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     bridge.join().unwrap();
 }
 
+/// “会话”维度：有会话 id 的请求按 id 分组，无会话 id 的请求显示为“未知会话”。
+fn verify_session_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) {
+    let dir = TempDir::new("u51t-ledger-session");
+    let db_path = dir.path().join("pikatok.db");
+    write_test_price_override(dir.path());
+    seed_ledger_db(&db_path, dir.path());
+    let mut no_session = record(
+        900,
+        60,
+        "example-sonnet-4",
+        Some("/workspace/team-a/service-core"),
+        [1_000, 0, 0, 100],
+    );
+    no_session.session = None;
+    write_records(&db_path, dir.path(), vec![no_session]);
+
+    let window = MainWindow::new().unwrap();
+    let (signals_tx, signals) = unbounded();
+    let bridge = Bridge::new((), dir.path().join("settings.toml"), None, signals).unwrap();
+    let (writer, writes) = unbounded();
+    let usage = spawn_usage(UsageConfig {
+        db_path: db_path.clone(),
+        builtin: Vec::new(),
+        user_plugin_dir: dir.path().join("plugins"),
+        env: plugin::Environment::current().unwrap(),
+        sender: writer.clone(),
+        passive: None,
+    })
+    .unwrap();
+    let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
+    let mut ruler = RangeRulerState::new(seed_range(), &settings.get().money);
+    let views = MainViews::attach(
+        &window,
+        &bridge,
+        ViewEnv {
+            data_dir: dir.path().to_path_buf(),
+            db_path: db_path.clone(),
+            writer,
+            usage: usage.control.clone(),
+        },
+        Rc::clone(&settings),
+        &mut ruler,
+    );
+
+    window.show().unwrap();
+    views.window_shown();
+    let data = window.global::<LedgerData>();
+    wait_rows(&data, 2);
+    data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Session);
+    assert_loading_before_results(&data);
+    wait_rows(&data, 2);
+
+    let session_names = names(&data);
+    assert!(
+        session_names.iter().any(|name| name == "未知会话"),
+        "没有会话 id 的分组应显示“未知会话”：{session_names:?}"
+    );
+    assert!(
+        session_names.iter().any(|name| name == "sess-alpha-01"),
+        "有会话 id 的分组应显示 id：{session_names:?}"
+    );
+    shoot(&window, sw_win, shots, "ledger-groups-session");
+
+    views.window_hidden();
+    drop(views);
+    drop(settings);
+    usage.stop().unwrap();
+    drop((signals_tx, writes));
+    bridge.join().unwrap();
+}
+
 fn verify_error_state_when_database_missing() {
     let dir = TempDir::new("u23-ledger-err");
     let usage_db = dir.path().join("usage.db");
@@ -1143,7 +1226,7 @@ fn settle(sw: &Rc<MinimalSoftwareWindow>) {
 }
 
 /// 滚轮与父级收起区域的联动（ui.md §4.2）。
-fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>) {
+fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) {
     sw.set_size(LogicalSize::new(960.0, 400.0));
     let window = probe::CollapseProbe::new().unwrap();
     window.show().unwrap();
@@ -1221,5 +1304,70 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>) {
     data.set_insert_seq(data.get_insert_seq() + 1);
     settle(sw);
     assert_eq!(window.get_offset(), 0.0);
+
+    // 表格滚动后按钮出现；截图记录按钮可见状态，点击后表格与收起量一并归零。
+    let (collapsed, offset) = wheel(-300.0);
+    assert!(collapsed > 0.0 || offset > 0.0);
+    shoot_back_to_top(&window, sw, shots);
+
+    let theme = window.global::<probe::Theme>();
+    let position = LogicalPosition::new(
+        sw.size().width as f32 / 2.0,
+        (theme.get_control_height() + theme.get_space_16()) / 2.0,
+    );
+    let button = PointerEventButton::Left;
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    settle(sw);
+    assert_eq!((window.get_offset(), window.get_collapsed()), (0.0, 0.0));
     window.hide().unwrap();
+}
+
+/// 输出回到顶部按钮可见状态的浅色与深色离屏截图，并断言按钮文字已绘出。
+fn shoot_back_to_top(
+    window: &probe::CollapseProbe,
+    sw: &Rc<MinimalSoftwareWindow>,
+    shots: Option<&Path>,
+) {
+    let theme = window.global::<probe::Theme>();
+    for (mode, suffix) in [
+        (probe::ThemeMode::Light, "light"),
+        (probe::ThemeMode::Dark, "dark"),
+    ] {
+        theme.set_mode(mode);
+        let (width, height, pixels) = render_frame(sw);
+        let text = color_rgb(theme.get_text());
+        let toolbar_height = (theme.get_control_height() + theme.get_space_16()).ceil() as usize;
+        let center_x = width / 2;
+        assert!(
+            pixels.iter().enumerate().any(|(index, pixel)| {
+                let x = index % width;
+                let y = index / width;
+                (x as isize - center_x as isize).unsigned_abs() <= 90
+                    && y < toolbar_height
+                    && [pixel.red, pixel.green, pixel.blue] == text
+            }),
+            "滚动后应绘出“回到顶部”按钮文字"
+        );
+        if let Some(dir) = shots {
+            write_png(
+                &pixels,
+                width,
+                height,
+                &dir.join(format!("ledger-back-to-top-{suffix}.png")),
+            );
+        }
+    }
+}
+
+fn color_rgb(color: slint::Color) -> [u8; 3] {
+    let color = color.to_argb_u8();
+    [color.red, color.green, color.blue]
 }

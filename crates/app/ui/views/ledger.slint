@@ -7,9 +7,10 @@ import { LetterMark } from "../widgets/letter_mark.slint";
 import { Tag, TagTone } from "../widgets/tag.slint";
 
 export enum LedgerDimension {
+    request,
     model,
     project,
-    request,
+    session,
 }
 
 export enum LedgerStatusFilter {
@@ -152,13 +153,13 @@ export global LedgerData {
 }
 
 // 融合按钮组里的单个按钮：本身无边框与圆角，组内只用 1 px hairline 竖分隔线隔开；
-// 悬停为 surface 底，选中为 charge_off 底加底部 2 px charge 条，文字 lg 字号（ui.md §4.3）。
+// 悬停为 surface 底，选中为整钮 charge 底、文字 on_charge，文字 lg 字号（ui.md §4.3）。
 component SegmentButton {
     in property <string> label: "";
     in property <bool> active: false;
     callback clicked();
 
-    // 高度由所在布局给出（组内可用高度），保证选中条贴在组内底缘
+    // 高度由所在布局给出（组内可用高度）
     horizontal-stretch: 0;
     forward-focus: i-focus;
     accessible-role: button;
@@ -170,16 +171,9 @@ component SegmentButton {
     }
 
     Rectangle {
-        background: root.active ? Theme.charge_off
+        background: root.active ? Theme.charge
             : i-touch.has-hover ? Theme.surface
             : Theme.transparent_color;
-
-        // 选中项底部强调条
-        if root.active : Rectangle {
-            y: parent.height - self.height;
-            height: Theme.selected_bar_width;
-            background: Theme.charge;
-        }
 
         HorizontalLayout {
             padding-left: Theme.space_12;
@@ -188,7 +182,7 @@ component SegmentButton {
 
             Text {
                 text: root.label;
-                color: Theme.text;
+                color: root.active ? Theme.on_charge : Theme.text;
                 font-size: Theme.font_size_lg;
                 font-family: Theme.font_ui;
                 wrap: no-wrap;
@@ -943,6 +937,12 @@ export component LedgerView inherits Rectangle {
         return true;
     }
 
+    // 回到顶部：表格滚动位置与柱状图收起量一并归零（ui.md §4.3）
+    function scroll_to_top() {
+        root.collapsed = 0px;
+        i-list.content-y = 0px;
+    }
+
     // 展开组的加载行进入可视区时取下一页
     function load_more_if_visible() {
         if !LedgerData.has_more || LedgerData.loading_more || LedgerData.load_more_failed || LedgerData.load_more_row < 0 {
@@ -1064,16 +1064,31 @@ export component LedgerView inherits Rectangle {
                 spacing: Theme.space_8;
                 alignment: space-between;
 
-                // 左侧：维度按钮（模型 / 项目 / 请求），融合为一个整体
+                // 左侧：维度按钮（请求 / 模型 / 项目 / 会话），融合为一个整体
                 Rectangle {
                     height: Theme.control_height;
                     border-radius: Theme.radius_control;
-                    border-width: Theme.border_width;
-                    border-color: Theme.hairline;
                     background: Theme.bg;
+                    // 外框圆角裁切内部按钮：选中按钮的 charge 底在四角被裁掉
+                    clip: true;
 
                     HorizontalLayout {
                         spacing: Theme.zero;
+
+                        SegmentButton {
+                            label: @tr("请求");
+                            active: LedgerData.dimension == LedgerDimension.request;
+                            clicked => {
+                                LedgerData.dimension_changed(LedgerDimension.request);
+                            }
+                        }
+
+                        Rectangle {
+                            width: Theme.border_width;
+                            height: parent.height;
+                            horizontal-stretch: 0;
+                            background: Theme.hairline;
+                        }
 
                         SegmentButton {
                             label: @tr("模型");
@@ -1106,12 +1121,22 @@ export component LedgerView inherits Rectangle {
                         }
 
                         SegmentButton {
-                            label: @tr("请求");
-                            active: LedgerData.dimension == LedgerDimension.request;
+                            label: @tr("会话");
+                            active: LedgerData.dimension == LedgerDimension.session;
                             clicked => {
-                                LedgerData.dimension_changed(LedgerDimension.request);
+                                LedgerData.dimension_changed(LedgerDimension.session);
                             }
                         }
+                    }
+
+                    // 边框单独画一层，压在按钮之上：选中的 charge 底不再盖住外框边线
+                    Rectangle {
+                        width: 100%;
+                        height: 100%;
+                        background: Theme.transparent_color;
+                        border-width: Theme.border_width;
+                        border-color: Theme.hairline;
+                        border-radius: Theme.radius_control;
                     }
                 }
 
@@ -1132,9 +1157,9 @@ export component LedgerView inherits Rectangle {
                     Rectangle {
                         height: Theme.control_height;
                         border-radius: Theme.radius_control;
-                        border-width: Theme.border_width;
-                        border-color: Theme.hairline;
                         background: Theme.bg;
+                        // 外框圆角裁切内部按钮
+                        clip: true;
 
                         HorizontalLayout {
                             spacing: Theme.zero;
@@ -1162,6 +1187,16 @@ export component LedgerView inherits Rectangle {
                                 }
                             }
                         }
+
+                        // 边框单独画一层，压在按钮之上：选中的 charge 底不再盖住外框边线
+                        Rectangle {
+                            width: 100%;
+                            height: 100%;
+                            background: Theme.transparent_color;
+                            border-width: Theme.border_width;
+                            border-color: Theme.hairline;
+                            border-radius: Theme.radius_control;
+                        }
                     }
                 }
             }
@@ -1171,6 +1206,83 @@ export component LedgerView inherits Rectangle {
                 width: parent.width;
                 height: Theme.border_width;
                 background: Theme.hairline;
+            }
+
+            // 回到顶部按钮（ui.md §4.3）：表格已向上滚动（含柱状图已收起）时显示；
+            // 绝对定位在工具行正中，画在两组按钮之上
+            if root.scroll_offset > Theme.zero || root.collapsed > Theme.zero : Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: Theme.space_12 + 14px + Theme.space_4 + i-top-label.preferred-width + Theme.space_12;
+                height: Theme.control_height;
+                border-radius: Theme.radius_control;
+                border-width: Theme.border_width;
+                border-color: Theme.hairline;
+                background: i-top-touch.has-hover ? Theme.charge_off : Theme.surface;
+                forward-focus: i-top-focus;
+                accessible-role: button;
+                accessible-label: @tr("回到顶部");
+                accessible-action-default => {
+                    root.scroll_to_top();
+                }
+
+                HorizontalLayout {
+                    padding-left: Theme.space_12;
+                    padding-right: Theme.space_12;
+                    spacing: Theme.space_4;
+                    alignment: center;
+
+                    // 空心向上箭头：V 形箭头头部加竖杆
+                    Path {
+                        width: 14px;
+                        height: 14px;
+                        horizontal-stretch: 0;
+                        // 跨轴居中：布局单元默认按跨轴顶端对齐，箭头盒会高出文字中线
+                        cross-axis-self-alignment: center;
+                        viewbox-x: 0;
+                        viewbox-y: 0;
+                        viewbox-width: 14;
+                        viewbox-height: 14;
+                        stroke: Theme.text;
+                        stroke-width: Theme.icon_stroke;
+                        fill: Theme.transparent_color;
+                        commands: "M 1 7 L 7 1 L 13 7 M 7 1 L 7 13";
+                    }
+
+                    i-top-label := Text {
+                        text: @tr("回到顶部");
+                        color: Theme.text;
+                        font-size: Theme.font_size_lg;
+                        font-family: Theme.font_ui;
+                        wrap: no-wrap;
+                        vertical-alignment: center;
+                    }
+                }
+
+                i-top-touch := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.scroll_to_top();
+                    }
+                }
+
+                i-top-focus := FocusScope {
+                    x: Theme.zero;
+                    width: Theme.zero;
+                    key-pressed(event) => {
+                        if event.text == Key.Space || event.text == Key.Return {
+                            root.scroll_to_top();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
+
+                if i-top-focus.has-focus : Rectangle {
+                    border-radius: Theme.radius_control;
+                    border-width: Theme.focus_ring_width;
+                    border-color: Theme.focus_ring;
+                }
             }
         }
 
@@ -1205,12 +1317,14 @@ export component LedgerView inherits Rectangle {
                         // 日期固定窄列（前面是展开箭头占位）
                         Rectangle { width: 16px; horizontal-stretch: 0; }
                         HeaderCell { width: 88px; horizontal-stretch: 0; horizontal-alignment: left; text: @tr("日期"); }
-                        // 名称固定窄列，表头随维度变化
+                        // 名称固定窄列，表头随维度变化（请求维度写模型名）
                         HeaderCell {
                             width: 180px;
                             horizontal-stretch: 0;
                             horizontal-alignment: left;
-                            text: LedgerData.dimension == LedgerDimension.project ? @tr("项目") : @tr("模型");
+                            text: LedgerData.dimension == LedgerDimension.project ? @tr("项目")
+                                : LedgerData.dimension == LedgerDimension.session ? @tr("会话")
+                                : @tr("模型");
                         }
                         // 其余数字列分配剩余宽度
                         HeaderCell { text: @tr("实际消耗"); }

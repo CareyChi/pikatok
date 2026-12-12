@@ -396,7 +396,7 @@ mod harness {
         export { ClientBarData, ClientItem }
 
         export component ClientBarHarness inherits Window {
-            width: 256px;
+            width: 324px;
             height: 64px;
 
             ClientBar { }
@@ -404,9 +404,9 @@ mod harness {
     }
 }
 
-/// 按钮行里第 index 个按钮的中心：行内左边距 16、按钮宽 72、间距 4；首项是“全部”。
+/// 按钮行里第 index 个按钮的中心：行内左边距 0、按钮宽 108、间距 0；首项是“全部”。
 fn button_center(index: f32) -> LogicalPosition {
-    LogicalPosition::new(16.0 + 76.0 * index + 36.0, 32.0)
+    LogicalPosition::new(108.0 * index + 54.0, 32.0)
 }
 
 /// 客户端按钮行：首项是“全部”，其后是有用量记录的软件（ui.md §4.1）。
@@ -433,7 +433,7 @@ fn client_items(ids: &[&str]) -> Vec<harness::ClientItem> {
 /// 设置按钮行内容并重新渲染：布局随模型变化，指针命中测试才准。
 fn set_items(client_bar: &harness::ClientBarData, model: &Rc<VecModel<harness::ClientItem>>) {
     client_bar.set_items(ModelRc::from(Rc::clone(model)));
-    render(&offscreen_adapter(), 256, 64);
+    render(&offscreen_adapter(), 324, 64);
 }
 
 /// 打开客户端按钮行的离屏窗口。
@@ -441,8 +441,8 @@ fn client_bar_window() -> harness::ClientBarHarness {
     install_platform();
     let window = harness::ClientBarHarness::new().unwrap();
     window.show().unwrap();
-    window.window().set_size(LogicalSize::new(256.0, 64.0));
-    render(&offscreen_adapter(), 256, 64);
+    window.window().set_size(LogicalSize::new(324.0, 64.0));
+    render(&offscreen_adapter(), 324, 64);
     window
 }
 
@@ -575,7 +575,7 @@ fn drag_is_cancelled_when_the_row_shrinks_before_release() {
 
     // 拖动期间一次扫描让按钮行变少（client_bar.rs 的 sync_rows：同一个模型里删掉一行）
     model.remove(2);
-    render(&offscreen_adapter(), 256, 64);
+    render(&offscreen_adapter(), 324, 64);
     assert_eq!(client_bar.get_drag_index(), 1, "拖动仍在进行");
 
     // 松手时落点下标已越界：取消这次拖拽，不触发换位回调

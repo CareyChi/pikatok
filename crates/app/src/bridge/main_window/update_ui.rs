@@ -452,6 +452,13 @@ fn enter_card(window: &MainWindow) {
     window.set_update_shape_active(true);
     let full = WindowShape::full(window);
     let card = full.card();
+    if let Err(error) = platform::set_window_chrome(
+        window.window(),
+        false,
+        window.global::<Theme>().get_window_border(),
+    ) {
+        eprintln!("关闭更新窗口系统边框失败：{error}");
+    }
     if let Err(error) = full.apply(window) {
         eprintln!("设置更新窗口裁剪区域失败：{error}");
     }
@@ -476,6 +483,13 @@ fn finish_restore(window: &MainWindow) {
         window.set_update_has_new_version(false);
     }
     window.set_update_shape_active(false);
+    if let Err(error) = platform::set_window_chrome(
+        window.window(),
+        true,
+        window.global::<Theme>().get_window_border(),
+    ) {
+        eprintln!("恢复更新窗口系统边框失败：{error}");
+    }
     if let Err(error) = platform::clear_window_region(window.window()) {
         eprintln!("清除更新窗口裁剪区域失败：{error}");
     }
@@ -628,6 +642,11 @@ pub fn prepare_handoff(
 #[cfg(windows)]
 pub fn apply_handoff_region(window: &MainWindow) -> io::Result<()> {
     platform::disable_window_transitions(window.window(), true)?;
+    platform::set_window_chrome(
+        window.window(),
+        false,
+        window.global::<Theme>().get_window_border(),
+    )?;
     use slint::winit_030::WinitWindowAccessor;
 
     let w = window.window();

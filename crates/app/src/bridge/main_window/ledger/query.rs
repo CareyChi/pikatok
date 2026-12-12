@@ -71,6 +71,9 @@ pub fn build_detail_filter(
         GroupExpandTarget::Project(project_id) => {
             filter.project_id = Some(*project_id);
         }
+        GroupExpandTarget::Session(session) => {
+            filter.session_value = Some(session.clone());
+        }
     }
     Ok(filter)
 }

@@ -577,6 +577,7 @@ fn summarize(groups: &[UsageGroup]) -> Vec<GroupSummary> {
                 UsageGroupKey::Model(model) => model.clone(),
                 UsageGroupKey::Plugin(id) => id.clone(),
                 UsageGroupKey::Project { path, .. } => path.clone().unwrap_or_default(),
+                UsageGroupKey::Session(session) => session.clone().unwrap_or_default(),
             };
             (
                 name,
@@ -683,6 +684,17 @@ fn usage_groups_by_dimension_and_status() {
             ),
         ]
     );
+    assert_eq!(
+        groups(UsageDimension::Session, None, LedgerStatusFilter::All),
+        [
+            group("", 1, 500, M, 0, 0, "2026-12-04T02:00:00Z"),
+            group("sess-1", 3, 900, 6 * M, 7 * M, 0, "2026-12-07T01:15:00Z"),
+            group("sess-2", 1, 300, 0, 7 * M, 0, "2026-12-06T16:30:00Z"),
+            group("sess-ancient", 1, 700, 5 * M, 0, 0, "2026-11-29T03:00:00Z"),
+            group("sess-beta-today", 1, 800, 0, 0, 1, "2026-12-07T02:00:00Z"),
+            group("sess-old", 1, 400, 0, 0, 1, "2026-12-05T10:00:00Z"),
+        ]
+    );
     // 最近请求时间只取符合状态与插件条件的请求。
     assert_eq!(
         groups(UsageDimension::Model, None, LedgerStatusFilter::Unpriced),
@@ -735,6 +747,18 @@ fn usage_groups_by_dimension_and_status() {
         .unwrap()
         .is_empty()
     );
+    assert!(
+        query_usage_groups(
+            &db,
+            UsageDimension::Session,
+            inverted,
+            &tz,
+            None,
+            LedgerStatusFilter::All
+        )
+        .unwrap()
+        .is_empty()
+    );
 }
 
 #[test]
@@ -748,10 +772,12 @@ fn every_usage_group_has_matching_ledger_rows() {
     };
     let (start, end) = local_date_range_bounds(range, &tz).unwrap();
     let mut unknown_project_seen = false;
+    let mut unknown_session_seen = false;
     for dimension in [
         UsageDimension::Model,
         UsageDimension::Plugin,
         UsageDimension::Project,
+        UsageDimension::Session,
     ] {
         for plugin_id in [None, Some("plugin-alpha")] {
             for status in [LedgerStatusFilter::All, LedgerStatusFilter::Unpriced] {
@@ -776,6 +802,10 @@ fn every_usage_group_has_matching_ledger_rows() {
                             unknown_project_seen |= id.is_none();
                             filter.project_id = Some(*id);
                         }
+                        UsageGroupKey::Session(session) => {
+                            unknown_session_seen |= session.is_none();
+                            filter.session_value = Some(session.clone());
+                        }
                     }
                     let rows = query_ledger_page(&db, &filter, None, 100).unwrap().rows;
                     assert_eq!(rows.len() as u64, group.totals.requests, "{filter:?}");
@@ -789,6 +819,7 @@ fn every_usage_group_has_matching_ledger_rows() {
         }
     }
     assert!(unknown_project_seen);
+    assert!(unknown_session_seen);
 }
 
 #[test]
@@ -858,6 +889,37 @@ fn ledger_keyset_pagination_and_filters() {
     )
     .unwrap();
     assert_eq!(no_proj.rows.len(), 2); // r3, r8
+
+    let one_session = query_ledger_page(
+        &conn,
+        &LedgerFilter {
+            session_value: Some(Some("sess-1".into())),
+            ..Default::default()
+        },
+        None,
+        20,
+    )
+    .unwrap();
+    assert_eq!(one_session.rows.len(), 3); // r1, r2, r6
+    assert!(
+        one_session
+            .rows
+            .iter()
+            .all(|row| row.session.as_deref() == Some("sess-1"))
+    );
+
+    let no_session = query_ledger_page(
+        &conn,
+        &LedgerFilter {
+            session_value: Some(None),
+            ..Default::default()
+        },
+        None,
+        20,
+    )
+    .unwrap();
+    assert_eq!(no_session.rows.len(), 1); // r5
+    assert!(no_session.rows[0].session.is_none());
 
     // Filter by session + plugin_id and verify detail fields (reported_cost, stream_id, project_path)
     let sess_page = query_ledger_page(

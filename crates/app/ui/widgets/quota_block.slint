@@ -1,6 +1,6 @@
 // 订阅额度块（ui.md §4.4；dev-ui.md U32）。
 // 每个账户一组：左侧插件图标（在整组内容的垂直正中），右侧 5 小时与每周两个窗口并排成两列。
-// 每列两行：上行是周期标签（左）与刷新倒计时（右），下行是 4 个分块的额度条与节奏刻度。
+// 每列两行：上行是周期标签（左）与刷新倒计时（右），下行是 4 个分块的额度条。
 // 额度条按剩余比例从左起填充，填充色按剩余比例分四档：ok、tier-mid、ahead、low。
 // 块的高度由调用方给定，账户放不下时在块内滚动并在右缘显示滚动条。
 import { Theme } from "../theme.slint";
@@ -57,7 +57,7 @@ export struct QuotaWindowView {
     tier: QuotaBlockTier,
     // 颜色档位
     tone: QuotaBlockTone,
-    // 窗口剩余时间比例；小于 0 表示不画节奏刻度
+    // 窗口剩余时间比例；小于 0 表示无回满时间。本块不再画节奏刻度，字段由 Rust 侧填充
     tick: float,
 }
 
@@ -152,7 +152,7 @@ component QuotaBar inherits Rectangle {
     }
 }
 
-// 一个窗口列：上行是周期标签与刷新倒计时，下行是额度条与节奏刻度
+// 一个窗口列：上行是周期标签与刷新倒计时，下行是额度条
 component QuotaColumn inherits Rectangle {
     in property <QuotaWindowView> view;
     // 出错账户整组变灰
@@ -251,17 +251,6 @@ component QuotaColumn inherits Rectangle {
         bar-color: root.bar-color;
     }
 
-    // 节奏刻度：位于额度条下方，位置为窗口剩余时间比例
-    if root.view.tick >= 0 : Path {
-        x: root.view.tick * root.width - self.width / 2;
-        y: parent.height - self.height;
-        width: 7px;
-        height: 4px;
-        viewbox-width: 7;
-        viewbox-height: 4;
-        commands: "M 0 4 L 3.5 0 L 7 4 Z";
-        fill: Theme.text_dim;
-    }
 }
 
 // 一个账户组：左侧插件图标，右侧 5 小时与每周两列并排
@@ -387,8 +376,8 @@ component QuotaScroller inherits Rectangle {
         accessible-role: list;
 
         i-content := VerticalLayout {
-            // 右缘给滚动条与间距留出位置，避免压住右侧倒计时文字
-            width: max(Theme.zero, i-scroll.width - (i-scroll.content-height > i-scroll.height ? Theme.space_12 : Theme.zero));
+            // 内容宽度恒为可视宽度减 4 px：右侧留出滚动条轨道的空位，滚动条不盖住倒计时
+            width: i-scroll.width - Theme.space_4;
             spacing: Theme.space_8;
 
             for row in root.rows : QuotaGroup {
@@ -403,9 +392,9 @@ component QuotaScroller inherits Rectangle {
         }
     }
 
-    // 右缘滚动条：内容放不下时显示，轨道距块右缘 4
+    // 右缘滚动条：内容放不下时显示，浮在内容上方并贴住块右缘（声明在 Flickable 之后，故绘制在其上）
     if i-scroll.content-height > i-scroll.height : i-track := Rectangle {
-        x: parent.width - Theme.space_8;
+        x: parent.width - self.width;
         y: Theme.zero;
         width: Theme.space_4;
         height: parent.height;

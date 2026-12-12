@@ -71,7 +71,7 @@ export enum ResizeEdge {
 }
 
 // 标题栏左侧按钮：与客户端按钮同样式（ui.md §4.1）——无各自的边框与圆角，占满标题栏高度，
-// 悬停为 charge-off 底，选中为 charge_off 底加底部 2 px charge 条；按钮间由调用方用竖分隔线隔开。
+// 悬停为 charge-off 底，选中为整块 charge 底加 on-charge 文字（不画底部亮条）；按钮间由调用方用竖分隔线隔开。
 component TitleNavButton {
     in property <string> label: "";
     in property <bool> active: false;
@@ -88,17 +88,11 @@ component TitleNavButton {
         root.clicked();
     }
 
+    // 选中时整块按钮底色为 charge（ui.md §4.1），不画底部亮条
     Rectangle {
-        background: root.active ? Theme.charge_off
+        background: root.active ? Theme.charge
             : i-touch.has-hover ? Theme.charge_off
             : Theme.transparent_color;
-    }
-
-    // 选中项底部强调条
-    if root.active : Rectangle {
-        y: parent.height - self.height;
-        height: Theme.selected_bar_width;
-        background: Theme.charge;
     }
 
     HorizontalLayout {
@@ -108,7 +102,7 @@ component TitleNavButton {
 
         Text {
             text: root.label;
-            color: Theme.text;
+            color: root.active ? Theme.on_charge : Theme.text;
             font-size: Theme.font_size_title;
             font-family: Theme.font_ui;
             font-weight: Theme.font_weight_strong;
@@ -652,7 +646,7 @@ export component MainWindow inherits Window {
 
                     // 左侧：概览、定价、设置（按钮之间只用 1 px hairline 竖分隔线隔开，ui.md §4.1）
                     HorizontalLayout {
-                        x: Theme.space_16;
+                        x: Theme.zero;
                         width: self.preferred-width;
                         height: Theme.titlebar_height;
                         spacing: Theme.zero;
@@ -972,6 +966,7 @@ export component MainWindow inherits Window {
                             height: i-filter.height;
 
                             i-filter := FilterHeader {
+                                width: parent.width;
                                 active_preset: root.active_preset;
                                 custom_start: root.custom_start;
                                 custom_end: root.custom_end;
