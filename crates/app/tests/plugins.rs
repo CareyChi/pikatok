@@ -650,6 +650,57 @@ fn plugin_section_and_consent_dialog() {
     );
     let db_path = data_dir.join("data.db");
     let writer = writer(&db_path);
+    // 截留写入，让读取线程始终看到初始快照。打开目录的回复标记此前的读取已交付。
+    {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let view = module(
+            &harness,
+            &data_dir,
+            &db_path,
+            tx,
+            BUILTINS,
+            Rc::clone(&settings),
+        );
+        let data = harness.data();
+        view.borrow_mut().activate();
+        harness.pump_until(|| !data.get_loading());
+        data.invoke_expand_toggled("example-agent".into());
+        let add = |index| {
+            data.invoke_add_root_requested();
+            data.set_root_id_index(index);
+            data.invoke_add_root_confirmed();
+            harness.pump_until(|| !data.get_picking());
+        };
+        let patch = || {
+            let WriteRequest::PluginState { patch, .. } = rx.try_recv().unwrap() else {
+                panic!("预期插件写入");
+            };
+            patch
+        };
+        view.borrow_mut().window_shown();
+        data.invoke_enable_toggled("example-agent".into(), false);
+        assert_eq!(patch().enabled, Some(false));
+        data.invoke_open_folder_requested();
+        harness.pump_until(|| data.get_open_failed());
+        assert!(!harness.row("example-agent").unwrap().enabled);
+        assert!(!data.get_consent_open());
+        data.invoke_enable_toggled("example-agent".into(), true);
+        assert_eq!(patch().enabled, Some(true));
+        add(0);
+        assert_eq!(patch().extra_roots.unwrap().len(), 1);
+        data.invoke_reload_requested();
+        data.invoke_open_folder_requested();
+        harness.pump_until(|| data.get_open_failed());
+        add(1);
+        assert_eq!(patch().extra_roots.unwrap().len(), 2);
+        for _ in 0..4 {
+            view.borrow_mut().write_confirmed();
+        }
+        harness.pump_until(|| data.get_consent_open());
+        assert_eq!(data.get_consent().id, "sample-user");
+        data.invoke_consent_dismissed();
+        data.set_open_failed(false);
+    }
     let changes = Rc::new(RefCell::new(Vec::new()));
     let plugins = module(
         &harness,

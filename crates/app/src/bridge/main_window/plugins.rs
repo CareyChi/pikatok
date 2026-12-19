@@ -62,13 +62,13 @@ pub struct PluginsConfig {
 
 #[derive(PartialEq, Eq)]
 enum Job {
-    Load,
+    Load(u64),
     Stats(String),
     OpenFolder,
 }
 
 enum Reply {
-    Loaded(Result<Vec<Entry>, ()>),
+    Loaded(u64, Result<Vec<Entry>, ()>),
     Stats(String, Result<Vec<StreamStats>, ()>),
     Picked {
         id: String,
@@ -94,6 +94,8 @@ pub struct PluginSettings {
 
     entries: Vec<Entry>,
     loaded: bool,
+    write_seq: u64,
+    load_pending: bool,
     expanded: Option<String>,
     /// 展开行的数据流统计；尚未返回时为 `None`。
     stats: Option<Result<Vec<StreamStats>, ()>>,
@@ -174,6 +176,8 @@ impl PluginSettings {
             listener: None,
             entries: Vec::new(),
             loaded: false,
+            write_seq: 0,
+            load_pending: false,
             expanded: None,
             stats: None,
             ask_on_load: false,
@@ -203,6 +207,17 @@ impl PluginSettings {
     pub fn write_confirmed(&mut self) {
         if let Some(id) = self.unconfirmed.pop_front().flatten() {
             self.clear_user_env(&id);
+        }
+        if self.load_pending && self.unconfirmed.is_empty() {
+            self.request_load();
+        }
+    }
+
+    // 跨过写入的读取由最后一次确认重新发起，保留待授权询问等请求。
+    fn request_load(&mut self) {
+        self.load_pending = true;
+        if self.unconfirmed.is_empty() {
+            self.request(Job::Load(self.write_seq));
         }
     }
 
@@ -245,8 +260,14 @@ impl PluginSettings {
     fn deliver(&mut self, window: &MainWindow) {
         let data = window.global::<PluginsData>();
         while let Ok(reply) = self.replies.try_recv() {
+            if let Reply::Loaded(seq, _) = &reply {
+                if *seq != self.write_seq {
+                    continue;
+                }
+                self.load_pending = false;
+            }
             match reply {
-                Reply::Loaded(Ok(entries)) => {
+                Reply::Loaded(_, Ok(entries)) => {
                     self.entries = entries;
                     self.loaded = true;
                     data.set_read_failed(false);
@@ -264,7 +285,7 @@ impl PluginSettings {
                     self.advance_consent();
                     self.publish(window);
                 }
-                Reply::Loaded(Err(())) => {
+                Reply::Loaded(_, Err(())) => {
                     data.set_read_failed(true);
                     data.set_loading(false);
                 }
@@ -503,6 +524,7 @@ impl PluginSettings {
             })
             .is_ok();
         if sent {
+            self.write_seq += 1;
             self.unconfirmed
                 .push_back(clears_env.then(|| id.to_owned()));
         }
@@ -518,7 +540,7 @@ impl PluginSettings {
 
     fn reload(&mut self, window: &MainWindow) {
         window.global::<PluginsData>().set_save_failed(false);
-        self.request(Job::Load);
+        self.request_load();
         self.request_stats();
         self.notify(PluginsChanged::Reload);
     }
@@ -839,7 +861,7 @@ impl ViewModule for PluginSettings {
         data.set_save_failed(false);
         data.set_open_failed(false);
         data.set_loading(!self.loaded && !data.get_read_failed());
-        self.request(Job::Load);
+        self.request_load();
         self.request_stats();
     }
 
@@ -858,14 +880,14 @@ impl ViewModule for PluginSettings {
 
     fn data_changed(&mut self, signal: &ChangeSignal) {
         match signal {
-            ChangeSignal::PluginChanged { .. } => self.request(Job::Load),
+            ChangeSignal::PluginChanged { .. } => self.request_load(),
             ChangeSignal::Usage { plugin_id, .. } | ChangeSignal::FileReset { plugin_id, .. } => {
                 // “未发现”的插件出现用量说明根目录已经出现。
                 if self
                     .entry(plugin_id)
                     .is_some_and(|entry| group(entry) == PluginGroup::Missing)
                 {
-                    self.request(Job::Load);
+                    self.request_load();
                 }
                 if self.expanded.as_ref() == Some(plugin_id) {
                     self.request_stats();
@@ -873,7 +895,7 @@ impl ViewModule for PluginSettings {
             }
             ChangeSignal::Purged { .. } => self.request_stats(),
             ChangeSignal::RollupRebuilt => {
-                self.request(Job::Load);
+                self.request_load();
                 self.request_stats();
             }
             _ => {}
@@ -882,7 +904,7 @@ impl ViewModule for PluginSettings {
 
     fn window_shown(&mut self) {
         self.ask_on_load = true;
-        self.request(Job::Load);
+        self.request_load();
     }
 }
 
@@ -1028,7 +1050,8 @@ fn spawn_worker(
 
 fn run_job(job: Job, config: &WorkerConfig) -> Reply {
     match job {
-        Job::Load => Reply::Loaded(
+        Job::Load(seq) => Reply::Loaded(
+            seq,
             load::load(
                 &config.data_dir,
                 &config.db_path,

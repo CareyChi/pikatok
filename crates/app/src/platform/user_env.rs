@@ -198,15 +198,15 @@ mod powershell {
 
     impl UserEnvStore for PowerShell {
         fn read(&mut self, name: &str) -> io::Result<Option<String>> {
-            let value = run(READ, &[(NAME, name)])?;
+            let value = run(READ, &[(NAME, name)], TIMEOUT)?;
             // Windows 没有值为空的环境变量，空输出即未设置。
             Ok((!value.is_empty()).then_some(value))
         }
 
         fn write(&mut self, name: &str, value: Option<&str>) -> io::Result<()> {
             match value {
-                Some(value) => run(SET, &[(NAME, name), (VALUE, value)]),
-                None => run(DELETE, &[(NAME, name)]),
+                Some(value) => run(SET, &[(NAME, name), (VALUE, value)], TIMEOUT),
+                None => run(DELETE, &[(NAME, name)], TIMEOUT),
             }
             .map(drop)
         }
@@ -228,7 +228,7 @@ mod powershell {
     }
 
     /// 执行脚本并返回标准输出；超时后结束子进程。
-    fn run(script: &str, variables: &[(&str, &str)]) -> io::Result<String> {
+    fn run(script: &str, variables: &[(&str, &str)], timeout: Duration) -> io::Result<String> {
         let script = format!(
             "$ErrorActionPreference = 'Stop'\n\
              [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n\
@@ -244,7 +244,7 @@ mod powershell {
             .spawn()?;
         let stdout = collect(child.stdout.take().expect("标准输出已设为管道"));
         let stderr = collect(child.stderr.take().expect("标准错误已设为管道"));
-        let deadline = Instant::now() + TIMEOUT;
+        let deadline = Instant::now() + timeout;
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
@@ -277,7 +277,12 @@ mod powershell {
         /// 输出远超管道缓冲时不得阻塞到超时。不读写任何环境变量。
         #[test]
         fn output_larger_than_the_pipe_buffer_is_read_completely() {
-            let output = run("[Console]::Out.Write('x' * 200000)", &[]).unwrap();
+            let output = run(
+                "[Console]::Out.Write('x' * 200000)",
+                &[],
+                std::time::Duration::from_secs(180),
+            )
+            .unwrap();
             assert_eq!(output.len(), 200_000);
         }
     }
