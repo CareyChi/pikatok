@@ -110,38 +110,184 @@ fn pixel(width: u32, rgb: &[u8], scale: f32, x: f32, y: f32) -> [u8; 3] {
     rgb[i..i + 3].try_into().unwrap()
 }
 
-fn is_yellow_like(c: [u8; 3], yellow: [u8; 3]) -> bool {
-    let dist = u32::from(c[0].abs_diff(yellow[0]))
-        + u32::from(c[1].abs_diff(yellow[1]))
-        + u32::from(c[2].abs_diff(yellow[2]));
-    dist < 140
+fn is_color_like(c: [u8; 3], target: [u8; 3], max_dist: u32) -> bool {
+    let dist = u32::from(c[0].abs_diff(target[0]))
+        + u32::from(c[1].abs_diff(target[1]))
+        + u32::from(c[2].abs_diff(target[2]));
+    dist < max_dist
 }
 
-/// 扫描整行物理像素高度，返回垂直黄边所在的逻辑 x 坐标（相邻 2px 视为同一条边，避免高 DPI 跳过 1px 竖边）。
-fn vertical_yellow_edges(w: u32, rgb: &[u8], scale: f32, yellow: [u8; 3]) -> Vec<f32> {
-    let min_hits = (10. * scale).round().max(1.) as usize;
+fn is_yellow_like(c: [u8; 3], yellow: [u8; 3]) -> bool {
+    is_color_like(c, yellow, 140)
+}
+
+fn is_hairline_like(c: [u8; 3], hairline: [u8; 3]) -> bool {
+    is_color_like(c, hairline, 20)
+}
+
+/// 时间范围行的上/下边框与中部物理行号，以及对应的圆角内缩（逻辑像素）。
+struct RangeRowGeometry {
+    top_row: usize,
+    bottom_row: usize,
+    mid_row: usize,
+    top_inset: f32,
+    bottom_inset: f32,
+    border_width: f32,
+}
+
+impl RangeRowGeometry {
+    fn from_theme(theme: &Theme<'_>, crop_y: u32, scale: f32) -> Self {
+        let origin_y = theme.get_titlebar_height() + theme.get_client_bar_height();
+        let top_y = (theme.get_range_row_height() - theme.get_preset_height()) * 0.5;
+        let bottom_y = top_y + theme.get_preset_height();
+        let border_width = theme.get_border_width();
+        let radius = theme.get_radius_control();
+        let crop_top = (crop_y as f32 * scale).round();
+        // Slint 渲染器按物理像素对齐边框矩形的上下外边（1.75x 下 192.5 -> 193, 234.5 -> 235）。
+        let top_row = ((origin_y + top_y) * scale).round() - crop_top;
+        let bottom_row = ((origin_y + bottom_y) * scale).round() - 1.0 - crop_top;
+        let mid_row =
+            ((origin_y + top_y + theme.get_preset_height() * 0.5) * scale).floor() - crop_top;
+        let corner_inset = |y_rel: f32| {
+            let dy = (radius - y_rel).max(0.);
+            radius - (radius * radius - dy * dy).max(0.).sqrt()
+        };
+        let half_px_logical = 0.5 / scale;
+        Self {
+            top_row: top_row as usize,
+            bottom_row: bottom_row as usize,
+            mid_row: mid_row as usize,
+            top_inset: corner_inset(half_px_logical),
+            bottom_inset: corner_inset(half_px_logical),
+            border_width,
+        }
+    }
+}
+
+fn row_pixel(w: u32, rgb: &[u8], row: usize, px: usize) -> [u8; 3] {
+    let i = 3 * (row * w as usize + px);
+    [rgb[i], rgb[i + 1], rgb[i + 2]]
+}
+
+/// 扫描单个物理行，返回匹配颜色的连续段，并按圆角几何还原为逻辑边界 (left, right)。
+fn row_border_runs(
+    w: u32,
+    rgb: &[u8],
+    scale: f32,
+    row: usize,
+    inset: f32,
+    matches: impl Fn([u8; 3]) -> bool,
+) -> Vec<(f32, f32)> {
+    let mut runs = Vec::new();
+    let mut start = None;
+    for px in 0..w as usize {
+        if matches(row_pixel(w, rgb, row, px)) {
+            start.get_or_insert(px);
+        } else if let Some(a) = start.take() {
+            runs.push((a as f32 / scale - inset, px as f32 / scale + inset));
+        }
+    }
+    if let Some(a) = start {
+        runs.push((a as f32 / scale - inset, w as f32 / scale + inset));
+    }
+    runs
+}
+
+/// 从静止画面上/下边框行量出 6 个按钮的左右范围，并要求两行结果一致。
+fn measure_range_buttons(
+    w: u32,
+    rgb: &[u8],
+    scale: f32,
+    geom: &RangeRowGeometry,
+    hairline: [u8; 3],
+    yellow: [u8; 3],
+) -> Vec<(f32, f32)> {
+    let is_border = |c| is_hairline_like(c, hairline) || is_yellow_like(c, yellow);
+    let top_runs = row_border_runs(w, rgb, scale, geom.top_row, geom.top_inset, is_border);
+    let bottom_runs = row_border_runs(w, rgb, scale, geom.bottom_row, geom.bottom_inset, is_border);
+    assert_eq!(
+        top_runs.len(),
+        6,
+        "静止画面上边框行应量出 6 个按钮，实际 {top_runs:?}"
+    );
+    assert_eq!(
+        bottom_runs.len(),
+        6,
+        "静止画面下边框行应量出 6 个按钮，实际 {bottom_runs:?}"
+    );
+    for (i, (t, b)) in top_runs.iter().zip(&bottom_runs).enumerate() {
+        assert!(
+            (t.0 - b.0).abs() <= 1.0 && (t.1 - b.1).abs() <= 1.0,
+            "静止画面第 {i} 个按钮上/下边框起止不一致：top={t:?}, bottom={b:?}"
+        );
+    }
+    top_runs
+        .into_iter()
+        .zip(bottom_runs)
+        .map(|(t, b)| ((t.0 + b.0) * 0.5, (t.1 + b.1) * 0.5))
+        .collect()
+}
+
+/// 检查时间范围行黄框：上/下边框行各恰有一段连续黄色且起止一致；
+/// 推导出的左右边界处在中部高度有竖直黄边；跨过的每个空隙中心上、下两行均为黄色。
+/// 返回 (黄框左右边界, 是否跨过至少一个空隙)。
+fn check_range_box_frame(
+    time: u64,
+    w: u32,
+    rgb: &[u8],
+    scale: f32,
+    geom: &RangeRowGeometry,
+    yellow: [u8; 3],
+    gaps: &[(f32, f32)],
+) -> Result<((f32, f32), bool), String> {
+    let is_yellow = |c| is_yellow_like(c, yellow);
+    let top_runs = row_border_runs(w, rgb, scale, geom.top_row, geom.top_inset, is_yellow);
+    let bottom_runs = row_border_runs(w, rgb, scale, geom.bottom_row, geom.bottom_inset, is_yellow);
+    if top_runs.len() != 1 || bottom_runs.len() != 1 {
+        return Err(format!(
+            "第 {time}ms 上/下边框行应各恰有一段连续黄色，实际 top={top_runs:?}, bottom={bottom_runs:?}"
+        ));
+    }
+    let (top_box, bot_box) = (top_runs[0], bottom_runs[0]);
+    if (top_box.0 - bot_box.0).abs() > 1.0 || (top_box.1 - bot_box.1).abs() > 1.0 {
+        return Err(format!(
+            "第 {time}ms 上/下黄框起止不一致：top={top_box:?}, bottom={bot_box:?}"
+        ));
+    }
+    let (left, right) = ((top_box.0 + bot_box.0) * 0.5, (top_box.1 + bot_box.1) * 0.5);
     let h = rgb.len() / 3 / w as usize;
-    let y0 = (6. * scale).floor() as usize;
-    let y1 = ((32. * scale).ceil() as usize).min(h);
-    let mut xs = Vec::new();
-    for x in 0..w as usize {
-        let hits = (y0..y1)
-            .filter(|&y| {
-                let i = 3 * (y * w as usize + x);
-                is_yellow_like([rgb[i], rgb[i + 1], rgb[i + 2]], yellow)
-            })
-            .count();
-        if hits >= min_hits {
-            xs.push(x as f32 / scale);
+    let has_vertical_yellow_near = |edge: f32| {
+        let x0 = ((edge - geom.border_width).max(0.) * scale).floor() as usize;
+        let x1 = (((edge + geom.border_width) * scale).ceil() as usize).min(w as usize - 1);
+        let y_half = (2.0 * scale).ceil() as usize;
+        let y0 = geom.mid_row.saturating_sub(y_half);
+        let y1 = (geom.mid_row + y_half).min(h - 1);
+        (x0..=x1).any(|px| (y0..=y1).all(|y| is_yellow(row_pixel(w, rgb, y, px))))
+    };
+    if !has_vertical_yellow_near(left) || !has_vertical_yellow_near(right) {
+        return Err(format!(
+            "第 {time}ms 黄框边界 [{left:.2}, {right:.2}] 中部高度缺少竖直黄边"
+        ));
+    }
+    let mut crossed_gap = false;
+    let margin = geom.top_inset.max(geom.bottom_inset);
+    let straight_start = (left + margin) * scale;
+    let straight_end = (right - margin) * scale;
+    for &(g0, g1) in gaps {
+        let mid = (g0 + g1) * 0.5;
+        let px = (mid * scale).round() as usize;
+        if (px as f32) >= straight_start && (px as f32 + 1.0) <= straight_end {
+            crossed_gap = true;
+            let top = is_yellow(row_pixel(w, rgb, geom.top_row, px));
+            let bottom = is_yellow(row_pixel(w, rgb, geom.bottom_row, px));
+            if !top || !bottom {
+                return Err(format!(
+                    "第 {time}ms 经过空隙 ({g0:.2}..{g1:.2}) 中心 {mid:.2} 时应能看到上、下两条黄边（top={top}, bottom={bottom}）"
+                ));
+            }
         }
     }
-    let mut edges = Vec::new();
-    for x in xs {
-        if edges.last().is_none_or(|prev: &f32| x - *prev > 2.) {
-            edges.push(x);
-        }
-    }
-    edges
+    Ok(((left, right), crossed_gap))
 }
 
 /// 列表行悬停：60 ms 进入终值；移开后 60 ms 仍为中间值、130 ms 回到静止底色。
@@ -150,8 +296,8 @@ fn verify_ledger_row_hover(rig: &Rig, win: &MainWindow, scale: f32) {
     let rest = color(theme.get_surface());
     let hovered = color(theme.get_bg());
     let sample = || {
-        let (w, _, rgb) = rig.draw((40, 412, 40, 26), scale);
-        pixel(w, &rgb, scale, 10., 12.)
+        let (w, _, rgb) = rig.draw((2, 412, 8, 26), scale);
+        pixel(w, &rgb, scale, 4., 12.)
     };
     let distance = |a: [u8; 3], b: [u8; 3]| {
         a.into_iter()
@@ -395,40 +541,92 @@ fn production_motion_frames() {
         win.set_active_view(MainView::Overview);
         rig.draw((0, 0, 1, 1), scale);
         rig.advance(1000);
-        win.set_active_preset(RangePreset::ThisMonth);
         let theme = win.global::<Theme>();
         let yellow = color(theme.get_charge());
+        let hairline = color(theme.get_hairline());
+        let bg = color(theme.get_bg());
         let fill = color(theme.get_charge_off());
+        let range_y = (theme.get_titlebar_height() + theme.get_client_bar_height()).round() as u32;
+        let range_crop = (0, range_y, 900, 38);
+        let geom = RangeRowGeometry::from_theme(&theme, range_y, scale);
+        // 切换前的静止画面：从按钮上/下边框行量出 6 个按钮与 5 个空隙。
+        let (rest_w, _, rest_rgb) = rig.draw(range_crop, scale);
+        let buttons = measure_range_buttons(rest_w, &rest_rgb, scale, &geom, hairline, yellow);
+        let gaps: Vec<(f32, f32)> = buttons.windows(2).map(|w| (w[0].1, w[1].0)).collect();
+        for &(g0, g1) in &gaps {
+            assert!(g0 < g1, "相邻按钮间应有正向空隙，实际 {buttons:?}");
+        }
+        if output.is_some() {
+            println!(
+                "U66-range {tag}-{}: buttons={buttons:?}",
+                (scale * 100.) as u32
+            );
+        }
+        let target_btn = buttons[3];
+        win.set_active_preset(RangePreset::ThisMonth);
+        let mut crossed_sample = None;
+        let margin = geom.top_inset.max(geom.bottom_inset);
         s.record_with(
             "U66-range",
-            (0, 104, 520, 38),
+            range_crop,
             [20, 70, 140, 215],
             |time, w, rgb| {
-                let get = |x, y| pixel(w, rgb, scale, x, y);
-                let edges = vertical_yellow_edges(w, rgb, scale, yellow);
-                assert_eq!(
-                    edges.len(),
-                    2,
-                    "第 {time}ms 整个画面里应只有一组完整的左右黄边，实际 {edges:?}"
-                );
-                if time == 70 {
-                    // 中途帧选中框正跨过 136 处的空隙：空隙内能看到上、下两条黄边。
-                    let top = (4..10).any(|y| is_yellow_like(get(136., y as f32), yellow));
-                    let bottom = (26..32).any(|y| is_yellow_like(get(136., y as f32), yellow));
-                    assert!(
-                        top && bottom,
-                        "第 70ms 经过 136 空隙时应能看到上、下两条黄边（top={top}, bottom={bottom}）"
-                    );
+                let (box_span, crossed) =
+                    check_range_box_frame(time, w, rgb, scale, &geom, yellow, &gaps)
+                        .unwrap_or_else(|e| panic!("{e}"));
+                if [20, 70, 140].contains(&time)
+                    && crossed
+                    && crossed_sample.is_none()
+                    && let Some(&gap) = gaps.iter().find(|&&(g0, g1)| {
+                        let px = (((g0 + g1) * 0.5) * scale).round();
+                        px >= (box_span.0 + margin) * scale
+                            && px + 1.0 <= (box_span.1 - margin) * scale
+                    })
+                {
+                    crossed_sample = Some((time, w, rgb.to_vec(), box_span, gap));
                 }
             },
         );
-        // 终点 frame：完整黄框与目标按钮（本月）边界一致。
-        let (end_w, _, end_rgb) = rig.draw((0, 104, 520, 38), scale);
-        let end_edges = vertical_yellow_edges(end_w, &end_rgb, scale, yellow);
-        assert_eq!(end_edges.len(), 2, "终点应只有一组左右黄边：{end_edges:?}");
+        let (neg_time, neg_w, orig_neg_rgb, neg_box, (g0, g1)) =
+            crossed_sample.expect("20/70/140ms 三帧中至少一帧的黄框应跨过某个空隙");
+        // 负例 1：在空隙中心抹掉上、下黄边，检查函数必须判失败。
+        let mut neg_rgb = orig_neg_rgb.clone();
+        let mid_px = (((g0 + g1) * 0.5) * scale).round() as usize;
+        let px0 = mid_px.saturating_sub(1);
+        let px1 = (mid_px + 1).min(neg_w as usize - 1);
+        for row in [geom.top_row, geom.bottom_row] {
+            for px in px0..=px1 {
+                let i = 3 * (row * neg_w as usize + px);
+                neg_rgb[i..i + 3].copy_from_slice(&bg);
+            }
+        }
         assert!(
-            (215.0..=222.0).contains(&end_edges[0]) && (258.0..=268.0).contains(&end_edges[1]),
-            "终点黄框应与“本月”按钮边界一致，实际 {end_edges:?}"
+            check_range_box_frame(neg_time, neg_w, &neg_rgb, scale, &geom, yellow, &gaps).is_err(),
+            "负例：抹掉空隙 ({g0:.2}..{g1:.2}) 处黄边后检查函数必须判失败"
+        );
+        // 负例 2：在空隙与黄框之外的上/下边框行多画一段黄边，检查函数必须判失败。
+        let mut extra_rgb = orig_neg_rgb;
+        let ex0 = ((neg_box.1 + 10.0) * scale).ceil() as usize;
+        let ex1 = (((neg_box.1 + 20.0) * scale).floor() as usize).min(neg_w as usize - 1);
+        for row in [geom.top_row, geom.bottom_row] {
+            for px in ex0..=ex1 {
+                let i = 3 * (row * neg_w as usize + px);
+                extra_rgb[i..i + 3].copy_from_slice(&yellow);
+            }
+        }
+        assert!(
+            check_range_box_frame(neg_time, neg_w, &extra_rgb, scale, &geom, yellow, &gaps)
+                .is_err(),
+            "负例：在黄框外多画一段黄边后检查函数必须判失败"
+        );
+        // 终点 frame：完整黄框与量出的目标按钮（本月）边界相差不超过 1 逻辑像素。
+        let (end_w, _, end_rgb) = rig.draw(range_crop, scale);
+        let (end_box, _) =
+            check_range_box_frame(1000, end_w, &end_rgb, scale, &geom, yellow, &gaps)
+                .unwrap_or_else(|e| panic!("终点黄框检查失败：{e}"));
+        assert!(
+            (end_box.0 - target_btn.0).abs() <= 1.0 && (end_box.1 - target_btn.1).abs() <= 1.0,
+            "终点黄框应与“本月”按钮边界 {target_btn:?} 相差不超过 1 逻辑像素，实际 {end_box:?}"
         );
         clients.set_selected_plugin_id("N".into());
         s.record_with(
@@ -445,9 +643,7 @@ fn production_motion_frames() {
                             ends.0 <= 2 && (105..=109).contains(&ends.1),
                             "收底时不能提前滑动：{ends:?}"
                         );
-                        assert!(
-                            at(15., 4.) != fill && at(15., 52.) == fill && at(258., 52.) != fill
-                        );
+                        assert!(at(4., 4.) != fill && at(4., 52.) == fill && at(254., 52.) != fill);
                     }
                     130 | 255 => {
                         let limits = if time == 130 {
@@ -467,7 +663,7 @@ fn production_motion_frames() {
                     _ => {
                         assert!((251..=253).contains(&ends.0) && (322..=324).contains(&ends.1));
                         assert!(
-                            at(258., 4.) != fill && at(258., 52.) == fill && at(15., 52.) != fill,
+                            at(254., 4.) != fill && at(254., 52.) == fill && at(4., 52.) != fill,
                             "最后一段应只在新项向上展开"
                         );
                     }
@@ -476,11 +672,11 @@ fn production_motion_frames() {
         );
         let (w, _, rgb) = rig.draw((0, 40, 425, 65), scale);
         assert_eq!(
-            pixel(w, &rgb, scale, 258., 3.),
+            pixel(w, &rgb, scale, 254., 3.),
             fill,
             "最终新项顶边以内必须已填满"
         );
-        assert_ne!(pixel(w, &rgb, scale, 15., 52.), fill, "旧项没有残留");
+        assert_ne!(pixel(w, &rgb, scale, 4., 52.), fill, "旧项没有残留");
         pointer(&win, 145., 72.);
         press(&win, 145., 72., true);
         pointer(&win, 336., 72.);
