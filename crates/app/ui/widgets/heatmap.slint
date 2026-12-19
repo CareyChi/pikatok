@@ -63,6 +63,9 @@ export global HeatmapData {
     private property <float> elapsed: !moving || Theme.motion_chart == 0ms ? 1 :
         clamp((animation-tick() - started) / Theme.motion_chart, 0, 1);
     out property <float> blend: 1 - (1 - elapsed) * (1 - elapsed) * (1 - elapsed);
+    // 移除柱在 320 ms 过渡的前一半（160 ms）内完成归零与淡出。
+    private property <float> exit-elapsed: clamp(elapsed * 2, 0, 1);
+    out property <float> exit-blend: 1 - (1 - exit-elapsed) * (1 - exit-elapsed) * (1 - exit-elapsed);
     changed elapsed => { if (elapsed >= 1) { moving = false; } }
     public function transition(animate-it: bool) {
         started = animation-tick();

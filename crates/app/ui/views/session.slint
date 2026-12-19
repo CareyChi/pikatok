@@ -3,6 +3,7 @@ import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { TextField } from "../widgets/text_field.slint";
 import { PluginIcons } from "../widgets/plugin_icons.slint";
+import { EscTag } from "../widgets/esc_tag.slint";
 
 export struct SessionRow {
     kind: int, turn: int, item: int, text: string, meta: string, extra: string,
@@ -103,8 +104,14 @@ component SmallButton inherits Rectangle {
     border-radius: Theme.radius_control;
     border-width: root.outlined ? Theme.border_width : Theme.zero;
     border-color: root.outlined ? Theme.hairline : Theme.transparent_color;
-    background: root.active ? Theme.charge_off : touch.has-hover ? root.hover-bg : root.outlined ? Theme.surface : Theme.transparent_color;
-    animate background { duration: Theme.motion_hover; easing: ease-out; }
+    private property <float> hover-amount: touch.has-hover ? 1 : 0;
+    animate hover-amount { duration: Theme.motion_hover; easing: ease-out; }
+    private property <float> active-amount: root.active ? 1 : 0;
+    animate active-amount { duration: Theme.motion_hover; easing: ease-out; }
+    background: Theme.charge_off.mix(
+        root.outlined ? root.hover-bg.mix(Theme.surface, self.hover-amount) : root.hover-bg.with-alpha(self.hover-amount),
+        self.active-amount
+    );
     accessible-role: button;
     accessible-label: root.spoken;
     accessible-action-default => { root.activated(); }
@@ -151,8 +158,9 @@ component TranscriptRow inherits Rectangle {
     height: (body.preferred-height + (root.k == 7 ? Theme.space_16 : Theme.space_4)) * (root.entry.hidden-step ? root.fold : 1);
     opacity: root.entry.hidden-step ? root.fold : 1;
     clip: true;
-    background: entry.matched || root.flash == entry.turn ? Theme.charge_off : Theme.transparent_color;
-    animate background { duration: Theme.motion_hover; }
+    private property <float> highlight-amount: entry.matched || root.flash == entry.turn ? 1 : 0;
+    animate highlight-amount { duration: Theme.motion_hover; }
+    background: Theme.charge_off.with-alpha(self.highlight-amount);
     body := VerticalLayout {
         x: (root.width - root.inner) / 2;
         width: root.inner;
@@ -412,7 +420,12 @@ export component SessionPanel inherits Rectangle {
                 Ink { text: @tr("命中率"); color: Theme.text_dim; horizontal-stretch: 0; vertical-alignment: center; }
                 Ink { text: SessionData.hit_rate; color: Theme.text; font-family: Theme.font_mono; font-weight: Theme.font_weight_strong; horizontal-stretch: 0; vertical-alignment: center; }
             }
-            close := SmallButton { cross-axis-self-alignment: center; label: "×"; spoken: @tr("关闭"); activated => { SessionData.close_requested(); } }
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                spacing: Theme.space_8;
+                EscTag { cross-axis-self-alignment: center; }
+                close := SmallButton { cross-axis-self-alignment: center; label: "×"; spoken: @tr("关闭"); activated => { SessionData.close_requested(); } }
+            }
         }
         Rectangle { height: Theme.border_width; background: Theme.hairline; }
         HorizontalLayout {
@@ -495,11 +508,12 @@ export component SessionPanel inherits Rectangle {
                         vertical-stretch: 1;
                         for t in SessionData.directory : Rectangle {
                             height: card.preferred-height + Theme.space_16;
-                            background: t.turn == SessionData.current_turn || toc-touch.has-hover ? Theme.charge_off : Theme.transparent_color;
-                            animate background {
+                            private property <float> highlight-amount: t.turn == SessionData.current_turn || toc-touch.has-hover ? 1 : 0;
+                            animate highlight-amount {
                                 duration: toc-touch.has-hover ? Theme.motion_row_hover_in : Theme.motion_hover;
                                 easing: ease-out;
                             }
+                            background: Theme.charge_off.with-alpha(self.highlight-amount);
                             border-radius: Theme.radius_panel;
                             card := VerticalLayout {
                                 x: Theme.space_8; y: Theme.space_8; width: parent.width - Theme.space_16 - Theme.space_8; height: self.preferred-height; spacing: Theme.space_4;

@@ -176,6 +176,8 @@ when = [
 on_duplicate = "ignore"
 
 [stream.rule.emit]
+duration_ms = { path = "/data/timing/duration_ms" }
+first_token_ms = { path = "/data/timing/first_content_ms" }
 timestamp = { path = "/timestamp", time = "rfc3339" }
 model = { path = "/data/model" }
 provider = { path = "/data/provider" }

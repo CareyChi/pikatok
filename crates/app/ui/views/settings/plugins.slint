@@ -415,8 +415,9 @@ component PluginSummary inherits Rectangle {
     border-radius: Theme.radius_control;
     border-width: i-focus.has-focus ? Theme.focus_ring_width : Theme.zero;
     border-color: Theme.focus_ring;
-    background: i-touch.has-hover ? Theme.charge_off : Theme.transparent_color;
-    animate background { duration: Theme.motion_hover; easing: ease-out; }
+    private property <float> hover_amount: i-touch.has-hover ? 1 : 0;
+    animate hover_amount { duration: Theme.motion_hover; easing: ease-out; }
+    background: Theme.charge_off.with-alpha(self.hover_amount);
 
     HorizontalLayout {
         padding-left: Theme.space_4;

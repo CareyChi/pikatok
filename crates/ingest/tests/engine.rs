@@ -896,3 +896,72 @@ fn cancel_during_reread_does_not_emit_reread_done() {
             .any(|event| matches!(event, Event::Done(_, _, _)))
     );
 }
+
+#[test]
+fn keyed_elapsed_survives_incremental_scan_restart() {
+    const KEYED_JSONL: &str = r#"
+[[stream]]
+id = "requests"
+globs = ["*.jsonl"]
+format = "jsonl"
+
+[[stream.rule]]
+when = [{ path = "/kind", eq = "start" }]
+set = { start_ts = { path = "/ts" } }
+
+[[stream.rule]]
+when = [{ path = "/kind", eq = "usage" }]
+[stream.rule.emit]
+timestamp = { path = "/ts", time = "rfc3339" }
+model = { const = "fictional-orbit" }
+dedup = [{ path = "/id" }]
+input = { delta = { path = "/total_in" } }
+output = { const = 1 }
+duration_ms = { elapsed = [{ ctx = "start_ts", time = "rfc3339" }, { path = "/ts", time = "rfc3339" }], key = { path = "/req_id" } }
+"#;
+
+    let dir = TestDir::new();
+    let log = dir.path("a.jsonl");
+    append(
+        &log,
+        concat!(
+            "{\"kind\":\"start\",\"ts\":\"2026-01-01T10:00:00Z\"}\n",
+            "{\"kind\":\"usage\",\"id\":\"r1\",\"req_id\":\"A\",\"ts\":\"2026-01-01T10:00:01Z\",\"total_in\":10}\n",
+            "{\"kind\":\"start\",\"ts\":\"2026-01-01T10:00:02Z\"}\n",
+        ),
+    );
+
+    let mut first = Recorder::default();
+    engine(&dir, KEYED_JSONL, vec![])
+        .scan_all(&mut first)
+        .unwrap();
+    assert_eq!(first.batches().len(), 1);
+    assert_eq!(first.batches()[0].0[0].0.tokens.input, 10);
+    assert_eq!(first.batches()[0].0[0].0.duration_ms, Some(1000));
+
+    // 追加后续记录并用已保存的 FileState 重启引擎续读
+    append(
+        &log,
+        concat!(
+            "{\"kind\":\"usage\",\"id\":\"r2\",\"req_id\":\"A\",\"ts\":\"2026-01-01T10:00:03Z\",\"total_in\":15}\n",
+            "{\"kind\":\"usage\",\"id\":\"r3\",\"req_id\":\"B\",\"ts\":\"2026-01-01T10:00:05Z\",\"total_in\":22}\n",
+            "{\"kind\":\"usage\",\"id\":\"r4\",\"req_id\":\"C\",\"ts\":\"2026-01-01T10:00:08Z\",\"total_in\":30}\n",
+            "{\"kind\":\"usage\",\"id\":\"r5\",\"req_id\":\"D\",\"ts\":\"2026-01-01T10:00:10Z\",\"total_in\":35}\n",
+        ),
+    );
+
+    let mut second = Recorder::default();
+    engine(&dir, KEYED_JSONL, first.states())
+        .scan_all(&mut second)
+        .unwrap();
+    let batches = second.batches();
+    assert_eq!(batches.len(), 1);
+    assert_eq!(
+        batches[0]
+            .0
+            .iter()
+            .map(|(r, _)| (r.tokens.input, r.duration_ms))
+            .collect::<Vec<_>>(),
+        vec![(5, Some(3000)), (7, Some(3000)), (8, None), (5, None),]
+    );
+}

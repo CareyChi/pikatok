@@ -42,7 +42,7 @@ use self::{
 
 /// 主窗口默认逻辑尺寸与最小逻辑尺寸（ui.md §4；decisions.md D116）。
 pub const DEFAULT_WINDOW_WIDTH: u32 = 1085;
-pub const DEFAULT_WINDOW_HEIGHT: u32 = 678;
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 732;
 pub const MIN_WINDOW_WIDTH: u32 = DEFAULT_WINDOW_WIDTH;
 pub const MIN_WINDOW_HEIGHT: u32 = DEFAULT_WINDOW_HEIGHT;
 
@@ -73,7 +73,7 @@ pub fn work_area_logical_size(
 }
 
 /// 按当前工作区（逻辑像素）计算主窗口有效最小尺寸（同时也是默认尺寸，ui.md §4）。
-/// 工作区未知时返回 `1085 × 678`；工作区某轴更小时取工作区对应轴。
+/// 工作区未知时返回 `1085 × 732`；工作区某轴更小时取工作区对应轴。
 pub fn effective_min_window_size(work_area: Option<LogicalDimensions>) -> LogicalDimensions {
     match work_area {
         Some(work) => LogicalDimensions {

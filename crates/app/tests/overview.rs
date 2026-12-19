@@ -3,12 +3,12 @@
 //! 设置环境变量 `PIKATOK_SCREENSHOT_DIR` 时把离屏渲染的画面写到该目录。数据全部为虚构。
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -66,7 +66,23 @@ struct Offscreen {
     events: Events,
 }
 
+thread_local! {
+    static TEST_CLOCK: Cell<Option<(Duration, Option<Instant>)>> = const { Cell::new(None) };
+}
+
+fn platform_time() -> Duration {
+    static START: OnceLock<Instant> = OnceLock::new();
+    match TEST_CLOCK.with(Cell::get) {
+        Some((base, tick)) => base + tick.map_or(Duration::ZERO, |t| t.elapsed()),
+        None => START.get_or_init(Instant::now).elapsed(),
+    }
+}
+
 impl Platform for Offscreen {
+    fn duration_since_start(&self) -> Duration {
+        platform_time()
+    }
+
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
         Ok(self.window.clone())
     }
@@ -347,6 +363,8 @@ fn write(db: &Path, samples: &[Sample]) {
                 reasoning: 0,
             },
             reported_cost: None,
+            duration_ms: None,
+            first_token_ms: None,
         };
         let priced = Priced {
             status: if sample.cost.is_some() {
@@ -494,16 +512,24 @@ fn samples() -> Vec<Sample> {
     ]
 }
 
-// 单独编译 OverviewView，验证柱状图容器高度随表格滚动等量收起与恢复（ui.md §4.2）。
+// 单独编译 OverviewView，验证表格覆盖式延伸与上半区几何不变（ui.md §4.2）。
 mod overview_collapse_probe {
     slint::slint! {
         #[edition = "1.19"]
         import { OverviewData, OverviewView } from "../ui/views/overview.slint";
-        import { LedgerData } from "../ui/views/ledger.slint";
-        export { OverviewData, LedgerData }
+        import { LedgerData, LedgerDetail, LedgerDimension, LedgerFormulaLine } from "../ui/views/ledger.slint";
+        import { SessionData } from "../ui/views/session.slint";
+        export { OverviewData, LedgerData, LedgerDetail, LedgerDimension, LedgerFormulaLine, SessionData }
         export component OverviewCollapseProbe inherits Window {
             out property <length> collapsed: view.chart-collapsed;
             out property <length> chart-height: view.chart-container-height;
+            out property <length> drawer-x: view.drawer-x;
+            out property <length> drawer-y: view.drawer-y;
+            out property <length> drawer-width: view.drawer-width;
+            out property <length> drawer-height: view.drawer-height;
+            out property <bool> drawer-visible: view.drawer-visible;
+            out property <length> drawer-scroll-offset: view.drawer-scroll-offset;
+            out property <length> quota-divider-x: view.quota-divider-x;
 
             view := OverviewView {
                 width: 100%;
@@ -549,6 +575,7 @@ fn verify_overview_chart_collapse(adapter: &Rc<MinimalSoftwareWindow>) {
     let overview = probe.global::<overview_collapse_probe::OverviewData>();
     overview.set_loaded(true);
     let ledger = probe.global::<overview_collapse_probe::LedgerData>();
+    let session = probe.global::<overview_collapse_probe::SessionData>();
     let settle = || {
         let mut buf = vec![PremultipliedRgbaColor::default(); (size.width * size.height) as usize];
         for _ in 0..2 {
@@ -559,6 +586,14 @@ fn verify_overview_chart_collapse(adapter: &Rc<MinimalSoftwareWindow>) {
             });
         }
     };
+    let wait_ms = |ms: u64| {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < deadline {
+            settle();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        settle();
+    };
     let wheel = |delta_y: f32| {
         probe.window().dispatch_event(WindowEvent::PointerScrolled {
             position: LogicalPosition::new(400.0, 360.0),
@@ -566,31 +601,382 @@ fn verify_overview_chart_collapse(adapter: &Rc<MinimalSoftwareWindow>) {
             delta_y,
         });
         settle();
+        // 等待平滑滚动动画（120 ms）结束
+        wait_ms(180);
         (probe.get_collapsed(), probe.get_chart_height())
     };
 
-    // 内容放得下时不收起，柱状图容器保持 104px
+    // 内容放得下时不延伸，上半区与柱状图保持原位置与尺寸
     ledger.set_requests(slint::ModelRc::new(slint::VecModel::from(vec![
         Default::default();
         3
     ])));
     settle();
+    wait_ms(10);
+    let upper_y = session.get_section_y();
+    let upper_h = session.get_section_height();
+    let rest_overlay_y = session.get_overlay_y();
+    assert_eq!(upper_h, 176.0);
+    assert_eq!(rest_overlay_y, 201.0);
     assert_eq!(
         (probe.get_collapsed(), probe.get_chart_height()),
         (0.0, 104.0)
     );
     assert_eq!(wheel(-60.0), (0.0, 104.0));
+    assert_eq!(session.get_section_y(), upper_y);
+    assert_eq!(session.get_section_height(), upper_h);
+    assert_eq!(session.get_overlay_y(), rest_overlay_y);
 
-    // 表格内容超出高度：向后翻时柱状图容器按 104 - collapsed 等量收起，翻回顶部恢复
+    // 表格内容超出高度：向后翻时整表覆盖式延伸至概览区顶部（201px），上半区几何不变
     ledger.set_requests(slint::ModelRc::new(slint::VecModel::from(vec![
         Default::default();
         40
     ])));
     settle();
-    assert_eq!(wheel(-40.0), (40.0, 64.0));
-    assert_eq!(wheel(-80.0), (104.0, 0.0));
-    assert_eq!(wheel(80.0), (40.0, 64.0));
-    assert_eq!(wheel(60.0), (0.0, 104.0));
+    assert_eq!(wheel(-60.0), (60.0, 104.0));
+    assert_eq!(session.get_section_y(), upper_y);
+    assert_eq!(session.get_section_height(), upper_h);
+    assert_eq!(session.get_overlay_y(), rest_overlay_y - 60.0);
+
+    assert_eq!(wheel(-200.0), (rest_overlay_y, 104.0));
+    assert_eq!(session.get_section_y(), upper_y);
+    assert_eq!(session.get_section_height(), upper_h);
+    assert_eq!(session.get_overlay_y(), 0.0);
+
+    assert_eq!(wheel(200.0), (60.0, 104.0));
+    assert_eq!(session.get_section_y(), upper_y);
+    assert_eq!(session.get_section_height(), upper_h);
+    assert_eq!(session.get_overlay_y(), rest_overlay_y - 60.0);
+
+    assert_eq!(wheel(80.0), (0.0, 104.0));
+    assert_eq!(session.get_section_y(), upper_y);
+    assert_eq!(session.get_section_height(), upper_h);
+    assert_eq!(session.get_overlay_y(), rest_overlay_y);
+    probe.hide().unwrap();
+}
+
+/// 验证请求详情抽屉的滑入/滑出动画、对齐几何与会话阅读器互斥（ui.md §4.3）。
+fn verify_overview_request_drawer(adapter: &Rc<MinimalSoftwareWindow>) {
+    let size = PhysicalSize::new(986, 616);
+    adapter.set_size(size);
+    let probe = overview_collapse_probe::OverviewCollapseProbe::new().unwrap();
+    probe.show().unwrap();
+    let overview = probe.global::<overview_collapse_probe::OverviewData>();
+    overview.set_loaded(true);
+    let ledger = probe.global::<overview_collapse_probe::LedgerData>();
+    let session = probe.global::<overview_collapse_probe::SessionData>();
+
+    struct ResumeClock;
+    impl Drop for ResumeClock {
+        fn drop(&mut self) {
+            let current = platform_time();
+            TEST_CLOCK.with(|c| c.set(Some((current, Some(Instant::now())))));
+        }
+    }
+
+    let settle = || {
+        let mut buf = vec![PremultipliedRgbaColor::default(); (size.width * size.height) as usize];
+        for _ in 0..2 {
+            slint::platform::update_timers_and_animations();
+            adapter.request_redraw();
+            adapter.draw_if_needed(|renderer| {
+                renderer.render(&mut buf, size.width as usize);
+            });
+        }
+    };
+    let base = platform_time();
+    let _resume = ResumeClock;
+    let set_clock = |ms: u64| {
+        TEST_CLOCK.with(|c| c.set(Some((base + Duration::from_millis(ms), None))));
+    };
+
+    set_clock(0);
+    settle();
+    let divider_x = probe.get_quota_divider_x();
+    assert!(!probe.get_drawer_visible());
+    assert!((probe.get_drawer_x() - 986.0).abs() < 0.01);
+
+    // 打开 120 ms 时左缘位于终点与窗口右缘之间；300 ms 时到位且对齐分隔线与概览区顶部
+    ledger.set_drawer_open(true);
+    settle();
+    set_clock(120);
+    settle();
+    assert!(probe.get_drawer_visible());
+    let mid_x = probe.get_drawer_x();
+    assert!(
+        mid_x > divider_x && mid_x < 986.0,
+        "打开 120 ms 时抽屉左缘应在终点 ({divider_x}) 与窗口右缘 (986) 之间，实际：{mid_x}"
+    );
+    set_clock(300);
+    settle();
+    assert!((probe.get_drawer_x() - divider_x).abs() < 0.01);
+    assert_eq!(probe.get_drawer_y(), 0.0);
+    assert_eq!(probe.get_drawer_height(), 616.0);
+    assert!((probe.get_drawer_width() - (986.0 - divider_x)).abs() < 0.01);
+    assert!(probe.get_drawer_visible());
+
+    // 关闭时滑出：120 ms 仍在途中且可见，300 ms 完全滑出后不可见
+    set_clock(400);
+    settle();
+    ledger.set_drawer_open(false);
+    settle();
+    assert!(probe.get_drawer_visible());
+    set_clock(520);
+    settle();
+    let close_mid_x = probe.get_drawer_x();
+    assert!(close_mid_x > divider_x && close_mid_x < 986.0);
+    assert!(probe.get_drawer_visible());
+    set_clock(700);
+    settle();
+    assert!((probe.get_drawer_x() - 986.0).abs() < 0.01);
+    assert!(!probe.get_drawer_visible());
+
+    // 明细表覆盖式延伸后，抽屉位置与尺寸不变
+    ledger.set_requests(slint::ModelRc::new(slint::VecModel::from(vec![
+        Default::default();
+        40
+    ])));
+    settle();
+    set_clock(800);
+    probe.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(400.0, 360.0),
+        delta_x: 0.0,
+        delta_y: -200.0,
+    });
+    settle();
+    set_clock(1000);
+    settle();
+    assert!(probe.get_collapsed() > 0.0);
+    ledger.set_drawer_open(true);
+    settle();
+    set_clock(1300);
+    settle();
+    assert!((probe.get_drawer_x() - divider_x).abs() < 0.01);
+    assert_eq!(probe.get_drawer_y(), 0.0);
+    assert_eq!(probe.get_drawer_height(), 616.0);
+
+    // 会话阅读器打开时不显示抽屉
+    session.set_opened(true);
+    settle();
+    assert!(!probe.get_drawer_visible());
+    session.set_opened(false);
+    ledger.set_drawer_open(false);
+    ledger.set_selected_request_id(-1);
+    settle();
+    set_clock(1800);
+    settle();
+
+    // 常驻抽屉滚动位置：换行与收起再打开归零，同请求刷新与滑出动画期间不变
+    let make_detail = |model: &str| overview_collapse_probe::LedgerDetail {
+        is_priced: true,
+        model_text: model.into(),
+        plugin_name: "Example".into(),
+        date_text: "12-07 12:00".into(),
+        has_reported_cost: true,
+        reported_cost_text: "$0.10".into(),
+        total_text: "$0.10".into(),
+        basis_line: "basis".into(),
+        tier_line: "tier".into(),
+        source_text: "example.com".into(),
+        ..Default::default()
+    };
+    let make_lines = |count: usize, tag: &str| {
+        let rows: Vec<_> = (0..count)
+            .map(|i| overview_collapse_probe::LedgerFormulaLine {
+                label: format!("{tag}-{i}").into(),
+                tokens_text: "1,000".into(),
+                unit_price_text: "$1.00/M".into(),
+                amount_text: "$0.001000".into(),
+            })
+            .collect();
+        slint::ModelRc::new(slint::VecModel::from(rows))
+    };
+    let scroll_drawer = |delta_y: f32| {
+        let position = LogicalPosition::new(divider_x + 120.0, 300.0);
+        probe
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        probe.window().dispatch_event(WindowEvent::PointerScrolled {
+            position,
+            delta_x: 0.0,
+            delta_y,
+        });
+        settle();
+    };
+
+    ledger.set_detail(make_detail("model-a"));
+    ledger.set_formula_lines(make_lines(60, "a"));
+    ledger.set_selected_request_id(1);
+    ledger.set_drawer_open(true);
+    settle();
+    set_clock(2100);
+    settle();
+    assert!(probe.get_drawer_visible());
+    assert!((probe.get_drawer_x() - divider_x).abs() < 0.01);
+    assert_eq!(probe.get_drawer_scroll_offset(), 0.0);
+    scroll_drawer(-200.0);
+    let scrolled_a = probe.get_drawer_scroll_offset();
+    assert!(scrolled_a > 0.0, "抽屉内容应可向下滚动：{scrolled_a}");
+
+    // 同一请求的数据刷新：滚动位置不重置
+    ledger.set_detail(make_detail("model-a-refreshed"));
+    ledger.set_formula_lines(make_lines(60, "a2"));
+    settle();
+    assert_eq!(probe.get_drawer_scroll_offset(), scrolled_a);
+
+    // 抽屉已打开时直接换到另一条请求：滚动位置回到 0
+    ledger.set_detail(make_detail("model-b"));
+    ledger.set_formula_lines(make_lines(60, "b"));
+    ledger.set_selected_request_id(2);
+    settle();
+    assert_eq!(probe.get_drawer_scroll_offset(), 0.0);
+
+    // 收起滑出动画期间内容与滚动位置不变
+    scroll_drawer(-160.0);
+    let scrolled_b = probe.get_drawer_scroll_offset();
+    assert!(scrolled_b > 0.0);
+    set_clock(2200);
+    settle();
+    ledger.set_drawer_open(false);
+    ledger.set_selected_request_id(-1);
+    settle();
+    set_clock(2320);
+    settle();
+    assert!(probe.get_drawer_visible());
+    assert_eq!(probe.get_drawer_scroll_offset(), scrolled_b);
+    assert_eq!(ledger.get_detail().model_text.as_str(), "model-b");
+    set_clock(2500);
+    settle();
+    assert!(!probe.get_drawer_visible());
+
+    // 收起后再打开（同一条请求 id=2）：滚动位置回到 0
+    ledger.set_selected_request_id(2);
+    ledger.set_drawer_open(true);
+    settle();
+    set_clock(2800);
+    settle();
+    assert_eq!(probe.get_drawer_scroll_offset(), 0.0);
+
+    // 收起后再打开另一条请求（id=3）：滚动位置回到 0
+    scroll_drawer(-120.0);
+    assert!(probe.get_drawer_scroll_offset() > 0.0);
+    ledger.set_drawer_open(false);
+    ledger.set_selected_request_id(-1);
+    settle();
+    set_clock(3100);
+    settle();
+    ledger.set_detail(make_detail("model-c"));
+    ledger.set_selected_request_id(3);
+    ledger.set_drawer_open(true);
+    settle();
+    set_clock(3400);
+    settle();
+    assert_eq!(probe.get_drawer_scroll_offset(), 0.0);
+
+    ledger.set_drawer_open(false);
+    ledger.set_selected_request_id(-1);
+    settle();
+    set_clock(3700);
+    settle();
+
+    // 场景 C：会话阅读器打开期间列表变短，关闭阅读器后位置在范围内
+    ledger.set_dimension(overview_collapse_probe::LedgerDimension::Session);
+    ledger.set_requests(slint::ModelRc::new(slint::VecModel::from(vec![
+        Default::default();
+        40
+    ])));
+    settle();
+    set_clock(3800);
+    probe.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(400.0, 360.0),
+        delta_x: 0.0,
+        delta_y: -300.0,
+    });
+    settle();
+    set_clock(4000);
+    settle();
+    assert!(probe.get_collapsed() > 0.0);
+    assert!(ledger.get_list_offset() > 0.0);
+
+    // 打开会话阅读器，期间把列表缩短到完全放得下，再关闭
+    session.set_opened(true);
+    settle();
+    set_clock(4700);
+    settle();
+    ledger.set_requests(slint::ModelRc::new(slint::VecModel::from(vec![
+        Default::default();
+        5
+    ])));
+    settle();
+    session.set_opened(false);
+    settle();
+    set_clock(5400);
+    settle();
+    assert_eq!(probe.get_collapsed(), 0.0);
+    assert_eq!(ledger.get_list_offset(), 0.0);
+
+    // 再次打开：滚到底部、打开后不缩短列表，关闭后仍在底部附近不被误夹取
+    ledger.set_requests(slint::ModelRc::new(slint::VecModel::from(vec![
+        Default::default();
+        40
+    ])));
+    settle();
+    set_clock(5500);
+    probe.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(400.0, 360.0),
+        delta_x: 0.0,
+        delta_y: -10_000.0,
+    });
+    settle();
+    set_clock(5800);
+    settle();
+    let bottom_collapsed = probe.get_collapsed();
+    let bottom_offset = ledger.get_list_offset();
+    assert!(bottom_offset > 0.0);
+    session.set_opened(true);
+    settle();
+    set_clock(6500);
+    settle();
+    session.set_opened(false);
+    settle();
+    set_clock(7200);
+    settle();
+    assert_eq!(probe.get_collapsed(), bottom_collapsed);
+    assert_eq!(ledger.get_list_offset(), bottom_offset);
+
+    // 打开期间列表只缩短一部分：关闭后夹到新上限，再滚一格不跳动
+    session.set_opened(true);
+    settle();
+    set_clock(7900);
+    settle();
+    ledger.set_requests(slint::ModelRc::new(slint::VecModel::from(vec![
+        Default::default();
+        15
+    ])));
+    settle();
+    session.set_opened(false);
+    settle();
+    set_clock(8600);
+    settle();
+    let clamped_total = probe.get_collapsed() + ledger.get_list_offset();
+    assert!(
+        clamped_total < bottom_collapsed + bottom_offset,
+        "关闭后应夹到新上限：{clamped_total}"
+    );
+    assert!(clamped_total > 0.0);
+    probe.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(400.0, 360.0),
+        delta_x: 0.0,
+        delta_y: -60.0,
+    });
+    settle();
+    set_clock(8800);
+    settle();
+    assert_eq!(
+        probe.get_collapsed() + ledger.get_list_offset(),
+        clamped_total
+    );
+
     probe.hide().unwrap();
 }
 
@@ -642,6 +1028,7 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     fs::write(&blocked_plugins, "").unwrap();
 
     verify_overview_chart_collapse(&adapter);
+    verify_overview_request_drawer(&adapter);
     let screen = Screen {
         adapter,
         directory: std::env::var_os("PIKATOK_OVERVIEW_SHOTS")
@@ -921,9 +1308,16 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     let detail_id = ledger.get_requests().row_data(1).unwrap().row_id;
     ledger.invoke_request_selected(detail_id);
     assert!(ledger.get_drawer_open());
+    assert_eq!(ledger.get_selected_request_id(), detail_id);
+    ledger.invoke_request_selected(detail_id);
+    assert!(!ledger.get_drawer_open());
+    assert_eq!(ledger.get_selected_request_id(), -1);
+    ledger.invoke_request_selected(detail_id);
+    assert!(ledger.get_drawer_open());
     window.invoke_focus_shortcuts();
     press(&window, Key::Escape);
     assert!(!ledger.get_drawer_open());
+    assert_eq!(ledger.get_selected_request_id(), -1);
     assert_eq!(window.get_active_view(), MainView::Overview);
 
     // 未计价“查看”在概览内生效（不跳离概览）。

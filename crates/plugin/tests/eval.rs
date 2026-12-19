@@ -793,3 +793,343 @@ fn raw_hash_uses_canonical_json_or_exact_jsonl_bytes() {
         string("3fb75453225c732a76b7899ea2096dda1455189c89817239732182f73fe5a09f")
     );
 }
+
+#[test]
+fn elapsed_handles_time_formats_ctx_path_missing_order_and_errors() {
+    let record = json!({
+        "end_rfc": "2026-01-01T00:00:02.750Z",
+        "end_s": 1700000010,
+        "end_ms": 1700000005250_i64,
+        "early_rfc": "2025-12-31T23:59:59.000Z",
+        "bad_rfc": "not-a-timestamp",
+        "bad_num": "not-a-number",
+        "null_ts": null
+    });
+    let context = BTreeMap::from([
+        ("start_rfc".into(), json!("2026-01-01T00:00:01.250Z")),
+        ("start_s".into(), json!(1700000005)),
+        ("start_ms".into(), json!(1700000005000_i64)),
+        ("bad_ctx".into(), json!("bad-time")),
+    ]);
+    let scope = Scope {
+        record: &record,
+        context: Some(&context),
+        ..Scope::default()
+    };
+
+    // ctx 中字符串与数字均可按 time 解析
+    assert_eq!(
+        eval("ctx='start_rfc'\ntime='rfc3339'", &scope).unwrap(),
+        Some(Value::Time("2026-01-01T00:00:01.250Z".parse().unwrap()))
+    );
+    assert_eq!(
+        eval("ctx='start_s'\ntime='unix_s'", &scope).unwrap(),
+        Some(Value::Time(
+            jiff::Timestamp::from_second(1700000005).unwrap()
+        ))
+    );
+    assert_eq!(
+        eval("ctx='start_ms'\ntime='unix_ms'", &scope).unwrap(),
+        Some(Value::Time(
+            jiff::Timestamp::from_millisecond(1700000005000).unwrap()
+        ))
+    );
+
+    // 三种时间格式与 ctx/path 混用、相等、缺项、倒序、作为 first 的一项
+    for (text, expected) in [
+        (
+            "elapsed=[{ctx='start_rfc',time='rfc3339'},{path='/end_rfc',time='rfc3339'}]",
+            integer(1500),
+        ),
+        (
+            "elapsed=[{ctx='start_s',time='unix_s'},{path='/end_s',time='unix_s'}]",
+            integer(5000),
+        ),
+        (
+            "elapsed=[{ctx='start_ms',time='unix_ms'},{path='/end_ms',time='unix_ms'}]",
+            integer(250),
+        ),
+        (
+            "elapsed=[{ctx='start_s',time='unix_s'},{path='/end_ms',time='unix_ms'}]",
+            integer(250),
+        ),
+        (
+            "elapsed=[{ctx='start_rfc',time='rfc3339'},{ctx='start_rfc',time='rfc3339'}]",
+            integer(0),
+        ),
+        (
+            "elapsed=[{ctx='missing',time='rfc3339'},{path='/end_rfc',time='rfc3339'}]",
+            None,
+        ),
+        (
+            "elapsed=[{ctx='start_rfc',time='rfc3339'},{path='/null_ts',time='rfc3339'}]",
+            None,
+        ),
+        (
+            "elapsed=[{ctx='start_rfc',time='rfc3339'},{path='/early_rfc',time='rfc3339'}]",
+            None,
+        ),
+        (
+            "first=[{elapsed=[{ctx='start_rfc',time='rfc3339'},{path='/early_rfc',time='rfc3339'}]},{elapsed=[{ctx='start_s',time='unix_s'},{path='/end_s',time='unix_s'}]}]",
+            integer(5000),
+        ),
+    ] {
+        assert_eq!(eval(text, &scope).unwrap(), expected, "{text}");
+    }
+
+    // 非法时间值与类型错误
+    for text in [
+        "elapsed=[{ctx='start_rfc',time='rfc3339'},{path='/bad_rfc',time='rfc3339'}]",
+        "elapsed=[{ctx='bad_ctx',time='rfc3339'},{path='/end_rfc',time='rfc3339'}]",
+    ] {
+        assert!(
+            matches!(eval(text, &scope), Err(EvalError::Time(_))),
+            "{text}"
+        );
+    }
+    assert!(matches!(
+        eval(
+            "elapsed=[{ctx='start_s',time='unix_s'},{path='/bad_num',time='unix_s'}]",
+            &scope
+        ),
+        Err(EvalError::Type(_))
+    ));
+    assert!(matches!(
+        eval(
+            "elapsed=[{ctx='start_rfc'},{path='/end_rfc',time='rfc3339'}]",
+            &scope
+        ),
+        Err(EvalError::Form(_))
+    ));
+}
+
+#[test]
+fn keyed_elapsed_tracks_request_start_and_preserves_state_rules() {
+    let expression = expr(
+        "elapsed=[{ctx='start',time='rfc3339'},{path='/end',time='rfc3339'}]\nkey={path='/req_id'}",
+    );
+    let position = Position {
+        stream: "events",
+        rule: 0,
+        field: "emit.duration_ms",
+    };
+    let mut state = DeltaState::default();
+
+    let run_step = |state: &mut DeltaState, start: Option<&str>, record: &Json| {
+        state.begin_record();
+        let mut context = BTreeMap::new();
+        if let Some(s) = start {
+            context.insert("start".into(), json!(s));
+        }
+        let scope = Scope {
+            record,
+            context: Some(&context),
+            position: Some(position),
+            ..Scope::default()
+        };
+        let first = eval_expr(&expression, &scope, state);
+        let second = eval_expr(&expression, &scope, state);
+        assert_eq!(
+            first.as_ref().ok(),
+            second.as_ref().ok(),
+            "同一记录同一位置只求值一次"
+        );
+        first
+    };
+
+    // 1. start=10:00:00 时标识 A 第一行 (10:00:01) -> 1000
+    assert_eq!(
+        run_step(
+            &mut state,
+            Some("2026-01-01T10:00:00Z"),
+            &json!({"req_id": "A", "end": "2026-01-01T10:00:01Z"})
+        )
+        .unwrap(),
+        integer(1000)
+    );
+
+    // 2. 行间开始时间更新为 10:00:02，标识 A 第二行 (10:00:03) 仍沿用 10:00:00 -> 3000
+    assert_eq!(
+        run_step(
+            &mut state,
+            Some("2026-01-01T10:00:02Z"),
+            &json!({"req_id": "A", "end": "2026-01-01T10:00:03Z"})
+        )
+        .unwrap(),
+        integer(3000)
+    );
+
+    // 3. key 缺失：结果不存在且状态不变
+    assert_eq!(
+        run_step(
+            &mut state,
+            Some("2026-01-01T10:00:02Z"),
+            &json!({"end": "2026-01-01T10:00:04Z"})
+        )
+        .unwrap(),
+        None
+    );
+
+    // 4. 标识 B (10:00:05) -> 从 10:00:02 起得 3000
+    assert_eq!(
+        run_step(
+            &mut state,
+            Some("2026-01-01T10:00:02Z"),
+            &json!({"req_id": "B", "end": "2026-01-01T10:00:05Z"})
+        )
+        .unwrap(),
+        integer(3000)
+    );
+
+    // 序列化与反序列化状态后继续
+    state = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+
+    // 5. 标识 C 而开始时间未更新 (仍 10:00:02) -> None
+    assert_eq!(
+        run_step(
+            &mut state,
+            Some("2026-01-01T10:00:02Z"),
+            &json!({"req_id": "C", "end": "2026-01-01T10:00:08Z"})
+        )
+        .unwrap(),
+        None
+    );
+
+    // 6. 标识 D 而开始时间仍未更新 (仍 10:00:02) -> None（上一次取用的开始时间仍保留）
+    assert_eq!(
+        run_step(
+            &mut state,
+            Some("2026-01-01T10:00:02Z"),
+            &json!({"req_id": "D", "end": "2026-01-01T10:00:10Z"})
+        )
+        .unwrap(),
+        None
+    );
+
+    // 7. 数字标识与字符串标识区分，且新开始时间生效
+    assert_eq!(
+        run_step(
+            &mut state,
+            Some("2026-01-01T10:00:11Z"),
+            &json!({"req_id": 1, "end": "2026-01-01T10:00:12Z"})
+        )
+        .unwrap(),
+        integer(1000)
+    );
+    assert_eq!(
+        run_step(
+            &mut state,
+            Some("2026-01-01T10:00:11Z"),
+            &json!({"req_id": "1", "end": "2026-01-01T10:00:13Z"})
+        )
+        .unwrap(),
+        None
+    );
+
+    // 8. key 类型错误时报错且状态不变
+    assert!(matches!(
+        run_step(
+            &mut state,
+            Some("2026-01-01T10:00:20Z"),
+            &json!({"req_id": true, "end": "2026-01-01T10:00:21Z"})
+        ),
+        Err(EvalError::Delta(error)) if matches!(*error, EvalError::Type(_))
+    ));
+    // 仍能用新开始时间 10:00:20
+    assert_eq!(
+        run_step(
+            &mut state,
+            Some("2026-01-01T10:00:20Z"),
+            &json!({"req_id": "E", "end": "2026-01-01T10:00:22Z"})
+        )
+        .unwrap(),
+        integer(2000)
+    );
+
+    // 9. each 内禁用
+    let item = json!({"req_id": "F", "end": "2026-01-01T10:00:25Z"});
+    let each_scope = Scope {
+        record: &item,
+        item: Some(&item),
+        position: Some(position),
+        ..Scope::default()
+    };
+    state.begin_record();
+    assert!(matches!(
+        eval_expr(&expression, &each_scope, &mut state),
+        Err(EvalError::DeltaInEach)
+    ));
+}
+
+#[test]
+fn keyed_elapsed_updates_under_first_short_circuit_and_restores_legacy_state() {
+    // 仅含旧 baselines 字段的上下文能正常反序列化，delta 键格式不变
+    let mut state: DeltaState =
+        serde_json::from_str(r#"{"baselines":{"6:events:0:5:total":{"Integer":10}}}"#).unwrap();
+    let delta_expr = expr("delta={path='/counter'}");
+    let first_expr = expr(
+        "first=[{path='/direct'},{elapsed=[{ctx='start',time='rfc3339'},{path='/end',time='rfc3339'}],key={path='/req_id'}}]",
+    );
+    let context = BTreeMap::from([("start".into(), json!("2026-01-01T10:00:00Z"))]);
+
+    // 第一行 direct 存在触发 first 短路，但 keyed elapsed 仍更新状态
+    state.begin_record();
+    let r1 = json!({"counter": 15, "direct": 77, "req_id": "A", "end": "2026-01-01T10:00:01Z"});
+    assert_eq!(
+        eval_expr(
+            &delta_expr,
+            &Scope {
+                record: &r1,
+                position: Some(Position {
+                    stream: "events",
+                    rule: 0,
+                    field: "total",
+                }),
+                ..Scope::default()
+            },
+            &mut state
+        )
+        .unwrap(),
+        integer(5)
+    );
+    assert_eq!(
+        eval_expr(
+            &first_expr,
+            &Scope {
+                record: &r1,
+                context: Some(&context),
+                position: Some(Position {
+                    stream: "events",
+                    rule: 0,
+                    field: "duration",
+                }),
+                ..Scope::default()
+            },
+            &mut state
+        )
+        .unwrap(),
+        integer(77)
+    );
+
+    // 第二行 direct 缺失、start 仍未变，标识变为 B，因 A 已取用 10:00:00，B 结果不存在
+    state.begin_record();
+    let r2 = json!({"req_id": "B", "end": "2026-01-01T10:00:05Z"});
+    assert_eq!(
+        eval_expr(
+            &first_expr,
+            &Scope {
+                record: &r2,
+                context: Some(&context),
+                position: Some(Position {
+                    stream: "events",
+                    rule: 0,
+                    field: "duration",
+                }),
+                ..Scope::default()
+            },
+            &mut state
+        )
+        .unwrap(),
+        None
+    );
+}

@@ -1,9 +1,9 @@
 // 电量面板额度区（ui.md §3.2 额度区、§3.3 面板状态；dev-ui.md U10）。
 // 文案、比例与颜色档位由 Rust 算好，这里只排版。
 import { Theme } from "theme.slint";
-import { BatteryCells } from "widgets/battery_cell.slint";
 import { Button } from "widgets/button.slint";
 import { LetterMark } from "widgets/letter_mark.slint";
+import { QuotaBar, QuotaBarMetrics, QuotaBlockTier } from "widgets/quota_bar.slint";
 
 // 电量格颜色档位；dim 用于出错账户与回满时间已过的窗口
 export enum QuotaTone {
@@ -15,8 +15,10 @@ export enum QuotaTone {
 
 export struct QuotaWindowRow {
     label: string,
-    // 10 格各自的点亮比例
+    // 4 个分块各自的点亮比例，左起点亮
     fills: [float],
+    // 额度条填充色的四档，按剩余比例由 Rust 给出
+    tier: QuotaBlockTier,
     tone: QuotaTone,
     // 窗口剩余时间比例；小于 0 表示不画节奏刻度
     tick: float,
@@ -63,14 +65,18 @@ component WindowRow {
     in property <QuotaWindowRow> entry;
     in property <bool> dimmed;
 
-    private property <length> cell_width: 8px;
-    private property <length> cell_gap: Theme.space_4;
-    private property <length> cells_width: root.cell_width * 10 + root.cell_gap * 9;
-    // 刻度与点亮区用同一套格位换算，两者的左右关系才可比
-    private property <float> tick_cells: max(0, min(1, root.entry.tick)) * 10;
-    private property <int> tick_index: min(9, floor(root.tick_cells));
-    private property <length> tick_x: root.tick_index * (root.cell_width + root.cell_gap)
-        + (root.tick_cells - root.tick_index) * root.cell_width;
+    private property <length> bar_width: 116px;
+    // 刻度横向位置与四段条共用同一换算，确保与同比例填充右端对齐
+    private property <length> tick_x: QuotaBarMetrics.ratio-to-x(root.bar_width, root.entry.tick);
+    // 填充色按 Rust 给的档位取（ui.md §4.4）：ok、tier-mid、ahead、low
+    private property <color> tier_color: root.entry.tier == QuotaBlockTier.ok ? Theme.ok
+        : root.entry.tier == QuotaBlockTier.mid ? Theme.tier_mid
+        : root.entry.tier == QuotaBlockTier.ahead ? Theme.ahead
+        : Theme.low;
+    // 回满时间已过的窗口与出错的账户整条用 text-dim
+    private property <color> bar_color: root.dimmed || root.entry.tone == QuotaTone.dim
+        ? Theme.text_dim
+        : root.tier_color;
 
     height: 20px;
 
@@ -88,19 +94,14 @@ component WindowRow {
         }
 
         Rectangle {
-            width: root.cells_width;
+            width: root.bar_width;
 
-            BatteryCells {
+            QuotaBar {
                 x: 0;
-                y: Theme.space_4;
-                width: root.cells_width;
-                cell_width: root.cell_width;
-                cell_gap: root.cell_gap;
+                y: (parent.height - self.height) / 2;
+                width: root.bar_width;
                 fills: root.entry.fills;
-                color: root.dimmed || root.entry.tone == QuotaTone.dim ? Theme.text_dim
-                    : root.entry.tone == QuotaTone.low ? Theme.low
-                    : root.entry.tone == QuotaTone.ahead ? Theme.ahead
-                    : Theme.charge;
+                bar-color: root.bar_color;
             }
 
             // 节奏刻度

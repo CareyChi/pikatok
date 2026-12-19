@@ -268,6 +268,154 @@ fn effort_context_changes_replay_usage_but_keep_vanished_requests() {
 }
 
 #[test]
+fn timing_fields_and_display_only_context_chains_preserve_dedup_digest() {
+    let dir = Temp::new();
+    let orig = dir.load(&[builtin("example-agent", USAGE)], &[]);
+    let orig_digests = orig[0].digests.as_ref().unwrap().clone();
+    let saved = row(&orig[0], true);
+
+    let plan = |s: &str| {
+        let loaded = dir.load(&[builtin("example-agent", s)], std::slice::from_ref(&saved));
+        assert!(loaded[0].errors.is_empty(), "{:?}", loaded[0].errors);
+        let digests = loaded[0].digests.as_ref().unwrap().clone();
+        let actions = compare_digests(&loaded, std::slice::from_ref(&saved));
+        (digests, actions)
+    };
+
+    // 插入仅写展示专用上下文（含间接读取 A -> B -> duration_ms，以及直接读取 first_token_ms）的新规则，
+    // 不改变去重摘要，但改变用量摘要以触发重读。
+    let inserted = USAGE.replace(
+        "[[stream.rule]]\nwhen = [{ path = \"/kind\", eq = \"session_start\" }]",
+        "[[stream.rule]]\nwhen = [{ path = \"/kind\", eq = \"req_start\" }]\n\
+         set = { req_t0 = { path = \"/ts\" } }\n\n\
+         [[stream.rule]]\nwhen = [{ path = \"/kind\", eq = \"req_mid\" }]\n\
+         set = { req_t1 = { ctx = \"req_t0\" }, first_t = { path = \"/ts\" } }\n\n\
+         [[stream.rule]]\nwhen = [{ path = \"/kind\", eq = \"session_start\" }]",
+    ) + "\nemit.duration_ms = { elapsed = [{ ctx = \"req_t1\", time = \"rfc3339\" }, { path = \"/ts\", time = \"rfc3339\" }] }\n\
+         emit.first_token_ms = { elapsed = [{ ctx = \"req_t0\", time = \"rfc3339\" }, { ctx = \"first_t\", time = \"rfc3339\" }] }\n";
+
+    let (digests, actions) = plan(&inserted);
+    assert_eq!(digests.dedup, orig_digests.dedup);
+    assert_ne!(digests.usage, orig_digests.usage);
+    assert_eq!(actions.len(), 1);
+    assert!(actions[0].reread_needed);
+    assert!(!actions[0].drop_vanished);
+
+    // 修改新字段表达式会改变 usage 摘要，但仍不改变 dedup 摘要
+    let modified_field = inserted.replace(
+        "emit.first_token_ms = { elapsed = [{ ctx = \"req_t0\", time = \"rfc3339\" }, { ctx = \"first_t\", time = \"rfc3339\" }] }",
+        "emit.first_token_ms = { first = [{ path = \"/ttft_ms\" }, { elapsed = [{ ctx = \"req_t0\", time = \"rfc3339\" }, { ctx = \"first_t\", time = \"rfc3339\" }] }] }",
+    );
+    let (digests2, actions2) = plan(&modified_field);
+    assert_eq!(digests2.dedup, orig_digests.dedup);
+    assert_ne!(digests2.usage, digests.usage);
+    assert!(!actions2[0].drop_vanished);
+
+    // 一旦上下文另被 dedup 引用，去重摘要必须变化
+    let used_in_dedup = inserted.replace(
+        "emit.dedup = [{ ctx = \"session\" }, { path = \"/request_id\" }]",
+        "emit.dedup = [{ ctx = \"session\" }, { ctx = \"req_t1\" }, { path = \"/request_id\" }]",
+    );
+    let (digests_dedup, actions_dedup) = plan(&used_in_dedup);
+    assert_ne!(digests_dedup.dedup, orig_digests.dedup);
+    assert!(actions_dedup[0].drop_vanished);
+
+    // 一旦上下文另被 when 条件引用，去重摘要必须变化
+    let used_in_when = inserted.replace(
+        "when = [\n  { path = \"/kind\", eq = \"usage\" },",
+        "when = [\n  { path = \"/kind\", eq = \"usage\" },\n  { ctx = \"req_t0\", exists = true },",
+    );
+    let (digests_when, actions_when) = plan(&used_in_when);
+    assert_ne!(digests_when.dedup, orig_digests.dedup);
+    assert!(actions_when[0].drop_vanished);
+
+    // 一旦上游上下文同时被非展示专用的 set 赋值引用，去重摘要必须变化
+    let used_in_other_set = inserted.replace(
+        "set = { session = { path = \"/session_id\" }, cwd = { path = \"/cwd\" } }",
+        "set = { session = { first = [{ path = \"/session_id\" }, { ctx = \"req_t0\" }] }, cwd = { path = \"/cwd\" } }",
+    );
+    let (digests_set, actions_set) = plan(&used_in_other_set);
+    assert_ne!(digests_set.dedup, orig_digests.dedup);
+    assert!(actions_set[0].drop_vanished);
+}
+
+#[test]
+fn effort_indirect_chain_matches_head_dedup_digest() {
+    let dir = Temp::new();
+    let effort_chain = r#"
+[plugin]
+api_version = 1
+id = "example-effort-chain"
+name = "Example Effort Chain"
+version = "1.0.0"
+kind = "agent"
+
+[[stream]]
+id = "events"
+globs = ["*.jsonl"]
+format = "jsonl"
+
+[[stream.rule]]
+when = [{ path = "/kind", eq = "cfg" }]
+set = { t0 = { path = "/raw_effort" } }
+
+[[stream.rule]]
+when = [{ path = "/kind", eq = "cfg2" }]
+set = { t1 = { ctx = "t0" } }
+
+[[stream.rule]]
+when = [{ path = "/kind", eq = "usage" }]
+emit.timestamp = { path = "/ts", time = "rfc3339" }
+emit.model = { path = "/model" }
+emit.effort = { ctx = "t1" }
+emit.dedup = [{ path = "/id" }]
+emit.input = { path = "/in" }
+emit.output = { path = "/out" }
+"#;
+    // 对照 HEAD 旧算法：t1 仅被 emit.effort 直接读取故排除，t0 被 set t1 引用故保留。
+    let without_t1 = effort_chain
+        .replace(
+            "[[stream.rule]]\nwhen = [{ path = \"/kind\", eq = \"cfg2\" }]\nset = { t1 = { ctx = \"t0\" } }\n\n",
+            "",
+        )
+        .replace("emit.effort = { ctx = \"t1\" }\n", "");
+    let without_t0_and_t1 = without_t1.replace(
+        "[[stream.rule]]\nwhen = [{ path = \"/kind\", eq = \"cfg\" }]\nset = { t0 = { path = \"/raw_effort\" } }\n\n",
+        "",
+    );
+    let direct_effort_only = without_t0_and_t1
+        .replace(
+            "[[stream.rule]]\nwhen = [{ path = \"/kind\", eq = \"usage\" }]",
+            "[[stream.rule]]\nwhen = [{ path = \"/kind\", eq = \"cfg\" }]\nset = { eff = { path = \"/raw_effort\" } }\n\n[[stream.rule]]\nwhen = [{ path = \"/kind\", eq = \"usage\" }]",
+        )
+        .replace(
+            "emit.model = { path = \"/model\" }",
+            "emit.model = { path = \"/model\" }\nemit.effort = { ctx = \"eff\" }",
+        );
+
+    let digest_of = |manifest: &str| {
+        let loaded = dir.load(&[builtin("example-effort-chain", manifest)], &[]);
+        assert!(loaded[0].errors.is_empty(), "{:?}", loaded[0].errors);
+        loaded[0].digests.as_ref().unwrap().dedup.clone()
+    };
+
+    let chain_digest = digest_of(effort_chain);
+    let head_equiv_digest = digest_of(&without_t1);
+    let dropped_t0_digest = digest_of(&without_t0_and_t1);
+    let direct_effort_digest = digest_of(&direct_effort_only);
+
+    assert_eq!(chain_digest, head_equiv_digest);
+    assert_ne!(chain_digest, dropped_t0_digest);
+    // 仅直接读取的推强度上下文仍被排除
+    assert_eq!(direct_effort_digest, dropped_t0_digest);
+    // 与 HEAD 算法（git show HEAD:crates/plugin/src/registry.rs）算出的固定 SHA-256 常量比对
+    assert_eq!(
+        chain_digest,
+        "ac971eb9e4ee408745be2c7298a1763ea7030cdffbbac3e1262b14d0ef5c1391"
+    );
+}
+
+#[test]
 fn usage_and_dedup_changes_plan_reread() {
     let dir = Temp::new();
     let original = dir.load(&[builtin("example-agent", USAGE)], &[]);

@@ -333,19 +333,23 @@ fn bar_tracks(
     old: Vec<BarTrack>,
     bars: &[RangeBar],
     t: f32,
+    exit_t: f32,
     animate: bool,
     date_opacity: Option<&dyn Fn(&BarTrack) -> f32>,
 ) -> Vec<BarTrack> {
     let mut remaining: BTreeMap<_, _> = old
         .into_iter()
         .filter_map(|mut track| {
-            let mut sampled = pose_at(&track, t);
+            let exiting = date_opacity.is_none() && track.index < 0 && track.end.ratio <= 0.;
+            let mut sampled = pose_at(&track, if exiting { exit_t } else { t });
             if let Some(opacity) = date_opacity {
                 sampled.alpha = opacity(&track);
                 track.sampled_start = true;
             }
             track.start = sampled;
-            (track.index >= 0 || track.start.alpha > 0.).then(|| (track.date.clone(), track))
+            (track.index >= 0
+                || (track.start.alpha > 0. && (date_opacity.is_some() || track.start.ratio > 0.)))
+                .then(|| (track.date.clone(), track))
         })
         .collect();
     let by_rank = !bars
@@ -388,7 +392,7 @@ fn bar_tracks(
         } else {
             BarPose {
                 ratio: 0.,
-                alpha: 0.,
+                alpha: if date_opacity.is_some() { 0. } else { 1. },
                 ..end.clone()
             }
         };
@@ -470,16 +474,18 @@ pub fn sync_chart(window: &MainWindow, state: &RangeRulerState) {
         return;
     }
     let t = motion.get_blend();
+    let exit_t = motion.get_exit_blend();
     let old: Vec<_> = motion.get_tracks().iter().collect();
     let animate = !old.is_empty()
         && window.window().is_visible()
         && !window.global::<super::ui::Theme>().get_reduce_motion();
     motion.set_tracks(ModelRc::new(VecModel::from(bar_tracks(
-        old, &bars, t, animate, None,
+        old, &bars, t, exit_t, animate, None,
     ))));
     motion.set_dates(ModelRc::new(VecModel::from(bar_tracks(
         motion.get_dates().iter().collect(),
         &bars,
+        t,
         t,
         animate,
         Some(&|track| motion.invoke_date_opacity(track.clone(), t)),
@@ -856,6 +862,7 @@ mod tests {
             vec![],
             &[bar("04/03", 1.), bar("04/02", 0.4)],
             1.,
+            1.,
             false,
             None,
         );
@@ -863,24 +870,47 @@ mod tests {
             initial,
             &[bar("04/04", 0.8), bar("04/03", 0.6)],
             1.,
+            1.,
             true,
             None,
         );
-        assert_eq!((moved[0].start.ratio, moved[0].end.ratio), (0., 0.8));
+        assert_eq!(
+            (
+                moved[0].start.ratio,
+                moved[0].start.alpha,
+                moved[0].end.ratio
+            ),
+            (0., 1., 0.8)
+        );
         assert_eq!((moved[1].start.center, moved[1].end.center), (0.75, 0.25));
         assert_eq!(
             (moved[2].date.as_str(), moved[2].end.ratio, moved[2].index),
             ("04/02", 0., -1)
         );
         let again = bar_tracks(
-            moved,
+            moved.clone(),
             &[bar("05/04", 1.), bar("05/03", 0.1)],
             0.5,
+            0.875,
             true,
             None,
         );
         assert_eq!((again[0].start.center, again[0].start.ratio), (0.75, 0.4));
         assert_eq!((again[1].start.center, again[1].start.ratio), (0.5, 0.8));
+        assert_eq!(again[2].date.as_str(), "04/02");
+        assert!((again[2].start.ratio - 0.4 * (1. - 0.875)).abs() < 1e-6);
+        assert!((again[2].start.alpha - (1. - 0.875)).abs() < 1e-6);
+        assert_eq!(again[2].index, -1);
+        let finished = bar_tracks(
+            moved,
+            &[bar("05/04", 1.), bar("05/03", 0.1)],
+            0.53125,
+            1.,
+            true,
+            None,
+        );
+        assert_eq!(finished.len(), 2);
+        assert!(finished.iter().all(|track| track.date.as_str() != "04/02"));
     }
 
     fn point(

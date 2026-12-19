@@ -91,6 +91,8 @@ fn record(plugin_id: &str, id: &str, offset_ms: i64, model: &str) -> UsageRecord
             reasoning: 0,
         },
         reported_cost: None,
+        duration_ms: None,
+        first_token_ms: None,
     }
 }
 

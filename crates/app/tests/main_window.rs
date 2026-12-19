@@ -106,6 +106,8 @@ fn daily_series_loader_sync_and_background_query_real_sqlite() {
                     reasoning: 0,
                 },
                 reported_cost: None,
+                duration_ms: None,
+                first_token_ms: None,
             },
             DuplicatePolicy::Ignore,
         ),
@@ -134,6 +136,8 @@ fn daily_series_loader_sync_and_background_query_real_sqlite() {
                     reasoning: 0,
                 },
                 reported_cost: None,
+                duration_ms: None,
+                first_token_ms: None,
             },
             DuplicatePolicy::Ignore,
         ),
@@ -281,7 +285,7 @@ fn main_window_view_switch_stays_under_50ms() {
         "视图切换耗时 {max_switch:?} 超过 50 ms 上限"
     );
 
-    // U27：默认最小尺寸为 1085 × 678，可在小工作区下动态下调，且不破坏更新卡片模式
+    // U27：默认最小尺寸为 1085 × 732，可在小工作区下动态下调，且不破坏更新卡片模式
     assert_eq!(win.get_window_min_width(), DEFAULT_WINDOW_WIDTH as f32);
     assert_eq!(win.get_window_min_height(), DEFAULT_WINDOW_HEIGHT as f32);
     win.set_window_min_width(910.0);
@@ -297,9 +301,9 @@ fn main_window_view_switch_stays_under_50ms() {
 #[test]
 fn window_size_defaults_and_work_area_constraints() {
     assert_eq!(DEFAULT_WINDOW_WIDTH, 1085);
-    assert_eq!(DEFAULT_WINDOW_HEIGHT, 678);
+    assert_eq!(DEFAULT_WINDOW_HEIGHT, 732);
     assert_eq!(MIN_WINDOW_WIDTH, 1085);
-    assert_eq!(MIN_WINDOW_HEIGHT, 678);
+    assert_eq!(MIN_WINDOW_HEIGHT, 732);
 
     // 100% 缩放，工作区充足（1920 × 1040 扣任务栏）
     let work_100 = work_area_logical_size(1920, 1040, 1.0);
@@ -314,15 +318,15 @@ fn window_size_defaults_and_work_area_constraints() {
         effective_min_window_size(work_100),
         LogicalDimensions {
             width: 1085,
-            height: 678,
+            height: 732,
         }
     );
     let default_geo =
         WindowGeometry::from_settings_in_work_area(&WindowSettings::default(), work_100);
     assert_eq!(default_geo.width, 1085);
-    assert_eq!(default_geo.height, 678);
+    assert_eq!(default_geo.height, 732);
 
-    // 150% 缩放，工作区 1920 × 1040 -> 逻辑 1280 × 693（仍大于 1085 × 678）
+    // 150% 缩放，工作区 1920 × 1040 -> 逻辑 1280 × 693（高度小于 732，最小高度收束到 693）
     let work_150_large = work_area_logical_size(1920, 1040, 1.5);
     assert_eq!(
         work_150_large,
@@ -335,11 +339,11 @@ fn window_size_defaults_and_work_area_constraints() {
         effective_min_window_size(work_150_large),
         LogicalDimensions {
             width: 1085,
-            height: 678,
+            height: 693,
         }
     );
 
-    // 150% 缩放，小屏工作区 1366 × 728 -> 逻辑 910 × 485（双轴小于 1085 × 678）
+    // 150% 缩放，小屏工作区 1366 × 728 -> 逻辑 910 × 485（双轴小于 1085 × 732）
     let work_150_small = work_area_logical_size(1366, 728, 1.5);
     assert_eq!(
         work_150_small,
@@ -377,7 +381,7 @@ fn window_size_defaults_and_work_area_constraints() {
         }
     );
 
-    // 记住的尺寸小于最小值（例如旧版本记住的 986 × 616）-> 读取时抬升到 1085 × 678
+    // 记住的尺寸小于最小值（例如旧版本记住的 986 × 616）-> 读取时抬升到 1085 × 732
     let too_small = WindowGeometry::from_settings_in_work_area(
         &WindowSettings {
             width: Some(986),
@@ -389,7 +393,7 @@ fn window_size_defaults_and_work_area_constraints() {
         work_100,
     );
     assert_eq!(too_small.width, 1085);
-    assert_eq!(too_small.height, 678);
+    assert_eq!(too_small.height, 732);
 
     // 记住的尺寸大于工作区（如从 2K 屏切到 1080p @ 150% 逻辑 1280 × 693）-> 收束到工作区
     let too_large = WindowGeometry::from_settings_in_work_area(
@@ -414,7 +418,7 @@ fn window_size_defaults_and_work_area_constraints() {
     assert_eq!(on_small_monitor.height, 485);
     let back_to_large = on_small_monitor.clamped_for_work_area(work_100);
     assert_eq!(back_to_large.width, 1085);
-    assert_eq!(back_to_large.height, 678);
+    assert_eq!(back_to_large.height, 732);
 
     // 无效工作区输入返回 None，回退到标准最小尺寸
     assert_eq!(work_area_logical_size(0, 1080, 1.0), None);
@@ -422,7 +426,7 @@ fn window_size_defaults_and_work_area_constraints() {
         clamp_window_size(800, 500, None),
         LogicalDimensions {
             width: 1085,
-            height: 678,
+            height: 732,
         }
     );
 }

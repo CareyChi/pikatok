@@ -314,6 +314,8 @@ pub struct Emit {
     pub provider: Option<Expr>,
     pub service_tier: Option<Expr>,
     pub subagent: Option<Expr>,
+    pub duration_ms: Option<Expr>,
+    pub first_token_ms: Option<Expr>,
     pub reported_cost: Option<Expr>,
     pub reported_currency: Option<Expr>,
 }
@@ -352,7 +354,7 @@ pub struct Expr {
     pub file: Option<FilePart>,
     pub response: Option<String>,
     pub item: Option<String>,
-    pub key: Option<bool>,
+    pub key: Option<ExprKey>,
     pub input: Option<String>,
     #[serde(rename = "const")]
     #[schemars(with = "Option<serde_json::Value>")]
@@ -363,6 +365,7 @@ pub struct Expr {
     pub sub: Option<Vec<Self>>,
     pub mul: Option<Vec<Self>>,
     pub div: Option<Vec<Self>>,
+    pub elapsed: Option<Vec<Self>>,
     pub delta: Option<Box<Self>>,
     pub find: Option<Box<Self>>,
     #[serde(rename = "where")]
@@ -382,6 +385,13 @@ pub struct Expr {
     #[serde(rename = "as")]
     pub r#as: Option<Conversion>,
 }
+#[derive(Debug, Clone, JsonSchema)]
+#[serde(untagged)]
+pub enum ExprKey {
+    Flag(bool),
+    Expr(Box<Expr>),
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FilePart {
@@ -532,6 +542,29 @@ pub struct Balance {
     pub total: Option<Expr>,
     pub unit: Option<StringExpr>,
     pub currency: Option<StringExpr>,
+}
+
+impl<'de> Deserialize<'de> for ExprKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ExprKeyVisitor;
+        impl<'de> serde::de::Visitor<'de> for ExprKeyVisitor {
+            type Value = ExprKey;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("布尔值或值表达式")
+            }
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(ExprKey::Flag(value))
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<Self::Value, M::Error> {
+                Expr::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(|expr| ExprKey::Expr(Box::new(expr)))
+            }
+        }
+        deserializer.deserialize_any(ExprKeyVisitor)
+    }
 }
 
 impl<'de> Deserialize<'de> for StringExpr {

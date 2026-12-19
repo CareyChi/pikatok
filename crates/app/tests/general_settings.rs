@@ -231,6 +231,8 @@ fn usage_record(dedup: u8, seconds: i64) -> (UsageRecord, DuplicatePolicy) {
             reasoning: 0,
         },
         reported_cost: None,
+        duration_ms: None,
+        first_token_ms: None,
     };
     (record, DuplicatePolicy::Ignore)
 }

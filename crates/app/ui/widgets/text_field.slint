@@ -30,17 +30,18 @@ export component TextField {
     accessible-enabled: root.enabled;
     accessible-label: root.placeholder;
 
+    private property <float> hover_t: root.enabled && root.hovered ? 1 : 0;
+    animate hover_t { duration: Theme.motion_hover; easing: ease-out; }
+    private property <float> active_t: root.enabled && (root.focused || root.pressed) ? 1 : 0;
+    animate active_t { duration: Theme.motion_hover; easing: ease-out; }
     private property <color> border: !root.enabled ? Theme.hairline
-        : (root.focused || root.pressed) ? Theme.focus_ring
-        : root.hovered ? Theme.text_dim
-        : Theme.hairline;
+        : Theme.focus_ring.mix(Theme.text_dim.mix(Theme.hairline, root.hover_t), root.active_t);
 
     i-bg := Rectangle {
         border-radius: Theme.radius_control;
         border-width: Theme.border_width;
         background: root.enabled ? Theme.surface : Theme.disabled_surface;
         border-color: root.border;
-        animate border-color { duration: Theme.motion_hover; easing: ease-out; }
     }
 
     // 占位文字在输入框之下，输入内容为空时可见

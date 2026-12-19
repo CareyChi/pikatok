@@ -28,10 +28,12 @@ export component Select {
     accessible-enabled: root.enabled;
     accessible-label: root.text;
 
+    private property <float> hover_t: root.enabled && root.hovered ? 1 : 0;
+    animate hover_t { duration: Theme.motion_hover; easing: ease-out; }
+    private property <float> active_t: root.enabled && (root.focused || root.pressed || root.open) ? 1 : 0;
+    animate active_t { duration: Theme.motion_hover; easing: ease-out; }
     private property <color> border: !root.enabled ? Theme.hairline
-        : (root.focused || root.pressed || root.open) ? Theme.focus_ring
-        : root.hovered ? Theme.text_dim
-        : Theme.hairline;
+        : Theme.focus_ring.mix(Theme.text_dim.mix(Theme.hairline, root.hover_t), root.active_t);
 
     // 字段本体。位置写死：组件高度会随展开的列表变高，
     // 不写 x/y 的定尺寸子元素会被放到组件的中部。
@@ -44,7 +46,6 @@ export component Select {
         border-width: Theme.border_width;
         background: root.enabled ? Theme.surface : Theme.disabled_surface;
         border-color: root.border;
-        animate border-color { duration: Theme.motion_hover; easing: ease-out; }
     }
 
     i-text := Text {
@@ -77,10 +78,14 @@ export component Select {
             y: index * Theme.row_height_list;
             width: parent.width;
             height: Theme.row_height_list;
-            background: index == root.selected_index ? Theme.charge
-                : i-row-touch.has-hover ? Theme.charge_off
-                : Theme.transparent_color;
-            animate background { duration: Theme.motion_hover; easing: ease-out; }
+            private property <float> hover_t: i-row-touch.has-hover ? 1 : 0;
+            animate hover_t { duration: Theme.motion_hover; easing: ease-out; }
+            private property <float> selected_t: index == root.selected_index ? 1 : 0;
+            animate selected_t { duration: Theme.motion_hover; easing: ease-out; }
+            background: Theme.charge.mix(
+                Theme.charge_off.mix(Theme.transparent_color, self.hover_t),
+                self.selected_t
+            );
 
             i-row-touch := TouchArea {
                 enabled: root.enabled;

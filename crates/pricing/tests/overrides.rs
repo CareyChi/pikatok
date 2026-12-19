@@ -105,6 +105,8 @@ fn record(provider: Option<&str>, model: &str, input: u64, output: u64) -> Usage
             reasoning: 0,
         },
         reported_cost: None,
+        duration_ms: None,
+        first_token_ms: None,
     }
 }
 

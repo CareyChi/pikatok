@@ -1,0 +1,101 @@
+// 四段式额度条（ui.md §3.2、§4.4）。
+// 4 个等宽分块，每块代表 25%，高 6，段间距 3，整条两端圆角 3。
+// 熄灭部分用 charge-off，点亮部分按剩余比例着色，由外框裁掉不需要圆角的一端。
+import { Theme } from "../theme.slint";
+
+// 额度条填充色的四档：按剩余比例分档，由 Rust 给出（ui.md §4.4）
+export enum QuotaBlockTier {
+    // 剩余 ≥ 75%
+    ok,
+    // 剩余 ≥ 50%
+    mid,
+    // 剩余 ≥ 25%
+    ahead,
+    // 剩余 < 25%
+    low,
+}
+
+// 额度条几何常量（ui.md §4.4）
+export global QuotaBarMetrics {
+    out property <length> bar-height: 6px;
+    out property <length> bar-gap: 3px;
+    out property <length> bar-radius: 3px;
+    out property <int> segment-count: 4;
+
+    // 分块宽度：条宽减去块间距后均分
+    public pure function segment-width(bar-width: length) -> length {
+        max(Theme.zero, (bar-width - self.bar-gap * (self.segment-count - 1)) / self.segment-count)
+    }
+
+    // 比例（0..1）映射到条内横坐标：与同比例填充右端一致。
+    // 0 落在最左，1 落在最右，段边界（0.25、0.5、0.75）落在前一段右端。
+    public pure function ratio-to-x(bar-width: length, ratio: float) -> length {
+        let clamped = clamp(ratio, 0.0, 1.0);
+        let scaled = clamped * self.segment-count;
+        let seg = clamped == 0.0 ? 0 : clamp(Math.ceil(scaled) - 1, 0, self.segment-count - 1);
+        let local = clamped == 0.0 ? 0.0 : scaled - seg;
+        let sw = self.segment-width(bar-width);
+        seg * (sw + self.bar-gap) + local * sw
+    }
+}
+
+// 额度条的一段：熄灭部分用 charge-off，点亮部分按剩余比例着色。
+// 整条两端圆角 3，由外框裁掉其余各段不需要圆角的一端。
+component QuotaSegment inherits Rectangle {
+    // 0..1 的点亮比例
+    in property <float> fill: 0;
+    in property <color> fill-color: Theme.ok;
+    // 是否是整条的首段、末段：决定哪一端为圆角
+    in property <bool> first: false;
+    in property <bool> last: false;
+
+    // 点亮部分的宽度
+    private property <length> fill-width: root.width * max(0, min(1, root.fill));
+
+    clip: true;
+
+    // 内层矩形比本段宽出一段，多出的部分由外框裁掉：首段多出的在右端，
+    // 其余段多出的在左端，于是只有该保留圆角的一端留在框内。
+    Rectangle {
+        x: root.first ? Theme.zero : -Theme.space_8;
+        width: root.width + Theme.space_8;
+        height: root.height;
+        border-radius: root.first || root.last ? QuotaBarMetrics.bar-radius : Theme.zero;
+        clip: true;
+
+        Rectangle {
+            width: parent.width;
+            height: parent.height;
+            background: Theme.charge_off;
+        }
+
+        Rectangle {
+            x: root.first ? Theme.zero : Theme.space_8;
+            width: root.fill-width;
+            height: parent.height;
+            background: root.fill-color;
+        }
+    }
+}
+
+// 额度条：4 个分块，每块代表 25%，高 6，块间距 3
+export component QuotaBar inherits Rectangle {
+    // 4 个分块各自的点亮比例（0..1），由 Rust 按剩余比例算出
+    in property <[float]> fills: [];
+    in property <color> bar-color: Theme.ok;
+
+    height: QuotaBarMetrics.bar-height;
+
+    // 分块宽度：条宽减去块间距后均分
+    private property <length> segment-width: QuotaBarMetrics.segment-width(root.width);
+
+    for fill[index] in root.fills : QuotaSegment {
+        x: index * (root.segment-width + QuotaBarMetrics.bar-gap);
+        width: root.segment-width;
+        height: root.height;
+        fill: fill;
+        fill-color: root.bar-color;
+        first: index == 0;
+        last: index == root.fills.length - 1;
+    }
+}

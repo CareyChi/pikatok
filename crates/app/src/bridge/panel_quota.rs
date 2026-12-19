@@ -25,8 +25,11 @@ use crate::bridge::main_window::{
     format_nano_money, format_single_money,
     ledger::format::plugin_color_index,
     money_conversion,
+    overview_quota::{self, QuotaTier},
     plugin_meta::{PluginMeta, PluginMetas, read_plugin_metas},
-    ui::{PanelWindow, QuotaBalanceRow, QuotaGroup, QuotaTone, QuotaWindowRow, Theme},
+    ui::{
+        PanelWindow, QuotaBalanceRow, QuotaBlockTier, QuotaGroup, QuotaTone, QuotaWindowRow, Theme,
+    },
 };
 use crate::bridge::panel::{PanelState, format_count, load_panel_data, panel_error_text};
 #[cfg(not(windows))]
@@ -39,7 +42,6 @@ use crate::tray::{TrayHandle, TrayIconArt};
 const FULL_PPM: u32 = 1_000_000;
 /// 剩余不足 10% 用 `low` 色。
 const LOW_PPM: u32 = 100_000;
-const CELL_PPM: u32 = FULL_PPM / 10;
 /// 托盘提示里账户名与窗口名的最大字符数。
 const TOOLTIP_NAME_CHARS: usize = 16;
 
@@ -130,16 +132,14 @@ pub struct WindowView {
 }
 
 impl WindowView {
-    /// 10 格各自的点亮比例，左起点亮。
+    /// 4 个分块各自的点亮比例，左起点亮（复用概览实现）。
     pub fn fills(&self) -> Vec<f32> {
-        (0..10)
-            .map(|cell| {
-                self.remaining_ppm
-                    .saturating_sub(cell * CELL_PPM)
-                    .min(CELL_PPM) as f32
-                    / CELL_PPM as f32
-            })
-            .collect()
+        overview_quota::fills(self.remaining_ppm)
+    }
+
+    /// 额度条填充色的四档（复用概览实现）。
+    pub fn tier(&self) -> QuotaTier {
+        overview_quota::tier(self.remaining_ppm)
     }
 }
 
@@ -631,23 +631,23 @@ impl UiState {
     }
 }
 
-/// 按主题变量取托盘图标颜色。
+/// 按目标主题变量取托盘图标颜色，不随渐变产生中间帧。
 pub fn tray_art(theme: &Theme<'_>, level: Option<(u32, Tone)>) -> TrayIconArt {
     let rgb = |color: slint::Color| [color.red(), color.green(), color.blue()];
-    let frame = rgb(theme.get_text_dim());
+    let frame = rgb(theme.get_final_text_dim());
     match level {
         None => TrayIconArt::Mark {
             frame,
-            accent: rgb(theme.get_charge()),
+            accent: rgb(theme.get_final_charge()),
         },
         Some((remaining_ppm, tone)) => TrayIconArt::Battery {
             remaining_ppm,
             frame,
             fill: rgb(match tone {
-                Tone::Charge => theme.get_charge(),
-                Tone::Ahead => theme.get_ahead(),
-                Tone::Low => theme.get_low(),
-                Tone::Stale => theme.get_text_dim(),
+                Tone::Charge => theme.get_final_charge(),
+                Tone::Ahead => theme.get_final_ahead(),
+                Tone::Low => theme.get_final_low(),
+                Tone::Stale => theme.get_final_text_dim(),
             }),
         },
     }
@@ -677,6 +677,12 @@ fn slint_group(group: &GroupView) -> QuotaGroup {
         .map(|window| QuotaWindowRow {
             label: window.label.as_str().into(),
             fills: ModelRc::new(VecModel::from(window.fills())),
+            tier: match window.tier() {
+                QuotaTier::Ok => QuotaBlockTier::Ok,
+                QuotaTier::Mid => QuotaBlockTier::Mid,
+                QuotaTier::Ahead => QuotaBlockTier::Ahead,
+                QuotaTier::Low => QuotaBlockTier::Low,
+            },
             tone: match window.tone {
                 Tone::Charge => QuotaTone::Charge,
                 Tone::Ahead => QuotaTone::Ahead,

@@ -37,6 +37,8 @@ fn xai_record(
             reasoning: 0,
         },
         reported_cost: None,
+        duration_ms: None,
+        first_token_ms: None,
     }
 }
 

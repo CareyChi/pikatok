@@ -39,7 +39,6 @@ slint::slint! {
     import { Badge, BadgeTone } from "../ui/widgets/badge.slint";
     import { ProgressBar } from "../ui/widgets/progress_bar.slint";
     import { Card } from "../ui/widgets/card.slint";
-    import { BatteryCell, BatteryCells } from "../ui/widgets/battery_cell.slint";
     import { Readout, ReadoutSize } from "../ui/widgets/readout.slint";
     import { LetterMark } from "../ui/widgets/letter_mark.slint";
     import { BarChart } from "../ui/widgets/bar_chart.slint";
@@ -62,7 +61,6 @@ slint::slint! {
 
         // 图表数据由 Rust 侧计算后传入（dev-ui.md §1.2）
         in property <[float]> hour-values: [];
-        in property <[float]> cell-fills: [];
         in property <[float]> threshold-x: [];
         in property <string> line-path: "";
         in property <string> marker-path: "";
@@ -260,39 +258,6 @@ slint::slint! {
                     Card { min-width: 280px; max-width: 280px; title: @tr("卡片标题"); }
                     Card { min-width: 280px; max-width: 280px; title: @tr("月度等价费用汇总与用量趋势概览面板"); }
                     Card { min-width: 280px; max-width: 280px; title: @tr("禁用卡片"); enabled: false; }
-                }
-            }
-
-            // 电量格
-            VerticalLayout {
-                spacing: Theme.space_8;
-                Text { text: @tr("电量格"); color: Theme.text_dim; font-size: Theme.font_size_sm; font-family: Theme.font_ui; }
-                VerticalLayout {
-                    spacing: Theme.space_8;
-                    HorizontalLayout {
-                        alignment: start;
-                        spacing: Theme.space_16;
-                        Text { text: @tr("剩余"); color: Theme.text_dim; font-size: Theme.font_size_sm; font-family: Theme.font_ui; }
-                        BatteryCells { fills: root.cell-fills; color: Theme.charge; }
-                    }
-                    HorizontalLayout {
-                        alignment: start;
-                        spacing: Theme.space_16;
-                        Text { text: @tr("超前"); color: Theme.text_dim; font-size: Theme.font_size_sm; font-family: Theme.font_ui; }
-                        BatteryCells { fills: root.cell-fills; color: Theme.ahead; }
-                    }
-                    HorizontalLayout {
-                        alignment: start;
-                        spacing: Theme.space_16;
-                        Text { text: @tr("耗尽"); color: Theme.text_dim; font-size: Theme.font_size_sm; font-family: Theme.font_ui; }
-                        BatteryCells { fills: [0,0,0,0,0,0,0,0,0,0]; color: Theme.low; }
-                    }
-                    HorizontalLayout {
-                        alignment: start;
-                        spacing: Theme.space_16;
-                        Text { text: @tr("部分"); color: Theme.text_dim; font-size: Theme.font_size_sm; font-family: Theme.font_ui; }
-                        BatteryCell { fill: 0.4; color: Theme.charge; }
-                    }
                 }
             }
 
@@ -678,17 +643,6 @@ fn hour_values() -> Vec<f32> {
     pattern.to_vec()
 }
 
-/// 把剩余比例拆成每格的点亮比例，边界格按比例部分点亮。
-fn cell_fills(ratio: f32, count: usize) -> Vec<f32> {
-    (0..count)
-        .map(|index| {
-            let start = index as f32 / count as f32;
-            let end = (index + 1) as f32 / count as f32;
-            ((ratio - start).clamp(0.0, end - start)) / (end - start)
-        })
-        .collect()
-}
-
 fn usage_line_path(width: f32, height: f32) -> String {
     let values = [
         0.0f32, 0.06, 0.15, 0.22, 0.34, 0.41, 0.55, 0.62, 0.71, 0.78, 0.86, 0.93, 1.0,
@@ -780,7 +734,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     // 虚构的图表数据（几何在 Rust 侧计算）
     gallery.set_hour_values(slint::ModelRc::from(hour_values().as_slice()));
-    gallery.set_cell_fills(slint::ModelRc::from(cell_fills(0.38, 10).as_slice()));
     gallery.set_line_path(usage_line_path(240.0, 80.0).into());
     gallery.set_marker_path(marker_path(240.0, 80.0, 0.72).into());
     gallery.set_step_path(step_path(320.0, 120.0, &[(0.0, 0.85), (0.35, 0.55), (0.7, 0.3)]).into());
@@ -1059,30 +1012,6 @@ mod tests {
         let height = 120usize;
         let pixels = vec![255u8; width * height * 3];
         assert!(digit_advance(&pixels, width, height).is_none());
-    }
-
-    #[test]
-    fn 电量格_边界格按比例部分点亮() {
-        let fills = cell_fills(0.38, 10);
-        assert_eq!(fills.len(), 10);
-        assert_eq!(fills[0], 1.0);
-        assert_eq!(fills[1], 1.0);
-        assert_eq!(fills[2], 1.0);
-        assert!((fills[3] - 0.8).abs() < 1e-6, "实际 {}", fills[3]);
-        assert_eq!(fills[4], 0.0);
-        assert_eq!(fills[9], 0.0);
-    }
-
-    #[test]
-    fn 电量格_比例为零时全部熄灭() {
-        let fills = cell_fills(0.0, 10);
-        assert!(fills.iter().all(|fill| *fill == 0.0));
-    }
-
-    #[test]
-    fn 电量格_比例为一时全部点亮() {
-        let fills = cell_fills(1.0, 10);
-        assert!(fills.iter().all(|fill| (*fill - 1.0).abs() < 1e-6));
     }
 
     #[test]

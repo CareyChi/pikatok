@@ -186,6 +186,8 @@ fn write(db: &Path, samples: &[Sample]) {
                 reasoning: 0,
             },
             reported_cost: None,
+            duration_ms: None,
+            first_token_ms: None,
         };
         let priced = Priced {
             status: if sample.cost.is_some() {
@@ -527,7 +529,7 @@ fn client_bar_lists_plugins_and_filters_overview_and_ledger() {
     render(&offscreen_adapter(), 1160, 720);
     let button_image = || {
         let frame = render_pixels(&offscreen_adapter(), 1160, 720);
-        (42..101)
+        (42..109)
             .flat_map(|y| frame[y * 1160 + 109..y * 1160 + 249].iter().copied())
             .collect::<Vec<_>>()
     };
@@ -645,7 +647,7 @@ mod harness {
 
         export component ClientBarHarness inherits Window {
             width: 324px;
-            height: 64px;
+            height: 72px;
 
             // 生产 FilterHeader 同样显式约束按钮行宽度，不让长列表撑宽测试夹具。
             bar := ClientBar { x: 0px; y: 0px; width: root.width; }
@@ -662,7 +664,7 @@ fn button_center(index: f32) -> LogicalPosition {
     } else {
         108.0 + 72.0 * (index - 1.0) + 36.0
     };
-    LogicalPosition::new(x, 32.0)
+    LogicalPosition::new(x, 36.0)
 }
 
 /// 客户端按钮行：首项是“全部”，其后是有用量记录的软件（ui.md §4.1）。
@@ -689,7 +691,7 @@ fn client_items(ids: &[&str]) -> Vec<harness::ClientItem> {
 /// 设置按钮行内容并重新渲染：布局随模型变化，指针命中测试才准。
 fn set_items(client_bar: &harness::ClientBarData, model: &Rc<VecModel<harness::ClientItem>>) {
     client_bar.set_items(ModelRc::from(Rc::clone(model)));
-    render(&offscreen_adapter(), 324, 64);
+    render(&offscreen_adapter(), 324, 72);
 }
 
 /// 打开客户端按钮行的离屏窗口。
@@ -697,8 +699,8 @@ fn client_bar_window() -> harness::ClientBarHarness {
     install_platform();
     let window = harness::ClientBarHarness::new().unwrap();
     window.show().unwrap();
-    window.window().set_size(LogicalSize::new(324.0, 64.0));
-    render(&offscreen_adapter(), 324, 64);
+    window.window().set_size(LogicalSize::new(324.0, 72.0));
+    render(&offscreen_adapter(), 324, 72);
     window
 }
 
@@ -831,7 +833,7 @@ fn drag_is_cancelled_when_the_row_shrinks_before_release() {
 
     // 拖动期间一次扫描让按钮行变少（client_bar.rs 的 sync_rows：同一个模型里删掉一行）
     model.remove(2);
-    render(&offscreen_adapter(), 324, 64);
+    render(&offscreen_adapter(), 324, 72);
     assert_eq!(client_bar.get_drag_index(), 1, "拖动仍在进行");
 
     // 松手时落点下标已越界：取消这次拖拽，不触发换位回调
@@ -841,11 +843,11 @@ fn drag_is_cancelled_when_the_row_shrinks_before_release() {
     assert!(swapped.borrow().is_empty(), "越界时不触发换位回调");
     let replacement = client_items(&["example-replaced", "example-beta"]);
     model.set_vec(client_items(&["example-alpha", "example-beta"]));
-    render(&offscreen_adapter(), 324, 64);
+    render(&offscreen_adapter(), 324, 72);
     press(&window, button_center(1.0));
     move_pointer(&window, button_center(2.0));
     model.set_row_data(1, replacement[1].clone());
-    render(&offscreen_adapter(), 324, 64);
+    render(&offscreen_adapter(), 324, 72);
     release(&window, button_center(2.0));
     assert!(swapped.borrow().is_empty(), "未换位的新 ID 不可代替被拖项");
 }
@@ -870,20 +872,20 @@ fn drop_outside_visible_viewport_never_writes_order() {
                 data.on_order_swapped(move |_, _| seen.set(seen.get() + 1));
                 assert_eq!(win.get_viewport_width(), 324.);
                 win.window().dispatch_event(WindowEvent::PointerScrolled {
-                    position: LogicalPosition::new(150., 32.),
+                    position: LogicalPosition::new(150., 36.),
                     delta_x: 0.,
                     delta_y: 1000.,
                 });
-                render(&offscreen_adapter(), 324, 64);
+                render(&offscreen_adapter(), 324, 72);
                 if scrolled {
                     win.window().dispatch_event(WindowEvent::PointerScrolled {
-                        position: LogicalPosition::new(150., 32.),
+                        position: LogicalPosition::new(150., 36.),
                         delta_x: 0.,
                         delta_y: -180.,
                     });
-                    render(&offscreen_adapter(), 324, 64);
+                    render(&offscreen_adapter(), 324, 72);
                 }
-                let at = |x| LogicalPosition::new(x, 32.);
+                let at = |x| LogicalPosition::new(x, 36.);
                 press(&win, at(146.));
                 assert_eq!(
                     data.get_drag_index(),

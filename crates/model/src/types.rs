@@ -44,6 +44,10 @@ pub struct UsageRecord {
     pub granularity: Granularity,
     pub tokens: TokenCounts,
     pub reported_cost: Option<Money>,
+    /// 单次模型请求从发出到输出结束的毫秒数（含首字等待）；未提供时为空。
+    pub duration_ms: Option<u64>,
+    /// 从发出到收到首个输出的毫秒数；未提供时为空。
+    pub first_token_ms: Option<u64>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DuplicatePolicy {
@@ -349,6 +353,17 @@ impl UsageRecord {
             }),
         }
     }
+}
+
+/// 计算输出速率（tokens/s），单条请求与分组平均共用。
+/// `output_tokens` 为输出 token 总数（已含思考 token），`duration_ms` 为耗时毫秒总数。
+/// 输出为 0、耗时缺失或为 0 时返回 `None`。
+pub fn tokens_per_second(output_tokens: u64, duration_ms: Option<u64>) -> Option<f64> {
+    let duration_ms = duration_ms.filter(|&ms| ms > 0)?;
+    if output_tokens == 0 {
+        return None;
+    }
+    Some(output_tokens as f64 * 1000.0 / duration_ms as f64)
 }
 impl Money {
     pub fn checked_add(self, rhs: Self) -> Result<Self, ModelError> {

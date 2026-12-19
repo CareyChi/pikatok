@@ -161,6 +161,7 @@ impl Validator<'_> {
 
     fn expr(&mut self, e: &Expr, p: &str, in_each: bool) -> bool {
         let previous_violations = self.violations.len();
+        let keyed_elapsed = e.elapsed.is_some() && matches!(e.key, Some(ExprKey::Expr(_)));
         let mut constant = e.r#const.is_some()
             || e.first.is_some()
             || e.max.is_some()
@@ -168,6 +169,7 @@ impl Validator<'_> {
             || e.sub.is_some()
             || e.mul.is_some()
             || e.div.is_some()
+            || (e.elapsed.is_some() && !keyed_elapsed)
             || e.map.is_some()
             || e.concat.is_some()
             || e.regex.is_some();
@@ -176,7 +178,7 @@ impl Validator<'_> {
             e.ctx.is_some(),
             e.file.is_some(),
             e.item.is_some(),
-            e.key.is_some(),
+            matches!(e.key, Some(ExprKey::Flag(_))),
             e.input.is_some(),
             e.r#const.is_some(),
             e.first.is_some(),
@@ -185,6 +187,7 @@ impl Validator<'_> {
             e.sub.is_some(),
             e.mul.is_some(),
             e.div.is_some(),
+            e.elapsed.is_some(),
             e.delta.is_some(),
             e.find.is_some(),
             e.map.is_some(),
@@ -198,7 +201,8 @@ impl Validator<'_> {
             || (e.map.is_some() != e.table.is_some())
             || (e.regex.is_some() != e.pattern.is_some())
             || (e.group.is_some() && e.regex.is_none())
-            || e.key == Some(false)
+            || matches!(e.key, Some(ExprKey::Flag(false)))
+            || (matches!(e.key, Some(ExprKey::Expr(_))) && e.elapsed.is_none())
             || e.raw_hash == Some(false);
         if forms.iter().filter(|x| **x).count() != 1 || bad_parts {
             self.error(Rule::Expression, p, "表达式必须且只能使用一种完整写法");
@@ -208,6 +212,13 @@ impl Validator<'_> {
                 Rule::DeltaEach,
                 &format!("{p}.delta"),
                 "each 内不能使用 delta",
+            );
+        }
+        if in_each && keyed_elapsed {
+            self.error(
+                Rule::DeltaEach,
+                &format!("{p}.elapsed"),
+                "each 内不能使用带 key 的 elapsed",
             );
         }
         if e.r#as.is_some() && e.time.is_some() {
@@ -264,10 +275,11 @@ impl Validator<'_> {
             ("sub", &e.sub),
             ("mul", &e.mul),
             ("div", &e.div),
+            ("elapsed", &e.elapsed),
             ("concat", &e.concat),
         ] {
             if let Some(values) = values {
-                if matches!(name, "sub" | "mul" | "div") && values.len() != 2 {
+                if matches!(name, "sub" | "mul" | "div" | "elapsed") && values.len() != 2 {
                     self.error(
                         Rule::Expression,
                         &format!("{p}.{name}"),
@@ -281,7 +293,15 @@ impl Validator<'_> {
                     );
                 }
                 for (i, child) in values.iter().enumerate() {
-                    constant &= self.expr(child, &format!("{p}.{name}[{i}]"), in_each);
+                    let child_path = format!("{p}.{name}[{i}]");
+                    constant &= self.expr(child, &child_path, in_each);
+                    if name == "elapsed" && child.time.is_none() {
+                        self.error(
+                            Rule::Expression,
+                            &format!("{child_path}.time"),
+                            "时间表达式须带 time",
+                        );
+                    }
                 }
             }
         }
@@ -294,6 +314,9 @@ impl Validator<'_> {
             if let Some(child) = child {
                 constant &= self.expr(child, &format!("{p}.{name}"), in_each);
             }
+        }
+        if let Some(ExprKey::Expr(key)) = &e.key {
+            constant &= self.expr(key, &format!("{p}.key"), in_each);
         }
         if let Some(conditions) = &e.r#where {
             self.conditions(conditions, &format!("{p}.where"));
@@ -983,6 +1006,8 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
                     ("provider", &emit.provider),
                     ("service_tier", &emit.service_tier),
                     ("subagent", &emit.subagent),
+                    ("duration_ms", &emit.duration_ms),
+                    ("first_token_ms", &emit.first_token_ms),
                     ("reported_cost", &emit.reported_cost),
                     ("reported_currency", &emit.reported_currency),
                 ] {

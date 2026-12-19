@@ -24,6 +24,8 @@ fn memory_db() -> Connection {
     db.execute_batch(MIGRATIONS[0]).unwrap();
     db.execute_batch(MIGRATIONS[5]).unwrap();
     db.execute_batch(MIGRATIONS[7]).unwrap();
+    db.execute_batch(MIGRATIONS[8]).unwrap();
+    db.execute_batch(MIGRATIONS[9]).unwrap();
     db.pragma_update(None, "foreign_keys", true).unwrap();
     db
 }
@@ -77,6 +79,8 @@ fn record(key: u64, input: u64, cache_read: u64) -> UsageRecord {
             reasoning: 0,
         },
         reported_cost: None,
+        duration_ms: None,
+        first_token_ms: None,
     }
 }
 
@@ -98,7 +102,7 @@ fn fixed_price(cost: i64) -> Pricer {
 }
 
 type Key = (String, String, String, i64, i64, i64, String);
-type Totals = [i64; 8];
+type Totals = [i64; 10];
 
 fn compare_with_events(db: &Connection, tz: &TimeZone) {
     let mut expected = std::collections::BTreeMap::<Key, Totals>::new();
@@ -106,7 +110,10 @@ fn compare_with_events(db: &Connection, tz: &TimeZone) {
         .prepare(
             "SELECT ts, plugin_id, model, coalesce(project_id, 0), status, coalesce(tier, -1),
                 coalesce(currency, ''), input, cache_read, cache_write_5m, cache_write_1h,
-                output, reasoning, coalesce(cost, 0) FROM usage_events",
+                output, reasoning, coalesce(cost, 0),
+                CASE WHEN duration_ms > 0 THEN output ELSE 0 END,
+                CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END
+             FROM usage_events",
         )
         .unwrap();
     let mut rows = query.query([]).unwrap();
@@ -133,7 +140,8 @@ fn compare_with_events(db: &Connection, tz: &TimeZone) {
     let mut query = db
         .prepare(
             "SELECT day, plugin_id, model, project_id, status, tier, currency, requests,
-                input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, cost
+                input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, cost,
+                timed_output, timed_duration_ms
          FROM daily_rollup ORDER BY day, plugin_id, model, project_id, status, tier, currency",
         )
         .unwrap();
@@ -148,7 +156,7 @@ fn compare_with_events(db: &Connection, tz: &TimeZone) {
                 row.get(5)?,
                 row.get(6)?,
             );
-            let mut totals = [0; 8];
+            let mut totals = [0; 10];
             for (index, total) in totals.iter_mut().enumerate() {
                 *total = row.get(index + 7)?;
             }
@@ -1511,9 +1519,6 @@ fn ranked_reverse_file_arrival_matches_serial_ignore_replace_and_max() {
     for policy in [Ignore, Replace, Max] {
         let mut serial = memory_db();
         let mut parallel = memory_db();
-        for db in [&serial, &parallel] {
-            db.execute_batch(MIGRATIONS[8]).unwrap();
-        }
         let a = file("a.jsonl");
         let b = file("b.jsonl");
         let mut first = record(1, 500, 0);
@@ -1521,11 +1526,15 @@ fn ranked_reverse_file_arrival_matches_serial_ignore_replace_and_max() {
         first.session = Some("one".into());
         first.effort = Some("low".into());
         first.cwd = Some("/project-one".into());
+        first.duration_ms = Some(1200);
+        first.first_token_ms = Some(150);
         let mut second = record(1, 99, 250);
         second.model = "fictional-last".into();
         second.session = Some("two".into());
         second.effort = Some("high".into());
         second.cwd = Some("/project-two".into());
+        second.duration_ms = Some(2400);
+        second.first_token_ms = Some(300);
         second.ts = second.ts.checked_add(jiff::Span::new().hours(3)).unwrap();
         for (db, reverse) in [(&mut serial, false), (&mut parallel, true)] {
             let mut pair = [(&a, &first), (&b, &second)];
@@ -1555,7 +1564,7 @@ fn ranked_reverse_file_arrival_matches_serial_ignore_replace_and_max() {
             }
         }
         let row = |db: &Connection| {
-            db.query_row("SELECT f.path,u.model,u.effort,u.session,p.path,u.ts,u.input,u.cache_read,u.cost FROM usage_events u JOIN files f ON f.id=u.file_id JOIN projects p ON p.id=u.project_id",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?,r.get::<_,i64>(7)?,r.get::<_,i64>(8)?))).unwrap()
+            db.query_row("SELECT f.path,u.model,u.effort,u.session,p.path,u.ts,u.input,u.cache_read,u.cost,u.duration_ms,u.first_token_ms FROM usage_events u JOIN files f ON f.id=u.file_id JOIN projects p ON p.id=u.project_id",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?,r.get::<_,i64>(7)?,r.get::<_,i64>(8)?,r.get::<_,Option<i64>>(9)?,r.get::<_,Option<i64>>(10)?))).unwrap()
         };
         assert_eq!(row(&serial), row(&parallel), "{policy:?}");
         let groups = |db: &Connection| {
@@ -1584,4 +1593,220 @@ fn ranked_reverse_file_arrival_matches_serial_ignore_replace_and_max() {
         .unwrap();
         assert!(groups(&parallel).is_empty());
     }
+}
+
+fn compare_session_hours_with_events(db: &Connection) {
+    let expected: Vec<_> = db
+        .prepare(
+            "SELECT (ts - ((ts % 3600000 + 3600000) % 3600000)) AS bucket,
+                    plugin_id, session IS NOT NULL, ifnull(session, ''), model,
+                    status <> 0, ifnull(currency, ''),
+                    COUNT(*), SUM(output),
+                    SUM(CASE WHEN duration_ms > 0 THEN output ELSE 0 END),
+                    SUM(CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END)
+             FROM usage_events
+             GROUP BY 1, 2, 3, 4, 5, 6, 7
+             ORDER BY 1, 2, 3, 4, 5, 6, 7",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, bool>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, i64>(10)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let actual: Vec<_> = db
+        .prepare(
+            "SELECT bucket, plugin_id, known, session, model, unpriced, currency,
+                    requests, output, timed_output, timed_duration_ms
+             FROM session_hours
+             ORDER BY 1, 2, 3, 4, 5, 6, 7",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, bool>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, i64>(10)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn timing_fields_round_trip_obey_duplicate_policies_and_keep_rollups_consistent() {
+    let mut db = memory_db();
+    let tz = TimeZone::UTC;
+    rebuild_rollup(&mut db, None, &tz).unwrap();
+
+    let state_a = file("a.jsonl");
+    let mut state_b = file("b.jsonl");
+    state_b.plugin_id = "other-plugin".into();
+
+    let mut r1 = record(1, 10, 0);
+    r1.session = Some("s1".into());
+    r1.cwd = Some("/proj-a".into());
+    r1.tokens.output = 40;
+    r1.duration_ms = Some(2000);
+    r1.first_token_ms = Some(120);
+
+    let mut r2 = record(2, 20, 0);
+    r2.session = Some("s1".into());
+    r2.cwd = Some("/proj-a".into());
+    r2.tokens.output = 60;
+    r2.duration_ms = None;
+    r2.first_token_ms = None;
+
+    let mut r3 = record(3, 30, 0);
+    r3.plugin_id = "other-plugin".into();
+    r3.dedup = dedup_key("other-plugin", &[Some(json!(3))]).unwrap();
+    r3.session = Some("s2".into());
+    r3.tokens.output = 80;
+    r3.duration_ms = Some(4000);
+    r3.first_token_ms = Some(500);
+
+    // 1. 写入并读回
+    write_usage(
+        &mut db,
+        &[(r1.clone(), Ignore), (r2.clone(), Ignore)],
+        UsageFile::State(&state_a),
+        &fixed_price(10),
+        &tz,
+    )
+    .unwrap();
+    write_usage(
+        &mut db,
+        &[(r3.clone(), Ignore)],
+        UsageFile::State(&state_b),
+        &fixed_price(10),
+        &tz,
+    )
+    .unwrap();
+    compare_with_events(&db, &tz);
+    compare_session_hours_with_events(&db);
+
+    let page = crate::query_ledger_page(&db, &crate::LedgerFilter::default(), None, 10).unwrap();
+    assert_eq!(page.rows.len(), 3);
+    let timings: Vec<_> = page
+        .rows
+        .iter()
+        .map(|row| (row.tokens.output, row.duration_ms, row.first_token_ms))
+        .collect();
+    assert!(timings.contains(&(40, Some(2000), Some(120))));
+    assert!(timings.contains(&(60, None, None)));
+    assert!(timings.contains(&(80, Some(4000), Some(500))));
+
+    // 2. 同键更新：Ignore 保持旧值；Replace 改日期、改会话、改耗时有->无；Max 合并 token 且元数据按新记录（耗时无->有）
+    let mut r1_ignored = r1.clone();
+    r1_ignored.duration_ms = Some(9999);
+    r1_ignored.first_token_ms = Some(999);
+    write_usage(
+        &mut db,
+        &[(r1_ignored, Ignore)],
+        UsageFile::State(&state_a),
+        &fixed_price(10),
+        &tz,
+    )
+    .unwrap();
+    compare_with_events(&db, &tz);
+    compare_session_hours_with_events(&db);
+
+    let mut r1_replaced = r1.clone();
+    r1_replaced.ts = "2026-01-03T05:00:00Z".parse().unwrap();
+    r1_replaced.session = Some("s1-moved".into());
+    r1_replaced.duration_ms = None;
+    r1_replaced.first_token_ms = None;
+    let mut r2_merged = r2.clone();
+    r2_merged.tokens.output = 30; // 小于旧值 60，Max 后应为 60
+    r2_merged.effort = Some("high".into());
+    r2_merged.duration_ms = Some(1500);
+    r2_merged.first_token_ms = Some(200);
+    write_usage(
+        &mut db,
+        &[(r1_replaced, Replace), (r2_merged, Max)],
+        UsageFile::State(&state_a),
+        &fixed_price(10),
+        &tz,
+    )
+    .unwrap();
+    compare_with_events(&db, &tz);
+    compare_session_hours_with_events(&db);
+
+    let merged_row: (Option<String>, i64, Option<i64>, Option<i64>) = db
+        .query_row(
+            "SELECT effort, output, duration_ms, first_token_ms FROM usage_events WHERE dedup = ?1",
+            [r2.dedup],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(merged_row, (Some("high".into()), 60, Some(1500), Some(200)));
+
+    // 3. 重新计价后保持一致
+    reprice(
+        &mut db,
+        &[(None, "example-model".into())],
+        &fixed_price(25),
+        &tz,
+    )
+    .unwrap();
+    compare_with_events(&db, &tz);
+    compare_session_hours_with_events(&db);
+
+    // 4. 清除一个插件（reset_file）后保持一致
+    reset_file(
+        &mut db,
+        &state_b.plugin_id,
+        &state_b.stream_id,
+        &state_b.path,
+        &tz,
+    )
+    .unwrap();
+    compare_with_events(&db, &tz);
+    compare_session_hours_with_events(&db);
+
+    // 5. purge 删除早于 2026-01-03 的记录后保持一致
+    crate::write::purge(&mut db, date(2026, 1, 3), &tz).unwrap();
+    compare_with_events(&db, &tz);
+    compare_session_hours_with_events(&db);
+
+    // 6. 重建后保持一致
+    let mut r4 = record(4, 15, 0);
+    r4.ts = "2026-01-03T06:00:00Z".parse().unwrap();
+    r4.session = Some("s1-moved".into());
+    r4.tokens.output = 50;
+    r4.duration_ms = Some(1000);
+    write_usage(
+        &mut db,
+        &[(r4, Ignore)],
+        UsageFile::State(&state_a),
+        &fixed_price(10),
+        &tz,
+    )
+    .unwrap();
+    rebuild_rollup(&mut db, None, &tz).unwrap();
+    compare_with_events(&db, &tz);
+    compare_session_hours_with_events(&db);
 }

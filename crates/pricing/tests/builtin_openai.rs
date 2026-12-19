@@ -43,6 +43,8 @@ fn usage(ts: &str, service_tier: ServiceTier, input: u64, output: u64) -> UsageR
             reasoning: 0,
         },
         reported_cost: None,
+        duration_ms: None,
+        first_token_ms: None,
     }
 }
 

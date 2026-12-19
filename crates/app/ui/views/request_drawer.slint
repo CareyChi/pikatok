@@ -1,0 +1,531 @@
+// 请求详情抽屉（ui.md §4.3）：由 overview.slint 在概览区最上层实例化，
+// 宽与位置由概览左右分栏几何与滑入滑出进度决定。
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Button } from "../widgets/button.slint";
+import { EscTag } from "../widgets/esc_tag.slint";
+import { LetterMark } from "../widgets/letter_mark.slint";
+import { Tag, TagTone } from "../widgets/tag.slint";
+import { LedgerData, LedgerScrollBar } from "ledger.slint";
+
+component DetailRow {
+    in property <string> label: "";
+    in property <string> value: "";
+    in property <bool> mono: false;
+    in property <bool> dim: false;
+
+    HorizontalLayout {
+        spacing: Theme.space_8;
+        alignment: space-between;
+
+        Text {
+            width: 80px;
+            horizontal-stretch: 0;
+            text: root.label;
+            color: Theme.text_dim;
+            font-size: Theme.font_size_sm;
+            font-family: Theme.font_ui;
+            wrap: no-wrap;
+            vertical-alignment: center;
+        }
+
+        Text {
+            horizontal-stretch: 1;
+            text: root.value;
+            color: root.dim ? Theme.text_dim : Theme.text;
+            font-size: Theme.font_size_sm;
+            font-family: root.mono ? Theme.font_mono : Theme.font_ui;
+            horizontal-alignment: right;
+            wrap: no-wrap;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component DetailDrawer inherits Rectangle {
+    background: Theme.surface;
+
+    // 供测试核对内容滚动位置
+    out property <length> scroll_offset: max(Theme.zero, -i-drawer-scroll.content-y);
+
+    // 抽屉为常驻实例：打开新请求或收起后再打开时回到顶部；同一请求刷新或滑出动画期间不重置
+    private property <int> current_request_id: LedgerData.selected_request_id;
+    changed current_request_id => {
+        if root.current_request_id >= 0 {
+            i-drawer-scroll.content-y = Theme.zero;
+        }
+    }
+
+    // 抽屉区域内的指针与滚轮事件不落到下层
+    TouchArea {
+        scroll-event(event) => {
+            return accept;
+        }
+    }
+
+    // 左侧细分隔线
+    Rectangle {
+        x: Theme.zero;
+        y: Theme.zero;
+        width: Theme.border_width;
+        height: parent.height;
+        background: Theme.hairline;
+    }
+
+    VerticalLayout {
+        padding-left: Theme.border_width;
+        spacing: Theme.zero;
+
+        // 抽屉顶栏
+        i-drawer-top := Rectangle {
+            height: 36px;
+            background: Theme.surface;
+
+            HorizontalLayout {
+                padding-left: Theme.space_16;
+                padding-right: Theme.space_8;
+                alignment: space-between;
+
+                Text {
+                    text: @tr("请求详情");
+                    color: Theme.text;
+                    font-size: Theme.font_size_md;
+                    font-family: Theme.font_ui;
+                    font-weight: Theme.font_weight_strong;
+                    vertical-alignment: center;
+                }
+
+                HorizontalLayout {
+                    horizontal-stretch: 0;
+                    spacing: Theme.space_8;
+
+                    EscTag {
+                        cross-axis-self-alignment: center;
+                    }
+
+                    Rectangle {
+                        private property <float> hover_t: i-close-touch.has-hover ? 1.0 : 0.0;
+                        animate hover_t { duration: Theme.motion_hover; easing: ease-out; }
+                        width: Theme.control_height;
+                        height: Theme.control_height;
+                        cross-axis-self-alignment: center;
+                        border-radius: Theme.radius_control;
+                        background: Theme.charge_off.mix(Theme.transparent_color, self.hover_t);
+                        accessible-role: button;
+                        accessible-label: @tr("关闭");
+
+                        Path {
+                            width: Theme.icon_size;
+                            height: Theme.icon_size;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
+                            viewbox-x: 0;
+                            viewbox-y: 0;
+                            viewbox-width: 16;
+                            viewbox-height: 16;
+                            stroke: Theme.text;
+                            stroke-width: Theme.icon_stroke;
+                            fill: Theme.transparent_color;
+                            commands: "M 4 4 L 12 12 M 12 4 L 4 12";
+                        }
+
+                        i-close-touch := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                LedgerData.drawer_open = false;
+                                LedgerData.selected_request_id = -1;
+                                LedgerData.close_drawer();
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                y: parent.height - Theme.border_width;
+                width: parent.width;
+                height: Theme.border_width;
+                background: Theme.hairline;
+            }
+        }
+
+        // 抽屉滚动内容区
+        i-drawer-scroll := ScrollView {
+            vertical-stretch: 1;
+            // 标准滚动条无法定制样式，改用自绘滚动条（ui.md §4.3）
+            vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+
+            VerticalLayout {
+                padding: Theme.space_12;
+                spacing: Theme.space_8;
+                alignment: start;
+
+                // 客户端与日期头部
+                HorizontalLayout {
+                    spacing: Theme.space_8;
+                    alignment: start;
+
+                    LetterMark {
+                        text: LedgerData.detail.plugin_badge;
+                        plugin-id: LedgerData.detail.plugin_id;
+                        color: LedgerData.cat_color(LedgerData.detail.plugin_color_idx);
+                    }
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: Theme.space_4;
+
+                        Text {
+                            text: LedgerData.detail.plugin_name;
+                            color: Theme.text;
+                            font-size: Theme.font_size_md;
+                            font-family: Theme.font_ui;
+                            font-weight: Theme.font_weight_strong;
+                            wrap: no-wrap;
+                            overflow: elide;
+                        }
+
+                        HorizontalLayout {
+                            spacing: Theme.space_4;
+                            alignment: start;
+
+                            Text {
+                                text: LedgerData.detail.date_text;
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_xs;
+                                font-family: Theme.font_mono;
+                                wrap: no-wrap;
+                            }
+
+                            if LedgerData.detail.tier_badge != "" : Tag {
+                                text: LedgerData.detail.tier_badge;
+                                tone: TagTone.charge;
+                                outline: true;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: Theme.border_width;
+                    background: Theme.hairline;
+                }
+
+                // 基本信息（ui.md §4.3：日期、客户端、会话、项目、模型原名与价格表模型、服务商、服务层级、档位）
+                VerticalLayout {
+                    spacing: Theme.space_4;
+
+                    DetailRow { label: @tr("日期"); value: LedgerData.detail.date_text; mono: true; }
+                    DetailRow { label: @tr("客户端"); value: LedgerData.detail.plugin_name; }
+                    DetailRow { label: @tr("会话"); value: LedgerData.detail.session_text; mono: true; }
+                    DetailRow { label: @tr("项目"); value: LedgerData.detail.project_text; }
+                    DetailRow { label: @tr("模型"); value: LedgerData.detail.model_text; mono: true; }
+                    if LedgerData.detail.price_model_text != "" && LedgerData.detail.price_model_text != LedgerData.detail.model_text : DetailRow {
+                        label: @tr("价格表模型");
+                        value: LedgerData.detail.price_model_text;
+                        mono: true;
+                    }
+                    DetailRow { label: @tr("服务商"); value: LedgerData.detail.provider_text; }
+                    DetailRow { label: @tr("服务层级"); value: LedgerData.detail.service_tier_text; }
+                    DetailRow { label: @tr("档位"); value: LedgerData.detail.tier_text; }
+                    if LedgerData.detail.granularity_text != "" : DetailRow {
+                        label: @tr("粒度");
+                        value: LedgerData.detail.granularity_text;
+                    }
+                    // 速率与首字时间（ui.md §4.3）
+                    HorizontalLayout {
+                        spacing: Theme.space_8;
+                        alignment: space-between;
+
+                        Text {
+                            width: 80px;
+                            horizontal-stretch: 0;
+                            text: @tr("速率");
+                            color: Theme.text_dim;
+                            font-size: Theme.font_size_sm;
+                            font-family: Theme.font_ui;
+                            wrap: no-wrap;
+                            vertical-alignment: center;
+                        }
+
+                        HorizontalLayout {
+                            horizontal-stretch: 1;
+                            alignment: end;
+                            spacing: Theme.zero;
+
+                            Text {
+                                text: LedgerData.detail.speed_text;
+                                color: LedgerData.detail.speed_unit == "" ? Theme.text_dim : Theme.text;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_mono;
+                                vertical-alignment: bottom;
+                                wrap: no-wrap;
+                                overflow: elide;
+                            }
+
+                            if LedgerData.detail.speed_unit != "" : Text {
+                                text: LedgerData.detail.speed_unit;
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_xs;
+                                font-family: Theme.font_mono;
+                                vertical-alignment: bottom;
+                                wrap: no-wrap;
+                            }
+                        }
+                    }
+                    DetailRow {
+                        label: @tr("首字时间");
+                        value: LedgerData.detail.first_token_text;
+                        mono: true;
+                        dim: LedgerData.detail.first_token_text == "—";
+                    }
+                }
+
+                // 客户端自报费用对照（存在时显示）
+                if LedgerData.detail.has_reported_cost : VerticalLayout {
+                    spacing: Theme.space_4;
+
+                    Rectangle {
+                        height: Theme.border_width;
+                        background: Theme.hairline;
+                    }
+
+                    Text {
+                        text: @tr("费用对照");
+                        color: Theme.text_dim;
+                        font-size: Theme.font_size_xs;
+                        font-family: Theme.font_ui;
+                    }
+
+                    HorizontalLayout {
+                        spacing: Theme.space_12;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: Theme.space_4;
+
+                            Text {
+                                text: @tr("算式结果");
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_xs;
+                                font-family: Theme.font_ui;
+                            }
+
+                            Text {
+                                text: LedgerData.detail.is_priced ? LedgerData.detail.total_text : LedgerData.detail.status_phrase;
+                                color: LedgerData.detail.is_priced ? Theme.text : Theme.low_text;
+                                font-size: Theme.font_size_md;
+                                font-family: Theme.font_mono;
+                                font-weight: Theme.font_weight_strong;
+                                wrap: no-wrap;
+                                overflow: elide;
+                            }
+                        }
+
+                        Rectangle {
+                            width: Theme.border_width;
+                            background: Theme.hairline;
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: Theme.space_4;
+
+                            Text {
+                                text: @tr("客户端自报");
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_xs;
+                                font-family: Theme.font_ui;
+                            }
+
+                            Text {
+                                text: LedgerData.detail.reported_cost_text;
+                                color: Theme.text;
+                                font-size: Theme.font_size_md;
+                                font-family: Theme.font_mono;
+                                font-weight: Theme.font_weight_strong;
+                                wrap: no-wrap;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: Theme.border_width;
+                    background: Theme.hairline;
+                }
+
+                // 已计价：费用算式（ui.md §4.3）
+                if LedgerData.detail.is_priced : VerticalLayout {
+                    spacing: Theme.space_4;
+
+                    Text {
+                        text: @tr("费用算式");
+                        color: Theme.text_dim;
+                        font-size: Theme.font_size_xs;
+                        font-family: Theme.font_ui;
+                    }
+
+                    if LedgerData.detail.basis_line != "" : Text {
+                        text: LedgerData.detail.basis_line;
+                        color: Theme.text;
+                        font-size: Theme.font_size_xs;
+                        font-family: Theme.font_mono;
+                        wrap: word-wrap;
+                    }
+
+                    if LedgerData.detail.tier_line != "" : Text {
+                        text: LedgerData.detail.tier_line;
+                        color: LedgerData.detail.tier_badge != "" ? Theme.charge_ink : Theme.text_dim;
+                        font-size: Theme.font_size_xs;
+                        font-family: Theme.font_mono;
+                        wrap: word-wrap;
+                    }
+
+                    VerticalLayout {
+                        spacing: Theme.space_4;
+
+                        for line in LedgerData.formula_lines : HorizontalLayout {
+                            spacing: Theme.space_4;
+
+                            Text {
+                                width: 80px;
+                                horizontal-stretch: 0;
+                                text: line.label;
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_xs;
+                                font-family: Theme.font_ui;
+                                wrap: no-wrap;
+                            }
+
+                            Text {
+                                horizontal-stretch: 1;
+                                text: line.tokens_text + " × " + line.unit_price_text;
+                                color: Theme.text;
+                                font-size: Theme.font_size_xs;
+                                font-family: Theme.font_mono;
+                                horizontal-alignment: right;
+                                wrap: no-wrap;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                width: 76px;
+                                horizontal-stretch: 0;
+                                text: line.amount_text;
+                                color: Theme.text;
+                                font-size: Theme.font_size_xs;
+                                font-family: Theme.font_mono;
+                                horizontal-alignment: right;
+                                wrap: no-wrap;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        height: Theme.border_width;
+                        background: Theme.hairline;
+                    }
+
+                    HorizontalLayout {
+                        alignment: space-between;
+
+                        Text {
+                            text: @tr("合计");
+                            color: Theme.text;
+                            font-size: Theme.font_size_sm;
+                            font-family: Theme.font_ui;
+                            font-weight: Theme.font_weight_strong;
+                        }
+
+                        Text {
+                            text: LedgerData.detail.total_text;
+                            color: Theme.text;
+                            font-size: Theme.font_size_sm;
+                            font-family: Theme.font_mono;
+                            font-weight: Theme.font_weight_strong;
+                            horizontal-alignment: right;
+                        }
+                    }
+
+                    // 折合展示币种的金额与所用汇率（ui.md §4.3）
+                    if LedgerData.detail.converted_line != "" : Text {
+                        text: LedgerData.detail.converted_line;
+                        color: Theme.text_dim;
+                        font-size: Theme.font_size_xs;
+                        font-family: Theme.font_ui;
+                        wrap: word-wrap;
+                    }
+
+                    if LedgerData.detail.source_text != "" : Text {
+                        text: LedgerData.detail.source_text;
+                        color: Theme.text_dim;
+                        font-size: Theme.font_size_xs;
+                        font-family: Theme.font_ui;
+                        wrap: word-wrap;
+                    }
+                }
+
+                // 未计价：原因、token 明细与操作项（ui.md §4.3）
+                if !LedgerData.detail.is_priced : VerticalLayout {
+                    spacing: Theme.space_8;
+
+                    HorizontalLayout {
+                        spacing: Theme.space_8;
+                        alignment: start;
+
+                        Tag {
+                            text: LedgerData.detail.status_phrase;
+                            tone: TagTone.low;
+                            outline: true;
+                        }
+                    }
+
+                    Text {
+                        text: LedgerData.detail.unpriced_reason;
+                        color: Theme.text;
+                        font-size: Theme.font_size_sm;
+                        font-family: Theme.font_ui;
+                        wrap: word-wrap;
+                    }
+
+                    VerticalLayout {
+                        spacing: Theme.space_4;
+                        DetailRow { label: @tr("新增输入"); value: LedgerData.detail.input_text; mono: true; }
+                        DetailRow { label: @tr("缓存输入"); value: LedgerData.detail.cache_read_text; mono: true; }
+                        DetailRow { label: @tr("写入缓存 5m"); value: LedgerData.detail.cache_write_5m_text; mono: true; }
+                        DetailRow { label: @tr("写入缓存 1h"); value: LedgerData.detail.cache_write_1h_text; mono: true; }
+                        DetailRow { label: @tr("输出"); value: LedgerData.detail.output_text; mono: true; }
+                        DetailRow { label: @tr("推理"); value: LedgerData.detail.reasoning_text; mono: true; }
+                    }
+
+                    if LedgerData.detail.can_add_price : HorizontalLayout {
+                        alignment: start;
+                        Button {
+                            text: LedgerData.detail.add_price_label;
+                            primary: true;
+                            clicked => {
+                                LedgerData.add_price_for_selected();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 自绘滚动条：抽屉右缘内侧（ui.md §4.3）
+    LedgerScrollBar {
+        x: parent.width - self.width;
+        y: i-drawer-top.height;
+        height: parent.height - i-drawer-top.height;
+        content_height: i-drawer-scroll.content-height;
+        visible_height: i-drawer-scroll.visible-height;
+        offset: max(0px, -i-drawer-scroll.content-y);
+        scroll_to(offset) => {
+            i-drawer-scroll.content-y = -offset;
+        }
+    }
+}

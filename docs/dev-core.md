@@ -226,6 +226,7 @@ pub enum WriteRequest {                // 写线程的输入，覆盖全部写�
 | K12 | 会话标题字段 | [plugin-spec.md](plugin-spec.md) §5 `session_title`：model `UsageRecord`、plugin `Emit` 与校验、`plugins/plugin.schema.json`、ingest 映射（空串视为未提供，超过 200 字符截取）、store 迁移 6（`usage_events.session_title`）与写入读回、会话维度分组查询带出组内时间最新且非空的标题；新增可选字段属向后兼容扩展，不改 `api_version` | 单测：映射（空串、超长、缺失）、迁移 6、写入读回、会话分组取最新非空标题；`cargo test -p model -p plugin -p ingest -p store` | ✔ 完成 |
 | K13 | 推理强度与会话标识 | 标准记录可选 `effort`（api_version 仍为 1），迁移 8；按客户端记录或会话目录归组，按用量摘要重读保留去重键和金额 | 虚构样本覆盖有无强度、优先级、压缩与会话目录；迁移、重读与汇总对照 | ✔ 完成 |
 | K14 | 会话读取器 | 从已计量请求找到已授权本机文件，优先主文件；后台批次、取消与代际隔离、变更失效、按位置取全文、文件增长及无映射回退；正文不入库 | 1/20/150 MiB 虚构负载、根目录隔离和重读；生产 Reader 集成 | 进行中 |
+| K15 | 耗时与首字时间存储 | [data-model.md](data-model.md)：model 两个可选字段与速率函数，迁移 10，明细写入读回，`daily_rollup` 与 `session_hours` 的合计列 | `cargo test -p model -p store`：升级、更新、删除、重建后合计与明细一致 | ✔ 完成 |
 
 ## 3. 插件框架（plugin crate）
 
@@ -266,6 +267,8 @@ pub fn eval(expr: &Expr, scope: &Scope) -> Result<Value, EvalError>;
 | E08 | 用户级环境变量 | [plugin-spec.md](plugin-spec.md) §3.5：清单类型、校验、仅内置插件、`plugin.schema.json`；app 在启动、重新加载、启用时设置，手动关闭时清除（仅 Windows）；`qoder-cn` 声明 `QODERCN_EXPOSE_TOKEN_USAGE` | 单测：校验规则、用户插件被拒、何时设置与清除（读写用替身，不改本机环境）；手动：Windows 上开关 `qoder-cn` 核对变量 | ✔ 完成 |
 | E09 | 特别提示与关闭询问 | [plugin-spec.md](plugin-spec.md) §3.1 `notice`、§3.5 `clear_prompt`：清单类型、校验（非空）、`plugins/plugin.schema.json`、语言插件词条（`lang-en`）；`qoder-cn` 改名为“Qoder-CN CLI”并写入 `notice` 与 `clear_prompt`（文案见 [sources.md](sources.md) §2.11）；[sources.md](sources.md) 同步 | 单测：校验规则与 schema 一致性；`cargo test -p plugin`、`cargo test -p app --test builtin_plugin_samples` | 未开始 |
 | E11 | 按需会话投影 | [plugin-spec.md](plugin-spec.md) §4.7 复用 stream、表达式与数组展开，六种消息类别；SQLite 只读绑定，分文件来源纳入授权 | 十五个内置插件虚构样本、混合流与根目录边界；schema 同步 | 进行中 |
+| E12 | 耗时字段与时间差表达式 | [plugin-spec.md](plugin-spec.md) §5、§8、§11：`emit.duration_ms`、`emit.first_token_ms`、`elapsed`，schema 同步，去重摘要排除 | `cargo test -p plugin -p ingest` | ✔ 完成 |
+| E13 | 内置插件的耗时取值 | 9 个用量插件按 [sources.md](sources.md) §2.0 声明 `duration_ms` 与 `first_token_ms`，样本与期望结果同步 | 内置插件样本；新旧清单去重摘要一致 | ✔ 完成 |
 
 ## 4. 用量引擎（ingest crate）
 
@@ -418,6 +421,7 @@ impl PriceBook {
 | R09 | 内置价格表（其余平台模型） | 录入其余平台的模型：DeepSeek、智谱 GLM、Kimi、MiniMax、通义千问、xAI Grok、小米 MiMo 等，人民币定价的平台按人民币录入 | 同 R05 | 进行中 |
 | R10 | 价格表 JSON 与展示名称 | 内置、覆盖、更新三种价格文件改为 [pricing.md](pricing.md) §8.2 的 JSON；模型加 `name`；界面按 §8.2「展示名称」显示 | `cargo test -p pricing`、`cargo test -p app`；转换前后全部模型的条目摘要一致 | 进行中 |
 | R11 | 展示币种与实时汇率 | [ui.md](ui.md) §4.6 币种、[pricing.md](pricing.md) §5、[architecture.md](architecture.md) §6.2：从 `api.frankfurter.dev` 取以 USD 为基准的汇率（`GET /v2/rates?base=USD&quotes=…`，超时 10 s，响应上限 1 MiB），启动时与运行中每 6 小时一次，成功后写 `rates.json`，失败保留旧值；展示币种九种；全体金额（价格表币种与账户余额币种）折算为展示币种，一律不加 `≈`；取代手填的 `usd_cny` 与 `DEFAULT_USD_CNY_NANO`；出站主机列表加入该主机 | 单测：折算（整数运算、四舍六入五成双）、缓存读写与失败保留旧值、响应校验（模拟服务只绑回环地址）；手动：切换币种 | 未开始 |
+| R13 | 内置价格表（混元、阶跃星辰） | 录入 hy3、hy4、hy4-preview、hy4-flash、step-5；限免名称按正式版计价（[price-notes.md](price-notes.md)） | `cargo test -p pricing` | ✔ 完成 |
 
 ## 6. 额度引擎（quota crate）
 

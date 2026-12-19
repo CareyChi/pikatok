@@ -15,9 +15,10 @@ use std::{
 };
 
 use app::bridge::main_window::{
+    overview_quota::QuotaTier,
     plugin_meta::PluginMeta,
     plugin_meta::PluginMetas,
-    ui::{PanelWindow, Theme, ThemeMode},
+    ui::{PanelWindow, QuotaBlockTier, QuotaGroup, QuotaTone, QuotaWindowRow, Theme, ThemeMode},
 };
 use app::bridge::panel_quota::{
     AccountData, Tone, load_accounts, quota_error_phrase, quota_groups, show_quota, tray_summary,
@@ -147,9 +148,11 @@ fn windows_get_tone_tick_percent_and_reset_text() {
         ]
     );
     let fills = group.windows[1].fills();
-    assert_eq!(&fills[..3], &[1.0, 1.0, 1.0]);
-    assert!((fills[3] - 0.8).abs() < 1e-6);
-    assert_eq!(&fills[4..], &[0.0; 6]);
+    assert_eq!(fills.len(), 4);
+    assert_eq!(fills[0], 1.0);
+    assert!((fills[1] - 0.52).abs() < 1e-6, "{}", fills[1]);
+    assert_eq!(&fills[2..], &[0.0; 2]);
+    assert_eq!(group.windows[1].tier(), QuotaTier::Ahead);
     let tick = group.windows[1].tick.unwrap();
     assert!((tick - 134.0 / 300.0).abs() < 1e-4, "{tick}");
 }
@@ -507,9 +510,9 @@ fn window_row(item: &str, minutes: u32) -> QuotaSnapshot {
     window(item, 500_000, minutes, 60)
 }
 
-/// 离屏渲染整个面板，统计恰好为 `charge` 色的像素数。
-fn charge_pixels(panel: &PanelWindow, window: &MinimalSoftwareWindow) -> usize {
-    let charge = panel.global::<Theme>().get_charge();
+/// 离屏渲染整个面板，统计恰好为 `tier_mid` 色的像素数。
+fn tier_mid_pixels(panel: &PanelWindow, window: &MinimalSoftwareWindow) -> usize {
+    let color = panel.global::<Theme>().get_tier_mid();
     window.set_size(slint::PhysicalSize::new(360, 560));
     window.request_redraw();
     let mut buffer = vec![slint::Rgb8Pixel::default(); 360 * 560];
@@ -518,17 +521,15 @@ fn charge_pixels(panel: &PanelWindow, window: &MinimalSoftwareWindow) -> usize {
     });
     buffer
         .iter()
-        .filter(|pixel| {
-            (pixel.r, pixel.g, pixel.b) == (charge.red(), charge.green(), charge.blue())
-        })
+        .filter(|pixel| (pixel.r, pixel.g, pixel.b) == (color.red(), color.green(), color.blue()))
         .count()
 }
 
 #[test]
-fn failed_account_keeps_values_but_is_drawn_grey_in_both_themes() {
+fn failed_and_expired_windows_keep_values_but_are_drawn_grey_in_both_themes() {
     let (panel, software) = offscreen_panel();
-    let account = |failed: bool| {
-        let mut item = data(1, "示例账户", vec![window("5h", 380_000, 300, 134)]);
+    let account = |failed: bool, resets_in: i64| {
+        let mut item = data(1, "示例账户", vec![window("5h", 380_000, 300, resets_in)]);
         if failed {
             let state = item.state.as_mut().unwrap();
             state.error_kind = Some(QuotaErrorKind::Network);
@@ -542,30 +543,193 @@ fn failed_account_keeps_values_but_is_drawn_grey_in_both_themes() {
 
         // 没有账户组时的同色像素是面板其他元素的基线，从各组计数中扣除。
         show_quota(&panel, false, false, Some(&[]));
-        let baseline = charge_pixels(&panel, &software);
+        let baseline = tier_mid_pixels(&panel, &software);
         show_quota(
             &panel,
             true,
             false,
             Some(&quota_groups(
-                &account(false),
+                &account(false, 134),
                 &now(),
                 QuotaOrder::Remaining,
             )),
         );
-        let healthy = charge_pixels(&panel, &software);
+        let healthy = tier_mid_pixels(&panel, &software);
         show_quota(
             &panel,
             true,
             false,
-            Some(&quota_groups(&account(true), &now(), QuotaOrder::Remaining)),
+            Some(&quota_groups(
+                &account(true, 134),
+                &now(),
+                QuotaOrder::Remaining,
+            )),
         );
-        let failed = charge_pixels(&panel, &software);
+        let failed = tier_mid_pixels(&panel, &software);
+        show_quota(
+            &panel,
+            true,
+            false,
+            Some(&quota_groups(
+                &account(false, -60),
+                &now(),
+                QuotaOrder::Remaining,
+            )),
+        );
+        let expired = tier_mid_pixels(&panel, &software);
 
         assert!(healthy > baseline, "{mode:?}: {healthy} <= {baseline}");
         assert_eq!(
             failed, baseline,
-            "{mode:?}: failed group still draws charge cells"
+            "{mode:?}: failed group still draws tier_mid bar"
+        );
+        assert_eq!(
+            expired, baseline,
+            "{mode:?}: expired window still draws tier_mid bar"
+        );
+    }
+}
+
+fn render_panel_buffer_scaled(
+    window: &MinimalSoftwareWindow,
+    scale: usize,
+) -> Vec<slint::Rgb8Pixel> {
+    let width = 360 * scale;
+    let height = 560 * scale;
+    window.dispatch_event(WindowEvent::ScaleFactorChanged {
+        scale_factor: scale as f32,
+    });
+    window.set_size(slint::PhysicalSize::new(width as u32, height as u32));
+    window.request_redraw();
+    let mut buffer = vec![slint::Rgb8Pixel::default(); width * height];
+    window.draw_if_needed(|renderer| {
+        renderer.render(&mut buffer, width);
+    });
+    buffer
+}
+
+fn set_single_window(panel: &PanelWindow, ratio: f32) {
+    let fills: Vec<f32> = (0..4)
+        .map(|index| (ratio * 4.0 - index as f32).clamp(0.0, 1.0))
+        .collect();
+    let row = QuotaWindowRow {
+        label: "5小时".into(),
+        fills: ModelRc::new(VecModel::from(fills)),
+        tier: QuotaBlockTier::Ok,
+        tone: QuotaTone::Charge,
+        tick: ratio,
+        percent: format!("{}%", (ratio * 100.0).round() as u32).into(),
+        reset: "1:00 后".into(),
+        exhausted: false,
+    };
+    let group = QuotaGroup {
+        badge: "AA".into(),
+        plugin_id: "synthetic-plugin".into(),
+        color_index: 0,
+        name: "示例账户".into(),
+        plan: String::new().into(),
+        unencrypted: false,
+        error: String::new().into(),
+        empty: false,
+        inline_balance: false,
+        windows: ModelRc::new(VecModel::from(vec![row])),
+        balances: ModelRc::default(),
+    };
+    panel.set_quota_ready(true);
+    panel.set_quota_error(String::new().into());
+    panel.set_quota_groups(ModelRc::new(VecModel::from(vec![group])));
+}
+
+fn rgb_dist(pixel: slint::Rgb8Pixel, color: slint::Color) -> f32 {
+    let dr = pixel.r as f32 - color.red() as f32;
+    let dg = pixel.g as f32 - color.green() as f32;
+    let db = pixel.b as f32 - color.blue() as f32;
+    (dr * dr + dg * dg + db * db).sqrt()
+}
+
+#[test]
+fn tick_center_matches_fill_right_edge_for_four_segment_bar() {
+    let (panel, software) = offscreen_panel();
+    panel.global::<Theme>().set_mode(ThemeMode::Light);
+    let ok = panel.global::<Theme>().get_ok();
+    let charge_off = panel.global::<Theme>().get_charge_off();
+    let surface = panel.global::<Theme>().get_surface();
+    let is_ok =
+        |pixel: slint::Rgb8Pixel| (pixel.r, pixel.g, pixel.b) == (ok.red(), ok.green(), ok.blue());
+    let is_filled = |pixel: slint::Rgb8Pixel| rgb_dist(pixel, ok) < rgb_dist(pixel, charge_off);
+
+    // 高倍缩放下测量，消除 1px 刻度在半像素处取整带来的偏差。
+    const SCALE: usize = 4;
+    let width = 360 * SCALE;
+    let height = 560 * SCALE;
+    let bar_width = 116 * SCALE;
+    let scale_f = SCALE as f32;
+
+    // 用 100% 满条定位四段条的左端、底边与中线。
+    set_single_window(&panel, 1.0);
+    let full = render_panel_buffer_scaled(&software, SCALE);
+    let (bar_mid_y, bar_left, _) = (0..height)
+        .filter_map(|y| {
+            let row = &full[y * width..(y + 1) * width];
+            let first = row.iter().position(|&pixel| is_ok(pixel))?;
+            let last = row.iter().rposition(|&pixel| is_ok(pixel))?;
+            Some((y, first, last + 1 - first))
+        })
+        .max_by_key(|&(_, _, span)| span)
+        .expect("未找到满格额度条");
+    let bar_bottom = (bar_mid_y..height)
+        .take_while(|&y| is_ok(full[y * width + bar_left + 10 * SCALE]))
+        .last()
+        .expect("未找到额度条底边")
+        + 1;
+
+    for (ratio, expected_edge) in [
+        (0.00_f32, 0.00_f32),
+        (0.25_f32, 26.75_f32),
+        (0.50_f32, 56.50_f32),
+        (0.56_f32, 65.92_f32),
+        (0.75_f32, 86.25_f32),
+        (1.00_f32, 116.00_f32),
+    ] {
+        set_single_window(&panel, ratio);
+        let buffer = render_panel_buffer_scaled(&software, SCALE);
+
+        let fill_right = if ratio == 0.0 {
+            0.0_f32
+        } else {
+            let row = &buffer[bar_mid_y * width..(bar_mid_y + 1) * width];
+            let right_x = row[bar_left..bar_left + bar_width]
+                .iter()
+                .rposition(|&pixel| is_filled(pixel))
+                .expect("未找到填充右端");
+            (right_x + 1) as f32 / scale_f
+        };
+
+        let x_start = bar_left.saturating_sub(6 * SCALE);
+        let x_end = (bar_left + bar_width + 6 * SCALE).min(width);
+        let y_start = bar_bottom + 2 * SCALE;
+        let y_end = (bar_bottom + 8 * SCALE).min(height);
+        let mut weighted_x = 0.0_f32;
+        let mut weight_sum = 0.0_f32;
+        for y in y_start..y_end {
+            for x in x_start..x_end {
+                let weight = rgb_dist(buffer[y * width + x], surface);
+                if weight > 1.0 {
+                    weighted_x += (x as f32 + 0.5) * weight;
+                    weight_sum += weight;
+                }
+            }
+        }
+        assert!(weight_sum > 0.0, "ratio={ratio}: 未找到节奏刻度像素");
+        let tick_center = (weighted_x / weight_sum - bar_left as f32) / scale_f;
+
+        assert!(
+            (tick_center - expected_edge).abs() <= 0.5,
+            "ratio={ratio}: tick_center={tick_center:.2}, expected={expected_edge:.2}"
+        );
+        assert!(
+            (tick_center - fill_right).abs() <= 0.5,
+            "ratio={ratio}: tick_center={tick_center:.2}, fill_right={fill_right:.2}"
         );
     }
 }

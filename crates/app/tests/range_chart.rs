@@ -999,36 +999,56 @@ fn chart_motion_tracks_time_scatter_interruption_and_endpoints() {
     }
     let bars = frame(350, "morph-end");
     assert!(bars != initial);
+    let swap_ms = theme.get_motion_chart_swap() as u64;
+    let swap_at = |num: u64| num * swap_ms / 900;
+    let swap_start = 350;
     update(&mut state, RangeSelection::All);
-    frame(350, "swap-start");
-    for dt in [105, 245, 475, 615, 755] {
-        let scene = frame(350 + dt, &format!("swap-{dt}"));
-        if dt == 105 || dt == 615 {
+    frame(swap_start, "swap-start");
+    let guard_early = swap_at(105);
+    let guard_late = swap_at(615);
+    for dt in [
+        guard_early,
+        swap_at(245),
+        swap_at(475),
+        guard_late,
+        swap_at(755),
+    ] {
+        let scene = frame(swap_start + dt, &format!("swap-{dt}"));
+        if dt == guard_early || dt == guard_late {
             window.window().dispatch_event(WindowEvent::PointerMoved {
                 position: LogicalPosition::new(260.0, top as f32 + 38.0),
             });
-            assert!(frame(350 + dt, "") == scene, "互换中指针不得改变柱或热力图");
+            assert!(
+                frame(swap_start + dt, "") == scene,
+                "互换中指针不得改变柱或热力图"
+            );
             window.window().dispatch_event(WindowEvent::PointerExited);
         }
     }
     // 同一个进度倒放，中途换回柱状图的第一帧不得跳回端点。
-    let before = frame(1110, "turn-before");
+    let turn_t = swap_start + swap_at(760);
+    let before = frame(turn_t, "turn-before");
     update(&mut state, RangeSelection::ThisMonth);
-    assert!(frame(1110, "turn-after") == before, "反向第一帧不得跳变");
-    for dt in [130, 310, 510, 710] {
-        frame(1110 + dt, &format!("reverse-{dt}"));
+    assert!(frame(turn_t, "turn-after") == before, "反向第一帧不得跳变");
+    for dt in [swap_at(130), swap_at(310), swap_at(510), swap_at(710)] {
+        frame(turn_t + dt, &format!("reverse-{dt}"));
     }
-    assert!(frame(2040, "reverse-end") == bars, "反向应精确回到原画面");
+    let reverse_end = turn_t + swap_ms + 30;
+    assert!(
+        frame(reverse_end, "reverse-end") == bars,
+        "反向应精确回到原画面"
+    );
     update(&mut state, RangeSelection::All);
-    frame(2040, "heat-start");
-    let heat_end = frame(2960, "heat-end");
+    frame(reverse_end, "heat-start");
+    let heat_end_t = reverse_end + swap_ms + 20;
+    let heat_end = frame(heat_end_t, "heat-end");
     assert!(heat_end != bars);
     assert!(apply_chart_metric(&window, &mut state, 1));
-    frame(2960, "color-start");
+    frame(heat_end_t, "color-start");
     for dt in [45, 110, 185, 255] {
-        frame(2960 + dt, &format!("color-{dt}"));
+        frame(heat_end_t + dt, &format!("color-{dt}"));
     }
-    assert!(frame(3290, "color-end") != heat_end);
+    assert!(frame(heat_end_t + 330, "color-end") != heat_end);
     // 减少动画应立即抵达；两种主题及三个缩放验收截图不依赖真实屏幕。
     theme.set_reduce_motion(true);
     update(&mut state, RangeSelection::Last7Days);
@@ -1059,4 +1079,89 @@ fn chart_motion_tracks_time_scatter_interruption_and_endpoints() {
             }
         }
     }
+}
+
+/// 切换为更少柱数时，被移除的柱在 80 ms 内已低于起始高度，170 ms 时其位置无残留柱色像素（ui.md §2.3）。
+#[test]
+fn removed_bars_shrink_by_80ms_and_clear_by_170ms() {
+    common::init_resources();
+    let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(std::cell::Cell::new(10));
+    slint::platform::set_platform(Box::new(Clock(adapter.clone(), clock.clone()))).unwrap();
+    let window = MainWindow::new().unwrap();
+    let theme = window.global::<Theme>();
+    theme.set_mode(ThemeMode::Light);
+    theme.set_reduce_motion(false);
+    let bar_rgb = color_rgb(theme.get_chart_bar());
+
+    let now = "2026-12-18T12:00:00Z".parse().unwrap();
+    let end_day = date(2026, 12, 18);
+    let mut state = RangeRulerState::new(RangeSelection::Last30Days, &Money::default());
+    let apply_range = |s: &mut RangeRulerState, selection: RangeSelection| {
+        s.select(selection);
+        let resolved = selection
+            .resolve(now, &TimeZone::UTC, Some(end_day - 29.days()))
+            .unwrap();
+        let points = (0..30)
+            .map(|i| point(end_day - i.days(), 1, 0, 100, 0, 0, 10_000_000_000))
+            .collect();
+        s.apply_series(RangeSeries { resolved, points });
+        sync_chart(&window, s);
+    };
+
+    apply_range(&mut state, RangeSelection::Last30Days);
+    window.show().unwrap();
+    let size = PhysicalSize::new(1080, 720);
+    adapter.set_size(size);
+    let width = size.width as usize;
+    let rgb = |pixels: &[PremultipliedRgbaColor], x: usize, y: usize| {
+        let p = pixels[y * width + x];
+        [p.red, p.green, p.blue]
+    };
+
+    let initial = render_pixels(&adapter, size);
+    let bar_bottom = initial
+        .chunks_exact(width)
+        .rposition(|row| row.iter().any(|p| [p.red, p.green, p.blue] == bar_rgb))
+        .expect("初始画面应显示柱状图");
+    let mid_y = bar_bottom - 20;
+    let left_x = (0..width)
+        .find(|&x| rgb(&initial, x, mid_y) == bar_rgb)
+        .expect("应找到最左侧被移除柱");
+    let right_x = (left_x..width)
+        .take_while(|&x| rgb(&initial, x, mid_y) == bar_rgb)
+        .last()
+        .unwrap();
+    let bar_x = (left_x + right_x) / 2;
+    let bg_rgb = rgb(&initial, right_x + 2, mid_y);
+    let initial_top = (0..=bar_bottom)
+        .find(|&y| rgb(&initial, bar_x, y) == bar_rgb)
+        .expect("应找到最左侧柱顶");
+    let initial_height = bar_bottom - initial_top + 1;
+    assert!(initial_height >= 40, "起始柱高应足够大以便测量");
+
+    // 切换为更少柱数（30 → 7），最左侧柱进入移除动画。
+    clock.set(20);
+    apply_range(&mut state, RangeSelection::Last7Days);
+    render_pixels(&adapter, size);
+
+    // 80 ms：移除中的柱高度已小于起始高度且仍在淡出收起。
+    clock.set(100);
+    let at_80 = render_pixels(&adapter, size);
+    let top_80 = (initial_top..=bar_bottom)
+        .find(|&y| rgb(&at_80, bar_x, y) != bg_rgb)
+        .expect("80 ms 时移除中的柱应仍可见");
+    let height_80 = bar_bottom - top_80 + 1;
+    assert!(
+        height_80 < initial_height,
+        "80 ms 时移除柱高度 ({height_80}) 应小于起始高度 ({initial_height})"
+    );
+
+    // 170 ms：移除动画已完成（160 ms），原位置无任何柱色残留。
+    clock.set(190);
+    let at_170 = render_pixels(&adapter, size);
+    let residual = (initial_top..=bar_bottom)
+        .filter(|&y| rgb(&at_170, bar_x, y) != bg_rgb)
+        .count();
+    assert_eq!(residual, 0, "170 ms 时被移除柱所在位置不应有柱色像素残留");
 }

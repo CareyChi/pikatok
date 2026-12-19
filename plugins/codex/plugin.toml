@@ -8,7 +8,7 @@ icon = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAACXBIWXMAAAsTAAALEwEAmpwY
 version = "1.0.0"
 kind = "agent"
 homepage = "https://developers.openai.com/codex/cli"
-notes = "适配 rollout 日志（0.166.0–0.172.0）；不使用 token_usage_record，它与 token_count 同源；明文与 zstd 文件分属两个数据流，规则相同"
+notes = "适配 rollout 日志（0.166.0–0.172.0）；token_usage_record 仅用于计时；明文与 zstd 文件分属两个数据流，规则相同"
 
 [detect]
 commands = ["codex"]
@@ -82,6 +82,7 @@ when = [
 on_duplicate = "ignore"
 
 [stream.rule.emit]
+duration_ms = { elapsed = [{ ctx = "request_from", time = "rfc3339" }, { ctx = "request_to", time = "rfc3339" }], key = { path = "/payload/info/total_token_usage/total_tokens" } }
 timestamp = { path = "/timestamp", time = "rfc3339" }
 model = { ctx = "model" }
 effort = { ctx = "effort" }
@@ -124,6 +125,26 @@ quota = [
   { id = "primary", optional = true, used_percent = { path = "/payload/rate_limits/primary/used_percent" }, window_minutes = { path = "/payload/rate_limits/primary/window_minutes" }, resets_at = { path = "/payload/rate_limits/primary/resets_at", time = "unix_s" } },
   { id = "secondary", optional = true, used_percent = { path = "/payload/rate_limits/secondary/used_percent" }, window_minutes = { path = "/payload/rate_limits/secondary/window_minutes" }, resets_at = { path = "/payload/rate_limits/secondary/resets_at", time = "unix_s" } },
 ]
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "event_msg" }, { path = "/payload/type", eq = "task_started" }]
+set = { request_started = { path = "/timestamp" } }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "response_item" }, { path = "/payload/type", eq = "message" }, { path = "/payload/role", eq = "user" }]
+set = { request_started = { path = "/timestamp" } }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "response_item" }, { path = "/payload/type", eq = "function_call_output" }]
+set = { request_started = { path = "/timestamp" } }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "response_item" }, { path = "/payload/type", eq = "custom_tool_call_output" }]
+set = { request_started = { path = "/timestamp" } }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "token_usage_record" }]
+set = { request_from = { ctx = "request_started" }, request_to = { path = "/timestamp" } }
 
 [[stream]]
 id = "zstd"
@@ -186,6 +207,7 @@ when = [
 on_duplicate = "ignore"
 
 [stream.rule.emit]
+duration_ms = { elapsed = [{ ctx = "request_from", time = "rfc3339" }, { ctx = "request_to", time = "rfc3339" }], key = { path = "/payload/info/total_token_usage/total_tokens" } }
 timestamp = { path = "/timestamp", time = "rfc3339" }
 model = { ctx = "model" }
 effort = { ctx = "effort" }
@@ -228,6 +250,26 @@ quota = [
   { id = "primary", optional = true, used_percent = { path = "/payload/rate_limits/primary/used_percent" }, window_minutes = { path = "/payload/rate_limits/primary/window_minutes" }, resets_at = { path = "/payload/rate_limits/primary/resets_at", time = "unix_s" } },
   { id = "secondary", optional = true, used_percent = { path = "/payload/rate_limits/secondary/used_percent" }, window_minutes = { path = "/payload/rate_limits/secondary/window_minutes" }, resets_at = { path = "/payload/rate_limits/secondary/resets_at", time = "unix_s" } },
 ]
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "event_msg" }, { path = "/payload/type", eq = "task_started" }]
+set = { request_started = { path = "/timestamp" } }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "response_item" }, { path = "/payload/type", eq = "message" }, { path = "/payload/role", eq = "user" }]
+set = { request_started = { path = "/timestamp" } }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "response_item" }, { path = "/payload/type", eq = "function_call_output" }]
+set = { request_started = { path = "/timestamp" } }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "response_item" }, { path = "/payload/type", eq = "custom_tool_call_output" }]
+set = { request_started = { path = "/timestamp" } }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "token_usage_record" }]
+set = { request_from = { ctx = "request_started" }, request_to = { path = "/timestamp" } }
 
 [[credential]]
 id = "session"

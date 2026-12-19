@@ -407,9 +407,11 @@ fn normalize_strings(values: &mut Vec<Value>, lowercase: bool) {
     values.dedup();
 }
 
-// 单纯增加推理强度不能使已消失文件的历史请求失效。只略去专供
-// emit.effort 的变量；任何原有字段、条件、set 等也引用它时仍保守纳入摘要。
-fn effort_only_context(stream: &Table) -> BTreeSet<&str> {
+// 单纯增加推理强度或耗时字段不能使已消失文件的历史请求失效：
+// - 推强度上下文沿用旧规则：只排除仅被 emit.effort 直接读取、且未被任何其他位置（含其他 set）引用的变量；
+// - 计时上下文允许沿 set 依赖做间接闭包，只从 emit.duration_ms、emit.first_token_ms 出发；
+// - 未声明这两个计时字段的清单结果与旧算法逐字节一致。
+fn excluded_display_context(stream: &Table) -> BTreeSet<&str> {
     fn refs<'a>(value: &'a Value, into: &mut BTreeSet<&'a str>) {
         match value {
             Value::Table(t) => {
@@ -424,10 +426,12 @@ fn effort_only_context(stream: &Table) -> BTreeSet<&str> {
             _ => {}
         }
     }
-    let mut effort = BTreeSet::new();
-    let mut other = BTreeSet::new();
+    let mut effort_roots = BTreeSet::new();
+    let mut timing_roots = BTreeSet::new();
+    let mut other_roots = BTreeSet::new();
+    let mut set_deps: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     if let Some(doc) = stream.get("document_context") {
-        refs(doc, &mut other);
+        refs(doc, &mut other_roots);
     }
     for rule in tables(stream, "rule") {
         for (key, value) in rule {
@@ -436,34 +440,76 @@ fn effort_only_context(stream: &Table) -> BTreeSet<&str> {
                     for (field, expr) in emit {
                         refs(
                             expr,
-                            if field == "effort" {
-                                &mut effort
-                            } else {
-                                &mut other
+                            match field.as_str() {
+                                "effort" => &mut effort_roots,
+                                "duration_ms" | "first_token_ms" => &mut timing_roots,
+                                _ => &mut other_roots,
                             },
                         );
                     }
                 }
+            } else if key == "set" {
+                if let Some(set) = value.as_table() {
+                    for (name, expr) in set {
+                        refs(expr, set_deps.entry(name.as_str()).or_default());
+                    }
+                }
             } else {
-                refs(value, &mut other);
+                refs(value, &mut other_roots);
             }
         }
     }
-    effort.retain(|name| !other.contains(name));
-    effort
+
+    let mut excluded = BTreeSet::new();
+    for &name in &effort_roots {
+        if !other_roots.contains(name)
+            && !timing_roots.contains(name)
+            && !set_deps.values().any(|deps| deps.contains(name))
+        {
+            excluded.insert(name);
+        }
+    }
+
+    if !timing_roots.is_empty() {
+        let mut timing_only = BTreeSet::new();
+        let mut stack: Vec<&str> = timing_roots.into_iter().collect();
+        while let Some(name) = stack.pop() {
+            if timing_only.insert(name)
+                && let Some(deps) = set_deps.get(name)
+            {
+                stack.extend(deps.iter().copied());
+            }
+        }
+        let mut queue: Vec<&str> = other_roots.into_iter().chain(effort_roots).collect();
+        for (&target, deps) in &set_deps {
+            if !timing_only.contains(target) {
+                queue.extend(deps.iter().copied());
+            }
+        }
+        while let Some(name) = queue.pop() {
+            if timing_only.remove(name)
+                && let Some(deps) = set_deps.get(name)
+            {
+                queue.extend(deps.iter().copied());
+            }
+        }
+        excluded.extend(timing_only);
+    }
+
+    excluded
 }
 
 fn dedup_declaration(raw: &Table) -> Table {
     let streams = tables(raw, "stream").filter_map(|stream| {
         let mut fields = select(stream, &["document_context"]);
-        let effort_only = effort_only_context(stream);
+        let excluded = excluded_display_context(stream);
         let rules: Vec<_> = tables(stream, "rule")
             .filter_map(|rule| {
                 let mut fields = select(rule, &["set", "on_duplicate"]);
-                if !effort_only.is_empty()
+                if !excluded.is_empty()
                     && let Some(Value::Table(set)) = fields.get_mut("set")
                 {
-                    set.retain(|name, _| !effort_only.contains(name));
+                    set.retain(|name, _| !excluded.contains(name));
                     if set.is_empty() {
                         fields.remove("set");
                     }

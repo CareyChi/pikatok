@@ -7,6 +7,8 @@
 //   text-dim → text_dim   charge-ink → charge_ink   charge-off → charge_off
 //   cat-1…cat-6 → cat_1…cat_6
 //   window-border → window_border   chart-bar → chart_bar
+//   row-bg → row_bg   row-bg-sub → row_bg_sub
+//   charge-hover → charge_hover   charge-border → charge_border
 //   text-mid → text_mid   tier-mid → tier_mid
 //   heat-1…heat-4 → heat_1…heat_4   badge-new → badge_new
 //
@@ -25,11 +27,15 @@ export enum ThemeMode {
 export global LightTokens {
     out property <color> bg: #F7F6F3;
     out property <color> surface: #FFFFFF;
+    out property <color> row_bg: #FFFFFF;
+    out property <color> row_bg_sub: #F7F6F3;
     out property <color> hairline: #E6E3DC;
     out property <color> text: #1C1B19;
     out property <color> text_mid: #4F4B44;
     out property <color> text_dim: #6B675F;
     out property <color> charge: #FFC91F;
+    out property <color> charge_hover: #FFD650;
+    out property <color> charge_border: #E5B31A;
     out property <color> charge_ink: #7A5E00;
     out property <color> charge_off: #ECE8DF;
     out property <color> ahead: #D9822B;
@@ -52,7 +58,9 @@ export global LightTokens {
     // 窗口外缘边框
     out property <color> window_border: #D3CEC3;
     // 概览柱状图的柱色
-    out property <color> chart_bar: #E8B84A;
+    out property <color> chart_bar: #EDBF52;
+    // 已有行内容变化时的提示底色
+    out property <color> row_update: #FFF5DC;
     // 表格新增行的提示底色（ui.md §2.1）：#C85A66，不透明度 30%
     out property <color> row_new: rgba(200, 90, 102, 0.3);
     // 图标底板：两种主题都是白色，图标画在它上面
@@ -68,15 +76,19 @@ export global LightTokens {
 
 // —— 深色令牌（ui.md §2.1 深色列）——
 export global DarkTokens {
-    out property <color> bg: #131416;
-    out property <color> surface: #1B1C1F;
-    out property <color> hairline: #2C2E33;
+    out property <color> bg: #151413;
+    out property <color> surface: #1E1D1B;
+    out property <color> row_bg: #151413;
+    out property <color> row_bg_sub: #1E1D1B;
+    out property <color> hairline: #302E2B;
     out property <color> text: #EDEEF0;
     out property <color> text_mid: #BFC2C8;
     out property <color> text_dim: #9498A1;
     out property <color> charge: #FFD23F;
+    out property <color> charge_hover: #FFDE6E;
+    out property <color> charge_border: #FFE38C;
     out property <color> charge_ink: #FFD23F;
-    out property <color> charge_off: #2A2C31;
+    out property <color> charge_off: #2D2B29;
     out property <color> ahead: #F0A04B;
     out property <color> low: #F06A6A;
     out property <color> ok: #5CC08F;
@@ -92,9 +104,11 @@ export global DarkTokens {
     out property <color> badge_new_text: #FFFFFF;
     out property <color> low_text: #F06A6A;
     out property <color> ok_text: #5CC08F;
-    out property <color> window_border: #40434A;
+    out property <color> window_border: #45423D;
     // 概览柱状图的柱色
-    out property <color> chart_bar: #D3B04E;
+    out property <color> chart_bar: #E6C158;
+    // 已有行内容变化时的提示底色
+    out property <color> row_update: #32302D;
     // 表格新增行的提示底色（ui.md §2.1）：#B5505B，不透明度 35%
     out property <color> row_new: rgba(181, 80, 91, 0.35);
     // 图标底板：两种主题都是白色，图标画在它上面
@@ -120,53 +134,106 @@ export global Theme {
 
     out property <bool> dark: mode == ThemeMode.dark || (mode == ThemeMode.auto && system_dark);
 
+    // —— 深浅色切换渐变（ui.md §2.3）——
+    // 未调用 enable_theme_motion() 前 shade 直接跟随 dark，保证立即生效；
+    // 启用后 shade 只由 from/to/elapsed 算出，避免首帧闪到目标色。
+    private property <bool> theme_motion_enabled: false;
+    private property <float> theme_from: 0;
+    private property <float> theme_to: 0;
+    private property <duration> theme_started;
+    private property <bool> theme_moving: false;
+    private property <float> theme_elapsed: !theme_motion_enabled || !theme_moving || motion_theme == 0ms ? 1 :
+        clamp((animation-tick() - theme_started) / motion_theme, 0, 1);
+    private property <float> theme_eased:
+        1 - (1 - theme_elapsed) * (1 - theme_elapsed) * (1 - theme_elapsed);
+    // 全局主题过渡进度：0 为浅色，1 为深色
+    out property <float> shade: !theme_motion_enabled ? (dark ? 1 : 0) :
+        theme_from + (theme_to - theme_from) * theme_eased;
+
+    changed theme_elapsed => {
+        if (theme_elapsed >= 1) {
+            theme_moving = false;
+        }
+    }
+    changed dark => {
+        if (theme_motion_enabled) {
+            let current = shade;
+            theme_from = current;
+            theme_to = dark ? 1 : 0;
+            theme_started = animation-tick();
+            theme_moving = motion_theme > 0ms && current != theme_to;
+        }
+    }
+    public function enable_theme_motion() {
+        let target = dark ? 1 : 0;
+        theme_from = target;
+        theme_to = target;
+        theme_moving = false;
+        theme_motion_enabled = true;
+    }
+
+    // 混合两侧颜色；端点值直接返回原色，避免浮点往返误差。
+    pure function mix_c(a: color, b: color, t: float) -> color {
+        return t <= 0 ? a : t >= 1 ? b : b.mix(a, t);
+    }
+
     // —— 颜色 ——
-    out property <color> bg: dark ? DarkTokens.bg : LightTokens.bg;
-    out property <color> surface: dark ? DarkTokens.surface : LightTokens.surface;
-    out property <color> hairline: dark ? DarkTokens.hairline : LightTokens.hairline;
-    out property <color> text: dark ? DarkTokens.text : LightTokens.text;
-    out property <color> text_mid: dark ? DarkTokens.text_mid : LightTokens.text_mid;
-    out property <color> text_dim: dark ? DarkTokens.text_dim : LightTokens.text_dim;
-    out property <color> charge: dark ? DarkTokens.charge : LightTokens.charge;
-    out property <color> charge_ink: dark ? DarkTokens.charge_ink : LightTokens.charge_ink;
-    out property <color> charge_off: dark ? DarkTokens.charge_off : LightTokens.charge_off;
-    out property <color> ahead: dark ? DarkTokens.ahead : LightTokens.ahead;
-    out property <color> low: dark ? DarkTokens.low : LightTokens.low;
-    out property <color> ok: dark ? DarkTokens.ok : LightTokens.ok;
+    out property <color> bg: mix_c(LightTokens.bg, DarkTokens.bg, shade);
+    out property <color> surface: mix_c(LightTokens.surface, DarkTokens.surface, shade);
+    out property <color> row_bg: mix_c(LightTokens.row_bg, DarkTokens.row_bg, shade);
+    out property <color> row_bg_sub: mix_c(LightTokens.row_bg_sub, DarkTokens.row_bg_sub, shade);
+    out property <color> hairline: mix_c(LightTokens.hairline, DarkTokens.hairline, shade);
+    out property <color> text: mix_c(LightTokens.text, DarkTokens.text, shade);
+    out property <color> text_mid: mix_c(LightTokens.text_mid, DarkTokens.text_mid, shade);
+    out property <color> text_dim: mix_c(LightTokens.text_dim, DarkTokens.text_dim, shade);
+    out property <color> charge: mix_c(LightTokens.charge, DarkTokens.charge, shade);
+    out property <color> charge_hover: mix_c(LightTokens.charge_hover, DarkTokens.charge_hover, shade);
+    out property <color> charge_border: mix_c(LightTokens.charge_border, DarkTokens.charge_border, shade);
+    out property <color> charge_ink: mix_c(LightTokens.charge_ink, DarkTokens.charge_ink, shade);
+    out property <color> charge_off: mix_c(LightTokens.charge_off, DarkTokens.charge_off, shade);
+    out property <color> ahead: mix_c(LightTokens.ahead, DarkTokens.ahead, shade);
+    out property <color> low: mix_c(LightTokens.low, DarkTokens.low, shade);
+    out property <color> ok: mix_c(LightTokens.ok, DarkTokens.ok, shade);
     // 订阅额度条剩余 50%–75%（黄绿）
-    out property <color> tier_mid: dark ? DarkTokens.tier_mid : LightTokens.tier_mid;
+    out property <color> tier_mid: mix_c(LightTokens.tier_mid, DarkTokens.tier_mid, shade);
     // 热力图四档：由浅到深
-    out property <color> heat_1: dark ? DarkTokens.heat_1 : LightTokens.heat_1;
-    out property <color> heat_2: dark ? DarkTokens.heat_2 : LightTokens.heat_2;
-    out property <color> heat_3: dark ? DarkTokens.heat_3 : LightTokens.heat_3;
-    out property <color> heat_4: dark ? DarkTokens.heat_4 : LightTokens.heat_4;
+    out property <color> heat_1: mix_c(LightTokens.heat_1, DarkTokens.heat_1, shade);
+    out property <color> heat_2: mix_c(LightTokens.heat_2, DarkTokens.heat_2, shade);
+    out property <color> heat_3: mix_c(LightTokens.heat_3, DarkTokens.heat_3, shade);
+    out property <color> heat_4: mix_c(LightTokens.heat_4, DarkTokens.heat_4, shade);
     // 标题栏“New”标签底色与标签内文字
-    out property <color> badge_new: dark ? DarkTokens.badge_new : LightTokens.badge_new;
-    out property <color> badge_new_text: dark ? DarkTokens.badge_new_text : LightTokens.badge_new_text;
-    out property <color> low_text: dark ? DarkTokens.low_text : LightTokens.low_text;
-    out property <color> ok_text: dark ? DarkTokens.ok_text : LightTokens.ok_text;
-    out property <color> window_border: dark ? DarkTokens.window_border : LightTokens.window_border;
-    out property <color> chart_bar: dark ? DarkTokens.chart_bar : LightTokens.chart_bar;
+    out property <color> badge_new: mix_c(LightTokens.badge_new, DarkTokens.badge_new, shade);
+    out property <color> badge_new_text: mix_c(LightTokens.badge_new_text, DarkTokens.badge_new_text, shade);
+    out property <color> low_text: mix_c(LightTokens.low_text, DarkTokens.low_text, shade);
+    out property <color> ok_text: mix_c(LightTokens.ok_text, DarkTokens.ok_text, shade);
+    out property <color> window_border: mix_c(LightTokens.window_border, DarkTokens.window_border, shade);
+    out property <color> chart_bar: mix_c(LightTokens.chart_bar, DarkTokens.chart_bar, shade);
     // 表格新增行的提示底色（ui.md §2.1、§4.3）
-    out property <color> row_new: dark ? DarkTokens.row_new : LightTokens.row_new;
+    out property <color> row_new: mix_c(LightTokens.row_new, DarkTokens.row_new, shade);
     // 图标底板（ui.md §2.4）
-    out property <color> icon_plate: dark ? DarkTokens.icon_plate : LightTokens.icon_plate;
-    out property <color> cat_1: dark ? DarkTokens.cat_1 : LightTokens.cat_1;
-    out property <color> cat_2: dark ? DarkTokens.cat_2 : LightTokens.cat_2;
-    out property <color> cat_3: dark ? DarkTokens.cat_3 : LightTokens.cat_3;
-    out property <color> cat_4: dark ? DarkTokens.cat_4 : LightTokens.cat_4;
-    out property <color> cat_5: dark ? DarkTokens.cat_5 : LightTokens.cat_5;
-    out property <color> cat_6: dark ? DarkTokens.cat_6 : LightTokens.cat_6;
+    out property <color> icon_plate: mix_c(LightTokens.icon_plate, DarkTokens.icon_plate, shade);
+    out property <color> cat_1: mix_c(LightTokens.cat_1, DarkTokens.cat_1, shade);
+    out property <color> cat_2: mix_c(LightTokens.cat_2, DarkTokens.cat_2, shade);
+    out property <color> cat_3: mix_c(LightTokens.cat_3, DarkTokens.cat_3, shade);
+    out property <color> cat_4: mix_c(LightTokens.cat_4, DarkTokens.cat_4, shade);
+    out property <color> cat_5: mix_c(LightTokens.cat_5, DarkTokens.cat_5, shade);
+    out property <color> cat_6: mix_c(LightTokens.cat_6, DarkTokens.cat_6, shade);
+
+    // —— 目标主题色（不参与渐变，供托盘图标绘制）——
+    out property <color> final_text_dim: dark ? DarkTokens.text_dim : LightTokens.text_dim;
+    out property <color> final_charge: dark ? DarkTokens.charge : LightTokens.charge;
+    out property <color> final_ahead: dark ? DarkTokens.ahead : LightTokens.ahead;
+    out property <color> final_low: dark ? DarkTokens.low : LightTokens.low;
 
     // —— 派生语义令牌 ——
     // 强调色（选中态、电量格点亮）
     out property <color> accent: charge;
     // 强调色底上的文字：浅色用正文色，深色用底色，两者对 charge 均 ≥ 4.5:1
-    out property <color> on_charge: dark ? bg : text;
+    out property <color> on_charge: mix_c(LightTokens.text, DarkTokens.bg, shade);
     // 状态色底上的文字（错误 / 正常）：浅色用面板色，深色用底色
-    out property <color> on_status: dark ? bg : surface;
+    out property <color> on_status: mix_c(LightTokens.surface, DarkTokens.bg, shade);
     // Tint coverage at which on_status overtakes text in contrast on the title bar.
-    out property <float> close_ink_threshold: dark ? 0.76 : 0.96;
+    out property <float> close_ink_threshold: 0.96 + (0.76 - 0.96) * shade;
     // 聚焦环
     out property <color> focus_ring: text;
     // 禁用态
@@ -252,11 +319,13 @@ export global Theme {
     out property <length> titlebar_height: 40px;
     out property <length> window_btn_width: 40px;
     out property <length> resize_border: 4px;
-    // 客户端按钮行：行高与图标边长（ui.md §4.1）
-    out property <length> client_bar_height: 64px;
+    // 客户端按钮行：行高、图标上方额外留白与图标边长（ui.md §4.1）
+    out property <length> client_bar_height: 72px;
+    out property <length> client_bar_pad_top: 8px;
     out property <length> client_icon_size: 28px;
     // 时间范围行高与“自定义”按钮宽度（ui.md §4.1）
-    out property <length> range_row_height: 36px;
+    out property <length> range_row_height: 42px;
+    out property <length> table_pad_right: 36px;
     out property <length> custom_range_width: 64px;
     // 概览读数行与柱状图高度（ui.md §4.2）
     out property <length> overview_readout_height: 72px;
@@ -289,18 +358,23 @@ export global Theme {
     out property <duration> motion_edge_out: reduce_motion ? 0ms : 90ms;
     out property <duration> motion_edge_in: reduce_motion ? 0ms : 140ms;
     out property <duration> motion_chart: reduce_motion ? 0ms : 320ms;
-    out property <duration> motion_chart_swap: reduce_motion ? 0ms : 900ms;
+    out property <duration> motion_chart_swap: reduce_motion ? 0ms : 560ms;
     out property <duration> motion_reorder: reduce_motion ? 0ms : 200ms;
     out property <duration> hold_row_update: 100ms;
     out property <duration> row_update_step: 18ms;
     out property <duration> row_update_cap: 400ms;
     out property <duration> motion_popup: reduce_motion ? 0ms : 160ms;
-    out property <duration> popup_leave: 200ms;
+    out property <duration> motion_date_popup: reduce_motion ? 0ms : 220ms;
+    out property <duration> motion_scroll: reduce_motion ? 0ms : 120ms;
+    out property <duration> motion_back_top: reduce_motion ? 0ms : 320ms;
+    out property <duration> motion_drawer: reduce_motion ? 0ms : 240ms;
+    out property <duration> motion_theme: reduce_motion ? 0ms : 240ms;
+    out property <duration> popup_leave: 80ms;
     out property <duration> drag_scroll_tick: 16ms;
     out property <float> drag_scale: 1.08;
     out property <length> font_size_compact_label: 15px;
     public pure function selected_stroke(pixel: length) -> length { return round(selected_bar_width / pixel) * pixel; }
-    out property <color> row_update: dark ? #2F3032 : #FFE9B8;
+    out property <color> row_update: mix_c(LightTokens.row_update, DarkTokens.row_update, shade);
 
     // —— 进度条（ui.md §4.9）——
     // 更新卡片的底色随主题变化：深色主题下直接取 ui.md §4.9 的原值；
@@ -309,6 +383,6 @@ export global Theme {
     out property <color> progress_fill_from: #2077CE;
     out property <color> progress_fill_to: #5AACF6;
     out property <color> progress_glow: #3A92EA;
-    out property <color> progress_text: dark ? #A3AAB7 : #5F6A78;
+    out property <color> progress_text: mix_c(#5F6A78, #A3AAB7, shade);
     out property <length> drag_threshold: 6px;
 }

@@ -39,6 +39,8 @@ fn usage(ts: &str, input: u64, cache_write_5m: u64) -> UsageRecord {
             reasoning: 0,
         },
         reported_cost: None,
+        duration_ms: None,
+        first_token_ms: None,
     }
 }
 

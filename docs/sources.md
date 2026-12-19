@@ -33,6 +33,22 @@
 | `raccoon-work` | 商汤小浣熊 | jsonl | — | 已核实（2026-12-10，Windows 客户端 1.3.0） |
 | `box-agent` | Box-Agent | jsonl | — | 已核实（2026-12-10，Windows CLI，版本未核实） |
 
+### 2.0 耗时与首字时间
+
+标准字段见 [plugin-spec.md](plugin-spec.md) §5。只取单次模型请求的数据；除 `zcode` 外均以本机日志抽样核对，日期 2026-12-19。每个开始时间只用于一次请求，没有对应开始记录的请求不提供耗时。计时规则写在各数据流全部原有规则之后，使原有规则的序号与 `delta` 基准不变。
+
+| 插件 | `duration_ms` | `first_token_ms` | 核实 |
+| --- | --- | --- | --- |
+| `codebuddy`、`workbuddy` | `rawUsage/model_calls/0/duration_ms` | 同一元素的 `time_to_first_token_ms` | 较新的日志才有，旧日志不提供 |
+| `box-agent`、`raccoon-work` | `data/timing/duration_ms` | `data/timing/first_content_ms` | 与用量同一条记录；少数记录没有首字键 |
+| `pi` | `message/durationMs`（assistant 消息） | 无 | 与用量同一条记录 |
+| `kimi-code` | 用量记录与前一条 `llm.request` 的时间差 | 无：首字数据写在用量之后的记录里 | 与客户端自记的首字加输出时长相差中位 30 ms |
+| `claude-code` | 用量记录与触发它的用户消息或工具结果的时间差 | 无 | 同一请求（`message.id`）写成多行，开始时间取首行时的值，结束取最后一行；行间插入的工具结果不影响该请求 |
+| `codex` | `token_usage_record` 与触发它的任务开始、用户消息或工具输出的时间差 | 无：只有整轮任务的数据 | `token_count` 写在对应的 `token_usage_record` 之后（抽样 112/112），其自身时间不用于计时；没有 `token_usage_record` 的旧日志不提供 |
+| `zcode` | `completed_at` 与 `started_at` 的时间差 | 无 | 本机没有该客户端的数据，仅用样本核对 |
+
+`opencode` 的消息起止时间包含工具执行，`mcode` 只有整轮时间，`antigravity`、`qoder-cn`、`codebuddy-ide` 等没有可用数据，都不提供。
+
 ### 2.1 `claude-code`
 
 - 根目录：`CLAUDE_CONFIG_DIR`（独占）；否则 `{home}/.claude`、`{home}/.config/claude`。
@@ -201,7 +217,7 @@
 - 时间：顶层 `timestamp`（unix 毫秒，UTC）。
 - 额度相关（未接入）：`providerData/rawUsage/quota`（含模型、`percent`、`reset_at` 等），额度另行处理。
 - 积分：`rawUsage/credit` 与 `original_credit` 为积分，不映射为费用。
-- 核实记录（2026-12-07）：`plugin run` 解析失败 0 条，逐行比对与期望一致；合计与 `providerData/usage` 汇总的 `inputTokens`、`outputTokens`、`totalTokens` 一致。本机模型均未在价格表中，计为未定价。
+- 核实记录（2026-12-07）：`plugin run` 解析失败 0 条，逐行比对与期望一致；合计与 `providerData/usage` 汇总的 `inputTokens`、`outputTokens`、`totalTokens` 一致。混元 hy3、hy4 系列与 step-5 等按内置价格表计价（2026-12-19）；DeepSeek 按时段定价，计为未定价。
 
 #### `codebuddy`
 
@@ -216,7 +232,7 @@
 - 时间：顶层 `timestamp`（unix 毫秒）。
 - 额度相关（未接入）：`providerData/rawUsage/quota`（含 `model`、`percent`、`reset_at`）。
 - 积分：`rawUsage/credit` 为积分，不映射为费用。
-- 核实记录（2026-12-07）：`plugin run` 解析失败 0 条，逐行比对与期望一致；插件合计等于 `rawUsage.total_tokens` 之和。客户端 `providerData/usage` 汇总与之的差额，由 3 条无 `providerData/usage` 的记录与上述 13 条不一致记录完全解释。本机模型均未在价格表中，计为未定价。
+- 核实记录（2026-12-07）：`plugin run` 解析失败 0 条，逐行比对与期望一致；插件合计等于 `rawUsage.total_tokens` 之和。客户端 `providerData/usage` 汇总与之的差额，由 3 条无 `providerData/usage` 的记录与上述 13 条不一致记录完全解释。混元 hy3、hy4 系列与 step-5 等按内置价格表计价（2026-12-19）；DeepSeek 按时段定价，计为未定价。
 
 ### 2.14 `codebuddy-ide`
 

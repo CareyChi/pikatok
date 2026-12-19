@@ -18,6 +18,46 @@ use crate::{
 /// 没有可计价金额或字段缺失时的占位（pricing.md §6、ui.md §4.3）。
 pub const NO_COST_TEXT: &str = "—";
 
+/// 速率单位（与数值分开传给界面，便于各自设置字号与颜色）。
+pub const SPEED_UNIT: &str = "tok/s";
+
+/// 格式化输出速率，返回 `(数值文本, 单位)`（ui.md §4.3、plugin-spec.md §5）。
+///
+/// 数值不小于 10 时四舍五入取整，小于 10 时保留一位小数（如 `9.95` 进位为 `10`）；
+/// 缺少数据或为 0 时返回 `("—", "")`。
+pub fn format_speed(output_tokens: u64, duration_ms: Option<u64>) -> (String, &'static str) {
+    format_speed_value(model::tokens_per_second(output_tokens, duration_ms))
+}
+
+/// 按已算出的速率值格式化为 `(数值文本, 单位)`。
+pub fn format_speed_value(rate: Option<f64>) -> (String, &'static str) {
+    let Some(rate) = rate else {
+        return (NO_COST_TEXT.to_owned(), "");
+    };
+    if rate >= 10.0 {
+        return (format!("{:.0}", rate.round()), SPEED_UNIT);
+    }
+    // 防止 IEEE 754 中如 9.95 表示为 9.949999999999999 导致误舍入
+    let tenths = ((rate * 10.0) + 0.5 + 1e-12).floor() as u64;
+    if tenths >= 100 {
+        return (format!("{}", tenths / 10), SPEED_UNIT);
+    }
+    (format!("{}.{}", tenths / 10, tenths % 10), SPEED_UNIT)
+}
+
+/// 格式化首字时间（ui.md §4.3）：不足 1 秒写 `850 ms`，否则写 `1.8 s`（一位小数）；缺失写 `—`。
+pub fn format_first_token_ms(first_token_ms: Option<u64>) -> String {
+    let Some(ms) = first_token_ms else {
+        return NO_COST_TEXT.to_owned();
+    };
+    if ms < 1_000 {
+        format!("{ms} ms")
+    } else {
+        let tenths = (u128::from(ms) + 50) / 100;
+        format!("{}.{} s", tenths / 10, tenths % 10)
+    }
+}
+
 /// 汇总同一展示名称下所有模型原名的思考等级，返回 `(显示文本, 悬停提示)`。
 ///
 /// 按 token 总量降序、最近使用时间降序、强度名称升序排列。
@@ -93,6 +133,8 @@ pub struct MergedUsageGroup {
     pub totals: UsageTotals,
     pub unpriced_requests: u64,
     pub last_ts: Timestamp,
+    pub timed_output: u64,
+    pub timed_duration_ms: u64,
 }
 
 /// 单行费用算式条目（对应 ui.md §4.3 算式区）。
@@ -364,6 +406,11 @@ pub fn merge_and_sort_groups(
                     existing.unpriced_requests = existing
                         .unpriced_requests
                         .saturating_add(group.unpriced_requests);
+                    existing.timed_output =
+                        existing.timed_output.saturating_add(group.timed_output);
+                    existing.timed_duration_ms = existing
+                        .timed_duration_ms
+                        .saturating_add(group.timed_duration_ms);
                     if group.last_ts > existing.last_ts {
                         existing.last_ts = group.last_ts;
                     }
@@ -381,6 +428,8 @@ pub fn merge_and_sort_groups(
                             totals: group.totals,
                             unpriced_requests: group.unpriced_requests,
                             last_ts: group.last_ts,
+                            timed_output: group.timed_output,
+                            timed_duration_ms: group.timed_duration_ms,
                         },
                     );
                 }
@@ -422,6 +471,8 @@ pub fn merge_and_sort_groups(
                         totals: group.totals,
                         unpriced_requests: group.unpriced_requests,
                         last_ts: group.last_ts,
+                        timed_output: group.timed_output,
+                        timed_duration_ms: group.timed_duration_ms,
                     })
                 })
                 .collect()
@@ -446,6 +497,11 @@ pub fn merge_and_sort_groups(
                     existing.unpriced_requests = existing
                         .unpriced_requests
                         .saturating_add(group.unpriced_requests);
+                    existing.timed_output =
+                        existing.timed_output.saturating_add(group.timed_output);
+                    existing.timed_duration_ms = existing
+                        .timed_duration_ms
+                        .saturating_add(group.timed_duration_ms);
                     existing.last_ts = existing.last_ts.max(group.last_ts);
                     continue;
                 }
@@ -467,6 +523,8 @@ pub fn merge_and_sort_groups(
                             totals: group.totals,
                             unpriced_requests: group.unpriced_requests,
                             last_ts: group.last_ts,
+                            timed_output: group.timed_output,
+                            timed_duration_ms: group.timed_duration_ms,
                         },
                         title_ts,
                     ),
@@ -691,6 +749,8 @@ fn ledger_row_to_usage_record(row: &LedgerRow) -> UsageRecord {
         granularity: row.granularity,
         tokens: row.tokens.clone(),
         reported_cost: row.reported_cost,
+        duration_ms: row.duration_ms,
+        first_token_ms: row.first_token_ms,
     }
 }
 
@@ -1199,6 +1259,8 @@ mod tests {
                 },
                 unpriced_requests: 0,
                 last_ts: ts1,
+                timed_output: 0,
+                timed_duration_ms: 0,
             },
             UsageGroup {
                 key: UsageGroupKey::Model("example-sonnet-20250929".into()),
@@ -1220,6 +1282,8 @@ mod tests {
                 },
                 unpriced_requests: 0,
                 last_ts: ts2,
+                timed_output: 0,
+                timed_duration_ms: 0,
             },
             // 较高消耗的独立模型：$3.00
             UsageGroup {
@@ -1235,6 +1299,8 @@ mod tests {
                 },
                 unpriced_requests: 0,
                 last_ts: ts1,
+                timed_output: 0,
+                timed_duration_ms: 0,
             },
             // 全未计价模型：排在最后，即便时间最新
             UsageGroup {
@@ -1247,6 +1313,8 @@ mod tests {
                 },
                 unpriced_requests: 4,
                 last_ts: ts3,
+                timed_output: 0,
+                timed_duration_ms: 0,
             },
         ];
 
@@ -1308,6 +1376,8 @@ mod tests {
             },
             unpriced_requests: 0,
             last_ts: ts.parse().unwrap(),
+            timed_output: 0,
+            timed_duration_ms: 0,
         }
     }
 
@@ -1427,6 +1497,8 @@ mod tests {
             },
             unpriced_requests: 0,
             last_ts: last_ts.parse().unwrap(),
+            timed_output: 0,
+            timed_duration_ms: 0,
         };
         let matcher = PriceMatcher::new(Arc::new(sample_table()));
 
@@ -1461,6 +1533,8 @@ mod tests {
             },
             unpriced_requests: 0,
             last_ts: last_ts.parse().unwrap(),
+            timed_output: 0,
+            timed_duration_ms: 0,
         };
         let mut groups = vec![
             // $1.00：不能折算，键为 1.00 美元原值
@@ -1501,6 +1575,8 @@ mod tests {
             },
             unpriced_requests: 0,
             last_ts: "2026-12-07T12:00:00Z".parse().unwrap(),
+            timed_output: 0,
+            timed_duration_ms: 0,
         };
         let mut groups = vec![
             // $2.00：折算为展示币种 USD 后仍是 $2.00
@@ -1618,6 +1694,8 @@ mod tests {
                     currency: Currency::Usd,
                 }),
             },
+            duration_ms: None,
+            first_token_ms: None,
         };
 
         let formula = build_formula(&row, &table, &matcher);
@@ -1690,5 +1768,32 @@ mod tests {
             summarize_model_efforts(&models, &tie_name),
             ("high +1".into(), "high · 500\nmedium · 500".into())
         );
+    }
+
+    #[test]
+    fn speed_format_boundaries_and_missing_values() {
+        assert_eq!(format_speed_value(None), ("—".to_owned(), ""));
+        assert_eq!(format_speed_value(Some(9.94)), ("9.9".to_owned(), "tok/s"));
+        assert_eq!(format_speed_value(Some(9.95)), ("10".to_owned(), "tok/s"));
+        assert_eq!(format_speed_value(Some(10.0)), ("10".to_owned(), "tok/s"));
+        assert_eq!(format_speed_value(Some(10.4)), ("10".to_owned(), "tok/s"));
+        assert_eq!(format_speed_value(Some(10.5)), ("11".to_owned(), "tok/s"));
+        assert_eq!(format_speed_value(Some(152.3)), ("152".to_owned(), "tok/s"));
+        assert_eq!(format_speed(0, Some(1_000)), ("—".to_owned(), ""));
+        assert_eq!(format_speed(100, None), ("—".to_owned(), ""));
+        assert_eq!(format_speed(100, Some(0)), ("—".to_owned(), ""));
+        assert_eq!(format_speed(995, Some(100_000)), ("10".to_owned(), "tok/s"));
+        assert_eq!(format_speed(304, Some(2_000)), ("152".to_owned(), "tok/s"));
+    }
+
+    #[test]
+    fn first_token_format_handles_ms_seconds_and_missing() {
+        assert_eq!(format_first_token_ms(None), "—");
+        assert_eq!(format_first_token_ms(Some(0)), "0 ms");
+        assert_eq!(format_first_token_ms(Some(850)), "850 ms");
+        assert_eq!(format_first_token_ms(Some(999)), "999 ms");
+        assert_eq!(format_first_token_ms(Some(1_000)), "1.0 s");
+        assert_eq!(format_first_token_ms(Some(1_800)), "1.8 s");
+        assert_eq!(format_first_token_ms(Some(1_850)), "1.9 s");
     }
 }

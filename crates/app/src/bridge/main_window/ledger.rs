@@ -29,10 +29,10 @@ use store::{
 use self::{
     format::{
         GroupExpandTarget, LedgerDimension, MergedUsageGroup, NO_COST_TEXT, build_converted_line,
-        build_formula, format_date, format_detail_tier, format_group_cost, format_reported_cost,
-        format_row_cost, format_tier_badge, format_token_count, format_u64_commas,
-        merge_and_sort_groups, plugin_color_index, pricing_status_phrase, service_tier_label,
-        sort_merged_groups, summarize_model_efforts,
+        build_formula, format_date, format_detail_tier, format_first_token_ms, format_group_cost,
+        format_reported_cost, format_row_cost, format_speed, format_tier_badge, format_token_count,
+        format_u64_commas, merge_and_sort_groups, plugin_color_index, pricing_status_phrase,
+        service_tier_label, sort_merged_groups, summarize_model_efforts,
     },
     query::{
         DETAIL_PAGE_SIZE, EffectivePricing, GroupsLoadResult, RequestsLoadResult,
@@ -278,7 +278,7 @@ impl Ledger {
         let weak = Rc::downgrade(ledger);
         data.on_request_selected(move |row_id| {
             if let Some(ledger) = weak.upgrade() {
-                ledger.borrow_mut().open_detail(i64::from(row_id));
+                ledger.borrow_mut().request_selected(i64::from(row_id));
             }
         });
 
@@ -973,6 +973,11 @@ impl Ledger {
             _ => (String::new(), String::new()),
         };
 
+        let (speed_text, speed_unit) = format_speed(
+            group.timed_output,
+            (group.timed_duration_ms > 0).then_some(group.timed_duration_ms),
+        );
+
         LedgerRequestItem {
             row_kind: 0,
             group_key: group.key.clone().into(),
@@ -987,6 +992,8 @@ impl Ledger {
             cache_read_text: format_token_count(group.totals.tokens.cache_read).into(),
             cache_write_text: format_token_count(cache_write).into(),
             output_text: format_token_count(group.totals.tokens.output).into(),
+            speed_text: speed_text.into(),
+            speed_unit: speed_unit.into(),
             unpriced: all_unpriced,
             new_row: false,
             shift_rows: 0,
@@ -1014,6 +1021,8 @@ impl Ledger {
             .filter(|s| !s.is_empty())
             .unwrap_or(NO_COST_TEXT);
 
+        let (speed_text, speed_unit) = format_speed(row.tokens.output, row.duration_ms);
+
         LedgerRequestItem {
             row_kind: 1,
             group_key: group_key.into(),
@@ -1032,6 +1041,8 @@ impl Ledger {
             cache_read_text: format_token_count(row.tokens.cache_read).into(),
             cache_write_text: format_token_count(cache_write).into(),
             output_text: format_token_count(row.tokens.output).into(),
+            speed_text: speed_text.into(),
+            speed_unit: speed_unit.into(),
             unpriced,
             new_row: false,
             shift_rows: 0,
@@ -1302,6 +1313,19 @@ impl Ledger {
         (offset / row_height).floor().max(0.0) as usize
     }
 
+    fn request_selected(&mut self, row_id: i64) {
+        let drawer_open = self
+            .context
+            .window
+            .upgrade()
+            .is_some_and(|win| win.global::<LedgerData>().get_drawer_open());
+        if self.selected_request_id == Some(row_id) && drawer_open {
+            self.close_detail_ui();
+            return;
+        }
+        self.open_detail(row_id);
+    }
+
     fn open_detail(&mut self, row_id: i64) {
         let Some(row) = self.requests_by_id.get(&row_id).cloned() else {
             return;
@@ -1340,6 +1364,9 @@ impl Ledger {
             _ => crate::tr!("在价格表中编辑该模型"),
         };
 
+        let (speed_text, speed_unit) = format_speed(row.tokens.output, row.duration_ms);
+        let first_token_text = format_first_token_ms(row.first_token_ms);
+
         let detail = LedgerDetail {
             date_text: date_text.into(),
             plugin_id: row.plugin_id.clone().into(),
@@ -1366,6 +1393,9 @@ impl Ledger {
             },
             tier_text: tier_text.into(),
             tier_badge: tier_badge.into(),
+            speed_text: speed_text.into(),
+            speed_unit: speed_unit.into(),
+            first_token_text: first_token_text.into(),
             is_priced,
             status_phrase: status_phrase.into(),
             cost_text: cost_text.into(),

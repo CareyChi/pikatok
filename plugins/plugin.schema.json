@@ -534,7 +534,27 @@
             "$ref": "#/$defs/Expr"
           }
         },
+        "duration_ms": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "first_token_ms": {
           "anyOf": [
             {
               "$ref": "#/$defs/Expr"
@@ -717,6 +737,15 @@
             "$ref": "#/$defs/Expr"
           }
         },
+        "elapsed": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Expr"
+          }
+        },
         "file": {
           "anyOf": [
             {
@@ -767,9 +796,13 @@
           ]
         },
         "key": {
-          "type": [
-            "boolean",
-            "null"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExprKey"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "map": {
@@ -886,6 +919,16 @@
         }
       },
       "additionalProperties": false
+    },
+    "ExprKey": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "$ref": "#/$defs/Expr"
+        }
+      ]
     },
     "FilePart": {
       "type": "string",

@@ -202,7 +202,7 @@ fn update_card_progress_bar_uses_track_and_gradient_tokens() {
     // 柔光衬底是 #3A92EA 叠 30% 在卡片底色上的结果。
     for (mode, suffix, glow) in [
         (ThemeMode::Light, "light", (196u8, 222u8, 249u8)),
-        (ThemeMode::Dark, "dark", (36u8, 63u8, 92u8)),
+        (ThemeMode::Dark, "dark", (38u8, 64u8, 89u8)),
     ] {
         window.global::<Theme>().set_mode(mode);
         let rgb = render(&adapter, size);

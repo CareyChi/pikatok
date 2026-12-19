@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 
-use crate::{Conversion, Expr, FilePart, TimeFormat};
+use crate::{Conversion, Expr, ExprKey, FilePart, TimeFormat};
 
 pub use condition::eval_condition;
 use number::{Number, integer_from_json, plain_json_number};
@@ -122,17 +122,36 @@ pub struct Scope<'a> {
     pub position: Option<Position<'a>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+enum ElapsedKey {
+    String(String),
+    Number(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ElapsedEntry {
+    key: ElapsedKey,
+    start: Option<Timestamp>,
+    last_used_start: Option<Timestamp>,
+}
+
 /// 每个文件单独维护。开始处理下一条记录前调用 begin_record。
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct DeltaState {
     baselines: BTreeMap<String, Number>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    elapsed: BTreeMap<String, ElapsedEntry>,
     #[serde(skip)]
     cache: BTreeMap<String, Result<Option<Number>, Arc<EvalError>>>,
+    #[serde(skip)]
+    elapsed_cache: BTreeMap<String, Result<Option<i128>, Arc<EvalError>>>,
 }
 
 impl DeltaState {
     pub fn begin_record(&mut self) {
         self.cache.clear();
+        self.elapsed_cache.clear();
     }
 }
 
@@ -262,6 +281,18 @@ fn convert(value: Value, conversion: &Conversion) -> Result<Value, EvalError> {
     }
 }
 
+fn elapsed_key(value: Value) -> Result<ElapsedKey, EvalError> {
+    match value {
+        Value::String(value) => Ok(ElapsedKey::String(value)),
+        Value::Integer(value) => Ok(ElapsedKey::Number(value.to_string())),
+        Value::Decimal(value) => Ok(ElapsedKey::Number(value.to_string())),
+        Value::Json(Json::Number(value)) => {
+            Ok(ElapsedKey::Number(plain_json_number(&value.to_string())?))
+        }
+        _ => Err(EvalError::Type("字符串或数字")),
+    }
+}
+
 fn decimal_text(value: Value) -> Result<String, EvalError> {
     match value {
         Value::Json(Json::Number(value)) => plain_json_number(&value.to_string()),
@@ -298,6 +329,7 @@ impl Evaluator<'_, '_> {
             ("sub", &expr.sub),
             ("mul", &expr.mul),
             ("div", &expr.div),
+            ("elapsed", &expr.elapsed),
             ("concat", &expr.concat),
         ] {
             if let Some(values) = values {
@@ -315,6 +347,9 @@ impl Evaluator<'_, '_> {
             if let Some(child) = child {
                 self.prepare_deltas(child, &format!("{path}/{name}"))?;
             }
+        }
+        if let Some(ExprKey::Expr(key)) = &expr.key {
+            self.prepare_deltas(key, &format!("{path}/key"))?;
         }
         if let Some(child) = &expr.delta {
             if self.scope.item.is_some() {
@@ -337,7 +372,104 @@ impl Evaluator<'_, '_> {
             self.state.cache.insert(path.to_owned(), result);
             return outcome;
         }
+        if let Some(values) = &expr.elapsed
+            && let Some(ExprKey::Expr(key_expr)) = &expr.key
+        {
+            if self.scope.item.is_some() {
+                return Err(EvalError::DeltaInEach);
+            }
+            if self.scope.position.is_none() {
+                return Err(EvalError::DeltaPosition);
+            }
+            if let Some(result) = self.state.elapsed_cache.get(path) {
+                return result
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|error| EvalError::Delta(error.clone()));
+            }
+            let result = self
+                .compute_keyed_elapsed(values, key_expr, path)
+                .map_err(Arc::new);
+            let outcome = result
+                .as_ref()
+                .map(|_| ())
+                .map_err(|error| EvalError::Delta(error.clone()));
+            self.state.elapsed_cache.insert(path.to_owned(), result);
+            return outcome;
+        }
         Ok(())
+    }
+
+    fn compute_keyed_elapsed(
+        &mut self,
+        values: &[Expr],
+        key_expr: &Expr,
+        path: &str,
+    ) -> Result<Option<i128>, EvalError> {
+        let [start_expr, end_expr] = values else {
+            return Err(EvalError::Form("两个操作数"));
+        };
+        if start_expr.time.is_none() || end_expr.time.is_none() {
+            return Err(EvalError::Form("time"));
+        }
+        let Some(key_value) = self.eval(key_expr, &format!("{path}/key"))? else {
+            return Ok(None);
+        };
+        let key = elapsed_key(key_value)?;
+
+        let same_key = self
+            .state
+            .elapsed
+            .get(path)
+            .is_some_and(|entry| entry.key == key);
+
+        let (effective_start, next_entry) = if same_key {
+            let start = self.state.elapsed.get(path).and_then(|entry| entry.start);
+            (start, None)
+        } else {
+            let input_start = match self.eval(start_expr, &format!("{path}/elapsed/0"))? {
+                Some(Value::Time(time)) => Some(time),
+                Some(_) => return Err(EvalError::Type("时间")),
+                None => None,
+            };
+            let prev_used = self
+                .state
+                .elapsed
+                .get(path)
+                .and_then(|entry| entry.last_used_start);
+            let (start, last_used_start) = match input_start {
+                Some(s) if Some(s) != prev_used => (Some(s), Some(s)),
+                _ => (None, prev_used),
+            };
+            (
+                start,
+                Some(ElapsedEntry {
+                    key,
+                    start,
+                    last_used_start,
+                }),
+            )
+        };
+
+        let end = match self.eval(end_expr, &format!("{path}/elapsed/1"))? {
+            Some(Value::Time(time)) => Some(time),
+            Some(_) => return Err(EvalError::Type("时间")),
+            None => None,
+        };
+
+        if let Some(entry) = next_entry {
+            self.state.elapsed.insert(path.to_owned(), entry);
+        }
+
+        let (Some(start), Some(end)) = (effective_start, end) else {
+            return Ok(None);
+        };
+        if end < start {
+            return Ok(None);
+        }
+        Ok(Some(
+            (end.as_nanosecond() - start.as_nanosecond()) / 1_000_000,
+        ))
     }
 
     fn compute_delta(&mut self, child: &Expr, path: &str) -> Result<Option<Number>, EvalError> {
@@ -402,7 +534,7 @@ impl Evaluator<'_, '_> {
         if let Some(pointer) = &expr.item {
             return from_json(scope.item.and_then(|item| item.pointer(pointer)));
         }
-        if expr.key == Some(true) {
+        if matches!(expr.key, Some(ExprKey::Flag(true))) {
             return Ok(scope.key.map(|key| Value::String(key.to_owned())));
         }
         if let Some(part) = &expr.file {
@@ -432,6 +564,20 @@ impl Evaluator<'_, '_> {
             if let Some(values) = values {
                 return self.arithmetic(&op, values, path);
             }
+        }
+        if let Some(values) = &expr.elapsed {
+            if matches!(expr.key, Some(ExprKey::Expr(_))) {
+                let result = self
+                    .state
+                    .elapsed_cache
+                    .get(path)
+                    .ok_or(EvalError::DeltaPosition)?;
+                return result
+                    .as_ref()
+                    .map(|value| value.map(Value::Integer))
+                    .map_err(|error| EvalError::Delta(error.clone()));
+            }
+            return self.elapsed(values, path);
         }
         if expr.delta.is_some() {
             let result = self.state.cache.get(path).ok_or(EvalError::DeltaPosition)?;
@@ -566,6 +712,32 @@ impl Evaluator<'_, '_> {
             });
         }
         Ok(result.map(Value::from))
+    }
+
+    fn elapsed(&mut self, values: &[Expr], path: &str) -> Result<Option<Value>, EvalError> {
+        let [start_expr, end_expr] = values else {
+            return Err(EvalError::Form("两个操作数"));
+        };
+        if start_expr.time.is_none() || end_expr.time.is_none() {
+            return Err(EvalError::Form("time"));
+        }
+        let Some(start) = self.eval(start_expr, &format!("{path}/elapsed/0"))? else {
+            return Ok(None);
+        };
+        let Value::Time(start) = start else {
+            return Err(EvalError::Type("时间"));
+        };
+        let Some(end) = self.eval(end_expr, &format!("{path}/elapsed/1"))? else {
+            return Ok(None);
+        };
+        let Value::Time(end) = end else {
+            return Err(EvalError::Type("时间"));
+        };
+        if end < start {
+            return Ok(None);
+        }
+        let diff_ms = (end.as_nanosecond() - start.as_nanosecond()) / 1_000_000;
+        Ok(Some(Value::Integer(diff_ms)))
     }
 }
 

@@ -231,21 +231,19 @@ export component RangeChart inherits Rectangle {
         return grid_x + (Math.floor(index / 7) - first) * pitch + cell / 2;
     }
 
-    // 块的颜色：无数据用 charge_off，有数据按档位取 heat_1…heat_4
-    pure function cell_color(level: int) -> color {
-        if level <= 0 {
-            return Theme.charge_off;
+    // 块的颜色：按连续档位在相邻两档的当前主题颜色间混合，使主题渐变时热力格同步变化。
+    pure function cell_color(level: float) -> color {
+        let clamped = clamp(level, 0, 4);
+        if clamped <= 1 {
+            return Theme.heat_1.mix(Theme.charge_off, clamped);
         }
-        if level == 1 {
-            return Theme.heat_1;
+        if clamped <= 2 {
+            return Theme.heat_2.mix(Theme.heat_1, clamped - 1);
         }
-        if level == 2 {
-            return Theme.heat_2;
+        if clamped <= 3 {
+            return Theme.heat_3.mix(Theme.heat_2, clamped - 2);
         }
-        if level == 3 {
-            return Theme.heat_3;
-        }
-        return Theme.heat_4;
+        return Theme.heat_4.mix(Theme.heat_3, clamped - 3);
     }
 
     // —— 纵坐标三档：最大值、一半、0（仅柱状图显示）——
@@ -355,12 +353,15 @@ export component RangeChart inherits Rectangle {
     // —— 柱：每项一根，槽位内居中；最右是最近的一天 ——
     for slot in root.managed ? HeatmapData.tracks.length : root.count : Rectangle {
         private property <int> idx: root.managed ? HeatmapData.tracks[slot].index : slot;
-        private property <float> t: HeatmapData.blend;
+        private property <bool> exiting: root.managed ? (HeatmapData.tracks[slot].index < 0 && HeatmapData.tracks[slot].end.ratio <= 0) : false;
+        private property <float> t: self.exiting ? HeatmapData.exit-blend : HeatmapData.blend;
         private property <float> center: root.managed ? HeatmapData.tracks[slot].start.center * (1 - self.t) + HeatmapData.tracks[slot].end.center * self.t : 1 - (slot + 0.5) / root.count;
         private property <float> span: root.managed ? HeatmapData.tracks[slot].start.span * (1 - self.t) + HeatmapData.tracks[slot].end.span * self.t : 1 / root.count;
         private property <float> ratio: root.managed ? HeatmapData.tracks[slot].start.ratio * (1 - self.t) + HeatmapData.tracks[slot].end.ratio * self.t : root.bars[slot].ratio;
-        private property <length> h: root.bar_height(self.ratio, root.plot-h) * root.pillar;
-        visible: self.h > Theme.zero;
+        private property <float> alpha: root.managed ? HeatmapData.tracks[slot].start.alpha * (1 - self.t) + HeatmapData.tracks[slot].end.alpha * self.t : 1;
+        private property <length> h: (self.exiting ? clamp(self.ratio, 0, 1) * root.plot-h : root.bar_height(self.ratio, root.plot-h)) * root.pillar;
+        visible: self.h > Theme.zero && self.alpha > 0;
+        opacity: self.alpha;
         x: root.plot-x + self.center * root.plot-w - self.width / 2;
         y: root.plot-bottom - self.h;
         width: clamp(root.plot-w * self.span * Theme.range_bar_width_ratio, min(Theme.border_width, self.span * root.plot-w), Theme.range_bar_max_width);
@@ -433,9 +434,9 @@ export component RangeChart inherits Rectangle {
             y: cell.weekday * root.pitch;
             width: root.cell;
             height: root.cell;
-            private property <color> tone: root.cell_color(cell.level);
-            animate tone { duration: Theme.motion_chart; easing: ease-out; }
-            background: self.tone;
+            private property <float> level: cell.level;
+            animate level { duration: Theme.motion_chart; easing: ease-out; }
+            background: root.cell_color(self.level);
         }
     }
 

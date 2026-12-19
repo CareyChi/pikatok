@@ -56,6 +56,7 @@ when = [
 ]
 
 [stream.rule.emit]
+duration_ms = { elapsed = [{ ctx = "request_started", time = "unix_ms" }, { path = "/time", time = "unix_ms" }], key = { raw_hash = true } }
 timestamp = { path = "/time", time = "unix_ms" }
 model = { first = [{ ctx = "upstream" }, { path = "/model" }] }
 effort = { first = [{ ctx = "request_effort" }, { ctx = "profile_effort" }] }
@@ -66,6 +67,10 @@ cache_read = { path = "/usage/inputCacheRead" }
 cache_write_5m = { path = "/usage/inputCacheCreation" }
 session = { ctx = "session" }
 cwd = { ctx = "cwd" }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "llm.request" }]
+set = { request_started = { path = "/time" } }
 
 
 # 会话详情投影：只在用户打开会话时读取，不进入统计扫描。

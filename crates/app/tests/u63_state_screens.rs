@@ -124,7 +124,6 @@ fn tray_and_menu(out: &Path, scale: f32, name: &'static str, dark: bool) {
             pixels,
         );
     }
-    drop(panel);
     let menu = menu_types::TrayMenuWindow::new().unwrap();
     let theme = menu.global::<menu_types::Theme>();
     theme.set_mode(if dark {
@@ -143,7 +142,7 @@ fn tray_and_menu(out: &Path, scale: f32, name: &'static str, dark: bool) {
 }
 
 fn panels(out: &Path, scale: f32, name: &'static str, dark: bool) {
-    use app::bridge::main_window::ui::{QuotaGroup, QuotaTone, QuotaWindowRow};
+    use app::bridge::main_window::ui::{QuotaBlockTier, QuotaGroup, QuotaTone, QuotaWindowRow};
     let screen = Screen::setup(scale, name);
     let panel = PanelWindow::new().unwrap();
     let theme = panel.global::<Theme>();
@@ -160,7 +159,8 @@ fn panels(out: &Path, scale: f32, name: &'static str, dark: bool) {
         error: error.into(),
         windows: rows(vec![QuotaWindowRow {
             label: "每周".into(),
-            fills: rows(vec![1., 1., 1., 1., 1., 0.4, 0., 0., 0., 0.]),
+            fills: rows(vec![1., 1., 0.16, 0.]),
+            tier: QuotaBlockTier::Mid,
             tone,
             tick: 0.6,
             percent: "54%".into(),

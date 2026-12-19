@@ -45,7 +45,7 @@ use slint::{
 };
 use store::ChangeSignal;
 
-// 单独编译表格组件，模拟父级提供可收起区域（ui.md §4.2）。
+// 单独编译表格组件，模拟父级提供上半区与覆盖式延伸（ui.md §4.2）。
 mod probe {
     slint::slint! {
         #[edition = "1.19"]
@@ -55,13 +55,18 @@ mod probe {
         export component CollapseProbe inherits Window {
             out property <length> collapsed: view.collapsed;
             out property <length> offset: view.scroll_offset;
+            out property <length> upper-height: upper.height;
+            out property <length> view-y: view.y;
 
-            VerticalLayout {
-                Rectangle { height: 104px - view.collapsed; }
-                view := LedgerView {
-                    vertical-stretch: 1;
-                    collapse_range: 104px;
-                }
+            upper := Rectangle {
+                y: 0px;
+                height: 201px;
+            }
+            view := LedgerView {
+                y: 201px - self.collapsed;
+                width: 100%;
+                height: root.height - self.y;
+                collapse_range: 201px;
             }
         }
     }
@@ -385,6 +390,8 @@ fn record(
             reasoning: 0,
         },
         reported_cost: None,
+        duration_ms: None,
+        first_token_ms: None,
     }
 }
 
@@ -578,6 +585,9 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
     println!("[ledger] start: effort_column_content_dimensions_and_screenshots");
     reset_offscreen_state(&sw_win);
     effort_column_content_dimensions_and_screenshots(&sw_win);
+    println!("[ledger] start: speed_and_first_token_column_and_drawer");
+    reset_offscreen_state(&sw_win);
+    speed_and_first_token_column_and_drawer(&sw_win, shots.as_deref());
 }
 
 fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) {
@@ -694,7 +704,6 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
         settings
             .update(|s| s.money.display = SettingsCurrency::Cny)
             .unwrap();
-        data.invoke_request_selected(first.row_id);
         let converted = data.get_detail().converted_line;
         assert!(!converted.is_empty());
         assert!(
@@ -710,9 +719,16 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
         settings
             .update(|s| s.money.display = SettingsCurrency::Usd)
             .unwrap();
-        data.invoke_request_selected(first.row_id);
         assert_eq!(data.get_detail().converted_line.as_str(), "");
     }
+
+    // 再次点击已选中且抽屉打开的明细行：收起并清除选中；再点可重新打开
+    data.invoke_request_selected(first.row_id);
+    assert!(!data.get_drawer_open());
+    assert_eq!(data.get_selected_request_id(), -1);
+    data.invoke_request_selected(first.row_id);
+    assert!(data.get_drawer_open());
+    assert_eq!(data.get_selected_request_id(), first.row_id);
 
     // 4. 数据变更原地刷新：保留展开组与抽屉，表格不复位
     let reset_seq = data.get_view_reset_seq();
@@ -754,6 +770,7 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
     assert_eq!(data.get_detail().date_text.as_str(), "12-07 14:29");
     assert!(data.invoke_handle_escape());
     assert!(!data.get_drawer_open());
+    assert_eq!(data.get_selected_request_id(), -1);
     assert!(!data.invoke_handle_escape());
 
     // 6. 键集分页取下一页
@@ -1264,12 +1281,19 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     assert_eq!(data.get_insert_seq(), insert_seq);
     shoot(&window, sw_win, shots, "ledger-requests");
 
-    // 2. 点行直接打开详情抽屉，没有展开与收起
+    // 2. 点行直接打开详情抽屉；再次点击同一行收起并清除选中，再点可重新打开
     data.invoke_request_selected(first.row_id);
     assert!(data.get_drawer_open());
     assert_eq!(data.get_detail().model_text.as_str(), "example-sonnet-4");
+    data.invoke_request_selected(first.row_id);
+    assert!(!data.get_drawer_open());
+    assert_eq!(data.get_selected_request_id(), -1);
+    data.invoke_request_selected(first.row_id);
+    assert!(data.get_drawer_open());
+    assert_eq!(data.get_selected_request_id(), first.row_id);
     assert!(data.invoke_handle_escape());
     assert!(!data.get_drawer_open());
+    assert_eq!(data.get_selected_request_id(), -1);
 
     // 3. 滚到底继续加载；分页到底后没有加载行
     data.invoke_load_more_requested();
@@ -1706,9 +1730,9 @@ fn settle(sw: &Rc<MinimalSoftwareWindow>) {
     }
 }
 
-/// 滚轮与父级收起区域的联动（ui.md §4.2）。
+/// 滚轮、覆盖式延伸、平滑滚动与回到顶部动画（ui.md §4.2、§4.3）。
 fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) {
-    sw.set_size(LogicalSize::new(960.0, 400.0));
+    sw.set_size(LogicalSize::new(960.0, 500.0));
     let window = probe::CollapseProbe::new().unwrap();
     window.show().unwrap();
     let data = window.global::<probe::LedgerData>();
@@ -1719,56 +1743,91 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
         ])));
         settle(sw);
     };
-    // 负值向后翻。位置落在表格的行上。
-    let wheel = |delta_y: f32| {
+    let mut now = render_time();
+    RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+    let advance = |now: &mut Duration, ms: u64| {
+        let steps = ms.div_ceil(8).max(1);
+        for i in 1..=steps {
+            let dt = (ms as f64 * i as f64 / steps as f64).round() as u64;
+            RENDER_CLOCK.with(|c| c.set(Some((*now + Duration::from_millis(dt), None))));
+            settle(sw);
+        }
+        *now += Duration::from_millis(ms);
+    };
+    // 负值向后翻。位置落在表格的行上（未延伸时表体从 y = 279px 开始）。
+    let dispatch_wheel = |delta_y: f32| {
         window
             .window()
             .dispatch_event(WindowEvent::PointerScrolled {
-                position: LogicalPosition::new(400.0, 190.0),
+                position: LogicalPosition::new(400.0, 340.0),
                 delta_x: 0.0,
                 delta_y,
             });
+    };
+    let wheel = |now: &mut Duration, delta_y: f32| {
+        RENDER_CLOCK.with(|c| c.set(Some((*now, None))));
+        dispatch_wheel(delta_y);
         settle(sw);
+        advance(now, 150);
+        assert_eq!(window.get_upper_height(), 201.0);
+        assert_eq!(window.get_view_y(), 201.0 - window.get_collapsed());
         (window.get_collapsed(), window.get_offset())
     };
     let loads = Rc::new(Cell::new(0));
     let counter = Rc::clone(&loads);
     data.on_load_more_requested(move || counter.set(counter.get() + 1));
 
-    // 内容放得下时不收起
+    // 内容放得下时不延伸
     set_rows(5);
-    assert_eq!(wheel(-60.0), (0.0, 0.0));
+    assert_eq!(wheel(&mut now, -60.0), (0.0, 0.0));
 
-    // 先收起，收满后滚动表格；回到顶部后按同样距离归还
+    // 先覆盖式延伸到 201px，再滚动表格；向回翻先滚内容再收回延伸
     set_rows(40);
     data.set_has_more(true);
     data.set_load_more_row(39);
-    assert_eq!(wheel(-60.0), (60.0, 0.0));
-    assert_eq!(wheel(-60.0), (104.0, 16.0));
-    assert_eq!(wheel(-60.0), (104.0, 76.0));
+    assert_eq!(wheel(&mut now, -60.0), (60.0, 0.0));
+    assert_eq!(wheel(&mut now, -180.0), (201.0, 39.0));
+    assert_eq!(wheel(&mut now, -60.0), (201.0, 99.0));
     assert_eq!(loads.get(), 0);
-    assert_eq!(wheel(60.0), (104.0, 16.0));
-    assert_eq!(wheel(60.0), (60.0, 0.0));
-    assert_eq!(wheel(60.0), (0.0, 0.0));
+    assert_eq!(wheel(&mut now, 60.0), (201.0, 39.0));
+    assert_eq!(wheel(&mut now, 60.0), (180.0, 0.0));
+    assert_eq!(wheel(&mut now, 180.0), (0.0, 0.0));
 
-    // 滚到加载行时取下一页
-    wheel(-10_000.0);
+    // 连续两次滚动在动画中途接续，最终位置等于位移之和
+    RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+    dispatch_wheel(-50.0);
+    settle(sw);
+    advance(&mut now, 40);
+    let mid = window.get_collapsed() + window.get_offset();
+    assert!(
+        mid > 0.0 && mid < 50.0,
+        "第一次滚动中途位置应在 (0, 50) 之间：{mid}"
+    );
+    dispatch_wheel(-70.0);
+    settle(sw);
+    advance(&mut now, 150);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (120.0, 0.0));
+    assert_eq!(window.get_upper_height(), 201.0);
+    assert_eq!(window.get_view_y(), 81.0);
+
+    // 滚到加载行时取下一页（40*34 - (500 - 44 - 34) = 938）
+    assert_eq!(wheel(&mut now, -10_000.0), (201.0, 938.0));
     assert!(loads.get() > 0);
 
-    // 内容变少到放得下时收起距离归零
+    // 内容变少到放得下时延伸距离与滚动偏移归零
     set_rows(5);
     assert_eq!(window.get_collapsed(), 0.0);
     assert_eq!(window.get_offset(), 0.0);
 
-    // 整表重读时回到顶部
+    // 整表重读时直接回到顶部（不经过动画）
     set_rows(40);
-    assert_eq!(wheel(-300.0).0, 104.0);
+    assert_eq!(wheel(&mut now, -300.0), (201.0, 99.0));
     data.set_view_reset_seq(data.get_view_reset_seq() + 1);
     settle(sw);
     assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
 
-    // 滚动位置不在顶部时插入新行：滚动位置按视口上方插入的行数补偿，不播放动画
-    assert_eq!(wheel(-300.0).0, 104.0);
+    // 滚动位置不在顶部时插入新行：滚动位置按视口上方插入的行数直接补偿，不播放动画
+    assert_eq!(wheel(&mut now, -300.0), (201.0, 99.0));
     let before = window.get_offset();
     assert!(before > 0.0);
     data.set_insert_new_rows(2);
@@ -1786,9 +1845,8 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
     settle(sw);
     assert_eq!(window.get_offset(), 0.0);
 
-    // 表格滚动后按钮出现；截图记录按钮可见状态，点击后表格与收起量一并归零。
-    let (collapsed, offset) = wheel(-300.0);
-    assert!(collapsed > 0.0 || offset > 0.0);
+    // 表格滚动后回到顶部按钮出现；点击后动画中途处于起点与 0 之间，结束后为 0
+    assert_eq!(wheel(&mut now, -350.0), (201.0, 149.0));
     shoot_back_to_top(&window, sw, shots);
 
     let theme = window.global::<probe::Theme>();
@@ -1797,6 +1855,7 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
         (theme.get_control_height() + theme.get_space_16()) / 2.0,
     );
     let button = PointerEventButton::Left;
+    RENDER_CLOCK.with(|c| c.set(Some((now, None))));
     window
         .window()
         .dispatch_event(WindowEvent::PointerMoved { position });
@@ -1807,7 +1866,109 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
         .window()
         .dispatch_event(WindowEvent::PointerReleased { position, button });
     settle(sw);
+    advance(&mut now, 120);
+    let mid_back = window.get_collapsed() + window.get_offset();
+    assert!(
+        mid_back > 0.0 && mid_back < 350.0,
+        "回到顶部动画中途位置应在 (0, 350) 之间：{mid_back}"
+    );
+    assert_eq!(window.get_upper_height(), 201.0);
+    assert_eq!(window.get_view_y(), 201.0 - window.get_collapsed());
+    advance(&mut now, 250);
     assert_eq!((window.get_offset(), window.get_collapsed()), (0.0, 0.0));
+    assert_eq!(window.get_view_y(), 201.0);
+
+    // 场景 A：向下滚到约 150 后把窗口拉高到内容完全放得下，表格收回原位、“回到顶部”隐藏
+    assert_eq!(wheel(&mut now, -150.0), (150.0, 0.0));
+    sw.set_size(LogicalSize::new(960.0, 1700.0));
+    settle(sw);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
+    assert_eq!(window.get_view_y(), 201.0);
+    {
+        let theme = window.global::<probe::Theme>();
+        let (width, _height, pixels) = render_frame(sw);
+        let text = color_rgb(theme.get_text());
+        let toolbar_height = (theme.get_control_height() + theme.get_space_16()).ceil() as usize;
+        let center_x = width / 2;
+        assert!(
+            !pixels.iter().enumerate().any(|(index, pixel)| {
+                let x = index % width;
+                let y = index / width;
+                (x as isize - center_x as isize).unsigned_abs() <= 90
+                    && y < toolbar_height
+                    && [pixel.red, pixel.green, pixel.blue] == text
+            }),
+            "窗口拉高到内容完全放得下后应隐藏“回到顶部”按钮"
+        );
+    }
+
+    // 场景 B：只拉高一部分时直接夹到新上限，之后再滚一格滚轮不出现跳动
+    sw.set_size(LogicalSize::new(960.0, 500.0));
+    settle(sw);
+    assert_eq!(wheel(&mut now, -1000.0), (201.0, 799.0));
+    // 40*34 - (1200 - 201 - 78) = 439 = 201 + 238
+    sw.set_size(LogicalSize::new(960.0, 1200.0));
+    settle(sw);
+    assert_eq!(
+        (window.get_collapsed(), window.get_offset()),
+        (201.0, 238.0)
+    );
+    assert_eq!(wheel(&mut now, -60.0), (201.0, 238.0));
+    assert_eq!(wheel(&mut now, 60.0), (201.0, 178.0));
+    // 再拉高到上限低于 collapse_range：40*34 - (1500 - 201 - 78) = 139
+    sw.set_size(LogicalSize::new(960.0, 1500.0));
+    settle(sw);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (139.0, 0.0));
+    assert_eq!(window.get_view_y(), 62.0);
+    assert_eq!(wheel(&mut now, 60.0), (79.0, 0.0));
+
+    // 进行中且目标仍在范围内的滚动与回到顶部动画不被拉高打断
+    sw.set_size(LogicalSize::new(960.0, 500.0));
+    settle(sw);
+    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
+    settle(sw);
+    RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+    dispatch_wheel(-120.0);
+    settle(sw);
+    advance(&mut now, 40);
+    let mid_resize = window.get_collapsed() + window.get_offset();
+    assert!(mid_resize > 0.0 && mid_resize < 120.0);
+    sw.set_size(LogicalSize::new(960.0, 600.0));
+    settle(sw);
+    advance(&mut now, 150);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (120.0, 0.0));
+
+    assert_eq!(wheel(&mut now, -180.0), (201.0, 99.0));
+    let top_pos = LogicalPosition::new(
+        sw.size().width as f32 / 2.0,
+        (window.global::<probe::Theme>().get_control_height()
+            + window.global::<probe::Theme>().get_space_16())
+            / 2.0,
+    );
+    RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: top_pos });
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: top_pos,
+        button,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: top_pos,
+            button,
+        });
+    settle(sw);
+    advance(&mut now, 80);
+    let mid_top = window.get_collapsed() + window.get_offset();
+    assert!(mid_top > 0.0 && mid_top < 300.0);
+    sw.set_size(LogicalSize::new(960.0, 550.0));
+    settle(sw);
+    advance(&mut now, 300);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
+
+    RENDER_CLOCK.with(|c| c.set(None));
     window.hide().unwrap();
 }
 
@@ -1960,7 +2121,7 @@ fn effort_column_content_dimensions_and_screenshots(sw: &Rc<MinimalSoftwareWindo
 
     window.global::<Theme>().set_reduce_motion(true);
     window.show().unwrap();
-    sw.set_size(LogicalSize::new(1085.0, 678.0));
+    sw.set_size(LogicalSize::new(1085.0, 732.0));
     views.window_shown();
 
     let wait_loaded = |win: &MainWindow, sw: &Rc<MinimalSoftwareWindow>| {
@@ -2090,6 +2251,161 @@ fn effort_column_content_dimensions_and_screenshots(sw: &Rc<MinimalSoftwareWindo
     for row in ledger_data.get_requests().iter() {
         assert_eq!(row.effort_text.as_str(), "");
     }
+
+    window.hide().unwrap();
+}
+
+/// 速率列与详情抽屉“速率”“首字时间”两行的显示（ui.md §4.3、plugin-spec.md §5）。
+fn speed_and_first_token_column_and_drawer(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) {
+    use app::bridge::main_window::ui::LedgerDimension as UiDimension;
+
+    let sw = Rc::clone(sw);
+    let dir = TempDir::new("u90-ledger-speed");
+    let db_path = dir.path().join("pikatok.db");
+
+    write_test_price_override(dir.path());
+
+    let mut conn = store::open(&db_path).unwrap();
+    store::rebuild_rollup(&mut conn, None, &TimeZone::system()).unwrap();
+    drop(conn);
+
+    let make = |id: u32,
+                offset: i64,
+                model: &str,
+                output: u64,
+                duration_ms: Option<u64>,
+                first_token_ms: Option<u64>| {
+        let mut r = record(
+            id,
+            offset,
+            model,
+            Some("/workspace/speed-proj"),
+            [1_000, 0, 0, output],
+        );
+        r.duration_ms = duration_ms;
+        r.first_token_ms = first_token_ms;
+        r
+    };
+
+    let records = vec![
+        // 有耗时、毫秒级首字时间：304 / 2s = 152 tok/s，首字时间 850 ms
+        make(1, 0, "example-sonnet-4", 304, Some(2_000), Some(850)),
+        // 有耗时、秒级首字时间：100 / 2s = 50 tok/s，首字时间 1.8 s
+        make(2, -10, "example-sonnet-4", 100, Some(2_000), Some(1_800)),
+        // 缺失耗时与首字时间：不计入分组平均速率
+        make(3, -20, "example-sonnet-4", 5_000, None, None),
+        // 另一模型全部缺失耗时
+        make(4, -30, "example-no-speed-model", 100, None, None),
+    ];
+    write_records(&db_path, dir.path(), records);
+
+    let window = MainWindow::new().unwrap();
+    let (_signals_tx, signals) = unbounded();
+    let bridge = Bridge::new((), dir.path().join("settings.toml"), None, signals).unwrap();
+    let (writer, _writes) = unbounded();
+    let usage = spawn_usage(UsageConfig {
+        db_path: db_path.clone(),
+        builtin: Vec::new(),
+        user_plugin_dir: dir.path().join("plugins"),
+        env: plugin::Environment::current().unwrap(),
+        sender: writer.clone(),
+        passive: None,
+    })
+    .unwrap();
+    let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
+    let mut ruler = RangeRulerState::new(seed_range(), &settings.get().money);
+    let views = MainViews::attach(
+        &window,
+        &bridge,
+        ViewEnv {
+            data_dir: dir.path().to_path_buf(),
+            db_path: db_path.clone(),
+            writer,
+            usage: usage.control.clone(),
+        },
+        Rc::clone(&settings),
+        &mut ruler,
+    );
+
+    window.global::<Theme>().set_reduce_motion(true);
+    window.show().unwrap();
+    sw.set_size(LogicalSize::new(1085.0, 732.0));
+    views.window_shown();
+
+    let wait_loaded = |win: &MainWindow, sw: &Rc<MinimalSoftwareWindow>| {
+        let data = win.global::<LedgerData>();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            drain_offscreen_events();
+            settle(sw);
+            if !data.get_loading() && !data.get_revealing() && data.get_has_snapshot() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "等待账本加载超时");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_loaded(&window, &sw);
+
+    let ledger_data = window.global::<LedgerData>();
+
+    // 1. 模型汇总行：只按有耗时的两条计算 (304 + 100) / (2s + 2s) = 101 tok/s
+    let model_rows: Vec<_> = ledger_data.get_requests().iter().collect();
+    let sonnet_row = model_rows
+        .iter()
+        .find(|r| r.row_kind == 0 && r.name_text == "Example Sonnet 4")
+        .expect("应有 Example Sonnet 4 汇总行");
+    assert_eq!(sonnet_row.speed_text.as_str(), "101");
+    assert_eq!(sonnet_row.speed_unit.as_str(), "tok/s");
+
+    let no_speed_row = model_rows
+        .iter()
+        .find(|r| r.row_kind == 0 && r.name_text == "example-no-speed-model")
+        .expect("应有 example-no-speed-model 汇总行");
+    assert_eq!(no_speed_row.speed_text.as_str(), "—");
+    assert_eq!(no_speed_row.speed_unit.as_str(), "");
+
+    // 2. 请求维度：逐条显示速率与单位；缺耗时显示 "—"
+    ledger_data.invoke_dimension_changed(UiDimension::Request);
+    wait_loaded(&window, &sw);
+    let req_rows: Vec<_> = ledger_data
+        .get_requests()
+        .iter()
+        .filter(|r| r.row_kind == 1)
+        .collect();
+    assert_eq!(req_rows.len(), 4);
+    assert_eq!(req_rows[0].speed_text.as_str(), "152");
+    assert_eq!(req_rows[0].speed_unit.as_str(), "tok/s");
+    assert_eq!(req_rows[1].speed_text.as_str(), "50");
+    assert_eq!(req_rows[1].speed_unit.as_str(), "tok/s");
+    assert_eq!(req_rows[2].speed_text.as_str(), "—");
+    assert_eq!(req_rows[2].speed_unit.as_str(), "");
+    assert_eq!(req_rows[3].speed_text.as_str(), "—");
+    assert_eq!(req_rows[3].speed_unit.as_str(), "");
+    shoot(&window, &sw, shots, "ledger-speed-table");
+
+    // 3. 详情抽屉：毫秒、秒、缺失三种首字时间与速率格式
+    ledger_data.invoke_request_selected(req_rows[0].row_id);
+    settle(&sw);
+    let detail = ledger_data.get_detail();
+    assert_eq!(detail.speed_text.as_str(), "152");
+    assert_eq!(detail.speed_unit.as_str(), "tok/s");
+    assert_eq!(detail.first_token_text.as_str(), "850 ms");
+    shoot(&window, &sw, shots, "ledger-speed-drawer");
+
+    ledger_data.invoke_request_selected(req_rows[1].row_id);
+    settle(&sw);
+    let detail = ledger_data.get_detail();
+    assert_eq!(detail.speed_text.as_str(), "50");
+    assert_eq!(detail.speed_unit.as_str(), "tok/s");
+    assert_eq!(detail.first_token_text.as_str(), "1.8 s");
+
+    ledger_data.invoke_request_selected(req_rows[2].row_id);
+    settle(&sw);
+    let detail = ledger_data.get_detail();
+    assert_eq!(detail.speed_text.as_str(), "—");
+    assert_eq!(detail.speed_unit.as_str(), "");
+    assert_eq!(detail.first_token_text.as_str(), "—");
 
     window.hide().unwrap();
 }

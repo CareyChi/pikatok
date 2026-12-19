@@ -221,7 +221,7 @@ pub(crate) fn write_usage_group(
         for (mut record, policy) in coalesced {
             let mut rows = find.query(params![record.plugin_id, record.dedup])?;
             let (old, orig_file) = match rows.next()? {
-                Some(row) => (Some(Contribution::read(row, 0)?), row.get::<_, i64>(14)?),
+                Some(row) => (Some(Contribution::read(row, 0)?), row.get::<_, i64>(15)?),
                 None => (None, file_id),
             };
             drop(rows);
@@ -241,7 +241,7 @@ pub(crate) fn write_usage_group(
                     DuplicatePolicy::Replace => skip = original_later,
                     DuplicatePolicy::Max if original_later => {
                         let sql = format!(
-                            "SELECT {CONTRIBUTION_COLUMNS},usage_events.id,stream_id,dedup,provider,service_tier,session,projects.path,subagent,granularity,reported_cost,reported_currency,session_title,effort FROM usage_events JOIN files ON files.id=file_id LEFT JOIN projects ON projects.id=project_id WHERE usage_events.plugin_id=?1 AND dedup=?2"
+                            "SELECT {CONTRIBUTION_COLUMNS},usage_events.id,stream_id,dedup,provider,service_tier,session,projects.path,subagent,granularity,reported_cost,reported_currency,session_title,effort,first_token_ms FROM usage_events JOIN files ON files.id=file_id LEFT JOIN projects ON projects.id=project_id WHERE usage_events.plugin_id=?1 AND dedup=?2"
                         );
                         let mut stmt = tx.prepare_cached(&sql)?;
                         let mut rows = stmt.query(params![record.plugin_id, record.dedup])?;
@@ -328,6 +328,7 @@ pub(crate) fn write_usage_group(
                 currency: price.cost.map(|money| currency_name(money.currency).into()),
                 tokens: record.tokens.clone(),
                 cost: price.cost.map(|money| money.nano),
+                duration_ms: record.duration_ms,
             };
             let day = item.day(tz);
             rollup.add(&item, day)?;
@@ -488,16 +489,16 @@ fn checked_price(pricer: &Pricer, record: &UsageRecord) -> Result<Priced, StoreE
 const INSERT_RECORD_SQL: &str = "INSERT INTO usage_events
            (plugin_id, file_id, dedup, ts, model, provider, service_tier, session, project_id,
             subagent, granularity, input, cache_read, cache_write_5m, cache_write_1h, output,
-            reasoning, reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title, effort)
+            reasoning, reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title, effort, duration_ms, first_token_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)";
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)";
 
 const SAVE_RECORD_SQL: &str = "INSERT INTO usage_events
            (plugin_id, file_id, dedup, ts, model, provider, service_tier, session, project_id,
             subagent, granularity, input, cache_read, cache_write_5m, cache_write_1h, output,
-            reasoning, reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title, effort)
+            reasoning, reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title, effort, duration_ms, first_token_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
          ON CONFLICT(plugin_id, dedup) DO UPDATE SET
            file_id = excluded.file_id, ts = excluded.ts, model = excluded.model,
            provider = excluded.provider, service_tier = excluded.service_tier, session = excluded.session,
@@ -507,16 +508,17 @@ const SAVE_RECORD_SQL: &str = "INSERT INTO usage_events
            reported_cost = excluded.reported_cost, reported_currency = excluded.reported_currency,
            status = excluded.status, price_model = excluded.price_model, price_from = excluded.price_from,
            tier = excluded.tier, currency = excluded.currency, cost = excluded.cost,
-           session_title = excluded.session_title, effort = excluded.effort
+           session_title = excluded.session_title, effort = excluded.effort,
+           duration_ms = excluded.duration_ms, first_token_ms = excluded.first_token_ms
          WHERE (file_id, ts, model, provider, service_tier, session, project_id, subagent, granularity,
                 input, cache_read, cache_write_5m, cache_write_1h, output, reasoning,
-                reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title, effort)
+                reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title, effort, duration_ms, first_token_ms)
            IS NOT (excluded.file_id, excluded.ts, excluded.model, excluded.provider,
                 excluded.service_tier, excluded.session, excluded.project_id, excluded.subagent,
                 excluded.granularity, excluded.input, excluded.cache_read, excluded.cache_write_5m,
                 excluded.cache_write_1h, excluded.output, excluded.reasoning, excluded.reported_cost,
                 excluded.reported_currency, excluded.status, excluded.price_model,
-                excluded.price_from, excluded.tier, excluded.currency, excluded.cost, excluded.session_title, excluded.effort)";
+                excluded.price_from, excluded.tier, excluded.currency, excluded.cost, excluded.session_title, excluded.effort, excluded.duration_ms, excluded.first_token_ms)";
 
 /// 返回是否插入或改动了行。
 fn save_record(
@@ -561,6 +563,8 @@ fn save_record(
         price.cost.map(|money| money.nano),
         record.session_title,
         record.effort,
+        record.duration_ms,
+        record.first_token_ms,
     ])?;
     Ok(changed > 0)
 }
@@ -724,7 +728,7 @@ fn reprice_group(
             .prepare_cached(&format!(
                 "SELECT {CONTRIBUTION_COLUMNS}, usage_events.id, stream_id, dedup, provider, service_tier,
                         session, projects.path, subagent, granularity, reported_cost, reported_currency,
-                        usage_events.session_title, usage_events.effort
+                        usage_events.session_title, usage_events.effort, usage_events.first_token_ms
                  FROM usage_events
                  JOIN files ON files.id = file_id
                  LEFT JOIN projects ON projects.id = project_id
@@ -760,12 +764,12 @@ fn reprice_group(
 
 fn read_for_reprice(row: &Row<'_>) -> Result<(i64, Contribution, UsageRecord), StoreError> {
     let item = Contribution::read(row, 0)?;
-    let granularity = match row.get::<_, i64>(22)? {
+    let granularity = match row.get::<_, i64>(23)? {
         0 => Granularity::Request,
         1 => Granularity::Aggregate,
         _ => return Err(StoreError::InvalidStoredValue("granularity")),
     };
-    let reported_cost = match (row.get(23)?, row.get::<_, Option<String>>(24)?.as_deref()) {
+    let reported_cost = match (row.get(24)?, row.get::<_, Option<String>>(25)?.as_deref()) {
         (None, None) => None,
         (Some(nano), Some("USD")) => Some(Money {
             nano,
@@ -783,22 +787,24 @@ fn read_for_reprice(row: &Row<'_>) -> Result<(i64, Contribution, UsageRecord), S
     };
     let record = UsageRecord {
         plugin_id: item.plugin_id.clone(),
-        stream_id: row.get(15)?,
-        dedup: row.get(16)?,
+        stream_id: row.get(16)?,
+        dedup: row.get(17)?,
         // 去重组成仅供样本与开发工具使用，数据库只保存摘要。
         dedup_parts: Vec::new(),
         ts: item.ts,
         model: item.model.clone(),
-        provider: row.get(17)?,
-        service_tier: row.get::<_, String>(18)?.parse()?,
-        session: row.get(19)?,
-        session_title: row.get(25)?,
-        effort: row.get(26)?,
-        cwd: row.get(20)?,
-        subagent: row.get(21)?,
+        provider: row.get(18)?,
+        service_tier: row.get::<_, String>(19)?.parse()?,
+        session: row.get(20)?,
+        session_title: row.get(26)?,
+        effort: row.get(27)?,
+        cwd: row.get(21)?,
+        subagent: row.get(22)?,
         granularity,
         tokens: item.tokens.clone(),
         reported_cost,
+        duration_ms: item.duration_ms,
+        first_token_ms: row.get(28)?,
     };
-    Ok((row.get(14)?, item, record))
+    Ok((row.get(15)?, item, record))
 }

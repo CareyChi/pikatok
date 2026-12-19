@@ -466,3 +466,101 @@ fn language_placeholder_rules() {
         );
     }
 }
+
+#[test]
+fn elapsed_and_timing_emit_fields_are_validated() {
+    let valid_elapsed = "{elapsed=[{ctx='t0',time='rfc3339'},{path='/t1',time='rfc3339'}]}";
+    for (bad, suffix) in [
+        ("set.x={elapsed=[]}", "set.x.elapsed"),
+        (
+            "set.x={elapsed=[{path='/t0',time='rfc3339'}]}",
+            "set.x.elapsed",
+        ),
+        (
+            "set.x={elapsed=[{path='/t0',time='rfc3339'},{path='/t1',time='rfc3339'},{path='/t2',time='rfc3339'}]}",
+            "set.x.elapsed",
+        ),
+        (
+            "set.x={elapsed=[{ctx='t0'},{path='/t1',time='rfc3339'}]}",
+            "set.x.elapsed[0].time",
+        ),
+        (
+            "set.x={elapsed=[{ctx='t0',time='unix_s'},{path='/t1'}]}",
+            "set.x.elapsed[1].time",
+        ),
+    ] {
+        check_expression_pair(
+            bad,
+            &format!("set.x={valid_elapsed}"),
+            R::Expression,
+            suffix,
+        );
+    }
+
+    let valid_emit = format!(
+        "{BASE}\n[[stream]]\nid='s'\nglobs=['x']\nformat='jsonl'\n[[stream.rule]]\n\
+         emit.timestamp={{path='/t1',time='rfc3339'}}\nemit.model={{const='m'}}\n\
+         emit.dedup=[{{path='/id'}}]\nemit.input={{const=1}}\nemit.output={{const=1}}\n\
+         emit.duration_ms={valid_elapsed}\nemit.first_token_ms={{path='/ttft'}}\n"
+    );
+    assert_eq!(
+        validate(&parse_manifest(&valid_emit).unwrap(), &host()),
+        vec![]
+    );
+
+    let bad_emit = valid_emit.replace(
+        "emit.first_token_ms={path='/ttft'}",
+        "emit.first_token_ms={elapsed=[{path='/t0'},{path='/t1',time='unix_ms'}]}",
+    );
+    check(
+        &bad_emit,
+        R::Expression,
+        "stream[0].rule[0].emit.first_token_ms.elapsed[0].time",
+    );
+
+    let keyed_elapsed =
+        "{elapsed=[{ctx='t0',time='rfc3339'},{path='/t1',time='rfc3339'}],key={path='/req_id'}}";
+    let valid_keyed = valid_emit.replace(valid_elapsed, keyed_elapsed);
+    assert_eq!(
+        validate(&parse_manifest(&valid_keyed).unwrap(), &host()),
+        vec![]
+    );
+
+    for (bad, suffix) in [
+        ("set.x={key={path='/req_id'}}", "set.x"),
+        (
+            "set.x={elapsed=[{ctx='t0',time='rfc3339'},{path='/t1',time='rfc3339'}],key=true}",
+            "set.x",
+        ),
+        (
+            "set.x={elapsed=[{ctx='t0',time='rfc3339'},{path='/t1',time='rfc3339'}],key={first=[]}}",
+            "set.x.key.first",
+        ),
+    ] {
+        check_expression_pair(
+            bad,
+            &format!("set.x={keyed_elapsed}"),
+            R::Expression,
+            suffix,
+        );
+    }
+
+    let keyed_in_each = format!(
+        "{BASE}\n[[stream]]\nid='s'\nglobs=['x']\nformat='jsonl'\n[[stream.rule]]\n\
+         each={{path='/items'}}\n\
+         emit.timestamp={{path='/t1',time='rfc3339'}}\nemit.model={{const='m'}}\n\
+         emit.dedup=[{{path='/id'}}]\nemit.input={{const=1}}\nemit.output={{const=1}}\n\
+         emit.duration_ms={keyed_elapsed}\n"
+    );
+    check(
+        &keyed_in_each,
+        R::DeltaEach,
+        "stream[0].rule[0].emit.duration_ms.elapsed",
+    );
+
+    let unkeyed_in_each = keyed_in_each.replace(keyed_elapsed, valid_elapsed);
+    assert_eq!(
+        validate(&parse_manifest(&unkeyed_in_each).unwrap(), &host()),
+        vec![]
+    );
+}

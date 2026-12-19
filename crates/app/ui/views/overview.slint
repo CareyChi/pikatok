@@ -1,13 +1,14 @@
 // 概览视图（ui.md §4.2、§4.3、§4.4；dev-ui.md U22、U23）。
 // 上半区左 2/3 为读数行（高 72）与同宽柱状图（高 104），右 1/3 为订阅额度块（与左块等高）；
-// 下半区为整宽汇总与明细表（LedgerView），表格向后翻时柱状图等量上滑收起。
+// 下半区为整宽汇总与明细表（LedgerView），表格向后翻时按滚动量向上延伸覆盖上半区。
 // 数据与回调放在 OverviewData，由 src/bridge/main_window/overview.rs 接入。
 import { Theme } from "../theme.slint";
 import { MetricCell } from "../widgets/metric_cell.slint";
 import { RangeChart, RangeBar } from "../widgets/range_chart.slint";
 import { QuotaBlock, QuotaRowView } from "../widgets/quota_block.slint";
 import { SessionData } from "session.slint";
-import { LedgerView } from "ledger.slint";
+import { LedgerData, LedgerView } from "ledger.slint";
+import { DetailDrawer } from "request_drawer.slint";
 
 export global OverviewData {
     in property <bool> loaded;
@@ -53,15 +54,34 @@ export component OverviewView inherits Rectangle {
     in property <int> chart-metric: 0;
     callback metric-selected(int);
 
-    // 供测试核对柱状图随表格滚动收起的状态
+    // 供测试核对表格向上延伸覆盖上半区的状态与柱状图固定高度
     out property <length> chart-collapsed: i-ledger.collapsed;
     out property <length> chart-container-height: i-chart-wrap.height;
+    // 供测试核对请求详情抽屉的位置、尺寸、显隐、滚动位置与分隔线基准
+    out property <length> drawer-x: i-drawer.x;
+    out property <length> drawer-y: i-drawer.y;
+    out property <length> drawer-width: i-drawer.width;
+    out property <length> drawer-height: i-drawer.height;
+    out property <bool> drawer-visible: i-drawer.visible;
+    out property <length> drawer-scroll-offset: i-drawer.scroll_offset;
+    out property <length> quota-divider-x: i-top.x + i-divider.x;
+
+    // 请求详情抽屉（ui.md §4.3）：只驱动位置，不做透明度渐变；
+    // 打开与关闭共用一条 float 进度，动画中途反向时从当前位置折返。
+    private property <bool> drawer_target: LedgerData.drawer_open && !SessionData.opened && root.reveal == 0;
+    private property <float> drawer_progress: root.drawer_target ? 1.0 : 0.0;
+    animate drawer_progress {
+        duration: Theme.motion_drawer;
+        easing: ease-out;
+    }
+    private property <length> drawer_left: i-top.x + i-divider.x;
+    private property <length> drawer_w: max(Theme.zero, root.width - self.drawer_left);
 
     // 收起严格沿同一条三次缓出曲线倒放；反向时以剩余相位决定时长。
     private property <float> clock-phase: 0;
     private property <duration> travel: Theme.motion_instant;
     private property <bool> open-target: SessionData.opened;
-    private property <bool> underlay-active: !root.open-target && root.reveal == 0;
+    private property <bool> underlay-active: !root.open-target && root.reveal == 0 && (anchor.y <= Theme.zero || i-ledger.collapsed < anchor.y);
     private property <bool> reduced: Theme.reduce_motion;
     function retarget() {
         let target = root.open-target ? 1.0 : 0.0;
@@ -86,6 +106,7 @@ export component OverviewView inherits Rectangle {
         SessionData.progress = root.reveal; SessionData.phase = root.clock-phase;
     } }
     background: Theme.bg;
+    clip: true;
 
     VerticalLayout {
         spacing: Theme.zero;
@@ -112,7 +133,7 @@ export component OverviewView inherits Rectangle {
 
                 height: Theme.overview_readout_height + i-chart-wrap.height;
 
-                // 左 2/3：读数行（高 72）与同宽柱状图（高 104 - collapsed）
+                // 左 2/3：读数行（高 72）与同宽柱状图（高 104，位置与尺寸始终不变）
                 Rectangle {
                     x: Theme.zero;
                     y: Theme.zero;
@@ -276,17 +297,17 @@ export component OverviewView inherits Rectangle {
                         }
                     }
 
-                    // 柱状图容器：高度随表格向后翻等量收起并裁剪，不缩放（ui.md §4.2）
+                    // 柱状图容器：固定高度，不被表格覆盖式延伸挤压或裁切（ui.md §4.2）
                     i-chart-wrap := Rectangle {
                         x: Theme.zero;
                         y: Theme.overview_readout_height;
                         width: parent.width;
-                        height: max(Theme.zero, Theme.overview_chart_height - i-ledger.collapsed);
+                        height: Theme.overview_chart_height;
                         clip: true;
 
                         RangeChart {
                             x: Theme.zero;
-                            y: Theme.space_4 - i-ledger.collapsed;
+                            y: Theme.space_4;
                             width: parent.width;
                             height: Theme.overview_chart_height - Theme.space_4;
                             bars: root.chart-bars;
@@ -298,7 +319,7 @@ export component OverviewView inherits Rectangle {
                 }
 
                 // 左右两块之间的细分隔线
-                Rectangle {
+                i-divider := Rectangle {
                     x: i-top.left_w + Theme.space_8;
                     y: Theme.zero;
                     width: Theme.border_width;
@@ -375,10 +396,19 @@ export component OverviewView inherits Rectangle {
     }
     i-ledger := LedgerView {
         x: Theme.zero;
-        y: anchor.y * (1 - root.reveal);
+        y: (anchor.y - self.collapsed) * (1 - root.reveal);
         width: root.width;
         height: root.height - self.y;
         reveal: root.reveal;
-        collapse_range: Theme.overview_chart_height;
+        collapse_range: anchor.y;
+    }
+    // 请求详情抽屉（ui.md §4.3）：位于概览区最上层，上缘贴日期按钮行下沿，
+    // 下缘到窗口底部，左缘与订阅额度左侧分隔线对齐，不随表格延伸变化。
+    i-drawer := DetailDrawer {
+        x: root.drawer_left + self.width * (1.0 - root.drawer_progress);
+        y: Theme.zero;
+        width: root.drawer_w;
+        height: root.height;
+        visible: root.drawer_progress > 0 && !SessionData.opened && root.reveal == 0;
     }
 }

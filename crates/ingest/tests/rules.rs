@@ -761,3 +761,281 @@ fn restore_rejects_oversized_and_nonscalar_context_values() {
         assert!(matches!(result, Err(ingest::IngestError::Manifest(reason)) if reason == message));
     }
 }
+
+#[test]
+fn timing_fields_map_values_and_cross_record_elapsed_survives_resume() {
+    let runner = runner(
+        r#"
+[[stream.rule]]
+when = [{ path = "/kind", eq = "start" }]
+set = { start_ts = { path = "/ts" } }
+
+[[stream.rule]]
+when = [{ path = "/kind", eq = "first_chunk" }]
+set = { ttft = { elapsed = [{ ctx = "start_ts", time = "rfc3339" }, { path = "/ts", time = "rfc3339" }] } }
+
+[[stream.rule]]
+when = [{ path = "/kind", eq = "usage" }]
+[stream.rule.emit]
+timestamp = { path = "/ts", time = "rfc3339" }
+model = { const = "example-orbit" }
+dedup = [{ path = "/id" }]
+input = { const = 10 }
+output = { const = 4 }
+duration_ms = { first = [{ path = "/duration_ms" }, { elapsed = [{ ctx = "start_ts", time = "rfc3339" }, { path = "/ts", time = "rfc3339" }] }] }
+first_token_ms = { first = [{ path = "/first_token_ms" }, { ctx = "ttft" }] }
+"#,
+    );
+
+    let mut ctx = FileContext::default();
+    let mut out = Output::default();
+    // 1. 缺失两个耗时字段时为 None
+    runner.process(
+        &item(
+            &json!({"kind": "usage", "id": 1, "ts": "2026-01-01T00:00:01.000Z"}),
+            None,
+        ),
+        file(),
+        &mut ctx,
+        &mut out,
+    );
+    assert_eq!(out.bad_records, 0);
+    assert_eq!(out.records[0].0.duration_ms, None);
+    assert_eq!(out.records[0].0.first_token_ms, None);
+
+    // 2. 跨记录 set 起始时间 -> 增量续读恢复上下文 -> 收到首块与结束记录并计时
+    runner.process(
+        &item(
+            &json!({"kind": "start", "ts": "2026-01-01T00:00:10.000Z"}),
+            None,
+        ),
+        file(),
+        &mut ctx,
+        &mut out,
+    );
+    let saved = ctx.to_state();
+    let mut resumed_ctx = FileContext::from_state(&saved).expect("可恢复含起始时间的上下文");
+    runner.process(
+        &item(
+            &json!({"kind": "first_chunk", "ts": "2026-01-01T00:00:10.350Z"}),
+            None,
+        ),
+        file(),
+        &mut resumed_ctx,
+        &mut out,
+    );
+    runner.process(
+        &item(
+            &json!({"kind": "usage", "id": 2, "ts": "2026-01-01T00:00:12.500Z"}),
+            None,
+        ),
+        file(),
+        &mut resumed_ctx,
+        &mut out,
+    );
+    assert_eq!(out.bad_records, 0);
+    assert_eq!(out.records[1].0.duration_ms, Some(2500));
+    assert_eq!(out.records[1].0.first_token_ms, Some(350));
+
+    // 3. 日志直接给出耗时字段时优先使用（first 短路）
+    runner.process(
+        &item(
+            &json!({"kind": "usage", "id": 3, "ts": "2026-01-01T00:00:15.000Z", "duration_ms": 0, "first_token_ms": 120}),
+            None,
+        ),
+        file(),
+        &mut resumed_ctx,
+        &mut out,
+    );
+    assert_eq!(out.bad_records, 0);
+    assert_eq!(out.records[2].0.duration_ms, Some(0));
+    assert_eq!(out.records[2].0.first_token_ms, Some(120));
+
+    // 4. 负值报错
+    runner.process(
+        &item(
+            &json!({"kind": "usage", "id": 4, "ts": "2026-01-01T00:00:16.000Z", "duration_ms": -1}),
+            None,
+        ),
+        file(),
+        &mut resumed_ctx,
+        &mut out,
+    );
+    assert_eq!(out.bad_records, 1);
+    assert_eq!(
+        out.last_error.as_deref(),
+        Some("Negative: emit.duration_ms")
+    );
+}
+
+#[test]
+fn inserting_timing_rule_before_delta_rule_produces_same_deltas_on_reread() {
+    let base_rules = r#"
+[[stream.rule]]
+when = [{ path = "/kind", eq = "usage" }]
+[stream.rule.emit]
+timestamp = { path = "/ts", time = "rfc3339" }
+model = { const = "example-orbit" }
+dedup = [{ path = "/id" }]
+input = { delta = { path = "/total_in" } }
+output = { const = 2 }
+"#;
+    let updated_rules = format!(
+        r#"
+[[stream.rule]]
+when = [{{ path = "/kind", eq = "start" }}]
+set = {{ start_ts = {{ path = "/ts" }} }}
+{base_rules}
+duration_ms = {{ elapsed = [{{ ctx = "start_ts", time = "rfc3339" }}, {{ path = "/ts", time = "rfc3339" }}] }}
+"#
+    );
+    let records = [
+        json!({"kind": "start", "ts": "2026-01-01T00:00:00.000Z"}),
+        json!({"kind": "usage", "id": 1, "ts": "2026-01-01T00:00:01.000Z", "total_in": 10}),
+        json!({"kind": "start", "ts": "2026-01-01T00:00:02.000Z"}),
+        json!({"kind": "usage", "id": 2, "ts": "2026-01-01T00:00:03.200Z", "total_in": 25}),
+    ];
+    let run = |rules: &str| {
+        let runner = runner(rules);
+        let mut ctx = FileContext::default();
+        let mut out = Output::default();
+        for record in &records {
+            runner.process(&item(record, None), file(), &mut ctx, &mut out);
+        }
+        assert_eq!(out.bad_records, 0);
+        out.records
+    };
+    let before = run(base_rules);
+    let after = run(&updated_rules);
+    assert_eq!(
+        before
+            .iter()
+            .map(|(r, _)| r.tokens.input)
+            .collect::<Vec<_>>(),
+        vec![10, 15]
+    );
+    assert_eq!(
+        after
+            .iter()
+            .map(|(r, _)| r.tokens.input)
+            .collect::<Vec<_>>(),
+        vec![10, 15]
+    );
+    assert_eq!(
+        after.iter().map(|(r, _)| r.duration_ms).collect::<Vec<_>>(),
+        vec![Some(1000), Some(1200)]
+    );
+}
+
+#[test]
+fn keyed_elapsed_coexists_with_delta_survives_resume_and_restores_legacy_context() {
+    let runner = runner(
+        r#"
+[[stream.rule]]
+when = [{ path = "/kind", eq = "start" }]
+set = { start_ts = { path = "/ts" } }
+
+[[stream.rule]]
+when = [{ path = "/kind", eq = "usage" }]
+[stream.rule.emit]
+timestamp = { path = "/ts", time = "rfc3339" }
+model = { const = "example-orbit" }
+dedup = [{ path = "/id" }]
+input = { delta = { path = "/total_in" } }
+output = { const = 2 }
+duration_ms = { elapsed = [{ ctx = "start_ts", time = "rfc3339" }, { path = "/ts", time = "rfc3339" }], key = { path = "/req_id" } }
+"#,
+    );
+
+    let mut ctx = FileContext::default();
+    let mut out = Output::default();
+    let feed = |ctx: &mut FileContext, out: &mut Output, value: Value| {
+        runner.process(&item(&value, None), file(), ctx, out);
+    };
+
+    // start=10:00:00，标识 A 两行（10:00:01、10:00:03），行间开始时间更新为 10:00:02
+    feed(
+        &mut ctx,
+        &mut out,
+        json!({"kind": "start", "ts": "2026-01-01T10:00:00Z"}),
+    );
+    feed(
+        &mut ctx,
+        &mut out,
+        json!({"kind": "usage", "id": 1, "req_id": "A", "ts": "2026-01-01T10:00:01Z", "total_in": 10}),
+    );
+    feed(
+        &mut ctx,
+        &mut out,
+        json!({"kind": "start", "ts": "2026-01-01T10:00:02Z"}),
+    );
+
+    // 增量续读跨步骤保持状态
+    let saved_json = serde_json::to_string(&ctx.to_state()).unwrap();
+    let mut ctx = FileContext::from_state(&serde_json::from_str(&saved_json).unwrap()).unwrap();
+
+    feed(
+        &mut ctx,
+        &mut out,
+        json!({"kind": "usage", "id": 2, "req_id": "A", "ts": "2026-01-01T10:00:03Z", "total_in": 16}),
+    );
+    // key 缺失：结果不存在且状态不变
+    feed(
+        &mut ctx,
+        &mut out,
+        json!({"kind": "usage", "id": 3, "ts": "2026-01-01T10:00:04Z", "total_in": 20}),
+    );
+    // 标识 B (10:00:05) -> 3000（从 10:00:02 起）
+    feed(
+        &mut ctx,
+        &mut out,
+        json!({"kind": "usage", "id": 4, "req_id": "B", "ts": "2026-01-01T10:00:05Z", "total_in": 25}),
+    );
+    // 标识 C 而开始时间未更新 -> None；标识 D 同样 None
+    feed(
+        &mut ctx,
+        &mut out,
+        json!({"kind": "usage", "id": 5, "req_id": "C", "ts": "2026-01-01T10:00:08Z", "total_in": 31}),
+    );
+    feed(
+        &mut ctx,
+        &mut out,
+        json!({"kind": "usage", "id": 6, "req_id": "D", "ts": "2026-01-01T10:00:10Z", "total_in": 40}),
+    );
+
+    assert_eq!(out.bad_records, 0);
+    assert_eq!(
+        out.records
+            .iter()
+            .map(|(r, _)| (r.tokens.input, r.duration_ms))
+            .collect::<Vec<_>>(),
+        vec![
+            (10, Some(1000)),
+            (6, Some(3000)),
+            (4, None),
+            (5, Some(3000)),
+            (6, None),
+            (9, None),
+        ]
+    );
+
+    // 从没有 elapsed 字段的旧上下文恢复，delta 既有键格式不变
+    let legacy_state = json!({
+        "vars": {"start_ts": "2026-01-01T10:00:00Z"},
+        "delta": {
+            "baselines": {
+                "6:events:1:10:emit.input": {"Integer": 40}
+            }
+        }
+    });
+    let mut legacy_ctx = FileContext::from_state(legacy_state.as_object().unwrap()).unwrap();
+    let mut legacy_out = Output::default();
+    feed(
+        &mut legacy_ctx,
+        &mut legacy_out,
+        json!({"kind": "usage", "id": 7, "req_id": "L", "ts": "2026-01-01T10:00:02Z", "total_in": 55}),
+    );
+    assert_eq!(legacy_out.bad_records, 0);
+    assert_eq!(legacy_out.records[0].0.tokens.input, 15);
+    assert_eq!(legacy_out.records[0].0.duration_ms, Some(2000));
+}

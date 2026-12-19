@@ -76,6 +76,8 @@ fn tier_basis_counts_cache() {
             reasoning: 1,
         },
         reported_cost: None,
+        duration_ms: None,
+        first_token_ms: None,
     };
     assert_eq!(record.tier_basis("input_only").ok(), Some(10));
     assert_eq!(record.tier_basis("prompt_total").ok(), Some(100));
@@ -215,4 +217,17 @@ fn money_rejects_currency_mismatch_and_overflow() -> Result<(), TestError> {
         Err(ModelError::Overflow)
     ));
     Ok(())
+}
+
+#[test]
+fn tokens_per_second_handles_zero_missing_and_normal_values() {
+    assert_eq!(tokens_per_second(100, None), None);
+    assert_eq!(tokens_per_second(100, Some(0)), None);
+    assert_eq!(tokens_per_second(0, Some(1000)), None);
+    assert_eq!(tokens_per_second(0, None), None);
+    assert_eq!(tokens_per_second(0, Some(0)), None);
+    assert_eq!(tokens_per_second(250, Some(1000)), Some(250.0));
+    assert_eq!(tokens_per_second(150, Some(500)), Some(300.0));
+    let rate = tokens_per_second(100, Some(4000)).unwrap();
+    assert!((rate - 25.0).abs() < 1e-12);
 }

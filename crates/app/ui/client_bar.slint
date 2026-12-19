@@ -91,6 +91,7 @@ component ClientFace {
     in property <float> magnification: 1;
     i-column := VerticalLayout {
         padding: Theme.zero;
+        padding-top: Theme.client_bar_pad_top * root.magnification;
         spacing: Theme.space_8 * root.magnification;
         alignment: center;
 
@@ -201,13 +202,14 @@ component ClientButton {
     changed current-key => {
         if ClientBarData.drag_index == root.index && root.current-key != ClientBarData.drag-id { ClientBarData.cancel-drag(); }
     }
+    private property <float> hover-level: !root.selected && i-touch.has-hover ? 1 : 0;
+    animate hover-level { duration: Theme.motion_hover; easing: ease-out; }
     animate shift { duration: Theme.motion_reorder; easing: ease-out; }
     Rectangle {
         x: root.shift;
         width: root.width;
         opacity: root.lifted || (ClientBarData.return-index == root.index && root.item.plugin_id == ClientBarData.return-id) || (root.index > 0 && ClientBarData.motion-items.length > 0) ? 0 : 1;
-        background: !root.selected && i-touch.has-hover ? Theme.surface : Theme.transparent_color;
-        animate background { duration: Theme.motion_hover; easing: ease-out; }
+        background: Theme.surface.mix(Theme.transparent_color, root.hover-level);
         ClientFace { item: root.item; }
     }
 

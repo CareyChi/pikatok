@@ -350,6 +350,8 @@ fn loads_panel_data_from_sqlite_and_counts_unpriced_requests() {
                     reasoning: 0,
                 },
                 reported_cost: None,
+                duration_ms: None,
+                first_token_ms: None,
             },
             DuplicatePolicy::Ignore,
         )

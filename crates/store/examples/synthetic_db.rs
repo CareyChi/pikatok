@@ -255,6 +255,8 @@ fn sample(file: &FileState, row: u64, now: Timestamp) -> Result<UsageRecord, Box
             reasoning: 16,
         },
         reported_cost: None,
+        duration_ms: None,
+        first_token_ms: None,
     })
 }
 

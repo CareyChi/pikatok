@@ -225,6 +225,8 @@ impl<'a, 'd> Fields<'a, 'd> {
         let provider = self.field("emit.provider", emit.provider.as_ref(), false);
         let tier = self.field::<String>("emit.service_tier", emit.service_tier.as_ref(), false);
         let subagent = self.field("emit.subagent", emit.subagent.as_ref(), false);
+        let duration_ms = self.field("emit.duration_ms", emit.duration_ms.as_ref(), false);
+        let first_token_ms = self.field("emit.first_token_ms", emit.first_token_ms.as_ref(), false);
         let cost = self.field("emit.reported_cost", emit.reported_cost.as_ref(), false);
         let currency = self.field::<String>(
             "emit.reported_currency",
@@ -279,6 +281,8 @@ impl<'a, 'd> Fields<'a, 'd> {
             granularity: stream.granularity.unwrap_or(Granularity::Request),
             tokens,
             reported_cost,
+            duration_ms: duration_ms?,
+            first_token_ms: first_token_ms?,
         })
     }
 

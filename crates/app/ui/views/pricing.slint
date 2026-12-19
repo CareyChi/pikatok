@@ -255,10 +255,11 @@ component ModelRow {
     forward-focus: i-focus;
 
     Rectangle {
-        background: root.selected ? Theme.charge_off
-            : i-touch.has-hover ? Theme.bg
-            : Theme.transparent_color;
-        animate background { duration: Theme.motion_hover; easing: ease-out; }
+        private property <float> hover_amount: i-touch.has-hover ? 1 : 0;
+        animate hover_amount { duration: Theme.motion_hover; easing: ease-out; }
+        private property <float> select_amount: root.selected ? 1 : 0;
+        animate select_amount { duration: Theme.motion_hover; easing: ease-out; }
+        background: Theme.charge_off.mix(Theme.bg.with-alpha(self.hover_amount), self.select_amount);
 
         // 选中态左侧强调条
         if root.selected : Rectangle {

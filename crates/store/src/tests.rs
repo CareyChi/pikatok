@@ -156,21 +156,21 @@ fn reopening_preserves_data_and_read_only_cannot_write() {
 fn newer_database_is_rejected_without_changing_file() {
     let dir = TestDir::new();
     let connection = Connection::open(dir.db()).unwrap();
-    connection.execute_batch("CREATE TABLE example (value TEXT); INSERT INTO example VALUES ('kept'); PRAGMA user_version = 10;").unwrap();
+    connection.execute_batch("CREATE TABLE example (value TEXT); INSERT INTO example VALUES ('kept'); PRAGMA user_version = 11;").unwrap();
     drop(connection);
     let before = fs::read(dir.db()).unwrap();
     assert!(matches!(
         open(dir.db()),
         Err(StoreError::NewerVersion {
-            found: 10,
-            supported: 9
+            found: 11,
+            supported: 10
         })
     ));
     assert!(matches!(
         open_read_only(dir.db()),
         Err(StoreError::NewerVersion {
-            found: 10,
-            supported: 9
+            found: 11,
+            supported: 10
         })
     ));
     assert_eq!(before, fs::read(dir.db()).unwrap());
@@ -682,4 +682,69 @@ fn upgrade_from_v5_adds_nullable_session_title() {
         .unwrap();
     assert_eq!(title, None);
     assert!(dir.0.join("backups/pikatok-v5.db").exists());
+}
+
+#[test]
+fn upgrade_from_v9_adds_timing_columns_and_preserves_existing_rows() {
+    let dir = TestDir::new();
+    let mut old = Connection::open(dir.db()).unwrap();
+    migrate(&mut old, &dir.db(), &crate::MIGRATIONS[..9]).unwrap();
+    old.execute_batch(
+        "INSERT INTO plugins(id,enabled,approved_digest,usage_digest,dedup_digest,extra_roots)
+         VALUES ('fictional',1,'approved','keep-usage','keep-dedup','[]');
+         INSERT INTO files(id,plugin_id,stream_id,path,file_key,size,mtime,offset,bad_records,inapplicable,read_at)
+         VALUES (1,'fictional','s','/example/a.jsonl','key',0,0,0,0,0,0);
+         INSERT INTO usage_events(plugin_id,file_id,dedup,ts,model,session,subagent,granularity,
+             input,cache_read,cache_write_5m,cache_write_1h,output,reasoning,status,currency,cost)
+         VALUES ('fictional',1,x'0102',3600000,'m','s1',0,0,10,0,0,0,25,5,0,'USD',1234);
+         INSERT INTO daily_rollup(day,plugin_id,model,project_id,status,tier,currency,
+             requests,input,cache_read,cache_write_5m,cache_write_1h,output,reasoning,cost)
+         VALUES ('1970-01-01','fictional','m',0,0,-1,'USD',1,10,0,0,0,25,5,1234);",
+    )
+    .unwrap();
+    drop(old);
+
+    let upgraded = open(dir.db()).unwrap();
+    let version: i64 = upgraded
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, crate::MIGRATIONS.len() as i64);
+    assert!(dir.0.join("backups/pikatok-v9.db").is_file());
+
+    let event: (String, i64, Option<i64>, Option<i64>) = upgraded
+        .query_row(
+            "SELECT hex(dedup), output, duration_ms, first_token_ms FROM usage_events",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(event, ("0102".into(), 25, None, None));
+
+    let rollup: (i64, i64, i64) = upgraded
+        .query_row(
+            "SELECT output, timed_output, timed_duration_ms FROM daily_rollup",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(rollup, (25, 0, 0));
+
+    let session_hour: (i64, i64, i64) = upgraded
+        .query_row(
+            "SELECT output, timed_output, timed_duration_ms FROM session_hours",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(session_hour, (25, 0, 0));
+
+    // 不重置插件用量摘要。
+    let usage_digest: Option<String> = upgraded
+        .query_row(
+            "SELECT usage_digest FROM plugins WHERE id = 'fictional'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(usage_digest.as_deref(), Some("keep-usage"));
 }

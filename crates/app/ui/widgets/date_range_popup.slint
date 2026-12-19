@@ -128,15 +128,16 @@ component CheckRow {
             alignment: center;
 
             Rectangle {
+                private property <float> hover-level: i-touch.has-hover ? 1 : 0;
+                animate hover-level { duration: Theme.motion_hover; easing: ease-out; }
+
                 width: Theme.icon_size;
                 height: Theme.icon_size;
                 border-radius: Theme.radius_control;
                 border-width: i-focus.has-focus ? Theme.focus_ring_width : Theme.border_width;
                 border-color: i-focus.has-focus ? Theme.focus_ring
                     : root.checked ? Theme.charge
-                    : i-touch.has-hover ? Theme.text_dim
-                    : Theme.hairline;
-                animate border-color { duration: Theme.motion_hover; easing: ease-out; }
+                    : Theme.text_dim.mix(Theme.hairline, self.hover-level);
                 background: root.checked ? Theme.charge : Theme.surface;
 
                 if root.checked : LineIcon {
@@ -207,13 +208,15 @@ component DateTimeGroup {
         }
 
         Pressable {
+            private property <float> hover-level: self.hovered ? 1 : 0;
+            animate hover-level { duration: Theme.motion_hover; easing: ease-out; }
+
             height: Theme.control_height;
             enabled: root.enabled;
             label: root.title + " " + root.date-text;
             border-radius: Theme.radius_control;
             border-width: Theme.border_width;
-            border-color: self.hovered ? Theme.text_dim : Theme.hairline;
-            animate border-color { duration: Theme.motion_hover; easing: ease-out; }
+            border-color: Theme.text_dim.mix(Theme.hairline, self.hover-level);
             background: root.enabled ? Theme.surface : Theme.disabled_surface;
             activated => {
                 root.date-activated();
@@ -245,14 +248,15 @@ component DateTimeGroup {
         }
 
         Rectangle {
+            private property <float> active-level: (i-input.has-focus || i-time-touch.has-hover) ? 1 : 0;
+            animate active-level { duration: Theme.motion_hover; easing: ease-out; }
+
             height: Theme.control_height;
             border-radius: Theme.radius_control;
             border-width: Theme.border_width;
             border-color: !root.enabled ? Theme.hairline
                 : !root.time-valid ? Theme.low
-                : (i-input.has-focus || i-time-touch.has-hover) ? Theme.text_dim
-                : Theme.hairline;
-            animate border-color { duration: Theme.motion_hover; easing: ease-out; }
+                : Theme.text_dim.mix(Theme.hairline, self.active-level);
             background: root.enabled ? Theme.surface : Theme.disabled_surface;
             clip: true;
 
@@ -312,18 +316,23 @@ component RangeChip inherits Rectangle {
     in property <bool> hovered;
     in property <bool> open;
 
+    private property <float> hover-level: root.hovered ? 1 : 0;
+    animate hover-level { duration: Theme.motion_hover; easing: ease-out; }
+    private property <float> open-level: root.open ? 1 : 0;
+    animate open-level { duration: Theme.motion_hover; easing: ease-out; }
+    private property <float> active-level: root.active ? 1 : 0;
+    animate active-level { duration: Theme.motion_slide; easing: ease-in-out; }
+
     border-top-left-radius: Theme.radius_control;
     border-top-right-radius: Theme.radius_control;
     border-bottom-left-radius: root.open ? Theme.zero : Theme.radius_control;
     border-bottom-right-radius: root.open ? Theme.zero : Theme.radius_control;
     border-width: Theme.border_width;
-    border-color: (root.open || root.hovered) ? Theme.text_dim
-        : Theme.hairline;
-    animate border-color { duration: Theme.motion_hover; easing: ease-out; }
-    background: root.open ? Theme.surface
-        : root.hovered ? Theme.charge_off
-        : Theme.transparent_color;
-    animate background { duration: Theme.motion_hover; easing: ease-out; }
+    border-color: Theme.text_dim.mix(Theme.hairline, max(self.open-level, self.hover-level));
+    background: Theme.surface.mix(
+        Theme.charge_off.mix(Theme.transparent_color, self.hover-level),
+        self.open-level
+    );
 
     HorizontalLayout {
         padding-left: Theme.space_8;
@@ -332,7 +341,7 @@ component RangeChip inherits Rectangle {
 
         Text {
             text: @tr("自定义");
-            color: root.active ? Theme.charge_ink : Theme.text_dim;
+            color: Theme.charge_ink.mix(Theme.text_dim, root.active-level);
             font-size: Theme.font_size_lg;
             font-family: Theme.font_ui;
             overflow: elide;
@@ -449,7 +458,7 @@ export component CustomRangeButton {
             }
         }
         Timer {
-            interval: Theme.motion_popup;
+            interval: Theme.motion_date_popup;
             running: i-popup.closing;
             triggered => { root.dismiss(); }
         }
@@ -501,7 +510,7 @@ export component CustomRangeButton {
                 border-bottom-right-radius: Theme.radius_panel;
 
                 animate height {
-                    duration: Theme.motion_popup;
+                    duration: Theme.motion_date_popup;
                     easing: ease-out;
                 }
 
@@ -614,11 +623,13 @@ export component CustomRangeButton {
                                 height: Theme.control_height;
 
                                 Pressable {
+                                    private property <float> hover-level: self.hovered ? 1 : 0;
+                                    animate hover-level { duration: Theme.motion_hover; easing: ease-out; }
+
                                     width: Theme.control_height;
                                     label: @tr("上个月");
                                     border-radius: Theme.radius_control;
-                                    background: self.hovered ? Theme.charge_off : Theme.transparent_color;
-                                    animate background { duration: Theme.motion_hover; easing: ease-out; }
+                                    background: Theme.charge_off.mix(Theme.transparent_color, self.hover-level);
                                     activated => {
                                         DateRangeData.shift-month(-1);
                                     }
@@ -641,11 +652,13 @@ export component CustomRangeButton {
                                 }
 
                                 Pressable {
+                                    private property <float> hover-level: self.hovered ? 1 : 0;
+                                    animate hover-level { duration: Theme.motion_hover; easing: ease-out; }
+
                                     width: Theme.control_height;
                                     label: @tr("下个月");
                                     border-radius: Theme.radius_control;
-                                    background: self.hovered ? Theme.charge_off : Theme.transparent_color;
-                                    animate background { duration: Theme.motion_hover; easing: ease-out; }
+                                    background: Theme.charge_off.mix(Theme.transparent_color, self.hover-level);
                                     activated => {
                                         DateRangeData.shift-month(1);
                                     }
@@ -675,6 +688,13 @@ export component CustomRangeButton {
                                 height: Theme.control_height * 6;
 
                                 for day[index] in DateRangeData.days : Pressable {
+                                    private property <float> hover-level: self.hovered ? 1 : 0;
+                                    animate hover-level { duration: Theme.motion_hover; easing: ease-out; }
+                                    private property <float> selected-level: (day.is-start || day.is-end) ? 1 : 0;
+                                    animate selected-level { duration: Theme.motion_hover; easing: ease-out; }
+                                    private property <float> range-level: day.in-range ? 1 : 0;
+                                    animate range-level { duration: Theme.motion_hover; easing: ease-out; }
+
                                     x: Math.mod(index, 7) * Theme.control_height;
                                     y: Math.floor(index / 7) * Theme.control_height;
                                     width: Theme.control_height;
@@ -682,10 +702,13 @@ export component CustomRangeButton {
                                     enabled: !day.disabled;
                                     label: day.date;
                                     border-radius: (day.is-start || day.is-end || !day.in-range) ? Theme.radius_control : Theme.zero;
-                                    background: (day.is-start || day.is-end) ? Theme.charge
-                                        : (day.in-range || self.hovered) ? Theme.charge_off
-                                        : Theme.transparent_color;
-                                    animate background { duration: Theme.motion_hover; easing: ease-out; }
+                                    background: Theme.charge.mix(
+                                        Theme.charge_off.mix(
+                                            Theme.transparent_color,
+                                            max(self.range-level, self.hover-level)
+                                        ),
+                                        self.selected-level
+                                    );
                                     activated => {
                                         DateRangeData.select-day(index);
                                     }

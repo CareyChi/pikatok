@@ -19,23 +19,6 @@ export component MetricCell inherits Rectangle {
     animate edge { duration: root.edge-visible ? Theme.motion_edge_in : Theme.motion_edge_out; easing: ease-out; }
     in property <length> label-size: Theme.font_size_lg;
     out property <length> title-natural: i-label-probe.preferred-width;
-    private property <[string]> layers: [];
-    private property <bool> settled: true;
-    init => { layers = [value]; }
-    changed value => {
-        if root.layers.length == 0 || Theme.reduce_motion {
-            root.layers = [root.value]; root.settled = true;
-        } else if root.layers[root.layers.length - 1] != root.value {
-            root.settled = false;
-            root.layers.push(root.value);
-            cleanup.running = false;
-            cleanup.running = true;
-        }
-    }
-    cleanup := Timer {
-        running: false; interval: Theme.motion_hover + Theme.motion_next_tick * 2;
-        triggered => { self.running = false; root.settled = true; root.layers = [root.value]; }
-    }
 
     callback clicked();
 
@@ -101,9 +84,9 @@ export component MetricCell inherits Rectangle {
 
     // 悬停为 surface 底，选中为 charge_off 底加左侧 charge 条（ui.md §4.2）
     Rectangle {
-        background: !root.selected && i-touch.has-hover ? Theme.surface
-            : Theme.transparent_color;
-        animate background { duration: Theme.motion_hover; easing: ease-out; }
+        private property <float> hover: !root.selected && i-touch.has-hover ? 1 : 0;
+        animate hover { duration: Theme.motion_hover; easing: ease-out; }
+        background: Theme.surface.mix(Theme.transparent_color, self.hover);
     }
 
     Rectangle {
@@ -129,32 +112,16 @@ export component MetricCell inherits Rectangle {
         vertical-alignment: center;
     }
 
-    // Each surviving text layer fades from its rendered alpha on interruption.
-    for reading[index] in root.layers : Text {
-        private property <bool> appeared: index == 0;
+    Text {
         x: root.lead;
         y: root.value-y;
         width: root.value_space;
-        height: layer-fit.preferred-height;
-        text: reading;
-        opacity: root.settled || (self.appeared && index == root.layers.length - 1) ? 1 : 0;
-        animate opacity { duration: root.settled ? Theme.motion_instant : Theme.motion_hover; easing: ease-out; }
+        height: i-value-fit.preferred-height;
+        text: root.value;
         color: Theme.text;
-        font-size: layer-natural.preferred-width <= root.value_space
-            ? root.base_size : max(root.min_size, root.base_size * (root.value_space / layer-natural.preferred-width));
-        layer-natural := Text {
-            visible: false; text: reading; font-family: Theme.font_mono; font-size: root.base_size; wrap: no-wrap;
-        }
-        layer-fit := Text {
-            visible: false; text: reading; font-family: Theme.font_mono; font-size: parent.font-size; wrap: no-wrap;
-        }
+        font-size: root.value_size;
         font-family: Theme.font_mono;
         wrap: no-wrap;
-        Timer {
-            running: !parent.appeared;
-            interval: Theme.motion_next_tick;
-            triggered => { parent.appeared = true; }
-        }
     }
 
     i-touch := TouchArea {

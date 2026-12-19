@@ -85,6 +85,12 @@ const INITIAL_ART: TrayIconArt = TrayIconArt::Mark {
     accent: [0xe8, 0xb4, 0x00],
 };
 
+/// 主题渐变期间跟随窗口外边框的定时器是否应停止：进度等于目标端（深色 1、浅色 0）时停止。
+pub fn theme_frame_settled(shade: f32, dark: bool) -> bool {
+    let target = if dark { 1.0 } else { 0.0 };
+    shade == target
+}
+
 /// 绘制 `size`×`size` 的 RGBA 图标，支持 16/20/24/32 px。
 pub fn build_icon_rgba(art: TrayIconArt, size: u32) -> Vec<u8> {
     let mut rgba = vec![0_u8; (size * size * 4) as usize];
@@ -305,6 +311,7 @@ mod menu {
     use std::{
         cell::{Cell, RefCell},
         sync::Arc,
+        time::Duration,
     };
 
     use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
@@ -313,7 +320,7 @@ mod menu {
     use super::TrayAction;
     use crate::platform::{
         PhysicalRect, PhysicalSize, apply_window_frame, raise_window, reduce_motion_enabled,
-        resolve_panel_position,
+        resolve_panel_position, set_window_alpha,
     };
 
     slint::slint! {
@@ -334,10 +341,15 @@ mod menu {
     /// 菜单动作交给装配层。
     type OnAction = Arc<dyn Fn(TrayAction) + Send + Sync>;
 
+    const THEME_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
     struct MenuState {
         window: Option<TrayMenuWindow>,
         open: Cell<bool>,
+        pending_reveal: Cell<bool>,
+        reveal_generation: Cell<u64>,
         theme: Cell<crate::settings::Theme>,
+        frame_timer: Option<slint::Timer>,
     }
 
     thread_local! {
@@ -345,9 +357,56 @@ mod menu {
             RefCell::new(MenuState {
                 window: None,
                 open: Cell::new(false),
+                pending_reveal: Cell::new(false),
+                reveal_generation: Cell::new(0),
                 theme: Cell::new(crate::settings::Theme::System),
+                frame_timer: None,
             })
         };
+    }
+
+    /// 预建菜单原生窗口，使其在首次右键前就绪且保持隐藏、未打开状态。
+    pub(super) fn prime(on_action: &OnAction) {
+        if MENU.with_borrow(|state| state.open.get()) {
+            return;
+        }
+        let Some(menu) = window(on_action) else {
+            return;
+        };
+        if menu.window().has_winit_window() {
+            return;
+        }
+        let theme = MENU.with_borrow(|state| state.theme.get());
+        menu.global::<Theme>().set_mode(to_theme_mode(theme));
+        if let Err(error) = menu.show() {
+            eprintln!("预建托盘菜单窗口失败：{error}");
+            return;
+        }
+        // 首次 show 才创建原生窗口；立即设为全透明再隐藏，避免启动时闪现。
+        set_alpha(&menu, 0);
+        menu.window().with_winit_window(|window| {
+            use winit::platform::windows::WindowExtWindows;
+            window.set_skip_taskbar(true);
+            menu.global::<Theme>()
+                .set_system_dark(matches!(window.theme(), Some(winit::window::Theme::Dark)));
+        });
+        menu.global::<Theme>().invoke_enable_theme_motion();
+        if let Err(error) = menu.hide() {
+            eprintln!("隐藏预建托盘菜单窗口失败：{error}");
+        }
+        MENU.with_borrow(|state| {
+            state.open.set(false);
+            state.pending_reveal.set(false);
+        });
+    }
+
+    fn set_alpha(menu: &TrayMenuWindow, alpha: u8) {
+        if !menu.window().has_winit_window() {
+            return;
+        }
+        if let Err(error) = set_window_alpha(menu.window(), alpha) {
+            eprintln!("设置托盘菜单不透明度失败：{error}");
+        }
     }
 
     /// 同步应用主题设置；窗口已创建时立即更新配色与边框色。
@@ -376,9 +435,12 @@ mod menu {
         show(&menu, anchor);
     }
 
-    /// 关闭菜单；未打开时无操作。
+    /// 关闭菜单；未打开时无操作，同时清除待显示标记。
     fn close() {
         let menu = MENU.with_borrow(|menu| {
+            menu.pending_reveal.set(false);
+            menu.reveal_generation
+                .set(menu.reveal_generation.get().wrapping_add(1));
             if !menu.open.get() {
                 return None;
             }
@@ -389,6 +451,42 @@ mod menu {
             && let Err(error) = menu.hide()
         {
             eprintln!("隐藏托盘菜单失败：{error}");
+        }
+    }
+
+    fn schedule_reveal() {
+        let seq = MENU.with_borrow(|state| {
+            if state.open.get() && state.pending_reveal.replace(false) {
+                Some(state.reveal_generation.get())
+            } else {
+                None
+            }
+        });
+        if let Some(seq) = seq {
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                let visible = MENU
+                    .with_borrow(|state| state.open.get() && state.reveal_generation.get() == seq);
+                if visible && let Some(menu) = current() {
+                    set_alpha(&menu, u8::MAX);
+                }
+            });
+        }
+    }
+
+    fn handle_window_event(event: &winit::event::WindowEvent) {
+        match event {
+            // 点击菜单外：菜单失去焦点即关闭。
+            winit::event::WindowEvent::Focused(false) => close(),
+            winit::event::WindowEvent::ThemeChanged(theme) => {
+                if let Some(menu) = current() {
+                    menu.global::<Theme>()
+                        .set_system_dark(matches!(*theme, winit::window::Theme::Dark));
+                    apply_frame(&menu);
+                }
+            }
+            // 本次显示后的首帧绘制完成后再取消透明，避免白底闪烁。
+            winit::event::WindowEvent::RedrawRequested => schedule_reveal(),
+            _ => {}
         }
     }
 
@@ -416,18 +514,7 @@ mod menu {
         });
         menu.on_close_requested(close);
         menu.window().on_winit_window_event(|_window, event| {
-            match event {
-                // 点击菜单外：菜单失去焦点即关闭。
-                winit::event::WindowEvent::Focused(false) => close(),
-                winit::event::WindowEvent::ThemeChanged(theme) => {
-                    if let Some(menu) = current() {
-                        menu.global::<Theme>()
-                            .set_system_dark(matches!(*theme, winit::window::Theme::Dark));
-                        apply_frame(&menu);
-                    }
-                }
-                _ => {}
-            }
+            handle_window_event(event);
             EventResult::Propagate
         });
         MENU.with_borrow_mut(|state| state.window = Some(menu.clone_strong()));
@@ -450,21 +537,44 @@ mod menu {
 
     /// 贴托盘图标定位并弹出菜单。
     fn show(menu: &TrayMenuWindow, anchor: PhysicalRect) {
-        let scale_before = menu.window().scale_factor().max(1.0);
-        position_menu(menu, anchor, scale_before);
+        let Some(scale) = crate::platform::windows::tray_monitor_scale(anchor) else {
+            MENU.with_borrow(|state| {
+                state.open.set(false);
+                state.pending_reveal.set(false);
+                state
+                    .reveal_generation
+                    .set(state.reveal_generation.get().wrapping_add(1));
+            });
+            eprintln!("获取托盘所在显示器缩放比失败");
+            return;
+        };
+        position_menu(menu, anchor, scale);
         let theme = MENU.with_borrow(|state| state.theme.get());
         menu.global::<Theme>().set_mode(to_theme_mode(theme));
         menu.global::<Theme>()
             .set_reduce_motion(reduce_motion_enabled());
+        // 在 show 之前置 open 与待显示标记，避免随后的失焦事件漏掉关闭，且首帧前保持透明。
+        MENU.with_borrow(|state| {
+            state.open.set(true);
+            state.pending_reveal.set(true);
+            state
+                .reveal_generation
+                .set(state.reveal_generation.get().wrapping_add(1));
+        });
+        set_alpha(menu, 0);
         if let Err(error) = menu.show() {
+            MENU.with_borrow(|state| {
+                state.open.set(false);
+                state.pending_reveal.set(false);
+                state
+                    .reveal_generation
+                    .set(state.reveal_generation.get().wrapping_add(1));
+            });
             eprintln!("显示托盘菜单失败：{error}");
             return;
         }
-        // 首次显示后原生窗口才拿到所在显示器的实际缩放比，变化时按真实缩放重算位置。
-        let scale_after = menu.window().scale_factor().max(1.0);
-        if (scale_after - scale_before).abs() > f32::EPSILON {
-            position_menu(menu, anchor, scale_after);
-        }
+        // 显示窗口时扩展样式可能被重写，再次保持全透明直到首帧绘制完成。
+        set_alpha(menu, 0);
         menu.window().with_winit_window(|window| {
             use winit::platform::windows::WindowExtWindows;
             window.set_skip_taskbar(true);
@@ -477,13 +587,49 @@ mod menu {
             eprintln!("置顶托盘菜单失败：{error}");
         }
         apply_frame(menu);
-        MENU.with_borrow(|state| state.open.set(true));
+    }
+
+    fn stop_frame_timer() {
+        MENU.with_borrow(|state| {
+            if let Some(timer) = state.frame_timer.as_ref() {
+                timer.stop();
+            }
+        });
+    }
+
+    fn menu_frame_settled(menu: &TrayMenuWindow) -> bool {
+        if !menu.window().is_visible() {
+            return true;
+        }
+        let theme = menu.global::<Theme>();
+        super::theme_frame_settled(theme.get_shade(), theme.get_dark())
     }
 
     /// 把圆角与边框交给系统合成器；系统不支持时由界面自画边框（ui.md §4）。
+    /// 主题渐变期间按 16 ms 逐帧跟随 `Theme.window_border`，到位后停止定时器。
     fn apply_frame(menu: &TrayMenuWindow) {
         if menu.window().has_winit_window() {
             menu.set_compositor_frame(apply_frame_now(menu));
+            if menu_frame_settled(menu) {
+                stop_frame_timer();
+                return;
+            }
+            MENU.with_borrow_mut(|state| {
+                let timer = state.frame_timer.get_or_insert_with(slint::Timer::default);
+                if timer.running() {
+                    return;
+                }
+                timer.start(slint::TimerMode::Repeated, THEME_FRAME_INTERVAL, || {
+                    let Some(menu) = current() else {
+                        stop_frame_timer();
+                        return;
+                    };
+                    menu.set_compositor_frame(apply_frame_now(&menu));
+                    if menu_frame_settled(&menu) {
+                        stop_frame_timer();
+                    }
+                });
+            });
             return;
         }
         let menu = menu.clone_strong();
@@ -545,6 +691,63 @@ mod menu {
 
         fn is_open() -> bool {
             MENU.with_borrow(|menu| menu.open.get())
+        }
+
+        fn is_pending_reveal() -> bool {
+            MENU.with_borrow(|menu| menu.pending_reveal.get())
+        }
+
+        #[test]
+        fn prime_keeps_menu_closed_and_first_toggle_opens() {
+            let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+            slint::platform::set_platform(Box::new(Offscreen(window))).unwrap();
+            let (send, receive) = crossbeam_channel::unbounded();
+            let on_action: OnAction = Arc::new(move |action| {
+                let _ = send.send(action);
+            });
+
+            prime(&on_action);
+            assert!(current().is_some());
+            assert!(!is_open());
+            assert!(!is_pending_reveal());
+
+            handle_window_event(&winit::event::WindowEvent::Focused(false));
+            handle_window_event(&winit::event::WindowEvent::RedrawRequested);
+            assert!(!is_open());
+            assert!(!is_pending_reveal());
+            assert!(receive.try_iter().next().is_none());
+
+            toggle(ICON, &on_action);
+            assert!(is_open());
+            assert!(is_pending_reveal());
+        }
+
+        #[test]
+        fn focus_lost_closes_open_menu_and_clears_pending_reveal() {
+            let (_menu, _receive) = right_click();
+            assert!(is_open());
+            assert!(is_pending_reveal());
+
+            handle_window_event(&winit::event::WindowEvent::Focused(false));
+            assert!(!is_open());
+            assert!(!is_pending_reveal());
+        }
+
+        #[test]
+        fn closing_clears_pending_reveal_flag() {
+            let (menu, _receive) = right_click();
+            assert!(is_pending_reveal());
+
+            close();
+            assert!(!is_open());
+            assert!(!is_pending_reveal());
+
+            let on_action: OnAction = Arc::new(|_| {});
+            toggle(ICON, &on_action);
+            assert!(is_pending_reveal());
+            menu.invoke_activated(0);
+            assert!(!is_open());
+            assert!(!is_pending_reveal());
         }
 
         #[test]
@@ -784,9 +987,29 @@ mod imp {
 
 pub use imp::{TrayHandle, create_tray};
 
+#[cfg(target_os = "windows")]
+pub fn prime_menu(on_action: impl Fn(TrayAction) + Send + Sync + 'static) {
+    let on_action: std::sync::Arc<dyn Fn(TrayAction) + Send + Sync> =
+        std::sync::Arc::new(on_action);
+    menu::prime(&on_action);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_frame_timer_continues_until_shade_reaches_target() {
+        assert!(!theme_frame_settled(0.0, true));
+        assert!(!theme_frame_settled(0.5, true));
+        assert!(!theme_frame_settled(0.999, true));
+        assert!(theme_frame_settled(1.0, true));
+
+        assert!(!theme_frame_settled(1.0, false));
+        assert!(!theme_frame_settled(0.5, false));
+        assert!(!theme_frame_settled(0.001, false));
+        assert!(theme_frame_settled(0.0, false));
+    }
 
     #[cfg(windows)]
     #[test]

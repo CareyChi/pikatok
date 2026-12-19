@@ -42,6 +42,8 @@ when = [{ path = "/providerData/rawUsage/prompt_tokens", exists = true }]
 on_duplicate = "ignore"
 
 [stream.rule.emit]
+duration_ms = { path = "/providerData/rawUsage/model_calls/0/duration_ms" }
+first_token_ms = { path = "/providerData/rawUsage/model_calls/0/time_to_first_token_ms" }
 timestamp = { path = "/timestamp", time = "unix_ms" }
 model = { regex = { path = "/providerData/model" }, pattern = "^(?:custom-local:)?(.+)$", group = 1 }
 dedup = [{ ctx = "session" }, { path = "/id" }]
@@ -98,6 +100,8 @@ when = [{ path = "/providerData/rawUsage/prompt_tokens", exists = true }]
 on_duplicate = "ignore"
 
 [stream.rule.emit]
+duration_ms = { path = "/providerData/rawUsage/model_calls/0/duration_ms" }
+first_token_ms = { path = "/providerData/rawUsage/model_calls/0/time_to_first_token_ms" }
 timestamp = { path = "/timestamp", time = "unix_ms" }
 model = { regex = { path = "/providerData/model" }, pattern = "^(?:custom-local:)?(.+)$", group = 1 }
 dedup = [{ ctx = "session" }, { path = "/id" }]

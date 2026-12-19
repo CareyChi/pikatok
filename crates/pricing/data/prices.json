@@ -3810,6 +3810,120 @@
           "output": "8"
         }
       ]
+    },
+    {
+      "id": "hy3",
+      "name": "Hy3",
+      "match": [
+        "hy3",
+        "tencent/hy3"
+      ],
+      "provider": "tencent",
+      "currency": "CNY",
+      "basis": "prompt_total",
+      "source_url": "https://cloud.tencent.com/document/product/1823/130055",
+      "checked": "2026-12-19",
+      "prices": [
+        {
+          "from": "2025-01-01",
+          "service_tier": "standard",
+          "input": "1",
+          "cache_read": "0.25",
+          "output": "4"
+        }
+      ]
+    },
+    {
+      "id": "hy4",
+      "name": "Hy4",
+      "match": [
+        "hy4",
+        "hy4-free",
+        "tencent/hy4",
+        "tencent/hy4-free"
+      ],
+      "provider": "tencent",
+      "currency": "CNY",
+      "basis": "prompt_total",
+      "source_url": "https://cloud.tencent.com/document/product/1823/130055",
+      "checked": "2026-12-19",
+      "prices": [
+        {
+          "from": "2025-01-01",
+          "service_tier": "standard",
+          "input": "6",
+          "cache_read": "0.3",
+          "output": "18"
+        }
+      ]
+    },
+    {
+      "id": "hy4-preview",
+      "name": "Hy4 preview",
+      "match": [
+        "hy4-preview",
+        "tencent/hy4-preview"
+      ],
+      "provider": "tencent",
+      "currency": "CNY",
+      "basis": "prompt_total",
+      "source_url": "https://cloud.tencent.com/document/product/1823/130055",
+      "checked": "2026-12-19",
+      "prices": [
+        {
+          "from": "2025-01-01",
+          "service_tier": "standard",
+          "input": "6",
+          "cache_read": "0.3",
+          "output": "18"
+        }
+      ]
+    },
+    {
+      "id": "hy4-flash",
+      "name": "Hy4 flash",
+      "match": [
+        "hy4-flash",
+        "hy4-flash-free",
+        "tencent/hy4-flash",
+        "tencent/hy4-flash-free"
+      ],
+      "provider": "tencent",
+      "currency": "CNY",
+      "basis": "prompt_total",
+      "source_url": "https://cloud.tencent.com/document/product/1823/130055",
+      "checked": "2026-12-19",
+      "prices": [
+        {
+          "from": "2025-01-01",
+          "service_tier": "standard",
+          "input": "0.5",
+          "cache_read": "0.02",
+          "output": "2"
+        }
+      ]
+    },
+    {
+      "id": "step-5",
+      "name": "Step 5",
+      "match": [
+        "step-5",
+        "stepfun/step-5"
+      ],
+      "provider": "stepfun",
+      "currency": "CNY",
+      "basis": "prompt_total",
+      "source_url": "https://platform.stepfun.com/docs/zh/guides/pricing/details",
+      "checked": "2026-12-19",
+      "prices": [
+        {
+          "from": "2025-01-01",
+          "service_tier": "standard",
+          "input": "7",
+          "cache_read": "0.70",
+          "output": "20"
+        }
+      ]
     }
   ]
 }

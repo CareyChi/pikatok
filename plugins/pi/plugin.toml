@@ -61,6 +61,7 @@ when = [
   { path = "/message/usage/totalTokens", gt = 0 },
 ]
 emit.timestamp = { path = "/timestamp", time = "rfc3339" }
+emit.duration_ms = { path = "/message/durationMs" }
 emit.model = { path = "/message/model" }
 emit.effort = { first = [{ path = "/message/thinkingLevel" }, { ctx = "effort" }] }
 emit.provider = { path = "/message/provider" }

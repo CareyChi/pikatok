@@ -61,7 +61,7 @@ pub fn validate_range(
 pub struct CalendarDay {
     pub date: Date,
     pub in_month: bool,
-    /// 晚于今天，不可选。
+    /// 不可选（晚于今天，或编辑结束端时早于开始日期）。
     pub disabled: bool,
     pub is_start: bool,
     pub is_end: bool,
@@ -165,11 +165,18 @@ impl DateRangeState {
         if date > now.date() {
             return;
         }
-        self.month = date.first_of_month();
         if self.editing_end {
+            if date < self.start {
+                return;
+            }
+            self.month = date.first_of_month();
             self.end = date;
         } else {
+            self.month = date.first_of_month();
             self.start = date;
+            if !self.end_now && self.start > self.end {
+                self.end = self.start;
+            }
             self.editing_end = !self.end_now;
         }
     }
@@ -211,9 +218,17 @@ impl DateRangeState {
             now,
         )
         .map(|(start, end)| (format_local_minute(start), format_local_minute(end)));
+        let mut days = calendar(self.month, now.date(), self.start, end);
+        if self.editing_end {
+            for day in &mut days {
+                if day.date < self.start {
+                    day.disabled = true;
+                }
+            }
+        }
         DateRangeView {
             month_title: crate::tr!("{}年{}月", self.month.year(), self.month.month()),
-            days: calendar(self.month, now.date(), self.start, end),
+            days,
             start_date: self.start.to_string(),
             start_time: self.start_time.clone(),
             start_time_valid: parse_time(&self.start_time).is_some(),
@@ -483,6 +498,74 @@ mod tests {
         assert_eq!(state.view(now).days[0].date, date(2025, 12, 28));
     }
 
+    #[test]
+    fn editing_end_disables_days_before_start_and_allows_start_day() {
+        let now = at("2026-12-09 14:30");
+        let month = date(2026, 12, 1);
+        let mut state = DateRangeState::new(now);
+        state.open("2026-12-04 09:00", "2026-12-08 18:00", false, now);
+        state.set_editing_end(true);
+
+        let view = state.view(now);
+        let day_disabled = |d: Date| {
+            view.days
+                .iter()
+                .find(|cell| cell.date == d)
+                .unwrap()
+                .disabled
+        };
+        assert!(day_disabled(date(2026, 12, 3)));
+        assert!(!day_disabled(date(2026, 12, 4)));
+        assert!(!day_disabled(date(2026, 12, 9)));
+        assert!(day_disabled(date(2026, 12, 10)));
+
+        // 早于开始日期不可选
+        state.select_day(cell(month, date(2026, 12, 3)), now);
+        assert_eq!(state.view(now).end_date, "2026-12-08");
+
+        // 同一天可选，结束时分不变
+        state.select_day(cell(month, date(2026, 12, 4)), now);
+        let view = state.view(now);
+        assert_eq!(view.end_date, "2026-12-04");
+        assert_eq!(view.end_time, "18:00");
+        assert_eq!(
+            view.resolved,
+            Some(("2026-12-04 09:00".into(), "2026-12-04 18:00".into()))
+        );
+    }
+
+    #[test]
+    fn start_after_end_moves_end_to_start_keeping_end_time() {
+        let now = at("2026-12-09 14:30");
+        let month = date(2026, 12, 1);
+        let mut state = DateRangeState::new(now);
+        state.open("2026-12-02 09:00", "2026-12-05 18:30", false, now);
+
+        state.select_day(cell(month, date(2026, 12, 7)), now);
+        let view = state.view(now);
+        assert_eq!(view.start_date, "2026-12-07");
+        assert_eq!(view.end_date, "2026-12-07");
+        assert_eq!(view.end_time, "18:30");
+        assert!(view.editing_end);
+        // 切换编辑端并改变开始日期后，月历 disabled 立即更新
+        let prev = view
+            .days
+            .iter()
+            .find(|c| c.date == date(2026, 12, 6))
+            .unwrap();
+        let same = view
+            .days
+            .iter()
+            .find(|c| c.date == date(2026, 12, 7))
+            .unwrap();
+        assert!(prev.disabled);
+        assert!(!same.disabled);
+
+        // 开始须早于结束，否则确定不可用
+        state.edit_start_time("19:00");
+        assert!(state.view(now).resolved.is_none());
+    }
+
     mod popup {
         use std::{
             cell::{Cell, RefCell},
@@ -647,7 +730,7 @@ mod tests {
                 screen.advance(30);
                 screen.capture(&format!("enter-{n}"));
             }
-            screen.advance(80);
+            screen.advance(110);
             assert_eq!(screen.pixel(108, 250), surface);
             // 按钮与浮层的接缝没有边线，浮层之外不遮挡
             assert_eq!(screen.pixel(110, 63), surface);
@@ -660,23 +743,23 @@ mod tests {
             screen.pointer(day_cell(8));
             assert!(screen.open(), "移到日期格上");
             screen.pointer(OUTSIDE);
-            screen.advance(199);
+            screen.advance(79);
             assert!(screen.open(), "等待跨越按钮与浮层的指针");
             screen.advance(2);
             assert!(screen.open(), "对称收起尚在进行");
             for n in 1..=4 {
-                screen.advance(30);
+                screen.advance(40);
                 screen.capture(&format!("exit-{n}"));
             }
-            screen.advance(42);
+            screen.advance(62);
             assert!(!screen.open(), "移开");
 
             // 展开后第一次移动就落在外面
             screen.pointer(BUTTON);
             assert!(screen.open());
             screen.pointer(OUTSIDE);
-            screen.advance(201);
-            screen.advance(161);
+            screen.advance(81);
+            screen.advance(221);
             assert!(!screen.open());
         }
 
@@ -686,17 +769,17 @@ mod tests {
 
             screen.pointer(BUTTON);
             screen.advance(2);
-            screen.advance(200);
+            screen.advance(240);
             screen.click((106.0, 200.0));
             screen.pointer(OUTSIDE);
             assert!(screen.open());
-            screen.advance(210);
+            screen.advance(90);
             screen.pointer(BUTTON);
-            screen.advance(180);
+            screen.advance(240);
             assert!(screen.open(), "回到按钮时反向展开");
             screen.pointer(OUTSIDE);
-            screen.advance(201);
-            screen.advance(161);
+            screen.advance(81);
+            screen.advance(221);
             assert!(!screen.open(), "点击内层后仍能自动关闭");
 
             // 关闭后可再次悬停展开
@@ -712,7 +795,7 @@ mod tests {
             for (x, y) in [day_cell(14), (159., 141.), (120., 265.)] {
                 screen.pointer(BUTTON);
                 screen.advance(2);
-                screen.advance(170);
+                screen.advance(230);
                 if y == 141. {
                     screen.click((x, y));
                 }
@@ -735,8 +818,8 @@ mod tests {
                         button: PointerEventButton::Left,
                     });
                 screen.pointer(OUTSIDE);
-                screen.advance(201);
-                screen.advance(161);
+                screen.advance(81);
+                screen.advance(221);
                 assert!(!screen.open(), "松手后从整体范围之外收起：{x},{y}");
             }
         }
@@ -751,12 +834,18 @@ mod tests {
                     .push((start.to_string(), end.to_string(), end_now));
             });
 
+            let open_ms = screen.window.global::<Theme>().get_motion_date_popup() as u64;
             screen.pointer(BUTTON);
             screen.advance(2);
-            screen.advance(200);
+            screen.advance(open_ms.max(240));
+            screen.capture("open");
             // 2024-03 的月历从 02-25 起：第 14 格是 03-10，第 16 格是 03-12
             screen.click(day_cell(14));
+            screen.capture("picking-end");
             screen.click(day_cell(16));
+            screen.pointer((256.0, 289.0));
+            screen.advance(130);
+            screen.capture("confirm-hover");
             screen.pointer(OUTSIDE);
             assert!(screen.open(), "宽限期内仍能确认");
 

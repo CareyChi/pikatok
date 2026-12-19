@@ -13,4 +13,4 @@ INSERT INTO model_usage (id, logical_request_id, attempt_index, session_id, turn
   -- 运行中：没有完成时间与用量，不计。
   ('zc_b_04', 'lr_b_04', 0, 'ses_z_a', 'turn_b_04', 'example-provider', 'example-model-a', 'running', 1767571380000, NULL, NULL, NULL, NULL, NULL, NULL),
   -- 会话行缺失：没有工作目录；写入缓存的 token 全部计为缓存写入。
-  ('zc_b_05', 'lr_b_05', 0, 'ses_z_missing', 'turn_b_05', 'example-provider', 'example-model-a', 'completed', 1767571380000, 1767571440000, 1200, 80, 0, 900, 0);
+  ('zc_b_05', 'lr_b_05', 0, 'ses_z_missing', 'turn_b_05', 'example-provider', 'example-model-a', 'completed', 1767571440001, 1767571440000, 1200, 80, 0, 900, 0);

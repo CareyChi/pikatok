@@ -49,6 +49,7 @@ when = [
 on_duplicate = "max"
 
 [stream.rule.emit]
+duration_ms = { elapsed = [{ ctx = "request_started", time = "rfc3339" }, { path = "/timestamp", time = "rfc3339" }], key = { path = "/message/id" } }
 timestamp = { path = "/timestamp", time = "rfc3339" }
 model = { path = "/message/model" }
 effort = { path = "/effort" }
@@ -73,6 +74,10 @@ service_tier = { first = [
   { map = { path = "/message/usage/speed" }, table = { fast = "fast" } },
   { path = "/message/usage/service_tier" },
 ] }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "user" }, { path = "/isMeta", ne = true }]
+set = { request_started = { path = "/timestamp" } }
 
 [[credential]]
 id = "session"

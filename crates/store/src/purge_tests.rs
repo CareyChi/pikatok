@@ -70,6 +70,8 @@ fn memory_db() -> Connection {
     db.execute_batch(MIGRATIONS[0]).unwrap();
     db.execute_batch(MIGRATIONS[5]).unwrap();
     db.execute_batch(MIGRATIONS[7]).unwrap();
+    db.execute_batch(MIGRATIONS[8]).unwrap();
+    db.execute_batch(MIGRATIONS[9]).unwrap();
     db.pragma_update(None, "foreign_keys", true).unwrap();
     db
 }
@@ -121,6 +123,8 @@ fn record(key: u64, ts: &str) -> UsageRecord {
             reasoning: 0,
         },
         reported_cost: None,
+        duration_ms: None,
+        first_token_ms: None,
     }
 }
 

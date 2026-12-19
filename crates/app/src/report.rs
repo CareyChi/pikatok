@@ -1035,6 +1035,8 @@ struct Canon {
     session: Option<String>,
     session_title: Option<String>,
     effort: Option<String>,
+    duration_ms: Option<u64>,
+    first_token_ms: Option<u64>,
     cwd: Option<String>,
     subagent: bool,
     /// 依次为 input、cache_read、cache_write_5m、cache_write_1h、output、reasoning。
@@ -1057,6 +1059,8 @@ impl Canon {
             session: record.session.clone(),
             session_title: record.session_title.clone(),
             effort: record.effort.clone(),
+            duration_ms: record.duration_ms,
+            first_token_ms: record.first_token_ms,
             cwd: record.cwd.clone(),
             subagent: record.subagent,
             tokens: [
@@ -1084,6 +1088,8 @@ impl Canon {
             "session": self.session,
             "session_title": self.session_title,
             "effort": self.effort,
+            "duration_ms": self.duration_ms,
+            "first_token_ms": self.first_token_ms,
             "cwd": self.cwd,
             "subagent": self.subagent,
             "tokens": {
@@ -1116,6 +1122,8 @@ struct DbRow {
     reported_currency: Option<String>,
     session_title: Option<String>,
     effort: Option<String>,
+    duration_ms: Option<u64>,
+    first_token_ms: Option<u64>,
 }
 
 impl DbRow {
@@ -1140,6 +1148,8 @@ impl DbRow {
             session: self.session,
             session_title: self.session_title,
             effort: self.effort,
+            duration_ms: self.duration_ms,
+            first_token_ms: self.first_token_ms,
             cwd: self.cwd,
             subagent: self.subagent != 0,
             tokens,
@@ -1555,7 +1565,8 @@ fn final_rows(db: &Path, plugin_id: &str) -> Result<Vec<Canon>, Box<dyn Error>> 
     let mut statement = connection.prepare(
         "SELECT u.plugin_id, u.dedup, u.ts, u.model, u.provider, u.service_tier, u.session,
                 p.path, u.subagent, u.input, u.cache_read, u.cache_write_5m, u.cache_write_1h,
-                u.output, u.reasoning, u.reported_cost, u.reported_currency, u.session_title, u.effort
+                u.output, u.reasoning, u.reported_cost, u.reported_currency, u.session_title, u.effort,
+                u.duration_ms, u.first_token_ms
          FROM usage_events AS u LEFT JOIN projects AS p ON p.id = u.project_id",
     )?;
     let rows = statement
@@ -1582,6 +1593,8 @@ fn final_rows(db: &Path, plugin_id: &str) -> Result<Vec<Canon>, Box<dyn Error>> 
                 reported_currency: row.get(16)?,
                 session_title: row.get(17)?,
                 effort: row.get(18)?,
+                duration_ms: row.get(19)?,
+                first_token_ms: row.get(20)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1635,7 +1648,7 @@ fn read_lines(path: &Path) -> Result<Vec<Value>, Box<dyn Error>> {
     Ok(values)
 }
 
-const EXPECTED_KEYS: [&str; 19] = [
+const EXPECTED_KEYS: [&str; 21] = [
     "timestamp",
     "model",
     "dedup",
@@ -1644,6 +1657,8 @@ const EXPECTED_KEYS: [&str; 19] = [
     "session",
     "session_title",
     "effort",
+    "duration_ms",
+    "first_token_ms",
     "cwd",
     "subagent",
     "input",
@@ -1730,6 +1745,8 @@ fn expected_canon(plugin_id: &str, value: &Value, raw: bool) -> Result<Canon, St
         session: text_field(object, "session")?,
         session_title: text_field(object, "session_title")?,
         effort: text_field(object, "effort")?,
+        duration_ms: count_field(object, "duration_ms")?,
+        first_token_ms: count_field(object, "first_token_ms")?,
         cwd: text_field(object, "cwd")?,
         subagent,
         tokens: [
@@ -2311,6 +2328,8 @@ output={const=2}
                 reasoning: 0,
             },
             reported_cost: None,
+            duration_ms: None,
+            first_token_ms: None,
         };
         assert_eq!(
             expected_canon("example", &expected, true).unwrap(),

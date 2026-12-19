@@ -28,7 +28,7 @@
 | `approved_access` | TEXT NULL | 用户批准时的访问声明内容（JSON：读取路径、访问主机、`url` 输入及缺省值），只用于授权对话框标出新增项；内置插件为空 |
 | `extra_roots` | TEXT | 用户手动添加的根目录，JSON 数组 `[{ "id": 根目录 id 或 null, "path": 路径 }]` |
 | `usage_digest` | TEXT NULL | 插件用量部分（`[[root]]`、`[[stream]]`）的摘要；为空或与当前插件不同时按 I06 重读，重读完成后写入 |
-| `dedup_digest` | TEXT NULL | 决定去重键取值的部分的摘要：各数据流的 `dedup`、`on_duplicate`、`document_context` 与规则的 `set`（不含仅供 `emit.effort` 读取且无其他引用的上下文变量）；与当前插件不同时，重读同时删除该插件来自已消失文件的记录（这些记录的去重键无法按新组成重算，保留会与重读产生的记录重复计数） |
+| `dedup_digest` | TEXT NULL | 决定去重键取值的部分的摘要：各数据流的 `dedup`、`on_duplicate`、`document_context` 与规则的 `set`（不含仅用于推理强度与计时字段的上下文变量，规则见 [plugin-spec.md](plugin-spec.md) §11）；与当前插件不同时，重读同时删除该插件来自已消失文件的记录（这些记录的去重键无法按新组成重算，保留会与重读产生的记录重复计数） |
 
 插件版本、来源（内置或用户）、加载错误只在内存中，不入库。
 
@@ -75,6 +75,7 @@
 | `service_tier` | TEXT | 缺省 `standard` |
 | `session` | TEXT NULL | — |
 | `effort` | TEXT NULL | 推理强度（迁移 8）；旧记录初始为空，存在的源日志在用量摘要变化时重读。请求明细展示原值。按模型原名和非空强度分组统计 token，依次按模型升序、用量降序、最近请求时间降序、强度升序展示；不改变去重、计价和总用量 |
+| `duration_ms`、`first_token_ms` | INTEGER NULL | 单次请求的耗时与首字时间，毫秒（迁移 10 新增，[plugin-spec.md](plugin-spec.md) §5）；没有数据为空。合并重复记录时与推理强度等元数据一同取自保留的那一条，不单独补值 |
 | `session_title` | TEXT NULL | 会话标题（迁移 6 新增，[plugin-spec.md](plugin-spec.md) §5）；不参与去重键 |
 | `project_id` | INTEGER NULL | → `projects.id` |
 | `subagent` | INTEGER | 0 / 1 |
@@ -95,7 +96,7 @@
 
 ### `session_hours`
 
-迁移 9 的 UTC 整小时会话摘要按小时、插件、会话、模型、计价状态与币种区分，保存请求数、各 token、费用与最近时间；更新、删除或替换请求时与原始行在同一事务增减。会话查询合并范围内的完整小时，两端不满一小时的部分仍从原始行读取；最新非空的客户端标题取自相应请求。此表不保存对话、工具参数或程序日志。
+迁移 9 的 UTC 整小时会话摘要按小时、插件、会话、模型、计价状态与币种区分，保存请求数、各 token、费用、最近时间，以及有耗时的请求的输出 token 合计与耗时合计（迁移 10）；更新、删除或替换请求时与原始行在同一事务增减。会话查询合并范围内的完整小时，两端不满一小时的部分仍从原始行读取；最新非空的客户端标题取自相应请求。此表不保存对话、工具参数或程序日志。
 
 ### `daily_rollup`
 
@@ -107,6 +108,7 @@
 | `plugin_id`、`model`、`project_id`、`status`、`tier`、`currency` | — | 维度；`project_id` 空记 0，`tier` 空记 -1，`currency` 空记空串 |
 | `requests` | INTEGER | 请求数 |
 | `input` … `reasoning` | INTEGER | 各 token 字段之和 |
+| `timed_output`、`timed_duration_ms` | INTEGER | 有耗时的请求的输出 token 合计与耗时合计（迁移 10），供计算平均速率 |
 | `cost` | INTEGER | 金额之和 |
 
 主键为全部维度列。写线程在写入、替换、合并、重算请求的同一事务内增减；系统时区变化后按日期重建。

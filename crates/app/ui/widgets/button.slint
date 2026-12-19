@@ -29,26 +29,28 @@ export component Button {
     accessible-enabled: root.enabled;
     accessible-label: root.text;
 
+    private property <float> hover_t: root.enabled && root.hovered ? 1 : 0;
+    animate hover_t { duration: Theme.motion_hover; easing: ease-out; }
+    private property <float> active_t: root.enabled && (root.hovered || root.pressed) ? 1 : 0;
+    animate active_t { duration: Theme.motion_hover; easing: ease-out; }
+
     private property <color> fg: !root.enabled ? Theme.disabled_text
         : root.primary ? Theme.on_charge
         : root.danger ? Theme.low_text
         : Theme.text;
     private property <color> bg: !root.enabled ? Theme.disabled_surface
-        : root.primary ? Theme.charge
+        : root.primary ? Theme.charge_hover.mix(Theme.charge, root.hover_t)
         : Theme.surface;
     private property <color> border: !root.enabled ? Theme.hairline
-        : root.primary ? Theme.charge
+        : root.primary ? Theme.charge_border
         : root.danger ? Theme.low
-        : (root.hovered || root.pressed) ? Theme.text_dim
-        : Theme.hairline;
+        : Theme.text_dim.mix(Theme.hairline, root.active_t);
 
     i-bg := Rectangle {
         border-radius: Theme.radius_control;
         border-width: Theme.border_width;
         background: root.bg;
-        animate background { duration: Theme.motion_hover; easing: ease-out; }
         border-color: root.border;
-        animate border-color { duration: Theme.motion_hover; easing: ease-out; }
     }
 
     i-layout := HorizontalLayout {
@@ -58,7 +60,6 @@ export component Button {
         Text {
             text: root.text;
             color: root.fg;
-            animate color { duration: Theme.motion_hover; easing: ease-out; }
             font-size: Theme.font_size_lg;
             font-family: Theme.font_ui;
             wrap: no-wrap;

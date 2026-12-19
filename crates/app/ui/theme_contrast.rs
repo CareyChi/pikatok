@@ -10,7 +10,9 @@ mod contrast;
 use contrast::{ContrastReport, Rgb};
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, PlatformError, WindowAdapter};
+use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 slint::slint! {
     #[edition = "1.19"]
@@ -33,6 +35,7 @@ slint::slint! {
 thread_local! {
     static WINDOW: Rc<MinimalSoftwareWindow> =
         MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    static TIME_MS: Cell<u64> = const { Cell::new(1_000) };
 }
 
 /// 把离屏窗口交给 Slint，使组件可以在没有显示器的情况下创建。
@@ -42,6 +45,28 @@ impl Platform for ProbePlatform {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
         Ok(window())
     }
+
+    fn duration_since_start(&self) -> Duration {
+        Duration::from_millis(TIME_MS.with(Cell::get))
+    }
+}
+
+fn set_time_ms(ms: u64) {
+    TIME_MS.with(|clock| clock.set(ms));
+    slint::platform::update_timers_and_animations();
+}
+
+fn advance_ms(ms: u64) {
+    let end = TIME_MS.with(Cell::get) + ms;
+    while TIME_MS.with(Cell::get) < end {
+        let next = (TIME_MS.with(Cell::get) + 8).min(end);
+        set_time_ms(next);
+    }
+}
+
+fn between(value: u8, a: u8, b: u8) -> bool {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    value > lo && value < hi
 }
 
 fn window() -> Rc<MinimalSoftwareWindow> {
@@ -69,11 +94,15 @@ fn read_tokens(theme: &Theme) -> Tokens {
     vec![
         ("bg", rgb(theme.get_bg())),
         ("surface", rgb(theme.get_surface())),
+        ("row_bg", rgb(theme.get_row_bg())),
+        ("row_bg_sub", rgb(theme.get_row_bg_sub())),
         ("hairline", rgb(theme.get_hairline())),
         ("text", rgb(theme.get_text())),
         ("text_mid", rgb(theme.get_text_mid())),
         ("text_dim", rgb(theme.get_text_dim())),
         ("charge", rgb(theme.get_charge())),
+        ("charge_hover", rgb(theme.get_charge_hover())),
+        ("charge_border", rgb(theme.get_charge_border())),
         ("charge_ink", rgb(theme.get_charge_ink())),
         ("charge_off", rgb(theme.get_charge_off())),
         ("window_border", rgb(theme.get_window_border())),
@@ -252,7 +281,7 @@ fn 结构令牌_圆角与间隙取设计值() {
 fn 主题令牌_与设计文档一致() {
     let binding = probe();
     let theme = Theme::get(&binding);
-    // ui.md §2.1：窗口边框与柱状图柱色
+    // ui.md §2.1：浅色列
     theme.set_mode(ThemeMode::Light);
     assert_eq!(
         theme.get_window_border(),
@@ -260,29 +289,61 @@ fn 主题令牌_与设计文档一致() {
     );
     assert_eq!(
         theme.get_chart_bar(),
-        slint::Color::from_argb_u8(0xFF, 0xE8, 0xB8, 0x4A)
+        slint::Color::from_argb_u8(0xFF, 0xED, 0xBF, 0x52)
     );
+    assert_eq!(
+        theme.get_row_bg(),
+        slint::Color::from_argb_u8(0xFF, 0xFF, 0xFF, 0xFF)
+    );
+    assert_eq!(
+        theme.get_row_bg_sub(),
+        slint::Color::from_argb_u8(0xFF, 0xF7, 0xF6, 0xF3)
+    );
+    assert_eq!(
+        theme.get_row_update(),
+        slint::Color::from_argb_u8(0xFF, 0xFF, 0xF5, 0xDC)
+    );
+    assert_eq!(
+        theme.get_charge_hover(),
+        slint::Color::from_argb_u8(0xFF, 0xFF, 0xD6, 0x50)
+    );
+    assert_eq!(
+        theme.get_charge_border(),
+        slint::Color::from_argb_u8(0xFF, 0xE5, 0xB3, 0x1A)
+    );
+    // ui.md §2.1：深色列
     theme.set_mode(ThemeMode::Dark);
     assert_eq!(
         theme.get_window_border(),
-        slint::Color::from_argb_u8(0xFF, 0x40, 0x43, 0x4A)
+        slint::Color::from_argb_u8(0xFF, 0x45, 0x42, 0x3D)
     );
     assert_eq!(
         theme.get_chart_bar(),
-        slint::Color::from_argb_u8(0xFF, 0xD3, 0xB0, 0x4E)
+        slint::Color::from_argb_u8(0xFF, 0xE6, 0xC1, 0x58)
     );
-    // ui.md §2.1：深色主题的中性冷灰
     assert_eq!(
         theme.get_bg(),
-        slint::Color::from_argb_u8(0xFF, 0x13, 0x14, 0x16)
+        slint::Color::from_argb_u8(0xFF, 0x15, 0x14, 0x13)
     );
     assert_eq!(
         theme.get_surface(),
-        slint::Color::from_argb_u8(0xFF, 0x1B, 0x1C, 0x1F)
+        slint::Color::from_argb_u8(0xFF, 0x1E, 0x1D, 0x1B)
+    );
+    assert_eq!(
+        theme.get_row_bg(),
+        slint::Color::from_argb_u8(0xFF, 0x15, 0x14, 0x13)
+    );
+    assert_eq!(
+        theme.get_row_bg_sub(),
+        slint::Color::from_argb_u8(0xFF, 0x1E, 0x1D, 0x1B)
+    );
+    assert_eq!(
+        theme.get_row_update(),
+        slint::Color::from_argb_u8(0xFF, 0x32, 0x30, 0x2D)
     );
     assert_eq!(
         theme.get_hairline(),
-        slint::Color::from_argb_u8(0xFF, 0x2C, 0x2E, 0x33)
+        slint::Color::from_argb_u8(0xFF, 0x30, 0x2E, 0x2B)
     );
     assert_eq!(
         theme.get_text(),
@@ -298,7 +359,15 @@ fn 主题令牌_与设计文档一致() {
     );
     assert_eq!(
         theme.get_charge_off(),
-        slint::Color::from_argb_u8(0xFF, 0x2A, 0x2C, 0x31)
+        slint::Color::from_argb_u8(0xFF, 0x2D, 0x2B, 0x29)
+    );
+    assert_eq!(
+        theme.get_charge_hover(),
+        slint::Color::from_argb_u8(0xFF, 0xFF, 0xDE, 0x6E)
+    );
+    assert_eq!(
+        theme.get_charge_border(),
+        slint::Color::from_argb_u8(0xFF, 0xFF, 0xE3, 0x8C)
     );
     assert_eq!(
         theme.get_cat_6(),
@@ -319,11 +388,32 @@ fn 主题令牌_与设计文档一致() {
     assert_eq!(theme.get_space_20(), 20.0);
     assert_eq!(theme.get_row_height_table(), 34.0);
     assert_eq!(theme.get_row_height_list(), 42.0);
-    assert_eq!(theme.get_client_bar_height(), 64.0);
+    assert_eq!(theme.get_client_bar_height(), 72.0);
+    assert_eq!(theme.get_client_bar_pad_top(), 8.0);
     // ui.md §4.1：主窗口标题栏与时间范围行高；
     // 窗口默认与最小尺寸由 Rust 侧的 DEFAULT_WINDOW_* 常量给出，theme.slint 不再保留窗口尺寸令牌
     assert_eq!(theme.get_titlebar_height(), 40.0);
-    assert_eq!(theme.get_range_row_height(), 36.0);
+    assert_eq!(theme.get_range_row_height(), 42.0);
+    assert_eq!(theme.get_table_pad_right(), 36.0);
+    // ui.md §2.3：动效时长
+    theme.set_reduce_motion(false);
+    assert_eq!(theme.get_motion_chart_swap(), 560);
+    assert_eq!(theme.get_motion_popup(), 160);
+    assert_eq!(theme.get_popup_leave(), 80);
+    assert_eq!(theme.get_motion_date_popup(), 220);
+    assert_eq!(theme.get_motion_scroll(), 120);
+    assert_eq!(theme.get_motion_back_top(), 320);
+    assert_eq!(theme.get_motion_drawer(), 240);
+    assert_eq!(theme.get_motion_theme(), 240);
+    theme.set_reduce_motion(true);
+    assert_eq!(theme.get_motion_chart_swap(), 0);
+    assert_eq!(theme.get_motion_popup(), 0);
+    assert_eq!(theme.get_popup_leave(), 80);
+    assert_eq!(theme.get_motion_date_popup(), 0);
+    assert_eq!(theme.get_motion_scroll(), 0);
+    assert_eq!(theme.get_motion_back_top(), 0);
+    assert_eq!(theme.get_motion_drawer(), 0);
+    assert_eq!(theme.get_motion_theme(), 0);
 }
 
 #[test]
@@ -414,5 +504,160 @@ fn 阴影令牌_默认为零() {
     assert_eq!(
         theme.get_shadow_color(),
         slint::Color::from_argb_u8(0, 0, 0, 0)
+    );
+}
+
+#[test]
+fn 主题渐变_未启用时切换立即到位() {
+    let binding = probe();
+    let theme = Theme::get(&binding);
+    theme.set_mode(ThemeMode::Light);
+    assert_eq!(theme.get_shade(), 0.0);
+    assert_eq!(
+        theme.get_bg(),
+        slint::Color::from_argb_u8(0xFF, 0xF7, 0xF6, 0xF3)
+    );
+    theme.set_mode(ThemeMode::Dark);
+    assert_eq!(theme.get_shade(), 1.0);
+    assert_eq!(
+        theme.get_bg(),
+        slint::Color::from_argb_u8(0xFF, 0x15, 0x14, 0x13)
+    );
+    theme.set_mode(ThemeMode::Light);
+    assert_eq!(theme.get_shade(), 0.0);
+    assert_eq!(
+        theme.get_bg(),
+        slint::Color::from_argb_u8(0xFF, 0xF7, 0xF6, 0xF3)
+    );
+}
+
+#[test]
+fn 主题渐变_启用后中途过渡并精确到位() {
+    set_time_ms(1_000);
+    let binding = probe();
+    let theme = Theme::get(&binding);
+    theme.set_reduce_motion(false);
+    theme.set_mode(ThemeMode::Dark);
+    let dark_bg = theme.get_bg();
+    let dark_surface = theme.get_surface();
+    let dark_row_new = theme.get_row_new();
+    let dark_charge = theme.get_charge();
+    let dark_text_dim = theme.get_text_dim();
+    let dark_ahead = theme.get_ahead();
+    let dark_low = theme.get_low();
+
+    theme.set_mode(ThemeMode::Light);
+    let light_bg = theme.get_bg();
+    let light_row_new = theme.get_row_new();
+    let light_charge = theme.get_charge();
+
+    theme.invoke_enable_theme_motion();
+    assert_eq!(theme.get_shade(), 0.0);
+    set_time_ms(1_000);
+
+    theme.set_mode(ThemeMode::Dark);
+    // 切换首帧不闪到目标色，但托盘图标用的 final_* 直接取目标主题色。
+    assert_eq!(theme.get_shade(), 0.0);
+    assert_eq!(theme.get_bg(), light_bg);
+    assert_eq!(theme.get_final_text_dim(), dark_text_dim);
+    assert_eq!(theme.get_final_charge(), dark_charge);
+    assert_eq!(theme.get_final_ahead(), dark_ahead);
+    assert_eq!(theme.get_final_low(), dark_low);
+
+    slint::platform::update_timers_and_animations();
+    assert_eq!(theme.get_shade(), 0.0);
+
+    advance_ms(120);
+    let shade = theme.get_shade();
+    assert!((shade - 0.875).abs() < 0.001, "实际 shade={shade}");
+    let mid_bg = theme.get_bg();
+    assert!(between(mid_bg.red(), light_bg.red(), dark_bg.red()));
+    assert!(between(mid_bg.green(), light_bg.green(), dark_bg.green()));
+    assert!(between(mid_bg.blue(), light_bg.blue(), dark_bg.blue()));
+    let mid_row_new = theme.get_row_new();
+    assert!(between(
+        mid_row_new.alpha(),
+        light_row_new.alpha(),
+        dark_row_new.alpha()
+    ));
+    assert!(between(
+        mid_row_new.red(),
+        light_row_new.red(),
+        dark_row_new.red()
+    ));
+    assert!(between(
+        mid_row_new.green(),
+        light_row_new.green(),
+        dark_row_new.green()
+    ));
+    assert!(between(
+        mid_row_new.blue(),
+        light_row_new.blue(),
+        dark_row_new.blue()
+    ));
+    let mid_charge = theme.get_charge();
+    assert!(between(
+        mid_charge.blue(),
+        light_charge.blue(),
+        dark_charge.blue()
+    ));
+
+    advance_ms(120);
+    assert_eq!(theme.get_shade(), 1.0);
+    assert_eq!(theme.get_bg(), dark_bg);
+    assert_eq!(theme.get_surface(), dark_surface);
+    assert_eq!(theme.get_row_new(), dark_row_new);
+    assert_eq!(theme.get_charge(), dark_charge);
+}
+
+#[test]
+fn 主题渐变_中途折返不跳变() {
+    set_time_ms(2_000);
+    let binding = probe();
+    let theme = Theme::get(&binding);
+    theme.set_reduce_motion(false);
+    theme.set_mode(ThemeMode::Light);
+    let light_bg = theme.get_bg();
+    theme.invoke_enable_theme_motion();
+    set_time_ms(2_000);
+
+    theme.set_mode(ThemeMode::Dark);
+    slint::platform::update_timers_and_animations();
+    advance_ms(64);
+    let mid_shade = theme.get_shade();
+    let mid_bg = theme.get_bg();
+    assert!(mid_shade > 0.0 && mid_shade < 1.0);
+
+    // 中途折返回浅色，折返瞬间不跳变。
+    theme.set_mode(ThemeMode::Light);
+    assert_eq!(theme.get_shade(), mid_shade);
+    assert_eq!(theme.get_bg(), mid_bg);
+    slint::platform::update_timers_and_animations();
+    assert!((theme.get_shade() - mid_shade).abs() < 0.0001);
+    assert_eq!(theme.get_bg(), mid_bg);
+
+    advance_ms(64);
+    let back_shade = theme.get_shade();
+    assert!(back_shade > 0.0 && back_shade < mid_shade);
+
+    advance_ms(176);
+    assert_eq!(theme.get_shade(), 0.0);
+    assert_eq!(theme.get_bg(), light_bg);
+}
+
+#[test]
+fn 主题渐变_减少动画时立即到位() {
+    set_time_ms(3_000);
+    let binding = probe();
+    let theme = Theme::get(&binding);
+    theme.set_mode(ThemeMode::Light);
+    theme.set_reduce_motion(true);
+    theme.invoke_enable_theme_motion();
+    theme.set_mode(ThemeMode::Dark);
+    slint::platform::update_timers_and_animations();
+    assert_eq!(theme.get_shade(), 1.0);
+    assert_eq!(
+        theme.get_bg(),
+        slint::Color::from_argb_u8(0xFF, 0x15, 0x14, 0x13)
     );
 }

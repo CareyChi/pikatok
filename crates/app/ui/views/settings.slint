@@ -32,10 +32,11 @@ component AnchorItem {
         border-radius: Theme.radius_control;
         border-width: i-focus.has-focus ? Theme.focus_ring_width : Theme.zero;
         border-color: Theme.focus_ring;
-        background: root.selected ? Theme.charge_off
-            : i-touch.has-hover ? Theme.surface
-            : Theme.transparent_color;
-        animate background { duration: Theme.motion_hover; easing: ease-out; }
+        private property <float> hover_amount: i-touch.has-hover ? 1 : 0;
+        animate hover_amount { duration: Theme.motion_hover; easing: ease-out; }
+        private property <float> select_amount: root.selected ? 1 : 0;
+        animate select_amount { duration: Theme.motion_hover; easing: ease-out; }
+        background: Theme.charge_off.mix(Theme.surface.with-alpha(self.hover_amount), self.select_amount);
     }
 
     // 选中项左侧强调条（ui.md §4.6）

@@ -111,6 +111,8 @@ fn record(key: u64, provider: Option<&str>, model: &str, ts: &str, input: u64) -
             reasoning: 0,
         },
         reported_cost: None,
+        duration_ms: None,
+        first_token_ms: None,
     }
 }
 

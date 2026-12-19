@@ -293,10 +293,10 @@ fn check_range_box_frame(
 /// 列表行悬停：60 ms 进入终值；移开后 60 ms 仍为中间值、130 ms 回到静止底色。
 fn verify_ledger_row_hover(rig: &Rig, win: &MainWindow, scale: f32) {
     let theme = win.global::<Theme>();
-    let rest = color(theme.get_surface());
-    let hovered = color(theme.get_bg());
+    let rest = color(theme.get_row_bg());
+    let hovered = color(theme.get_charge_off());
     let sample = || {
-        let (w, _, rgb) = rig.draw((2, 412, 8, 26), scale);
+        let (w, _, rgb) = rig.draw((2, 426, 8, 26), scale);
         pixel(w, &rgb, scale, 4., 12.)
     };
     let distance = |a: [u8; 3], b: [u8; 3]| {
@@ -306,17 +306,17 @@ fn verify_ledger_row_hover(rig: &Rig, win: &MainWindow, scale: f32) {
             .sum::<u32>()
     };
     pointer(win, 100., 10.);
-    rig.draw((40, 412, 40, 26), scale);
+    rig.draw((40, 426, 40, 26), scale);
     rig.advance(200);
-    assert_eq!(sample(), rest, "静止列表行应为 surface 底色");
+    assert_eq!(sample(), rest, "静止列表行应为 row_bg 底色");
 
-    pointer(win, 100., 425.);
-    rig.draw((40, 412, 40, 26), scale);
+    pointer(win, 100., 439.);
+    rig.draw((40, 426, 40, 26), scale);
     rig.advance(60);
     assert_eq!(sample(), hovered, "悬停 60ms 后列表行底色应已到终值");
 
     pointer(win, 100., 10.);
-    rig.draw((40, 412, 40, 26), scale);
+    rig.draw((40, 426, 40, 26), scale);
     rig.advance(60);
     let mid = sample();
     assert!(
@@ -375,6 +375,112 @@ fn verify_hover_crossfade(rig: &Rig, win: &MainWindow, scale: f32) {
     }
 }
 
+/// 浅色→深色主题切换过程：0、60、120、180、260 ms 导出整窗画面，
+/// 断言 120 ms 时窗口底色、表格行底色、文字颜色、分隔线均处于两端之间，260 ms 全部到达终值。
+fn verify_theme_transition(
+    rig: &Rig,
+    win: &MainWindow,
+    scale: f32,
+    dir: Option<&Path>,
+    suffix: &str,
+) {
+    let distance = |a: [u8; 3], b: [u8; 3]| {
+        a.into_iter()
+            .zip(b)
+            .map(|(x, y)| u32::from(x.abs_diff(y)))
+            .sum::<u32>()
+    };
+    let is_between = |start: [u8; 3], mid: [u8; 3], end: [u8; 3]| {
+        distance(start, mid) > 0
+            && distance(mid, end) > 0
+            && distance(start, mid) + distance(mid, end) == distance(start, end)
+    };
+    let colors = |theme: &Theme<'_>| {
+        [
+            ("窗口底色", color(theme.get_bg())),
+            ("表格行底色", color(theme.get_row_bg())),
+            ("文字颜色", color(theme.get_text())),
+            ("分隔线", color(theme.get_hairline())),
+        ]
+    };
+
+    let crop = (0, 0, 1160, 720);
+    let theme = win.global::<Theme>();
+    theme.set_reduce_motion(false);
+    theme.set_mode(ThemeMode::Light);
+    rig.draw(crop, scale);
+    rig.advance(300);
+    let light = colors(&theme);
+    let (w0, h0, rgb0) = rig.draw(crop, scale);
+
+    // 预取深色端点值，便于同时校验主题属性与实际渲染像素
+    theme.set_mode(ThemeMode::Dark);
+    let dark = colors(&theme);
+    let (_, _, rgb_dark) = rig.draw(crop, scale);
+    // 在静止浅色/深色整窗画面中定位四处颜色对应的真实像素坐标
+    let total_px = (w0 * h0) as usize;
+    let px_at =
+        |rgb: &[u8], idx: usize| -> [u8; 3] { rgb[idx * 3..idx * 3 + 3].try_into().unwrap() };
+    let sample_indices: [usize; 4] = std::array::from_fn(|k| {
+        (0..total_px)
+            .find(|&idx| px_at(&rgb0, idx) == light[k].1 && px_at(&rgb_dark, idx) == dark[k].1)
+            .unwrap_or_else(|| panic!("未在整窗画面中找到 {} 的匹配像素", light[k].0))
+    });
+
+    // 切回浅色并稳定，再启用主题过渡动画
+    theme.set_mode(ThemeMode::Light);
+    rig.draw(crop, scale);
+    rig.advance(300);
+    theme.invoke_enable_theme_motion();
+    rig.draw(crop, scale);
+
+    // 触发浅色 → 深色切换并采样 0、60、120、180、260 ms
+    theme.set_mode(ThemeMode::Dark);
+    let mut last = 0;
+    for t in [0u64, 60, 120, 180, 260] {
+        rig.advance(t - last);
+        let (w, h, rgb) = rig.draw(crop, scale);
+        if let Some(dir) = dir {
+            fs::write(
+                dir.join(format!("theme-transition-{suffix}-{t:03}ms.png")),
+                png(w, h, &rgb),
+            )
+            .unwrap();
+        }
+        let current = colors(&theme);
+        if t == 120 {
+            for k in 0..4 {
+                let (name, start) = light[k];
+                let end = dark[k].1;
+                let mid_prop = current[k].1;
+                assert!(
+                    is_between(start, mid_prop, end),
+                    "120ms 时主题属性 {name} 应处于两端之间：{start:?} -> {mid_prop:?} -> {end:?}"
+                );
+                let mid_px = px_at(&rgb, sample_indices[k]);
+                assert!(
+                    is_between(start, mid_px, end),
+                    "120ms 时画面像素 {name} 应处于两端之间：{start:?} -> {mid_px:?} -> {end:?}"
+                );
+            }
+        } else if t == 260 {
+            for k in 0..4 {
+                let (name, end) = dark[k];
+                assert_eq!(
+                    current[k].1, end,
+                    "260ms 时主题属性 {name} 应到达终值 {end:?}"
+                );
+                assert_eq!(
+                    px_at(&rgb, sample_indices[k]),
+                    end,
+                    "260ms 时画面像素 {name} 应到达终值 {end:?}"
+                );
+            }
+        }
+        last = t;
+    }
+}
+
 fn pointer(win: &MainWindow, x: f32, y: f32) {
     win.window().dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(x, y),
@@ -403,7 +509,7 @@ fn measure_strokes(rig: &Rig, win: &MainWindow, scale: f32, metric: usize) -> (u
     rig.advance(1000);
     rig.draw((0, 0, 1, 1), scale);
     rig.advance(240);
-    let (width, height, pixels) = rig.draw((0, 0, 776, 225), scale);
+    let (width, height, pixels) = rig.draw((0, 0, 776, 239), scale);
     let c = win.global::<Theme>().get_charge();
     let rgb = [c.red(), c.green(), c.blue()];
     let matches = |x: usize, y: usize| {
@@ -411,7 +517,7 @@ fn measure_strokes(rig: &Rig, win: &MainWindow, scale: f32, metric: usize) -> (u
         pixels[i..i + 3] == rgb
     };
     let l = |p: f32| (p * scale).round() as usize;
-    let horizontal = (l(92.)..l(110.)).filter(|&y| matches(l(32.), y)).count();
+    let horizontal = (l(100.)..l(118.)).filter(|&y| matches(l(32.), y)).count();
     let x = 16. + (1160. - 48.) * 2. / 3. * [0., 14., 28., 42., 51.][metric] / 60.;
     let vertical = (l(x - 7.)..l(x + 8.))
         .filter(|&x| matches(x, (height as usize) - l(48.)))
@@ -514,12 +620,12 @@ fn production_motion_frames() {
             }
             measure_strokes(&rig, &win, scale, 0);
         }
-        // 短值与长值需要明显不同字号；刚切换的同一节拍不能先跳动旧字型。
+        // 读数的数字变化时直接换成新值，不加过渡（docs/ui.md §2.3、§4.2）。
         for (direction, value) in [
             ("short-long", "$123,456,789,012.34"),
             ("long-short", "$180.32"),
         ] {
-            let crop = (23, 182, 165, 40);
+            let crop = (23, 196, 165, 40);
             let before = rig.draw(crop, scale).2;
             over.set_cost(value.into());
             let immediate = rig.draw(crop, scale).2;
@@ -527,10 +633,10 @@ fn production_motion_frames() {
             let during = rig.draw(crop, scale).2;
             rig.advance(200);
             let after = rig.draw(crop, scale).2;
-            if before != immediate || during == before || during == after || after == before {
+            if immediate == before || during != immediate || after != immediate {
                 failures
                     .borrow_mut()
-                    .push(format!("{} 读数字号交接 {direction} 未衔接", s.suffix));
+                    .push(format!("{} 读数换值 {direction} 未立即稳定", s.suffix));
             }
         }
         pointer(&win, 1138., 20.);
@@ -547,7 +653,7 @@ fn production_motion_frames() {
         let bg = color(theme.get_bg());
         let fill = color(theme.get_charge_off());
         let range_y = (theme.get_titlebar_height() + theme.get_client_bar_height()).round() as u32;
-        let range_crop = (0, range_y, 900, 38);
+        let range_crop = (0, range_y, 900, 44);
         let geom = RangeRowGeometry::from_theme(&theme, range_y, scale);
         // 切换前的静止画面：从按钮上/下边框行量出 6 个按钮与 5 个空隙。
         let (rest_w, _, rest_rgb) = rig.draw(range_crop, scale);
@@ -631,11 +737,11 @@ fn production_motion_frames() {
         clients.set_selected_plugin_id("N".into());
         s.record_with(
             "U68-client",
-            (0, 40, 425, 65),
+            (0, 40, 425, 73),
             [35, 130, 255, 410],
             |time, w, rgb| {
                 let at = |x, y| pixel(w, rgb, scale, x, y);
-                let line: Vec<_> = (1..425).filter(|x| at(*x as f32, 63.3) == yellow).collect();
+                let line: Vec<_> = (1..425).filter(|x| at(*x as f32, 71.3) == yellow).collect();
                 let ends = (*line.first().expect("底部亮条"), *line.last().unwrap());
                 match time {
                     35 => {
@@ -643,7 +749,7 @@ fn production_motion_frames() {
                             ends.0 <= 2 && (105..=109).contains(&ends.1),
                             "收底时不能提前滑动：{ends:?}"
                         );
-                        assert!(at(4., 4.) != fill && at(4., 52.) == fill && at(254., 52.) != fill);
+                        assert!(at(4., 4.) != fill && at(4., 60.) == fill && at(254., 60.) != fill);
                     }
                     130 | 255 => {
                         let limits = if time == 130 {
@@ -656,45 +762,45 @@ fn production_motion_frames() {
                             "第 {time}ms 的条位置：{ends:?}"
                         );
                         assert!(
-                            (4..410).step_by(12).all(|x| at(x as f32, 61.) != fill),
+                            (4..410).step_by(12).all(|x| at(x as f32, 69.) != fill),
                             "平移时不可以先展开底色"
                         );
                     }
                     _ => {
                         assert!((251..=253).contains(&ends.0) && (322..=324).contains(&ends.1));
                         assert!(
-                            at(254., 4.) != fill && at(254., 52.) == fill && at(4., 52.) != fill,
+                            at(254., 4.) != fill && at(254., 60.) == fill && at(4., 60.) != fill,
                             "最后一段应只在新项向上展开"
                         );
                     }
                 }
             },
         );
-        let (w, _, rgb) = rig.draw((0, 40, 425, 65), scale);
+        let (w, _, rgb) = rig.draw((0, 40, 425, 73), scale);
         assert_eq!(
             pixel(w, &rgb, scale, 254., 3.),
             fill,
             "最终新项顶边以内必须已填满"
         );
-        assert_ne!(pixel(w, &rgb, scale, 4., 52.), fill, "旧项没有残留");
-        pointer(&win, 145., 72.);
-        press(&win, 145., 72., true);
-        pointer(&win, 336., 72.);
-        rig.draw((0, 40, 425, 65), scale);
+        assert_ne!(pixel(w, &rgb, scale, 4., 60.), fill, "旧项没有残留");
+        pointer(&win, 145., 76.);
+        press(&win, 145., 76., true);
+        pointer(&win, 336., 76.);
+        rig.draw((0, 40, 425, 73), scale);
         if !clients.get_drag_moved() {
             failures
                 .borrow_mut()
                 .push(format!("{} 真实拖拽未到达阈值", s.suffix));
         }
-        s.record("U69-insert", (0, 40, 425, 65), [16, 52, 108, 162]);
-        press(&win, 336., 72., false);
+        s.record("U69-insert", (0, 40, 425, 73), [16, 52, 108, 162]);
+        press(&win, 336., 76., false);
         win.window().dispatch_event(WindowEvent::PointerExited);
         win.set_chart_metric(3);
         over.set_requests("361".into());
-        s.record("U70-readouts", (0, 148, 775, 80), [18, 65, 138, 217]);
+        s.record("U70-readouts", (0, 162, 775, 80), [18, 65, 138, 217]);
         ledger.set_dimension(LedgerDimension::Session);
         ledger.set_status_filter(app::bridge::main_window::ui::LedgerStatusFilter::Unpriced);
-        s.record("U65-ledger", (0, 330, 1160, 64), [18, 66, 139, 215]);
+        s.record("U65-ledger", (0, 344, 1160, 64), [18, 66, 139, 215]);
         verify_ledger_row_hover(&rig, &win, scale);
         // 启停及相邻让位不构造轨迹；由 client_bar 集成测试驱动真实插件写入并取帧。
         win.set_settings_open(true);
@@ -740,6 +846,9 @@ fn production_motion_frames() {
         s.record("U69-settings", (145, 148, 440, 150), [16, 52, 108, 162]);
         press(&win, 320., 264., false);
         rig.advance(220);
+        if mode == ThemeMode::Light && (scale - 1.0).abs() < f32::EPSILON {
+            verify_theme_transition(&rig, &win, scale, output.as_deref(), &s.suffix);
+        }
         win.hide().unwrap();
     }
     let failures = failures.into_inner();

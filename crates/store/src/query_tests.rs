@@ -124,6 +124,8 @@ fn record(
         granularity: Granularity::Request,
         tokens: tokens(input, 50, 20),
         reported_cost: None,
+        duration_ms: None,
+        first_token_ms: None,
     }
 }
 
@@ -1748,4 +1750,144 @@ fn session_groups_show_latest_non_null_title() {
             (UsageGroupKey::Session(Some("one".into())), Some("B".into())),
         ]
     );
+}
+
+#[test]
+fn timed_totals_match_direct_events_across_dimensions_partial_ranges_and_missing_durations() {
+    let dir = TestDir::new();
+    let mut db = open(dir.db()).unwrap();
+    let tz = TimeZone::UTC;
+    rebuild_rollup(&mut db, None, &tz).unwrap();
+    let pricer = test_pricer();
+
+    let state = file_state(
+        "plugin-alpha",
+        "main",
+        "timed.jsonl",
+        0,
+        None,
+        false,
+        "2026-12-07T12:00:00Z",
+    );
+    let make = |id: &str,
+                ts: &str,
+                model: &str,
+                session: Option<&str>,
+                cwd: Option<&str>,
+                output: u64,
+                duration_ms: Option<u64>,
+                first_token_ms: Option<u64>| {
+        let mut r = record(id, "plugin-alpha", "main", ts, model, session, cwd, 100);
+        r.tokens.output = output;
+        r.duration_ms = duration_ms;
+        r.first_token_ms = first_token_ms;
+        (r, DuplicatePolicy::Ignore)
+    };
+    let batch = vec![
+        // 混有缺失耗时与 0 耗时的分组：只统计 duration_ms > 0 的请求
+        make(
+            "t1",
+            "2026-12-07T00:30:00Z",
+            "model-usd-t0",
+            Some("s1"),
+            Some("/proj/a"),
+            100,
+            Some(2000),
+            Some(100),
+        ),
+        make(
+            "t2",
+            "2026-12-07T01:30:00Z",
+            "model-usd-t0",
+            Some("s1"),
+            Some("/proj/a"),
+            200,
+            None,
+            None,
+        ),
+        make(
+            "t3",
+            "2026-12-07T02:30:00Z",
+            "model-usd-t0",
+            Some("s1"),
+            Some("/proj/a"),
+            50,
+            Some(0),
+            Some(0),
+        ),
+        make(
+            "t4",
+            "2026-12-07T03:30:00Z",
+            "model-usd-t0",
+            Some("s1"),
+            Some("/proj/a"),
+            300,
+            Some(3000),
+            Some(250),
+        ),
+        // 全缺失耗时的分组：两项合计均为 0
+        make(
+            "t5",
+            "2026-12-07T02:00:00Z",
+            "model-usd-t1",
+            Some("s2"),
+            Some("/proj/b"),
+            500,
+            None,
+            None,
+        ),
+    ];
+    write_usage(&mut db, &batch, UsageFile::State(&state), &pricer, &tz).unwrap();
+
+    let full_day = UsageRange::from(DateRange {
+        start: date(2026, 12, 7),
+        end: date(2026, 12, 7),
+    });
+    // 非整日、非整小时范围：覆盖 t1 (00:30), t2 (01:30), t3 (02:30), t5 (02:00)，不含 t4 (03:30)
+    let partial = UsageRange::between(
+        "2026-12-07T00:15:00Z".parse().unwrap(),
+        "2026-12-07T03:00:00Z".parse().unwrap(),
+        &tz,
+    )
+    .unwrap();
+
+    for (range, expected_s1) in [(full_day, (400_u64, 5000_u64)), (partial, (100, 2000))] {
+        for dim in [
+            UsageDimension::Model,
+            UsageDimension::Plugin,
+            UsageDimension::Project,
+            UsageDimension::Session,
+        ] {
+            let groups =
+                query_usage_groups(&db, dim, range, &tz, None, LedgerStatusFilter::All).unwrap();
+            let sum_timed: (u64, u64) = groups.iter().fold((0, 0), |(o, d), g| {
+                (o + g.timed_output, d + g.timed_duration_ms)
+            });
+            assert_eq!(sum_timed, expected_s1, "{dim:?}");
+            for g in &groups {
+                match &g.key {
+                    UsageGroupKey::Model(m) if m == "model-usd-t1" => {
+                        assert_eq!((g.timed_output, g.timed_duration_ms), (0, 0));
+                    }
+                    UsageGroupKey::Session(Some(s)) if s == "s2" => {
+                        assert_eq!((g.timed_output, g.timed_duration_ms), (0, 0));
+                    }
+                    UsageGroupKey::Session(Some(s)) if s == "s1" => {
+                        assert_eq!((g.timed_output, g.timed_duration_ms), expected_s1);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // query_sessions_page 与明细一致
+    let sessions = query_sessions_page(&db, &LedgerFilter::default(), None, 10).unwrap();
+    let by_session: std::collections::BTreeMap<_, _> = sessions
+        .rows
+        .into_iter()
+        .map(|s| (s.session, (s.timed_output, s.timed_duration_ms)))
+        .collect();
+    assert_eq!(by_session.get("s1"), Some(&(400, 5000)));
+    assert_eq!(by_session.get("s2"), Some(&(0, 0)));
 }

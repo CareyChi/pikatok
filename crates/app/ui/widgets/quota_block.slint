@@ -6,6 +6,9 @@
 import { Theme } from "../theme.slint";
 import { Button } from "button.slint";
 import { LetterMark } from "letter_mark.slint";
+import { QuotaBar, QuotaBarMetrics, QuotaBlockTier } from "quota_bar.slint";
+
+export { QuotaBlockTier }
 
 // 窗口颜色档位；dim 用于出错账户与回满时间已过的窗口
 export enum QuotaBlockTone {
@@ -15,24 +18,12 @@ export enum QuotaBlockTone {
     dim,
 }
 
-// 额度条填充色的四档：按剩余比例分档，由 Rust 给出（ui.md §4.4）
-export enum QuotaBlockTier {
-    // 剩余 ≥ 75%
-    ok,
-    // 剩余 ≥ 50%
-    mid,
-    // 剩余 ≥ 25%
-    ahead,
-    // 剩余 < 25%
-    low,
-}
-
 // 窗口与账户组的固定高度：块内布局与块的下限高度都用它
 export global QuotaBlockMetrics {
     // 额度条分块的高、块间距与两端圆角（ui.md §4.4）
-    out property <length> bar-height: 6px;
-    out property <length> bar-gap: 3px;
-    out property <length> bar-radius: 3px;
+    out property <length> bar-height: QuotaBarMetrics.bar-height;
+    out property <length> bar-gap: QuotaBarMetrics.bar-gap;
+    out property <length> bar-radius: QuotaBarMetrics.bar-radius;
     // 标签行 + 间距 + 额度条 + 节奏刻度
     out property <length> window-height: Theme.space_16 + Theme.space_4 + 6px + Theme.space_4;
     // 两个窗口并排成一行，账户组占一行高
@@ -87,68 +78,6 @@ component QuotaHover inherits TouchArea {
         } else {
             root.hide_tip();
         }
-    }
-}
-
-// 额度条的一段：熄灭部分用 charge-off，点亮部分按剩余比例着色。
-// 整条两端圆角 3，由外框裁掉其余各段不需要圆角的一端。
-component QuotaSegment inherits Rectangle {
-    // 0..1 的点亮比例
-    in property <float> fill: 0;
-    in property <color> fill-color: Theme.ok;
-    // 是否是整条的首段、末段：决定哪一端为圆角
-    in property <bool> first: false;
-    in property <bool> last: false;
-
-    // 点亮部分的宽度
-    private property <length> fill-width: root.width * max(0, min(1, root.fill));
-
-    clip: true;
-
-    // 内层矩形比本段宽出一段，多出的部分由外框裁掉：首段多出的在右端，
-    // 其余段多出的在左端，于是只有该保留圆角的一端留在框内。
-    Rectangle {
-        x: root.first ? Theme.zero : -Theme.space_8;
-        width: root.width + Theme.space_8;
-        height: root.height;
-        border-radius: root.first || root.last ? QuotaBlockMetrics.bar-radius : Theme.zero;
-        clip: true;
-
-        Rectangle {
-            width: parent.width;
-            height: parent.height;
-            background: Theme.charge_off;
-        }
-
-        Rectangle {
-            x: root.first ? Theme.zero : Theme.space_8;
-            width: root.fill-width;
-            height: parent.height;
-            background: root.fill-color;
-        }
-    }
-}
-
-// 额度条：4 个分块，每块代表 25%，高 6，块间距 3
-component QuotaBar inherits Rectangle {
-    // 4 个分块各自的点亮比例（0..1），由 Rust 按剩余比例算出
-    in property <[float]> fills: [];
-    in property <color> bar-color: Theme.ok;
-
-    height: QuotaBlockMetrics.bar-height;
-
-    // 分块宽度：条宽减去块间距后均分
-    private property <length> segment-width: max(Theme.zero,
-        (root.width - QuotaBlockMetrics.bar-gap * 3) / 4);
-
-    for fill[index] in root.fills : QuotaSegment {
-        x: index * (root.segment-width + QuotaBlockMetrics.bar-gap);
-        width: root.segment-width;
-        height: root.height;
-        fill: fill;
-        fill-color: root.bar-color;
-        first: index == 0;
-        last: index == root.fills.length - 1;
     }
 }
 

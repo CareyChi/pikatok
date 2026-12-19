@@ -45,8 +45,9 @@ component ChannelPicker inherits Rectangle {
         background: Theme.transparent_color;
 
         Rectangle {
-            background: i-touch.has-hover ? Theme.charge_off : Theme.transparent_color;
-            animate background { duration: Theme.motion_hover; easing: ease-out; }
+            private property <float> hover_amount: i-touch.has-hover ? 1 : 0;
+            animate hover_amount { duration: Theme.motion_hover; easing: ease-out; }
+            background: Theme.charge_off.with-alpha(self.hover_amount);
             clip: true;
             Rectangle {
                 x: i-slider.x - i-segment.x; width: i-slider.width;

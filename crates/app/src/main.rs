@@ -399,14 +399,69 @@ fn apply_main_frame(main_window: &MainWindow) {
     }
 }
 
-/// 深浅色变化后更新边框颜色；尚未创建原生窗口的窗口在首次显示时应用。
-fn refresh_window_frames(panel: &PanelWindow, main_window: &MainWindow) {
+const THEME_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+thread_local! {
+    static THEME_FRAME_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
+}
+
+fn stop_theme_frame_timer() {
+    THEME_FRAME_TIMER.with_borrow(|slot| {
+        if let Some(timer) = slot.as_ref() {
+            timer.stop();
+        }
+    });
+}
+
+fn refresh_frames_now(panel: &PanelWindow, main_window: &MainWindow) {
     if panel.window().has_winit_window() {
         apply_panel_frame(panel);
     }
     if main_window.window().has_winit_window() {
         apply_main_frame(main_window);
     }
+}
+
+fn window_frame_settled(window: &slint::Window, theme: &Theme<'_>) -> bool {
+    !(window.has_winit_window() && window.is_visible())
+        || app::tray::theme_frame_settled(theme.get_shade(), theme.get_dark())
+}
+
+fn frames_settled(panel: &PanelWindow, main_window: &MainWindow) -> bool {
+    window_frame_settled(panel.window(), &panel.global::<Theme>())
+        && window_frame_settled(main_window.window(), &main_window.global::<Theme>())
+}
+
+/// 深浅色变化后更新边框颜色；尚未创建原生窗口的窗口在首次显示时应用。
+/// 渐变期间按 16 ms 逐帧跟随 `Theme.window_border`，到位后停止定时器。
+fn refresh_window_frames(panel: &PanelWindow, main_window: &MainWindow) {
+    refresh_frames_now(panel, main_window);
+    if frames_settled(panel, main_window) {
+        stop_theme_frame_timer();
+        return;
+    }
+    let panel_weak = panel.as_weak();
+    let main_weak = main_window.as_weak();
+    THEME_FRAME_TIMER.with_borrow_mut(|slot| {
+        let timer = slot.get_or_insert_with(slint::Timer::default);
+        if timer.running() {
+            return;
+        }
+        timer.start(
+            slint::TimerMode::Repeated,
+            THEME_FRAME_INTERVAL,
+            move || {
+                let (Some(panel), Some(main)) = (panel_weak.upgrade(), main_weak.upgrade()) else {
+                    stop_theme_frame_timer();
+                    return;
+                };
+                refresh_frames_now(&panel, &main);
+                if frames_settled(&panel, &main) {
+                    stop_theme_frame_timer();
+                }
+            },
+        );
+    });
 }
 
 fn to_theme_mode(theme: SettingsTheme) -> ThemeMode {
@@ -541,13 +596,17 @@ fn show_panel(
     main_window
         .global::<Theme>()
         .set_reduce_motion(reduce_motion);
+    let first_native = !panel.window().has_winit_window();
     if let Err(error) = panel.show() {
         eprintln!("显示面板失败：{error}");
         return;
     }
-    fade_panel(panel, popup, true, panel_fade_duration());
     configure_native_window(panel, Some(main_window));
-    apply_panel_frame(panel);
+    if first_native {
+        panel.global::<Theme>().invoke_enable_theme_motion();
+    }
+    fade_panel(panel, popup, true, panel_fade_duration());
+    refresh_window_frames(panel, main_window);
     // Windows 上指针停留弹出，不抢焦点；其他系统从菜单打开，靠失焦隐藏。
     #[cfg(target_os = "windows")]
     if let Err(error) = app::platform::raise_window(panel.window()) {
@@ -586,10 +645,20 @@ fn check_panel_pointer(
 /// 事件循环刚启动时创建隐藏的原生面板，不能撤下先于本回调到达的真实悬停。
 #[cfg(windows)]
 fn prime_hidden_panel(panel: &PanelWindow) {
-    if !panel.window().is_visible()
-        && let Err(error) = panel.show().and_then(|()| panel.hide())
-    {
-        eprintln!("创建面板窗口失败：{error}");
+    if !panel.window().is_visible() {
+        let first_native = !panel.window().has_winit_window();
+        match panel.show() {
+            Ok(()) => {
+                configure_native_window(panel, None);
+                if first_native {
+                    panel.global::<Theme>().invoke_enable_theme_motion();
+                }
+                if let Err(error) = panel.hide() {
+                    eprintln!("创建面板窗口失败：{error}");
+                }
+            }
+            Err(error) => eprintln!("创建面板窗口失败：{error}"),
+        }
     }
 }
 
@@ -919,6 +988,7 @@ where
             .set_reduce_motion(reduce_motion);
         panel.global::<Theme>().set_reduce_motion(reduce_motion);
 
+        let first_native = !main_window.window().has_winit_window();
         if let Err(error) = main_window.show() {
             eprintln!("显示主窗口失败：{error}");
             return;
@@ -939,7 +1009,10 @@ where
         if let Some(t) = theme {
             apply_winit_theme(panel, Some(main_window), t);
         }
-        apply_main_frame(main_window);
+        if first_native {
+            main_window.global::<Theme>().invoke_enable_theme_motion();
+        }
+        refresh_window_frames(panel, main_window);
         main_window.set_is_maximized(self.geometry.maximized);
         self.visible = true;
         self.reload_series(main_window);
@@ -1831,6 +1904,8 @@ fn run_ui<C: 'static>(
 
     let (actions_tx, actions) = unbounded();
     let attention_tx = actions_tx.clone();
+    #[cfg(target_os = "windows")]
+    let menu_actions_tx = actions_tx.clone();
     {
         let mut profiles = views.profiles().borrow_mut();
         // 托盘发起的切换需要用户决定时打开主窗口。
@@ -1990,6 +2065,7 @@ fn run_ui<C: 'static>(
                 let result = async {
                     let native = main.window().winit_window().await?;
                     apply_winit_theme(&panel, Some(&main), native.theme());
+                    main.global::<Theme>().invoke_enable_theme_motion();
                     install_resize_frame(main.window())?;
                     let border = main.global::<Theme>().get_window_border();
                     main.set_compositor_frame(apply_frame_now(main.window(), border));
@@ -2236,7 +2312,7 @@ fn run_ui<C: 'static>(
         }
     };
     UI_PUMP.set(Some(Box::new(pump)));
-    // 面板的原生窗口随事件循环启动以隐藏状态建好，首次弹出即可从全透明渐显。
+    // 面板与托盘菜单的原生窗口随事件循环启动提前建好，避免首次弹出闪烁与焦点异常。
     #[cfg(target_os = "windows")]
     {
         let panel_weak = panel.as_weak();
@@ -2244,6 +2320,13 @@ fn run_ui<C: 'static>(
             if let Some(panel) = panel_weak.upgrade() {
                 prime_hidden_panel(&panel);
             }
+            let prev = CREATING_PANEL.replace(true);
+            app::tray::prime_menu(move |action| {
+                // 界面退出后接收端随之释放。
+                let _ = menu_actions_tx.send(action);
+                wake_ui();
+            });
+            CREATING_PANEL.set(prev);
         })?;
     }
     let result = slint::run_event_loop_until_quit();
@@ -2718,7 +2801,7 @@ mod tests {
         assert_eq!(geo.x, Some(120));
         assert_eq!(geo.y, Some(90));
 
-        // 1960 / 1.75 = 1120, 1260 / 1.75 = 720
+        // 1960 / 1.75 = 1120, 1260 / 1.75 = 720，抬升到最小高度 732
         assert!(apply_resized_event(
             &mut geo,
             true,
@@ -2732,7 +2815,7 @@ mod tests {
             false,
         ));
         assert_eq!(geo.width, 1120);
-        assert_eq!(geo.height, 720);
+        assert_eq!(geo.height, 732);
 
         assert!(apply_moved_event(&mut geo, true, 200, 150, false, false));
         assert_eq!(geo.x, Some(200));
@@ -2753,7 +2836,7 @@ mod tests {
         ));
         assert!(geo.maximized);
         assert_eq!(geo.width, 1120);
-        assert_eq!(geo.height, 720);
+        assert_eq!(geo.height, 732);
 
         assert!(apply_resized_event(
             &mut geo,
@@ -2769,7 +2852,7 @@ mod tests {
         ));
         assert!(!geo.maximized);
         assert_eq!(geo.width, 1120);
-        assert_eq!(geo.height, 720);
+        assert_eq!(geo.height, 732);
 
         // 小于最小尺寸的缩放事件抬升到有效最小尺寸（1085 × 678）
         assert!(apply_resized_event(

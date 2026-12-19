@@ -197,7 +197,7 @@ impl Selected<'_> {
 }
 
 /// 额度条填充色的档位：按剩余比例分四档（ui.md §4.4）。
-fn tier(remaining_ppm: u32) -> QuotaTier {
+pub(crate) fn tier(remaining_ppm: u32) -> QuotaTier {
     if remaining_ppm >= TIER_OK_PPM {
         QuotaTier::Ok
     } else if remaining_ppm >= TIER_MID_PPM {
@@ -210,7 +210,7 @@ fn tier(remaining_ppm: u32) -> QuotaTier {
 }
 
 /// 4 个分块各自的点亮比例，左起点亮；边界分块按比例部分填充。
-fn fills(remaining_ppm: u32) -> Vec<f32> {
+pub(crate) fn fills(remaining_ppm: u32) -> Vec<f32> {
     (0..SEGMENTS)
         .map(|segment| {
             remaining_ppm
