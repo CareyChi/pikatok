@@ -369,6 +369,27 @@ impl Harness {
 
     /// 浅色与深色各存一张。
     fn shot(&self, name: &str) {
+        // 存图只保留合成的显示路径；实际文件读取与断言继续使用真实的隔离目录。
+        let data = self.data();
+        let temp = std::env::temp_dir();
+        let prefix = temp.to_string_lossy();
+        let display =
+            |path: &SharedString| path.as_str().replace(&*prefix, "{fixture-temp}").into();
+        let original_consent = data.get_consent();
+        let mut consent = original_consent.clone();
+        consent.source_dir = display(&consent.source_dir);
+        let original_manifest = data.get_manifest_path();
+        let original_roots = data.get_roots();
+        let roots = original_roots
+            .iter()
+            .map(|mut row| {
+                row.path = display(&row.path);
+                row
+            })
+            .collect::<Vec<_>>();
+        data.set_consent(consent);
+        data.set_manifest_path(display(&original_manifest));
+        data.set_roots(slint::ModelRc::new(slint::VecModel::from(roots)));
         for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
             self.window.global::<Theme>().set_mode(mode);
             let rgb = self.render();
@@ -379,6 +400,9 @@ impl Harness {
             )
             .unwrap();
         }
+        data.set_roots(original_roots);
+        data.set_manifest_path(original_manifest);
+        data.set_consent(original_consent);
     }
 
     fn resize(&self, width: f32, height: f32) {
@@ -468,12 +492,105 @@ fn write_user_plugin(data_dir: &Path, id: &str, manifest: &str) {
     fs::write(directory.join("plugin.toml"), manifest).unwrap();
 }
 
+/// 重放真实按下、移动与松开，不直接调用排序回调。松开后的无键移动不能滚动页面。
+fn check_drag_insert_and_page_pan(harness: &Harness) {
+    harness.window.set_settings_open(true);
+    harness.window.global::<Theme>().set_reduce_motion(true);
+    let rows: Vec<_> = (0..12)
+        .map(|i| PluginRow {
+            id: format!("demo-{i}").into(),
+            name: format!("Example {i}").into(),
+            group: PluginGroup::Found,
+            group_head: i == 0,
+            ..Default::default()
+        })
+        .collect();
+    harness
+        .data()
+        .set_rows(std::rc::Rc::new(slint::VecModel::from(rows)).into());
+    let moves = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&moves);
+    harness.data().on_reorder_requested(move |from, to| {
+        seen.borrow_mut().push((from.to_string(), to.to_string()));
+    });
+    let clicks = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&clicks);
+    harness
+        .data()
+        .on_expand_toggled(move |id| seen.borrow_mut().push(id.to_string()));
+    harness.render();
+    let window = harness.window.window();
+    let button = PointerEventButton::Left;
+    let at = |y| LogicalPosition::new(320., y);
+    let drag = |y, end| {
+        window.dispatch_event(WindowEvent::PointerMoved { position: at(y) });
+        window.dispatch_event(WindowEvent::PointerPressed {
+            position: at(y),
+            button,
+        });
+        window.dispatch_event(WindowEvent::PointerMoved { position: at(end) });
+        harness.render();
+    };
+    let release = |y| {
+        window.dispatch_event(WindowEvent::PointerReleased {
+            position: at(y),
+            button,
+        });
+        harness.pump_until(|| !harness.data().get_landing());
+    };
+    harness.click(320., 178.);
+    assert_eq!(clicks.borrow().as_slice(), ["demo-0"]);
+    drag(178., 264.);
+    assert_eq!(harness.data().get_dragging_id(), "demo-0");
+    release(264.);
+    assert_eq!(
+        moves.borrow().as_slice(),
+        [("demo-0".into(), "demo-2".into())]
+    );
+    assert_eq!(clicks.borrow().len(), 1);
+    window.dispatch_event(WindowEvent::PointerMoved { position: at(590.) });
+    harness.render();
+    harness.click(320., 178.);
+    assert_eq!(clicks.borrow().as_slice(), ["demo-0", "demo-0"]);
+
+    drag(178., 264.);
+    harness.key(Key::Escape);
+    release(264.);
+    assert_eq!(moves.borrow().len(), 1);
+    drag(178., 264.);
+    let outside = LogicalPosition::new(15., 264.);
+    window.dispatch_event(WindowEvent::PointerMoved { position: outside });
+    harness.render();
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position: outside,
+        button,
+    });
+    harness.pump_until(|| !harness.data().get_landing());
+    assert_eq!(moves.borrow().len(), 1);
+
+    window.dispatch_event(WindowEvent::PointerScrolled {
+        position: at(400.),
+        delta_x: 0.,
+        delta_y: -160.,
+    });
+    harness.render();
+    harness.click(320., 178.);
+    assert_ne!(clicks.borrow().last().map(String::as_str), Some("demo-0"));
+}
+
 #[test]
 fn plugin_section_and_consent_dialog() {
     common::init_resources();
     let (env_sender, env_received) = crossbeam_channel::unbounded();
     user_env::start(FakeUserEnv(env_sender), |_| {}).unwrap();
     let harness = Harness::new();
+    // Slint 后端为进程级单例，真实拖动与设置流程共用一次设定。
+    check_drag_insert_and_page_pan(&harness);
+    harness.data().set_rows(slint::ModelRc::default());
+    harness.window.global::<Theme>().set_reduce_motion(false);
+    harness.window.set_settings_open(false);
+    harness.render();
+
     let root = harness.root.clone();
     fs::create_dir_all(root.join("home/.example-agent")).unwrap();
     // 发送端留到用例结束，桥的信号线程才一直等待
@@ -563,12 +680,38 @@ fn plugin_section_and_consent_dialog() {
     assert!(added(&consent.access).is_empty());
     harness.render();
     harness.shot("consent-first");
-    harness.resize(920.0, 360.0);
+    // 在产品可用的短窗口中构造真正超高的访问声明，验证内容区域实际滚动。
+    let mut scroll_demo = consent.clone();
+    let sample = scroll_demo.access.paths.row_data(0).unwrap();
+    let paths: Vec<_> = (0..32)
+        .map(|i| {
+            let mut row = sample.clone();
+            row.value = format!("{{fixture}}/scope-{i:02}/read-only-example").into();
+            row
+        })
+        .collect();
+    scroll_demo.access.paths = slint::ModelRc::new(slint::VecModel::from(paths));
+    harness.data().set_consent(scroll_demo);
+    harness.resize(920.0, 600.0);
     harness.shot("consent-small");
-    for _ in 0..8 {
-        harness.key(Key::DownArrow);
-    }
+    let before = harness.render();
+    harness
+        .window
+        .window()
+        .dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(460.0, 300.0),
+            delta_x: 0.0,
+            delta_y: -240.0,
+        });
+    let after = harness.render();
+    let scroll_rows = 220 * 920 * 3..410 * 920 * 3;
+    assert_ne!(
+        before[scroll_rows.clone()],
+        after[scroll_rows],
+        "授权访问列表应实际滚动"
+    );
     harness.shot("consent-scrolled");
+    harness.data().set_consent(consent);
     harness.resize(1160.0, 640.0);
 
     // Esc 关闭对话框，不写入状态

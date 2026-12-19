@@ -8,6 +8,10 @@ version = "1.0.0"
 kind = "agent"
 notes = "适配本机会话记录 projects/*/*.jsonl 与子代理记录 projects/*/*/subagents/*.jsonl（2026-12-07 核实，客户端版本未核实）；用量取 providerData/rawUsage，credit 为积分不映射为费用；rawUsage/quota 为额度信息，本插件未接入"
 
+[detect]
+windows_apps = ["WorkBuddy", "WorkBuddy 0*", "WorkBuddy 1*", "WorkBuddy 2*", "WorkBuddy 3*", "WorkBuddy 4*", "WorkBuddy 5*", "WorkBuddy 6*", "WorkBuddy 7*", "WorkBuddy 8*", "WorkBuddy 9*"]
+linux_desktop = ["workbuddy.desktop"]
+
 [[root]]
 env = "WORKBUDDY_CONFIG_DIR"
 exclusive = true
@@ -131,3 +135,139 @@ session = { ctx = "session" }
 session_title = { ctx = "session_title" }
 cwd = { path = "/cwd" }
 subagent = { const = true }
+
+
+# 会话详情投影：只在用户打开会话时读取，不进入统计扫描。
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "assistant"
+when = [{ path = "/type", eq = "message" }, { path = "/role", eq = "assistant" }]
+text = { path = "/content" }
+injected = { first = [{ path = "/providerData/isMeta" }, { path = "/providerData/isCompactInternal" }] }
+time = { path = "/timestamp" }
+model = { path = "/providerData/model" }
+turn = { path = "/providerData/rootRequestId" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "user"
+when = [{ path = "/type", eq = "message" }, { path = "/role", eq = "user" }]
+text = { path = "/content" }
+injected = { first = [{ path = "/providerData/isMeta" }, { path = "/providerData/isCompactInternal" }] }
+time = { path = "/timestamp" }
+model = { path = "/providerData/model" }
+turn = { path = "/providerData/rootRequestId" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "thinking"
+when = [{ path = "/type", eq = "reasoning" }]
+text = { path = "/content" }
+time = { path = "/timestamp" }
+model = { path = "/providerData/model" }
+turn = { path = "/providerData/rootRequestId" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "tool_call"
+when = [{ path = "/type", eq = "function_call" }]
+tool_name = { path = "/name" }
+tool_id = { path = "/callId" }
+tool_args = { path = "/arguments" }
+time = { path = "/timestamp" }
+model = { path = "/providerData/model" }
+turn = { path = "/providerData/rootRequestId" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "tool_result"
+when = [{ path = "/type", eq = "function_call_result" }]
+tool_name = { path = "/name" }
+tool_id = { path = "/callId" }
+text = { path = "/output" }
+failed = { map = { path = "/status" }, table = { error = true, failed = true } }
+time = { path = "/timestamp" }
+model = { path = "/providerData/model" }
+turn = { path = "/providerData/rootRequestId" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "event"
+when = [{ path = "/type", eq = "summary" }]
+text = { const = "压缩" }
+time = { path = "/timestamp" }
+model = { path = "/providerData/model" }
+turn = { path = "/providerData/rootRequestId" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "subagents"
+kind = "assistant"
+when = [{ path = "/type", eq = "message" }, { path = "/role", eq = "assistant" }]
+text = { path = "/content" }
+injected = { first = [{ path = "/providerData/isMeta" }, { path = "/providerData/isCompactInternal" }] }
+time = { path = "/timestamp" }
+model = { path = "/providerData/model" }
+turn = { path = "/providerData/rootRequestId" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "subagents"
+kind = "user"
+when = [{ path = "/type", eq = "message" }, { path = "/role", eq = "user" }]
+text = { path = "/content" }
+injected = { first = [{ path = "/providerData/isMeta" }, { path = "/providerData/isCompactInternal" }] }
+time = { path = "/timestamp" }
+model = { path = "/providerData/model" }
+turn = { path = "/providerData/rootRequestId" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "subagents"
+kind = "thinking"
+when = [{ path = "/type", eq = "reasoning" }]
+text = { path = "/content" }
+time = { path = "/timestamp" }
+model = { path = "/providerData/model" }
+turn = { path = "/providerData/rootRequestId" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "subagents"
+kind = "tool_call"
+when = [{ path = "/type", eq = "function_call" }]
+tool_name = { path = "/name" }
+tool_id = { path = "/callId" }
+tool_args = { path = "/arguments" }
+time = { path = "/timestamp" }
+model = { path = "/providerData/model" }
+turn = { path = "/providerData/rootRequestId" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "subagents"
+kind = "tool_result"
+when = [{ path = "/type", eq = "function_call_result" }]
+tool_name = { path = "/name" }
+tool_id = { path = "/callId" }
+text = { path = "/output" }
+failed = { map = { path = "/status" }, table = { error = true, failed = true } }
+time = { path = "/timestamp" }
+model = { path = "/providerData/model" }
+turn = { path = "/providerData/rootRequestId" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "subagents"
+kind = "event"
+when = [{ path = "/type", eq = "summary" }]
+text = { const = "压缩" }
+time = { path = "/timestamp" }
+model = { path = "/providerData/model" }
+turn = { path = "/providerData/rootRequestId" }

@@ -8,13 +8,16 @@ use jiff::{
     ToSpan,
     civil::{Date, Weekday},
 };
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use store::{DailySeriesPoint, DateRange};
 
 use super::{
     RangeRulerState, converted_nano, days_between, format_nano_money, format_tokens_short,
     subtract_days, sum_tokens,
-    ui::{HeatCell, HeatMonth, HeatmapData as HeatmapGlobal, MainWindow, RangeBar},
+    ui::{
+        AxisTrack, BarPose, BarTrack, HeatCell, HeatMonth, HeatmapData as HeatmapGlobal,
+        MainWindow, RangeBar,
+    },
 };
 use crate::{
     bridge::panel::{PANEL_EMPTY_VALUE, format_count},
@@ -311,8 +314,142 @@ impl Agg {
     }
 }
 
-/// 把当前指标的柱数据与纵坐标写入窗口；范围为“全部”时同时写入热力图。
+fn mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn pose_at(track: &BarTrack, t: f32) -> BarPose {
+    let (a, b) = (&track.start, &track.end);
+    BarPose {
+        center: mix(a.center, b.center, t),
+        span: mix(a.span, b.span, t),
+        ratio: mix(a.ratio, b.ratio, t),
+        alpha: mix(a.alpha, b.alpha, t),
+    }
+}
+
+/// 最近日期在前。先按完整日/月对应；两批日期完全不交叠时才从右端按序对应。
+fn bar_tracks(
+    old: Vec<BarTrack>,
+    bars: &[RangeBar],
+    t: f32,
+    animate: bool,
+    date_opacity: Option<&dyn Fn(&BarTrack) -> f32>,
+) -> Vec<BarTrack> {
+    let mut remaining: BTreeMap<_, _> = old
+        .into_iter()
+        .filter_map(|mut track| {
+            let mut sampled = pose_at(&track, t);
+            if let Some(opacity) = date_opacity {
+                sampled.alpha = opacity(&track);
+                track.sampled_start = true;
+            }
+            track.start = sampled;
+            (track.index >= 0 || track.start.alpha > 0.).then(|| (track.date.clone(), track))
+        })
+        .collect();
+    let by_rank = !bars
+        .iter()
+        .any(|bar| remaining.contains_key(&bar.tooltip_date));
+    let ranks: BTreeMap<_, _> = remaining
+        .values()
+        .filter(|track| track.index >= 0)
+        .map(|track| (track.index, track.date.clone()))
+        .collect();
+    let mut result = Vec::with_capacity(bars.len());
+    for (i, bar) in bars.iter().enumerate() {
+        let end = BarPose {
+            center: 1. - (i as f32 + 0.5) / bars.len() as f32,
+            span: 1. / bars.len() as f32,
+            ratio: bar.ratio,
+            alpha: 1.,
+        };
+        let key = if by_rank {
+            ranks.get(&(i as i32))
+        } else {
+            Some(&bar.tooltip_date)
+        };
+        let old = key.and_then(|key| remaining.remove(key));
+        let start = if !animate {
+            end.clone()
+        } else if let Some(mut track) = old {
+            let mut pose = track.start.clone();
+            if date_opacity.is_some() && track.label != bar.day_label {
+                // 无共同日期时几何按右起序号接续，但两个不同日期的文字不能瞬间替换。
+                track.end = BarPose {
+                    alpha: 0.,
+                    ..end.clone()
+                };
+                track.index = -1;
+                result.push(track);
+                pose.alpha = 0.;
+            }
+            pose
+        } else {
+            BarPose {
+                ratio: 0.,
+                alpha: 0.,
+                ..end.clone()
+            }
+        };
+        result.push(BarTrack {
+            date: bar.tooltip_date.clone(),
+            label: bar.day_label.clone(),
+            index: i as i32,
+            sampled_start: animate && date_opacity.is_some(),
+            start,
+            end,
+        });
+    }
+    if animate {
+        for mut track in remaining.into_values() {
+            track.end = BarPose {
+                ratio: 0.,
+                alpha: 0.,
+                ..track.start.clone()
+            };
+            track.index = -1;
+            result.push(track);
+        }
+    }
+    result
+}
+
+fn axis_tracks(old: Vec<AxisTrack>, labels: [&str; 3], t: f32, animate: bool) -> Vec<AxisTrack> {
+    let mut result = Vec::new();
+    for mut track in old {
+        track.start = mix(track.start, track.end, t);
+        if animate && track.start > 0. && track.label != labels[track.row as usize] {
+            track.end = 0.;
+            result.push(track);
+        } else if track.label == labels[track.row as usize] {
+            track.end = 1.;
+            result.push(track);
+        }
+    }
+    for (row, label) in labels.into_iter().enumerate() {
+        if !result
+            .iter()
+            .any(|track| track.row == row as i32 && track.end == 1.)
+        {
+            result.push(AxisTrack {
+                row: row as i32,
+                label: label.into(),
+                start: if animate { 0. } else { 1. },
+                end: 1.,
+            });
+        }
+    }
+    result
+}
+
+/// 把当前指标的柱数据与纵坐标写入窗口；“全部”沿用离场柱的原有数据。
 pub fn sync_chart(window: &MainWindow, state: &RangeRulerState) {
+    sync_heatmap(window, state);
+    window.set_chart_metric(state.chart_metric().index());
+    if window.global::<HeatmapGlobal>().get_active() {
+        return;
+    }
     let chart = state.chart();
     let bars: Vec<RangeBar> = chart
         .bars
@@ -324,19 +461,53 @@ pub fn sync_chart(window: &MainWindow, state: &RangeRulerState) {
             ratio: bar.ratio,
         })
         .collect();
-    window.set_chart_metric(chart.metric.index());
+    let motion = window.global::<HeatmapGlobal>();
+    if window.get_chart_bars().iter().eq(bars.iter().cloned())
+        && window.get_chart_axis_zero() == chart.axis_zero.as_str()
+        && window.get_chart_axis_half() == chart.axis_half.as_str()
+        && window.get_chart_axis_max() == chart.axis_max.as_str()
+    {
+        return;
+    }
+    let t = motion.get_blend();
+    let old: Vec<_> = motion.get_tracks().iter().collect();
+    let animate = !old.is_empty()
+        && window.window().is_visible()
+        && !window.global::<super::ui::Theme>().get_reduce_motion();
+    motion.set_tracks(ModelRc::new(VecModel::from(bar_tracks(
+        old, &bars, t, animate, None,
+    ))));
+    motion.set_dates(ModelRc::new(VecModel::from(bar_tracks(
+        motion.get_dates().iter().collect(),
+        &bars,
+        t,
+        animate,
+        Some(&|track| motion.invoke_date_opacity(track.clone(), t)),
+    ))));
+    motion.set_axis_tracks(ModelRc::from(
+        axis_tracks(
+            motion.get_axis_tracks().iter().collect(),
+            [&chart.axis_zero, &chart.axis_half, &chart.axis_max],
+            t,
+            animate,
+        )
+        .as_slice(),
+    ));
+    motion.invoke_transition(animate);
     window.set_chart_bars(ModelRc::new(VecModel::from(bars)));
     window.set_chart_axis_zero(chart.axis_zero.into());
     window.set_chart_axis_half(chart.axis_half.into());
     window.set_chart_axis_max(chart.axis_max.into());
-
-    sync_heatmap(window, state);
 }
 
 /// 把热力图写入窗口：范围为“全部”时按当前指标生成块与月份标签并把模式置真，
 /// 其他范围把模式置假，图表位置画回柱状图（ui.md §4.2）。
 fn sync_heatmap(window: &MainWindow, state: &RangeRulerState) {
     let heatmap = window.global::<HeatmapGlobal>();
+    heatmap.set_snap_mode(
+        !window.window().is_visible()
+            || (heatmap.get_tracks().row_count() == 0 && heatmap.get_cells().row_count() == 0),
+    );
     let Some(heat) = state.heatmap() else {
         heatmap.set_active(false);
         return;
@@ -362,7 +533,13 @@ fn sync_heatmap(window: &MainWindow, state: &RangeRulerState) {
             label: month.label.into(),
         })
         .collect();
-    heatmap.set_cells(ModelRc::new(VecModel::from(cells)));
+    // 保留已有格的组件实例，让档位变化能从屏幕上的当前颜色继续渐变。
+    let current = heatmap.get_cells();
+    if let Some(model) = current.as_any().downcast_ref::<VecModel<HeatCell>>() {
+        super::overview::sync_rows(model, cells);
+    } else {
+        heatmap.set_cells(ModelRc::new(VecModel::from(cells)));
+    }
     heatmap.set_months(ModelRc::new(VecModel::from(months)));
     heatmap.set_active(true);
 }
@@ -665,6 +842,45 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn bar_morph_matches_dates_then_right_edge_and_retargets_at_visible_height() {
+        let bar = |date: &str, ratio| RangeBar {
+            tooltip_date: date.into(),
+            day_label: date.into(),
+            ratio,
+            ..Default::default()
+        };
+        let initial = bar_tracks(
+            vec![],
+            &[bar("04/03", 1.), bar("04/02", 0.4)],
+            1.,
+            false,
+            None,
+        );
+        let moved = bar_tracks(
+            initial,
+            &[bar("04/04", 0.8), bar("04/03", 0.6)],
+            1.,
+            true,
+            None,
+        );
+        assert_eq!((moved[0].start.ratio, moved[0].end.ratio), (0., 0.8));
+        assert_eq!((moved[1].start.center, moved[1].end.center), (0.75, 0.25));
+        assert_eq!(
+            (moved[2].date.as_str(), moved[2].end.ratio, moved[2].index),
+            ("04/02", 0., -1)
+        );
+        let again = bar_tracks(
+            moved,
+            &[bar("05/04", 1.), bar("05/03", 0.1)],
+            0.5,
+            true,
+            None,
+        );
+        assert_eq!((again[0].start.center, again[0].start.ratio), (0.75, 0.4));
+        assert_eq!((again[1].start.center, again[1].start.ratio), (0.5, 0.8));
     }
 
     fn point(

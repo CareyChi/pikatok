@@ -27,6 +27,28 @@ pub enum TrayAction {
     Quit,
 }
 
+/// Windows 通知区域事件的图标锚点。系统未给出矩形时使用后备矩形或事件坐标。
+#[cfg(windows)]
+pub fn icon_event_anchor(
+    event: PhysicalRect,
+    cached: Option<PhysicalRect>,
+    point: crate::platform::PhysicalPoint,
+) -> PhysicalRect {
+    if event.width > 0 && event.height > 0 {
+        event
+    } else {
+        // 图标可在通知区和隐藏图标区间移动；启动时缓存的位置不能盖过本次指针。
+        cached
+            .filter(|rect| rect.contains(point))
+            .unwrap_or(PhysicalRect {
+                x: point.x,
+                y: point.y,
+                width: 1,
+                height: 1,
+            })
+    }
+}
+
 /// 托盘初始化结果。
 pub enum TrayStartup {
     /// 托盘创建成功，需保持句柄存活至进程结束。
@@ -225,16 +247,14 @@ mod imp {
         let tray_cb = Arc::clone(&callback);
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
             let anchor_from = |rect: Rect, position: tray_icon::dpi::PhysicalPosition<f64>| {
-                if rect.size.width > 0 && rect.size.height > 0 {
-                    rect_to_physical(rect)
-                } else {
-                    fallback_rect.unwrap_or(PhysicalRect {
+                super::icon_event_anchor(
+                    rect_to_physical(rect),
+                    fallback_rect,
+                    crate::platform::PhysicalPoint {
                         x: position.x.round() as i32,
                         y: position.y.round() as i32,
-                        width: 1,
-                        height: 1,
-                    })
-                }
+                    },
+                )
             };
             match event {
                 TrayIconEvent::Enter { position, rect, .. }
@@ -767,6 +787,33 @@ pub use imp::{TrayHandle, create_tray};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_hover_uses_the_overflow_pointer_instead_of_a_stale_or_empty_fallback() {
+        let missing = PhysicalRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        let stale = PhysicalRect {
+            x: 30,
+            y: 900,
+            width: 24,
+            height: 24,
+        };
+        let point = crate::platform::PhysicalPoint { x: 850, y: 760 };
+        let expected = PhysicalRect {
+            x: 850,
+            y: 760,
+            width: 1,
+            height: 1,
+        };
+        for cached in [Some(stale), Some(missing), None] {
+            assert_eq!(icon_event_anchor(missing, cached, point), expected);
+        }
+    }
 
     #[test]
     fn placeholder_icon_has_expected_rgba_layout() {

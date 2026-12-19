@@ -21,12 +21,14 @@
 | 列 | 类型 | 说明 |
 | --- | --- | --- |
 | `id` | TEXT PK | 插件 id |
-| `enabled` | INTEGER | 0 / 1；内置插件缺省 1，用户插件批准后为 1 |
+| `enabled` | INTEGER | 0 / 1；有安装声明的内置 agent 首次按检测结果，其余内置缺省 1；用户插件仍须批准 |
+| `enabled_origin` | TEXT | auto 跟随安装；user 保留手动选择。迁移时原 0 → user、原 1 → auto |
+| `last_detected` | INTEGER NULL | 最近一次已确认的安装状态。命中立即确认，连续两个周期缺失才确认未安装；无法判定和首次缺失不落库。NULL 表示尚无确认或没有声明；0 → 1 时无论来源，均重新启用 |
 | `approved_digest` | TEXT NULL | 用户批准时的访问声明摘要；内置插件为空 |
 | `approved_access` | TEXT NULL | 用户批准时的访问声明内容（JSON：读取路径、访问主机、`url` 输入及缺省值），只用于授权对话框标出新增项；内置插件为空 |
 | `extra_roots` | TEXT | 用户手动添加的根目录，JSON 数组 `[{ "id": 根目录 id 或 null, "path": 路径 }]` |
 | `usage_digest` | TEXT NULL | 插件用量部分（`[[root]]`、`[[stream]]`）的摘要；为空或与当前插件不同时按 I06 重读，重读完成后写入 |
-| `dedup_digest` | TEXT NULL | 决定去重键取值的部分的摘要：各数据流的 `dedup`、`on_duplicate`、`document_context` 与全部规则的 `set`；与当前插件不同时，重读同时删除该插件来自已消失文件的记录（这些记录的去重键无法按新组成重算，保留会与重读产生的记录重复计数） |
+| `dedup_digest` | TEXT NULL | 决定去重键取值的部分的摘要：各数据流的 `dedup`、`on_duplicate`、`document_context` 与规则的 `set`（不含仅供 `emit.effort` 读取且无其他引用的上下文变量）；与当前插件不同时，重读同时删除该插件来自已消失文件的记录（这些记录的去重键无法按新组成重算，保留会与重读产生的记录重复计数） |
 
 插件版本、来源（内置或用户）、加载错误只在内存中，不入库。
 
@@ -72,6 +74,7 @@
 | `provider` | TEXT NULL | — |
 | `service_tier` | TEXT | 缺省 `standard` |
 | `session` | TEXT NULL | — |
+| `effort` | TEXT NULL | 推理强度（迁移 8）；旧记录初始为空，存在的源日志在用量摘要变化时重读。请求明细展示原值。按模型原名和非空强度分组统计 token，依次按模型升序、用量降序、最近请求时间降序、强度升序展示；不改变去重、计价和总用量 |
 | `session_title` | TEXT NULL | 会话标题（迁移 6 新增，[plugin-spec.md](plugin-spec.md) §5）；不参与去重键 |
 | `project_id` | INTEGER NULL | → `projects.id` |
 | `subagent` | INTEGER | 0 / 1 |
@@ -88,7 +91,11 @@
 
 约束与索引：`UNIQUE(plugin_id, dedup)`；`(ts)`；`(plugin_id, ts)`；`(model, ts)`；`(project_id, ts)`；`(session, ts)`；`(file_id)`；`(provider, model, price_model)`；部分索引 `(status) WHERE status <> 0`、`(ts) WHERE tier >= 1`。
 
-批量导入：首次导入大批量历史数据时，写入前删除除 `UNIQUE(plugin_id, dedup)` 外的全部二级索引（逐条维护它们占写入耗时的约三分之二），导入结束后一次性重建；增量写入不删索引。每次打开数据库时都以 `CREATE INDEX IF NOT EXISTS` 补齐全部索引，导入中途退出或崩溃后下次启动即恢复。索引定义只有一份，迁移与重建共用。
+批量导入与增量写入期间均保留界面查询依赖的二级索引，读取线程并行并不改变单写线程的事务顺序。写线程可将连续的用量批次合并为单个事务，并在事务内聚合 `daily_rollup` 增减量；用量行、汇总与持久进度在同一事务原子提交，重新启动不从已完成文件的开头重复扫描。
+
+### `session_hours`
+
+迁移 9 的 UTC 整小时会话摘要按小时、插件、会话、模型、计价状态与币种区分，保存请求数、各 token、费用与最近时间；更新、删除或替换请求时与原始行在同一事务增减。会话查询合并范围内的完整小时，两端不满一小时的部分仍从原始行读取；最新非空的客户端标题取自相应请求。此表不保存对话、工具参数或程序日志。
 
 ### `daily_rollup`
 

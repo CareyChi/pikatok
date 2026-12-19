@@ -1,0 +1,3 @@
+{"timestamp":"2026-01-01T00:00:01Z","model":"fictional-model","dedup":["fictional-session","0ca9a3d41a6c699c6d8686c780f1df90ebc3a8f95ab6c7bbd08645d8af42e6a7"],"effort":"high","session":"fictional-session","input":7,"output":2}
+{"timestamp":"2026-01-01T00:00:02Z","model":"fictional-model","dedup":["fictional-session","8f9eaf4821bbb741371c1672bd46794bb086dd98781dfbbbeb83b95a2f4922a9"],"effort":"medium","session":"fictional-session","input":7,"output":2}
+{"timestamp":"2026-01-01T00:00:03Z","model":"fictional-model","dedup":["fictional-session","bf43fed2fc652449d9bafcea6a4b972a18bbfeda34eae240e060502e6c084ada"],"session":"fictional-session","input":7,"output":2}

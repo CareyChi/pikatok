@@ -268,6 +268,97 @@ fn request(id: &str, input: u64) -> String {
     format!("{{\"id\":\"{id}\",\"in\":{input}}}\n")
 }
 
+fn arrival_seed(policy: &str) -> (TestDir, String) {
+    let dir = TestDir::new();
+    let m = default_manifest().replace(
+        "on_duplicate = \"max\"",
+        &format!("on_duplicate = \"{policy}\""),
+    );
+    append(&dir.log("a.jsonl"), &request("base", 5));
+    append(&dir.log("z.jsonl"), &request("shared", 20));
+    round(&dir, &m);
+    (dir, m)
+}
+fn shared_winner(dir: &TestDir, leaf: &str, input: i64, model: &str) {
+    let db = open_read_only(dir.db()).unwrap();
+    let (file,actual,charge,name):(String,i64,i64,String)=db.query_row(
+      "SELECT f.path,u.input,u.cost,u.model FROM usage_events u JOIN files f ON u.file_id=f.id WHERE u.plugin_id='fictional' AND u.input IN (20,90)",
+      [],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+    assert_eq!(Path::new(&file), dir.log(leaf));
+    assert_eq!((actual, charge, name.as_str()), (input, 1, model));
+}
+#[test]
+fn new_plugin_and_existing_append_keep_incremental_duplicate_winner() {
+    for (policy, leaf, expected) in [("replace", "a.jsonl", 90), ("ignore", "z.jsonl", 20)] {
+        let (dir, m) = arrival_seed(policy);
+        append(&dir.log("a.jsonl"), &request("shared", 90));
+        append(&dir.log("new.other"), &request("new-source", 7));
+        let writer = spawn_writer(open(dir.db()).unwrap(), pricer(), TimeZone::UTC).unwrap();
+        let mut cfg = config(&dir, &m, writer.sender.clone());
+        cfg.builtin.push((
+            "additional".into(),
+            m.replace("id = \"fictional\"", "id = \"additional\"")
+                .replace("*.jsonl", "*.other"),
+        ));
+        let usage = spawn_usage(cfg).unwrap();
+        assert!(
+            usage
+                .ready
+                .recv_timeout(WAIT)
+                .unwrap()
+                .scan
+                .failures
+                .is_empty()
+        );
+        usage.stop().unwrap();
+        writer.join().unwrap();
+        shared_winner(&dir, leaf, expected, "fictional-orbit");
+        assert_eq!(
+            number(
+                &dir,
+                "SELECT COUNT(*) FROM usage_events WHERE plugin_id='additional'"
+            ),
+            1
+        );
+    }
+}
+#[test]
+fn usage_only_reread_keeps_vanished_history_in_duplicate_order() {
+    for (policy, leaf, expected, name) in [
+        ("replace", "a.jsonl", 90, "changed-orbit"),
+        ("ignore", "z.jsonl", 20, "fictional-orbit"),
+    ] {
+        let (dir, m) = arrival_seed(policy);
+        fs::remove_file(dir.log("z.jsonl")).unwrap();
+        append(&dir.log("a.jsonl"), &request("shared", 90));
+        round(&dir, &m.replace("fictional-orbit", "changed-orbit"));
+        shared_winner(&dir, leaf, expected, name);
+    }
+}
+#[test]
+fn resumed_import_keeps_latched_ranking_and_unknown_legacy_markers_rebuild() {
+    for (prefix, leaf, expected, rebuild) in [
+        ("pending:ranked", "z.jsonl", 20, false),
+        ("pending:ordered", "a.jsonl", 90, false),
+        ("pending", "z.jsonl", 20, true),
+    ] {
+        let (dir, m) = arrival_seed("replace");
+        let db = open(dir.db()).unwrap();
+        db.execute("UPDATE plugins SET dedup_digest=?1||':'||usage_digest||':'||dedup_digest, usage_digest=NULL WHERE id='fictional'",[prefix]).unwrap();
+        drop(db);
+        append(&dir.log("a.jsonl"), &request("shared", 90));
+        let replay = round(&dir, &m);
+        assert_eq!(
+            replay
+                .signals
+                .iter()
+                .any(|s| matches!(s, ChangeSignal::FileReset { .. })),
+            rebuild
+        );
+        shared_winner(&dir, leaf, expected, "fictional-orbit");
+    }
+}
+
 #[test]
 fn restart_with_unchanged_plugin_neither_rereads_nor_duplicates() {
     let dir = TestDir::new();
@@ -405,9 +496,24 @@ fn capture() -> (Sender<WriteRequest>, Receiver<&'static str>) {
     thread::spawn(move || {
         for request in requests {
             let label = match request {
-                WriteRequest::Usage { .. } => "usage",
+                WriteRequest::ImportFence(done) => {
+                    let _ = done.send(());
+                    "committed"
+                }
+                WriteRequest::Usage { .. } | WriteRequest::UsageRanked { .. } => "usage",
+                WriteRequest::PluginState { ref patch, .. }
+                    if patch
+                        .dedup_digest
+                        .as_ref()
+                        .and_then(|d| d.as_ref())
+                        .is_some_and(|s| s.starts_with("pending:")) =>
+                {
+                    "checkpoint"
+                }
                 WriteRequest::ResetFile { .. } => "reset",
-                WriteRequest::PluginState { .. } => "plugin",
+                WriteRequest::PluginState { .. } | WriteRequest::PluginRegistered { .. } => {
+                    "plugin"
+                }
                 WriteRequest::DropIndexes => "drop",
                 WriteRequest::EnsureIndexes => "ensure",
                 _ => "other",
@@ -419,7 +525,36 @@ fn capture() -> (Sender<WriteRequest>, Receiver<&'static str>) {
 }
 
 #[test]
-fn first_import_is_bracketed_by_index_requests_and_incremental_writes_are_not() {
+fn stop_does_not_wait_for_a_live_writer_that_is_not_acknowledging_the_import() {
+    let dir = TestDir::new();
+    drop(store::open(dir.db()).unwrap());
+    append(&dir.log("sample.jsonl"), &request("synthetic", 2));
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let usage = spawn_usage(config(&dir, &default_manifest(), tx)).unwrap();
+    let ready = usage.ready.clone();
+    let pending = loop {
+        if let WriteRequest::ImportFence(ack) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("未收到提交确认请求")
+        {
+            break ack;
+        }
+    };
+    assert!(ready.try_recv().is_err());
+    let (end_tx, end_rx) = crossbeam_channel::bounded(1);
+    let closer = std::thread::spawn(move || {
+        end_tx.send(usage.stop()).unwrap();
+    });
+    end_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("取消后仍在等待故意压住的写端回执")
+        .unwrap();
+    closer.join().unwrap();
+    assert!(ready.try_recv().is_err());
+    assert!(pending.send(()).is_err());
+}
+#[test]
+fn first_import_keeps_query_indexes_and_records_its_resume_checkpoint() {
     let dir = TestDir::new();
     append(&dir.log("a.jsonl"), &request("r1", 1));
     drop(open(dir.db()).unwrap());
@@ -427,10 +562,10 @@ fn first_import_is_bracketed_by_index_requests_and_incremental_writes_are_not() 
     let usage = spawn_usage(config(&dir, &default_manifest(), sender)).unwrap();
     usage.ready.recv_timeout(WAIT).unwrap();
     usage.stop().unwrap();
-    // 启用行 → 删索引 → 记录 → 重读完成的摘要 → 重建索引。
+    // 启用行 → 读取断点 → 记录 → 完整摘要；不会删索引或等待重建。
     assert_eq!(
         labels.iter().collect::<Vec<_>>(),
-        ["plugin", "drop", "usage", "plugin", "ensure"]
+        ["plugin", "checkpoint", "usage", "plugin", "committed"]
     );
 
     // 摘要已记录的库：新增写入只产生用量请求，不删索引。
@@ -563,4 +698,466 @@ fn scan_now_reads_files_without_resuming_watcher_events() {
     usage.stop().unwrap();
     writer.join().unwrap();
     assert_eq!(number(&dir, "SELECT COUNT(*) FROM usage_events"), 1);
+}
+
+#[test]
+fn committed_import_checkpoint_resumes_without_resetting_completed_files() {
+    let dir = TestDir::new();
+    let m = default_manifest();
+    append(&dir.log("a.jsonl"), &request("first", 100));
+    round(&dir, &m);
+    let db = open(dir.db()).unwrap();
+    let (usage, dedup): (String, String) = db
+        .query_row(
+            "SELECT usage_digest,dedup_digest FROM plugins WHERE id='fictional'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE plugins SET usage_digest=NULL, dedup_digest=?1 WHERE id='fictional'",
+        [format!("pending:ranked:{usage}:{dedup}")],
+    )
+    .unwrap();
+    let before: i64 = db
+        .query_row("SELECT read_at FROM files", [], |r| r.get(0))
+        .unwrap();
+    drop(db);
+    append(&dir.log("b.jsonl"), &request("second", 200));
+    round(&dir, &m);
+    let db = open_read_only(dir.db()).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT read_at FROM files WHERE path=?1",
+            [dir.log("a.jsonl").to_str().unwrap()],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        before
+    );
+    assert_eq!(number(&dir, "SELECT COUNT(*) FROM usage_events"), 2);
+    let completed: String = db
+        .query_row(
+            "SELECT dedup_digest FROM plugins WHERE id='fictional'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(completed, dedup);
+}
+
+fn assert_same_usage_rows(actual_db: &Path, serial_db: &Path) {
+    let db = open_read_only(actual_db).unwrap();
+    db.execute("ATTACH DATABASE ?1 AS refdb", [serial_db.to_str().unwrap()])
+        .unwrap();
+    let select = |schema: &str| {
+        format!(
+            "SELECT u.plugin_id, f.stream_id, u.dedup, u.ts, u.model, u.effort, u.provider,
+                    u.service_tier, u.session, u.session_title, p.path, u.subagent, u.granularity,
+                    u.input, u.cache_read, u.cache_write_5m, u.cache_write_1h, u.output,
+                    u.reasoning, u.reported_cost, u.reported_currency, u.status, u.price_model,
+                    u.price_from, u.tier, u.currency, u.cost
+             FROM {schema}.usage_events u
+             JOIN {schema}.files f ON f.id = u.file_id
+             LEFT JOIN {schema}.projects p ON p.id = u.project_id"
+        )
+    };
+    let diff = |left: &str, right: &str| -> i64 {
+        db.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM ({} EXCEPT {})",
+                select(left),
+                select(right)
+            ),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!((diff("main", "refdb"), diff("refdb", "main")), (0, 0));
+}
+
+fn serial_import(dir: &TestDir, builtins: &[(String, String)], rereads: &[(&str, bool)]) {
+    let writer = spawn_writer(open(dir.db()).unwrap(), pricer(), TimeZone::UTC).unwrap();
+    let cfg = UsageConfig {
+        db_path: dir.db(),
+        builtin: builtins.to_vec(),
+        user_plugin_dir: dir.0.join("plugins"),
+        env: Environment {
+            home: dir.0.clone(),
+            config: None,
+            data: None,
+            local_data: None,
+            cache: None,
+            variables: BTreeMap::from([(
+                "FICTIONAL_LOG_DIR".into(),
+                dir.0.join("logs").to_str().unwrap().into(),
+            )]),
+            platform: OperatingSystem::Linux,
+        },
+        sender: writer.sender.clone(),
+        passive: None,
+    };
+    let (plugins, _) = load_usage_plugins(&cfg).unwrap();
+    let states = app::usage::read_file_states(&dir.db()).unwrap();
+    let mut engine = ingest::UsageEngine::new(
+        &plugins,
+        &cfg.env,
+        &Default::default(),
+        states,
+        app::platform::file_key,
+    )
+    .unwrap();
+    engine.set_workers(1);
+    let mut sink = app::usage::WriterSink::new(writer.sender.clone());
+    for &(plugin_id, drop_vanished) in rereads {
+        engine
+            .reread_plugin(
+                plugin_id,
+                drop_vanished,
+                &mut sink,
+                &mut ingest::ScanReport::default(),
+            )
+            .unwrap();
+    }
+    engine.scan_all(&mut sink).unwrap();
+    drop(sink);
+    drop(cfg);
+    writer.join().unwrap();
+}
+
+fn set_mtime_secs(path: &Path, secs: u64) {
+    let file = OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+        .unwrap();
+}
+
+#[test]
+fn mixed_existing_append_and_new_plugin_matches_serial_exact() {
+    for policy in ["replace", "ignore", "max"] {
+        let actual = TestDir::new();
+        let serial = TestDir::new();
+        let m_a = default_manifest().replace(
+            "on_duplicate = \"max\"",
+            &format!("on_duplicate = \"{policy}\""),
+        );
+        let m_b = m_a
+            .replace("id = \"fictional\"", "id = \"novel\"")
+            .replace("*.jsonl", "*.other");
+        for d in [&actual, &serial] {
+            append(&d.log("a.jsonl"), &request("base", 5));
+            append(&d.log("z.jsonl"), &request("shared", 20));
+            set_mtime_secs(&d.log("a.jsonl"), 1_700_000_200);
+            set_mtime_secs(&d.log("z.jsonl"), 1_700_000_100);
+        }
+        round(&actual, &m_a);
+        serial_import(&serial, &[("fictional".into(), m_a.clone())], &[]);
+
+        for d in [&actual, &serial] {
+            append(&d.log("a.jsonl"), &request("shared", 90));
+            append(&d.log("b1.other"), &request("dup", 11));
+            append(&d.log("b2.other"), &request("dup", 44));
+            append(&d.log("b3.other"), &request("unique", 7));
+            set_mtime_secs(&d.log("b1.other"), 1_700_000_300);
+            set_mtime_secs(&d.log("b2.other"), 1_700_000_100);
+            set_mtime_secs(&d.log("b3.other"), 1_700_000_200);
+        }
+        let builtins = vec![("fictional".into(), m_a), ("novel".into(), m_b)];
+        let writer = spawn_writer(open(actual.db()).unwrap(), pricer(), TimeZone::UTC).unwrap();
+        let mut cfg = config(&actual, &builtins[0].1, writer.sender.clone());
+        cfg.builtin = builtins.clone();
+        let usage = spawn_usage(cfg).unwrap();
+        assert!(
+            usage
+                .ready
+                .recv_timeout(WAIT)
+                .unwrap()
+                .scan
+                .failures
+                .is_empty()
+        );
+        usage.stop().unwrap();
+        writer.join().unwrap();
+
+        serial_import(&serial, &builtins, &[]);
+        assert_same_usage_rows(&actual.db(), &serial.db());
+    }
+}
+
+#[test]
+fn existing_db_with_single_plugin_full_rebuild_matches_serial_exact() {
+    for policy in ["replace", "ignore", "max"] {
+        let actual = TestDir::new();
+        let serial = TestDir::new();
+        let m_a = default_manifest().replace(
+            "on_duplicate = \"max\"",
+            &format!("on_duplicate = \"{policy}\""),
+        );
+        let m_b_v1 = m_a
+            .replace("id = \"fictional\"", "id = \"rebuilt\"")
+            .replace("*.jsonl", "*.other");
+        let m_b_v2 = m_b_v1.replace(
+            r#"dedup = [{ path = "/id" }]"#,
+            r#"dedup = [{ const = "v2" }, { path = "/id" }]"#,
+        );
+        for d in [&actual, &serial] {
+            append(&d.log("a.jsonl"), &request("base", 5));
+            append(&d.log("z.jsonl"), &request("shared", 20));
+            append(&d.log("b0.other"), &request("vanished", 99));
+            append(&d.log("b1.other"), &request("dup", 11));
+            append(&d.log("b2.other"), &request("dup", 44));
+        }
+        let builtins_v1 = vec![
+            ("fictional".into(), m_a.clone()),
+            ("rebuilt".into(), m_b_v1),
+        ];
+        let writer = spawn_writer(open(actual.db()).unwrap(), pricer(), TimeZone::UTC).unwrap();
+        let mut cfg = config(&actual, &m_a, writer.sender.clone());
+        cfg.builtin = builtins_v1.clone();
+        let usage = spawn_usage(cfg).unwrap();
+        usage.ready.recv_timeout(WAIT).unwrap();
+        usage.stop().unwrap();
+        writer.join().unwrap();
+        serial_import(&serial, &builtins_v1, &[]);
+
+        for d in [&actual, &serial] {
+            append(&d.log("a.jsonl"), &request("shared", 90));
+            fs::remove_file(d.log("b0.other")).unwrap();
+            set_mtime_secs(&d.log("b1.other"), 1_700_000_300);
+            set_mtime_secs(&d.log("b2.other"), 1_700_000_100);
+        }
+        let builtins_v2 = vec![
+            ("fictional".into(), m_a.clone()),
+            ("rebuilt".into(), m_b_v2),
+        ];
+        let writer = spawn_writer(open(actual.db()).unwrap(), pricer(), TimeZone::UTC).unwrap();
+        let mut cfg = config(&actual, &m_a, writer.sender.clone());
+        cfg.builtin = builtins_v2.clone();
+        let usage = spawn_usage(cfg).unwrap();
+        assert!(
+            usage
+                .ready
+                .recv_timeout(WAIT)
+                .unwrap()
+                .scan
+                .failures
+                .is_empty()
+        );
+        usage.stop().unwrap();
+        writer.join().unwrap();
+
+        serial_import(&serial, &builtins_v2, &[("rebuilt", true)]);
+        assert_same_usage_rows(&actual.db(), &serial.db());
+    }
+}
+
+#[test]
+fn interrupted_import_resume_matches_serial_exact() {
+    for policy in ["replace", "ignore", "max"] {
+        let actual = TestDir::new();
+        let serial = TestDir::new();
+        let m = default_manifest().replace(
+            "on_duplicate = \"max\"",
+            &format!("on_duplicate = \"{policy}\""),
+        );
+        for d in [&actual, &serial] {
+            append(&d.log("a.jsonl"), &request("dup", 15));
+            append(&d.log("b.jsonl"), &request("mid", 30));
+            set_mtime_secs(&d.log("a.jsonl"), 1_700_000_300);
+            set_mtime_secs(&d.log("b.jsonl"), 1_700_000_200);
+        }
+        // 第一轮只看到 a.jsonl、b.jsonl，模拟中途落盘断点（c.jsonl 尚未导入）。
+        round(&actual, &m);
+        let db = open(actual.db()).unwrap();
+        let (usage_d, dedup_d): (String, String) = db
+            .query_row(
+                "SELECT usage_digest, dedup_digest FROM plugins WHERE id='fictional'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        db.execute(
+            "UPDATE plugins SET usage_digest=NULL, dedup_digest=?1 WHERE id='fictional'",
+            [format!("pending:ranked:{usage_d}:{dedup_d}")],
+        )
+        .unwrap();
+        let a_before: i64 = db
+            .query_row(
+                "SELECT read_at FROM files WHERE path=?1",
+                [actual.log("a.jsonl").to_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        drop(db);
+
+        for d in [&actual, &serial] {
+            append(&d.log("c.jsonl"), &request("dup", 55));
+            set_mtime_secs(&d.log("c.jsonl"), 1_700_000_100);
+        }
+        round(&actual, &m);
+        serial_import(&serial, &[("fictional".into(), m)], &[]);
+
+        let a_after: i64 = open_read_only(actual.db())
+            .unwrap()
+            .query_row(
+                "SELECT read_at FROM files WHERE path=?1",
+                [actual.log("a.jsonl").to_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(a_after, a_before);
+        assert_same_usage_rows(&actual.db(), &serial.db());
+    }
+}
+
+#[test]
+fn new_source_interrupted_first_scan_resume_matches_serial_exact() {
+    for policy in ["replace", "ignore", "max"] {
+        let actual = TestDir::new();
+        let serial = TestDir::new();
+        let m = default_manifest()
+            .replace(
+                "on_duplicate = \"max\"",
+                &format!("on_duplicate = \"{policy}\""),
+            )
+            .replace(
+                "model = { const = \"fictional-orbit\" }",
+                "model = { path = \"/m\" }",
+            );
+
+        // 首次启动时无任何日志文件：写入正式摘要，files 表为空。
+        round(&actual, &m);
+        assert_eq!(number(&actual, "SELECT COUNT(*) FROM files"), 0);
+        let dedup_after_empty: String = open_read_only(actual.db())
+            .unwrap()
+            .query_row(
+                "SELECT dedup_digest FROM plugins WHERE id='fictional'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!dedup_after_empty.starts_with("pending:"));
+
+        // 再次启动仍无文件时不得发出 PluginState 写入标记。
+        {
+            let (tx, rx) = unbounded::<WriteRequest>();
+            let consumer = thread::spawn(move || {
+                let mut plugin_state_writes = 0usize;
+                for req in rx {
+                    match req {
+                        WriteRequest::ImportFence(done) => {
+                            let _ = done.send(());
+                        }
+                        WriteRequest::PluginState { .. } => {
+                            plugin_state_writes += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                plugin_state_writes
+            });
+            let usage = spawn_usage(config(&actual, &m, tx)).unwrap();
+            usage.ready.recv_timeout(WAIT).unwrap();
+            usage.stop().unwrap();
+            assert_eq!(consumer.join().unwrap(), 0);
+        }
+
+        // 出现日志：z.jsonl 最新（ranked 先读），中间夹一批填充文件，a.jsonl 最旧（规范次序更早）。
+        let mut filler = String::new();
+        for i in 0..400u64 {
+            filler.push_str(&format!(
+                "{{\"id\":\"fill-{i}\",\"in\":1,\"m\":\"model-mid\"}}\n"
+            ));
+        }
+        for d in [&actual, &serial] {
+            append(
+                &d.log("z.jsonl"),
+                "{\"id\":\"dup-eq\",\"in\":20,\"m\":\"model-z\"}\n\
+                 {\"id\":\"dup-hi\",\"in\":10,\"m\":\"model-z\"}\n",
+            );
+            set_mtime_secs(&d.log("z.jsonl"), 1_700_000_300);
+            for n in 0..40u32 {
+                let p = d.log(&format!("m{n:02}.jsonl"));
+                fs::write(&p, &filler).unwrap();
+                set_mtime_secs(&p, 1_700_000_200);
+            }
+            append(
+                &d.log("a.jsonl"),
+                "{\"id\":\"dup-eq\",\"in\":20,\"m\":\"model-a\"}\n\
+                 {\"id\":\"dup-hi\",\"in\":50,\"m\":\"model-a\"}\n",
+            );
+            set_mtime_secs(&d.log("a.jsonl"), 1_700_000_100);
+        }
+
+        // 首次有文件扫描：z.jsonl 落盘后立即中断，a.jsonl 尚未读取。
+        let writer = spawn_writer(open(actual.db()).unwrap(), pricer(), TimeZone::UTC).unwrap();
+        let (proxy_tx, proxy_rx) = unbounded::<WriteRequest>();
+        let (seen_z_tx, seen_z_rx) = unbounded::<()>();
+        let z_path = actual.log("z.jsonl");
+        let writer_tx = writer.sender.clone();
+        let relay = thread::spawn(move || {
+            let mut notified = false;
+            for req in proxy_rx {
+                let is_z = matches!(
+                    &req,
+                    WriteRequest::UsageRanked { file, .. } | WriteRequest::Usage { file, .. }
+                        if file.path == z_path
+                );
+                if writer_tx.send(req).is_err() {
+                    break;
+                }
+                if is_z && !notified {
+                    notified = true;
+                    let _ = seen_z_tx.send(());
+                }
+            }
+        });
+        let usage = spawn_usage(config(&actual, &m, proxy_tx)).unwrap();
+        seen_z_rx.recv_timeout(WAIT).unwrap();
+        usage.stop().unwrap();
+        relay.join().unwrap();
+        writer.join().unwrap();
+
+        let z_before: i64 = open_read_only(actual.db())
+            .unwrap()
+            .query_row(
+                "SELECT read_at FROM files WHERE path=?1",
+                [actual.log("z.jsonl").to_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let a_present: i64 = open_read_only(actual.db())
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE path=?1",
+                [actual.log("a.jsonl").to_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(a_present, 0, "a.jsonl 应在中断时尚未导入");
+
+        // 重启续扫，与串行导入逐行比对。
+        round(&actual, &m);
+        let z_after: i64 = open_read_only(actual.db())
+            .unwrap()
+            .query_row(
+                "SELECT read_at FROM files WHERE path=?1",
+                [actual.log("z.jsonl").to_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(z_after, z_before, "续扫不得清除或重读已完成文件");
+        let dedup_final: String = open_read_only(actual.db())
+            .unwrap()
+            .query_row(
+                "SELECT dedup_digest FROM plugins WHERE id='fictional'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dedup_final, dedup_after_empty);
+
+        serial_import(&serial, &[("fictional".into(), m)], &[]);
+        assert_same_usage_rows(&actual.db(), &serial.db());
+    }
 }

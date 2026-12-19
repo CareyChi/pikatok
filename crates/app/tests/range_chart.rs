@@ -11,7 +11,7 @@ use std::{
 use app::bridge::main_window::range_chart::{
     ChartMetric, apply_chart_metric, build_chart, sync_chart,
 };
-use app::bridge::main_window::ui::{HeatmapData, MainWindow};
+use app::bridge::main_window::ui::{HeatmapData, MainWindow, Theme, ThemeMode};
 use app::bridge::main_window::{RangeRulerState, RangeSeries, range_model::RangeSelection};
 use app::settings::{Currency, Money};
 use jiff::{ToSpan, civil::date, tz::TimeZone};
@@ -505,6 +505,8 @@ fn verify_many_weeks_rendering(
         heatmap.set_active(true);
 
         let theme = probe.global::<range_chart_probe::Theme>();
+        // 静态坐标及颜色断言比较最终画面；中间帧在可步进时钟用例中验证。
+        theme.set_reduce_motion(true);
         for (mode, suffix) in [
             (range_chart_probe::ThemeMode::Light, "light"),
             (range_chart_probe::ThemeMode::Dark, "dark"),
@@ -778,6 +780,10 @@ fn range_chart_clears_the_bar_hover_tip_when_the_heatmap_appears() {
             .collect()
     };
 
+    // 单独验证旧悬停不残留；模式互换的逐帧行为由下方虚拟时钟用例验证。
+    probe
+        .global::<range_chart_probe::Theme>()
+        .set_reduce_motion(true);
     // 热力图模式下的基准画面：没有悬停
     heatmap.set_active(true);
     settle(Duration::from_millis(50));
@@ -799,4 +805,258 @@ fn range_chart_clears_the_bar_hover_tip_when_the_heatmap_appears() {
     settle(Duration::from_millis(400));
     let after_heat = render();
     assert_eq!(after_heat, heat_only, "切到热力图后应清除柱状图的悬停标签");
+}
+
+struct Clock(Rc<MinimalSoftwareWindow>, Rc<std::cell::Cell<u64>>);
+impl Platform for Clock {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(self.0.clone())
+    }
+    fn duration_since_start(&self) -> Duration {
+        Duration::from_millis(self.1.get())
+    }
+}
+
+/// 同节拍对比日期字形本身：旧日期退场、中段全空和新日期入场均不能在重定目标时闪回。
+#[test]
+fn interrupted_date_labels_preserve_the_exact_visible_pixels() {
+    common::init_resources();
+    let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(std::cell::Cell::new(10));
+    slint::platform::set_platform(Box::new(Clock(adapter.clone(), clock.clone()))).unwrap();
+    let window = MainWindow::new().unwrap();
+    let theme = window.global::<Theme>();
+    theme.set_mode(ThemeMode::Light);
+    let mut state = RangeRulerState::new(RangeSelection::Last7Days, &Money::default());
+    let dates = |state: &mut RangeRulerState, selection: RangeSelection, end: i8| {
+        state.select(selection);
+        let day = date(2026, 12, end);
+        let resolved = selection
+            .resolve(
+                day.at(12, 0, 0, 0)
+                    .to_zoned(TimeZone::UTC)
+                    .unwrap()
+                    .timestamp(),
+                &TimeZone::UTC,
+                None,
+            )
+            .unwrap();
+        let points = (0..30)
+            .map(|i| point(day - i.days(), 1, 0, 2 + i as u64, 0, 0, 1_000_000_000))
+            .collect();
+        state.apply_series(RangeSeries { resolved, points });
+        sync_chart(&window, state);
+    };
+    dates(&mut state, RangeSelection::Last7Days, 7);
+    window.show().unwrap();
+    let size = PhysicalSize::new(1080, 720);
+    adapter.set_size(size);
+    let frame = || render_pixels(&adapter, size);
+    let initial = frame();
+    let width = size.width as usize;
+    let tone = color_rgb(theme.get_chart_bar());
+    let bar_bottom = initial
+        .chunks_exact(width)
+        .rposition(|row| row.iter().any(|p| [p.red, p.green, p.blue] == tone))
+        .unwrap();
+    let date_band = |image: &[PremultipliedRgbaColor]| {
+        image
+            .chunks_exact(width)
+            .skip(bar_bottom + 3)
+            .take(22)
+            .flat_map(|row| {
+                row[100..width * 3 / 5]
+                    .iter()
+                    .map(|p| [p.red, p.green, p.blue])
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = date_band(&initial);
+    let mut base = 1000;
+    // 7→7 无交集和 7→30 有交集：后者使标签跨过不同的间隔与槽位。
+    for (selection, until) in [
+        (RangeSelection::Last7Days, 28),
+        (RangeSelection::Last30Days, 28),
+    ] {
+        for dt in [12, 66, 197] {
+            clock.set(base);
+            theme.set_reduce_motion(true);
+            apply_chart_metric(&window, &mut state, 0);
+            dates(&mut state, RangeSelection::Last7Days, 7);
+            frame();
+            theme.set_reduce_motion(false);
+            dates(&mut state, selection, until);
+            frame();
+            clock.set(base + dt);
+            let before = date_band(&frame());
+            if selection == RangeSelection::Last7Days && dt == 66 {
+                assert!(before != first, "裁剪区域必须真的含有正在退场的日期");
+                assert!(
+                    before.iter().all(|p| *p == before[0]),
+                    "不重叠日期的中段应为空白"
+                );
+            }
+            assert!(apply_chart_metric(&window, &mut state, 1));
+            let after = date_band(&frame());
+            let changed = before.iter().zip(after).filter(|(a, b)| **a != *b).count();
+            assert_eq!(changed, 0, "{selection:?}，{dt}ms 中断首帧的日期字形变了");
+            base += 1000;
+        }
+    }
+}
+
+/// 用真正的主窗口、日序列桥接器与可步进的离屏时钟检验过渡，无需改变系统动画设置。
+#[test]
+fn chart_motion_tracks_time_scatter_interruption_and_endpoints() {
+    use std::cell::Cell;
+    common::init_resources();
+    let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(Cell::new(10));
+    slint::platform::set_platform(Box::new(Clock(adapter.clone(), clock.clone()))).unwrap();
+    let window = MainWindow::new().unwrap();
+    let heat = window.global::<HeatmapData>();
+    let theme = window.global::<Theme>();
+    let scatter: Vec<_> = (0..70).map(|i| heat.invoke_scatter(i)).collect();
+    assert_eq!(scatter[7], heat.invoke_scatter(7));
+    assert!(scatter.iter().all(|x| (0.0..=1.0).contains(x)));
+    assert!(
+        scatter
+            .windows(2)
+            .filter(|pair| (pair[0] - pair[1]).abs() > 0.25)
+            .count()
+            > 25
+    );
+    let shots = std::env::var_os("PIKATOK_U63_CHART_SHOTS").map(PathBuf::from);
+    let themes = [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")];
+    let now = "2026-12-18T12:00:00Z".parse().unwrap();
+    let mut state = RangeRulerState::new(RangeSelection::Last7Days, &Money::default());
+    let update = |s: &mut RangeRulerState, selection: RangeSelection| {
+        s.select(selection);
+        let resolved = selection
+            .resolve(now, &TimeZone::UTC, Some(date(2026, 12, 1)))
+            .unwrap();
+        let points = (1..=18)
+            .map(|i| {
+                point(
+                    date(2026, 12, i),
+                    i as u64,
+                    0,
+                    (19 - i as u64) * 4000,
+                    0,
+                    0,
+                    i64::from(i) * 100_000_000,
+                )
+            })
+            .collect();
+        s.apply_series(RangeSeries { resolved, points });
+        sync_chart(&window, s);
+    };
+    update(&mut state, RangeSelection::Last7Days);
+    window.show().unwrap();
+    let size = PhysicalSize::new(1080, 720);
+    adapter.set_size(size);
+    theme.set_mode(ThemeMode::Light);
+    let initial = render_pixels(&adapter, size);
+    // 按实际绘制的柱定位图表区，输出时只裁掉图表外的界面。
+    let tone = color_rgb(theme.get_chart_bar());
+    let ys: Vec<_> = initial
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| [p.red, p.green, p.blue] == tone)
+        .map(|(i, _)| i / size.width as usize)
+        .collect();
+    assert!(!ys.is_empty(), "真实概览应显示柱");
+    let top = ys[0].saturating_sub(12);
+    let bottom = (ys[ys.len() - 1] + 36).min(size.height as usize);
+    let frame = |time: u64, name: &str| {
+        clock.set(time);
+        let pixels = render_pixels(&adapter, size);
+        let width = size.width as usize;
+        let cropped: Vec<_> = pixels
+            .chunks_exact(width)
+            .skip(top)
+            .take(bottom - top)
+            .flat_map(|row| row[..width * 2 / 3].iter().copied())
+            .collect();
+        if let Some(dir) = shots.as_ref().filter(|_| !name.is_empty()) {
+            write_png(
+                &cropped,
+                PhysicalSize::new((width * 2 / 3) as u32, (bottom - top) as u32),
+                &dir.join(format!("chart-{name}.png")),
+            );
+        }
+        cropped
+            .iter()
+            .map(|p| [p.red, p.green, p.blue])
+            .collect::<Vec<_>>()
+    };
+    let initial = frame(20, "initial");
+    update(&mut state, RangeSelection::ThisMonth);
+    let start = frame(20, "morph-start");
+    for dt in [40, 100, 180, 265] {
+        let mid = frame(20 + dt, &format!("morph-{dt}"));
+        assert!(mid != start, "柱应随过渡进度改变");
+    }
+    let bars = frame(350, "morph-end");
+    assert!(bars != initial);
+    update(&mut state, RangeSelection::All);
+    frame(350, "swap-start");
+    for dt in [105, 245, 475, 615, 755] {
+        let scene = frame(350 + dt, &format!("swap-{dt}"));
+        if dt == 105 || dt == 615 {
+            window.window().dispatch_event(WindowEvent::PointerMoved {
+                position: LogicalPosition::new(260.0, top as f32 + 38.0),
+            });
+            assert!(frame(350 + dt, "") == scene, "互换中指针不得改变柱或热力图");
+            window.window().dispatch_event(WindowEvent::PointerExited);
+        }
+    }
+    // 同一个进度倒放，中途换回柱状图的第一帧不得跳回端点。
+    let before = frame(1110, "turn-before");
+    update(&mut state, RangeSelection::ThisMonth);
+    assert!(frame(1110, "turn-after") == before, "反向第一帧不得跳变");
+    for dt in [130, 310, 510, 710] {
+        frame(1110 + dt, &format!("reverse-{dt}"));
+    }
+    assert!(frame(2040, "reverse-end") == bars, "反向应精确回到原画面");
+    update(&mut state, RangeSelection::All);
+    frame(2040, "heat-start");
+    let heat_end = frame(2960, "heat-end");
+    assert!(heat_end != bars);
+    assert!(apply_chart_metric(&window, &mut state, 1));
+    frame(2960, "color-start");
+    for dt in [45, 110, 185, 255] {
+        frame(2960 + dt, &format!("color-{dt}"));
+    }
+    assert!(frame(3290, "color-end") != heat_end);
+    // 减少动画应立即抵达；两种主题及三个缩放验收截图不依赖真实屏幕。
+    theme.set_reduce_motion(true);
+    update(&mut state, RangeSelection::Last7Days);
+    for (mode, suffix) in themes {
+        theme.set_mode(mode);
+        for (percent, scale) in [(100, 1.0), (150, 1.5), (175, 1.75)] {
+            window
+                .window()
+                .dispatch_event(WindowEvent::ScaleFactorChanged {
+                    scale_factor: scale,
+                });
+            let scaled = PhysicalSize::new((1080. * scale) as u32, (720. * scale) as u32);
+            adapter.set_size(scaled);
+            let image = render_pixels(&adapter, scaled);
+            if let Some(dir) = &shots {
+                let w = scaled.width as usize;
+                let chart: Vec<_> = image
+                    .chunks_exact(w)
+                    .skip((top as f32 * scale) as usize)
+                    .take(((bottom - top) as f32 * scale) as usize)
+                    .flat_map(|row| row[..w * 2 / 3].iter().copied())
+                    .collect();
+                write_png(
+                    &chart,
+                    PhysicalSize::new((w * 2 / 3) as u32, (chart.len() / (w * 2 / 3)) as u32),
+                    &dir.join(format!("chart-{suffix}-{percent}.png")),
+                );
+            }
+        }
+    }
 }

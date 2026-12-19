@@ -98,6 +98,7 @@ fn record(key: u64, provider: Option<&str>, model: &str, ts: &str, input: u64) -
         service_tier: ServiceTier::Standard,
         session: None,
         session_title: None,
+        effort: None,
         cwd: None,
         subagent: false,
         granularity: Granularity::Request,

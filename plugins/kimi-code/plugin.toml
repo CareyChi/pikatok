@@ -8,6 +8,10 @@ version = "1.0.0"
 kind = "agent"
 notes = "适配 kimi-code 2.5.2 的 wire.jsonl：只接入 usage.record（每次模型调用一条，含时间）；旧版 agent.message.appended 的 message/meta/usage 本机未见，未接入。"
 
+[detect]
+commands = ["kimi"]
+paths = ["{home}/.local/bin/kimi", "{home}/.local/bin/kimi.exe"]
+
 [[root]]
 env = "KIMI_CODE_HOME"
 exclusive = true
@@ -26,6 +30,10 @@ format = "jsonl"
 [[stream.rule]]
 set = { session = { regex = { file = "rel" }, pattern = "^sessions/[^/]+/([^/]+)/agents/", group = 1 } }
 
+[[stream.rule]]
+when = [{ path = "/type", eq = "profile.bind" }]
+set = { profile_effort = { path = "/thinkingEffort" }, request_effort = { path = "/thinkingEffort" } }
+
 # 工作目录在 profile.bind 行（每个文件一条，早于该文件的第一条用量记录）；增量续读时随上下文恢复。
 [[stream.rule]]
 when = [
@@ -39,7 +47,7 @@ set = { cwd = { path = "/environmentDisclosure/cwd" } }
 # 文件内找不到 llm.request 时，模型保持 usage.record 中的别名。
 [[stream.rule]]
 when = [{ path = "/type", eq = "llm.request" }]
-set = { upstream = { path = "/model" } }
+set = { upstream = { path = "/model" }, request_effort = { path = "/thinkingEffort" } }
 
 [[stream.rule]]
 when = [
@@ -50,6 +58,7 @@ when = [
 [stream.rule.emit]
 timestamp = { path = "/time", time = "unix_ms" }
 model = { first = [{ ctx = "upstream" }, { path = "/model" }] }
+effort = { first = [{ ctx = "request_effort" }, { ctx = "profile_effort" }] }
 dedup = [{ ctx = "session" }, { raw_hash = true }]
 input = { path = "/usage/inputOther" }
 output = { path = "/usage/output" }
@@ -57,3 +66,60 @@ cache_read = { path = "/usage/inputCacheRead" }
 cache_write_5m = { path = "/usage/inputCacheCreation" }
 session = { ctx = "session" }
 cwd = { ctx = "cwd" }
+
+
+# 会话详情投影：只在用户打开会话时读取，不进入统计扫描。
+[[transcript]]
+stream = "wire"
+kind = "user"
+when = [{ path = "/type", eq = "agent.message.appended" }, { path = "/message/message/role", eq = "user" }]
+text = { path = "/message/message/content" }
+injected = { map = { path = "/message/meta/origin/kind" }, table = { system = true, system_injected = true, environment = true } }
+time = { path = "/time" }
+model = { path = "/message/meta/model/model" }
+
+[[transcript]]
+stream = "wire"
+kind = "assistant"
+when = [{ path = "/type", eq = "agent.message.appended" }, { path = "/message/message/role", eq = "assistant" }]
+each = { path = "/message/message/content", where = [{ path = "/type", eq = "text" }] }
+text = { item = "/text" }
+time = { path = "/time" }
+model = { path = "/message/meta/model/model" }
+
+[[transcript]]
+stream = "wire"
+kind = "thinking"
+when = [{ path = "/type", eq = "agent.message.appended" }, { path = "/message/message/role", eq = "assistant" }]
+each = { path = "/message/message/content", where = [{ path = "/think", exists = true }] }
+text = { item = "/think" }
+time = { path = "/time" }
+model = { path = "/message/meta/model/model" }
+
+[[transcript]]
+stream = "wire"
+kind = "tool_call"
+when = [{ path = "/type", eq = "agent.message.appended" }, { path = "/message/message/role", eq = "assistant" }]
+each = { path = "/message/message/toolCalls" }
+tool_id = { item = "/id" }
+tool_name = { item = "/name" }
+tool_args = { item = "/arguments" }
+time = { path = "/time" }
+model = { path = "/message/meta/model/model" }
+
+[[transcript]]
+stream = "wire"
+kind = "tool_result"
+when = [{ path = "/type", eq = "agent.message.appended" }, { path = "/message/message/role", eq = "tool" }]
+tool_id = { path = "/message/message/toolCallId" }
+text = { path = "/message/message/content" }
+time = { path = "/time" }
+model = { path = "/message/meta/model/model" }
+
+[[transcript]]
+stream = "wire"
+kind = "event"
+when = [{ path = "/type", in = ["turn.cancel", "turn.step.interrupted", "context.compacted"] }]
+text = { path = "/type" }
+time = { path = "/time" }
+model = { path = "/message/meta/model/model" }

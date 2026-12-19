@@ -12,6 +12,7 @@ pub mod quota_service;
 pub mod rates;
 pub mod resources;
 pub mod secrets;
+pub mod session_detail;
 pub mod settings;
 pub mod single_instance;
 pub mod tray;

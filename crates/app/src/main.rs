@@ -42,8 +42,7 @@ use app::bridge::{
 use app::data_dir::{Platform, resolve_data_dir};
 use app::logging::Logger;
 use app::platform::{
-    PANEL_LOGICAL_WIDTH, PanelHover, PhysicalRect, PhysicalSize, apply_window_frame,
-    install_resize_frame, reduce_motion_enabled, resolve_panel_position,
+    PanelHover, PhysicalRect, apply_window_frame, install_resize_frame, reduce_motion_enabled,
 };
 use app::pricing_service::{
     PricingService, PricingServiceConfig, spawn_pricing_service, split_pricing_signals,
@@ -60,7 +59,7 @@ use app::settings::{Settings, Theme as SettingsTheme};
 use app::single_instance::{SingleInstance, Stopper};
 use app::tray::{TrayAction, TrayStartup, create_tray};
 use app::update_service::{UpdateHandle, UpdateServiceConfig, spawn as spawn_update_service};
-use app::usage::{StartupReport, UsageConfig, UsageThread, load_usage_plugins, spawn_usage};
+use app::usage::{StartupReport, UsageConfig, UsageThread, load_usage_plugins};
 #[cfg(windows)]
 use app::{
     update_check::apply::{self, Handoff},
@@ -81,10 +80,17 @@ enum PricingEvent {
     Finished(Result<(), String>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PluginWrite {
+    Settings,
+    Detection,
+    Other,
+}
+
 struct WriteForwarder {
     sender: Sender<model::WriteRequest>,
     ui_sender: Sender<model::WriteRequest>,
-    plugin_requests: Receiver<bool>,
+    plugin_requests: Receiver<PluginWrite>,
     thread: JoinHandle<()>,
 }
 
@@ -108,8 +114,19 @@ fn forward_writes(writer: Sender<model::WriteRequest>) -> io::Result<WriteForwar
                         while !writer.is_empty() {
                             thread::sleep(Duration::from_millis(1));
                         }
-                        if matches!(request, model::WriteRequest::PluginState { .. }) {
-                            let _ = plugin_tx.send(ui);
+                        let origin = match &request {
+                            model::WriteRequest::PluginState { .. } => Some(if ui {
+                                PluginWrite::Settings
+                            } else {
+                                PluginWrite::Other
+                            }),
+                            model::WriteRequest::PluginRegistered { .. } => {
+                                Some(PluginWrite::Detection)
+                            }
+                            _ => None,
+                        };
+                        if let Some(origin) = origin {
+                            let _ = plugin_tx.send(origin);
                         }
                         if writer.send(request).is_err() {
                             break;
@@ -136,8 +153,8 @@ fn forward_writes(writer: Sender<model::WriteRequest>) -> io::Result<WriteForwar
 
 fn split_plugin_signals(
     signals: Receiver<ChangeSignal>,
-    plugin_requests: Receiver<bool>,
-) -> io::Result<(Receiver<ChangeSignal>, Receiver<()>)> {
+    plugin_requests: Receiver<PluginWrite>,
+) -> io::Result<(Receiver<ChangeSignal>, Receiver<PluginWrite>)> {
     let (forward, forwarded) = unbounded();
     let (confirmed, confirmations) = unbounded();
     thread::Builder::new()
@@ -145,9 +162,10 @@ fn split_plugin_signals(
         .spawn(move || {
             for signal in signals {
                 if matches!(signal, ChangeSignal::PluginChanged { .. })
-                    && plugin_requests.recv() == Ok(true)
+                    && let Ok(origin @ (PluginWrite::Settings | PluginWrite::Detection)) =
+                        plugin_requests.recv()
                 {
-                    let _ = confirmed.send(());
+                    let _ = confirmed.send(origin);
                     wake_ui();
                 }
                 let _ = forward.send(signal);
@@ -253,6 +271,46 @@ struct PanelPopup {
     opacity: f32,
     fade: slint::Timer,
     hover: PanelHover,
+}
+
+/// 打开请求在启动扫描期间也立即处理；读数、额度区与窗口定位使用同一次托盘事件。
+struct TrayPanel {
+    panel: slint::Weak<PanelWindow>,
+    main: slint::Weak<MainWindow>,
+    popup: Rc<RefCell<PanelPopup>>,
+    controller: Rc<RefCell<PanelController>>,
+    quota_ui: Rc<RefCell<Option<panel_quota::QuotaUi>>>,
+    quota: QuotaControl,
+    shown: PanelFrame,
+}
+
+impl TrayPanel {
+    fn open(&mut self, action: TrayAction, startup_done: bool, progress: &ingest::ScanProgress) {
+        let anchor = match action {
+            TrayAction::HoverEnter(icon) => {
+                if !self.popup.borrow_mut().hover.enter(icon) {
+                    return;
+                }
+                Some(icon)
+            }
+            TrayAction::OpenPanel => None,
+            _ => return,
+        };
+        if self.popup.borrow().visible {
+            return;
+        }
+        if let (Some(panel), Some(main)) = (self.panel.upgrade(), self.main.upgrade()) {
+            let mut controller = self.controller.borrow_mut();
+            controller.state.set_scan(startup_done, progress);
+            controller.reload();
+            sync_panel(&panel, &mut self.shown, &controller);
+            // 额度区按当前时间排版，面板据此定高，须先于 show_panel 完成。
+            if let Some(quota_ui) = self.quota_ui.borrow().as_ref() {
+                quota_ui.panel_shown(anchor);
+            }
+            show_panel(&panel, &main, &self.popup, anchor, &self.quota);
+        }
+    }
 }
 
 fn apply_winit_theme(
@@ -472,18 +530,10 @@ fn show_panel(
     if let Err(error) = quota.panel_opened() {
         eprintln!("请求刷新额度失败：{error}");
     }
-    let scale = panel.window().scale_factor().max(1.0);
-    let panel_size = PhysicalSize {
-        width: (PANEL_LOGICAL_WIDTH * scale).round() as i32,
-        height: (panel.get_panel_height() * scale).round() as i32,
-    };
-
-    if let Some(pos) = resolve_panel_position(panel.window(), anchor, panel_size, scale) {
-        panel
-            .window()
-            .set_position(WindowPosition::Physical(PhysicalPosition::new(
-                pos.x, pos.y,
-            )));
+    let height = panel_quota::measure_panel(panel);
+    if let Err(error) = panel_quota::place(panel, anchor, height) {
+        eprintln!("定位面板失败：{error}");
+        return;
     }
 
     let reduce_motion = reduce_motion_enabled();
@@ -493,6 +543,7 @@ fn show_panel(
         .set_reduce_motion(reduce_motion);
     if let Err(error) = panel.show() {
         eprintln!("显示面板失败：{error}");
+        return;
     }
     fade_panel(panel, popup, true, panel_fade_duration());
     configure_native_window(panel, Some(main_window));
@@ -516,6 +567,29 @@ fn panel_rect(panel: &PanelWindow) -> PhysicalRect {
         y: position.y,
         width: size.width as i32,
         height: size.height as i32,
+    }
+}
+
+#[cfg(windows)]
+fn check_panel_pointer(
+    panel: &PanelWindow,
+    popup: &Rc<RefCell<PanelPopup>>,
+    cursor: Option<app::platform::PhysicalPoint>,
+    now: Instant,
+) {
+    let rect = popup.borrow().visible.then(|| panel_rect(panel));
+    if popup.borrow_mut().hover.tick(rect, cursor, now) {
+        hide_panel(panel, popup, panel_fade_duration());
+    }
+}
+
+/// 事件循环刚启动时创建隐藏的原生面板，不能撤下先于本回调到达的真实悬停。
+#[cfg(windows)]
+fn prime_hidden_panel(panel: &PanelWindow) {
+    if !panel.window().is_visible()
+        && let Err(error) = panel.show().and_then(|()| panel.hide())
+    {
+        eprintln!("创建面板窗口失败：{error}");
     }
 }
 
@@ -1019,7 +1093,7 @@ struct UiContext<'a, C> {
     pricing_events_tx: Sender<PricingEvent>,
     pricing_events: Receiver<PricingEvent>,
     quota_attempts: Receiver<jiff::Timestamp>,
-    plugin_confirmations: Receiver<()>,
+    plugin_confirmations: Receiver<PluginWrite>,
     /// 配置与切换记录的写入确认。
     profile_confirmations: Receiver<()>,
     env: plugin::Environment,
@@ -1683,6 +1757,9 @@ fn run_ui<C: 'static>(
                     && let Some(settings) = UI_SETTINGS.with_borrow(Weak::upgrade)
                 {
                     app::bridge::main_window::general::refresh_rate_text(&window, &settings);
+                    window
+                        .global::<app::bridge::main_window::ui::LedgerData>()
+                        .invoke_refresh_money();
                 }
             });
         }));
@@ -1967,18 +2044,24 @@ fn run_ui<C: 'static>(
     let panel_timer = slint::Timer::default();
     let control = usage.control.clone();
     let pricing_control = pricing.control.clone();
-    let quota_control = quota.control.clone();
     let panel_weak = panel.as_weak();
     let main_weak = main_window.as_weak();
     let ctrl_pump = Rc::clone(&main_ctrl);
-    let panel_ctrl_pump = Rc::clone(&panel_ctrl);
     let progress = usage.progress.clone();
+    bridge.monitor_scan(Arc::clone(&progress));
     let pricing_view = Rc::clone(views.pricing());
     let views_pump = Rc::clone(&views);
-    let quota_ui_pump = Rc::clone(&quota_ui);
     let settings_pump = Rc::clone(&shared_settings);
     let mut startup_done = false;
-    let mut panel_shown = PanelFrame::default();
+    let mut tray_panel = TrayPanel {
+        panel: panel.as_weak(),
+        main: main_window.as_weak(),
+        popup: Rc::clone(&popup),
+        controller: Rc::clone(&panel_ctrl),
+        quota_ui: Rc::clone(&quota_ui),
+        quota: quota.control.clone(),
+        shown: PanelFrame::default(),
+    };
     let pump = move || {
         for at in quota_attempts.try_iter() {
             if let Err(error) = settings_pump.record_quota_attempt(at) {
@@ -1992,9 +2075,15 @@ fn run_ui<C: 'static>(
                 PricingEvent::Finished(result) => pricing.report_reprice_finished(result),
             }
         }
-        for () in plugin_confirmations.try_iter() {
-            // 关闭插件的写入已提交：此后才删除其用户级环境变量，随后的重新加载读到的是关闭后的状态。
-            views_pump.plugin_settings().borrow_mut().write_confirmed();
+        let mut plugins_changed = false;
+        for origin in plugin_confirmations.try_iter() {
+            // 安装检测的提交不是界面写入，不能消费用户设置的待确认队列。
+            if origin == PluginWrite::Settings {
+                views_pump.plugin_settings().borrow_mut().write_confirmed();
+            }
+            plugins_changed = true;
+        }
+        if plugins_changed {
             refresh_icons_pump();
             if let Err(error) = control.reload_plugins() {
                 eprintln!("请求重新加载插件失败：{error}");
@@ -2039,6 +2128,28 @@ fn run_ui<C: 'static>(
             }
         }
         if let Some(main_win) = main_weak.upgrade() {
+            let data = main_win.global::<app::bridge::main_window::ui::OverviewData>();
+            let active = !startup_done
+                || progress
+                    .importing
+                    .load(std::sync::atomic::Ordering::Acquire);
+            let total = progress
+                .bytes_total
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let done = progress
+                .bytes_done
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let percent = if total == 0 {
+                0
+            } else {
+                ((u128::from(done) * 100 / u128::from(total)).min(99)) as i32
+            };
+            if data.get_importing() != active {
+                data.set_importing(active);
+            }
+            if data.get_import_percent() != percent {
+                data.set_import_percent(percent);
+            }
             let mut c = ctrl_pump.borrow_mut();
             c.drain_async_results(&main_win);
             for signal in ruler_signals_rx.try_iter() {
@@ -2053,29 +2164,7 @@ fn run_ui<C: 'static>(
         for action in actions.try_iter() {
             match action {
                 TrayAction::HoverEnter(_) | TrayAction::OpenPanel => {
-                    let (anchor, wanted) = match action {
-                        TrayAction::HoverEnter(icon) => {
-                            (Some(icon), popup.borrow_mut().hover.enter(icon))
-                        }
-                        _ => (None, true),
-                    };
-                    let hidden = !popup.borrow().visible;
-                    if wanted
-                        && hidden
-                        && let (Some(panel), Some(main_win)) =
-                            (panel_weak.upgrade(), main_weak.upgrade())
-                    {
-                        // 显示前读取并写入界面，面板出现时即为最新读数。
-                        let mut p = panel_ctrl_pump.borrow_mut();
-                        p.state.set_scan(startup_done, &progress);
-                        p.reload();
-                        sync_panel(&panel, &mut panel_shown, &p);
-                        // 额度区按当前时间排版，面板据此定高，须先于 show_panel 完成。
-                        if let Some(quota_ui) = quota_ui_pump.borrow().as_ref() {
-                            quota_ui.panel_shown(anchor);
-                        }
-                        show_panel(&panel, &main_win, &popup, anchor, &quota_control);
-                    }
+                    tray_panel.open(action, startup_done, &progress);
                 }
                 TrayAction::HoverLeave => popup.borrow_mut().hover.leave(),
                 TrayAction::DismissPanel => {
@@ -2116,25 +2205,23 @@ fn run_ui<C: 'static>(
         if let Some(panel_win) = panel_weak.upgrade() {
             // 指针离开面板与托盘图标一段时间后收起。
             #[cfg(target_os = "windows")]
-            {
-                let rect = popup.borrow().visible.then(|| panel_rect(&panel_win));
-                let cursor = app::platform::windows::cursor_position();
-                let expired = popup.borrow_mut().hover.tick(rect, cursor, Instant::now());
-                if expired {
-                    hide_panel(&panel_win, &popup, panel_fade_duration());
-                }
-            }
+            check_panel_pointer(
+                &panel_win,
+                &popup,
+                app::platform::windows::cursor_position(),
+                Instant::now(),
+            );
             let (visible, awaiting_leave) = {
                 let popup = popup.borrow();
                 (popup.visible, popup.hover.awaiting_leave())
             };
-            let mut p = panel_ctrl_pump.borrow_mut();
+            let mut p = tray_panel.controller.borrow_mut();
             p.state.set_scan(startup_done, &progress);
             p.poll();
             if visible {
                 p.on_signals(panel_signals_rx.try_iter(), jiff::Zoned::now().date());
-                sync_panel(&panel_win, &mut panel_shown, &p);
-                if let Some(quota_ui) = quota_ui_pump.borrow().as_ref() {
+                sync_panel(&panel_win, &mut tray_panel.shown, &p);
+                if let Some(quota_ui) = tray_panel.quota_ui.borrow().as_ref() {
                     quota_ui.sync();
                 }
             } else {
@@ -2154,10 +2241,8 @@ fn run_ui<C: 'static>(
     {
         let panel_weak = panel.as_weak();
         slint::invoke_from_event_loop(move || {
-            if let Some(panel) = panel_weak.upgrade()
-                && let Err(error) = panel.show().and_then(|()| panel.hide())
-            {
-                eprintln!("创建面板窗口失败：{error}");
+            if let Some(panel) = panel_weak.upgrade() {
+                prime_hidden_panel(&panel);
             }
         })?;
     }
@@ -2239,6 +2324,13 @@ fn assemble(
     let db_path = data_dir.join("pikatok.db");
     let env = plugin::Environment::current()?;
     let db = store::open(&db_path)?;
+    let installation_baseline = app::usage::initialize_installations(
+        &db,
+        &db_path,
+        resources::builtin_plugins(),
+        &data_dir.join("plugins"),
+        &env,
+    )?;
     let startup = match startup {
         StartupMode::Normal(instance) => UiStartup::Normal(instance),
         #[cfg(windows)]
@@ -2373,7 +2465,10 @@ fn assemble(
         if matches!(&startup, UiStartup::Normal(_)) {
             app::platform::user_env::start_system(Arc::clone(logger))?;
         }
-        let usage = usage.insert(spawn_usage(usage_config)?);
+        let usage = usage.insert(app::usage::spawn_usage_after_installation_check(
+            usage_config,
+            installation_baseline,
+        )?);
         usage
             .control
             .set_refresh_interval(Duration::from_secs(settings.general.usage_refresh_secs))?;
@@ -2734,7 +2829,7 @@ mod tests {
         } = forward_writes(writer_tx).unwrap();
         let (signals_tx, signals) = unbounded();
         let bridge = Bridge::new((), dir.join("settings.toml"), None, signals).unwrap();
-        let usage = spawn_usage(UsageConfig {
+        let usage = app::usage::spawn_usage(UsageConfig {
             db_path: db_path.clone(),
             builtin: Vec::new(),
             user_plugin_dir: dir.join("plugins"),
@@ -2818,3 +2913,6 @@ mod tests {
         finished.expect("界面释放后写转发线程与桥接线程应在超时前退出");
     }
 }
+
+#[cfg(all(test, windows))]
+mod tray_hover_tests;

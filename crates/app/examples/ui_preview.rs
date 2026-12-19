@@ -564,6 +564,8 @@ fn read_tokens(theme: &Theme) -> Tokens {
         ("ok", rgb(theme.get_ok())),
         ("low_text", rgb(theme.get_low_text())),
         ("ok_text", rgb(theme.get_ok_text())),
+        ("row_update", rgb(theme.get_row_update())),
+        ("chart_bar", rgb(theme.get_chart_bar())),
         ("cat_1", rgb(theme.get_cat_1())),
         ("cat_2", rgb(theme.get_cat_2())),
         ("cat_3", rgb(theme.get_cat_3())),
@@ -761,7 +763,9 @@ fn platform_font_family(mono: bool) -> String {
 }
 
 fn output_dir() -> PathBuf {
-    std::env::temp_dir().join("pikatok-ui-preview")
+    std::env::var_os("PIKATOK_PREVIEW_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("pikatok-ui-preview"))
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -822,13 +826,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     );
 
-    // —— 渲染四种画面 ——
+    // —— 渲染两套主题、三种缩放 ——
     let mut written = Vec::new();
     for (name, mode, scale) in [
         ("light-100", ThemeMode::Light, 1.0f32),
         ("dark-100", ThemeMode::Dark, 1.0f32),
         ("light-150", ThemeMode::Light, 1.5f32),
         ("dark-150", ThemeMode::Dark, 1.5f32),
+        ("light-175", ThemeMode::Light, 1.75f32),
+        ("dark-175", ThemeMode::Dark, 1.75f32),
     ] {
         gallery
             .window()

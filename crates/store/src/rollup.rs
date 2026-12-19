@@ -16,14 +16,22 @@ pub(crate) const CONTRIBUTION_COLUMNS: &str =
 const ADD_CONTRIBUTION_SQL: &str = "INSERT INTO daily_rollup
    (day, plugin_id, model, project_id, status, tier, currency, requests,
     input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, cost)
- VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
  ON CONFLICT(day, plugin_id, model, project_id, status, tier, currency) DO UPDATE SET
-   requests = requests + 1, input = input + excluded.input,
+   requests = requests + excluded.requests, input = input + excluded.input,
    cache_read = cache_read + excluded.cache_read,
    cache_write_5m = cache_write_5m + excluded.cache_write_5m,
    cache_write_1h = cache_write_1h + excluded.cache_write_1h,
    output = output + excluded.output, reasoning = reasoning + excluded.reasoning,
    cost = cost + excluded.cost
+ RETURNING requests, input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, cost";
+
+const UPDATE_CONTRIBUTION_SQL: &str = "UPDATE daily_rollup SET
+   requests = requests + ?8, input = input + ?9, cache_read = cache_read + ?10,
+   cache_write_5m = cache_write_5m + ?11, cache_write_1h = cache_write_1h + ?12,
+   output = output + ?13, reasoning = reasoning + ?14, cost = cost + ?15
+ WHERE day = ?1 AND plugin_id = ?2 AND model = ?3 AND project_id = ?4
+   AND status = ?5 AND tier = ?6 AND currency = ?7
  RETURNING requests, input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, cost";
 
 pub(crate) struct Contribution {
@@ -66,126 +74,150 @@ impl Contribution {
 
     pub(crate) fn add(&self, tx: &Transaction<'_>, day: Date) -> Result<(), StoreError> {
         let mut statement = tx.prepare_cached(ADD_CONTRIBUTION_SQL)?;
-        self.adjust(tx, day, &mut statement).map(|_| ())
+        let deltas = self.deltas(1)?;
+        apply_rollup_deltas(
+            tx,
+            &day.to_string(),
+            &self.plugin_id,
+            &self.model,
+            self.project_id.unwrap_or(0),
+            i64::from(self.status),
+            self.tier.map_or(-1, i64::from),
+            self.currency.as_deref().unwrap_or(""),
+            deltas,
+            &mut statement,
+        )
+        .map(|_| ())
     }
 
     pub(crate) fn remove(&self, tx: &Transaction<'_>, day: Date) -> Result<(), StoreError> {
-        let mut statement = tx.prepare_cached(
-            "UPDATE daily_rollup SET
-               requests = requests - 1, input = input - ?8, cache_read = cache_read - ?9,
-               cache_write_5m = cache_write_5m - ?10, cache_write_1h = cache_write_1h - ?11,
-               output = output - ?12, reasoning = reasoning - ?13, cost = cost - ?14
-             WHERE day = ?1 AND plugin_id = ?2 AND model = ?3 AND project_id = ?4
-               AND status = ?5 AND tier = ?6 AND currency = ?7
-             RETURNING requests, input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, cost",
-        )?;
-        self.adjust(tx, day, &mut statement).map(|_| ())
+        let mut statement = tx.prepare_cached(UPDATE_CONTRIBUTION_SQL)?;
+        let deltas = self.deltas(-1)?;
+        apply_rollup_deltas(
+            tx,
+            &day.to_string(),
+            &self.plugin_id,
+            &self.model,
+            self.project_id.unwrap_or(0),
+            i64::from(self.status),
+            self.tier.map_or(-1, i64::from),
+            self.currency.as_deref().unwrap_or(""),
+            deltas,
+            &mut statement,
+        )
+        .map(|_| ())
     }
 
-    fn adjust(
-        &self,
-        tx: &Transaction<'_>,
-        day: Date,
-        statement: &mut Statement<'_>,
-    ) -> Result<[i64; 8], StoreError> {
-        let day = day.to_string();
-        let project = self.project_id.unwrap_or(0);
-        let status = i64::from(self.status);
-        let tier = self.tier.map_or(-1, i64::from);
-        let currency = self.currency.as_deref().unwrap_or("");
-        let totals = statement
-            .query_row(
-                params![
-                    day,
-                    self.plugin_id,
-                    self.model,
-                    project,
-                    status,
-                    tier,
-                    currency,
-                    self.tokens.input,
-                    self.tokens.cache_read,
-                    self.tokens.cache_write_5m,
-                    self.tokens.cache_write_1h,
-                    self.tokens.output,
-                    self.tokens.reasoning,
-                    self.cost.unwrap_or(0),
-                ],
-                |row| {
-                    // SQLite 整数运算溢出会转成 REAL，读取 i64 时必须报错并回滚。
-                    let mut totals = [0_i64; 8];
-                    for (index, total) in totals.iter_mut().enumerate() {
-                        *total = row.get(index)?;
-                    }
-                    Ok(totals)
-                },
-            )
-            .optional()?
-            .ok_or(StoreError::InconsistentRollup)?;
-        if totals.iter().any(|&total| total < 0) {
+    fn deltas(&self, sign: i64) -> Result<[i64; 8], StoreError> {
+        let raw = [
+            1i128,
+            i128::from(self.tokens.input),
+            i128::from(self.tokens.cache_read),
+            i128::from(self.tokens.cache_write_5m),
+            i128::from(self.tokens.cache_write_1h),
+            i128::from(self.tokens.output),
+            i128::from(self.tokens.reasoning),
+            i128::from(self.cost.unwrap_or(0)),
+        ];
+        let mut out = [0i64; 8];
+        for (index, (slot, value)) in out.iter_mut().zip(raw).enumerate() {
+            *slot = i64::try_from(value * i128::from(sign)).map_err(|_| {
+                rusqlite::Error::InvalidColumnType(index, ROLLUP_COLUMNS[index].into(), Type::Real)
+            })?;
+        }
+        Ok(out)
+    }
+}
+
+const ROLLUP_COLUMNS: [&str; 8] = [
+    "requests",
+    "input",
+    "cache_read",
+    "cache_write_5m",
+    "cache_write_1h",
+    "output",
+    "reasoning",
+    "cost",
+];
+
+#[allow(clippy::too_many_arguments)]
+fn apply_rollup_deltas(
+    tx: &Transaction<'_>,
+    day: &str,
+    plugin_id: &str,
+    model: &str,
+    project: i64,
+    status: i64,
+    tier: i64,
+    currency: &str,
+    deltas: [i64; 8],
+    statement: &mut Statement<'_>,
+) -> Result<[i64; 8], StoreError> {
+    let totals = statement
+        .query_row(
+            params![
+                day, plugin_id, model, project, status, tier, currency, deltas[0], deltas[1],
+                deltas[2], deltas[3], deltas[4], deltas[5], deltas[6], deltas[7],
+            ],
+            |row| {
+                // SQLite 整数运算溢出会转成 REAL，读取 i64 时必须报错并回滚。
+                let mut totals = [0_i64; 8];
+                for (index, total) in totals.iter_mut().enumerate() {
+                    *total = row.get(index)?;
+                }
+                Ok(totals)
+            },
+        )
+        .optional()?
+        .ok_or(StoreError::InconsistentRollup)?;
+    if totals.iter().any(|&total| total < 0) {
+        return Err(StoreError::InconsistentRollup);
+    }
+    if totals[0] == 0 {
+        if totals[1..].iter().any(|&total| total != 0) {
             return Err(StoreError::InconsistentRollup);
         }
-        if totals[0] == 0 {
-            if totals[1..].iter().any(|&total| total != 0) {
-                return Err(StoreError::InconsistentRollup);
-            }
-            tx.prepare_cached(
-                "DELETE FROM daily_rollup WHERE day = ?1 AND plugin_id = ?2 AND model = ?3
-                   AND project_id = ?4 AND status = ?5 AND tier = ?6 AND currency = ?7",
-            )?
-            .execute(params![
-                day,
-                self.plugin_id,
-                self.model,
-                project,
-                status,
-                tier,
-                currency
-            ])?;
-        }
-        Ok(totals)
+        tx.prepare_cached(
+            "DELETE FROM daily_rollup WHERE day = ?1 AND plugin_id = ?2 AND model = ?3
+               AND project_id = ?4 AND status = ?5 AND tier = ?6 AND currency = ?7",
+        )?
+        .execute(params![
+            day, plugin_id, model, project, status, tier, currency
+        ])?;
     }
+    Ok(totals)
 }
 
-/// 批量导入时按键合并同一批内的新增量，遇到旧行回减前必须先落库。
-#[derive(Default)]
-pub(crate) struct RollupAppender<'conn> {
-    statement: Option<CachedStatement<'conn>>,
-    groups: Vec<PendingGroup>,
-    last_group: usize,
-}
-
-/// 同一（插件、模型、币种）下按（日期、项目、状态、档位）索引的待落库汇总。
-struct PendingGroup {
+#[derive(Hash, PartialEq, Eq)]
+struct RollupKey {
+    day: Date,
     plugin_id: String,
     model: String,
-    currency: Option<String>,
-    rows: HashMap<PendingKey, PendingRollup>,
+    project_id: i64,
+    status: i64,
+    tier: i64,
+    currency: String,
 }
 
-type PendingKey = (Date, Option<i64>, i64, i64);
-
-struct PendingRollup {
-    first: Contribution,
-    day: Date,
-    totals: [i64; 8],
-    dirty: bool,
+/// 事务级日汇总聚合器：在内存中合并同一事务内的全部新增量，遇到旧行回减前先落库。
+#[derive(Default)]
+pub(crate) struct RollupAppender {
+    deltas: HashMap<RollupKey, [i64; 8]>,
 }
 
-impl PendingRollup {
-    fn add(&mut self, item: &Contribution) -> Result<(), StoreError> {
-        const COLUMNS: [&str; 8] = [
-            "requests",
-            "input",
-            "cache_read",
-            "cache_write_5m",
-            "cache_write_1h",
-            "output",
-            "reasoning",
-            "cost",
-        ];
-        let deltas = [
-            1,
+impl RollupAppender {
+    pub(crate) fn add(&mut self, item: &Contribution, day: Date) -> Result<(), StoreError> {
+        let key = RollupKey {
+            day,
+            plugin_id: item.plugin_id.clone(),
+            model: item.model.clone(),
+            project_id: item.project_id.unwrap_or(0),
+            status: i64::from(item.status),
+            tier: item.tier.map_or(-1, i64::from),
+            currency: item.currency.clone().unwrap_or_default(),
+        };
+        let raw = [
+            1i128,
             i128::from(item.tokens.input),
             i128::from(item.tokens.cache_read),
             i128::from(item.tokens.cache_write_5m),
@@ -194,137 +226,41 @@ impl PendingRollup {
             i128::from(item.tokens.reasoning),
             i128::from(item.cost.unwrap_or(0)),
         ];
-        // 逐条检查同一组中的增量，保留 SQLite 整数加法溢出时的错误。
-        for (index, (total, delta)) in self.totals.iter_mut().zip(deltas).enumerate() {
-            *total = i64::try_from(i128::from(*total) + delta).map_err(|_| {
-                rusqlite::Error::InvalidColumnType(index, COLUMNS[index].into(), Type::Real)
+        let entry = self.deltas.entry(key).or_insert([0; 8]);
+        for (index, (slot, value)) in entry.iter_mut().zip(raw).enumerate() {
+            *slot = i64::try_from(i128::from(*slot) + value).map_err(|_| {
+                rusqlite::Error::InvalidColumnType(index, ROLLUP_COLUMNS[index].into(), Type::Real)
             })?;
         }
-        self.dirty = true;
         Ok(())
-    }
-}
-
-impl PendingGroup {
-    fn holds(&self, item: &Contribution) -> bool {
-        self.plugin_id == item.plugin_id
-            && self.model == item.model
-            && self.currency == item.currency
-    }
-}
-
-impl<'conn> RollupAppender<'conn> {
-    pub(crate) fn add(
-        &mut self,
-        tx: &'conn Transaction<'_>,
-        item: Contribution,
-        day: Date,
-        coalesce: bool,
-    ) -> Result<(), StoreError> {
-        let key = (
-            day,
-            item.project_id,
-            i64::from(item.status),
-            item.tier.map_or(-1, i64::from),
-        );
-        let group = if coalesce {
-            self.find_group(&item)
-        } else {
-            None
-        };
-        if let Some(index) = group
-            && let Some(pending) = self.groups[index].rows.get_mut(&key)
-        {
-            return pending.add(&item);
-        }
-        let statement = match self.statement.as_mut() {
-            Some(statement) => statement,
-            None => self
-                .statement
-                .insert(tx.prepare_cached(ADD_CONTRIBUTION_SQL)?),
-        };
-        // 每个键的首条进 SQLite 检查库内原值，后续增量只在检查通过的整数上累加。
-        let totals = item.adjust(tx, day, statement)?;
-        if coalesce && totals[0] > 0 {
-            let index = group.unwrap_or_else(|| {
-                self.groups.push(PendingGroup {
-                    plugin_id: item.plugin_id.clone(),
-                    model: item.model.clone(),
-                    currency: item.currency.clone(),
-                    rows: HashMap::new(),
-                });
-                self.groups.len() - 1
-            });
-            self.last_group = index;
-            self.groups[index].rows.insert(
-                key,
-                PendingRollup {
-                    first: item,
-                    day,
-                    totals,
-                    dirty: false,
-                },
-            );
-        }
-        Ok(())
-    }
-
-    fn find_group(&self, item: &Contribution) -> Option<usize> {
-        if self
-            .groups
-            .get(self.last_group)
-            .is_some_and(|group| group.holds(item))
-        {
-            return Some(self.last_group);
-        }
-        self.groups.iter().position(|group| group.holds(item))
     }
 
     pub(crate) fn flush(&mut self, tx: &Transaction<'_>) -> Result<(), StoreError> {
-        let mut update = None;
-        for group in self.groups.drain(..) {
-            for pending in group.rows.into_values().filter(|pending| pending.dirty) {
-                let update = match &mut update {
-                    Some(update) => update,
-                    None => update.insert(tx.prepare_cached(
-                        "UPDATE daily_rollup SET requests = ?8, input = ?9, cache_read = ?10,
-                             cache_write_5m = ?11, cache_write_1h = ?12, output = ?13,
-                             reasoning = ?14, cost = ?15
-                         WHERE day = ?1 AND plugin_id = ?2 AND model = ?3 AND project_id = ?4
-                           AND status = ?5 AND tier = ?6 AND currency = ?7",
-                    )?),
-                };
-                let item = pending.first;
-                let [
-                    requests,
-                    input,
-                    cache_read,
-                    cache_write_5m,
-                    cache_write_1h,
-                    output,
-                    reasoning,
-                    cost,
-                ] = pending.totals;
-                update.execute(params![
-                    pending.day.to_string(),
-                    item.plugin_id,
-                    item.model,
-                    item.project_id.unwrap_or(0),
-                    i64::from(item.status),
-                    item.tier.map_or(-1, i64::from),
-                    item.currency.as_deref().unwrap_or(""),
-                    requests,
-                    input,
-                    cache_read,
-                    cache_write_5m,
-                    cache_write_1h,
-                    output,
-                    reasoning,
-                    cost,
-                ])?;
-            }
+        if self.deltas.is_empty() {
+            return Ok(());
         }
-        self.last_group = 0;
+        let mut insert_stmt: Option<CachedStatement<'_>> = None;
+        for (key, deltas) in self.deltas.drain() {
+            if deltas == [0; 8] {
+                continue;
+            }
+            let stmt = match insert_stmt.as_mut() {
+                Some(stmt) => stmt,
+                None => insert_stmt.insert(tx.prepare_cached(ADD_CONTRIBUTION_SQL)?),
+            };
+            apply_rollup_deltas(
+                tx,
+                &key.day.to_string(),
+                &key.plugin_id,
+                &key.model,
+                key.project_id,
+                key.status,
+                key.tier,
+                &key.currency,
+                deltas,
+                stmt,
+            )?;
+        }
         Ok(())
     }
 }

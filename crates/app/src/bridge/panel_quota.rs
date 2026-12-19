@@ -29,7 +29,9 @@ use crate::bridge::main_window::{
     ui::{PanelWindow, QuotaBalanceRow, QuotaGroup, QuotaTone, QuotaWindowRow, Theme},
 };
 use crate::bridge::panel::{PanelState, format_count, load_panel_data, panel_error_text};
-use crate::platform::{PANEL_LOGICAL_WIDTH, PhysicalRect, PhysicalSize, resolve_panel_position};
+#[cfg(not(windows))]
+use crate::platform::resolve_panel_position;
+use crate::platform::{PANEL_LOGICAL_WIDTH, PhysicalRect, PhysicalSize};
 use crate::rates::ExchangeRates;
 use crate::settings::{Currency as SettingsCurrency, Money as MoneySettings, QuotaOrder};
 use crate::tray::{TrayHandle, TrayIconArt};
@@ -710,19 +712,58 @@ fn slint_group(group: &GroupView) -> QuotaGroup {
     }
 }
 
-fn place(panel: &PanelWindow, anchor: Option<PhysicalRect>) {
-    let scale = panel.window().scale_factor().max(1.0);
+/// 实例化冷启动时尚未参与布局的条件项与账户行，然后再读取首帧高度。
+pub fn measure_panel(panel: &PanelWindow) -> f32 {
+    i_slint_core::window::WindowInner::from_pub(panel.window()).ensure_tree_instantiated();
+    panel.get_panel_height()
+}
+
+/// 首次显示及可见时的内容变化共用同一个定界操作。
+pub fn place(panel: &PanelWindow, anchor: Option<PhysicalRect>, height: f32) -> io::Result<()> {
+    let window = panel.window();
+    let scale = window.scale_factor().max(1.0);
+    #[cfg(windows)]
+    let scale = anchor
+        .and_then(crate::platform::windows::tray_monitor_scale)
+        .unwrap_or(scale);
     let size = PhysicalSize {
         width: (PANEL_LOGICAL_WIDTH * scale).round() as i32,
-        height: (panel.get_panel_height() * scale).round() as i32,
+        height: (height * scale).round() as i32,
     };
-    if let Some(position) = resolve_panel_position(panel.window(), anchor, size, scale) {
-        panel
-            .window()
-            .set_position(WindowPosition::Physical(PhysicalPosition::new(
-                position.x, position.y,
-            )));
+    #[cfg(windows)]
+    if let Some((anchor, work_area)) = anchor.and_then(|anchor| {
+        crate::platform::windows::query_monitor_work_area(anchor).map(|work| (anchor, work))
+    }) {
+        use slint::winit_030::WinitWindowAccessor;
+        let bounds = crate::platform::windows::fit_panel_bounds(anchor, work_area, size, scale);
+        panel.set_placed_height(bounds.height as f32 / scale);
+        panel.set_placed_width(bounds.width as f32 / scale);
+        if window.has_winit_window() {
+            return crate::platform::windows::set_panel_bounds(window, bounds);
+        }
+        window.set_position(WindowPosition::Physical(PhysicalPosition::new(
+            bounds.x, bounds.y,
+        )));
+        window.set_size(slint::PhysicalSize::new(
+            bounds.width as u32,
+            bounds.height as u32,
+        ));
+        return Ok(());
     }
+
+    panel.set_placed_height(height);
+    panel.set_placed_width(PANEL_LOGICAL_WIDTH);
+    #[cfg(not(windows))]
+    if let Some(pos) = resolve_panel_position(window, anchor, size, scale) {
+        window.set_position(WindowPosition::Physical(PhysicalPosition::new(
+            pos.x, pos.y,
+        )));
+    }
+    window.set_size(slint::PhysicalSize::new(
+        size.width as u32,
+        size.height as u32,
+    ));
+    Ok(())
 }
 
 thread_local! {
@@ -809,8 +850,9 @@ pub fn attach<C>(
     panel.on_height_changed(move || {
         if let (Some(state), Some(panel)) = (weak.upgrade(), window.upgrade())
             && panel.get_panel_visible()
+            && let Err(error) = place(&panel, state.borrow().anchor, panel.get_panel_height())
         {
-            place(&panel, state.borrow().anchor);
+            eprintln!("更新面板位置失败：{error}");
         }
     });
 

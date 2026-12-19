@@ -289,11 +289,44 @@ impl Screen {
             return;
         };
         let theme = self.window.global::<Theme>();
+        let previous_motion = theme.get_reduce_motion();
+        theme.set_reduce_motion(true);
         for (suffix, mode) in [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)] {
             theme.set_mode(mode);
             write_png(&dir.join(format!("{name}-{suffix}.png")), self.render());
+            if std::env::var_os("PIKATOK_MOTION_SHOTS").is_some()
+                && matches!(
+                    name,
+                    "add-1-choose" | "add-2-fill" | "add-3-failed" | "add-3-preview"
+                )
+            {
+                let base = self.adapter.size();
+                let previous = self.window.window().scale_factor();
+                let logical = base.to_logical(previous);
+                for (factor, dpi) in [(1.5, 150), (1.75, 175)] {
+                    self.window
+                        .window()
+                        .dispatch_event(WindowEvent::ScaleFactorChanged {
+                            scale_factor: factor,
+                        });
+                    self.adapter.set_size(logical.to_physical(factor));
+                    self.render();
+                    write_png(
+                        &dir.join(format!("{name}-{suffix}-{dpi}.png")),
+                        self.render(),
+                    );
+                }
+                self.window
+                    .window()
+                    .dispatch_event(WindowEvent::ScaleFactorChanged {
+                        scale_factor: previous,
+                    });
+                self.adapter.set_size(base);
+                self.render();
+            }
         }
         theme.set_mode(ThemeMode::Light);
+        theme.set_reduce_motion(previous_motion);
     }
 
     fn press(&self, key: Key) {

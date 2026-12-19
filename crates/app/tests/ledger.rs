@@ -116,7 +116,21 @@ struct OffscreenPlatform {
     events: EventQueue,
 }
 
+// 截取同一实际查询的不同帧时冻结平台时钟；其余测试继续使用实时时钟。
+thread_local! {
+    static RENDER_CLOCK: Cell<Option<(Duration, Option<Instant>)>> = const { Cell::new(None) };
+}
+fn render_time() -> Duration {
+    static START: OnceLock<Instant> = OnceLock::new();
+    match RENDER_CLOCK.with(Cell::get) {
+        Some((base, tick)) => base + tick.map_or(Duration::ZERO, |t| t.elapsed()),
+        None => START.get_or_init(Instant::now).elapsed(),
+    }
+}
 impl Platform for OffscreenPlatform {
+    fn duration_since_start(&self) -> Duration {
+        render_time()
+    }
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
         Ok(self.window.clone())
     }
@@ -172,6 +186,7 @@ fn drain_offscreen_events() {
     }
 }
 
+#[track_caller]
 fn pump_until(mut predicate: impl FnMut() -> bool, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -357,6 +372,7 @@ fn record(
         service_tier: ServiceTier::Standard,
         session: Some("sess-alpha-01".into()),
         session_title: None,
+        effort: None,
         cwd: cwd.map(str::to_owned),
         subagent: false,
         granularity: Granularity::Request,
@@ -481,6 +497,7 @@ fn wait_rows(data: &LedgerData, count: usize) {
     pump_until(
         || {
             !data.get_loading()
+                && !data.get_revealing()
                 && !data.get_loading_more()
                 && data.get_requests().row_count() == count
         },
@@ -527,24 +544,40 @@ fn wait_view_reads_settled(window: &MainWindow) {
     }
 }
 
-/// 筛选或维度刚切换、结果未返回：加载中，无行，无错误（不得显示“无记录”）。
-fn assert_loading_before_results(data: &LedgerData) {
+/// 查询在途时维持上一次的快照；从未成功读取时才显示加载提示。
+fn assert_loading_before_results(data: &LedgerData, prior_rows: usize) {
     assert!(data.get_loading());
-    assert_eq!(data.get_requests().row_count(), 0);
+    assert_eq!(data.get_requests().row_count(), prior_rows);
+    assert_eq!(data.get_has_snapshot(), prior_rows > 0);
     assert!(data.get_error_text().is_empty());
+}
+
+/// 重置离屏平台与线程局部时钟，避免前一段的队列事件、缩放比例或冻结时钟影响后一段。
+fn reset_offscreen_state(sw_win: &Rc<MinimalSoftwareWindow>) {
+    RENDER_CLOCK.with(|c| c.set(None));
+    offscreen_events().lock().unwrap().clear();
+    sw_win.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    sw_win.set_size(LogicalSize::new(1160.0, 640.0));
 }
 
 #[test]
 fn ledger_view_end_to_end_and_offscreen_screenshots() {
     common::init_resources();
     let sw_win = ensure_offscreen_platform();
-    let shots = std::env::var_os("PIKATOK_SHOT_DIR").map(PathBuf::from);
+    let shots = std::env::var_os("PIKATOK_MOTION_SHOTS")
+        .map(PathBuf::from)
+        .and_then(|p| p.parent().map(|dir| dir.join("ledger")))
+        .or_else(|| std::env::var_os("PIKATOK_SHOT_DIR").map(PathBuf::from));
+    println!("[ledger] start: ledger_view_end_to_end_and_offscreen_screenshots");
     verify_summary_and_details(&sw_win, shots.as_deref());
     verify_request_dimension(&sw_win, shots.as_deref());
     verify_load_more_failure_preserves_rows();
     verify_error_state_when_database_missing();
     verify_session_dimension(&sw_win, shots.as_deref());
     verify_scroll_collapse(&sw_win, shots.as_deref());
+    println!("[ledger] start: effort_column_content_dimensions_and_screenshots");
+    reset_offscreen_state(&sw_win);
+    effort_column_content_dimensions_and_screenshots(&sw_win);
 }
 
 fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) {
@@ -758,17 +791,17 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
         });
     settle(sw_win);
     data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Project);
-    assert_loading_before_results(&data);
+    assert_loading_before_results(&data, 203);
     shoot(&window, sw_win, shots, "ledger-project-loading-scrolled");
     wait_rows(&data, 4);
 
     data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Model);
     assert_ne!(data.get_view_reset_seq(), reset_seq);
-    assert_loading_before_results(&data);
+    assert_loading_before_results(&data, 4);
     wait_rows(&data, 2);
 
     data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Project);
-    assert_loading_before_results(&data);
+    assert_loading_before_results(&data, 2);
     shoot(&window, sw_win, shots, "ledger-project-loading");
     wait_rows(&data, 4);
     assert_eq!(
@@ -787,7 +820,7 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
     // 9. 状态切换：“查看”未计价在概览内生效
     use app::bridge::main_window::ui::LedgerStatusFilter;
     data.invoke_status_filter_changed(LedgerStatusFilter::Unpriced);
-    assert_loading_before_results(&data);
+    assert_loading_before_results(&data, 5);
     pump_until(
         || data.get_status_filter() == LedgerStatusFilter::Unpriced,
         Duration::from_secs(5),
@@ -828,10 +861,65 @@ fn shoot(window: &MainWindow, sw: &Rc<MinimalSoftwareWindow>, dir: Option<&Path>
     let Some(dir) = dir else {
         return;
     };
-    for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
-        window.global::<Theme>().set_mode(mode);
-        render_png(sw, &dir.join(format!("{name}-{suffix}.png")));
+    let theme = window.global::<Theme>();
+    let original_mode = theme.get_mode();
+    let original_motion = theme.get_reduce_motion();
+    let size = sw.size();
+    let original_scale = window.window().scale_factor();
+    let motion = std::env::var_os("PIKATOK_MOTION_SHOTS").is_some();
+    let scales: &[f32] = if motion && !name.contains("loading") {
+        &[1., 1.5, 1.75]
+    } else {
+        &[1.]
+    };
+    let base = render_time();
+    RENDER_CLOCK.with(|c| c.set(Some((base, None))));
+    // 同一新增行只触发一次，推进真实动效到已显现、红底仍保持的时刻；
+    // 所有主题和 DPI 固定在同一帧，不让 PNG 编码耗时消耗动画。
+    if name == "ledger-new-kmb" {
+        render_frame(sw);
+        for dt in (8..=224).step_by(8) {
+            RENDER_CLOCK.with(|c| c.set(Some((base + Duration::from_millis(dt), None))));
+            slint::platform::update_timers_and_animations();
+        }
     }
+    // 冻结时间保证同一行状态可复现；静帧切主题时禁止背景从上一主题颜色缓动。
+    // 扫描的 row_new 已经显现且保持，不属于这里的悬停/主题过渡。
+    theme.set_reduce_motion(true);
+    for (mode, suffix) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+        theme.set_mode(mode);
+        render_frame(sw);
+        let settle = render_time() + Duration::from_millis(125);
+        RENDER_CLOCK.with(|c| c.set(Some((settle, None))));
+        slint::platform::update_timers_and_animations();
+        for &scale in scales {
+            window
+                .window()
+                .dispatch_event(WindowEvent::ScaleFactorChanged {
+                    scale_factor: scale,
+                });
+            sw.set_size(slint::PhysicalSize::new(
+                (size.width as f32 / original_scale * scale).round() as u32,
+                (size.height as f32 / original_scale * scale).round() as u32,
+            ));
+            let dpi = if motion {
+                format!("-{}", (scale * 100.) as u32)
+            } else {
+                String::new()
+            };
+            render_png(sw, &dir.join(format!("{name}-{suffix}{dpi}.png")));
+        }
+    }
+    theme.set_mode(original_mode);
+    theme.set_reduce_motion(original_motion);
+    window
+        .window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: original_scale,
+        });
+    sw.set_size(size);
+    let current = render_time();
+    RENDER_CLOCK.with(|c| c.set(Some((current, Some(Instant::now())))));
 }
 
 /// 翻页加载失败只把哨兵行置为失败态，不写全局错误，保留已加载明细与展开态，点击可重试。
@@ -917,6 +1005,195 @@ fn verify_load_more_failure_preserves_rows() {
 }
 
 /// “请求”维度：每次请求一行、按时间从新到旧、分页加载、点行开抽屉；扫描新增行带新增标记（ui.md §4.3）。
+fn capture_switch_frames(win: &MainWindow, sw: &Rc<MinimalSoftwareWindow>) {
+    use app::bridge::main_window::ui::LedgerDimension;
+    let data = win.global::<LedgerData>();
+    let dir = std::env::var_os("PIKATOK_MOTION_SHOTS").map(PathBuf::from);
+    let configs: &[(f32, ThemeMode, &str)] = if dir.is_some() {
+        &[
+            (1., ThemeMode::Light, "light"),
+            (1.5, ThemeMode::Light, "light"),
+            (1.75, ThemeMode::Light, "light"),
+            (1., ThemeMode::Dark, "dark"),
+            (1.5, ThemeMode::Dark, "dark"),
+            (1.75, ThemeMode::Dark, "dark"),
+        ]
+    } else {
+        &[(1., ThemeMode::Light, "light")]
+    };
+    let original_size = sw.size();
+    for &(scale, mode, tag) in configs {
+        win.window()
+            .dispatch_event(WindowEvent::ScaleFactorChanged {
+                scale_factor: scale,
+            });
+        sw.set_size(slint::PhysicalSize::new(
+            (1160. * scale) as u32,
+            (720. * scale) as u32,
+        ));
+        win.global::<Theme>().set_mode(mode);
+        settle(sw);
+        let before = names(&data);
+        let base = render_time();
+        RENDER_CLOCK.with(|v| v.set(Some((base, None))));
+        data.invoke_dimension_changed(LedgerDimension::Request);
+        assert_eq!(names(&data), before, "查询在途时不清空或替换现有画面");
+        pump_until(|| !data.get_loading(), Duration::from_secs(5));
+        assert!(data.get_revealing(), "已读取首批，视口其余数据等待下一拍");
+        assert!(data.get_requests().row_data(0).unwrap().highlighted);
+        assert_eq!(
+            data.get_requests().row_data(1).unwrap().name_text.as_str(),
+            before[1]
+        );
+        if let Some(dir) = &dir {
+            fs::create_dir_all(dir).unwrap();
+            let mut elapsed = 0;
+            for ms in [28, 86, 231, 760] {
+                while elapsed < ms {
+                    elapsed = (elapsed + 8).min(ms);
+                    RENDER_CLOCK
+                        .with(|v| v.set(Some((base + Duration::from_millis(elapsed), None))));
+                    slint::platform::update_timers_and_animations();
+                }
+                let (width, _, pixels) = render_frame(sw);
+                let (x, y, w, h) = (
+                    0,
+                    (400. * scale) as usize,
+                    (940. * scale) as usize,
+                    (230. * scale) as usize,
+                );
+                let crop: Vec<_> = (y..y + h)
+                    .flat_map(|row| pixels[row * width + x..row * width + x + w].iter().copied())
+                    .collect();
+                write_png(
+                    &crop,
+                    w,
+                    h,
+                    &dir.join(format!(
+                        "U73-switch-{tag}-{}-{ms:03}ms.png",
+                        (scale * 100.) as u32
+                    )),
+                );
+            }
+        }
+        // 再次切换会取消全部尚未提交的旧行与底色定时器。
+        data.invoke_dimension_changed(LedgerDimension::Model);
+        let resume = render_time();
+        RENDER_CLOCK.with(|v| v.set(Some((resume, Some(Instant::now())))));
+        wait_rows(&data, 2);
+        assert_eq!(names(&data), before);
+    }
+    win.window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1. });
+    sw.set_size(original_size);
+}
+
+/// 在真实查询的两批行之间广播设置；虚拟时钟控制行到期与底色保持，不靠睡眠猜帧。
+fn verify_settings_during_wave(
+    win: &MainWindow,
+    sw: &Rc<MinimalSoftwareWindow>,
+    settings: &SharedSettings,
+) {
+    use app::bridge::main_window::ui::LedgerDimension;
+    let data = win.global::<LedgerData>();
+    let old_rates = app::rates::current_snapshot();
+    let quotes: Vec<_> = SettingsCurrency::ALL
+        .into_iter()
+        .filter(|&c| c != SettingsCurrency::Usd)
+        .map(|c| (c, 7_000_000_000))
+        .collect();
+    let rates = ExchangeRates::from_usd_rates(base_ts(), &quotes).unwrap();
+    app::rates::set_current_snapshot(RatesSnapshot {
+        rates: Some(rates),
+        last_failed: false,
+    });
+    settings
+        .update(|s| s.money.display = SettingsCurrency::Usd)
+        .unwrap();
+    settle(sw);
+    let start = render_time();
+    let tick = |ms| {
+        RENDER_CLOCK.with(|v| v.set(Some((start + Duration::from_millis(ms), None))));
+        slint::platform::update_timers_and_animations();
+    };
+    tick(0);
+    data.invoke_dimension_changed(LedgerDimension::Request);
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    let row = |i| data.get_requests().row_data(i).unwrap();
+    assert!(data.get_revealing() && row(0).highlighted);
+    let next = row(1);
+    assert_eq!(next.row_kind, 0);
+    tick(9);
+    settings
+        .update(|s| s.plugins.order = vec!["example-beta".into(), "example-alpha".into()])
+        .unwrap();
+    assert!(data.get_revealing(), "软件顺序广播不得结束逐行更新");
+    assert!(row(0).highlighted, "已经亮起的行不得被无关设置熄灭");
+    tick(17);
+    assert_eq!(row(1), next, "第二行尚未到原定的 18ms");
+    tick(19);
+    assert!(row(1).row_kind == 1 && row(1).highlighted);
+    let second = row(1);
+    let third = row(2);
+    let reset = data.get_view_reset_seq();
+    tick(25);
+    settings
+        .update(|s| s.money.display = SettingsCurrency::Cny)
+        .unwrap();
+    assert_eq!(data.get_view_reset_seq(), reset, "金额重排不重置视口");
+    assert!(row(0).cost_text.starts_with('¥') && row(0).highlighted);
+    assert_eq!(row(1), second, "从当前第二行转向新金额，不能一次替换整表");
+    assert_eq!(row(2), third);
+    tick(42);
+    assert_eq!(row(1), second);
+    tick(44);
+    assert!(row(1).cost_text.starts_with('¥') && row(1).highlighted);
+    tick(50);
+    settings
+        .update(|s| s.money.display = SettingsCurrency::Usd)
+        .unwrap();
+    assert!(row(0).cost_text.starts_with('$'));
+    assert!(row(1).cost_text.starts_with('¥'));
+    tick(69);
+    assert!(row(1).cost_text.starts_with('$'));
+    // 旧批次在 220ms 左右到期（120ms 淡入 + 100ms 保持），不得熄灭后来才更新的同一个位置。
+    tick(249);
+    assert!(row(0).highlighted && row(1).highlighted);
+    tick(1000);
+    assert!(!data.get_revealing() && !row(0).highlighted && !row(1).highlighted);
+    // 后台汇率信号不修改任何设置；无关币种不能截断已经排好的下一拍。
+    settings
+        .update(|s| s.money.display = SettingsCurrency::Cny)
+        .unwrap();
+    tick(1020);
+    let old_first = row(0).cost_text;
+    let old_second = row(1);
+    let mut changed = quotes;
+    let mut notify = |currency, rate| {
+        changed.iter_mut().find(|(c, _)| *c == currency).unwrap().1 = rate;
+        app::rates::set_current_snapshot(RatesSnapshot {
+            rates: ExchangeRates::from_usd_rates(base_ts(), &changed),
+            last_failed: false,
+        });
+        data.invoke_refresh_money();
+    };
+    notify(SettingsCurrency::Cny, 8_000_000_000);
+    assert_ne!(row(0).cost_text, old_first);
+    assert_eq!(row(1), old_second);
+    tick(1033);
+    notify(SettingsCurrency::Jpy, 151_000_000_000);
+    assert_eq!(row(1), old_second);
+    tick(1039);
+    assert_ne!(row(1).cost_text, old_second.cost_text);
+    app::rates::set_current_snapshot(old_rates);
+    settings
+        .update(|s| s.money.display = SettingsCurrency::Usd)
+        .unwrap();
+    data.invoke_dimension_changed(LedgerDimension::Model);
+    RENDER_CLOCK.with(|v| v.set(Some((render_time(), Some(Instant::now())))));
+    wait_rows(&data, 2);
+}
+
 fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) {
     let dir = TempDir::new("u38-ledger-request");
     let db_path = dir.path().join("pikatok.db");
@@ -957,10 +1234,12 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     let data = window.global::<LedgerData>();
     wait_rows(&data, 2);
 
+    capture_switch_frames(&window, sw_win);
+    verify_settings_during_wave(&window, sw_win, &settings);
     // 切换维度：进入加载态；首次载入不标记新增行
     let insert_seq = data.get_insert_seq();
     data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Request);
-    assert_loading_before_results(&data);
+    assert_loading_before_results(&data, 2);
 
     // 1. 第一页 200 条加加载行；按时间从新到旧，名称列为模型名
     wait_rows(&data, 201);
@@ -1008,7 +1287,7 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
             60,
             "example-sonnet-4",
             Some("/workspace/team-a/service-core"),
-            [1_000, 0, 0, 100],
+            [1_234_567_890, 12_345_678, 0, 123_456],
         )],
     );
     signals_tx
@@ -1032,6 +1311,13 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     assert_eq!(moved.shift_rows, 1);
     assert_eq!(data.get_insert_new_rows(), 1);
     assert_eq!(data.get_view_reset_seq(), reset_seq);
+
+    assert!(
+        newest.input_text.ends_with('B')
+            && newest.cache_read_text.ends_with('M')
+            && newest.output_text.ends_with('K')
+    );
+    shoot(&window, sw_win, shots, "ledger-new-kmb");
 
     // 5. 扫描后的分页守卫：加载下一页不标新增行（ui.md §4.3）
     assert!(data.get_has_more());
@@ -1068,9 +1354,10 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     assert!(data.get_requests().row_data(0).unwrap().new_row);
     assert_eq!(data.get_requests().row_data(31).unwrap().shift_rows, 31);
 
+    let old_count = data.get_requests().row_count();
     // 7. 切回汇总维度：整表重读，不标记新增行
     data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Model);
-    assert_loading_before_results(&data);
+    assert_loading_before_results(&data, old_count);
     wait_rows(&data, 2);
     assert_eq!(data.get_insert_seq(), insert_seq + 2);
 
@@ -1080,6 +1367,93 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     usage.stop().unwrap();
     drop((signals_tx, writes));
     bridge.join().unwrap();
+}
+
+/// 真实只读 SQLite 数据源；清单、路径、授权与所有消息均由本测试临时产生。
+fn seed_sqlite_transcript(dir: &Path, usage_db: &Path) -> store::Connection {
+    let logs = dir.join("fictional-logs");
+    let plugin_dir = dir.join("plugins").join("example-alpha");
+    fs::create_dir_all(&logs).unwrap();
+    fs::create_dir_all(&plugin_dir).unwrap();
+    let file = logs.join("fictional.sqlite");
+    let db = store::Connection::open(&file).unwrap();
+    db.execute_batch(
+        "CREATE TABLE chat(id INTEGER PRIMARY KEY, session TEXT, role TEXT, body TEXT);",
+    )
+    .unwrap();
+    for i in 0..45 {
+        for (role, body) in [
+            ("user", format!("Fictional question {i}")),
+            ("assistant", format!("Fictional reply {i}")),
+        ] {
+            db.execute(
+                "INSERT INTO chat(session,role,body)VALUES('sess-alpha-01',?1,?2)",
+                (role, body),
+            )
+            .unwrap();
+        }
+    }
+    let root = serde_json::to_string(&logs).unwrap();
+    let mut manifest = format!(
+        r#"[plugin]
+api_version=1
+id="example-alpha"
+name="Example Alpha"
+version="1.0.0"
+kind="agent"
+homepage="https://example.com"
+[[root]]
+path={root}
+[[stream]]
+id="main"
+format="sqlite"
+globs=["*.sqlite"]
+query="SELECT id FROM chat WHERE id > :cursor ORDER BY id"
+cursor="id"
+[[stream.rule]]
+[stream.rule.emit]
+timestamp={{const=1700000000,time="unix_s"}}
+model={{const="fictional-model"}}
+dedup=[{{path="/id"}}]
+input={{const=1}}
+output={{const=1}}
+"#
+    );
+    for role in ["user", "assistant"] {
+        // 一条带会话参数的只读查询供这个流的所有消息映射共用。
+        let query = if role == "user" {
+            "query=\"SELECT id,role,body FROM chat WHERE session=:session ORDER BY id\""
+        } else {
+            ""
+        };
+        manifest.push_str(&format!(
+            r#"[[transcript]]
+stream="main"
+kind="{role}"
+{query}
+when=[{{path="/role",eq="{role}"}}]
+text={{path="/body"}}
+"#
+        ));
+    }
+    fs::write(plugin_dir.join("plugin.toml"), manifest).unwrap();
+    let (loaded, _) =
+        app::usage::load_plugin_registry(usage_db, &[], &dir.join("plugins")).unwrap();
+    let entry = loaded.iter().find(|p| p.id == "example-alpha").unwrap();
+    let digest = &entry
+        .digests
+        .as_ref()
+        .unwrap_or_else(|| panic!("虚构会话清单须通过校验：{:?}", entry.errors))
+        .access;
+    let usage = store::open(usage_db).unwrap();
+    usage.execute("INSERT INTO plugins(id,enabled,approved_digest,extra_roots)VALUES('example-alpha',1,?1,'[]') ON CONFLICT(id) DO UPDATE SET enabled=1,approved_digest=excluded.approved_digest",[digest]).unwrap();
+    usage
+        .execute(
+            "UPDATE files SET path=?1 WHERE plugin_id='example-alpha'",
+            [file.to_str().unwrap()],
+        )
+        .unwrap();
+    db
 }
 
 /// “会话”维度：有会话 id 的请求按 id 分组，无会话 id 的请求显示为“未知会话”。
@@ -1098,6 +1472,7 @@ fn verify_session_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     no_session.session = None;
     write_records(&db_path, dir.path(), vec![no_session]);
 
+    let transcript_db = seed_sqlite_transcript(dir.path(), &db_path);
     let window = MainWindow::new().unwrap();
     let (signals_tx, signals) = unbounded();
     let bridge = Bridge::new((), dir.path().join("settings.toml"), None, signals).unwrap();
@@ -1105,7 +1480,9 @@ fn verify_session_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     let usage = spawn_usage(UsageConfig {
         db_path: db_path.clone(),
         builtin: Vec::new(),
-        user_plugin_dir: dir.path().join("plugins"),
+        // 此用例测按需阅读，不启动用量扫描；没有写线程的测试不得挂起 I08 的导入 fence。
+        // Reader 仍通过 ViewEnv.data_dir/plugins 载入上面的授权虚构清单。
+        user_plugin_dir: dir.path().join("no-usage-plugins"),
         env: plugin::Environment::current().unwrap(),
         sender: writer.clone(),
         passive: None,
@@ -1131,7 +1508,7 @@ fn verify_session_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     let data = window.global::<LedgerData>();
     wait_rows(&data, 2);
     data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Session);
-    assert_loading_before_results(&data);
+    assert_loading_before_results(&data, 2);
     wait_rows(&data, 2);
 
     let session_names = names(&data);
@@ -1144,6 +1521,109 @@ fn verify_session_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
         "有会话 id 的分组应显示 id：{session_names:?}"
     );
     shoot(&window, sw_win, shots, "ledger-groups-session");
+
+    // 同一个真实账本绑定打开、重选、按键切换与带结果/无结果的筛选。
+    let detail = window.global::<app::bridge::main_window::ui::SessionData>();
+    let named = data
+        .get_requests()
+        .iter()
+        .find(|r| r.name_text == "sess-alpha-01")
+        .unwrap();
+    let unknown = data
+        .get_requests()
+        .iter()
+        .find(|r| r.name_text == "未知会话")
+        .unwrap();
+    data.invoke_group_toggled(named.group_key.clone());
+    assert!(detail.get_opened());
+    let transition = detail.get_transition();
+    data.invoke_group_toggled(named.group_key.clone());
+    data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Session);
+    assert_eq!(detail.get_transition(), transition);
+    assert!(detail.get_opened());
+    pump_until(
+        || {
+            detail.get_models_tip().contains("example-sonnet-4")
+                && detail.get_side_models().row_count() == 2
+        },
+        Duration::from_secs(5),
+    );
+    assert!(detail.get_model_label().contains('+'));
+    assert!(!detail.get_tokens().contains('('));
+    assert_eq!(detail.get_cost(), named.cost_text);
+    // SQLite 增量重读期间旧列表一直可见，停在历史中间时不可被清空或卷回头尾。
+    pump_until(
+        || {
+            render_frame(sw_win);
+            detail.get_progress() > 0.999
+                && detail
+                    .get_rows()
+                    .iter()
+                    .any(|r| r.text == "Fictional reply 44")
+        },
+        Duration::from_secs(8),
+    );
+    detail.invoke_jump_turn(14);
+    pump_until(
+        || {
+            render_frame(sw_win);
+            detail.get_stream_offset() > 20. && !detail.get_follow_tail()
+        },
+        Duration::from_secs(5),
+    );
+    let before_count = detail.get_rows().row_count();
+    let before_offset = detail.get_stream_offset();
+    transcript_db.execute("INSERT INTO chat(session,role,body)VALUES('sess-alpha-01','user','Fictional live addition')",[]).unwrap();
+    pump_until(
+        || {
+            render_frame(sw_win);
+            assert!(
+                detail.get_rows().row_count() >= before_count,
+                "SQLite 追读不得先清空模型"
+            );
+            assert!(
+                (detail.get_stream_offset() - before_offset).abs() <= 1.0,
+                "SQLite 追加时不可移动历史视口"
+            );
+            detail
+                .get_rows()
+                .iter()
+                .any(|r| r.text == "Fictional live addition")
+        },
+        Duration::from_secs(8),
+    );
+    let index = detail.get_selected_index();
+    detail.invoke_step_session(if index == 0 { 1 } else { -1 });
+    assert_eq!(detail.get_selected_key(), unknown.group_key);
+    pump_until(
+        || !detail.get_loading() && detail.get_rows().row_count() > 0,
+        Duration::from_secs(5),
+    );
+    assert!(detail.get_rows().iter().any(|r| r.text.contains("Token")));
+    data.invoke_group_toggled(named.group_key.clone());
+    // 14:31 只有那条没有会话标识的请求；旧会话被过滤掉时必须改选首项。
+    ruler.select(RangeSelection::Custom {
+        start: date(2026, 12, 7).at(14, 31, 0, 0),
+        end: Some(date(2026, 12, 7).at(14, 32, 0, 0)),
+    });
+    pump_until(
+        || !data.get_loading() && detail.get_selected_key() == unknown.group_key,
+        Duration::from_secs(5),
+    );
+    assert!(detail.get_opened());
+    ruler.select(RangeSelection::Custom {
+        start: date(2026, 12, 7).at(3, 0, 0, 0),
+        end: Some(date(2026, 12, 7).at(3, 1, 0, 0)),
+    });
+    pump_until(
+        || {
+            !data.get_loading()
+                && !data.get_revealing()
+                && data.get_requests().row_count() == 0
+                && !detail.get_opened()
+        },
+        Duration::from_secs(5),
+    );
 
     views.window_hidden();
     drop(views);
@@ -1198,7 +1678,7 @@ fn verify_error_state_when_database_missing() {
 
     // “请求”维度读取失败同样显示错误与重试
     data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Request);
-    assert_loading_before_results(&data);
+    assert_loading_before_results(&data, 0);
     pump_until(
         || !data.get_loading() && data.get_error_text() == ledger_error_text(),
         Duration::from_secs(5),
@@ -1371,4 +1851,245 @@ fn shoot_back_to_top(
 fn color_rgb(color: slint::Color) -> [u8; 3] {
     let color = color.to_argb_u8();
     [color.red, color.green, color.blue]
+}
+
+fn effort_column_content_dimensions_and_screenshots(sw: &Rc<MinimalSoftwareWindow>) {
+    use app::bridge::main_window::ui::LedgerDimension as UiDimension;
+
+    let sw = Rc::clone(sw);
+    let dir = TempDir::new("u82-ledger-effort");
+    let db_path = dir.path().join("pikatok.db");
+
+    write_test_price_override(dir.path());
+
+    let mut conn = store::open(&db_path).unwrap();
+    store::rebuild_rollup(&mut conn, None, &TimeZone::system()).unwrap();
+    drop(conn);
+
+    let make = |id: u32,
+                offset: i64,
+                model: &str,
+                cwd: Option<&str>,
+                effort: Option<&str>,
+                tokens: [u64; 4]| {
+        let mut r = record(id, offset, model, cwd, tokens);
+        r.effort = effort.map(str::to_owned);
+        r
+    };
+
+    let proj_a = Some("/workspace/team-a/effort-proj");
+    let alt_model = "example-sonnet-4-very-long-model-identifier-for-elide-test";
+    let records = vec![
+        // 两个原名合并到 "Example Sonnet 4"：
+        // high: 6000 (example-sonnet-4) + 5000 (alt_model) = 11000
+        // medium: 8000 (alt_model)
+        // xhigh: 2000 (example-sonnet-4)
+        make(
+            1,
+            0,
+            "example-sonnet-4",
+            proj_a,
+            Some("high"),
+            [4_000, 1_000, 0, 1_000],
+        ),
+        make(
+            2,
+            -10,
+            alt_model,
+            proj_a,
+            Some("high"),
+            [3_000, 1_000, 0, 1_000],
+        ),
+        make(
+            3,
+            -20,
+            alt_model,
+            proj_a,
+            Some("medium"),
+            [5_000, 2_000, 0, 1_000],
+        ),
+        make(
+            4,
+            -30,
+            "example-sonnet-4",
+            proj_a,
+            Some("xhigh"),
+            [1_000, 500, 0, 500],
+        ),
+        // 无思考等级记录的已合并模型请求
+        make(5, -40, "example-sonnet-4", proj_a, None, [1_000, 0, 0, 200]),
+        // 未定价且无思考等级记录的模型
+        make(
+            6,
+            -50,
+            "example-no-effort-model",
+            proj_a,
+            None,
+            [500, 0, 0, 100],
+        ),
+    ];
+    write_records(&db_path, dir.path(), records);
+
+    let window = MainWindow::new().unwrap();
+    let (_signals_tx, signals) = unbounded();
+    let bridge = Bridge::new((), dir.path().join("settings.toml"), None, signals).unwrap();
+    let (writer, _writes) = unbounded();
+    let usage = spawn_usage(UsageConfig {
+        db_path: db_path.clone(),
+        builtin: Vec::new(),
+        user_plugin_dir: dir.path().join("plugins"),
+        env: plugin::Environment::current().unwrap(),
+        sender: writer.clone(),
+        passive: None,
+    })
+    .unwrap();
+    let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
+    let mut ruler = RangeRulerState::new(seed_range(), &settings.get().money);
+    let views = MainViews::attach(
+        &window,
+        &bridge,
+        ViewEnv {
+            data_dir: dir.path().to_path_buf(),
+            db_path: db_path.clone(),
+            writer,
+            usage: usage.control.clone(),
+        },
+        Rc::clone(&settings),
+        &mut ruler,
+    );
+
+    window.global::<Theme>().set_reduce_motion(true);
+    window.show().unwrap();
+    sw.set_size(LogicalSize::new(1085.0, 678.0));
+    views.window_shown();
+
+    let wait_loaded = |win: &MainWindow, sw: &Rc<MinimalSoftwareWindow>| {
+        let data = win.global::<LedgerData>();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            drain_offscreen_events();
+            settle(sw);
+            if !data.get_loading() && !data.get_revealing() && data.get_has_snapshot() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "等待账本加载超时");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_loaded(&window, &sw);
+
+    let ledger_data = window.global::<LedgerData>();
+
+    // 1. 模型维度：多档合并写 "high +2"，悬停提示按用量从高到低；无记录写 "—"。
+    assert_eq!(ledger_data.get_dimension(), UiDimension::Model);
+    let model_rows: Vec<_> = ledger_data.get_requests().iter().collect();
+    let merged_row = model_rows
+        .iter()
+        .find(|r| r.row_kind == 0 && r.name_text == "Example Sonnet 4")
+        .expect("应有合并后的模型汇总行");
+    assert_eq!(merged_row.effort_text.as_str(), "high +2");
+    assert_eq!(
+        merged_row.effort_tip.as_str(),
+        "high · 11K\nmedium · 8,000\nxhigh · 2,000"
+    );
+    let no_effort_row = model_rows
+        .iter()
+        .find(|r| r.row_kind == 0 && r.name_text == "example-no-effort-model")
+        .expect("应有无记录的模型汇总行");
+    assert_eq!(no_effort_row.effort_text.as_str(), "—");
+    assert_eq!(no_effort_row.effort_tip.as_str(), "");
+
+    let shot_dir = std::env::var_os("PIKATOK_EFFORT_SHOTS")
+        .map(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.screenshots/wrap-effort"));
+    if let Some(dir) = &shot_dir {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    let shoot_all = |dim_name: &str,
+                     win: &MainWindow,
+                     sw: &Rc<MinimalSoftwareWindow>,
+                     shot_dir: Option<&PathBuf>| {
+        let Some(dir) = shot_dir else {
+            return;
+        };
+        let theme = win.global::<Theme>();
+        for (mode, theme_name) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+            theme.set_mode(mode);
+            for (scale, scale_name) in [(1.0f32, "100"), (1.75f32, "175")] {
+                sw.dispatch_event(WindowEvent::ScaleFactorChanged {
+                    scale_factor: scale,
+                });
+                sw.set_size(LogicalSize::new(1085.0, 678.0));
+                let (w, h, pixels) = render_frame(sw);
+                write_png(
+                    &pixels,
+                    w,
+                    h,
+                    &dir.join(format!("{dim_name}-{theme_name}-{scale_name}.png")),
+                );
+            }
+        }
+        sw.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+        sw.set_size(LogicalSize::new(1085.0, 678.0));
+    };
+
+    shoot_all("model", &window, &sw, shot_dir.as_ref());
+
+    // 2. 展开模型汇总行：逐条明细行显示原值与 "—"。
+    let merged_key = merged_row.group_key.clone();
+    ledger_data.invoke_group_toggled(merged_key);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        drain_offscreen_events();
+        settle(&sw);
+        if ledger_data.get_requests().iter().any(|r| r.row_kind == 1) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "等待展开明细超时");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let detail_efforts: Vec<_> = ledger_data
+        .get_requests()
+        .iter()
+        .filter(|r| r.row_kind == 1)
+        .map(|r| r.effort_text.to_string())
+        .collect();
+    assert_eq!(detail_efforts, vec!["high", "high", "medium", "xhigh", "—"]);
+
+    // 3. 项目维度：项目汇总行留空。
+    ledger_data.invoke_dimension_changed(UiDimension::Project);
+    wait_loaded(&window, &sw);
+    let project_rows: Vec<_> = ledger_data.get_requests().iter().collect();
+    let project_summary = project_rows
+        .iter()
+        .find(|r| r.row_kind == 0)
+        .expect("应有项目汇总行");
+    assert_eq!(project_summary.effort_text.as_str(), "");
+    assert_eq!(project_summary.effort_tip.as_str(), "");
+    shoot_all("project", &window, &sw, shot_dir.as_ref());
+
+    // 4. 请求维度：逐条请求显示原值，无记录显示 "—"。
+    ledger_data.invoke_dimension_changed(UiDimension::Request);
+    wait_loaded(&window, &sw);
+    let req_efforts: Vec<_> = ledger_data
+        .get_requests()
+        .iter()
+        .filter(|r| r.row_kind == 1)
+        .map(|r| r.effort_text.to_string())
+        .collect();
+    assert_eq!(
+        req_efforts,
+        vec!["high", "high", "medium", "xhigh", "—", "—"]
+    );
+    shoot_all("request", &window, &sw, shot_dir.as_ref());
+
+    // 5. 会话维度：切换正常且汇总行不含思考等级文字。
+    ledger_data.invoke_dimension_changed(UiDimension::Session);
+    wait_loaded(&window, &sw);
+    assert_eq!(ledger_data.get_dimension(), UiDimension::Session);
+    for row in ledger_data.get_requests().iter() {
+        assert_eq!(row.effort_text.as_str(), "");
+    }
+
+    window.hide().unwrap();
 }

@@ -588,6 +588,19 @@ mod tests {
                 self.render()[y * 960 + x]
             }
 
+            fn capture(&self, label: &str) {
+                let Some(path) = std::env::var_os("PIKATOK_MOTION_EVIDENCE") else {
+                    return;
+                };
+                let dir = std::path::PathBuf::from(path);
+                std::fs::create_dir_all(&dir).unwrap();
+                let mut bytes = b"P6\n960 600\n255\n".to_vec();
+                for p in self.render() {
+                    bytes.extend([p.r, p.g, p.b]);
+                }
+                std::fs::write(dir.join(format!("popup-{label}.ppm")), bytes).unwrap();
+            }
+
             fn pointer(&self, (x, y): (f32, f32)) {
                 self.window
                     .window()
@@ -630,7 +643,11 @@ mod tests {
             // 展开过渡尚未走完时下部还是底色
             screen.advance(2);
             assert_eq!(screen.pixel(108, 250), bg);
-            screen.advance(200);
+            for n in 1..=4 {
+                screen.advance(30);
+                screen.capture(&format!("enter-{n}"));
+            }
+            screen.advance(80);
             assert_eq!(screen.pixel(108, 250), surface);
             // 按钮与浮层的接缝没有边线，浮层之外不遮挡
             assert_eq!(screen.pixel(110, 63), surface);
@@ -643,17 +660,28 @@ mod tests {
             screen.pointer(day_cell(8));
             assert!(screen.open(), "移到日期格上");
             screen.pointer(OUTSIDE);
+            screen.advance(199);
+            assert!(screen.open(), "等待跨越按钮与浮层的指针");
+            screen.advance(2);
+            assert!(screen.open(), "对称收起尚在进行");
+            for n in 1..=4 {
+                screen.advance(30);
+                screen.capture(&format!("exit-{n}"));
+            }
+            screen.advance(42);
             assert!(!screen.open(), "移开");
 
             // 展开后第一次移动就落在外面
             screen.pointer(BUTTON);
             assert!(screen.open());
             screen.pointer(OUTSIDE);
+            screen.advance(201);
+            screen.advance(161);
             assert!(!screen.open());
         }
 
         #[test]
-        fn clicking_inside_pins_until_escape_or_outside_click() {
+        fn clicking_inside_does_not_pin_and_reentering_interrupts_close() {
             let screen = Screen::new();
 
             screen.pointer(BUTTON);
@@ -662,14 +690,55 @@ mod tests {
             screen.click((106.0, 200.0));
             screen.pointer(OUTSIDE);
             assert!(screen.open());
-            screen.click(OUTSIDE);
-            assert!(!screen.open());
+            screen.advance(210);
+            screen.pointer(BUTTON);
+            screen.advance(180);
+            assert!(screen.open(), "回到按钮时反向展开");
+            screen.pointer(OUTSIDE);
+            screen.advance(201);
+            screen.advance(161);
+            assert!(!screen.open(), "点击内层后仍能自动关闭");
 
             // 关闭后可再次悬停展开
             screen.pointer(BUTTON);
             assert!(screen.open());
             screen.key(Key::Escape);
             assert!(!screen.open());
+        }
+
+        #[test]
+        fn captured_popup_controls_wait_for_release_before_dismissing() {
+            let screen = Screen::new();
+            for (x, y) in [day_cell(14), (159., 141.), (120., 265.)] {
+                screen.pointer(BUTTON);
+                screen.advance(2);
+                screen.advance(170);
+                if y == 141. {
+                    screen.click((x, y));
+                }
+                screen.pointer((x, y));
+                screen
+                    .window
+                    .window()
+                    .dispatch_event(WindowEvent::PointerPressed {
+                        position: LogicalPosition::new(x, y),
+                        button: PointerEventButton::Left,
+                    });
+                screen.pointer(OUTSIDE);
+                screen.advance(600);
+                assert!(screen.open(), "拖动中不收起：{x},{y}");
+                screen
+                    .window
+                    .window()
+                    .dispatch_event(WindowEvent::PointerReleased {
+                        position: LogicalPosition::new(OUTSIDE.0, OUTSIDE.1),
+                        button: PointerEventButton::Left,
+                    });
+                screen.pointer(OUTSIDE);
+                screen.advance(201);
+                screen.advance(161);
+                assert!(!screen.open(), "松手后从整体范围之外收起：{x},{y}");
+            }
         }
 
         #[test]
@@ -689,7 +758,7 @@ mod tests {
             screen.click(day_cell(14));
             screen.click(day_cell(16));
             screen.pointer(OUTSIDE);
-            assert!(screen.open(), "点过日期后移开不收起");
+            assert!(screen.open(), "宽限期内仍能确认");
 
             // 开始日期、开始时间、结束日期、结束时间、复选框、取消、确定
             for _ in 0..7 {

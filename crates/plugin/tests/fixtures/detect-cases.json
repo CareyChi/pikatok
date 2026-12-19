@@ -1,0 +1,22 @@
+[
+  {"valid":true,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"}}},
+  {"valid":false,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"},"detect":{}}},
+  {"valid":true,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"},"detect":{"commands":["sample"],"paths":[]}}},
+  {"valid":true,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"},"detect":{"windows_apps":["Example Work *","Example.App_*"]}}},
+  {"valid":true,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"},"detect":{"paths":["{home}/bundle/bin/payload","{env:APPDATA}/npm/tool.cmd"]}}},
+  {"valid":true,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"},"detect":{"linux_desktop":["Example.desktop"]}}},
+  {"valid":false,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"},"detect":{"commands":[],"paths":[],"windows_apps":[],"linux_desktop":[]}}},
+  {"valid":false,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"},"detect":{"windows_apps":["*"]}}},
+  {"valid":false,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"},"detect":{"windows_apps":["X**"]}}},
+  {"valid":false,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"},"detect":{"windows_apps":[" A*"]}}},
+  {"valid":false,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"},"detect":{"commands":["../tool"]}}},
+  {"valid":false,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"},"detect":{"commands":[".."]}}},
+  {"valid":false,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"},"detect":{"commands":["tool "]}}},
+  {"valid":false,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"},"detect":{"linux_desktop":["x/y.desktop"]}}},
+  {"valid":false,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"},"detect":{"linux_desktop":["sample.txt"]}}},
+  {"valid":false,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"},"detect":{"paths":["{unknown}/bin/tool"]}}},
+  {"valid":false,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"},"detect":{"paths":["{home}/bundle/"]}}},
+  {"valid":false,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"},"detect":{"paths":["{home}/logs/../file"]}}},
+  {"valid":false,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"agent"},"detect":{"paths":[" "]}}},
+  {"valid":false,"manifest":{"plugin":{"api_version":1,"id":"example","name":"Example","version":"1.0.0","kind":"service"},"detect":{"linux_desktop":["Example.desktop"]}}}
+]

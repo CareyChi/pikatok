@@ -22,6 +22,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use store::StoreError;
 
+mod installations;
+pub use installations::{InstallationBaseline, initialize_installations};
+
 use crate::platform;
 use crate::quota_service::QuotaControl;
 
@@ -58,6 +61,8 @@ pub enum UsageError {
 pub struct WriterSink {
     sender: Sender<WriteRequest>,
     closed: bool,
+    ranked: bool,
+    ranked_plugins: std::collections::HashSet<String>,
     passive: Option<QuotaControl>,
     /// 用量线程的停止标志。
     stop: Arc<AtomicBool>,
@@ -68,6 +73,8 @@ impl WriterSink {
         Self {
             sender,
             closed: false,
+            ranked: false,
+            ranked_plugins: Default::default(),
             passive: None,
             stop: Arc::default(),
         }
@@ -89,7 +96,7 @@ impl WriterSink {
         // 写线程退出后队列被丢弃，长度归零，等待随之结束。
         while !self.closed
             && !self.stop.load(Ordering::Acquire)
-            && self.sender.len() >= MAX_QUEUED_BATCHES
+            && self.sender.len() >= if self.ranked { 64 } else { MAX_QUEUED_BATCHES }
         {
             thread::sleep(Duration::from_millis(1));
         }
@@ -97,6 +104,16 @@ impl WriterSink {
 }
 
 impl UsageSink for WriterSink {
+    fn accepts_ranked(&self) -> bool {
+        self.ranked
+    }
+    fn ranks_plugin(&self, plugin_id: &str) -> bool {
+        self.ranked && self.ranked_plugins.contains(plugin_id)
+    }
+    fn ranked_batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState) {
+        self.wait_for_queue();
+        self.request(WriteRequest::UsageRanked { records, file });
+    }
     fn batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState) {
         self.wait_for_queue();
         self.request(WriteRequest::Usage { records, file });
@@ -147,7 +164,7 @@ pub fn read_plugin_rows(db_path: &Path) -> Result<Vec<PluginStateRow>, UsageErro
     let db = store::open_read_only(db_path)?;
     let mut statement = sql(db.prepare(
         "SELECT id, enabled, approved_digest, extra_roots, usage_digest, dedup_digest,
-                approved_access
+                approved_access, last_detected
          FROM plugins ORDER BY id",
     ))?;
     let rows = sql(statement.query_map([], |row| {
@@ -159,6 +176,7 @@ pub fn read_plugin_rows(db_path: &Path) -> Result<Vec<PluginStateRow>, UsageErro
             row.get::<_, Option<String>>(4)?,
             row.get::<_, Option<String>>(5)?,
             row.get::<_, Option<String>>(6)?,
+            row.get::<_, Option<bool>>(7)?,
         ))
     }))?;
     let rows = sql(rows.collect::<Result<Vec<_>, _>>())?;
@@ -172,6 +190,7 @@ pub fn read_plugin_rows(db_path: &Path) -> Result<Vec<PluginStateRow>, UsageErro
                 usage_digest,
                 dedup_digest,
                 approved_access,
+                last_detected,
             )| {
                 let roots: Vec<StoredRoot> = serde_json::from_str(&extra_roots)?;
                 Ok(PluginStateRow {
@@ -179,6 +198,7 @@ pub fn read_plugin_rows(db_path: &Path) -> Result<Vec<PluginStateRow>, UsageErro
                     enabled,
                     approved_digest,
                     approved_access,
+                    last_detected,
                     extra_roots: roots
                         .into_iter()
                         .map(|root| ExtraRoot {
@@ -388,6 +408,25 @@ impl UsageThread {
 }
 
 pub fn spawn_usage(config: UsageConfig) -> Result<UsageThread, UsageError> {
+    spawn_usage_after_installation_check(config, InstallationBaseline::default())
+}
+
+pub fn spawn_usage_after_installation_check(
+    config: UsageConfig,
+    baseline: InstallationBaseline,
+) -> Result<UsageThread, UsageError> {
+    spawn_usage_inner(config, Some(baseline))
+}
+
+/// 显式选定清单的离线报表不依赖本机安装情况，也不启动安装轮询。
+pub fn spawn_report_usage(config: UsageConfig) -> Result<UsageThread, UsageError> {
+    spawn_usage_inner(config, None)
+}
+
+fn spawn_usage_inner(
+    config: UsageConfig,
+    baseline: Option<InstallationBaseline>,
+) -> Result<UsageThread, UsageError> {
     let progress = Arc::new(ScanProgress::default());
     let stop = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready) = unbounded();
@@ -400,6 +439,7 @@ pub fn spawn_usage(config: UsageConfig) -> Result<UsageThread, UsageError> {
         .spawn(move || {
             run(
                 &config,
+                baseline,
                 &thread_progress,
                 &thread_stop,
                 &ready_tx,
@@ -440,6 +480,7 @@ fn start_watcher(
 
 fn run(
     config: &UsageConfig,
+    baseline: Option<InstallationBaseline>,
     progress: &Arc<ScanProgress>,
     cancel: &Arc<AtomicBool>,
     ready: &Sender<StartupReport>,
@@ -447,7 +488,19 @@ fn run(
     commands: &Receiver<Command>,
 ) -> Result<(), UsageError> {
     let generation = platform::user_env::generation();
-    let (plugins, rows) = load_usage_plugins(config)?;
+    let (mut plugins, rows) = load_usage_plugins(config)?;
+    let monitor = if let Some(baseline) = baseline {
+        Some(installations::Monitor::start(
+            config.env.clone(),
+            config.sender.clone(),
+            &plugins,
+            &rows,
+            baseline,
+        )?)
+    } else {
+        plugin::enable_explicit_builtins(&mut plugins, &rows);
+        None
+    };
     ensure_user_env(&plugins, &config.env, generation);
     let mut sink = WriterSink::new(config.sender.clone());
     sink.passive = config.passive.clone();
@@ -458,20 +511,13 @@ fn run(
             && plugin.status == PluginStatus::Enabled
             && !rows.iter().any(|row| row.id == plugin.id)
         {
-            sink.request(WriteRequest::PluginState {
+            sink.request(WriteRequest::PluginRegistered {
                 id: plugin.id.clone(),
-                patch: PluginPatch {
-                    enabled: Some(true),
-                    approved_digest: None,
-                    approved_access: None,
-                    extra_roots: None,
-                    usage_digest: None,
-                    dedup_digest: None,
-                },
+                installed: None,
             });
         }
     }
-    let rereads = compare_digests(&plugins, &rows);
+    let rereads = reread_plan(&plugins, &rows);
     let mut engine = UsageEngine::new(
         &plugins,
         &config.env,
@@ -561,7 +607,12 @@ fn run(
                     drop(watcher.take());
                     for _ in events.try_iter() {}
                     let generation = platform::user_env::generation();
-                    let (plugins, rows) = load_usage_plugins(config)?;
+                    let (mut plugins, rows) = load_usage_plugins(config)?;
+                    if let Some(monitor) = &monitor {
+                        monitor.reload(&plugins, &rows)?;
+                    } else {
+                        plugin::enable_explicit_builtins(&mut plugins, &rows);
+                    }
                     ensure_user_env(&plugins, &config.env, generation);
                     match UsageEngine::new(
                         &plugins,
@@ -576,7 +627,7 @@ fn run(
                             engine.set_cancel(Arc::clone(cancel));
                             drain_discovery_errors(engine.discovery(), errors);
                             watcher = start_watcher(engine.discovery(), events_tx.clone(), errors);
-                            pending_rereads = compare_digests(&plugins, &rows);
+                            pending_rereads = reread_plan(&plugins, &rows);
                             if let Some(quota) = &config.passive
                                 && let Err(error) = quota.reload_plugins(plugins)
                             {
@@ -709,54 +760,164 @@ fn scan_now(engine: &mut UsageEngine, sink: &mut WriterSink, errors: &Sender<Ing
     }
 }
 
-/// 重读与全量扫描；首次导入或重读时先删二级索引，结束后重建。
+/// 已经完成旧数据清除的摘要标记与新的文件偏移按同一写入队列先后提交。
+/// 中途退出可继续读取，不再把已完成文件清空重来。
+struct Reread {
+    action: RereadAction,
+    resume: bool,
+    ranked: bool,
+    pending: String,
+}
+fn reread_plan(plugins: &[LoadedPlugin], rows: &[PluginStateRow]) -> Vec<Reread> {
+    compare_digests(plugins, rows)
+        .into_iter()
+        .map(|mut action| {
+            let suffix = format!(":{}:{}", action.usage_digest, action.dedup_digest);
+            let ranked_marker = format!("pending:ranked{suffix}");
+            let ordered_marker = format!("pending:ordered{suffix}");
+            let old = rows
+                .iter()
+                .find(|r| r.id == action.id)
+                .and_then(|r| r.dedup_digest.as_deref());
+            let resume =
+                old == Some(ranked_marker.as_str()) || old == Some(ordered_marker.as_str());
+            // 旧版/另一规则版本的断点不能擅自假定可按来源排名，重新按规范次序读取，
+            // 去重契约未改变时仍不清除已消失文件留下的历史。
+            if old.is_some_and(|s| {
+                s.starts_with("pending:") && s.rsplit(':').next() == Some(&action.dedup_digest)
+            }) {
+                action.drop_vanished = false;
+            }
+            let ranked = if resume {
+                old == Some(ranked_marker.as_str())
+            } else {
+                action.drop_vanished
+            };
+            let pending = if ranked {
+                ranked_marker
+            } else {
+                ordered_marker
+            };
+            Reread {
+                action,
+                resume,
+                ranked,
+                pending,
+            }
+        })
+        .collect()
+}
+
 fn import(
     engine: &mut UsageEngine,
     sink: &mut WriterSink,
-    rereads: &[RereadAction],
+    rereads: &[Reread],
     cancel: &AtomicBool,
 ) -> Result<StartupReport, UsageError> {
-    let bulk = !rereads.is_empty() || engine.first_import_pending()?;
-    if bulk {
-        sink.request(WriteRequest::DropIndexes);
-        engine.set_bulk_import(true);
+    struct Active(Arc<ScanProgress>);
+    impl Drop for Active {
+        fn drop(&mut self) {
+            self.0.importing.store(false, Ordering::Release);
+        }
     }
-    let report = read_all(engine, sink, rereads, cancel);
-    if bulk {
-        engine.set_bulk_import(false);
-        sink.request(WriteRequest::EnsureIndexes);
-    }
-    report
-}
-
-fn read_all(
-    engine: &mut UsageEngine,
-    sink: &mut WriterSink,
-    rereads: &[RereadAction],
-    cancel: &AtomicBool,
-) -> Result<StartupReport, UsageError> {
+    let active = Active(engine.progress());
+    active.0.importing.store(true, Ordering::Release);
     let mut reread_failures = Vec::new();
-    // 重读读过的文件，扫描时已是最新状态，不会再计入扫描的读取数，须单独累计。
-    let mut reread = ScanReport::default();
-    for action in rereads {
+    let mut files = engine.discover_files()?;
+    // 清理前取集合，不能把刚清除的普通 usage-only 重读误判为全新空库。
+    let mut ranked_plugins = engine.new_source_ids(&files);
+    let mut new_ranked: Vec<(String, String)> = ranked_plugins
+        .iter()
+        .filter(|id| !rereads.iter().any(|plan| plan.action.id == **id))
+        .filter_map(|id| {
+            let (usage, dedup) = engine.plugin_digests(id)?;
+            Some((id.clone(), format!("pending:ranked:{usage}:{dedup}")))
+        })
+        .collect();
+    new_ranked.sort();
+    for plan in rereads {
+        if plan.ranked {
+            ranked_plugins.insert(plan.action.id.clone());
+        } else {
+            ranked_plugins.remove(&plan.action.id);
+        }
         if cancel.load(Ordering::Acquire) {
-            return Err(UsageError::Ingest(IngestError::Cancelled));
+            return Err(IngestError::Cancelled.into());
         }
-        match engine.reread_plugin(&action.id, action.drop_vanished, sink, &mut reread) {
-            Ok(()) => {}
-            Err(IngestError::Cancelled) => {
-                return Err(UsageError::Ingest(IngestError::Cancelled));
+        let a = &plan.action;
+        if !plan.resume {
+            if let Err(error) = engine.prepare_reread(&a.id, a.drop_vanished, sink) {
+                if matches!(error, IngestError::Cancelled) {
+                    return Err(error.into());
+                }
+                files.retain(|f| f.plugin_id != a.id);
+                reread_failures.push((a.id.clone(), error));
+                continue;
             }
-            Err(error) => {
-                reread_failures.push((action.id.clone(), error));
+            sink.request(WriteRequest::PluginState {
+                id: a.id.clone(),
+                patch: PluginPatch {
+                    enabled: None,
+                    approved_digest: None,
+                    approved_access: None,
+                    extra_roots: None,
+                    usage_digest: None,
+                    dedup_digest: Some(Some(plan.pending.clone())),
+                },
+            });
+        }
+    }
+    for (id, pending) in &new_ranked {
+        if cancel.load(Ordering::Acquire) {
+            return Err(IngestError::Cancelled.into());
+        }
+        sink.request(WriteRequest::PluginState {
+            id: id.clone(),
+            patch: PluginPatch {
+                enabled: None,
+                approved_digest: None,
+                approved_access: None,
+                extra_roots: None,
+                usage_digest: None,
+                dedup_digest: Some(Some(pending.clone())),
+            },
+        });
+    }
+    // 读数与查询索引在整个导入中可见。小批次提供首屏和断点，写端独立合并日汇总增量。
+    sink.ranked = !rereads.is_empty() || !ranked_plugins.is_empty();
+    sink.ranked_plugins = ranked_plugins;
+    let result = engine.scan_snapshot(&files, sink);
+    sink.ranked = false;
+    sink.ranked_plugins.clear();
+    let scan = result?;
+    for plan in rereads {
+        if !reread_failures.iter().any(|(id, _)| id == &plan.action.id)
+            && !scan.failures.iter().any(|f| f.plugin_id == plan.action.id)
+        {
+            engine.finish_reread(&plan.action.id, sink)?;
+        }
+    }
+    for (id, _) in &new_ranked {
+        if !scan.failures.iter().any(|f| f.plugin_id == *id) {
+            engine.finish_reread(id, sink)?;
+        }
+    }
+    if scan.files_read > 0 || !rereads.is_empty() || !new_ranked.is_empty() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        sink.request(WriteRequest::ImportFence(tx));
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err(IngestError::Cancelled.into());
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(()) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(UsageError::WriterClosed);
+                }
             }
         }
     }
-    if cancel.load(Ordering::Acquire) {
-        return Err(UsageError::Ingest(IngestError::Cancelled));
-    }
-    let mut scan = engine.scan_all(sink)?;
-    scan.files_read += reread.files_read;
     Ok(StartupReport {
         scan,
         reread_failures,
@@ -932,7 +1093,14 @@ mod tests {
         let (batch_tx, batches) = unbounded();
         let consumer = thread::spawn(move || {
             for request in rx {
-                if matches!(request, WriteRequest::Usage { .. }) {
+                if let WriteRequest::ImportFence(done) = request {
+                    let _ = done.send(());
+                    continue;
+                }
+                if matches!(
+                    request,
+                    WriteRequest::Usage { .. } | WriteRequest::UsageRanked { .. }
+                ) {
                     let _ = batch_tx.send(());
                 }
             }
@@ -1024,7 +1192,10 @@ mod tests {
             let mut usage_batches = 0usize;
             for req in rx {
                 match req {
-                    WriteRequest::Usage { .. } => {
+                    WriteRequest::ImportFence(done) => {
+                        let _ = done.send(());
+                    }
+                    WriteRequest::Usage { .. } | WriteRequest::UsageRanked { .. } => {
                         usage_batches += 1;
                         if usage_batches == 1 {
                             let _ = first_batch_tx.send(());
@@ -1145,9 +1316,17 @@ mod tests {
 
         let (tx, rx) = unbounded::<WriteRequest>();
         let consumer = thread::spawn(move || {
-            rx.into_iter()
-                .filter(|request| matches!(request, WriteRequest::Usage { .. }))
-                .count()
+            let mut batches = 0;
+            for request in rx {
+                match request {
+                    WriteRequest::Usage { .. } => batches += 1,
+                    WriteRequest::ImportFence(done) => {
+                        let _ = done.send(());
+                    }
+                    _ => {}
+                }
+            }
+            batches
         });
 
         let mut env = Environment::current().unwrap();

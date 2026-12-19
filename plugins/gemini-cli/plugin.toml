@@ -9,6 +9,10 @@ kind = "agent"
 homepage = "https://github.com/google-gemini/gemini-cli"
 notes = "依据上游源码（0.72.0）推断，无本机真实样本；只接入主会话文件，子代理会话（chats/<父会话 id>/）不接入。"
 
+[detect]
+commands = ["gemini"]
+paths = ["{home}/.local/bin/gemini", "{home}/.local/bin/gemini.exe", "{env:APPDATA}/npm/gemini.cmd"]
+
 [[root]]
 path = "{env:GEMINI_CLI_HOME}/.gemini"
 exclusive = true
@@ -122,3 +126,102 @@ label = { item = "/modelId" }
 optional = true
 used_percent = { mul = [{ sub = [{ const = 1 }, { item = "/remainingFraction" }] }, { const = 100 }] }
 resets_at = { item = "/resetTime", time = "rfc3339" }
+
+
+# 会话详情投影：只在用户打开会话时读取，不进入统计扫描。
+[[transcript]]
+stream = "sessions"
+journal = { key="id", patch="$patch", rewind="$rewindTo", updates="updates", remove="removeIds", order="orderIds", snapshot="$set", records="messages", fields=["content"], lists=[{field="toolCalls", key="id", fields=["result"]}] }
+kind = "user"
+when = [{ path = "/type", eq = "user" }]
+text = { path = "/content" }
+time = { path = "/timestamp" }
+model = { path = "/model" }
+
+[[transcript]]
+stream = "sessions"
+kind = "assistant"
+when = [{ path = "/type", eq = "gemini" }]
+text = { path = "/content" }
+time = { path = "/timestamp" }
+model = { path = "/model" }
+
+[[transcript]]
+stream = "sessions"
+kind = "thinking"
+when = [{ path = "/type", eq = "gemini" }]
+each = { path = "/thoughts" }
+text = { first = [{ item = "/description" }, { item = "/subject" }] }
+time = { path = "/timestamp" }
+model = { path = "/model" }
+
+[[transcript]]
+stream = "sessions"
+kind = "tool_call"
+when = [{ path = "/type", eq = "gemini" }]
+each = { path = "/toolCalls" }
+tool_id = { item = "/id" }
+tool_name = { item = "/name" }
+tool_args = { item = "/args" }
+time = { path = "/timestamp" }
+model = { path = "/model" }
+
+[[transcript]]
+stream = "sessions"
+kind = "tool_result"
+when = [{ path = "/type", eq = "gemini" }]
+each = { path = "/toolCalls", where = [{ path = "/result", exists = true }] }
+tool_id = { item = "/id" }
+tool_name = { item = "/name" }
+text = { first = [{ item = "/result/0/functionResponse/response/output" }, { item = "/resultDisplay" }, { item = "/result" }] }
+failed = { map = { item = "/status" }, table = { error = true } }
+time = { path = "/timestamp" }
+model = { path = "/model" }
+
+[[transcript]]
+stream = "sessions-legacy"
+kind = "user"
+when = [{ path = "/type", eq = "user" }]
+text = { path = "/content" }
+time = { path = "/timestamp" }
+model = { path = "/model" }
+
+[[transcript]]
+stream = "sessions-legacy"
+kind = "assistant"
+when = [{ path = "/type", eq = "gemini" }]
+text = { path = "/content" }
+time = { path = "/timestamp" }
+model = { path = "/model" }
+
+[[transcript]]
+stream = "sessions-legacy"
+kind = "thinking"
+when = [{ path = "/type", eq = "gemini" }]
+each = { path = "/thoughts" }
+text = { first = [{ item = "/description" }, { item = "/subject" }] }
+time = { path = "/timestamp" }
+model = { path = "/model" }
+
+[[transcript]]
+stream = "sessions-legacy"
+kind = "tool_call"
+when = [{ path = "/type", eq = "gemini" }]
+each = { path = "/toolCalls" }
+tool_id = { item = "/id" }
+tool_name = { item = "/name" }
+tool_args = { item = "/args" }
+time = { path = "/timestamp" }
+model = { path = "/model" }
+
+[[transcript]]
+stream = "sessions-legacy"
+kind = "tool_result"
+when = [{ path = "/type", eq = "gemini" }]
+each = { path = "/toolCalls", where = [{ path = "/result", exists = true }] }
+tool_id = { item = "/id" }
+tool_name = { item = "/name" }
+text = { first = [{ item = "/result/0/functionResponse/response/output" }, { item = "/resultDisplay" }, { item = "/result" }] }
+failed = { map = { item = "/status" }, table = { error = true } }
+time = { path = "/timestamp" }
+model = { path = "/model" }

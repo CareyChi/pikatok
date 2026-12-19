@@ -210,6 +210,7 @@ impl<'a, 'd> Fields<'a, 'd> {
         // 各字段先求值，使其他字段失败时同一规则的 delta 仍能更新。
         let ts = self.time("emit.timestamp", emit.timestamp.as_ref());
         let model = self.required("emit.model", emit.model.as_ref());
+        let effort = self.field::<String>("emit.effort", emit.effort.as_ref(), false);
         let parts = self.dedup(emit.dedup.as_deref());
         let input = self.required("emit.input", emit.input.as_ref());
         let output = self.required("emit.output", emit.output.as_ref());
@@ -268,6 +269,7 @@ impl<'a, 'd> Fields<'a, 'd> {
             dedup_parts,
             ts: ts?,
             model: model?,
+            effort: effort?.filter(|value| !value.trim().is_empty()),
             provider: provider?,
             service_tier,
             session: session?,

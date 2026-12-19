@@ -10,6 +10,10 @@ kind = "agent"
 notes = "适配客户端 1.1.69–1.1.106：会话 projects/**/*.jsonl（含子代理记录）；input_tokens 含缓存读取；无 token 的记录不产出"
 notice = "Qoder CLI官方默认不对外暴露用量信息，如果您此前未曾手动修改相关环境变量，则只能记录在本软件中开启开关后的用量数据"
 
+[detect]
+commands = ["qoder-cn"]
+paths = ["{home}/.local/bin/qoder-cn", "{home}/.local/bin/qoder-cn.exe", "{env:APPDATA}/npm/qoder-cn.cmd"]
+
 [[root]]
 env = "QODERCN_CONFIG_DIR"
 exclusive = true
@@ -32,6 +36,10 @@ format = "jsonl"
 when = [{ path = "/type", eq = "ai-title" }]
 set = { session_title = { path = "/aiTitle" } }
 
+[[stream.rule]]
+when = [{ path = "/type", eq = "runtime-config" }]
+set = { effort = { path = "/reasoningEffort" } }
+
 # 一条助手消息可能写成多行，同一 message.id 的各行用量取最大值。
 # 错误提示（isApiErrorMessage 为 true，模型 <synthetic>）不计用量。
 # 用量全为 0 的行不产出：这类行没有 token 信息，计为 0 会把有积分消耗的请求记为零元。
@@ -52,6 +60,7 @@ on_duplicate = "max"
 [stream.rule.emit]
 timestamp = { path = "/timestamp", time = "rfc3339" }
 model = { path = "/message/model" }
+effort = { ctx = "effort" }
 dedup = [{ path = "/message/id" }]
 # input_tokens 包含缓存读取（实测 316 条非零用量行中每行 input_tokens 均不小于 cache_read_input_tokens）；
 # 输入归一化为未命中缓存的部分。cache_creation 恒为 0，按同样口径从输入中扣除（未经实测验证）。
@@ -73,3 +82,90 @@ session = { path = "/sessionId" }
 session_title = { ctx = "session_title" }
 cwd = { path = "/cwd" }
 subagent = { path = "/isSidechain" }
+
+
+# 会话详情投影：只在用户打开会话时读取，不进入统计扫描。
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "user"
+when = [{ path = "/type", eq = "user" }, { path = "/message/role", eq = "user" }, { path = "/message/content", matches = ".+" }]
+text = { path = "/message/content" }
+injected = { path = "/isMeta" }
+time = { path = "/timestamp" }
+turn = { path = "/turnPromptId" }
+model = { path = "/message/model" }
+effort = { path = "/effort" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "user"
+when = [{ path = "/type", eq = "user" }, { path = "/message/role", eq = "user" }]
+each = { path = "/message/content", where = [{ path = "/type", eq = "text" }] }
+text = { item = "/text" }
+injected = { path = "/isMeta" }
+time = { path = "/timestamp" }
+turn = { path = "/turnPromptId" }
+model = { path = "/message/model" }
+effort = { path = "/effort" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "assistant"
+when = [{ path = "/type", eq = "assistant" }, { path = "/message/role", eq = "assistant" }]
+each = { path = "/message/content", where = [{ path = "/type", eq = "text" }] }
+text = { item = "/text" }
+time = { path = "/timestamp" }
+turn = { path = "/turnPromptId" }
+model = { path = "/message/model" }
+effort = { path = "/effort" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "thinking"
+when = [{ path = "/type", eq = "assistant" }, { path = "/message/role", eq = "assistant" }]
+each = { path = "/message/content", where = [{ path = "/type", in = ["thinking", "redacted_thinking"] }] }
+text = { item = "/thinking" }
+time = { path = "/timestamp" }
+turn = { path = "/turnPromptId" }
+model = { path = "/message/model" }
+effort = { path = "/effort" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "tool_call"
+when = [{ path = "/type", eq = "assistant" }, { path = "/message/role", eq = "assistant" }]
+each = { path = "/message/content", where = [{ path = "/type", eq = "tool_use" }] }
+tool_name = { item = "/name" }
+tool_id = { item = "/id" }
+tool_args = { item = "/input" }
+time = { path = "/timestamp" }
+turn = { path = "/turnPromptId" }
+model = { path = "/message/model" }
+effort = { path = "/effort" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "tool_result"
+when = [{ path = "/type", eq = "user" }, { path = "/message/role", eq = "user" }]
+each = { path = "/message/content", where = [{ path = "/type", eq = "tool_result" }] }
+text = { item = "/content" }
+tool_id = { item = "/tool_use_id" }
+failed = { item = "/is_error" }
+time = { path = "/timestamp" }
+turn = { path = "/turnPromptId" }
+model = { path = "/message/model" }
+effort = { path = "/effort" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "event"
+when = [{ path = "/type", eq = "system" }, { path = "/subtype", in = ["compact_boundary", "microcompact_boundary", "interrupted"] }]
+text = { path = "/subtype" }
+time = { path = "/timestamp" }

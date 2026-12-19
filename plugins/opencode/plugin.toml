@@ -11,6 +11,10 @@ homepage = "https://opencode.ai"
 notes = "适配 OpenCode 2.2.x 的 session_message 表（须关联 session_v2 取工作目录）；不接入旧版 message 表。"
 
 # 数据库是单个文件：环境变量与 XDG 目录下的候选按文件解析（file = true）。
+[detect]
+commands = ["opencode"]
+paths = ["{home}/.opencode/bin/opencode", "{home}/.local/bin/opencode", "{home}/.local/bin/opencode.exe", "{env:APPDATA}/npm/opencode.cmd"]
+
 [[root]]
 env = "OPENCODE_DB"
 file = true
@@ -86,3 +90,64 @@ emit.cache_write_5m = { path = "/data/tokens/cache/write" }
 emit.session = { path = "/session_id" }
 emit.session_title = { path = "/session_title" }
 emit.cwd = { path = "/directory" }
+
+
+# 会话详情投影：只在用户打开会话时读取，不进入统计扫描。
+[[transcript]]
+stream = "session-messages"
+kind = "user"
+when = [{ path = "/type", eq = "user" }]
+query = "SELECT type, time_created, data FROM session_message WHERE session_id = :session ORDER BY seq, id"
+json_columns = ["data"]
+text = { path = "/data/text" }
+time = { path = "/time_created", time = "unix_ms" }
+model = { path = "/data/model/modelID" }
+
+[[transcript]]
+stream = "session-messages"
+kind = "assistant"
+when = [{ path = "/type", eq = "assistant" }]
+each = { path = "/data/content", where = [{ path = "/type", eq = "text" }] }
+text = { item = "/text" }
+time = { path = "/time_created", time = "unix_ms" }
+model = { path = "/data/model/modelID" }
+
+[[transcript]]
+stream = "session-messages"
+kind = "thinking"
+when = [{ path = "/type", eq = "assistant" }]
+each = { path = "/data/content", where = [{ path = "/type", eq = "reasoning" }] }
+text = { item = "/text" }
+time = { path = "/time_created", time = "unix_ms" }
+model = { path = "/data/model/modelID" }
+
+[[transcript]]
+stream = "session-messages"
+kind = "tool_call"
+when = [{ path = "/type", eq = "assistant" }]
+each = { path = "/data/content", where = [{ path = "/type", eq = "tool" }] }
+tool_id = { item = "/id" }
+tool_name = { item = "/name" }
+tool_args = { item = "/state/input" }
+time = { path = "/time_created", time = "unix_ms" }
+model = { path = "/data/model/modelID" }
+
+[[transcript]]
+stream = "session-messages"
+kind = "tool_result"
+when = [{ path = "/type", eq = "assistant" }]
+each = { path = "/data/content", where = [{ path = "/type", eq = "tool" }, { path = "/state/status", in = ["completed", "error", "failed"] }] }
+tool_id = { item = "/id" }
+tool_name = { item = "/name" }
+text = { first = [{ item = "/state/content" }, { item = "/state/error/message" }] }
+failed = { map = { item = "/state/status" }, table = { error = true, failed = true } }
+time = { path = "/time_created", time = "unix_ms" }
+model = { path = "/data/model/modelID" }
+
+[[transcript]]
+stream = "session-messages"
+kind = "event"
+when = [{ path = "/type", eq = "compaction" }]
+text = { const = "压缩" }
+time = { path = "/time_created", time = "unix_ms" }
+model = { path = "/data/model/modelID" }

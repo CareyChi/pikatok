@@ -67,6 +67,7 @@ fn row(plugin: &LoadedPlugin, enabled: bool) -> PluginStateRow {
     PluginStateRow {
         id: plugin.id.clone(),
         enabled,
+        last_detected: None,
         approved_digest: Some(digests.access.clone()),
         approved_access: None,
         extra_roots: Vec::new(),
@@ -244,6 +245,29 @@ fn status_honors_approval_and_enabled_flag() {
 }
 
 #[test]
+fn effort_context_changes_replay_usage_but_keep_vanished_requests() {
+    let dir = Temp::new();
+    let orig = dir.load(&[builtin("example-agent", USAGE)], &[]);
+    let saved = row(&orig[0], true);
+    let changed = USAGE.replace(
+        "set = { session =",
+        "set = { effort_level = { path = '/effort' }, session =",
+    ) + "\nemit.effort = { ctx = 'effort_level' }\n";
+    let plan = |s: &str| {
+        let loaded = dir.load(&[builtin("example-agent", s)], std::slice::from_ref(&saved));
+        assert!(loaded[0].errors.is_empty(), "{:?}", loaded[0].errors);
+        compare_digests(&loaded, std::slice::from_ref(&saved))
+    };
+    assert_eq!(plan(&changed).len(), 1);
+    assert!(!plan(&changed)[0].drop_vanished);
+    let changed_keys = changed.replace(
+        "ctx = \"session\" }, { path = \"/request_id\"",
+        "ctx = \"effort_level\" }, { path = \"/request_id\"",
+    );
+    assert!(plan(&changed_keys)[0].drop_vanished);
+}
+
+#[test]
 fn usage_and_dedup_changes_plan_reread() {
     let dir = Temp::new();
     let original = dir.load(&[builtin("example-agent", USAGE)], &[]);
@@ -370,4 +394,87 @@ fn language_accessor_is_empty_for_invalid_or_non_language_plugins() {
     }
     let invalid = plugins.iter().find(|p| p.id == "lang-en").unwrap();
     assert_eq!(invalid.status, PluginStatus::LoadFailed);
+}
+
+#[test]
+fn detection_is_validated_and_requires_approval_when_its_scope_changes() {
+    let dir = Temp::new();
+    let original =
+        format!("{BASE}[detect]\ncommands=['alpha','beta']\nwindows_apps=['Example App *']\n");
+    dir.write("example", &original);
+    let plugins = dir.load(&[], &[]);
+    assert_eq!(plugins[0].status, PluginStatus::NeedsApproval);
+    let approved = row(&plugins[0], true);
+    dir.write(
+        "example",
+        &original.replace("'alpha','beta'", "'beta','alpha'"),
+    );
+    assert_eq!(
+        dir.load(&[], std::slice::from_ref(&approved))[0].status,
+        PluginStatus::Enabled
+    );
+    dir.write("example", &format!("{original}paths=['{{home}}/bin/tool']"));
+    assert_eq!(
+        dir.load(&[], &[approved])[0].status,
+        PluginStatus::NeedsReapproval
+    );
+    for decl in [
+        "",
+        "commands=['../invalid']",
+        "windows_apps=['*']",
+        "linux_desktop=['dir/x.desktop']",
+        "paths=['{unknown}/bin']",
+    ] {
+        dir.write("example", &format!("{BASE}[detect]\n{decl}"));
+        assert_eq!(dir.load(&[], &[])[0].status, PluginStatus::LoadFailed);
+    }
+}
+
+#[test]
+fn detection_declarations_match_editor_cases_and_reject_markers_in_declared_data() {
+    let dir = Temp::new();
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/detect-cases.json")).unwrap();
+    for case in cases.as_array().unwrap() {
+        let manifest = &case["manifest"];
+        let mut text = BASE.replace(
+            "'agent'",
+            &format!("'{}'", manifest["plugin"]["kind"].as_str().unwrap()),
+        );
+        if let Some(detect) = manifest.get("detect") {
+            text.push_str("[detect]\n");
+            text.push_str(&toml::to_string(detect).unwrap());
+        }
+        dir.write("example", &text);
+        assert_eq!(
+            dir.load(&[], &[])[0].status != PluginStatus::LoadFailed,
+            case["valid"],
+            "{text}"
+        );
+    }
+    for (root, path, valid) in [
+        ("path='{home}/logs'", "{home}/logs", false),
+        ("path='{home}/logs'", "{home}/logs/runtime.exe", false),
+        ("path='{home}/logs'", "{home}/logs-old/bin/runtime", true),
+        (
+            "windows='{local_data}/Client/Logs'",
+            "{env:LOCALAPPDATA}/client/logs/runtime",
+            false,
+        ),
+        ("linux='data/logs'", "{home}/data/logs/runtime", false),
+        ("env='SAMPLE_LOGDIR'", "{env:SAMPLE_LOGDIR}/runtime", false),
+        (
+            "json_file='{home}/config.json'\npointer='/logs'",
+            "{home}/config.json",
+            false,
+        ),
+    ] {
+        let text = format!("{BASE}[detect]\npaths=['{path}']\n[[root]]\n{root}");
+        dir.write("example", &text);
+        assert_eq!(
+            dir.load(&[], &[])[0].status != PluginStatus::LoadFailed,
+            valid,
+            "{text}"
+        );
+    }
 }

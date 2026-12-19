@@ -29,22 +29,29 @@
 
 ## Google
 
+**通用说明**
+
+- 核对日期 2026-12-19，对照 https://aistudio.google.com/docs/pricing 及其缓存页、模型页。除 `gemini-4-argon`（页面已不列）与 `gemini-4-carbon` 的 2026-11-10 优惠价行（页面已不列）外，其余录入的价格行在该页均已核对一致。
+- Gemini 4 系列（carbon、neon、hydrogen，以及模型页“All Gemini 4 models”表与缓存页表中列为 Gemini 4 的 helium）：定价页与缓存页写明“所有 Gemini 4 模型”自 2027-01-12 起缓存写入为服务档基础输入价的 1.25 倍。录为 `from` 为 2027-01-12 的新价格组（标准与 Priority），输入、缓存读、输出与现行相同，另写 `cache_write_5m`；旧组不改，2027-01-11 及之前仍按旧组计价（无写入单价）。
+
 **模型条目**
 
-- `gemini-3.1-pro-preview`：200k 阈值两档；按整单跳档录入（页面未说明计档口径）；未录缓存存储费；只匹配官方模型 ID；生效日未标明，按 D30 取 2025-01-01。
-- `gemini-3.8-flash`：标准与 Priority 分别分两段，第一段起始生效日未标明，按 D30 取 2025-01-01；长上下文档位未找到；未录缓存存储费。
-- `gemini-3.6-flash`：标准两段价与 3.8 Flash 相同；Priority 按报告注明沿用上方定价（† 单次抓取）；首段生效日未标明，长上下文档位未找到。
+- `gemini-3.1-pro-preview`：200k 阈值两档；按整单跳档录入（页面未说明计档口径）；未录缓存存储费；匹配规则含 `gemini-3.1-pro-preview-customtools`（定价页同一节标注两者同价，Custom Tools 端点注明 Same as Gemini 3.1 Pro Preview）；生效日未标明，按 D30 取 2025-01-01。
+- `gemini-3.8-flash`：标准与 Priority 分别分两段，第一段至 2026-12-31、2027-01-01 起第二段，第一段起始生效日未标明，按 D30 取 2025-01-01；长上下文档位未找到；未录缓存存储费。
+- `gemini-3.6-flash`：标准与 Priority 两段价与 3.8 Flash 相同（页面 3.6 Flash 节逐行一致）；首段生效日未标明，长上下文档位未找到。
 - `gemini-3.5-flash-lite`：文本、图像、视频、音频的输入单价相同；长上下文档位未找到；未录缓存存储费；生效日未标明，按 D30 取 2025-01-01。
 - `gemini-3.1-flash-lite`、`gemini-2.5-flash-lite`：只录文本、图像、视频价格，未录音频价格；长上下文档位未找到；生效日未标明，按 D30 取 2025-01-01。
 - `gemini-3-flash-preview`：页面标为旧版；只录文本、图像、视频价格，未录音频价格；长上下文档位未找到；生效日未标明，按 D30 取 2025-01-01。
-- `gemini-4-carbon`：只有隐式缓存读价；上下文加价档与存储价格未找到；页面未将该模型归入 Pro、Flash 或 Flash-Lite；优惠期至 2026-11-30 结束，优惠价只公布输入与输出（生效日与优惠价来源：https://ai.google.dev/gemini-api/docs/changelog）。
-- `gemini-4-neon`：只有隐式缓存读价；虽列有 1M 上下文窗口但未找到长上下文价格档；未推断模型类别；生效日未标明，按 D30 取 2025-01-01。
-- `gemini-4-hydrogen`：只有隐式缓存读价；长上下文价格档未找到；未录邀请制 Contributor 层级；生效日未标明，按 D30 取 2025-01-01。
-- `gemini-4-argon`：已弃用但页面仍列价；2026-12-15 起请求路由到 Carbon；优惠期至 2026-11-30 结束，优惠价官方未公布（生效日来源：https://ai.google.dev/gemini-api/docs/changelog）。
-- `gemini-3.6-flash`（层级：priority，生效日：2025-01-01）、`gemini-3.6-flash`（层级：priority，生效日：2027-01-01）、`gemini-4-neon`（层级：priority，生效日：2025-01-01）、`gemini-4-hydrogen`（层级：priority，生效日：2025-01-01）：† 单次抓取，待复核。
-- `gemini-4-carbon`（层级：standard，生效日：2026-11-10）：优惠价（2026-11-10 至 2026-11-30），只公布输入与输出；来源：https://ai.google.dev/gemini-api/docs/changelog
-- `gemini-4-carbon`（层级：standard，生效日：2026-12-01）、`gemini-4-argon`（层级：standard，生效日：2026-12-01）：生效日来源：https://ai.google.dev/gemini-api/docs/changelog
-- `gemini-4-carbon`（层级：priority，生效日：2026-12-01）、`gemini-4-argon`（层级：priority，生效日：2026-12-01）：† 单次抓取，待复核；生效日来源：https://ai.google.dev/gemini-api/docs/changelog
+- `gemini-4-carbon`：只有隐式缓存读价；上下文加价档与存储价格未找到；页面未将该模型归入 Pro、Flash 或 Flash-Lite；优惠期至 2026-11-30 结束，优惠价只公布输入与输出（生效日与优惠价来源：https://ai.google.dev/gemini-api/docs/changelog）；2027-01-12 起写入价 5.00（标准）/ 9.00（Priority）。
+- `gemini-4-neon`：只有隐式缓存读价；虽列有 1M 上下文窗口但未找到长上下文价格档；未推断模型类别；生效日未标明，按 D30 取 2025-01-01；2027-01-12 起写入价 3.75（标准）/ 6.75（Priority）。
+- `gemini-helium`：定价页 Gemini Helium 节：标准 $1.50 / $7.50（缓存读 $0.075），Priority $2.70 / $13.50（缓存读 $0.135）；只有隐式缓存读价；生效日未标明，按 D30 取 2025-01-01。模型页 “All Gemini 4 models” 表列入 Helium，故同样录 2027-01-12 写入组（标准 1.875、Priority 3.375）。
+- `gemini-4-hydrogen`：只有隐式缓存读价；长上下文价格档未找到；未录邀请制 Contributor 层级；生效日未标明，按 D30 取 2025-01-01；2027-01-12 起写入价 1.875（标准）/ 3.375（Priority）。
+- `gemini-4-argon`：已弃用；2026-12-19 的定价页已不再列出，checked 保持 2026-12-08；模型页称自 2026-12-15 起请求路由到 Carbon（按 Carbon 价计），本表不另录；不录 2027 写入组。
+- `gemini-3.6-flash`（层级：priority，生效日：2025-01-01）、`gemini-3.6-flash`（层级：priority，生效日：2027-01-01）、`gemini-4-neon`（层级：priority，生效日：2025-01-01）、`gemini-4-hydrogen`（层级：priority，生效日：2025-01-01）：2026-12-19 对照定价页一致。
+- `gemini-4-carbon`（层级：standard，生效日：2026-11-10）：优惠价（2026-11-10 至 2026-11-30），只公布输入与输出；来源：https://ai.google.dev/gemini-api/docs/changelog。2026-12-19 的定价页已不含此优惠价，该行未能在当前页面核对。
+- `gemini-4-carbon`（层级：standard，生效日：2026-12-01）：2026-12-19 对照定价页一致；生效日来源：https://ai.google.dev/gemini-api/docs/changelog
+- `gemini-4-carbon`（层级：priority，生效日：2026-12-01）：2026-12-19 对照定价页一致；生效日来源：https://ai.google.dev/gemini-api/docs/changelog
+- `gemini-4-argon`（层级：standard 与 priority，生效日：2026-12-01）：† 单次抓取，待复核；生效日来源：https://ai.google.dev/gemini-api/docs/changelog
 
 ## 小米 MiMo
 
@@ -89,25 +96,32 @@
 
 ## OpenAI
 
+**通用说明**
+
+- 核对日期 2026-12-19，对照 https://developers.openai.com/api/docs/pricing（标准与 Fast 行）及各模型页。原文的 Fast 即 `priority` 层级。
+- GPT-5.6 及之后的模型（`gpt-6.3-astra`、`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6.1-sol`、`gpt-6.1-terra`、`gpt-6-astra`、`gpt-6-sol`、`gpt-6-luna`、`gpt-5.6-sol`、`gpt-5.6-terra`、`gpt-5.6-luna`）每个价格行录 `cache_write_5m`，取定价页的 30m write 价（默认缓存时长，等于该行输入价的 1.25 倍；TTL 对不上的默认时长写入按惯例录在 5m 字段）。12 小时写入价没有对应字段，未录入。
+- GPT-5.5 及更早的模型官方写明没有额外写入费，不录写入单价。
+- Ultrafast、Batch、Flex、区域与 FedRAMP 加价未录入。
+
 **模型条目**
 
+- `gpt-6.3-astra`：生效日期未标明且报告未找到模型发布日期；标准与 Fast 行的短档、长档（超过 272000 输入 token 整单跳档）均录；未录 Ultrafast，定价页注明该模型不支持 Flex。
 - `gpt-6.2-astra`：生效日期未标明且报告未找到模型发布日期；Priority 短档与长档取官方定价页 Fast 行。未录 Ultrafast。
 - `gpt-6.2-sol`、`gpt-6-astra`、`gpt-6.1-sol`、`gpt-6.1-terra`、`gpt-6-luna`、`gpt-5.6-sol`、`gpt-5.6-terra`、`gpt-5.6-luna`：生效日期未标明且报告未找到模型发布日期；Priority 短档与长档取官方定价页 Fast 行。
 - `gpt-6-sol`：生效日期未标明且报告未找到模型发布日期；Priority 短档与长档取官方定价页 Fast 行。标准缓存读价取定价页。
-- `gpt-5.5`：生效日期未标明且报告未找到模型发布日期；核验事项：Flex 长上下文价格有冲突，缓存写入未列；Priority 未提供长档数值。
+- `gpt-5.5`：生效日期未标明且报告未找到模型发布日期；2026-12-19 对照定价页，标准短档与长档、Priority 短档一致；Priority 未提供长档数值；缓存写入未列；Flex 未录。
 - `gpt-5.5-pro`：生效日期未标明且报告未找到模型发布日期。模型页未说明长档，标准长档来源为官方定价页。
 - `gpt-5.5-pro`（层级：standard，生效日：2025-01-01）、`gpt-5.4-pro`（层级：standard，生效日：2025-01-01）：标准长档为超过 272000 token 的整单跳档价；缓存读价未列。
 - `gpt-5.4`：生效日期未标明且报告未找到模型发布日期；核验事项：Priority 未提供长档数值，故仅录短档。
 - `gpt-5.4-pro`：生效日期未标明且报告未找到模型发布日期。模型页说明超过 272K 输入按 2 倍、输出按 1.5 倍计价，与官方定价页数值一致。
 - `gpt-5.3-codex`：仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：定价页的 Fast 价按规范映射为 priority，Batch 未列。
-- `gpt-5-codex`：GPT-5-Codex 已于 2026-07-23 下线，定价页未列，官方模型页仍列历史价格。 生效日期未标明且报告未找到模型发布日期。
+- `gpt-5-codex`：GPT-5-Codex 已于 2026-07-23 下线，定价页未列，官方模型页仍列历史价格；2026-12-19 模型页核对一致（输入 1.25、缓存读 0.125、输出 10）。 生效日期未标明且报告未找到模型发布日期。
+- `gpt-5`：2026-12-19 核对时定价页未列；GPT-5-Codex 模型页的对比表列价一致（1.25 / 0.125 / 10），但 source_url 指向定价页，故 checked 保持 2026-12-07，价格未复核。
+- `gpt-5-mini`、`gpt-5-nano`、`gpt-5-pro`、`o3`、`o3-pro`：2026-12-19 核对时定价页与模型页原文中均未找到，checked 保持 2026-12-07，价格未复核；生效日期未标明且报告未找到模型发布日期。
 - `gpt-5.4-mini`、`gpt-5.2`、`gpt-4.1`、`gpt-4.1-mini`、`gpt-4o`、`gpt-4o-mini`：仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：报告未提供长上下文档位价格。
-- `gpt-5.4-nano`、`gpt-5-nano`：仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：Priority 未列。
+- `gpt-5.4-nano`：仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：Priority 未列。
 - `gpt-5.2-pro`：仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：Batch 价未录，Priority 未列。
-- `gpt-5.1`、`gpt-5`、`gpt-5-mini`：仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期。
-- `gpt-5-pro`：仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：缓存读与 Priority 未列。
-- `o3`：仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：Batch/Flex 未录。
-- `o3-pro`：仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期；核验事项：Batch 与 Priority 未录。
+- `gpt-5.1`：仅定价页，未逐个核对模型页；生效日期未标明且报告未找到模型发布日期。
 
 ## 阿里云百炼（通义千问）
 

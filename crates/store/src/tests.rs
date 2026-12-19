@@ -50,7 +50,7 @@ fn new_database_has_current_schema_and_connection_settings() {
     let version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, crate::MIGRATIONS.len() as i64);
     let mut statement = connection
         .prepare(
             "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
@@ -67,6 +67,7 @@ fn new_database_has_current_schema_and_connection_settings() {
         "projects",
         "usage_events",
         "daily_rollup",
+        "session_hours",
         "app_state",
         "pricing_state",
         "quota_accounts",
@@ -80,10 +81,12 @@ fn new_database_has_current_schema_and_connection_settings() {
     }
     assert_eq!(
         objects.iter().filter(|(kind, _)| kind == "table").count(),
-        13
+        14
     );
     for index in [
         "usage_events_ts",
+        "usage_session_model_time",
+        "usage_session_known_title",
         "usage_events_plugin_ts",
         "usage_events_model_ts",
         "usage_events_project_ts",
@@ -153,21 +156,21 @@ fn reopening_preserves_data_and_read_only_cannot_write() {
 fn newer_database_is_rejected_without_changing_file() {
     let dir = TestDir::new();
     let connection = Connection::open(dir.db()).unwrap();
-    connection.execute_batch("CREATE TABLE example (value TEXT); INSERT INTO example VALUES ('kept'); PRAGMA user_version = 7;").unwrap();
+    connection.execute_batch("CREATE TABLE example (value TEXT); INSERT INTO example VALUES ('kept'); PRAGMA user_version = 10;").unwrap();
     drop(connection);
     let before = fs::read(dir.db()).unwrap();
     assert!(matches!(
         open(dir.db()),
         Err(StoreError::NewerVersion {
-            found: 7,
-            supported: 6
+            found: 10,
+            supported: 9
         })
     ));
     assert!(matches!(
         open_read_only(dir.db()),
         Err(StoreError::NewerVersion {
-            found: 7,
-            supported: 6
+            found: 10,
+            supported: 9
         })
     ));
     assert_eq!(before, fs::read(dir.db()).unwrap());
@@ -187,7 +190,7 @@ fn upgrades_from_v1_and_creates_pricing_state() {
     let version: i64 = upgraded
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, crate::MIGRATIONS.len() as i64);
     assert!(dir.0.join("backups/pikatok-v1.db").exists());
     let has_table: bool = upgraded
         .query_row(
@@ -336,7 +339,7 @@ fn upgrade_from_v4_adds_profile_tables_and_keeps_data() {
     let version: i64 = upgraded
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, crate::MIGRATIONS.len() as i64);
     assert!(dir.0.join("backups/pikatok-v4.db").exists());
     let usage: String = upgraded
         .query_row("SELECT usage_digest FROM plugins", [], |row| row.get(0))
@@ -348,6 +351,149 @@ fn upgrade_from_v4_adds_profile_tables_and_keeps_data() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn v8_session_rollup_backfills_exactly_and_tracks_last_row_removal() {
+    let dir = TestDir::new();
+    let mut db = Connection::open(dir.db()).unwrap();
+    migrate(&mut db, &dir.db(), &crate::MIGRATIONS[..8]).unwrap();
+    db.execute_batch("INSERT INTO files(id,plugin_id,stream_id,path,file_key,size,mtime,offset,bad_records,inapplicable,read_at)
+        VALUES(1,'fictional','s','sample','k',0,0,0,0,0,0);
+        INSERT INTO usage_events(plugin_id,file_id,dedup,ts,model,session,subagent,granularity,input,cache_read,cache_write_5m,cache_write_1h,output,reasoning,status,currency,cost)
+        VALUES ('fictional',1,x'01',-1,'m',NULL,0,0,2,0,0,0,1,0,0,'USD',11),
+               ('fictional',1,x'02',0,'m','',0,0,4,0,0,0,2,0,0,'USD',13),
+               ('fictional',1,x'03',5,'m','',0,0,8,0,0,0,3,0,0,'USD',17),
+               ('fictional',1,x'04',3600000,'m','',0,0,16,0,0,0,4,0,0,'USD',19);").unwrap();
+    drop(db);
+    let db = open(dir.db()).unwrap();
+    let groups = || {
+        db.prepare("SELECT bucket,known,requests,input,cost,last_ts FROM session_hours ORDER BY bucket,known").unwrap()
+            .query_map([],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,bool>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?))).unwrap().collect::<Result<Vec<_>,_>>().unwrap()
+    };
+    assert_eq!(
+        groups(),
+        [
+            (-3600000, false, 1, 2, 11, -1),
+            (0, true, 2, 12, 30, 5),
+            (3600000, true, 1, 16, 19, 3600000)
+        ]
+    );
+    db.execute("DELETE FROM usage_events WHERE dedup=x'03'", [])
+        .unwrap();
+    db.execute(
+        "UPDATE usage_events SET ts=9,session=NULL,cost=7 WHERE dedup=x'04'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        groups(),
+        [
+            (-3600000, false, 1, 2, 11, -1),
+            (0, false, 1, 16, 7, 9),
+            (0, true, 1, 4, 13, 0)
+        ]
+    );
+}
+
+#[test]
+fn effort_upgrade_keeps_costs_dedup_and_approval_and_starts_null() {
+    let dir = TestDir::new();
+    let mut old = Connection::open(dir.db()).unwrap();
+    migrate(&mut old, &dir.db(), &crate::MIGRATIONS[..7]).unwrap();
+    old.execute_batch(
+        "INSERT INTO plugins(id,enabled,approved_digest,usage_digest,dedup_digest,extra_roots)
+         VALUES ('fictional',1,'approved','old-usage','old-dedup','[]');
+         INSERT INTO files(id,plugin_id,stream_id,path,file_key,size,mtime,offset,bad_records,inapplicable,read_at)
+         VALUES (1,'fictional','s','fictional.jsonl','key',0,0,0,0,0,0);
+         INSERT INTO usage_events(plugin_id,file_id,dedup,ts,model,subagent,granularity,input,cache_read,
+         cache_write_5m,cache_write_1h,output,reasoning,status,currency,cost) VALUES
+         ('fictional',1,x'0102',0,'k',0,0,7,5,0,0,2,1,0,'USD',1234);"
+    ).unwrap();
+    drop(old);
+    let db = open(dir.db()).unwrap();
+    let kept: (String, Option<String>, i64, i64, String, i64) = db
+        .query_row(
+            "SELECT hex(dedup),effort,input,output,currency,cost FROM usage_events",
+            [],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(kept, ("0102".into(), None, 7, 2, "USD".into(), 1234));
+    let state: String = db
+        .query_row(
+            "SELECT approved_digest || '/' || usage_digest || '/' || dedup_digest FROM plugins",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "approved/old-usage/old-dedup");
+    assert!(dir.0.join("backups/pikatok-v7.db").is_file());
+}
+
+#[test]
+fn detection_migration_and_every_preference_transition() {
+    let dir = TestDir::new();
+    let mut old = Connection::open(dir.db()).unwrap();
+    migrate(&mut old, &dir.db(), &crate::MIGRATIONS[..6]).unwrap();
+    old.execute_batch(
+        "INSERT INTO plugins (id, enabled, extra_roots) VALUES ('off',0,'[]'),('on',1,'[]')",
+    )
+    .unwrap();
+    drop(old);
+    let db = open(dir.db()).unwrap();
+    let state = |id: &str| {
+        db.query_row(
+            "SELECT enabled,enabled_origin,last_detected FROM plugins WHERE id=?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, bool>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<bool>>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(state("off"), (false, "user".into(), None));
+    assert_eq!(state("on"), (true, "auto".into(), None));
+    for origin in ["user", "auto"] {
+        for enabled in [false, true] {
+            for last in [None, Some(false), Some(true)] {
+                for found in [false, true] {
+                    db.execute("INSERT OR REPLACE INTO plugins(id,enabled,extra_roots,enabled_origin,last_detected) VALUES ('p',?1,'[]',?2,?3)",
+            rusqlite::params![enabled,origin,last]).unwrap();
+                    crate::register_plugin(&db, "p", Some(found)).unwrap();
+                    let expected = if last == Some(false) && found {
+                        true
+                    } else if origin == "auto" && last != Some(found) {
+                        found
+                    } else {
+                        enabled
+                    };
+                    assert_eq!(state("p"), (expected, origin.into(), Some(found)));
+                }
+            }
+        }
+    }
+    for (id, found) in [
+        ("new", Some(false)),
+        ("present", Some(true)),
+        ("service", None),
+    ] {
+        crate::register_plugin(&db, id, found).unwrap();
+        assert_eq!(state(id), (found.unwrap_or(true), "auto".into(), found));
+    }
 }
 
 #[test]
@@ -431,10 +577,15 @@ fn indexes_are_restored_on_reopen_and_ensure_is_idempotent() {
     drop_secondary_indexes(&mut db).unwrap();
     drop_secondary_indexes(&mut db).unwrap();
     let indexes: i64 = db.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'usage_events' AND sql IS NOT NULL",
+        "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'usage_events' AND sql IS NOT NULL AND name GLOB 'usage_events_*'",
         [], |row| row.get(0),
     ).unwrap();
     assert_eq!(indexes, 0);
+    let permanent: Vec<String> = db.prepare("SELECT name FROM pragma_index_list('usage_events') WHERE name GLOB 'usage_session_*' ORDER BY name").unwrap().query_map([],|r|r.get(0)).unwrap().collect::<Result<_,_>>().unwrap();
+    assert_eq!(
+        permanent,
+        ["usage_session_known_title", "usage_session_model_time"]
+    );
     let unique: i64 = db
         .query_row(
             "SELECT count(*) FROM pragma_index_list('usage_events') WHERE [unique] = 1",
@@ -448,7 +599,7 @@ fn indexes_are_restored_on_reopen_and_ensure_is_idempotent() {
     ensure_indexes(&mut db).unwrap();
     ensure_indexes(&mut db).unwrap();
     let indexes: i64 = db.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'usage_events' AND sql IS NOT NULL",
+        "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'usage_events' AND sql IS NOT NULL AND name GLOB 'usage_events_*'",
         [], |row| row.get(0),
     ).unwrap();
     assert_eq!(indexes, 9);
@@ -475,7 +626,7 @@ fn indexes_are_restored_on_reopen_and_ensure_is_idempotent() {
     }
     let mut reader = open_read_only(dir.db()).unwrap();
     assert!(drop_secondary_indexes(&mut reader).is_err());
-    assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'usage_events' AND sql IS NOT NULL", [], |row| row.get::<_, i64>(0)).unwrap(), 9);
+    assert_eq!(db.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'usage_events' AND sql IS NOT NULL AND name GLOB 'usage_events_*'", [], |row| row.get::<_, i64>(0)).unwrap(), 9);
 }
 
 #[test]
@@ -486,7 +637,7 @@ fn failed_index_rebuild_rolls_back_and_can_be_retried() {
     db.execute_batch("CREATE TABLE usage_events_model_ts (id INTEGER);")
         .unwrap();
     assert!(ensure_indexes(&mut db).is_err());
-    let indexes: i64 = db.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'usage_events' AND sql IS NOT NULL", [], |row| row.get(0)).unwrap();
+    let indexes: i64 = db.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'usage_events' AND sql IS NOT NULL AND name GLOB 'usage_events_*'", [], |row| row.get(0)).unwrap();
     assert_eq!(indexes, 0);
     db.execute_batch("DROP TABLE usage_events_model_ts;")
         .unwrap();
@@ -503,7 +654,7 @@ fn competing_write_lock_returns_error_without_partial_drop() {
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .unwrap();
     assert!(drop_secondary_indexes(&mut second).is_err());
-    let indexes: i64 = second.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'usage_events' AND sql IS NOT NULL", [], |row| row.get(0)).unwrap();
+    let indexes: i64 = second.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'usage_events' AND sql IS NOT NULL AND name GLOB 'usage_events_*'", [], |row| row.get(0)).unwrap();
     assert_eq!(indexes, 9);
     lock.commit().unwrap();
     drop_secondary_indexes(&mut second).unwrap();

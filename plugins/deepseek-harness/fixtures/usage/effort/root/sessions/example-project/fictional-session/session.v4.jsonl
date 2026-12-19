@@ -1,0 +1,7 @@
+{"type":"session","id":"fictional-session"}
+{"type":"assistant/message","time":1767225601000,"data":{"message":{"id":"r1","source":{"model":"fictional-model"}},"usage":{"inputTokens":7,"outputTokens":2}}}
+{"type":"request/header","data":{"header":{"config":{"reasoningEffort":"low"}}}}
+{"type":"assistant/message","time":1767225602000,"data":{"message":{"id":"r2","source":{"model":"fictional-model"}},"usage":{"inputTokens":7,"outputTokens":2}}}
+{"type":"model/selection","data":{"reasoningEffort":"high"}}
+{"type":"request/header","data":{"header":{"config":{"reasoningEffort":"low"}}}}
+{"type":"assistant/message","time":1767225603000,"data":{"message":{"id":"r3","source":{"model":"fictional-model"}},"usage":{"inputTokens":7,"outputTokens":2}}}

@@ -84,6 +84,72 @@ pub fn compute_panel_position(
     PhysicalPoint { x, y }
 }
 
+/// 小屏上先把窗口缩进可用工作区，再计算锚点；多出的额度行由界面滚动区承载。
+pub fn fit_panel_bounds(
+    anchor: PhysicalRect,
+    work_area: PhysicalRect,
+    desired: PhysicalSize,
+    scale: f32,
+) -> PhysicalRect {
+    let margin = (PANEL_GAP_LOGICAL * scale.max(1.0)).round() as i32;
+    let size = PhysicalSize {
+        width: desired.width.min((work_area.width - 2 * margin).max(1)),
+        height: desired.height.min((work_area.height - 2 * margin).max(1)),
+    };
+    let point = compute_panel_position(anchor, work_area, size, scale);
+    PhysicalRect {
+        x: point.x,
+        y: point.y,
+        width: size.width,
+        height: size.height,
+    }
+}
+
+/// 第一次显示前窗口还没有收到 DPI 事件，此时以托盘所在显示器为准。
+#[cfg(target_os = "windows")]
+pub fn tray_monitor_scale(anchor: PhysicalRect) -> Option<f32> {
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let point = POINT {
+        x: anchor.x + anchor.width / 2,
+        y: anchor.y + anchor.height / 2,
+    };
+    let (mut x, mut y) = (0, 0);
+    // SAFETY: 只查询托盘图标所在显示器；两个输出地址在调用期间有效。
+    let result = unsafe {
+        GetDpiForMonitor(
+            MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST),
+            MDT_EFFECTIVE_DPI,
+            &raw mut x,
+            &raw mut y,
+        )
+    };
+    (result >= 0 && x != 0).then_some(x as f32 / 96.0)
+}
+
+/// 将无边框面板的位置和大小作为一次原生更新提交，不出现先变高、后上移的画面。
+#[cfg(target_os = "windows")]
+pub fn set_panel_bounds(window: &slint::Window, bounds: PhysicalRect) -> io::Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+    let hwnd = super::window_frame::win32_handle(window)?;
+    // SAFETY: 句柄属于当前界面线程；不改 Z 序、不激活。
+    let ok = unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            bounds.height,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        )
+    };
+    if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// 查询托盘图标所在显示器的工作区（不含任务栏），单位为物理像素；查询失败返回 `None`。
 #[cfg(target_os = "windows")]
 pub fn query_monitor_work_area(icon_rect: PhysicalRect) -> Option<PhysicalRect> {
@@ -157,6 +223,63 @@ pub fn cursor_position() -> Option<PhysicalPoint> {
 mod tests {
     use super::*;
     use crate::platform::{PANEL_DEFAULT_LOGICAL_HEIGHT, PANEL_LOGICAL_WIDTH};
+
+    #[test]
+    fn anchored_panel_fits_a_short_high_dpi_work_area() {
+        let work = PhysicalRect {
+            x: 120,
+            y: 80,
+            width: 460,
+            height: 730,
+        };
+        let desired = PhysicalSize {
+            width: 630,
+            height: 980,
+        };
+        for anchor in [
+            PhysicalRect {
+                x: 300,
+                y: work.bottom(),
+                width: 24,
+                height: 24,
+            },
+            PhysicalRect {
+                x: 300,
+                y: work.y - 24,
+                width: 24,
+                height: 24,
+            },
+            PhysicalRect {
+                x: work.x - 24,
+                y: 300,
+                width: 24,
+                height: 24,
+            },
+            PhysicalRect {
+                x: work.right(),
+                y: 300,
+                width: 24,
+                height: 24,
+            },
+        ] {
+            let bounds = fit_panel_bounds(anchor, work, desired, 1.75);
+            assert_eq!(
+                (bounds.x, bounds.y, bounds.width, bounds.height),
+                (134, 94, 432, 702)
+            );
+            assert_inside_work_area(
+                PhysicalPoint {
+                    x: bounds.x,
+                    y: bounds.y,
+                },
+                PhysicalSize {
+                    width: bounds.width,
+                    height: bounds.height,
+                },
+                work,
+            );
+        }
+    }
 
     fn assert_inside_work_area(pos: PhysicalPoint, size: PhysicalSize, work: PhysicalRect) {
         assert!(

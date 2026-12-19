@@ -539,6 +539,77 @@ fn sqlite_cursor_advances_and_failing_query_is_marked_inapplicable() {
 }
 
 #[test]
+fn active_wal_rechecks_commits_and_only_checkpointed_closed_sources_skip() {
+    let dir = TestDir::new();
+    let path = dir.path("events.db");
+    let client = Connection::open(&path).unwrap();
+    client.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE events(id INTEGER PRIMARY KEY,total INTEGER);INSERT INTO events VALUES(1,10);PRAGMA wal_checkpoint(TRUNCATE);INSERT INTO events VALUES(2,20);").unwrap();
+    let mut runtime = engine(&dir, SQLITE, vec![]);
+    let mut sink = Recorder::default();
+    assert_eq!(runtime.scan_all(&mut sink).unwrap().files_read, 1);
+    let mut idle = Recorder::default();
+    assert_eq!(runtime.scan_all(&mut idle).unwrap().files_read, 1);
+    assert_eq!(idle.batches()[0].1.cursor, Some(2.into()));
+    idle = Recorder::default();
+    let before = fs::metadata(&path).unwrap().len();
+    client
+        .execute("INSERT INTO events VALUES(3,30)", [])
+        .unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), before);
+    assert_eq!(runtime.scan_all(&mut idle).unwrap().files_read, 1);
+    assert_eq!(idle.batches()[0].1.cursor, Some(3.into()));
+    client
+        .execute_batch("PRAGMA wal_checkpoint(RESTART);")
+        .unwrap();
+    let wal = path.with_file_name("events.db-wal");
+    let size = fs::metadata(&wal).unwrap().len();
+    client
+        .execute("UPDATE events SET total=76 WHERE id=3", [])
+        .unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), before);
+    assert_eq!(fs::metadata(&wal).unwrap().len(), size);
+    let mut updated = Recorder::default();
+    assert_eq!(runtime.scan_all(&mut updated).unwrap().files_read, 1);
+    let batches = updated.batches();
+    assert_eq!(batches[0].0[0].0.tokens.input, 76);
+    client
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
+    // WAL 暂为空但客户端的共享映射仍在，不能从单次观察推出“从未写入”。
+    assert_eq!(
+        runtime
+            .scan_all(&mut Recorder::default())
+            .unwrap()
+            .files_read,
+        1
+    );
+    drop(client);
+    assert_eq!(
+        runtime
+            .scan_all(&mut Recorder::default())
+            .unwrap()
+            .files_read,
+        1
+    );
+    assert_eq!(
+        runtime
+            .scan_all(&mut Recorder::default())
+            .unwrap()
+            .files_read,
+        0
+    );
+    // 重启时即使有已保存的文件游标，也不得从空代次缓存推知“无需读取”。
+    let mut restarted = engine(&dir, SQLITE, vec![batches[0].1.clone()]);
+    assert_eq!(
+        restarted
+            .scan_all(&mut Recorder::default())
+            .unwrap()
+            .files_read,
+        1
+    );
+}
+#[test]
 fn unparsable_document_is_recorded_in_the_file_state() {
     let dir = TestDir::new();
     fs::write(

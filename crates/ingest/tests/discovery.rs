@@ -234,3 +234,61 @@ fn broken_root_in_one_plugin_does_not_block_other_plugins() {
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].plugin_id, "good");
 }
+
+#[test]
+fn pruned_roots_reach_recursive_tail_and_independent_nested_root() {
+    let dir = TestDir::new();
+    let nested = dir.0.join("other/deep/child");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(dir.0.join("allowed/a/b")).unwrap();
+    fs::write(nested.join("sample.log"), b"x").unwrap();
+    fs::write(dir.0.join("allowed/a/b/sample.jsonl"), b"{}").unwrap();
+    let d = discovery(
+        &dir.0,
+        vec![root("outer", &dir.0), root("inner", &nested)],
+        "[[stream]]\nid='recursive'\nglobs=['allowed/**']\nroots=['outer']\nformat='jsonl'\nrule=[]\n[[stream]]\nid='flat'\nglobs=['*.log']\nroots=['inner']\nformat='jsonl'\nrule=[]",
+    );
+    let files = d.list_files().unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(
+        files
+            .iter()
+            .any(|f| f.stream_id == "recursive"
+                && f.relative == Path::new("allowed/a/b/sample.jsonl"))
+    );
+    assert!(
+        files
+            .iter()
+            .any(|f| f.stream_id == "flat" && f.relative == Path::new("sample.log"))
+    );
+}
+
+#[test]
+fn declaration_order_wins_over_lexical_root_and_stream_names() {
+    let dir = TestDir::new();
+    let (z, a) = (dir.0.join("z"), dir.0.join("a"));
+    for root in [&z, &a] {
+        fs::create_dir(root).unwrap();
+        fs::write(root.join("sample.jsonl"), b"x").unwrap();
+    }
+    let d = discovery(
+        &dir.0,
+        vec![root("z", &z), root("a", &a)],
+        "[[stream]]\nid='z'\nglobs=['*.jsonl']\nformat='jsonl'\nrule=[]\n[[stream]]\nid='a'\nglobs=['*.jsonl']\nformat='jsonl'\nrule=[]\n",
+    );
+    let entries: Vec<_> = d
+        .list_files()
+        .unwrap()
+        .into_iter()
+        .map(|f| (f.path, f.stream_id))
+        .collect();
+    assert_eq!(
+        entries,
+        vec![
+            (z.join("sample.jsonl"), "z".into()),
+            (z.join("sample.jsonl"), "a".into()),
+            (a.join("sample.jsonl"), "z".into()),
+            (a.join("sample.jsonl"), "a".into())
+        ]
+    );
+}

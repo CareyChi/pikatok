@@ -93,6 +93,7 @@ fn synthetic_record(
         service_tier: ServiceTier::Standard,
         session: None,
         session_title: None,
+        effort: None,
         cwd: None,
         subagent: false,
         granularity: Granularity::Request,
@@ -416,4 +417,311 @@ fn invalid_override_falls_back_to_builtin_and_builtin_upgrade_reprices() {
         query_pricing_state(&reader).unwrap(),
         table_digests(&builtin_v2)
     );
+}
+
+#[test]
+fn bundled_plugin_aliases_reprice_previously_unknown_history() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    app::resources::init(
+        &root.join("plugins"),
+        &root.join("crates/pricing/data/prices.json"),
+    )
+    .unwrap();
+    let dir = TestDir::new();
+    let db = dir.db_path();
+    let empty = parse_price_table(r#"{"models":[]}"#).unwrap();
+    let writer = spawn_writer(
+        open(&db).unwrap(),
+        make_pricer(Arc::new(empty)),
+        TimeZone::UTC,
+    )
+    .unwrap();
+    assert!(matches!(
+        writer
+            .signals
+            .recv_timeout(std::time::Duration::from_secs(4)),
+        Ok(ChangeSignal::RollupRebuilt)
+    ));
+    let mut expected = 0usize;
+    for &(id, text) in app::resources::builtin_plugins() {
+        let Some(prices) = plugin::parse_manifest(text).unwrap().plugin.prices_json else {
+            continue;
+        };
+        let mut records = vec![];
+        for m in parse_price_table(&prices).unwrap().models {
+            let alias = format!("{}-p", m.id);
+            if !m.matches.contains(&alias) {
+                continue;
+            }
+            for name in [&m.id, &alias] {
+                let mut row =
+                    synthetic_record(records.len() as u64 + 1, None, name, 1_000_000, 500_000);
+                row.plugin_id = id.into();
+                row.ts = "2026-12-19T12:00:00Z".parse().unwrap();
+                row.tokens.cache_read = 100_000;
+                records.push((row, DuplicatePolicy::Ignore));
+            }
+        }
+        if !records.is_empty() {
+            // 已卸载且没有任何计价来源时导入的旧样本，新版本私价仍应补价。
+            writer
+                .sender
+                .send(WriteRequest::PluginRegistered {
+                    id: id.into(),
+                    installed: Some(false),
+                })
+                .unwrap();
+            assert!(matches!(
+                writer.signals.recv().unwrap(),
+                ChangeSignal::PluginChanged { .. }
+            ));
+            expected += records.len();
+            let mut file = synthetic_file();
+            file.plugin_id = id.into();
+            writer
+                .sender
+                .send(WriteRequest::Usage { records, file })
+                .unwrap();
+            assert!(matches!(
+                writer.signals.recv().unwrap(),
+                ChangeSignal::Usage { .. }
+            ));
+        }
+    }
+    let reader = open_read_only(&db).unwrap();
+    let unknown: usize = reader
+        .query_row(
+            "SELECT count(*) FROM usage_events WHERE cost IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(expected >= 32);
+    assert_eq!(unknown, expected);
+    let report =
+        app::pricing_sync::sync_pricing(&dir.0, &db, &writer.sender, &writer.signals).unwrap();
+    assert!(report.plugin_price_errors.is_empty());
+    let matched:usize=reader.query_row("SELECT count(*) FROM usage_events a JOIN usage_events b ON b.plugin_id=a.plugin_id AND b.model=a.model||'-p' WHERE a.cost=b.cost AND a.currency=b.currency AND a.cost>0",[],|r|r.get(0)).unwrap();
+    assert_eq!(matched * 2, expected);
+    // 已定价的两个采集插件先手动关闭，再确认卸载，即使重启也不移除它们的内嵌私价。
+    let ids = app::resources::builtin_plugins()
+        .iter()
+        .filter_map(|(id, text)| {
+            plugin::parse_manifest(text)
+                .unwrap()
+                .plugin
+                .prices_json
+                .map(|_| id.to_string())
+        })
+        .collect::<Vec<_>>();
+    let total = || {
+        reader
+            .query_row("SELECT sum(cost) FROM usage_events", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    let by_total = total();
+    for id in &ids {
+        writer
+            .sender
+            .send(WriteRequest::PluginRegistered {
+                id: id.clone(),
+                installed: Some(true),
+            })
+            .unwrap();
+        writer
+            .sender
+            .send(WriteRequest::PluginState {
+                id: id.clone(),
+                patch: model::PluginPatch {
+                    enabled: Some(false),
+                    approved_digest: None,
+                    approved_access: None,
+                    extra_roots: None,
+                    usage_digest: None,
+                    dedup_digest: None,
+                },
+            })
+            .unwrap();
+    }
+    app::pricing_sync::sync_pricing(&dir.0, &db, &writer.sender, &writer.signals).unwrap();
+    assert_eq!(total(), by_total);
+    for id in &ids {
+        writer
+            .sender
+            .send(WriteRequest::PluginRegistered {
+                id: id.clone(),
+                installed: Some(false),
+            })
+            .unwrap();
+    }
+    app::pricing_sync::sync_pricing(&dir.0, &db, &writer.sender, &writer.signals).unwrap();
+    writer.join().unwrap();
+    let restart = spawn_writer(
+        open(&db).unwrap(),
+        make_pricer(Arc::new(pricing::PriceTable { models: vec![] })),
+        TimeZone::UTC,
+    )
+    .unwrap();
+    let stable =
+        app::pricing_sync::sync_pricing(&dir.0, &db, &restart.sender, &restart.signals).unwrap();
+    assert!(stable.repriced_groups.is_empty());
+    assert_eq!(total(), by_total);
+    restart.join().unwrap();
+}
+
+#[test]
+fn disabled_authorized_price_upgrades_history_and_revocation_retains_only_the_snapshot() {
+    // 当前授权、安装状态和采集开关由真正的插件注册表读取；每次启动重新安装写线程的计价器。
+    let dir = TestDir::new();
+    let path = dir.db_path();
+    let conn = open(&path).unwrap();
+    let user_dir = dir.0.join("plugins");
+    let folder = user_dir.join("example-plugin");
+    fs::create_dir_all(&folder).unwrap();
+    let write_manifest = |prices: &str, detect: &str| {
+        fs::write(folder.join("plugin.toml"),format!(
+            "[plugin]\napi_version=1\nid='example-plugin'\nname='Example'\nversion='1.0.0'\nkind='agent'\nprices_json='''{prices}'''\n{detect}"
+        )).unwrap();
+    };
+    write_manifest(BUILTIN_V1, "");
+    let (list, _) = app::usage::load_plugin_registry(&path, &[], &user_dir).unwrap();
+    assert_eq!(list[0].status, plugin::PluginStatus::NeedsApproval);
+    let digest = list[0].digests.as_ref().unwrap().access.clone();
+    let empty = parse_price_table(r#"{"models":[]}"#).unwrap();
+    let start = |db| spawn_writer(db, make_pricer(Arc::new(empty.clone())), TimeZone::UTC).unwrap();
+    let sync = |writer: &store::WriterHandle, table| {
+        sync_pricing_with_builtin(&dir.0, &path, table, &writer.sender, &writer.signals, 32)
+            .unwrap()
+    };
+    let writer = start(conn);
+    sync(&writer, &empty);
+    writer
+        .sender
+        .send(WriteRequest::PluginState {
+            id: "example-plugin".into(),
+            patch: model::PluginPatch {
+                enabled: Some(true),
+                approved_digest: Some(Some(digest)),
+                approved_access: None,
+                extra_roots: None,
+                usage_digest: None,
+                dedup_digest: None,
+            },
+        })
+        .unwrap();
+    writer
+        .sender
+        .send(WriteRequest::PluginRegistered {
+            id: "example-plugin".into(),
+            installed: Some(true),
+        })
+        .unwrap();
+    for _ in 0..2 {
+        assert!(matches!(
+            writer.signals.recv().unwrap(),
+            ChangeSignal::PluginChanged { .. }
+        ));
+    }
+    sync(&writer, &empty);
+    let record = |key, name| {
+        (
+            synthetic_record(key, Some("example-cloud"), name, 1_000_000, 100_000),
+            DuplicatePolicy::Ignore,
+        )
+    };
+    writer
+        .sender
+        .send(WriteRequest::Usage {
+            records: vec![record(1, "example-alpha"), record(2, "example-new-alias")],
+            file: synthetic_file(),
+        })
+        .unwrap();
+    sync(&writer, &empty);
+    let reader = open_read_only(&path).unwrap();
+    let amounts = || {
+        let mut q = reader
+            .prepare("SELECT status,currency,cost,price_model FROM usage_events ORDER BY id")
+            .unwrap();
+        q.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    let first = amounts();
+    assert_eq!(first[0].2, Some(3_000_000_000));
+    assert_eq!(first[1].2, None);
+    writer
+        .sender
+        .send(WriteRequest::PluginState {
+            id: "example-plugin".into(),
+            patch: model::PluginPatch {
+                enabled: Some(false),
+                approved_digest: None,
+                approved_access: None,
+                extra_roots: None,
+                usage_digest: None,
+                dedup_digest: None,
+            },
+        })
+        .unwrap();
+    writer
+        .sender
+        .send(WriteRequest::PluginRegistered {
+            id: "example-plugin".into(),
+            installed: Some(false),
+        })
+        .unwrap();
+    sync(&writer, &empty);
+    assert_eq!(amounts(), first);
+    writer.join().unwrap();
+
+    let writer = start(open(&path).unwrap());
+    write_manifest(
+        &BUILTIN_V2.replace(
+            r#""match": ["example-alpha"]"#,
+            r#""match": ["example-alpha","example-new-alias"]"#,
+        ),
+        "",
+    );
+    sync(&writer, &empty);
+    let upgraded = amounts();
+    assert_eq!(upgraded[0].2, Some(6_000_000_000));
+    assert_eq!(upgraded[1].2, Some(6_000_000_000));
+    let (list, rows) = app::usage::load_plugin_registry(&path, &[], &user_dir).unwrap();
+    assert_eq!(list[0].status, plugin::PluginStatus::Disabled);
+    assert_eq!(rows[0].last_detected, Some(false));
+
+    write_manifest(BUILTIN_V1, "[detect]\ncommands=['new-access']");
+    let (list, _) = app::usage::load_plugin_registry(&path, &[], &user_dir).unwrap();
+    assert_eq!(list[0].status, plugin::PluginStatus::NeedsReapproval);
+    sync(&writer, &empty);
+    assert_eq!(amounts(), upgraded);
+    writer
+        .sender
+        .send(WriteRequest::Usage {
+            records: vec![record(3, "example-alpha")],
+            file: synthetic_file(),
+        })
+        .unwrap();
+    assert_eq!(
+        sync(&writer, &empty).batches,
+        0,
+        "保留快照后不因旧 price_model 每次重复换价"
+    );
+    assert_eq!(amounts()[2].2, None, "未授权新清单不能参与新记录的计价");
+    let global = parse_price_table(BUILTIN_V1).unwrap();
+    sync(&writer, &global);
+    assert_eq!(amounts()[0].2, Some(3_000_000_000));
+    assert_eq!(amounts()[1].2, Some(6_000_000_000));
+    assert_eq!(amounts()[2].2, Some(3_000_000_000));
+    writer.join().unwrap();
 }

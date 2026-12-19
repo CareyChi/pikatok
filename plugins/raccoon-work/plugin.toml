@@ -11,7 +11,7 @@ prices_json = '''
     {
       "id": "sn-qwen4-max",
       "name": "Qwen4-Max",
-      "match": ["sn-qwen4-max"],
+      "match": ["sn-qwen4-max", "sn-qwen4-max-p"],
       "provider": "openrouter",
       "currency": "USD",
       "basis": "prompt_total",
@@ -29,7 +29,7 @@ prices_json = '''
     {
       "id": "sn-minimax-m4",
       "name": "MiniMax-M4",
-      "match": ["sn-minimax-m4"],
+      "match": ["sn-minimax-m4", "sn-minimax-m4-p"],
       "provider": "minimax",
       "currency": "USD",
       "basis": "prompt_total",
@@ -47,7 +47,7 @@ prices_json = '''
     {
       "id": "sn-glm-5-3",
       "name": "GLM-5.3",
-      "match": ["sn-glm-5-3"],
+      "match": ["sn-glm-5-3", "sn-glm-5-3-p"],
       "provider": "zai",
       "currency": "USD",
       "basis": "prompt_total",
@@ -65,7 +65,7 @@ prices_json = '''
     {
       "id": "sn-kimi-k3-1-pro",
       "name": "Kimi K3.1 Pro",
-      "match": ["sn-kimi-k3-1-pro"],
+      "match": ["sn-kimi-k3-1-pro", "sn-kimi-k3-1-pro-p"],
       "provider": "moonshot",
       "currency": "USD",
       "basis": "prompt_total",
@@ -83,7 +83,7 @@ prices_json = '''
     {
       "id": "sn-glm-5-3-flash",
       "name": "GLM-5.3-Flash",
-      "match": ["sn-glm-5-3-flash"],
+      "match": ["sn-glm-5-3-flash", "sn-glm-5-3-flash-p"],
       "provider": "zai",
       "currency": "USD",
       "basis": "prompt_total",
@@ -101,7 +101,7 @@ prices_json = '''
     {
       "id": "sn-deepseek-v4-1-flash-1017",
       "name": "DeepSeek V4.1 Flash 1017",
-      "match": ["sn-deepseek-v4-1-flash-1017"],
+      "match": ["sn-deepseek-v4-1-flash-1017", "sn-deepseek-v4-1-flash-1017-p"],
       "provider": "deepseek",
       "currency": "USD",
       "basis": "prompt_total",
@@ -115,10 +115,49 @@ prices_json = '''
           "output": "0.60"
         }
       ]
+    },
+    {
+      "id": "sn-deepseek-v4-1-flash-1214",
+      "name": "DeepSeek V4.1 Flash 1214",
+      "match": ["sn-deepseek-v4-1-flash-1214", "sn-deepseek-v4-1-flash-1214-p"],
+      "provider": "deepseek",
+      "currency": "USD",
+      "basis": "prompt_total",
+      "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "checked": "2026-12-19",
+      "prices": [
+        {
+          "from": "2026-12-14",
+          "input": "0.15",
+          "cache_read": "0.003",
+          "output": "0.60"
+        }
+      ]
+    },
+    {
+      "id": "sn-sensenova-6-9-flash",
+      "name": "SenseNova 6.9 Flash",
+      "match": ["sn-sensenova-6-9-flash", "sn-sensenova-6-9-flash-p"],
+      "provider": "sensenova",
+      "currency": "CNY",
+      "basis": "prompt_total",
+      "source_url": "https://www.sensenova.cn/flash-6-9",
+      "checked": "2026-12-19",
+      "prices": [
+        {
+          "from": "2025-01-01",
+          "input": "1",
+          "cache_read": "0.1",
+          "output": "4"
+        }
+      ]
     }
   ]
 }
 '''
+
+[detect]
+windows_apps = ["商汤小浣熊", "商汤办公小浣熊", "Raccoon Work"]
 
 [[root]]
 path = "{home}/.office-raccoon/agent/log/sessions"
@@ -140,9 +179,79 @@ timestamp = { path = "/timestamp", time = "rfc3339" }
 model = { path = "/data/model" }
 provider = { path = "/data/provider" }
 dedup = [{ path = "/llm_call_id" }]
+session = { path = "/session_id" }
 input = { sub = [
   { path = "/data/usage/prompt_tokens" },
   { path = "/data/usage/cached_tokens", default = 0 },
 ] }
 cache_read = { path = "/data/usage/cached_tokens", default = 0 }
 output = { path = "/data/usage/completion_tokens" }
+
+
+# 会话详情投影：只在用户打开会话时读取，不进入统计扫描。
+[[transcript]]
+session = { path = "/session_id" }
+stream = "sessions"
+kind = "user"
+when = [{ path = "/event", eq = "turn.input" }]
+text = { first = [{ path = "/data/content" }, { path = "/data/prompt" }] }
+time = { path = "/timestamp" }
+turn = { path = "/turn_id" }
+model = { path = "/data/model" }
+
+[[transcript]]
+session = { path = "/session_id" }
+stream = "sessions"
+kind = "assistant"
+when = [{ path = "/event", eq = "turn.output" }]
+text = { path = "/data/content" }
+time = { path = "/timestamp" }
+turn = { path = "/turn_id" }
+model = { path = "/data/model" }
+
+[[transcript]]
+session = { path = "/session_id" }
+stream = "sessions"
+kind = "thinking"
+when = [{ path = "/event", eq = "llm.response" }, { path = "/data/thinking", matches = ".+" }]
+text = { path = "/data/thinking" }
+time = { path = "/timestamp" }
+turn = { path = "/turn_id" }
+model = { path = "/data/model" }
+
+[[transcript]]
+session = { path = "/session_id" }
+stream = "sessions"
+kind = "tool_call"
+when = [{ path = "/event", eq = "tool.request" }]
+tool_id = { path = "/tool_call_id" }
+tool_name = { path = "/data/tool_name" }
+tool_args = { path = "/data/arguments" }
+time = { path = "/timestamp" }
+turn = { path = "/turn_id" }
+model = { path = "/data/model" }
+
+[[transcript]]
+session = { path = "/session_id" }
+stream = "sessions"
+kind = "tool_result"
+when = [{ path = "/event", eq = "tool.response" }]
+tool_id = { path = "/tool_call_id" }
+tool_name = { path = "/data/tool_name" }
+text = { path = "/data/content" }
+failed = { map = { path = "/data/success" }, table = { false = true } }
+exit_code = { path = "/data/exit_code" }
+duration_ms = { path = "/data/duration_ms" }
+time = { path = "/timestamp" }
+turn = { path = "/turn_id" }
+model = { path = "/data/model" }
+
+[[transcript]]
+session = { path = "/session_id" }
+stream = "sessions"
+kind = "event"
+when = [{ path = "/event", in = ["turn.cancel_requested", "context.compacted"] }]
+text = { path = "/event" }
+time = { path = "/timestamp" }
+turn = { path = "/turn_id" }
+model = { path = "/data/model" }

@@ -11,7 +11,7 @@ use std::{
 };
 
 use crossbeam_channel::bounded;
-use plugin::RegistryError;
+use plugin::{PluginKind, PluginStatus};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use store::{ChangeSignal, CurrencyTotals, OverviewReport, StoreError};
 use thiserror::Error;
@@ -21,9 +21,9 @@ use super::{
     ledger::format::plugin_color_index,
     money_conversion,
     overview::{LoadSlot, PollOutcome, sync_rows},
-    plugin_meta::{PluginMetas, read_plugin_metas},
+    plugin_meta::{PluginMeta, PluginMetas, insert_plugin},
     range_model::RangeSelection,
-    ui::{ClientBarData, ClientItem, MainWindow},
+    ui::{ClientBarData, ClientItem, ClientMotion, MainView, MainWindow, Theme},
     views::ViewContext,
 };
 use crate::{
@@ -37,11 +37,12 @@ enum LoadError {
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
-    Plugins(#[from] RegistryError),
+    Plugins(#[from] crate::usage::UsageError),
 }
 
 struct Load {
-    /// 有用量记录（任意时间）的插件标识。
+    /// 注册表中全部插件 ID；概览只展示其中已启用的客户端。
+    known: Vec<String>,
     ids: Vec<String>,
     report: OverviewReport,
     plugins: PluginMetas,
@@ -50,11 +51,29 @@ struct Load {
 fn load(db_path: &Path, data_dir: &Path, selection: RangeSelection) -> Result<Load, LoadError> {
     let connection = store::open_read_only(db_path)?;
     let resolved = selection.resolve_now(|| store::query_first_usage_day(&connection))?;
+    let (registry, _) = crate::usage::load_plugin_registry(
+        db_path,
+        crate::resources::builtin_plugins(),
+        &data_dir.join("plugins"),
+    )?;
+    let known = registry.iter().map(|p| p.id.clone()).collect();
+    let mut ids = Vec::new();
+    let mut metas = PluginMetas::default();
+    for plugin in registry {
+        if plugin.status == PluginStatus::Enabled
+            && let Some(manifest) = plugin.manifest
+            && matches!(manifest.plugin.kind, PluginKind::Agent)
+        {
+            metas.insert(plugin.id.clone(), PluginMeta::from_manifest(&manifest));
+            ids.push(plugin.id);
+        }
+    }
     Ok(Load {
-        ids: store::query_usage_plugin_ids(&connection)?,
+        known,
+        ids,
         // 按钮金额不与上一范围比较。
         report: store::query_overview_range_report(&connection, resolved.range, None, None)?,
-        plugins: read_plugin_metas(data_dir)?,
+        plugins: metas,
     })
 }
 
@@ -142,7 +161,7 @@ fn decimal(tenths: u128) -> String {
     }
 }
 
-/// 首项为“全部”，其后是有用量记录的软件插件，按设置里的软件顺序排列；
+/// 首项为“全部”，其后是已启用的软件插件，按设置里的软件顺序排列；
 /// 顺序里没有的插件排在最后，按插件标识排序（ui.md §4.1、§4.6）。
 fn build_items(
     load: &Load,
@@ -220,6 +239,7 @@ pub struct ClientBar {
     money: (SettingsCurrency, Option<ExchangeRates>),
     /// 上次应用到按钮的软件顺序；设置里的顺序变化时重读。
     order: Vec<String>,
+    known: Vec<String>,
 }
 
 impl ClientBar {
@@ -233,6 +253,7 @@ impl ClientBar {
             worker: None,
             money,
             order: Vec::new(),
+            known: Vec::new(),
         }));
         let data = window.global::<ClientBarData>();
         {
@@ -370,10 +391,92 @@ impl ClientBar {
         self.money = (display, rates);
         let order = self.context.settings.get().plugins.order;
         self.order = order.clone();
-        sync_rows(&self.items, build_items(load, display, rates, &order));
+        self.known.clone_from(&load.known);
+        if let Some(id) = self.context.plugin()
+            && !load.ids.contains(&id)
+        {
+            self.context.clear_stale_plugin(id);
+        }
+        self.publish_items(build_items(load, display, rates, &order), None);
     }
 
-    /// 两个软件按钮交换位置，返回新的软件顺序（ui.md §4.1、§4.6）。
+    // Capture the visible positions before replacing a moving list. Slot zero in these
+    // tracks is the first software button; "All" is stationary and never covered.
+    fn publish_items(&self, rows: Vec<ClientItem>, dragging: Option<&str>) {
+        let Some(window) = self.context.window.upgrade() else {
+            return;
+        };
+        let old: Vec<_> = self.items.iter().skip(1).collect();
+        let new = &rows[1..];
+        let data = window.global::<ClientBarData>();
+        let visible = window.window().is_visible()
+            && !window.get_settings_open()
+            && window.get_active_view() == MainView::Overview;
+        if !visible || window.global::<Theme>().get_reduce_motion() {
+            // 隐藏的筛选栏不运行时间轴，再次打开从当前模型直接显示。
+            data.set_motion_items(ModelRc::default());
+            data.set_sampled_fraction(1.);
+        } else if self.items.row_count() != 0
+            && !old
+                .iter()
+                .map(|r| &r.plugin_id)
+                .eq(new.iter().map(|r| &r.plugin_id))
+        {
+            let fraction = data.get_sampled_fraction();
+            let previous: Vec<_> = data.get_motion_items().iter().collect();
+            let mut tracks = Vec::new();
+            let drag =
+                dragging.filter(|id| data.get_drag_moved() && data.get_drag_id().as_str() == *id);
+            for item in new
+                .iter()
+                .chain(old.iter())
+                .chain(previous.iter().map(|track| &track.item))
+            {
+                if tracks
+                    .iter()
+                    .any(|track: &ClientMotion| track.item.plugin_id == item.plugin_id)
+                {
+                    continue;
+                }
+                let id = &item.plugin_id;
+                let source = old.iter().position(|r| r.plugin_id == id);
+                let target = new.iter().position(|r| r.plugin_id == id);
+                let previous = previous.iter().find(|r| r.item.plugin_id == id);
+                let landing = drag == Some(id.as_str());
+                let from = if landing {
+                    (data.get_drag_x() - data.get_grab_x() - data.get_all_button_width())
+                        / data.get_button_width()
+                } else if let Some(t) = previous {
+                    t.from + (t.to - t.from) * fraction
+                } else if drag.is_some() && !landing {
+                    // Other items have already yielded during a drag.
+                    target.or(source).unwrap_or(0) as f32
+                } else {
+                    source.or(target).unwrap_or(0) as f32
+                };
+                let start_alpha = previous.map_or(if source.is_some() { 1.0 } else { 0.0 }, |t| {
+                    t.start_alpha + (t.end_alpha - t.start_alpha) * fraction
+                });
+                tracks.push(ClientMotion {
+                    item: item.clone(),
+                    from,
+                    to: target.map_or(from, |v| v as f32),
+                    start_alpha,
+                    end_alpha: if target.is_some() { 1.0 } else { 0.0 },
+                    start_scale: if landing {
+                        window.global::<Theme>().get_drag_scale()
+                    } else {
+                        1.0
+                    },
+                });
+            }
+            data.set_motion_items(ModelRc::new(VecModel::from(tracks)));
+            data.set_revision(data.get_revision().wrapping_add(1));
+        }
+        sync_rows(&self.items, rows);
+    }
+
+    /// 将软件按钮插入目标位置，返回含隐藏插件的持久顺序（ui.md §4.1、§4.6）。
     ///
     /// “全部”固定在第 0 行，不参与交换。
     fn swap_rows(&mut self, first: &str, second: &str) -> Option<Vec<String>> {
@@ -394,21 +497,17 @@ impl ClientBar {
         let (Some(first_index), Some(second_index)) = (first_index, second_index) else {
             return None;
         };
-        let first_item = self.items.row_data(first_index)?;
-        let second_item = self.items.row_data(second_index)?;
-        self.items.set_row_data(first_index, second_item);
-        self.items.set_row_data(second_index, first_item);
-        // 新顺序：有用量记录的软件按按钮上的顺序，其余保持设置里的相对顺序。
-        let mut order: Vec<String> = (0..self.items.row_count())
-            .filter_map(|index| self.items.row_data(index))
-            .map(|item| item.plugin_id.to_string())
-            .filter(|id| !id.is_empty())
-            .collect();
-        for id in self.context.settings.get().plugins.order {
-            if !order.contains(&id) {
-                order.push(id);
-            }
-        }
+        // Insert at the target slot, preserving the relative order of the crossed buttons.
+        let mut items: Vec<_> = self.items.iter().collect();
+        let item = items.remove(first_index);
+        items.insert(second_index, item);
+        let order = insert_plugin(
+            self.context.settings.get().plugins.order,
+            self.known.iter().map(String::as_str),
+            first,
+            second,
+        )?;
+        self.publish_items(items, Some(first));
         self.order = order.clone();
         Some(order)
     }
@@ -432,6 +531,17 @@ mod tests {
     use super::*;
 
     const USD: SettingsCurrency = SettingsCurrency::Usd;
+
+    #[test]
+    fn move_inserts_and_preserves_other_relative_positions() {
+        let all = ["a", "off", "b", "c"];
+        let order =
+            insert_plugin(all.map(str::to_owned).to_vec(), all.into_iter(), "a", "c").unwrap();
+        assert_eq!(order, ["off", "b", "c", "a"]);
+        let order = insert_plugin(order, all.into_iter(), "c", "b").unwrap();
+        assert_eq!(order, ["off", "c", "b", "a"]);
+        assert!(insert_plugin(order, all.into_iter(), "removed", "b").is_none());
+    }
 
     fn sample_rates() -> Option<ExchangeRates> {
         Some(
@@ -462,6 +572,7 @@ mod tests {
 
     fn load(ids: &[&str], summary: OverviewSummary, unpriced: OverviewUnpriced) -> Load {
         Load {
+            known: ids.iter().map(|id| (*id).to_owned()).collect(),
             ids: ids.iter().map(|id| (*id).to_owned()).collect(),
             report: store::OverviewReport {
                 summary,

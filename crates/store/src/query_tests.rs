@@ -118,6 +118,7 @@ fn record(
         service_tier: ServiceTier::Standard,
         session: session.map(str::to_owned),
         session_title: None,
+        effort: None,
         cwd: cwd.map(str::to_owned),
         subagent: false,
         granularity: Granularity::Request,
@@ -369,6 +370,65 @@ fn setup_populated_db(tz: &TimeZone) -> (TestDir, Connection) {
     drop(writer);
     let reader = open_read_only(dir.db()).unwrap();
     (dir, reader)
+}
+
+#[test]
+fn model_efforts_follow_ledger_filters_and_order() {
+    let dir = TestDir::new();
+    let mut db = open(dir.db()).unwrap();
+    let tz = TimeZone::UTC;
+    rebuild_rollup(&mut db, None, &tz).unwrap();
+    let early = "2026-12-01T00:00:00Z";
+    let late = "2026-12-02T00:00:00Z";
+    for plugin in ["alpha", "beta"] {
+        let file = file_state(plugin, "main", "a.jsonl", 0, None, false, late);
+        let mut batch = Vec::new();
+        for (id, ts, level, input) in [
+            ("1", early, Some("z"), 1),
+            ("2", early, Some("z"), 1),
+            ("3", early, Some("a"), 10),
+            ("4", late, Some("c"), 10),
+            ("5", late, Some("b"), 10),
+            ("6", late, None, 100),
+            ("7", late, Some(""), 100),
+            ("8", late, Some("priced"), 100),
+        ] {
+            let model = if id == "8" { "model-usd-t0" } else { "unknown" };
+            let mut r = record(id, plugin, "main", ts, model, None, None, input);
+            r.effort = level.map(String::from);
+            batch.push((r, DuplicatePolicy::Ignore));
+        }
+        write_usage(
+            &mut db,
+            &batch,
+            UsageFile::State(&file),
+            &test_pricer(),
+            &tz,
+        )
+        .unwrap();
+    }
+    let mut filter = LedgerFilter::default();
+    let all = crate::query_model_efforts(&db, &filter).unwrap();
+    assert_eq!(all.len(), 5);
+    assert_eq!(all[0].model, "model-usd-t0");
+    assert_eq!(all[1].tokens, 344);
+    filter.plugin_id = Some("alpha".into());
+    filter.status = LedgerStatusFilter::Unpriced;
+    let levels = crate::query_model_efforts(&db, &filter).unwrap();
+    assert_eq!(
+        levels
+            .iter()
+            .map(|l| (l.effort.as_str(), l.tokens))
+            .collect::<Vec<_>>(),
+        [("z", 172), ("b", 95), ("c", 95), ("a", 95)]
+    );
+    filter.end = Some(late.parse().unwrap());
+    filter.start = Some(early.parse().unwrap());
+    let levels = crate::query_model_efforts(&db, &filter).unwrap();
+    assert_eq!(levels.len(), 2);
+    assert_eq!(levels[0].last_ts, filter.start.unwrap());
+    let page = query_ledger_page(&db, &filter, None, 1).unwrap();
+    assert_eq!(page.rows[0].effort.as_deref(), Some("a"));
 }
 
 #[test]

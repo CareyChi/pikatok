@@ -52,7 +52,7 @@ export global LightTokens {
     // 窗口外缘边框
     out property <color> window_border: #D3CEC3;
     // 概览柱状图的柱色
-    out property <color> chart_bar: #D9A94A;
+    out property <color> chart_bar: #E8B84A;
     // 表格新增行的提示底色（ui.md §2.1）：#C85A66，不透明度 30%
     out property <color> row_new: rgba(200, 90, 102, 0.3);
     // 图标底板：两种主题都是白色，图标画在它上面
@@ -165,6 +165,8 @@ export global Theme {
     out property <color> on_charge: dark ? bg : text;
     // 状态色底上的文字（错误 / 正常）：浅色用面板色，深色用底色
     out property <color> on_status: dark ? bg : surface;
+    // Tint coverage at which on_status overtakes text in contrast on the title bar.
+    out property <float> close_ink_threshold: dark ? 0.76 : 0.96;
     // 聚焦环
     out property <color> focus_ring: text;
     // 禁用态
@@ -230,6 +232,18 @@ export global Theme {
     // 细柱图相邻柱之间的间隙
     out property <length> bar_gap: 1px;
     out property <length> row_height_table: 34px;
+    // 会话阅读页：布局与原表共享相同的字号、色板和强调边。
+    out property <length> session_side: 312px;
+    out property <length> session_row: 70px;
+    out property <length> session_stream: 820px;
+    out property <length> session_directory: 260px;
+    out property <length> session_directory_min: 720px;
+    out property <length> session_tool: 32px;
+    out property <length> session_code_bar: 30px;
+    out property <length> session_bubble_pad: 14px;
+    out property <color> session_bubble: charge.mix(surface, 0.14);
+    out property <float> session_fade_split: 0.4;
+    out property <float> session_sidebar_drop_end: 0.35;
     out property <length> row_height_list: 42px;
 
     // —— 主窗口与范围尺尺寸（ui.md §4、§4.1）——
@@ -267,6 +281,26 @@ export global Theme {
     out property <duration> motion_row_tint_fade: 300ms;
     // 计时器推到下一拍
     out property <duration> motion_next_tick: 1ms;
+
+    // U63: all interruptible UI transitions resolve to their endpoint under reduced motion.
+    out property <duration> motion_hover: reduce_motion ? 0ms : 120ms;
+    out property <duration> motion_row_hover_in: reduce_motion ? 0ms : 50ms;
+    out property <duration> motion_slide: reduce_motion ? 0ms : 240ms;
+    out property <duration> motion_edge_out: reduce_motion ? 0ms : 90ms;
+    out property <duration> motion_edge_in: reduce_motion ? 0ms : 140ms;
+    out property <duration> motion_chart: reduce_motion ? 0ms : 320ms;
+    out property <duration> motion_chart_swap: reduce_motion ? 0ms : 900ms;
+    out property <duration> motion_reorder: reduce_motion ? 0ms : 200ms;
+    out property <duration> hold_row_update: 100ms;
+    out property <duration> row_update_step: 18ms;
+    out property <duration> row_update_cap: 400ms;
+    out property <duration> motion_popup: reduce_motion ? 0ms : 160ms;
+    out property <duration> popup_leave: 200ms;
+    out property <duration> drag_scroll_tick: 16ms;
+    out property <float> drag_scale: 1.08;
+    out property <length> font_size_compact_label: 15px;
+    public pure function selected_stroke(pixel: length) -> length { return round(selected_bar_width / pixel) * pixel; }
+    out property <color> row_update: dark ? #2F3032 : #FFE9B8;
 
     // —— 进度条（ui.md §4.9）——
     // 更新卡片的底色随主题变化：深色主题下直接取 ui.md §4.9 的原值；

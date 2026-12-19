@@ -363,6 +363,7 @@ pub struct LedgerRow {
     pub stream_id: String,
     pub ts: Timestamp,
     pub model: String,
+    pub effort: Option<String>,
     pub provider: Option<String>,
     pub service_tier: ServiceTier,
     pub session: Option<String>,
@@ -762,8 +763,56 @@ pub fn query_usage_groups(
         .collect()
 }
 
-/// 会话列不在 `daily_rollup` 中，故直接按所选时间范围扫描 `usage_events` 聚合，经
-/// `usage_events_session_ts` 索引且不设额外行数上界；组内最近时间随分组查询计算，展开明细最多取账本页 `limit + 1` 行。
+/// 完整 UTC 小时走汇总，最多两个小时边界读原表；半开区间、空会话与未计价口径一致。
+pub(crate) fn session_usage_rows(
+    start: i64,
+    end: i64,
+    plugin: Option<&str>,
+    status: LedgerStatusFilter,
+) -> (String, Vec<SqlValue>) {
+    const HOUR: i64 = 3_600_000;
+    let lo = start + (HOUR - start.rem_euclid(HOUR)) % HOUR;
+    let hi = end - end.rem_euclid(HOUR);
+    let mut values = Vec::new();
+    let plugin = plugin.map(|id| push_param(&mut values, SqlValue::Text(id.to_owned())));
+    let extra = |priced: &str| {
+        let mut condition = String::new();
+        if let Some(p) = &plugin {
+            condition.push_str(&format!(" AND plugin_id = {p}"));
+        }
+        if status == LedgerStatusFilter::Unpriced {
+            condition.push_str(priced);
+        }
+        condition
+    };
+    let mut branches = Vec::new();
+    if lo < hi {
+        let a = push_param(&mut values, lo.into());
+        let b = push_param(&mut values, hi.into());
+        branches.push(format!("SELECT CASE known WHEN 1 THEN session END, model, unpriced, currency, requests, input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, cost, last_ts FROM session_hours WHERE bucket >= {a} AND bucket < {b}{}", extra(" AND unpriced = 1")));
+    }
+    let edges = if lo < hi {
+        [(start, lo), (hi, end)]
+    } else {
+        [(start, end), (0, 0)]
+    };
+    for (a, b) in edges.into_iter().filter(|(a, b)| a < b) {
+        let a = push_param(&mut values, a.into());
+        let b = push_param(&mut values, b.into());
+        branches.push(format!("SELECT session, model, status <> 0, IFNULL(currency,''), 1, input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, IFNULL(cost,0), ts FROM usage_events WHERE ts >= {a} AND ts < {b}{}", extra(" AND status <> 0")));
+    }
+    if branches.is_empty() {
+        branches.push("SELECT NULL,'',0,'',0,0,0,0,0,0,0,0,0 WHERE 0".into());
+    }
+    (
+        format!(
+            "WITH session_rows(session,model,unpriced,currency,requests,input,cache_read,cache_write_5m,cache_write_1h,output,reasoning,cost,last_ts) AS ({})",
+            branches.join(" UNION ALL ")
+        ),
+        values,
+    )
+}
+
 fn query_session_usage_groups(
     connection: &Connection,
     range: UsageRange,
@@ -775,76 +824,45 @@ fn query_session_usage_groups(
     if start >= end {
         return Ok(Vec::new());
     }
-
-    let mut values = Vec::new();
-    let start_param = push_param(&mut values, SqlValue::Integer(start.as_millisecond()));
-    let end_param = push_param(&mut values, SqlValue::Integer(end.as_millisecond()));
-    let mut conditions = vec![
-        format!("u.ts >= {start_param}"),
-        format!("u.ts < {end_param}"),
-    ];
-    if let Some(plugin_id) = plugin_id {
-        let param = push_param(&mut values, SqlValue::Text(plugin_id.to_owned()));
-        conditions.push(format!("u.plugin_id = {param}"));
-    }
-    if status == LedgerStatusFilter::Unpriced {
-        conditions.push(String::from("u.status <> 0"));
-    }
-
-    let transaction = connection.unchecked_transaction()?;
-    let mut statement = transaction.prepare_cached(&format!(
-        "SELECT u.session, (u.status <> 0), IFNULL(u.currency, ''), COUNT(*),
-                SUM(u.input), SUM(u.cache_read), SUM(u.cache_write_5m),
-                SUM(u.cache_write_1h), SUM(u.output), SUM(u.reasoning), SUM(IFNULL(u.cost, 0)),
-                MAX(u.ts)
-         FROM usage_events u
-         WHERE {}
-         GROUP BY u.session, (u.status <> 0), IFNULL(u.currency, '')",
-        conditions.join(" AND ")
-    ))?;
-    let mut rows = statement.query(params_from_iter(values))?;
-    let mut groups: BTreeMap<UsageGroupKey, (UsageTotals, u64, i64)> = BTreeMap::new();
-    while let Some(row) = rows.next()? {
-        let key = UsageGroupKey::Session(row.get(0)?);
-        let unpriced: bool = row.get(1)?;
-        let currency: String = row.get(2)?;
-        let requests = non_negative_u64(row.get(3)?, "requests")?;
-        let tokens = read_tokens(row, 4)?;
-        let cost: i64 = row.get(10)?;
-        let group_last_ts: i64 = row.get(11)?;
-        let (totals, unpriced_requests, last_ts) = groups
-            .entry(key)
-            .or_insert_with(|| (UsageTotals::default(), 0, group_last_ts));
-        totals.add_rollup_row(requests, &tokens, &currency, cost)?;
-        *last_ts = (*last_ts).max(group_last_ts);
-        if unpriced {
-            *unpriced_requests += requests;
+    let (source, values) = session_usage_rows(
+        start.as_millisecond(),
+        end.as_millisecond(),
+        plugin_id,
+        status,
+    );
+    let sql = format!(
+        "{source}
+        SELECT session,SUM(requests), SUM(input), SUM(cache_read), SUM(cache_write_5m),
+               SUM(cache_write_1h), SUM(output), SUM(reasoning),
+               SUM(CASE WHEN currency='USD' THEN cost ELSE 0 END),
+               SUM(CASE WHEN currency='CNY' THEN cost ELSE 0 END),
+               SUM(CASE WHEN unpriced THEN requests ELSE 0 END), MAX(last_ts),
+               MAX(currency NOT IN ('','USD','CNY') OR (currency='' AND cost<>0)),
+               (SELECT t.session_title FROM usage_events t WHERE t.session = s.session
+                AND t.session_title IS NOT NULL ORDER BY t.ts DESC,t.id DESC LIMIT 1)
+        FROM session_rows s GROUP BY session ORDER BY session"
+    );
+    let mut stmt = connection.prepare_cached(&sql)?;
+    let rows = stmt.query_and_then(params_from_iter(values), |r| {
+        if r.get::<_, bool>(12)? {
+            return Err(StoreError::InvalidStoredValue("cost / currency"));
         }
-    }
-
-    groups
-        .into_iter()
-        .map(|(key, (totals, unpriced_requests, last_ts))| {
-            let session_title = match &key {
-                UsageGroupKey::Session(Some(session)) => transaction.query_row(
-                    "SELECT (SELECT t.session_title FROM usage_events t
-                             WHERE t.session IS u.session AND t.session_title IS NOT NULL
-                             ORDER BY t.ts DESC LIMIT 1)
-                     FROM usage_events u WHERE u.session IS ?1 LIMIT 1",
-                    [session],
-                    |row| row.get(0),
-                )?,
-                _ => None,
-            };
-            Ok(UsageGroup {
-                key,
-                session_title,
-                totals,
-                unpriced_requests,
-                last_ts: Timestamp::from_millisecond(last_ts)?,
-            })
+        Ok(UsageGroup {
+            key: UsageGroupKey::Session(r.get(0)?),
+            session_title: r.get(13)?,
+            totals: UsageTotals {
+                requests: non_negative_u64(r.get(1)?, "requests")?,
+                tokens: read_tokens(r, 2)?,
+                cost: CurrencyTotals {
+                    usd_nano: r.get(8)?,
+                    cny_nano: r.get(9)?,
+                },
+            },
+            unpriced_requests: non_negative_u64(r.get(10)?, "requests")?,
+            last_ts: Timestamp::from_millisecond(r.get(11)?)?,
         })
-        .collect()
+    })?;
+    rows.collect()
 }
 
 /// 有用量记录（任意时间）的插件标识，按标识升序。
@@ -905,7 +923,7 @@ pub fn query_ledger_page(
                 u.session, u.project_id, p.path, u.subagent, u.granularity,
                 u.input, u.cache_read, u.cache_write_5m, u.cache_write_1h, u.output, u.reasoning,
                 u.reported_cost, u.reported_currency,
-                u.status, u.price_model, u.price_from, u.tier, u.currency, u.cost
+                u.status, u.price_model, u.price_from, u.tier, u.currency, u.cost, u.effort
          FROM usage_events u
          JOIN files f ON f.id = u.file_id
          LEFT JOIN projects p ON p.id = u.project_id",
@@ -1420,6 +1438,7 @@ fn read_ledger_row(row: &Row<'_>) -> Result<LedgerRow, StoreError> {
         stream_id: row.get(2)?,
         ts: Timestamp::from_millisecond(row.get(3)?)?,
         model: row.get(4)?,
+        effort: row.get(26)?,
         provider: row.get(5)?,
         service_tier: row.get::<_, String>(6)?.parse()?,
         session: row.get(7)?,

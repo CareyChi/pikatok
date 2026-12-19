@@ -2,7 +2,11 @@
 //!
 //! 离屏平台按线程设置，不创建系统窗口；数据全部虚构。
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
 
 use slint::ComponentHandle;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
@@ -19,21 +23,33 @@ slint::slint! {
 const WIDTH: usize = 160;
 const HEIGHT: usize = 80;
 
-struct Offscreen(Rc<MinimalSoftwareWindow>);
+struct Offscreen {
+    window: Rc<MinimalSoftwareWindow>,
+    time_ms: Rc<Cell<u64>>,
+}
 
 impl Platform for Offscreen {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-        Ok(self.0.clone())
+        Ok(self.window.clone())
+    }
+
+    fn duration_since_start(&self) -> Duration {
+        Duration::from_millis(self.time_ms.get())
     }
 }
 
-fn offscreen_menu() -> (TrayMenuWindow, Rc<MinimalSoftwareWindow>) {
+fn offscreen_menu() -> (TrayMenuWindow, Rc<MinimalSoftwareWindow>, Rc<Cell<u64>>) {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+    let time_ms = Rc::new(Cell::new(1000));
+    slint::platform::set_platform(Box::new(Offscreen {
+        window: Rc::clone(&window),
+        time_ms: Rc::clone(&time_ms),
+    }))
+    .unwrap();
     let menu = TrayMenuWindow::new().unwrap();
     menu.show().unwrap();
     window.dispatch_event(WindowEvent::WindowActiveChanged(true));
-    (menu, window)
+    (menu, window, time_ms)
 }
 
 fn press(window: &MinimalSoftwareWindow, key: impl Into<slint::SharedString>) {
@@ -69,14 +85,14 @@ fn item_pixel(buffer: &[slint::Rgb8Pixel], index: usize) -> slint::Rgb8Pixel {
 
 #[test]
 fn menu_is_160_wide_with_two_40px_items() {
-    let (menu, _window) = offscreen_menu();
+    let (menu, _window, _clock) = offscreen_menu();
     assert_eq!(menu.get_menu_width(), 160.0);
     assert_eq!(menu.get_menu_height(), 80.0);
 }
 
 #[test]
 fn keyboard_activates_each_item_and_escape_closes() {
-    let (menu, window) = offscreen_menu();
+    let (menu, window, _clock) = offscreen_menu();
     let activated = Rc::new(RefCell::new(Vec::<i32>::new()));
     let closed = Rc::new(RefCell::new(0_u32));
     menu.on_activated({
@@ -99,37 +115,65 @@ fn keyboard_activates_each_item_and_escape_closes() {
     assert_eq!(*closed.borrow(), 1);
 }
 
+fn frame(
+    window: &MinimalSoftwareWindow,
+    clock: &Cell<u64>,
+    delta_ms: u64,
+) -> Vec<slint::Rgb8Pixel> {
+    clock.set(clock.get() + delta_ms);
+    slint::platform::update_timers_and_animations();
+    render(window)
+}
+
 #[test]
-fn hovered_item_uses_charge_off_in_light_and_dark() {
-    let (menu, window) = offscreen_menu();
+fn hovered_item_blends_to_charge_off_in_light_and_dark() {
+    let (menu, window, clock) = offscreen_menu();
     let mut charge_off = Vec::new();
+    let hover = |y| {
+        window.dispatch_event(WindowEvent::PointerMoved {
+            position: slint::LogicalPosition::new(143.0, y),
+        });
+    };
 
     for dark in [false, true] {
         menu.global::<Theme>().set_system_dark(dark);
         let surface = pixel(menu.global::<Theme>().get_surface());
         let border = pixel(menu.global::<Theme>().get_window_border());
-        charge_off.push(pixel(menu.global::<Theme>().get_charge_off()));
-        let expected_hover = charge_off[charge_off.len() - 1];
+        let expected_hover = pixel(menu.global::<Theme>().get_charge_off());
+        charge_off.push(expected_hover);
 
-        menu.set_preview_open_hover(true);
-        let hovered = render(&window);
-        assert!(item_pixel(&hovered, 0) == expected_hover, "{dark}");
-        assert!(item_pixel(&hovered, 1) == surface, "{dark}");
-        // 未由合成器接管时，窗口最上缘绘制 1 px window-border 边框。
-        assert!(hovered[150] == border, "{dark}");
+        let plain = frame(&window, &clock, 130);
+        assert_eq!(item_pixel(&plain, 0), surface, "{dark}");
+        assert_eq!(item_pixel(&plain, 1), surface, "{dark}");
+        hover(20.0);
+        let start = frame(&window, &clock, 0);
+        let middle = frame(&window, &clock, 45);
+        let hovered = frame(&window, &clock, 85);
+        assert_eq!(item_pixel(&start, 0), surface, "{dark}");
+        assert_ne!(item_pixel(&middle, 0), surface, "{dark}");
+        assert_ne!(item_pixel(&middle, 0), expected_hover, "{dark}");
+        assert_eq!(item_pixel(&hovered, 0), expected_hover, "{dark}");
+        assert_eq!(item_pixel(&hovered, 1), surface, "{dark}");
+        // 未由合成器接管时仍由窗口绘制上缘。
+        assert_eq!(hovered[150], border, "{dark}");
 
-        menu.set_preview_open_hover(false);
-        menu.set_preview_quit_hover(true);
-        let hovered_quit = render(&window);
-        assert!(item_pixel(&hovered_quit, 0) == surface, "{dark}");
-        assert!(item_pixel(&hovered_quit, 1) == expected_hover, "{dark}");
+        hover(60.0);
+        frame(&window, &clock, 0);
+        let middle = frame(&window, &clock, 45);
+        for i in 0..2 {
+            assert_ne!(item_pixel(&middle, i), surface, "{dark}");
+            assert_ne!(item_pixel(&middle, i), expected_hover, "{dark}");
+        }
+        let hovered_quit = frame(&window, &clock, 85);
+        assert_eq!(item_pixel(&hovered_quit, 0), surface, "{dark}");
+        assert_eq!(item_pixel(&hovered_quit, 1), expected_hover, "{dark}");
 
-        menu.set_preview_quit_hover(false);
-        let plain = render(&window);
-        assert!(item_pixel(&plain, 0) == surface, "{dark}");
-        assert!(item_pixel(&plain, 1) == surface, "{dark}");
+        window.dispatch_event(WindowEvent::PointerExited);
+        frame(&window, &clock, 0);
+        let plain = frame(&window, &clock, 130);
+        assert_eq!(item_pixel(&plain, 0), surface, "{dark}");
+        assert_eq!(item_pixel(&plain, 1), surface, "{dark}");
     }
 
-    // 两种主题的悬停底色不同，界面没有写死颜色。
-    assert!(charge_off[0] != charge_off[1]);
+    assert_ne!(charge_off[0], charge_off[1]);
 }

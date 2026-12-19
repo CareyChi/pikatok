@@ -1,6 +1,6 @@
 //! 插件清单加载、授权与重读判定。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,7 @@ pub struct BuiltinPlugin<'a> {
 pub struct PluginStateRow {
     pub id: String,
     pub enabled: bool,
+    pub last_detected: Option<bool>,
     pub approved_digest: Option<String>,
     /// 批准时的访问声明 JSON；只用于标出新增项，不参与授权判定。
     pub approved_access: Option<String>,
@@ -69,6 +70,11 @@ pub struct LoadedPlugin {
 }
 
 impl LoadedPlugin {
+    /// 开关不代表授权；加载失败、未经批准或待重新批准的清单都不可使用。
+    pub fn authorized(&self) -> bool {
+        matches!(self.status, PluginStatus::Enabled | PluginStatus::Disabled)
+    }
+
     /// 语言插件的语言代码与词条。清单未通过校验或不是语言插件时为 None；调用方另须确认插件处于启用状态。
     pub fn language(&self) -> Option<&Language> {
         self.manifest.as_ref()?.language.as_ref()
@@ -165,6 +171,18 @@ fn index_rows(rows: &[PluginStateRow]) -> BTreeMap<&str, &PluginStateRow> {
     rows.iter().map(|row| (row.id.as_str(), row)).collect()
 }
 
+/// 报表工具显式传入的样本允许在未安装客户端的机器上验证。已有开关和用户插件授权仍生效。
+pub fn enable_explicit_builtins(plugins: &mut [LoadedPlugin], rows: &[PluginStateRow]) {
+    for plugin in plugins {
+        if plugin.source == PluginSource::Builtin
+            && plugin.status == PluginStatus::Disabled
+            && !rows.iter().any(|row| row.id == plugin.id)
+        {
+            plugin.status = PluginStatus::Enabled;
+        }
+    }
+}
+
 fn load_plugin(
     id: String,
     manifest_path: PathBuf,
@@ -243,14 +261,24 @@ fn prepare_plugin(
         usage: digest(&select(&raw, &["root", "stream"]))?,
         dedup: digest(&dedup_declaration(&raw))?,
     };
-    plugin.status = status(plugin.source, row, &digests.access);
+    plugin.status = status(
+        plugin.source,
+        row,
+        &digests.access,
+        manifest.detect.is_some(),
+    );
     plugin.manifest = Some(manifest);
     plugin.access = Some(access);
     plugin.digests = Some(digests);
     Ok(())
 }
 
-fn status(source: PluginSource, row: Option<&PluginStateRow>, access: &str) -> PluginStatus {
+fn status(
+    source: PluginSource,
+    row: Option<&PluginStateRow>,
+    access: &str,
+    detection: bool,
+) -> PluginStatus {
     if source == PluginSource::User {
         match row.and_then(|row| row.approved_digest.as_deref()) {
             None | Some("") => return PluginStatus::NeedsApproval,
@@ -258,7 +286,7 @@ fn status(source: PluginSource, row: Option<&PluginStateRow>, access: &str) -> P
             Some(_) => {}
         }
     }
-    if row.is_some_and(|row| !row.enabled) {
+    if row.map_or(detection, |row| !row.enabled) {
         PluginStatus::Disabled
     } else {
         PluginStatus::Enabled
@@ -306,6 +334,15 @@ fn tables<'a>(table: &'a Table, key: &str) -> impl Iterator<Item = &'a Table> {
 
 fn access_declaration(raw: &Table) -> Table {
     let mut access = select(raw, &["root", "credential"]);
+    if let Some(Value::Table(detect)) = raw.get("detect") {
+        let mut detect = detect.clone();
+        for (_, value) in detect.iter_mut() {
+            if let Value::Array(items) = value {
+                normalize_strings(items, false);
+            }
+        }
+        access.insert("detect".into(), Value::Table(detect));
+    }
     let streams = tables(raw, "stream").map(|stream| {
         let mut fields = select(stream, &["id", "globs", "exclude", "roots"]);
         for key in ["globs", "exclude", "roots"] {
@@ -316,6 +353,32 @@ fn access_declaration(raw: &Table) -> Table {
         Value::Table(fields)
     });
     access.insert("stream".into(), Value::Array(streams.collect()));
+    // 新增正文路径、SQLite 读取范围必须重新授权；只改显示字段不影响用量摘要。
+    let mut extra = std::collections::BTreeSet::new();
+    for rule in tables(raw, "transcript") {
+        let Some(stream) = rule.get("stream").and_then(Value::as_str) else {
+            continue;
+        };
+        extra.insert((stream, "content"));
+        for key in ["siblings", "query"] {
+            if let Some(v) = rule.get(key).and_then(Value::as_str) {
+                extra.insert((stream, v));
+            }
+        }
+    }
+    if !extra.is_empty() {
+        access.insert(
+            "transcript_access".into(),
+            Value::Array(
+                extra
+                    .into_iter()
+                    .map(|(id, v)| {
+                        Value::Array(vec![Value::String(id.into()), Value::String(v.into())])
+                    })
+                    .collect(),
+            ),
+        );
+    }
 
     let urls = tables(raw, "input")
         .filter(|input| input.get("type").and_then(Value::as_str) == Some("url"))
@@ -344,12 +407,67 @@ fn normalize_strings(values: &mut Vec<Value>, lowercase: bool) {
     values.dedup();
 }
 
+// 单纯增加推理强度不能使已消失文件的历史请求失效。只略去专供
+// emit.effort 的变量；任何原有字段、条件、set 等也引用它时仍保守纳入摘要。
+fn effort_only_context(stream: &Table) -> BTreeSet<&str> {
+    fn refs<'a>(value: &'a Value, into: &mut BTreeSet<&'a str>) {
+        match value {
+            Value::Table(t) => {
+                if let Some(name) = t.get("ctx").and_then(Value::as_str) {
+                    into.insert(name);
+                }
+                for child in t.values() {
+                    refs(child, into);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| refs(item, into)),
+            _ => {}
+        }
+    }
+    let mut effort = BTreeSet::new();
+    let mut other = BTreeSet::new();
+    if let Some(doc) = stream.get("document_context") {
+        refs(doc, &mut other);
+    }
+    for rule in tables(stream, "rule") {
+        for (key, value) in rule {
+            if key == "emit" {
+                if let Some(emit) = value.as_table() {
+                    for (field, expr) in emit {
+                        refs(
+                            expr,
+                            if field == "effort" {
+                                &mut effort
+                            } else {
+                                &mut other
+                            },
+                        );
+                    }
+                }
+            } else {
+                refs(value, &mut other);
+            }
+        }
+    }
+    effort.retain(|name| !other.contains(name));
+    effort
+}
+
 fn dedup_declaration(raw: &Table) -> Table {
     let streams = tables(raw, "stream").filter_map(|stream| {
         let mut fields = select(stream, &["document_context"]);
+        let effort_only = effort_only_context(stream);
         let rules: Vec<_> = tables(stream, "rule")
             .filter_map(|rule| {
                 let mut fields = select(rule, &["set", "on_duplicate"]);
+                if !effort_only.is_empty()
+                    && let Some(Value::Table(set)) = fields.get_mut("set")
+                {
+                    set.retain(|name, _| !effort_only.contains(name));
+                    if set.is_empty() {
+                        fields.remove("set");
+                    }
+                }
                 if let Some(dedup) = rule.get("emit").and_then(|emit| emit.get("dedup")) {
                     fields.insert("dedup".into(), dedup.clone());
                 }

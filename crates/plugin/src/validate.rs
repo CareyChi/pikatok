@@ -25,6 +25,7 @@ pub enum Rule {
     Icon,
     Notice,
     Root,
+    Detect,
     InputChoices,
     InputDefault,
     CredentialSource,
@@ -543,7 +544,7 @@ fn host_valid(host: &str) -> bool {
 }
 
 // 词法检查只识别字符串、标识符和注释，剔除后检查语句数、起始词、写入关键字和游标；不解析 SQL 语义。
-fn sql_valid(sql: &str) -> bool {
+fn sql_valid(sql: &str, binding: &str) -> bool {
     let b = sql.as_bytes();
     let mut clean = String::new();
     let mut i = 0;
@@ -602,7 +603,7 @@ fn sql_valid(sql: &str) -> bool {
     tokens
         .first()
         .is_some_and(|s| s.eq_ignore_ascii_case("select"))
-        && tokens.contains(&":cursor")
+        && tokens.contains(&binding)
         && !tokens.iter().any(|s| {
             [
                 "insert", "update", "delete", "replace", "create", "drop", "alter", "attach",
@@ -613,6 +614,65 @@ fn sql_valid(sql: &str) -> bool {
         })
 }
 
+fn marker_path(template: &str, windows: bool) -> Vec<String> {
+    let mut text = template.replace('\\', "/");
+    if windows {
+        text = text
+            .to_lowercase()
+            .replace("{env:userprofile}", "{home}")
+            .replace("{env:localappdata}", "{local_data}")
+            .replace("{cache}", "{local_data}")
+            .replace("{env:appdata}", "{config}")
+            .replace("{data}", "{config}");
+    } else {
+        text = text
+            .replace("{env:HOME}", "{home}")
+            .replace("{env:XDG_DATA_HOME}", "{data}")
+            .replace("{local_data}", "{data}")
+            .replace("{env:XDG_CONFIG_HOME}", "{config}")
+            .replace("{env:XDG_CACHE_HOME}", "{cache}");
+    }
+    let mut parts = Vec::new();
+    if text.starts_with('/') {
+        parts.push("/".into());
+    } else if !text.starts_with('{') && text.as_bytes().get(1) != Some(&b':') {
+        parts.push("{home}".into());
+    }
+    for part in text.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part.to_owned()),
+        }
+    }
+    parts
+}
+
+/// 不打开或读取日志文件，按路径分段而非字符串前缀核对已声明的数据根。
+fn inside_data_root(marker: &str, roots: &[Root]) -> bool {
+    let windows = marker_path(marker, true);
+    let unix = marker_path(marker, false);
+    roots.iter().any(|root| {
+        let env = root.env.as_ref().map(|name| format!("{{env:{name}}}"));
+        let common = root
+            .path
+            .as_ref()
+            .or(root.json_file.as_ref())
+            .or(env.as_ref());
+        common
+            .into_iter()
+            .chain(root.windows.as_ref())
+            .any(|r| windows.starts_with(&marker_path(r, true)))
+            || common
+                .into_iter()
+                .chain(root.linux.as_ref())
+                .chain(root.macos.as_ref())
+                .any(|r| unix.starts_with(&marker_path(r, false)))
+    })
+}
+
 /// 返回清单的全部静态违规项。
 pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
     let mut v = Validator {
@@ -620,6 +680,36 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
         violations: Vec::new(),
     };
     let info = &manifest.plugin;
+    if let Some(d) = &manifest.detect {
+        use crate::schema;
+        use regex::Regex;
+        use std::sync::LazyLock;
+        static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(schema::NAME).unwrap());
+        static PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(schema::PATH).unwrap());
+        static NON_FILE: LazyLock<Regex> = LazyLock::new(|| Regex::new(schema::NON_FILE).unwrap());
+        static APP: LazyLock<Regex> = LazyLock::new(|| Regex::new(schema::APP).unwrap());
+        static DESKTOP: LazyLock<Regex> = LazyLock::new(|| Regex::new(schema::DESKTOP).unwrap());
+        if !matches!(info.kind, PluginKind::Agent)
+            || d.commands.is_empty()
+                && d.paths.is_empty()
+                && d.windows_apps.is_empty()
+                && d.linux_desktop.is_empty()
+            || d.commands
+                .iter()
+                .any(|s| !NAME.is_match(s) || matches!(s.as_str(), "." | ".."))
+            || d.linux_desktop.iter().any(|s| !DESKTOP.is_match(s))
+            || d.paths.iter().any(|s| {
+                !PATH.is_match(s) || NON_FILE.is_match(s) || inside_data_root(s, &manifest.root)
+            })
+            || d.windows_apps.iter().any(|s| !APP.is_match(s))
+        {
+            v.error(
+                Rule::Detect,
+                "detect",
+                "安装检测仅用于 agent，须声明至少一种有效的命令名、安装特征文件、应用名或 desktop 文件名；特征文件不能在数据根内",
+            );
+        }
+    }
     if info.api_version != host.api_version {
         v.error(Rule::ApiVersion, "plugin.api_version", "插件接口版本不匹配");
     }
@@ -830,7 +920,11 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
             }
         }
         if matches!(stream.format, StreamFormat::Sqlite) {
-            if stream.query.as_ref().is_none_or(|s| !sql_valid(s)) {
+            if stream
+                .query
+                .as_ref()
+                .is_none_or(|s| !sql_valid(s, ":cursor"))
+            {
                 v.error(
                     Rule::Sql,
                     &format!("{p}.query"),
@@ -876,6 +970,7 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
                 for (name, expr) in [
                     ("timestamp", &emit.timestamp),
                     ("model", &emit.model),
+                    ("effort", &emit.effort),
                     ("input", &emit.input),
                     ("output", &emit.output),
                     ("cache_read", &emit.cache_read),
@@ -927,6 +1022,114 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
                     v.window(w, &format!("{p}.quota[{k}]"), false, each);
                 }
             }
+        }
+    }
+    for (i, rule) in manifest.transcript.iter().enumerate() {
+        let p = format!("transcript[{i}]");
+        let stream = manifest.stream.iter().find(|s| s.id == rule.stream);
+        if stream.is_none() {
+            v.error(Rule::Reference, &p, "会话来源须引用已有数据流");
+        }
+        if let Some(query) = &rule.query
+            && (!stream.is_some_and(|s| matches!(s.format, StreamFormat::Sqlite))
+                || !sql_valid(query, ":session"))
+        {
+            v.error(Rule::Sql, &p, "会话查询须为带 :session 的单条只读 SELECT");
+        }
+        if let Some(glob) = &rule.siblings {
+            let parts: Vec<_> = glob.split('/').collect();
+            if parts.len() != 2
+                || parts
+                    .iter()
+                    .any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains([':', '\\']))
+                || parts[0].contains(['*', '?', '['])
+                || globset::Glob::new(glob).is_err()
+            {
+                v.error(
+                    Rule::Glob,
+                    &p,
+                    "会话同级消息必须声明索引旁子目录中的文件模式",
+                );
+            }
+        }
+        if let Some(conditions) = &rule.when {
+            v.conditions(conditions, &p);
+        }
+        if let Some(each) = &rule.each {
+            v.each(each, &p, false);
+        }
+        for (name, expr) in rule.fields() {
+            v.opt_expr(expr, &format!("{p}.{name}"), rule.each.is_some());
+        }
+    }
+    for stream in &manifest.stream {
+        let rules: Vec<_> = manifest
+            .transcript
+            .iter()
+            .filter(|r| r.stream == stream.id)
+            .collect();
+        if rules.is_empty() {
+            continue;
+        }
+        let journals: Vec<_> = rules.iter().filter_map(|r| r.journal.as_ref()).collect();
+        if !journals.is_empty()
+            && (journals.len() != 1
+                || !matches!(stream.format, StreamFormat::Jsonl)
+                || stream.compression.is_some()
+                || journals.iter().any(|j| {
+                    [&j.key, &j.patch, &j.rewind, &j.updates, &j.remove]
+                        .iter()
+                        .any(|s| s.is_empty())
+                        || j.snapshot.is_some() != j.records.is_some()
+                        || [
+                            j.snapshot.as_deref(),
+                            j.records.as_deref(),
+                            j.order.as_deref(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .any(str::is_empty)
+                }))
+        {
+            v.error(
+                Rule::StreamFormat,
+                "transcript.journal",
+                "消息修订只适用于一个明确声明的明文 JSONL 流",
+            );
+        }
+        if matches!(stream.format, StreamFormat::Sqlite)
+            && rules.iter().filter(|r| r.query.is_some()).count() != 1
+        {
+            v.error(
+                Rule::Sql,
+                "transcript.query",
+                "每个 SQLite 会话流必须有且只有一条查询",
+            );
+        }
+        if rules
+            .iter()
+            .filter_map(|r| r.siblings.as_ref())
+            .collect::<HashSet<_>>()
+            .len()
+            > 1
+            || rules.iter().any(|r| r.siblings.is_some())
+                && !matches!(stream.format, StreamFormat::Json)
+        {
+            v.error(
+                Rule::Glob,
+                "transcript.siblings",
+                "索引型 JSON 流只能有一个会话文件模式",
+            );
+        }
+        if rules
+            .iter()
+            .any(|r| r.json_columns.is_some() && r.query.is_none())
+        {
+            v.error(
+                Rule::Sql,
+                "transcript.json_columns",
+                "JSON 列必须与会话查询一起声明",
+            );
         }
     }
     if let Some(quota) = &manifest.quota {
@@ -1059,6 +1262,7 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
             (!manifest.credential.is_empty(), "credential"),
             (!manifest.user_env.is_empty(), "user_env"),
             (!manifest.stream.is_empty(), "stream"),
+            (!manifest.transcript.is_empty(), "transcript"),
             (manifest.quota.is_some(), "quota"),
         ] {
             if present {

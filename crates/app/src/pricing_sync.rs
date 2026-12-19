@@ -206,7 +206,7 @@ fn sync_pricing_with_manifests(
     let mut plugin_price_errors = Vec::new();
     if let Ok((plugins, _)) = &registry {
         for plugin in plugins {
-            if plugin.status != plugin::PluginStatus::Enabled {
+            if !plugin.authorized() {
                 continue;
             }
             if let Some(json) = plugin
@@ -242,8 +242,8 @@ fn sync_pricing_with_manifests(
         |signal| matches!(signal, ChangeSignal::PricerApplied),
         &mut other_signals,
     )?;
+    // 无法核验当前清单时，新写入只用全局价；不对已有金额执行重算。
     registry?;
-
     let (mut stored_digests, combos) = {
         let reader = open_read_only(db_path)?;
         (
@@ -273,6 +273,13 @@ fn sync_pricing_with_manifests(
         .collect();
 
     let mut plan = plan_reprice(&table, &stored_digests, &request_combos);
+    if !plan.state_changed && !plan.groups.is_empty() {
+        // 历史快照可能保留已消失的模型，同一份表不应在每次启动时强制重算这些记录。
+        let matcher = PriceMatcher::new(Arc::clone(&table));
+        plan.groups
+            .retain(|(provider, model)| matcher.find(provider.as_deref(), model).is_some());
+    }
+
     if stored_plugin_digests != plugin_digests {
         let mut groups: BTreeSet<_> = plan.groups.into_iter().collect();
         for combo in &combos {

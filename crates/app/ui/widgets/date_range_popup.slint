@@ -16,6 +16,7 @@ export struct CalendarDayCell {
 }
 
 export global DateRangeData {
+    in-out property <bool> child-pressed: false;
     in property <string> month-title;
     // 6 行 × 7 列，周日起始
     in property <[CalendarDayCell]> days;
@@ -76,6 +77,7 @@ component Pressable inherits Rectangle {
     @children
 
     i-touch := TouchArea {
+        changed pressed => { DateRangeData.child-pressed = self.pressed; }
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
         clicked => {
@@ -134,6 +136,7 @@ component CheckRow {
                     : root.checked ? Theme.charge
                     : i-touch.has-hover ? Theme.text_dim
                     : Theme.hairline;
+                animate border-color { duration: Theme.motion_hover; easing: ease-out; }
                 background: root.checked ? Theme.charge : Theme.surface;
 
                 if root.checked : LineIcon {
@@ -154,6 +157,7 @@ component CheckRow {
     }
 
     i-touch := TouchArea {
+        changed pressed => { DateRangeData.child-pressed = self.pressed; }
         mouse-cursor: pointer;
         clicked => {
             root.toggled();
@@ -209,6 +213,7 @@ component DateTimeGroup {
             border-radius: Theme.radius_control;
             border-width: Theme.border_width;
             border-color: self.hovered ? Theme.text_dim : Theme.hairline;
+            animate border-color { duration: Theme.motion_hover; easing: ease-out; }
             background: root.enabled ? Theme.surface : Theme.disabled_surface;
             activated => {
                 root.date-activated();
@@ -247,10 +252,12 @@ component DateTimeGroup {
                 : !root.time-valid ? Theme.low
                 : (i-input.has-focus || i-time-touch.has-hover) ? Theme.text_dim
                 : Theme.hairline;
+            animate border-color { duration: Theme.motion_hover; easing: ease-out; }
             background: root.enabled ? Theme.surface : Theme.disabled_surface;
             clip: true;
 
             i-time-touch := TouchArea {
+                changed pressed => { DateRangeData.child-pressed = self.pressed; }
                 enabled: root.enabled;
                 mouse-cursor: root.enabled ? text : default;
                 clicked => {
@@ -310,12 +317,13 @@ component RangeChip inherits Rectangle {
     border-bottom-left-radius: root.open ? Theme.zero : Theme.radius_control;
     border-bottom-right-radius: root.open ? Theme.zero : Theme.radius_control;
     border-width: Theme.border_width;
-    border-color: root.active ? Theme.charge
-        : (root.open || root.hovered) ? Theme.text_dim
+    border-color: (root.open || root.hovered) ? Theme.text_dim
         : Theme.hairline;
-    background: (root.active || root.open) ? Theme.surface
+    animate border-color { duration: Theme.motion_hover; easing: ease-out; }
+    background: root.open ? Theme.surface
         : root.hovered ? Theme.charge_off
         : Theme.transparent_color;
+    animate background { duration: Theme.motion_hover; easing: ease-out; }
 
     HorizontalLayout {
         padding-left: Theme.space_8;
@@ -343,8 +351,7 @@ export component CustomRangeButton {
 
     callback applied(string, string, bool);
 
-    // 点击或按键打开时直接固定；悬停打开时不固定
-    private property <bool> open-pinned;
+    // 键盘打开时等首次指针进入或移动，不能仅因指针已在外侧立即关闭。
 
     height: Theme.preset_height;
     horizontal-stretch: 0;
@@ -352,12 +359,13 @@ export component CustomRangeButton {
     accessible-role: button;
     accessible-label: @tr("自定义");
     accessible-action-default => {
-        root.open(true);
+        root.open();
     }
 
-    function open(pinned: bool) {
+    function open() {
+        if i-popup.is-open { return; }
+        DateRangeData.child-pressed = false;
         DateRangeData.open(root.start, root.end, root.end-now);
-        root.open-pinned = pinned;
         i-popup.show();
     }
 
@@ -374,11 +382,11 @@ export component CustomRangeButton {
         mouse-cursor: pointer;
         changed has-hover => {
             if self.has-hover {
-                root.open(false);
+                root.open();
             }
         }
         clicked => {
-            root.open(true);
+            root.open();
         }
     }
 
@@ -387,7 +395,7 @@ export component CustomRangeButton {
         width: 0px;
         key-pressed(event) => {
             if event.text == Key.Space || event.text == Key.Return {
-                root.open(true);
+                root.open();
                 return accept;
             }
             return reject;
@@ -411,27 +419,39 @@ export component CustomRangeButton {
         close-policy: PopupClosePolicy.no-auto-close;
 
         // 弹窗每次打开都新建实例，下列状态随之复位
-        property <bool> pinned: root.open-pinned;
         property <bool> expanded: false;
+        property <bool> closing: false;
+        property <bool> held: DateRangeData.child-pressed || i-panel-touch.pressed || i-tab-touch.pressed;
+        // No leave has happened merely because the freshly created popup has not
+        // received its first pointer event. Arm only after an actual hit or exit.
+        property <bool> visited: false;
         property <bool> inside: i-tab-touch.has-hover || i-panel-touch.has-hover;
-
         changed inside => {
-            if !self.inside && !self.pinned {
-                root.dismiss();
+            if self.inside {
+                self.visited = true;
+                self.closing = false;
+                self.expanded = true;
             }
         }
 
-        init => {
-            i-keys.focus();
-        }
-
-        // 首帧之后再展开，使高度从 0 开始过渡
+        init => { i-keys.focus(); }
         Timer {
-            interval: 1ms;
-            running: !i-popup.expanded;
+            interval: Theme.motion_next_tick;
+            running: !i-popup.expanded && !i-popup.closing;
+            triggered => { i-popup.expanded = true; }
+        }
+        Timer {
+            interval: Theme.popup_leave;
+            running: i-popup.visited && !i-popup.inside && !i-popup.held && !i-popup.closing;
             triggered => {
-                i-popup.expanded = true;
+                if Theme.reduce_motion { root.dismiss(); }
+                else { i-popup.closing = true; i-popup.expanded = false; }
             }
+        }
+        Timer {
+            interval: Theme.motion_popup;
+            running: i-popup.closing;
+            triggered => { root.dismiss(); }
         }
 
         i-keys := FocusScope {
@@ -445,11 +465,7 @@ export component CustomRangeButton {
 
             // 浮层之外
             TouchArea {
-                changed has-hover => {
-                    if self.has-hover && !i-popup.pinned {
-                        root.dismiss();
-                    }
-                }
+                changed has-hover => { if self.has-hover { i-popup.visited = true; } }
                 clicked => {
                     root.dismiss();
                 }
@@ -468,9 +484,6 @@ export component CustomRangeButton {
 
                 i-tab-touch := TouchArea {
                     mouse-cursor: pointer;
-                    clicked => {
-                        i-popup.pinned = true;
-                    }
                 }
             }
 
@@ -478,7 +491,7 @@ export component CustomRangeButton {
                 x: root.absolute-position.x;
                 y: root.absolute-position.y + root.height - Theme.border_width;
                 width: i-content.preferred-width;
-                height: (i-popup.expanded || Theme.reduce_motion) ? i-content.preferred-height : Theme.zero;
+                height: i-popup.expanded ? i-content.preferred-height : Theme.zero;
                 clip: true;
                 background: Theme.surface;
                 border-width: Theme.border_width;
@@ -488,7 +501,7 @@ export component CustomRangeButton {
                 border-bottom-right-radius: Theme.radius_panel;
 
                 animate height {
-                    duration: Theme.reduce_motion ? Theme.motion_instant : 160ms;
+                    duration: Theme.motion_popup;
                     easing: ease-out;
                 }
 
@@ -497,9 +510,6 @@ export component CustomRangeButton {
                     y: 0px;
                     width: i-content.preferred-width;
                     height: i-content.preferred-height;
-                    clicked => {
-                        i-popup.pinned = true;
-                    }
 
                     i-content := HorizontalLayout {
                         padding: Theme.space_12;
@@ -520,11 +530,9 @@ export component CustomRangeButton {
                                     time-valid: DateRangeData.start-time-valid;
                                     editing: !DateRangeData.editing-end;
                                     date-activated => {
-                                        i-popup.pinned = true;
                                         DateRangeData.set-editing-end(false);
                                     }
                                     time-focused => {
-                                        i-popup.pinned = true;
                                         DateRangeData.set-editing-end(false);
                                     }
                                     time-edited(text) => {
@@ -540,11 +548,9 @@ export component CustomRangeButton {
                                     editing: DateRangeData.editing-end;
                                     enabled: !DateRangeData.end-now;
                                     date-activated => {
-                                        i-popup.pinned = true;
                                         DateRangeData.set-editing-end(true);
                                     }
                                     time-focused => {
-                                        i-popup.pinned = true;
                                         DateRangeData.set-editing-end(true);
                                     }
                                     time-edited(text) => {
@@ -556,7 +562,6 @@ export component CustomRangeButton {
                                     label: @tr("结束时间为现在");
                                     checked: DateRangeData.end-now;
                                     toggled => {
-                                        i-popup.pinned = true;
                                         DateRangeData.end-now-toggled(!DateRangeData.end-now);
                                     }
                                 }
@@ -568,6 +573,7 @@ export component CustomRangeButton {
                                 alignment: LayoutAlignment.end;
 
                                 Button {
+                                    changed pressed => { DateRangeData.child-pressed = self.pressed; }
                                     text: @tr("取消");
                                     clicked => {
                                         root.dismiss();
@@ -575,6 +581,7 @@ export component CustomRangeButton {
                                 }
 
                                 Button {
+                                    changed pressed => { DateRangeData.child-pressed = self.pressed; }
                                     text: @tr("确定");
                                     primary: true;
                                     enabled: DateRangeData.can-apply;
@@ -611,8 +618,8 @@ export component CustomRangeButton {
                                     label: @tr("上个月");
                                     border-radius: Theme.radius_control;
                                     background: self.hovered ? Theme.charge_off : Theme.transparent_color;
+                                    animate background { duration: Theme.motion_hover; easing: ease-out; }
                                     activated => {
-                                        i-popup.pinned = true;
                                         DateRangeData.shift-month(-1);
                                     }
 
@@ -638,8 +645,8 @@ export component CustomRangeButton {
                                     label: @tr("下个月");
                                     border-radius: Theme.radius_control;
                                     background: self.hovered ? Theme.charge_off : Theme.transparent_color;
+                                    animate background { duration: Theme.motion_hover; easing: ease-out; }
                                     activated => {
-                                        i-popup.pinned = true;
                                         DateRangeData.shift-month(1);
                                     }
 
@@ -678,8 +685,8 @@ export component CustomRangeButton {
                                     background: (day.is-start || day.is-end) ? Theme.charge
                                         : (day.in-range || self.hovered) ? Theme.charge_off
                                         : Theme.transparent_color;
+                                    animate background { duration: Theme.motion_hover; easing: ease-out; }
                                     activated => {
-                                        i-popup.pinned = true;
                                         DateRangeData.select-day(index);
                                     }
 

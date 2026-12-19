@@ -9,6 +9,10 @@ kind = "agent"
 notes = "适配本机 runtime-state.sqlite 的 local_runtime_token_usage 表（核实 2026-12-07，2103 行，framework_type 均为 pi-agent）；reasoning_tokens 与 cost_usd 本机全为 0；其他用量表本机为空，未接入"
 
 # 数据目录：环境变量指定的目录独占；否则用 {home}/.minimax。
+[detect]
+commands = ["mcode"]
+paths = ["{home}/.local/bin/mcode", "{home}/.local/bin/mcode.exe", "{env:APPDATA}/npm/mcode.cmd"]
+
 [[root]]
 env = "MINIMAX_DATA_DIR"
 exclusive = true
@@ -49,3 +53,53 @@ emit.cache_write_5m = { path = "/cache_write_tokens" }
 emit.session = { path = "/session_id" }
 emit.session_title = { path = "/session_title" }
 emit.reported_cost = { path = "/cost_usd" }
+
+
+# 会话详情投影：只在用户打开会话时读取，不进入统计扫描。
+[[transcript]]
+stream = "token-usage"
+kind = "user"
+when = [{ path = "/role", eq = "user" }]
+query = "SELECT role, turn_id, created_at_ms, data_json FROM local_runtime_message_rows WHERE session_id = :session ORDER BY created_at_ms, id"
+json_columns = ["data_json"]
+text = { path = "/data_json/msg_content" }
+time = { path = "/created_at_ms", time = "unix_ms" }
+turn = { path = "/turn_id" }
+
+[[transcript]]
+stream = "token-usage"
+kind = "assistant"
+when = [{ path = "/role", eq = "assistant" }]
+text = { path = "/data_json/msg_content" }
+time = { path = "/created_at_ms", time = "unix_ms" }
+turn = { path = "/turn_id" }
+
+[[transcript]]
+stream = "token-usage"
+kind = "thinking"
+when = [{ path = "/role", eq = "assistant" }, { path = "/data_json/thinking_content", exists = true }]
+text = { path = "/data_json/thinking_content" }
+time = { path = "/created_at_ms", time = "unix_ms" }
+turn = { path = "/turn_id" }
+
+[[transcript]]
+stream = "token-usage"
+kind = "tool_call"
+when = [{ path = "/role", eq = "assistant" }]
+each = { path = "/data_json/tool_calls" }
+tool_id = { item = "/tool_call_id" }
+tool_name = { item = "/tool_name" }
+tool_args = { item = "/tool_call_args" }
+time = { path = "/created_at_ms", time = "unix_ms" }
+turn = { path = "/turn_id" }
+
+[[transcript]]
+stream = "token-usage"
+kind = "tool_result"
+when = [{ path = "/role", eq = "assistant" }]
+each = { path = "/data_json/tool_calls", where = [{ path = "/tool_call_result_data", exists = true }] }
+tool_id = { item = "/tool_call_id" }
+tool_name = { item = "/tool_name" }
+text = { item = "/tool_call_result_data" }
+time = { path = "/created_at_ms", time = "unix_ms" }
+turn = { path = "/turn_id" }

@@ -1,0 +1,533 @@
+// 会话阅读页：列表项按可视区实例化，正文与写入线程完全分离。
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { TextField } from "../widgets/text_field.slint";
+import { PluginIcons } from "../widgets/plugin_icons.slint";
+
+export struct SessionRow {
+    kind: int, turn: int, item: int, text: string, meta: string, extra: string,
+    expanded: bool, failed: bool, more: bool, matched: bool,
+    rich: styled-text, cells: [string], state: int, hidden-step: bool,
+}
+export struct SessionTurn {
+    turn: int, question: string, answer: string, time: string, steps: string, failed: bool,
+}
+export global SessionData {
+    in-out property <bool> opened;
+    in-out property <string> selected_key;
+    in-out property <int> selected_index: -1;
+    in-out property <[string]> side_models;
+    in-out property <float> progress;
+    in-out property <float> phase;
+    in-out property <length> overlay_y;
+    in-out property <length> group_y;
+    in-out property <length> group_x;
+    in-out property <length> section_y;
+    in-out property <length> section_height;
+    in-out property <length> sidebar_width;
+    in-out property <length> side_offset;
+    in-out property <length> saved_table_offset;
+    in-out property <length> close_x;
+    in-out property <length> close_y;
+    in-out property <[SessionRow]> rows;
+    in-out property <[SessionRow]> previous;
+    in-out property <[SessionTurn]> directory;
+    in-out property <string> model_label;
+    in-out property <string> models_tip;
+    in-out property <string> cost;
+    in-out property <string> tokens;
+    in-out property <string> hit_rate;
+    in-out property <string> status;
+    in-out property <string> plugin_id;
+    in-out property <string> plugin_name;
+    in-out property <string> plugin_badge;
+    in-out property <bool> directory_open: true;
+    in-out property <int> filter;
+    in-out property <bool> all_expanded;
+    in-out property <int> current_turn;
+    in-out property <int> jump_row;
+    in-out property <int> jump_seq;
+    in-out property <int> transition;
+    in-out property <length> stream_offset;
+    in-out property <length> previous_offset;
+    in-out property <bool> follow_tail: true;
+    in-out property <bool> at_bottom: true;
+    in-out property <int> append_seq;
+    in-out property <int> top_row;
+    in-out property <length> top_inset;
+    in-out property <int> align_seq;
+    in-out property <int> align_row;
+    in-out property <length> align_inset;
+    in-out property <bool> loading;
+    in-out property <string> find_text;
+    in-out property <string> hits_label;
+    callback close_requested();
+    callback step_session(int);
+    callback activate_row(int, int, int);
+    callback expand_text(int);
+    callback copy_text(string);
+    callback copy_item(int);
+    callback set_filter(int);
+    callback expand_processes();
+    callback find(string);
+    callback next_hit(int);
+    callback jump_turn(int);
+    callback directory_slot(int) -> int;
+    callback clear_previous();
+    callback poll();
+    callback drop_closed();
+    in-out property <int> fold_turn: -1;
+    in-out property <bool> fold_target;
+    in-out property <int> fold_seq;
+    callback fold_done(int);
+}
+
+component Ink inherits Text {
+    color: Theme.text;
+    font-family: Theme.font_ui;
+    font-size: Theme.font_size_sm;
+    wrap: no-wrap; overflow: elide; vertical-alignment: center;
+}
+component SmallButton inherits Rectangle {
+    in property <string> label;
+    in property <string> spoken: root.label;
+    in property <bool> directory-glyph;
+    in property <bool> active;
+    in property <bool> outlined;
+    in property <color> hover-bg: Theme.charge_off;
+    callback activated();
+    min-width: max(Theme.control_height, ink.preferred-width + Theme.space_16);
+    preferred-width: self.min-width;
+    height: Theme.control_height;
+    horizontal-stretch: 0;
+    border-radius: Theme.radius_control;
+    border-width: root.outlined ? Theme.border_width : Theme.zero;
+    border-color: root.outlined ? Theme.hairline : Theme.transparent_color;
+    background: root.active ? Theme.charge_off : touch.has-hover ? root.hover-bg : root.outlined ? Theme.surface : Theme.transparent_color;
+    animate background { duration: Theme.motion_hover; easing: ease-out; }
+    accessible-role: button;
+    accessible-label: root.spoken;
+    accessible-action-default => { root.activated(); }
+    forward-focus: keys;
+    ink := Ink { text: root.label; color: root.active ? Theme.charge_ink : Theme.text_mid; horizontal-alignment: center; }
+    if root.directory-glyph : Path {
+        x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+        width: Theme.icon_size; height: Theme.icon_size;
+        viewbox-width: 16; viewbox-height: 16;
+        stroke: root.active ? Theme.charge_ink : Theme.text_mid;
+        stroke-width: Theme.icon_stroke; fill: Theme.transparent_color;
+        commands: "M 2 3 L 14 3 L 14 13 L 2 13 Z M 10 3 L 10 13 M 3.5 6 L 8 6 M 3.5 9 L 8 9";
+    }
+    touch := TouchArea { mouse-cursor: pointer; clicked => { root.activated(); } }
+    keys := FocusScope { width: Theme.zero; key-pressed(e) => { if e.text == Key.Return || e.text == Key.Space { root.activated(); return accept; } return reject; } }
+}
+component Avatar inherits Rectangle {
+    in property <length> side: Theme.client_icon_size;
+    width: side; height: side; horizontal-stretch: 0; border-radius: side / 2;
+    background: root.icon.width > 0 ? Theme.icon_plate : Theme.charge_off; clip: true;
+    private property <image> icon: PluginIcons.icon-at(PluginIcons.revision, SessionData.plugin_id);
+    if root.icon.width > 0 : Image { x: Theme.space_4; y: Theme.space_4; width: parent.width - Theme.space_8; height: self.width; image-fit: contain; source: root.icon; }
+    if root.icon.width == 0 : Ink { text: SessionData.plugin_badge == "" ? @tr("AI") : SessionData.plugin_badge; color: Theme.charge_ink; horizontal-alignment: center; font-weight: Theme.font_weight_strong; }
+}
+
+component TranscriptRow inherits Rectangle {
+    in property <SessionRow> entry;
+    in property <length> list-top;
+    in property <bool> tracking: true;
+    in property <int> index;
+    in property <bool> align;
+    callback align_at(length);
+    Timer { interval: Theme.motion_next_tick; running: root.align; triggered => { root.align_at(root.offset); } }
+    in property <int> flash: -1;
+    in property <float> fold: 1;
+    private property <int> k: entry.kind;
+    private property <length> offset: self.absolute-position.y - root.list-top;
+    changed offset => {
+        if root.tracking && root.offset <= 0px && root.offset + root.height > 0px {
+            SessionData.current_turn = root.entry.turn; SessionData.top_row = root.index; SessionData.top_inset = -root.offset;
+        }
+    }
+    private property <length> inner: max(Theme.zero, min(Theme.session_stream, root.width - 2 * Theme.space_24));
+    height: (body.preferred-height + (root.k == 7 ? Theme.space_16 : Theme.space_4)) * (root.entry.hidden-step ? root.fold : 1);
+    opacity: root.entry.hidden-step ? root.fold : 1;
+    clip: true;
+    background: entry.matched || root.flash == entry.turn ? Theme.charge_off : Theme.transparent_color;
+    animate background { duration: Theme.motion_hover; }
+    body := VerticalLayout {
+        x: (root.width - root.inner) / 2;
+        width: root.inner;
+        height: self.preferred-height;
+        spacing: Theme.zero;
+        if root.k == 0 : user-hover := TouchArea {
+            height: user-content.preferred-height;
+            user-content := VerticalLayout { spacing: Theme.space_4;
+            HorizontalLayout {
+                alignment: end;
+                SmallButton { opacity: user-hover.has-hover ? 1 : 0; visible: self.opacity > 0; animate opacity { duration: Theme.motion_hover; } label: @tr("复制"); activated => { SessionData.copy_item(root.entry.item); } }
+                Ink { text: root.entry.meta; color: Theme.text_dim; font-size: Theme.font_size_xs; font-family: Theme.font_mono; height: Theme.control_height; horizontal-alignment: right; }
+            }
+            bubble := Rectangle {
+                height: usertxt.preferred-height + Theme.space_16;
+                TouchArea {
+                    bubble-bg := Rectangle {
+                        x: parent.width - self.width;
+                        width: min(parent.width * 0.72, max(Theme.client_icon_size, measure.preferred-width + Theme.session_bubble_pad * 2));
+                        height: parent.height;
+                        border-radius: Theme.space_16;
+                        border-top-right-radius: Theme.radius_control;
+                        background: Theme.session_bubble;
+                        measure := Text { visible: false; text: root.entry.text; font-size: Theme.font_size_md; font-family: Theme.font_ui; }
+                        usertxt := TextInput {
+                            x: Theme.session_bubble_pad; y: Theme.space_8;
+                            width: parent.width - 2 * Theme.session_bubble_pad; height: self.preferred-height;
+                            text: root.entry.text; read-only: true; wrap: word-wrap; single-line: false;
+                            font-size: Theme.font_size_md; font-family: Theme.font_ui; color: Theme.text;
+                            selection-background-color: Theme.charge; selection-foreground-color: Theme.on_charge;
+                        }
+                    }
+                }
+            }
+            }
+        }
+        if root.k == 1 : HorizontalLayout {
+            spacing: Theme.space_8;
+            height: Theme.session_tool;
+            alignment: start;
+            Avatar { cross-axis-self-alignment: center; }
+            Ink { text: SessionData.plugin_name == "" ? @tr("助手") : SessionData.plugin_name; font-weight: Theme.font_weight_strong; horizontal-stretch: 0; }
+            Ink { text: root.entry.meta; color: Theme.text_dim; font-family: Theme.font_mono; horizontal-stretch: 0; horizontal-alignment: left; }
+        }
+        if root.k == 2 || root.k == 3 || root.k == 4 : Rectangle {
+            height: Theme.session_tool;
+            accessible-role: button; accessible-label: root.entry.text;
+            accessible-action-default => { SessionData.activate_row(root.k, root.entry.turn, root.entry.item); }
+            background: tap.has-hover ? Theme.bg : Theme.transparent_color;
+            if root.k == 2 : HorizontalLayout {
+                spacing: Theme.space_4;
+                padding-left: Theme.space_4;
+                alignment: start;
+                Ink { text: "›"; width: Theme.icon_size; transform-rotation: root.entry.expanded ? 90deg : 0deg; animate transform-rotation { duration: Theme.motion_popup; } }
+                Ink { text: root.entry.text; horizontal-stretch: 0; }
+                if root.entry.meta != "" : Ink { text: "· " + root.entry.meta; color: root.entry.failed ? Theme.low_text : Theme.text_dim; horizontal-stretch: 0; }
+                if root.entry.extra != "" : Ink { text: "· " + root.entry.extra; color: Theme.text_dim; font-family: Theme.font_ui; horizontal-stretch: 0; }
+            }
+            if root.k == 3 || root.k == 4 : HorizontalLayout {
+                spacing: Theme.space_8;
+                padding-left: Theme.space_4;
+                if root.k == 3 : Rectangle {
+                    width: Theme.space_8; height: Theme.space_8; border-radius: self.width/2; cross-axis-self-alignment: center;
+                    background: root.entry.failed ? Theme.low_text : root.entry.state == 1 ? Theme.text_dim : root.entry.state == 2 ? Theme.charge : Theme.ok;
+                }
+                Ink { text: root.entry.text; font-family: root.k == 3 ? Theme.font_mono : Theme.font_ui; horizontal-stretch: 1; }
+                if root.entry.meta != "" : Ink { text: root.entry.meta; color: Theme.text_dim; max-width: root.inner * 0.4; horizontal-stretch: 0; }
+                if root.entry.extra != "" : Ink { text: root.entry.extra; color: root.entry.failed ? Theme.low_text : Theme.text_mid; font-family: Theme.font_mono; horizontal-stretch: 0; }
+                Ink { text: "›"; width: Theme.icon_size; transform-rotation: root.entry.expanded ? 90deg : 0deg; animate transform-rotation { duration: Theme.motion_popup; } }
+            }
+            tap := TouchArea { mouse-cursor: pointer; clicked => { SessionData.activate_row(root.k, root.entry.turn, root.entry.item); } }
+        }
+        if root.k == 5 || root.k == 10 || root.k == 11 : HorizontalLayout {
+            spacing: Theme.space_8;
+            if root.k == 11 : Rectangle { width: Theme.selected_bar_width; background: Theme.charge; }
+            StyledText {
+                text: root.entry.rich;
+                default-color: Theme.text;
+                default-font-size: root.k == 10 ? Theme.font_size_title : Theme.font_size_md;
+                default-font-family: Theme.font_ui; link-color: Theme.charge_ink;
+                selectable: true; selection-background-color: Theme.charge; selection-foreground-color: Theme.on_charge;
+            }
+        }
+        if root.k == 6 || root.k == 12 : Ink {
+            height: Theme.control_height; text: root.entry.text;
+            color: root.entry.failed ? Theme.low_text : Theme.text_dim;
+            horizontal-alignment: center;
+        }
+        if root.k == 7 : Rectangle { height: Theme.border_width; background: Theme.hairline; }
+        if root.k == 8 || root.k == 9 : HorizontalLayout {
+            spacing: Theme.space_8;
+            if root.k == 8 : Rectangle { width: Theme.border_width; background: Theme.hairline; }
+            Rectangle {
+                horizontal-stretch: 1;
+                height: code-text.preferred-height + Theme.space_16 + (root.k == 9 ? Theme.session_code_bar : Theme.zero);
+                border-radius: Theme.radius_panel; background: Theme.charge_off; clip: true;
+                if root.k == 9 : HorizontalLayout {
+                    x: Theme.zero; y: Theme.zero; width: parent.width;
+                    height: Theme.session_code_bar;
+                    padding-left: Theme.space_12; padding-right: Theme.space_8; alignment: space-between;
+                    Ink { text: root.entry.meta; color: Theme.text_dim; font-family: Theme.font_mono; }
+                    SmallButton { label: @tr("复制"); hover-bg: Theme.surface; activated => { SessionData.copy_text(root.entry.text); } }
+                }
+                ScrollView {
+                    x: Theme.zero; width: parent.width;
+                    y: root.k == 9 ? Theme.session_code_bar : Theme.zero;
+                    height: parent.height - self.y;
+                    horizontal-scrollbar-policy: ScrollBarPolicy.as-needed; vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                    content-width: max(self.visible-width, code-measure.preferred-width + Theme.space_24);
+                    content-height: code-text.height + Theme.space_16;
+                    code-measure := Text { visible: false; text: root.entry.text; font-family: Theme.font_mono; font-size: Theme.font_size_sm; }
+                    code-text := TextInput {
+                        x: Theme.space_12; y: Theme.space_8; width: code-measure.preferred-width; height: self.preferred-height;
+                        read-only: true; single-line: false; wrap: no-wrap; text: root.entry.text;
+                        color: Theme.text; font-family: Theme.font_mono; font-size: Theme.font_size_sm;
+                        selection-background-color: Theme.charge; selection-foreground-color: Theme.on_charge;
+                    }
+                }
+            }
+        }
+        if root.k == 13 : HorizontalLayout {
+            for col in root.entry.cells : Rectangle {
+                horizontal-stretch: 1; preferred-width: Theme.zero; border-width: Theme.border_width; border-color: Theme.hairline;
+                height: ct.preferred-height + Theme.space_8;
+                ct := TextInput { x: Theme.space_4; y: Theme.space_4; width: parent.width - Theme.space_8; height: self.preferred-height; read-only: true; single-line: false; wrap: word-wrap; text: col; font-family: Theme.font_ui; font-size: Theme.font_size_sm; color: Theme.text; }
+            }
+        }
+        if root.entry.more || (root.entry.failed && (root.k == 0 || root.k == 5 || root.k == 8) && root.entry.extra != "") : HorizontalLayout {
+            alignment: root.k == 0 ? end : start;
+            spacing: Theme.space_8;
+            if root.entry.failed && root.entry.extra != "" : Ink {
+                text: root.entry.extra;
+                color: Theme.low_text;
+                font-size: Theme.font_size_xs;
+                horizontal-stretch: 0;
+            }
+            if root.entry.more : SmallButton {
+                label: root.k == 8 ? @tr("显示全部") : @tr("展开完整内容");
+                activated => { SessionData.expand_text(root.entry.item); }
+            }
+        }
+    }
+}
+
+export component SessionPanel inherits Rectangle {
+    background: Theme.surface;
+    clip: true;
+    // 阻止透过空白处触发明细表，滚轮只交给本页的滚动面。
+    TouchArea { scroll-event(e) => { return accept; } }
+    private property <bool> wide: root.width >= Theme.session_directory_min;
+    private property <length> dir-width: root.wide && SessionData.directory_open ? Theme.session_directory : Theme.zero;
+    animate dir-width { duration: Theme.motion_popup; easing: ease-out; }
+    private property <int> folding: -1;
+    private property <int> fold-change: SessionData.fold_seq;
+    private property <float> level: 1;
+    private property <duration> fold-duration: Theme.motion_instant;
+    private property <bool> fold-armed;
+    private property <bool> folding-now;
+    animate level { duration: root.fold-duration; easing: ease-out; }
+    changed fold-change => {
+        if root.folding != SessionData.fold_turn || !root.folding-now {
+            root.fold-duration = Theme.motion_instant;
+            root.level = SessionData.fold_target ? 0 : 1;
+        }
+        root.folding = SessionData.fold_turn;
+        root.folding-now = false; root.fold-armed = true;
+    }
+    Timer { interval: Theme.motion_next_tick; running: root.fold-armed; triggered => {
+        root.fold-armed = false; root.fold-duration = Theme.motion_popup;
+        root.level = SessionData.fold_target ? 1 : 0; root.folding-now = true;
+    } }
+    Timer { interval: max(Theme.motion_next_tick, Theme.motion_popup); running: root.folding-now; triggered => {
+        root.folding-now = false; SessionData.fold_done(root.folding);
+    } }
+    private property <int> jump: SessionData.jump_seq;
+    private property <int> flash: -1;
+    changed jump => {
+        SessionData.follow_tail = false;
+        messages.ensure-row-visible(SessionData.jump_row, ScrollBehavior.instant);
+        root.flash = SessionData.current_turn;
+        root.flash-hold = true;
+    }
+    private property <bool> flash-hold;
+    Timer { interval: Theme.hold_row_update; running: root.flash-hold; triggered => { root.flash-hold = false; root.flash = -1; } }
+    private property <int> turn: SessionData.current_turn;
+    changed turn => {
+        if root.dir-width > 0px {
+            let slot = root.turn >= 0 && root.turn < SessionData.directory.length
+                && SessionData.directory[root.turn].turn == root.turn ? root.turn : SessionData.directory_slot(root.turn);
+            if slot >= 0 { toc.ensure-row-visible(slot, ScrollBehavior.instant); }
+        }
+    }
+    private property <int> transition: SessionData.transition;
+    private property <bool> swapping;
+    private property <float> fade: root.swapping ? 0 : 1;
+    animate fade { duration: root.swapping ? Theme.motion_instant : Theme.motion_popup; easing: ease-out; }
+    changed transition => { root.swapping = true; messages.content-y = Theme.zero; SessionData.follow_tail = true; }
+    Timer { interval: Theme.motion_next_tick; running: root.swapping; triggered => { root.swapping = false; } }
+    changed fade => { if root.fade >= 1 && SessionData.previous.length > 0 { SessionData.clear_previous(); } }
+    private property <int> alignment: SessionData.align_seq;
+    private property <bool> restoring;
+    changed alignment => {
+        root.restoring = true;
+        messages.ensure-row-visible(SessionData.align_row, ScrollBehavior.instant);
+    }
+    private property <int> appends: SessionData.append_seq;
+    changed appends => { if SessionData.follow_tail && SessionData.rows.length > 0 { messages.ensure-row-visible(SessionData.rows.length - 1, ScrollBehavior.instant); } }
+    private property <bool> at-bottom: messages.visible-height - messages.content-y >= messages.content-height - Theme.space_4;
+    changed at-bottom => { SessionData.at_bottom = root.at-bottom; }
+    private property <float> content-opacity: SessionData.rows.length > 0 ? 1 : 0;
+    animate content-opacity { duration: Theme.motion_hover; easing: ease-out; }
+    private property <length> viewport: messages.content-y;
+    changed viewport => {
+        SessionData.stream_offset = -messages.content-y;
+    }
+    private property <length> x-close: close.absolute-position.x + close.width / 2;
+    private property <length> y-close: close.absolute-position.y + close.height / 2;
+    changed x-close => { SessionData.close_x = root.x-close; }
+    changed y-close => { SessionData.close_y = root.y-close; }
+    Timer { interval: Theme.motion_next_tick; running: true; triggered => {
+        self.running = false;
+        SessionData.close_x = root.x-close; SessionData.close_y = root.y-close;
+    } }
+    VerticalLayout {
+        spacing: Theme.zero;
+        header := HorizontalLayout {
+            height: Theme.control_height + Theme.space_16;
+            padding-left: Theme.space_24;
+            padding-right: Theme.space_8;
+            padding-top: Theme.space_8;
+            padding-bottom: Theme.space_8;
+            spacing: Theme.space_16;
+            Rectangle {
+                horizontal-stretch: 1; min-width: Theme.zero; preferred-width: Theme.zero;
+                Ink {
+                    x: Theme.zero; y: Theme.zero; width: parent.width; height: parent.height;
+                    text: SessionData.model_label;
+                    font-family: Theme.font_mono;
+                    font-weight: Theme.font_weight_strong;
+                    horizontal-alignment: left;
+                    vertical-alignment: center;
+                }
+                model-hover := TouchArea {}
+            }
+            HorizontalLayout {
+                horizontal-stretch: 0; spacing: Theme.space_8;
+                Ink { text: @tr("实际消耗"); color: Theme.text_dim; horizontal-stretch: 0; vertical-alignment: center; }
+                Ink { text: SessionData.cost; color: Theme.text; font-family: Theme.font_mono; font-weight: Theme.font_weight_strong; horizontal-stretch: 0; vertical-alignment: center; }
+            }
+            HorizontalLayout {
+                horizontal-stretch: 0; spacing: Theme.space_8;
+                Ink { text: @tr("Token"); color: Theme.text_dim; horizontal-stretch: 0; vertical-alignment: center; }
+                Ink { text: SessionData.tokens; color: Theme.text; font-family: Theme.font_mono; font-weight: Theme.font_weight_strong; horizontal-stretch: 0; vertical-alignment: center; }
+            }
+            HorizontalLayout {
+                horizontal-stretch: 0; spacing: Theme.space_8;
+                Ink { text: @tr("命中率"); color: Theme.text_dim; horizontal-stretch: 0; vertical-alignment: center; }
+                Ink { text: SessionData.hit_rate; color: Theme.text; font-family: Theme.font_mono; font-weight: Theme.font_weight_strong; horizontal-stretch: 0; vertical-alignment: center; }
+            }
+            close := SmallButton { cross-axis-self-alignment: center; label: "×"; spoken: @tr("关闭"); activated => { SessionData.close_requested(); } }
+        }
+        Rectangle { height: Theme.border_width; background: Theme.hairline; }
+        HorizontalLayout {
+            height: Theme.control_height + Theme.space_8; padding-left: Theme.space_16; padding-right: Theme.space_12; spacing: Theme.space_4;
+            if root.wide : SmallButton { cross-axis-self-alignment: center; directory-glyph: true; label: ""; spoken: @tr("对话目录"); active: SessionData.directory_open; activated => { SessionData.directory_open = !SessionData.directory_open; } }
+            for label[i] in [@tr("全部"), @tr("对话"), @tr("改动")] : SmallButton { cross-axis-self-alignment: center; label: label; active: SessionData.filter == i; activated => { SessionData.set_filter(i); } }
+            SmallButton { cross-axis-self-alignment: center; label: SessionData.all_expanded ? @tr("收起全部过程") : @tr("展开全部过程"); activated => { SessionData.expand_processes(); } }
+            Rectangle { horizontal-stretch: 1; }
+            TextField { cross-axis-self-alignment: center; min-width: Theme.control_height; preferred-width: Theme.settings_nav_width; horizontal-stretch: 1; placeholder: @tr("查找"); text: SessionData.find_text; edited(value) => { SessionData.find(value); } accepted => { SessionData.next_hit(1); } }
+            if SessionData.hits_label != "" : Ink { text: SessionData.hits_label; horizontal-stretch: 0; vertical-alignment: center; }
+            SmallButton { cross-axis-self-alignment: center; label: "‹"; spoken: @tr("上一个"); activated => { SessionData.next_hit(-1); } }
+            SmallButton { cross-axis-self-alignment: center; label: "›"; spoken: @tr("下一个"); activated => { SessionData.next_hit(1); } }
+        }
+        Rectangle { height: Theme.border_width; background: Theme.hairline; }
+        Rectangle {
+            vertical-stretch: 1; clip: true;
+            lane := FocusScope {
+                width: 100%; height: 100%;
+                capture-key-pressed(event) => {
+                    if event.text == Key.Escape {
+                        SessionData.close_requested();
+                        return accept;
+                    }
+                    if event.text == Key.DownArrow {
+                        SessionData.step_session(1);
+                        return accept;
+                    }
+                    if event.text == Key.UpArrow {
+                        SessionData.step_session(-1);
+                        return accept;
+                    }
+                    return reject;
+                }
+            messages := ListView {
+                x: Theme.zero; y: Theme.zero;
+                width: max(Theme.zero, parent.width - root.dir-width);
+                height: parent.height;
+                opacity: root.fade * root.content-opacity;
+                vertical-scrollbar-policy: ScrollBarPolicy.always-on;
+                scrolled => { SessionData.follow_tail = -self.content-y + self.visible-height >= self.content-height - Theme.space_4; }
+                for row[idx] in SessionData.rows : TranscriptRow {
+                    width: messages.visible-width;
+                    index: idx; align: root.restoring && SessionData.align_row == idx;
+                    align_at(offset) => {
+                        root.restoring = false;
+                        messages.content-y = clamp(messages.content-y - offset - SessionData.align_inset,
+                          min(Theme.zero, messages.visible-height - messages.content-height),Theme.zero);
+                    }
+                    entry: row; list-top: messages.absolute-position.y;
+                    tracking: SessionData.opened && root.flash < 0; flash: root.flash; fold: row.turn == root.folding ? root.level : 1;
+                }
+            }
+            if SessionData.previous.length > 0 && root.fade < 1 : previous-stream := ListView {
+                x: Theme.zero; y: Theme.zero;
+                width: messages.width; height: messages.height; opacity: 1 - root.fade; content-y: -SessionData.previous_offset;
+                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                for row in SessionData.previous : TranscriptRow { width: previous-stream.visible-width; entry: row; tracking: false; }
+            }
+            if SessionData.loading && SessionData.rows.length == 0 : VerticalLayout {
+                x: Theme.space_24; y: Theme.space_24; width: max(Theme.zero,messages.width - Theme.space_24 * 2); spacing: Theme.space_12;
+                for fraction in [0.53, 0.89, 0.36] : Rectangle { width: parent.width * fraction; height: Theme.space_12; border-radius: Theme.radius_panel; background: Theme.hairline; }
+            }
+            if SessionData.status != "" && SessionData.rows.length == 0 : Ink { x: Theme.zero; y: Theme.zero; width: messages.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; color: Theme.text_dim; text: SessionData.status; }
+            SmallButton {
+                x: messages.width - self.width - Theme.space_24; y: parent.height - self.height - Theme.space_16;
+                width: self.preferred-width;
+                outlined: true;
+                label: @tr("↓ 最新"); opacity: !root.at-bottom && SessionData.rows.length > 0 ? 1 : 0; visible: self.opacity > 0;
+                animate opacity { duration: Theme.motion_hover; }
+                activated => { SessionData.follow_tail = true; messages.ensure-row-visible(SessionData.rows.length - 1, ScrollBehavior.instant); }
+            }
+            Rectangle {
+                x: messages.x + messages.width; y: Theme.zero; width: root.dir-width; height: parent.height; clip: true; visible: self.width > 0px;
+                background: Theme.bg;
+                Rectangle { x: Theme.zero; y: Theme.zero; width: Theme.border_width; height: parent.height; background: Theme.hairline; }
+                VerticalLayout {
+                    padding-left: Theme.space_8; padding-right: Theme.space_8; spacing: Theme.space_4;
+                    Ink { text: @tr("对话目录") + "  " + SessionData.directory.length; font-weight: Theme.font_weight_strong; height: Theme.row_height_table; }
+                    toc := ListView {
+                        vertical-stretch: 1;
+                        for t in SessionData.directory : Rectangle {
+                            height: card.preferred-height + Theme.space_16;
+                            background: t.turn == SessionData.current_turn || toc-touch.has-hover ? Theme.charge_off : Theme.transparent_color;
+                            animate background {
+                                duration: toc-touch.has-hover ? Theme.motion_row_hover_in : Theme.motion_hover;
+                                easing: ease-out;
+                            }
+                            border-radius: Theme.radius_panel;
+                            card := VerticalLayout {
+                                x: Theme.space_8; y: Theme.space_8; width: parent.width - Theme.space_16 - Theme.space_8; height: self.preferred-height; spacing: Theme.space_4;
+                                Ink { text: t.time == "" ? @tr("你") : @tr("你") + " · " + t.time; color: Theme.text_dim; horizontal-alignment: right; font-size: Theme.font_size_xs; }
+                                Rectangle {
+                                    height: q.preferred-height + Theme.space_8; background: Theme.session_bubble;
+                                    border-radius: Theme.radius_panel; border-top-right-radius: Theme.radius_control;
+                                    q := Text { x: Theme.space_8; y: Theme.space_4; width: parent.width - Theme.space_16; height: self.preferred-height; text: t.question; wrap: word-wrap; overflow: elide; max-lines: 2; font-family: Theme.font_ui; font-size: Theme.font_size_sm; color: Theme.text; horizontal-alignment: right; }
+                                }
+                                HorizontalLayout {
+                                    spacing: Theme.space_4; alignment: start;
+                                    Avatar { side: Theme.icon_size; cross-axis-self-alignment: center; }
+                                    Ink { text: t.steps; color: t.failed ? Theme.low_text : Theme.text_dim; horizontal-stretch: 0; }
+                                    if t.failed : Ink { text: "●"; color: Theme.low_text; horizontal-stretch: 0; }
+                                }
+                                Text { text: t.answer; wrap: word-wrap; overflow: elide; max-lines: 2; font-family: Theme.font_ui; font-size: Theme.font_size_sm; color: Theme.text_mid; }
+                            }
+                            toc-touch := TouchArea { mouse-cursor: pointer; clicked => { SessionData.jump_turn(t.turn); } }
+                        }
+                    }
+                }
+            }
+            }
+        }
+    }
+    if model-hover.has-hover && SessionData.models_tip != "" : Rectangle {
+        x: Theme.space_24; y: header.height - Theme.space_4; width: min(root.width - Theme.space_16, tooltip.preferred-width + Theme.space_16);
+        height: tooltip.preferred-height + Theme.space_8; background: Theme.surface; border-width: Theme.border_width; border-color: Theme.hairline; border-radius: Theme.radius_panel;
+        tooltip := Ink { x: Theme.space_8; y: Theme.space_4; width: parent.width - Theme.space_16; text: SessionData.models_tip; wrap: word-wrap; }
+    }
+}

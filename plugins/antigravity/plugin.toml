@@ -8,6 +8,12 @@ version = "1.0.0"
 kind = "agent"
 notes = "适配 agy 1.5.25 的 brain 会话记录；只接入 antigravity-cli 目录。antigravity、antigravity-ide、antigravity-acp 的 brain 目录本机无 transcript_full.jsonl，未接入。"
 
+[detect]
+commands = ["agy", "antigravity"]
+paths = ["{env:LOCALAPPDATA}/Programs/Antigravity/Antigravity.exe", "{home}/.local/bin/agy", "{home}/.local/bin/agy.exe"]
+windows_apps = ["Antigravity", "Google Antigravity*"]
+linux_desktop = ["antigravity.desktop"]
+
 [[root]]
 path = "{home}/.gemini/antigravity-cli/brain"
 
@@ -36,6 +42,7 @@ model = { first = [
   { regex = { path = "/model" }, pattern = "^(.+)-(low|medium|high|xhigh|max|thinking)$", group = 1 },
   { path = "/model" },
 ] }
+effort = { regex = { path = "/model" }, pattern = "-(low|medium|high|xhigh)$", group = 1 }
 dedup = [{ ctx = "session" }, { path = "/step_index" }]
 input = { path = "/input_tokens" }
 output = { path = "/output_tokens" }
@@ -57,3 +64,56 @@ input = { path = "/input_tokens" }
 output = { path = "/output_tokens" }
 cache_read = { path = "/cache_read_tokens" }
 session = { ctx = "session" }
+
+
+# 会话详情投影：只在用户打开会话时读取，不进入统计扫描。
+[[transcript]]
+stream = "transcript"
+kind = "user"
+when = [{ path = "/type", eq = "USER_INPUT" }]
+text = { path = "/content" }
+time = { path = "/created_at" }
+model = { path = "/model" }
+
+[[transcript]]
+stream = "transcript"
+kind = "assistant"
+when = [{ path = "/type", eq = "PLANNER_RESPONSE" }]
+text = { path = "/content" }
+time = { path = "/created_at" }
+model = { path = "/model" }
+
+[[transcript]]
+stream = "transcript"
+kind = "thinking"
+when = [{ path = "/type", eq = "PLANNER_RESPONSE" }, { path = "/thinking", exists = true }]
+text = { path = "/thinking" }
+time = { path = "/created_at" }
+model = { path = "/model" }
+
+[[transcript]]
+stream = "transcript"
+kind = "tool_call"
+when = [{ path = "/type", eq = "PLANNER_RESPONSE" }]
+each = { path = "/tool_calls" }
+tool_name = { item = "/name" }
+tool_args = { item = "/args" }
+time = { path = "/created_at" }
+model = { path = "/model" }
+
+[[transcript]]
+stream = "transcript"
+kind = "tool_result"
+when = [{ path = "/type", eq = "GENERIC" }]
+text = { path = "/content" }
+exit_code = { path = "/exit_code" }
+time = { path = "/created_at" }
+model = { path = "/model" }
+
+[[transcript]]
+stream = "transcript"
+kind = "event"
+when = [{ path = "/type", in = ["CHECKPOINT", "ERROR_MESSAGE"] }]
+text = { path = "/type" }
+time = { path = "/created_at" }
+model = { path = "/model" }

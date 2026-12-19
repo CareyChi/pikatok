@@ -12,8 +12,11 @@ export { Theme, ThemeMode, QuotaBalanceRow, QuotaGroup, QuotaTone, QuotaWindowRo
 export component PanelWindow inherits Window {
     // 窗口内文字默认取 regular 字重（ui.md §2.2）
     default-font-weight: Theme.font_weight_regular;
-    width: 360px;
-    height: root.panel_height;
+    width: root.placed_width;
+    // 托盘宿主在重新贴边的同一操作中确认窗口高度；独立预览直接随内容定高。
+    in property <length> placed_height: root.panel_height;
+    in property <length> placed_width: 360px;
+    height: root.placed_height;
     no-frame: true;
     always-on-top: true;
     background: Theme.transparent_color;

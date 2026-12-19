@@ -6,10 +6,13 @@ import { Theme } from "../theme.slint";
 import { MetricCell } from "../widgets/metric_cell.slint";
 import { RangeChart, RangeBar } from "../widgets/range_chart.slint";
 import { QuotaBlock, QuotaRowView } from "../widgets/quota_block.slint";
+import { SessionData } from "session.slint";
 import { LedgerView } from "ledger.slint";
 
 export global OverviewData {
     in property <bool> loaded;
+    in-out property <bool> importing;
+    in-out property <int> import_percent;
     in property <bool> failed;
 
     in property <string> cost;
@@ -54,6 +57,34 @@ export component OverviewView inherits Rectangle {
     out property <length> chart-collapsed: i-ledger.collapsed;
     out property <length> chart-container-height: i-chart-wrap.height;
 
+    // 收起严格沿同一条三次缓出曲线倒放；反向时以剩余相位决定时长。
+    private property <float> clock-phase: 0;
+    private property <duration> travel: Theme.motion_instant;
+    private property <bool> open-target: SessionData.opened;
+    private property <bool> underlay-active: !root.open-target && root.reveal == 0;
+    private property <bool> reduced: Theme.reduce_motion;
+    function retarget() {
+        let target = root.open-target ? 1.0 : 0.0;
+        root.travel = Theme.motion_chart * abs(target - root.clock-phase);
+        root.clock-phase = target;
+    }
+    changed open-target => { root.retarget(); }
+    changed reduced => { if root.reduced { root.retarget(); } }
+    init => { root.clock-phase = root.open-target ? 1 : 0; }
+    animate clock-phase { duration: root.travel; easing: linear; }
+    private property <float> tail: 1 - root.clock-phase;
+    private property <float> reveal: 1 - root.tail * root.tail * root.tail;
+    changed reveal => { SessionData.progress = root.reveal; SessionData.phase = root.clock-phase; }
+    private property <length> section-top: i-top.absolute-position.y;
+    private property <length> section-size: i-top.height;
+    changed section-top => { SessionData.section_y = root.section-top; }
+    changed section-size => { SessionData.section_height = root.section-size; }
+    // changed 只报告之后的变化；第一次布局也必须发布真实的上半区几何。
+    Timer { interval: Theme.motion_next_tick; running: true; triggered => {
+        self.running = false;
+        SessionData.section_y = root.section-top; SessionData.section_height = root.section-size;
+        SessionData.progress = root.reveal; SessionData.phase = root.clock-phase;
+    } }
     background: Theme.bg;
 
     VerticalLayout {
@@ -91,16 +122,34 @@ export component OverviewView inherits Rectangle {
                     // 读数行：细线分隔，无卡片底色；点击读数切换柱状图指标
                     i-readouts := Rectangle {
                         // 读数列宽按 14 : 14 : 14 : 9 : 9 分配（ui.md §4.2 读数行）
-                        private property <length> x1: self.width * 14 / 60;
-                        private property <length> x2: self.width * 28 / 60;
-                        private property <length> x3: self.width * 42 / 60;
-                        private property <length> x4: self.width * 51 / 60;
+                        private property <length> x1: round((self.absolute-position.x + self.width * 14 / 60) / 1phx) * 1phx - self.absolute-position.x;
+                        private property <length> x2: round((self.absolute-position.x + self.width * 28 / 60) / 1phx) * 1phx - self.absolute-position.x;
+                        private property <length> x3: round((self.absolute-position.x + self.width * 42 / 60) / 1phx) * 1phx - self.absolute-position.x;
+                        private property <length> x4: round((self.absolute-position.x + self.width * 51 / 60) / 1phx) * 1phx - self.absolute-position.x;
 
                         x: Theme.zero;
                         y: Theme.zero;
                         width: parent.width;
                         height: Theme.overview_readout_height;
 
+                        private property <length> label-size:
+                            metric0.title-natural + Theme.space_16 > metric0.width ||
+                            metric1.title-natural + Theme.space_16 > metric1.width ||
+                            metric2.title-natural + Theme.space_16 > metric2.width ||
+                            metric3.title-natural + Theme.space_16 > metric3.width ||
+                            metric4.title-natural + Theme.space_16 > metric4.width
+                            ? Theme.font_size_compact_label : Theme.font_size_lg;
+
+                        // Normalized geometry follows a resize immediately, without replaying the slide.
+                        private property <float> start: root.chart-metric == 0 ? 0 : root.chart-metric == 1 ? 14 : root.chart-metric == 2 ? 28 : root.chart-metric == 3 ? 42 : 51;
+                        private property <float> units: root.chart-metric < 3 ? 14 : 9;
+                        animate start, units { duration: Theme.motion_slide; easing: ease-in-out; }
+
+                        if OverviewData.loaded : Rectangle {
+                            x: round(i-readouts.width * i-readouts.start / 60 / 1phx) * 1phx;
+                            width: i-readouts.width * i-readouts.units / 60;
+                            background: Theme.charge_off;
+                        }
                         if !OverviewData.loaded : Text {
                             width: 100%;
                             height: 100%;
@@ -112,7 +161,10 @@ export component OverviewView inherits Rectangle {
                             vertical-alignment: center;
                         }
 
-                        if OverviewData.loaded : MetricCell {
+                        metric0 := MetricCell {
+                            interactive: root.underlay-active;
+                            visible: OverviewData.loaded;
+                            label-size: i-readouts.label-size;
                             x: Theme.zero;
                             y: Theme.zero;
                             width: i-readouts.x1;
@@ -120,12 +172,16 @@ export component OverviewView inherits Rectangle {
                             label: @tr("折算金额");
                             value: OverviewData.cost;
                             selected: root.chart-metric == 0;
+                            edge-visible: self.selected && i-readouts.start == 0;
                             clicked => {
-                                root.metric-selected(0);
+                                if !SessionData.opened && root.reveal == 0 { root.metric-selected(0); }
                             }
                         }
 
-                        if OverviewData.loaded : MetricCell {
+                        metric1 := MetricCell {
+                            interactive: root.underlay-active;
+                            visible: OverviewData.loaded;
+                            label-size: i-readouts.label-size;
                             x: i-readouts.x1;
                             y: Theme.zero;
                             width: i-readouts.x2 - i-readouts.x1;
@@ -133,12 +189,16 @@ export component OverviewView inherits Rectangle {
                             label: @tr("Token 用量");
                             value: OverviewData.tokens;
                             selected: root.chart-metric == 1;
+                            edge-visible: self.selected && i-readouts.start == 14;
                             clicked => {
-                                root.metric-selected(1);
+                                if !SessionData.opened && root.reveal == 0 { root.metric-selected(1); }
                             }
                         }
 
-                        if OverviewData.loaded : MetricCell {
+                        metric2 := MetricCell {
+                            interactive: root.underlay-active;
+                            visible: OverviewData.loaded;
+                            label-size: i-readouts.label-size;
                             x: i-readouts.x2;
                             y: Theme.zero;
                             width: i-readouts.x3 - i-readouts.x2;
@@ -146,12 +206,16 @@ export component OverviewView inherits Rectangle {
                             label: @tr("请求数");
                             value: OverviewData.requests;
                             selected: root.chart-metric == 2;
+                            edge-visible: self.selected && i-readouts.start == 28;
                             clicked => {
-                                root.metric-selected(2);
+                                if !SessionData.opened && root.reveal == 0 { root.metric-selected(2); }
                             }
                         }
 
-                        if OverviewData.loaded : MetricCell {
+                        metric3 := MetricCell {
+                            interactive: root.underlay-active;
+                            visible: OverviewData.loaded;
+                            label-size: i-readouts.label-size;
                             x: i-readouts.x3;
                             y: Theme.zero;
                             width: i-readouts.x4 - i-readouts.x3;
@@ -159,12 +223,16 @@ export component OverviewView inherits Rectangle {
                             label: @tr("缓存命中率");
                             value: OverviewData.hit_rate;
                             selected: root.chart-metric == 3;
+                            edge-visible: self.selected && i-readouts.start == 42;
                             clicked => {
-                                root.metric-selected(3);
+                                if !SessionData.opened && root.reveal == 0 { root.metric-selected(3); }
                             }
                         }
 
-                        if OverviewData.loaded : MetricCell {
+                        metric4 := MetricCell {
+                            interactive: root.underlay-active;
+                            visible: OverviewData.loaded;
+                            label-size: i-readouts.label-size;
                             x: i-readouts.x4;
                             y: Theme.zero;
                             width: i-readouts.width - i-readouts.x4;
@@ -172,34 +240,35 @@ export component OverviewView inherits Rectangle {
                             label: @tr("输出占比");
                             value: OverviewData.output_share;
                             selected: root.chart-metric == 4;
+                            edge-visible: self.selected && i-readouts.start == 51;
                             clicked => {
-                                root.metric-selected(4);
+                                if !SessionData.opened && root.reveal == 0 { root.metric-selected(4); }
                             }
                         }
 
                         if OverviewData.loaded : Rectangle {
-                            x: i-readouts.x1;
+                            x: i-readouts.x1 - self.width;
                             y: Theme.zero;
                             width: Theme.border_width;
                             height: i-readouts.height;
                             background: Theme.hairline;
                         }
                         if OverviewData.loaded : Rectangle {
-                            x: i-readouts.x2;
+                            x: i-readouts.x2 - self.width;
                             y: Theme.zero;
                             width: Theme.border_width;
                             height: i-readouts.height;
                             background: Theme.hairline;
                         }
                         if OverviewData.loaded : Rectangle {
-                            x: i-readouts.x3;
+                            x: i-readouts.x3 - self.width;
                             y: Theme.zero;
                             width: Theme.border_width;
                             height: i-readouts.height;
                             background: Theme.hairline;
                         }
                         if OverviewData.loaded : Rectangle {
-                            x: i-readouts.x4;
+                            x: i-readouts.x4 - self.width;
                             y: Theme.zero;
                             width: Theme.border_width;
                             height: i-readouts.height;
@@ -262,12 +331,13 @@ export component OverviewView inherits Rectangle {
                         }
 
                         if OverviewData.quota_loaded : QuotaBlock {
+                            interactive: root.underlay-active;
                             vertical-stretch: 1;
                             min-height: Theme.zero;
                             has-accounts: OverviewData.has_accounts;
                             rows: OverviewData.quota_rows;
                             add-account => {
-                                OverviewData.add_account_activated();
+                                if !SessionData.opened && root.reveal == 0 { OverviewData.add_account_activated(); }
                             }
                         }
 
@@ -297,9 +367,18 @@ export component OverviewView inherits Rectangle {
         }
 
         // —— 下半区：整宽汇总与明细表（ui.md §4.3）——
-        i-ledger := LedgerView {
-            vertical-stretch: 1;
-            collapse_range: Theme.overview_chart_height;
-        }
+        anchor := Rectangle { vertical-stretch: 1; }
+    }
+    // 展开只移动覆盖面；原始读数和图表的布局始终以占位为准。
+    if SessionData.opened || root.reveal > 0 : TouchArea {
+        scroll-event(e) => { return accept; }
+    }
+    i-ledger := LedgerView {
+        x: Theme.zero;
+        y: anchor.y * (1 - root.reveal);
+        width: root.width;
+        height: root.height - self.y;
+        reveal: root.reveal;
+        collapse_range: Theme.overview_chart_height;
     }
 }

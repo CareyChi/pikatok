@@ -125,7 +125,7 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
 
 // WAL 模式的库已全部检查点：没有 `-shm`，且 `-wal` 不存在或为空。
 // 客户端正常退出会清理这两个文件，此时只读连接无法创建 `-shm`（Windows 上报 disk I/O error）。
-fn is_checkpointed_wal(path: &Path) -> io::Result<bool> {
+pub(crate) fn is_checkpointed_wal(path: &Path) -> io::Result<bool> {
     if sibling(path, "-shm").try_exists()? {
         return Ok(false);
     }
@@ -155,14 +155,14 @@ fn file_uri(path: &Path, query: &str) -> rusqlite::Result<String> {
 }
 
 // 不加锁、不访问 `-wal` 与 `-shm`：库内容已完整，且不会在客户端目录创建任何文件。
-fn open_immutable(path: &Path) -> rusqlite::Result<Connection> {
+pub(crate) fn open_immutable(path: &Path) -> rusqlite::Result<Connection> {
     Connection::open_with_flags(
         file_uri(path, "mode=ro&immutable=1")?,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
     )
 }
 
-fn open_readonly(path: &Path) -> rusqlite::Result<Connection> {
+pub(crate) fn open_readonly(path: &Path) -> rusqlite::Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
     if sibling(path, "-shm").exists() {
         // 使用客户端现有的 WAL 索引，禁止 SQLite 创建或更新该文件。
@@ -179,7 +179,10 @@ fn open_readonly(path: &Path) -> rusqlite::Result<Connection> {
     }
 }
 
-fn prepare_query<'a>(conn: &'a Connection, query: &str) -> rusqlite::Result<Statement<'a>> {
+pub(crate) fn prepare_query<'a>(
+    conn: &'a Connection,
+    query: &str,
+) -> rusqlite::Result<Statement<'a>> {
     let mut batch = Batch::new(conn, query);
     let stmt = batch.next()?.ok_or(Error::InvalidQuery)?;
     if !stmt.readonly() || batch.next()?.is_some() {
@@ -202,7 +205,7 @@ fn bind_cursor(cursor: Option<&Value>) -> rusqlite::Result<SqlValue> {
     }
 }
 
-fn column_value(value: ValueRef<'_>) -> rusqlite::Result<Value> {
+pub(crate) fn column_value(value: ValueRef<'_>) -> rusqlite::Result<Value> {
     Ok(match value {
         ValueRef::Integer(number) => Value::from(number),
         ValueRef::Real(number) => Value::from(number),

@@ -1,0 +1,26 @@
+// A clipped view of one shared moving selection, in the local button coordinates.
+import { Theme } from "../theme.slint";
+
+export global SelectionGeometry {
+    public pure function visible_width(left: length, span: length, viewport: length) -> length {
+        return max(Theme.zero, min(viewport, left + span) - clamp(left, Theme.zero, viewport));
+    }
+}
+
+export component SelectionSlice inherits Rectangle {
+    in property <length> left;
+    in property <length> span;
+    in property <bool> outlined;
+    visible: SelectionGeometry.visible_width(root.left, root.span, root.width) > Theme.zero;
+    clip: true;
+
+    Rectangle {
+        x: root.left;
+        width: root.span;
+        height: root.height;
+        border-radius: root.border-radius;
+        background: root.outlined ? Theme.surface : Theme.charge;
+        border-width: root.outlined ? Theme.border_width : Theme.zero;
+        border-color: Theme.charge;
+    }
+}

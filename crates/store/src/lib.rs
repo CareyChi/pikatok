@@ -9,6 +9,7 @@ mod query;
 mod quota;
 mod quota_history;
 mod rollup;
+mod session_models;
 mod write;
 mod writer;
 
@@ -36,14 +37,19 @@ pub use quota::{
 };
 pub use quota_history::query_balance_days_left;
 pub use rollup::rebuild_rollup;
+pub use session_models::{
+    ModelEffort, SessionModel, query_model_efforts, query_session_models,
+    query_session_primary_models,
+};
 pub use write::{UsageFile, WriteStats, reprice, reprice_with_state, reset_file, write_usage};
-pub use writer::{ChangeSignal, WriterHandle, spawn_writer};
+pub use writer::{ChangeSignal, WriterHandle, register_plugin, spawn_writer};
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags};
+pub use rusqlite::Connection;
+use rusqlite::OpenFlags;
 use thiserror::Error;
 
 const MIGRATIONS: &[&str] = &[
@@ -53,6 +59,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migration_4.sql"),
     include_str!("migration_5.sql"),
     include_str!("migration_6.sql"),
+    include_str!("migration_7.sql"),
+    include_str!("migration_8.sql"),
+    include_str!("migration_9.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 
@@ -116,7 +125,7 @@ pub fn open(path: impl AsRef<Path>) -> Result<Connection, StoreError> {
     Ok(connection)
 }
 
-/// 删除用量表的二级索引，保留去重唯一约束。
+/// 旧版批量维护接口。新导入不调用它；来源与非空标题索引始终保留。
 pub fn drop_secondary_indexes(connection: &mut Connection) -> Result<(), StoreError> {
     let transaction = connection.transaction()?;
     for definition in index_definitions() {
@@ -130,7 +139,7 @@ pub fn drop_secondary_indexes(connection: &mut Connection) -> Result<(), StoreEr
 /// 补齐用量表的二级索引；重复调用不会改变已有索引。
 pub fn ensure_indexes(connection: &mut Connection) -> Result<(), StoreError> {
     let transaction = connection.transaction()?;
-    for definition in index_definitions() {
+    for definition in all_index_definitions() {
         transaction.execute_batch(&definition.replacen(
             "CREATE INDEX ",
             "CREATE INDEX IF NOT EXISTS ",
@@ -148,6 +157,15 @@ fn index_definitions() -> impl Iterator<Item = &'static str> {
         .filter(|line| line.starts_with("CREATE INDEX "))
 }
 
+fn all_index_definitions() -> impl Iterator<Item = &'static str> {
+    index_definitions().chain(
+        MIGRATIONS[8]
+            .split(';')
+            .map(str::trim)
+            .filter(|sql| sql.starts_with("CREATE INDEX ")),
+    )
+}
+
 fn index_name(definition: &str) -> &str {
     definition
         .split_whitespace()
@@ -162,7 +180,7 @@ fn restore_missing_indexes(connection: &mut Connection) -> Result<(), StoreError
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<Result<std::collections::BTreeSet<_>, _>>()?
     };
-    if index_definitions().any(|definition| !present.contains(index_name(definition))) {
+    if all_index_definitions().any(|definition| !present.contains(index_name(definition))) {
         ensure_indexes(connection)?;
     }
     Ok(())

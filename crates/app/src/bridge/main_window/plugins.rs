@@ -26,6 +26,7 @@ use store::{ChangeSignal, StreamStats};
 use self::load::{Access, Entry, ManualRoot, PathKind};
 use super::{
     ledger::format::{format_timestamp, format_u64_commas},
+    plugin_meta::insert_plugin,
     ui::{
         MainWindow, PluginAccess, PluginConsent, PluginErrorRow, PluginGroup, PluginHostRow,
         PluginInputRow, PluginOrigin, PluginPathKind, PluginPathRow, PluginRootRow, PluginRow,
@@ -338,8 +339,18 @@ impl PluginSettings {
         }
 
         let model = &self.rows;
+        // 行顺序或分组变化会使按下时捕获的索引失效；只刷新文字不打断拖动。
+        if (data.get_row_pressed() || !data.get_dragging_id().is_empty())
+            && (model.row_count() != next.len()
+                || next.iter().enumerate().any(|(i, row)| {
+                    model
+                        .row_data(i)
+                        .is_none_or(|old| old.id != row.id || old.group != row.group)
+                }))
+        {
+            data.invoke_end_drag();
+        }
         let mut index = 0;
-        let mut removed = false;
         while let Some(current) = model.row_data(index) {
             if next
                 .iter()
@@ -348,7 +359,6 @@ impl PluginSettings {
                 index += 1;
             } else {
                 model.remove(index);
-                removed = true;
             }
         }
         for (index, row) in next.into_iter().enumerate() {
@@ -372,10 +382,6 @@ impl PluginSettings {
                 }
                 None => model.insert(index, row),
             }
-        }
-        // 换组的行换了界面实例，按下它的那次拖动无法再完成。
-        if removed {
-            data.invoke_end_drag();
         }
     }
 
@@ -611,7 +617,7 @@ impl PluginSettings {
         }
     }
 
-    /// 同一分组内两行交换位置，并写入设置的软件顺序（ui.md §4.6、decisions.md D124）。
+    /// 同一分组内将源行插入目标位置，并写入设置的软件顺序（ui.md §4.6、decisions.md D124）。
     fn reorder(&self, window: &MainWindow, from: &str, to: &str) {
         let (Some(from_entry), Some(to_entry)) = (self.entry(from), self.entry(to)) else {
             return;
@@ -619,19 +625,14 @@ impl PluginSettings {
         if from == to || group(from_entry) != group(to_entry) {
             return;
         }
-        let mut order = self.settings.get().plugins.order;
-        let mut unlisted: Vec<String> = self
-            .entries
-            .iter()
-            .map(|entry| entry.id.clone())
-            .filter(|id| !order.contains(id))
-            .collect();
-        unlisted.sort();
-        order.extend(unlisted);
-        let (Some(first), Some(second)) = (position(&order, from), position(&order, to)) else {
+        let Some(order) = insert_plugin(
+            self.settings.get().plugins.order,
+            self.entries.iter().map(|e| e.id.as_str()),
+            from,
+            to,
+        ) else {
             return;
         };
-        order.swap(first, second);
         let sent = self
             .settings
             .update(|settings| settings.plugins.order = order);
@@ -871,6 +872,10 @@ impl ViewModule for PluginSettings {
                 }
             }
             ChangeSignal::Purged { .. } => self.request_stats(),
+            ChangeSignal::RollupRebuilt => {
+                self.request(Job::Load);
+                self.request_stats();
+            }
             _ => {}
         }
     }
@@ -1064,8 +1069,9 @@ fn group(entry: &Entry) -> PluginGroup {
     if entry.status == PluginStatus::LoadFailed {
         return PluginGroup::Failed;
     }
-    let found =
-        !entry.auto_roots.is_empty() || entry.manual_roots.iter().any(|manual| manual.exists);
+    let found = entry.installed.unwrap_or_else(|| {
+        !entry.auto_roots.is_empty() || entry.manual_roots.iter().any(|manual| manual.exists)
+    });
     if found {
         PluginGroup::Found
     } else {
@@ -1163,6 +1169,7 @@ fn slint_access(access: &Access) -> PluginAccess {
     PluginAccess {
         paths: model_of(access.paths.iter().map(|path| PluginPathRow {
             kind: match path.kind {
+                PathKind::Detection => PluginPathKind::Detection,
                 PathKind::Root => PluginPathKind::Root,
                 PathKind::Files => PluginPathKind::Files,
                 PathKind::Excluded => PluginPathKind::Excluded,

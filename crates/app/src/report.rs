@@ -18,12 +18,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use app::platform::file_key;
 use app::resources;
-use app::usage::{UsageConfig, WriterSink, read_file_states, read_plugin_rows, spawn_usage};
+use app::usage::{UsageConfig, WriterSink, read_file_states, read_plugin_rows, spawn_report_usage};
 use ingest::{ScanReport, UsageEngine, UsageSink};
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use model::{
-    Account, Currency, Decimal, DuplicatePolicy, FileState, Money, PluginPatch, Pricer,
-    PricingStatus, QuotaWindow, ServiceTier, Unit, UsageRecord, WriteRequest, dedup_key,
+    Account, Currency, Decimal, DuplicatePolicy, FileState, Money, Pricer, PricingStatus,
+    QuotaWindow, ServiceTier, Unit, UsageRecord, WriteRequest, dedup_key,
 };
 use plugin::{
     BuiltinPlugin, Environment, HostInfo, InputType, Manifest, PluginKind, PluginSource,
@@ -484,8 +484,8 @@ fn summary(
         for plugin in load_plugins(&entries, &user_plugin_dir, &host_info(), &rows)? {
             if plugin.source == PluginSource::User {
                 plugin_prices.remove(&plugin.id);
-                if plugin.status == PluginStatus::Enabled {
-                    let manifest = plugin.manifest.as_ref().expect("启用的插件有清单");
+                if plugin.authorized() {
+                    let manifest = plugin.manifest.as_ref().expect("已授权插件有清单");
                     match plugin_price_table(manifest) {
                         Ok(Some(table)) => {
                             plugin_prices.insert(plugin.id, table);
@@ -505,7 +505,7 @@ fn summary(
     }
     let pricer = make_pricer_with_plugin_prices(prices, plugin_prices);
     let writer = spawn_writer(connection, pricer, context.tz.clone())?;
-    let usage = spawn_usage(UsageConfig {
+    let usage = spawn_report_usage(UsageConfig {
         db_path: db.clone(),
         builtin,
         user_plugin_dir,
@@ -894,7 +894,8 @@ fn plugin_run_quota(
         directory: &manifest.plugin.id,
         manifest: &text,
     }];
-    let plugins = load_plugins(&builtin, &scratch.path().join("plugins"), &host_info(), &[])?;
+    let mut plugins = load_plugins(&builtin, &scratch.path().join("plugins"), &host_info(), &[])?;
+    plugin::enable_explicit_builtins(&mut plugins, &[]);
     let engine = QuotaEngine::new(&plugins, context.env.clone());
     match engine.fetch(
         &account,
@@ -936,7 +937,8 @@ fn plugin_run(
         directory: &manifest.plugin.id,
         manifest: &text,
     }];
-    let plugins = load_plugins(&builtin, &scratch.path().join("plugins"), &host_info(), &[])?;
+    let mut plugins = load_plugins(&builtin, &scratch.path().join("plugins"), &host_info(), &[])?;
+    plugin::enable_explicit_builtins(&mut plugins, &[]);
     let load_errors: Vec<String> = plugins
         .iter()
         .flat_map(|plugin| {
@@ -1032,6 +1034,7 @@ struct Canon {
     service_tier: ServiceTier,
     session: Option<String>,
     session_title: Option<String>,
+    effort: Option<String>,
     cwd: Option<String>,
     subagent: bool,
     /// 依次为 input、cache_read、cache_write_5m、cache_write_1h、output、reasoning。
@@ -1053,6 +1056,7 @@ impl Canon {
             service_tier: record.service_tier,
             session: record.session.clone(),
             session_title: record.session_title.clone(),
+            effort: record.effort.clone(),
             cwd: record.cwd.clone(),
             subagent: record.subagent,
             tokens: [
@@ -1079,6 +1083,7 @@ impl Canon {
             "service_tier": self.service_tier.as_str(),
             "session": self.session,
             "session_title": self.session_title,
+            "effort": self.effort,
             "cwd": self.cwd,
             "subagent": self.subagent,
             "tokens": {
@@ -1110,6 +1115,7 @@ struct DbRow {
     reported_cost: Option<i64>,
     reported_currency: Option<String>,
     session_title: Option<String>,
+    effort: Option<String>,
 }
 
 impl DbRow {
@@ -1133,6 +1139,7 @@ impl DbRow {
             service_tier: self.service_tier.parse()?,
             session: self.session,
             session_title: self.session_title,
+            effort: self.effort,
             cwd: self.cwd,
             subagent: self.subagent != 0,
             tokens,
@@ -1501,7 +1508,8 @@ fn import_pass(
             manifest,
         })
         .collect();
-    let plugins = load_plugins(&entries, user_dir, &host_info(), &rows)?;
+    let mut plugins = load_plugins(&entries, user_dir, &host_info(), &rows)?;
+    plugin::enable_explicit_builtins(&mut plugins, &rows);
     let mut issues = Vec::new();
     for plugin in &plugins {
         issues.extend(
@@ -1515,16 +1523,9 @@ fn import_pass(
             && plugin.status == PluginStatus::Enabled
             && !rows.iter().any(|row| row.id == plugin.id)
         {
-            sink.inner.request(WriteRequest::PluginState {
+            sink.inner.request(WriteRequest::PluginRegistered {
                 id: plugin.id.clone(),
-                patch: PluginPatch {
-                    enabled: Some(true),
-                    approved_digest: None,
-                    approved_access: None,
-                    extra_roots: None,
-                    usage_digest: None,
-                    dedup_digest: None,
-                },
+                installed: None,
             });
         }
     }
@@ -1554,7 +1555,7 @@ fn final_rows(db: &Path, plugin_id: &str) -> Result<Vec<Canon>, Box<dyn Error>> 
     let mut statement = connection.prepare(
         "SELECT u.plugin_id, u.dedup, u.ts, u.model, u.provider, u.service_tier, u.session,
                 p.path, u.subagent, u.input, u.cache_read, u.cache_write_5m, u.cache_write_1h,
-                u.output, u.reasoning, u.reported_cost, u.reported_currency, u.session_title
+                u.output, u.reasoning, u.reported_cost, u.reported_currency, u.session_title, u.effort
          FROM usage_events AS u LEFT JOIN projects AS p ON p.id = u.project_id",
     )?;
     let rows = statement
@@ -1580,6 +1581,7 @@ fn final_rows(db: &Path, plugin_id: &str) -> Result<Vec<Canon>, Box<dyn Error>> 
                 reported_cost: row.get(15)?,
                 reported_currency: row.get(16)?,
                 session_title: row.get(17)?,
+                effort: row.get(18)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1633,7 +1635,7 @@ fn read_lines(path: &Path) -> Result<Vec<Value>, Box<dyn Error>> {
     Ok(values)
 }
 
-const EXPECTED_KEYS: [&str; 18] = [
+const EXPECTED_KEYS: [&str; 19] = [
     "timestamp",
     "model",
     "dedup",
@@ -1641,6 +1643,7 @@ const EXPECTED_KEYS: [&str; 18] = [
     "service_tier",
     "session",
     "session_title",
+    "effort",
     "cwd",
     "subagent",
     "input",
@@ -1726,6 +1729,7 @@ fn expected_canon(plugin_id: &str, value: &Value, raw: bool) -> Result<Canon, St
         service_tier,
         session: text_field(object, "session")?,
         session_title: text_field(object, "session_title")?,
+        effort: text_field(object, "effort")?,
         cwd: text_field(object, "cwd")?,
         subagent,
         tokens: [
@@ -2163,6 +2167,115 @@ mod tests {
     use super::*;
 
     #[test]
+    fn effort_digest_replays_present_logs_once_without_rebilling_or_dropping_vanished() {
+        let sandbox = TempDir::new("pikatok-fixture-effort").unwrap();
+        let mut env = Environment::current().unwrap();
+        env.home = sandbox.path().join("home");
+        env.variables.clear();
+        let root = env.home.join("fictional-history");
+        fs::create_dir_all(&root).unwrap();
+        let db = sandbox.path().join("sample.db");
+        let roots = UserRootMap::new();
+        let user_dir = sandbox.path().join("plugins");
+        let old = r#"
+[plugin]
+api_version=1
+id="fictional"
+name="Fictional"
+version="1.0.0"
+kind="agent"
+[[root]]
+path="{home}/fictional-history"
+[[stream]]
+id="log"
+format="jsonl"
+globs=["*.jsonl"]
+[[stream.rule]]
+when=[{path="/kind",eq="usage"}]
+[stream.rule.emit]
+dedup=[{path="/id"}]
+timestamp={const=1700000000,time="unix_s"}
+model={const="synthetic-model"}
+input={const=7}
+output={const=2}
+"#;
+        let current = old.replace(
+            "[[stream.rule]]",
+            "[[stream.rule]]\nwhen=[{path='/kind',eq='settings'}]\nset={level={path='/level'}}\n\n[[stream.rule]]"
+        ) + "effort={ctx='level'}\nsession={path='/session_id'}\n";
+        for id in ["kept", "vanished"] {
+            let config = json!({"kind":"settings","level":"high"});
+            let entry = json!({"kind":"usage","id":id,"session_id":"synthetic-session"});
+            fs::write(
+                root.join(format!("{id}.jsonl")),
+                if id == "kept" {
+                    format!("{config}\n{entry}\n{entry}\n")
+                } else {
+                    format!("{config}\n{entry}\n")
+                },
+            )
+            .unwrap();
+        }
+        let pricer: Pricer = Arc::new(|_| model::Priced {
+            status: PricingStatus::Priced,
+            price_model: Some("synthetic-model".into()),
+            price_from: None,
+            tier: None,
+            cost: Some(Money {
+                currency: Currency::Usd,
+                nano: 12345,
+            }),
+        });
+        let run = |m: &str| {
+            let batch = import_round(
+                &db,
+                &[("fictional".into(), m.into())],
+                &user_dir,
+                &env,
+                &roots,
+                &pricer,
+            )
+            .unwrap();
+            assert!(batch.issues.is_empty(), "{:?}", batch.issues);
+            batch.raw.len()
+        };
+        let ledger = || {
+            let c = store::open_read_only(&db).unwrap();
+            type SavedUsage = (String, i64, i64, String, i64);
+            let mut query = c.prepare(
+                "SELECT hex(dedup), input, output, currency, cost FROM usage_events ORDER BY dedup"
+            ).unwrap();
+            let rows = query
+                .query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .unwrap()
+                .collect::<Result<Vec<SavedUsage>, _>>()
+                .unwrap();
+            let rollup: (i64, i64) = c
+                .query_row(
+                    "SELECT SUM(requests),SUM(cost) FROM daily_rollup",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            (rows, rollup)
+        };
+        assert_eq!(run(old), 3);
+        let history = ledger();
+        assert_eq!(history.1, (2, 24690));
+        assert_eq!(history.0.len(), 2);
+        fs::remove_file(root.join("vanished.jsonl")).unwrap();
+        assert_eq!(run(&current), 2);
+        assert_eq!(ledger(), history);
+        let c = store::open_read_only(&db).unwrap();
+        let enriched:i64 = c.query_row("SELECT COUNT(*) FROM usage_events WHERE effort='high' AND session='synthetic-session'",[],|r|r.get(0)).unwrap();
+        assert_eq!(enriched, 1);
+        assert_eq!(run(&current), 0);
+        assert_eq!(ledger(), history);
+    }
+
+    #[test]
     fn expected_session_title_matches_record() {
         let mut expected = json!({
             "timestamp": "2026-01-01T00:00:00Z",
@@ -2185,6 +2298,7 @@ mod tests {
             service_tier: ServiceTier::Standard,
             session: None,
             session_title: Some("测试会话".to_owned()),
+            effort: None,
             cwd: None,
             subagent: false,
             granularity: model::Granularity::Request,
@@ -2412,6 +2526,39 @@ quota = [
         // 16 500 000 纳元 = 0.0165 美元：r1 7 500 000 + r2 9 000 000。
         assert!(out.contains("金额：USD 0.016500000"), "{out}");
         assert!(out.contains("unpriced_model"), "{out}");
+    }
+
+    #[test]
+    fn explicit_offline_report_can_verify_a_sample_of_an_uninstalled_client() {
+        let work = TempDir::new("pikatok-report-test-explicit").unwrap();
+        copy_manifest(work.path());
+        let manifest_path = work.path().join(MANIFEST_FILE);
+        let manifest = fs::read_to_string(&manifest_path).unwrap();
+        fs::write(
+            &manifest_path,
+            format!("{manifest}\n[detect]\npaths=['{{home}}/fictional-missing-payload']\n"),
+        )
+        .unwrap();
+        let logs = work.path().join("logs");
+        write_lines(&logs.join("synthetic.jsonl"), &LOG);
+        let plugin = work.path().to_str().unwrap();
+        let (code, out, err) = cli(&["--plugin", plugin], context(Some(&logs)));
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(out.contains("请求 3 条"), "{out}");
+        let (code, out, err) = cli(
+            &[
+                "plugin",
+                "run",
+                plugin,
+                "--usage",
+                "--root",
+                logs.to_str().unwrap(),
+                logs.join("synthetic.jsonl").to_str().unwrap(),
+            ],
+            context(None),
+        );
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(out.contains("标准记录 4 条"), "{out}");
     }
 
     #[test]

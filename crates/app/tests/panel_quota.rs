@@ -463,6 +463,46 @@ fn many_accounts_stop_growing_the_panel_at_its_maximum_height() {
     assert!(notified.get() > 0);
 }
 
+/// 冷启动时首个可见帧与后续帧必须使用相同的已排版高度。
+#[test]
+fn first_tray_hover_anchors_using_the_laid_out_panel_height() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+    let panel = PanelWindow::new().unwrap();
+    window.set_size(slint::PhysicalSize::new(360, 560));
+    let accounts: Vec<_> = (1..=8)
+        .map(|id| {
+            data(
+                id,
+                "示例账户",
+                vec![window_row("5h", 300), window_row("7d", 10_080)],
+            )
+        })
+        .collect();
+    show_quota(
+        &panel,
+        true,
+        false,
+        Some(&quota_groups(&accounts, &now(), QuotaOrder::Remaining)),
+    );
+
+    let before_show = app::bridge::panel_quota::measure_panel(&panel);
+    panel.show().unwrap();
+    window.request_redraw();
+    window.draw_if_needed(|renderer| {
+        let mut buffer = vec![slint::Rgb8Pixel::default(); 360 * 560];
+        renderer.render(&mut buffer, 360);
+    });
+    let after_draw = panel.get_panel_height();
+    let work_bottom = 1000.0;
+    let top = work_bottom - 8.0 - before_show;
+    assert_eq!(
+        top + after_draw,
+        work_bottom - 8.0,
+        "首次定位高 {before_show}，首帧绘制高 {after_draw}"
+    );
+}
+
 fn window_row(item: &str, minutes: u32) -> QuotaSnapshot {
     window(item, 500_000, minutes, 60)
 }

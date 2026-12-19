@@ -2,8 +2,6 @@
 //!
 //! 设置环境变量 `PIKATOK_SCREENSHOT_DIR` 时把离屏渲染的画面写到该目录。数据全部为虚构。
 
-mod common;
-
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -187,6 +185,24 @@ struct Screen {
 impl Screen {
     /// 按浅色与深色各渲染一次；布局的绑定环只在渲染时暴露，因此不写文件时也渲染。
     fn shoot(&self, window: &MainWindow, name: &str, width: u32, height: u32, scale: f32) {
+        if self.directory.is_some()
+            && matches!(
+                name,
+                "normal-986x616"
+                    | "quota-many-986x616"
+                    | "empty-range"
+                    | "clients-overflow"
+                    | "bar-hover"
+            )
+        {
+            for (extra, dpi) in [(1.5, 150), (1.75, 175)] {
+                self.paint(window, &format!("{name}-{dpi}"), width, height, extra);
+            }
+        }
+        self.paint(window, name, width, height, scale);
+    }
+
+    fn paint(&self, window: &MainWindow, name: &str, width: u32, height: u32, scale: f32) {
         window
             .window()
             .dispatch_event(WindowEvent::ScaleFactorChanged {
@@ -318,6 +334,7 @@ fn write(db: &Path, samples: &[Sample]) {
             service_tier: ServiceTier::Standard,
             session: None,
             session_title: None,
+            effort: None,
             cwd: sample.project.map(Into::into),
             subagent: false,
             granularity: Granularity::Request,
@@ -596,11 +613,30 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     adapter: Rc<MinimalSoftwareWindow>,
     events: &Events,
 ) {
-    common::init_resources();
     let dir = std::env::temp_dir().join(format!("pikatok-overview-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("pikatok.db");
     drop(store::open(&db_path).unwrap());
+    // Isolated synthetic registry: this test is independent of software installed on the host.
+    for id in ["example-agent", "example-second-agent"] {
+        let plugin = dir.join("builtin").join(id);
+        fs::create_dir_all(&plugin).unwrap();
+        fs::write(
+            plugin.join("plugin.toml"),
+            format!(
+                "[plugin]\napi_version=1\nid='{id}'\nname='{id}'\nversion='1.0.0'\nkind='agent'\n"
+            ),
+        )
+        .unwrap();
+        store::open(&db_path).unwrap().execute(
+            "INSERT INTO plugins(id,enabled,extra_roots) VALUES (?1,1,'[]') ON CONFLICT(id) DO UPDATE SET enabled=1", [id]
+        ).unwrap();
+    }
+    app::resources::init(
+        &dir.join("builtin"),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../pricing/data/prices.json"),
+    )
+    .unwrap();
     // 插件目录位置放一个文件，使首次额度读取失败。
     let blocked_plugins = dir.join("plugins");
     fs::write(&blocked_plugins, "").unwrap();
@@ -608,7 +644,9 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     verify_overview_chart_collapse(&adapter);
     let screen = Screen {
         adapter,
-        directory: std::env::var_os("PIKATOK_SCREENSHOT_DIR").map(PathBuf::from),
+        directory: std::env::var_os("PIKATOK_OVERVIEW_SHOTS")
+            .or_else(|| std::env::var_os("PIKATOK_SCREENSHOT_DIR"))
+            .map(PathBuf::from),
     };
     if let Some(directory) = &screen.directory {
         fs::create_dir_all(directory).unwrap();
@@ -818,6 +856,20 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     screen.shoot(&window, "normal-960x600", 960, 600, 1.0);
     screen.shoot(&window, "normal-150", 986, 616, 1.5);
 
+    if screen.directory.is_some() {
+        // 七日图中有金额的日期柱；展示该柱的日期及非空金额，再恢复指针。
+        screen.paint(&window, "bar-idle", 986, 616, 1.0);
+        window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(262., 278.),
+        });
+        let until = Instant::now() + Duration::from_millis(280);
+        while Instant::now() < until {
+            pump(events);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        screen.shoot(&window, "bar-hover", 986, 616, 1.0);
+        window.window().dispatch_event(WindowEvent::PointerExited);
+    }
     // 指针沿右 1/3 额度块的字母标列下移，悬停详情浮层出现并排版。
     let size = PhysicalSize::new(986, 616);
     window
@@ -909,6 +961,22 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     assert_eq!(data.get_cost(), "—");
     assert_eq!(data.get_output_share(), "—");
     assert_eq!(data.get_quota_rows().row_count(), 2);
+    if screen.directory.is_some() {
+        let mut c = chart.borrow_mut();
+        c.select(empty_day);
+        c.apply_series(read_series(empty_day, None).unwrap());
+        sync_chart(&window, &c);
+        drop(c);
+        pump_until(events, || {
+            !ledger.get_loading() && ledger.get_requests().row_count() == 0
+        });
+        let until = Instant::now() + Duration::from_millis(360);
+        while Instant::now() < until {
+            pump(events);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        screen.shoot(&window, "empty-range", 986, 616, 1.0);
+    }
 
     // 恢复近 7 天，订阅行数超过可用高度时在块内滚动，且滚动条不压住文字。
     ruler.select(week);
@@ -941,6 +1009,23 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     screen.shoot(&window, "quota-many-986x616", 986, 616, 1.0);
     screen.shoot(&window, "quota-many-960x600", 960, 600, 1.0);
 
+    if screen.directory.is_some() {
+        let bar = window.global::<ClientBarData>();
+        let old = bar.get_items();
+        let original = old.row_data(0).unwrap();
+        let mut items = vec![original];
+        for n in 1..=19 {
+            items.push(app::bridge::main_window::ui::ClientItem {
+                plugin_id: format!("example-{n}").into(),
+                name: format!("示例 {n}").into(),
+                ..Default::default()
+            });
+        }
+        bar.set_items(slint::ModelRc::new(slint::VecModel::from(items)));
+        screen.shoot(&window, "clients-overflow", 986, 616, 1.0);
+        bar.set_items(old);
+    }
+
     // “添加账户”直接打开添加账户表单，同电量面板。
     let accounts = window.global::<AccountsData>();
     data.invoke_add_account_activated();
@@ -961,7 +1046,6 @@ fn overview_follows_range_and_data_and_embeds_ledger(
 fn overview_quota_countdown_is_omitted_when_the_short_text_does_not_fit(
     adapter: &Rc<MinimalSoftwareWindow>,
 ) {
-    common::init_resources();
     let probe = quota_countdown_probe::QuotaCountdownProbe::new().unwrap();
     probe.show().unwrap();
     let size = PhysicalSize::new(700, 120);

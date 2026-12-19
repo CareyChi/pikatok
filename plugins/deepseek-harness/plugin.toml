@@ -8,6 +8,10 @@ version = "1.0.0"
 kind = "agent"
 notes = "适配本机会话记录 sessions/*/*/session.v4.jsonl.zstd（2026-12-07 核实，客户端版本未核实）：多帧 zstd；本机未见明文 session.v4.jsonl；额度部分未接入"
 
+[detect]
+commands = ["dsh"]
+paths = ["{home}/.local/bin/dsh", "{home}/.local/bin/dsh.exe", "{env:APPDATA}/npm/dsh.cmd"]
+
 [[root]]
 env = "DSH_HOME"
 exclusive = true
@@ -37,6 +41,14 @@ set = { subagent = { const = true } }
 when = [{ path = "/type", eq = "session/title" }]
 set = { session_title = { path = "/data/title" } }
 
+[[stream.rule]]
+when = [{ path = "/type", eq = "model/selection" }]
+set = { selected_effort = { path = "/data/reasoningEffort" } }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "request/header" }]
+set = { header_effort = { path = "/data/header/config/reasoningEffort" } }
+
 # 只有 data/usage 存在的助手消息是一次模型调用；输入不含缓存，缓存读写与输入互不重叠。
 [[stream.rule]]
 when = [
@@ -48,6 +60,7 @@ on_duplicate = "ignore"
 [stream.rule.emit]
 timestamp = { path = "/time", time = "unix_ms" }
 model = { path = "/data/message/source/model" }
+effort = { first = [{ ctx = "selected_effort" }, { ctx = "header_effort" }] }
 provider = { path = "/data/message/source/provider" }
 dedup = [{ path = "/data/message/id" }]
 input = { path = "/data/usage/inputTokens" }
@@ -58,3 +71,59 @@ session = { ctx = "session" }
 session_title = { ctx = "session_title" }
 cwd = { ctx = "cwd" }
 subagent = { ctx = "subagent", default = false }
+
+
+# 会话详情投影：只在用户打开会话时读取，不进入统计扫描。
+[[transcript]]
+stream = "sessions"
+kind = "user"
+when = [{ path = "/type", eq = "user/message" }]
+text = { path = "/data/content" }
+time = { path = "/time" }
+turn = { path = "/data/turn" }
+
+[[transcript]]
+stream = "sessions"
+kind = "assistant"
+when = [{ path = "/type", eq = "assistant/message" }]
+each = { path = "/data/message/content", where = [{ path = "/type", eq = "text" }] }
+text = { item = "/text" }
+time = { path = "/time" }
+turn = { path = "/data/turn" }
+
+[[transcript]]
+stream = "sessions"
+kind = "thinking"
+when = [{ path = "/type", eq = "assistant/message" }]
+each = { path = "/data/message/content", where = [{ path = "/type", eq = "reasoning" }] }
+text = { item = "/text" }
+time = { path = "/time" }
+turn = { path = "/data/turn" }
+
+[[transcript]]
+stream = "sessions"
+kind = "tool_call"
+when = [{ path = "/type", eq = "tool/call" }]
+tool_id = { path = "/data/callId" }
+tool_name = { path = "/data/name" }
+tool_args = { path = "/data/arguments" }
+time = { path = "/time" }
+turn = { path = "/data/turn" }
+
+[[transcript]]
+stream = "sessions"
+kind = "tool_result"
+when = [{ path = "/type", eq = "tool/result" }]
+tool_id = { path = "/data/message/toolCallId" }
+text = { path = "/data/message/content" }
+failed = { path = "/data/message/isError" }
+time = { path = "/time" }
+turn = { path = "/data/turn" }
+
+[[transcript]]
+stream = "sessions"
+kind = "event"
+when = [{ path = "/type", eq = "command/run" }]
+text = { path = "/data/name" }
+time = { path = "/time" }
+turn = { path = "/data/turn" }

@@ -154,6 +154,14 @@ pub fn cases() -> Vec<ContrastCase> {
         background: "charge_off".to_string(),
         minimum: TEXT_MINIMUM,
     });
+    for foreground in ["text", "text_mid", "text_dim"] {
+        cases.push(ContrastCase {
+            label: "更新行".into(),
+            foreground: foreground.into(),
+            background: "row_update".into(),
+            minimum: TEXT_MINIMUM,
+        });
+    }
     for index in 1..=CATEGORY_COUNT {
         let name = format!("cat_{index}");
         for background in ["bg", "surface"] {

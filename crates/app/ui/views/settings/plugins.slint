@@ -27,6 +27,7 @@ export enum PluginPathKind {
     excluded,
     credential,
     keychain,
+    detection,
 }
 
 export struct PluginRow {
@@ -143,7 +144,19 @@ export global PluginsData {
     in property <bool> clear_prompt_open;
     in property <string> clear_prompt_text;
 
-    // 拖动排序：按下某一行期间，页面不随鼠标拖动滚动
+    // 指针命中的是固定槽位；动画仅移动其内容，不改变命中边界。
+    in-out property <int> source_index: -1;
+    in-out property <int> target_index: -1;
+    in-out property <length> origin_x;
+    in-out property <length> origin_y;
+    in-out property <length> source_width;
+    in-out property <PluginRow> drag_row;
+    in-out property <length> grab_y;
+    in-out property <length> drag_x;
+    in-out property <length> source_height;
+    in-out property <length> target_y;
+    in-out property <bool> landing;
+    in-out property <bool> dropping;
     in-out property <bool> row_pressed;
     in-out property <string> dragging_id;
     in-out property <PluginGroup> dragging_group: PluginGroup.found;
@@ -167,7 +180,7 @@ export global PluginsData {
     callback consent_accepted();
     callback consent_declined();
     callback consent_dismissed();
-    // 拖动的一行与它落在的那一行交换位置
+    // 从原位置取出，插入目标所在位置
     callback reorder_requested(string, string);
     // 关闭询问的回答：同时关闭（清除用户级环境变量）、保持开启（保留）
     callback clear_prompt_accepted();
@@ -177,6 +190,10 @@ export global PluginsData {
 
     public function end_drag() {
         self.row_pressed = false;
+        self.landing = false;
+        self.dropping = false;
+        self.source_index = -1;
+        self.target_index = -1;
         self.dragging_id = "";
         self.drop_target_id = "";
     }
@@ -184,7 +201,11 @@ export global PluginsData {
     // Esc：取消拖动、关闭询问、关闭授权对话框或根目录 id 选择；已处理时返回 true（ui.md §4.8）
     public function handle_escape() -> bool {
         if self.dragging_id != "" {
-            self.end_drag();
+            self.row_pressed = false;
+            self.dropping = false;
+            self.target_index = self.source_index;
+            self.target_y = self.origin_y;
+            self.landing = true;
             return true;
         }
         if self.clear_prompt_open {
@@ -279,6 +300,7 @@ export component PluginAccessList inherits VerticalLayout {
             : line.kind == PluginPathKind.files ? @tr("文件")
             : line.kind == PluginPathKind.excluded ? @tr("排除")
             : line.kind == PluginPathKind.credential ? @tr("凭据")
+            : line.kind == PluginPathKind.detection ? @tr("安装检测")
             : @tr("钥匙串");
         value: line.value;
         added: line.added;
@@ -314,6 +336,7 @@ export component PluginAccessList inherits VerticalLayout {
 // 清单写了 notice 的插件在名称右侧的标签；悬停时由设置视图弹出全文（ui.md §4.6）
 component NoticeTag inherits Rectangle {
     in property <string> notice;
+    in property <bool> passive;
 
     height: 20px;
     horizontal-stretch: 0;
@@ -354,6 +377,7 @@ component NoticeTag inherits Rectangle {
     }
 
     i-tip := TouchArea {
+        enabled: !root.passive;
         changed has-hover => {
             PluginsData.notice_tip = self.has-hover ? root.notice : "";
             PluginsData.notice_tip_x = self.absolute-position.x;
@@ -364,6 +388,12 @@ component NoticeTag inherits Rectangle {
 
 // 键盘可操作的行首：展开或收起该插件
 component PluginSummary inherits Rectangle {
+    in property <int> slot;
+    in property <length> slot_x;
+    in property <length> slot_y;
+    in property <length> slot_width;
+    in property <length> slot_height;
+    in property <bool> passive;
     in property <PluginRow> info;
     in property <bool> expanded;
     callback clicked();
@@ -372,19 +402,21 @@ component PluginSummary inherits Rectangle {
     min-width: 0px;
     forward-focus: i-focus;
     accessible-role: button;
+    accessible-enabled: !root.passive;
     accessible-label: root.info.name;
     // 特别提示只以悬停提示框呈现，辅助技术从行的描述读取
     accessible-description: root.info.notice;
     accessible-expandable: true;
     accessible-expanded: root.expanded;
     accessible-action-default => {
-        root.clicked();
+        if !root.passive { root.clicked(); }
     }
 
     border-radius: Theme.radius_control;
     border-width: i-focus.has-focus ? Theme.focus_ring_width : Theme.zero;
     border-color: Theme.focus_ring;
     background: i-touch.has-hover ? Theme.charge_off : Theme.transparent_color;
+    animate background { duration: Theme.motion_hover; easing: ease-out; }
 
     HorizontalLayout {
         padding-left: Theme.space_4;
@@ -435,6 +467,7 @@ component PluginSummary inherits Rectangle {
         if root.info.notice != "": VerticalLayout {
             alignment: center;
             NoticeTag {
+                passive: root.passive;
                 notice: root.info.notice;
             }
         }
@@ -477,45 +510,60 @@ component PluginSummary inherits Rectangle {
         }
     }
 
-    // 按下后移动超过阈值即开始拖动；松开时与指针所在的那一行交换位置（ui.md §4.6）
-    private property <bool> dragging: false;
-
+    private property <bool> suppress_click;
     i-touch := TouchArea {
+        enabled: !root.passive;
         mouse-cursor: pointer;
         pointer-event(event) => {
-            if event.kind == PointerEventKind.down {
-                root.dragging = false;
-                PluginsData.row_pressed = true;
-            } else if event.kind == PointerEventKind.move {
-                if !root.dragging && PluginsData.row_pressed
-                    && (abs(self.mouse-x - self.pressed-x) > Theme.space_4
-                        || abs(self.mouse-y - self.pressed-y) > Theme.space_4) {
-                    root.dragging = true;
-                    PluginsData.dragging_id = root.info.id;
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.suppress_click = PluginsData.landing;
+                PluginsData.row_pressed = !PluginsData.landing;
+            } else if event.kind == PointerEventKind.move && self.pressed && PluginsData.row_pressed {
+                // 从未移动的触点读取窗口坐标，且在建立拖动状态前完成读取。
+                let x = self.absolute-position.x + self.mouse-x;
+                let y = self.absolute-position.y + self.mouse-y;
+                if PluginsData.dragging_id == ""
+                    && (abs(self.mouse-x - self.pressed-x) > Theme.drag_threshold
+                        || abs(self.mouse-y - self.pressed-y) > Theme.drag_threshold) {
+                    root.suppress_click = true;
                     PluginsData.dragging_group = root.info.group;
+                    PluginsData.source_index = root.slot;
+                    PluginsData.target_index = root.slot;
+                    PluginsData.origin_x = root.slot_x;
+                    PluginsData.origin_y = root.slot_y;
+                    PluginsData.target_y = root.slot_y;
+                    PluginsData.source_width = root.slot_width;
+                    PluginsData.source_height = root.slot_height;
+                    PluginsData.grab_y = self.absolute-position.y + self.pressed-y - root.slot_y;
+                    PluginsData.drag_row = root.info;
+                    PluginsData.drag_x = x;
+                    PluginsData.drag_y = y;
+                    PluginsData.notice_tip = "";
+                    PluginsData.dragging_id = root.info.id;
                 }
-                if root.dragging {
+                if PluginsData.dragging_id == root.info.id {
+                    PluginsData.drag_x = x;
+                    PluginsData.drag_y = y;
+                }
+            } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                PluginsData.row_pressed = false;
+                if !PluginsData.landing && PluginsData.dragging_id == root.info.id {
+                    PluginsData.drag_x = self.absolute-position.x + self.mouse-x;
                     PluginsData.drag_y = self.absolute-position.y + self.mouse-y;
+                    PluginsData.dropping = true;
+                    PluginsData.landing = true;
                 }
-            } else if event.kind == PointerEventKind.up {
-                if root.dragging {
-                    PluginsData.reorder_requested(root.info.id, PluginsData.drop_target_id);
-                }
-                root.dragging = false;
-                PluginsData.end_drag();
-            } else {
-                root.dragging = false;
+            } else if event.kind == PointerEventKind.cancel {
                 PluginsData.end_drag();
             }
         }
         clicked => {
-            if PluginsData.dragging_id == "" {
-                root.clicked();
-            }
+            if !root.suppress_click { root.clicked(); }
         }
     }
 
     i-focus := FocusScope {
+        enabled: !root.passive;
         x: 0px;
         width: 0px;
         key-pressed(event) => {
@@ -529,6 +577,12 @@ component PluginSummary inherits Rectangle {
 }
 
 component PluginHeader inherits HorizontalLayout {
+    in property <int> slot;
+    in property <length> slot_x;
+    in property <length> slot_y;
+    in property <length> slot_width;
+    in property <length> slot_height;
+    in property <bool> passive;
     in property <PluginRow> info;
     property <bool> on: root.info.enabled;
 
@@ -537,12 +591,19 @@ component PluginHeader inherits HorizontalLayout {
         i-toggle.checked = self.on;
     }
 
-    height: Theme.row_height_list;
+    in property <length> row_height: Theme.row_height_list;
+    height: root.row_height;
     padding-left: Theme.space_4;
     padding-right: Theme.space_12;
     spacing: Theme.space_8;
 
     PluginSummary {
+        slot: root.slot;
+        slot_x: root.slot_x;
+        slot_y: root.slot_y;
+        slot_width: root.slot_width;
+        slot_height: root.slot_height;
+        passive: root.passive;
         info: root.info;
         expanded: PluginsData.expanded_id == root.info.id;
         clicked => {
@@ -554,7 +615,7 @@ component PluginHeader inherits HorizontalLayout {
         alignment: center;
         i-toggle := Toggle {
             checked: root.info.enabled;
-            enabled: root.info.group != PluginGroup.failed;
+            enabled: !root.passive && root.info.group != PluginGroup.failed;
             accessible-label: root.info.name;
             toggled => {
                 let wanted = self.checked;
@@ -564,6 +625,36 @@ component PluginHeader inherits HorizontalLayout {
                 PluginsData.enable_toggled(root.info.id, wanted);
             }
         }
+    }
+}
+
+// 真实拖动的触点留在槽位中；拖影在设置滚动区内容的上方，由实体像素尺寸放大。
+export component PluginDragPreview inherits Rectangle {
+    in property <length> viewport_x;
+    in property <length> viewport_y;
+    in property <length> viewport_width;
+    private property <float> lift: !PluginsData.landing && !Theme.reduce_motion ? Theme.drag_scale : 1;
+    private property <length> top: PluginsData.landing
+        ? (PluginsData.dropping && PluginsData.drop_target_id != "" ? PluginsData.target_y : PluginsData.origin_y)
+        : PluginsData.drag_y - PluginsData.grab_y;
+    animate lift { duration: Theme.motion_reorder; easing: ease-out; }
+    animate top { duration: PluginsData.landing ? Theme.motion_reorder : Theme.motion_instant; easing: ease-out; }
+
+    width: min(root.viewport_width, PluginsData.source_width * self.lift);
+    height: Theme.row_height_list * self.lift;
+    x: clamp(PluginsData.origin_x - root.viewport_x
+        + (PluginsData.source_width - self.width) / 2, Theme.zero, root.viewport_width - self.width);
+    y: self.top - root.viewport_y + (Theme.row_height_list - self.height) / 2;
+    background: Theme.surface;
+    border-width: Theme.border_width;
+    border-color: Theme.charge;
+    border-radius: Theme.radius_control;
+
+    PluginHeader {
+        width: parent.width;
+        row_height: parent.height;
+        info: PluginsData.drag_row;
+        passive: true;
     }
 }
 
@@ -809,6 +900,8 @@ component PluginDetail inherits VerticalLayout {
 }
 
 export component PluginsSection inherits VerticalLayout {
+    in property <length> visible_top;
+    in property <length> visible_bottom;
     spacing: Theme.space_8;
 
     HorizontalLayout {
@@ -852,11 +945,10 @@ export component PluginsSection inherits VerticalLayout {
     }
 
     VerticalLayout {
-        for item in PluginsData.rows: VerticalLayout {
+        for item[index] in PluginsData.rows: VerticalLayout {
             if item.group_head: VerticalLayout {
                 padding-top: Theme.space_8;
                 padding-bottom: Theme.space_4;
-
                 SubHeading {
                     text: item.group == PluginGroup.found ? @tr("已安装")
                         : item.group == PluginGroup.missing ? @tr("未安装")
@@ -864,33 +956,63 @@ export component PluginsSection inherits VerticalLayout {
                     color: item.group == PluginGroup.failed ? Theme.low_text : Theme.text_dim;
                 }
             }
-
-            i-row := Rectangle {
-                // 拖动中的行落在本行上时高亮；拖动只限同一分组内（decisions.md D124）
-                property <bool> drop_target: PluginsData.dragging_id != ""
+            slot := Rectangle {
+                height: body.preferred-height;
+                property <bool> source: PluginsData.dragging_id == item.id;
+                property <bool> hit: PluginsData.dragging_id != ""
                     && PluginsData.dragging_group == item.group
+                    && PluginsData.drag_y >= root.visible_top
+                    && PluginsData.drag_y < root.visible_bottom
+                    && PluginsData.drag_x >= self.absolute-position.x
+                    && PluginsData.drag_x < self.absolute-position.x + self.width
                     && PluginsData.drag_y >= self.absolute-position.y
                     && PluginsData.drag_y < self.absolute-position.y + self.height;
-                changed drop_target => {
-                    if self.drop_target {
+                changed hit => {
+                    if self.hit {
                         PluginsData.drop_target_id = item.id;
+                        PluginsData.target_index = index;
+                        PluginsData.target_y = self.absolute-position.y
+                            + (index > PluginsData.source_index ? self.height - PluginsData.source_height : Theme.zero);
                     } else if PluginsData.drop_target_id == item.id {
                         PluginsData.drop_target_id = "";
                     }
                 }
-
-                background: self.drop_target ? Theme.charge_off : Theme.surface;
-
-                VerticalLayout {
-                    PluginHeader {
-                        info: item;
-                    }
-                    if PluginsData.expanded_id == item.id: PluginDetail { }
-                    Rectangle {
-                        height: Theme.border_width;
-                        background: Theme.hairline;
+                property <length> offset: self.source || PluginsData.dragging_id == ""
+                    || PluginsData.drop_target_id == "" || (PluginsData.landing && !PluginsData.dropping) ? Theme.zero
+                    : index > PluginsData.source_index && index <= PluginsData.target_index ? -PluginsData.source_height
+                    : index < PluginsData.source_index && index >= PluginsData.target_index ? PluginsData.source_height : Theme.zero;
+                animate offset { duration: PluginsData.dragging_id == "" ? Theme.motion_instant : Theme.motion_reorder; easing: ease-out; }
+                body := Rectangle {
+                    y: slot.offset;
+                    width: slot.width;
+                    height: self.preferred-height;
+                    opacity: slot.source ? 0 : 1;
+                    background: Theme.surface;
+                    VerticalLayout {
+                        PluginHeader {
+                            info: item;
+                            slot: index;
+                            slot_x: slot.absolute-position.x;
+                            slot_y: slot.absolute-position.y;
+                            slot_width: slot.width;
+                            slot_height: slot.height;
+                        }
+                        if PluginsData.expanded_id == item.id: PluginDetail { }
+                        Rectangle { height: Theme.border_width; background: Theme.hairline; }
                     }
                 }
+            }
+        }
+    }
+    Timer {
+        interval: max(Theme.motion_next_tick, Theme.motion_reorder);
+        running: PluginsData.landing;
+        triggered => {
+            let from = PluginsData.dragging_id;
+            let to = PluginsData.dropping ? PluginsData.drop_target_id : "";
+            PluginsData.end_drag();
+            if from != "" && to != "" && from != to {
+                PluginsData.reorder_requested(from, to);
             }
         }
     }

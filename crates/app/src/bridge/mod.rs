@@ -13,6 +13,8 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use pricing::PriceError;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use store::ChangeSignal;
 
 use crate::settings::{ParseIssue, Settings, SettingsError, WindowSettings};
@@ -93,6 +95,7 @@ impl SettingsSaver {
 /// 连接类型由 store 的只读连接推断，避免界面层依赖数据库实现。
 pub struct Bridge<C> {
     connection: C,
+    scan: Arc<Mutex<Option<Arc<ingest::ScanProgress>>>>,
     pub override_error: Option<PriceError>,
     callbacks: Arc<Mutex<Vec<RefreshCallback>>>,
     settings_tx: Sender<SettingsRequest>,
@@ -143,15 +146,27 @@ impl<C> Bridge<C> {
                 }
             })?;
         let dispatch = Arc::clone(&callbacks);
+        let scan = Arc::<Mutex<Option<Arc<ingest::ScanProgress>>>>::default();
+        let clock = Arc::clone(&scan);
         let signals_thread = thread::Builder::new()
             .name("pikatok-signals".into())
             .spawn(move || {
-                dispatch_signals(signals, &dispatch, |task| {
-                    slint::invoke_from_event_loop(task)
-                })
+                dispatch_signals(
+                    &signals,
+                    &dispatch,
+                    || {
+                        clock
+                            .lock()
+                            .expect("扫描进度锁")
+                            .as_ref()
+                            .is_some_and(|p| p.importing.load(Ordering::Acquire))
+                    },
+                    slint::invoke_from_event_loop,
+                )
             })?;
         Ok(Self {
             connection,
+            scan,
             override_error,
             callbacks,
             settings_tx,
@@ -159,6 +174,10 @@ impl<C> Bridge<C> {
             settings_thread,
             signals_thread,
         })
+    }
+
+    pub fn monitor_scan(&self, p: Arc<ingest::ScanProgress>) {
+        *self.scan.lock().expect("扫描进度锁") = Some(p);
     }
 
     pub fn connection(&self) -> &C {
@@ -207,11 +226,45 @@ impl<C> Bridge<C> {
 
 /// 将后台变更信号转入界面事件循环；退出阶段事件循环已结束时视为正常停止，其余错误照常返回。
 fn dispatch_signals(
-    signals: Receiver<ChangeSignal>,
+    signals: &Receiver<ChangeSignal>,
     dispatch: &Arc<Mutex<Vec<RefreshCallback>>>,
+    importing: impl Fn() -> bool,
     mut invoke: impl FnMut(Box<dyn FnOnce() + Send>) -> Result<(), slint::EventLoopError>,
 ) -> Result<(), slint::EventLoopError> {
-    for signal in signals {
+    let mut last = None::<Instant>;
+    let mut deferred = false;
+    loop {
+        let deadline = last.map(|t| t + Duration::from_secs(1));
+        let signal = if deferred && deadline.is_some_and(|d| Instant::now() >= d) {
+            deferred = false;
+            last = Some(Instant::now());
+            ChangeSignal::RollupRebuilt
+        } else if deferred {
+            match signals.recv_deadline(deadline.expect("等待批次已有截止点")) {
+                Ok(signal) => signal,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    deferred = false;
+                    ChangeSignal::RollupRebuilt
+                }
+            }
+        } else {
+            match signals.recv() {
+                Ok(signal) => signal,
+                Err(_) => break,
+            }
+        };
+        if matches!(
+            signal,
+            ChangeSignal::Usage { .. } | ChangeSignal::FileReset { .. }
+        ) && (importing() || deferred)
+        {
+            if deadline.is_some_and(|d| Instant::now() < d) {
+                deferred = true;
+                continue;
+            }
+            last = Some(Instant::now());
+        }
         let callbacks = Arc::clone(dispatch);
         match invoke(Box::new(move || {
             for callback in callbacks.lock().expect("刷新回调锁已损坏").iter_mut() {
@@ -237,10 +290,54 @@ mod tests {
         tx.send(ChangeSignal::RollupRebuilt).unwrap();
         drop(tx);
 
-        let result = dispatch_signals(rx, &Arc::default(), |_| {
-            Err(slint::EventLoopError::EventLoopTerminated)
-        });
+        let result = dispatch_signals(
+            &rx,
+            &Arc::default(),
+            || false,
+            |_| Err(slint::EventLoopError::EventLoopTerminated),
+        );
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn importing_dispatches_first_and_final_changes_without_replaying_each_batch() {
+        let (tx, rx) = unbounded();
+        for id in ["a", "b", "c"] {
+            tx.send(ChangeSignal::Usage {
+                plugin_id: id.into(),
+                days: Default::default(),
+            })
+            .unwrap();
+        }
+        tx.send(ChangeSignal::FileReset {
+            plugin_id: "a".into(),
+            stream_id: "s".into(),
+        })
+        .unwrap();
+        tx.send(ChangeSignal::Repriced).unwrap();
+        drop(tx);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::clone(&seen);
+        let callbacks: Arc<Mutex<Vec<RefreshCallback>>> =
+            Arc::new(Mutex::new(vec![Box::new(move |signal| {
+                output.lock().unwrap().push(match signal {
+                    ChangeSignal::Usage { .. } => "first",
+                    ChangeSignal::Repriced => "repriced",
+                    ChangeSignal::RollupRebuilt => "final",
+                    _ => "other",
+                });
+            })]));
+        dispatch_signals(
+            &rx,
+            &callbacks,
+            || true,
+            |cb| {
+                cb();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["first", "repriced", "final"]);
     }
 
     #[test]
@@ -249,9 +346,12 @@ mod tests {
         tx.send(ChangeSignal::Repriced).unwrap();
         drop(tx);
 
-        let result = dispatch_signals(rx, &Arc::default(), |_| {
-            Err(slint::EventLoopError::NoEventLoopProvider)
-        });
+        let result = dispatch_signals(
+            &rx,
+            &Arc::default(),
+            || false,
+            |_| Err(slint::EventLoopError::NoEventLoopProvider),
+        );
         assert!(matches!(
             result,
             Err(slint::EventLoopError::NoEventLoopProvider)

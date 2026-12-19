@@ -5,10 +5,12 @@
 // 颜色与尺寸全部引用 Theme，不写字面量。
 import { Palette } from "std-widgets.slint";
 import { Theme, ThemeMode } from "theme.slint";
+import { SelectionGeometry, SelectionSlice } from "widgets/selection_slice.slint";
 import { RangeBar } from "widgets/range_chart.slint";
 import { CustomRangeButton, DateRangeData, CalendarDayCell } from "widgets/date_range_popup.slint";
 import { ClientBar, ClientBarData, ClientItem, ClientTip } from "client_bar.slint";
 import { OverviewData, OverviewView } from "views/overview.slint";
+import { SessionData } from "views/session.slint";
 import { LedgerData } from "views/ledger.slint";
 import { PricingData, PricingView, RepriceIndicator } from "views/pricing.slint";
 import { SettingsView } from "views/settings.slint";
@@ -32,6 +34,7 @@ export {
     ClientBarData,
     OverviewData,
     LedgerData,
+    SessionData,
     PricingData,
     PluginsData,
     CurrencyData,
@@ -75,6 +78,8 @@ export enum ResizeEdge {
 component TitleNavButton {
     in property <string> label: "";
     in property <bool> active: false;
+    in property <length> selection-left;
+    in property <length> selection-width;
     callback clicked();
 
     height: Theme.titlebar_height;
@@ -90,10 +95,12 @@ component TitleNavButton {
 
     // 选中时整块按钮底色为 charge（ui.md §4.1），不画底部亮条
     Rectangle {
-        background: root.active ? Theme.charge
-            : i-touch.has-hover ? Theme.charge_off
+        background: i-touch.has-hover ? Theme.charge_off
             : Theme.transparent_color;
+        animate background { duration: Theme.motion_hover; easing: ease-out; }
     }
+
+    SelectionSlice { left: root.selection-left; span: root.selection-width; }
 
     HorizontalLayout {
         padding-left: Theme.space_20;
@@ -102,12 +109,30 @@ component TitleNavButton {
 
         Text {
             text: root.label;
-            color: root.active ? Theme.on_charge : Theme.text;
+            color: Theme.text;
             font-size: Theme.font_size_title;
             font-family: Theme.font_ui;
             font-weight: Theme.font_weight_strong;
             wrap: no-wrap;
             overflow: elide;
+            vertical-alignment: center;
+        }
+    }
+
+    Rectangle {
+        clip: true;
+        x: clamp(root.selection-left, Theme.zero, root.width);
+        width: SelectionGeometry.visible_width(root.selection-left, root.selection-width, root.width);
+        Text {
+            x: -parent.x;
+            width: root.width;
+            height: root.height;
+            text: root.label;
+            color: Theme.on_charge;
+            font-family: Theme.font_ui;
+            font-size: Theme.font_size_title;
+            font-weight: Theme.font_weight_strong;
+            horizontal-alignment: center;
             vertical-alignment: center;
         }
     }
@@ -155,6 +180,7 @@ component UpdateActionButton {
         border-radius: Theme.radius_control;
         border-width: Theme.border_width;
         border-color: i-touch.has-hover ? Theme.text_dim : Theme.hairline;
+        animate border-color { duration: Theme.motion_hover; easing: ease-out; }
         background: Theme.surface;
     }
 
@@ -215,8 +241,12 @@ component PresetChip {
     Rectangle {
         border-radius: Theme.radius_control;
         border-width: Theme.border_width;
-        border-color: root.active ? Theme.charge : (i-touch.has-hover ? Theme.text_dim : Theme.hairline);
-        background: root.active ? Theme.surface : (i-touch.has-hover ? Theme.charge_off : Theme.transparent_color);
+        border-color: i-touch.has-hover ? Theme.text_dim : Theme.hairline;
+        animate border-color { duration: Theme.motion_hover; easing: ease-out; }
+        background: i-touch.has-hover ? Theme.charge_off
+            : root.active ? Theme.surface
+            : Theme.transparent_color;
+        animate background { duration: Theme.motion_hover; easing: ease-out; }
 
         HorizontalLayout {
             padding-left: Theme.space_8;
@@ -275,11 +305,17 @@ component TitleIconButton {
 
     out property <bool> hovered: i-touch.has-hover;
 
+    private property <float> danger-level: self.danger && self.hovered ? 1 : 0;
+    animate danger-level { duration: Theme.motion_hover; easing: ease-out; }
+    out property <color> danger-ink: self.danger-level < Theme.close_ink_threshold ? Theme.text : Theme.on_status;
+
     Rectangle {
-        background: root.danger && i-touch.has-hover ? Theme.low
+        opacity: root.danger ? root.danger-level : 1;
+        background: root.danger ? Theme.low
             : root.active ? Theme.charge_off
             : i-touch.has-hover ? Theme.charge_off
             : Theme.transparent_color;
+        animate background { duration: Theme.motion_hover; easing: ease-out; }
     }
 
     @children
@@ -311,7 +347,23 @@ component FilterHeader {
     }
 
     // 时间范围行
-    HorizontalLayout {
+    i-ranges := HorizontalLayout {
+        private property <RangePreset> preset: root.active_preset;
+        private property <bool> sliding: false;
+        private property <length> target-x: root.active_preset == RangePreset.today ? r-today.x : root.active_preset == RangePreset.last_7d ? r-week.x : root.active_preset == RangePreset.last_30d ? r-monthdays.x : root.active_preset == RangePreset.this_month ? r-month.x : root.active_preset == RangePreset.all ? r-all.x : r-custom.x;
+        private property <length> target-w: root.active_preset == RangePreset.today ? r-today.width : root.active_preset == RangePreset.last_7d ? r-week.width : root.active_preset == RangePreset.last_30d ? r-monthdays.width : root.active_preset == RangePreset.this_month ? r-month.width : root.active_preset == RangePreset.all ? r-all.width : r-custom.width;
+        out property <length> box-x: self.target-x;
+        out property <length> box-w: self.target-w;
+        animate box-x, box-w { duration: self.sliding ? Theme.motion_slide : Theme.motion_instant; easing: ease-in-out; }
+        changed preset => {
+            if !Theme.reduce_motion {
+                self.sliding = true;
+                i-range-slide-timer.running = false;
+                i-range-slide-timer.running = true;
+            } else {
+                self.sliding = false;
+            }
+        }
         y: Theme.client_bar_height;
         height: Theme.range_row_height;
         padding-left: Theme.space_16;
@@ -321,42 +373,42 @@ component FilterHeader {
         spacing: Theme.space_4;
         alignment: start;
 
-        PresetChip {
+        r-today := PresetChip {
             label: @tr("今天");
             active: root.active_preset == RangePreset.today;
             clicked => {
                 root.preset_selected(RangePreset.today);
             }
         }
-        PresetChip {
+        r-week := PresetChip {
             label: @tr("近 7 天");
             active: root.active_preset == RangePreset.last_7d;
             clicked => {
                 root.preset_selected(RangePreset.last_7d);
             }
         }
-        PresetChip {
+        r-monthdays := PresetChip {
             label: @tr("近 30 天");
             active: root.active_preset == RangePreset.last_30d;
             clicked => {
                 root.preset_selected(RangePreset.last_30d);
             }
         }
-        PresetChip {
+        r-month := PresetChip {
             label: @tr("本月");
             active: root.active_preset == RangePreset.this_month;
             clicked => {
                 root.preset_selected(RangePreset.this_month);
             }
         }
-        PresetChip {
+        r-all := PresetChip {
             label: @tr("全部");
             active: root.active_preset == RangePreset.all;
             clicked => {
                 root.preset_selected(RangePreset.all);
             }
         }
-        CustomRangeButton {
+        r-custom := CustomRangeButton {
             width: Theme.custom_range_width;
             active: root.active_preset == RangePreset.custom;
             start: root.custom_start;
@@ -367,7 +419,7 @@ component FilterHeader {
             }
         }
 
-        if root.loading : Text {
+        if root.loading && !LedgerData.has_snapshot && !OverviewData.loaded : Text {
             text: @tr("加载中");
             color: Theme.text_dim;
             font-size: Theme.font_size_sm;
@@ -388,6 +440,40 @@ component FilterHeader {
         }
     }
 
+    i-range-slide-timer := Timer {
+        interval: Theme.motion_slide;
+        running: false;
+        triggered => {
+            self.running = false;
+            i-ranges.sliding = false;
+        }
+    }
+
+    // 时间范围行唯一的完整选中框：四边与圆角完整平移，不拦截鼠标。
+    Rectangle {
+        x: i-ranges.box-x;
+        y: Theme.client_bar_height + (Theme.range_row_height - Theme.preset_height) / 2;
+        width: i-ranges.box-w;
+        height: Theme.preset_height;
+        border-radius: Theme.radius_control;
+        border-width: Theme.border_width;
+        border-color: Theme.charge;
+        background: Theme.transparent_color;
+    }
+
+    Text {
+        x: root.width - self.width - Theme.space_16;
+        y: Theme.client_bar_height;
+        height: Theme.range_row_height;
+        text: @tr("正在导入 {}%", OverviewData.import_percent);
+        color: Theme.text_dim;
+        font-family: Theme.font_ui;
+        font-size: Theme.font_size_sm;
+        vertical-alignment: center;
+        opacity: OverviewData.importing ? 1 : 0;
+        visible: self.opacity > 0;
+        animate opacity { duration: Theme.motion_hover; easing: ease-out; }
+    }
     // 底部细分隔线
     Rectangle {
         y: parent.height - Theme.border_width;
@@ -552,6 +638,7 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if event.text == Key.Escape {
+                if ClientBarData.drag_index > 0 { ClientBarData.cancel-drag(); return accept; }
                 if ProfilesData.handle_escape() {
                     return accept;
                 }
@@ -645,14 +732,19 @@ export component MainWindow inherits Window {
                     }
 
                     // 左侧：概览、定价、设置（按钮之间只用 1 px hairline 竖分隔线隔开，ui.md §4.1）
-                    HorizontalLayout {
+                    i-nav := HorizontalLayout {
+                        private property <length> indicator: root.settings_open ? nav-settings.x : root.active_view == MainView.pricing ? nav-pricing.x : nav-overview.x;
+                        private property <length> span: root.settings_open ? nav-settings.width : root.active_view == MainView.pricing ? nav-pricing.width : nav-overview.width;
+                        animate indicator, span { duration: Theme.motion_slide; easing: ease-in-out; }
                         x: Theme.zero;
                         width: self.preferred-width;
                         height: Theme.titlebar_height;
                         spacing: Theme.zero;
                         alignment: start;
 
-                        TitleNavButton {
+                        nav-overview := TitleNavButton {
+                            selection-left: i-nav.indicator - self.x;
+                            selection-width: i-nav.span;
                             label: @tr("概览");
                             active: !root.settings_open && root.active_view == MainView.overview;
                             clicked => {
@@ -667,7 +759,9 @@ export component MainWindow inherits Window {
                             background: Theme.hairline;
                         }
 
-                        TitleNavButton {
+                        nav-pricing := TitleNavButton {
+                            selection-left: i-nav.indicator - self.x;
+                            selection-width: i-nav.span;
                             label: @tr("定价");
                             active: !root.settings_open && root.active_view == MainView.pricing;
                             clicked => {
@@ -682,7 +776,9 @@ export component MainWindow inherits Window {
                             background: Theme.hairline;
                         }
 
-                        TitleNavButton {
+                        nav-settings := TitleNavButton {
+                            selection-left: i-nav.indicator - self.x;
+                            selection-width: i-nav.span;
                             label: @tr("设置");
                             active: root.settings_open;
                             clicked => {
@@ -935,7 +1031,7 @@ export component MainWindow inherits Window {
                                 viewbox-y: 0;
                                 viewbox-width: 16;
                                 viewbox-height: 16;
-                                stroke: i-close-btn.hovered ? Theme.on_status : Theme.text;
+                                stroke: i-close-btn.danger-ink;
                                 stroke-width: Theme.icon_stroke;
                                 fill: Theme.transparent_color;
                                 commands: "M 4 4 L 12 12 M 12 4 L 4 12";

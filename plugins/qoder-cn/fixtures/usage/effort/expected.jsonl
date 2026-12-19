@@ -1,0 +1,3 @@
+{"timestamp":"2026-01-01T00:00:01Z","model":"fictional-model","dedup":["m1"],"effort":"high","session":"fictional-session","input":7,"output":2,"on_duplicate":"max"}
+{"timestamp":"2026-01-01T00:00:02Z","model":"fictional-model","dedup":["m2"],"effort":"low","session":"fictional-session","input":7,"output":2,"on_duplicate":"max"}
+{"timestamp":"2026-01-01T00:00:03Z","model":"fictional-model","dedup":["m3"],"session":"fictional-session","input":7,"output":2,"on_duplicate":"max"}

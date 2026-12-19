@@ -258,6 +258,7 @@ component ModelRow {
         background: root.selected ? Theme.charge_off
             : i-touch.has-hover ? Theme.bg
             : Theme.transparent_color;
+        animate background { duration: Theme.motion_hover; easing: ease-out; }
 
         // 选中态左侧强调条
         if root.selected : Rectangle {

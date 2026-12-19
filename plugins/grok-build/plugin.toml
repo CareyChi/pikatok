@@ -10,6 +10,11 @@ homepage = "https://github.com/xai-org/grok-build"
 notes = "适配 grok-build 的 sessions/*/*/updates.jsonl（核实 2026-12-08，官方仓库）：每个模型一条用量；不接入 archived_sessions；工作目录与 current_model_id 在 summary.json 中，跨文件，规范不支持，记录不带工作目录"
 
 # 数据目录：GROK_HOME 非空且存在时独占；否则 {home}/.grok。
+[detect]
+commands = ["grok"]
+paths = ["{home}/.local/bin/grok", "{home}/.local/bin/grok.exe", "{env:APPDATA}/npm/grok.cmd"]
+windows_apps = ["Grok Build*"]
+
 [[root]]
 env = "GROK_HOME"
 exclusive = true

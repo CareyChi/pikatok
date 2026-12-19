@@ -49,6 +49,19 @@ pub struct WriteStats {
     pub affected_days: BTreeSet<Date>,
 }
 
+pub(crate) struct UsageBatchItem<'a> {
+    pub records: &'a [(UsageRecord, DuplicatePolicy)],
+    pub file: UsageFile<'a>,
+    pub bulk: bool,
+    pub ranked: bool,
+}
+
+pub(crate) struct BatchOutcome {
+    pub plugin_id: String,
+    pub status_changed: bool,
+    pub stats: WriteStats,
+}
+
 /// 批量写入请求，并提交对应的文件读取位置。
 pub fn write_usage(
     connection: &mut Connection,
@@ -60,6 +73,7 @@ pub fn write_usage(
     write_usage_batch(connection, records, file, pricer, tz, false)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn write_usage_batch(
     connection: &mut Connection,
     records: &[(UsageRecord, DuplicatePolicy)],
@@ -68,133 +82,274 @@ pub(crate) fn write_usage_batch(
     tz: &TimeZone,
     bulk: bool,
 ) -> Result<WriteStats, StoreError> {
-    let limit = if bulk { BULK_BATCH_SIZE } else { BATCH_SIZE };
-    if records.len() > limit {
-        return Err(StoreError::BatchTooLarge(records.len()));
+    let mut outcomes = write_usage_group(
+        connection,
+        &[UsageBatchItem {
+            records,
+            file,
+            bulk,
+            ranked: false,
+        }],
+        pricer,
+        tz,
+    )?;
+    Ok(outcomes.pop().expect("单批必然返回一个结果").stats)
+}
+
+#[cfg(test)]
+pub(crate) fn write_ranked(
+    connection: &mut Connection,
+    records: &[(UsageRecord, DuplicatePolicy)],
+    file: &FileState,
+    pricer: &Pricer,
+    tz: &TimeZone,
+) -> Result<WriteStats, StoreError> {
+    let mut outcomes = write_usage_group(
+        connection,
+        &[UsageBatchItem {
+            records,
+            file: UsageFile::State(file),
+            bulk: true,
+            ranked: true,
+        }],
+        pricer,
+        tz,
+    )?;
+    Ok(outcomes.pop().expect("单批必然返回一个结果").stats)
+}
+
+pub(crate) fn write_usage_group(
+    connection: &mut Connection,
+    batches: &[UsageBatchItem<'_>],
+    pricer: &Pricer,
+    tz: &TimeZone,
+) -> Result<Vec<BatchOutcome>, StoreError> {
+    for batch in batches {
+        let limit = if batch.bulk {
+            BULK_BATCH_SIZE
+        } else {
+            BATCH_SIZE
+        };
+        if batch.records.len() > limit {
+            return Err(StoreError::BatchTooLarge(batch.records.len()));
+        }
     }
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     check_zone(&tx, tz)?;
     let purge_before = read_purge_before(&tx)?;
-    let (file_id, plugin_id, stream_id) = match file {
-        UsageFile::Existing(id) => {
-            let (plugin, stream) = tx.query_row(
-                "SELECT plugin_id, stream_id FROM files WHERE id = ?1",
-                [id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            (id, plugin, stream)
-        }
-        UsageFile::State(state) => (
-            upsert_file(&tx, state)?,
-            state.plugin_id.clone(),
-            state.stream_id.clone(),
-        ),
-    };
-    let mut stats = WriteStats::default();
+
     let mut find = tx.prepare_cached(&format!(
-        "SELECT {CONTRIBUTION_COLUMNS} FROM usage_events WHERE plugin_id = ?1 AND dedup = ?2",
+        "SELECT {CONTRIBUTION_COLUMNS}, file_id FROM usage_events WHERE plugin_id = ?1 AND dedup = ?2",
     ))?;
     let mut select_project = None;
     let mut insert_project = None;
     let mut projects = HashMap::new();
-    let mut save = None;
+    let mut insert_rec = None;
+    let mut save_rec = None;
     let mut rollup = RollupAppender::default();
-    for (record, policy) in records {
-        if record.plugin_id != plugin_id || record.stream_id != stream_id {
-            return Err(StoreError::FileScopeMismatch);
-        }
-        let cwd = record.cwd.as_deref();
-        let mut record = Cow::Borrowed(record);
-        let timestamp = Timestamp::from_millisecond(record.ts.as_millisecond())?;
-        if timestamp != record.ts {
-            record.to_mut().ts = timestamp;
-        }
-        // 早于清理截止日期的记录在去重查找之前丢弃，不改动已有的同键记录。
-        if purge_before.is_some_and(|before| timestamp.to_zoned(tz.clone()).date() < before) {
-            stats.purged += 1;
-            continue;
-        }
-        let mut rows = find.query(params![record.plugin_id, record.dedup])?;
-        let old = rows
-            .next()?
-            .map(|row| Contribution::read(row, 0))
-            .transpose()?;
-        drop(rows);
-        if old.is_some() && *policy == DuplicatePolicy::Ignore {
-            stats.ignored += 1;
-            continue;
-        }
+    let mut outcomes = Vec::with_capacity(batches.len());
 
-        if let Some(old) = &old
-            && *policy == DuplicatePolicy::Max
-        {
-            let record = record.to_mut();
-            record.tokens.input = record.tokens.input.max(old.tokens.input);
-            record.tokens.cache_read = record.tokens.cache_read.max(old.tokens.cache_read);
-            record.tokens.cache_write_5m =
-                record.tokens.cache_write_5m.max(old.tokens.cache_write_5m);
-            record.tokens.cache_write_1h =
-                record.tokens.cache_write_1h.max(old.tokens.cache_write_1h);
-            record.tokens.output = record.tokens.output.max(old.tokens.output);
-            record.tokens.reasoning = record.tokens.reasoning.max(old.tokens.reasoning);
-        }
-        let project = if let Some(path) = cwd {
-            let id = match projects.get(path) {
-                Some(&id) => id,
-                None => {
-                    let id = project_id(&tx, &mut select_project, &mut insert_project, path)?;
-                    projects.insert(path, id);
-                    id
-                }
-            };
-            Some(id)
-        } else {
-            None
-        };
-        let price = checked_price(pricer, &record)?;
-        let saved = save_record(
-            batch_statement(&tx, &mut save, SAVE_RECORD_SQL)?,
-            &record,
-            file_id,
-            project,
-            &price,
-        )?;
-        if let Some(old) = old {
-            if *policy == DuplicatePolicy::Max {
-                stats.merged += 1;
-            } else {
-                stats.replaced += 1;
+    for batch in batches {
+        let (file_id, plugin_id, stream_id, status_changed) = match batch.file {
+            UsageFile::Existing(id) => {
+                let (plugin, stream) = tx.query_row(
+                    "SELECT plugin_id, stream_id FROM files WHERE id = ?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                (id, plugin, stream, false)
             }
-            // 重发的记录与库内逐列相同：不改汇总，所在日期不算受影响。
-            if !saved {
+            UsageFile::State(state) => {
+                let (id, changed) = upsert_file_with_status(&tx, state)?;
+                (
+                    id,
+                    state.plugin_id.clone(),
+                    state.stream_id.clone(),
+                    changed,
+                )
+            }
+        };
+        let mut stats = WriteStats::default();
+        // 先在同文件同批次内按 dedup 预合并同策略重复记录，省去大量流式增量造成的反复 SQLite UPDATE 与触发器开销。
+        let mut coalesced: Vec<(Cow<'_, UsageRecord>, DuplicatePolicy)> =
+            Vec::with_capacity(batch.records.len());
+        let mut seen_in_batch: HashMap<[u8; 32], usize> = HashMap::new();
+        for (record, policy) in batch.records {
+            if record.plugin_id != plugin_id || record.stream_id != stream_id {
+                return Err(StoreError::FileScopeMismatch);
+            }
+            let timestamp = Timestamp::from_millisecond(record.ts.as_millisecond())?;
+            // 早于清理截止日期的记录在去重查找之前丢弃，不改动已有的同键记录。
+            if purge_before.is_some_and(|before| timestamp.to_zoned(tz.clone()).date() < before) {
+                stats.purged += 1;
                 continue;
             }
-            rollup.flush(&tx)?;
-            let day = old.day(tz);
-            old.remove(&tx, day)?;
-            stats.affected_days.insert(day);
-        } else {
-            stats.inserted += 1;
+            let mut normalized = Cow::Borrowed(record);
+            if timestamp != normalized.ts {
+                normalized.to_mut().ts = timestamp;
+            }
+            if let Some(&idx) = seen_in_batch.get(&normalized.dedup)
+                && coalesced[idx].1 == *policy
+            {
+                match policy {
+                    DuplicatePolicy::Ignore => {
+                        stats.ignored += 1;
+                    }
+                    DuplicatePolicy::Replace => {
+                        stats.replaced += 1;
+                        coalesced[idx].0 = normalized;
+                    }
+                    DuplicatePolicy::Max => {
+                        stats.merged += 1;
+                        let prev_tokens = coalesced[idx].0.tokens.clone();
+                        let t = &mut normalized.to_mut().tokens;
+                        t.input = t.input.max(prev_tokens.input);
+                        t.cache_read = t.cache_read.max(prev_tokens.cache_read);
+                        t.cache_write_5m = t.cache_write_5m.max(prev_tokens.cache_write_5m);
+                        t.cache_write_1h = t.cache_write_1h.max(prev_tokens.cache_write_1h);
+                        t.output = t.output.max(prev_tokens.output);
+                        t.reasoning = t.reasoning.max(prev_tokens.reasoning);
+                        coalesced[idx].0 = normalized;
+                    }
+                }
+                continue;
+            }
+            let idx = coalesced.len();
+            seen_in_batch.insert(normalized.dedup, idx);
+            coalesced.push((normalized, *policy));
         }
-        let item = Contribution {
-            ts: record.ts,
-            plugin_id: record.plugin_id.clone(),
-            model: record.model.clone(),
-            project_id: project,
-            status: price.status,
-            tier: price.tier,
-            currency: price.cost.map(|money| currency_name(money.currency).into()),
-            tokens: record.tokens.clone(),
-            cost: price.cost.map(|money| money.nano),
-        };
-        let day = item.day(tz);
-        rollup.add(&tx, item, day, bulk)?;
-        stats.affected_days.insert(day);
+        for (mut record, policy) in coalesced {
+            let mut rows = find.query(params![record.plugin_id, record.dedup])?;
+            let (old, orig_file) = match rows.next()? {
+                Some(row) => (Some(Contribution::read(row, 0)?), row.get::<_, i64>(14)?),
+                None => (None, file_id),
+            };
+            drop(rows);
+            let mut save_file = file_id;
+            let mut skip = old.is_some() && policy == DuplicatePolicy::Ignore;
+            if batch.ranked
+                && orig_file != file_id
+                && let UsageFile::State(state) = batch.file
+            {
+                let (path, stream): (String, String) = tx
+                    .prepare_cached("SELECT path, stream_id FROM files WHERE id=?1")?
+                    .query_row([orig_file], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let original_later = (Path::new(&path), stream.as_str())
+                    > (state.path.as_path(), state.stream_id.as_str());
+                match policy {
+                    DuplicatePolicy::Ignore => skip = !original_later,
+                    DuplicatePolicy::Replace => skip = original_later,
+                    DuplicatePolicy::Max if original_later => {
+                        let sql = format!(
+                            "SELECT {CONTRIBUTION_COLUMNS},usage_events.id,stream_id,dedup,provider,service_tier,session,projects.path,subagent,granularity,reported_cost,reported_currency,session_title,effort FROM usage_events JOIN files ON files.id=file_id LEFT JOIN projects ON projects.id=project_id WHERE usage_events.plugin_id=?1 AND dedup=?2"
+                        );
+                        let mut stmt = tx.prepare_cached(&sql)?;
+                        let mut rows = stmt.query(params![record.plugin_id, record.dedup])?;
+                        let (_, _, mut winner) =
+                            read_for_reprice(rows.next()?.ok_or(StoreError::InconsistentRollup)?)?;
+                        // 元数据归规范次序最后一条；下面再合并库内累计的最大 token。
+                        winner.tokens = record.tokens.clone();
+                        record = Cow::Owned(winner);
+                        save_file = orig_file;
+                    }
+                    DuplicatePolicy::Max => {}
+                }
+            }
+            if skip {
+                stats.ignored += 1;
+                continue;
+            }
+            if let Some(old) = &old
+                && policy == DuplicatePolicy::Max
+            {
+                let t = &mut record.to_mut().tokens;
+                t.input = t.input.max(old.tokens.input);
+                t.cache_read = t.cache_read.max(old.tokens.cache_read);
+                t.cache_write_5m = t.cache_write_5m.max(old.tokens.cache_write_5m);
+                t.cache_write_1h = t.cache_write_1h.max(old.tokens.cache_write_1h);
+                t.output = t.output.max(old.tokens.output);
+                t.reasoning = t.reasoning.max(old.tokens.reasoning);
+            }
+            let project = if let Some(path) = record.cwd.as_deref() {
+                let id = match projects.get(path) {
+                    Some(&id) => id,
+                    None => {
+                        let id = project_id(&tx, &mut select_project, &mut insert_project, path)?;
+                        projects.insert(path.to_owned(), id);
+                        id
+                    }
+                };
+                Some(id)
+            } else {
+                None
+            };
+            let price = checked_price(pricer, &record)?;
+            let saved = if old.is_none() {
+                save_record(
+                    batch_statement(&tx, &mut insert_rec, INSERT_RECORD_SQL)?,
+                    &record,
+                    save_file,
+                    project,
+                    &price,
+                )?
+            } else {
+                save_record(
+                    batch_statement(&tx, &mut save_rec, SAVE_RECORD_SQL)?,
+                    &record,
+                    save_file,
+                    project,
+                    &price,
+                )?
+            };
+            if let Some(old) = old {
+                if policy == DuplicatePolicy::Max {
+                    stats.merged += 1;
+                } else {
+                    stats.replaced += 1;
+                }
+                // 重发的记录与库内逐列相同：不改汇总，所在日期不算受影响。
+                if !saved {
+                    continue;
+                }
+                rollup.flush(&tx)?;
+                let day = old.day(tz);
+                old.remove(&tx, day)?;
+                stats.affected_days.insert(day);
+            } else {
+                stats.inserted += 1;
+            }
+            let item = Contribution {
+                ts: record.ts,
+                plugin_id: record.plugin_id.clone(),
+                model: record.model.clone(),
+                project_id: project,
+                status: price.status,
+                tier: price.tier,
+                currency: price.cost.map(|money| currency_name(money.currency).into()),
+                tokens: record.tokens.clone(),
+                cost: price.cost.map(|money| money.nano),
+            };
+            let day = item.day(tz);
+            rollup.add(&item, day)?;
+            stats.affected_days.insert(day);
+        }
+        outcomes.push(BatchOutcome {
+            plugin_id,
+            status_changed,
+            stats,
+        });
     }
     rollup.flush(&tx)?;
-    drop((find, select_project, insert_project, save, rollup));
+    drop((
+        find,
+        select_project,
+        insert_project,
+        insert_rec,
+        save_rec,
+        rollup,
+    ));
     tx.commit()?;
-    Ok(stats)
+    Ok(outcomes)
 }
 
 fn file_path(path: &Path) -> Result<&str, StoreError> {
@@ -204,50 +359,41 @@ fn file_path(path: &Path) -> Result<&str, StoreError> {
     path.to_str().ok_or(StoreError::InvalidFilePath)
 }
 
-/// 文件行不存在，或插件页展示的状态（坏记录数、最近错误、不适用）与 `state` 不同。
-pub(crate) fn file_status_changed(
-    connection: &Connection,
+/// 在事务内写入或更新文件状态，并返回 `(file_id, status_changed)`。
+fn upsert_file_with_status(
+    tx: &Transaction<'_>,
     state: &FileState,
-) -> Result<bool, StoreError> {
+) -> Result<(i64, bool), StoreError> {
     let path = file_path(&state.path)?;
-    let stored: Option<(u64, Option<String>, bool)> = connection
-        .query_row(
-            "SELECT bad_records, last_error, inapplicable FROM files
+    let existing: Option<(i64, u64, Option<String>, bool)> = tx
+        .prepare_cached(
+            "SELECT id, bad_records, last_error, inapplicable FROM files
              WHERE plugin_id = ?1 AND stream_id = ?2 AND path = ?3",
-            params![state.plugin_id, state.stream_id, path],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
+        )?
+        .query_row(params![state.plugin_id, state.stream_id, path], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
         .optional()?;
-    Ok(stored
-        != Some((
-            state.bad_records,
-            state.last_error.clone(),
-            state.inapplicable,
-        )))
-}
-
-fn upsert_file(tx: &Transaction<'_>, state: &FileState) -> Result<i64, StoreError> {
-    let path = file_path(&state.path)?;
     let cursor = state
         .cursor
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
     let context = serde_json::to_string(&state.context)?;
-    Ok(tx.query_row(
-        "INSERT INTO files (plugin_id, stream_id, path, file_key, size, mtime, offset, cursor,
-                            context, bad_records, last_error, inapplicable, read_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-         ON CONFLICT(plugin_id, stream_id, path) DO UPDATE SET
-           file_key = excluded.file_key, size = excluded.size, mtime = excluded.mtime,
-           offset = excluded.offset, cursor = excluded.cursor, context = excluded.context,
-           bad_records = excluded.bad_records, last_error = excluded.last_error,
-           inapplicable = excluded.inapplicable, read_at = excluded.read_at
-         RETURNING id",
-        params![
-            state.plugin_id,
-            state.stream_id,
-            path,
+    if let Some((id, bad_records, last_error, inapplicable)) = existing {
+        let changed = (bad_records, last_error, inapplicable)
+            != (
+                state.bad_records,
+                state.last_error.clone(),
+                state.inapplicable,
+            );
+        tx.prepare_cached(
+            "UPDATE files SET
+               file_key = ?1, size = ?2, mtime = ?3, offset = ?4, cursor = ?5,
+               context = ?6, bad_records = ?7, last_error = ?8, inapplicable = ?9, read_at = ?10
+             WHERE id = ?11",
+        )?
+        .execute(params![
             state.file_key,
             state.size,
             state.mtime.as_millisecond(),
@@ -258,9 +404,36 @@ fn upsert_file(tx: &Transaction<'_>, state: &FileState) -> Result<i64, StoreErro
             state.last_error,
             state.inapplicable,
             state.read_at.as_millisecond(),
-        ],
-        |row| row.get(0),
-    )?)
+            id,
+        ])?;
+        return Ok((id, changed));
+    }
+    let id = tx
+        .prepare_cached(
+            "INSERT INTO files (plugin_id, stream_id, path, file_key, size, mtime, offset, cursor,
+                                context, bad_records, last_error, inapplicable, read_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             RETURNING id",
+        )?
+        .query_row(
+            params![
+                state.plugin_id,
+                state.stream_id,
+                path,
+                state.file_key,
+                state.size,
+                state.mtime.as_millisecond(),
+                state.offset,
+                cursor,
+                context,
+                state.bad_records,
+                state.last_error,
+                state.inapplicable,
+                state.read_at.as_millisecond(),
+            ],
+            |row| row.get(0),
+        )?;
+    Ok((id, true))
 }
 
 fn batch_statement<'stmt, 'conn>(
@@ -312,12 +485,19 @@ fn checked_price(pricer: &Pricer, record: &UsageRecord) -> Result<Priced, StoreE
     Ok(price)
 }
 
+const INSERT_RECORD_SQL: &str = "INSERT INTO usage_events
+           (plugin_id, file_id, dedup, ts, model, provider, service_tier, session, project_id,
+            subagent, granularity, input, cache_read, cache_write_5m, cache_write_1h, output,
+            reasoning, reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title, effort)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)";
+
 const SAVE_RECORD_SQL: &str = "INSERT INTO usage_events
            (plugin_id, file_id, dedup, ts, model, provider, service_tier, session, project_id,
             subagent, granularity, input, cache_read, cache_write_5m, cache_write_1h, output,
-            reasoning, reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title)
+            reasoning, reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title, effort)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
          ON CONFLICT(plugin_id, dedup) DO UPDATE SET
            file_id = excluded.file_id, ts = excluded.ts, model = excluded.model,
            provider = excluded.provider, service_tier = excluded.service_tier, session = excluded.session,
@@ -327,16 +507,16 @@ const SAVE_RECORD_SQL: &str = "INSERT INTO usage_events
            reported_cost = excluded.reported_cost, reported_currency = excluded.reported_currency,
            status = excluded.status, price_model = excluded.price_model, price_from = excluded.price_from,
            tier = excluded.tier, currency = excluded.currency, cost = excluded.cost,
-           session_title = excluded.session_title
+           session_title = excluded.session_title, effort = excluded.effort
          WHERE (file_id, ts, model, provider, service_tier, session, project_id, subagent, granularity,
                 input, cache_read, cache_write_5m, cache_write_1h, output, reasoning,
-                reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title)
+                reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title, effort)
            IS NOT (excluded.file_id, excluded.ts, excluded.model, excluded.provider,
                 excluded.service_tier, excluded.session, excluded.project_id, excluded.subagent,
                 excluded.granularity, excluded.input, excluded.cache_read, excluded.cache_write_5m,
                 excluded.cache_write_1h, excluded.output, excluded.reasoning, excluded.reported_cost,
                 excluded.reported_currency, excluded.status, excluded.price_model,
-                excluded.price_from, excluded.tier, excluded.currency, excluded.cost, excluded.session_title)";
+                excluded.price_from, excluded.tier, excluded.currency, excluded.cost, excluded.session_title, excluded.effort)";
 
 /// 返回是否插入或改动了行。
 fn save_record(
@@ -380,6 +560,7 @@ fn save_record(
         price.cost.map(|money| currency_name(money.currency)),
         price.cost.map(|money| money.nano),
         record.session_title,
+        record.effort,
     ])?;
     Ok(changed > 0)
 }
@@ -543,7 +724,7 @@ fn reprice_group(
             .prepare_cached(&format!(
                 "SELECT {CONTRIBUTION_COLUMNS}, usage_events.id, stream_id, dedup, provider, service_tier,
                         session, projects.path, subagent, granularity, reported_cost, reported_currency,
-                        usage_events.session_title
+                        usage_events.session_title, usage_events.effort
                  FROM usage_events
                  JOIN files ON files.id = file_id
                  LEFT JOIN projects ON projects.id = project_id
@@ -554,6 +735,11 @@ fn reprice_group(
             .collect::<Result<Vec<_>, StoreError>>()?;
         for (id, item, record) in page {
             let price = checked_price(pricer, &record)?;
+            // 整个模型没有可用来源时保留已核算的历史快照；有来源但不适用的档位不能沿用旧价。
+            if price.status == PricingStatus::UnpricedModel && item.status == PricingStatus::Priced
+            {
+                continue;
+            }
             let day = item.day(tz);
             let currency = price.cost.map(|money| currency_name(money.currency));
             let cost = price.cost.map(|money| money.nano);
@@ -607,6 +793,7 @@ fn read_for_reprice(row: &Row<'_>) -> Result<(i64, Contribution, UsageRecord), S
         service_tier: row.get::<_, String>(18)?.parse()?,
         session: row.get(19)?,
         session_title: row.get(25)?,
+        effort: row.get(26)?,
         cwd: row.get(20)?,
         subagent: row.get(21)?,
         granularity,

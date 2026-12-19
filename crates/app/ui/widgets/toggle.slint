@@ -38,7 +38,8 @@ export component Toggle {
         border-radius: Theme.radius_control * 2;
         background: root.track;
         border-width: Theme.border_width;
-        border-color: root.enabled && root.checked ? Theme.charge : Theme.hairline;
+        border-color: root.hovered && root.enabled ? Theme.text_dim : root.enabled && root.checked ? Theme.charge : Theme.hairline;
+        animate border-color, background { duration: Theme.motion_hover; easing: ease-out; }
     }
 
     i-knob := Rectangle {

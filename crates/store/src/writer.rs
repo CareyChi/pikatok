@@ -1,8 +1,12 @@
-use std::{collections::BTreeSet, thread};
+use std::{
+    collections::BTreeSet,
+    thread,
+    time::{Duration, Instant},
+};
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, unbounded};
 use jiff::{civil::Date, tz::TimeZone};
-use model::{PluginPatch, Pricer, WriteRequest};
+use model::{DuplicatePolicy, FileState, PluginPatch, Pricer, UsageRecord, WriteRequest};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
@@ -12,8 +16,14 @@ use crate::{
     profiles::{append_switch_log, delete_profile, save_profile},
     quota::{clear_alert, passive_quota, prune_snapshots, quota_result, set_alert},
     rebuild_rollup, reprice_with_state, reset_file, restore_missing_indexes,
-    write::{file_status_changed, purge, write_usage_batch},
+    write::{UsageBatchItem, purge, write_usage_group},
 };
+
+/// 连续写入合并进同一事务的上限：兼顾吞吐与导入期间界面每秒可见新数据。
+const MAX_TX_RECORDS: usize = 4_000;
+const MAX_TX_BATCHES: usize = 256;
+const MAX_TX_WINDOW: Duration = Duration::from_millis(250);
+const IDLE_CHECKPOINT_DELAY: Duration = Duration::from_secs(1);
 
 #[cfg(test)]
 #[path = "writer_tests.rs"]
@@ -29,6 +39,12 @@ impl BulkPragmas {
     const IMPORT: Self = Self {
         cache_size: -256 * 1024,
         wal_autocheckpoint: 65_536,
+    };
+
+    // 常规并发导入期（保留全部二级索引）：64 MiB 页缓存 + 64 MiB 自动检查点，严控内存峰值。
+    const STREAMING_IMPORT: Self = Self {
+        cache_size: -64 * 1024,
+        wal_autocheckpoint: 16_384,
     };
 
     fn read(connection: &Connection) -> Result<Self, StoreError> {
@@ -136,18 +152,112 @@ pub fn spawn_writer(
             }
 
             let mut original_pragmas = None;
-            for request in requests {
+            let mut streaming_pragmas: Option<BulkPragmas> = None;
+            let mut next_request: Option<WriteRequest> = None;
+            loop {
+                let first = match next_request.take() {
+                    Some(req) => req,
+                    None => {
+                        if streaming_pragmas.is_some() {
+                            match requests.recv_timeout(IDLE_CHECKPOINT_DELAY) {
+                                Ok(req) => req,
+                                Err(RecvTimeoutError::Timeout) => {
+                                    finish_streaming_pragmas(&connection, &mut streaming_pragmas)?;
+                                    continue;
+                                }
+                                Err(RecvTimeoutError::Disconnected) => break,
+                            }
+                        } else {
+                            match requests.recv() {
+                                Ok(req) => req,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                };
+
+                if matches!(
+                    first,
+                    WriteRequest::Usage { .. } | WriteRequest::UsageRanked { .. }
+                ) {
+                    let mut group = Vec::new();
+                    let mut total_records = 0usize;
+                    let window_start = Instant::now();
+                    push_usage_request(first, &mut group, &mut total_records);
+
+                    while group.len() < MAX_TX_BATCHES
+                        && total_records < MAX_TX_RECORDS
+                        && window_start.elapsed() < MAX_TX_WINDOW
+                    {
+                        match requests.try_recv() {
+                            Ok(
+                                req @ (WriteRequest::Usage { .. }
+                                | WriteRequest::UsageRanked { .. }),
+                            ) => {
+                                push_usage_request(req, &mut group, &mut total_records);
+                            }
+                            Ok(other) => {
+                                next_request = Some(other);
+                                break;
+                            }
+                            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+                        }
+                    }
+
+                    if original_pragmas.is_none()
+                        && streaming_pragmas.is_none()
+                        && (group.len() >= 2 || total_records >= 500)
+                    {
+                        let previous = BulkPragmas::read(&connection)?;
+                        BulkPragmas::STREAMING_IMPORT.apply(&connection)?;
+                        streaming_pragmas = Some(previous);
+                    }
+
+                    let bulk_flag = original_pragmas.is_some();
+                    let items: Vec<UsageBatchItem<'_>> = group
+                        .iter()
+                        .map(|(records, file, ranked)| UsageBatchItem {
+                            records,
+                            file: UsageFile::State(file),
+                            bulk: bulk_flag || *ranked,
+                            ranked: *ranked,
+                        })
+                        .collect();
+                    let outcomes = write_usage_group(&mut connection, &items, &pricer, &tz)?;
+                    for outcome in outcomes {
+                        if outcome.stats.affected_days.is_empty() && !outcome.status_changed {
+                            continue;
+                        }
+                        let _ = notifications.send(ChangeSignal::Usage {
+                            plugin_id: outcome.plugin_id,
+                            days: outcome.stats.affected_days,
+                        });
+                    }
+                    continue;
+                }
+
+                if matches!(first, WriteRequest::ImportFence(_)) {
+                    finish_streaming_pragmas(&connection, &mut streaming_pragmas)?;
+                }
+                if matches!(first, WriteRequest::DropIndexes)
+                    && let Some(prev) = streaming_pragmas.take()
+                    && original_pragmas.is_none()
+                {
+                    original_pragmas = Some(prev);
+                }
+
                 if let Some(signal) = apply_request(
                     &mut connection,
                     &mut pricer,
                     &tz,
-                    request,
+                    first,
                     &mut original_pragmas,
                 )? {
                     // 观察方关闭信号通道后，写线程仍须处理已入队的请求。
                     let _ = notifications.send(signal);
                 }
             }
+            finish_streaming_pragmas(&connection, &mut streaming_pragmas)?;
             Ok(())
         })
         .map_err(StoreError::WriterSpawn)?;
@@ -158,6 +268,37 @@ pub fn spawn_writer(
     })
 }
 
+type QueuedUsage = (Vec<(UsageRecord, DuplicatePolicy)>, FileState, bool);
+
+fn push_usage_request(
+    request: WriteRequest,
+    group: &mut Vec<QueuedUsage>,
+    total_records: &mut usize,
+) {
+    match request {
+        WriteRequest::Usage { records, file } => {
+            *total_records += records.len();
+            group.push((records, file, false));
+        }
+        WriteRequest::UsageRanked { records, file } => {
+            *total_records += records.len();
+            group.push((records, file, true));
+        }
+        _ => unreachable!("只传入用量写请求"),
+    }
+}
+
+fn finish_streaming_pragmas(
+    connection: &Connection,
+    streaming_pragmas: &mut Option<BulkPragmas>,
+) -> Result<(), StoreError> {
+    if let Some(previous) = streaming_pragmas.take() {
+        previous.apply(connection)?;
+        let _ = connection.pragma_update(None, "wal_checkpoint", "PASSIVE");
+    }
+    Ok(())
+}
+
 fn apply_request(
     connection: &mut Connection,
     pricer: &mut Pricer,
@@ -166,24 +307,8 @@ fn apply_request(
     original_pragmas: &mut Option<BulkPragmas>,
 ) -> Result<Option<ChangeSignal>, StoreError> {
     let signal = match request {
-        WriteRequest::Usage { records, file } => {
-            let status_changed = file_status_changed(connection, &file)?;
-            let stats = write_usage_batch(
-                connection,
-                &records,
-                UsageFile::State(&file),
-                pricer,
-                tz,
-                original_pragmas.is_some(),
-            )?;
-            // 记录与文件状态都没有变化（重发已有记录、只推进读取位置）时不发信号。
-            if stats.affected_days.is_empty() && !status_changed {
-                return Ok(None);
-            }
-            Ok(ChangeSignal::Usage {
-                plugin_id: file.plugin_id,
-                days: stats.affected_days,
-            })
+        WriteRequest::Usage { .. } | WriteRequest::UsageRanked { .. } => {
+            unreachable!("用量写请求已在主循环批量处理")
         }
         WriteRequest::ResetFile {
             plugin_id,
@@ -195,6 +320,10 @@ fn apply_request(
                 plugin_id,
                 stream_id,
             })
+        }
+        WriteRequest::ImportFence(done) => {
+            let _ = done.send(());
+            return Ok(None);
         }
         WriteRequest::RebuildRollup => {
             rebuild_rollup(connection, None, tz)?;
@@ -215,6 +344,10 @@ fn apply_request(
                 previous.apply(connection)?;
             }
             return Ok(None);
+        }
+        WriteRequest::PluginRegistered { id, installed } => {
+            register_plugin(connection, &id, installed)?;
+            Ok(ChangeSignal::PluginChanged { id })
         }
         WriteRequest::PluginState { id, patch } => {
             patch_plugin(connection, &id, &patch)?;
@@ -293,6 +426,25 @@ fn apply_request(
     signal.map(Some)
 }
 
+/// 在写入时依据最新开关执行转换；检测过程中发生的用户选择不会被旧快照覆盖。
+pub fn register_plugin(
+    connection: &Connection,
+    id: &str,
+    installed: Option<bool>,
+) -> Result<(), StoreError> {
+    connection.execute(
+        "INSERT INTO plugins(id,enabled,extra_roots,enabled_origin,last_detected)
+         VALUES (?1,coalesce(?2,1),'[]','auto',?2)
+         ON CONFLICT(id) DO UPDATE SET
+           enabled = CASE WHEN last_detected = 0 AND ?2 = 1 THEN 1
+                          WHEN enabled_origin = 'auto' THEN ?2 ELSE enabled END,
+           last_detected = ?2
+         WHERE ?2 IS NOT NULL AND last_detected IS NOT ?2",
+        params![id, installed],
+    )?;
+    Ok(())
+}
+
 fn patch_plugin(connection: &Connection, id: &str, patch: &PluginPatch) -> Result<(), StoreError> {
     let roots = patch
         .extra_roots
@@ -310,9 +462,10 @@ fn patch_plugin(connection: &Connection, id: &str, patch: &PluginPatch) -> Resul
         .transpose()?;
     connection.execute(
         "INSERT INTO plugins
-           (id, enabled, approved_digest, extra_roots, usage_digest, dedup_digest, approved_access)
-         VALUES (?1, coalesce(?2, 0), ?3, coalesce(?4, '[]'), ?5, ?6, ?10)
+           (id, enabled, approved_digest, extra_roots, usage_digest, dedup_digest, approved_access, enabled_origin)
+         VALUES (?1, coalesce(?2, 0), ?3, coalesce(?4, '[]'), ?5, ?6, ?10, CASE WHEN ?2 IS NOT NULL THEN 'user' ELSE 'auto' END)
          ON CONFLICT(id) DO UPDATE SET
+           enabled_origin = CASE WHEN ?2 IS NOT NULL THEN 'user' ELSE enabled_origin END,
            enabled = coalesce(?2, enabled),
            approved_digest = CASE WHEN ?7 THEN ?3 ELSE approved_digest END,
            extra_roots = coalesce(?4, extra_roots),

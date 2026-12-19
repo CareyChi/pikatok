@@ -1,7 +1,9 @@
 // 汇总与明细表（ui.md §4.3、§4.8；dev-ui.md U23）。
 // 数据与回调放在 LedgerData，由 src/bridge/main_window/ledger.rs 接入。
+import { SessionData, SessionPanel } from "session.slint";
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
+import { SelectionSlice } from "../widgets/selection_slice.slint";
 import { Button } from "../widgets/button.slint";
 import { LetterMark } from "../widgets/letter_mark.slint";
 import { Tag, TagTone } from "../widgets/tag.slint";
@@ -27,6 +29,8 @@ export struct LedgerRequestItem {
     expanded: bool,
     date_text: string,
     name_text: string,
+    effort_text: string,
+    effort_tip: string,
     cost_text: string,
     input_text: string,
     cache_read_text: string,
@@ -37,6 +41,8 @@ export struct LedgerRequestItem {
     new_row: bool,
     // 已有行相对插入前位置下移的行数；新行与未移动的行为 0
     shift_rows: int,
+    highlighted: bool,
+    retiring: bool,
 }
 
 export struct LedgerFormulaLine {
@@ -96,6 +102,9 @@ export global LedgerData {
     // 扁平化列表数据（汇总行 + 展开的明细行）与加载态
     in-out property <[LedgerRequestItem]> requests: [];
     in-out property <bool> loading: false;
+    in-out property <bool> has_snapshot: false;
+    in-out property <bool> revealing: false;
+    in-out property <length> list_height;
     in-out property <bool> loading_more: false;
     in-out property <bool> has_more: false;
     in-out property <bool> load_more_failed: false;
@@ -130,9 +139,11 @@ export global LedgerData {
     callback add_price_for_selected();
     callback step_selected_row(int);
     callback poll_results();
+    callback refresh_money();
 
     // Esc：关闭详情抽屉；已处理时返回 true（ui.md §4.8）
     public function handle_escape() -> bool {
+        if SessionData.opened { SessionData.close_requested(); return true; }
         if drawer_open {
             drawer_open = false;
             selected_request_id = -1;
@@ -157,6 +168,9 @@ export global LedgerData {
 component SegmentButton {
     in property <string> label: "";
     in property <bool> active: false;
+    in property <bool> enabled: true;
+    in property <length> slide_left;
+    in property <length> slide_width;
     callback clicked();
 
     // 高度由所在布局给出（组内可用高度）
@@ -167,13 +181,12 @@ component SegmentButton {
     accessible-checkable: true;
     accessible-checked: root.active;
     accessible-action-default => {
-        root.clicked();
+        if root.enabled { root.clicked(); }
     }
 
     Rectangle {
-        background: root.active ? Theme.charge
-            : i-touch.has-hover ? Theme.surface
-            : Theme.transparent_color;
+        background: i-touch.has-hover ? Theme.surface : Theme.transparent_color;
+        animate background { duration: Theme.motion_hover; easing: ease-out; }
 
         HorizontalLayout {
             padding-left: Theme.space_12;
@@ -182,7 +195,7 @@ component SegmentButton {
 
             Text {
                 text: root.label;
-                color: root.active ? Theme.on_charge : Theme.text;
+                color: Theme.text;
                 font-size: Theme.font_size_lg;
                 font-family: Theme.font_ui;
                 wrap: no-wrap;
@@ -192,7 +205,33 @@ component SegmentButton {
         }
     }
 
+    // 同一滑块在各按钮内的切片。经过文字的部分精确反色，不用整行切换颜色。
+    SelectionSlice {
+        left: root.slide_left - root.x;
+        span: root.slide_width;
+    }
+    i-ink := Rectangle {
+        x: max(Theme.zero, root.slide_left - root.x);
+        width: max(Theme.zero, min(root.width, root.slide_left - root.x + root.slide_width) - self.x);
+        height: root.height;
+        clip: true;
+        if parent.width > Theme.zero : Text {
+            x: -i-ink.x;
+            width: root.width;
+            height: root.height;
+            text: root.label;
+            font-family: Theme.font_ui;
+            font-size: Theme.font_size_lg;
+            color: Theme.on_charge;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            wrap: no-wrap;
+            overflow: elide;
+        }
+    }
+
     i-touch := TouchArea {
+        enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
             root.clicked();
@@ -200,6 +239,7 @@ component SegmentButton {
     }
 
     i-focus := FocusScope {
+        enabled: root.enabled;
         x: Theme.zero;
         width: Theme.zero;
         key-pressed(event) => {
@@ -248,6 +288,7 @@ component LedgerScrollBar inherits Rectangle {
         height: root.thumb_height;
         border-radius: Theme.radius_control;
         background: i-thumb.has-hover ? Theme.text : Theme.text_dim;
+        animate background { duration: Theme.motion_hover; easing: ease-out; }
 
         i-thumb := TouchArea {
             mouse-cursor: pointer;
@@ -370,6 +411,7 @@ component DetailDrawer inherits Rectangle {
                     y: (parent.height - self.height) / 2;
                     border-radius: Theme.radius_control;
                     background: i-close-touch.has-hover ? Theme.charge_off : Theme.transparent_color;
+                    animate background { duration: Theme.motion_hover; easing: ease-out; }
                     accessible-role: button;
                     accessible-label: @tr("关闭");
 
@@ -755,6 +797,23 @@ component Cell inherits Text {
 
 component TableRow inherits Rectangle {
     in property <LedgerRequestItem> item;
+    in property <float> reveal;
+    in property <float> old-fade: 1;
+    in property <float> new-fade: 0;
+    in property <length> side;
+    in property <string> side-model;
+    in property <bool> show_effort: true;
+    in property <length> name_col_w: 180px;
+    private property <float> sidebar-drop: clamp(root.reveal / Theme.session_sidebar_drop_end, 0, 1);
+    private property <float> sidebar-slide: clamp((root.reveal - Theme.session_sidebar_drop_end) / (1 - Theme.session_sidebar_drop_end), 0, 1);
+    private property <length> side-text-w: max(Theme.zero, root.side - Theme.space_16 - Theme.space_12);
+    private property <length> date-origin-x: Theme.space_12 + 16px + Theme.space_8;
+    private property <length> name-origin-x: self.date-origin-x + 88px + Theme.space_8;
+    private property <length> effort-origin-x: self.name-origin-x + root.name_col_w + Theme.space_8;
+    private property <length> nums-origin-x: self.name-origin-x + root.name_col_w + Theme.space_8
+        + (root.show_effort ? 88px + Theme.space_8 : Theme.zero);
+    private property <bool> effort_tip_active: false;
+    in property <int> slot;
     // 新增行插入动画（ui.md §4.3）：每下移一行的偏移量、新增行不透明度与 row_new 底色不透明度
     in property <length> row_shift: Theme.zero;
     in property <float> row_appear: 1;
@@ -763,6 +822,8 @@ component TableRow inherits Rectangle {
     callback pointer_activated();
     // 返回 true 表示滚轮已由表格处理
     callback wheel(length) -> bool;
+    callback show_effort_tip(string, length, length, length);
+    callback hide_effort_tip();
 
     private property <bool> summary: root.item.row_kind == 0;
     private property <bool> loading_row: root.item.row_kind == 2;
@@ -772,28 +833,45 @@ component TableRow inherits Rectangle {
     // 表格右边距：由 LedgerView 统一算出后传入，与表头一致（定义见 LedgerView 的 table_pad_right）。
     in property <length> table_pad_right;
 
-    height: Theme.row_height_table;
+    height: Theme.row_height_table + (Theme.session_row - Theme.row_height_table) * root.reveal;
     background: Theme.transparent_color;
     // 新增行画在其他行之上：下移中的已有行内容不会盖住正在渐显的新增行（ui.md §4.3）
     z: root.item.new_row ? 1 : 0;
     accessible-role: list-item;
     accessible-label: root.loading_row
         ? (LedgerData.load_more_failed ? @tr("加载失败，点击重试") : LedgerData.loading_more ? @tr("加载中") : "")
-        : root.item.date_text + " " + root.item.name_text + " " + root.item.cost_text;
+        : root.item.date_text + " " + root.item.name_text
+            + (root.show_effort && root.item.effort_text != "" ? " " + root.item.effort_text : "")
+            + " " + root.item.cost_text;
     accessible-action-default => {
         root.activated();
     }
 
     // 行内容整体：已有行按 shift_rows 停在插入前的位置再下移到位，新增行渐显并带 row_new 底色
+    private property <float> presence: root.item.row_kind == 3 || root.item.retiring ? 0 : 1;
+    animate presence { duration: Theme.motion_hover; easing: ease-out; }
     i-body := Rectangle {
         y: -root.item.shift_rows * root.row_shift;
         width: parent.width;
         height: parent.height;
-        opacity: root.item.new_row ? root.row_appear : 1;
+        opacity: root.presence * (root.item.new_row ? root.row_appear : 1);
         background: root.selected ? Theme.charge_off
             : root.summary ? (i-touch.has-hover ? Theme.bg : Theme.surface)
             : i-touch.has-hover && (!root.loading_row || root.retry_row) ? Theme.charge_off
             : Theme.bg;
+        animate background {
+            duration: i-touch.has-hover ? Theme.motion_row_hover_in : Theme.motion_hover;
+            easing: ease-out;
+        }
+
+        Rectangle {
+            background: Theme.row_update;
+            opacity: root.item.highlighted ? 1 : 0;
+            animate opacity {
+                duration: root.item.highlighted ? Theme.motion_hover : Theme.reduce_motion ? Theme.motion_instant : Theme.motion_row_tint_fade;
+                easing: ease-out;
+            }
+        }
 
         if root.item.new_row : Rectangle {
             background: Theme.row_new;
@@ -807,7 +885,125 @@ component TableRow inherits Rectangle {
         background: Theme.charge;
     }
 
-    if !root.loading_row : HorizontalLayout {
+    // 表格左侧选中底只在会话侧栏范围内绘制，不污染右侧淡入区。
+    if root.reveal > 0 && root.summary && root.item.group_key == SessionData.selected_key : Rectangle {
+        x: Theme.zero; y: Theme.zero;
+        width: root.side;
+        height: parent.height;
+        opacity: root.reveal;
+        background: Theme.charge_off;
+    }
+
+    if !root.loading_row && root.summary : Rectangle {
+        x: Theme.zero;
+        y: Theme.zero;
+        width: parent.width;
+        height: parent.height;
+
+        if root.old-fade > 0 : Path {
+            x: Theme.space_12;
+            y: (Theme.row_height_table - self.height) / 2;
+            width: 16px;
+            height: 16px;
+            opacity: clamp((root.old-fade - 0.65) / 0.35, 0, 1);
+            visible: self.opacity > 0;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            stroke: Theme.text_dim;
+            stroke-width: Theme.icon_stroke;
+            fill: Theme.transparent_color;
+            // 展开态是 V 形（跨 8 单位网格），收起态是“>”形（跨 4 单位网格）；
+            // 表格左右留白按收起态的墨迹宽计算，定义见 LedgerView 的 table_pad_right。
+            commands: root.item.expanded ? "M 4 6 L 8 10 L 12 6" : "M 6 4 L 10 8 L 6 12";
+        }
+
+        // 同一组日期和标题在单行表头与三行侧栏之间连续移动，不产生两层文字重影。
+        Text {
+            x: root.date-origin-x + (Theme.space_16 - root.date-origin-x) * root.reveal;
+            y: 6px * root.sidebar-drop;
+            width: 88px + (root.side-text-w - 88px) * root.sidebar-slide;
+            height: Theme.row_height_table + (18px - Theme.row_height_table) * root.sidebar-drop;
+            text: root.item.date_text;
+            color: Theme.text_dim.mix(Theme.text_mid, root.reveal);
+            font-family: Theme.font_mono;
+            font-size: Theme.font_size_sm + (Theme.font_size_xs - Theme.font_size_sm) * root.reveal;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            wrap: no-wrap;
+            overflow: elide;
+        }
+        Text {
+            x: root.name-origin-x + (Theme.space_16 - root.name-origin-x) * root.sidebar-slide;
+            y: 24px * root.sidebar-drop;
+            width: root.name_col_w + (root.side-text-w - root.name_col_w) * root.sidebar-slide;
+            height: Theme.row_height_table + (22px - Theme.row_height_table) * root.sidebar-drop;
+            text: root.item.name_text;
+            color: Theme.text.mix(Theme.text_mid, root.reveal);
+            font-family: Theme.font_ui;
+            font-weight: Theme.font_weight_strong;
+            font-size: Theme.font_size_sm + (Theme.font_size_md - Theme.font_size_sm) * root.reveal;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            wrap: no-wrap;
+            overflow: elide;
+        }
+        if root.show_effort && root.old-fade > 0 && root.item.effort_text != "" : Text {
+            x: root.effort-origin-x + (1 - root.old-fade) * Theme.space_24;
+            y: Theme.zero;
+            width: 88px;
+            height: Theme.row_height_table;
+            opacity: root.old-fade;
+            text: root.item.effort_text;
+            color: root.item.effort_text == "—" ? Theme.text_dim : Theme.text_mid;
+            font-family: Theme.font_mono;
+            font-size: Theme.font_size_sm;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            wrap: no-wrap;
+            overflow: elide;
+        }
+        if root.new-fade > 0 : Text {
+            x: Theme.space_16;
+            y: 46px;
+            width: root.side-text-w;
+            height: 18px;
+            opacity: root.new-fade;
+            text: root.side-model;
+            color: Theme.text_mid;
+            font-family: Theme.font_mono;
+            font-size: Theme.font_size_xs;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            wrap: no-wrap;
+            overflow: elide;
+        }
+        if root.old-fade > 0 : HorizontalLayout {
+            x: root.nums-origin-x + (1 - root.old-fade) * Theme.space_24;
+            y: Theme.zero;
+            width: max(Theme.zero, parent.width - root.nums-origin-x);
+            height: Theme.row_height_table;
+            opacity: root.old-fade;
+            padding-left: Theme.zero;
+            padding-right: root.table_pad_right;
+            spacing: Theme.space_8;
+
+            Cell {
+                color: Theme.text;
+                font-family: Theme.font_mono;
+                font-weight: Theme.font_weight_strong;
+                text: root.item.cost_text;
+            }
+            Cell { text: root.item.input_text; }
+            Cell { text: root.item.cache_read_text; }
+            Cell { text: root.item.cache_write_text; }
+            Cell { text: root.item.output_text; }
+        }
+    }
+
+    if !root.loading_row && !root.summary && root.old-fade > 0 : HorizontalLayout {
+        x: (1 - root.old-fade) * Theme.space_24;
+        width: parent.width;
+        opacity: root.old-fade;
         padding-left: Theme.space_12;
         padding-right: root.table_pad_right;
         spacing: Theme.space_8;
@@ -815,20 +1011,6 @@ component TableRow inherits Rectangle {
         Rectangle {
             width: 16px;
             horizontal-stretch: 0;
-
-            if root.summary : Path {
-                width: 16px;
-                height: 16px;
-                y: (parent.height - self.height) / 2;
-                viewbox-width: 16;
-                viewbox-height: 16;
-                stroke: Theme.text_dim;
-                stroke-width: Theme.icon_stroke;
-                fill: Theme.transparent_color;
-                // 展开态是 V 形（跨 8 单位网格），收起态是“>”形（跨 4 单位网格）；
-                // 表格左右留白按收起态的墨迹宽计算，定义见 LedgerView 的 table_pad_right。
-                commands: root.item.expanded ? "M 4 6 L 8 10 L 12 6" : "M 6 4 L 10 8 L 6 12";
-            }
         }
 
         Cell {
@@ -838,18 +1020,27 @@ component TableRow inherits Rectangle {
             text: root.item.date_text;
         }
         Cell {
-            width: 180px;
+            width: root.name_col_w;
             horizontal-stretch: 0;
             horizontal-alignment: left;
-            font-family: root.summary ? Theme.font_ui : Theme.font_mono;
-            font-weight: root.summary ? Theme.font_weight_strong : Theme.font_weight_regular;
+            font-family: Theme.font_mono;
+            font-weight: Theme.font_weight_regular;
             text: root.item.name_text;
+        }
+        if root.show_effort : Cell {
+            width: 88px;
+            horizontal-stretch: 0;
+            horizontal-alignment: left;
+            color: root.item.effort_text == "—" ? Theme.text_dim : Theme.text_mid;
+            font-family: Theme.font_mono;
+            font-weight: Theme.font_weight_regular;
+            text: root.item.effort_text;
         }
         Cell {
             // 未计价明细行显示状态短语；实际消耗用 text 色
-            color: root.item.unpriced && !root.summary ? Theme.low_text : Theme.text;
-            font-family: root.item.unpriced && !root.summary ? Theme.font_ui : Theme.font_mono;
-            font-weight: root.summary ? Theme.font_weight_strong : Theme.font_weight_regular;
+            color: root.item.unpriced ? Theme.low_text : Theme.text;
+            font-family: root.item.unpriced ? Theme.font_ui : Theme.font_mono;
+            font-weight: Theme.font_weight_regular;
             text: root.item.cost_text;
         }
         // 四个 token 列样式相同（等宽字体、sm 字号、text_mid 色）
@@ -858,7 +1049,6 @@ component TableRow inherits Rectangle {
         Cell { text: root.item.cache_write_text; }
         Cell { text: root.item.output_text; }
     }
-
     if root.loading_row && (LedgerData.loading_more || LedgerData.load_more_failed) : Text {
         x: Theme.space_12 + 16px + Theme.space_8;
         height: parent.height;
@@ -869,8 +1059,18 @@ component TableRow inherits Rectangle {
         vertical-alignment: center;
     }
 
-    Rectangle {
+    if root.old-fade > 0 : Rectangle {
+        x: Theme.zero;
         y: parent.height - Theme.border_width;
+        width: parent.width;
+        height: Theme.border_width;
+        opacity: root.old-fade;
+        background: Theme.hairline;
+    }
+    if root.reveal > 0 : Rectangle {
+        x: Theme.zero;
+        y: parent.height - Theme.border_width;
+        width: min(parent.width, root.side);
         height: Theme.border_width;
         background: Theme.hairline;
     }
@@ -883,6 +1083,34 @@ component TableRow inherits Rectangle {
 
     i-touch := TouchArea {
         mouse-cursor: (!root.loading_row || root.retry_row) ? MouseCursor.pointer : MouseCursor.default;
+        changed has-hover => {
+            if !self.has-hover && root.effort_tip_active {
+                root.effort_tip_active = false;
+                root.hide_effort_tip();
+            }
+        }
+        moved => {
+            if root.show_effort && root.summary && root.item.effort_tip != "" {
+                let inside = self.has-hover
+                    && self.mouse-x >= root.effort-origin-x
+                    && self.mouse-x < root.effort-origin-x + 88px;
+                if inside {
+                    root.effort_tip_active = true;
+                    root.show_effort_tip(
+                        root.item.effort_tip,
+                        root.absolute-position.x + root.effort-origin-x,
+                        root.absolute-position.y,
+                        root.absolute-position.y + root.height,
+                    );
+                } else if root.effort_tip_active {
+                    root.effort_tip_active = false;
+                    root.hide_effort_tip();
+                }
+            } else if root.effort_tip_active {
+                root.effort_tip_active = false;
+                root.hide_effort_tip();
+            }
+        }
         clicked => {
             root.pointer_activated();
             root.activated();
@@ -915,6 +1143,97 @@ component TableRow inherits Rectangle {
 export component LedgerView inherits Rectangle {
     // 可收起的总距离；0 时表格按系统方式滚动
     in property <length> collapse_range: 0px;
+    in property <float> reveal;
+    private property <length> side: max(Theme.session_side, dim-group.width + Theme.space_16 * 2);
+    private property <length> row-size: Theme.row_height_table + (Theme.session_row - Theme.row_height_table) * root.reveal;
+    // 旧内容在前 40% 淡出、新内容在后 60% 淡入，避免任意一帧出现两层文字重影。
+    private property <float> fade-phase: root.reveal == 0 ? 0 : root.reveal == 1 ? 1 : SessionData.phase;
+    private property <float> old-fade: clamp(1 - root.fade-phase / Theme.session_fade_split, 0, 1);
+    private property <float> new-fade: clamp((root.fade-phase - Theme.session_fade_split) / (1 - Theme.session_fade_split), 0, 1);
+    private property <length> normal-offset;
+    private property <bool> origin-held;
+    private property <bool> restore-pending;
+    changed normal-offset => { SessionData.saved_table_offset = root.normal-offset; }
+    private property <bool> reset-on-close;
+    private property <length> turn-offset;
+    private property <float> turn-phase;
+    private property <int> opening-slot;
+    private property <bool> reading: SessionData.opened;
+    private property <int> selected-slot: SessionData.selected_index;
+    private property <int> switch-session: SessionData.transition;
+    private property <length> overlay-top: self.absolute-position.y;
+    private property <length> button-top: dim-group.absolute-position.y;
+    private property <length> button-left: dim-group.absolute-position.x;
+    changed overlay-top => { SessionData.overlay_y = root.overlay-top; }
+    changed button-top => { SessionData.group_y = root.button-top; }
+    changed button-left => { SessionData.group_x = root.button-left; }
+    changed side => { SessionData.sidebar_width = root.side; }
+    Timer { interval: Theme.motion_next_tick; running: true; triggered => {
+        self.running = false;
+        SessionData.overlay_y = root.overlay-top; SessionData.group_y = root.button-top;
+        SessionData.group_x = root.button-left; SessionData.sidebar_width = root.side;
+    } }
+    changed reading => {
+        root.turn-offset = root.scroll_offset;
+        root.turn-phase = root.reveal;
+        if root.reading {
+            root.restore-pending = false;
+            root.origin-held = true;
+            root.opening-slot = root.selected-slot;
+            i-table-focus.focus();
+        } else if root.reveal == 0 {
+            // 同一帧发生的关闭同样要在普通行高恢复以后归位。
+            root.restore-pending = root.origin-held;
+        }
+    }
+    changed switch-session => {
+        // 点击、按键或筛选改选时追随；仅后台刷新造成序号改变时不挪走用户正看的侧栏位置。
+        if root.reading && root.reveal > 0 { i-list.ensure-row-visible(root.selected-slot, ScrollBehavior.instant); }
+    }
+    function restore_scroll() {
+        if !root.reading && root.reveal == 0 && root.restore-pending && i-list.content-height > i-list.visible-height {
+            let target = clamp(root.normal-offset, Theme.zero, max(Theme.zero, i-list.content-height - i-list.visible-height));
+            if abs(root.scroll_offset - target) > 0.5px {
+                i-list.content-y = -target;
+            }
+        }
+    }
+    function release_restore() {
+        if root.restore-pending || (!root.reading && root.reveal == 0 && root.origin-held) {
+            root.restore-pending = false;
+            root.origin-held = false;
+        }
+    }
+    changed reveal => {
+        if root.reveal > 0 {
+            root.effort_tip_text = "";
+        }
+        if root.reveal == 0 {
+            if root.reset-on-close {
+                root.collapsed = Theme.zero;
+                i-list.content-y = Theme.zero;
+                root.reset-on-close = false;
+                root.normal-offset = Theme.zero;
+                root.origin-held = false;
+                root.restore-pending = false;
+            } else if LedgerData.dimension == LedgerDimension.session && root.origin-held {
+                root.restore-pending = true;
+                i-list.content-y = -root.normal-offset;
+            }
+            SessionData.drop_closed();
+        } else if root.reading && root.reveal < 1 && root.opening-slot >= 0 {
+            let goal = root.normal-offset + root.opening-slot * (Theme.session_row - Theme.row_height_table);
+            let stage = clamp((root.reveal - root.turn-phase) / max(0.001, 1 - root.turn-phase), 0, 1);
+            i-list.content-y = -clamp(root.turn-offset + (goal - root.turn-offset) * stage, Theme.zero,
+                max(Theme.zero, i-list.content-height - i-list.visible-height));
+        } else if !root.reading && root.turn-phase > 0 {
+            let goal = root.reset-on-close ? Theme.zero : root.normal-offset;
+            i-list.content-y = -clamp(goal + (root.turn-offset - goal) * root.reveal / root.turn-phase,
+                Theme.zero, max(Theme.zero, i-list.content-height - i-list.visible-height));
+        } else if root.reading && root.reveal == 1 {
+            i-list.ensure-row-visible(root.selected-slot, ScrollBehavior.instant);
+        }
+    }
     // 当前已收起的距离，0 到 collapse_range
     out property <length> collapsed: 0px;
     // 表格内容的滚动偏移
@@ -925,9 +1244,10 @@ export component LedgerView inherits Rectangle {
 
     // 滚轮位移（负值为向后翻）依次分给收起区域与表格；返回是否已处理
     function scroll_by(delta: length) -> bool {
-        if root.collapse_range <= 0px {
+        if root.reading || root.reveal > 0 || root.collapse_range <= 0px {
             return false;
         }
+        root.release_restore();
         let overflow = max(0px, i-list.content-height - i-list.visible-height);
         if delta < 0px {
             let collapse = max(0px, min(-delta, min(root.collapse_range - root.collapsed, overflow)));
@@ -944,13 +1264,15 @@ export component LedgerView inherits Rectangle {
 
     // 回到顶部：表格滚动位置与柱状图收起量一并归零（ui.md §4.3）
     function scroll_to_top() {
+        if root.reading || root.reveal > 0 { return; }
+        root.release_restore();
         root.collapsed = 0px;
         i-list.content-y = 0px;
     }
 
     // 展开组的加载行进入可视区时取下一页
     function load_more_if_visible() {
-        if !LedgerData.has_more || LedgerData.loading_more || LedgerData.load_more_failed || LedgerData.load_more_row < 0 {
+        if LedgerData.loading || LedgerData.revealing || !LedgerData.has_more || LedgerData.loading_more || LedgerData.load_more_failed || LedgerData.load_more_row < 0 {
             return;
         }
         let top = LedgerData.load_more_row * Theme.row_height_table + i-list.content-y;
@@ -966,22 +1288,55 @@ export component LedgerView inherits Rectangle {
     // 其几何宽为 16 单位图标网格的四分之一，再加描边宽。
     private property <length> arrow_ink_width: Theme.icon_size * 0.25 + Theme.icon_stroke;
     private property <length> table_pad_right: Theme.space_12 + (Theme.icon_size - arrow_ink_width) * 0.5;
+    private property <bool> show_effort: LedgerData.dimension != LedgerDimension.session;
+    // 放不下时先缩名称列（不小于 120）；5 个数字列每列至少留 84px 避免截断
+    private property <length> fixed_cols_no_name: Theme.space_12 + 16px + Theme.space_8 + 88px + Theme.space_8
+        + (root.show_effort ? 88px + Theme.space_8 : Theme.zero)
+        + Theme.space_8 * 4 + root.table_pad_right;
+    private property <length> name_col_w: root.show_effort
+        ? clamp(root.width - root.fixed_cols_no_name - 84px * 5, 120px, 180px)
+        : 180px;
+    // 模型汇总行“思考等级”悬停提示
+    private property <string> effort_tip_text: "";
+    private property <length> effort_tip_x: Theme.zero;
+    private property <length> effort_tip_top: Theme.zero;
+    private property <length> effort_tip_bottom: Theme.zero;
+    changed show_effort => { root.effort_tip_text = ""; }
+
+    private property <length> viewport_height: i-list.visible-height;
+    changed viewport_height => { LedgerData.list_height = root.viewport_height; }
+    init => { LedgerData.list_height = root.viewport_height; }
 
     private property <length> content_y: i-list.content-y;
     changed content_y => {
+        root.restore_scroll();
         root.load_more_if_visible();
     }
 
     // 内容变少后，收起距离不超过展开状态下表格放不下的部分
     private property <length> content_extent: i-list.content-height;
     changed content_extent => {
-        root.collapsed = max(0px, min(root.collapsed, i-list.content-height - i-list.visible-height + root.collapsed));
+        if !root.reading && root.reveal == 0 && !root.restore-pending {
+            root.collapsed = max(0px, min(root.collapsed, i-list.content-height - i-list.visible-height + root.collapsed));
+        }
+        root.restore_scroll();
     }
 
     private property <int> reset_seq: LedgerData.view_reset_seq;
     changed reset_seq => {
-        root.collapsed = 0px;
-        i-list.content-y = 0px;
+        root.effort_tip_text = "";
+        if !root.reading {
+            if root.reveal > 0 {
+                root.reset-on-close = true;
+            } else {
+                root.release_restore();
+                root.collapsed = 0px;
+                i-list.content-y = 0px;
+            }
+        }
+        root.insert_armed = false;
+        root.tint_armed = false;
+        root.settle_inserted_rows();
     }
 
     // —— 新增行插入动画（ui.md §4.3）——
@@ -1012,10 +1367,12 @@ export component LedgerView inherits Rectangle {
     private property <int> insert_seq: LedgerData.insert_seq;
     changed insert_seq => {
         if (root.scroll_offset > Theme.zero) {
+            root.release_restore();
             // 滚动位置不在顶部：新增行插在可视区上方，滚动位置随之补偿，已显示的行不动
-            i-list.content-y = i-list.content-y - LedgerData.insert_compensation_rows * Theme.row_height_table;
+            i-list.content-y = clamp(i-list.content-y - LedgerData.insert_compensation_rows * root.row-size,
+                min(Theme.zero, i-list.visible-height - i-list.content-height), Theme.zero);
             root.settle_inserted_rows();
-        } else if (LedgerData.insert_new_rows > 30) {
+        } else if (LedgerData.insert_new_rows == 0 || LedgerData.insert_new_rows > 30) {
             // 一次新增超过 30 条：直接显示
             root.settle_inserted_rows();
         } else {
@@ -1058,7 +1415,12 @@ export component LedgerView inherits Rectangle {
     // 表格滚动偏移回写给 bridge，用于判断滚动位置是否在顶部
     private property <length> list_offset: root.scroll_offset;
     changed list_offset => {
+        root.effort_tip_text = "";
         LedgerData.list_offset = root.list_offset;
+        SessionData.side_offset = root.list_offset;
+        if !root.reading && root.reveal == 0 && !root.origin-held && !root.restore-pending {
+            root.normal-offset = root.list_offset;
+        }
     }
 
     VerticalLayout {
@@ -1070,7 +1432,7 @@ export component LedgerView inherits Rectangle {
             background: Theme.surface;
 
             HorizontalLayout {
-                padding-left: Theme.space_12;
+                padding-left: Theme.space_12 + (Theme.space_16 - Theme.space_12) * root.reveal;
                 padding-right: Theme.space_12;
                 padding-top: Theme.space_8;
                 padding-bottom: Theme.space_8;
@@ -1078,17 +1440,24 @@ export component LedgerView inherits Rectangle {
                 alignment: space-between;
 
                 // 左侧：维度按钮（请求 / 模型 / 项目 / 会话），融合为一个整体
-                Rectangle {
+                dim-group := Rectangle {
+                    horizontal-stretch: 0;
                     height: Theme.control_height;
                     border-radius: Theme.radius_group;
                     background: Theme.bg;
                     // 外框圆角裁切内部按钮：选中按钮的 charge 底在四角被裁掉
                     clip: true;
+                    private property <float> pos: LedgerData.dimension == LedgerDimension.request ? 0 : LedgerData.dimension == LedgerDimension.model ? 1 : LedgerData.dimension == LedgerDimension.project ? 2 : 3;
+                    animate pos { duration: Theme.motion_slide; easing: ease-in-out; }
+                    private property <length> left: dim0.x + (dim1.x - dim0.x) * clamp(self.pos - 0, 0, 1) + (dim2.x - dim1.x) * clamp(self.pos - 1, 0, 1) + (dim3.x - dim2.x) * clamp(self.pos - 2, 0, 1);
+                    private property <length> span: dim0.width + (dim1.width - dim0.width) * clamp(self.pos - 0, 0, 1) + (dim2.width - dim1.width) * clamp(self.pos - 1, 0, 1) + (dim3.width - dim2.width) * clamp(self.pos - 2, 0, 1);
 
                     HorizontalLayout {
                         spacing: Theme.zero;
 
-                        SegmentButton {
+                        dim0 := SegmentButton {
+                            slide_left: dim-group.left;
+                            slide_width: dim-group.span;
                             label: @tr("请求");
                             active: LedgerData.dimension == LedgerDimension.request;
                             clicked => {
@@ -1103,7 +1472,9 @@ export component LedgerView inherits Rectangle {
                             background: Theme.hairline;
                         }
 
-                        SegmentButton {
+                        dim1 := SegmentButton {
+                            slide_left: dim-group.left;
+                            slide_width: dim-group.span;
                             label: @tr("模型");
                             active: LedgerData.dimension == LedgerDimension.model;
                             clicked => {
@@ -1118,7 +1489,9 @@ export component LedgerView inherits Rectangle {
                             background: Theme.hairline;
                         }
 
-                        SegmentButton {
+                        dim2 := SegmentButton {
+                            slide_left: dim-group.left;
+                            slide_width: dim-group.span;
                             label: @tr("项目");
                             active: LedgerData.dimension == LedgerDimension.project;
                             clicked => {
@@ -1133,7 +1506,9 @@ export component LedgerView inherits Rectangle {
                             background: Theme.hairline;
                         }
 
-                        SegmentButton {
+                        dim3 := SegmentButton {
+                            slide_left: dim-group.left;
+                            slide_width: dim-group.span;
                             label: @tr("会话");
                             active: LedgerData.dimension == LedgerDimension.session;
                             clicked => {
@@ -1155,6 +1530,8 @@ export component LedgerView inherits Rectangle {
 
                 // 右侧：未计价提示与状态切换（全部 / 未计价），融合为一个整体
                 HorizontalLayout {
+                    opacity: root.old-fade;
+                    visible: root.old-fade > 0;
                     spacing: Theme.space_8;
                     alignment: end;
 
@@ -1167,17 +1544,24 @@ export component LedgerView inherits Rectangle {
                         vertical-alignment: center;
                     }
 
-                    Rectangle {
+                    status-group := Rectangle {
                         height: Theme.control_height;
                         border-radius: Theme.radius_group;
                         background: Theme.bg;
                         // 外框圆角裁切内部按钮
                         clip: true;
+                        private property <float> pos: LedgerData.status_filter == LedgerStatusFilter.all ? 0 : 1;
+                        animate pos { duration: Theme.motion_slide; easing: ease-in-out; }
+                        private property <length> left: status0.x + (status1.x - status0.x) * clamp(self.pos - 0, 0, 1);
+                        private property <length> span: status0.width + (status1.width - status0.width) * clamp(self.pos - 0, 0, 1);
 
                         HorizontalLayout {
                             spacing: Theme.zero;
 
-                            SegmentButton {
+                            status0 := SegmentButton {
+                                enabled: !root.reading && root.reveal == 0;
+                                slide_left: status-group.left;
+                                slide_width: status-group.span;
                                 label: @tr("全部");
                                 active: LedgerData.status_filter == LedgerStatusFilter.all;
                                 clicked => {
@@ -1192,7 +1576,10 @@ export component LedgerView inherits Rectangle {
                                 background: Theme.hairline;
                             }
 
-                            SegmentButton {
+                            status1 := SegmentButton {
+                                enabled: !root.reading && root.reveal == 0;
+                                slide_left: status-group.left;
+                                slide_width: status-group.span;
                                 label: @tr("未计价");
                                 active: LedgerData.status_filter == LedgerStatusFilter.unpriced;
                                 clicked => {
@@ -1224,11 +1611,14 @@ export component LedgerView inherits Rectangle {
             // 回到顶部按钮（ui.md §4.3）：表格已向上滚动（含柱状图已收起）时显示；
             // 绝对定位在工具行正中，与工具行同高（下沿止于行底分隔线之上），画在两组按钮之上
             if root.scroll_offset > Theme.zero || root.collapsed > Theme.zero : Rectangle {
+                opacity: root.old-fade;
+                visible: root.old-fade > 0;
                 x: (parent.width - self.width) / 2;
                 y: Theme.zero;
                 width: Theme.space_12 + 14px + Theme.space_4 + i-top-label.preferred-width + Theme.space_12;
                 height: parent.height - Theme.border_width;
                 background: i-top-touch.has-hover ? Theme.charge_off : Theme.surface;
+                animate background { duration: Theme.motion_hover; easing: ease-out; }
                 forward-focus: i-top-focus;
                 accessible-role: button;
                 accessible-label: @tr("回到顶部");
@@ -1285,6 +1675,7 @@ export component LedgerView inherits Rectangle {
                 }
 
                 i-top-touch := TouchArea {
+                    enabled: !root.reading && root.reveal == 0;
                     mouse-cursor: pointer;
                     clicked => {
                         root.scroll_to_top();
@@ -1292,6 +1683,7 @@ export component LedgerView inherits Rectangle {
                 }
 
                 i-top-focus := FocusScope {
+                    enabled: !root.reading && root.reveal == 0;
                     x: Theme.zero;
                     width: Theme.zero;
                     key-pressed(event) => {
@@ -1327,11 +1719,18 @@ export component LedgerView inherits Rectangle {
             }
 
             VerticalLayout {
+                x: Theme.zero;
+                y: Theme.zero;
+                width: parent.width;
+                height: parent.height;
                 spacing: Theme.zero;
 
                 // 表头（ui.md §4.3：日期、名称、实际消耗、新增输入、缓存输入、写入缓存、输出）
                 Rectangle {
-                    height: Theme.row_height_table;
+                    height: Theme.row_height_table * (1 - root.reveal);
+                    opacity: root.old-fade;
+                    visible: root.old-fade > 0;
+                    clip: true;
                     background: Theme.bg;
 
                     HorizontalLayout {
@@ -1344,12 +1743,19 @@ export component LedgerView inherits Rectangle {
                         HeaderCell { width: 88px; horizontal-stretch: 0; horizontal-alignment: left; text: @tr("日期"); }
                         // 名称固定窄列，表头随维度变化（请求维度写模型名）
                         HeaderCell {
-                            width: 180px;
+                            width: root.name_col_w;
                             horizontal-stretch: 0;
                             horizontal-alignment: left;
                             text: LedgerData.dimension == LedgerDimension.project ? @tr("项目")
                                 : LedgerData.dimension == LedgerDimension.session ? @tr("会话")
                                 : @tr("模型");
+                        }
+                        // 思考等级列：请求、模型、项目显示；会话维度隐藏
+                        if root.show_effort : HeaderCell {
+                            width: 88px;
+                            horizontal-stretch: 0;
+                            horizontal-alignment: left;
+                            text: @tr("思考等级");
                         }
                         // 其余数字列分配剩余宽度
                         HeaderCell { text: @tr("实际消耗"); }
@@ -1379,16 +1785,34 @@ export component LedgerView inherits Rectangle {
                         // 标准滚动条无法定制样式，改用自绘滚动条（ui.md §4.3）
                         vertical-scrollbar-policy: ScrollBarPolicy.always-off;
 
-                        for item in LedgerData.requests : TableRow {
+                        for item[slot] in LedgerData.requests : TableRow {
+                            reveal: root.reveal;
+                            old-fade: root.old-fade;
+                            new-fade: root.new-fade;
+                            side: root.side;
+                            show_effort: root.show_effort;
+                            name_col_w: root.name_col_w;
+                            slot: slot;
+                            side-model: slot < SessionData.side_models.length ? SessionData.side_models[slot] : "";
                             item: item;
                             table_pad_right: root.table_pad_right;
                             row_shift: root.insert_shift;
                             row_appear: root.insert_appear;
                             row_tint: root.insert_tint;
+                            show_effort_tip(text, x, top, bottom) => {
+                                root.effort_tip_text = text;
+                                root.effort_tip_x = x;
+                                root.effort_tip_top = top;
+                                root.effort_tip_bottom = bottom;
+                            }
+                            hide_effort_tip() => {
+                                root.effort_tip_text = "";
+                            }
                             pointer_activated => {
                                 i-table-focus.focus();
                             }
                             activated => {
+                                if (LedgerData.loading || LedgerData.revealing) && !SessionData.opened { return; }
                                 if item.row_kind == 0 {
                                     LedgerData.group_toggled(item.group_key);
                                 } else if item.row_kind == 1 {
@@ -1433,7 +1857,7 @@ export component LedgerView inherits Rectangle {
                     if LedgerData.error_text == "" && LedgerData.requests.length == 0 : Text {
                         width: 100%;
                         height: 100%;
-                        text: LedgerData.loading ? @tr("加载中") : @tr("无记录");
+                        text: LedgerData.loading && !LedgerData.has_snapshot ? @tr("加载中") : @tr("无记录");
                         color: Theme.text_dim;
                         font-size: Theme.font_size_md;
                         font-family: Theme.font_ui;
@@ -1441,20 +1865,72 @@ export component LedgerView inherits Rectangle {
                         vertical-alignment: center;
                     }
 
-                    // 自绘滚动条：表格右缘内侧
+                    if root.reveal > 0 && root.selected-slot >= 0 : Rectangle {
+                        x: Theme.zero;
+                        private property <float> highlight-slot: root.selected-slot;
+                        animate highlight-slot { duration: Theme.motion_slide; easing: ease-in-out; }
+                        y: self.highlight-slot * root.row-size + i-list.content-y;
+                        height: root.row-size;
+                        width: Theme.selected_stroke(1phx);
+                        opacity: root.reveal;
+                        background: Theme.charge;
+                    }
+                    // 自绘滚动条：旧表阶段在右缘淡出，详情阶段在侧栏右缘淡入，避免横穿正文区。
                     LedgerScrollBar {
-                        x: parent.width - self.width;
+                        x: (root.old-fade > 0 ? parent.width : root.side) - self.width;
                         y: Theme.zero;
                         height: parent.height;
+                        opacity: root.old-fade > 0 ? root.old-fade : root.new-fade;
+                        visible: self.opacity > 0;
                         content_height: i-list.content-height;
                         visible_height: i-list.visible-height;
                         offset: max(0px, -i-list.content-y);
                         scroll_to(offset) => {
+                            root.release_restore();
                             i-list.content-y = -offset;
                         }
                     }
                 }
             }
+        }
+    }
+
+    if root.reveal > 0 : SessionPanel {
+        x: root.side + (1 - root.reveal) * Theme.space_24;
+        width: max(Theme.zero, root.width - self.x);
+        height: parent.height;
+        opacity: root.new-fade;
+        visible: root.new-fade > 0;
+    }
+    if root.reveal > 0 : Rectangle {
+        x: root.side - Theme.border_width;
+        y: parent.height * (1 - root.reveal);
+        width: Theme.border_width;
+        height: parent.height - self.y;
+        background: Theme.hairline;
+    }
+
+    // —— 模型汇总行“思考等级”悬停提示浮层 ——
+    if root.effort_tip_text != "" && root.old-fade > 0 && !LedgerData.drawer_open : Rectangle {
+        x: clamp(root.effort_tip_x - root.absolute-position.x, Theme.zero, max(Theme.zero, root.width - self.width));
+        y: root.effort_tip_bottom - root.absolute-position.y + Theme.space_4 + self.height <= root.height
+            ? root.effort_tip_bottom - root.absolute-position.y + Theme.space_4
+            : max(Theme.zero, root.effort_tip_top - root.absolute-position.y - self.height - Theme.space_4);
+        width: min(root.width - Theme.space_16, i-effort-tip.preferred-width + Theme.space_16);
+        height: i-effort-tip.preferred-height + Theme.space_8;
+        background: Theme.surface;
+        border-width: Theme.border_width;
+        border-color: Theme.hairline;
+        border-radius: Theme.radius_panel;
+
+        i-effort-tip := Text {
+            x: Theme.space_8;
+            y: Theme.space_4;
+            text: root.effort_tip_text;
+            color: Theme.text;
+            font-size: Theme.font_size_xs;
+            font-family: Theme.font_mono;
+            wrap: no-wrap;
         }
     }
 

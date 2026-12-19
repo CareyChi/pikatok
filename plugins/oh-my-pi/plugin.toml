@@ -11,6 +11,10 @@ notes = "适配 Oh My Pi 会话 jsonl（核实 2026-12-08，官方仓库）：�
 
 # agent 目录：PI_CONFIG_DIR 非空且存在时取 {home}/<PI_CONFIG_DIR>/agent，否则 {home}/.omp/agent。
 # PI_CODING_AGENT_DIR 不接入：pi 插件已把它的 sessions 作为独占根目录，两者重叠会重复计数。
+[detect]
+commands = ["omp"]
+paths = ["{home}/.local/bin/omp", "{home}/.local/bin/omp.exe", "{env:APPDATA}/npm/omp.cmd"]
+
 [[root]]
 path = "{home}/{env:PI_CONFIG_DIR}/agent"
 exclusive = true

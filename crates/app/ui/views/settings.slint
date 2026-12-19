@@ -1,7 +1,7 @@
 // 设置分段容器：单页滚动，左侧锚点目录（ui.md §4.6）。
 // 分段内容分别在 settings/ 下各自的文件中。
 import { Theme } from "../theme.slint";
-import { PluginsData, PluginsSection, PluginClearPromptDialog } from "settings/plugins.slint";
+import { PluginsData, PluginsSection, PluginClearPromptDialog, PluginDragPreview } from "settings/plugins.slint";
 import { AccountsData, AccountsSection } from "settings/accounts.slint";
 import { AlertsSection } from "settings/alerts.slint";
 import { RefreshSection } from "settings/refresh.slint";
@@ -35,6 +35,7 @@ component AnchorItem {
         background: root.selected ? Theme.charge_off
             : i-touch.has-hover ? Theme.surface
             : Theme.transparent_color;
+        animate background { duration: Theme.motion_hover; easing: ease-out; }
     }
 
     // 选中项左侧强调条（ui.md §4.6）
@@ -149,6 +150,7 @@ export component SettingsView inherits Rectangle {
     // 滚动后提示框不再对着原来的位置
     changed scroll_top => {
         PluginsData.notice_tip = "";
+        if PluginsData.dragging_id != "" { PluginsData.end_drag(); }
     }
 
     HorizontalLayout {
@@ -246,8 +248,8 @@ export component SettingsView inherits Rectangle {
             horizontal-stretch: 1;
             content-width: self.width;
             content-height: max(self.height, i-sections.preferred-height);
-            // 按下插件行准备拖动时，页面不抢这次拖动
-            mouse-drag-pan-enabled: !PluginsData.row_pressed;
+            // 鼠标滚轮和触屏仍可滚动；鼠标左键从按下开始始终归列表控件。
+            mouse-drag-pan-enabled: false;
             flicked => {
                 root.following_accounts = false;
             }
@@ -258,7 +260,10 @@ export component SettingsView inherits Rectangle {
                 spacing: Theme.space_24;
                 alignment: start;
 
-                i-plugins := PluginsSection { }
+                i-plugins := PluginsSection {
+                    visible_top: i-page.absolute-position.y;
+                    visible_bottom: i-page.absolute-position.y + i-page.height;
+                }
                 i-accounts := AccountsSection { }
                 i-alerts := AlertsSection { }
                 i-refresh := RefreshSection { }
@@ -273,6 +278,19 @@ export component SettingsView inherits Rectangle {
                     if DeveloperData.unlocked : DeveloperSection { }
                 }
             }
+        }
+    }
+
+    if PluginsData.dragging_id != "": Rectangle {
+        x: i-page.absolute-position.x - root.absolute-position.x;
+        y: i-page.absolute-position.y - root.absolute-position.y;
+        width: i-page.width;
+        height: i-page.height;
+        clip: true;
+        PluginDragPreview {
+            viewport_x: parent.absolute-position.x;
+            viewport_y: parent.absolute-position.y;
+            viewport_width: parent.width;
         }
     }
 

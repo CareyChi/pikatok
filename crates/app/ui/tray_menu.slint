@@ -23,6 +23,7 @@ component TrayMenuItem {
         width: 100%;
         height: 100%;
         background: (i-touch.has-hover || i-touch.pressed || root.preview_hover) ? Theme.charge_off : Theme.transparent_color;
+        animate background { duration: Theme.motion_hover; easing: ease-out; }
 
         Text {
             x: Theme.space_16;

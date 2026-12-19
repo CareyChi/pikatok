@@ -32,6 +32,8 @@ pub struct UsageRecord {
     pub dedup_parts: Vec<serde_json::Value>,
     pub ts: jiff::Timestamp,
     pub model: String,
+    /// 客户端声明的推理强度；未记录时为空，不影响用量和计价。
+    pub effort: Option<String>,
     pub provider: Option<String>,
     pub service_tier: ServiceTier,
     pub session: Option<String>,
@@ -209,14 +211,25 @@ pub enum WriteRequest {
         records: Vec<(UsageRecord, DuplicatePolicy)>,
         file: FileState,
     },
+    /// 首次导入中按稳定来源顺序裁决跨文件重复记录。
+    UsageRanked {
+        records: Vec<(UsageRecord, DuplicatePolicy)>,
+        file: FileState,
+    },
     ResetFile {
         plugin_id: String,
         stream_id: String,
         path: PathBuf,
     },
+    /// 前序导入事务已全部提交后的确认，不改变数据、不发刷新信号。
+    ImportFence(std::sync::mpsc::Sender<()>),
     RebuildRollup,
     DropIndexes,
     EnsureIndexes,
+    PluginRegistered {
+        id: String,
+        installed: Option<bool>,
+    },
     PluginState {
         id: String,
         patch: PluginPatch,

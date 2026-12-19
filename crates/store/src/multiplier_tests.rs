@@ -78,6 +78,7 @@ fn record(plugin_id: &str, id: &str, offset_ms: i64, model: &str) -> UsageRecord
         service_tier: ServiceTier::Standard,
         session: Some("sess-a".into()),
         session_title: None,
+        effort: None,
         cwd: None,
         subagent: false,
         granularity: Granularity::Request,

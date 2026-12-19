@@ -264,7 +264,8 @@
 - 记录：`/event` 为 `llm.response`，从 `/data/model` 和 `/data/provider` 取模型与服务商。时间取 `/timestamp`（rfc3339），按 `/llm_call_id` 去重。
 - token：`/data/usage/prompt_tokens` 包含 `cached_tokens`，输入扣除缓存命中，缓存命中与 `/data/usage/completion_tokens` 单独记录。缺省缓存命中字段的响应按 0 记录缓存命中。
 - 模型：本机 `~/.office-raccoon/agent/config/model-profiles.json` 的 `profiles[*].raccoonThinkingModels` 列出 11 个模型 ID。8 个配置档的模型 ID 集合相同；模型项提供思考等级配置。Box-Agent 实测的 `sn-deepseek-v4-1-flash-1017`、`sn-minimax-m4` 均在此表中。
-- 计价：与 `box-agent` 使用同一组公开 API 等价价，单位为 USD/百万 token，按输入、缓存命中、输出排列（2026-12-10 核对及生效）。Qwen4-Max 取 [OpenRouter 的 Alibaba Cloud Int. 标价](https://openrouter.ai/qwen/qwen4-max/)，MiniMax-M4 取 [MiniMax API 价](https://www.minimax.io/blog/m4)，GLM-5.3 和 GLM-5.3-Flash 取 [Z.ai API 价](https://docs.z.ai/guides/overview/pricing)，Kimi K3.1 Pro 取 [Moonshot API 价](https://platform.kimi.ai/)，DeepSeek V4.1 Flash 1017 固定采用 [DeepSeek API 谷价](https://api-docs.deepseek.com/quick_start/pricing/) $0.15 / $0.003 / $0.60。
+- 计价：与 `box-agent` 使用同一组公开 API 等价价；原六行单位为 USD/百万 token，按输入、缓存命中、输出排列（2026-12-10 核对及生效）。Qwen4-Max 取 [OpenRouter 的 Alibaba Cloud Int. 标价](https://openrouter.ai/qwen/qwen4-max/)，MiniMax-M4 取 [MiniMax API 价](https://www.minimax.io/blog/m4)，GLM-5.3 和 GLM-5.3-Flash 取 [Z.ai API 价](https://docs.z.ai/guides/overview/pricing)，Kimi K3.1 Pro 取 [Moonshot API 价](https://platform.kimi.ai/)，DeepSeek V4.1 Flash 1017 固定采用 [DeepSeek API 谷价](https://api-docs.deepseek.com/quick_start/pricing/) $0.15 / $0.003 / $0.60。
+- 2026-12-19：八个模型均匹配原 ID 和末尾 `-p`。新增 DeepSeek V4.1 Flash 1214，按 [DeepSeek 官方谷价](https://api-docs.deepseek.com/quick_start/pricing/) 从 2026-12-14 起取 $0.15 / $0.003 / $0.60；[SenseNova 6.9 Flash](https://www.sensenova.cn/flash-6-9) 取 ¥1 / ¥0.1 / ¥4，未公布起价日，按价格表约定从 2025-01-01 起算。两者均为每百万 token 的可比 API 估算，不是客户端实付账单。
 - `sn-sensenova-6-8-flash`、`sn-sensenova-6-8-flash-lite` 和三个 `raccoon-*` ID 暂无已核实的公开美元单价。[商汤官方模型列表](https://token.sensetime.com/docs/guides/account/model-list)
 
 ### 2.18 `box-agent`
@@ -273,7 +274,13 @@
 - 根目录与文件：`{home}/.box-agent/log/sessions` 下的 `*.jsonl`，格式版本为 `box-agent-session-trace/v1`。本机核实 CLI 的 `cli-*.jsonl`，ACP 的同格式 trace 由官方说明记录。
 - 记录：`/event` 为 `llm.response`，从 `/data/model` 和 `/data/provider` 取模型与服务商。时间取 `/timestamp`（rfc3339），按 `/llm_call_id` 去重。
 - token：`/data/usage/prompt_tokens` 包含 `cached_tokens`，输入扣除缓存命中，缓存命中与 `/data/usage/completion_tokens` 单独记录。缺省缓存命中字段的响应按 0 记录缓存命中。Box-Agent 可连接不同模型服务，等价费按实际模型与服务商匹配。
-- 计价：清单内嵌 §2.17 的公开 API 等价美元价格，按精确日志 ID 匹配。
+- 计价：清单内嵌 §2.17 的同一组 USD/CNY 等价价，含 1214、6.9 Flash 及八组 -p 精确别名。
+
+#### 客户端安装证据（2026-12-19）
+
+- Windows 只读核对：PATH 中存在 `claude`、`codex`、`pi`、`mcode`、`agy`、`antigravity`、`kimi`、`qoder-cn`、`codebuddy`、`box-agent` 的可执行入口。本机卸载项实际名称包括 `WorkBuddy 5.12.3`、`CodeBuddy CN (User)`、`商汤小浣熊`。当前用户 MSIX 包注册表命中 `OpenAI.Codex_*`；Box-Agent 和 Claude Code 的用户 bin 路径也命中。Qoder CN 桌面安装不代表 Qoder-CN CLI，故只查后者命令。
+- 未在本机命中、按上游入口声明：[Gemini CLI](https://google-gemini.github.io/gemini-cli/)、[OpenCode](https://opencode.ai/docs/)、[Grok Build](https://github.com/xai-org/grok-build)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)、[Oh My Pi](https://github.com/can1357/oh-my-pi)、[ZCode](https://github.com/zai-org/ZCode)。CodeBuddy CLI 的 npm/脚本入口见[安装文档](https://www.codebuddy.cn/docs/cli/installation)；IDE 与桌面安装见[官方页面](https://www.codebuddy.cn/downloads/)。
+- 每份声明只列可执行入口、安装载荷中的特征文件或系统登记。18 份内置 agent 清单的 `paths`（如有）都已指向具体安装文件，无需把目录迁移为文件；空目录或只剩日志、配置的目录不会命中。自定义盘符通过 PATH 或卸载注册项识别；不扫描磁盘，不把日志目录、用户数据目录或 npm 缓存当作安装。缺省 npm shim、用户 bin 和桌面入口为补充候选；没有 Linux 实机验证；除上述命中外未逐一验证其他安装器版本。卸载后仍遗留可执行入口或注册项时，仅据这些标志无法区分损坏安装。
 
 ### 2.19 会话标题（`session_title`）
 
@@ -289,7 +296,39 @@
 | `opencode` | 表 `session_v2` 的列 `title` | 经 `LEFT JOIN` 在查询中取出；不取 `slug` |
 | `mcode` | 表 `local_runtime_sessions` 的列 `title`，按 `session_id` 关联 | 本机 134 行中 129 行非空；不取 `agent_name` 与 JSON 列 |
 
-暂不提供：`codex`（标题在根目录 `session_index.jsonl` 与状态库，不在同一文件）、`kimi-code`（会话目录的 `state.json`）、`antigravity`（`conversation_summaries.db` 在访问根目录之外）、`codebuddy-ide`（会话列表文件不在插件的 glob 内）——均需跨文件读取；`raccoon-work`、`box-agent` 没有会话标识；`gemini-cli`、`grok-build`、`zcode`、`oh-my-pi` 无本机数据，无标题键记载。
+暂不提供：`codex`（标题在根目录 `session_index.jsonl` 与状态库，不在同一文件）、`kimi-code`（会话目录的 `state.json`）、`antigravity`（`conversation_summaries.db` 在访问根目录之外）、`codebuddy-ide`（会话列表文件不在插件的 glob 内）——均需跨文件读取；`raccoon-work`、`box-agent` 的用量记录提供会话标识，但没有标题字段；`gemini-cli`、`grok-build`、`zcode`、`oh-my-pi` 无本机数据，无标题键记载。
+
+### 2.20 按需会话内容
+
+Windows 上只读核对下表的字段结构；测试用虚构记录，不复制真实对话、用户名、路径或工具参数。用量扫描和会话投影各自独立，不使用模型请求中重放的消息作为正文。
+
+| 来源 | 正文结构 |
+| --- | --- |
+| Claude Code、Qoder CN、Pi | 消息的角色与内容块；工具使用 / 工具结果按各自的调用 id 配对。思考块只取可见字段，不显示签名或加密载荷 |
+| Codex | 事件中的用户提交、response_item 的公开答复、工具和可见摘要；明文及多帧 zstd 共用，数据流区分压缩，密文不展开 |
+| Box-Agent、Raccoon Work | turn.input/turn.output、tool.request/response；不抓取 llm.request 中的历史消息 |
+| Antigravity | USER_INPUT、PLANNER_RESPONSE 及其 tool_calls、GENERIC；无调用 id 的工具按轮内顺序配对 |
+| CodeBuddy、WorkBuddy | message、reasoning、function_call、function_call_result；主文件优先于 subagents |
+| Kimi Code、DeepSeek Harness | 前者 agent.message.appended 中的完整消息；后者 user/message、assistant/message、tool/call、tool/result，不从上下文重放或请求快照重复取消息 |
+| MCode、OpenCode | 分别从 local_runtime_message_rows 与 session_message 按 session_id 绑定参数，按记录序号稳定读取；只读，不把相邻会话放进结果 |
+| CodeBuddy IDE | 索引旁 messages/*.json，已核对 role、message、createdAt；不把字符串化的 extra 或选区上下文当作聊天正文 |
+| Gemini CLI | 本机**未实机核实**。参考[官方 ChatRecordingTypes](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/services/chatRecordingTypes.ts)；按 user/gemini、content、thoughts 与 toolCalls 映射，JSONL 与旧版 messages 数组都有虚构样本。按[官方记录读取器](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/services/chatRecordingService.ts)的语义处理同标识替换、内容/工具结果补丁、批量删除、重排和撤回，并支持初始与新版消息数组快照，其他元数据不展示 |
+
+### 推理强度与会话标识
+
+用量路径依据本机日志字段核对（2026-12-19）。所有可选值按记录或文件内上下文读取；不根据模型、token 数或设置界面补猜强度。
+
+| 插件 | 用量记录的强度 |
+| --- | --- |
+| `claude-code` | 助手记录顶层 `/effort` |
+| `codex` | 同文件上一条 `turn_context` 的 `/payload/effort`，缺失时取 `/payload/collaboration_mode/settings/reasoning_effort`；普通和压缩日志一致 |
+| `kimi-code` | `llm.request` 的 `/thinkingEffort` 优先，缺失时取当前 `profile.bind` 的同名字段 |
+| `pi` | 助手的 `/message/thinkingLevel` 优先，缺失时取文件内最近 `thinking_level_change` 的 `/thinkingLevel` |
+| `deepseek-harness` | `model/selection` 的 `/data/reasoningEffort` 优先，缺失时取 `request/header` 的 `/data/header/config/reasoningEffort` |
+| `qoder-cn` | 文件内 `runtime-config` 的 `/reasoningEffort` |
+| `antigravity` | 仅取原始模型名末尾的 `-low`、`-medium`、`-high`、`-xhigh`；未验证的其他后缀不作为强度 |
+
+其他插件不填强度。`box-agent`、`raccoon-work` 的会话标识取顶层 `/session_id`。记录内没有会话标识的 `antigravity`、`kimi-code`、`codebuddy-ide` 从声明路径中的会话目录名取得标识（后者为 `index.json` 所在目录），不取项目目录或请求 ID。
 
 ## 3. 额度插件
 

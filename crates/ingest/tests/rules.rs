@@ -733,7 +733,7 @@ quota = [{ id = "balance", used = { path = "/used" }, limit = { path = "/limit" 
 }
 
 #[test]
-fn prefilter_is_disabled_when_one_rule_has_no_string_equality() {
+fn prefilter_accepts_required_keys_without_string_equality() {
     let runner = runner(&format!(
         r#"
 [[stream.rule]]
@@ -744,7 +744,9 @@ when = [{{ path = "/other", exists = true }}]
 {EMIT}
 "#
     ));
-    assert!(runner.prefilter().is_none());
+    let filter = runner.prefilter().unwrap();
+    assert!(filter.accepts(br#"{"other":42}"#));
+    assert!(!filter.accepts(br#"{"irrelevant":42}"#));
 }
 
 #[test]

@@ -1,0 +1,6 @@
+{"type":"runtime-config","reasoningEffort":"high"}
+{"type":"assistant","timestamp":"2026-01-01T00:00:01Z","requestId":"q1","sessionId":"fictional-session","message":{"id":"m1","model":"fictional-model","usage":{"input_tokens":7,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
+{"type":"runtime-config","reasoningEffort":"low"}
+{"type":"assistant","timestamp":"2026-01-01T00:00:02Z","requestId":"q2","sessionId":"fictional-session","message":{"id":"m2","model":"fictional-model","usage":{"input_tokens":7,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
+{"type":"runtime-config"}
+{"type":"assistant","timestamp":"2026-01-01T00:00:03Z","requestId":"q3","sessionId":"fictional-session","message":{"id":"m3","model":"fictional-model","usage":{"input_tokens":7,"output_tokens":2,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}

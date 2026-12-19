@@ -301,6 +301,7 @@ mod tests {
                         service_tier: ServiceTier::Standard,
                         session: Some(format!("session-{}", row / 5)),
                         session_title: None,
+                        effort: None,
                         cwd: Some("/synthetic/project-01".into()),
                         subagent: false,
                         granularity: Granularity::Request,

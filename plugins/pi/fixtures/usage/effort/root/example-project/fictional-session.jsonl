@@ -1,0 +1,6 @@
+{"type":"session","id":"fictional-session"}
+{"type":"message","timestamp":"2026-01-01T00:00:01Z","id":"r1","message":{"role":"assistant","model":"fictional-model","usage":{"totalTokens":9,"input":7,"output":2}}}
+{"type":"thinking_level_change","thinkingLevel":"medium"}
+{"type":"message","timestamp":"2026-01-01T00:00:02Z","id":"r2","message":{"role":"assistant","model":"fictional-model","usage":{"totalTokens":9,"input":7,"output":2}}}
+{"type":"thinking_level_change","thinkingLevel":"medium"}
+{"type":"message","timestamp":"2026-01-01T00:00:03Z","id":"r3","message":{"role":"assistant","model":"fictional-model","usage":{"totalTokens":9,"input":7,"output":2},"thinkingLevel":"xhigh"}}

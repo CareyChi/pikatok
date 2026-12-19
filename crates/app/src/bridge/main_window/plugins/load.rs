@@ -35,6 +35,7 @@ pub struct Access {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PathKind {
+    Detection,
     Root,
     Files,
     Excluded,
@@ -113,6 +114,7 @@ pub struct Entry {
     pub quota: bool,
     pub status: PluginStatus,
     pub has_row: bool,
+    pub installed: Option<bool>,
     /// 状态行存在且未启用：待授权的插件不再自动询问。
     pub declined: bool,
     pub access_digest: Option<String>,
@@ -170,6 +172,9 @@ pub fn load(
             let row = rows.iter().find(|row| row.id == plugin.id);
             let mut entry = describe(plugin, builtins, env);
             entry.has_row = row.is_some();
+            if entry.installed.is_some() && !entry.pending() {
+                entry.installed = Some(row.and_then(|r| r.last_detected).unwrap_or(false));
+            }
             entry.declined = row.is_some_and(|row| !row.enabled);
             // 没有保存过声明时无可比对象，不标新增。
             if entry.status == PluginStatus::NeedsReapproval
@@ -243,6 +248,11 @@ fn describe(
         quota: false,
         status: plugin.status,
         has_row: false,
+        installed: plugin
+            .manifest
+            .as_ref()
+            .and_then(|m| m.detect.as_ref())
+            .map(|_| false),
         declined: false,
         access_digest: plugin.digests.map(|digests| digests.access),
         access: Access::default(),
@@ -336,6 +346,20 @@ fn error_line(error: &PluginLoadError, text: &str) -> (i32, String) {
 /// 清单中全部平台的访问声明（plugin-spec.md §2.2）。
 fn access(manifest: &Manifest) -> Access {
     let mut paths = Vec::new();
+    if let Some(d) = &manifest.detect {
+        for (kind, entries) in [
+            ("PATH", &d.commands),
+            ("Path", &d.paths),
+            ("Windows", &d.windows_apps),
+            ("Linux desktop", &d.linux_desktop),
+        ] {
+            paths.extend(
+                entries
+                    .iter()
+                    .map(|v| path(PathKind::Detection, format!("{kind}: {v}"))),
+            );
+        }
+    }
     for root in &manifest.root {
         let prefix = root
             .id
@@ -380,6 +404,25 @@ fn access(manifest: &Manifest) -> Access {
                 .map(|glob| path(PathKind::Excluded, format!("{prefix}{glob}"))),
         );
     }
+    let mut transcript_paths = BTreeSet::new();
+    for rule in &manifest.transcript {
+        transcript_paths.insert(format!("{}: {}", crate::tr!("会话正文"), rule.stream));
+        for value in [rule.siblings.as_deref(), rule.query.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            transcript_paths.insert(format!(
+                "{}: {} · {value}",
+                crate::tr!("会话正文"),
+                rule.stream
+            ));
+        }
+    }
+    paths.extend(
+        transcript_paths
+            .into_iter()
+            .map(|s| path(PathKind::Files, s)),
+    );
     for source in manifest.credential.iter().flat_map(|c| &c.from) {
         let suffix = source.os.as_ref().map_or("", |os| match os {
             OperatingSystem::Windows => " (Windows)",

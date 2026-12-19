@@ -1,0 +1,8 @@
+{"type":"profile.bind","thinkingEffort":"medium"}
+{"type":"llm.request","model":"fictional-model","thinkingEffort":"high"}
+{"type":"usage.record","usageScope":"turn","time":1767225601000,"model":"alias","usage":{"inputOther":7,"output":2}}
+{"type":"llm.request","model":"fictional-model"}
+{"type":"usage.record","usageScope":"turn","time":1767225602000,"model":"alias","usage":{"inputOther":7,"output":2}}
+{"type":"profile.bind"}
+{"type":"llm.request","model":"fictional-model"}
+{"type":"usage.record","usageScope":"turn","time":1767225603000,"model":"alias","usage":{"inputOther":7,"output":2}}

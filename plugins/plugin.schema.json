@@ -9,6 +9,16 @@
         "$ref": "#/$defs/Credential"
       }
     },
+    "detect": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Detect"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "input": {
       "type": "array",
       "items": {
@@ -50,6 +60,12 @@
         "$ref": "#/$defs/Stream"
       }
     },
+    "transcript": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Transcript"
+      }
+    },
     "user_env": {
       "type": "array",
       "items": {
@@ -58,9 +74,30 @@
     }
   },
   "additionalProperties": false,
+  "if": {
+    "properties": {
+      "detect": {
+        "type": "object"
+      }
+    },
+    "required": [
+      "detect"
+    ]
+  },
   "required": [
     "plugin"
   ],
+  "then": {
+    "properties": {
+      "plugin": {
+        "properties": {
+          "kind": {
+            "const": "agent"
+          }
+        }
+      }
+    }
+  },
   "$defs": {
     "AccountMode": {
       "type": "string",
@@ -320,6 +357,96 @@
       },
       "additionalProperties": false
     },
+    "Detect": {
+      "type": "object",
+      "properties": {
+        "commands": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "not": {
+              "enum": [
+                ".",
+                ".."
+              ]
+            },
+            "pattern": "^[^/\\\\*?:\\s\\u0000](?:[^/\\\\*?:\\u0000]*[^/\\\\*?:\\s\\u0000])?$"
+          }
+        },
+        "linux_desktop": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "pattern": "^(?:[^/\\\\*?:\\s\\u0000][^/\\\\*?:\\u0000]*)?\\.desktop$"
+          }
+        },
+        "paths": {
+          "description": "程序文件或安装目录内的特征文件；目录自身不是安装依据。",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "not": {
+              "pattern": "^\\s|\\s$|[/\\\\]$|(?:^|[/\\\\])\\.{1,2}(?:[/\\\\]|$)"
+            },
+            "pattern": "^(?:[^{}*?\\u0000]|\\{(?:home|local_data|config|data|cache|env:[A-Za-z_][A-Za-z0-9_]*)\\})+$"
+          }
+        },
+        "windows_apps": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string",
+            "pattern": "^[^/\\\\*?:\\s\\u0000](?:[^/\\\\*?:\\u0000]*\\*|[^/\\\\*?:\\u0000]*[^/\\\\*?:\\s\\u0000])?$"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "properties": {
+            "commands": {
+              "minItems": 1
+            }
+          },
+          "required": [
+            "commands"
+          ]
+        },
+        {
+          "properties": {
+            "paths": {
+              "minItems": 1
+            }
+          },
+          "required": [
+            "paths"
+          ]
+        },
+        {
+          "properties": {
+            "windows_apps": {
+              "minItems": 1
+            }
+          },
+          "required": [
+            "windows_apps"
+          ]
+        },
+        {
+          "properties": {
+            "linux_desktop": {
+              "minItems": 1
+            }
+          },
+          "required": [
+            "linux_desktop"
+          ]
+        }
+      ]
+    },
     "DuplicatePolicySchema": {
       "type": "string",
       "enum": [
@@ -406,6 +533,16 @@
           "items": {
             "$ref": "#/$defs/Expr"
           }
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "input": {
           "anyOf": [
@@ -840,6 +977,88 @@
         "choice"
       ]
     },
+    "Journal": {
+      "type": "object",
+      "properties": {
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "key": {
+          "type": "string"
+        },
+        "lists": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/JournalList"
+          }
+        },
+        "order": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "patch": {
+          "type": "string"
+        },
+        "records": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "remove": {
+          "type": "string"
+        },
+        "rewind": {
+          "type": "string"
+        },
+        "snapshot": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updates": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "key",
+        "patch",
+        "rewind",
+        "updates",
+        "remove",
+        "fields"
+      ]
+    },
+    "JournalList": {
+      "type": "object",
+      "properties": {
+        "field": {
+          "type": "string"
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "key": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "field",
+        "key",
+        "fields"
+      ]
+    },
     "Language": {
       "description": "语言插件的 `[language]` 段，见 plugin-spec.md §13。",
       "type": "object",
@@ -861,6 +1080,17 @@
       "required": [
         "code",
         "messages"
+      ]
+    },
+    "MessageKind": {
+      "type": "string",
+      "enum": [
+        "user",
+        "assistant",
+        "thinking",
+        "tool_call",
+        "tool_result",
+        "event"
       ]
     },
     "OperatingSystem": {
@@ -1419,6 +1649,236 @@
         "rfc3339",
         "unix_s",
         "unix_ms"
+      ]
+    },
+    "Transcript": {
+      "type": "object",
+      "properties": {
+        "added": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "duration_ms": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "each": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Each"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exit_code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "failed": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "injected": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "journal": {
+          "description": "有版本化消息和撤回的明文 JSONL；按偏移保存补丁索引而非完整正文。",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Journal"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "json_columns": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "kind": {
+          "$ref": "#/$defs/MessageKind"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "query": {
+          "description": "仅用于 SQLite；同一流使用同一条带 :session 参数的只读查询。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "removed": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "description": "可选记录级隔离键；存在且非空时必须是当前会话。",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "siblings": {
+          "description": "索引与消息分离时使用，只允许“子目录/文件 glob”，同一流共用。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stream": {
+          "type": "string"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "time": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tool_args": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tool_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tool_name": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tool_summary": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "turn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "when": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/Condition"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "stream",
+        "kind"
       ]
     },
     "UserEnvVar": {

@@ -181,6 +181,18 @@ impl ViewContext {
         select_plugin_later(self.shell.clone(), plugin);
     }
 
+    /// 模型移除了当前客户端。只修正筛选；排队期间主动选择了其他项时不再回退。
+    pub(super) fn clear_stale_plugin(&self, removed: String) {
+        let shell = self.shell.clone();
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            if let Some(shell) = shell.upgrade()
+                && shell.plugin.borrow().as_deref() == Some(removed.as_str())
+            {
+                shell.update_plugin_filter(None);
+            }
+        });
+    }
+
     /// 跳到另一个视图。在下一轮事件循环执行，可在本模块的回调中直接调用。
     pub fn navigate(&self, target: Navigation) {
         navigate_later(self.shell.clone(), target);
@@ -293,6 +305,15 @@ impl Shell {
     /// 选中客户端软件：写入选择并通知可见页面与柱状图；
     /// 设置与定价视图不按软件筛选，切到概览（ui.md §4.1）。
     fn select_plugin(&self, plugin: Option<&str>) {
+        self.update_plugin_filter(plugin);
+        if let Some(window) = self.window.upgrade()
+            && (window.get_settings_open() || window.get_active_view() == MainView::Pricing)
+        {
+            window.invoke_switch_view(MainView::Overview);
+        }
+    }
+
+    fn update_plugin_filter(&self, plugin: Option<&str>) {
         *self.plugin.borrow_mut() = plugin.map(str::to_owned);
         let Some(window) = self.window.upgrade() else {
             return;
@@ -303,9 +324,6 @@ impl Shell {
         self.dispatcher.borrow().plugin_changed(plugin);
         for listener in self.plugin_listeners.borrow().iter() {
             listener(plugin);
-        }
-        if window.get_settings_open() || window.get_active_view() == MainView::Pricing {
-            window.invoke_switch_view(MainView::Overview);
         }
     }
 

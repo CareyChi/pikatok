@@ -44,6 +44,7 @@ export component Select {
         border-width: Theme.border_width;
         background: root.enabled ? Theme.surface : Theme.disabled_surface;
         border-color: root.border;
+        animate border-color { duration: Theme.motion_hover; easing: ease-out; }
     }
 
     i-text := Text {
@@ -79,6 +80,7 @@ export component Select {
             background: index == root.selected_index ? Theme.charge
                 : i-row-touch.has-hover ? Theme.charge_off
                 : Theme.transparent_color;
+            animate background { duration: Theme.motion_hover; easing: ease-out; }
 
             i-row-touch := TouchArea {
                 enabled: root.enabled;

@@ -12,6 +12,29 @@ use crate::resources::builtin_plugins;
 /// 本体支持的插件接口版本（plugin-spec.md §11），与用量线程保持一致。
 use crate::usage::PLUGIN_API_VERSION;
 
+/// 两个排序入口共享完整顺序：保留已保存的位置，未列出的插件（包括隐藏插件）按 ID 补齐。
+pub(super) fn insert_plugin<'a>(
+    mut order: Vec<String>,
+    known: impl Iterator<Item = &'a str>,
+    from: &str,
+    to: &str,
+) -> Option<Vec<String>> {
+    if from == to {
+        return None;
+    }
+    let mut missing: Vec<_> = known
+        .filter(|id| !order.iter().any(|saved| saved == id))
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    order.extend(missing.into_iter().map(str::to_owned));
+    let from = order.iter().position(|id| id == from)?;
+    let to = order.iter().position(|id| id == to)?;
+    let id = order.remove(from);
+    order.insert(to, id);
+    Some(order)
+}
+
 /// 插件的显示名称与字母标。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginMeta {
@@ -22,7 +45,7 @@ pub struct PluginMeta {
 }
 
 impl PluginMeta {
-    fn from_manifest(manifest: &Manifest) -> Self {
+    pub(super) fn from_manifest(manifest: &Manifest) -> Self {
         let plugin = &manifest.plugin;
         Self {
             // 清单中的显示名按当前界面语言查找（plugin-spec.md §13）；字母标仍取原文。
@@ -49,6 +72,10 @@ pub struct PluginMetas {
 }
 
 impl PluginMetas {
+    pub(super) fn insert(&mut self, id: String, meta: PluginMeta) {
+        self.by_id.insert(id, meta);
+    }
+
     /// 取插件的显示名称与字母标。标识没有可用清单时，以标识本身作为名称。
     pub fn get(&self, id: &str) -> PluginMeta {
         self.by_id

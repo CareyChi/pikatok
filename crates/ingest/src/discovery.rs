@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -6,18 +6,31 @@ use std::sync::{Arc, RwLock};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use plugin::{Environment, LoadedPlugin, PluginStatus, ResolvedRoot, Root, StreamFormat, UserRoot};
-use walkdir::WalkDir;
 
 use crate::IngestError;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DiscoveredFile {
     pub plugin_id: String,
     pub stream_id: String,
     pub path: PathBuf,
     pub relative: PathBuf,
+    pub(crate) root_order: usize,
+    pub(crate) stream_order: usize,
     pub size: u64,
     pub mtime: jiff::Timestamp,
+}
+
+impl DiscoveredFile {
+    /// 原始扫描的同插件次序：清单根顺序、按组件排序的 DFS、清单流顺序。
+    pub(crate) fn serial_key(&self) -> (&str, usize, &Path, usize) {
+        (
+            &self.plugin_id,
+            self.root_order,
+            &self.path,
+            self.stream_order,
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -25,6 +38,7 @@ struct Matcher {
     id: String,
     globs: GlobSet,
     exclude: GlobSet,
+    directories: GlobSet,
     roots: Option<Vec<String>>,
     sqlite: bool,
 }
@@ -65,8 +79,26 @@ fn glob_set(patterns: &[String]) -> Result<GlobSet, IngestError> {
         .map_err(|e| IngestError::Manifest(e.to_string()))
 }
 
-fn root_error(error: &plugin::RootError) -> IngestError {
-    IngestError::Manifest(error.to_string())
+/// 只下探可能是匹配文件祖先的目录；含斜杠的分组或转义不能按组件拆分，保守放行。
+fn directory_globs(patterns: &[String]) -> Result<GlobSet, IngestError> {
+    let mut dirs = Vec::new();
+    for pattern in patterns {
+        if pattern.contains(['{', '}', '[', ']', '\\']) {
+            dirs.push("**".into());
+            continue;
+        }
+        if pattern.rsplit('/').next() == Some("**") {
+            dirs.push(pattern.to_owned());
+        }
+        for (end, _) in pattern.match_indices('/') {
+            let prefix = &pattern[..end];
+            dirs.push(prefix.to_owned());
+            if prefix.rsplit('/').next() == Some("**") {
+                break;
+            }
+        }
+    }
+    glob_set(&dirs)
 }
 
 fn plugin_root_error(plugin_id: &str, error: &plugin::RootError) -> IngestError {
@@ -96,6 +128,7 @@ impl Discovery {
                         id: stream.id.clone(),
                         globs: glob_set(&stream.globs)?,
                         exclude: glob_set(stream.exclude.as_deref().unwrap_or(&[]))?,
+                        directories: directory_globs(&stream.globs)?,
                         roots: stream.roots.clone(),
                         sqlite: matches!(stream.format, StreamFormat::Sqlite),
                     })
@@ -154,55 +187,169 @@ impl Discovery {
         let mut list_errors = Vec::new();
         {
             let inner = self.inner.read().expect("根目录锁被破坏");
+            let mut roots = BTreeMap::<PathBuf, Vec<(&Source, &ResolvedRoot)>>::new();
             for source in &inner.sources {
                 for root in &source.roots {
                     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                         return Err(IngestError::Cancelled);
                     }
-                    if !root.path.exists() {
+                    if !source
+                        .streams
+                        .iter()
+                        .any(|stream| root_applies(stream, root))
+                    {
                         continue;
                     }
+                    let canonical = match std::fs::canonicalize(&root.path) {
+                        Ok(path) => path,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            list_errors.push(e.into());
+                            continue;
+                        }
+                    };
                     if root.file {
-                        if let Err(err) =
-                            add_file(&mut files, source, root, &root.path, Path::new("."))
-                        {
+                        if let Err(err) = add_file(
+                            &mut files,
+                            source,
+                            root,
+                            &canonical,
+                            &root.path,
+                            Path::new("."),
+                            None,
+                        ) {
                             list_errors.push(err);
                         }
                     } else {
-                        // 同一目录内按文件名排序，使扫描与输出顺序不依赖操作系统的目录遍历顺序。
-                        for entry in WalkDir::new(&root.path)
-                            .follow_links(false)
-                            .sort_by_file_name()
-                        {
-                            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                                return Err(IngestError::Cancelled);
-                            }
-                            let entry = match entry {
-                                Ok(entry) => entry,
-                                Err(err) => {
-                                    list_errors.push(IngestError::Io(
-                                        err.into_io_error()
-                                            .unwrap_or_else(|| io::Error::other("遍历目录失败")),
-                                    ));
-                                    continue;
-                                }
-                            };
-                            if entry.file_type().is_file() || entry.file_type().is_symlink() {
-                                let relative = entry
-                                    .path()
-                                    .strip_prefix(&root.path)
-                                    .expect("遍历路径在根目录内");
-                                if let Err(err) =
-                                    add_file(&mut files, source, root, entry.path(), relative)
-                                {
-                                    list_errors.push(err);
-                                }
-                            }
-                        }
+                        roots.entry(canonical).or_default().push((source, root));
                     }
                 }
             }
+            // 相同或嵌套的根共用一次目录枚举，目录符号链接不跟随。显式嵌套根按自身的规范路径识别。
+            let tops: Vec<_> = roots
+                .keys()
+                .filter(|p| !p.ancestors().skip(1).any(|a| roots.contains_key(a)))
+                .cloned()
+                .collect();
+            // 每个物理顶层各分配一次；相同/嵌套的根仍在同一遍遍历内。保留逐文件
+            // canonicalize 越界检查，利用并发而不是省略文件/链接的安全检查来缩短发现时间。
+            let workers = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .saturating_sub(2)
+                .clamp(1, 8)
+                .min(tops.len());
+            let queue = std::sync::Mutex::new(tops.into_iter());
+            std::thread::scope(|scope| -> Result<(), IngestError> {
+                let mut joins = Vec::new();
+                for _ in 0..workers {
+                    joins.push(scope.spawn(|| -> Result<_, IngestError> {
+                        let mut files = Vec::new();
+                        let mut list_errors = Vec::new();
+                        loop {
+                            let Some(top) = queue.lock().expect("发现任务队列已损坏").next()
+                            else {
+                                break;
+                            };
+                            let family: Vec<_> = roots
+                                .iter()
+                                .filter(|(base, _)| base.starts_with(&top))
+                                .collect();
+                            let mut stack = vec![top];
+                            while let Some(dir) = stack.pop() {
+                                if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                                    return Err(IngestError::Cancelled);
+                                }
+                                let relevant: Vec<_> = family
+                                    .iter()
+                                    .copied()
+                                    .filter(|(base, _)| {
+                                        base.starts_with(&dir) || dir.starts_with(base)
+                                    })
+                                    .collect();
+                                let entries = match std::fs::read_dir(&dir) {
+                                    Ok(entries) => entries,
+                                    Err(e) => {
+                                        list_errors.push(e.into());
+                                        continue;
+                                    }
+                                };
+                                for entry in entries {
+                                    let entry = match entry {
+                                        Ok(entry) => entry,
+                                        Err(e) => {
+                                            list_errors.push(e.into());
+                                            continue;
+                                        }
+                                    };
+                                    let ty = match entry.file_type() {
+                                        Ok(ty) => ty,
+                                        Err(e) => {
+                                            list_errors.push(e.into());
+                                            continue;
+                                        }
+                                    };
+                                    let path = entry.path();
+                                    if ty.is_dir() && !ty.is_symlink() {
+                                        let descend = relevant.iter().any(|(base, group)| {
+                                            base.starts_with(&path)
+                                                || path.strip_prefix(base).is_ok_and(|rel| {
+                                                    group.iter().any(|(source, root)| {
+                                                        source.streams.iter().any(|s| {
+                                                            root_applies(s, root)
+                                                                && s.directories.is_match(rel)
+                                                        })
+                                                    })
+                                                })
+                                        });
+                                        if descend {
+                                            stack.push(path);
+                                        }
+                                    } else if ty.is_file() || ty.is_symlink() {
+                                        for (base, group) in &relevant {
+                                            let Ok(relative) = path.strip_prefix(base) else {
+                                                continue;
+                                            };
+                                            for (source, root) in *group {
+                                                if let Err(e) = add_file(
+                                                    &mut files,
+                                                    source,
+                                                    root,
+                                                    base,
+                                                    &root.path.join(relative),
+                                                    relative,
+                                                    Some(&entry),
+                                                ) {
+                                                    list_errors.push(e);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok((files, list_errors))
+                    }));
+                }
+                for job in joins {
+                    let (found, errs) = job.join().expect("发现线程意外停止")?;
+                    files.extend(found);
+                    list_errors.extend(errs);
+                }
+                Ok(())
+            })?;
         }
+        files.sort_by(|a, b| {
+            (&a.plugin_id, &a.path, &a.stream_id, a.root_order).cmp(&(
+                &b.plugin_id,
+                &b.path,
+                &b.stream_id,
+                b.root_order,
+            ))
+        });
+        files.dedup_by(|a, b| {
+            a.plugin_id == b.plugin_id && a.path == b.path && a.stream_id == b.stream_id
+        });
+        files.sort_by(|a, b| a.serial_key().cmp(&b.serial_key()));
         if !list_errors.is_empty() {
             let mut inner = self.inner.write().expect("根目录锁被破坏");
             inner.errors.extend(list_errors);
@@ -292,11 +439,15 @@ impl Discovery {
     }
 }
 
-fn applies(stream: &Matcher, root: &ResolvedRoot, relative: &Path) -> bool {
+fn root_applies(stream: &Matcher, root: &ResolvedRoot) -> bool {
     stream
         .roots
         .as_ref()
         .is_none_or(|ids| root.id.as_ref().is_some_and(|id| ids.contains(id)))
+}
+
+fn applies(stream: &Matcher, root: &ResolvedRoot, relative: &Path) -> bool {
+    root_applies(stream, root)
         && stream.globs.is_match(relative)
         && !stream.exclude.is_match(relative)
 }
@@ -338,13 +489,16 @@ fn add_file(
     files: &mut Vec<DiscoveredFile>,
     source: &Source,
     root: &ResolvedRoot,
+    canonical_root: &Path,
     path: &Path,
     relative: &Path,
+    entry: Option<&std::fs::DirEntry>,
 ) -> Result<(), IngestError> {
     let matched: Vec<_> = source
         .streams
         .iter()
-        .filter(|stream| {
+        .enumerate()
+        .filter(|(_, stream)| {
             applies(stream, root, relative)
                 && !(stream.sqlite
                     && (strip_suffix(path, "-wal").is_some()
@@ -355,18 +509,29 @@ fn add_file(
         return Ok(());
     }
     if !root.file {
-        match plugin::safe_join(&root.path, relative) {
-            Ok(_) => {}
-            Err(plugin::RootError::EscapesRoot(_)) => return Ok(()),
-            Err(plugin::RootError::Io { source, .. })
-                if source.kind() == io::ErrorKind::NotFound =>
-            {
-                return Ok(());
+        // 遍历过程只下探非符号链接的子目录；普通文件已在规范化根目录内，
+        // 仅符号链接或无目录项信息时才需再次 canonicalize 校验是否越界。
+        let needs_canonical_check = match entry {
+            Some(e) => {
+                let ty = e.file_type()?;
+                !ty.is_file() || ty.is_symlink()
             }
-            Err(error) => return Err(root_error(&error)),
+            None => true,
+        };
+        if needs_canonical_check {
+            match std::fs::canonicalize(path) {
+                Ok(actual) if actual.starts_with(canonical_root) => {}
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
         }
     }
-    let metadata = match std::fs::metadata(path) {
+    let metadata = match entry {
+        Some(e) if e.file_type()?.is_file() => e.metadata(),
+        _ => std::fs::metadata(path),
+    };
+    let metadata = match metadata {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
@@ -376,12 +541,19 @@ fn add_file(
     }
     let mtime = jiff::Timestamp::try_from(metadata.modified()?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    for stream in matched {
+    let root_order = source
+        .roots
+        .iter()
+        .position(|candidate| std::ptr::eq(candidate, root))
+        .expect("已解析的根");
+    for (stream_order, stream) in matched {
         files.push(DiscoveredFile {
             plugin_id: source.id.clone(),
             stream_id: stream.id.clone(),
             path: path.to_path_buf(),
             relative: relative.to_path_buf(),
+            root_order,
+            stream_order,
             size: metadata.len(),
             mtime,
         });

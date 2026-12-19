@@ -10,6 +10,12 @@ homepage = "https://github.com/zai-org/ZCode"
 notes = "适配 ZCode 的 model_usage 表（核实 2026-12-08，官方仓库）：按完成时间作游标；运行中的行不计，完成后被读到；工作目录来自 session 表"
 
 # 数据库是单个文件：环境变量指定的文件独占；否则用默认路径。
+[detect]
+commands = ["zcode"]
+paths = ["{home}/.local/bin/zcode", "{home}/.local/bin/zcode.exe"]
+windows_apps = ["ZCode", "ZCode *"]
+linux_desktop = ["zcode.desktop"]
+
 [[root]]
 env = "ZCODE_SESSION_DB_PATH"
 file = true

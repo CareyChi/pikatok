@@ -1,5 +1,6 @@
 mod mapping;
 
+use memchr::memmem::Finder;
 use std::{collections::BTreeMap, sync::Arc};
 
 use jiff::Timestamp;
@@ -75,13 +76,37 @@ pub struct StreamRunner {
 
 impl StreamRunner {
     pub fn new(plugin_id: &str, stream: &Stream) -> Result<Self, IngestError> {
-        let literals: Option<Vec<_>> = stream.rule.iter().map(rule_literals).collect();
+        let mut static_vars = Vec::new();
+        let mut literals = Some(Vec::new());
+        for rule in &stream.rule {
+            if let Some(vars) = &rule.set
+                && rule.when.is_none()
+                && rule.emit.is_none()
+                && rule.quota.is_none()
+                && rule.each.is_none()
+                && vars.iter().all(|(key, expr)| {
+                    file_only(expr)
+                        && stream
+                            .rule
+                            .iter()
+                            .filter(|r| r.set.as_ref().is_some_and(|s| s.contains_key(key)))
+                            .count()
+                            == 1
+                })
+            {
+                static_vars.extend(vars.keys().cloned());
+                continue;
+            }
+            literals = literals.zip(rule_literals(rule)).map(|(mut all, one)| {
+                all.push(one);
+                all
+            });
+        }
+        let prefilter = literals.map(|rules| Prefilter::new(rules, static_vars));
         Ok(Self {
             plugin_id: plugin_id.into(),
             stream: stream.clone(),
-            prefilter: literals.map(|rules| Prefilter {
-                rules: rules.into(),
-            }),
+            prefilter,
         })
     }
 
@@ -300,48 +325,76 @@ fn expand<'a>(
     Ok(())
 }
 
+/// 文件位置及其正则捕获在同一文件中不变。只有独占上下文键、且该键已成功求值时才允许跳过。
+fn file_only(expr: &Expr) -> bool {
+    expr.file.is_some() || expr.regex.as_deref().is_some_and(file_only)
+}
+
 #[derive(Clone)]
 pub struct Prefilter {
-    rules: Arc<[Vec<String>]>,
+    rules: Arc<[Vec<Finder<'static>>]>,
+    unicode_escape: Finder<'static>,
+    static_vars: Arc<[String]>,
 }
 
 impl Prefilter {
+    fn new(rules: Vec<Vec<String>>, static_vars: Vec<String>) -> Self {
+        let literal = |s: &str| Finder::new(s.as_bytes()).into_owned();
+        Self {
+            rules: rules
+                .into_iter()
+                .map(|rule| rule.iter().map(|s| literal(s)).collect())
+                .collect(),
+            unicode_escape: literal(r"\u"),
+            static_vars: static_vars.into(),
+        }
+    }
+
+    pub(crate) fn ready(&self, ctx: &FileContext) -> bool {
+        self.static_vars
+            .iter()
+            .all(|var| ctx.vars.contains_key(var))
+    }
+
     pub fn accepts(&self, raw: &[u8]) -> bool {
-        // 合法 JSON 也可以用 Unicode 转义写出普通 ASCII 字符。
         self.rules
             .iter()
-            .any(|rule| rule.iter().all(|literal| contains(raw, literal.as_bytes())))
-            || (!self.rules.is_empty() && contains(raw, br"\u"))
+            .any(|rule| rule.iter().all(|literal| literal.find(raw).is_some()))
+            || (!self.rules.is_empty() && self.unicode_escape.find(raw).is_some())
     }
 }
 
-fn contains(raw: &[u8], needle: &[u8]) -> bool {
-    raw.windows(needle.len()).any(|window| window == needle)
-}
-
 fn rule_literals(rule: &Rule) -> Option<Vec<String>> {
+    let quoted = |s: &str| {
+        (!s.is_empty()
+            && s.bytes().all(|b| {
+                b.is_ascii() && !b.is_ascii_control() && !matches!(b, b'"' | b'\\' | b'/')
+            }))
+        .then(|| format!("\"{s}\""))
+    };
     let literals: Vec<_> = rule
         .when
         .as_ref()?
         .iter()
-        .filter_map(|condition| {
-            if condition.any.is_some()
-                || condition.not.is_some()
-                || condition.ctx.is_some()
-                || condition.path.is_none()
-                || condition.exists.is_some()
-            {
+        .filter_map(|c| {
+            if c.any.is_some() || c.not.is_some() || c.ctx.is_some() {
                 return None;
             }
-            let literal = condition.eq.as_ref()?.as_str()?;
-            literal
-                .bytes()
-                .all(|byte| {
-                    byte.is_ascii()
-                        && !byte.is_ascii_control()
-                        && !matches!(byte, b'"' | b'\\' | b'/')
-                })
-                .then(|| format!("\"{literal}\""))
+            let path = c.path.as_ref()?;
+            if let Some(literal) = c.eq.as_ref().and_then(|v| v.as_str()).and_then(quoted) {
+                return Some(literal);
+            }
+            if c.exists == Some(true) || c.r#in.is_some() {
+                // 数组下标不是 JSON 键；JSON Pointer 的 ~ 和 / 转义不对应原始字节。
+                return path
+                    .split('/')
+                    .rev()
+                    .filter(|p| {
+                        !p.is_empty() && !p.contains('~') && !p.bytes().all(|b| b.is_ascii_digit())
+                    })
+                    .find_map(quoted);
+            }
+            None
         })
         .collect();
     (!literals.is_empty()).then_some(literals)

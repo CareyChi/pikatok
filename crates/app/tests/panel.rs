@@ -337,6 +337,7 @@ fn loads_panel_data_from_sqlite_and_counts_unpriced_requests() {
                 service_tier: ServiceTier::Standard,
                 session: None,
                 session_title: None,
+                effort: None,
                 cwd: None,
                 subagent: false,
                 granularity: Granularity::Request,

@@ -9,6 +9,10 @@ kind = "agent"
 homepage = "https://code.claude.com"
 notes = "适配 2.1.316–2.1.337：会话记录 projects/**/*.jsonl，含子代理记录；额度接口为非官方接口，字段待实机核实"
 
+[detect]
+commands = ["claude"]
+paths = ["{home}/.local/bin/claude", "{home}/.local/bin/claude.exe"]
+
 [[root]]
 env = "CLAUDE_CONFIG_DIR"
 exclusive = true
@@ -47,6 +51,7 @@ on_duplicate = "max"
 [stream.rule.emit]
 timestamp = { path = "/timestamp", time = "rfc3339" }
 model = { path = "/message/model" }
+effort = { path = "/effort" }
 dedup = [{ path = "/message/id" }, { path = "/requestId" }]
 input = { path = "/message/usage/input_tokens" }
 output = { path = "/message/usage/output_tokens" }
@@ -119,3 +124,90 @@ used_percent = { response = "usage", path = "/seven_day_opus/utilization" }
 window_minutes = { const = 10080 }
 resets_at = { response = "usage", path = "/seven_day_opus/resets_at", time = "rfc3339" }
 
+
+
+# 会话详情投影：只在用户打开会话时读取，不进入统计扫描。
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "user"
+when = [{ path = "/type", eq = "user" }, { path = "/message/role", eq = "user" }, { path = "/message/content", matches = ".+" }]
+text = { path = "/message/content" }
+injected = { path = "/isMeta" }
+time = { path = "/timestamp" }
+turn = { path = "/turnPromptId" }
+model = { path = "/message/model" }
+effort = { path = "/effort" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "user"
+when = [{ path = "/type", eq = "user" }, { path = "/message/role", eq = "user" }]
+each = { path = "/message/content", where = [{ path = "/type", eq = "text" }] }
+text = { item = "/text" }
+injected = { path = "/isMeta" }
+time = { path = "/timestamp" }
+turn = { path = "/turnPromptId" }
+model = { path = "/message/model" }
+effort = { path = "/effort" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "assistant"
+when = [{ path = "/type", eq = "assistant" }, { path = "/message/role", eq = "assistant" }]
+each = { path = "/message/content", where = [{ path = "/type", eq = "text" }] }
+text = { item = "/text" }
+time = { path = "/timestamp" }
+turn = { path = "/turnPromptId" }
+model = { path = "/message/model" }
+effort = { path = "/effort" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "thinking"
+when = [{ path = "/type", eq = "assistant" }, { path = "/message/role", eq = "assistant" }]
+each = { path = "/message/content", where = [{ path = "/type", in = ["thinking", "redacted_thinking"] }] }
+text = { item = "/thinking" }
+time = { path = "/timestamp" }
+turn = { path = "/turnPromptId" }
+model = { path = "/message/model" }
+effort = { path = "/effort" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "tool_call"
+when = [{ path = "/type", eq = "assistant" }, { path = "/message/role", eq = "assistant" }]
+each = { path = "/message/content", where = [{ path = "/type", eq = "tool_use" }] }
+tool_name = { item = "/name" }
+tool_id = { item = "/id" }
+tool_args = { item = "/input" }
+time = { path = "/timestamp" }
+turn = { path = "/turnPromptId" }
+model = { path = "/message/model" }
+effort = { path = "/effort" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "tool_result"
+when = [{ path = "/type", eq = "user" }, { path = "/message/role", eq = "user" }]
+each = { path = "/message/content", where = [{ path = "/type", eq = "tool_result" }] }
+text = { item = "/content" }
+tool_id = { item = "/tool_use_id" }
+failed = { item = "/is_error" }
+time = { path = "/timestamp" }
+turn = { path = "/turnPromptId" }
+model = { path = "/message/model" }
+effort = { path = "/effort" }
+
+[[transcript]]
+session = { path = "/sessionId" }
+stream = "sessions"
+kind = "event"
+when = [{ path = "/type", eq = "system" }, { path = "/subtype", in = ["compact_boundary", "microcompact_boundary", "interrupted"] }]
+text = { path = "/subtype" }
+time = { path = "/timestamp" }

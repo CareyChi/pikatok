@@ -10,7 +10,8 @@ pub use icon::{IconError, PluginIconRgba, decode_icon};
 mod registry;
 pub use registry::{
     BuiltinPlugin, LoadedPlugin, PluginDigests, PluginLoadError, PluginSource, PluginStateRow,
-    PluginStatus, RegistryError, RereadAction, compare_digests, load_plugins,
+    PluginStatus, RegistryError, RereadAction, compare_digests, enable_explicit_builtins,
+    load_plugins,
 };
 mod roots;
 pub use roots::{
@@ -19,6 +20,8 @@ pub use roots::{
 };
 mod validate;
 pub use validate::{HostInfo, Rule as ValidationRule, Violation, validate};
+mod transcript;
+pub use transcript::{Journal, JournalList, MessageKind, Transcript};
 mod schema;
 pub use schema::manifest_schema_json;
 
@@ -42,6 +45,7 @@ pub fn parse_manifest(text: &str) -> Result<Manifest, ManifestError> {
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub plugin: PluginInfo,
+    pub detect: Option<Detect>,
     #[serde(default)]
     pub root: Vec<Root>,
     #[serde(default)]
@@ -52,8 +56,25 @@ pub struct Manifest {
     pub user_env: Vec<UserEnvVar>,
     #[serde(default)]
     pub stream: Vec<Stream>,
+    #[serde(default)]
+    pub transcript: Vec<Transcript>,
     pub quota: Option<Quota>,
     pub language: Option<Language>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = crate::schema::detect_schema)]
+pub struct Detect {
+    #[serde(default)]
+    pub commands: Vec<String>,
+    /// 程序文件或安装目录内的特征文件；目录自身不是安装依据。
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub windows_apps: Vec<String>,
+    #[serde(default)]
+    pub linux_desktop: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -278,6 +299,7 @@ pub struct Each {
 pub struct Emit {
     pub timestamp: Option<Expr>,
     pub model: Option<Expr>,
+    pub effort: Option<Expr>,
     pub dedup: Option<Vec<Expr>>,
     pub input: Option<Expr>,
     pub output: Option<Expr>,

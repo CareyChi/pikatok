@@ -40,6 +40,7 @@ export component TextField {
         border-width: Theme.border_width;
         background: root.enabled ? Theme.surface : Theme.disabled_surface;
         border-color: root.border;
+        animate border-color { duration: Theme.motion_hover; easing: ease-out; }
     }
 
     // 占位文字在输入框之下，输入内容为空时可见

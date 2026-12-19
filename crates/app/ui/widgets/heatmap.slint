@@ -2,6 +2,33 @@
 // 每天一块：列为周（从左到右由远到近，最右一列含今天），行为星期（周日在上）。
 // 分档、星期行与月份标签都由 bridge 算好写入，Slint 只按宽度与周数缩放块的大小。
 
+import { Theme } from "../theme.slint";
+
+// 相对绘图区的中心、槽宽、柱高与标签可见度；窗口缩放不改变动画轨迹。
+export struct BarPose {
+    center: float,
+    span: float,
+    ratio: float,
+    alpha: float,
+}
+
+export struct BarTrack {
+    date: string,
+    label: string,
+    start: BarPose,
+    end: BarPose,
+    index: int,
+    // 中断快照的起点已包含旧视口的标签间隔，不再按插值后的槽位二次过滤。
+    sampled-start: bool,
+}
+
+export struct AxisTrack {
+    row: int,
+    label: string,
+    start: float,
+    end: float,
+}
+
 export struct HeatCell {
     // 所在周列：0 是最远的一周
     week: int,
@@ -27,8 +54,51 @@ export struct HeatMonth {
 
 // 热力图数据与模式，由 Rust 侧写入（时间范围为“全部”时 active 为真）。
 export global HeatmapData {
+    in property <[BarTrack]> tracks;
+    in property <[BarTrack]> dates;
+    in property <[AxisTrack]> axis-tracks;
+    private property <bool> moving;
+    out property <bool> morphing: moving;
+    private property <duration> started;
+    private property <float> elapsed: !moving || Theme.motion_chart == 0ms ? 1 :
+        clamp((animation-tick() - started) / Theme.motion_chart, 0, 1);
+    out property <float> blend: 1 - (1 - elapsed) * (1 - elapsed) * (1 - elapsed);
+    changed elapsed => { if (elapsed >= 1) { moving = false; } }
+    public function transition(animate-it: bool) {
+        started = animation-tick();
+        moving = animate-it && Theme.motion_chart > 0ms;
+    }
+
+    // 由实际绘制此图的组件提供测量值；绘制与 Rust 重定目标共用下面两个纯函数。
+    in-out property <length> date-plot-width;
+    in-out property <length> date-label-width;
+    public pure function date-slot-alpha(center: float, span: float) -> float {
+        let step = date-plot-width * span;
+        if span <= 0 || step <= Theme.zero || date-label-width > date-plot-width { return 0; }
+        let need = date-label-width + Theme.space_4 + max(Theme.zero, (date-label-width - step) / 2)
+            + max(Theme.zero, date-label-width - step);
+        let interval = max(2, Math.ceil(need / step));
+        return Math.mod(Math.round((1 - center) / span - 0.5), interval) == 0 ? 1 : 0;
+    }
+    public pure function date-opacity(track: BarTrack, t: float) -> float {
+        if date-label-width > date-plot-width || date-plot-width <= Theme.zero { return 0; }
+        let before = track.start.alpha * (track.sampled-start ? 1 : date-slot-alpha(track.start.center, track.start.span));
+        let after = track.end.alpha * date-slot-alpha(track.end.center, track.end.span);
+        // 旧字先退，新字后入，避免相邻槽位在移动途中叠字。
+        let f = after > before ? clamp((t - 0.91) / 0.09, 0, 1) : clamp(t / 0.23, 0, 1);
+        let fade = f * f * (3 - 2 * f);
+        return before * (1 - fade) + after * fade;
+    }
+
+    // 二次置换小模数，使相邻格与相邻周都不按扫描线次序出现。
+    public pure function scatter(index: int) -> float {
+        let a = Math.mod(index, 251);
+        let b = Math.mod(a * a + 47 * a + 23, 251);
+        return Math.mod(b * b + 31 * b + 11, 251) / 250;
+    }
     // 模式：真时 RangeChart 在同一位置改画热力图
     in property <bool> active: false;
+    in property <bool> snap-mode: false;
     // 块按列排好序，每列 7 块：序号 = 周 * 7 + 星期
     in property <[HeatCell]> cells: [];
     // 需要标月份的列

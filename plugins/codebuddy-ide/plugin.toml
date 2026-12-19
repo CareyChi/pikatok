@@ -8,6 +8,10 @@ version = "1.0.0"
 kind = "agent"
 notes = "适配 Windows 本机 CodeBuddy IDE 插件数据（history 索引的 requests）；Linux 路径未实机核实；索引中没有模型名，模型记为 unknown（未计价）"
 
+[detect]
+windows_apps = ["CodeBuddy", "CodeBuddy (User)", "CodeBuddy CN*", "WorkBuddy Code IDE*"]
+linux_desktop = ["codebuddy.desktop"]
+
 [[root]]
 windows = "{local_data}/CodeBuddyExtension"
 
@@ -35,6 +39,7 @@ timestamp = { path = "/startedAt", time = "unix_ms" }
 # 索引中没有模型字段；模型只在同目录的消息文件中，插件规范不支持跨文件取值。
 model = { const = "unknown" }
 dedup = [{ path = "/id" }]
+session = { regex = { file = "rel" }, pattern = "/([^/]+)/index[.]json$", group = 1 }
 # inputTokens 包含缓存读取与缓存写入（实测 inputTokens - cacheTokens - cachedWriteTokens 等于 cachedMissTokens）。
 input = { sub = [
   { sub = [{ path = "/usage/inputTokens" }, { path = "/usage/cacheTokens" }] },
@@ -43,3 +48,20 @@ input = { sub = [
 cache_read = { path = "/usage/cacheTokens" }
 cache_write_5m = { path = "/usage/cachedWriteTokens" }
 output = { path = "/usage/outputTokens" }
+
+
+# 会话详情投影：只在用户打开会话时读取，不进入统计扫描。
+[[transcript]]
+stream = "history"
+kind = "user"
+when = [{ path = "/role", eq = "user" }]
+siblings = "messages/*.json"
+text = { path = "/message" }
+time = { path = "/createdAt" }
+
+[[transcript]]
+stream = "history"
+kind = "assistant"
+when = [{ path = "/role", eq = "assistant" }]
+text = { path = "/message" }
+time = { path = "/createdAt" }

@@ -17,6 +17,7 @@ component ChannelPicker inherits Rectangle {
     border-width: Theme.border_width;
     border-color: Theme.hairline;
     background: Theme.surface;
+    clip: true;
     forward-focus: i-focus;
 
     accessible-role: AccessibleRole.radio-group;
@@ -29,19 +30,29 @@ component ChannelPicker inherits Rectangle {
         width: root.width / 2;
         height: root.height;
         border-radius: Theme.radius_control;
-        background: Theme.charge;
+        background: Theme.transparent_color;
         animate x {
-            duration: Theme.reduce_motion ? Theme.motion_instant : 150ms;
+            duration: Theme.motion_slide;
             easing: ease-in-out;
         }
     }
 
-    for label[index] in [@tr("正式版"), @tr("每日构建")] : Rectangle {
+    for label[index] in [@tr("正式版"), @tr("每日构建")] : i-segment := Rectangle {
         x: root.width * index / 2;
         y: 0px;
         width: root.width / 2;
         height: root.height;
-        background: transparent;
+        background: Theme.transparent_color;
+
+        Rectangle {
+            background: i-touch.has-hover ? Theme.charge_off : Theme.transparent_color;
+            animate background { duration: Theme.motion_hover; easing: ease-out; }
+            clip: true;
+            Rectangle {
+                x: i-slider.x - i-segment.x; width: i-slider.width;
+                background: Theme.charge; border-radius: Theme.radius_control;
+            }
+        }
 
         accessible-role: AccessibleRole.radio-button;
         accessible-label: label;
@@ -54,13 +65,23 @@ component ChannelPicker inherits Rectangle {
             width: parent.width;
             height: parent.height;
             text: label;
-            color: index == root.selected_index ? Theme.on_charge : Theme.text;
+            color: Theme.text;
             font-size: Theme.font_size_sm;
             font-family: Theme.font_ui;
             horizontal-alignment: center;
             vertical-alignment: center;
         }
 
+        Rectangle {
+            x: clamp(i-slider.x - i-segment.x, Theme.zero, i-segment.width);
+            width: max(Theme.zero, min(i-segment.width, i-slider.x + i-slider.width - i-segment.x) - self.x);
+            clip: true;
+            Text {
+                x: -parent.x; width: i-segment.width; height: i-segment.height;
+                text: label; color: Theme.on_charge; font-size: Theme.font_size_sm;
+                font-family: Theme.font_ui; horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
         i-touch := TouchArea {
             clicked => {
                 root.selected_index = index;

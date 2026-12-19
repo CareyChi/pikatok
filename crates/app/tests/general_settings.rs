@@ -218,6 +218,7 @@ fn usage_record(dedup: u8, seconds: i64) -> (UsageRecord, DuplicatePolicy) {
         service_tier: ServiceTier::Standard,
         session: None,
         session_title: None,
+        effort: None,
         cwd: None,
         subagent: false,
         granularity: Granularity::Request,
@@ -403,6 +404,7 @@ fn general_settings_sections() {
         .iter()
         .find_map(|(_, text)| {
             let manifest = plugin::parse_manifest(text).unwrap();
+            manifest.detect.as_ref()?;
             let hosts = manifest.quota?.hosts;
             (!hosts.is_empty()).then_some((manifest.plugin.id, hosts))
         })
@@ -418,6 +420,14 @@ fn general_settings_sections() {
     );
     expected.sort();
     expected.dedup();
+    // 空库不再假设检测型客户端已安装。为这个合成账户先提交确认安装，再验证其出站声明。
+    writer
+        .sender
+        .send(WriteRequest::PluginRegistered {
+            id: plugin_id.clone(),
+            installed: Some(true),
+        })
+        .unwrap();
     writer
         .sender
         .send(WriteRequest::AccountSave(Account {

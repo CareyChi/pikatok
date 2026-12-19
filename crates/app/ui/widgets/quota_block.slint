@@ -359,6 +359,7 @@ component QuotaGroup inherits Rectangle {
 
 // 块内滚动区：高度由父级给定，账户放不下时在块内滚动；滚动条画在块右侧的留白里
 component QuotaScroller inherits Rectangle {
+    in property <bool> interactive: true;
     in property <[QuotaRowView]> rows;
     callback show_tip(string, length, length);
     callback hide_tip();
@@ -414,6 +415,7 @@ component QuotaScroller inherits Rectangle {
 
     // 键盘滚动账户列表
     i-focus := FocusScope {
+        enabled: root.interactive;
         x: Theme.zero;
         width: Theme.zero;
 
@@ -438,6 +440,7 @@ component QuotaScroller inherits Rectangle {
 }
 
 export component QuotaBlock inherits Rectangle {
+    in property <bool> interactive: true;
     in property <[QuotaRowView]> rows;
     in property <bool> has-accounts;
 
@@ -460,6 +463,7 @@ export component QuotaBlock inherits Rectangle {
         height: Theme.control_height;
 
         Button {
+            enabled: root.interactive;
             text: @tr("添加账户");
             clicked => {
                 root.add-account();
@@ -481,6 +485,7 @@ export component QuotaBlock inherits Rectangle {
 
     // 有账户且有窗口：块内滚动，右缘显示滚动条
     if root.has-accounts && root.rows.length > 0 : QuotaScroller {
+        interactive: root.interactive;
         width: root.width;
         height: root.height;
         rows: root.rows;

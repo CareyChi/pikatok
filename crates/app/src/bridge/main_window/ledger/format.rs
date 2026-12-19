@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use jiff::{Timestamp, tz::TimeZone};
 use model::{Currency, Money, Priced, PricingStatus, ServiceTier, TokenCounts, UsageRecord};
 use pricing::{Basis, PriceGroup, PriceMatcher, PriceModel, PriceTable};
-use store::{CurrencyTotals, LedgerRow, UsageGroup, UsageGroupKey, UsageTotals};
+use store::{CurrencyTotals, LedgerRow, ModelEffort, UsageGroup, UsageGroupKey, UsageTotals};
 
 use crate::{
     bridge::main_window::{converted_nano, format_currency_totals, format_single_money},
@@ -17,6 +17,51 @@ use crate::{
 
 /// 没有可计价金额或字段缺失时的占位（pricing.md §6、ui.md §4.3）。
 pub const NO_COST_TEXT: &str = "—";
+
+/// 汇总同一展示名称下所有模型原名的思考等级，返回 `(显示文本, 悬停提示)`。
+///
+/// 按 token 总量降序、最近使用时间降序、强度名称升序排列。
+/// 没有记录时返回 `("—", "")`；只有一档时只返回该档名；多档时返回 `"<主档> +N"` 与全部档位提示。
+pub fn summarize_model_efforts(models: &[String], efforts: &[ModelEffort]) -> (String, String) {
+    let mut totals: HashMap<&str, (u64, Timestamp)> = HashMap::new();
+    for entry in efforts {
+        if entry.effort.is_empty() || !models.iter().any(|model| model == &entry.model) {
+            continue;
+        }
+        totals
+            .entry(entry.effort.as_str())
+            .and_modify(|(tokens, last_ts)| {
+                *tokens = tokens.saturating_add(entry.tokens);
+                if entry.last_ts > *last_ts {
+                    *last_ts = entry.last_ts;
+                }
+            })
+            .or_insert((entry.tokens, entry.last_ts));
+    }
+    if totals.is_empty() {
+        return (NO_COST_TEXT.to_owned(), String::new());
+    }
+    let mut ranked: Vec<(&str, u64, Timestamp)> = totals
+        .into_iter()
+        .map(|(effort, (tokens, last_ts))| (effort, tokens, last_ts))
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(b.0))
+    });
+    let primary = ranked[0].0;
+    if ranked.len() == 1 {
+        return (primary.to_owned(), String::new());
+    }
+    let text = format!("{primary} +{}", ranked.len() - 1);
+    let tip = ranked
+        .iter()
+        .map(|(effort, tokens, _)| format!("{effort} · {}", format_token_count(*tokens)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    (text, tip)
+}
 
 /// 账本支持的维度（ui.md §4.3：模型、项目、会话、请求）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -433,7 +478,7 @@ pub fn merge_and_sort_groups(
         LedgerDimension::Request => Vec::new(),
     };
 
-    sort_merged_groups(&mut merged, display_currency, rates);
+    sort_merged_groups(dimension, &mut merged, display_currency, rates);
     merged
 }
 
@@ -447,10 +492,15 @@ pub fn merge_and_sort_groups(
 ///   按时间与名称排序；
 /// - 全未计价或没有请求的分组没有比较键，排在已计价分组之后。
 pub fn sort_merged_groups(
+    dimension: LedgerDimension,
     groups: &mut [MergedUsageGroup],
     display_currency: SettingsCurrency,
     rates: Option<ExchangeRates>,
 ) {
+    if dimension == LedgerDimension::Session {
+        groups.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.key.cmp(&b.key)));
+        return;
+    }
     let sort_cost = |group: &MergedUsageGroup| -> Option<i128> {
         if group.totals.requests == 0 || group.unpriced_requests >= group.totals.requests {
             return None;
@@ -635,6 +685,7 @@ fn ledger_row_to_usage_record(row: &LedgerRow) -> UsageRecord {
         service_tier: row.service_tier,
         session: row.session.clone(),
         session_title: None,
+        effort: None,
         cwd: row.project_path.clone(),
         subagent: row.subagent,
         granularity: row.granularity,
@@ -1305,6 +1356,27 @@ mod tests {
     }
 
     #[test]
+    fn session_order_uses_latest_request_including_unknown_not_cost() {
+        let mut older = session_group(Some("old"), None, "2026-12-07T10:00:00Z");
+        older.totals.cost.usd_nano = 100_000_000;
+        let groups = merge_and_sort_groups(
+            LedgerDimension::Session,
+            vec![
+                older,
+                session_group(None, None, "2026-12-07T11:00:00Z"),
+                session_group(Some("newest"), None, "2026-12-07T12:00:00Z"),
+            ],
+            &PriceMatcher::new(Arc::new(sample_table())),
+            SettingsCurrency::Usd,
+            None,
+        );
+        assert_eq!(
+            groups.iter().map(|g| g.key.as_str()).collect::<Vec<_>>(),
+            ["session:some:newest", "session:none", "session:some:old"]
+        );
+    }
+
+    #[test]
     fn session_groups_merge_using_latest_nonempty_title() {
         let matcher = PriceMatcher::new(Arc::new(sample_table()));
         let merged = merge_and_sort_groups(
@@ -1404,7 +1476,12 @@ mod tests {
             ),
         ];
 
-        sort_merged_groups(&mut groups, SettingsCurrency::Cny, None);
+        sort_merged_groups(
+            LedgerDimension::Model,
+            &mut groups,
+            SettingsCurrency::Cny,
+            None,
+        );
 
         assert_eq!(groups[0].key, "mixed");
         assert_eq!(groups[1].key, "usd-large");
@@ -1432,7 +1509,12 @@ mod tests {
             group("mixed", 1_000_000_000, 10_000_000_000),
         ];
 
-        sort_merged_groups(&mut groups, SettingsCurrency::Usd, rates_cny_7());
+        sort_merged_groups(
+            LedgerDimension::Model,
+            &mut groups,
+            SettingsCurrency::Usd,
+            rates_cny_7(),
+        );
 
         assert_eq!(groups[0].key, "mixed");
         assert_eq!(groups[1].key, "usd-two");
@@ -1506,6 +1588,7 @@ mod tests {
             stream_id: "main".into(),
             ts: "2026-12-07T12:00:00Z".parse().unwrap(),
             model: "example-sonnet".into(),
+            effort: None,
             provider: Some("example".into()),
             service_tier: ServiceTier::Standard,
             session: Some("sess-1".into()),
@@ -1550,5 +1633,62 @@ mod tests {
             "价格来源 example.com/pricing · 核对于 2026-12-07"
         );
         assert_eq!(format_detail_tier(&row), "第 2 档");
+    }
+
+    #[test]
+    fn summarize_model_efforts_merges_ranks_and_breaks_ties() {
+        let ts = |s: &str| s.parse::<Timestamp>().unwrap();
+        let entry = |model: &str, effort: &str, tokens: u64, t: &str| ModelEffort {
+            model: model.into(),
+            effort: effort.into(),
+            tokens,
+            last_ts: ts(t),
+        };
+        let models = vec!["m-a".to_owned(), "m-b".to_owned()];
+
+        assert_eq!(
+            summarize_model_efforts(&models, &[]),
+            ("—".into(), "".into())
+        );
+
+        let single = [entry("m-a", "high", 1200, "2026-12-07T10:00:00Z")];
+        assert_eq!(
+            summarize_model_efforts(&models, &single),
+            ("high".into(), "".into())
+        );
+
+        let merged = [
+            entry("m-a", "medium", 4000, "2026-12-07T10:00:00Z"),
+            entry("m-b", "high", 3000, "2026-12-07T11:00:00Z"),
+            entry("m-a", "high", 2000, "2026-12-07T09:00:00Z"),
+            entry("m-b", "low", 1000, "2026-12-07T08:00:00Z"),
+            entry("other", "xhigh", 99999, "2026-12-07T12:00:00Z"),
+        ];
+        assert_eq!(
+            summarize_model_efforts(&models, &merged),
+            (
+                "high +2".into(),
+                "high · 5,000\nmedium · 4,000\nlow · 1,000".into()
+            )
+        );
+
+        // 同量取最近使用，再同时间按名称升序
+        let tie_ts = [
+            entry("m-a", "alpha", 500, "2026-12-07T10:00:00Z"),
+            entry("m-a", "beta", 500, "2026-12-07T11:00:00Z"),
+        ];
+        assert_eq!(
+            summarize_model_efforts(&models, &tie_ts),
+            ("beta +1".into(), "beta · 500\nalpha · 500".into())
+        );
+
+        let tie_name = [
+            entry("m-a", "medium", 500, "2026-12-07T10:00:00Z"),
+            entry("m-a", "high", 500, "2026-12-07T10:00:00Z"),
+        ];
+        assert_eq!(
+            summarize_model_efforts(&models, &tie_name),
+            ("high +1".into(), "high · 500\nmedium · 500".into())
+        );
     }
 }

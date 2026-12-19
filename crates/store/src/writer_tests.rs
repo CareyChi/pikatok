@@ -21,8 +21,8 @@ use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 use serde_json::json;
 
 use crate::{
-    ChangeSignal, MIGRATIONS, StoreError, UsageFile, WriterHandle, open, open_read_only,
-    query_accounts, rebuild_rollup, spawn_writer, write_usage,
+    ChangeSignal, StoreError, UsageFile, WriterHandle, open, open_read_only, query_accounts,
+    rebuild_rollup, spawn_writer, write_usage,
 };
 
 use super::{BulkPragmas, apply_request};
@@ -92,6 +92,7 @@ fn record(key: u64, ts: &str) -> UsageRecord {
         service_tier: ServiceTier::Standard,
         session: None,
         session_title: None,
+        effort: None,
         cwd: None,
         subagent: false,
         granularity: Granularity::Request,
@@ -141,7 +142,7 @@ fn expect(writer: &WriterHandle, signal: &ChangeSignal) {
 fn index_count(connection: &Connection) -> (i64, i64) {
     connection
         .query_row(
-            "SELECT count(*) FILTER (WHERE origin = 'c'),
+            "SELECT count(*) FILTER (WHERE origin = 'c' AND name GLOB 'usage_events_*'),
                     count(*) FILTER (WHERE [unique] = 1)
              FROM pragma_index_list('usage_events')",
             [],
@@ -541,8 +542,9 @@ fn unnamed_zone_fails_at_spawn() {
 
 #[test]
 fn failed_request_stops_writer_without_a_success_signal() {
-    let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(MIGRATIONS[0]).unwrap();
+    let dir = TestDir::new();
+    let db = open(dir.db()).unwrap();
+    db.execute_batch("DROP TABLE profiles;").unwrap();
     let writer = spawn_writer(db, fixed_price(1), TimeZone::UTC).unwrap();
     expect(&writer, &ChangeSignal::RollupRebuilt);
     writer
@@ -553,7 +555,7 @@ fn failed_request_stops_writer_without_a_success_signal() {
         writer.signals.recv_timeout(WAIT),
         Err(RecvTimeoutError::Disconnected)
     );
-    // 只执行了第一个迁移，配置表不存在。
+    // 已删去配置表，删除配置请求必定触发 SQLite 错误。
     assert!(matches!(writer.join(), Err(StoreError::Sqlite(_))));
 }
 
@@ -1353,4 +1355,87 @@ fn writes_for_a_deleted_account_are_discarded() {
         )
         .unwrap();
     assert_eq!(counts, (0, 0, 1));
+}
+
+#[test]
+fn coalesced_usage_batches_commit_records_rollup_and_files_atomically() {
+    let dir = TestDir::new();
+    let db = open(dir.db()).unwrap();
+    let writer = spawn_writer(db, fixed_price(10), TimeZone::UTC).unwrap();
+    expect(&writer, &ChangeSignal::RollupRebuilt);
+
+    let mut f1 = file();
+    f1.path = dir.0.join("batch-1.jsonl");
+    let mut f2 = file();
+    f2.path = dir.0.join("batch-2.jsonl");
+
+    // 同一批次内包含 Ignore / Replace / Max 重复，再紧跟另一文件批次，写线程可合并进同一事务。
+    let mut r_max_1 = record(1, "2026-01-02T01:00:00Z");
+    r_max_1.tokens.input = 10;
+    r_max_1.tokens.output = 5;
+    let mut r_max_2 = record(1, "2026-01-02T01:00:00Z");
+    r_max_2.tokens.input = 3;
+    r_max_2.tokens.output = 20;
+
+    let mut r_rep_1 = record(2, "2026-01-02T02:00:00Z");
+    r_rep_1.tokens.input = 50;
+    let mut r_rep_2 = record(2, "2026-01-02T02:00:00Z");
+    r_rep_2.tokens.input = 7;
+
+    let mut r_ign_1 = record(3, "2026-01-03T02:00:00Z");
+    r_ign_1.tokens.input = 11;
+    let mut r_ign_2 = record(3, "2026-01-03T02:00:00Z");
+    r_ign_2.tokens.input = 99;
+
+    writer
+        .sender
+        .send(WriteRequest::Usage {
+            records: vec![
+                (r_max_1, DuplicatePolicy::Max),
+                (r_max_2, DuplicatePolicy::Max),
+                (r_rep_1, DuplicatePolicy::Replace),
+                (r_rep_2, DuplicatePolicy::Replace),
+                (r_ign_1, DuplicatePolicy::Ignore),
+                (r_ign_2, DuplicatePolicy::Ignore),
+            ],
+            file: f1,
+        })
+        .unwrap();
+    writer
+        .sender
+        .send(WriteRequest::Usage {
+            records: vec![(record(4, "2026-01-03T03:00:00Z"), DuplicatePolicy::Ignore)],
+            file: f2,
+        })
+        .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    writer.sender.send(WriteRequest::ImportFence(tx)).unwrap();
+    rx.recv_timeout(WAIT).unwrap();
+    writer.join().unwrap();
+
+    let reader = open_read_only(dir.db()).unwrap();
+    let totals: (i64, i64, i64) = reader
+        .query_row(
+            "SELECT COUNT(*), SUM(input), SUM(output) FROM usage_events",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    // input: 10 (max) + 7 (replace) + 11 (ignore) + 4 (f2) = 32
+    // output: 20 (max) + 1 + 1 + 1 = 23
+    assert_eq!(totals, (4, 32, 23));
+
+    let rollup: (i64, i64, i64, i64) = reader
+        .query_row(
+            "SELECT SUM(requests), SUM(input), SUM(output), SUM(cost) FROM daily_rollup",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(rollup, (4, 32, 23, 40));
+
+    let files_count: i64 = reader
+        .query_row("SELECT COUNT(*) FROM files", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(files_count, 2);
 }

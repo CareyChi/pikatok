@@ -101,6 +101,7 @@ fn read_tokens(theme: &Theme) -> Tokens {
         ("focus_ring", rgb(theme.get_focus_ring())),
         ("disabled_surface", rgb(theme.get_disabled_surface())),
         ("disabled_text", rgb(theme.get_disabled_text())),
+        ("row_update", rgb(theme.get_row_update())),
         ("row_new", rgb(theme.get_row_new())),
         ("progress_track", rgb(theme.get_progress_track())),
         ("progress_fill_from", rgb(theme.get_progress_fill_from())),
@@ -259,7 +260,7 @@ fn 主题令牌_与设计文档一致() {
     );
     assert_eq!(
         theme.get_chart_bar(),
-        slint::Color::from_argb_u8(0xFF, 0xD9, 0xA9, 0x4A)
+        slint::Color::from_argb_u8(0xFF, 0xE8, 0xB8, 0x4A)
     );
     theme.set_mode(ThemeMode::Dark);
     assert_eq!(

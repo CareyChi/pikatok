@@ -46,7 +46,9 @@ export component Button {
         border-radius: Theme.radius_control;
         border-width: Theme.border_width;
         background: root.bg;
+        animate background { duration: Theme.motion_hover; easing: ease-out; }
         border-color: root.border;
+        animate border-color { duration: Theme.motion_hover; easing: ease-out; }
     }
 
     i-layout := HorizontalLayout {
@@ -56,6 +58,7 @@ export component Button {
         Text {
             text: root.text;
             color: root.fg;
+            animate color { duration: Theme.motion_hover; easing: ease-out; }
             font-size: Theme.font_size_lg;
             font-family: Theme.font_ui;
             wrap: no-wrap;

@@ -1,6 +1,11 @@
 //! 用量引擎：全量扫描、增量读取与插件重读的编排。
 
-use std::collections::{HashMap, HashSet};
+#[path = "sqlite_stamp.rs"]
+mod sqlite_stamp;
+use sqlite_stamp::SqliteStamp;
+
+use crossbeam_channel::{Receiver, Sender, bounded};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -28,6 +33,17 @@ pub type FileKeyFn = fn(&Path) -> io::Result<String>;
 
 /// 引擎的输出端，由 app 实现，各方法转为写请求依次送入写线程。
 pub trait UsageSink {
+    /// 此写端能按原始来源次序而不是到达次序裁决跨文件重复项。
+    fn accepts_ranked(&self) -> bool {
+        false
+    }
+    /// 只有确实从空历史重建的插件可用来源排名；同次扫描的普通增量不参加。
+    fn ranks_plugin(&self, _plugin_id: &str) -> bool {
+        self.accepts_ranked()
+    }
+    fn ranked_batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState) {
+        self.batch(records, file);
+    }
     /// 一批记录与读到该处的文件状态，在同一事务提交。
     fn batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState);
     fn reset_file(&mut self, plugin_id: &str, stream_id: &str, path: &Path);
@@ -39,6 +55,7 @@ pub trait UsageSink {
 /// 全量扫描与插件重读的进度；每次开始时清零并写入总量。
 #[derive(Debug, Default)]
 pub struct ScanProgress {
+    pub importing: AtomicBool,
     pub files_total: AtomicU64,
     pub files_done: AtomicU64,
     pub bytes_total: AtomicU64,
@@ -78,6 +95,9 @@ pub struct UsageEngine {
     states: HashMap<StateKey, FileState>,
     file_key: FileKeyFn,
     batch_limit: usize,
+    workers: usize,
+    mixed: HashSet<String>,
+    sqlite_stamps: HashMap<StateKey, Box<SqliteStamp>>,
     progress: Arc<ScanProgress>,
     cancel: Arc<AtomicBool>,
 }
@@ -93,6 +113,7 @@ impl UsageEngine {
     ) -> Result<Self, IngestError> {
         let discovery = Discovery::new(plugins, env, user_roots)?;
         let mut streams = HashMap::new();
+        let mut mixed = HashSet::new();
         let mut digests = HashMap::new();
         for plugin in plugins {
             if plugin.status != PluginStatus::Enabled {
@@ -101,6 +122,17 @@ impl UsageEngine {
             let Some(manifest) = &plugin.manifest else {
                 continue;
             };
+            let mut policies = manifest
+                .stream
+                .iter()
+                .flat_map(|s| &s.rule)
+                .filter(|r| r.emit.is_some())
+                .map(|r| r.on_duplicate.unwrap_or(DuplicatePolicy::Ignore));
+            if let Some(first) = policies.next()
+                && policies.any(|p| p != first)
+            {
+                mixed.insert(plugin.id.clone());
+            }
             for stream in &manifest.stream {
                 let runner = StreamRunner::new(&plugin.id, stream)?;
                 streams.insert(
@@ -135,13 +167,29 @@ impl UsageEngine {
         Ok(Self {
             discovery,
             streams,
+            mixed,
+            sqlite_stamps: Default::default(),
             digests,
             states,
             file_key,
             batch_limit: BATCH_LIMIT,
+            workers: std::thread::available_parallelism()
+                .map_or(1, |n| n.get().saturating_sub(2).clamp(1, 8)),
             progress: Arc::default(),
             cancel: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// 性能对照可使用单线程；正式扫描以逻辑核数减二为准。
+    pub fn set_workers(&mut self, workers: usize) {
+        self.workers = workers.clamp(1, 8);
+    }
+
+    /// 对照基准可禁用预筛，逐行解析并比较完整标准记录。
+    pub fn disable_prefilter(&mut self) {
+        for stream in self.streams.values_mut() {
+            stream.prefilter = None;
+        }
     }
 
     /// 供 `Watcher::start` 使用。
@@ -174,12 +222,20 @@ impl UsageEngine {
 
     /// 是否存在尚无任何读取状态、却已发现文件的插件，即下一次 `scan_all` 将首次导入其数据。
     pub fn first_import_pending(&self) -> Result<bool, IngestError> {
+        Ok(self.new_sources(&self.discover_files()?))
+    }
+
+    pub fn new_sources(&self, files: &[DiscoveredFile]) -> bool {
+        !self.new_source_ids(files).is_empty()
+    }
+
+    pub fn new_source_ids(&self, files: &[DiscoveredFile]) -> HashSet<String> {
         let known: HashSet<&str> = self.states.keys().map(|key| key.0.as_str()).collect();
-        Ok(self
-            .discovery
-            .list_files_until(&self.cancel)?
+        files
             .iter()
-            .any(|file| !known.contains(file.plugin_id.as_str())))
+            .filter(|f| !known.contains(f.plugin_id.as_str()))
+            .map(|f| f.plugin_id.clone())
+            .collect()
     }
 
     pub fn scan_all(&mut self, sink: &mut dyn UsageSink) -> Result<ScanReport, IngestError> {
@@ -215,6 +271,8 @@ impl UsageEngine {
                     stream_id,
                     mtime: modified(&metadata).map_err(|e| with_path(&candidate, e.into()))?,
                     size: metadata.len(),
+                    root_order: 0,
+                    stream_order: 0,
                     path: candidate,
                     relative,
                 });
@@ -239,12 +297,31 @@ impl UsageEngine {
         sink: &mut dyn UsageSink,
         report: &mut ScanReport,
     ) -> Result<(), IngestError> {
-        let (usage, dedup) = self
-            .digests
-            .get(plugin_id)
-            .cloned()
-            .ok_or_else(|| IngestError::Manifest(format!("插件 {plugin_id} 未启用")))?;
+        self.prepare_reread(plugin_id, drop_vanished, sink)?;
+        let files: Vec<_> = self
+            .discovery
+            .list_files_until(&self.cancel)?
+            .into_iter()
+            .filter(|file| file.plugin_id == plugin_id)
+            .collect();
+        let scan = self.read_files(&files, sink, true)?;
+        report.files_read += scan.files_read;
+        if let Some(failure) = scan.failures.into_iter().next() {
+            return Err(with_path(&failure.path, failure.error));
+        }
+        self.finish_reread(plugin_id, sink)
+    }
 
+    /// 同一轮重读先全部清除，再共享一次发现与最近优先的读取。
+    pub fn prepare_reread(
+        &mut self,
+        plugin_id: &str,
+        drop_vanished: bool,
+        sink: &mut dyn UsageSink,
+    ) -> Result<(), IngestError> {
+        if !self.digests.contains_key(plugin_id) {
+            return Err(IngestError::Manifest(format!("插件 {plugin_id} 未启用")));
+        }
         // 阶段一：先发出全部清除，再读取；同一记录出现在多个文件时，旧值不会参与新读取的合并。
         let mut owned: Vec<&StateKey> = self.states.keys().filter(|k| k.0 == plugin_id).collect();
         owned.sort();
@@ -262,26 +339,47 @@ impl UsageEngine {
             }
         }
         self.states.retain(|key, _| key.0 != plugin_id);
+        self.sqlite_stamps.retain(|key, _| key.0 != plugin_id);
         if self.is_cancelled() {
             return Err(IngestError::Cancelled);
         }
 
-        // 阶段二：按当前清单的根目录与数据流重新发现并读取。
-        let files: Vec<_> = self
-            .discovery
-            .list_files_until(&self.cancel)?
-            .into_iter()
-            .filter(|file| file.plugin_id == plugin_id)
-            .collect();
-        let scan = self.read_files(&files, sink, true)?;
-        report.files_read += scan.files_read;
+        Ok(())
+    }
+
+    pub fn finish_reread(
+        &self,
+        plugin_id: &str,
+        sink: &mut dyn UsageSink,
+    ) -> Result<(), IngestError> {
         if self.is_cancelled() {
             return Err(IngestError::Cancelled);
         }
-        sink.reread_done(plugin_id, &usage, &dedup);
-        scan.failures.into_iter().next().map_or(Ok(()), |failure| {
-            Err(with_path(&failure.path, failure.error))
-        })
+        let (usage, dedup) = self
+            .digests
+            .get(plugin_id)
+            .ok_or_else(|| IngestError::Manifest(format!("插件 {plugin_id} 未启用")))?;
+        sink.reread_done(plugin_id, usage, dedup);
+        Ok(())
+    }
+
+    pub fn plugin_digests(&self, plugin_id: &str) -> Option<(&str, &str)> {
+        self.digests
+            .get(plugin_id)
+            .map(|(usage, dedup)| (usage.as_str(), dedup.as_str()))
+    }
+
+    pub fn discover_files(&self) -> Result<Vec<DiscoveredFile>, IngestError> {
+        self.discovery.list_files_until(&self.cancel)
+    }
+
+    /// 使用已发现的文件快照；同一导入的进度、重读与并行/串行对照共用此清单。
+    pub fn scan_snapshot(
+        &mut self,
+        files: &[DiscoveredFile],
+        sink: &mut dyn UsageSink,
+    ) -> Result<ScanReport, IngestError> {
+        self.read_files(files, sink, true)
     }
 
     fn read_files(
@@ -301,79 +399,375 @@ impl UsageEngine {
                 .store(files.iter().map(|f| f.size).sum(), Ordering::Relaxed);
             progress.bytes_done.store(0, Ordering::Relaxed);
         }
+        if files.is_empty() {
+            return Ok(ScanReport::default());
+        }
+        let mut ordered: Vec<_> = files.iter().collect();
+        let canonical =
+            |a: &&DiscoveredFile, b: &&DiscoveredFile| a.serial_key().cmp(&b.serial_key());
+        let ranked = track && sink.accepts_ranked();
+        // 监听事件按调用方的事件顺序提交。完整扫描复原清单的根/流声明次序。
+        if track {
+            ordered.sort_by(canonical);
+        }
+        let mut constrained = self.mixed.clone();
+        if ranked {
+            constrained.extend(
+                files
+                    .iter()
+                    .filter(|f| !sink.ranks_plugin(&f.plugin_id))
+                    .map(|f| f.plugin_id.clone()),
+            );
+            for pair in ordered.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                if a.plugin_id == b.plugin_id && (&a.path, &a.stream_id) > (&b.path, &b.stream_id) {
+                    constrained.insert(a.plugin_id.clone());
+                }
+            }
+        }
+        if ranked {
+            ordered.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| canonical(a, b)));
+            // 多种重复策略不能交换顺序：仅这些插件的槽位回填其规范次序，其余仍最近优先。
+            for plugin in &constrained {
+                let mut group: Vec<_> = ordered
+                    .iter()
+                    .copied()
+                    .filter(|f| &f.plugin_id == plugin)
+                    .collect();
+                group.sort_by(canonical);
+                for (slot, file) in ordered
+                    .iter_mut()
+                    .filter(|f| &f.plugin_id == plugin)
+                    .zip(group)
+                {
+                    *slot = file;
+                }
+            }
+        }
+        // zstd JSONL 为严格遵守“超限整文件拒收”需要先整体解压；大 JSON 文档需要
+        // 整体构建对象树。此类任务在协调器里限一席，不让若干阻塞于互斥锁的线程占满池。
+        let whole_files: HashSet<(&str, &str, &Path)> = files
+            .iter()
+            .filter(|f| {
+                self.streams
+                    .get(&(f.plugin_id.clone(), f.stream_id.clone()))
+                    .is_some_and(|entry| {
+                        is_compressed(&f.path, entry.stream.compression.as_ref())
+                            || (matches!(entry.stream.format, StreamFormat::Json)
+                                && f.size >= LARGE_FILE)
+                    })
+            })
+            .map(|f| (f.plugin_id.as_str(), f.stream_id.as_str(), f.path.as_path()))
+            .collect();
+        let whole = |f: &DiscoveredFile| {
+            whole_files.contains(&(f.plugin_id.as_str(), f.stream_id.as_str(), f.path.as_path()))
+        };
+        let worker = Reader {
+            streams: &self.streams,
+            sqlite_stamps: &self.sqlite_stamps,
+            file_key: self.file_key,
+            batch_limit: self.batch_limit,
+            cancel: &self.cancel,
+            progress: track.then_some(&*progress),
+        };
+        let workers = self.workers.min(ordered.len());
         let mut report = ScanReport::default();
-        for file in files {
-            if self.is_cancelled() {
-                return Err(IngestError::Cancelled);
+        // 文件独立解析。每个活跃文件至多预读一批；只按同一串行参考顺序向单一写端提交。
+        // 前面的文件尚未读完时，其余线程已在处理后续文件，单个大文件不会阻止首批提交。
+        let mut stamp_updates = Vec::new();
+        let completed = std::thread::scope(|scope| -> Result<(), IngestError> {
+            let (jobs, queue) = bounded::<Job<'_>>(workers);
+            for _ in 0..workers {
+                let queue = queue.clone();
+                let reader = &worker;
+                scope.spawn(move || {
+                    for (file, prev, tx) in queue {
+                        let mut out = FilePipe(tx);
+                        let result = reader.read_one(file, prev.as_ref(), &mut out);
+                        let _ = out.0.send(Piece::Done(result));
+                    }
+                });
             }
-            match self.read_one(file, sink, track.then_some(&*progress)) {
-                Ok(read) => report.files_read += usize::from(read),
-                Err(IngestError::Cancelled) => return Err(IngestError::Cancelled),
-                Err(error) => report.failures.push(FileFailure {
-                    plugin_id: file.plugin_id.clone(),
-                    stream_id: file.stream_id.clone(),
-                    path: file.path.clone(),
-                    error,
-                }),
+            drop(queue);
+            let mut work: VecDeque<_> = ordered.into();
+            let mut pending = VecDeque::<(&DiscoveredFile, Receiver<Piece>)>::new();
+            loop {
+                while pending.len() < workers {
+                    let busy_big = pending
+                        .iter()
+                        .filter(|(f, _)| f.size >= LARGE_FILE || whole(f))
+                        .count();
+                    let busy_whole = pending.iter().any(|(f, _)| whole(f));
+                    let Some(file) = next_pending_file(
+                        &mut work,
+                        &constrained,
+                        ranked,
+                        workers,
+                        busy_big,
+                        busy_whole,
+                        whole,
+                    ) else {
+                        break;
+                    };
+                    let prev = self
+                        .states
+                        .get(&(
+                            file.plugin_id.clone(),
+                            file.stream_id.clone(),
+                            file.path.clone(),
+                        ))
+                        .cloned();
+                    let (tx, rx) = bounded(1);
+                    jobs.send((file, prev, tx)).expect("读取线程仍在运行");
+                    pending.push_back((file, rx));
+                }
+                if pending.is_empty() {
+                    break;
+                }
+                let multiplex = ranked;
+                let ix = if multiplex {
+                    // 同一混合策略插件中只有规范次序最前的活跃文件可提交；其他插件不受它阻塞。
+                    let mut ready = crossbeam_channel::Select::new_biased();
+                    let mut slots = Vec::with_capacity(pending.len());
+                    for (i, (f, rx)) in pending.iter().enumerate() {
+                        if !constrained.contains(&f.plugin_id)
+                            || !pending.iter().any(|(before, _)| {
+                                before.plugin_id == f.plugin_id && canonical(before, f).is_lt()
+                            })
+                        {
+                            ready.recv(rx);
+                            slots.push(i);
+                        }
+                    }
+                    slots[ready.ready()]
+                } else {
+                    0
+                };
+                let (file, rx) = pending.remove(ix).expect("已注册的读取槽");
+                let mut complete = false;
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Err(IngestError::Cancelled);
+                }
+                match rx.recv().expect("文件读取线程必须报告完成") {
+                    Piece::Batch(records, state) => {
+                        let state = *state;
+                        self.states.insert(
+                            (
+                                state.plugin_id.clone(),
+                                state.stream_id.clone(),
+                                state.path.clone(),
+                            ),
+                            state.clone(),
+                        );
+                        if ranked && !constrained.contains(&file.plugin_id) {
+                            sink.ranked_batch(records, state);
+                        } else {
+                            sink.batch(records, state);
+                        }
+                    }
+                    Piece::Quota(reports) => sink.passive_quota(&file.plugin_id, reports),
+                    Piece::Done(result) => {
+                        complete = true;
+                        match result {
+                            Ok(ReadOutcome::Skipped) => {}
+                            Ok(ReadOutcome::Read) => report.files_read += 1,
+                            Ok(ReadOutcome::Database(stamp)) => {
+                                report.files_read += 1;
+                                stamp_updates.push((
+                                    (
+                                        file.plugin_id.clone(),
+                                        file.stream_id.clone(),
+                                        file.path.clone(),
+                                    ),
+                                    stamp,
+                                ));
+                            }
+                            Err(IngestError::Cancelled) => return Err(IngestError::Cancelled),
+                            Err(error) => {
+                                stamp_updates.push((
+                                    (
+                                        file.plugin_id.clone(),
+                                        file.stream_id.clone(),
+                                        file.path.clone(),
+                                    ),
+                                    None,
+                                ));
+                                report.failures.push(FileFailure {
+                                    plugin_id: file.plugin_id.clone(),
+                                    stream_id: file.stream_id.clone(),
+                                    path: file.path.clone(),
+                                    error,
+                                });
+                            }
+                        }
+                    }
+                }
+                if complete {
+                    if track {
+                        progress.files_done.fetch_add(1, Ordering::Relaxed);
+                    }
+                } else if multiplex {
+                    pending.push_back((file, rx));
+                } else {
+                    pending.push_front((file, rx));
+                }
             }
-            if track {
-                progress.files_done.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+        if let Err(error) = completed {
+            self.sqlite_stamps.clear();
+            return Err(error);
+        }
+        // FIFO 中最后一个 FileState 已交给写端、整个读取批未取消后才发布。进程重启必重查。
+        for (key, stamp) in stamp_updates {
+            match stamp {
+                Some(stamp) => {
+                    self.sqlite_stamps.insert(key, stamp);
+                }
+                None => {
+                    self.sqlite_stamps.remove(&key);
+                }
             }
         }
         Ok(report)
     }
+}
 
-    /// 返回是否读取了内容。
+const LARGE_FILE: u64 = 8 * 1024 * 1024;
+/// 有多个读线程时，大文件最多占到倒数第二席，只要还有可运行的小文件。等待队列内
+/// 同一混合策略插件的早文件不可越过；所有小文件跑完后释放保留席给其余大文件。
+fn next_pending_file<'a>(
+    queue: &mut VecDeque<&'a DiscoveredFile>,
+    constrained: &HashSet<String>,
+    ranked: bool,
+    workers: usize,
+    busy_big: usize,
+    busy_whole: bool,
+    whole: impl Fn(&DiscoveredFile) -> bool,
+) -> Option<&'a DiscoveredFile> {
+    let first = *queue.front()?;
+    let block_whole = busy_whole && whole(first);
+    if !ranked {
+        return if block_whole { None } else { queue.pop_front() };
+    }
+    let reserve =
+        workers > 1 && busy_big >= workers - 1 && (first.size >= LARGE_FILE || whole(first));
+    if !block_whole && !reserve {
+        return queue.pop_front();
+    }
+    let mut seen = HashSet::new();
+    let mut fallback = None;
+    let preferred = queue.iter().enumerate().find_map(|(index, f)| {
+        let allowed_order =
+            !constrained.contains(&f.plugin_id) || seen.insert(f.plugin_id.as_str());
+        if !allowed_order || (busy_whole && whole(f)) {
+            return None;
+        }
+        if reserve && (f.size >= LARGE_FILE || whole(f)) {
+            fallback.get_or_insert(index);
+            return None;
+        }
+        Some(index)
+    });
+    preferred.or(fallback).and_then(|index| queue.remove(index))
+}
+
+type Job<'a> = (&'a DiscoveredFile, Option<FileState>, Sender<Piece>);
+type Reports = Vec<(Vec<QuotaWindow>, Timestamp)>;
+enum ReadOutcome {
+    Skipped,
+    Read,
+    Database(Option<Box<SqliteStamp>>),
+}
+enum Piece {
+    Batch(Vec<(UsageRecord, DuplicatePolicy)>, Box<FileState>),
+    Quota(Reports),
+    Done(Result<ReadOutcome, IngestError>),
+}
+struct FilePipe(Sender<Piece>);
+
+trait BatchSink {
+    fn batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState);
+    fn passive_quota(&mut self, reports: Reports);
+}
+impl BatchSink for FilePipe {
+    fn batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState) {
+        let _ = self.0.send(Piece::Batch(records, Box::new(file)));
+    }
+    fn passive_quota(&mut self, reports: Reports) {
+        let _ = self.0.send(Piece::Quota(reports));
+    }
+}
+struct Reader<'a> {
+    sqlite_stamps: &'a HashMap<StateKey, Box<SqliteStamp>>,
+    streams: &'a HashMap<(String, String), StreamEntry>,
+    file_key: FileKeyFn,
+    batch_limit: usize,
+    cancel: &'a AtomicBool,
+    progress: Option<&'a ScanProgress>,
+}
+impl Reader<'_> {
     fn read_one(
-        &mut self,
+        &self,
         file: &DiscoveredFile,
-        sink: &mut dyn UsageSink,
-        progress: Option<&ScanProgress>,
-    ) -> Result<bool, IngestError> {
+        prev: Option<&FileState>,
+        sink: &mut dyn BatchSink,
+    ) -> Result<ReadOutcome, IngestError> {
+        let progress = self.progress;
         let Some(entry) = self
             .streams
             .get(&(file.plugin_id.clone(), file.stream_id.clone()))
         else {
-            return Ok(false);
+            return Ok(ReadOutcome::Skipped);
         };
         let key = match (self.file_key)(&file.path) {
             Ok(key) => key,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(ReadOutcome::Skipped);
+            }
             Err(error) => return Err(error.into()),
         };
-        let state_key = (
-            file.plugin_id.clone(),
-            file.stream_id.clone(),
-            file.path.clone(),
-        );
-        let prev = self.states.get(&state_key).cloned();
         let format = &entry.stream.format;
         let compressed = is_compressed(&file.path, entry.stream.compression.as_ref());
         let sqlite = matches!(format, StreamFormat::Sqlite);
-        // SQLite 的变化可能只落在 -wal 文件中，总是按游标查询。
+        // SQLite 普通元数据不反映 WAL 事务；仅在已检查点且无共享映射时使用同进程静止快径。
+        // watch 事件始终重查游标；锁住、写入中或不能可靠识别日志格式均保守重查。
+        let db_key = sqlite.then(|| {
+            (
+                file.plugin_id.clone(),
+                file.stream_id.clone(),
+                file.path.clone(),
+            )
+        });
+        let stamp = sqlite.then(|| SqliteStamp::read(&file.path)).flatten();
+        let stable_db = self.progress.is_some()
+            && prev.is_some_and(|p| p.file_key == key)
+            && db_key
+                .as_ref()
+                .zip(stamp.as_ref())
+                .is_some_and(|(k, s)| self.sqlite_stamps.get(k).map(Box::as_ref) == Some(s));
         let unchanged = !sqlite
-            && prev.as_ref().is_some_and(|p| {
+            && prev.is_some_and(|p| {
                 p.file_key == key
                     && p.size == file.size
                     && p.mtime.as_millisecond() == file.mtime.as_millisecond()
             });
-        if unchanged {
+        if unchanged || stable_db {
             if let Some(progress) = progress {
                 progress.bytes_done.fetch_add(file.size, Ordering::Relaxed);
             }
-            return Ok(false);
+            return Ok(ReadOutcome::Skipped);
         }
         // jsonl 是否从头重读由打开文件时的实际大小决定（read_jsonl_inner 在处理首条记录前通知重置）。
         let resume = match format {
-            StreamFormat::Jsonl => prev.as_ref().filter(|p| !compressed && p.file_key == key),
+            StreamFormat::Jsonl => prev.filter(|p| !compressed && p.file_key == key),
             StreamFormat::Json => None,
-            StreamFormat::Sqlite => prev.as_ref().filter(|p| p.file_key == key),
+            StreamFormat::Sqlite => prev.filter(|p| p.file_key == key),
         };
         let mut run = Run::new(
             sink,
-            &mut self.states,
             progress,
-            &self.cancel,
+            self.cancel,
             entry,
             file,
             compressed,
@@ -381,13 +775,21 @@ impl UsageEngine {
             self.batch_limit,
             resume,
         )?;
-        let result = run.read(prev.as_ref());
+        let result = run.read(prev);
         if let Some(progress) = progress {
             progress
                 .bytes_done
                 .fetch_add(file.size.saturating_sub(run.reported), Ordering::Relaxed);
         }
-        result.map(|()| true)
+        result?;
+        Ok(if sqlite {
+            let stable = stamp.filter(|s| {
+                run.sqlite_complete && SqliteStamp::read(&file.path).as_ref() == Some(s)
+            });
+            ReadOutcome::Database(stable.map(Box::new))
+        } else {
+            ReadOutcome::Read
+        })
     }
 }
 
@@ -433,8 +835,8 @@ fn unchanged_state(prev: &FileState, next: &FileState, sqlite: bool) -> bool {
 
 /// 一个文件的一次读取：累积记录，按批送出并推进文件状态。
 struct Run<'a> {
-    sink: &'a mut dyn UsageSink,
-    states: &'a mut HashMap<StateKey, FileState>,
+    sqlite_complete: bool,
+    sink: &'a mut dyn BatchSink,
     progress: Option<&'a ScanProgress>,
     cancel: &'a AtomicBool,
     entry: &'a StreamEntry,
@@ -459,8 +861,7 @@ struct Run<'a> {
 impl<'a> Run<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        sink: &'a mut dyn UsageSink,
-        states: &'a mut HashMap<StateKey, FileState>,
+        sink: &'a mut dyn BatchSink,
         progress: Option<&'a ScanProgress>,
         cancel: &'a AtomicBool,
         entry: &'a StreamEntry,
@@ -490,8 +891,8 @@ impl<'a> Run<'a> {
             read_at: Timestamp::now(),
         };
         Ok(Self {
+            sqlite_complete: false,
             sink,
-            states,
             progress,
             cancel,
             entry,
@@ -548,16 +949,19 @@ impl<'a> Run<'a> {
         let key = self.committed.file_key.clone();
         let prefilter = entry.prefilter.as_ref();
         let cancel = self.cancel;
+        let ready = std::cell::Cell::new(prefilter.is_none_or(|p| p.ready(&self.ctx)));
         let result = read_jsonl_inner(
             &file.path,
             self.compressed,
             stamp.as_ref(),
             &key,
             Some(cancel),
-            &|raw| prefilter.is_none_or(|filter| filter.accepts(raw)),
+            Some((file.size, file.mtime)),
+            &|raw| !ready.get() || prefilter.is_none_or(|filter| filter.accepts(raw)),
             &mut |event| match event {
                 JsonlEvent::Reset => {
                     self.reset_state();
+                    ready.set(prefilter.is_none_or(|p| p.ready(&self.ctx)));
                     Ok(())
                 }
                 JsonlEvent::Item(item) => {
@@ -565,6 +969,9 @@ impl<'a> Run<'a> {
                         return Err(IngestError::Cancelled);
                     }
                     self.item(&item);
+                    if !ready.get() {
+                        ready.set(prefilter.is_none_or(|p| p.ready(&self.ctx)));
+                    }
                     if self.is_cancelled() {
                         return Err(IngestError::Cancelled);
                     }
@@ -669,7 +1076,9 @@ impl<'a> Run<'a> {
             state.last_error = result.last_error;
         }
         match result.status {
-            ReadStatus::Done => {}
+            ReadStatus::Done => {
+                self.sqlite_complete = true;
+            }
             // 被锁：没有新内容时保持原状态，等下次变化。
             ReadStatus::Locked if self.records.is_empty() => return Ok(()),
             ReadStatus::Locked => {}
@@ -777,16 +1186,82 @@ impl<'a> Run<'a> {
         self.sink.batch(records, state.clone());
         if !self.quota.is_empty() {
             let reports = std::mem::take(&mut self.quota);
-            self.sink.passive_quota(&state.plugin_id, reports);
+            self.sink.passive_quota(reports);
         }
-        self.states.insert(
-            (
-                state.plugin_id.clone(),
-                state.stream_id.clone(),
-                state.path.clone(),
-            ),
-            state.clone(),
-        );
         self.committed = state;
+    }
+}
+
+#[cfg(test)]
+mod scheduler_tests {
+    use super::*;
+    #[test]
+    fn small_file_has_a_reserved_lane_without_reordering_a_mixed_plugin() {
+        let file = |id: &str, size: u64| DiscoveredFile {
+            plugin_id: id.into(),
+            stream_id: "s".into(),
+            path: "file".into(),
+            relative: "file".into(),
+            size,
+            mtime: Timestamp::UNIX_EPOCH,
+            root_order: 0,
+            stream_order: 0,
+        };
+        let a = file("mixed", LARGE_FILE);
+        let b = file("mixed", 2);
+        let c = file("other", LARGE_FILE);
+        let d = file("tiny", 1);
+        let z1 = file("compressed-a", 1);
+        let z2 = file("compressed-b", 2);
+        let expensive = |f: &DiscoveredFile| f.plugin_id.starts_with("compressed");
+        let mut high_mem = VecDeque::from([&z1, &z2, &d]);
+        assert_eq!(
+            next_pending_file(&mut high_mem, &HashSet::new(), true, 8, 0, false, expensive)
+                .unwrap()
+                .plugin_id,
+            "compressed-a"
+        );
+        assert_eq!(
+            next_pending_file(&mut high_mem, &HashSet::new(), true, 8, 1, true, expensive)
+                .unwrap()
+                .plugin_id,
+            "tiny"
+        );
+        assert!(
+            next_pending_file(&mut high_mem, &HashSet::new(), true, 8, 1, true, expensive)
+                .is_none()
+        );
+        assert_eq!(
+            next_pending_file(&mut high_mem, &HashSet::new(), true, 8, 0, false, expensive)
+                .unwrap()
+                .plugin_id,
+            "compressed-b"
+        );
+        let constrained = HashSet::from([String::from("mixed")]);
+        let mut q = VecDeque::from([&a, &b, &c, &d]);
+        assert_eq!(
+            next_pending_file(&mut q, &constrained, true, 8, 7, false, |_| false)
+                .unwrap()
+                .plugin_id,
+            "tiny"
+        );
+        assert_eq!(
+            next_pending_file(&mut q, &constrained, true, 8, 7, false, |_| false)
+                .unwrap()
+                .plugin_id,
+            "mixed"
+        );
+        assert_eq!(
+            next_pending_file(&mut q, &constrained, true, 8, 7, false, |_| false)
+                .unwrap()
+                .size,
+            2
+        );
+        assert_eq!(
+            next_pending_file(&mut q, &constrained, true, 8, 7, false, |_| false)
+                .unwrap()
+                .plugin_id,
+            "other"
+        );
     }
 }

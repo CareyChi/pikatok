@@ -23,6 +23,7 @@ fn memory_db() -> Connection {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(MIGRATIONS[0]).unwrap();
     db.execute_batch(MIGRATIONS[5]).unwrap();
+    db.execute_batch(MIGRATIONS[7]).unwrap();
     db.pragma_update(None, "foreign_keys", true).unwrap();
     db
 }
@@ -63,6 +64,7 @@ fn record(key: u64, input: u64, cache_read: u64) -> UsageRecord {
         service_tier: ServiceTier::Standard,
         session: None,
         session_title: None,
+        effort: None,
         cwd: None,
         subagent: false,
         granularity: Granularity::Request,
@@ -1071,17 +1073,34 @@ fn replace_max_and_reprice_move_requests_between_status_and_currency_dimensions(
         .unwrap();
         assert_dimension(&db, status, currency, cost);
     }
-    for (price, status, currency, cost) in [
-        (&usd, priced, "USD", 5),
-        (&cny, priced, "CNY", 8),
-        (&unpriced, missing, "", 0),
-    ] {
+    for (price, currency, cost) in [(&usd, "USD", 5), (&cny, "CNY", 8)] {
         assert_eq!(
             reprice(&mut db, &groups, price, &TimeZone::UTC).unwrap(),
             BTreeSet::from([date(2026, 1, 2)])
         );
-        assert_dimension(&db, status, currency, cost);
+        assert_dimension(&db, priced, currency, cost);
     }
+    // 无模型价格时保留最后的历史金额，汇总也无需重建。
+    assert!(
+        reprice(&mut db, &groups, &unpriced, &TimeZone::UTC)
+            .unwrap()
+            .is_empty()
+    );
+    assert_dimension(&db, priced, "CNY", 8);
+
+    // 有模型但没有适用档位仍然必须转为未计价：旧金额不能变成兜底价。
+    let unmatched: Pricer = Arc::new(|_| Priced {
+        status: PricingStatus::TierUnmatched,
+        price_model: Some("example-price".into()),
+        price_from: Some(date(2026, 1, 1)),
+        tier: None,
+        cost: None,
+    });
+    assert_eq!(
+        reprice(&mut db, &groups, &unmatched, &TimeZone::UTC).unwrap(),
+        BTreeSet::from([date(2026, 1, 2)])
+    );
+    assert_dimension(&db, PricingStatus::TierUnmatched, "", 0);
 }
 
 #[test]
@@ -1477,5 +1496,92 @@ fn session_title_obeys_duplicate_policy_and_survives_reprice() {
         )
         .unwrap();
         assert_eq!(seen.lock().unwrap().as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn ranked_reverse_file_arrival_matches_serial_ignore_replace_and_max() {
+    let price: Pricer = Arc::new(|r| {
+        priced(
+            &r.model,
+            0,
+            (r.tokens.input + r.tokens.output + r.tokens.cache_read) as i64,
+        )
+    });
+    for policy in [Ignore, Replace, Max] {
+        let mut serial = memory_db();
+        let mut parallel = memory_db();
+        for db in [&serial, &parallel] {
+            db.execute_batch(MIGRATIONS[8]).unwrap();
+        }
+        let a = file("a.jsonl");
+        let b = file("b.jsonl");
+        let mut first = record(1, 500, 0);
+        first.model = "fictional-first".into();
+        first.session = Some("one".into());
+        first.effort = Some("low".into());
+        first.cwd = Some("/project-one".into());
+        let mut second = record(1, 99, 250);
+        second.model = "fictional-last".into();
+        second.session = Some("two".into());
+        second.effort = Some("high".into());
+        second.cwd = Some("/project-two".into());
+        second.ts = second.ts.checked_add(jiff::Span::new().hours(3)).unwrap();
+        for (db, reverse) in [(&mut serial, false), (&mut parallel, true)] {
+            let mut pair = [(&a, &first), (&b, &second)];
+            if reverse {
+                pair.reverse();
+            }
+            for (file, r) in pair {
+                if reverse {
+                    crate::write::write_ranked(
+                        db,
+                        &[(r.clone(), policy)],
+                        file,
+                        &price,
+                        &TimeZone::UTC,
+                    )
+                    .unwrap();
+                } else {
+                    write_usage(
+                        db,
+                        &[(r.clone(), policy)],
+                        UsageFile::State(file),
+                        &price,
+                        &TimeZone::UTC,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        let row = |db: &Connection| {
+            db.query_row("SELECT f.path,u.model,u.effort,u.session,p.path,u.ts,u.input,u.cache_read,u.cost FROM usage_events u JOIN files f ON f.id=u.file_id JOIN projects p ON p.id=u.project_id",[],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?,r.get::<_,i64>(5)?,r.get::<_,i64>(6)?,r.get::<_,i64>(7)?,r.get::<_,i64>(8)?))).unwrap()
+        };
+        assert_eq!(row(&serial), row(&parallel), "{policy:?}");
+        let groups = |db: &Connection| {
+            crate::query_usage_groups(
+                db,
+                crate::UsageDimension::Session,
+                crate::DateRange {
+                    start: date(2026, 1, 2),
+                    end: date(2026, 1, 2),
+                },
+                &TimeZone::UTC,
+                None,
+                crate::LedgerStatusFilter::All,
+            )
+            .unwrap()
+        };
+        assert_eq!(groups(&serial), groups(&parallel));
+        let winner = if policy == Ignore { &a } else { &b };
+        reset_file(
+            &mut parallel,
+            "example",
+            "example-stream",
+            &winner.path,
+            &TimeZone::UTC,
+        )
+        .unwrap();
+        assert!(groups(&parallel).is_empty());
     }
 }
