@@ -1110,7 +1110,23 @@ impl Drop for BenchDir {
                 .to_string_lossy()
                 .starts_with("pikatok-u78-ui-")
         );
-        fs::remove_dir_all(p).expect("本测试临时数据库与样本必须清除");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match fs::remove_dir_all(&p) {
+                Ok(()) => return,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(err) if std::thread::panicking() => {
+                    eprintln!(
+                        "清理测试临时目录失败（已在 panic 展开中）：{}: {err}",
+                        p.display()
+                    );
+                    return;
+                }
+                Err(err) => panic!("本测试临时数据库与样本必须清除（{}）：{err}", p.display()),
+            }
+        }
     }
 }
 
