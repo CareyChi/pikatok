@@ -5,6 +5,7 @@
 // 块的高度由调用方给定，账户放不下时在块内滚动；滚动条画在块右侧的留白里。
 import { Theme } from "../theme.slint";
 import { Button } from "button.slint";
+import { HoverTip, HoverTipText } from "hover_tip.slint";
 import { LetterMark } from "letter_mark.slint";
 import { QuotaBar, QuotaBarMetrics, QuotaBlockTier } from "quota_bar.slint";
 
@@ -425,12 +426,13 @@ export component QuotaBlock inherits Rectangle {
     // 一个账户组的最大高度；块的下限高度按它给
     out property <length> group-height: QuotaBlockMetrics.group-height;
 
-    // 悬停详情；行数据更换时撤下
+    // 悬停详情；消失渐变期间保留原文字
+    private property <bool> tip_shown: false;
     private property <string> tip_text;
     private property <length> tip_top;
     private property <length> tip_bottom;
     changed rows => {
-        root.tip_text = "";
+        root.tip_shown = false;
     }
 
     // 没有任何额度账户：只显示“添加账户”
@@ -469,33 +471,23 @@ export component QuotaBlock inherits Rectangle {
             root.tip_text = detail;
             root.tip_top = top - root.absolute-position.y;
             root.tip_bottom = bottom - root.absolute-position.y;
+            root.tip_shown = true;
         }
         hide_tip() => {
-            root.tip_text = "";
+            root.tip_shown = false;
         }
     }
 
-    // 悬停详情浮层：行下方放不下时放到行上方
-    if root.tip_text != "" : Rectangle {
+    // 悬停详情浮层：行下方放不下时放到行上方；淡入淡出各 Theme.motion_tip，期间保留原文字
+    HoverTip {
+        shown: root.tip_shown && root.tip_text != "";
+        width: root.width;
         x: Theme.zero;
         y: root.tip_bottom + self.height <= root.height ? root.tip_bottom : max(Theme.zero, root.tip_top - self.height);
-        width: root.width;
-        height: i-tip.preferred-height;
-        background: Theme.surface;
-        border-radius: Theme.radius_control;
-        border-width: Theme.border_width;
-        border-color: Theme.text_dim;
 
-        i-tip := VerticalLayout {
-            padding: Theme.space_8;
-
-            Text {
-                text: root.tip_text;
-                color: Theme.text;
-                font-size: Theme.font_size_sm;
-                font-family: Theme.font_ui;
-                wrap: word-wrap;
-            }
+        HoverTipText {
+            text: root.tip_text;
+            wrap: word-wrap;
         }
     }
 }

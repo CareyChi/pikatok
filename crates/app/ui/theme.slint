@@ -61,10 +61,10 @@ export global LightTokens {
     out property <color> chart_bar: #EDBF52;
     // 已有行内容变化时的提示底色
     out property <color> row_update: #FFFAEE;
-    // 悬停底色
-    out property <color> hover_fill: #ECE8DF;
-    // 回到顶部按钮单层阴影色（16 层叠加后约 28% 黑，ui.md §4.3）
-    out property <color> shadow_layer_color: rgba(0, 0, 0, 0.0203);
+    // 透明底控件的悬停底色
+    out property <color> hover_fill: #F1EEE8;
+    // surface 底控件的悬停底色
+    out property <color> hover_surface: #F4F2EC;
     // 表格新增行的提示底色（ui.md §2.1）：#C85A66，不透明度 30%
     out property <color> row_new: rgba(200, 90, 102, 0.3);
     // 图标底板：两种主题都是白色，图标画在它上面
@@ -113,10 +113,10 @@ export global DarkTokens {
     out property <color> chart_bar: #E6C158;
     // 已有行内容变化时的提示底色
     out property <color> row_update: #232220;
-    // 悬停底色
-    out property <color> hover_fill: #3D3A36;
-    // 回到顶部按钮单层阴影色（16 层叠加后约 70% 黑，ui.md §4.3）
-    out property <color> shadow_layer_color: rgba(0, 0, 0, 0.0725);
+    // 透明底控件的悬停底色
+    out property <color> hover_fill: #222121;
+    // surface 底控件的悬停底色
+    out property <color> hover_surface: #282726;
     // 表格新增行的提示底色（ui.md §2.1）：#B5505B，不透明度 35%
     out property <color> row_new: rgba(181, 80, 91, 0.35);
     // 图标底板：两种主题都是白色，图标画在它上面
@@ -218,8 +218,10 @@ export global Theme {
     out property <color> chart_bar: mix_c(LightTokens.chart_bar, DarkTokens.chart_bar, shade);
     // 表格新增行的提示底色（ui.md §2.1、§4.3）
     out property <color> row_new: mix_c(LightTokens.row_new, DarkTokens.row_new, shade);
-    // 悬停底色
+    // 透明底控件的悬停底色
     out property <color> hover_fill: mix_c(LightTokens.hover_fill, DarkTokens.hover_fill, shade);
+    // surface 底控件的悬停底色
+    out property <color> hover_surface: mix_c(LightTokens.hover_surface, DarkTokens.hover_surface, shade);
     // 图标底板（ui.md §2.4）
     out property <color> icon_plate: mix_c(LightTokens.icon_plate, DarkTokens.icon_plate, shade);
     out property <color> cat_1: mix_c(LightTokens.cat_1, DarkTokens.cat_1, shade);
@@ -257,6 +259,9 @@ export global Theme {
     in property <string> font_ui: "";
     // 等宽字体：系统字体数字不等宽时，读数与表格数字列改用它。
     in property <string> font_mono: "Consolas";
+    // 字体基线相对行框中心的归一化偏移：(ascent - |descent|) / 2 / 字号，由 NumMetricsProbe 写入。
+    in-out property <float> base_ui_em: 0;
+    in-out property <float> base_mono_em: 0;
 
     out property <length> font_size_xs: 12px;
     out property <length> font_size_sm: 13px;
@@ -294,11 +299,13 @@ export global Theme {
     out property <length> radius_heat_cell: 2px;
 
     // —— 阴影 ——
-    // 只用于回到顶部按钮；软件渲染多层叠加参数也只在本文件定义，组件内不写数值。
-    out property <color> shadow_layer_color: mix_c(LightTokens.shadow_layer_color, DarkTokens.shadow_layer_color, shade);
-    out property <length> shadow_offset_y: 4px;
-    out property <length> shadow_blur: 16px;
-    out property <int> shadow_layers: 16;
+    // ui.md §1.2 不用卡片阴影，故默认全部为零、不可见；
+    // 变量只在本文件定义，需要阴影时改这里，组件内不写数值。
+    out property <color> shadow_color: transparent;
+    out property <length> shadow_offset_x: 0px;
+    out property <length> shadow_offset_y: 0px;
+    out property <length> shadow_blur: 0px;
+    out property <length> shadow_spread: 0px;
 
     // —— 尺寸 ——
     out property <length> border_width: 1px;
@@ -310,9 +317,8 @@ export global Theme {
     out property <length> bar_gap: 1px;
     out property <length> row_height_table: 34px;
     // 会话阅读页：布局与原表共享相同的字号、色板和强调边。
-    out property <length> session_side: 312px;
+    out property <length> session_side: 250px;
     out property <length> session_row: 70px;
-    out property <length> session_stream: 820px;
     out property <length> session_directory: 260px;
     out property <length> session_directory_min: 720px;
     out property <length> session_tool: 32px;
@@ -382,12 +388,17 @@ export global Theme {
     out property <duration> motion_back_top: reduce_motion ? 0ms : 320ms;
     out property <duration> motion_drawer: reduce_motion ? 0ms : 240ms;
     out property <duration> motion_theme: reduce_motion ? 0ms : 240ms;
+    out property <duration> motion_tip: reduce_motion ? 0ms : 120ms;
+    out property <duration> motion_columns: reduce_motion ? 0ms : 240ms;
+    out property <duration> motion_edge_out: reduce_motion ? 0ms : 90ms;
+    out property <duration> motion_edge_in: reduce_motion ? 0ms : 140ms;
+    out property <duration> motion_bar_slide: reduce_motion ? 0ms : 330ms;
     out property <duration> popup_leave: 80ms;
     out property <duration> drag_hold: 180ms;
     out property <duration> motion_lift: reduce_motion ? 0ms : 120ms;
     out property <duration> drag_scroll_tick: 16ms;
     out property <float> drag_scale: 1.14;
-    out property <float> drag_scale_row: 1.03;
+    out property <float> drag_scale_row: 1.08;
     out property <length> font_size_compact_label: 15px;
     public pure function selected_stroke(pixel: length) -> length { return round(selected_bar_width / pixel) * pixel; }
     out property <color> row_update: mix_c(LightTokens.row_update, DarkTokens.row_update, shade);

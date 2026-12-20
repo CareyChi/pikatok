@@ -49,18 +49,19 @@ use store::ChangeSignal;
 mod probe {
     slint::slint! {
         #[edition = "1.19"]
-        import { LedgerData, LedgerDimension, LedgerView } from "../ui/views/ledger.slint";
+        import { LedgerColumns, LedgerData, LedgerDimension, LedgerRequestItem, LedgerView } from "../ui/views/ledger.slint";
+        import { SessionData } from "../ui/views/session.slint";
         import { Theme, ThemeMode } from "../ui/theme.slint";
-        export { LedgerData, LedgerDimension, Theme, ThemeMode }
+        export { LedgerColumns, LedgerData, LedgerDimension, LedgerRequestItem, SessionData, Theme, ThemeMode }
         export component CollapseProbe inherits Window {
+            in property <float> reveal: 0;
             out property <length> collapsed: view.collapsed;
             out property <length> offset: view.scroll_offset;
             out property <length> upper-height: upper.height;
             out property <length> view-y: view.y;
-            out property <length> back-top-x: view.back_top_x;
-            out property <length> back-top-y: view.back_top_y;
-            out property <length> back-top-w: view.back_top_w;
-            out property <length> back-top-h: view.back_top_h;
+            out property <LedgerColumns> columns: view.columns;
+            out property <length> side: view.side;
+            out property <length> dim_group_w: view.dim_group_w;
 
             upper := Rectangle {
                 y: 0px;
@@ -71,6 +72,7 @@ mod probe {
                 width: 100%;
                 height: root.height - self.y;
                 collapse_range: 201px;
+                reveal: root.reveal;
             }
         }
     }
@@ -598,9 +600,6 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
     verify_error_state_when_database_missing();
     verify_session_dimension(&sw_win, shots.as_deref());
     verify_scroll_collapse(&sw_win, shots.as_deref());
-    println!("[ledger] start: verify_back_top_shadow");
-    reset_offscreen_state(&sw_win);
-    verify_back_top_shadow(&sw_win);
     println!("[ledger] start: verify_switch_scroll_to_top");
     reset_offscreen_state(&sw_win);
     verify_switch_scroll_to_top(&sw_win);
@@ -613,6 +612,9 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
     println!("[ledger] start: speed_and_first_token_column_and_drawer");
     reset_offscreen_state(&sw_win);
     speed_and_first_token_column_and_drawer(&sw_win, shots.as_deref());
+    println!("[ledger] start: verify_columns_alignment_transitions_and_sidebar");
+    reset_offscreen_state(&sw_win);
+    verify_columns_alignment_transitions_and_sidebar(&sw_win);
 }
 
 fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) {
@@ -1602,7 +1604,10 @@ fn verify_session_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     assert!(detail.get_opened());
     pump_until(
         || {
-            detail.get_models_tip().contains("example-sonnet-4")
+            detail
+                .get_model_rows()
+                .iter()
+                .any(|r| r.label.contains("example-sonnet-4"))
                 && detail.get_side_models().row_count() == 2
         },
         Duration::from_secs(5),
@@ -1891,28 +1896,167 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
         (theme.get_control_height() + theme.get_space_16()) / 2.0,
     );
     let button = PointerEventButton::Left;
-    RENDER_CLOCK.with(|c| c.set(Some((now, None))));
-    window
-        .window()
-        .dispatch_event(WindowEvent::PointerMoved { position });
-    window
-        .window()
-        .dispatch_event(WindowEvent::PointerPressed { position, button });
-    window
-        .window()
-        .dispatch_event(WindowEvent::PointerReleased { position, button });
-    settle(sw);
-    advance(&mut now, 120);
-    let mid_back = window.get_collapsed() + window.get_offset();
-    assert!(
-        mid_back > 0.0 && mid_back < 350.0,
-        "回到顶部动画中途位置应在 (0, 350) 之间：{mid_back}"
-    );
-    assert_eq!(window.get_upper_height(), 201.0);
-    assert_eq!(window.get_view_y(), 201.0 - window.get_collapsed());
-    advance(&mut now, 250);
+    let assert_sync_ratio = |label: &str, c0: f32, t0: f32, c: f32, o: f32| {
+        let rc = c / c0;
+        let rt = o / t0;
+        let err_o = (rc * t0 - o).abs();
+        let err_c = (rt * c0 - c).abs();
+        println!(
+            "[back_top] {label}: collapsed={c:.2} ({rc:.4}), offset={o:.2} ({rt:.4}), err_c={err_c:.3}, err_o={err_o:.3}"
+        );
+        assert!(
+            err_c <= 1.0 && err_o <= 1.0,
+            "{label}: 延伸与偏移比例不一致：c={c}/{c0} ({rc:.4}), o={o}/{t0} ({rt:.4})"
+        );
+    };
+    let click_back_top = |now: &mut Duration| {
+        RENDER_CLOCK.with(|c| c.set(Some((*now, None))));
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        settle(sw);
+    };
+    click_back_top(&mut now);
+    let mut elapsed_back = 0u64;
+    for dt in [40u64, 60, 60, 60, 60] {
+        advance(&mut now, dt);
+        elapsed_back += dt;
+        let c = window.get_collapsed();
+        let o = window.get_offset();
+        assert!(
+            c > 0.0 && c < 201.0 && o > 0.0 && o < 149.0,
+            "回顶 {elapsed_back}ms 中途两者均应在 (0, 初始值) 内：c={c}, o={o}"
+        );
+        assert_sync_ratio(&format!("click t={elapsed_back}ms"), 201.0, 149.0, c, o);
+        assert_eq!(window.get_upper_height(), 201.0);
+        assert_eq!(window.get_view_y(), 201.0 - c);
+    }
+    advance(&mut now, 60);
     assert_eq!((window.get_offset(), window.get_collapsed()), (0.0, 0.0));
     assert_eq!(window.get_view_y(), 201.0);
+
+    // 回顶途中滚轮打断：延伸上沿与内容相邻帧位移连续，终态满足普通规则（lag = 0）
+    assert_eq!(wheel(&mut now, -350.0), (201.0, 149.0));
+    advance(&mut now, 200);
+    click_back_top(&mut now);
+    advance(&mut now, 100);
+    let int_c0 = window.get_collapsed();
+    let int_o0 = window.get_offset();
+    let int_vy0 = window.get_view_y();
+    assert!(int_c0 > 0.0 && int_c0 < 201.0 && int_o0 > 0.0 && int_o0 < 149.0);
+    RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+    dispatch_wheel(-80.0);
+    settle(sw);
+    assert!(
+        (window.get_collapsed() - int_c0).abs() <= 0.5
+            && (window.get_offset() - int_o0).abs() <= 0.5
+            && (window.get_view_y() - int_vy0).abs() <= 0.5,
+        "滚轮打断首帧不得跳变：before=({int_c0}, {int_o0}, {int_vy0}), after=({}, {}, {})",
+        window.get_collapsed(),
+        window.get_offset(),
+        window.get_view_y()
+    );
+    let mut prev_vy = window.get_view_y();
+    let mut prev_o = window.get_offset();
+    let mut max_vy_step = 0.0_f32;
+    let mut max_o_step = 0.0_f32;
+    for _ in 0..20 {
+        advance(&mut now, 8);
+        let vy = window.get_view_y();
+        let o = window.get_offset();
+        max_vy_step = max_vy_step.max((vy - prev_vy).abs());
+        max_o_step = max_o_step.max((o - prev_o).abs());
+        prev_vy = vy;
+        prev_o = o;
+    }
+    println!(
+        "[back_top] wheel interrupt max_step: view_y={max_vy_step:.2}, offset={max_o_step:.2}"
+    );
+    assert!(
+        max_vy_step <= 25.0 && max_o_step <= 25.0,
+        "滚轮打断后相邻帧位移应连续：max_vy_step={max_vy_step}, max_o_step={max_o_step}"
+    );
+    let final_c = window.get_collapsed();
+    let final_o = window.get_offset();
+    let final_p = final_c + final_o;
+    let expect_c = final_p.min(201.0);
+    assert!(
+        (final_c - expect_c).abs() <= 0.5 && (final_o - (final_p - expect_c)).abs() <= 0.5,
+        "滚轮打断终态应满足普通规则：p={final_p}, collapsed={final_c}, offset={final_o}"
+    );
+
+    // 回顶途中拖动滚动条打断：延伸上沿不跳变且平滑追随，终态满足普通规则
+    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
+    settle(sw);
+    assert_eq!(wheel(&mut now, -350.0), (201.0, 149.0));
+    advance(&mut now, 200);
+    click_back_top(&mut now);
+    advance(&mut now, 100);
+    let drag_c0 = window.get_collapsed();
+    let drag_vy0 = window.get_view_y();
+    let list_top =
+        drag_vy0 + theme.get_control_height() + theme.get_space_16() + theme.get_row_height_table();
+    let visible_h = 500.0 - list_top;
+    let content_h = 40.0 * theme.get_row_height_table();
+    let scrollable = content_h - visible_h;
+    let thumb_h = (visible_h * visible_h / content_h).max(24.0);
+    let thumb_y = list_top + (visible_h - thumb_h) * window.get_offset() / scrollable;
+    let drag_start = LogicalPosition::new(956.0, thumb_y + 10.0);
+    let drag_end = LogicalPosition::new(956.0, thumb_y + 90.0);
+    RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: drag_start,
+    });
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: drag_start,
+        button,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: drag_end });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: drag_end,
+            button,
+        });
+    settle(sw);
+    assert!(
+        (window.get_view_y() - drag_vy0).abs() <= 0.5
+            && (window.get_collapsed() - drag_c0).abs() <= 0.5,
+        "拖动滚动条打断首帧延伸上沿不得跳变：before=({drag_c0}, {drag_vy0}), after=({}, {})",
+        window.get_collapsed(),
+        window.get_view_y()
+    );
+    let mut prev_drag_vy = window.get_view_y();
+    let mut max_drag_vy_step = 0.0_f32;
+    for _ in 0..20 {
+        advance(&mut now, 8);
+        let vy = window.get_view_y();
+        max_drag_vy_step = max_drag_vy_step.max((vy - prev_drag_vy).abs());
+        prev_drag_vy = vy;
+    }
+    println!("[back_top] scrollbar interrupt max_step: view_y={max_drag_vy_step:.2}");
+    assert!(
+        max_drag_vy_step <= 25.0,
+        "拖动滚动条打断后延伸上沿相邻帧位移应连续：max_drag_vy_step={max_drag_vy_step}"
+    );
+    let drag_fc = window.get_collapsed();
+    let drag_fo = window.get_offset();
+    let drag_fp = drag_fc + drag_fo;
+    let drag_ec = drag_fp.min(201.0);
+    assert!(
+        (drag_fc - drag_ec).abs() <= 0.5 && (drag_fo - (drag_fp - drag_ec)).abs() <= 0.5,
+        "拖动滚动条打断终态应满足普通规则：p={drag_fp}, collapsed={drag_fc}, offset={drag_fo}"
+    );
+    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
+    settle(sw);
 
     // 场景 A：向下滚到约 150 后把窗口拉高到内容完全放得下，表格收回原位、“回到顶部”隐藏
     assert_eq!(wheel(&mut now, -150.0), (150.0, 0.0));
@@ -2204,15 +2348,35 @@ fn verify_switch_scroll_top_probe(
     data.set_load_more_row(0);
     loads.set(0);
 
+    let assert_switch_ratio = |label: &str, c: f32, o: f32| {
+        let rc = c / 201.0;
+        let rt = o / 99.0;
+        let err_o = (rc * 99.0 - o).abs();
+        let err_c = (rt * 201.0 - c).abs();
+        println!(
+            "[back_top] {label}: collapsed={c:.2} ({rc:.4}), offset={o:.2} ({rt:.4}), err_c={err_c:.3}, err_o={err_o:.3}"
+        );
+        assert!(
+            err_c <= 1.0 && err_o <= 1.0,
+            "{label}: 切换回顶延伸与偏移比例不一致：c={c}/201 ({rc:.4}), o={o}/99 ({rt:.4})"
+        );
+    };
     let seq1 = data.get_scroll_top_seq() + 1;
     RENDER_CLOCK.with(|c| c.set(Some((*now, None))));
     data.set_scroll_top_seq(seq1);
     settle(sw);
-    advance(now, 100);
+    advance(now, 40);
+    assert_switch_ratio("switch t=40ms", window.get_collapsed(), window.get_offset());
+    advance(now, 60);
     let mid1 = window.get_collapsed() + window.get_offset();
     assert!(
         mid1 > 0.0 && mid1 < 300.0,
         "切换回顶动画中途位置应在 (0, 300) 之间：{mid1}"
+    );
+    assert_switch_ratio(
+        "switch t=100ms",
+        window.get_collapsed(),
+        window.get_offset(),
     );
     assert!(finished.borrow().is_empty());
     assert_eq!(loads.get(), 0, "回顶动画期间不应触发加载下一页");
@@ -2270,6 +2434,11 @@ fn verify_switch_scroll_top_probe(
     assert!(
         mid2 > 0.0 && mid2 < after_input,
         "第二次切换回顶动画中途位置应在 (0, {after_input}) 之间：{mid2}"
+    );
+    assert_switch_ratio(
+        "switch t=280ms",
+        window.get_collapsed(),
+        window.get_offset(),
     );
     assert!(finished.borrow().is_empty());
     assert_eq!(loads.get(), 0, "回顶动画期间不应触发加载下一页");
@@ -2635,16 +2804,9 @@ fn verify_effort_tip_and_row_hover_transitions(
         }
         *now += Duration::from_millis(ms);
     };
-    let s8 = theme.get_space_8();
-    let s12 = theme.get_space_12();
-    let pad_r = theme.get_table_pad_right();
-    let date_x = s12 + 16.0 + s8;
-    let name_x = date_x + 88.0 + s8;
-    let fixed_no_name = date_x + 88.0 + s8 + 88.0 + s8 + s8 * 6.0 + pad_r;
-    let logical_w = sw.size().width as f32 / window.window().scale_factor();
-    let name_w = (logical_w - fixed_no_name - 84.0 * 6.0).clamp(120.0, 180.0);
-    let effort_origin_x = name_x + name_w + s8;
-    let effort_center_x = effort_origin_x + 44.0;
+    let cols = window.get_columns();
+    let effort_origin_x = cols.effort_x;
+    let effort_center_x = cols.effort_x + cols.effort_w / 2.0;
     let view_y = window.get_view_y();
     let toolbar_h = theme.get_control_height() + theme.get_space_16();
     let row_h = theme.get_row_height_table();
@@ -2654,50 +2816,124 @@ fn verify_effort_tip_and_row_hover_transitions(
     let row1_y = row1_top + row_h / 2.0;
     let tip0_top = (row1_top + theme.get_space_4()).round() as usize;
     let tip1_top = (row1_top + row_h + theme.get_space_4()).round() as usize;
-    let hairline = color_rgb(theme.get_hairline());
+    let tip_border = color_rgb(theme.get_text_dim());
+    let tip_surface = color_rgb(theme.get_surface());
+    let tip_text = color_rgb(theme.get_text());
+    let dist_rgb = |a: [u8; 3], b: [u8; 3]| -> u32 {
+        a.into_iter()
+            .zip(b)
+            .map(|(x, y)| u32::from(x.abs_diff(y)))
+            .sum()
+    };
+    let is_between_rgb = |px: [u8; 3], a: [u8; 3], b: [u8; 3]| {
+        dist_rgb(px, a) > 0
+            && dist_rgb(px, b) > 0
+            && dist_rgb(px, a) + dist_rgb(px, b) == dist_rgb(a, b)
+    };
 
     let has_tip_border = |sw: &Rc<MinimalSoftwareWindow>, x0: usize, x1: usize, y: usize| {
         let (width, _, pixels) = render_frame(sw);
         let hits = (x0..x1)
             .filter(|&x| {
                 let px = pixels[y * width + x];
-                [px.red, px.green, px.blue] == hairline
+                [px.red, px.green, px.blue] == tip_border
             })
             .count();
         hits * 4 >= (x1 - x0) * 3
     };
+    let sample_border_px = |sw: &Rc<MinimalSoftwareWindow>, x: usize, y: usize| {
+        let (width, _, pixels) = render_frame(sw);
+        let px = pixels[y * width + x];
+        [px.red, px.green, px.blue]
+    };
     let origin = effort_origin_x.round() as usize;
 
-    // 1. 只发送 PointerMoved（不按下）到多档单元格即出现浮层，移开即消失，直接移到另一行显示新行内容
+    // 1. 只发送 PointerMoved（不按下）到多档单元格即渐显浮层（120ms），移开渐隐（120ms）并保留文字，
+    //    直接移到另一行显示新行内容。
     window.window().dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(10.0, 10.0),
     });
     advance(now, 250);
     assert!(!has_tip_border(sw, origin + 12, origin + 52, tip0_top));
     assert!(!has_tip_border(sw, origin + 12, origin + 100, tip1_top));
+    let base_border0 = sample_border_px(sw, origin + 20, tip0_top);
 
+    // 完整渐显并记录文字像素位置，供渐隐与再次渐显校验文字非空且半透明
     window.window().dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(effort_center_x, row0_y),
     });
-    settle(sw);
+    advance(now, 160);
     assert!(
         has_tip_border(sw, origin + 12, origin + 52, tip0_top),
-        "仅 PointerMoved 到第 0 行思考等级单元格时应出现浮层"
+        "仅 PointerMoved 到第 0 行思考等级单元格并等待 160ms 后应完整显示浮层"
+    );
+    let tip0_text_coords: Vec<(usize, usize)> = {
+        let (width, _, pixels) = render_frame(sw);
+        let mut coords = Vec::new();
+        for y in (tip0_top + 8)..(tip0_top + 36) {
+            for x in (origin + 8)..(origin + 90) {
+                let px = pixels[y * width + x];
+                if [px.red, px.green, px.blue] == tip_text {
+                    coords.push((x, y));
+                }
+            }
+        }
+        coords
+    };
+    assert!(
+        !tip0_text_coords.is_empty(),
+        "完全显示的思考等级浮层内应绘出文字像素"
     );
 
+    // 移出单元格：渐隐中途（40ms）边框半透明，且原文字仍在（未清空）
     window.window().dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(60.0, row0_y),
     });
-    settle(sw);
+    advance(now, 40);
+    let fade_out_border = sample_border_px(sw, origin + 20, tip0_top);
+    assert!(
+        is_between_rgb(fade_out_border, base_border0, tip_border),
+        "渐隐 40ms 时浮层边框应为半透明过渡色：{tip_border:?} -> {fade_out_border:?} -> {base_border0:?}"
+    );
+    let fade_out_text_mid = {
+        let (width, _, pixels) = render_frame(sw);
+        tip0_text_coords.iter().any(|&(x, y)| {
+            let px = pixels[y * width + x];
+            is_between_rgb([px.red, px.green, px.blue], tip_surface, tip_text)
+        })
+    };
+    assert!(
+        fade_out_text_mid,
+        "渐隐 40ms 时思考等级浮层文字不应清空，应处于半透明过渡态"
+    );
+    advance(now, 120);
     assert!(
         !has_tip_border(sw, origin + 12, origin + 52, tip0_top),
-        "指针移出思考等级单元格后应隐藏浮层"
+        "指针移出思考等级单元格并等待渐隐结束后应隐藏浮层"
     );
 
+    // 再次进入单元格：渐显中途（40ms）边框与文字均处于半透明过渡态
     window.window().dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(effort_center_x, row0_y),
     });
-    settle(sw);
+    advance(now, 40);
+    let fade_in_border = sample_border_px(sw, origin + 20, tip0_top);
+    assert!(
+        is_between_rgb(fade_in_border, base_border0, tip_border),
+        "渐显 40ms 时浮层边框应为半透明过渡色：{base_border0:?} -> {fade_in_border:?} -> {tip_border:?}"
+    );
+    let fade_in_text_mid = {
+        let (width, _, pixels) = render_frame(sw);
+        tip0_text_coords.iter().any(|&(x, y)| {
+            let px = pixels[y * width + x];
+            is_between_rgb([px.red, px.green, px.blue], tip_surface, tip_text)
+        })
+    };
+    assert!(
+        fade_in_text_mid,
+        "渐显 40ms 时思考等级浮层文字应处于半透明过渡态"
+    );
+    advance(now, 120);
     assert!(has_tip_border(sw, origin + 12, origin + 52, tip0_top));
 
     window.window().dispatch_event(WindowEvent::PointerMoved {
@@ -2715,11 +2951,11 @@ fn verify_effort_tip_and_row_hover_transitions(
 
     // 项目维度不显示思考等级列，即使行数据带 effort_tip 也不出现浮层
     data.set_dimension(probe::LedgerDimension::Project);
-    settle(sw);
+    advance(now, 160);
     window.window().dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(effort_center_x, row0_y),
     });
-    settle(sw);
+    advance(now, 160);
     assert!(
         !has_tip_border(sw, origin + 12, origin + 52, tip0_top),
         "项目维度不应显示思考等级列或悬停浮层"
@@ -2826,320 +3062,6 @@ fn shoot_back_to_top(
 fn color_rgb(color: slint::Color) -> [u8; 3] {
     let color = color.to_argb_u8();
     [color.red, color.green, color.blue]
-}
-
-/// 回到顶部按钮的软件渲染多层阴影：下缘外 2、6、12 px 依次由深变浅且均不同于无按钮时，
-/// 18 px 处与无按钮时相同；浅色与深色各测一次；按钮隐藏后恢复（ui.md §4.3）。
-fn verify_back_top_shadow(sw: &Rc<MinimalSoftwareWindow>) {
-    sw.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
-    let window = probe::CollapseProbe::new().unwrap();
-    window.show().unwrap();
-    let theme = window.global::<probe::Theme>();
-    theme.set_reduce_motion(true);
-    let data = window.global::<probe::LedgerData>();
-    data.set_requests(ModelRc::new(VecModel::from(vec![Default::default(); 40])));
-    settle(sw);
-
-    let btn_h = (theme.get_control_height() + theme.get_space_16() - theme.get_border_width())
-        .round() as usize;
-    let offsets = [2usize, 6, 12, 18];
-    let side_offsets = [2usize, 6, 10, 14];
-    let luma = |rgb: [u8; 3]| {
-        0.2126 * f64::from(rgb[0]) + 0.7152 * f64::from(rgb[1]) + 0.0722 * f64::from(rgb[2])
-    };
-    let pixel_rgb = |pixels: &[PremultipliedRgbaColor], width: usize, x: usize, y: usize| {
-        let px = pixels[y * width + x];
-        [px.red, px.green, px.blue]
-    };
-    let sample_offsets = |win: &probe::CollapseProbe, sw: &Rc<MinimalSoftwareWindow>| {
-        let view_y = win.get_view_y().round() as usize;
-        let (width, _height, pixels) = render_frame(sw);
-        let cx = width / 2;
-        offsets.map(|d| pixel_rgb(&pixels, width, cx, view_y + btn_h + d))
-    };
-    let btn_bounds_px = |win: &probe::CollapseProbe, sw: &Rc<MinimalSoftwareWindow>| {
-        let scale = f64::from(sw.scale_factor());
-        let left_f = f64::from(win.get_back_top_x()) * scale;
-        let right_f = f64::from(win.get_back_top_x() + win.get_back_top_w()) * scale;
-        let top_f = f64::from(win.get_view_y() + win.get_back_top_y()) * scale;
-        let bottom_f =
-            f64::from(win.get_view_y() + win.get_back_top_y() + win.get_back_top_h()) * scale;
-        (left_f, right_f, top_f, bottom_f)
-    };
-    let is_int = |v: f64| (v - v.round()).abs() < 1e-6;
-    let is_half = |v: f64| ((v - v.floor()) - 0.5).abs() < 1e-6;
-
-    // 两种相差 1 物理像素的窗口宽度使居中按钮边线分别落在整数与 .5 半像素位置，
-    // 确保本机也能覆盖不同字体宽度在 CI 上触发的半像素取整场景。
-    let mut saw_integer_edge = false;
-    let mut saw_half_pixel_edge = false;
-    for win_w in [960.0_f32, 961.0_f32] {
-        sw.set_size(LogicalSize::new(win_w, 500.0));
-        settle(sw);
-
-        for (mode, name) in [
-            (probe::ThemeMode::Light, "light"),
-            (probe::ThemeMode::Dark, "dark"),
-        ] {
-            theme.set_mode(mode);
-            data.set_view_reset_seq(data.get_view_reset_seq() + 1);
-            settle(sw);
-            let baseline = sample_offsets(&window, sw);
-            let (bw, _, base_pixels) = render_frame(sw);
-            let base_view_y = window.get_view_y().round() as usize;
-
-            // 向下滚动足够距离使按钮完全显示
-            window
-                .window()
-                .dispatch_event(WindowEvent::PointerScrolled {
-                    position: LogicalPosition::new(400.0, 340.0),
-                    delta_x: 0.0,
-                    delta_y: -350.0,
-                });
-            settle(sw);
-            assert!(
-                window.get_collapsed() >= 200.0,
-                "{name} (w={win_w}) 模式下应已滚动延伸并显示回到顶部按钮"
-            );
-            let shown = sample_offsets(&window, sw);
-            assert_ne!(
-                shown[0], baseline[0],
-                "{name} (w={win_w}) 2px 处应与无按钮时不同"
-            );
-            assert_ne!(
-                shown[1], baseline[1],
-                "{name} (w={win_w}) 6px 处应与无按钮时不同"
-            );
-            assert_ne!(
-                shown[2], baseline[2],
-                "{name} (w={win_w}) 12px 处应与无按钮时不同"
-            );
-            assert!(
-                luma(shown[0]) < luma(shown[1]) && luma(shown[1]) < luma(shown[2]),
-                "{name} (w={win_w}) 阴影应随距离由深变浅：2px={:?}, 6px={:?}, 12px={:?}",
-                shown[0],
-                shown[1],
-                shown[2]
-            );
-            assert_eq!(
-                shown[3], baseline[3],
-                "{name} (w={win_w}) 18px 处应与无按钮时相同：shown={:?}, baseline={:?}",
-                shown[3], baseline[3]
-            );
-
-            // 左、右两侧外缘取样：直接由按钮布局坐标与缩放比例换算物理像素边缘，
-            // 分别取距各自外缘相同的整数物理像素位置（left = floor(left_f) - d，right = ceil(right_f) + d - 1）。
-            let (sw_w, _, shown_pixels) = render_frame(sw);
-            assert_eq!(sw_w, bw);
-            let (left_f, right_f, top_f, bottom_f) = btn_bounds_px(&window, sw);
-            if is_int(left_f) && is_int(right_f) {
-                saw_integer_edge = true;
-            } else if is_half(left_f) && is_half(right_f) {
-                saw_half_pixel_edge = true;
-            }
-            let left_outer = left_f.floor() as usize;
-            let right_outer = right_f.ceil() as usize;
-            let btn_top_px = top_f.round() as usize;
-            let btn_bottom_px = bottom_f.round() as usize;
-            let top_y = btn_top_px + 1;
-            let mid_y = (btn_top_px + btn_bottom_px) / 2;
-            let base_mid_y = base_view_y + btn_h / 2;
-            let left_top =
-                side_offsets.map(|d| pixel_rgb(&shown_pixels, sw_w, left_outer - d, top_y));
-            let right_top =
-                side_offsets.map(|d| pixel_rgb(&shown_pixels, sw_w, right_outer + d - 1, top_y));
-            let left_mid =
-                side_offsets.map(|d| pixel_rgb(&shown_pixels, sw_w, left_outer - d, mid_y));
-            let right_mid =
-                side_offsets.map(|d| pixel_rgb(&shown_pixels, sw_w, right_outer + d - 1, mid_y));
-            let left_base =
-                side_offsets.map(|d| pixel_rgb(&base_pixels, sw_w, left_outer - d, base_mid_y));
-            let right_base = side_offsets
-                .map(|d| pixel_rgb(&base_pixels, sw_w, right_outer + d - 1, base_mid_y));
-            for i in 0..3 {
-                assert_ne!(
-                    left_mid[i], left_base[i],
-                    "{name} (w={win_w}) 左侧 {}px 应有阴影",
-                    side_offsets[i]
-                );
-                assert_ne!(
-                    right_mid[i], right_base[i],
-                    "{name} (w={win_w}) 右侧 {}px 应有阴影",
-                    side_offsets[i]
-                );
-            }
-            assert!(
-                luma(left_mid[0]) < luma(left_mid[1]) && luma(left_mid[1]) < luma(left_mid[2]),
-                "{name} (w={win_w}) 左侧阴影应由深变浅：{left_mid:?}"
-            );
-            assert!(
-                luma(right_mid[0]) < luma(right_mid[1]) && luma(right_mid[1]) < luma(right_mid[2]),
-                "{name} (w={win_w}) 右侧阴影应由深变浅：{right_mid:?}"
-            );
-            assert_eq!(
-                left_mid[3], left_base[3],
-                "{name} (w={win_w}) 左侧 14px 处应无阴影"
-            );
-            assert_eq!(
-                right_mid[3], right_base[3],
-                "{name} (w={win_w}) 右侧 14px 处应无阴影"
-            );
-            assert_eq!(
-                left_top, left_mid,
-                "{name} (w={win_w}) 左侧顶端应与中段一致（无顶部圆角凸起）"
-            );
-            assert_eq!(
-                right_top, right_mid,
-                "{name} (w={win_w}) 右侧顶端应与中段一致（无顶部圆角凸起）"
-            );
-            // 所有取样距离统一判定“左右差不超过 1 层阴影”：
-            // 按钮居中且左右边线因字体宽度落在半像素（如 429.5、530.5），或某层阴影偏移 sx 落在半像素
-            // （如 d = 2 时 sx = 12 * 2 / 16 = 1.5px）时，软件渲染器对 .5 固定向一侧取整，
-            // 左右各处都可能出现一侧比另一侧多叠 1 层阴影。
-            let layer_alpha = f64::from(theme.get_shadow_layer_color().to_argb_u8().alpha) / 255.0;
-            for (i, d) in side_offsets.iter().enumerate() {
-                for c in 0..3 {
-                    let one_layer =
-                        (f64::from(left_mid[i][c].max(right_mid[i][c])) * layer_alpha).ceil() as u8;
-                    assert!(
-                        left_mid[i][c].abs_diff(right_mid[i][c]) <= one_layer,
-                        "{name} (w={win_w}) 左右 {d}px 处阴影差超过 1 层（one_layer={one_layer}, left_f={left_f}, right_f={right_f}）：left={left_mid:?}, right={right_mid:?}"
-                    );
-                }
-            }
-
-            // 隐藏按钮后恢复
-            data.set_view_reset_seq(data.get_view_reset_seq() + 1);
-            settle(sw);
-            let restored = sample_offsets(&window, sw);
-            assert_eq!(
-                restored, baseline,
-                "{name} (w={win_w}) 按钮隐藏后下缘各处应恢复原底色"
-            );
-        }
-
-        // 淡入到一半时，按钮矩形内部不应透出阴影
-        theme.set_reduce_motion(false);
-        let mut now = render_time();
-        RENDER_CLOCK.with(|c| c.set(Some((now, None))));
-        let popup_half = (theme.get_motion_popup() / 2) as u64;
-        for (mode, name) in [
-            (probe::ThemeMode::Light, "light"),
-            (probe::ThemeMode::Dark, "dark"),
-        ] {
-            theme.set_mode(mode);
-            let surface = color_rgb(theme.get_surface());
-            let hairline = color_rgb(theme.get_hairline());
-            data.set_view_reset_seq(data.get_view_reset_seq() + 1);
-            settle(sw);
-            now += Duration::from_millis(240);
-            RENDER_CLOCK.with(|c| c.set(Some((now, None))));
-            settle(sw);
-
-            RENDER_CLOCK.with(|c| c.set(Some((now, None))));
-            window
-                .window()
-                .dispatch_event(WindowEvent::PointerScrolled {
-                    position: LogicalPosition::new(400.0, 340.0),
-                    delta_x: 0.0,
-                    delta_y: -350.0,
-                });
-            settle(sw);
-            let steps = popup_half.div_ceil(8).max(1);
-            for i in 1..=steps {
-                let dt = (popup_half as f64 * i as f64 / steps as f64).round() as u64;
-                RENDER_CLOCK.with(|c| c.set(Some((now + Duration::from_millis(dt), None))));
-                settle(sw);
-            }
-            now += Duration::from_millis(popup_half);
-
-            assert!(
-                window.get_collapsed() >= 200.0,
-                "{name} (w={win_w}) 淡入一半时应已延伸：collapsed={}, view_y={}",
-                window.get_collapsed(),
-                window.get_view_y()
-            );
-            let view_y = window.get_view_y().round() as usize;
-            let (fw, _, fade_pixels) = render_frame(sw);
-            let (left_f, right_f, top_f, bottom_f) = btn_bounds_px(&window, sw);
-            let border_left_x = left_f.round() as usize;
-            let border_right_x = right_f.round() as usize;
-            let btn_top_px = top_f.round() as usize;
-            let btn_bottom_px = bottom_f.round() as usize;
-            assert!(
-                btn_top_px <= view_y
-                    && btn_bottom_px >= view_y + btn_h - 8
-                    && btn_bottom_px <= view_y + btn_h,
-                "{name} (w={win_w}) 淡入中按钮纵向坐标异常：view_y={view_y}, btn_h={btn_h}, top_f={top_f}, bottom_f={bottom_f}"
-            );
-            let border_px = pixel_rgb(&fade_pixels, fw, border_left_x, view_y + 2);
-            assert!(
-                border_px != surface && border_px != hairline,
-                "{name} (w={win_w}) 淡入一半时按钮边框应处于半透明过渡态：x={border_left_x}, px={border_px:?}, left_f={left_f}, right_f={right_f}"
-            );
-            let inner_left = border_left_x + 2;
-            let inner_right = border_right_x.saturating_sub(2);
-            for y in [view_y + 2, btn_bottom_px.saturating_sub(1)] {
-                for x in inner_left..inner_right {
-                    let px = pixel_rgb(&fade_pixels, fw, x, y);
-                    // 8 位预乘 alpha 混合（back_top_t 约 0.5）下同色叠加存在 ±1 取整误差，而阴影会使亮度明显降低
-                    assert!(
-                        px.into_iter().zip(surface).all(|(a, b)| a.abs_diff(b) <= 1),
-                        "{name} (w={win_w}) 淡入一半时按钮内部 ({x}, {y}) 不应出现阴影：actual={px:?}, surface={surface:?}"
-                    );
-                }
-            }
-            now += Duration::from_millis(240);
-            RENDER_CLOCK.with(|c| c.set(Some((now, None))));
-            settle(sw);
-        }
-        unfreeze_render_clock();
-        theme.set_reduce_motion(true);
-    }
-    assert!(
-        saw_integer_edge && saw_half_pixel_edge,
-        "两种窗口宽度应分别覆盖整数与半像素按钮边线：saw_integer_edge={saw_integer_edge}, saw_half_pixel_edge={saw_half_pixel_edge}"
-    );
-
-    // 导出浅色、深色 2 倍缩放按钮区域截图
-    if let Some(shot_dir) = std::env::var_os("PIKATOK_SHADOW_SHOT_DIR").map(PathBuf::from) {
-        fs::create_dir_all(&shot_dir).unwrap();
-        sw.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
-        sw.set_size(LogicalSize::new(960.0, 500.0));
-        window
-            .window()
-            .dispatch_event(WindowEvent::PointerScrolled {
-                position: LogicalPosition::new(400.0, 340.0),
-                delta_x: 0.0,
-                delta_y: -350.0,
-            });
-        settle(sw);
-        for (mode, name) in [
-            (probe::ThemeMode::Light, "light"),
-            (probe::ThemeMode::Dark, "dark"),
-        ] {
-            theme.set_mode(mode);
-            let (width, height, pixels) = render_frame(sw);
-            let cx = width / 2;
-            let x0 = cx.saturating_sub(280);
-            let x1 = (cx + 280).min(width);
-            let y1 = 168.min(height);
-            let cw = x1 - x0;
-            let mut crop = Vec::with_capacity(cw * y1);
-            for y in 0..y1 {
-                crop.extend_from_slice(&pixels[y * width + x0..y * width + x1]);
-            }
-            write_png(
-                &crop,
-                cw,
-                y1,
-                &shot_dir.join(format!("back-top-shadow-{name}-2x.png")),
-            );
-        }
-        sw.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
-    }
-
-    window.hide().unwrap();
 }
 
 fn effort_column_content_dimensions_and_screenshots(sw: &Rc<MinimalSoftwareWindow>) {
@@ -4025,5 +3947,536 @@ fn speed_and_first_token_column_and_drawer(sw: &Rc<MinimalSoftwareWindow>, shots
     assert_eq!(detail.speed_unit.as_str(), "");
     assert_eq!(detail.first_token_text.as_str(), "—");
 
+    window.hide().unwrap();
+}
+
+/// 校验表头与行共用列坐标、右对齐墨迹右缘与思考等级居中、hide_* 列隐藏与换位、
+/// 列变化 240ms 过渡（含途中接续与减少动画）、1085/1800 宽度无重叠及展开侧栏宽 250。
+fn verify_columns_alignment_transitions_and_sidebar(sw: &Rc<MinimalSoftwareWindow>) {
+    let window = probe::CollapseProbe::new().unwrap();
+    window.show().unwrap();
+    let data = window.global::<probe::LedgerData>();
+    let theme = window.global::<probe::Theme>();
+    theme.set_mode(probe::ThemeMode::Light);
+    theme.set_reduce_motion(false);
+    window.set_reveal(0.0);
+    data.set_hide_input(false);
+    data.set_hide_cache_write(false);
+    data.set_dimension(probe::LedgerDimension::Model);
+
+    let make_row = |row_kind: i32, effort: &str, cost: &str| probe::LedgerRequestItem {
+        row_kind,
+        group_key: if row_kind == 0 {
+            "g-align".into()
+        } else {
+            "".into()
+        },
+        row_id: if row_kind == 0 { 0 } else { 1 },
+        expanded: row_kind == 0,
+        date_text: "12-07 14:30".into(),
+        name_text: "Example Sonnet 4".into(),
+        effort_text: effort.into(),
+        effort_tip: "high · 10\nlow · 5".into(),
+        cost_text: cost.into(),
+        hit_rate_text: "92.5%".into(),
+        input_text: "12.59M".into(),
+        cache_read_text: "98.77M".into(),
+        cache_write_text: "7,212".into(),
+        output_text: "654.3K".into(),
+        speed_text: "152".into(),
+        speed_unit: "tok/s".into(),
+        unpriced: row_kind == 1 && cost == "未定价",
+        ..Default::default()
+    };
+    let req_model = Rc::new(VecModel::from(vec![
+        make_row(0, "high", "$150.97"),
+        make_row(1, "high", "$0.24"),
+        make_row(1, "—", "未定价"),
+    ]));
+    data.set_requests(ModelRc::from(req_model.clone()));
+    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
+
+    let mut now = render_time();
+    RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+    let advance = |now: &mut Duration, ms: u64| {
+        let steps = ms.div_ceil(8).max(1);
+        for i in 1..=steps {
+            let dt = (ms as f64 * i as f64 / steps as f64).round() as u64;
+            RENDER_CLOCK.with(|c| c.set(Some((*now + Duration::from_millis(dt), None))));
+            settle(sw);
+        }
+        *now += Duration::from_millis(ms);
+    };
+
+    // 将指针移开表体，避免悬停底色影响墨迹取样
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(10.0, 10.0),
+    });
+
+    let ink_bounds_x = |pixels: &[PremultipliedRgbaColor],
+                        width: usize,
+                        bg: [u8; 3],
+                        x0: usize,
+                        x1: usize,
+                        y0: usize,
+                        y1: usize|
+     -> Option<(usize, usize)> {
+        let mut min_x = usize::MAX;
+        let mut max_x = 0usize;
+        let mut found = false;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let px = pixels[y * width + x];
+                let d = u32::from(px.red.abs_diff(bg[0]))
+                    + u32::from(px.green.abs_diff(bg[1]))
+                    + u32::from(px.blue.abs_diff(bg[2]));
+                if d >= 24 {
+                    found = true;
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+        }
+        found.then_some((min_x, max_x))
+    };
+
+    // 1. 缩放 1.0 与 1.5 下检查全部右对齐列墨迹右缘差 ≤ 1.5px、思考等级中心差 ≤ 1px
+    for scale in [1.0f32, 1.5f32] {
+        sw.dispatch_event(WindowEvent::ScaleFactorChanged {
+            scale_factor: scale,
+        });
+        sw.set_size(LogicalSize::new(1085.0, 640.0));
+        settle(sw);
+        let (pw, _ph, pixels) = render_frame(sw);
+        let cols = window.get_columns();
+        let view_y = window.get_view_y();
+        let toolbar_h = theme.get_control_height() + theme.get_space_16();
+        let row_h = theme.get_row_height_table();
+        let header_bg = color_rgb(theme.get_bg());
+        let sum_bg = color_rgb(theme.get_row_bg());
+        let sub_bg = color_rgb(theme.get_row_bg_sub());
+
+        let y_range = |row_idx: f32| {
+            let top = view_y + toolbar_h + row_h * row_idx;
+            (
+                ((top + 3.0) * scale).round() as usize,
+                ((top + row_h - 3.0) * scale).round() as usize,
+            )
+        };
+        let (hy0, hy1) = y_range(0.0);
+        let (sy0, sy1) = y_range(1.0);
+        let (dy0, dy1) = y_range(2.0);
+        let (uy0, uy1) = y_range(3.0);
+
+        let right_cols = [
+            ("实际消耗", cols.cost_x, cols.cost_w),
+            ("命中率", cols.hit_rate_x, cols.hit_rate_w),
+            ("新增输入", cols.left_opt_x, cols.left_opt_w),
+            ("缓存输入", cols.cache_read_x, cols.cache_read_w),
+            ("写入缓存", cols.cw_right_x, cols.cw_right_w),
+            ("输出", cols.output_x, cols.output_w),
+            ("速率", cols.speed_x, cols.speed_w),
+        ];
+        println!("[align] scale={scale:.1} width=1085");
+        for (label, cx, cw) in right_cols {
+            let x0 = (cx * scale).floor().max(0.0) as usize;
+            let x1 = ((cx + cw) * scale).ceil().min(pw as f32) as usize;
+            let (_, h_max) =
+                ink_bounds_x(&pixels, pw, header_bg, x0, x1, hy0, hy1).expect("表头应有墨迹");
+            let (_, s_max) =
+                ink_bounds_x(&pixels, pw, sum_bg, x0, x1, sy0, sy1).expect("汇总行应有墨迹");
+            let (_, d_max) =
+                ink_bounds_x(&pixels, pw, sub_bg, x0, x1, dy0, dy1).expect("明细行应有墨迹");
+            let h_r = (h_max + 1) as f32 / scale;
+            let s_r = (s_max + 1) as f32 / scale;
+            let d_r = (d_max + 1) as f32 / scale;
+            let ds = (s_r - h_r).abs();
+            let dd = (d_r - h_r).abs();
+            println!(
+                "[align]   {label}: header_r={h_r:.2} sum_r={s_r:.2} (diff={ds:.2}) detail_r={d_r:.2} (diff={dd:.2})"
+            );
+            assert!(
+                ds <= 1.5 && dd <= 1.5,
+                "scale={scale} 列「{label}」右缘差超限：sum_diff={ds:.2}, detail_diff={dd:.2}"
+            );
+        }
+
+        // 未计价行的命中率列正常显示
+        let hx0 = (cols.hit_rate_x * scale).floor().max(0.0) as usize;
+        let hx1 = ((cols.hit_rate_x + cols.hit_rate_w) * scale)
+            .ceil()
+            .min(pw as f32) as usize;
+        assert!(
+            ink_bounds_x(&pixels, pw, sub_bg, hx0, hx1, uy0, uy1).is_some(),
+            "未计价行的命中率列应正常渲染墨迹"
+        );
+
+        // 思考等级列居中：标题与数据中心差 ≤ 1px
+        let ex0 = (cols.effort_x * scale).floor().max(0.0) as usize;
+        let ex1 = ((cols.effort_x + cols.effort_w) * scale)
+            .ceil()
+            .min(pw as f32) as usize;
+        let (eh0, eh1) =
+            ink_bounds_x(&pixels, pw, header_bg, ex0, ex1, hy0, hy1).expect("思考等级标题应有墨迹");
+        let (es0, es1) =
+            ink_bounds_x(&pixels, pw, sum_bg, ex0, ex1, sy0, sy1).expect("汇总思考等级应有墨迹");
+        let (ed0, ed1) =
+            ink_bounds_x(&pixels, pw, sub_bg, ex0, ex1, dy0, dy1).expect("明细思考等级应有墨迹");
+        let hc = (eh0 + eh1 + 1) as f32 / 2.0 / scale;
+        let sc = (es0 + es1 + 1) as f32 / 2.0 / scale;
+        let dc = (ed0 + ed1 + 1) as f32 / 2.0 / scale;
+        let cs = (sc - hc).abs();
+        let cd = (dc - hc).abs();
+        println!(
+            "[align]   思考等级(居中): header_c={hc:.2} sum_c={sc:.2} (diff={cs:.2}) detail_c={dc:.2} (diff={cd:.2})"
+        );
+        assert!(
+            cs <= 1.0 && cd <= 1.0,
+            "scale={scale} 思考等级居中差超限：sum_diff={cs:.2}, detail_diff={cd:.2}"
+        );
+    }
+
+    sw.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    sw.set_size(LogicalSize::new(1085.0, 640.0));
+    settle(sw);
+
+    let assert_no_overlap = |tag: &str, c: &probe::LedgerColumns, win_w: f32| {
+        let mut ranges = vec![
+            ("arrow", c.arrow_x, c.arrow_w),
+            ("date", c.date_x, c.date_w),
+            ("name", c.name_x, c.name_w),
+            ("cost", c.cost_x, c.cost_w),
+            ("hit_rate", c.hit_rate_x, c.hit_rate_w),
+            ("cache_read", c.cache_read_x, c.cache_read_w),
+            ("output", c.output_x, c.output_w),
+            ("speed", c.speed_x, c.speed_w),
+        ];
+        if c.effort_w > 0.01 {
+            ranges.push(("effort", c.effort_x, c.effort_w));
+        }
+        if c.left_opt_w > 0.01 {
+            ranges.push(("left_opt", c.left_opt_x, c.left_opt_w));
+        }
+        if c.cw_right_w > 0.01 {
+            ranges.push(("cw_right", c.cw_right_x, c.cw_right_w));
+        }
+        ranges.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for pair in ranges.windows(2) {
+            let (n1, x1, w1) = pair[0];
+            let (n2, x2, _) = pair[1];
+            assert!(
+                x1 + w1 <= x2 + 0.01,
+                "{tag} width={win_w}: 列 {n1} ({x1}+{w1}={}) 与 {n2} ({x2}) 重叠",
+                x1 + w1
+            );
+        }
+        let speed_end = c.speed_x + c.speed_w;
+        assert!(
+            (speed_end - (win_w - theme.get_table_pad_right())).abs() <= 0.1,
+            "{tag} width={win_w}: 速率右缘 {speed_end} 应等于 {}",
+            win_w - theme.get_table_pad_right()
+        );
+    };
+
+    // 2. 四个维度的列集合与顺序 + 1085/1800 宽度无重叠 + 会话名称列随宽度变化
+    theme.set_reduce_motion(true);
+    for (dim, expect_effort) in [
+        (probe::LedgerDimension::Request, true),
+        (probe::LedgerDimension::Model, true),
+        (probe::LedgerDimension::Project, false),
+        (probe::LedgerDimension::Session, false),
+    ] {
+        data.set_dimension(dim);
+        sw.set_size(LogicalSize::new(1085.0, 640.0));
+        settle(sw);
+        let c1085 = window.get_columns();
+        assert_eq!(c1085.effort_o == 1.0, expect_effort);
+        assert_eq!(c1085.effort_w > 0.0, expect_effort);
+        assert_eq!(c1085.date_w, 88.0);
+        if expect_effort {
+            assert_eq!(c1085.effort_w, 88.0);
+            assert!(c1085.name_x + c1085.name_w < c1085.effort_x);
+            assert!(c1085.effort_x + c1085.effort_w < c1085.cost_x);
+        } else {
+            assert!(c1085.name_x + c1085.name_w < c1085.cost_x);
+        }
+        assert!(c1085.cost_x + c1085.cost_w < c1085.hit_rate_x);
+        assert!(c1085.hit_rate_x + c1085.hit_rate_w < c1085.left_opt_x);
+        assert!(c1085.left_opt_x + c1085.left_opt_w < c1085.cache_read_x);
+        assert!(c1085.cache_read_x + c1085.cache_read_w < c1085.cw_right_x);
+        assert!(c1085.cw_right_x + c1085.cw_right_w < c1085.output_x);
+        assert!(c1085.output_x + c1085.output_w < c1085.speed_x);
+        assert_no_overlap(&format!("{dim:?}"), &c1085, 1085.0);
+
+        sw.set_size(LogicalSize::new(1800.0, 640.0));
+        settle(sw);
+        let c1800 = window.get_columns();
+        assert_no_overlap(&format!("{dim:?}"), &c1800, 1800.0);
+        if dim == probe::LedgerDimension::Project {
+            assert!((c1085.name_w - 180.0).abs() <= 0.01);
+            assert!((c1800.name_w - 180.0).abs() <= 0.01);
+            // 最小窗口宽（1085）与收窄宽度（960，使剩余 − 84×7 落在 120..180 内）下数字列不重叠且宽度不低于 84
+            for w in [1085.0f32, 960.0f32] {
+                sw.set_size(LogicalSize::new(w, 640.0));
+                settle(sw);
+                let cp = window.get_columns();
+                assert_no_overlap("Project-narrow", &cp, w);
+                assert!(
+                    cp.num_w >= 84.0 - 0.01,
+                    "项目维度 width={w} 数字列宽应 ≥ 84px，实际 {:.2}",
+                    cp.num_w
+                );
+            }
+            sw.set_size(LogicalSize::new(960.0, 640.0));
+            settle(sw);
+            let c960 = window.get_columns();
+            assert!(
+                c960.name_w < 180.0 && c960.name_w >= 120.0,
+                "项目维度在 960px 下应按 clamp(剩余-84×列数, 120, 180) 收窄，实际 {:.2}",
+                c960.name_w
+            );
+            sw.set_size(LogicalSize::new(1085.0, 640.0));
+            settle(sw);
+        }
+        if dim == probe::LedgerDimension::Session {
+            assert!(
+                c1800.name_w > c1085.name_w,
+                "会话维度名称列应随窗口变宽而增大：1085={}, 1800={}",
+                c1085.name_w,
+                c1800.name_w
+            );
+            assert!((c1800.name_w - 360.0).abs() <= 0.01);
+        }
+    }
+
+    // 3. hide_input / hide_cache_write 各自的列位置
+    sw.set_size(LogicalSize::new(1085.0, 640.0));
+    data.set_dimension(probe::LedgerDimension::Model);
+    data.set_hide_input(true);
+    data.set_hide_cache_write(false);
+    settle(sw);
+    let c_hi = window.get_columns();
+    assert_eq!(c_hi.input_o, 0.0);
+    assert_eq!(c_hi.cw_left_o, 1.0);
+    assert_eq!(c_hi.cw_right_o, 0.0);
+    assert_eq!(c_hi.cw_right_w, 0.0);
+    assert!(c_hi.left_opt_x + c_hi.left_opt_w < c_hi.cache_read_x);
+    assert_no_overlap("hide_input", &c_hi, 1085.0);
+
+    data.set_hide_input(false);
+    data.set_hide_cache_write(true);
+    settle(sw);
+    let c_hcw = window.get_columns();
+    assert_eq!(c_hcw.input_o, 1.0);
+    assert_eq!(c_hcw.cw_left_o, 0.0);
+    assert_eq!(c_hcw.cw_right_o, 0.0);
+    assert_eq!(c_hcw.cw_right_w, 0.0);
+    assert!(c_hcw.cache_read_x + c_hcw.cache_read_w + theme.get_space_8() - c_hcw.output_x <= 0.01);
+    assert_no_overlap("hide_cache_write", &c_hcw, 1085.0);
+
+    data.set_hide_input(true);
+    data.set_hide_cache_write(true);
+    settle(sw);
+    let c_both = window.get_columns();
+    assert_eq!(c_both.input_o, 0.0);
+    assert_eq!(c_both.cw_left_o, 0.0);
+    assert_eq!(c_both.cw_right_o, 0.0);
+    assert_eq!(c_both.left_opt_w, 0.0);
+    assert_eq!(c_both.cw_right_w, 0.0);
+    assert_no_overlap("hide_both", &c_both, 1085.0);
+
+    // 4. 切换维度过渡：中途表头与行同列 x 相等且在起止值之间，结束后到位；途中再次切换接续
+    data.set_hide_input(false);
+    data.set_hide_cache_write(false);
+    data.set_dimension(probe::LedgerDimension::Model);
+    settle(sw);
+    let c_start = window.get_columns();
+    data.set_dimension(probe::LedgerDimension::Session);
+    settle(sw);
+    let c_target_snap = {
+        theme.set_reduce_motion(true);
+        settle(sw);
+        let t = window.get_columns();
+        data.set_dimension(probe::LedgerDimension::Model);
+        settle(sw);
+        theme.set_reduce_motion(false);
+        settle(sw);
+        t
+    };
+    RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+    data.set_dimension(probe::LedgerDimension::Session);
+    settle(sw);
+    // 切换后立刻把行数据换成会话维度空 effort_text，验证淡出期间仍保留原文字
+    req_model.set_row_data(0, make_row(0, "", "$150.97"));
+    req_model.set_row_data(1, make_row(1, "", "$0.24"));
+    advance(&mut now, 120);
+    let c_mid = window.get_columns();
+    assert!(
+        c_mid.effort_o > 0.0 && c_mid.effort_o < 1.0,
+        "120ms 时思考等级透明度应在 (0, 1) 内：{}",
+        c_mid.effort_o
+    );
+    assert!(
+        c_mid.cost_x < c_start.cost_x && c_mid.cost_x > c_target_snap.cost_x,
+        "120ms 时实际消耗 x 应在起止之间：start={}, mid={}, target={}",
+        c_start.cost_x,
+        c_mid.cost_x,
+        c_target_snap.cost_x
+    );
+    // 从渲染像素核对：120ms 时表头与行的「实际消耗」「缓存输入」「输出」「速率」右缘一致，
+    // 且淡出中的思考等级列仍绘出文字
+    {
+        let (pw, _ph, pixels) = render_frame(sw);
+        let view_y = window.get_view_y();
+        let toolbar_h = theme.get_control_height() + theme.get_space_16();
+        let row_h = theme.get_row_height_table();
+        let header_bg = color_rgb(theme.get_bg());
+        let sum_bg = color_rgb(theme.get_row_bg());
+        let hy0 = (view_y + toolbar_h + 3.0).round() as usize;
+        let hy1 = (view_y + toolbar_h + row_h - 3.0).round() as usize;
+        let sy0 = (view_y + toolbar_h + row_h + 3.0).round() as usize;
+        let sy1 = (view_y + toolbar_h + row_h * 2.0 - 3.0).round() as usize;
+        for (label, cx, cw) in [
+            ("实际消耗", c_mid.cost_x, c_mid.cost_w),
+            ("缓存输入", c_mid.cache_read_x, c_mid.cache_read_w),
+            ("输出", c_mid.output_x, c_mid.output_w),
+            ("速率", c_mid.speed_x, c_mid.speed_w),
+        ] {
+            let x0 = cx.floor().max(0.0) as usize;
+            let x1 = (cx + cw).ceil().min(pw as f32) as usize;
+            let (_, h_max) =
+                ink_bounds_x(&pixels, pw, header_bg, x0, x1, hy0, hy1).expect("过渡中表头应有墨迹");
+            let (_, s_max) =
+                ink_bounds_x(&pixels, pw, sum_bg, x0, x1, sy0, sy1).expect("过渡中汇总行应有墨迹");
+            let diff = ((s_max as f32) - (h_max as f32)).abs();
+            assert!(
+                diff <= 1.5,
+                "过渡中途列「{label}」表头与行右缘应一致：h={h_max}, s={s_max}"
+            );
+        }
+        let ex0 = c_mid.effort_x.floor().max(0.0) as usize;
+        let ex1 = (c_mid.effort_x + c_mid.effort_w).ceil().min(pw as f32) as usize;
+        assert!(
+            ink_bounds_x(&pixels, pw, sum_bg, ex0, ex1, sy0, sy1).is_some(),
+            "淡出期间即使新行 effort_text 为空，思考等级列也应保留原文字直到不可见"
+        );
+    }
+
+    // B4：淡出期间若虚拟列表行被复用（行标识变化）且新行无等级，不得沿用上一行的等级文字
+    let mut reused = make_row(0, "", "$150.97");
+    reused.row_id = 99;
+    reused.group_key = "g-reused".into();
+    req_model.set_row_data(0, reused);
+    settle(sw);
+    {
+        let (pw, _ph, pixels) = render_frame(sw);
+        let view_y = window.get_view_y();
+        let toolbar_h = theme.get_control_height() + theme.get_space_16();
+        let row_h = theme.get_row_height_table();
+        let sum_bg = color_rgb(theme.get_row_bg());
+        let sy0 = (view_y + toolbar_h + row_h + 3.0).round() as usize;
+        let sy1 = (view_y + toolbar_h + row_h * 2.0 - 3.0).round() as usize;
+        let ex0 = c_mid.effort_x.floor().max(0.0) as usize;
+        let ex1 = (c_mid.effort_x + c_mid.effort_w).ceil().min(pw as f32) as usize;
+        assert!(
+            ink_bounds_x(&pixels, pw, sum_bg, ex0, ex1, sy0, sy1).is_none(),
+            "淡出期间行标识变化且新行无等级时，思考等级列必须为空"
+        );
+    }
+
+    // 途中切回模型：从当前值接续，不跳回起点
+    req_model.set_row_data(0, make_row(0, "high", "$150.97"));
+    data.set_dimension(probe::LedgerDimension::Model);
+    settle(sw);
+    let c_cont = window.get_columns();
+    assert!(
+        (c_cont.cost_x - c_mid.cost_x).abs() <= 0.5,
+        "途中再次切换应从当前值接续：mid={}, cont={}",
+        c_mid.cost_x,
+        c_cont.cost_x
+    );
+    advance(&mut now, 260);
+    let c_done = window.get_columns();
+    assert!(
+        (c_done.cost_x - c_start.cost_x).abs() <= 0.05 && c_done.effort_o == 1.0,
+        "过渡结束后应精确到位：start={}, done={}",
+        c_start.cost_x,
+        c_done.cost_x
+    );
+
+    // hide_input 换位：原位淡出、新位淡入，不重叠且不滑过缓存输入
+    data.set_hide_input(true);
+    settle(sw);
+    advance(&mut now, 60);
+    let s1 = window.get_columns();
+    assert!(s1.input_o > 0.0 && s1.input_o < 1.0 && s1.cw_left_o == 0.0);
+    assert!(s1.cw_right_o > 0.0 && s1.cw_right_o < 1.0);
+    advance(&mut now, 120);
+    let s2 = window.get_columns();
+    assert!(s2.input_o == 0.0 && s2.cw_left_o > 0.0 && s2.cw_left_o < 1.0);
+    assert!(s2.cw_right_o > 0.0 && s2.cw_right_o < 1.0);
+    advance(&mut now, 100);
+    let s3 = window.get_columns();
+    assert_eq!((s3.input_o, s3.cw_left_o, s3.cw_right_o), (0.0, 1.0, 0.0));
+
+    // B5：hide_* 动画途中再次切换时，新增输入与写入缓存不得同时大于 0（先退后进）
+    data.set_hide_input(false);
+    settle(sw);
+    advance(&mut now, 180);
+    let mid_before_flip = window.get_columns();
+    assert!(
+        mid_before_flip.input_o > 0.0 && mid_before_flip.cw_left_o == 0.0,
+        "前置条件：180ms 时应处于新增输入淡入阶段：{:?}",
+        (mid_before_flip.input_o, mid_before_flip.cw_left_o)
+    );
+    data.set_hide_input(true);
+    settle(sw);
+    let mut saw_input_only = false;
+    let mut saw_cw_only = false;
+    for _ in 0..14 {
+        advance(&mut now, 20);
+        let c = window.get_columns();
+        assert!(
+            !(c.input_o > 0.0 && c.cw_left_o > 0.0),
+            "hide_input 途中再次切换不得在同一位置叠字：input_o={}, cw_left_o={}",
+            c.input_o,
+            c.cw_left_o
+        );
+        if c.input_o > 0.0 && c.cw_left_o == 0.0 {
+            saw_input_only = true;
+            assert!(!saw_cw_only, "新增输入退出后不应在写入缓存进入后再次出现");
+        }
+        if c.cw_left_o > 0.0 && c.input_o == 0.0 {
+            saw_cw_only = true;
+        }
+    }
+    assert!(
+        saw_input_only && saw_cw_only,
+        "途中切换应先退新增输入再进写入缓存：saw_input_only={saw_input_only}, saw_cw_only={saw_cw_only}"
+    );
+    data.set_hide_input(false);
+    advance(&mut now, 260);
+
+    // 5. 会话展开侧栏：未展开时按钮组宽不变，中文展开后侧栏宽为 250
+    window.set_reveal(0.0);
+    settle(sw);
+    let group_w_closed = window.get_dim_group_w();
+    window.set_reveal(1.0);
+    settle(sw);
+    let group_w_open = window.get_dim_group_w();
+    let side_open = window.get_side();
+    println!(
+        "[sidebar] group_w_closed={group_w_closed:.2}, group_w_open={group_w_open:.2}, side_open={side_open:.2}"
+    );
+    assert!(
+        group_w_open < group_w_closed,
+        "展开时维度按钮组应收窄内边距：closed={group_w_closed}, open={group_w_open}"
+    );
+    assert!(
+        (side_open - 250.0).abs() <= 0.1,
+        "中文下展开后侧栏宽应为 250：{side_open}（group_w_open={group_w_open}）"
+    );
+
+    unfreeze_render_clock();
     window.hide().unwrap();
 }

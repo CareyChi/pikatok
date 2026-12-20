@@ -516,12 +516,15 @@ fn samples() -> Vec<Sample> {
 mod overview_collapse_probe {
     slint::slint! {
         #[edition = "1.19"]
+        import { Theme, ThemeMode } from "../ui/theme.slint";
         import { OverviewData, OverviewView } from "../ui/views/overview.slint";
         import { LedgerData, LedgerDetail, LedgerDimension, LedgerFormulaLine } from "../ui/views/ledger.slint";
         import { SessionData } from "../ui/views/session.slint";
         import { QuotaBlockTier, QuotaBlockTone, QuotaRowView, QuotaWindowView } from "../ui/widgets/quota_block.slint";
-        export { OverviewData, LedgerData, LedgerDetail, LedgerDimension, LedgerFormulaLine, SessionData, QuotaBlockTier, QuotaBlockTone, QuotaRowView, QuotaWindowView }
+        export { Theme, ThemeMode, OverviewData, LedgerData, LedgerDetail, LedgerDimension, LedgerFormulaLine, SessionData, QuotaBlockTier, QuotaBlockTone, QuotaRowView, QuotaWindowView }
         export component OverviewCollapseProbe inherits Window {
+            in-out property <int> chart-metric: 0;
+            callback metric-selected(int);
             out property <length> collapsed: view.chart-collapsed;
             out property <length> chart-height: view.chart-container-height;
             out property <length> drawer-x: view.drawer-x;
@@ -535,6 +538,10 @@ mod overview_collapse_probe {
             view := OverviewView {
                 width: 100%;
                 height: 100%;
+                chart-metric: root.chart-metric;
+                metric-selected(idx) => {
+                    root.metric-selected(idx);
+                }
             }
         }
     }
@@ -544,6 +551,7 @@ mod overview_collapse_probe {
 mod quota_countdown_probe {
     slint::slint! {
         #[edition = "1.19"]
+        import { Theme } from "../ui/theme.slint";
         import {
             QuotaBlock,
             QuotaBlockTier,
@@ -558,7 +566,10 @@ mod quota_countdown_probe {
             in property <length> block-width: 240px;
             width: 700px;
             height: 120px;
+            background: Theme.bg;
+            // 块贴左上角：未设 x 时 Window 内的块水平居中，字母标不在悬停测试的坐标 (12, 14) 上
             block := QuotaBlock {
+                x: 0px;
                 rows: root.rows;
                 has-accounts: true;
                 width: root.block-width;
@@ -1276,6 +1287,9 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     verify_overview_upper_wheel(&adapter);
     verify_quota_scroll_lock(&adapter);
     verify_overview_request_drawer(&adapter);
+    verify_overview_metric_motion(&adapter);
+    verify_overview_refresh_button(&adapter);
+    verify_quota_hover_tip_fade(&adapter);
     let screen = Screen {
         adapter,
         directory: std::env::var_os("PIKATOK_OVERVIEW_SHOTS")
@@ -1504,7 +1518,7 @@ fn overview_follows_range_and_data_and_embeds_ledger(
         screen.shoot(&window, "bar-hover", 986, 616, 1.0);
         window.window().dispatch_event(WindowEvent::PointerExited);
     }
-    // 指针沿右 1/3 额度块的字母标列下移，悬停详情浮层出现并排版。
+    // 指针沿右 1/3 额度块的字母标列下移，悬停详情浮层淡入并排版。
     let size = PhysicalSize::new(986, 616);
     window
         .window()
@@ -1517,6 +1531,7 @@ fn overview_follows_range_and_data_and_embeds_ledger(
         window.window().dispatch_event(WindowEvent::PointerMoved {
             position: LogicalPosition::new(669.0, y as f32),
         });
+        std::thread::sleep(Duration::from_millis(30));
         pump(events);
         screen.render(size) != idle
     });
@@ -1746,4 +1761,706 @@ fn overview_quota_countdown_is_omitted_when_the_short_text_does_not_fit(
     probe.set_rows(rows("", ""));
     let wide_without = render();
     assert_ne!(wide, wide_without, "放得下时倒计时应显示");
+}
+
+struct FrozenClockGuard {
+    base: Duration,
+}
+
+impl FrozenClockGuard {
+    fn new() -> Self {
+        let base = platform_time();
+        TEST_CLOCK.with(|c| c.set(Some((base, None))));
+        Self { base }
+    }
+
+    fn set_ms(&self, ms: u64) {
+        TEST_CLOCK.with(|c| c.set(Some((self.base + Duration::from_millis(ms), None))));
+    }
+}
+
+impl Drop for FrozenClockGuard {
+    fn drop(&mut self) {
+        let current = platform_time();
+        TEST_CLOCK.with(|c| c.set(Some((current, Some(Instant::now())))));
+    }
+}
+
+fn render_rgb(
+    adapter: &Rc<MinimalSoftwareWindow>,
+    size: PhysicalSize,
+    force: bool,
+) -> (bool, Vec<u8>) {
+    slint::platform::update_timers_and_animations();
+    if force {
+        adapter.request_redraw();
+    }
+    let mut buf = vec![PremultipliedRgbaColor::default(); (size.width * size.height) as usize];
+    let redrew = adapter.draw_if_needed(|renderer| {
+        renderer.render(&mut buf, size.width as usize);
+    });
+    let rgb = buf.iter().flat_map(|p| [p.red, p.green, p.blue]).collect();
+    (redrew, rgb)
+}
+
+fn pixel_at(rgb: &[u8], width: u32, x: u32, y: u32) -> [u8; 3] {
+    let i = ((y * width + x) * 3) as usize;
+    [rgb[i], rgb[i + 1], rgb[i + 2]]
+}
+
+/// 状态变化后 Slint 可能再刷几帧挂起内容（与动画无关）：从 from_ms 起以 10ms 步长推进，
+/// 最多 10 步，连续 3 次不重绘即返回；检查的是没有持续重绘，之后才做静止断言。
+/// 返回后时钟不超过 from_ms + 100，调用方之后的时刻须晚于 from_ms + 100。
+fn settle_after_change(
+    adapter: &Rc<MinimalSoftwareWindow>,
+    size: PhysicalSize,
+    clock: &FrozenClockGuard,
+    from_ms: u64,
+) {
+    let mut quiet = 0_u32;
+    for step in 1..=10_u64 {
+        clock.set_ms(from_ms + step * 10);
+        if render_rgb(adapter, size, false).0 {
+            quiet = 0;
+        } else {
+            quiet += 1;
+            if quiet == 3 {
+                return;
+            }
+        }
+    }
+    panic!("状态变化后 100ms 内未停止重绘（起点 {from_ms}ms）");
+}
+
+/// 三次贝塞尔缓动 cubic-bezier(x1, 0, x2, 1) 在进度 t 处的纵坐标（二分法解 x(s) = t）。
+fn bezier_expected(t: f64, x1: f64, x2: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    let x = |s: f64| {
+        let k = 1.0 - s;
+        3.0 * k * k * s * x1 + 3.0 * k * s * s * x2 + s * s * s
+    };
+    let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+    for _ in 0..100 {
+        let mid = (lo + hi) / 2.0;
+        if x(mid) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let s = (lo + hi) / 2.0;
+    3.0 * (1.0 - s) * s * s + s * s * s
+}
+
+/// Slint 内置 ease-in-out：cubic-bezier(0.42, 0, 0.58, 1)，读数选中底的滑行。
+fn curve_io_expected(t: f64) -> f64 {
+    bezier_expected(t, 0.42, 0.58)
+}
+
+/// Slint 内置 ease-out：cubic-bezier(0, 0, 0.58, 1)，黄条的收短与长出。
+fn curve_out_expected(t: f64) -> f64 {
+    bezier_expected(t, 0.0, 0.58)
+}
+
+/// 验证读数行选中底与左侧黄条的切换动画（98c1b7a 观感，冻结时钟，不依赖字体宽度）。
+fn verify_overview_metric_motion(adapter: &Rc<MinimalSoftwareWindow>) {
+    // 窗口宽 948 时，读数区左宽恰好为 (948 - 32 - 16) * 2 / 3 = 600px，
+    // 5 格边界为精确整数：0, 140, 280, 420, 510, 600。
+    let size = PhysicalSize::new(948, 616);
+    adapter.set_size(size);
+    let probe = overview_collapse_probe::OverviewCollapseProbe::new().unwrap();
+    probe
+        .window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    probe
+        .global::<overview_collapse_probe::Theme>()
+        .set_mode(overview_collapse_probe::ThemeMode::Light);
+    probe
+        .global::<overview_collapse_probe::Theme>()
+        .set_reduce_motion(false);
+    let overview = probe.global::<overview_collapse_probe::OverviewData>();
+    overview.set_loaded(true);
+    let selected = Rc::new(Cell::new(0_i32));
+    probe.on_metric_selected({
+        let weak = probe.as_weak();
+        let selected = Rc::clone(&selected);
+        move |idx| {
+            selected.set(idx);
+            weak.unwrap().set_chart_metric(idx);
+        }
+    });
+    probe.show().unwrap();
+
+    let clock = FrozenClockGuard::new();
+    clock.set_ms(0);
+    let _ = render_rgb(adapter, size, true);
+    let _ = render_rgb(adapter, size, true);
+
+    const BG_SEL: [u8; 3] = [0xEC, 0xE8, 0xDF];
+    const HAIRLINE: [u8; 3] = [0xE6, 0xE3, 0xDC];
+    const YELLOW: [u8; 3] = [0xFF, 0xC9, 0x1F];
+    const READOUT_X0: u32 = 16;
+    const READOUT_Y0: u32 = 12;
+    const READOUT_H: u32 = 72;
+    const PROBE_Y: u32 = READOUT_Y0 + READOUT_H - 4;
+    let cell_x = [0_u32, 140, 280, 420, 510];
+    let cell_w = [140_u32, 140, 140, 90, 90];
+    let dividers = [139_u32, 279, 419, 509];
+
+    let measure_bg = |rgb: &[u8]| -> (u32, u32) {
+        let mut first = None;
+        let mut last = None;
+        for x in 0..600_u32 {
+            if pixel_at(rgb, size.width, READOUT_X0 + x, PROBE_Y) == BG_SEL {
+                if first.is_none() {
+                    first = Some(x);
+                }
+                last = Some(x);
+            }
+        }
+        let mut f = first.expect("应找到选中底像素");
+        let mut l = last.unwrap();
+        // 左缘紧邻该格 2px 黄条时还原底的真实左边界
+        if cell_x.iter().any(|&cx| f == cx + 2)
+            && pixel_at(rgb, size.width, READOUT_X0 + f - 1, PROBE_Y) == YELLOW
+            && pixel_at(rgb, size.width, READOUT_X0 + f - 2, PROBE_Y) == YELLOW
+        {
+            f -= 2;
+        }
+        // 右缘被 1px 分隔线覆盖时还原底的真实右边界
+        if dividers.contains(&(l + 1))
+            && pixel_at(rgb, size.width, READOUT_X0 + l + 1, PROBE_Y) == HAIRLINE
+            && (l + 2 >= 600 || pixel_at(rgb, size.width, READOUT_X0 + l + 2, PROBE_Y) != BG_SEL)
+        {
+            l += 1;
+        }
+        (f, l - f + 1)
+    };
+    let measure_bar = |rgb: &[u8], cell: usize| -> u32 {
+        let x = READOUT_X0 + cell_x[cell];
+        let mut count = 0_u32;
+        let mut seen = false;
+        let mut ended = false;
+        for dy in 0..READOUT_H {
+            let y = READOUT_Y0 + READOUT_H - 1 - dy;
+            if pixel_at(rgb, size.width, x, y) == YELLOW {
+                assert!(!ended, "黄条应从底边连续向上延伸，cell={cell}, y={y}");
+                seen = true;
+                count += 1;
+            } else if seen {
+                ended = true;
+            }
+        }
+        count
+    };
+
+    // 静止初始：第 0 格选中，底 0..140，黄条满高 72px。
+    let (_, init_rgb) = render_rgb(adapter, size, true);
+    assert_eq!(measure_bg(&init_rgb), (0, 140));
+    assert_eq!(measure_bar(&init_rgb, 0), 72);
+    assert_eq!(measure_bar(&init_rgb, 3), 0);
+
+    // 切换 0 -> 3（x: 0->420，宽: 140->90），在 0/45/90/120/140/240ms 及 310/380ms 采样断言。
+    probe.set_chart_metric(3);
+    for t in [0_u64, 45, 90, 120, 140, 240, 310, 380] {
+        clock.set_ms(t);
+        let (_, rgb) = render_rgb(adapter, size, true);
+        let (bx, bw) = measure_bg(&rgb);
+        let old_h = measure_bar(&rgb, 0);
+        let new_h = measure_bar(&rgb, 3);
+        let eased = curve_io_expected(t as f64 / 240.0);
+        let exp_x = (0.0 + 420.0 * eased).round() as i32;
+        let exp_w = (140.0 + (90.0 - 140.0) * eased).round() as i32;
+        let exp_old_h = if t >= 90 {
+            0
+        } else {
+            (72.0 * (1.0 - curve_out_expected(t as f64 / 90.0))).round() as i32
+        };
+        let exp_new_h = if t <= 240 {
+            0
+        } else {
+            (72.0 * curve_out_expected(((t - 240) as f64) / 140.0)).round() as i32
+        };
+        println!(
+            "metric-motion t={t}ms: bg=({bx},{bw}) exp=({exp_x},{exp_w}) old_h={old_h} (exp {exp_old_h}) new_h={new_h} (exp {exp_new_h})"
+        );
+        assert!(
+            (bx as i32 - exp_x).abs() <= 1,
+            "t={t}ms 选中底 x 应为 {exp_x}±1，实际 {bx}"
+        );
+        assert!(
+            (bw as i32 - exp_w).abs() <= 1,
+            "t={t}ms 选中底宽应为 {exp_w}±1，实际 {bw}"
+        );
+        assert!(
+            (old_h as i32 - exp_old_h).abs() <= 1,
+            "t={t}ms 旧黄条高应为 {exp_old_h}±1，实际 {old_h}"
+        );
+        assert!(
+            (new_h as i32 - exp_new_h).abs() <= 1,
+            "t={t}ms 新黄条高应为 {exp_new_h}±1，实际 {new_h}"
+        );
+    }
+
+    // 结束后不再请求重绘。
+    clock.set_ms(430);
+    let (redrew, _) = render_rgb(adapter, size, false);
+    assert!(!redrew, "读数行切换动画结束后不应再请求重绘");
+
+    // 途中改选（滑行阶段）：3 -> 0，45ms 时改选 1，底与旧黄条无跳变，新黄条到终点才长出。
+    clock.set_ms(500);
+    let _ = render_rgb(adapter, size, true);
+    probe.set_chart_metric(0);
+    let _ = render_rgb(adapter, size, true);
+    clock.set_ms(545);
+    let (_, before_rgb) = render_rgb(adapter, size, true);
+    let (before_x, before_w) = measure_bg(&before_rgb);
+    let before_old_h = measure_bar(&before_rgb, 3);
+    assert!(before_old_h > 0 && before_old_h < 72);
+    probe.set_chart_metric(1);
+    let (_, after_rgb) = render_rgb(adapter, size, true);
+    assert_eq!(
+        measure_bg(&after_rgb),
+        (before_x, before_w),
+        "途中改选选中底不应跳变"
+    );
+    assert_eq!(
+        measure_bar(&after_rgb, 3),
+        before_old_h,
+        "途中改选旧黄条不应跳变"
+    );
+    assert_eq!(measure_bar(&after_rgb, 1), 0);
+    clock.set_ms(590);
+    let (_, at_90) = render_rgb(adapter, size, true);
+    assert_eq!(measure_bar(&at_90, 3), 0, "旧黄条应在原 90ms 处收完");
+    assert_eq!(measure_bar(&at_90, 1), 0);
+    clock.set_ms(785);
+    let (_, at_arrive) = render_rgb(adapter, size, true);
+    assert_eq!(measure_bg(&at_arrive), (cell_x[1], cell_w[1]));
+    assert_eq!(measure_bar(&at_arrive, 1), 0);
+    clock.set_ms(925);
+    let (_, at_end) = render_rgb(adapter, size, true);
+    assert_eq!(measure_bar(&at_end, 1), 72);
+
+    // 途中改选（新黄条长出阶段）：1 -> 0，滑完后 70ms 改选 2，cell 0 黄条从当前高度收短。
+    clock.set_ms(1000);
+    let _ = render_rgb(adapter, size, true);
+    probe.set_chart_metric(0);
+    let _ = render_rgb(adapter, size, true);
+    clock.set_ms(1310);
+    let (_, grow_rgb) = render_rgb(adapter, size, true);
+    let grow_h = measure_bar(&grow_rgb, 0);
+    assert!(
+        grow_h > 0 && grow_h < 72,
+        "长出途中黄条应介于 0..72，实际 {grow_h}"
+    );
+    probe.set_chart_metric(2);
+    let (_, pivot_rgb) = render_rgb(adapter, size, true);
+    assert_eq!(
+        measure_bar(&pivot_rgb, 0),
+        grow_h,
+        "长出阶段改选旧黄条不应跳变"
+    );
+    clock.set_ms(1400);
+    let (_, shrunk_rgb) = render_rgb(adapter, size, true);
+    assert_eq!(measure_bar(&shrunk_rgb, 0), 0);
+    clock.set_ms(1690);
+    let (_, end2_rgb) = render_rgb(adapter, size, true);
+    assert_eq!(measure_bg(&end2_rgb), (cell_x[2], cell_w[2]));
+    assert_eq!(measure_bar(&end2_rgb, 2), 72);
+
+    // 点已选项不重播、不请求重绘。
+    clock.set_ms(1750);
+    let (redrew_settle, _) = render_rgb(adapter, size, false);
+    assert!(!redrew_settle);
+    let pos = LogicalPosition::new(
+        (READOUT_X0 + cell_x[2] + 40) as f32,
+        (READOUT_Y0 + 36) as f32,
+    );
+    let button = PointerEventButton::Left;
+    probe
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: pos });
+    probe.window().dispatch_event(WindowEvent::PointerPressed {
+        position: pos,
+        button,
+    });
+    probe.window().dispatch_event(WindowEvent::PointerReleased {
+        position: pos,
+        button,
+    });
+    probe.window().dispatch_event(WindowEvent::PointerExited);
+    assert_eq!(selected.get(), 2);
+    clock.set_ms(1760);
+    let (redrew_same, _) = render_rgb(adapter, size, false);
+    assert!(!redrew_same, "点击已选项不应启动动画或请求重绘");
+    let (_, same_rgb) = render_rgb(adapter, size, true);
+    assert_eq!(same_rgb, end2_rgb);
+
+    // 减少动画时直接到位，不请求重绘。
+    probe
+        .global::<overview_collapse_probe::Theme>()
+        .set_reduce_motion(true);
+    let _ = render_rgb(adapter, size, true);
+    probe.set_chart_metric(4);
+    let (_, rm_rgb) = render_rgb(adapter, size, true);
+    assert_eq!(measure_bg(&rm_rgb), (cell_x[4], cell_w[4]));
+    assert_eq!(measure_bar(&rm_rgb, 4), 72);
+    assert_eq!(measure_bar(&rm_rgb, 2), 0);
+    settle_after_change(adapter, size, &clock, 1760);
+    clock.set_ms(1900);
+    let (rm_redrew, _) = render_rgb(adapter, size, false);
+    assert!(!rm_redrew, "减少动画切换后静止不应再请求重绘");
+
+    probe.hide().unwrap();
+}
+
+/// 验证“订阅额度”标题右侧刷新图标按钮：回调、刷新中禁用、旋转像素变化、转完一圈停止、减少动画与标题行截图。
+fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>) {
+    let size = PhysicalSize::new(948, 616);
+    adapter.set_size(size);
+    let probe = overview_collapse_probe::OverviewCollapseProbe::new().unwrap();
+    probe
+        .window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    probe
+        .global::<overview_collapse_probe::Theme>()
+        .set_mode(overview_collapse_probe::ThemeMode::Light);
+    probe
+        .global::<overview_collapse_probe::Theme>()
+        .set_reduce_motion(false);
+    let overview = probe.global::<overview_collapse_probe::OverviewData>();
+    overview.set_loaded(true);
+    overview.set_quota_loaded(false);
+    overview.set_quota_refreshing(false);
+    let refresh_calls = Rc::new(Cell::new(0_usize));
+    overview.on_refresh_quota({
+        let refresh_calls = Rc::clone(&refresh_calls);
+        move || {
+            refresh_calls.set(refresh_calls.get() + 1);
+        }
+    });
+    probe.show().unwrap();
+
+    let clock = FrozenClockGuard::new();
+    clock.set_ms(0);
+    let _ = render_rgb(adapter, size, true);
+    let (_, base_rgb) = render_rgb(adapter, size, true);
+
+    // 不依赖字体宽度定位刷新图标：标题为 text_dim，图标为 text_mid (#4F4B44)。
+    const TEXT_MID: [u8; 3] = [0x4F, 0x4B, 0x44];
+    const CHARGE: [u8; 3] = [0xFF, 0xC9, 0x1F];
+    let dist = |a: [u8; 3], b: [u8; 3]| -> i32 {
+        (a[0] as i32 - b[0] as i32).abs()
+            + (a[1] as i32 - b[1] as i32).abs()
+            + (a[2] as i32 - b[2] as i32).abs()
+    };
+    let mut min_x = u32::MAX;
+    let mut max_x = 0_u32;
+    let mut min_y = u32::MAX;
+    let mut max_y = 0_u32;
+    for y in 0..32_u32 {
+        for x in 632..940_u32 {
+            if dist(pixel_at(&base_rgb, size.width, x, y), TEXT_MID) <= 24 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    assert!(min_x < max_x && min_y < max_y, "应渲染出刷新图标像素");
+    let btn_cx = (min_x + max_x) / 2;
+    let btn_cy = (min_y + max_y) / 2;
+    let crop = |rgb: &[u8]| -> Vec<u8> {
+        // 裁取图标内部 18×18 区域，避开按钮外缘焦点环
+        let x0 = btn_cx.saturating_sub(9);
+        let y0 = btn_cy.saturating_sub(9);
+        let mut out = Vec::with_capacity(18 * 18 * 3);
+        for y in y0..(y0 + 18) {
+            for x in x0..(x0 + 18) {
+                out.extend(pixel_at(rgb, size.width, x, y));
+            }
+        }
+        out
+    };
+
+    // 标题行 1.0 与 1.5 缩放渲染；仅在设置截图目录环境变量时把标题行写成 PNG，不写仓库内文件。
+    let shot_dir = std::env::var_os("PIKATOK_OVERVIEW_SHOTS")
+        .or_else(|| std::env::var_os("PIKATOK_SCREENSHOT_DIR"))
+        .map(PathBuf::from);
+    for (scale, label) in [(1.0_f32, "1.0"), (1.5_f32, "1.5")] {
+        let ps = PhysicalSize::new(
+            (size.width as f32 * scale) as u32,
+            (size.height as f32 * scale) as u32,
+        );
+        probe
+            .window()
+            .dispatch_event(WindowEvent::ScaleFactorChanged {
+                scale_factor: scale,
+            });
+        adapter.set_size(ps);
+        let _ = render_rgb(adapter, ps, true);
+        let (_, full) = render_rgb(adapter, ps, true);
+        if let Some(dir) = &shot_dir {
+            let cx = (628.0 * scale) as u32;
+            let cw = (304.0 * scale) as u32;
+            let ch = (36.0 * scale) as u32;
+            let mut cropped = Vec::with_capacity((cw * ch * 3) as usize);
+            for y in 0..ch {
+                for x in cx..(cx + cw) {
+                    cropped.extend(pixel_at(&full, ps.width, x, y));
+                }
+            }
+            fs::create_dir_all(dir).unwrap();
+            fs::write(
+                dir.join(format!("quota-title-{label}.png")),
+                png(cw, ch, &cropped),
+            )
+            .unwrap();
+        }
+    }
+    probe
+        .window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    adapter.set_size(size);
+    let _ = render_rgb(adapter, size, true);
+
+    // 截图切换过缩放与尺寸后，尺寸变化引起的重绘可能持续到 100ms 之后：推进到 200ms 再做静止检查。
+    clock.set_ms(200);
+    let _ = render_rgb(adapter, size, true);
+    settle_after_change(adapter, size, &clock, 200);
+    clock.set_ms(400);
+    let (idle_redrew, _) = render_rgb(adapter, size, false);
+    assert!(!idle_redrew, "不刷新时刷新图标不应持续重绘");
+
+    // 点击触发一次回调。
+    let click_at = |x: f32, y: f32| {
+        let pos = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        probe
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position: pos });
+        probe.window().dispatch_event(WindowEvent::PointerPressed {
+            position: pos,
+            button,
+        });
+        probe.window().dispatch_event(WindowEvent::PointerReleased {
+            position: pos,
+            button,
+        });
+        probe.window().dispatch_event(WindowEvent::PointerExited);
+    };
+    click_at(btn_cx as f32, btn_cy as f32);
+    assert_eq!(refresh_calls.get(), 1);
+    clock.set_ms(600);
+    let (_, idle_rgb) = render_rgb(adapter, size, true);
+    let idle_icon = crop(&idle_rgb);
+
+    // 键盘 Tab 经过 5 个读数后聚焦刷新按钮；回车与空格各触发一次回调。
+    let press_key = |key: Key| {
+        let text: slint::SharedString = key.into();
+        probe
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        probe
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+    };
+    for _ in 0..6 {
+        press_key(Key::Tab);
+    }
+    let _ = render_rgb(adapter, size, true);
+    press_key(Key::Return);
+    assert_eq!(refresh_calls.get(), 2, "回车应触发一次刷新回调");
+    press_key(Key::Space);
+    assert_eq!(refresh_calls.get(), 3, "空格应触发一次刷新回调");
+
+    // 刷新中：点击与键盘均无效，且两个时刻像素不同。
+    overview.set_quota_refreshing(true);
+    let (_, spin_0_rgb) = render_rgb(adapter, size, true);
+    let spin_0 = crop(&spin_0_rgb);
+    click_at(btn_cx as f32, btn_cy as f32);
+    press_key(Key::Return);
+    press_key(Key::Space);
+    assert_eq!(refresh_calls.get(), 3, "刷新期间点击与按键不应再次触发回调");
+    clock.set_ms(800); // 200ms -> 90°
+    let (_, spin_200_rgb) = render_rgb(adapter, size, true);
+    let spin_200 = crop(&spin_200_rgb);
+    clock.set_ms(1000); // 400ms -> 180°
+    let (_, spin_400_rgb) = render_rgb(adapter, size, true);
+    let spin_400 = crop(&spin_400_rgb);
+    assert_ne!(spin_0, spin_200, "旋转 200ms 后像素应与初始不同");
+    assert_ne!(spin_200, spin_400, "旋转 400ms 后像素应与 200ms 不同");
+    assert_ne!(spin_0, spin_400, "旋转 400ms 后像素应与初始不同");
+
+    // 极短刷新（50ms 后转假）：仍须转完当前这一圈（800ms）再停回初始像素。
+    overview.set_quota_refreshing(false);
+    clock.set_ms(1400); // 800ms (1 圈完成)
+    let (_, stop_rgb) = render_rgb(adapter, size, true);
+    assert_eq!(crop(&stop_rgb), idle_icon, "转完一圈后应停在初始角度");
+    settle_after_change(adapter, size, &clock, 1400);
+    clock.set_ms(1550);
+    let (after_stop_redrew, _) = render_rgb(adapter, size, false);
+    assert!(!after_stop_redrew, "停回初始角度后不应继续重绘");
+
+    // 单独验证极短刷新：t=1600 启动，t=1650 转假，t=2000 仍在旋转，t=2400 停回初始角度。
+    clock.set_ms(1600);
+    overview.set_quota_refreshing(true);
+    let _ = render_rgb(adapter, size, true);
+    clock.set_ms(1650);
+    overview.set_quota_refreshing(false);
+    let _ = render_rgb(adapter, size, true);
+    clock.set_ms(2000);
+    let (_, short_mid_rgb) = render_rgb(adapter, size, true);
+    assert_ne!(
+        crop(&short_mid_rgb),
+        idle_icon,
+        "极短刷新也应继续转完一整圈"
+    );
+    clock.set_ms(2400);
+    let (_, short_end_rgb) = render_rgb(adapter, size, true);
+    assert_eq!(
+        crop(&short_end_rgb),
+        idle_icon,
+        "极短刷新转满 800ms 后应停回初始角度"
+    );
+    settle_after_change(adapter, size, &clock, 2400);
+    clock.set_ms(2550);
+    let (short_after_redrew, _) = render_rgb(adapter, size, false);
+    assert!(!short_after_redrew, "极短刷新停转后不应再重绘");
+
+    // 减少动画时刷新：不旋转、用 Theme.charge 色、不请求重绘。
+    clock.set_ms(2600);
+    probe
+        .global::<overview_collapse_probe::Theme>()
+        .set_reduce_motion(true);
+    overview.set_quota_refreshing(true);
+    let (_, rm_rgb) = render_rgb(adapter, size, true);
+    let rm_icon = crop(&rm_rgb);
+    let has_charge = rm_icon
+        .chunks(3)
+        .any(|p| dist([p[0], p[1], p[2]], CHARGE) <= 24);
+    assert!(has_charge, "减少动画刷新期间图标应使用 Theme.charge 色");
+    settle_after_change(adapter, size, &clock, 2600);
+    clock.set_ms(2750);
+    let (rm_redrew, _) = render_rgb(adapter, size, false);
+    assert!(!rm_redrew, "减少动画刷新期间不应持续重绘");
+    let (_, rm_later_rgb) = render_rgb(adapter, size, true);
+    assert_eq!(crop(&rm_later_rgb), rm_icon, "减少动画刷新期间不应旋转");
+    overview.set_quota_refreshing(false);
+
+    probe.hide().unwrap();
+}
+
+/// 验证额度块账户悬停提示使用 HoverTip 淡入淡出（Theme.motion_tip），且消失期间保留原文字。
+fn verify_quota_hover_tip_fade(adapter: &Rc<MinimalSoftwareWindow>) {
+    let probe = quota_countdown_probe::QuotaCountdownProbe::new().unwrap();
+    let size = PhysicalSize::new(700, 120);
+    adapter.set_size(size);
+    probe
+        .window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    let window_view = quota_countdown_probe::QuotaWindowView {
+        present: true,
+        label: "5小时".into(),
+        percent: "62%".into(),
+        countdown: "2h 后刷新".into(),
+        countdown_short: "2h".into(),
+        fills: slint::ModelRc::new(slint::VecModel::from(vec![1.0f32, 1.0, 0.5, 0.0])),
+        tier: quota_countdown_probe::QuotaBlockTier::Mid,
+        tone: quota_countdown_probe::QuotaBlockTone::Charge,
+        tick: 0.5,
+    };
+    let row = quota_countdown_probe::QuotaRowView {
+        badge: "EX".into(),
+        plugin_id: "".into(),
+        color_index: 0,
+        hover_text: "示例账户 · Example Pro".into(),
+        error: "".into(),
+        five_hour: window_view,
+        weekly: quota_countdown_probe::QuotaWindowView::default(),
+    };
+    probe.set_block_width(400.0);
+    probe.set_rows(slint::ModelRc::new(slint::VecModel::from(vec![row])));
+    probe.show().unwrap();
+
+    let clock = FrozenClockGuard::new();
+    clock.set_ms(0);
+    let _ = render_rgb(adapter, size, true);
+    let (_, idle_rgb) = render_rgb(adapter, size, true);
+
+    // 悬停到字母标上，推进到淡入一半（60ms / 120ms）与完全显示（180ms）。
+    probe.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(12.0, 14.0),
+    });
+    let _ = render_rgb(adapter, size, true);
+    clock.set_ms(60);
+    let (_, fade_in_rgb) = render_rgb(adapter, size, true);
+    clock.set_ms(180);
+    let (_, shown_rgb) = render_rgb(adapter, size, true);
+
+    // 在浮层区域找一个完全显示时为白色背景、一个为深色文字的像素。
+    let mut bg_pt = None;
+    let mut text_pt = None;
+    let mut changed = 0_u32;
+    let mut right_edge = 0_u32;
+    let mut first_changed = None;
+    // 提示框顶部贴住块的 y=0，避开左侧字母标（x<40）。
+    for y in 0..120_u32 {
+        for x in 40..400_u32 {
+            let idle = pixel_at(&idle_rgb, size.width, x, y);
+            let shown = pixel_at(&shown_rgb, size.width, x, y);
+            if idle == shown {
+                continue;
+            }
+            changed += 1;
+            right_edge = right_edge.max(x);
+            first_changed.get_or_insert((x, y, idle, shown));
+            if bg_pt.is_none() && shown == [0xFF, 0xFF, 0xFF] {
+                bg_pt = Some((x, y));
+            }
+            if text_pt.is_none() && shown[0] < 120 && idle[0] > 200 {
+                text_pt = Some((x, y));
+            }
+        }
+    }
+    assert_eq!(
+        right_edge, 399,
+        "提示框宽度应为 400（右缘边框在 x=399）：变化像素最右 x={right_edge}"
+    );
+    let (bx, by) = bg_pt.unwrap_or_else(|| {
+        panic!("应找到悬停提示白底像素：区域内变化像素 {changed} 个，首个 {first_changed:?}")
+    });
+    let (tx, ty) = text_pt.expect("应找到悬停提示文字像素");
+    let idle_bg = pixel_at(&idle_rgb, size.width, bx, by)[0];
+    let in_bg = pixel_at(&fade_in_rgb, size.width, bx, by)[0];
+    let full_bg = pixel_at(&shown_rgb, size.width, bx, by)[0];
+    assert!(
+        (in_bg > idle_bg && in_bg < full_bg) || (in_bg < idle_bg && in_bg > full_bg),
+        "淡入 60ms 应为半透明中间帧：idle={idle_bg}, mid={in_bg}, full={full_bg}"
+    );
+
+    // 移开指针，推进到淡出一半（60ms）：仍可见且保留原文字像素。
+    probe.window().dispatch_event(WindowEvent::PointerExited);
+    let _ = render_rgb(adapter, size, true);
+    clock.set_ms(240);
+    let (_, fade_out_rgb) = render_rgb(adapter, size, true);
+    clock.set_ms(360);
+    let (_, after_rgb) = render_rgb(adapter, size, true);
+    let out_bg = pixel_at(&fade_out_rgb, size.width, bx, by)[0];
+    let idle_tx = pixel_at(&idle_rgb, size.width, tx, ty)[0];
+    let out_tx = pixel_at(&fade_out_rgb, size.width, tx, ty)[0];
+    let full_tx = pixel_at(&shown_rgb, size.width, tx, ty)[0];
+    assert!(
+        (out_bg > idle_bg && out_bg < full_bg) || (out_bg < idle_bg && out_bg > full_bg),
+        "淡出 60ms 应为半透明中间帧：idle={idle_bg}, mid={out_bg}, full={full_bg}"
+    );
+    assert!(
+        out_tx > full_tx && out_tx < idle_tx,
+        "淡出期间应保留原文字并渐隐：full={full_tx}, mid={out_tx}, idle={idle_tx}"
+    );
+    assert_eq!(after_rgb, idle_rgb, "淡出结束后应恢复为空闲画面");
+
+    probe.hide().unwrap();
 }

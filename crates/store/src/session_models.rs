@@ -16,6 +16,9 @@ pub struct SessionModel {
     /// 本模型有记录的强度中用量最大的一档；同量时优先最近的记录。
     pub effort: Option<String>,
     pub tokens: u64,
+    pub requests: u64,
+    pub unpriced_requests: u64,
+    pub cost: crate::CurrencyTotals,
 }
 
 fn predicate(filter: &LedgerFilter) -> (String, Vec<Value>) {
@@ -72,15 +75,22 @@ pub fn query_session_models(
     let (clause, values) = predicate(filter);
     let sql = format!(
         "WITH levels AS (
-           SELECT model, effort, SUM({TOKENS}) AS n, MAX(ts) AS last_ts
+           SELECT model, effort, SUM({TOKENS}) AS n, MAX(ts) AS last_ts,
+                  COUNT(*) AS requests, SUM(status <> 0) AS unpriced,
+                  COALESCE(SUM(CASE WHEN currency = 'USD' THEN cost ELSE 0 END), 0) AS usd,
+                  COALESCE(SUM(CASE WHEN currency = 'CNY' THEN cost ELSE 0 END), 0) AS cny
            FROM usage_events u {clause} GROUP BY model, effort
          ), ranked AS (
            SELECT model, effort, SUM(n) OVER (PARTITION BY model) AS total,
+                  SUM(requests) OVER (PARTITION BY model) AS requests,
+                  SUM(unpriced) OVER (PARTITION BY model) AS unpriced,
+                  SUM(usd) OVER (PARTITION BY model) AS usd,
+                  SUM(cny) OVER (PARTITION BY model) AS cny,
                   ROW_NUMBER() OVER (PARTITION BY model
                     ORDER BY effort IS NULL, n DESC, last_ts DESC, effort) AS rank
            FROM levels
          )
-         SELECT model, effort, total FROM ranked WHERE rank = 1 ORDER BY total DESC, model"
+         SELECT model, effort, total, requests, unpriced, usd, cny FROM ranked WHERE rank = 1 ORDER BY total DESC, model"
     );
     Ok(db
         .prepare_cached(&sql)?
@@ -89,6 +99,12 @@ pub fn query_session_models(
                 model: r.get(0)?,
                 effort: r.get(1)?,
                 tokens: r.get(2)?,
+                requests: r.get(3)?,
+                unpriced_requests: r.get(4)?,
+                cost: crate::CurrencyTotals {
+                    usd_nano: r.get(5)?,
+                    cny_nano: r.get(6)?,
+                },
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
@@ -167,7 +183,7 @@ mod tests {
             next += 1;
             db.execute("INSERT INTO usage_events(plugin_id,file_id,dedup,ts,model,effort,session,subagent,granularity,input,cache_read,cache_write_5m,cache_write_1h,output,reasoning,status,cost,currency)
              VALUES ('fictional',1,?1,?2,?3,?4,?5,0,0,?6,1,2,3,4,4,?7,?8,?9)",
-             params![next,ts,m,e,s,n,unpriced,(!unpriced).then_some(n),(!unpriced).then_some("USD")]).unwrap();
+             params![next,ts,m,e,s,n,unpriced,(!unpriced).then_some(n),(!unpriced).then_some(if n == 30 { "CNY" } else { "USD" })]).unwrap();
         };
         add(Some("s"), "a", Some("low"), 1, 500, false); // 范围之前
         add(Some("s"), "a", Some("low"), 1_000, 20, false);
@@ -196,14 +212,55 @@ mod tests {
                 SessionModel {
                     model: "a".into(),
                     effort: Some("high".into()),
-                    tokens: 120
+                    tokens: 120,
+                    requests: 3,
+                    unpriced_requests: 1,
+                    cost: crate::CurrencyTotals {
+                        usd_nano: 20,
+                        cny_nano: 30
+                    }
                 },
                 SessionModel {
                     model: "b".into(),
                     effort: Some("medium".into()),
-                    tokens: 110
+                    tokens: 110,
+                    requests: 1,
+                    unpriced_requests: 1,
+                    cost: crate::CurrencyTotals::default()
                 }
             ]
+        );
+        let tz = jiff::tz::TimeZone::UTC;
+        let range =
+            crate::UsageRange::between(base.start.unwrap(), base.end.unwrap(), &tz).unwrap();
+        let groups = crate::query_usage_groups(
+            &db,
+            crate::UsageDimension::Session,
+            range,
+            &tz,
+            Some("fictional"),
+            LedgerStatusFilter::All,
+        )
+        .unwrap();
+        let group = groups
+            .iter()
+            .find(|g| g.key == crate::UsageGroupKey::Session(Some("s".into())))
+            .unwrap();
+        assert_eq!(
+            models.iter().map(|m| m.requests).sum::<u64>(),
+            group.totals.requests
+        );
+        assert_eq!(
+            models.iter().map(|m| m.unpriced_requests).sum::<u64>(),
+            group.unpriced_requests
+        );
+        assert_eq!(
+            models.iter().map(|m| m.cost.usd_nano).sum::<i64>(),
+            group.totals.cost.usd_nano
+        );
+        assert_eq!(
+            models.iter().map(|m| m.cost.cny_nano).sum::<i64>(),
+            group.totals.cost.cny_nano
         );
         for filter in [
             base.clone(),

@@ -72,13 +72,15 @@ impl std::fmt::Debug for SessionInfo {
     }
 }
 
-/// 折叠空白，最多读取 13 个规范化 Unicode 标量以判断是否省略。
+const PROMPT_PREVIEW_LIMIT: usize = 60;
+
+/// 折叠空白，超出短名上限才在末尾添加省略号。
 pub fn prompt_preview(raw: &str) -> Option<String> {
     let mut chars = raw
         .split_whitespace()
         .enumerate()
         .flat_map(|(i, word)| (i != 0).then_some(' ').into_iter().chain(word.chars()));
-    let mut preview: String = chars.by_ref().take(12).collect();
+    let mut preview: String = chars.by_ref().take(PROMPT_PREVIEW_LIMIT).collect();
     if preview.is_empty() {
         return None;
     }
@@ -265,6 +267,21 @@ pub enum WriteRequest {
         file: FileState,
         session_info: Vec<SessionInfo>,
         ranked: bool,
+    },
+    /// 仅处理旧短名的候选；绝不随此请求写入普通用量、去重、游标或定价。
+    BackfillPrompts {
+        file_id: i64,
+        file_key: String,
+        plugin_id: String,
+        prompts: std::collections::HashMap<String, String>,
+    },
+    /// 当前来源的短名回填失败；只记录失败文件版本。
+    BackfillPromptFailed {
+        file_id: i64,
+        file_key: String,
+        plugin_id: String,
+        size: u64,
+        mtime: String,
     },
     ResetFile {
         plugin_id: String,

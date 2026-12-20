@@ -97,6 +97,113 @@ pub(crate) fn reset_file_infos(tx: &Transaction<'_>, file: i64) -> Result<(), St
     Ok(())
 }
 
+/// 历史来源只是筛选条件，路径本身不授予读取权限。
+pub struct PromptBackfillFile {
+    pub id: i64,
+    pub plugin_id: String,
+    pub stream_id: String,
+    pub path: std::path::PathBuf,
+    pub file_key: String,
+    pub failed_stamp: Option<(u64, String)>,
+}
+
+impl PromptBackfillFile {
+    /// 文件身份不同不能覆盖该历史来源；同一身份只有失败签名不同才需要重新打开内容。
+    pub fn needs_attempt(&self, key: &str, size: u64, mtime: &str) -> bool {
+        key == self.file_key
+            && !matches!(&self.failed_stamp, Some((failed_size, failed_mtime))
+                if *failed_size == size && failed_mtime == mtime)
+    }
+}
+
+pub fn pending_prompt_files(
+    db: &rusqlite::Connection,
+) -> Result<Vec<PromptBackfillFile>, StoreError> {
+    let mut stmt = db.prepare(
+        "SELECT DISTINCT f.id,f.plugin_id,f.stream_id,f.path,f.file_key,q.failed_size,q.failed_mtime
+         FROM prompt_backfill_v12 q JOIN session_info_sources s ON s.seq=q.source_seq
+         JOIN files f ON f.id=s.file_id AND f.file_key=q.file_key
+         WHERE s.prompt=q.old_prompt ORDER BY f.id",
+    )?;
+    Ok(stmt
+        .query_map([], |r| {
+            Ok(PromptBackfillFile {
+                id: r.get(0)?,
+                plugin_id: r.get(1)?,
+                stream_id: r.get(2)?,
+                path: r.get::<_, String>(3)?.into(),
+                file_key: r.get(4)?,
+                failed_stamp: r.get::<_, Option<u64>>(5)?.zip(r.get(6)?),
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// 读失败只记这一版来源，不修改普通文件状态或历史短名。
+pub(crate) fn record_prompt_failure(
+    db: &rusqlite::Connection,
+    file: i64,
+    plugin: &str,
+    key: &str,
+    size: u64,
+    mtime: &str,
+) -> Result<(), StoreError> {
+    db.execute(
+        "UPDATE prompt_backfill_v12 SET failed_size=?4,failed_mtime=?5
+         WHERE source_seq IN (
+             SELECT s.seq FROM files f JOIN session_info_sources s ON s.file_id=f.id
+             JOIN prompt_backfill_v12 q ON q.source_seq=s.seq AND q.file_key=f.file_key
+             WHERE f.id=?1 AND f.plugin_id=?2 AND f.file_key=?3 AND s.prompt=q.old_prompt
+         )",
+        params![file, plugin, key, size, mtime],
+    )?;
+    Ok(())
+}
+
+/// 完整读完便消费同一来源的候选；只将同一前缀且真正变长的新短名写入。
+pub(crate) fn backfill_prompts(
+    db: &mut rusqlite::Connection,
+    file: i64,
+    plugin: &str,
+    key: &str,
+    prompts: &std::collections::HashMap<String, String>,
+) -> Result<bool, StoreError> {
+    let tx = db.transaction()?;
+    let candidates = tx
+        .prepare_cached(
+            "SELECT s.seq,s.session,q.old_prompt FROM prompt_backfill_v12 q
+         JOIN session_info_sources s ON s.seq=q.source_seq
+         JOIN files f ON f.id=s.file_id AND f.file_key=q.file_key
+         WHERE f.id=?1 AND f.plugin_id=?2 AND f.file_key=?3 AND s.prompt=q.old_prompt",
+        )?
+        .query_map(params![file, plugin, key], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut changed = false;
+    for (seq, session, old) in candidates {
+        if old.chars().count() == 13
+            && let Some(prefix) = old.strip_suffix('…')
+            && let Some(new) = prompts.get(&session).and_then(|p| model::prompt_preview(p))
+            && new.starts_with(prefix)
+            && new.chars().count() > old.chars().count()
+        {
+            tx.execute(
+                "UPDATE session_info_sources SET prompt=?1 WHERE seq=?2",
+                params![new, seq],
+            )?;
+            changed |= refresh(&tx, plugin, &session)?;
+        }
+        tx.execute("DELETE FROM prompt_backfill_v12 WHERE source_seq=?1", [seq])?;
+    }
+    tx.commit()?;
+    Ok(changed)
+}
+
 #[derive(Default)]
 pub(crate) struct Names {
     plugins: std::collections::HashMap<String, PluginNames>,

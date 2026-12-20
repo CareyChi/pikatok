@@ -99,6 +99,7 @@ struct StreamEntry {
 }
 
 type StateKey = (String, String, PathBuf);
+type KeyedPrompts = (String, HashMap<String, String>);
 
 pub struct UsageEngine {
     discovery: Discovery,
@@ -394,6 +395,54 @@ impl UsageEngine {
         sink: &mut dyn UsageSink,
     ) -> Result<ScanReport, IngestError> {
         self.read_files(files, sink, true)
+    }
+
+    /// 从文件开头收集历史短名，不使用或更新正常扫描的游标。
+    pub fn collect_historical_prompts(
+        &mut self,
+        file: &DiscoveredFile,
+    ) -> Result<Option<KeyedPrompts>, IngestError> {
+        if self.is_cancelled() {
+            return Err(IngestError::Cancelled);
+        }
+        let Some(entry) = self
+            .streams
+            .get(&(file.plugin_id.clone(), file.stream_id.clone()))
+        else {
+            return Ok(None);
+        };
+        let key = match (self.file_key)(&file.path) {
+            Ok(key) => key,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let compressed = is_compressed(&file.path, entry.stream.compression.as_ref());
+        let mut sink = HistoricalPrompts::default();
+        let mut run = Run::new(
+            &mut sink,
+            None,
+            &self.cancel,
+            entry,
+            file,
+            compressed,
+            &key,
+            self.batch_limit,
+            None,
+        )?;
+        run.read(None)?;
+        if self.is_cancelled() {
+            return Err(IngestError::Cancelled);
+        }
+        // 坏记录和末尾未写完的行由读取器跳过；整文件失败或 SQLite 未读完不能消费待办。
+        if run.content_failed
+            || (matches!(entry.stream.format, StreamFormat::Sqlite) && !run.sqlite_complete)
+        {
+            return Ok(None);
+        }
+        if (self.file_key)(&file.path)? != key {
+            return Ok(None);
+        }
+        Ok(Some((key, sink.0)))
     }
 
     fn read_files(
@@ -731,6 +780,26 @@ impl BatchSink for FilePipe {
         let _ = self.0.send(Piece::Quota(reports));
     }
 }
+#[derive(Default)]
+struct HistoricalPrompts(HashMap<String, String>);
+
+impl BatchSink for HistoricalPrompts {
+    fn batch(
+        &mut self,
+        _: Vec<(UsageRecord, DuplicatePolicy)>,
+        session_info: Vec<SessionInfo>,
+        _: FileState,
+    ) {
+        for info in session_info {
+            if let Some(prompt) = info.prompt.filter(|prompt| !prompt.is_empty()) {
+                self.0.entry(info.session).or_insert(prompt);
+            }
+        }
+    }
+
+    fn passive_quota(&mut self, _: Reports) {}
+}
+
 struct Reader<'a> {
     sqlite_stamps: &'a HashMap<StateKey, Box<SqliteStamp>>,
     streams: &'a HashMap<(String, String), StreamEntry>,
@@ -869,6 +938,7 @@ fn unchanged_state(prev: &FileState, next: &FileState, sqlite: bool) -> bool {
 /// 一个文件的一次读取：累积记录，按批送出并推进文件状态。
 struct Run<'a> {
     sqlite_complete: bool,
+    content_failed: bool,
     sink: &'a mut dyn BatchSink,
     progress: Option<&'a ScanProgress>,
     cancel: &'a AtomicBool,
@@ -927,6 +997,7 @@ impl<'a> Run<'a> {
         };
         Ok(Self {
             sqlite_complete: false,
+            content_failed: false,
             sink,
             progress,
             cancel,
@@ -1152,6 +1223,7 @@ impl<'a> Run<'a> {
         self.ctx = FileContext::default();
         self.base_bad = 0;
         self.bad = u64::from(!self.entry.runner.metadata_only());
+        self.content_failed = true;
         self.last_error = Some(error.to_string());
         let mut state = self.snapshot();
         state.size = self.file.size;

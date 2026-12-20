@@ -2,7 +2,7 @@
 //! 阈值提醒与快照清理。
 //!
 //! 服务线程持有 [`Accounts`] 与写请求发送端，按到达顺序处理句柄请求和查询结果；查询在另一线程
-//! 由 [`QuotaEngine::run`] 逐个执行。没有到期刷新与新请求时各线程都阻塞在通道上。
+//! 由 [`QuotaEngine::run_with_refresh_status`] 逐个执行。没有到期刷新与新请求时各线程都阻塞在通道上。
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -226,6 +226,14 @@ impl QuotaService {
 }
 
 pub fn spawn_quota_service(config: QuotaServiceConfig) -> Result<QuotaService, QuotaServiceError> {
+    spawn_quota_service_with_refresh(config, |_| {})
+}
+
+/// 订阅手动刷新批次的开始与结束，包含等待查询的时间。
+pub fn spawn_quota_service_with_refresh(
+    config: QuotaServiceConfig,
+    on_refreshing: impl FnMut(bool) + Send + 'static,
+) -> Result<QuotaService, QuotaServiceError> {
     let (sender, messages) = unbounded();
     let (warnings_tx, warnings) = unbounded();
     let accounts = Accounts::new(
@@ -248,6 +256,8 @@ pub fn spawn_quota_service(config: QuotaServiceConfig) -> Result<QuotaService, Q
         credentials: config.io.credentials,
         notify: config.io.notify,
         on_started: config.on_started,
+        on_refreshing: Box::new(on_refreshing),
+        refreshing: false,
         last: Arc::new(Mutex::new(config.settings.quota.last_refresh_at())),
         on_attempt: config.on_attempt,
         messages: sender.clone(),
@@ -306,6 +316,8 @@ struct Worker {
     credentials: Arc<dyn CredentialReader + Send + Sync>,
     notify: Notify,
     on_started: Box<dyn FnMut(i64) + Send>,
+    on_refreshing: Box<dyn FnMut(bool) + Send>,
+    refreshing: bool,
     last: Arc<Mutex<Option<Timestamp>>>,
     on_attempt: Arc<dyn Fn(Timestamp) + Send + Sync>,
     messages: Sender<Message>,
@@ -317,6 +329,14 @@ struct Worker {
     sent: HashMap<i64, HashSet<AlertRecord>>,
     /// 最近一次清理快照的 UTC 日序号。
     pruned_day: Option<i64>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if self.refreshing {
+            (self.on_refreshing)(false);
+        }
+    }
 }
 
 impl Worker {
@@ -443,9 +463,11 @@ impl Worker {
             .spawn(move || {
                 for outcome in outcomes {
                     if messages.send(Message::Outcome(outcome)).is_err() {
-                        break;
+                        return;
                     }
                 }
+                // 查询线程异常退出时也结束尚未完成的手动刷新。
+                let _ = messages.send(Message::Outcome(QuotaOutcome::Refreshing(false)));
             })
             .map_err(QuotaServiceError::Spawn)?;
         let http = Arc::clone(&self.http);
@@ -460,7 +482,7 @@ impl Worker {
                     fs: &*credentials,
                     clock: &SystemClock,
                 };
-                engine.run(&io, &command_queue, &outcome_sender);
+                engine.run_with_refresh_status(&io, &command_queue, &outcome_sender);
             })
             .map_err(QuotaServiceError::Spawn)?;
         Ok(Engine {
@@ -514,7 +536,7 @@ impl Worker {
             default_refresh_secs: self.default_refresh_secs,
         })?;
         for id in edited {
-            engine.send(QuotaCommand::Refresh(id))?;
+            engine.send(QuotaCommand::AccountChanged(id))?;
         }
         Ok(())
     }
@@ -547,6 +569,12 @@ impl Worker {
     fn outcome(&mut self, outcome: QuotaOutcome) -> Result<(), QuotaServiceError> {
         match outcome {
             QuotaOutcome::Started { account_id } => (self.on_started)(account_id),
+            QuotaOutcome::Refreshing(refreshing) => {
+                if self.refreshing != refreshing {
+                    self.refreshing = refreshing;
+                    (self.on_refreshing)(refreshing);
+                }
+            }
             QuotaOutcome::Finished { account_id, result } => {
                 let result = result.map_err(|error| (error.kind, error.message));
                 let report = result.as_ref().ok().cloned();
@@ -786,7 +814,7 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
     }
 
     /// 固定返回已用 85%，把请求的鉴权头送给测试。
-    struct FakeHttp(Sender<String>);
+    struct FakeHttp(Sender<String>, Option<Receiver<u16>>);
 
     impl HttpClient for FakeHttp {
         fn send(
@@ -798,7 +826,10 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
                 .send(request.headers["Authorization"].clone())
                 .unwrap();
             Ok(HttpResponse {
-                status: 200,
+                status: match &self.1 {
+                    Some(status) => status.recv_timeout(WAIT).unwrap(),
+                    None => 200,
+                },
                 location: None,
                 body: br#"{"used":85}"#.to_vec(),
             })
@@ -871,6 +902,7 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
         signals: Receiver<ChangeSignal>,
         requests: Receiver<String>,
         started: Receiver<i64>,
+        refreshing: Receiver<bool>,
         notifications: Receiver<(String, String)>,
     }
 
@@ -916,12 +948,23 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
             secrets: &MemorySecrets,
             settings: Settings,
         ) -> Self {
+            Self::with_response(dir, plugins, secrets, settings, None)
+        }
+
+        fn with_response(
+            dir: &TestDir,
+            plugins: Vec<LoadedPlugin>,
+            secrets: &MemorySecrets,
+            settings: Settings,
+            status: Option<Receiver<u16>>,
+        ) -> Self {
             let writer = writer(&dir.db());
             let (signals, account_changes) = split_account_signals(writer.signals.clone()).unwrap();
             let (request_tx, requests) = unbounded();
             let (started_tx, started) = unbounded();
+            let (refresh_tx, refreshing) = unbounded();
             let (notification_tx, notifications) = unbounded();
-            let service = spawn_quota_service(QuotaServiceConfig {
+            let config = QuotaServiceConfig {
                 db_path: dir.db(),
                 writer: writer.sender.clone(),
                 account_changes,
@@ -929,7 +972,7 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
                 env: dir.env(),
                 settings,
                 io: QuotaIo {
-                    http: Arc::new(FakeHttp(request_tx)),
+                    http: Arc::new(FakeHttp(request_tx, status)),
                     query_secrets: Arc::new(secrets.clone()),
                     account_secrets: Box::new(secrets.clone()),
                     credentials: Arc::new(SystemCredentialReader),
@@ -941,6 +984,9 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
                 },
                 on_started: Box::new(move |id| started_tx.send(id).unwrap()),
                 on_attempt: Arc::new(|_| {}),
+            };
+            let service = spawn_quota_service_with_refresh(config, move |value| {
+                refresh_tx.send(value).unwrap();
             })
             .unwrap();
             Self {
@@ -949,6 +995,7 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
                 signals,
                 requests,
                 started,
+                refreshing,
                 notifications,
             }
         }
@@ -978,6 +1025,57 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
             // 服务仍持有写请求发送端时这里不会返回。
             self.writer.join().unwrap();
         }
+    }
+
+    #[test]
+    fn manual_refresh_ends_after_failure_or_account_deletion_in_flight() {
+        for delete in [false, true] {
+            let dir = TestDir::new();
+            let (reply, status) = unbounded();
+            let fixture = Fixture::with_response(
+                &dir,
+                load("example-manual", MANUAL),
+                &MemorySecrets::default(),
+                Settings::default(),
+                Some(status),
+            );
+            let id = fixture.save_account(Some(0));
+            fixture.service.control.refresh(id).unwrap();
+            assert!(fixture.refreshing.recv_timeout(WAIT).unwrap());
+            fixture.requests.recv_timeout(WAIT).unwrap();
+            if delete {
+                fixture
+                    .service
+                    .control
+                    .accounts(move |accounts| accounts.delete(id).unwrap())
+                    .unwrap();
+                fixture.barrier();
+            }
+            reply.send(if delete { 200 } else { 429 }).unwrap();
+            assert!(!fixture.refreshing.recv_timeout(WAIT).unwrap());
+            fixture.shutdown();
+        }
+    }
+
+    #[test]
+    fn stopping_clears_queued_manual_refresh() {
+        let dir = TestDir::new();
+        let mut settings = Settings::default();
+        settings.quota.set_last_refresh_at(Some(Timestamp::now()));
+        let fixture = Fixture::with_settings(
+            &dir,
+            load("example-manual", MANUAL),
+            &MemorySecrets::default(),
+            settings,
+        );
+        fixture.save_account(Some(0));
+        fixture.service.control.refresh_all().unwrap();
+        let refreshing = fixture.refreshing.clone();
+        assert!(refreshing.recv_timeout(WAIT).unwrap());
+        assert!(fixture.started.try_recv().is_err());
+        fixture.shutdown();
+        assert!(!refreshing.try_recv().unwrap());
+        assert!(refreshing.try_recv().is_err());
     }
 
     #[test]
@@ -1119,15 +1217,12 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
         );
 
         // 下限内的手动刷新保持待处理，同一周期的再次查询不重复通知。
+        assert!(fixture.refreshing.try_recv().is_err());
         fixture.service.control.refresh(id).unwrap();
+        assert!(fixture.refreshing.recv_timeout(WAIT).unwrap());
         assert!(fixture.started.recv_timeout(QUIET).is_err());
-        assert_eq!(
-            fixture
-                .started
-                .recv_timeout(Duration::from_secs(65))
-                .unwrap(),
-            id
-        );
+        assert_eq!(fixture.started.recv_timeout(WAIT).unwrap(), id);
+        assert!(!fixture.refreshing.recv_timeout(WAIT).unwrap());
         assert_eq!(fixture.quota_changed(), id);
         fixture.barrier();
         assert!(fixture.notifications.try_recv().is_err());
@@ -1242,6 +1337,7 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
         fixture.service.control.refresh_all().unwrap();
         fixture.barrier();
         assert!(fixture.requests.recv_timeout(QUIET).is_err());
+        assert!(fixture.refreshing.try_recv().is_err());
         assert_eq!(rows().len(), 1);
         fixture.shutdown();
     }

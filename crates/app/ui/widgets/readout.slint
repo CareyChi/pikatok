@@ -1,5 +1,6 @@
 // 读数：数值用等宽字体（系统字体数字不等宽时改用 font_mono），单位与说明用次要文字。
 import { Theme } from "../theme.slint";
+import { NumText } from "num_text.slint";
 
 export enum ReadoutSize {
     normal,
@@ -13,6 +14,8 @@ export component Readout {
     in property <string> caption: "";
     in property <ReadoutSize> size: ReadoutSize.normal;
     in property <bool> muted: false;
+    // 同排界面文字字号；大于 0 时使用 NumText 与其基线对齐，默认仅在带单位时对齐。
+    in property <length> ref-size: root.unit != "" ? Theme.font_size_md : Theme.zero;
 
     horizontal-stretch: 0;
     vertical-stretch: 0;
@@ -30,7 +33,15 @@ export component Readout {
         HorizontalLayout {
             spacing: Theme.space_4;
             alignment: start;
-            Text {
+            if root.ref-size > Theme.zero : NumText {
+                text: root.value;
+                color: root.muted ? Theme.text_dim : Theme.text;
+                font-size: root.value_size;
+                ref-size: root.ref-size;
+                overflow: elide;
+                max-width: 280px;
+            }
+            if root.ref-size <= Theme.zero : Text {
                 text: root.value;
                 color: root.muted ? Theme.text_dim : Theme.text;
                 font-size: root.value_size;

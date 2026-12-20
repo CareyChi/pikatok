@@ -319,7 +319,7 @@
 | `mcode` | `local_runtime_sessions.title`，按 `session_id` 关联，不取 `agent_name` | `local_runtime_message_rows` 中用户角色的 `data_json.msg_content`；父标识取 `local_runtime_sessions.parent_session_id`。 |
 | `gemini-cli`、`grok-build`、`oh-my-pi`、`zcode` | 无本机样本证明的新增来源 | 不凭同类客户端推测字段。 |
 
-表中来源核实日期：2026-12-20；其中原有随用量保存的标题字段亦在 2026-12-12 核实。没有本机样本的来源已在对应行单列。提示词仅在读取时合并空白、去首尾空白，前 12 个 Unicode 字符之外以“…”代替；本文不列任何实际会话的字段值。
+表中来源核实日期：2026-12-20；其中原有随用量保存的标题字段亦在 2026-12-12 核实。没有本机样本的来源已在对应行单列。提示词仅在读取时合并空白、去首尾空白，前 60 个 Unicode 标量之外以“…”代替；本文不列任何实际会话的字段值。
 OpenCode 按 `session_message.time_updated`、`session_v2.time_updated` 分别保存增量水位；MCode 分别保存用量 `id`、会话 `updated_at_ms`、消息 `id`。每个库使用同一条只读查询，只有标题更新时不等待新的用量或消息，也不把名称记录当作用量。
 
 ### 2.20 按需会话内容

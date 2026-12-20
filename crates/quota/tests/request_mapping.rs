@@ -206,6 +206,27 @@ used_percent = { response = "first", path = "/percentage" }
 }
 
 #[test]
+fn non_json_errors_are_classified_by_status() {
+    let manifest = make_manifest(SIMPLE);
+    for (status, body, expected) in [
+        (429, "", QuotaErrorKind::RateLimited),
+        (429, "<html>Busy</html>", QuotaErrorKind::RateLimited),
+        (401, "", QuotaErrorKind::CredentialRejected),
+        (403, "Forbidden", QuotaErrorKind::CredentialRejected),
+        (500, "", QuotaErrorKind::HttpStatus),
+    ] {
+        let fake = Fake::new(vec![response(status, body)]);
+        assert_eq!(
+            fetch(&manifest, &fake, &BTreeMap::new(), &BTreeMap::new())
+                .unwrap_err()
+                .kind,
+            expected,
+            "HTTP {status} {body}"
+        );
+    }
+}
+
+#[test]
 fn status_errors_stop_sequence_and_repeated_calls_are_independent() {
     let manifest = make_manifest(SIMPLE);
     let fake = Fake::new(vec![

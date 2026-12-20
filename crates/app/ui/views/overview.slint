@@ -3,6 +3,7 @@
 // 下半区为整宽汇总与明细表（LedgerView），表格向后翻时按滚动量向上延伸覆盖上半区。
 // 数据与回调放在 OverviewData，由 src/bridge/main_window/overview.rs 接入。
 import { Theme } from "../theme.slint";
+import { Easing } from "../widgets/easing.slint";
 import { MetricCell } from "../widgets/metric_cell.slint";
 import { RangeChart, RangeBar } from "../widgets/range_chart.slint";
 import { QuotaBlock, QuotaRowView } from "../widgets/quota_block.slint";
@@ -25,10 +26,12 @@ export global OverviewData {
     // 订阅额度块：不随时间范围与软件选择变化
     in property <bool> quota_loaded;
     in property <bool> quota_failed;
+    in property <bool> quota_refreshing;
     in property <bool> has_accounts;
     in property <[QuotaRowView]> quota_rows;
 
     callback add_account_activated();
+    callback refresh_quota();
     // 后台读取结束，由 Rust 侧取走结果
     callback results_ready();
     callback quota_results_ready();
@@ -77,10 +80,21 @@ export component OverviewView inherits Rectangle {
     private property <length> drawer_left: i-top.x + i-divider.x;
     private property <length> drawer_w: max(Theme.zero, root.width - self.drawer_left);
 
-    // 读数选中块与时间范围共用三次缓入缓出曲线。
-    pure function ease-in-out(t: float) -> float {
-        let k = 2 - 2 * t;
-        return t <= 0 ? 0 : t >= 1 ? 1 : t < 0.5 ? 4 * t * t * t : 1 - k * k * k / 2;
+    // 刷新图标：绕 (8, 8) 顺时针旋转后的坐标，保留两位小数避免科学计数法。
+    pure function rot_x(px: float, py: float, c: float, s: float) -> float {
+        return round((8 + px * c - py * s) * 100) / 100;
+    }
+    pure function rot_y(px: float, py: float, c: float, s: float) -> float {
+        return round((8 + px * s + py * c) * 100) / 100;
+    }
+    pure function refresh_icon_path(a: angle) -> string {
+        let c = cos(a);
+        let s = sin(a);
+        return "M " + root.rot_x(3.897, -2.25, c, s) + " " + root.rot_y(3.897, -2.25, c, s)
+            + " A 4.5 4.5 0 1 1 " + root.rot_x(0, -4.5, c, s) + " " + root.rot_y(0, -4.5, c, s)
+            + " M " + root.rot_x(-1.9, -6.4, c, s) + " " + root.rot_y(-1.9, -6.4, c, s)
+            + " L " + root.rot_x(0.3, -4.5, c, s) + " " + root.rot_y(0.3, -4.5, c, s)
+            + " L " + root.rot_x(-1.9, -2.6, c, s) + " " + root.rot_y(-1.9, -2.6, c, s);
     }
 
     // 收起严格沿同一条三次缓出曲线倒放；反向时以剩余相位决定时长。
@@ -176,7 +190,9 @@ export component OverviewView inherits Rectangle {
                             metric4.title-natural + Theme.space_16 > metric4.width
                             ? Theme.font_size_compact_label : Theme.font_size_lg;
 
-                        // 选中底与左侧强调条合为一个滑动块：滑动中保留亚像素，终点直接落到物理像素对齐的 target-x / target-w。
+                        // 选中底滑行（Theme.motion_slide，240ms，缓入缓出）与左侧黄条
+                        // （旧格 Theme.motion_edge_out 90ms 从满高收短到底，新格在滑行到达后
+                        // Theme.motion_edge_in 140ms 从底边长到满高）共用单一采样时刻 anim-now。
                         private property <int> metric: root.chart-metric;
                         private property <bool> shown: OverviewData.loaded;
                         private property <bool> reduced: Theme.reduce_motion;
@@ -196,54 +212,106 @@ export component OverviewView inherits Rectangle {
                             : self.x5 - self.x4;
                         private property <length> sel-from-x: Theme.zero;
                         private property <length> sel-from-w: Theme.zero;
+                        private property <bool> anim-active: false;
                         private property <bool> sel-moving: false;
                         private property <duration> sel-started: 0ms;
+                        private property <bool> edge-out-active: false;
+                        private property <int> edge-out-idx: 0;
+                        private property <float> edge-out-from: 0;
+                        private property <duration> edge-out-started: 0ms;
+                        private property <duration> anim-now: self.anim-active ? animation-tick() : 0ms;
+                        private property <duration> sel-elapsed: self.anim-now - self.sel-started;
                         private property <float> sel-u: !self.sel-moving || Theme.motion_slide == 0ms ? 1
-                            : clamp((animation-tick() - self.sel-started) / Theme.motion_slide, 0, 1);
-                        private property <float> sel-eased: root.ease-in-out(self.sel-u);
+                            : clamp(self.sel-elapsed / Theme.motion_slide, 0, 1);
+                        private property <float> sel-eased: Easing.curve_io(self.sel-u);
                         private property <length> sel-x: !self.sel-moving
                             ? self.target-x
                             : self.sel-from-x + (self.target-x - self.sel-from-x) * self.sel-eased;
                         private property <length> sel-w: !self.sel-moving
                             ? self.target-w
                             : self.sel-from-w + (self.target-w - self.sel-from-w) * self.sel-eased;
+                        private property <float> edge-out-u: !self.edge-out-active || Theme.motion_edge_out == 0ms ? 1
+                            : clamp((self.anim-now - self.edge-out-started) / Theme.motion_edge_out, 0, 1);
+                        private property <float> edge-in-u: !self.sel-moving
+                            ? 1
+                            : Theme.motion_edge_in == 0ms
+                                ? (self.sel-elapsed >= Theme.motion_slide ? 1 : 0)
+                                : clamp((self.sel-elapsed - Theme.motion_slide) / Theme.motion_edge_in, 0, 1);
+                        private property <float> edge-out-val: !self.edge-out-active || self.edge-out-u >= 1
+                            ? 0
+                            : self.edge-out-from * (1 - Easing.curve_out(self.edge-out-u));
+                        private property <float> edge-in-val: !self.sel-moving
+                            ? 1
+                            : Easing.curve_out(self.edge-in-u);
+                        private property <bool> anim-done: self.anim-active
+                            && (!self.sel-moving || (self.sel-u >= 1 && self.edge-in-u >= 1))
+                            && (!self.edge-out-active || self.edge-out-u >= 1);
+                        pure function cell-edge(index: int) -> float {
+                            let out_v = self.edge-out-active && index == self.edge-out-idx ? self.edge-out-val : 0;
+                            let in_v = index == self.sel-target ? self.edge-in-val : 0;
+                            return max(out_v, in_v);
+                        }
                         init => {
                             self.sel-target = self.metric;
                             self.sel-moving = false;
+                            self.edge-out-active = false;
+                            self.anim-active = false;
                             self.sel-ready = true;
                         }
-                        changed sel-u => {
-                            if self.sel-moving && self.sel-u >= 1 {
+                        changed anim-done => {
+                            if self.anim-done {
                                 self.sel-moving = false;
+                                self.edge-out-active = false;
+                                self.anim-active = false;
                             }
                         }
                         changed readout-width => {
                             self.sel-moving = false;
+                            self.edge-out-active = false;
+                            self.anim-active = false;
                         }
                         changed unit-phx => {
                             self.sel-moving = false;
+                            self.edge-out-active = false;
+                            self.anim-active = false;
                         }
                         changed reduced => {
                             if self.reduced {
                                 self.sel-moving = false;
+                                self.edge-out-active = false;
+                                self.anim-active = false;
                             }
                         }
                         changed shown => {
                             self.sel-target = self.metric;
                             self.sel-moving = false;
+                            self.edge-out-active = false;
+                            self.anim-active = false;
                         }
                         changed metric => {
                             if !self.sel-ready || !self.shown || Theme.reduce_motion || Theme.motion_slide == 0ms {
                                 self.sel-target = self.metric;
                                 self.sel-moving = false;
+                                self.edge-out-active = false;
+                                self.anim-active = false;
                             } else if self.sel-target != self.metric {
+                                let now = animation-tick();
                                 let cur-x = self.sel-x;
                                 let cur-w = self.sel-w;
+                                let cur-in = self.edge-in-val;
+                                let prev-target = self.sel-target;
+                                if cur-in > 0 {
+                                    self.edge-out-idx = prev-target;
+                                    self.edge-out-from = cur-in;
+                                    self.edge-out-started = now;
+                                    self.edge-out-active = true;
+                                }
                                 self.sel-from-x = cur-x;
                                 self.sel-from-w = cur-w;
                                 self.sel-target = self.metric;
-                                self.sel-started = animation-tick();
+                                self.sel-started = now;
                                 self.sel-moving = true;
+                                self.anim-active = true;
                             }
                         }
 
@@ -253,14 +321,6 @@ export component OverviewView inherits Rectangle {
                             width: i-readouts.sel-w;
                             height: parent.height;
                             background: Theme.charge_off;
-
-                            Rectangle {
-                                x: Theme.zero;
-                                y: Theme.zero;
-                                width: Theme.selected_stroke(1phx);
-                                height: parent.height;
-                                background: Theme.charge;
-                            }
                         }
                         if !OverviewData.loaded : Text {
                             width: 100%;
@@ -284,6 +344,7 @@ export component OverviewView inherits Rectangle {
                             label: @tr("折算金额");
                             value: OverviewData.cost;
                             selected: root.chart-metric == 0;
+                            edge: i-readouts.cell-edge(0);
                             clicked => {
                                 if !SessionData.opened && root.reveal == 0 { root.metric-selected(0); }
                             }
@@ -300,6 +361,7 @@ export component OverviewView inherits Rectangle {
                             label: @tr("Token 用量");
                             value: OverviewData.tokens;
                             selected: root.chart-metric == 1;
+                            edge: i-readouts.cell-edge(1);
                             clicked => {
                                 if !SessionData.opened && root.reveal == 0 { root.metric-selected(1); }
                             }
@@ -316,6 +378,7 @@ export component OverviewView inherits Rectangle {
                             label: @tr("请求数");
                             value: OverviewData.requests;
                             selected: root.chart-metric == 2;
+                            edge: i-readouts.cell-edge(2);
                             clicked => {
                                 if !SessionData.opened && root.reveal == 0 { root.metric-selected(2); }
                             }
@@ -332,6 +395,7 @@ export component OverviewView inherits Rectangle {
                             label: @tr("缓存命中率");
                             value: OverviewData.hit_rate;
                             selected: root.chart-metric == 3;
+                            edge: i-readouts.cell-edge(3);
                             clicked => {
                                 if !SessionData.opened && root.reveal == 0 { root.metric-selected(3); }
                             }
@@ -348,6 +412,7 @@ export component OverviewView inherits Rectangle {
                             label: @tr("输出占比");
                             value: OverviewData.output_share;
                             selected: root.chart-metric == 4;
+                            edge: i-readouts.cell-edge(4);
                             clicked => {
                                 if !SessionData.opened && root.reveal == 0 { root.metric-selected(4); }
                             }
@@ -461,8 +526,138 @@ export component OverviewView inherits Rectangle {
                 i-title := OverviewLabel {
                     x: i-top.right_x;
                     y: -Theme.space_4;
-                    width: max(Theme.zero, parent.width - self.x);
+                    width: min(self.preferred-width, max(Theme.zero, parent.width - self.x - Theme.space_8 - Theme.space_24));
                     text: @tr("订阅额度");
+                }
+
+                // 刷新额度图标按钮：放在标题文字右侧 space_8 处，垂直居中；不改变标题行高度。
+                i-refresh-btn := Rectangle {
+                    x: i-title.x + i-title.width + Theme.space_8;
+                    y: i-title.y + (i-title.height - self.height) / 2;
+                    width: Theme.space_24;
+                    height: Theme.space_24;
+                    border-radius: Theme.radius_control;
+                    forward-focus: i-refresh-focus;
+                    accessible-role: button;
+                    accessible-label: @tr("刷新额度");
+                    accessible-action-default => {
+                        if root.underlay-active && !OverviewData.quota_refreshing {
+                            OverviewData.refresh_quota();
+                        }
+                    }
+
+                    private property <float> hover_t: i-refresh-touch.has-hover ? 1 : 0;
+                    animate hover_t {
+                        duration: i-refresh-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover;
+                        easing: ease-out;
+                    }
+                    background: Theme.hover_fill.mix(Theme.transparent_color, self.hover_t);
+
+                    private property <bool> refreshing: OverviewData.quota_refreshing;
+                    private property <bool> reduced: Theme.reduce_motion;
+                    private property <bool> spinning: false;
+                    private property <duration> spin-started: 0ms;
+                    private property <duration> spin-stop-at: 0ms;
+                    private property <bool> stop-pending: false;
+                    private property <duration> spin-period: 800ms;
+                    private property <duration> spin-now: self.spinning ? animation-tick() : self.spin-started;
+                    private property <duration> spin-elapsed: self.spinning ? max(0ms, self.spin-now - self.spin-started) : 0ms;
+                    private property <bool> spin-done: self.spinning && self.stop-pending && self.spin-elapsed >= self.spin-stop-at;
+                    private property <angle> spin-angle: self.spinning && !self.reduced
+                        ? ((self.spin-elapsed / 1ms) / (self.spin-period / 1ms) * 360deg)
+                        : 0deg;
+
+                    init => {
+                        if self.refreshing && !self.reduced {
+                            self.spin-started = animation-tick();
+                            self.spinning = true;
+                        }
+                    }
+                    changed refreshing => {
+                        if self.refreshing {
+                            self.stop-pending = false;
+                            if !self.reduced && !self.spinning {
+                                self.spin-started = animation-tick();
+                                self.spinning = true;
+                            }
+                        } else if self.spinning {
+                            let elapsed-ms = max(0, (animation-tick() - self.spin-started) / 1ms);
+                            let period-ms = self.spin-period / 1ms;
+                            let turns = max(1, ceil(elapsed-ms / period-ms));
+                            self.spin-stop-at = turns * self.spin-period;
+                            self.stop-pending = true;
+                        }
+                    }
+                    changed reduced => {
+                        if self.reduced {
+                            self.spinning = false;
+                            self.stop-pending = false;
+                        } else if self.refreshing && !self.spinning {
+                            self.spin-started = animation-tick();
+                            self.spinning = true;
+                            self.stop-pending = false;
+                        }
+                    }
+                    changed spin-done => {
+                        if self.spin-done {
+                            self.spinning = false;
+                            self.stop-pending = false;
+                        }
+                    }
+
+                    Path {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
+                        width: Theme.icon_size;
+                        height: Theme.icon_size;
+                        viewbox-x: 0;
+                        viewbox-y: 0;
+                        viewbox-width: 16;
+                        viewbox-height: 16;
+                        fill: Theme.transparent_color;
+                        stroke: parent.reduced && parent.refreshing
+                            ? Theme.charge
+                            : Theme.text.mix(Theme.text_mid, parent.hover_t);
+                        stroke-width: Theme.icon_stroke;
+                        stroke-line-cap: LineCap.round;
+                        stroke-line-join: LineJoin.round;
+                        commands: root.refresh_icon_path(parent.spin-angle);
+                    }
+
+                    i-refresh-touch := TouchArea {
+                        enabled: root.underlay-active;
+                        mouse-cursor: OverviewData.quota_refreshing ? default : pointer;
+                        clicked => {
+                            if !OverviewData.quota_refreshing {
+                                OverviewData.refresh_quota();
+                            }
+                        }
+                    }
+
+                    i-refresh-focus := FocusScope {
+                        enabled: root.underlay-active;
+                        x: Theme.zero;
+                        width: Theme.zero;
+                        key-pressed(event) => {
+                            if event.text == Key.Space || event.text == Key.Return {
+                                if !OverviewData.quota_refreshing {
+                                    OverviewData.refresh_quota();
+                                }
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+
+                    if i-refresh-focus.has-focus : Rectangle {
+                        x: -Theme.focus_ring_width;
+                        y: -Theme.focus_ring_width;
+                        width: parent.width + Theme.focus_ring_width * 2;
+                        height: parent.height + Theme.focus_ring_width * 2;
+                        border-radius: Theme.radius_control + Theme.focus_ring_width;
+                        border-width: Theme.focus_ring_width;
+                        border-color: Theme.focus_ring;
+                    }
                 }
             }
         }

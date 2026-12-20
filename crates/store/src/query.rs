@@ -753,8 +753,12 @@ pub fn query_usage_groups(
         LedgerStatusFilter::All => "",
         LedgerStatusFilter::Unpriced => "WHERE r.status <> 0",
     };
-    let transaction = connection.unchecked_transaction()?;
-    let mut statement = transaction.prepare_cached(&format!(
+    // 账本将分组与列占比放在同一快照中；单独调用时由这里建立快照。
+    let _snapshot = connection
+        .is_autocommit()
+        .then(|| connection.unchecked_transaction())
+        .transpose()?;
+    let mut statement = connection.prepare_cached(&format!(
         "{source}
          SELECT {key_column}, {path_column}, (r.status <> 0), r.currency,
                 SUM(r.requests), SUM(r.input), SUM(r.cache_read), SUM(r.cache_write_5m),
@@ -830,7 +834,7 @@ pub fn query_usage_groups(
                     // 一元加号使插件条件不参与选索引，仍按分组键的索引读取。
                     conditions.push(format!("+u.plugin_id = {param}"));
                 }
-                let last_ts = transaction
+                let last_ts = connection
                     .prepare_cached(&format!(
                         "SELECT u.ts FROM usage_events u WHERE {} ORDER BY u.ts DESC LIMIT 1",
                         conditions.join(" AND ")
@@ -1008,6 +1012,15 @@ pub fn query_usage_plugin_ids(connection: &Connection) -> Result<Vec<String>, St
         .query_map([], |row| row.get(0))?
         .collect::<Result<Vec<String>, _>>()?;
     Ok(ids)
+}
+
+/// 设置页的“有数据”标记：按日汇总去重，不查插件安装状态或请求明细。
+pub fn query_rollup_plugin_ids(connection: &Connection) -> Result<Vec<String>, StoreError> {
+    let mut statement = connection
+        .prepare_cached("SELECT DISTINCT plugin_id FROM daily_rollup ORDER BY plugin_id")?;
+    Ok(statement
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// 最早一条用量记录的本地日期；没有记录时为 `None`。取 `daily_rollup` 主键首列的最小值，

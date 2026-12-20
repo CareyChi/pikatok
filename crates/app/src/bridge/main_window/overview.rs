@@ -35,6 +35,7 @@ use crate::{
         panel::{PANEL_EMPTY_VALUE, format_count},
         panel_quota::{AccountData, Tone, load_accounts},
     },
+    quota_service::QuotaControl,
     rates::ExchangeRates,
     settings::Currency as SettingsCurrency,
 };
@@ -164,7 +165,7 @@ fn rounded(dividend: i128, divisor: i128) -> i128 {
 }
 
 /// 占比；分母为零时为 `—`。
-fn share_text(part: i128, whole: i128) -> String {
+pub(super) fn share_text(part: i128, whole: i128) -> String {
     if whole <= 0 {
         return PANEL_EMPTY_VALUE.to_string();
     }
@@ -334,6 +335,14 @@ impl Drop for Overview {
 }
 
 impl Overview {
+    pub(super) fn set_quota_control(window: &MainWindow, quota: QuotaControl) {
+        window.global::<OverviewData>().on_refresh_quota(move || {
+            if let Err(error) = quota.refresh_all() {
+                eprintln!("请求刷新额度失败：{error}");
+            }
+        });
+    }
+
     /// 在此注册 `OverviewData` 上的回调。
     pub fn attach(window: &MainWindow, context: ViewContext) -> Rc<RefCell<Self>> {
         let settings = Rc::clone(&context.settings);

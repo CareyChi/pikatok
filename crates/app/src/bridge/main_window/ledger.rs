@@ -171,6 +171,15 @@ impl Drop for Ledger {
     }
 }
 
+fn hit_rate(tokens: &model::TokenCounts) -> String {
+    let read = i128::from(tokens.cache_read);
+    let total = i128::from(tokens.input)
+        + read
+        + i128::from(tokens.cache_write_5m)
+        + i128::from(tokens.cache_write_1h);
+    super::overview::share_text(read, total)
+}
+
 impl Ledger {
     /// 创建汇总与明细表模块并注册 `LedgerData` 与 `MainWindow` 上的回调。
     pub fn attach(window: &MainWindow, context: ViewContext) -> Rc<RefCell<Self>> {
@@ -905,7 +914,7 @@ impl Ledger {
         if let Some(win) = self.context.window.upgrade() {
             win.global::<LedgerData>().set_has_more(false);
         }
-        self.sync_loaded_ui();
+        self.sync_loaded_ui(loaded.hidden_columns);
 
         if let Some((key, target, limit)) = reload_details {
             self.sync_paging_ui(false, true, false);
@@ -914,9 +923,11 @@ impl Ledger {
     }
 
     /// 读取成功后的加载、错误状态与工具行的未计价提示。
-    fn sync_loaded_ui(&self) {
+    fn sync_loaded_ui(&self, (hide_input, hide_cache_write): (bool, bool)) {
         if let Some(win) = self.context.window.upgrade() {
             let data = win.global::<LedgerData>();
+            data.set_hide_input(hide_input);
+            data.set_hide_cache_write(hide_cache_write);
             data.set_loading(false);
             data.set_has_snapshot(true);
             data.set_loading_more(false);
@@ -959,7 +970,7 @@ impl Ledger {
         self.rebuild_list_model();
         self.switching = false;
         self.scan_refresh = false;
-        self.sync_loaded_ui();
+        self.sync_loaded_ui(loaded.hidden_columns);
         self.sync_paging_ui(has_more, false, false);
         // 打开中的抽屉随刷新后的记录更新；记录已不在时关闭。
         match self.selected_request_id {
@@ -1102,6 +1113,7 @@ impl Ledger {
         );
 
         LedgerRequestItem {
+            hit_rate_text: hit_rate(&group.totals.tokens).into(),
             row_kind: 0,
             group_key: group.key.clone().into(),
             row_id: -1,
@@ -1147,6 +1159,7 @@ impl Ledger {
         let (speed_text, speed_unit) = format_speed(row.tokens.output, row.duration_ms);
 
         LedgerRequestItem {
+            hit_rate_text: hit_rate(&row.tokens).into(),
             row_kind: 1,
             group_key: group_key.into(),
             row_id: row.id as i32,
@@ -1901,6 +1914,23 @@ fn from_ui_status(status: UiStatusFilter) -> StoreStatusFilter {
 
 #[cfg(test)]
 mod wave_tests {
+    #[test]
+    fn hit_rate_uses_all_input_tokens_and_handles_zero() {
+        let mut tokens = model::TokenCounts {
+            input: 40,
+            cache_read: 30,
+            cache_write_5m: 20,
+            cache_write_1h: 10,
+            output: 50,
+            reasoning: 0,
+        };
+        assert_eq!(super::hit_rate(&tokens), "30.0%");
+        tokens.input = 0;
+        tokens.cache_read = 0;
+        tokens.cache_write_5m = 0;
+        tokens.cache_write_1h = 0;
+        assert_eq!(super::hit_rate(&tokens), "—");
+    }
     use super::{LedgerRequestItem, VecModel, mark_inserted_rows, wave_delay};
     #[test]
     fn names_are_not_date_scoped_and_expanded_drawers_refresh_only_within_plugin() {

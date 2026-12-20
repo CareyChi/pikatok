@@ -132,6 +132,8 @@ fn read_tokens(theme: &Theme) -> Tokens {
         ("disabled_text", rgb(theme.get_disabled_text())),
         ("row_update", rgb(theme.get_row_update())),
         ("row_new", rgb(theme.get_row_new())),
+        ("hover_fill", rgb(theme.get_hover_fill())),
+        ("hover_surface", rgb(theme.get_hover_surface())),
         ("progress_track", rgb(theme.get_progress_track())),
         ("progress_fill_from", rgb(theme.get_progress_fill_from())),
         ("progress_fill_to", rgb(theme.get_progress_fill_to())),
@@ -305,7 +307,11 @@ fn 主题令牌_与设计文档一致() {
     );
     assert_eq!(
         theme.get_hover_fill(),
-        slint::Color::from_argb_u8(0xFF, 0xEC, 0xE8, 0xDF)
+        slint::Color::from_argb_u8(0xFF, 0xF1, 0xEE, 0xE8)
+    );
+    assert_eq!(
+        theme.get_hover_surface(),
+        slint::Color::from_argb_u8(0xFF, 0xF4, 0xF2, 0xEC)
     );
     assert_eq!(
         theme.get_charge_hover(),
@@ -347,7 +353,11 @@ fn 主题令牌_与设计文档一致() {
     );
     assert_eq!(
         theme.get_hover_fill(),
-        slint::Color::from_argb_u8(0xFF, 0x3D, 0x3A, 0x36)
+        slint::Color::from_argb_u8(0xFF, 0x22, 0x21, 0x21)
+    );
+    assert_eq!(
+        theme.get_hover_surface(),
+        slint::Color::from_argb_u8(0xFF, 0x28, 0x27, 0x26)
     );
     assert_eq!(
         theme.get_hairline(),
@@ -508,27 +518,29 @@ fn 透明色令牌_完全透明() {
 }
 
 #[test]
-fn 阴影令牌_与主题定义一致() {
+fn 悬停底色_亮度差小于选中底色() {
     let binding = probe();
     let theme = Theme::get(&binding);
-    // theme.slint：纵向偏移 4px、模糊 16px、16 层叠加；总不透明度浅色 28%、深色 70%（±1.5 个百分点）
-    assert_eq!(theme.get_shadow_offset_y(), 4.0);
-    assert_eq!(theme.get_shadow_blur(), 16.0);
-    let layers = theme.get_shadow_layers();
-    assert_eq!(layers, 16);
-    for (mode, target) in [(ThemeMode::Light, 0.28_f64), (ThemeMode::Dark, 0.70_f64)] {
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
         theme.set_mode(mode);
-        let c = theme.get_shadow_layer_color().to_argb_u8();
-        assert_eq!(
-            (c.red, c.green, c.blue),
-            (0, 0, 0),
-            "{mode:?} 阴影色应为纯黑"
-        );
-        let a = f64::from(c.alpha) / 255.0;
-        let total = 1.0 - (1.0 - a).powi(layers);
+        let tokens = read_tokens(&theme);
+        let lum = |name: &str| contrast::relative_luminance(token(&tokens, name));
+        let charge_off = lum("charge_off");
+
+        let bg = lum("bg");
+        let hover_fill_diff = (lum("hover_fill") - bg).abs();
+        let charge_off_bg_diff = (charge_off - bg).abs();
         assert!(
-            (total - target).abs() <= 0.015,
-            "{mode:?} {layers} 层叠加总不透明度 {total:.4} 超出目标 {target:.2} ±0.015"
+            hover_fill_diff < charge_off_bg_diff,
+            "{mode:?} hover_fill 对 bg 亮度差 {hover_fill_diff:.4} 应小于 charge_off 对 bg {charge_off_bg_diff:.4}"
+        );
+
+        let surface = lum("surface");
+        let hover_surface_diff = (lum("hover_surface") - surface).abs();
+        let charge_off_surface_diff = (charge_off - surface).abs();
+        assert!(
+            hover_surface_diff < charge_off_surface_diff,
+            "{mode:?} hover_surface 对 surface 亮度差 {hover_surface_diff:.4} 应小于 charge_off 对 surface {charge_off_surface_diff:.4}"
         );
     }
 }

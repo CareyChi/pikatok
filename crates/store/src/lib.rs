@@ -30,9 +30,9 @@ pub use query::{
     SessionCursor, SessionPage, SessionSummary, StreamStats, UnpricedModelCount, UnpricedSummary,
     UsageDimension, UsageGroup, UsageGroupKey, UsageRange, UsageTotals, local_date_range_bounds,
     query_daily_series, query_first_usage_day, query_hourly_series, query_ledger_page,
-    query_overview, query_overview_range_report, query_panel_summary, query_sessions_page,
-    query_stream_stats, query_unpriced_models, query_unpriced_summary, query_usage_groups,
-    query_usage_plugin_ids, query_usage_totals,
+    query_overview, query_overview_range_report, query_panel_summary, query_rollup_plugin_ids,
+    query_sessions_page, query_stream_stats, query_unpriced_models, query_unpriced_summary,
+    query_usage_groups, query_usage_plugin_ids, query_usage_totals,
 };
 pub use quota::{
     QuotaSnapshot, QuotaState, query_alert_sent, query_quota_snapshots, query_quota_state,
@@ -43,6 +43,7 @@ pub use session_models::{
     ModelEffort, SessionModel, SessionPrimaryModels, query_model_efforts, query_session_models,
     query_session_primary_models,
 };
+pub use session_names::{PromptBackfillFile, pending_prompt_files};
 pub use write::{UsageFile, WriteStats, reprice, reprice_with_state, reset_file, write_usage};
 pub use writer::{ChangeSignal, WriterHandle, register_plugin, spawn_writer};
 
@@ -66,6 +67,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migration_9.sql"),
     include_str!("migration_10.sql"),
     include_str!("migration_11.sql"),
+    include_str!("migration_12.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 

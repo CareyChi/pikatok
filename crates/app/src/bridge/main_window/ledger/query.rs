@@ -8,8 +8,8 @@ use jiff::tz::TimeZone;
 use pricing::{PriceMatcher, PriceTable};
 use store::{
     LedgerCursor, LedgerFilter, LedgerPage, LedgerStatusFilter, StoreError, UsageDimension,
-    UsageGroup, UsageRange, open_read_only, query_daily_series, query_first_usage_day,
-    query_ledger_page, query_usage_groups,
+    UsageGroup, UsageRange, open_read_only, query_first_usage_day, query_ledger_page,
+    query_overview, query_usage_groups,
 };
 
 use super::format::GroupExpandTarget;
@@ -44,8 +44,37 @@ pub struct GroupsLoadResult {
     pub range: UsageRange,
     pub groups: Vec<UsageGroup>,
     pub unpriced_total: u64,
+    pub hidden_columns: (bool, bool),
     pub plugin_metas: PluginMetas,
     pub pricing: EffectivePricing,
+}
+
+/// 单个客户端才收窄列；整型比较保留恰好 5% 的列。
+fn hidden_columns(plugin: Option<&str>, input: u64, write_5m: u64, write_1h: u64) -> (bool, bool) {
+    if plugin.is_none() {
+        return (false, false);
+    }
+    let input = u128::from(input);
+    let write = u128::from(write_5m) + u128::from(write_1h);
+    let total = input + write;
+    (20 * input < total, 20 * write < total)
+}
+
+fn load_hidden_columns(
+    conn: &store::Connection,
+    range: UsageRange,
+    plugin: Option<&str>,
+) -> Result<(bool, bool), StoreError> {
+    let Some(id) = plugin else {
+        return Ok((false, false));
+    };
+    let t = query_overview(conn, range, Some(id))?.totals.tokens;
+    Ok(hidden_columns(
+        plugin,
+        t.input,
+        t.cache_write_5m,
+        t.cache_write_1h,
+    ))
 }
 
 /// 构造展开组明细所用的 `store::LedgerFilter`。
@@ -92,8 +121,11 @@ pub fn load_groups(
     status: LedgerStatusFilter,
 ) -> Result<GroupsLoadResult, StoreError> {
     let conn = open_read_only(db_path)?;
-    let range = selection.resolve(|| query_first_usage_day(&conn))?.range;
-    let groups = query_usage_groups(&conn, dimension, range, tz, plugin_id, status)?;
+    let tx = conn.unchecked_transaction()?;
+    let range = selection.resolve(|| query_first_usage_day(&tx))?.range;
+    let groups = query_usage_groups(&tx, dimension, range, tz, plugin_id, status)?;
+    let hidden_columns = load_hidden_columns(&tx, range, plugin_id)?;
+    tx.commit()?;
     let unpriced_total = groups.iter().map(|group| group.unpriced_requests).sum();
     let pricing = EffectivePricing::load(data_dir);
     let plugin_metas = read_plugin_metas(data_dir).unwrap_or_default();
@@ -101,6 +133,7 @@ pub fn load_groups(
         range,
         groups,
         unpriced_total,
+        hidden_columns,
         plugin_metas,
         pricing,
     })
@@ -123,6 +156,7 @@ pub struct RequestsLoadResult {
     pub range: UsageRange,
     pub page: LedgerPage,
     pub unpriced_total: u64,
+    pub hidden_columns: (bool, bool),
     pub plugin_metas: PluginMetas,
     pub pricing: EffectivePricing,
 }
@@ -155,21 +189,44 @@ pub fn load_requests(
     limit: usize,
 ) -> Result<RequestsLoadResult, StoreError> {
     let conn = open_read_only(db_path)?;
-    let range = selection.resolve(|| query_first_usage_day(&conn))?.range;
+    let tx = conn.unchecked_transaction()?;
+    let range = selection.resolve(|| query_first_usage_day(&tx))?.range;
     let filter = build_request_filter(range, tz, plugin_id.map(str::to_owned), status)?;
-    let page = query_ledger_page(&conn, &filter, None, limit)?;
+    let page = query_ledger_page(&tx, &filter, None, limit)?;
     // 工具行的未计价提示按范围内的未计价请求数计；状态筛选为“未计价”时提示不显示
-    let unpriced_total = query_daily_series(&conn, range, plugin_id)?
-        .iter()
-        .map(|point| point.unpriced_requests)
-        .sum();
+    let summary = query_overview(&tx, range, plugin_id)?;
+    let t = summary.totals.tokens;
+    let hidden_columns = hidden_columns(plugin_id, t.input, t.cache_write_5m, t.cache_write_1h);
+    let unpriced_total = summary.unpriced_requests;
+    tx.commit()?;
     let pricing = EffectivePricing::load(data_dir);
     let plugin_metas = read_plugin_metas(data_dir).unwrap_or_default();
     Ok(RequestsLoadResult {
         range,
         page,
         unpriced_total,
+        hidden_columns,
         plugin_metas,
         pricing,
     })
+}
+
+#[cfg(test)]
+mod column_tests {
+    use super::hidden_columns;
+    #[test]
+    fn single_plugin_hides_only_strictly_under_five_percent() {
+        let id = Some("fictional");
+        for (input, short, long, expected) in [
+            (4, 95, 1, (true, false)),
+            (5, 94, 1, (false, false)),
+            (96, 3, 1, (false, true)),
+            (95, 3, 2, (false, false)),
+            (0, 0, 0, (false, false)),
+            (u64::MAX, u64::MAX, u64::MAX, (false, false)),
+        ] {
+            assert_eq!(hidden_columns(id, input, short, long), expected);
+            assert_eq!(hidden_columns(None, input, short, long), (false, false));
+        }
+    }
 }

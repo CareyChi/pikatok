@@ -1,0 +1,48 @@
+// 与 Slint 内置曲线一致的三次贝塞尔缓动函数：
+// - curve_io:  cubic-bezier(0.42, 0, 0.58, 1)
+// - curve_out: cubic-bezier(0, 0, 0.58, 1)
+// - curve_in:  cubic-bezier(0.42, 0, 1, 1)
+// 函数体内没有循环，故以 9 步牛顿迭代从 s = t 解出 x(s) = t，再取 y(s)。
+export global Easing {
+    pure function bez_x(s: float, x1: float, x2: float) -> float {
+        let k = 1 - s;
+        return 3 * k * k * s * x1 + 3 * k * s * s * x2 + s * s * s;
+    }
+    pure function bez_dx(s: float, x1: float, x2: float) -> float {
+        let k = 1 - s;
+        return 3 * k * k * x1 + 6 * k * s * (x2 - x1) + 3 * s * s * (1 - x2);
+    }
+    // 导数非正时停在当前 s，并将迭代结果截到 [0, 1]，防止 curve_in 在 t 接近 1 处除零或越界。
+    pure function bez_step(s: float, t: float, x1: float, x2: float) -> float {
+        let dx = self.bez_dx(s, x1, x2);
+        return dx <= 0 ? s : clamp(s - (self.bez_x(s, x1, x2) - t) / dx, 0, 1);
+    }
+    // 控制点 y1 = 0、y2 = 1 时 y(s) 即下式。
+    pure function bez_y(s: float) -> float {
+        let k = 1 - s;
+        return 3 * k * s * s + s * s * s;
+    }
+    pure function bez_at(t: float, x1: float, x2: float) -> float {
+        let s1 = self.bez_step(t, t, x1, x2);
+        let s2 = self.bez_step(s1, t, x1, x2);
+        let s3 = self.bez_step(s2, t, x1, x2);
+        let s4 = self.bez_step(s3, t, x1, x2);
+        let s5 = self.bez_step(s4, t, x1, x2);
+        let s6 = self.bez_step(s5, t, x1, x2);
+        let s7 = self.bez_step(s6, t, x1, x2);
+        let s8 = self.bez_step(s7, t, x1, x2);
+        return self.bez_y(self.bez_step(s8, t, x1, x2));
+    }
+    // 缓入缓出：cubic-bezier(0.42, 0, 0.58, 1)
+    public pure function curve_io(t: float) -> float {
+        return t <= 0 ? 0 : t >= 1 ? 1 : self.bez_at(t, 0.42, 0.58);
+    }
+    // 缓出：cubic-bezier(0, 0, 0.58, 1)
+    public pure function curve_out(t: float) -> float {
+        return t <= 0 ? 0 : t >= 1 ? 1 : self.bez_at(t, 0, 0.58);
+    }
+    // 缓入：cubic-bezier(0.42, 0, 1, 1)
+    public pure function curve_in(t: float) -> float {
+        return t <= 0 ? 0 : t >= 1 ? 1 : self.bez_at(t, 0.42, 1);
+    }
+}

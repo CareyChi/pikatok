@@ -70,6 +70,7 @@ fn new_database_has_current_schema_and_connection_settings() {
         "session_hours",
         "session_info",
         "session_info_sources",
+        "prompt_backfill_v12",
         "app_state",
         "pricing_state",
         "quota_accounts",
@@ -83,7 +84,7 @@ fn new_database_has_current_schema_and_connection_settings() {
     }
     assert_eq!(
         objects.iter().filter(|(kind, _)| kind == "table").count(),
-        16
+        17
     );
     for index in [
         "usage_events_ts",

@@ -1,6 +1,6 @@
 //! 会话详情与界面绑定。查询与日志读取均在后台，回填只认当前订阅。
 mod projection;
-use super::super::ui::{MainWindow, SessionData, SessionRow, SessionTurn};
+use super::super::ui::{MainWindow, SessionData, SessionModelRow, SessionRow, SessionTurn};
 use super::{
     BgResponse, Ledger, build_detail_filter, build_request_filter,
     format::{GroupExpandTarget, format_group_cost, format_token_count},
@@ -160,7 +160,7 @@ impl Session {
         data.set_selected_key("".into());
         data.set_selected_index(-1);
         data.set_model_label("".into());
-        data.set_models_tip("".into());
+        data.set_model_rows(ModelRc::default());
         data.set_plugin_id("".into());
         data.set_plugin_name("".into());
         data.set_plugin_badge("".into());
@@ -272,7 +272,7 @@ impl Ledger {
             d.set_status("".into());
             d.set_loading(true);
             d.set_model_label("".into());
-            d.set_models_tip("".into());
+            d.set_model_rows(ModelRc::default());
             self.session.full.clear();
             let plugin = source_plugin
                 .as_deref()
@@ -361,15 +361,33 @@ impl Ledger {
             d.set_model_label(crate::tr!("读取失败").into());
             return;
         };
-        let labels: Vec<_> = meta
+        let rows: Vec<SessionModelRow> = meta
             .models
             .into_iter()
-            .map(|m| match m.effort {
-                Some(e) if !e.is_empty() => format!("{} · {e}", m.model),
-                _ => m.model,
+            .map(|m| {
+                let label = match m.effort {
+                    Some(e) if !e.is_empty() => format!("{} · {e}", m.model),
+                    _ => m.model,
+                };
+                let totals = store::UsageTotals {
+                    requests: m.requests,
+                    cost: m.cost,
+                    ..Default::default()
+                };
+                SessionModelRow {
+                    label: label.into(),
+                    cost: format_group_cost(
+                        &totals,
+                        m.unpriced_requests,
+                        self.money.0,
+                        self.money.1,
+                    )
+                    .into(),
+                }
             })
             .collect();
-        d.set_models_tip(labels.join("\n").into());
+        let labels: Vec<String> = rows.iter().map(|r| r.label.to_string()).collect();
+        d.set_model_rows(ModelRc::new(VecModel::from(rows)));
         d.set_model_label(match labels.first() {
             Some(name) if labels.len() > 1 => format!("{name} +{}", labels.len() - 1).into(),
             Some(name) => name.as_str().into(),

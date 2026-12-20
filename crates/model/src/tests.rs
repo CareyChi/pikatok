@@ -239,16 +239,25 @@ fn prompt_preview_counts_unicode_scalars_and_collapses_whitespace() {
         (" \n\t　", None),
         ("  你好\r\n\t世界　🙂  ", Some("你好 世界 🙂")),
         ("abcdefghijkl  \n ", Some("abcdefghijkl")),
-        ("one  two\nthree", Some("one two thre…")),
+        ("one  two\nthree", Some("one two three")),
         (
             "甲乙丙丁戊己庚辛壬癸子丑寅",
-            Some("甲乙丙丁戊己庚辛壬癸子丑…"),
+            Some("甲乙丙丁戊己庚辛壬癸子丑寅"),
         ),
         (
             "🙂🙃🙂🙃🙂🙃🙂🙃🙂🙃🙂🙃💚",
-            Some("🙂🙃🙂🙃🙂🙃🙂🙃🙂🙃🙂🙃…"),
+            Some("🙂🙃🙂🙃🙂🙃🙂🙃🙂🙃🙂🙃💚"),
         ),
     ] {
         assert_eq!(prompt_preview(raw).as_deref(), expected);
+    }
+    for n in [59, 60, 61] {
+        let input = "🙂".repeat(n);
+        let expected = if n > 60 {
+            format!("{}…", "🙂".repeat(60))
+        } else {
+            input.clone()
+        };
+        assert_eq!(prompt_preview(&input), Some(expected));
     }
 }

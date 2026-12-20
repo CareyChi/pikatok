@@ -1,0 +1,88 @@
+// 等宽数字基线对齐组件：使等宽字体数字与同排界面字体文字的基线对齐。
+import { Theme } from "../theme.slint";
+
+// 采样界面字体与等宽字体的基线偏移系数并写入 Theme，在每个根窗口只放一次。
+export component NumMetricsProbe inherits Rectangle {
+    width: 0px;
+    height: 0px;
+    visible: false;
+
+    private property <length> sample-size: 100px;
+
+    i-ui := Text {
+        font-family: Theme.font_ui;
+        font-size: root.sample-size;
+        font-weight: Theme.font_weight_regular;
+    }
+
+    i-mono := Text {
+        font-family: Theme.font_mono;
+        font-size: root.sample-size;
+        font-weight: Theme.font_weight_regular;
+    }
+
+    private property <float> ui-em: (i-ui.font-metrics.ascent - abs(i-ui.font-metrics.descent)) / 2 / root.sample-size;
+    private property <float> mono-em: (i-mono.font-metrics.ascent - abs(i-mono.font-metrics.descent)) / 2 / root.sample-size;
+
+    function sync() {
+        Theme.base_ui_em = root.ui-em;
+        Theme.base_mono_em = root.mono-em;
+    }
+
+    init => {
+        root.sync();
+    }
+    changed ui-em => {
+        root.sync();
+    }
+    changed mono-em => {
+        root.sync();
+    }
+}
+
+// 与界面字体文字同排显示的等宽数字，按基线偏移下移，外框高度仍按界面字体行高计算。
+export component NumText {
+    in property <string> text: "";
+    in property <color> color: Theme.text;
+    in property <length> font-size: Theme.font_size_sm;
+    in property <int> font-weight: Theme.font_weight_regular;
+    in property <TextHorizontalAlignment> horizontal-alignment: left;
+    in property <TextOverflow> overflow: clip;
+    // 同排界面文字的字号，默认等于当前数字字号。
+    in property <length> ref-size: root.font-size;
+    out property <length> text-width: i-text.preferred-width;
+
+    preferred-width: i-text.preferred-width;
+    preferred-height: i-ui-metric.preferred-height;
+    min-width: i-text.min-width;
+    min-height: i-ui-metric.min-height;
+
+    i-ui-metric := Text {
+        x: 0px;
+        y: 0px;
+        width: 0px;
+        height: 0px;
+        visible: false;
+        text: "0";
+        font-family: Theme.font_ui;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        wrap: no-wrap;
+    }
+
+    i-text := Text {
+        x: 0px;
+        y: Theme.base_ui_em * root.ref-size - Theme.base_mono_em * root.font-size;
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: root.color;
+        font-family: Theme.font_mono;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        horizontal-alignment: root.horizontal-alignment;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: root.overflow;
+    }
+}

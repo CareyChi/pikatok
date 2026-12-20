@@ -1,6 +1,7 @@
 // 概览读数单元（ui.md §4.2 第 1 条「读数行」）：标题在格顶向下 6，大字读数位置固定，
 // 不随数字长度移动；只有数字放不下本格宽度时才缩小数字字号（下限 md），缩小时标题不动。
-// 整个单元可点击，未选中时悬停为 hover_fill 底；选中底、左侧 charge 竖条与单元之间的细分隔线由调用方画。
+// 整个单元可点击，未选中时悬停为 hover_fill 底；选中底与单元之间的细分隔线由调用方画，
+// 左侧 charge 竖条由调用方按时刻采样传入高度比例 edge（0..1）并在此绘制，无独立 animate。
 // 颜色、字号、间距只引用 Theme。
 //
 // 内部用隐藏探针量出文字的自然尺寸，再显式定位：字号依赖单元宽度，若让内部布局反过来决定
@@ -14,6 +15,8 @@ export component MetricCell inherits Rectangle {
     // 首个读数与下方内容左对齐
     in property <length> lead: Theme.space_8;
     in property <bool> selected;
+    // 左侧 charge 竖条高度比例（0..1），由调用方按时刻采样传入；不在此挂 animate
+    in property <float> edge: 0;
     in property <length> label-size: Theme.font_size_lg;
     out property <length> title-natural: i-label-probe.preferred-width;
 
@@ -79,11 +82,21 @@ export component MetricCell inherits Rectangle {
         wrap: no-wrap;
     }
 
-    // 未选中时悬停为 hover_fill 底（ui.md §4.2）；选中底与左侧 charge 竖条由调用方绘制
+    // 未选中时悬停为 hover_fill 底（ui.md §4.2）；选中底由调用方绘制
     Rectangle {
         private property <float> hover: !root.selected && i-touch.has-hover ? 1 : 0;
         animate hover { duration: !root.selected && i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
         background: Theme.hover_fill.mix(Theme.transparent_color, self.hover);
+    }
+
+    // 左侧 2px charge 竖条（对齐与收短/长出方向同 98c1b7a）：底边对齐，不随选中底滑动
+    Rectangle {
+        visible: root.edge > 0;
+        x: round(root.absolute-position.x / 1phx) * 1phx - root.absolute-position.x;
+        y: parent.height - self.height;
+        width: Theme.selected_stroke(1phx);
+        height: round(parent.height * root.edge / 1phx) * 1phx;
+        background: Theme.charge;
     }
 
     Text {

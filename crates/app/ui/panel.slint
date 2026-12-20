@@ -2,6 +2,7 @@
 // 无边框、圆角；弹出、收起与渐显渐隐由宿主控制；额度区见 panel_quota.slint。
 import { Palette } from "std-widgets.slint";
 import { Theme, ThemeMode } from "theme.slint";
+import { NumMetricsProbe } from "widgets/num_text.slint";
 import { QuotaBalanceRow, QuotaGroup, QuotaSection, QuotaTone, QuotaWindowRow } from "panel_quota.slint";
 import { BarChart } from "widgets/bar_chart.slint";
 import { ProgressBar } from "widgets/progress_bar.slint";
@@ -96,6 +97,8 @@ export component PanelWindow inherits Window {
 
     forward-focus: i-focus;
 
+    NumMetricsProbe { }
+
     i-focus := FocusScope {
         width: 100%;
         height: 100%;
@@ -152,6 +155,7 @@ export component PanelWindow inherits Window {
                                 Readout {
                                     value: root.today_value;
                                     size: i-value-measure.preferred-width > root.value_space ? ReadoutSize.large : ReadoutSize.hero;
+                                    ref-size: Theme.font_size_md;
                                 }
                             }
                         }

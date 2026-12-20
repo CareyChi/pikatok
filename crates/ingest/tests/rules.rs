@@ -77,7 +77,10 @@ time = {{const=1700000000,time="unix_s"}}
         (out.records.len(), out.session_info.len(), out.bad_records),
         (1, 2, 0)
     );
-    assert_eq!(out.session_info[0].prompt.as_deref(), Some("abcdef ghijk…"));
+    assert_eq!(
+        out.session_info[0].prompt.as_deref(),
+        Some("abcdef ghijk 🪁 fixture-only-tail")
+    );
     let label = &out.session_info[1];
     assert_eq!(label.session, "example-session");
     assert_eq!(label.plugin_id, "example");
@@ -147,10 +150,9 @@ prompt={ctx="next"}
     );
     let mut ctx = FileContext::default();
     let mut out = Output::default();
-    let secret = format!(
-        "   一二三四五六七八九十一二   {}",
-        "fixture-private".repeat(180)
-    );
+    let prefix = "一二三四五六七八九🪁".repeat(6);
+    let preview = format!("{prefix}…");
+    let secret = format!("   {prefix}   {}", "fixture-private".repeat(180));
     runner.process(
         &item(
             &json!({"kind":"user","text":secret,"id":"keep-this-session-id-unabridged"}),
@@ -161,7 +163,7 @@ prompt={ctx="next"}
         &mut out,
     );
     assert_eq!(out.bad_records, 0);
-    assert_eq!(ctx.vars["raw"], json!("一二三四五六七八九十一二…"));
+    assert_eq!(ctx.vars["raw"], json!(preview));
     let checkpoint = ctx.to_state();
     assert!(
         !serde_json::to_string(&checkpoint)
@@ -184,7 +186,7 @@ prompt={ctx="next"}
     );
     assert_eq!(
         out.session_info[0].prompt.as_deref(),
-        Some("一二三四五六七八九十一二…")
+        Some(preview.as_str())
     );
     assert!(
         !serde_json::to_string(&resumed.to_state())

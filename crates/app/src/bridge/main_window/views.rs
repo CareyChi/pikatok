@@ -638,8 +638,11 @@ impl MainViews {
         &self.profiles
     }
 
-    /// 装配层在额度服务启动后注入，供设置的账户、提醒分段使用。
+    /// 装配层在额度服务启动后注入，供概览和设置的账户、提醒分段使用。
     pub fn set_quota_control(&self, quota: QuotaControl) {
+        if let Some(window) = self.shell.window.upgrade() {
+            Overview::set_quota_control(&window, quota.clone());
+        }
         self.accounts.borrow_mut().set_quota_control(quota.clone());
         self.alerts.borrow_mut().set_quota_control(quota);
     }

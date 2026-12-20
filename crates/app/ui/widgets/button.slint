@@ -41,7 +41,7 @@ export component Button {
     private property <color> bg: !root.enabled ? Theme.disabled_surface
         : root.primary ? Theme.charge_hover.mix(Theme.charge, root.hover_t)
         : root.danger ? Theme.surface
-        : Theme.hover_fill.mix(Theme.surface, root.hover_t);
+        : Theme.hover_surface.mix(Theme.surface, root.hover_t);
     private property <color> border: !root.enabled ? Theme.hairline
         : root.primary ? Theme.charge_border
         : root.danger ? Theme.low

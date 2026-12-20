@@ -126,9 +126,9 @@ fn frame(
 }
 
 #[test]
-fn hovered_item_blends_to_charge_off_in_light_and_dark() {
+fn hovered_item_blends_to_hover_surface_in_light_and_dark() {
     let (menu, window, clock) = offscreen_menu();
-    let mut charge_off = Vec::new();
+    let mut hover_surface = Vec::new();
     let hover = |y| {
         window.dispatch_event(WindowEvent::PointerMoved {
             position: slint::LogicalPosition::new(143.0, y),
@@ -139,8 +139,8 @@ fn hovered_item_blends_to_charge_off_in_light_and_dark() {
         menu.global::<Theme>().set_system_dark(dark);
         let surface = pixel(menu.global::<Theme>().get_surface());
         let border = pixel(menu.global::<Theme>().get_window_border());
-        let expected_hover = pixel(menu.global::<Theme>().get_charge_off());
-        charge_off.push(expected_hover);
+        let expected_hover = pixel(menu.global::<Theme>().get_hover_surface());
+        hover_surface.push(expected_hover);
 
         let plain = frame(&window, &clock, 130);
         assert_eq!(item_pixel(&plain, 0), surface, "{dark}");
@@ -175,5 +175,5 @@ fn hovered_item_blends_to_charge_off_in_light_and_dark() {
         assert_eq!(item_pixel(&plain, 1), surface, "{dark}");
     }
 
-    assert_ne!(charge_off[0], charge_off[1]);
+    assert_ne!(hover_surface[0], hover_surface[1]);
 }

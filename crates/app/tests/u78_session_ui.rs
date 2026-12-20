@@ -3,7 +3,8 @@
 
 use app::bridge::main_window::ui::{
     ClientBarData, ClientItem, LedgerData, LedgerDimension, LedgerRequestItem, MainWindow,
-    OverviewData, RangeBar, SessionData, SessionRow, SessionTurn, Theme, ThemeMode,
+    OverviewData, RangeBar, SessionData, SessionModelRow, SessionRow, SessionTurn, Theme,
+    ThemeMode,
 };
 use slint::{
     ComponentHandle, EventLoopError, LogicalPosition, Model, ModelRc, PhysicalSize, Rgb8Pixel,
@@ -436,7 +437,16 @@ fn scene(w: &MainWindow) {
             .collect(),
     ));
     d.set_model_label("example-large · high +1".into());
-    d.set_models_tip("example-large · high\nexample-small".into());
+    d.set_model_rows(rows(vec![
+        SessionModelRow {
+            label: "example-large · high".into(),
+            cost: "$1.80".into(),
+        },
+        SessionModelRow {
+            label: "example-small".into(),
+            cost: "$0.68".into(),
+        },
+    ]));
     d.set_cost("$2.48".into());
     d.set_tokens("217.00K".into());
     d.set_hit_rate("85.8%".into());
@@ -673,7 +683,9 @@ fn verify(screen: &Screen, scale: f32, mode: ThemeMode, wh: (u32, u32), out: Opt
             "{tag}: 侧栏第{row}项的日期/标题/模型应有三行实际墨迹，不是只有点击热区，测得 {bands} 行"
         );
     }
-    let toc_left = wh.0 as f32 - 260.;
+    let panel_width = wh.0 as f32 - opened.side;
+    let dir_width = 260.0_f32.max(panel_width * 0.336);
+    let toc_left = wh.0 as f32 - dir_width;
     let bubble = w.global::<Theme>().get_session_bubble();
     let y0 = opened.overlay + 92.;
     let y1 = opened.overlay + 248.;
@@ -1075,6 +1087,7 @@ fn reader_moves_one_live_dimension_group_over_unchanged_overview() {
             break;
         }
     }
+    verify_session_tooltip_and_widths(&screen);
     verify_session_lifecycle(&screen);
 }
 
@@ -1380,6 +1393,435 @@ fn paint_20_mib() {
 #[ignore = "独立 release 端到端绘制测量"]
 fn paint_150_mib() {
     measure_paint(150);
+}
+
+fn px_delta(a: Rgb8Pixel, b: Rgb8Pixel) -> u16 {
+    u16::from(a.r.abs_diff(b.r)) + u16::from(a.g.abs_diff(b.g)) + u16::from(a.b.abs_diff(b.b))
+}
+
+fn color_px(c: slint::Color) -> Rgb8Pixel {
+    Rgb8Pixel::new(c.red(), c.green(), c.blue())
+}
+
+fn verify_session_tooltip_and_widths(screen: &Screen) {
+    let w = MainWindow::new().unwrap();
+    w.show().unwrap();
+    w.global::<Theme>().set_mode(ThemeMode::Light);
+    w.global::<Theme>().set_reduce_motion(false);
+    scene(&w);
+    let d = w.global::<SessionData>();
+    d.set_rows(ModelRc::default());
+    d.set_status("".into());
+    d.set_loading(false);
+    d.set_directory_open(true);
+    d.set_opened(true);
+
+    let find_dir_x =
+        |frame: &Frame, side: f32, y_probe: usize, hairline: Rgb8Pixel, bg: Rgb8Pixel| -> usize {
+            let stride = frame.size.width as usize;
+            let rgb = frame.pixels.as_slice();
+            let start = (side.round() as usize) + 20;
+            let end = stride.saturating_sub(20);
+            // 找到左侧为 surface、该像素为 hairline、右侧连续出现目录底色 bg 的竖直分界线。
+            (start..end)
+                .find(|&x| {
+                    let p = rgb[y_probe * stride + x];
+                    let r1 = rgb[y_probe * stride + x + 1];
+                    let r2 = rgb[y_probe * stride + x + 2];
+                    px_delta(p, hairline) == 0 && px_delta(r1, bg) == 0 && px_delta(r2, bg) == 0
+                })
+                .expect("未找到对话目录左边界 hairline")
+        };
+
+    let hairline = color_px(w.global::<Theme>().get_hairline());
+    let bg = color_px(w.global::<Theme>().get_bg());
+    let surface = color_px(w.global::<Theme>().get_surface());
+
+    // 1. P = 835、1150、1550 下的目录宽与聊天记录宽，以及 1150 与 1550 比例一致。
+    let mut ratios = Vec::new();
+    for (win_w, expected_p) in [(1085u32, 835.0_f32), (1400, 1150.0), (1800, 1550.0)] {
+        screen.resize(&w, 1.0, win_w, 678);
+        // 不推进 160ms，验证窗口宽度变化时目录宽度即时跟随，无动画滞后。
+        let frame = screen.draw();
+        let g = Geometry::of(&w);
+        if win_w == 1085 {
+            // 首次打开先推进完展开动画，后续两次尺寸切换不再等待动画。
+            screen.advance(400);
+        }
+        let frame = if win_w == 1085 { screen.draw() } else { frame };
+        let g = if win_w == 1085 { Geometry::of(&w) } else { g };
+        let panel_w = win_w as f32 - g.side;
+        assert!(
+            (panel_w - expected_p).abs() <= 1.0,
+            "期望右侧面板宽 {expected_p}，实际 {panel_w}"
+        );
+        let y_probe = (g.overlay + 140.0).round() as usize;
+        let dir_x = find_dir_x(&frame, g.side, y_probe, hairline, bg);
+        let chat_w = dir_x as f32 - g.side;
+        let dir_w = win_w as f32 - dir_x as f32;
+        let expected_dir = 260.0_f32.max(panel_w * 0.336);
+        let expected_chat = panel_w - expected_dir;
+        assert!(
+            (dir_w - expected_dir).abs() <= 2.0 && (chat_w - expected_chat).abs() <= 2.0,
+            "P={panel_w}: 实测 dir={dir_w} chat={chat_w}，期望 dir={expected_dir:.2} chat={expected_chat:.2}"
+        );
+        if win_w != 1085 {
+            ratios.push((dir_w / panel_w, chat_w / panel_w));
+        }
+    }
+    assert!(
+        (ratios[0].0 - ratios[1].0).abs() < 0.005 && (ratios[0].1 - ratios[1].1).abs() < 0.005,
+        "两种宽度下目录与聊天记录比例应相同：{ratios:?}"
+    );
+    assert!(
+        (ratios[0].0 - 0.336).abs() < 0.005 && (ratios[0].1 - 0.664).abs() < 0.005,
+        "比例应为 0.336 / 0.664：{ratios:?}"
+    );
+
+    // 2. P = 1550 时聊天内容宽不受 820px 上限限制，左右保留 space_24（24px）。
+    d.set_rows(rows(vec![SessionRow {
+        kind: 7,
+        turn: 0,
+        item: 0,
+        ..Default::default()
+    }]));
+    screen.draw();
+    screen.advance(200);
+    let wide_frame = screen.draw();
+    let g_wide = Geometry::of(&w);
+    let y_probe = (g_wide.overlay + 140.0).round() as usize;
+    let dir_x_wide = find_dir_x(&wide_frame, g_wide.side, y_probe, hairline, bg);
+    let stride = wide_frame.size.width as usize;
+    let rgb = wide_frame.pixels.as_slice();
+    let y_start = (g_wide.overlay + 82.0).round() as usize;
+    let y_end = (g_wide.overlay + 120.0).round() as usize;
+    let x_start = (g_wide.side + 1.0).round() as usize;
+    let divider_span = (y_start..y_end)
+        .filter_map(|y| {
+            let xs: Vec<usize> = (x_start..dir_x_wide)
+                .filter(|&x| px_delta(rgb[y * stride + x], hairline) == 0)
+                .collect();
+            if xs.len() > 200 {
+                Some((*xs.first().unwrap(), *xs.last().unwrap()))
+            } else {
+                None
+            }
+        })
+        .next()
+        .expect("未找到 kind=7 分隔线行");
+    let divider_w = divider_span.1 - divider_span.0 + 1;
+    let left_margin = divider_span.0 as f32 - g_wide.side;
+    assert!(
+        divider_w > 820,
+        "P=1550 时聊天内容宽应去掉 820 上限，实测 {divider_w}px"
+    );
+    assert!(
+        (left_margin - 24.0).abs() <= 1.5,
+        "聊天内容左边距应为 space_24(24px)，实测 {left_margin}px"
+    );
+
+    // 3. 顶部模型弹框：渐显中途半透明、行数与金额右对齐、单模型显示、淡出保留内容、切换清除、最窄不越界。
+    d.set_rows(ModelRc::default());
+    screen.resize(&w, 1.0, 1085, 678);
+    screen.draw();
+    screen.advance(400);
+    let base_g = Geometry::of(&w);
+    let two_rows = vec![
+        SessionModelRow {
+            label: "example-alpha · high".into(),
+            cost: "$12.34".into(),
+        },
+        SessionModelRow {
+            label: "example-beta".into(),
+            cost: "$0.56".into(),
+        },
+    ];
+    d.set_model_rows(rows(two_rows.clone()));
+    let hover_out = LogicalPosition::new(base_g.side + 10.0, base_g.overlay + 300.0);
+    let hover_in = LogicalPosition::new(base_g.side + 60.0, base_g.overlay + 22.0);
+    w.window().dispatch_event(WindowEvent::PointerMoved {
+        position: hover_out,
+    });
+    screen.advance(200);
+    let base_frame = screen.draw();
+
+    // 悬停进入：60ms 中途采样检查半透明，160ms 完成检查最终态。
+    w.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: hover_in });
+    screen.draw();
+    screen.advance(60);
+    let mid_frame = screen.draw();
+    screen.advance(100);
+    let full_frame = screen.draw();
+
+    let box_region = (
+        (base_g.side + 20.0).round() as usize,
+        (base_g.overlay + 38.0).round() as usize,
+        base_frame.size.width as usize,
+        (base_g.overlay + 180.0).round() as usize,
+    );
+    let find_tip_box = |frame: &Frame, base: &Frame| -> (usize, usize, usize, usize) {
+        let stride = frame.size.width as usize;
+        let (a, b) = (frame.pixels.as_slice(), base.pixels.as_slice());
+        let mut min_x = usize::MAX;
+        let mut min_y = usize::MAX;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        for y in box_region.1..box_region.3.min(frame.size.height as usize) {
+            for x in box_region.0..box_region.2 {
+                let i = y * stride + x;
+                if px_delta(a[i], b[i]) > 20 {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(min_x <= max_x && min_y <= max_y, "未检测到模型悬停弹框");
+        (min_x, min_y, max_x, max_y)
+    };
+    let tip_box = find_tip_box(&full_frame, &base_frame);
+    let (tx0, ty0, tx1, ty1) = (tip_box.0 + 4, tip_box.1 + 4, tip_box.2 - 4, tip_box.3 - 4);
+    let stride = full_frame.size.width as usize;
+    let (f_px, m_px, b_px) = (
+        full_frame.pixels.as_slice(),
+        mid_frame.pixels.as_slice(),
+        base_frame.pixels.as_slice(),
+    );
+
+    // 半透明校验：弹框内部文字像素在 60ms 时应处于底图与终态之间。
+    let mut mid_sum = 0f64;
+    let mut full_sum = 0f64;
+    let mut sample_count = 0usize;
+    for y in ty0..=ty1 {
+        for x in tx0..=tx1 {
+            let i = y * stride + x;
+            let df = px_delta(f_px[i], b_px[i]);
+            if df > 80 {
+                mid_sum += f64::from(px_delta(m_px[i], b_px[i]));
+                full_sum += f64::from(df);
+                sample_count += 1;
+            }
+        }
+    }
+    assert!(
+        sample_count > 10,
+        "弹框内部有效文字样本过少：{sample_count}"
+    );
+    let fade_ratio = mid_sum / full_sum;
+    assert!(
+        fade_ratio > 0.05 && fade_ratio < 0.95,
+        "弹框渐显 60ms 时应为半透明，实际插值比例 {fade_ratio:.3}"
+    );
+
+    // 行数与金额右对齐校验：收集有文字墨迹的 y 行区间。
+    let mut row_bands: Vec<(usize, usize)> = Vec::new();
+    for y in ty0..=ty1 {
+        let has_ink = (tx0..=tx1).any(|x| px_delta(f_px[y * stride + x], surface) > 40);
+        if has_ink {
+            if let Some(last) = row_bands.last_mut()
+                && y <= last.1 + 2
+            {
+                last.1 = y;
+            } else {
+                row_bands.push((y, y));
+            }
+        }
+    }
+    assert_eq!(
+        row_bands.len(),
+        2,
+        "2 条 model_rows 应渲染 2 行文字：{row_bands:?}"
+    );
+    let mid_x = (tx0 + tx1) / 2;
+    let mut right_edges = Vec::new();
+    for (y0, y1) in &row_bands {
+        let mut has_left = false;
+        let mut max_right = 0usize;
+        for y in *y0..=*y1 {
+            for x in tx0..=tx1 {
+                if px_delta(f_px[y * stride + x], surface) > 40 {
+                    if x < mid_x {
+                        has_left = true;
+                    } else {
+                        max_right = max_right.max(x);
+                    }
+                }
+            }
+        }
+        assert!(
+            has_left && max_right > mid_x,
+            "每行应同时含左侧模型名与右侧金额"
+        );
+        right_edges.push(max_right);
+    }
+    assert!(
+        right_edges[0].abs_diff(right_edges[1]) <= 1,
+        "各行金额右边缘应对齐：{right_edges:?}"
+    );
+
+    // 淡出中途（60ms）保留原内容且半透明。
+    w.window().dispatch_event(WindowEvent::PointerMoved {
+        position: hover_out,
+    });
+    screen.draw();
+    screen.advance(60);
+    let fade_out_mid = screen.draw();
+    let fo_px = fade_out_mid.pixels.as_slice();
+    let mut out_mid_sum = 0f64;
+    for y in ty0..=ty1 {
+        for x in tx0..=tx1 {
+            let i = y * stride + x;
+            if px_delta(f_px[i], b_px[i]) > 80 {
+                out_mid_sum += f64::from(px_delta(fo_px[i], b_px[i]));
+            }
+        }
+    }
+    let out_ratio = out_mid_sum / full_sum;
+    assert!(
+        out_ratio > 0.05 && out_ratio < 0.95,
+        "弹框淡出 60ms 时应保留内容并半透明，实际插值比例 {out_ratio:.3}"
+    );
+
+    // 只有 1 个模型时也显示。
+    d.set_model_rows(rows(vec![SessionModelRow {
+        label: "example-only".into(),
+        cost: "$3.45".into(),
+    }]));
+    w.window()
+        .dispatch_event(WindowEvent::PointerMoved { position: hover_in });
+    screen.draw();
+    screen.advance(200);
+    let single_frame = screen.draw();
+    let single_box = find_tip_box(&single_frame, &base_frame);
+    let s_px = single_frame.pixels.as_slice();
+    let mut single_bands: Vec<(usize, usize)> = Vec::new();
+    for y in single_box.1 + 4..=single_box.3 - 4 {
+        let has_ink = (single_box.0 + 4..=single_box.2 - 4)
+            .any(|x| px_delta(s_px[y * stride + x], surface) > 40);
+        if has_ink {
+            if let Some(last) = single_bands.last_mut()
+                && y <= last.1 + 2
+            {
+                last.1 = y;
+            } else {
+                single_bands.push((y, y));
+            }
+        }
+    }
+    assert_eq!(
+        single_bands.len(),
+        1,
+        "单模型弹框应渲染 1 行：{single_bands:?}"
+    );
+
+    // 切换会话清空 model_rows 时立即移除旧内容，不留残影。
+    d.set_model_rows(ModelRc::default());
+    let cleared_frame = screen.draw();
+    let c_px = cleared_frame.pixels.as_slice();
+    let leftover = (single_box.1..=single_box.3)
+        .flat_map(|y| (single_box.0..=single_box.2).map(move |x| y * stride + x))
+        .filter(|&i| px_delta(c_px[i], b_px[i]) > 20)
+        .count();
+    assert_eq!(leftover, 0, "清空 model_rows 后不应残留旧会话弹框像素");
+
+    // 最窄窗口（P=835）下超长模型名不超出 SessionPanel 右边界。
+    d.set_model_rows(rows(vec![SessionModelRow {
+        label: "example-very-long-model-name-".repeat(8).into(),
+        cost: "$99.99".into(),
+    }]));
+    screen.draw();
+    screen.advance(200);
+    let long_frame = screen.draw();
+    let long_box = find_tip_box(&long_frame, &base_frame);
+    assert!(
+        long_box.2 <= 1085 - 24 + 1,
+        "超长模型名弹框不得超出面板右侧（right={}）",
+        long_box.2
+    );
+
+    // B1：对话目录当前项保持 charge_off，非当前项悬停色为 hover_fill，不同于当前项且更接近底色 bg（更弱）。
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        w.global::<Theme>().set_mode(mode);
+        w.global::<Theme>().set_reduce_motion(true);
+        screen.resize(&w, 1.0, 1085, 678);
+        d.set_current_turn(0);
+        let overlay = d.get_overlay_y();
+        let side = d.get_sidebar_width();
+        // 先将指针移到正文空白处，确保目录卡片无悬停。
+        w.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(side + 40.0, overlay + 200.0),
+        });
+        screen.advance(32);
+        let theme = w.global::<Theme>();
+        let m_hairline = color_px(theme.get_hairline());
+        let m_bg = color_px(theme.get_bg());
+        let m_charge_off = color_px(theme.get_charge_off());
+        let m_hover_fill = color_px(theme.get_hover_fill());
+        let idle = screen.draw();
+        let dir_x = find_dir_x(
+            &idle,
+            side,
+            (overlay + 200.0).round() as usize,
+            m_hairline,
+            m_bg,
+        );
+        let sample_x = dir_x + 12;
+        let stride = idle.size.width as usize;
+        let idle_px = idle.pixels.as_slice();
+        let scan_start = (overlay + 115.0).round() as usize;
+        let scan_end = idle.size.height as usize - 10;
+        let cur_ys: Vec<usize> = (scan_start..scan_end)
+            .filter(|&y| px_delta(idle_px[y * stride + sample_x], m_charge_off) <= 2)
+            .collect();
+        assert!(
+            !cur_ys.is_empty(),
+            "{mode:?}: 未找到当前目录项 charge_off 底色（dir_x={dir_x}）"
+        );
+        let cur_top = *cur_ys.first().unwrap();
+        let cur_bottom = *cur_ys.last().unwrap();
+        let cur_mid = (cur_top + cur_bottom) / 2;
+        let other_y = cur_bottom + 24;
+        assert!(
+            other_y < scan_end,
+            "{mode:?}: 第 2 项目录采样坐标越界（cur_bottom={cur_bottom}）"
+        );
+        assert!(
+            px_delta(idle_px[other_y * stride + sample_x], m_bg) <= 2,
+            "{mode:?}: 未悬停的非当前目录项应为 bg 底色"
+        );
+
+        w.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new((dir_x + 40) as f32, other_y as f32),
+        });
+        screen.advance(32);
+        let hovered = screen.draw();
+        let hov_px = hovered.pixels.as_slice();
+        let cur_color = hov_px[cur_mid * stride + sample_x];
+        let hov_color = hov_px[other_y * stride + sample_x];
+        assert!(
+            px_delta(cur_color, m_charge_off) <= 2,
+            "{mode:?}: 当前目录项应保持 charge_off：{cur_color:?} vs {m_charge_off:?}"
+        );
+        assert!(
+            px_delta(hov_color, m_hover_fill) <= 2,
+            "{mode:?}: 非当前目录项悬停应使用 hover_fill：{hov_color:?} vs {m_hover_fill:?}"
+        );
+        let rgb_dist = |a: Rgb8Pixel, b: Rgb8Pixel| -> u32 {
+            u32::from(a.r.abs_diff(b.r))
+                + u32::from(a.g.abs_diff(b.g))
+                + u32::from(a.b.abs_diff(b.b))
+        };
+        let hov_vs_bg = rgb_dist(hov_color, m_bg);
+        let cur_vs_bg = rgb_dist(cur_color, m_bg);
+        assert!(
+            hov_color != cur_color && hov_vs_bg < cur_vs_bg,
+            "{mode:?}: 目录悬停色应不同于当前项且更弱（hover_dist={hov_vs_bg}, current_dist={cur_vs_bg}）"
+        );
+    }
+
+    w.hide().unwrap();
 }
 
 fn verify_session_lifecycle(s: &Screen) {

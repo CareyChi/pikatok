@@ -4,10 +4,47 @@
 use std::io;
 
 #[cfg(target_os = "windows")]
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::{
+    cell::RefCell,
+    sync::atomic::{AtomicIsize, Ordering},
+};
 
 #[cfg(target_os = "windows")]
 static SUPPRESSED_HWND: AtomicIsize = AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
+static CLOAKED_HWND: AtomicIsize = AtomicIsize::new(0);
+
+#[cfg(target_os = "windows")]
+thread_local! {
+    /// 记录各窗口已交给 DWM 的边框色（`COLORREF`），值未变时跳过重复系统调用。
+    static APPLIED_FRAMES: RefCell<Vec<(isize, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn has_cloaked_window() -> bool {
+    CLOAKED_HWND.load(Ordering::SeqCst) != 0
+}
+
+#[cfg(target_os = "windows")]
+fn cached_frame_matches(hwnd: isize, color: u32) -> bool {
+    APPLIED_FRAMES.with_borrow(|frames| frames.contains(&(hwnd, color)))
+}
+
+#[cfg(target_os = "windows")]
+fn record_applied_frame(hwnd: isize, color: u32) {
+    APPLIED_FRAMES.with_borrow_mut(|frames| {
+        if let Some((_, saved)) = frames.iter_mut().find(|(id, _)| *id == hwnd) {
+            *saved = color;
+        } else {
+            frames.push((hwnd, color));
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn invalidate_applied_frame(hwnd: isize) {
+    APPLIED_FRAMES.with_borrow_mut(|frames| frames.retain(|(id, _)| *id != hwnd));
+}
 
 /// 将客户区逻辑坐标转换为相对窗口矩形的物理坐标后设置裁剪区域。
 #[cfg(target_os = "windows")]
@@ -141,10 +178,13 @@ pub fn set_window_alpha(window: &slint::Window, alpha: u8) -> io::Result<()> {
     };
 
     let hwnd = win32_handle(window)?;
+    let layered = WS_EX_LAYERED as i32;
     // SAFETY: 句柄属于界面线程上存活的窗口，调用不涉及指针参数。
     let ok = unsafe {
         let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED as i32);
+        if style & layered == 0 {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, style | layered);
+        }
         SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA)
     };
     if ok == 0 {
@@ -186,8 +226,21 @@ pub fn set_window_cloaked(window: &slint::Window, cloaked: bool) -> io::Result<(
     use windows::Win32::{Foundation::HWND, Graphics::Dwm::DWMWA_CLOAK};
 
     let hwnd = HWND(win32_handle(window)?);
-    let cloaked = windows::core::BOOL::from(cloaked);
-    set_attribute(hwnd, DWMWA_CLOAK, &cloaked).map_err(io::Error::other)
+    let cloaked_flag = windows::core::BOOL::from(cloaked);
+    let result = set_attribute(hwnd, DWMWA_CLOAK, &cloaked_flag).map_err(io::Error::other);
+    if result.is_ok() {
+        if cloaked {
+            CLOAKED_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+        } else {
+            let _ = CLOAKED_HWND.compare_exchange(
+                hwnd.0 as isize,
+                0,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+    }
+    result
 }
 
 /// 把置顶窗口提到最上层，不改变焦点。
@@ -248,6 +301,7 @@ pub fn set_window_chrome(
     };
 
     let hwnd = HWND(win32_handle(window)?);
+    invalidate_applied_frame(hwnd.0 as isize);
     if enabled {
         SUPPRESSED_HWND.store(0, Ordering::SeqCst);
         set_attribute(hwnd, DWMWA_NCRENDERING_POLICY, &DWMNCRP_USEWINDOWSTYLE)
@@ -292,7 +346,12 @@ pub fn apply_window_frame(window: &slint::Window, border: slint::Color) -> io::R
     };
 
     let hwnd = HWND(win32_handle(window)?);
-    if hwnd.0 as isize == SUPPRESSED_HWND.load(Ordering::SeqCst) {
+    let hwnd_key = hwnd.0 as isize;
+    if hwnd_key == SUPPRESSED_HWND.load(Ordering::SeqCst) {
+        return Ok(true);
+    }
+    let color = colorref(border);
+    if cached_frame_matches(hwnd_key, color) {
         return Ok(true);
     }
 
@@ -301,7 +360,8 @@ pub fn apply_window_frame(window: &slint::Window, border: slint::Color) -> io::R
         Err(error) if error.code() == E_INVALIDARG => return Ok(false),
         result => result.map_err(io::Error::other)?,
     }
-    set_attribute(hwnd, DWMWA_BORDER_COLOR, &colorref(border)).map_err(io::Error::other)?;
+    set_attribute(hwnd, DWMWA_BORDER_COLOR, &color).map_err(io::Error::other)?;
+    record_applied_frame(hwnd_key, color);
     Ok(true)
 }
 

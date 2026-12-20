@@ -1,0 +1,33 @@
+// 悬停提示框：淡入淡出各 Theme.motion_tip ease-out，不含 TouchArea、不拦截指针。
+// 调用方在消失期间须保留原内容与位置，避免淡出时变空或跳动。
+import { Theme } from "../theme.slint";
+
+export component HoverTipText inherits Text {
+    color: Theme.text;
+    font-size: Theme.font_size_sm;
+    font-family: Theme.font_ui;
+    wrap: char-wrap;
+}
+
+export component HoverTip inherits Rectangle {
+    in property <bool> shown: false;
+    in property <length> tip_max_width;
+
+    width: min(root.tip_max_width, i-content.preferred-width);
+    height: i-content.preferred-height;
+    background: Theme.surface;
+    border-radius: Theme.radius_control;
+    border-width: Theme.border_width;
+    border-color: Theme.text_dim;
+    opacity: root.shown ? 1 : 0;
+    visible: self.opacity > 0;
+    animate opacity {
+        duration: Theme.motion_tip;
+        easing: ease-out;
+    }
+
+    i-content := VerticalLayout {
+        padding: Theme.space_8;
+        @children
+    }
+}

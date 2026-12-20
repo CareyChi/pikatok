@@ -25,10 +25,16 @@ static ORIGINAL_PROC: AtomicIsize = AtomicIsize::new(0);
 type PaintCallback = Box<dyn FnOnce(io::Result<()>)>;
 
 #[cfg(target_os = "windows")]
+struct PaintWaiter {
+    callback: PaintCallback,
+    skip_dwm_flush: bool,
+}
+
+#[cfg(target_os = "windows")]
 thread_local! {
     static RESIZE_LOCKED: Cell<bool> = const { Cell::new(false) };
     static MOVE_FINISHED: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
-    static FIRST_PAINT: RefCell<Option<PaintCallback>> = const { RefCell::new(None) };
+    static FIRST_PAINT: RefCell<Option<PaintWaiter>> = const { RefCell::new(None) };
 }
 
 pub fn lock_main_window_resize(locked: bool) {
@@ -44,13 +50,24 @@ pub fn on_update_window_move_finished(callback: impl Fn() + 'static) {
 }
 
 /// 窗口显示并置顶后，等待下一次原生绘制完成。
+///
+/// 登记时若窗口处于主窗口淡入遮蔽状态，首帧 `WM_PAINT` 返回后直接回调而跳过 `DwmFlush`；
+/// 更新卡片交接未遮蔽窗口，仍保留 `DwmFlush` 与原时序。
 #[cfg(target_os = "windows")]
 pub fn on_first_handoff_paint(callback: impl FnOnce(io::Result<()>) + 'static) {
-    FIRST_PAINT.set(Some(Box::new(callback)));
+    set_first_paint(callback, super::window_frame::has_cloaked_window());
 }
 
 #[cfg(target_os = "windows")]
-fn take_paint_callback(msg: u32) -> Option<PaintCallback> {
+fn set_first_paint(callback: impl FnOnce(io::Result<()>) + 'static, skip_dwm_flush: bool) {
+    FIRST_PAINT.set(Some(PaintWaiter {
+        callback: Box::new(callback),
+        skip_dwm_flush,
+    }));
+}
+
+#[cfg(target_os = "windows")]
+fn take_paint_callback(msg: u32) -> Option<PaintWaiter> {
     if msg == WM_PAINT {
         FIRST_PAINT.take()
     } else {
@@ -116,9 +133,14 @@ unsafe extern "system" fn resize_frame_proc(
     let first_paint = take_paint_callback(msg);
     // SAFETY: 窗口消息及参数原样传递给原窗口过程。
     let result = unsafe { CallWindowProcW(Some(original), hwnd, msg, wparam, lparam) };
-    if let Some(callback) = first_paint {
-        // SAFETY: 在绘制线程上同步等待 DWM，调用无指针参数。
-        callback(unsafe { DwmFlush() }.map_err(io::Error::other));
+    if let Some(waiter) = first_paint {
+        let result = if waiter.skip_dwm_flush {
+            Ok(())
+        } else {
+            // SAFETY: 在绘制线程上同步等待 DWM，调用无指针参数。
+            unsafe { DwmFlush() }.map_err(io::Error::other)
+        };
+        (waiter.callback)(result);
     }
     if msg == WM_NCCALCSIZE && wparam.0 != 0 {
         // SAFETY: 此消息的非零 wParam 保证 lParam 指向可写的 NCCALCSIZE_PARAMS。
@@ -161,6 +183,7 @@ mod tests {
         static ORIGINAL_PAINTS: Cell<u32> = const { Cell::new(0) };
         static READY_CALLBACKS: Cell<u32> = const { Cell::new(0) };
     }
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn hit_test_blocks_only_resize_edges_while_locked() {
@@ -206,6 +229,9 @@ mod tests {
 
     #[test]
     fn forwards_messages_and_limits_valid_rectangles() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ORIGINAL_PAINTS.set(0);
+        READY_CALLBACKS.set(0);
         assert!(install_on_handle(HWND::default()).is_err());
         ORIGINAL_PROC.store(original_proc as *const () as isize, Ordering::SeqCst);
         on_first_handoff_paint(|_| {
@@ -254,6 +280,36 @@ mod tests {
         };
         assert_eq!(params.rgrc[1], valid);
         assert_eq!(params.rgrc[2], valid);
+        ORIGINAL_PROC.store(0, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn first_paint_skip_flush_invokes_callback_once_after_original_proc() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ORIGINAL_PAINTS.set(0);
+        READY_CALLBACKS.set(0);
+        ORIGINAL_PROC.store(original_proc as *const () as isize, Ordering::SeqCst);
+        set_first_paint(
+            |result| {
+                assert!(result.is_ok());
+                assert_eq!(ORIGINAL_PAINTS.get(), 1);
+                READY_CALLBACKS.set(READY_CALLBACKS.get() + 1);
+            },
+            true,
+        );
+        // SAFETY: 测试窗口过程不使用句柄，消息参数符合 WM_PAINT 约定。
+        unsafe {
+            assert_eq!(
+                resize_frame_proc(HWND::default(), WM_PAINT, WPARAM(0), LPARAM(0)),
+                LRESULT(42)
+            );
+            assert_eq!(READY_CALLBACKS.get(), 1);
+            assert_eq!(
+                resize_frame_proc(HWND::default(), WM_PAINT, WPARAM(0), LPARAM(0)),
+                LRESULT(42)
+            );
+            assert_eq!(READY_CALLBACKS.get(), 1);
+        }
         ORIGINAL_PROC.store(0, Ordering::SeqCst);
     }
 }

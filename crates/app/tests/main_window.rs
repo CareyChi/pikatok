@@ -701,7 +701,7 @@ fn date_range_buttons_have_equal_width_in_zh_and_en() {
         .unwrap()
         .language
         .unwrap();
-    assert_eq!(english.messages["近 24 小时"], "Last 24 hours");
+    assert_eq!(english.messages["24 小时"], "24 hours");
     app::i18n::apply(Some(english.messages));
     let _ = rig.draw();
     rig.advance(100);
@@ -720,12 +720,12 @@ fn date_range_buttons_have_equal_width_in_zh_and_en() {
         zh_widths[0]
     );
     let pad = theme.get_space_8().round() as usize;
-    let (longest_left, longest_right) = en_spans[1];
+    let (longest_left, longest_right) = en_spans[3];
     let text_color = color_rgb(theme.get_text_dim());
     let (ink_left, ink_right) = measure_chip_text_x_bounds(
         &en_pixels,
         w,
-        en_spans[1],
+        en_spans[3],
         range_mid_y,
         hairline,
         text_color,

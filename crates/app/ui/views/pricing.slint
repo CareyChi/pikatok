@@ -8,6 +8,7 @@ import { TextField } from "../widgets/text_field.slint";
 import { Select } from "../widgets/select.slint";
 import { Tag, TagTone } from "../widgets/tag.slint";
 import { Badge, BadgeTone } from "../widgets/badge.slint";
+import { NumText } from "../widgets/num_text.slint";
 import { ProgressBar } from "../widgets/progress_bar.slint";
 import { StepChart } from "../widgets/step_chart.slint";
 import { ListView } from "std-widgets.slint";
@@ -300,11 +301,20 @@ component ModelRow {
                 }
             }
 
-            if root.trailing_text != "" : Text {
+            if root.trailing_text != "" && root.trailing_mono : NumText {
                 text: root.trailing_text;
                 color: Theme.text_dim;
                 font-size: Theme.font_size_sm;
-                font-family: root.trailing_mono ? Theme.font_mono : Theme.font_ui;
+                ref-size: Theme.font_size_md;
+                horizontal-alignment: right;
+                horizontal-stretch: 0;
+            }
+
+            if root.trailing_text != "" && !root.trailing_mono : Text {
+                text: root.trailing_text;
+                color: Theme.text_dim;
+                font-size: Theme.font_size_sm;
+                font-family: Theme.font_ui;
                 wrap: no-wrap;
                 horizontal-alignment: right;
                 vertical-alignment: center;
@@ -576,13 +586,11 @@ component PriceGroupSection {
                     spacing: Theme.space_8;
                     alignment: start;
 
-                    Text {
+                    NumText {
                         text: root.group.from_date;
                         color: Theme.text;
                         font-size: Theme.font_size_lg;
-                        font-family: Theme.font_mono;
-                        wrap: no-wrap;
-                        vertical-alignment: center;
+                        ref-size: Theme.font_size_xs;
                     }
 
                     VerticalLayout {
@@ -595,13 +603,11 @@ component PriceGroupSection {
                     }
                 }
 
-                Text {
+                NumText {
                     text: root.group.unit_label;
                     color: Theme.text_dim;
                     font-size: Theme.font_size_xs;
-                    font-family: Theme.font_mono;
-                    wrap: no-wrap;
-                    vertical-alignment: center;
+                    ref-size: Theme.font_size_xs;
                 }
             }
 
@@ -818,91 +824,67 @@ component PriceGroupSection {
                                     outline: true;
                                 }
                             }
-                            if !tier.high_tier : Text {
+                            if !tier.high_tier : NumText {
                                 text: tier.tier_label;
                                 color: Theme.text_dim;
                                 font-size: Theme.font_size_sm;
-                                font-family: Theme.font_mono;
-                                vertical-alignment: center;
-                                wrap: no-wrap;
                             }
                         }
 
-                        Text {
+                        NumText {
                             horizontal-stretch: 1;
                             text: tier.prompt_max;
                             color: Theme.text;
                             font-size: Theme.font_size_sm;
-                            font-family: Theme.font_mono;
                             horizontal-alignment: right;
-                            vertical-alignment: center;
-                            wrap: no-wrap;
                             overflow: elide;
                         }
-                        Text {
+                        NumText {
                             horizontal-stretch: 1;
                             text: tier.output_max;
                             color: Theme.text_dim;
                             font-size: Theme.font_size_sm;
-                            font-family: Theme.font_mono;
                             horizontal-alignment: right;
-                            vertical-alignment: center;
-                            wrap: no-wrap;
                             overflow: elide;
                         }
-                        Text {
+                        NumText {
                             horizontal-stretch: 1;
                             text: tier.input_price;
                             color: Theme.text;
                             font-size: Theme.font_size_sm;
-                            font-family: Theme.font_mono;
                             horizontal-alignment: right;
-                            vertical-alignment: center;
-                            wrap: no-wrap;
                             overflow: elide;
                         }
-                        Text {
+                        NumText {
                             horizontal-stretch: 1;
                             text: tier.output_price;
                             color: Theme.text;
                             font-size: Theme.font_size_sm;
-                            font-family: Theme.font_mono;
                             horizontal-alignment: right;
-                            vertical-alignment: center;
-                            wrap: no-wrap;
                             overflow: elide;
                         }
-                        Text {
+                        NumText {
                             horizontal-stretch: 1;
                             text: tier.cache_read_price;
                             color: Theme.text;
                             font-size: Theme.font_size_sm;
-                            font-family: Theme.font_mono;
                             horizontal-alignment: right;
-                            vertical-alignment: center;
-                            wrap: no-wrap;
                             overflow: elide;
                         }
-                        Text {
+                        NumText {
                             horizontal-stretch: 1;
                             text: tier.cache_write_5m_price;
                             color: Theme.text;
                             font-size: Theme.font_size_sm;
-                            font-family: Theme.font_mono;
                             horizontal-alignment: right;
-                            vertical-alignment: center;
-                            wrap: no-wrap;
                             overflow: elide;
                         }
-                        Text {
+                        NumText {
                             horizontal-stretch: 1;
                             text: tier.cache_write_1h_price;
                             color: Theme.text;
                             font-size: Theme.font_size_sm;
-                            font-family: Theme.font_mono;
                             horizontal-alignment: right;
-                            vertical-alignment: center;
-                            wrap: no-wrap;
                             overflow: elide;
                         }
                     }

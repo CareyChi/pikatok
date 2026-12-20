@@ -66,14 +66,14 @@ struct Series<'a> {
     failures: &'a RefCell<Vec<String>>,
 }
 impl Series<'_> {
-    fn record(&self, name: &str, crop: Crop, samples: [u64; 4]) {
+    fn record<const N: usize>(&self, name: &str, crop: Crop, samples: [u64; N]) {
         self.record_with(name, crop, samples, |_, _, _| {});
     }
-    fn record_with(
+    fn record_with<const N: usize>(
         &self,
         name: &str,
         crop: Crop,
-        samples: [u64; 4],
+        samples: [u64; N],
         mut check: impl FnMut(u64, u32, &[u8]),
     ) {
         let mut previous = self.rig.draw(crop, self.scale).2;
@@ -743,11 +743,12 @@ fn production_motion_frames() {
             "终点黄框应与“本月”按钮边界 {target_btn:?} 相差不超过 1 逻辑像素，实际 {end_box:?}"
         );
         clients.set_selected_plugin_id("N".into());
-        // 强调条与选中底同步滑动 240 ms（ease-in-out），前半程收拢到底、后半程展开至满高。
+        // 选中切换（docs/ui.md §2.3、client_bar.slint）：强调条 330 ms ease-in-out 从旧按钮滑到新按钮；
+        // 选中底随之移动，0–90 ms ease-in 收拢到底，90–330 ms 为零，330–470 ms ease-out 展开到满高。
         s.record_with(
             "U68-client",
             (0, 40, 425, 73),
-            [40, 120, 180, 240],
+            [45, 165, 330, 400, 470],
             |time, w, rgb| {
                 let at = |x, y| pixel(w, rgb, scale, x, y);
                 let line: Vec<usize> = (0..425).filter(|x| at(*x as f32, 71.3) == yellow).collect();
@@ -767,44 +768,54 @@ fn production_motion_frames() {
                         "第 {time}ms 强调条 {ends:?} 与选中底 ({fl}, {fr}) 应保持对齐"
                     );
                 }
+                // 起止强调条的左右端（逻辑像素，右端为最后一个黄色像素）：全部（下标 0）到 N（下标 3）。
+                let (all_w, btn_w) = (clients.get_all_button_width(), clients.get_button_width());
+                let start = (0., all_w - 1.);
+                let target = (all_w + 2. * btn_w, all_w + 3. * btn_w - 1.);
+                let mid = ((start.0 + target.0) * 0.5, (start.1 + target.1) * 0.5);
                 match time {
-                    40 => {
+                    45 => {
                         assert!(
-                            ends.0 > 0 && ends.1 > 108,
-                            "40ms 时强调条应已开始同步向右滑动：{ends:?}"
+                            ends.0 > 0 && ends.1 as f32 > start.1,
+                            "45ms 时强调条应已开始向右滑动：{ends:?}"
                         );
                         assert!(
                             fill_height > 0 && fill_height < 70,
-                            "40ms 时选中底应处于收拢中：{fill_height}"
+                            "45ms 时选中底应处于收拢中：{fill_height}"
                         );
                     }
-                    120 => {
+                    165 => {
                         assert!(
-                            (105..=150).contains(&ends.0) && (195..=240).contains(&ends.1),
-                            "120ms 时强调条应位于中段：{ends:?}"
+                            (ends.0 as f32 - mid.0).abs() <= 3.
+                                && (ends.1 as f32 - mid.1).abs() <= 3.,
+                            "165ms 时强调条应位于起止中点 {mid:?}：{ends:?}"
                         );
                         assert_eq!(
                             fill_height, 0,
-                            "120ms（半程）时选中底应已完全收拢到底：{fill_height}"
+                            "165ms 时选中底应已完全收拢到底：{fill_height}"
                         );
                     }
-                    180 => {
+                    330 => {
                         assert!(
-                            ends.0 > 180 && ends.1 > 270,
-                            "180ms 时强调条应继续滑向目标：{ends:?}"
+                            (ends.0 as f32 - target.0).abs() <= 1.
+                                && (ends.1 as f32 - target.1).abs() <= 1.,
+                            "330ms 时强调条应到达目标 {target:?}：{ends:?}"
                         );
+                        assert!(
+                            fill_height <= 2,
+                            "330ms 时选中底应仍在底边（容差 2px）：{fill_height}"
+                        );
+                    }
+                    400 => {
                         assert!(
                             fill_height > 0 && fill_height < 70,
-                            "180ms 时选中底应处于重新展开中：{fill_height}"
+                            "400ms 时选中底应处于展开中：{fill_height}"
                         );
                     }
-                    _ => {
-                        assert!(
-                            (251..=253).contains(&ends.0) && (322..=324).contains(&ends.1),
-                            "240ms 时强调条应到达目标：{ends:?}"
-                        );
-                        assert!(fill_height >= 68, "240ms 时选中底应恢复满高：{fill_height}");
+                    470 => {
+                        assert!(fill_height >= 68, "470ms 时选中底应恢复满高：{fill_height}");
                     }
+                    _ => unreachable!("未定义的采样时刻 {time}ms"),
                 }
             },
         );

@@ -4,6 +4,7 @@
 import { Theme } from "../../theme.slint";
 import { Button } from "../../widgets/button.slint";
 import { LetterMark } from "../../widgets/letter_mark.slint";
+import { NumText } from "../../widgets/num_text.slint";
 import { Select } from "../../widgets/select.slint";
 import { Tag, TagTone } from "../../widgets/tag.slint";
 import { Toggle } from "../../widgets/toggle.slint";
@@ -48,6 +49,8 @@ export struct PluginRow {
     group_head: bool,
     // 清单中的 notice；没有时为空串
     notice: string,
+    // 账本中是否有该插件的用量记录；与安装状态无关
+    has_usage: bool,
 }
 
 export struct PluginRootRow {
@@ -245,14 +248,12 @@ component SubHeading inherits Text {
     overflow: elide;
 }
 
-component NumberText inherits Text {
+component NumberText inherits NumText {
     color: Theme.text;
     font-size: Theme.font_size_sm;
-    font-family: Theme.font_mono;
-    wrap: no-wrap;
+    ref-size: Theme.font_size_sm;
     overflow: elide;
     horizontal-alignment: right;
-    vertical-alignment: center;
 }
 
 component AddedTag inherits Tag {
@@ -337,6 +338,12 @@ export component PluginAccessList inherits VerticalLayout {
 component NoticeTag inherits Rectangle {
     in property <string> notice;
     in property <bool> passive;
+    callback hover_changed(bool);
+    callback tip_down(length, length);
+    callback tip_move(length, length, length, length);
+    callback tip_up(length, length);
+    callback tip_cancel();
+    callback tip_clicked();
 
     height: 20px;
     horizontal-stretch: 0;
@@ -354,16 +361,19 @@ component NoticeTag inherits Rectangle {
         spacing: Theme.space_4;
         alignment: center;
 
-        // 三角感叹号：16 px 网格、1.5 px 描边
-        Path {
-            width: Theme.icon_size;
-            height: Theme.icon_size;
-            viewbox-width: 16;
-            viewbox-height: 16;
-            stroke: Theme.low_text;
-            stroke-width: Theme.icon_stroke;
-            fill: Theme.transparent_color;
-            commands: "M 8 2.5 L 14 13.5 L 2 13.5 Z M 8 6.5 L 8 9.5 M 8 11.4 L 8 11.9";
+        VerticalLayout {
+            alignment: center;
+            // 三角感叹号：16 px 网格、1.5 px 描边；略向下移以与中文笔画垂直居中对齐
+            Path {
+                width: Theme.icon_size;
+                height: Theme.icon_size;
+                viewbox-width: 16;
+                viewbox-height: 16;
+                stroke: Theme.low_text;
+                stroke-width: Theme.icon_stroke;
+                fill: Theme.transparent_color;
+                commands: "M 8 3.3 L 14 14.3 L 2 14.3 Z M 8 7.3 L 8 10.3 M 8 12.2 L 8 12.7";
+            }
         }
 
         Text {
@@ -376,12 +386,48 @@ component NoticeTag inherits Rectangle {
         }
     }
 
+    // 悬停感应需位于行级 i-touch 之上，同时把按压、拖动与点击转发给所在行。
     i-tip := TouchArea {
         enabled: !root.passive;
+        mouse-cursor: pointer;
         changed has-hover => {
-            PluginsData.notice_tip = self.has-hover ? root.notice : "";
-            PluginsData.notice_tip_x = self.absolute-position.x;
-            PluginsData.notice_tip_y = self.absolute-position.y + self.height;
+            root.hover_changed(self.has-hover);
+            if self.has-hover {
+                if !root.passive && PluginsData.dragging_id == "" {
+                    PluginsData.notice_tip_x = self.absolute-position.x;
+                    PluginsData.notice_tip_y = self.absolute-position.y + self.height;
+                    PluginsData.notice_tip = root.notice;
+                }
+            } else if PluginsData.notice_tip == root.notice
+                && PluginsData.notice_tip_x == self.absolute-position.x
+                && PluginsData.notice_tip_y == self.absolute-position.y + self.height {
+                PluginsData.notice_tip = "";
+            }
+        }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.tip_down(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y,
+                );
+            } else if event.kind == PointerEventKind.move && self.pressed && PluginsData.row_pressed {
+                root.tip_move(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y,
+                    self.absolute-position.x + self.pressed-x,
+                    self.absolute-position.y + self.pressed-y,
+                );
+            } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                root.tip_up(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y,
+                );
+            } else if event.kind == PointerEventKind.cancel {
+                root.tip_cancel();
+            }
+        }
+        clicked => {
+            root.tip_clicked();
         }
     }
 }
@@ -412,12 +458,50 @@ component PluginSummary inherits Rectangle {
         if !root.passive { root.clicked(); }
     }
 
+    private property <bool> notice_hovered;
+    private property <bool> notice_pressed;
+    private property <length> press_abs_x;
+    private property <length> press_abs_y;
+    private property <bool> row_hovered: i-touch.has-hover || (root.info.notice != "" && root.notice_hovered);
+
     border-radius: Theme.radius_control;
     border-width: i-focus.has-focus ? Theme.focus_ring_width : Theme.zero;
     border-color: Theme.focus_ring;
-    private property <float> hover_amount: i-touch.has-hover ? 1 : 0;
-    animate hover_amount { duration: i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+    private property <float> hover_amount: root.row_hovered ? 1 : 0;
+    animate hover_amount { duration: root.row_hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
     background: Theme.charge_off.with-alpha(self.hover_amount);
+
+    // 放在内容布局之前，使 NoticeTag 内的悬停区域位于整行感应区域之上。
+    i-touch := TouchArea {
+        enabled: !root.passive;
+        mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.handle_down(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y,
+                );
+            } else if event.kind == PointerEventKind.move && self.pressed && PluginsData.row_pressed {
+                // 从未移动的触点读取窗口坐标，且在建立拖动状态前完成读取。
+                root.handle_move(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y,
+                    self.absolute-position.x + self.pressed-x,
+                    self.absolute-position.y + self.pressed-y,
+                );
+            } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                root.handle_up(
+                    self.absolute-position.x + self.mouse-x,
+                    self.absolute-position.y + self.mouse-y,
+                );
+            } else if event.kind == PointerEventKind.cancel {
+                root.handle_cancel();
+            }
+        }
+        clicked => {
+            if !root.suppress_click { root.clicked(); }
+        }
+    }
 
     HorizontalLayout {
         padding-left: Theme.space_4;
@@ -465,11 +549,40 @@ component PluginSummary inherits Rectangle {
             vertical-alignment: center;
         }
 
+        if root.info.has_usage: VerticalLayout {
+            alignment: center;
+            Tag {
+                text: @tr("有数据");
+                outline: true;
+            }
+        }
+
         if root.info.notice != "": VerticalLayout {
             alignment: center;
             NoticeTag {
                 passive: root.passive;
                 notice: root.info.notice;
+                hover_changed(h) => {
+                    root.notice_hovered = h;
+                }
+                tip_down(px, py) => {
+                    root.notice_pressed = true;
+                    root.handle_down(px, py);
+                }
+                tip_move(x, y, px, py) => {
+                    root.handle_move(x, y, px, py);
+                }
+                tip_up(x, y) => {
+                    root.notice_pressed = false;
+                    root.handle_up(x, y);
+                }
+                tip_cancel() => {
+                    root.notice_pressed = false;
+                    root.handle_cancel();
+                }
+                tip_clicked() => {
+                    if !root.suppress_click { root.clicked(); }
+                }
             }
         }
 
@@ -535,64 +648,63 @@ component PluginSummary inherits Rectangle {
         PluginsData.dragging_id = root.info.id;
     }
 
-    i-touch := TouchArea {
-        enabled: !root.passive;
-        mouse-cursor: pointer;
-        pointer-event(event) => {
-            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                root.suppress_click = PluginsData.landing;
-                root.drag_moved = false;
-                root.hold_pending = !PluginsData.landing;
-                PluginsData.row_pressed = !PluginsData.landing;
-            } else if event.kind == PointerEventKind.move && self.pressed && PluginsData.row_pressed {
-                // 从未移动的触点读取窗口坐标，且在建立拖动状态前完成读取。
-                let x = self.absolute-position.x + self.mouse-x;
-                let y = self.absolute-position.y + self.mouse-y;
-                if PluginsData.dragging_id == "" {
-                    if abs(self.mouse-x - self.pressed-x) > Theme.drag_threshold
-                        || abs(self.mouse-y - self.pressed-y) > Theme.drag_threshold {
-                        root.start_drag(x, y, self.absolute-position.y + self.pressed-y - root.slot_y, true);
-                    }
-                } else if PluginsData.dragging_id == root.info.id {
-                    if !root.drag_moved && (self.mouse-x != self.pressed-x || self.mouse-y != self.pressed-y) {
-                        root.drag_moved = true;
-                    }
-                    PluginsData.drag_x = x;
-                    PluginsData.drag_y = y;
-                }
-            } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
-                root.hold_pending = false;
-                PluginsData.row_pressed = false;
-                if !PluginsData.landing && PluginsData.dragging_id == root.info.id {
-                    if root.drag_moved {
-                        PluginsData.drag_x = self.absolute-position.x + self.mouse-x;
-                        PluginsData.drag_y = self.absolute-position.y + self.mouse-y;
-                    }
-                    PluginsData.dropping = root.drag_moved;
-                    PluginsData.landing = true;
-                }
-            } else if event.kind == PointerEventKind.cancel {
-                root.hold_pending = false;
-                root.drag_moved = false;
-                PluginsData.end_drag();
+    function handle_down(px: length, py: length) {
+        root.press_abs_x = px;
+        root.press_abs_y = py;
+        root.suppress_click = PluginsData.landing;
+        root.drag_moved = false;
+        root.hold_pending = !PluginsData.landing;
+        PluginsData.row_pressed = !PluginsData.landing;
+    }
+
+    function handle_move(x: length, y: length, px: length, py: length) {
+        if PluginsData.dragging_id == "" {
+            if abs(x - px) > Theme.drag_threshold
+                || abs(y - py) > Theme.drag_threshold {
+                root.start_drag(x, y, py - root.slot_y, true);
             }
+        } else if PluginsData.dragging_id == root.info.id {
+            if !root.drag_moved && (x != px || y != py) {
+                root.drag_moved = true;
+            }
+            PluginsData.drag_x = x;
+            PluginsData.drag_y = y;
         }
-        clicked => {
-            if !root.suppress_click { root.clicked(); }
+    }
+
+    function handle_up(x: length, y: length) {
+        root.hold_pending = false;
+        PluginsData.row_pressed = false;
+        if !PluginsData.landing && PluginsData.dragging_id == root.info.id {
+            if root.drag_moved {
+                PluginsData.drag_x = x;
+                PluginsData.drag_y = y;
+            }
+            PluginsData.dropping = root.drag_moved;
+            PluginsData.landing = true;
         }
+    }
+
+    function handle_cancel() {
+        root.hold_pending = false;
+        root.drag_moved = false;
+        PluginsData.end_drag();
     }
 
     i-hold := Timer {
         interval: Theme.drag_hold;
-        running: root.hold_pending && PluginsData.row_pressed && i-touch.pressed
+        running: root.hold_pending && PluginsData.row_pressed && (i-touch.pressed || root.notice_pressed)
             && PluginsData.dragging_id == "" && !PluginsData.landing;
         triggered => {
             root.hold_pending = false;
-            if i-touch.pressed && PluginsData.row_pressed
+            if (i-touch.pressed || root.notice_pressed) && PluginsData.row_pressed
                 && PluginsData.dragging_id == "" && !PluginsData.landing {
-                let x = i-touch.absolute-position.x + i-touch.pressed-x;
-                let y = i-touch.absolute-position.y + i-touch.pressed-y;
-                root.start_drag(x, y, y - root.slot_y, false);
+                root.start_drag(
+                    root.press_abs_x,
+                    root.press_abs_y,
+                    root.press_abs_y - root.slot_y,
+                    false,
+                );
             }
         }
     }
@@ -893,6 +1005,7 @@ component StreamList inherits VerticalLayout {
                     width: parent.width;
                     height: parent.height;
                     text: i-time.has-hover ? stream.read_at_exact : stream.read_at;
+                    accessible-role: text;
                     accessible-description: stream.read_at_exact;
                 }
             }
@@ -990,6 +1103,12 @@ export component PluginsSection inherits VerticalLayout {
     if !PluginsData.loading && !PluginsData.read_failed && PluginsData.rows.length == 0: FieldText {
         text: @tr("无插件");
         color: Theme.text_dim;
+    }
+
+    // 列表重载更换行数据时收起特别提示，避免已移除行的提示残留
+    private property <[PluginRow]> rows_in: PluginsData.rows;
+    changed rows_in => {
+        PluginsData.notice_tip = "";
     }
 
     VerticalLayout {

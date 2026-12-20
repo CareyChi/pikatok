@@ -54,6 +54,52 @@ impl Drop for TestDir {
     }
 }
 
+#[test]
+fn groups_and_unfiltered_overview_share_a_read_transaction() {
+    let tz = TimeZone::UTC;
+    let (_dir, db) = setup_populated_db(&tz);
+    let range = DateRange {
+        start: date(2026, 12, 1),
+        end: date(2026, 12, 7),
+    };
+    let tx = db.unchecked_transaction().unwrap();
+    let overview = query_overview(&tx, range, None).unwrap();
+    let groups = query_usage_groups(
+        &tx,
+        UsageDimension::Model,
+        range,
+        &tz,
+        None,
+        LedgerStatusFilter::Unpriced,
+    )
+    .unwrap();
+    assert!(overview.totals.requests > 0);
+    assert_eq!(
+        groups.iter().map(|g| g.totals.requests).sum::<u64>(),
+        overview.unpriced_requests
+    );
+    tx.commit().unwrap();
+}
+
+#[test]
+fn settings_usage_badges_deduplicate_daily_rollups() {
+    let dir = TestDir::new();
+    let db = open(dir.db()).unwrap();
+    assert!(crate::query_rollup_plugin_ids(&db).unwrap().is_empty());
+    let sql =
+        "INSERT INTO daily_rollup(day,plugin_id,model,project_id,status,tier,currency,requests,
+        input,cache_read,cache_write_5m,cache_write_1h,output,reasoning,cost)
+        VALUES (?1,?2,'m',0,0,-1,'USD',1,1,0,0,0,0,0,0)";
+    for pair in [
+        ["2026-12-20", "b"],
+        ["2026-12-19", "b"],
+        ["2026-12-20", "a"],
+    ] {
+        db.execute(sql, pair).unwrap();
+    }
+    assert_eq!(crate::query_rollup_plugin_ids(&db).unwrap(), ["a", "b"]);
+}
+
 fn tokens(input: u64, cache_read: u64, output: u64) -> TokenCounts {
     TokenCounts {
         input,
@@ -2091,6 +2137,231 @@ fn timed_totals_match_direct_events_across_dimensions_partial_ranges_and_missing
 }
 
 #[test]
+fn v12_only_backfills_prompt_preserving_ledger_pending_cursors_and_winners() {
+    use crate::session_names::{backfill_prompts, pending_prompt_files};
+    use crate::write::{UsageBatchItem, write_usage_group};
+    use std::collections::HashMap;
+    fn rows(db: &Connection, sql: &str) -> Vec<Vec<rusqlite::types::Value>> {
+        let mut s = db.prepare(sql).unwrap();
+        let n = s.column_count();
+        s.query_map([], |r| (0..n).map(|i| r.get(i)).collect())
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+    let snapshot = |db: &Connection| {
+        [
+        "SELECT * FROM usage_events ORDER BY id","SELECT * FROM daily_rollup ORDER BY 1,2,3",
+        "SELECT * FROM files ORDER BY id","SELECT * FROM plugins ORDER BY id",
+        "SELECT seq,file_id,plugin_id,session,title,title_ts,title_seq,parent,parent_seq,prompt_seq FROM session_info_sources ORDER BY seq",
+    ].map(|q| rows(db,q))
+    };
+    let range = DateRange {
+        start: date(2026, 12, 7),
+        end: date(2026, 12, 7),
+    };
+    for (policy, marker, winning_tokens) in [
+        (DuplicatePolicy::Ignore, "ordered", 10),
+        (DuplicatePolicy::Replace, "ranked", 20),
+    ] {
+        let dir = TestDir::new();
+        let mut db = Connection::open(dir.db()).unwrap();
+        crate::migrate(&mut db, &dir.db(), &crate::MIGRATIONS[..11]).unwrap();
+        let tz = TimeZone::UTC;
+        rebuild_rollup(&mut db, None, &tz).unwrap();
+        let when = "2026-12-07T01:00:00Z";
+        // pending 插件在迁移前已读完 z、a，普通导入将续读而非重置游标。
+        db.execute("INSERT INTO plugins(id,enabled,extra_roots,usage_digest,dedup_digest) VALUES ('fixture',1,'[]',NULL,?1),('healthy',1,'[]','original','untouched')",
+            [format!("pending:{marker}:usage:dedup")]).unwrap();
+        for (path, session, dedup, input, title, prompt) in [
+            (
+                "z",
+                "shared",
+                "duplicate",
+                10,
+                Some("Native title"),
+                "first prompt…",
+            ),
+            ("a", "shared", "duplicate", 20, None, "early\0record…"),
+            ("gone", "gone", "different", 5, None, "missing name…"),
+            ("short", "short", "short", 2, None, "short"),
+            ("z", "changed", "other", 11, None, "different ab…"),
+            ("z", "absent", "other2", 13, None, "nothing here…"),
+            ("z", "equal", "other3", 17, None, "same length!…"),
+        ] {
+            let file = file_state("fixture", "s", path, 0, None, false, when);
+            let usage = record(
+                dedup,
+                "fixture",
+                "s",
+                when,
+                "model-usd-t0",
+                Some(session),
+                None,
+                input,
+            );
+            let info = model::SessionInfo {
+                plugin_id: "fixture".into(),
+                session: session.into(),
+                title: title.map(str::to_owned),
+                prompt: Some(prompt.into()),
+                parent: Some("parent".into()),
+                time: Some(when.parse().unwrap()),
+            };
+            write_usage_group(
+                &mut db,
+                &[UsageBatchItem {
+                    records: &[(usage, policy)],
+                    infos: &[info],
+                    file: UsageFile::State(&file),
+                    bulk: false,
+                    ranked: false,
+                }],
+                &test_pricer(),
+                &tz,
+            )
+            .unwrap();
+        }
+        let old = snapshot(&db);
+        let before = query_usage_totals(&db, range, Some("fixture")).unwrap();
+        assert_eq!(
+            (before.requests, before.tokens.input),
+            (6, winning_tokens + 48)
+        );
+        drop(db);
+        let mut db = open(dir.db()).unwrap();
+        assert_eq!(old, snapshot(&db));
+        let mut targets = pending_prompt_files(&db).unwrap();
+        assert_eq!(targets.len(), 3);
+        targets.sort_by(|a, b| a.path.cmp(&b.path));
+        let a = &targets[0];
+        let z = &targets[2];
+        assert!(a.path.ends_with("a") && z.path.ends_with("z"));
+        let preview = |s: &str| HashMap::from([("shared".to_owned(), s.to_owned())]);
+        let read = |db: &Connection, s: &str| {
+            db.query_row(
+                "SELECT prompt FROM session_info WHERE plugin_id='fixture' AND session=?1",
+                [s],
+                |r| r.get::<_, String>(0),
+            )
+            .unwrap()
+        };
+        assert!(
+            !backfill_prompts(
+                &mut db,
+                z.id,
+                "fixture",
+                "replaced-file",
+                &preview("first prompt is longer")
+            )
+            .unwrap()
+        );
+        assert_eq!(pending_prompt_files(&db).unwrap().len(), 3);
+        let reads = std::cell::Cell::new(0);
+        let attempt = |db: &Connection, key: &str, size: u64, mtime: &str| {
+            let files = pending_prompt_files(db).unwrap();
+            let target = files.iter().find(|f| f.id == z.id).unwrap();
+            if target.needs_attempt(key, size, mtime) {
+                reads.set(reads.get() + 1);
+                let writer =
+                    crate::spawn_writer(open(dir.db()).unwrap(), test_pricer(), tz.clone())
+                        .unwrap();
+                writer
+                    .sender
+                    .send(model::WriteRequest::BackfillPromptFailed {
+                        file_id: target.id,
+                        file_key: key.into(),
+                        plugin_id: target.plugin_id.clone(),
+                        size,
+                        mtime: mtime.into(),
+                    })
+                    .unwrap();
+                writer.join().unwrap();
+            }
+        };
+        attempt(&db, &z.file_key, 128, "2026-12-07T01:00:00.00001Z");
+        assert_eq!(reads.get(), 1);
+        drop(db);
+        let mut db = open(dir.db()).unwrap();
+        attempt(&db, &z.file_key, 128, "2026-12-07T01:00:00.00001Z");
+        // 消失不会清除上次尝试，变为其他身份也不会读错源。
+        attempt(&db, "replaced-file", 128, "2026-12-07T01:00:00.00001Z");
+        assert_eq!(reads.get(), 1);
+        attempt(&db, &z.file_key, 128, "2026-12-07T01:00:00.00002Z");
+        assert_eq!(reads.get(), 2);
+        attempt(&db, &z.file_key, 128, "2026-12-07T01:00:00.00002Z");
+        assert_eq!(reads.get(), 2);
+        attempt(&db, &z.file_key, 129, "2026-12-07T01:00:00.00002Z");
+        assert_eq!(reads.get(), 3);
+        // a 先回填，但不替换 z 既有的首条名称来源或账本赢家。
+        assert!(
+            !backfill_prompts(
+                &mut db,
+                a.id,
+                "fixture",
+                &a.file_key,
+                &preview("early\0record is longer")
+            )
+            .unwrap()
+        );
+        assert_eq!(read(&db, "shared"), "first prompt…");
+        drop(db);
+        let mut db = open(dir.db()).unwrap();
+        assert_eq!(pending_prompt_files(&db).unwrap().len(), 2);
+        assert!(
+            backfill_prompts(
+                &mut db,
+                z.id,
+                "fixture",
+                &z.file_key,
+                &HashMap::from([
+                    ("shared".into(), "first prompt is longer 🍊".into()),
+                    ("changed".into(), "wrong prefix that is longer".into()),
+                    ("equal".into(), "same length!x".into()),
+                ])
+            )
+            .unwrap()
+        );
+        assert!(
+            !backfill_prompts(
+                &mut db,
+                z.id,
+                "fixture",
+                &z.file_key,
+                &preview("first prompt cannot overwrite it")
+            )
+            .unwrap()
+        );
+        assert_eq!(read(&db, "shared"), "first prompt is longer 🍊");
+        assert_eq!(read(&db, "gone"), "missing name…");
+        assert_eq!(read(&db, "changed"), "different ab…");
+        assert_eq!(read(&db, "absent"), "nothing here…");
+        assert_eq!(read(&db, "equal"), "same length!…");
+        assert_eq!(
+            db.query_row(
+                "SELECT title FROM session_info WHERE session='shared'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "Native title"
+        );
+        assert_eq!(
+            before,
+            query_usage_totals(&db, range, Some("fixture")).unwrap()
+        );
+        assert_eq!(old, snapshot(&db));
+        drop(db);
+        assert_eq!(
+            pending_prompt_files(&open(dir.db()).unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
+
+#[test]
 fn session_metadata_is_independent_of_usage_order_plugin_and_source() {
     use crate::write::{UsageBatchItem, write_usage_group};
     let dir = TestDir::new();
@@ -2258,7 +2529,7 @@ fn session_metadata_is_independent_of_usage_order_plugin_and_source() {
     let key = |p: &str, s: &str| (p.to_owned(), s.to_owned());
     assert_eq!(
         g[&key("plugin-a", "leaf")],
-        (Some("fictional ro…".into()), true)
+        (Some("fictional root text forever".into()), true)
     );
     assert_eq!(
         g[&key("plugin-a", "cycle")],

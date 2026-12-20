@@ -234,18 +234,223 @@ fn configure() -> QuotaCommand {
 
 /// 一次查询依次发出开始与结果两个事件。
 fn query(outcomes: &mpsc::Receiver<QuotaOutcome>) -> Result<QuotaReport, QuotaError> {
+    query_for(outcomes, 7)
+}
+
+fn query_for(outcomes: &mpsc::Receiver<QuotaOutcome>, id: i64) -> Result<QuotaReport, QuotaError> {
     let wait = Duration::from_secs(5);
     assert!(matches!(
         outcomes.recv_timeout(wait).unwrap(),
-        QuotaOutcome::Started { account_id: 7 }
+        QuotaOutcome::Started { account_id } if account_id == id
     ));
     match outcomes.recv_timeout(wait).unwrap() {
-        QuotaOutcome::Finished {
-            account_id: 7,
-            result,
-        } => result,
+        QuotaOutcome::Finished { account_id, result } if account_id == id => result,
         _ => panic!("缺少结果事件"),
     }
+}
+
+struct AccountKeys;
+
+impl SecretStore for AccountKeys {
+    fn read(&self, name: &str) -> Result<Option<String>, SecretError> {
+        Ok(Some(name.into()))
+    }
+}
+
+struct BatchHttp<'a> {
+    requests: Mutex<Vec<String>>,
+    on_send: &'a (dyn Fn(usize) -> u16 + Sync),
+}
+
+impl HttpClient for BatchHttp<'_> {
+    fn send(&self, request: &HttpRequest, _: Duration) -> Result<HttpResponse, QuotaError> {
+        let mut requests = self.requests.lock().unwrap();
+        requests.push(request.headers["X-Key"].clone());
+        let status = (self.on_send)(requests.len());
+        Ok(HttpResponse {
+            status,
+            location: None,
+            body: if status == 429 {
+                Vec::new()
+            } else {
+                br#"{"percentage":25}"#.to_vec()
+            },
+        })
+    }
+}
+
+fn pair(first: Account) -> QuotaCommand {
+    let mut second = account();
+    second.id = 8;
+    second
+        .secret_refs
+        .insert("api_key".into(), "entry-2".into());
+    QuotaCommand::Configure {
+        accounts: [first, second]
+            .into_iter()
+            .map(|account| ScheduledAccount {
+                account,
+                fetched_at: None,
+            })
+            .collect(),
+        default_refresh_secs: 300,
+    }
+}
+
+fn refreshing(outcomes: &mpsc::Receiver<QuotaOutcome>, expected: bool) {
+    assert!(matches!(
+        outcomes.recv_timeout(Duration::from_secs(5)).unwrap(),
+        QuotaOutcome::Refreshing(value) if value == expected
+    ));
+}
+
+fn run_batch(
+    clock: &FakeClock,
+    http: &BatchHttp<'_>,
+    commands: Arc<mpsc::Sender<QuotaCommand>>,
+    receiver: mpsc::Receiver<QuotaCommand>,
+    test: impl FnOnce(&mpsc::Sender<QuotaCommand>, &mpsc::Receiver<QuotaOutcome>),
+) {
+    let fixture = Fixture::new();
+    let engine = fixture.engine();
+    let (sender, outcomes) = mpsc::channel();
+    thread::scope(|scope| {
+        let commands = commands;
+        scope.spawn(move || {
+            engine.run_with_refresh_status(
+                &RefreshIo {
+                    http,
+                    secrets: &AccountKeys,
+                    fs: &Files,
+                    clock,
+                },
+                &receiver,
+                &sender,
+            );
+        });
+        test(&commands, &outcomes);
+    });
+    assert!(outcomes.try_recv().is_err());
+}
+
+#[test]
+fn rate_limited_refresh_all_emits_no_refresh_status() {
+    let start = NOW.parse::<Timestamp>().unwrap().as_second();
+    // 第 59 秒查询第二个账户后全局间隔到第 64 秒才结束，另跑一轮验证第 60 秒边界。
+    for last_blocked in [55, 59] {
+        let clock = FakeClock(AtomicI64::new(start));
+        let http = BatchHttp {
+            requests: Mutex::default(),
+            on_send: &|n| if n == 1 { 429 } else { 200 },
+        };
+        let (tx, rx) = mpsc::channel();
+        run_batch(&clock, &http, Arc::new(tx), rx, |commands, outcomes| {
+            commands.send(pair(account())).unwrap();
+            assert_eq!(
+                query(outcomes).unwrap_err().kind,
+                QuotaErrorKind::RateLimited
+            );
+            query_for(outcomes, 8).unwrap();
+            let mut renamed = account();
+            renamed.label = "新名称".into();
+            renamed.sort = 1;
+            commands.send(pair(renamed)).unwrap();
+            let mut expected = vec!["entry-1", "entry-2"];
+            for second in [5, last_blocked] {
+                clock.0.store(start + second, Ordering::SeqCst);
+                commands.send(QuotaCommand::RefreshAll).unwrap();
+                refreshing(outcomes, true);
+                query_for(outcomes, 8).unwrap();
+                refreshing(outcomes, false);
+                expected.push("entry-2");
+                assert_eq!(*http.requests.lock().unwrap(), expected);
+            }
+            clock.0.store(start + last_blocked + 5, Ordering::SeqCst);
+            commands.send(QuotaCommand::RefreshAll).unwrap();
+            refreshing(outcomes, true);
+            query(outcomes).unwrap();
+            query_for(outcomes, 8).unwrap();
+            refreshing(outcomes, false);
+            expected.extend(["entry-1", "entry-2"]);
+            assert_eq!(*http.requests.lock().unwrap(), expected);
+        });
+    }
+}
+
+#[test]
+fn changed_inputs_and_replaced_secret_release_cooldown() {
+    for replaced_secret in [false, true] {
+        let clock = FakeClock(AtomicI64::new(
+            NOW.parse::<Timestamp>().unwrap().as_second(),
+        ));
+        let http = BatchHttp {
+            requests: Mutex::default(),
+            on_send: &|n| if n == 1 { 429 } else { 200 },
+        };
+        let (tx, rx) = mpsc::channel();
+        run_batch(&clock, &http, Arc::new(tx), rx, |commands, outcomes| {
+            commands.send(configure()).unwrap();
+            assert_eq!(
+                query(outcomes).unwrap_err().kind,
+                QuotaErrorKind::RateLimited
+            );
+            clock.0.fetch_add(5, Ordering::SeqCst);
+            if replaced_secret {
+                commands.send(QuotaCommand::AccountChanged(7)).unwrap();
+            } else {
+                let mut changed = configure();
+                if let QuotaCommand::Configure { accounts, .. } = &mut changed {
+                    accounts[0].account.inputs.clear();
+                }
+                commands.send(changed).unwrap();
+            }
+            commands.send(QuotaCommand::Refresh(7)).unwrap();
+            refreshing(outcomes, true);
+            query(outcomes).unwrap();
+            refreshing(outcomes, false);
+            assert_eq!(http.requests.lock().unwrap().len(), 2);
+        });
+    }
+}
+
+#[test]
+fn refresh_all_requeues_finished_account_and_merges_in_flight_account() {
+    let clock = FakeClock(AtomicI64::new(
+        NOW.parse::<Timestamp>().unwrap().as_second(),
+    ));
+    let (tx, rx) = mpsc::channel();
+    let tx = Arc::new(tx);
+    let trigger = Arc::downgrade(&tx);
+    let http = BatchHttp {
+        requests: Mutex::default(),
+        on_send: &|n| {
+            if n == 4 {
+                clock.0.fetch_add(5, Ordering::SeqCst);
+                trigger
+                    .upgrade()
+                    .unwrap()
+                    .send(QuotaCommand::RefreshAll)
+                    .unwrap();
+            }
+            200
+        },
+    };
+    run_batch(&clock, &http, tx, rx, |commands, outcomes| {
+        commands.send(pair(account())).unwrap();
+        query(outcomes).unwrap();
+        query_for(outcomes, 8).unwrap();
+        clock.0.fetch_add(5, Ordering::SeqCst);
+        commands.send(QuotaCommand::RefreshAll).unwrap();
+        refreshing(outcomes, true);
+        query(outcomes).unwrap();
+        query_for(outcomes, 8).unwrap();
+        query(outcomes).unwrap();
+        refreshing(outcomes, false);
+        assert_eq!(
+            *http.requests.lock().unwrap(),
+            ["entry-1", "entry-2", "entry-1", "entry-2", "entry-1"]
+        );
+    });
 }
 
 #[test]

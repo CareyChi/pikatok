@@ -191,8 +191,14 @@ impl QuotaExecutor<'_> {
                 }
                 break response;
             };
-            let json: Value = serde_json::from_slice(&response.body)
-                .map_err(|_| error(QuotaErrorKind::BadResponse, "响应不是 JSON"))?;
+            let success = (200..300).contains(&response.status);
+            let json: Value = serde_json::from_slice(&response.body).map_err(|_| {
+                if success {
+                    error(QuotaErrorKind::BadResponse, "响应不是 JSON")
+                } else {
+                    status_error(response.status)
+                }
+            })?;
             let scope = plugin::Scope {
                 record: &json,
                 inputs: Some(&visible_inputs),
@@ -241,18 +247,22 @@ impl QuotaExecutor<'_> {
                     });
                 }
             }
-            if !(200..300).contains(&response.status) {
-                let kind = match response.status {
-                    401 | 403 => QuotaErrorKind::CredentialRejected,
-                    429 => QuotaErrorKind::RateLimited,
-                    _ => QuotaErrorKind::HttpStatus,
-                };
-                return Err(error(kind, "服务端返回 HTTP 错误"));
+            if !success {
+                return Err(status_error(response.status));
             }
             responses.insert(request.id.clone(), json);
         }
         crate::mapping::map_report(&quota.report, &responses, &visible_inputs, now)
     }
+}
+
+fn status_error(status: u16) -> QuotaError {
+    let kind = match status {
+        401 | 403 => QuotaErrorKind::CredentialRejected,
+        429 => QuotaErrorKind::RateLimited,
+        _ => QuotaErrorKind::HttpStatus,
+    };
+    error(kind, "服务端返回 HTTP 错误")
 }
 
 fn redact(

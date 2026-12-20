@@ -1,6 +1,6 @@
 //! 用量线程：启动时比对插件状态并重读、首次导入，之后按文件事件增量读取，记录送入写线程。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,7 +9,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, at, never, select_biased, unbounded};
-use ingest::{IngestError, ScanProgress, ScanReport, UsageEngine, UsageSink, Watcher};
+use ingest::{
+    DiscoveredFile, IngestError, ScanProgress, ScanReport, UsageEngine, UsageSink, Watcher,
+};
 use jiff::Timestamp;
 use model::{
     DuplicatePolicy, ExtraRoot, FileState, PluginPatch, QuotaWindow, SessionInfo, UsageRecord,
@@ -572,11 +574,16 @@ fn run(
         return Ok(());
     }
 
+    let mut title_backfill_pending = true;
+    let mut title_jobs = VecDeque::new();
+    let mut title_writes_pending = false;
     let mut paused = false;
     let mut pending_rereads = Vec::new();
     let mut interval: Option<Duration> = None;
     let mut last_scan = Instant::now();
     loop {
+        let backfill =
+            title_backfill_tick(paused, title_backfill_pending || !title_jobs.is_empty());
         // 下一次定时重扫自上一次扫描结束起计，慢扫描不会堆积。
         let timer = interval
             .filter(|_| !paused)
@@ -616,6 +623,7 @@ fn run(
                 }
                 Ok(Command::ScanNow) => {
                     scan_now(&mut engine, &mut sink, errors);
+                    title_backfill_pending = true;
                     last_scan = Instant::now();
                 }
                 Ok(Command::RefreshInterval(next)) => interval = Some(next),
@@ -644,6 +652,8 @@ fn run(
                             drain_discovery_errors(engine.discovery(), errors);
                             watcher = start_watcher(engine.discovery(), events_tx.clone(), errors);
                             pending_rereads = reread_plan(&plugins, &rows);
+                            title_backfill_pending = true;
+                            title_jobs.clear();
                             if let Some(quota) = &config.passive
                                 && let Err(error) = quota.reload_plugins(plugins)
                             {
@@ -686,6 +696,7 @@ fn run(
             // 排在文件事件之前，持续的事件不会推迟到期的重扫。
             recv(timer) -> _ => {
                 scan_now(&mut engine, &mut sink, errors);
+                title_backfill_pending = true;
                 last_scan = Instant::now();
             }
             recv(events) -> message => {
@@ -698,6 +709,18 @@ fn run(
                             let _ = errors.send(error);
                         }
                     }
+                }
+            },
+            // 已排队的命令、正常定时扫描与文件事件都优先于下一个独立回填步骤。
+            recv(backfill) -> _ => {
+                if cancel.load(Ordering::Acquire) { break; }
+                if let Some((file, target)) = title_jobs.pop_front() {
+                    title_writes_pending |= backfill_title_file(&mut engine, file, target, &mut sink, cancel, errors);
+                } else if std::mem::take(&mut title_backfill_pending) {
+                    if std::mem::take(&mut title_writes_pending) && !fence_title_writes(&mut sink, cancel)? {
+                        break;
+                    }
+                    title_jobs = load_title_jobs(&engine, &config.db_path, errors);
                 }
             }
         }
@@ -754,6 +777,139 @@ fn report_reload(report: StartupReport, errors: &Sender<IngestError>) {
     }
     for (_, error) in report.reread_failures {
         let _ = errors.send(error);
+    }
+}
+
+fn title_backfill_tick(paused: bool, has_work: bool) -> Receiver<Instant> {
+    if paused || !has_work {
+        never()
+    } else {
+        at(Instant::now())
+    }
+}
+
+// 复用已获准的来源发现；专用读端从文件开头读，但不改普通用量引擎的游标和状态。
+fn load_title_jobs(
+    reader: &UsageEngine,
+    db_path: &Path,
+    errors: &Sender<IngestError>,
+) -> VecDeque<(DiscoveredFile, store::PromptBackfillFile)> {
+    let targets =
+        match store::open_read_only(db_path).and_then(|db| store::pending_prompt_files(&db)) {
+            Ok(targets) if targets.is_empty() => return VecDeque::new(),
+            Ok(targets) => targets,
+            Err(error) => {
+                eprintln!("读取旧短名待办失败：{error}");
+                return VecDeque::new();
+            }
+        };
+    let mut targets: HashMap<_, _> = targets
+        .into_iter()
+        .map(|t| {
+            (
+                (t.plugin_id.clone(), t.stream_id.clone(), t.path.clone()),
+                t,
+            )
+        })
+        .collect();
+    match reader.discover_files() {
+        Ok(files) => files
+            .into_iter()
+            .filter_map(|file| {
+                let target = targets.remove(&(
+                    file.plugin_id.clone(),
+                    file.stream_id.clone(),
+                    file.path.clone(),
+                ))?;
+                Some((file, target))
+            })
+            .collect(),
+        Err(err) => {
+            let _ = errors.send(err);
+            VecDeque::new()
+        }
+    }
+}
+
+// 重新发现前只等待此前回填写入提交，避免读到旧待办而重试同一失败版本。
+fn fence_title_writes(sink: &mut WriterSink, cancel: &AtomicBool) -> Result<bool, UsageError> {
+    let (done, receipt) = std::sync::mpsc::channel();
+    sink.request(WriteRequest::ImportFence(done));
+    while !cancel.load(Ordering::Acquire) {
+        match receipt.recv_timeout(Duration::from_millis(50)) {
+            Ok(()) => return Ok(true),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(UsageError::WriterClosed);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn backfill_title_file(
+    reader: &mut UsageEngine,
+    mut file: DiscoveredFile,
+    target: store::PromptBackfillFile,
+    sink: &mut WriterSink,
+    cancel: &AtomicBool,
+    errors: &Sender<IngestError>,
+) -> bool {
+    // 队列可能经历暂停；用实际开始这一次读取时的版本，不能沿用较早的发现快照。
+    match std::fs::metadata(&file.path).and_then(|metadata| {
+        let mtime = Timestamp::try_from(metadata.modified()?)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Ok((metadata.len(), mtime))
+    }) {
+        Ok((size, mtime)) => {
+            file.size = size;
+            file.mtime = mtime;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        Err(error) => {
+            if target.needs_attempt(&target.file_key, file.size, &file.mtime.to_string()) {
+                let _ = errors.send(error.into());
+            }
+        }
+    }
+    let mtime = file.mtime.to_string();
+    let stamp = |file_key| WriteRequest::BackfillPromptFailed {
+        file_id: target.id,
+        file_key,
+        plugin_id: file.plugin_id.clone(),
+        size: file.size,
+        mtime: mtime.clone(),
+    };
+    let request = match platform::file_key(&file.path) {
+        Ok(key) if target.needs_attempt(&key, file.size, &mtime) => {
+            match reader.collect_historical_prompts(&file) {
+                Ok(Some((read_key, prompts))) if key == read_key => WriteRequest::BackfillPrompts {
+                    file_id: target.id,
+                    file_key: key,
+                    plugin_id: file.plugin_id.clone(),
+                    prompts,
+                },
+                Err(IngestError::Cancelled) => return false,
+                Err(error) => {
+                    let _ = errors.send(error);
+                    stamp(key)
+                }
+                _ => stamp(key),
+            }
+        }
+        // Windows 权限/独占可同时阻止读取文件标识；用待办原标识与刚发现的大小、时间记失败。
+        Err(err) if target.needs_attempt(&target.file_key, file.size, &mtime) => {
+            let _ = errors.send(err.into());
+            stamp(target.file_key)
+        }
+        _ => return false,
+    };
+    sink.wait_for_queue();
+    if !cancel.load(Ordering::Acquire) && !sink.closed() {
+        sink.request(request);
+        !sink.closed()
+    } else {
+        false
     }
 }
 
@@ -952,6 +1108,35 @@ mod tests {
     use super::*;
 
     const MANIFEST: &str = include_str!("../../ingest/tests/fixtures/synthetic/plugin.toml");
+
+    #[test]
+    fn queued_pause_gates_first_and_next_backfill_files() {
+        let (send, commands) = unbounded();
+        let mut unread = VecDeque::from(["a", "b"]);
+        let mut read = Vec::new();
+        let mut paused = false;
+        let mut step = |command| {
+            if let Some(command) = command {
+                send.send(command).unwrap();
+            }
+            let tick = title_backfill_tick(paused, !unread.is_empty());
+            select_biased! {
+                recv(commands) -> command => paused = command.unwrap(),
+                recv(tick) -> _ => read.push(unread.pop_front().unwrap()),
+                default => {}
+            }
+            read.clone()
+        };
+        assert!(step(Some(true)).is_empty()); // 启动时已有暂停
+        assert!(step(None).is_empty());
+        assert!(step(Some(false)).is_empty());
+        assert_eq!(step(None), ["a"]);
+        assert_eq!(step(Some(true)), ["a"]); // 第一份后到达暂停
+        assert_eq!(step(None), ["a"]);
+        assert_eq!(step(Some(false)), ["a"]);
+        assert_eq!(step(None), ["a", "b"]);
+        assert_eq!(step(None), ["a", "b"]);
+    }
 
     struct TestDir(PathBuf);
 

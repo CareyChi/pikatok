@@ -64,11 +64,13 @@ pub struct PluginsConfig {
 enum Job {
     Load(u64),
     Stats(String),
+    UsageIds,
     OpenFolder,
 }
 
 enum Reply {
-    Loaded(u64, Result<Vec<Entry>, ()>),
+    Loaded(u64, Result<(Vec<Entry>, Vec<String>), ()>),
+    UsageIds(Result<Vec<String>, ()>),
     Stats(String, Result<Vec<StreamStats>, ()>),
     Picked {
         id: String,
@@ -93,6 +95,7 @@ pub struct PluginSettings {
     listener: Option<Listener>,
 
     entries: Vec<Entry>,
+    usage_ids: Vec<String>,
     loaded: bool,
     write_seq: u64,
     load_pending: bool,
@@ -175,6 +178,7 @@ impl PluginSettings {
             replies,
             listener: None,
             entries: Vec::new(),
+            usage_ids: Vec::new(),
             loaded: false,
             write_seq: 0,
             load_pending: false,
@@ -267,7 +271,8 @@ impl PluginSettings {
                 self.load_pending = false;
             }
             match reply {
-                Reply::Loaded(_, Ok(entries)) => {
+                Reply::Loaded(_, Ok((entries, usage_ids))) => {
+                    self.usage_ids = usage_ids;
                     self.entries = entries;
                     self.loaded = true;
                     data.set_read_failed(false);
@@ -289,6 +294,16 @@ impl PluginSettings {
                     data.set_read_failed(true);
                     data.set_loading(false);
                 }
+                Reply::UsageIds(Ok(ids)) => {
+                    if data.get_read_failed() {
+                        self.request_load();
+                    }
+                    if ids != self.usage_ids {
+                        self.usage_ids = ids;
+                        self.publish_rows(&data);
+                    }
+                }
+                Reply::UsageIds(Err(())) => data.set_read_failed(true),
                 Reply::Stats(id, stats) => {
                     if self.expanded.as_ref() == Some(&id) {
                         self.stats = Some(stats);
@@ -337,7 +352,11 @@ impl PluginSettings {
     /// 就地更新列表：未换组的行保留其界面实例与键盘焦点。
     fn publish_rows(&self, data: &PluginsData) {
         let order = self.settings.get().plugins.order;
-        let mut next: Vec<PluginRow> = self.entries.iter().map(row).collect();
+        let mut next: Vec<PluginRow> = self
+            .entries
+            .iter()
+            .map(|entry| row(entry, self.usage_ids.binary_search(&entry.id).is_ok()))
+            .collect();
         next.sort_by(|left, right| {
             group_order(left.group)
                 .cmp(&group_order(right.group))
@@ -888,12 +907,17 @@ impl ViewModule for PluginSettings {
                     .is_some_and(|entry| group(entry) == PluginGroup::Missing)
                 {
                     self.request_load();
+                } else {
+                    self.request(Job::UsageIds);
                 }
                 if self.expanded.as_ref() == Some(plugin_id) {
                     self.request_stats();
                 }
             }
-            ChangeSignal::Purged { .. } => self.request_stats(),
+            ChangeSignal::Purged { .. } => {
+                self.request(Job::UsageIds);
+                self.request_stats();
+            }
             ChangeSignal::RollupRebuilt => {
                 self.request_load();
                 self.request_stats();
@@ -1058,7 +1082,12 @@ fn run_job(job: Job, config: &WorkerConfig) -> Reply {
                 config.builtins,
                 &config.environment,
             )
+            .and_then(|entries| Ok((entries, load::usage_ids(&config.db_path)?)))
             .map_err(|error| eprintln!("读取插件失败：{error}")),
+        ),
+        Job::UsageIds => Reply::UsageIds(
+            load::usage_ids(&config.db_path)
+                .map_err(|error| eprintln!("读取有数据的插件失败：{error}")),
         ),
         Job::Stats(id) => {
             let stats = load::stream_stats(&config.db_path, &id)
@@ -1115,7 +1144,7 @@ fn position(order: &[String], id: &str) -> Option<usize> {
     order.iter().position(|listed| listed == id)
 }
 
-fn row(entry: &Entry) -> PluginRow {
+fn row(entry: &Entry, has_usage: bool) -> PluginRow {
     PluginRow {
         id: entry.id.as_str().into(),
         name: entry.name.as_str().into(),
@@ -1135,6 +1164,7 @@ fn row(entry: &Entry) -> PluginRow {
             .map(|notice| crate::tr!(notice))
             .unwrap_or_default()
             .into(),
+        has_usage,
     }
 }
 

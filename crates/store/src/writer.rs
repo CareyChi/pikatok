@@ -341,6 +341,29 @@ fn apply_request(
         | WriteRequest::UsageRanked { .. } => {
             unreachable!("用量写请求已在主循环批量处理")
         }
+        WriteRequest::BackfillPrompts {
+            file_id,
+            file_key,
+            plugin_id,
+            prompts,
+        } => {
+            return Ok(crate::session_names::backfill_prompts(
+                connection, file_id, &plugin_id, &file_key, &prompts,
+            )?
+            .then_some(ChangeSignal::SessionNamesChanged { plugin_id }));
+        }
+        WriteRequest::BackfillPromptFailed {
+            file_id,
+            file_key,
+            plugin_id,
+            size,
+            mtime,
+        } => {
+            crate::session_names::record_prompt_failure(
+                connection, file_id, &plugin_id, &file_key, size, &mtime,
+            )?;
+            return Ok(None);
+        }
         WriteRequest::ResetFile {
             plugin_id,
             stream_id,

@@ -44,7 +44,7 @@ export component Select {
         height: Theme.control_height;
         border-radius: Theme.radius_control;
         border-width: Theme.border_width;
-        background: root.enabled ? Theme.hover_fill.mix(Theme.surface, root.hover_t) : Theme.disabled_surface;
+        background: root.enabled ? Theme.hover_surface.mix(Theme.surface, root.hover_t) : Theme.disabled_surface;
         border-color: root.border;
     }
 
@@ -83,7 +83,7 @@ export component Select {
             private property <float> selected_t: index == root.selected_index ? 1 : 0;
             animate selected_t { duration: Theme.motion_hover; easing: ease-out; }
             background: Theme.charge.mix(
-                Theme.charge_off.mix(Theme.transparent_color, self.hover_t),
+                Theme.hover_surface.mix(Theme.transparent_color, self.hover_t),
                 self.selected_t
             );
 

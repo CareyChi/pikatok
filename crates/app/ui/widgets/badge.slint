@@ -1,5 +1,6 @@
 // 徽标：计数徽标（数字或短词），可禁用。
 import { Theme } from "../theme.slint";
+import { NumText } from "num_text.slint";
 
 export enum BadgeTone {
     neutral,
@@ -40,15 +41,12 @@ export component Badge {
         padding-left: Theme.space_4;
         padding-right: Theme.space_4;
         alignment: center;
-        Text {
+        NumText {
             text: root.text;
             color: root.fg;
             font-size: Theme.font_size_xs;
-            font-family: Theme.font_mono;
-            wrap: no-wrap;
             overflow: elide;
             max-width: 96px;
-            vertical-alignment: center;
         }
     }
 }

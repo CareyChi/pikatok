@@ -362,7 +362,7 @@ prompt={path="/text"}
         .flatten()
         .collect();
     assert_eq!(names.len(), 1);
-    assert_eq!(names[0].prompt.as_deref(), Some("fictional pr…"));
+    assert_eq!(names[0].prompt.as_deref(), Some("fictional private body"));
     assert!(
         !serde_json::to_string(&next.batches()[0].1.context)
             .unwrap()
@@ -434,21 +434,233 @@ prompt={ctx="label"}
     let mut first = Recorder::default();
     engine(&dir, streams, vec![]).scan_all(&mut first).unwrap();
     let mut states = first.states();
+    let prefix = "0123456789".repeat(6);
+    let preview = format!("{prefix}…");
     states[0].context.get_mut("vars").unwrap()["label"] =
-        serde_json::json!(format!("0123456789ab{}", "private-tail".repeat(200)));
+        serde_json::json!(format!("{prefix} {}", "private-tail".repeat(200)));
     append(&log, "{\"kind\":\"usage\"}\n");
     let mut next = Recorder::default();
     engine(&dir, streams, states).scan_all(&mut next).unwrap();
     assert!(
         next.0
             .iter()
-            .any(|e| matches!(e,Event::Names(v) if v[0].prompt.as_deref()==Some("0123456789ab…")))
+            .any(|e| matches!(e,Event::Names(v) if v[0].prompt.as_deref()==Some(preview.as_str())))
     );
     assert!(next.states().iter().all(|s| {
         !serde_json::to_string(&s.context)
             .unwrap()
             .contains("private-tail")
     }));
+}
+
+#[test]
+fn historical_prompt_collection_keeps_only_first_previews_and_does_not_advance_ingestion() {
+    let dir = TestDir::new();
+    let path = dir.path("titles.jsonl");
+    let prompts = r#"
+[[stream.rule]]
+when=[{path="/kind",eq="name"}]
+[stream.rule.session_info]
+session={path="/session"}
+prompt={path="/text"}
+"#;
+    let streams = format!("{JSONL}{prompts}");
+    let prefix = "甲乙丙丁戊己庚辛壬🪁".repeat(6);
+    for (session, value) in [
+        ("a", " ".to_owned()),
+        ("a", format!("{prefix}private-tail")),
+        ("a", "later text".to_owned()),
+        ("b", "  first   text  ".to_owned()),
+    ] {
+        let row = serde_json::json!({"kind":"name","session":session,"text":value});
+        append(&path, &format!("{row}\n"));
+    }
+    append(&path, &line(1, 2));
+
+    let mut engine = engine(&dir, &streams, vec![]);
+    let files = engine.discover_files().unwrap();
+    let (key, values) = engine
+        .collect_historical_prompts(&files[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(key, file_key(&path).unwrap());
+    assert_eq!(values.len(), 2);
+    assert_eq!(values["a"], format!("{prefix}…"));
+    assert_eq!(values["b"], "first text");
+    assert_eq!(
+        engine.collect_historical_prompts(&files[0]).unwrap(),
+        Some((key, values))
+    );
+
+    let mut normal = Recorder::default();
+    assert_eq!(engine.scan_all(&mut normal).unwrap().files_read, 1);
+    assert_eq!(
+        normal
+            .batches()
+            .iter()
+            .map(|(rows, _)| rows.len())
+            .sum::<usize>(),
+        1
+    );
+}
+
+#[test]
+fn historical_prompt_collection_keeps_titles_around_bad_records_and_ignores_partial_tail() {
+    let dir = TestDir::new();
+    let path = dir.path("titles.jsonl");
+    let streams = r#"
+[[stream]]
+id="titles"
+globs=["*.jsonl"]
+format="jsonl"
+[[stream.rule]]
+[stream.rule.session_info]
+session={path="/session"}
+prompt={path="/text"}
+"#;
+    append(
+        &path,
+        concat!(
+            "{\"session\":\"before\",\"text\":\"first prompt recovered\"}\n",
+            "{invalid}\n",
+            "{\"session\":\"after\",\"text\":\"second title recovered\"}\n",
+            "{\"session\":\"unfinished\",\"text\":\"not committed"
+        ),
+    );
+    let db_path = dir.path("usage.db");
+    let db = store::open(&db_path).unwrap();
+    db.execute_batch("DROP TABLE prompt_backfill_v12; PRAGMA user_version=11;")
+        .unwrap();
+    db.execute(
+        "INSERT INTO files(id,plugin_id,stream_id,path,file_key,size,mtime,offset,bad_records,inapplicable,read_at)
+         VALUES(1,'fictional','titles',?1,?2,0,0,0,0,0,0)",
+        (path.to_str().unwrap(),file_key(&path).unwrap()),
+    ).unwrap();
+    db.execute_batch(
+        "INSERT INTO session_info_sources(file_id,plugin_id,session,prompt) VALUES
+         (1,'fictional','before','first prompt…'),(1,'fictional','after','second title…'),
+         (1,'fictional','unfinished','last message…');
+         INSERT INTO session_info(plugin_id,session,prompt)
+         SELECT plugin_id,session,prompt FROM session_info_sources;",
+    )
+    .unwrap();
+    drop(db);
+
+    let mut reader = engine(&dir, streams, vec![]);
+    let files = reader.discover_files().unwrap();
+    let mut reads = 0;
+    for startup in 0..2 {
+        let db = store::open(&db_path).unwrap();
+        let jobs = store::pending_prompt_files(&db).unwrap();
+        assert_eq!(jobs.len(), usize::from(startup == 0));
+        let no_price: model::Pricer = Arc::new(|_| unreachable!("独立回填不计费"));
+        let writer = store::spawn_writer(db, no_price, jiff::tz::TimeZone::UTC).unwrap();
+        for job in jobs {
+            let file = files.iter().find(|file| file.path == job.path).unwrap();
+            let key = file_key(&file.path).unwrap();
+            if job.needs_attempt(&key, file.size, &file.mtime.to_string()) {
+                reads += 1;
+                let (file_key, prompts) = reader.collect_historical_prompts(file).unwrap().unwrap();
+                assert_eq!(prompts.len(), 2);
+                writer
+                    .sender
+                    .send(model::WriteRequest::BackfillPrompts {
+                        file_id: job.id,
+                        file_key,
+                        plugin_id: job.plugin_id,
+                        prompts,
+                    })
+                    .unwrap();
+            }
+        }
+        writer.join().unwrap();
+    }
+    assert_eq!(reads, 1, "第二次启动不得重新读过有坏行的来源");
+    let db = store::open_read_only(&db_path).unwrap();
+    for (name, expected) in [
+        ("before", "first prompt recovered"),
+        ("after", "second title recovered"),
+        ("unfinished", "last message…"),
+    ] {
+        let got: String = db
+            .query_row(
+                "SELECT prompt FROM session_info WHERE session=?1",
+                [name],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(got, expected);
+    }
+    drop(db);
+
+    fs::remove_file(&path).unwrap();
+    assert!(
+        reader
+            .collect_historical_prompts(&files[0])
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn historical_prompt_collection_distinguishes_empty_sources_from_entire_content_failure() {
+    let dir = TestDir::new();
+    let empty = dir.path("empty.jsonl.zst");
+    let corrupt_json = dir.path("broken.json");
+    let corrupt_zstd = dir.path("broken.jsonl.zst");
+    fs::write(&empty, zstd::stream::encode_all(b"" as &[u8], 1).unwrap()).unwrap();
+    fs::write(&corrupt_json, b"{invalid}").unwrap();
+    fs::write(&corrupt_zstd, b"not compressed data").unwrap();
+
+    let mut engine = engine(&dir, &format!("{JSONL}{JSON_DOC}"), vec![]);
+    let files = engine.discover_files().unwrap();
+    assert_eq!(files.len(), 3);
+    for file in files {
+        let result = engine.collect_historical_prompts(&file).unwrap();
+        if file.path == empty {
+            assert!(result.unwrap().1.is_empty());
+        } else {
+            assert!(result.is_none(), "{:?}", file.path);
+        }
+    }
+}
+
+#[test]
+fn historical_prompt_collection_does_not_accept_a_locked_sqlite_source() {
+    let dir = TestDir::new();
+    let path = dir.path("titles.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE events(id INTEGER PRIMARY KEY, prompt TEXT NOT NULL);
+         INSERT INTO events VALUES (1, 'first'), (2, 'second'); BEGIN EXCLUSIVE;",
+    )
+    .unwrap();
+    let streams = r#"
+[[stream]]
+id="titles"
+globs=["*.db"]
+format="sqlite"
+query="SELECT id,prompt FROM events WHERE id >= :cursor ORDER BY id"
+cursor="id"
+[[stream.rule]]
+[stream.rule.session_info]
+session={const="fictional"}
+prompt={path="/prompt"}
+"#;
+    let mut engine = engine(&dir, streams, vec![]);
+    let files = engine.discover_files().unwrap();
+    assert!(
+        engine
+            .collect_historical_prompts(&files[0])
+            .unwrap()
+            .is_none()
+    );
+    conn.execute_batch("ROLLBACK;").unwrap();
+    let (_, prompts) = engine
+        .collect_historical_prompts(&files[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(prompts["fictional"], "first");
 }
 
 #[test]

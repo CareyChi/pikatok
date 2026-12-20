@@ -545,12 +545,12 @@ fn client_bar_lists_plugins_and_filters_overview_and_ledger() {
             .flat_map(|y| frame[y * 1160 + 109..y * 1160 + 249].iter().copied())
             .collect::<Vec<_>>()
     };
-    // 切回概览后冻结时钟并推进至全部动画（页面过渡 160ms、选中滑动 240ms、轨迹 200ms）结束，避免快机在动画中途截到基准图。
+    // 切回概览后冻结时钟并推进至全部动画（页面过渡 160ms、选中切换 470ms、轨迹 200ms）结束，避免快机在动画中途截到基准图。
     FROZEN_CLOCK.set(Some(Offscreen.duration_since_start()));
     render(&offscreen_adapter(), 1160, 720);
     tick(8);
     render(&offscreen_adapter(), 1160, 720);
-    tick(250);
+    tick(480);
     render(&offscreen_adapter(), 1160, 720);
     tick(8);
     assert_eq!(client_bar.get_motion_items().row_count(), 0);
@@ -623,7 +623,7 @@ fn client_bar_lists_plugins_and_filters_overview_and_ledger() {
     assert_eq!(client_bar.get_motion_items().row_count(), 0);
     // 同样推进至全部可能残留的动画结束再截最终帧，确保与基准图逐像素可比。
     render(&offscreen_adapter(), 1160, 720);
-    tick(250);
+    tick(480);
     let after = button_image();
     assert!(
         after == single,
@@ -656,10 +656,11 @@ fn client_bar_lists_plugins_and_filters_overview_and_ledger() {
 mod harness {
     slint::slint! {
         #[edition = "1.19"]
+        import { Easing } from "../ui/widgets/easing.slint";
         import { SelectionGeometry } from "../ui/widgets/selection_slice.slint";
         import { Theme, ThemeMode } from "../ui/theme.slint";
         import { ClientBar, ClientBarData, ClientItem, ClientTip } from "../ui/client_bar.slint";
-        export { ClientBarData, ClientItem, SelectionGeometry, Theme, ThemeMode }
+        export { ClientBarData, ClientItem, Easing, SelectionGeometry, Theme, ThemeMode }
 
         export component ClientBarHarness inherits Window {
             width: 324px;
@@ -1021,7 +1022,164 @@ fn color_x_bounds_in_rect(
     Some((left?, right?))
 }
 
+fn bar_and_fill_state(
+    frame: &[Rgb8Pixel],
+    charge: Rgb8Pixel,
+    fill: Rgb8Pixel,
+) -> ((usize, usize), Option<(usize, usize)>, usize) {
+    let bar_span = color_span_in_row(frame, 324, 71, charge).expect("底部应始终绘制强调条");
+    let fill_span = color_span_in_row(frame, 324, 68, fill);
+    let probe_left = bar_span.0.saturating_add(1).min(323);
+    let probe_right = bar_span.1.saturating_sub(1);
+    let height = (0..70)
+        .filter(|&y| frame[y * 324 + probe_left] == fill || frame[y * 324 + probe_right] == fill)
+        .count();
+    (bar_span, fill_span, height)
+}
+
+fn direct_selection_frame(selected_id: &str) -> (Vec<Rgb8Pixel>, (usize, usize), usize) {
+    let window = client_bar_window();
+    let theme = window.global::<harness::Theme>();
+    theme.set_mode(harness::ThemeMode::Light);
+    let charge = to_rgb(theme.get_charge());
+    let fill = to_rgb(theme.get_charge_off());
+    let client_bar = window.global::<harness::ClientBarData>();
+    client_bar.set_selected_plugin_id(selected_id.into());
+    let model = Rc::new(VecModel::from(client_items(&[
+        "example-alpha",
+        "example-beta",
+    ])));
+    set_items(&client_bar, &model);
+    let frame = render_pixels(&offscreen_adapter(), 324, 72);
+    let (bar_span, _, height) = bar_and_fill_state(&frame, charge, fill);
+    (frame, bar_span, height)
+}
+
+/// 独立二分法求解 cubic-bezier(x1, 0, x2, 1) 在 t 处的曲线值（t 截到 [0, 1]）。
+fn cubic_bezier_bisect(t: f64, x1: f64, x2: f64) -> f64 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let bez_x = |s: f64| {
+        let k = 1.0 - s;
+        3.0 * k * k * s * x1 + 3.0 * k * s * s * x2 + s * s * s
+    };
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        if bez_x(mid) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let s = 0.5 * (lo + hi);
+    let k = 1.0 - s;
+    3.0 * k * s * s + s * s * s
+}
+
+fn expected_curve_io(t: f64) -> f64 {
+    cubic_bezier_bisect(t, 0.42, 0.58)
+}
+
+fn expected_curve_out(t: f64) -> f64 {
+    cubic_bezier_bisect(t, 0.0, 0.58)
+}
+
+fn expected_curve_in(t: f64) -> f64 {
+    cubic_bezier_bisect(t, 0.42, 1.0)
+}
+
+fn easing_curves_match_bisection() {
+    let window = client_bar_window();
+    let easing = window.global::<harness::Easing>();
+    // 端点精确返回 0 与 1，越界输入截到 [0, 1]。
+    for (label, value, expected) in [
+        ("curve_io(0)", easing.invoke_curve_io(0.0), 0.0),
+        ("curve_io(1)", easing.invoke_curve_io(1.0), 1.0),
+        ("curve_io(-0.5)", easing.invoke_curve_io(-0.5), 0.0),
+        ("curve_io(1.5)", easing.invoke_curve_io(1.5), 1.0),
+        ("curve_out(0)", easing.invoke_curve_out(0.0), 0.0),
+        ("curve_out(1)", easing.invoke_curve_out(1.0), 1.0),
+        ("curve_out(-0.5)", easing.invoke_curve_out(-0.5), 0.0),
+        ("curve_out(1.5)", easing.invoke_curve_out(1.5), 1.0),
+        ("curve_in(0)", easing.invoke_curve_in(0.0), 0.0),
+        ("curve_in(1)", easing.invoke_curve_in(1.0), 1.0),
+        ("curve_in(-0.5)", easing.invoke_curve_in(-0.5), 0.0),
+        ("curve_in(1.5)", easing.invoke_curve_in(1.5), 1.0),
+    ] {
+        assert_eq!(value, expected, "{label} 应精确返回 {expected}");
+    }
+    // 0, 0.1, ..., 1.0 与独立二分法误差不超过 0.001。
+    for i in 0..=10 {
+        let t = (i as f64) / 10.0;
+        let tf = t as f32;
+        for (name, actual, expected) in [
+            ("curve_io", easing.invoke_curve_io(tf), expected_curve_io(t)),
+            (
+                "curve_out",
+                easing.invoke_curve_out(tf),
+                expected_curve_out(t),
+            ),
+            ("curve_in", easing.invoke_curve_in(tf), expected_curve_in(t)),
+        ] {
+            assert!(
+                actual.is_finite() && (0.0..=1.0).contains(&actual),
+                "{name}({t:.1}) 越界或非有限：{actual}"
+            );
+            assert!(
+                (f64::from(actual) - expected).abs() <= 0.001,
+                "{name}({t:.1}) 与二分法误差过大：actual={actual}, expected={expected}"
+            );
+        }
+    }
+    // curve_in 在 t 接近 1 处导数趋近 0，不产生 NaN 或越界。
+    for t in [0.99_f64, 0.999, 0.9999, 0.999999] {
+        let actual = easing.invoke_curve_in(t as f32);
+        let expected = expected_curve_in(t);
+        assert!(
+            actual.is_finite() && (0.0..=1.0).contains(&actual),
+            "curve_in({t}) 越界或非有限：{actual}"
+        );
+        assert!(
+            (f64::from(actual) - expected).abs() <= 0.001,
+            "curve_in({t}) 与二分法误差过大：actual={actual}, expected={expected}"
+        );
+    }
+}
+
 fn selection_transition_keeps_bar_and_fill_aligned_and_dips_height() {
+    let (direct_all_frame, direct_all_bar, _) = direct_selection_frame("");
+    let (direct_alpha_frame, direct_alpha_bar, _) = direct_selection_frame("example-alpha");
+    let (direct_beta_frame, direct_beta_bar, direct_beta_height) =
+        direct_selection_frame("example-beta");
+    assert!(direct_beta_height >= 68, "直接选中时选中底应为满高");
+
+    // 全部(x=0,w=108) -> beta(x=180,w=72) 在给定时刻的期望底边范围与填充高度（不含底边 2px 强调条）。
+    let expected_bar_span = |elapsed_ms: f64| -> (isize, isize) {
+        let eased = expected_curve_io((elapsed_ms / 330.0).clamp(0.0, 1.0));
+        let x = 180.0 * eased;
+        let w = 108.0 + (72.0 - 108.0) * eased;
+        (x.round() as isize, (x + w).round() as isize - 1)
+    };
+    let expected_fill_height = |elapsed_ms: f64| -> isize {
+        let fill = if elapsed_ms < 330.0 {
+            if elapsed_ms >= 90.0 {
+                0.0
+            } else {
+                1.0 - expected_curve_in(elapsed_ms / 90.0)
+            }
+        } else {
+            expected_curve_out(((elapsed_ms - 330.0) / 140.0).clamp(0.0, 1.0))
+        };
+        let raw = (72.0 * fill).round() as isize;
+        (raw - 2).max(0)
+    };
+
     with_frozen_clock(|advance| {
         let window = client_bar_window();
         let theme = window.global::<harness::Theme>();
@@ -1035,43 +1193,229 @@ fn selection_transition_keeps_bar_and_fill_aligned_and_dips_height() {
         ])));
         set_items(&client_bar, &model);
         client_bar.set_selected_plugin_id("".into());
-        render(&offscreen_adapter(), 324, 72);
+        let initial_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let (initial_bar, _, initial_height) = bar_and_fill_state(&initial_frame, charge, fill);
+        assert_eq!(initial_bar, direct_all_bar);
+        assert!(initial_height >= 68);
 
         client_bar.set_selected_plugin_id("example-beta".into());
-        let _ = render_pixels(&offscreen_adapter(), 324, 72);
+        let start_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let (bar_0, _, h_0) = bar_and_fill_state(&start_frame, charge, fill);
+        assert_eq!(bar_0, initial_bar, "点击当帧底边尚未跳变");
+        assert!(h_0 >= 68, "点击当帧选中底仍为满高");
 
-        let mut heights = Vec::new();
-        for time in [60u64, 60, 60, 60] {
-            advance(time);
-            let frame = render_pixels(&offscreen_adapter(), 324, 72);
-            let bar_span =
-                color_span_in_row(&frame, 324, 71, charge).expect("底部应始终绘制强调条");
-            let fill_span = color_span_in_row(&frame, 324, 68, fill);
-            if let Some(fill_span) = fill_span {
-                assert!(
-                    (fill_span.0 as isize - bar_span.0 as isize).abs() <= 1
-                        && (fill_span.1 as isize - bar_span.1 as isize).abs() <= 1,
-                    "强调条与选中底的 x 与宽度应一致：bar={bar_span:?}, fill={fill_span:?}"
-                );
-            }
-            let probe_left = bar_span.0.saturating_add(1).min(323);
-            let probe_right = bar_span.1.saturating_sub(1);
-            let height = (0..70)
-                .filter(|&y| {
-                    frame[y * 324 + probe_left] == fill || frame[y * 324 + probe_right] == fill
-                })
-                .count();
-            heights.push(height);
-        }
-
-        // u = 0.25 -> 0.5 -> 0.75 -> 1.0：高度先降到 0，再升回满高
+        // 45 ms：底边已开始滑动，选中底与底边横向范围一致且符合标准曲线。
+        advance(45);
+        let frame_45 = render_pixels(&offscreen_adapter(), 324, 72);
+        let (bar_45, fill_45, h_45) = bar_and_fill_state(&frame_45, charge, fill);
+        let fill_45 = fill_45.expect("45 ms 时选中底仍应可见");
         assert!(
-            heights[0] > 0 && heights[1] == 0 && heights[2] > 0 && heights[3] > heights[2],
-            "选中底高度应先降到 0 再升回满高：{heights:?}"
+            bar_45.0 > initial_bar.0 && bar_45.0 < direct_beta_bar.0,
+            "45 ms 时底边应已移动且未到位：initial={initial_bar:?}, bar_45={bar_45:?}, target={direct_beta_bar:?}"
+        );
+        let exp_bar_45 = expected_bar_span(45.0);
+        let exp_h_45 = expected_fill_height(45.0);
+        assert!(
+            (bar_45.0 as isize - exp_bar_45.0).abs() <= 1
+                && (bar_45.1 as isize - exp_bar_45.1).abs() <= 1,
+            "45 ms 时底边位置应符合 curve_io：actual={bar_45:?}, expected={exp_bar_45:?}"
         );
         assert!(
-            heights[0] < 70 && heights[3] >= 68,
-            "60 ms 时应收拢中，240 ms 时应恢复满高：{heights:?}"
+            (fill_45.0 as isize - bar_45.0 as isize).abs() <= 1
+                && (fill_45.1 as isize - bar_45.1 as isize).abs() <= 1,
+            "45 ms 时选中底与底边的横向范围应一致：bar={bar_45:?}, fill={fill_45:?}"
+        );
+        assert!(
+            h_45 > 0 && h_45 < h_0,
+            "45 ms 时选中底高度应介于两端之间：h_45={h_45}, h_0={h_0}"
+        );
+        assert!(
+            (h_45 as isize - exp_h_45).abs() <= 1,
+            "45 ms 时选中底高度应符合 curve_in：actual={h_45}, expected={exp_h_45}"
+        );
+
+        // 90 ms：收缩阶段结束，底边继续滑动，选中底已收到底边。
+        advance(45);
+        let frame_90 = render_pixels(&offscreen_adapter(), 324, 72);
+        let (bar_90, _, h_90) = bar_and_fill_state(&frame_90, charge, fill);
+        let exp_bar_90 = expected_bar_span(90.0);
+        assert!(
+            bar_90.0 > bar_45.0 && bar_90.0 < direct_beta_bar.0,
+            "90 ms 时底边应继续向右滑动：bar_45={bar_45:?}, bar_90={bar_90:?}, target={direct_beta_bar:?}"
+        );
+        assert!(
+            (bar_90.0 as isize - exp_bar_90.0).abs() <= 1
+                && (bar_90.1 as isize - exp_bar_90.1).abs() <= 1,
+            "90 ms 时底边位置应符合 curve_io：actual={bar_90:?}, expected={exp_bar_90:?}"
+        );
+        assert_eq!(h_90, 0, "90 ms 时选中底应已收缩到底");
+
+        // 165 ms：底边按 curve_io 滑动到中点，选中底保持收到底边。
+        advance(75);
+        let frame_165 = render_pixels(&offscreen_adapter(), 324, 72);
+        let (bar_165, _, h_165) = bar_and_fill_state(&frame_165, charge, fill);
+        let exp_bar_165 = expected_bar_span(165.0);
+        assert!(
+            (bar_165.0 as isize - exp_bar_165.0).abs() <= 1
+                && (bar_165.1 as isize - exp_bar_165.1).abs() <= 1,
+            "165 ms 时底边位置应符合 curve_io：actual={bar_165:?}, expected={exp_bar_165:?}"
+        );
+        assert_eq!(h_165, 0, "165 ms 时选中底应保持收到底");
+
+        // 330 ms：底边到位，选中底尚未展开。
+        advance(165);
+        let frame_330 = render_pixels(&offscreen_adapter(), 324, 72);
+        let (bar_330, _, h_330) = bar_and_fill_state(&frame_330, charge, fill);
+        assert_eq!(
+            bar_330, direct_beta_bar,
+            "330 ms 时底边应已到位：actual={bar_330:?}, target={direct_beta_bar:?}"
+        );
+        assert_eq!(h_330, 0, "330 ms 时选中底尚未展开");
+
+        // 400 ms：底边保持到位，选中底按 curve_out 处于展开途中。
+        advance(70);
+        let frame_400 = render_pixels(&offscreen_adapter(), 324, 72);
+        let (bar_400, _, h_400) = bar_and_fill_state(&frame_400, charge, fill);
+        let exp_h_400 = expected_fill_height(400.0);
+        assert_eq!(bar_400, direct_beta_bar);
+        assert!(
+            h_400 > 0 && h_400 < direct_beta_height,
+            "400 ms 时选中底应处于展开途中：h_400={h_400}, full={direct_beta_height}"
+        );
+        assert!(
+            (h_400 as isize - exp_h_400).abs() <= 1,
+            "400 ms 时选中底高度应符合 curve_out：actual={h_400}, expected={exp_h_400}"
+        );
+
+        // 470 ms：与直接选中的静止画面逐像素相同，且不再请求重绘。
+        advance(70);
+        let frame_470 = render_pixels(&offscreen_adapter(), 324, 72);
+        assert!(
+            frame_470 == direct_beta_frame,
+            "470 ms 后应与直接选中的静止画面逐像素相同"
+        );
+        advance(50);
+        let mut scratch = vec![Rgb8Pixel::default(); 324 * 72];
+        let redrew = offscreen_adapter().draw_if_needed(|renderer| {
+            renderer.render(&mut scratch, 324);
+        });
+        assert!(!redrew, "选中动画结束后不应再请求重绘");
+
+        // 途中改选（收缩阶段）：从当前位置与当前高度连续接续，重新收缩到底后再展开。
+        client_bar.set_selected_plugin_id("".into());
+        let _ = render_pixels(&offscreen_adapter(), 324, 72);
+        advance(45);
+        let before_switch_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let (before_bar, _, before_h) = bar_and_fill_state(&before_switch_frame, charge, fill);
+        assert!(
+            before_h > 0 && before_h < h_0,
+            "改选前应处于收缩途中：before_h={before_h}, h_0={h_0}"
+        );
+        assert!(
+            before_bar.0 < direct_beta_bar.0,
+            "改选前底边应已离开目标：before_bar={before_bar:?}, beta={direct_beta_bar:?}"
+        );
+
+        client_bar.set_selected_plugin_id("example-alpha".into());
+        let after_switch_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let (after_bar, _, after_h) = bar_and_fill_state(&after_switch_frame, charge, fill);
+        assert!(
+            (after_bar.0 as isize - before_bar.0 as isize).abs() <= 1
+                && (after_bar.1 as isize - before_bar.1 as isize).abs() <= 1,
+            "途中改选底边横向位置应连续：before={before_bar:?}, after={after_bar:?}"
+        );
+        assert!(
+            (after_h as isize - before_h as isize).abs() <= 1,
+            "途中改选选中底高度应连续：before={before_h}, after={after_h}"
+        );
+        advance(45);
+        let mid_retarget = render_pixels(&offscreen_adapter(), 324, 72);
+        let (_, _, mid_retarget_h) = bar_and_fill_state(&mid_retarget, charge, fill);
+        assert!(
+            mid_retarget_h > 0 && mid_retarget_h < after_h,
+            "改选后 45 ms 应继续收缩：after={after_h}, mid={mid_retarget_h}"
+        );
+        advance(45);
+        let flat_retarget = render_pixels(&offscreen_adapter(), 324, 72);
+        let (_, _, flat_retarget_h) = bar_and_fill_state(&flat_retarget, charge, fill);
+        assert_eq!(flat_retarget_h, 0, "改选后 90 ms 应收缩到底");
+        advance(240);
+        let arrived_retarget = render_pixels(&offscreen_adapter(), 324, 72);
+        let (arrived_bar, _, arrived_h) = bar_and_fill_state(&arrived_retarget, charge, fill);
+        assert_eq!(arrived_bar, direct_alpha_bar, "改选后 330 ms 底边应到位");
+        assert_eq!(arrived_h, 0, "改选后 330 ms 选中底尚未展开");
+        advance(140);
+        let done_retarget = render_pixels(&offscreen_adapter(), 324, 72);
+        assert!(
+            done_retarget == direct_alpha_frame,
+            "改选后 470 ms 应与直接选中 example-alpha 的静止画面逐像素相同"
+        );
+
+        // 途中改选（滑动阶段，选中底已收到底）：位置连续，保持底部直到新位置到位再展开。
+        client_bar.set_selected_plugin_id("example-beta".into());
+        let _ = render_pixels(&offscreen_adapter(), 324, 72);
+        advance(165);
+        let mid_slide_before = render_pixels(&offscreen_adapter(), 324, 72);
+        let (slide_before_bar, _, slide_before_h) =
+            bar_and_fill_state(&mid_slide_before, charge, fill);
+        assert_eq!(slide_before_h, 0);
+        assert!(
+            slide_before_bar.0 > direct_alpha_bar.0 && slide_before_bar.0 < direct_beta_bar.0,
+            "165 ms 时应处于滑动途中：{slide_before_bar:?}"
+        );
+        client_bar.set_selected_plugin_id("".into());
+        let mid_slide_after = render_pixels(&offscreen_adapter(), 324, 72);
+        let (slide_after_bar, _, slide_after_h) =
+            bar_and_fill_state(&mid_slide_after, charge, fill);
+        assert!(
+            (slide_after_bar.0 as isize - slide_before_bar.0 as isize).abs() <= 1
+                && (slide_after_bar.1 as isize - slide_before_bar.1 as isize).abs() <= 1,
+            "滑动途中改选底边横向位置应连续：before={slide_before_bar:?}, after={slide_after_bar:?}"
+        );
+        assert_eq!(slide_after_h, 0);
+        advance(330);
+        let back_arrived = render_pixels(&offscreen_adapter(), 324, 72);
+        let (back_bar, _, back_h) = bar_and_fill_state(&back_arrived, charge, fill);
+        assert_eq!(back_bar, direct_all_bar);
+        assert_eq!(back_h, 0);
+        advance(140);
+        let back_done = render_pixels(&offscreen_adapter(), 324, 72);
+        assert!(
+            back_done == direct_all_frame,
+            "滑动途中改选回到全部后 470 ms 应与直接选中逐像素相同"
+        );
+
+        // 途中再次点击同一目标项不重播。
+        let weak = window.as_weak();
+        client_bar.on_plugin_selected(move |id| {
+            weak.unwrap()
+                .global::<harness::ClientBarData>()
+                .set_selected_plugin_id(id);
+        });
+        client_bar.set_selected_plugin_id("example-beta".into());
+        let _ = render_pixels(&offscreen_adapter(), 324, 72);
+        advance(165);
+        press(&window, button_center(2.0));
+        release(&window, button_center(2.0));
+        render(&offscreen_adapter(), 324, 72);
+        advance(165);
+        let same_target_330 = render_pixels(&offscreen_adapter(), 324, 72);
+        let (same_bar, _, same_h) = bar_and_fill_state(&same_target_330, charge, fill);
+        assert_eq!(same_bar, direct_beta_bar, "点同一项不应重播滑动");
+        assert_eq!(same_h, 0);
+        advance(140);
+        let same_done = render_pixels(&offscreen_adapter(), 324, 72);
+        assert!(same_done == direct_beta_frame);
+
+        // 减少动画时直接到位（先将指针移开按钮 2，避免取消选中后出现悬停底色影响逐像素比较）。
+        theme.set_reduce_motion(true);
+        move_pointer(&window, LogicalPosition::new(0.0, 0.0));
+        render(&offscreen_adapter(), 324, 72);
+        client_bar.set_selected_plugin_id("".into());
+        let reduced_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        assert!(
+            reduced_frame == direct_all_frame,
+            "减少动画时切换应直接到位"
         );
     });
 }
@@ -1880,6 +2224,7 @@ fn client_bar_row_behaviour() {
     assert_eq!(mask.invoke_visible_width(-15.0, 30.0, 50.0), 15.0);
     assert_eq!(mask.invoke_visible_width(52.0, 10.0, 50.0), 0.0);
     drop(window);
+    easing_curves_match_bisection();
     selection_transition_keeps_bar_and_fill_aligned_and_dips_height();
     long_press_lifts_without_moving_and_release_does_not_click();
     quick_click_does_not_lift();

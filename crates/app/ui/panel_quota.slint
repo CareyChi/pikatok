@@ -3,6 +3,7 @@
 import { Theme } from "theme.slint";
 import { Button } from "widgets/button.slint";
 import { LetterMark } from "widgets/letter_mark.slint";
+import { NumText } from "widgets/num_text.slint";
 import { QuotaBar, QuotaBlockTier } from "widgets/quota_bar.slint";
 
 // 电量格颜色档位；dim 用于出错账户与回满时间已过的窗口
@@ -101,12 +102,14 @@ component WindowRow {
             }
         }
 
-        Cell {
+        NumText {
             horizontal-stretch: 1;
             text: root.entry.percent;
             color: root.dimmed || root.entry.tone == QuotaTone.dim ? Theme.text_dim : Theme.text;
-            font-family: Theme.font_mono;
+            font-size: Theme.font_size_sm;
+            ref-size: Theme.font_size_sm;
             horizontal-alignment: right;
+            overflow: elide;
         }
 
         Cell {

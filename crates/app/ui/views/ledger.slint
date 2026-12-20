@@ -5,6 +5,8 @@ import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { SelectionSlice } from "../widgets/selection_slice.slint";
 import { Button } from "../widgets/button.slint";
+import { HoverTip, HoverTipText } from "../widgets/hover_tip.slint";
+import { NumText } from "../widgets/num_text.slint";
 
 export enum LedgerDimension {
     request,
@@ -21,6 +23,7 @@ export enum LedgerStatusFilter {
 // 汇总与明细表的扁平化虚拟列表项：
 // row_kind = 0 汇总行；1 展开的明细行；2 展开组末尾的加载行。
 export struct LedgerRequestItem {
+    hit_rate_text: string,
     row_kind: int,
     group_key: string,
     row_id: int,
@@ -43,6 +46,37 @@ export struct LedgerRequestItem {
     shift_rows: int,
     highlighted: bool,
     retiring: bool,
+}
+
+// 表格全部列的共享坐标与过渡透明度：表头、汇总行与明细行每帧共用这一份值。
+export struct LedgerColumns {
+    arrow_x: length,
+    arrow_w: length,
+    date_x: length,
+    date_w: length,
+    name_x: length,
+    name_w: length,
+    effort_x: length,
+    effort_w: length,
+    effort_o: float,
+    num_w: length,
+    cost_x: length,
+    cost_w: length,
+    hit_rate_x: length,
+    hit_rate_w: length,
+    left_opt_x: length,
+    left_opt_w: length,
+    input_o: float,
+    cw_left_o: float,
+    cache_read_x: length,
+    cache_read_w: length,
+    cw_right_x: length,
+    cw_right_w: length,
+    cw_right_o: float,
+    output_x: length,
+    output_w: length,
+    speed_x: length,
+    speed_w: length,
 }
 
 export struct LedgerFormulaLine {
@@ -92,6 +126,9 @@ export struct LedgerDetail {
 }
 
 export global LedgerData {
+    // 可选列（新增输入、写入缓存）的隐藏开关
+    in property <bool> hide_input;
+    in property <bool> hide_cache_write;
     // 工具行状态
     in-out property <LedgerDimension> dimension: LedgerDimension.model;
     in-out property <LedgerStatusFilter> status_filter: LedgerStatusFilter.all;
@@ -187,6 +224,7 @@ component SegmentButton {
     in property <string> label: "";
     in property <bool> active: false;
     in property <bool> enabled: true;
+    in property <length> pad_x: Theme.space_12;
     in property <length> slide_left;
     in property <length> slide_width;
     callback clicked();
@@ -208,8 +246,8 @@ component SegmentButton {
         background: Theme.hover_fill.mix(Theme.transparent_color, self.hover_t);
 
         HorizontalLayout {
-            padding-left: Theme.space_12;
-            padding-right: Theme.space_12;
+            padding-left: root.pad_x;
+            padding-right: root.pad_x;
             alignment: center;
 
             Text {
@@ -337,8 +375,6 @@ export component LedgerScrollBar inherits Rectangle {
 }
 
 component HeaderCell inherits Text {
-    horizontal-stretch: 1;
-    preferred-width: 0px;
     color: Theme.text_mid;
     font-size: Theme.font_size_xs;
     font-family: Theme.font_ui;
@@ -348,17 +384,47 @@ component HeaderCell inherits Text {
     overflow: elide;
 }
 
-// 表格单元格：缺省为分配剩余宽度的右对齐数字列（字段文字用 text_mid 色）
-component Cell inherits Text {
-    horizontal-stretch: 1;
-    preferred-width: 0px;
-    color: Theme.text_mid;
-    font-size: Theme.font_size_sm;
-    font-family: Theme.font_mono;
-    horizontal-alignment: right;
-    vertical-alignment: center;
-    wrap: no-wrap;
-    overflow: elide;
+// 表格单元格：缺省为右对齐等宽数字列（字段文字用 text_mid 色）；use-mono 为假时按界面字体渲染。
+component Cell {
+    in property <string> text: "";
+    in property <color> color: Theme.text_mid;
+    in property <length> font-size: Theme.font_size_sm;
+    in property <int> font-weight: Theme.font_weight_regular;
+    in property <bool> use-mono: true;
+    in property <TextHorizontalAlignment> horizontal-alignment: right;
+    in property <TextOverflow> overflow: elide;
+
+    preferred-width: root.use-mono ? i-num.preferred-width : i-ui.preferred-width;
+    preferred-height: root.use-mono ? i-num.preferred-height : i-ui.preferred-height;
+    min-width: root.use-mono ? i-num.min-width : i-ui.min-width;
+    min-height: root.use-mono ? i-num.min-height : i-ui.min-height;
+
+    i-num := NumText {
+        visible: root.use-mono;
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: root.color;
+        font-size: root.font_size;
+        font-weight: root.font_weight;
+        horizontal-alignment: root.horizontal-alignment;
+        overflow: root.overflow;
+    }
+
+    i-ui := Text {
+        visible: !root.use-mono;
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: root.color;
+        font-size: root.font_size;
+        font-family: Theme.font_ui;
+        font-weight: root.font_weight;
+        horizontal-alignment: root.horizontal-alignment;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: root.overflow;
+    }
 }
 
 // 速率单元格：数字与 token 列同样式，单位用 xs 字号、text_dim 色紧跟数字并与之底部（基线）对齐
@@ -366,11 +432,9 @@ component SpeedCell inherits Rectangle {
     in property <string> value: "";
     in property <string> unit: "";
 
-    horizontal-stretch: 1;
-    preferred-width: 0px;
     clip: true;
 
-    i-val := Text {
+    i-val := NumText {
         x: Theme.zero;
         y: (parent.height - self.height) / 2;
         width: max(Theme.zero, parent.width - (root.unit == "" ? Theme.zero : i-unit.width));
@@ -378,25 +442,20 @@ component SpeedCell inherits Rectangle {
         text: root.value;
         color: root.unit == "" ? Theme.text_dim : Theme.text_mid;
         font-size: Theme.font_size_sm;
-        font-family: Theme.font_mono;
         horizontal-alignment: right;
-        vertical-alignment: bottom;
-        wrap: no-wrap;
         overflow: elide;
     }
 
-    i-unit := Text {
+    i-unit := NumText {
         x: parent.width - self.width;
-        y: i-val.y + i-val.height - self.height;
+        y: i-val.y;
         width: self.preferred-width;
-        height: self.preferred-height;
+        height: i-val.height;
         visible: root.unit != "";
         text: root.unit;
         color: Theme.text_dim;
         font-size: Theme.font_size_xs;
-        font-family: Theme.font_mono;
-        vertical-alignment: bottom;
-        wrap: no-wrap;
+        ref-size: Theme.font_size_sm;
     }
 }
 
@@ -408,22 +467,48 @@ component TableRow inherits Rectangle {
     in property <length> side;
     in property <string> side-model;
     in property <bool> show_effort: true;
-    in property <length> name_col_w: 180px;
+    in property <LedgerColumns> cols;
     private property <float> sidebar-drop: clamp(root.reveal / Theme.session_sidebar_drop_end, 0, 1);
     private property <float> sidebar-slide: clamp((root.reveal - Theme.session_sidebar_drop_end) / (1 - Theme.session_sidebar_drop_end), 0, 1);
     private property <length> side-text-w: max(Theme.zero, root.side - Theme.space_16 - Theme.space_12);
-    private property <length> date-origin-x: Theme.space_12 + 16px + Theme.space_8;
-    private property <length> name-origin-x: self.date-origin-x + 88px + Theme.space_8;
-    private property <length> effort-origin-x: self.name-origin-x + root.name_col_w + Theme.space_8;
-    private property <length> nums-origin-x: self.name-origin-x + root.name_col_w + Theme.space_8
-        + (root.show_effort ? 88px + Theme.space_8 : Theme.zero);
+    private property <length> slide_x: (1 - root.old-fade) * Theme.space_24;
+    // 切换离开带思考等级的维度时保留原文字直到列完全淡出；行被虚拟列表复用（标识变化）时不沿用上一行等级
+    private property <string> row_key: root.item.row_kind + ":" + root.item.row_id + ":" + root.item.group_key;
+    private property <string> kept_row_key: "";
+    private property <string> effort_raw: root.item.effort_text;
+    private property <float> effort_o_watch: root.cols.effort_o;
+    private property <string> kept_effort_text: "";
+    private property <string> display_effort_text: root.effort_raw != "" ? root.effort_raw
+        : (!root.show_effort && root.cols.effort_o > 0 && root.kept_row_key == root.row_key ? root.kept_effort_text : "");
+    init => {
+        self.kept_row_key = root.row_key;
+        self.kept_effort_text = root.effort_raw;
+    }
+    changed row_key => {
+        self.kept_row_key = root.row_key;
+        self.kept_effort_text = root.effort_raw;
+    }
+    changed effort_raw => {
+        if self.effort_raw != "" {
+            self.kept_row_key = root.row_key;
+            self.kept_effort_text = self.effort_raw;
+        } else if root.show_effort || root.cols.effort_o <= 0 || self.kept_row_key != root.row_key {
+            self.kept_row_key = root.row_key;
+            self.kept_effort_text = "";
+        }
+    }
+    changed effort_o_watch => {
+        if root.cols.effort_o <= 0 && root.effort_raw == "" {
+            self.kept_effort_text = "";
+        }
+    }
     private property <bool> effort_tip_on:
         root.show_effort && root.summary && root.item.effort_tip != ""
         && i-touch.has-hover
-        && i-touch.mouse-x >= root.effort-origin-x
-        && i-touch.mouse-x < root.effort-origin-x + 88px;
+        && i-touch.mouse-x >= root.cols.effort_x
+        && i-touch.mouse-x < root.cols.effort_x + root.cols.effort_w;
     private property <string> effort_tip_value: root.effort_tip_on ? root.item.effort_tip : "";
-    private property <length> effort_tip_abs_x: root.effort_tip_on ? root.absolute-position.x + root.effort-origin-x : Theme.zero;
+    private property <length> effort_tip_abs_x: root.effort_tip_on ? root.absolute-position.x + root.cols.effort_x : Theme.zero;
     private property <length> effort_tip_abs_top: root.effort_tip_on ? root.absolute-position.y : Theme.zero;
     private property <length> effort_tip_abs_bottom: root.effort_tip_on ? root.absolute-position.y + root.height : Theme.zero;
     in property <int> slot;
@@ -444,7 +529,7 @@ component TableRow inherits Rectangle {
             root.show_effort_tip(
                 root.slot,
                 root.item.effort_tip,
-                root.absolute-position.x + root.effort-origin-x,
+                root.absolute-position.x + root.cols.effort_x,
                 root.absolute-position.y,
                 root.absolute-position.y + root.height,
             );
@@ -548,9 +633,9 @@ component TableRow inherits Rectangle {
         height: parent.height;
 
         if root.old-fade > 0 : Path {
-            x: Theme.space_12;
+            x: root.cols.arrow_x;
             y: (Theme.row_height_table - self.height) / 2;
-            width: 16px;
+            width: root.cols.arrow_w;
             height: 16px;
             opacity: clamp((root.old-fade - 0.65) / 0.35, 0, 1);
             visible: self.opacity > 0;
@@ -564,24 +649,22 @@ component TableRow inherits Rectangle {
         }
 
         // 同一组日期和标题在单行表头与三行侧栏之间连续移动，不产生两层文字重影。
-        Text {
-            x: root.date-origin-x + (Theme.space_16 - root.date-origin-x) * root.reveal;
-            y: 6px * root.sidebar-drop;
-            width: 88px + (root.side-text-w - 88px) * root.sidebar-slide;
+        // 侧栏展开时日期独占第一行，抵消 NumText 基线下移以保持与标题行的原有间距。
+        NumText {
+            x: root.cols.date_x + (Theme.space_16 - root.cols.date_x) * root.reveal;
+            y: (6px - (Theme.base_ui_em - Theme.base_mono_em) * Theme.font_size_xs) * root.sidebar-drop;
+            width: root.cols.date_w + (root.side-text-w - root.cols.date_w) * root.sidebar-slide;
             height: Theme.row_height_table + (18px - Theme.row_height_table) * root.sidebar-drop;
             text: root.item.date_text;
             color: Theme.text_dim.mix(Theme.text_mid, root.reveal);
-            font-family: Theme.font_mono;
             font-size: Theme.font_size_sm + (Theme.font_size_xs - Theme.font_size_sm) * root.reveal;
             horizontal-alignment: left;
-            vertical-alignment: center;
-            wrap: no-wrap;
             overflow: elide;
         }
         Text {
-            x: root.name-origin-x + (Theme.space_16 - root.name-origin-x) * root.sidebar-slide;
+            x: root.cols.name_x + (Theme.space_16 - root.cols.name_x) * root.sidebar-slide;
             y: 24px * root.sidebar-drop;
-            width: root.name_col_w + (root.side-text-w - root.name_col_w) * root.sidebar-slide;
+            width: root.cols.name_w + (root.side-text-w - root.cols.name_w) * root.sidebar-slide;
             height: Theme.row_height_table + (22px - Theme.row_height_table) * root.sidebar-drop;
             text: root.item.name_text;
             color: Theme.text.mix(Theme.text_mid, root.reveal);
@@ -593,20 +676,25 @@ component TableRow inherits Rectangle {
             wrap: no-wrap;
             overflow: elide;
         }
-        if root.show_effort && root.old-fade > 0 && root.item.effort_text != "" : Text {
-            x: root.effort-origin-x + (1 - root.old-fade) * Theme.space_24;
+        if root.cols.effort_o > 0 && root.old-fade > 0 && root.display_effort_text != "" : Rectangle {
+            x: root.cols.effort_x + root.slide_x;
             y: Theme.zero;
-            width: 88px;
+            width: root.cols.effort_w;
             height: Theme.row_height_table;
-            opacity: root.old-fade;
-            text: root.item.effort_text;
-            color: root.item.effort_text == "—" ? Theme.text_dim : Theme.text_mid;
-            font-family: Theme.font_mono;
-            font-size: Theme.font_size_sm;
-            horizontal-alignment: left;
-            vertical-alignment: center;
-            wrap: no-wrap;
-            overflow: elide;
+            opacity: root.cols.effort_o * root.old-fade;
+            clip: true;
+
+            NumText {
+                x: (parent.width - self.width) / 2;
+                y: Theme.zero;
+                width: 88px;
+                height: parent.height;
+                text: root.display_effort_text;
+                color: root.display_effort_text == "—" ? Theme.text_dim : Theme.text_mid;
+                font-size: Theme.font_size_sm;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
         }
         if root.new-fade > 0 : Text {
             x: Theme.space_16;
@@ -623,80 +711,232 @@ component TableRow inherits Rectangle {
             wrap: no-wrap;
             overflow: elide;
         }
-        if root.old-fade > 0 : HorizontalLayout {
-            x: root.nums-origin-x + (1 - root.old-fade) * Theme.space_24;
+        if root.old-fade > 0 : Cell {
+            x: root.cols.cost_x + root.slide_x;
             y: Theme.zero;
-            width: max(Theme.zero, parent.width - root.nums-origin-x);
+            width: root.cols.cost_w;
             height: Theme.row_height_table;
             opacity: root.old-fade;
-            padding-left: Theme.zero;
-            padding-right: Theme.table_pad_right;
-            spacing: Theme.space_8;
+            color: Theme.text;
+            font-weight: Theme.font_weight_strong;
+            text: root.item.cost_text;
+        }
+        if root.old-fade > 0 : Cell {
+            x: root.cols.hit_rate_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.hit_rate_w;
+            height: Theme.row_height_table;
+            opacity: root.old-fade;
+            text: root.item.hit_rate_text;
+        }
+        if root.old-fade > 0 && root.cols.input_o > 0 : Rectangle {
+            x: root.cols.left_opt_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.left_opt_w;
+            height: Theme.row_height_table;
+            opacity: root.cols.input_o * root.old-fade;
+            clip: true;
 
             Cell {
-                color: Theme.text;
-                font-family: Theme.font_mono;
-                font-weight: Theme.font_weight_strong;
-                text: root.item.cost_text;
+                x: parent.width - self.width;
+                y: Theme.zero;
+                width: root.cols.num_w;
+                height: parent.height;
+                text: root.item.input_text;
             }
-            Cell { text: root.item.input_text; }
-            Cell { text: root.item.cache_read_text; }
-            Cell { text: root.item.cache_write_text; }
-            Cell { text: root.item.output_text; }
-            SpeedCell { value: root.item.speed_text; unit: root.item.speed_unit; }
+        }
+        if root.old-fade > 0 && root.cols.cw_left_o > 0 : Rectangle {
+            x: root.cols.left_opt_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.left_opt_w;
+            height: Theme.row_height_table;
+            opacity: root.cols.cw_left_o * root.old-fade;
+            clip: true;
+
+            Cell {
+                x: parent.width - self.width;
+                y: Theme.zero;
+                width: root.cols.num_w;
+                height: parent.height;
+                text: root.item.cache_write_text;
+            }
+        }
+        if root.old-fade > 0 : Cell {
+            x: root.cols.cache_read_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.cache_read_w;
+            height: Theme.row_height_table;
+            opacity: root.old-fade;
+            text: root.item.cache_read_text;
+        }
+        if root.old-fade > 0 && root.cols.cw_right_o > 0 : Rectangle {
+            x: root.cols.cw_right_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.cw_right_w;
+            height: Theme.row_height_table;
+            opacity: root.cols.cw_right_o * root.old-fade;
+            clip: true;
+
+            Cell {
+                x: parent.width - self.width;
+                y: Theme.zero;
+                width: root.cols.num_w;
+                height: parent.height;
+                text: root.item.cache_write_text;
+            }
+        }
+        if root.old-fade > 0 : Cell {
+            x: root.cols.output_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.output_w;
+            height: Theme.row_height_table;
+            opacity: root.old-fade;
+            text: root.item.output_text;
+        }
+        if root.old-fade > 0 : SpeedCell {
+            x: root.cols.speed_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.speed_w;
+            height: Theme.row_height_table;
+            opacity: root.old-fade;
+            value: root.item.speed_text;
+            unit: root.item.speed_unit;
         }
     }
 
-    if !root.loading_row && !root.summary && root.old-fade > 0 : HorizontalLayout {
-        x: (1 - root.old-fade) * Theme.space_24;
+    if !root.loading_row && !root.summary && root.old-fade > 0 : Rectangle {
+        x: Theme.zero;
+        y: Theme.zero;
         width: parent.width;
+        height: parent.height;
         opacity: root.old-fade;
-        padding-left: Theme.space_12;
-        padding-right: Theme.table_pad_right;
-        spacing: Theme.space_8;
-
-        Rectangle {
-            width: 16px;
-            horizontal-stretch: 0;
-        }
 
         Cell {
-            width: 88px;
-            horizontal-stretch: 0;
+            x: root.cols.date_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.date_w;
+            height: parent.height;
             horizontal-alignment: left;
             text: root.item.date_text;
         }
         Cell {
-            width: root.name_col_w;
-            horizontal-stretch: 0;
+            x: root.cols.name_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.name_w;
+            height: parent.height;
             horizontal-alignment: left;
             color: Theme.text_mid;
-            font-family: root.request_dim_row ? Theme.font_ui : Theme.font_mono;
+            use-mono: !root.request_dim_row;
             font-weight: root.request_dim_row ? Theme.font_weight_strong : Theme.font_weight_regular;
             text: root.item.name_text;
         }
-        if root.show_effort : Cell {
-            width: 88px;
-            horizontal-stretch: 0;
-            horizontal-alignment: left;
-            color: root.item.effort_text == "—" ? Theme.text_dim : Theme.text_mid;
-            font-family: Theme.font_mono;
-            font-weight: Theme.font_weight_regular;
-            text: root.item.effort_text;
+        if root.cols.effort_o > 0 : Rectangle {
+            x: root.cols.effort_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.effort_w;
+            height: parent.height;
+            opacity: root.cols.effort_o;
+            clip: true;
+
+            Cell {
+                x: (parent.width - self.width) / 2;
+                y: Theme.zero;
+                width: 88px;
+                height: parent.height;
+                horizontal-alignment: center;
+                color: root.display_effort_text == "—" ? Theme.text_dim : Theme.text_mid;
+                font-weight: Theme.font_weight_regular;
+                text: root.display_effort_text;
+            }
         }
         Cell {
+            x: root.cols.cost_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.cost_w;
+            height: parent.height;
             // 未计价行显示状态短语（low_text）；请求维度字重与汇总行一致
             color: root.item.unpriced ? Theme.low_text : Theme.text;
-            font-family: root.item.unpriced ? Theme.font_ui : Theme.font_mono;
+            use-mono: !root.item.unpriced;
             font-weight: root.request_dim_row ? Theme.font_weight_strong : Theme.font_weight_regular;
             text: root.item.cost_text;
         }
-        // 四个 token 列样式相同（等宽字体、sm 字号、text_mid 色）
-        Cell { text: root.item.input_text; }
-        Cell { text: root.item.cache_read_text; }
-        Cell { text: root.item.cache_write_text; }
-        Cell { text: root.item.output_text; }
-        SpeedCell { value: root.item.speed_text; unit: root.item.speed_unit; }
+        Cell {
+            x: root.cols.hit_rate_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.hit_rate_w;
+            height: parent.height;
+            text: root.item.hit_rate_text;
+        }
+        if root.cols.input_o > 0 : Rectangle {
+            x: root.cols.left_opt_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.left_opt_w;
+            height: parent.height;
+            opacity: root.cols.input_o;
+            clip: true;
+
+            Cell {
+                x: parent.width - self.width;
+                y: Theme.zero;
+                width: root.cols.num_w;
+                height: parent.height;
+                text: root.item.input_text;
+            }
+        }
+        if root.cols.cw_left_o > 0 : Rectangle {
+            x: root.cols.left_opt_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.left_opt_w;
+            height: parent.height;
+            opacity: root.cols.cw_left_o;
+            clip: true;
+
+            Cell {
+                x: parent.width - self.width;
+                y: Theme.zero;
+                width: root.cols.num_w;
+                height: parent.height;
+                text: root.item.cache_write_text;
+            }
+        }
+        Cell {
+            x: root.cols.cache_read_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.cache_read_w;
+            height: parent.height;
+            text: root.item.cache_read_text;
+        }
+        if root.cols.cw_right_o > 0 : Rectangle {
+            x: root.cols.cw_right_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.cw_right_w;
+            height: parent.height;
+            opacity: root.cols.cw_right_o;
+            clip: true;
+
+            Cell {
+                x: parent.width - self.width;
+                y: Theme.zero;
+                width: root.cols.num_w;
+                height: parent.height;
+                text: root.item.cache_write_text;
+            }
+        }
+        Cell {
+            x: root.cols.output_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.output_w;
+            height: parent.height;
+            text: root.item.output_text;
+        }
+        SpeedCell {
+            x: root.cols.speed_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.speed_w;
+            height: parent.height;
+            value: root.item.speed_text;
+            unit: root.item.speed_unit;
+        }
     }
     if root.loading_row && (LedgerData.loading_more || LedgerData.load_more_failed) : Text {
         x: Theme.space_12 + 16px + Theme.space_8;
@@ -756,79 +996,12 @@ component TableRow inherits Rectangle {
 
 }
 
-// 回到顶部按钮的软件渲染多层阴影（ui.md §4.3）：
-// 左、右、下三个互不重叠的裁切区只绘按钮外侧，避免父级 opacity 逐子元素相乘时按钮下方透出阴影。
-component BackTopShadow inherits Rectangle {
-    in property <length> btn_w;
-    in property <length> btn_h;
-    private property <length> side_max: max(Theme.zero, Theme.shadow_blur - Theme.shadow_offset_y);
-
-    width: btn_w + 2 * side_max;
-    height: btn_h + Theme.shadow_blur;
-
-    Rectangle {
-        x: Theme.zero;
-        y: Theme.zero;
-        width: root.side_max;
-        height: root.btn_h;
-        clip: true;
-
-        for layer in Theme.shadow_layers : Rectangle {
-            private property <float> frac: (layer + 1) / Theme.shadow_layers;
-            private property <length> sx: root.side_max * self.frac;
-            x: root.side_max - self.sx;
-            y: -self.sx;
-            width: root.btn_w + 2 * self.sx;
-            height: root.btn_h + self.sx + Theme.shadow_blur * self.frac;
-            border-radius: self.sx;
-            background: Theme.shadow_layer_color;
-        }
-    }
-
-    Rectangle {
-        x: root.side_max + root.btn_w;
-        y: Theme.zero;
-        width: root.side_max;
-        height: root.btn_h;
-        clip: true;
-
-        for layer in Theme.shadow_layers : Rectangle {
-            private property <float> frac: (layer + 1) / Theme.shadow_layers;
-            private property <length> sx: root.side_max * self.frac;
-            x: -root.btn_w - self.sx;
-            y: -self.sx;
-            width: root.btn_w + 2 * self.sx;
-            height: root.btn_h + self.sx + Theme.shadow_blur * self.frac;
-            border-radius: self.sx;
-            background: Theme.shadow_layer_color;
-        }
-    }
-
-    Rectangle {
-        x: Theme.zero;
-        y: root.btn_h;
-        width: root.width;
-        height: Theme.shadow_blur;
-        clip: true;
-
-        for layer in Theme.shadow_layers : Rectangle {
-            private property <float> frac: (layer + 1) / Theme.shadow_layers;
-            private property <length> sx: root.side_max * self.frac;
-            x: root.side_max - self.sx;
-            y: -root.btn_h - self.sx;
-            width: root.btn_w + 2 * self.sx;
-            height: root.btn_h + self.sx + Theme.shadow_blur * self.frac;
-            border-radius: self.sx;
-            background: Theme.shadow_layer_color;
-        }
-    }
-}
-
 // 汇总与明细表。可嵌在任意高度的容器中：工具行与表头固定，表格占满剩余高度并滚动。
 //
 // 覆盖式延伸（ui.md §4.2）：父级把 collapse_range 设为上半区完整高度，按 collapsed
 // 上移覆盖上半区并让本组件加高同样的高度。单一虚拟滚动位置 p（0 ≤ p ≤ 延伸范围 + 可滚动量）
-// 决定延伸量 = min(p, collapse_range) 与表格偏移 = p − 延伸量；滚轮与回到顶部做平滑动画，
+// 配合延伸滞后量 lag（平时为 0）：collapsed = clamp(min(p, collapse_range) − lag, 0, collapse_range)，
+// 表格偏移 = p − collapsed；滚轮先延伸再滚内容，回到顶部时两者按同一比例同步归零，
 // 拖动滚动条、整表重读、新增行补偿与减少动画时直接到位。内容放得下时不延伸。
 export component LedgerView inherits Rectangle {
     // 可延伸覆盖的总距离；0 时表格按系统方式滚动
@@ -840,7 +1013,9 @@ export component LedgerView inherits Rectangle {
         root.restore_page_position();
     }
     in property <float> reveal;
-    private property <length> side: max(Theme.session_side, dim-group.width + Theme.space_16 * 2);
+    private property <length> dim_pad_x: Theme.space_12 + (Theme.space_8 - Theme.space_12) * root.reveal;
+    out property <length> dim_group_w: dim-group.width;
+    out property <length> side: max(Theme.session_side, dim-group.width + Theme.space_16 * 2);
     private property <length> row-size: Theme.row_height_table + (Theme.session_row - Theme.row_height_table) * root.reveal;
     // 旧内容在前 40% 淡出、新内容在后 60% 淡入，避免任意一帧出现两层文字重影。
     private property <float> fade-phase: root.reveal == 0 ? 0 : root.reveal == 1 ? 1 : SessionData.phase;
@@ -874,7 +1049,10 @@ export component LedgerView inherits Rectangle {
         if root.reading {
             // 冻结进行中的滚动动画，使展开会话从当前延伸位置开始
             let current = root.scroll_pos;
+            let cur_lag = root.active_lag;
             LedgerData.back_topping = false;
+            root.clear_back_top_ratio();
+            root.start_lag_settle(cur_lag);
             root.scroll_motion = Theme.motion_instant;
             root.scroll_target = current;
             root.scroll_pos = current;
@@ -950,12 +1128,39 @@ export component LedgerView inherits Rectangle {
     private property <length> scroll_target: 0px;
     private property <length> scroll_pos: 0px;
     private property <duration> scroll_motion: Theme.motion_instant;
+    // 回顶同步比例快照：back_top_p0 > 0 时按 collapsed = C0 · p / P0 推导滞后量
+    private property <length> back_top_p0: 0px;
+    private property <length> back_top_c0: 0px;
+    // 打断回顶后，延伸滞后量从 lag_from 按 motion_scroll 缓出到 0
+    private property <length> lag_from: 0px;
+    private property <duration> lag_started;
+    private property <duration> lag_dur: Theme.motion_instant;
+    private property <bool> lag_settling: false;
+    private property <float> lag_elapsed: !root.lag_settling || root.lag_dur == 0ms ? 1 :
+        clamp((animation-tick() - root.lag_started) / root.lag_dur, 0, 1);
+    private property <float> lag_eased:
+        1 - (1 - root.lag_elapsed) * (1 - root.lag_elapsed) * (1 - root.lag_elapsed);
+    private property <length> settling_lag: !root.lag_settling ? 0px : root.lag_from * (1 - root.lag_eased);
+    private property <length> active_lag:
+        root.collapse_range <= 0px ? 0px
+        : root.back_top_p0 > 0px
+            ? max(0px, min(root.scroll_pos, root.collapse_range) - root.back_top_c0 * (root.scroll_pos / root.back_top_p0))
+            : max(0px, root.settling_lag);
     private property <bool> reset_scrolling: false;
     private property <int> active_scroll_seq: 0;
+    changed lag_elapsed => {
+        if root.lag_elapsed >= 1 {
+            root.lag_settling = false;
+            root.lag_from = 0px;
+            root.lag_dur = Theme.motion_instant;
+        }
+    }
     animate scroll_pos { duration: root.scroll_motion; easing: ease-out; }
     changed scroll_pos => {
         if root.scroll_pos == 0px {
             LedgerData.back_topping = false;
+            root.clear_back_top_ratio();
+            root.clear_lag();
         }
         root.sync_list_content_y();
         if root.reset_scrolling && root.scroll_pos == 0px {
@@ -966,14 +1171,13 @@ export component LedgerView inherits Rectangle {
 
     // 当前已延伸的距离，0 到 collapse_range
     out property <length> collapsed: root.collapse_range <= 0px ? 0px
-        : clamp(root.scroll_pos, 0px, root.collapse_range);
+        : clamp(min(root.scroll_pos, root.collapse_range) - root.active_lag, 0px, root.collapse_range);
+    changed collapsed => {
+        root.sync_list_content_y();
+        root.load_more_if_visible();
+    }
     // 表格内容的滚动偏移
     out property <length> scroll_offset: max(0px, -i-list.content-y);
-    // 回到顶部按钮相对本组件的布局坐标与尺寸（供离屏测试精确取样阴影）
-    out property <length> back_top_x: i-back-top.x;
-    out property <length> back_top_y: i-back-top.y;
-    out property <length> back_top_w: i-back-top.width;
-    out property <length> back_top_h: i-back-top.height;
     private property <bool> show_back_to_top: root.scroll_offset > Theme.zero || root.collapsed > Theme.zero;
     private property <float> back_top_t: root.show_back_to_top ? 1.0 : 0.0;
     animate back_top_t {
@@ -1012,12 +1216,39 @@ export component LedgerView inherits Rectangle {
         LedgerData.scroll_top_finished(root.active_scroll_seq);
     }
 
+    function clear_back_top_ratio() {
+        root.back_top_p0 = 0px;
+        root.back_top_c0 = 0px;
+    }
+
+    function clear_lag() {
+        root.lag_settling = false;
+        root.lag_from = 0px;
+        root.lag_dur = Theme.motion_instant;
+    }
+
+    function start_lag_settle(from: length) {
+        if from <= 0px || Theme.reduce_motion || Theme.motion_scroll == 0ms {
+            root.clear_lag();
+        } else {
+            root.lag_from = from;
+            root.lag_started = animation-tick();
+            root.lag_dur = Theme.motion_scroll;
+            root.lag_settling = true;
+        }
+    }
+
     function set_scroll_animated(target: length, dur: duration) {
         let clamped = clamp(target, 0px, root.base_overflow());
         root.scroll_target = clamped;
         root.scroll_motion = Theme.reduce_motion ? Theme.motion_instant : dur;
         root.scroll_pos = clamped;
         if root.scroll_motion == Theme.motion_instant {
+            if root.scroll_pos == 0px {
+                LedgerData.back_topping = false;
+                root.clear_back_top_ratio();
+                root.clear_lag();
+            }
             root.sync_list_content_y();
             if root.reset_scrolling && root.scroll_pos == 0px {
                 root.finish_reset_scroll();
@@ -1028,6 +1259,8 @@ export component LedgerView inherits Rectangle {
 
     function set_scroll_instant(target: length) {
         let clamped = clamp(target, 0px, root.base_overflow());
+        root.clear_back_top_ratio();
+        root.clear_lag();
         root.scroll_motion = Theme.motion_instant;
         root.scroll_target = clamped;
         root.scroll_pos = clamped;
@@ -1036,7 +1269,7 @@ export component LedgerView inherits Rectangle {
     }
 
     // 滚轮位移（负值为向后翻）累加到虚拟滚动目标位置，平滑追随；
-    // 回到顶部动画中再次滚动时从当前位置接续。返回是否已处理。
+    // 回到顶部动画中再次滚动时从当前位置接续，lag 按 motion_scroll 缓出到 0。返回是否已处理。
     public function scroll_by(delta: length) -> bool {
         if root.reading || root.reveal > 0 || root.collapse_range <= 0px {
             return false;
@@ -1045,13 +1278,19 @@ export component LedgerView inherits Rectangle {
             return true;
         }
         root.release_restore();
-        let base = LedgerData.back_topping ? root.scroll_pos : root.scroll_target;
+        let was_back_topping = LedgerData.back_topping;
+        let cur_lag = root.active_lag;
+        let base = was_back_topping ? root.scroll_pos : root.scroll_target;
         LedgerData.back_topping = false;
+        if was_back_topping || root.lag_settling {
+            root.clear_back_top_ratio();
+            root.start_lag_settle(cur_lag);
+        }
         root.set_scroll_animated(base - delta, Theme.motion_scroll);
         return true;
     }
 
-    // 回到顶部：虚拟滚动位置按 motion_back_top 缓出到 0，内容连续上滚并收回延伸（ui.md §4.3）
+    // 回到顶部：虚拟滚动位置按 motion_back_top 缓出到 0，延伸与表内偏移按同一比例同步归零（ui.md §4.3）
     function scroll_to_top() {
         if root.reading || root.reveal > 0 || LedgerData.back_topping { return; }
         root.release_restore();
@@ -1059,17 +1298,44 @@ export component LedgerView inherits Rectangle {
             i-list.content-y = 0px;
             return;
         }
+        let p0 = root.scroll_pos;
+        let c0 = root.collapsed;
+        root.clear_lag();
+        if p0 <= 0px {
+            root.clear_back_top_ratio();
+            LedgerData.back_topping = false;
+            root.sync_list_content_y();
+            if root.reset_scrolling {
+                root.finish_reset_scroll();
+            }
+            return;
+        }
+        if !Theme.reduce_motion && Theme.motion_back_top > 0ms {
+            root.back_top_p0 = p0;
+            root.back_top_c0 = c0;
+        } else {
+            root.clear_back_top_ratio();
+        }
         LedgerData.back_topping = true;
         root.set_scroll_animated(0px, Theme.motion_back_top);
     }
 
-    // 展开组的加载行进入可视区时取下一页
+    // 展开组的加载行进入可视区时取下一页；同一帧内 scroll_pos / collapsed / content-y 同步变化只触发一次
+    private property <length> load_more_checked_y: 1px;
+    private property <int> load_more_row_watch: LedgerData.load_more_row;
+    private property <bool> has_more_watch: LedgerData.has_more;
+    changed load_more_row_watch => { root.load_more_checked_y = 1px; }
+    changed has_more_watch => { if !LedgerData.has_more { root.load_more_checked_y = 1px; } }
     function load_more_if_visible() {
         if root.reset_scrolling || LedgerData.loading || LedgerData.revealing || !LedgerData.has_more || LedgerData.loading_more || LedgerData.load_more_failed || LedgerData.load_more_row < 0 {
             return;
         }
+        if root.load_more_checked_y == i-list.content-y {
+            return;
+        }
         let top = LedgerData.load_more_row * Theme.row_height_table + i-list.content-y;
         if top > -Theme.row_height_table && top < i-list.visible-height + Theme.row_height_table * 3 {
+            root.load_more_checked_y = i-list.content-y;
             LedgerData.load_more_requested();
         }
     }
@@ -1094,16 +1360,223 @@ export component LedgerView inherits Rectangle {
         }
     }
 
-    // 表格右留白（ui.md §4.3）：最后一列文字右缘到表格右缘为 Theme.table_pad_right，表头与所有行一致。
-    private property <bool> show_effort: LedgerData.dimension != LedgerDimension.session && LedgerData.dimension != LedgerDimension.project;
-    // 放不下时先缩名称列（不小于 120）；6 个数字列每列至少留 84px 避免截断
-    private property <length> fixed_cols_no_name: Theme.space_12 + 16px + Theme.space_8 + 88px + Theme.space_8
-        + (root.show_effort ? 88px + Theme.space_8 : Theme.zero)
-        + Theme.space_8 * 6 + Theme.table_pad_right;
-    private property <length> name_col_w: root.show_effort
-        ? clamp(root.width - root.fixed_cols_no_name - 84px * 6, 120px, 180px)
-        : 180px;
-    // 模型汇总行“思考等级”悬停提示
+    // 表格右留白（ui.md §4.3）：最后一列文字右缘到表格右缘为 Theme.table_pad_right，表头与所有行共用 columns。
+    private property <bool> show_effort: LedgerData.dimension == LedgerDimension.request || LedgerData.dimension == LedgerDimension.model;
+    // 列变化过渡（240ms 三次缓入缓出）：维度切换或 hide_* 变化时插值权重，
+    // 窗口拖动改宽与会话展开收起只改 root.width / root.reveal，即时跟随不启动过渡。
+    private property <LedgerDimension> col_dim: LedgerData.dimension;
+    private property <bool> col_hide_input: LedgerData.hide_input;
+    private property <bool> col_hide_cache_write: LedgerData.hide_cache_write;
+    private property <bool> col_initialized: false;
+    private property <bool> col_moving: false;
+    private property <bool> col_swap_left: false;
+    private property <duration> col_started;
+    private property <float> col_from_effort: 1.0;
+    private property <float> col_to_effort: 1.0;
+    private property <float> col_from_input: 1.0;
+    private property <float> col_to_input: 1.0;
+    private property <float> col_from_cw_left: 0.0;
+    private property <float> col_to_cw_left: 0.0;
+    private property <float> col_from_cw_right: 1.0;
+    private property <float> col_to_cw_right: 1.0;
+    private property <float> col_from_slot_left: 1.0;
+    private property <float> col_to_slot_left: 1.0;
+    private property <float> col_from_name_m: 1.0;
+    private property <float> col_to_name_m: 1.0;
+    private property <float> col_from_name_p: 0.0;
+    private property <float> col_to_name_p: 0.0;
+    private property <float> col_from_name_s: 0.0;
+    private property <float> col_to_name_s: 0.0;
+    private property <float> col_elapsed: !root.col_moving || Theme.motion_columns == 0ms ? 1
+        : clamp((animation-tick() - root.col_started) / Theme.motion_columns, 0, 1);
+    private property <float> col_eased: root.col_elapsed < 0.5
+        ? 4 * root.col_elapsed * root.col_elapsed * root.col_elapsed
+        : 1 - (-2 * root.col_elapsed + 2) * (-2 * root.col_elapsed + 2) * (-2 * root.col_elapsed + 2) / 2;
+    private property <float> col_progress: root.col_moving ? root.col_eased : 1.0;
+    private property <float> cur_col_effort: root.col_from_effort + (root.col_to_effort - root.col_from_effort) * root.col_progress;
+    private property <float> cur_col_input_o: root.col_swap_left && root.col_moving
+        ? (root.col_to_input == 0.0
+            ? root.col_from_input * clamp(1.0 - root.col_eased * 2.0, 0.0, 1.0)
+            : clamp(root.col_eased * 2.0 - 1.0, 0.0, 1.0))
+        : root.col_from_input + (root.col_to_input - root.col_from_input) * root.col_progress;
+    private property <float> cur_col_cw_left_o: root.col_swap_left && root.col_moving
+        ? (root.col_to_cw_left == 0.0
+            ? root.col_from_cw_left * clamp(1.0 - root.col_eased * 2.0, 0.0, 1.0)
+            : clamp(root.col_eased * 2.0 - 1.0, 0.0, 1.0))
+        : root.col_from_cw_left + (root.col_to_cw_left - root.col_from_cw_left) * root.col_progress;
+    private property <float> cur_col_cw_right: root.col_from_cw_right + (root.col_to_cw_right - root.col_from_cw_right) * root.col_progress;
+    private property <float> cur_col_slot_left: root.col_from_slot_left + (root.col_to_slot_left - root.col_from_slot_left) * root.col_progress;
+    private property <float> cur_col_name_m: root.col_from_name_m + (root.col_to_name_m - root.col_from_name_m) * root.col_progress;
+    private property <float> cur_col_name_p: root.col_from_name_p + (root.col_to_name_p - root.col_from_name_p) * root.col_progress;
+    private property <float> cur_col_name_s: root.col_from_name_s + (root.col_to_name_s - root.col_from_name_s) * root.col_progress;
+    changed col_elapsed => {
+        if root.col_elapsed >= 1 {
+            root.col_moving = false;
+            root.col_swap_left = false;
+            root.col_from_effort = root.col_to_effort;
+            root.col_from_input = root.col_to_input;
+            root.col_from_cw_left = root.col_to_cw_left;
+            root.col_from_cw_right = root.col_to_cw_right;
+            root.col_from_slot_left = root.col_to_slot_left;
+            root.col_from_name_m = root.col_to_name_m;
+            root.col_from_name_p = root.col_to_name_p;
+            root.col_from_name_s = root.col_to_name_s;
+        }
+    }
+    changed col_dim => { if root.col_initialized { root.trigger_col_transition(); } }
+    changed col_hide_input => { if root.col_initialized { root.trigger_col_transition(); } }
+    changed col_hide_cache_write => { if root.col_initialized { root.trigger_col_transition(); } }
+
+    function snap_cols_to_current() {
+        let next_effort = root.show_effort ? 1.0 : 0.0;
+        let next_input = LedgerData.hide_input ? 0.0 : 1.0;
+        let next_cw_left = LedgerData.hide_input && !LedgerData.hide_cache_write ? 1.0 : 0.0;
+        let next_cw_right = !LedgerData.hide_input && !LedgerData.hide_cache_write ? 1.0 : 0.0;
+        let next_slot_left = min(1.0, next_input + next_cw_left);
+        let next_name_m = LedgerData.dimension == LedgerDimension.request || LedgerData.dimension == LedgerDimension.model ? 1.0 : 0.0;
+        let next_name_p = LedgerData.dimension == LedgerDimension.project ? 1.0 : 0.0;
+        let next_name_s = LedgerData.dimension == LedgerDimension.session ? 1.0 : 0.0;
+        root.col_moving = false;
+        root.col_swap_left = false;
+        root.col_from_effort = next_effort;
+        root.col_to_effort = next_effort;
+        root.col_from_input = next_input;
+        root.col_to_input = next_input;
+        root.col_from_cw_left = next_cw_left;
+        root.col_to_cw_left = next_cw_left;
+        root.col_from_cw_right = next_cw_right;
+        root.col_to_cw_right = next_cw_right;
+        root.col_from_slot_left = next_slot_left;
+        root.col_to_slot_left = next_slot_left;
+        root.col_from_name_m = next_name_m;
+        root.col_to_name_m = next_name_m;
+        root.col_from_name_p = next_name_p;
+        root.col_to_name_p = next_name_p;
+        root.col_from_name_s = next_name_s;
+        root.col_to_name_s = next_name_s;
+    }
+
+    function trigger_col_transition() {
+        let next_effort = root.show_effort ? 1.0 : 0.0;
+        let next_input = LedgerData.hide_input ? 0.0 : 1.0;
+        let next_cw_left = LedgerData.hide_input && !LedgerData.hide_cache_write ? 1.0 : 0.0;
+        let next_cw_right = !LedgerData.hide_input && !LedgerData.hide_cache_write ? 1.0 : 0.0;
+        let next_slot_left = min(1.0, next_input + next_cw_left);
+        let next_name_m = LedgerData.dimension == LedgerDimension.request || LedgerData.dimension == LedgerDimension.model ? 1.0 : 0.0;
+        let next_name_p = LedgerData.dimension == LedgerDimension.project ? 1.0 : 0.0;
+        let next_name_s = LedgerData.dimension == LedgerDimension.session ? 1.0 : 0.0;
+        if next_effort == root.col_to_effort
+            && next_input == root.col_to_input
+            && next_cw_left == root.col_to_cw_left
+            && next_cw_right == root.col_to_cw_right
+            && next_slot_left == root.col_to_slot_left
+            && next_name_m == root.col_to_name_m
+            && next_name_p == root.col_to_name_p
+            && next_name_s == root.col_to_name_s {
+            return;
+        }
+        let cur_effort = root.cur_col_effort;
+        let cur_input = root.cur_col_input_o;
+        let cur_cw_left = root.cur_col_cw_left_o;
+        let cur_cw_right = root.cur_col_cw_right;
+        let cur_slot_left = root.cur_col_slot_left;
+        let cur_name_m = root.cur_col_name_m;
+        let cur_name_p = root.cur_col_name_p;
+        let cur_name_s = root.cur_col_name_s;
+        if Theme.motion_columns == 0ms {
+            root.col_moving = false;
+            root.col_swap_left = false;
+            root.col_from_effort = next_effort;
+            root.col_from_input = next_input;
+            root.col_from_cw_left = next_cw_left;
+            root.col_from_cw_right = next_cw_right;
+            root.col_from_slot_left = next_slot_left;
+            root.col_from_name_m = next_name_m;
+            root.col_from_name_p = next_name_p;
+            root.col_from_name_s = next_name_s;
+        } else {
+            root.col_swap_left =
+                (cur_input > 0.0 && next_input == 0.0 && next_cw_left > 0.0)
+                || (cur_cw_left > 0.0 && next_cw_left == 0.0 && next_input > 0.0);
+            root.col_from_effort = cur_effort;
+            root.col_from_input = cur_input;
+            root.col_from_cw_left = cur_cw_left;
+            root.col_from_cw_right = cur_cw_right;
+            root.col_from_slot_left = cur_slot_left;
+            root.col_from_name_m = cur_name_m;
+            root.col_from_name_p = cur_name_p;
+            root.col_from_name_s = cur_name_s;
+            root.col_started = animation-tick();
+            root.col_moving = true;
+        }
+        root.col_to_effort = next_effort;
+        root.col_to_input = next_input;
+        root.col_to_cw_left = next_cw_left;
+        root.col_to_cw_right = next_cw_right;
+        root.col_to_slot_left = next_slot_left;
+        root.col_to_name_m = next_name_m;
+        root.col_to_name_p = next_name_p;
+        root.col_to_name_s = next_name_s;
+    }
+
+    private property <float> num_v_sum: 5.0 + root.cur_col_slot_left + root.cur_col_cw_right;
+    private property <length> col_arrow_x: Theme.space_12;
+    private property <length> col_arrow_w: 16px;
+    private property <length> col_date_x: self.col_arrow_x + self.col_arrow_w + Theme.space_8;
+    private property <length> col_date_w: 88px;
+    private property <length> col_name_x: self.col_date_x + self.col_date_w + Theme.space_8;
+    private property <length> col_base_fixed: self.col_name_x + Theme.space_8
+        + (88px + Theme.space_8) * root.cur_col_effort
+        + Theme.space_8 * (self.num_v_sum - 1.0)
+        + Theme.table_pad_right;
+    private property <length> col_rem: root.width - self.col_base_fixed;
+    private property <length> col_name_w:
+        root.cur_col_name_m * clamp(self.col_rem - 84px * self.num_v_sum, 120px, 180px)
+        + root.cur_col_name_p * clamp(self.col_rem - 84px * self.num_v_sum, 120px, 180px)
+        + root.cur_col_name_s * clamp(self.col_rem - 96px * self.num_v_sum, 180px, 360px);
+    private property <length> col_num_w: max(Theme.zero, (self.col_rem - self.col_name_w) / self.num_v_sum);
+    private property <length> col_effort_x: self.col_name_x + self.col_name_w + Theme.space_8;
+    private property <length> col_effort_w: 88px * root.cur_col_effort;
+    private property <length> col_cost_x: self.col_effort_x + (88px + Theme.space_8) * root.cur_col_effort;
+    private property <length> col_hit_rate_x: self.col_cost_x + self.col_num_w + Theme.space_8;
+    private property <length> col_left_opt_x: self.col_hit_rate_x + self.col_num_w + Theme.space_8;
+    private property <length> col_left_opt_w: self.col_num_w * root.cur_col_slot_left;
+    private property <length> col_cache_read_x: self.col_left_opt_x + (self.col_num_w + Theme.space_8) * root.cur_col_slot_left;
+    private property <length> col_cw_right_x: self.col_cache_read_x + self.col_num_w + Theme.space_8;
+    private property <length> col_cw_right_w: self.col_num_w * root.cur_col_cw_right;
+    private property <length> col_output_x: self.col_cw_right_x + (self.col_num_w + Theme.space_8) * root.cur_col_cw_right;
+    private property <length> col_speed_x: self.col_output_x + self.col_num_w + Theme.space_8;
+    out property <LedgerColumns> columns: {
+        arrow_x: root.col_arrow_x,
+        arrow_w: root.col_arrow_w,
+        date_x: root.col_date_x,
+        date_w: root.col_date_w,
+        name_x: root.col_name_x,
+        name_w: root.col_name_w,
+        effort_x: root.col_effort_x,
+        effort_w: root.col_effort_w,
+        effort_o: root.cur_col_effort,
+        num_w: root.col_num_w,
+        cost_x: root.col_cost_x,
+        cost_w: root.col_num_w,
+        hit_rate_x: root.col_hit_rate_x,
+        hit_rate_w: root.col_num_w,
+        left_opt_x: root.col_left_opt_x,
+        left_opt_w: root.col_left_opt_w,
+        input_o: root.cur_col_input_o,
+        cw_left_o: root.cur_col_cw_left_o,
+        cache_read_x: root.col_cache_read_x,
+        cache_read_w: root.col_num_w,
+        cw_right_x: root.col_cw_right_x,
+        cw_right_w: root.col_cw_right_w,
+        cw_right_o: root.cur_col_cw_right,
+        output_x: root.col_output_x,
+        output_w: root.col_num_w,
+        speed_x: root.col_speed_x,
+        speed_w: root.col_num_w,
+    };
+    // 模型汇总行“思考等级”悬停提示（消失期间保留原内容与位置，供淡出使用）
+    private property <bool> effort_tip_shown: false;
     private property <int> effort_tip_slot: -1;
     private property <string> effort_tip_text: "";
     private property <length> effort_tip_x: Theme.zero;
@@ -1115,8 +1588,8 @@ export component LedgerView inherits Rectangle {
     changed show_effort => { root.clear_effort_tip(); }
     changed list_count => { root.effort_tip_resync_pending = true; }
     function clear_effort_tip() {
+        root.effort_tip_shown = false;
         root.effort_tip_slot = -1;
-        root.effort_tip_text = "";
     }
     i-effort-tip-timer := Timer {
         interval: Theme.motion_next_tick;
@@ -1158,6 +1631,8 @@ export component LedgerView inherits Rectangle {
         root.restore_page_position();
     }
     init => {
+        root.snap_cols_to_current();
+        root.col_initialized = true;
         LedgerData.back_topping = false;
         LedgerData.returning-to-page = LedgerData.resume-scroll > Theme.zero || LedgerData.resume-side-offset >= Theme.zero;
         LedgerData.list_height = root.viewport_height;
@@ -1413,6 +1888,7 @@ export component LedgerView inherits Rectangle {
                         spacing: Theme.zero;
 
                         dim0 := SegmentButton {
+                            pad_x: root.dim_pad_x;
                             slide_left: dim-group.left;
                             slide_width: dim-group.span;
                             label: @tr("请求");
@@ -1430,6 +1906,7 @@ export component LedgerView inherits Rectangle {
                         }
 
                         dim1 := SegmentButton {
+                            pad_x: root.dim_pad_x;
                             slide_left: dim-group.left;
                             slide_width: dim-group.span;
                             label: @tr("模型");
@@ -1447,6 +1924,7 @@ export component LedgerView inherits Rectangle {
                         }
 
                         dim2 := SegmentButton {
+                            pad_x: root.dim_pad_x;
                             slide_left: dim-group.left;
                             slide_width: dim-group.span;
                             label: @tr("项目");
@@ -1464,6 +1942,7 @@ export component LedgerView inherits Rectangle {
                         }
 
                         dim3 := SegmentButton {
+                            pad_x: root.dim_pad_x;
                             slide_left: dim-group.left;
                             slide_width: dim-group.span;
                             label: @tr("会话");
@@ -1588,7 +2067,7 @@ export component LedgerView inherits Rectangle {
                 height: parent.height;
                 spacing: Theme.zero;
 
-                // 表头（ui.md §4.3：日期、名称、思考等级、实际消耗、新增输入、缓存输入、写入缓存、输出、速率）
+                // 表头（ui.md §4.3：日期、名称、思考等级、实际消耗、命中率、新增输入、缓存输入、写入缓存、输出、速率）
                 Rectangle {
                     height: Theme.row_height_table * (1 - root.reveal);
                     opacity: root.old-fade;
@@ -1596,37 +2075,125 @@ export component LedgerView inherits Rectangle {
                     clip: true;
                     background: Theme.bg;
 
-                    HorizontalLayout {
-                        padding-left: Theme.space_12;
-                        padding-right: Theme.table_pad_right;
-                        spacing: Theme.space_8;
+                    HeaderCell {
+                        x: root.columns.date_x;
+                        y: Theme.zero;
+                        width: root.columns.date_w;
+                        height: parent.height;
+                        horizontal-alignment: left;
+                        text: @tr("日期");
+                    }
+                    // 名称列，表头随维度变化（请求维度写模型名）
+                    HeaderCell {
+                        x: root.columns.name_x;
+                        y: Theme.zero;
+                        width: root.columns.name_w;
+                        height: parent.height;
+                        horizontal-alignment: left;
+                        text: LedgerData.dimension == LedgerDimension.project ? @tr("项目")
+                            : LedgerData.dimension == LedgerDimension.session ? @tr("会话")
+                            : @tr("模型");
+                    }
+                    // 思考等级列：仅请求、模型维度显示，居中对齐
+                    if root.columns.effort_o > 0 : Rectangle {
+                        x: root.columns.effort_x;
+                        y: Theme.zero;
+                        width: root.columns.effort_w;
+                        height: parent.height;
+                        opacity: root.columns.effort_o;
+                        clip: true;
 
-                        // 日期固定窄列（前面是展开箭头占位）
-                        Rectangle { width: 16px; horizontal-stretch: 0; }
-                        HeaderCell { width: 88px; horizontal-stretch: 0; horizontal-alignment: left; text: @tr("日期"); }
-                        // 名称固定窄列，表头随维度变化（请求维度写模型名）
                         HeaderCell {
-                            width: root.name_col_w;
-                            horizontal-stretch: 0;
-                            horizontal-alignment: left;
-                            text: LedgerData.dimension == LedgerDimension.project ? @tr("项目")
-                                : LedgerData.dimension == LedgerDimension.session ? @tr("会话")
-                                : @tr("模型");
-                        }
-                        // 思考等级列：请求、模型、项目显示；会话维度隐藏
-                        if root.show_effort : HeaderCell {
+                            x: (parent.width - self.width) / 2;
+                            y: Theme.zero;
                             width: 88px;
-                            horizontal-stretch: 0;
-                            horizontal-alignment: left;
+                            height: parent.height;
+                            horizontal-alignment: center;
                             text: @tr("思考等级");
                         }
-                        // 其余数字列分配剩余宽度
-                        HeaderCell { text: @tr("实际消耗"); }
-                        HeaderCell { text: @tr("新增输入"); }
-                        HeaderCell { text: @tr("缓存输入"); }
-                        HeaderCell { text: @tr("写入缓存"); }
-                        HeaderCell { text: @tr("输出"); }
-                        HeaderCell { text: @tr("速率"); }
+                    }
+                    HeaderCell {
+                        x: root.columns.cost_x;
+                        y: Theme.zero;
+                        width: root.columns.cost_w;
+                        height: parent.height;
+                        text: @tr("实际消耗");
+                    }
+                    HeaderCell {
+                        x: root.columns.hit_rate_x;
+                        y: Theme.zero;
+                        width: root.columns.hit_rate_w;
+                        height: parent.height;
+                        text: @tr("命中率");
+                    }
+                    if root.columns.input_o > 0 : Rectangle {
+                        x: root.columns.left_opt_x;
+                        y: Theme.zero;
+                        width: root.columns.left_opt_w;
+                        height: parent.height;
+                        opacity: root.columns.input_o;
+                        clip: true;
+
+                        HeaderCell {
+                            x: parent.width - self.width;
+                            y: Theme.zero;
+                            width: root.columns.num_w;
+                            height: parent.height;
+                            text: @tr("新增输入");
+                        }
+                    }
+                    if root.columns.cw_left_o > 0 : Rectangle {
+                        x: root.columns.left_opt_x;
+                        y: Theme.zero;
+                        width: root.columns.left_opt_w;
+                        height: parent.height;
+                        opacity: root.columns.cw_left_o;
+                        clip: true;
+
+                        HeaderCell {
+                            x: parent.width - self.width;
+                            y: Theme.zero;
+                            width: root.columns.num_w;
+                            height: parent.height;
+                            text: @tr("写入缓存");
+                        }
+                    }
+                    HeaderCell {
+                        x: root.columns.cache_read_x;
+                        y: Theme.zero;
+                        width: root.columns.cache_read_w;
+                        height: parent.height;
+                        text: @tr("缓存输入");
+                    }
+                    if root.columns.cw_right_o > 0 : Rectangle {
+                        x: root.columns.cw_right_x;
+                        y: Theme.zero;
+                        width: root.columns.cw_right_w;
+                        height: parent.height;
+                        opacity: root.columns.cw_right_o;
+                        clip: true;
+
+                        HeaderCell {
+                            x: parent.width - self.width;
+                            y: Theme.zero;
+                            width: root.columns.num_w;
+                            height: parent.height;
+                            text: @tr("写入缓存");
+                        }
+                    }
+                    HeaderCell {
+                        x: root.columns.output_x;
+                        y: Theme.zero;
+                        width: root.columns.output_w;
+                        height: parent.height;
+                        text: @tr("输出");
+                    }
+                    HeaderCell {
+                        x: root.columns.speed_x;
+                        y: Theme.zero;
+                        width: root.columns.speed_w;
+                        height: parent.height;
+                        text: @tr("速率");
                     }
 
                     Rectangle {
@@ -1655,7 +2222,7 @@ export component LedgerView inherits Rectangle {
                             new-fade: root.new-fade;
                             side: root.side;
                             show_effort: root.show_effort;
-                            name_col_w: root.name_col_w;
+                            cols: root.columns;
                             slot: slot;
                             tip_resync: root.effort_tip_resync;
                             side-model: slot < SessionData.side_models.length ? SessionData.side_models[slot] : "";
@@ -1669,6 +2236,7 @@ export component LedgerView inherits Rectangle {
                                 root.effort_tip_x = x;
                                 root.effort_tip_top = top;
                                 root.effort_tip_bottom = bottom;
+                                root.effort_tip_shown = text != "";
                             }
                             hide_effort_tip(slot) => {
                                 if root.effort_tip_slot == slot {
@@ -1759,6 +2327,18 @@ export component LedgerView inherits Rectangle {
                             root.release_restore();
                             if root.reading || root.reveal > 0 || root.collapse_range <= 0px {
                                 i-list.content-y = -offset;
+                            } else if LedgerData.back_topping || root.lag_settling {
+                                let prev_c = root.collapsed;
+                                let next_p = clamp(prev_c + offset, 0px, root.base_overflow());
+                                let next_lag = max(0px, min(next_p, root.collapse_range) - prev_c);
+                                LedgerData.back_topping = false;
+                                root.clear_back_top_ratio();
+                                root.start_lag_settle(next_lag);
+                                root.scroll_motion = Theme.motion_instant;
+                                root.scroll_target = next_p;
+                                root.scroll_pos = next_p;
+                                root.sync_list_content_y();
+                                root.load_more_if_visible();
                             } else {
                                 LedgerData.back_topping = false;
                                 root.set_scroll_instant(root.collapsed + offset);
@@ -1771,15 +2351,7 @@ export component LedgerView inherits Rectangle {
     }
 
     // 回到顶部按钮（ui.md §4.3）：表格已向上滚动（含柱状图已收起）时渐显下移出现，
-    // 回到顶部时相反；绝对定位在工具行正中，画在工具行与表头之上以免投影被遮挡或裁掉
-    if root.back_top_t > 0 && root.old-fade > 0 : BackTopShadow {
-        opacity: root.back_top_t * root.old-fade;
-        x: i-back-top.x - max(Theme.zero, Theme.shadow_blur - Theme.shadow_offset_y);
-        y: i-back-top.y;
-        btn_w: i-back-top.width;
-        btn_h: i-back-top.height;
-    }
-
+    // 回到顶部时相反；绝对定位在工具行正中，画在工具行与表头之上
     i-back-top := Rectangle {
         private property <float> hover_t: i-top-touch.has-hover ? 1.0 : 0.0;
         animate hover_t { duration: i-top-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
@@ -1789,7 +2361,7 @@ export component LedgerView inherits Rectangle {
         y: -(1.0 - root.back_top_t) * Theme.page_shift;
         width: Theme.space_12 + 14px + Theme.space_4 + i-top-label.preferred-width + Theme.space_12;
         height: Theme.control_height + Theme.space_16 - Theme.border_width;
-        background: Theme.hover_fill.mix(Theme.surface, self.hover_t);
+        background: Theme.hover_surface.mix(Theme.surface, self.hover_t);
         forward-focus: i-top-focus;
         accessible-role: button;
         accessible-label: @tr("回到顶部");
@@ -1891,23 +2463,16 @@ export component LedgerView inherits Rectangle {
     }
 
     // —— 模型汇总行“思考等级”悬停提示浮层 ——
-    if root.effort_tip_text != "" && root.old-fade > 0 && !LedgerData.drawer_open : Rectangle {
+    HoverTip {
+        shown: root.effort_tip_shown && root.effort_tip_text != "" && root.old-fade > 0 && !LedgerData.drawer_open;
+        tip_max_width: max(Theme.zero, root.width - Theme.space_16);
         x: clamp(root.effort_tip_x - root.absolute-position.x, Theme.zero, max(Theme.zero, root.width - self.width));
         y: root.effort_tip_bottom - root.absolute-position.y + Theme.space_4 + self.height <= root.height
             ? root.effort_tip_bottom - root.absolute-position.y + Theme.space_4
             : max(Theme.zero, root.effort_tip_top - root.absolute-position.y - self.height - Theme.space_4);
-        width: min(root.width - Theme.space_16, i-effort-tip.preferred-width + Theme.space_16);
-        height: i-effort-tip.preferred-height + Theme.space_8;
-        background: Theme.surface;
-        border-width: Theme.border_width;
-        border-color: Theme.hairline;
-        border-radius: Theme.radius_panel;
 
-        i-effort-tip := Text {
-            x: Theme.space_8;
-            y: Theme.space_4;
+        HoverTipText {
             text: root.effort_tip_text;
-            color: Theme.text;
             font-size: Theme.font_size_xs;
             font-family: Theme.font_mono;
             wrap: no-wrap;

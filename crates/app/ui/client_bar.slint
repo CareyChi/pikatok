@@ -2,6 +2,7 @@
 // 整体是一个按钮。超出一行时横向滚动。
 // 数据与回调放在 ClientBarData，由 src/bridge/main_window/client_bar.rs 接入。
 import { Theme } from "theme.slint";
+import { Easing } from "widgets/easing.slint";
 import { LetterMark } from "widgets/letter_mark.slint";
 
 // 按钮项：plugin_id 为空串表示“全部”，此时上方写名称而非图标。
@@ -381,24 +382,24 @@ export component ClientBar {
         triggered => { ClientBarData.motion-items = []; root.advancing = false; }
     }
 
-    // 单一进度驱动选中切换：强调条与选中底共用位置和宽度，前半程收拢到底、后半程展开至满高。
+    // 选中切换：强调条与选中底共用位置和宽度；强调条立即按 motion_bar_slide 滑动，选中底先按 motion_edge_out 收拢到底、到位后按 motion_edge_in 展开。
     pure function slot-x(index: int) -> length {
         return index <= 0 ? Theme.zero : ClientBarData.all_button_width + (index - 1) * ClientBarData.button_width;
     }
     pure function slot-w(index: int) -> length {
         return index <= 0 ? ClientBarData.all_button_width : ClientBarData.button_width;
     }
-    pure function ease-in-out(t: float) -> float {
-        let k = 2 - 2 * t;
-        return t <= 0 ? 0 : t >= 1 ? 1 : t < 0.5 ? 4 * t * t * t : 1 - k * k * k / 2;
-    }
-    pure function fill-at(u: float, start: float) -> float {
-        if u < 0.5 {
-            let p = clamp(u * 2, 0, 1);
-            return start * (1 - p * p * (3 - 2 * p));
+    pure function fill-at(elapsed-ms: float, start: float, slide-ms: float, edge-out-ms: float, edge-in-ms: float) -> float {
+        if elapsed-ms < slide-ms {
+            if edge-out-ms <= 0 || elapsed-ms >= edge-out-ms {
+                return 0;
+            }
+            return start * (1 - Easing.curve_in(elapsed-ms / edge-out-ms));
         }
-        let p = clamp((u - 0.5) * 2, 0, 1);
-        return p * p * (3 - 2 * p);
+        if edge-in-ms <= 0 {
+            return 1;
+        }
+        return Easing.curve_out((elapsed-ms - slide-ms) / edge-in-ms);
     }
 
     private property <bool> initialized: false;
@@ -408,31 +409,45 @@ export component ClientBar {
     private property <float> sel-from-fill: 1;
     private property <bool> sel-moving: false;
     private property <duration> sel-started;
-    private property <float> sel-u: !root.sel-moving || Theme.motion_slide == 0ms ? 1
-        : clamp((animation-tick() - root.sel-started) / Theme.motion_slide, 0, 1);
-    private property <float> sel-eased: root.ease-in-out(root.sel-u);
-    private property <float> sel-fill: !root.sel-moving ? 1 : root.fill-at(root.sel-u, root.sel-from-fill);
-    private property <length> line-x: !root.sel-moving
+    private property <duration> sel-total: Theme.motion_bar_slide + Theme.motion_edge_in;
+    private property <float> sel-total-ms: root.sel-total / 1ms;
+    private property <float> sel-slide-ms: Theme.motion_bar_slide / 1ms;
+    private property <float> sel-edge-out-ms: Theme.motion_edge_out / 1ms;
+    private property <float> sel-edge-in-ms: Theme.motion_edge_in / 1ms;
+    private property <float> sel-elapsed-ms: !root.sel-moving || Theme.reduce_motion || root.sel-total-ms <= 0
+        ? root.sel-total-ms
+        : clamp((animation-tick() - root.sel-started) / 1ms, 0, root.sel-total-ms);
+    private property <float> sel-slide-t: root.sel-slide-ms <= 0 ? 1
+        : clamp(root.sel-elapsed-ms / root.sel-slide-ms, 0, 1);
+    private property <float> sel-eased: Easing.curve_io(root.sel-slide-t);
+    private property <float> sel-fill: !root.sel-moving || Theme.reduce_motion || root.sel-total-ms <= 0 ? 1
+        : root.fill-at(root.sel-elapsed-ms, root.sel-from-fill, root.sel-slide-ms, root.sel-edge-out-ms, root.sel-edge-in-ms);
+    private property <length> line-x: !root.sel-moving || Theme.reduce_motion || root.sel-total-ms <= 0
         ? root.slot-x(root.sel-target)
         : root.sel-from-x + (root.slot-x(root.sel-target) - root.sel-from-x) * root.sel-eased;
-    private property <length> line-width: !root.sel-moving
+    private property <length> line-width: !root.sel-moving || Theme.reduce_motion || root.sel-total-ms <= 0
         ? root.slot-w(root.sel-target)
         : root.sel-from-w + (root.slot-w(root.sel-target) - root.sel-from-w) * root.sel-eased;
-    changed sel-u => {
-        if root.sel-moving && root.sel-u >= 1 {
+    changed sel-elapsed-ms => {
+        if root.sel-moving && root.sel-elapsed-ms >= root.sel-total-ms {
+            root.sel-moving = false;
+        }
+    }
+    changed sel-total => {
+        if root.sel-moving && root.sel-total-ms <= 0 {
             root.sel-moving = false;
         }
     }
     function pick(index: int) {
         root.reveal(index);
-        if !root.initialized || Theme.reduce_motion || Theme.motion_slide == 0ms {
+        if !root.initialized || Theme.reduce_motion || root.sel-total-ms <= 0 {
             root.sel-target = index;
             root.sel-from-x = root.slot-x(index);
             root.sel-from-w = root.slot-w(index);
             root.sel-from-fill = 1;
             root.sel-moving = false;
             root.initialized = true;
-        } else if root.sel-target != index || root.sel-moving {
+        } else if root.sel-target != index {
             let cur-x = root.line-x;
             let cur-w = root.line-width;
             let cur-fill = root.sel-fill;

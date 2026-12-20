@@ -431,7 +431,7 @@ component PluginChoice {
         border-color: i-focus.has-focus ? Theme.focus_ring : Theme.hairline;
         private property <float> hover_amount: i-touch.has-hover ? 1 : 0;
         animate hover_amount { duration: i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
-        background: Theme.charge_off.mix(Theme.surface, self.hover_amount);
+        background: Theme.hover_surface.mix(Theme.surface, self.hover_amount);
     }
 
     HorizontalLayout {

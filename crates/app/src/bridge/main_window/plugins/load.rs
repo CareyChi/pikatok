@@ -187,6 +187,11 @@ pub fn load(
         .collect()
 }
 
+/// 读取账本中有用量的插件；结果按标识排序。
+pub fn usage_ids(db_path: &Path) -> Result<Vec<String>, store::StoreError> {
+    store::query_rollup_plugin_ids(&store::open_read_only(db_path)?)
+}
+
 /// 读取一个插件各数据流的统计。
 pub fn stream_stats(db_path: &Path, plugin_id: &str) -> Result<Vec<StreamStats>, Box<dyn Error>> {
     let db = store::open_read_only(db_path)?;

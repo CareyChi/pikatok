@@ -6,6 +6,7 @@ import { Button } from "../widgets/button.slint";
 import { EscTag } from "../widgets/esc_tag.slint";
 import { LetterMark } from "../widgets/letter_mark.slint";
 import { Tag, TagTone } from "../widgets/tag.slint";
+import { NumText } from "../widgets/num_text.slint";
 import { LedgerData, LedgerScrollBar } from "ledger.slint";
 
 component DetailRow {
@@ -29,12 +30,21 @@ component DetailRow {
             vertical-alignment: center;
         }
 
-        Text {
+        if root.mono : NumText {
             horizontal-stretch: 1;
             text: root.value;
             color: root.dim ? Theme.text_dim : Theme.text;
             font-size: Theme.font_size_sm;
-            font-family: root.mono ? Theme.font_mono : Theme.font_ui;
+            horizontal-alignment: right;
+            overflow: elide;
+        }
+
+        if !root.mono : Text {
+            horizontal-stretch: 1;
+            text: root.value;
+            color: root.dim ? Theme.text_dim : Theme.text;
+            font-size: Theme.font_size_sm;
+            font-family: Theme.font_ui;
             horizontal-alignment: right;
             wrap: no-wrap;
             overflow: elide;
@@ -111,7 +121,7 @@ export component DetailDrawer inherits Rectangle {
                         height: Theme.control_height;
                         cross-axis-self-alignment: center;
                         border-radius: Theme.radius_control;
-                        background: Theme.hover_fill.mix(Theme.transparent_color, self.hover_t);
+                        background: Theme.hover_surface.mix(Theme.transparent_color, self.hover_t);
                         accessible-role: button;
                         accessible-label: @tr("关闭");
 
@@ -265,23 +275,19 @@ export component DetailDrawer inherits Rectangle {
                             alignment: end;
                             spacing: Theme.zero;
 
-                            Text {
+                            NumText {
                                 text: LedgerData.detail.speed_text;
                                 color: LedgerData.detail.speed_unit == "" ? Theme.text_dim : Theme.text;
                                 font-size: Theme.font_size_sm;
-                                font-family: Theme.font_mono;
-                                vertical-alignment: bottom;
-                                wrap: no-wrap;
+                                ref-size: Theme.font_size_sm;
                                 overflow: elide;
                             }
 
-                            if LedgerData.detail.speed_unit != "" : Text {
+                            if LedgerData.detail.speed_unit != "" : NumText {
                                 text: LedgerData.detail.speed_unit;
                                 color: Theme.text_dim;
                                 font-size: Theme.font_size_xs;
-                                font-family: Theme.font_mono;
-                                vertical-alignment: bottom;
-                                wrap: no-wrap;
+                                ref-size: Theme.font_size_sm;
                             }
                         }
                     }
@@ -400,29 +406,26 @@ export component DetailDrawer inherits Rectangle {
                                 color: Theme.text_dim;
                                 font-size: Theme.font_size_xs;
                                 font-family: Theme.font_ui;
+                                vertical-alignment: center;
                                 wrap: no-wrap;
                             }
 
-                            Text {
+                            NumText {
                                 horizontal-stretch: 1;
                                 text: line.tokens_text + " × " + line.unit_price_text;
                                 color: Theme.text;
                                 font-size: Theme.font_size_xs;
-                                font-family: Theme.font_mono;
                                 horizontal-alignment: right;
-                                wrap: no-wrap;
                                 overflow: elide;
                             }
 
-                            Text {
+                            NumText {
                                 width: 76px;
                                 horizontal-stretch: 0;
                                 text: line.amount_text;
                                 color: Theme.text;
                                 font-size: Theme.font_size_xs;
-                                font-family: Theme.font_mono;
                                 horizontal-alignment: right;
-                                wrap: no-wrap;
                             }
                         }
                     }
@@ -441,13 +444,13 @@ export component DetailDrawer inherits Rectangle {
                             font-size: Theme.font_size_sm;
                             font-family: Theme.font_ui;
                             font-weight: Theme.font_weight_strong;
+                            vertical-alignment: center;
                         }
 
-                        Text {
+                        NumText {
                             text: LedgerData.detail.total_text;
                             color: Theme.text;
                             font-size: Theme.font_size_sm;
-                            font-family: Theme.font_mono;
                             font-weight: Theme.font_weight_strong;
                             horizontal-alignment: right;
                         }
