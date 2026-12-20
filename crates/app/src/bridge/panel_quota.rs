@@ -689,7 +689,6 @@ fn slint_group(group: &GroupView) -> QuotaGroup {
                 Tone::Low => QuotaTone::Low,
                 Tone::Stale => QuotaTone::Dim,
             },
-            tick: window.tick.unwrap_or(-1.0),
             percent: window.percent.as_str().into(),
             reset: window.reset.as_str().into(),
             exhausted: window.remaining_ppm == 0,
@@ -791,7 +790,7 @@ impl QuotaUi {
         let _ = state.requests.send(Request::Reload);
     }
 
-    /// 面板可见期间随面板定时器调用，更新倒计时与节奏刻度。
+    /// 面板可见期间随面板定时器调用，更新倒计时。
     pub fn sync(&self) {
         self.0.borrow_mut().render();
     }

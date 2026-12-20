@@ -15,6 +15,7 @@ use crate::settings::{Overview, OverviewRange};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RangeSelection {
     Today,
+    Last24Hours,
     Last7Days,
     Last30Days,
     ThisMonth,
@@ -26,9 +27,64 @@ pub enum RangeSelection {
     },
 }
 
+/// 一次刷新共用的选项与时刻；后台查询不得自行重新取时。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeSnapshot {
+    pub selection: RangeSelection,
+    pub at: Timestamp,
+}
+
+impl RangeSnapshot {
+    pub fn watches(self, days: &BTreeSet<Date>) -> bool {
+        match self.resolve(|| Ok(None)) {
+            Ok(ResolvedRange { watched_days, .. }) => days
+                .range(watched_days.start..=watched_days.end)
+                .next()
+                .is_some(),
+            Err(_) => true,
+        }
+    }
+
+    pub fn should_refresh(self, signal: &store::ChangeSignal) -> bool {
+        use store::ChangeSignal;
+        match signal {
+            ChangeSignal::Usage { days, .. } | ChangeSignal::Purged { days } => self.watches(days),
+            ChangeSignal::FileReset { .. }
+            | ChangeSignal::PluginChanged { .. }
+            | ChangeSignal::PricerApplied
+            | ChangeSignal::Repriced
+            | ChangeSignal::RollupRebuilt => true,
+            _ => false,
+        }
+    }
+
+    pub fn resolve(
+        self,
+        first_day: impl FnOnce() -> Result<Option<Date>, StoreError>,
+    ) -> Result<ResolvedRange, StoreError> {
+        let first = if self.selection == RangeSelection::All {
+            first_day()?
+        } else {
+            None
+        };
+        self.selection.resolve(self.at, &TimeZone::system(), first)
+    }
+}
+
+/// 小时查询边界。图表区间按绝对时间从 start 每次前进一小时。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HourRange {
+    pub start: Timestamp,
+    pub end: Timestamp,
+    pub count: usize,
+    pub rolling: bool,
+}
+
 /// 按某一时刻解析出的范围。时刻或本地日期变化后须重新解析。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedRange {
+    /// 仅今天和近 24 小时按小时绘制。
+    pub hours: Option<HourRange>,
     /// 各用量查询的范围；账本分页用 [`UsageRange::bounds`]。
     pub range: UsageRange,
     /// 紧邻的上一个等长范围；`None` 表示不显示增减。
@@ -44,6 +100,7 @@ impl RangeSelection {
     pub fn from_settings(overview: &Overview) -> Option<Self> {
         Some(match overview.range {
             OverviewRange::Today => Self::Today,
+            OverviewRange::Last24Hours => Self::Last24Hours,
             OverviewRange::Last7Days => Self::Last7Days,
             OverviewRange::Last30Days => Self::Last30Days,
             OverviewRange::ThisMonth => Self::ThisMonth,
@@ -63,6 +120,7 @@ impl RangeSelection {
     pub fn write_to(self, overview: &mut Overview) {
         overview.range = match self {
             Self::Today => OverviewRange::Today,
+            Self::Last24Hours => OverviewRange::Last24Hours,
             Self::Last7Days => OverviewRange::Last7Days,
             Self::Last30Days => OverviewRange::Last30Days,
             Self::ThisMonth => OverviewRange::ThisMonth,
@@ -81,24 +139,21 @@ impl RangeSelection {
         self,
         first_day: impl FnOnce() -> Result<Option<Date>, StoreError>,
     ) -> Result<ResolvedRange, StoreError> {
-        let first_day = if self == Self::All {
-            first_day()?
-        } else {
-            None
-        };
-        self.resolve(Timestamp::now(), &TimeZone::system(), first_day)
+        RangeSnapshot {
+            selection: self,
+            at: Timestamp::now(),
+        }
+        .resolve(first_day)
     }
 
     /// 这些日期的用量变更是否须重读（按当前时刻解析，与最早记录日期无关）。
     /// 解析失败时返回 `true`，错误由随后的读取报告。
     pub fn watches(self, days: &BTreeSet<Date>) -> bool {
-        match self.resolve_now(|| Ok(None)) {
-            Ok(ResolvedRange { watched_days, .. }) => days
-                .range(watched_days.start..=watched_days.end)
-                .next()
-                .is_some(),
-            Err(_) => true,
+        RangeSnapshot {
+            selection: self,
+            at: Timestamp::now(),
         }
+        .watches(days)
     }
 
     /// `tz` 须为日汇总所用时区；`first_day` 为最早记录的本地日期
@@ -112,6 +167,7 @@ impl RangeSelection {
         let today = now.to_zoned(tz.clone()).date();
         let start_day = match self {
             Self::Today => today,
+            Self::Last24Hours => return resolve_rolling(now, tz),
             Self::Last7Days => today.saturating_sub(6.days()),
             Self::Last30Days => today.saturating_sub(29.days()),
             Self::ThisMonth => today.first_of_month(),
@@ -121,6 +177,7 @@ impl RangeSelection {
                     end: today,
                 };
                 return Ok(ResolvedRange {
+                    hours: None,
                     range: days.into(),
                     previous: None,
                     days,
@@ -143,7 +200,28 @@ impl RangeSelection {
             start: previous_end.saturating_sub((days.end - days.start).get_days().days()),
             end: previous_end,
         };
+        let hours = if self == Self::Today {
+            let start = today.at(0, 0, 0, 0).to_zoned(tz.clone())?.timestamp();
+            let count = (now.duration_since(start).as_secs() / 3600 + 1) as usize;
+            let next_day = today
+                .tomorrow()?
+                .at(0, 0, 0, 0)
+                .to_zoned(tz.clone())?
+                .timestamp();
+            let end = start
+                .checked_add(SignedDuration::from_hours(count as i64))?
+                .min(next_day);
+            Some(HourRange {
+                start,
+                end,
+                count,
+                rolling: false,
+            })
+        } else {
+            None
+        };
         Ok(ResolvedRange {
+            hours,
             range: days.into(),
             previous: Some(previous.into()),
             days,
@@ -153,6 +231,35 @@ impl RangeSelection {
             },
         })
     }
+}
+
+fn resolve_rolling(now: Timestamp, tz: &TimeZone) -> Result<ResolvedRange, StoreError> {
+    let minute = now.as_millisecond().div_euclid(60_000) * 60_000;
+    let anchor = Timestamp::from_millisecond(minute)?;
+    let length = SignedDuration::from_hours(24);
+    let start = anchor.checked_sub(length)?;
+    let previous_start = start.checked_sub(length)?;
+    // 锚点所在分钟整个纳入，额外的这一分钟只属于最后一根柱，不拉长比较周期。
+    let end = anchor.checked_add(SignedDuration::from_mins(1))?;
+    let days = DateRange {
+        start: start.to_zoned(tz.clone()).date(),
+        end: anchor.to_zoned(tz.clone()).date(),
+    };
+    Ok(ResolvedRange {
+        hours: Some(HourRange {
+            start,
+            end,
+            count: 24,
+            rolling: true,
+        }),
+        range: UsageRange::between(start, end, tz)?,
+        previous: Some(UsageRange::between(previous_start, start, tz)?),
+        days,
+        watched_days: DateRange {
+            start: previous_start.to_zoned(tz.clone()).date(),
+            end: days.end,
+        },
+    })
 }
 
 /// 自定义范围为 `[开始, 结束)`，上一周期为开始之前的等长时间。
@@ -185,6 +292,7 @@ fn resolve_custom(
         end: last_day.max(start.date()),
     };
     Ok(ResolvedRange {
+        hours: None,
         range: UsageRange::between(start_at, query_end, tz)?,
         previous: Some(UsageRange::between(previous_start, start_at, tz)?),
         days,
@@ -219,6 +327,70 @@ mod tests {
 
     /// 本地 2026-12-09 02:14:30。
     const NOW: &str = "2026-12-08T18:14:30Z";
+
+    #[test]
+    fn today_includes_each_elapsed_hour_but_keeps_a_full_day_for_totals() {
+        let tz = TimeZone::get("Asia/Kolkata").unwrap();
+        let day = date(2026, 12, 20);
+        for (hh, mm, count) in [(0, 5, 1), (10, 25, 11), (23, 59, 24)] {
+            let now = day
+                .at(hh, mm, 37, 0)
+                .to_zoned(tz.clone())
+                .unwrap()
+                .timestamp();
+            let result = RangeSelection::Today.resolve(now, &tz, None).unwrap();
+            let hours = result.hours.unwrap();
+            assert_eq!(hours.start, at("2026-12-19T18:30:00Z"));
+            assert_eq!(hours.count, count);
+            assert_eq!(
+                hours.end,
+                hours.start + SignedDuration::from_hours(count as i64)
+            );
+            assert_eq!(result.range, days(day, day).into());
+        }
+    }
+
+    #[test]
+    fn rolling_minutes_compare_exactly_twenty_four_hours_including_across_dst() {
+        let tz = TimeZone::get("America/New_York").unwrap();
+        for (value, expected_start, expected_end, previous, watched) in [
+            (
+                "2026-03-08T14:25:59.999Z",
+                "2026-03-07T14:25:00Z",
+                "2026-03-08T14:26:00Z",
+                "2026-03-06T14:25:00Z",
+                days(date(2026, 3, 6), date(2026, 3, 8)),
+            ),
+            (
+                "2026-11-01T15:25:23Z",
+                "2026-10-31T15:25:00Z",
+                "2026-11-01T15:26:00Z",
+                "2026-10-30T15:25:00Z",
+                days(date(2026, 10, 30), date(2026, 11, 1)),
+            ),
+        ] {
+            let r = RangeSelection::Last24Hours
+                .resolve(at(value), &tz, None)
+                .unwrap();
+            let h = r.hours.unwrap();
+            assert_eq!(
+                (h.start, h.end, h.count),
+                (at(expected_start), at(expected_end), 24)
+            );
+            assert_eq!(r.range, between(expected_start, expected_end, &tz));
+            assert_eq!(r.previous, Some(between(previous, expected_start, &tz)));
+            assert_eq!(r.watched_days, watched);
+        }
+    }
+
+    #[test]
+    fn dst_day_length_uses_elapsed_time_not_the_local_hour_number() {
+        let tz = TimeZone::get("America/New_York").unwrap();
+        for (value, count) in [("2026-03-09T03:59:00Z", 23), ("2026-11-02T04:59:00Z", 25)] {
+            let r = RangeSelection::Today.resolve(at(value), &tz, None).unwrap();
+            assert_eq!(r.hours.unwrap().count, count);
+        }
+    }
 
     #[test]
     fn presets_compare_with_the_preceding_days_of_equal_length() {

@@ -642,16 +642,39 @@ mod harness {
     slint::slint! {
         #[edition = "1.19"]
         import { SelectionGeometry } from "../ui/widgets/selection_slice.slint";
-        import { ClientBar, ClientBarData, ClientItem } from "../ui/client_bar.slint";
-        export { ClientBarData, ClientItem, SelectionGeometry }
+        import { Theme, ThemeMode } from "../ui/theme.slint";
+        import { ClientBar, ClientBarData, ClientItem, ClientTip } from "../ui/client_bar.slint";
+        export { ClientBarData, ClientItem, SelectionGeometry, Theme, ThemeMode }
 
         export component ClientBarHarness inherits Window {
             width: 324px;
             height: 72px;
+            background: Theme.surface;
 
             // 生产 FilterHeader 同样显式约束按钮行宽度，不让长列表撑宽测试夹具。
             bar := ClientBar { x: 0px; y: 0px; width: root.width; }
             out property <length> viewport-width: bar.width;
+        }
+
+        export component ClientTipHarness inherits Window {
+            width: 324px;
+            height: 120px;
+            background: Theme.surface;
+
+            bar := ClientBar { x: 0px; y: 0px; width: root.width; }
+            tip := ClientTip {
+                text: bar.tip-text;
+                x: clamp(bar.tip-center - self.width / 2, Theme.zero, max(Theme.zero, root.width - self.width));
+                y: bar.tip-y;
+                opacity: bar.tip-opacity;
+                visible: bar.tip-visible;
+            }
+
+            out property <string> tip-text: bar.tip-text;
+            out property <length> tip-center: bar.tip-center;
+            out property <length> tip-y: bar.tip-y;
+            out property <float> tip-opacity: bar.tip-opacity;
+            out property <bool> tip-visible: bar.tip-visible;
         }
     }
 }
@@ -704,12 +727,20 @@ fn client_bar_window() -> harness::ClientBarHarness {
     window
 }
 
+/// 在窗口坐标处按下指定鼠标按键。
+fn press_button(
+    window: &impl ComponentHandle,
+    position: LogicalPosition,
+    button: PointerEventButton,
+) {
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+}
+
 /// 在窗口坐标处按下左键。
 fn press(window: &impl ComponentHandle, position: LogicalPosition) {
-    window.window().dispatch_event(WindowEvent::PointerPressed {
-        position,
-        button: PointerEventButton::Left,
-    });
+    press_button(window, position, PointerEventButton::Left);
 }
 
 /// 在窗口坐标处移动指针。
@@ -719,14 +750,20 @@ fn move_pointer(window: &impl ComponentHandle, position: LogicalPosition) {
         .dispatch_event(WindowEvent::PointerMoved { position });
 }
 
-/// 在窗口坐标处抬起左键。
-fn release(window: &impl ComponentHandle, position: LogicalPosition) {
+/// 在窗口坐标处抬起指定鼠标按键。
+fn release_button(
+    window: &impl ComponentHandle,
+    position: LogicalPosition,
+    button: PointerEventButton,
+) {
     window
         .window()
-        .dispatch_event(WindowEvent::PointerReleased {
-            position,
-            button: PointerEventButton::Left,
-        });
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+}
+
+/// 在窗口坐标处抬起左键。
+fn release(window: &impl ComponentHandle, position: LogicalPosition) {
+    release_button(window, position, PointerEventButton::Left);
 }
 
 fn small_pointer_movement_is_still_a_click() {
@@ -912,6 +949,910 @@ fn drop_outside_visible_viewport_never_writes_order() {
     }
 }
 
+fn to_rgb(color: slint::Color) -> Rgb8Pixel {
+    Rgb8Pixel {
+        r: color.red(),
+        g: color.green(),
+        b: color.blue(),
+    }
+}
+
+fn with_frozen_clock(f: impl FnOnce(&dyn Fn(u64))) {
+    let start = Offscreen.duration_since_start();
+    FROZEN_CLOCK.set(Some(start));
+    let advance = |ms: u64| {
+        FROZEN_CLOCK.set(Some(
+            FROZEN_CLOCK.get().unwrap() + Duration::from_millis(ms),
+        ));
+        slint::platform::update_timers_and_animations();
+    };
+    f(&advance);
+    let virtual_end = FROZEN_CLOCK.replace(None).unwrap();
+    let ahead = virtual_end
+        .saturating_sub(Offscreen.duration_since_start())
+        .as_millis() as u64;
+    CLOCK_OFFSET.set(CLOCK_OFFSET.get() + ahead + 1);
+}
+
+fn color_span_in_row(
+    frame: &[Rgb8Pixel],
+    width: usize,
+    y: usize,
+    target: Rgb8Pixel,
+) -> Option<(usize, usize)> {
+    let row = &frame[y * width..(y + 1) * width];
+    let left = row.iter().position(|&px| px == target)?;
+    let right = row.iter().rposition(|&px| px == target)?;
+    Some((left, right))
+}
+
+fn color_x_bounds_in_rect(
+    frame: &[Rgb8Pixel],
+    width: usize,
+    x_range: std::ops::Range<usize>,
+    y_range: std::ops::Range<usize>,
+    target: Rgb8Pixel,
+) -> Option<(usize, usize)> {
+    let mut left = None;
+    let mut right = None;
+    for y in y_range {
+        for x in x_range.clone() {
+            if frame[y * width + x] == target {
+                left = Some(left.map_or(x, |current: usize| current.min(x)));
+                right = Some(right.map_or(x, |current: usize| current.max(x)));
+            }
+        }
+    }
+    Some((left?, right?))
+}
+
+fn selection_transition_keeps_bar_and_fill_aligned_and_dips_height() {
+    with_frozen_clock(|advance| {
+        let window = client_bar_window();
+        let theme = window.global::<harness::Theme>();
+        theme.set_mode(harness::ThemeMode::Light);
+        let charge = to_rgb(theme.get_charge());
+        let fill = to_rgb(theme.get_charge_off());
+        let client_bar = window.global::<harness::ClientBarData>();
+        let model = Rc::new(VecModel::from(client_items(&[
+            "example-alpha",
+            "example-beta",
+        ])));
+        set_items(&client_bar, &model);
+        client_bar.set_selected_plugin_id("".into());
+        render(&offscreen_adapter(), 324, 72);
+
+        client_bar.set_selected_plugin_id("example-beta".into());
+        let _ = render_pixels(&offscreen_adapter(), 324, 72);
+
+        let mut heights = Vec::new();
+        for time in [60u64, 60, 60, 60] {
+            advance(time);
+            let frame = render_pixels(&offscreen_adapter(), 324, 72);
+            let bar_span =
+                color_span_in_row(&frame, 324, 71, charge).expect("底部应始终绘制强调条");
+            let fill_span = color_span_in_row(&frame, 324, 68, fill);
+            if let Some(fill_span) = fill_span {
+                assert!(
+                    (fill_span.0 as isize - bar_span.0 as isize).abs() <= 1
+                        && (fill_span.1 as isize - bar_span.1 as isize).abs() <= 1,
+                    "强调条与选中底的 x 与宽度应一致：bar={bar_span:?}, fill={fill_span:?}"
+                );
+            }
+            let probe_left = bar_span.0.saturating_add(1).min(323);
+            let probe_right = bar_span.1.saturating_sub(1);
+            let height = (0..70)
+                .filter(|&y| {
+                    frame[y * 324 + probe_left] == fill || frame[y * 324 + probe_right] == fill
+                })
+                .count();
+            heights.push(height);
+        }
+
+        // u = 0.25 -> 0.5 -> 0.75 -> 1.0：高度先降到 0，再升回满高
+        assert!(
+            heights[0] > 0 && heights[1] == 0 && heights[2] > 0 && heights[3] > heights[2],
+            "选中底高度应先降到 0 再升回满高：{heights:?}"
+        );
+        assert!(
+            heights[0] < 70 && heights[3] >= 68,
+            "60 ms 时应收拢中，240 ms 时应恢复满高：{heights:?}"
+        );
+    });
+}
+
+fn long_press_lifts_without_moving_and_release_does_not_click() {
+    with_frozen_clock(|advance| {
+        let window = client_bar_window();
+        let theme = window.global::<harness::Theme>();
+        theme.set_mode(harness::ThemeMode::Light);
+        let charge = to_rgb(theme.get_charge());
+        let client_bar = window.global::<harness::ClientBarData>();
+        let model = Rc::new(VecModel::from(client_items(&[
+            "example-alpha",
+            "example-beta",
+        ])));
+        set_items(&client_bar, &model);
+
+        let selected = Rc::new(RefCell::new(Vec::<String>::new()));
+        let swapped = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+        {
+            let selected = Rc::clone(&selected);
+            client_bar.on_plugin_selected(move |id| selected.borrow_mut().push(id.to_string()));
+        }
+        {
+            let swapped = Rc::clone(&swapped);
+            client_bar.on_order_swapped(move |first, second| {
+                swapped
+                    .borrow_mut()
+                    .push((first.to_string(), second.to_string()));
+            });
+        }
+
+        press(&window, button_center(1.0));
+        render(&offscreen_adapter(), 324, 72);
+        assert_eq!(client_bar.get_drag_index(), 1);
+        assert!(!client_bar.get_drag_moved());
+
+        advance(179);
+        render(&offscreen_adapter(), 324, 72);
+        assert!(!client_bar.get_drag_moved(), "179 ms 时尚未浮起");
+
+        advance(1);
+        render(&offscreen_adapter(), 324, 72);
+        assert!(client_bar.get_drag_moved(), "180 ms 时应已浮起");
+
+        advance(120);
+        let frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let border = color_span_in_row(&frame, 324, 36, charge)
+            .expect("浮起完成后应显示不透明的 Theme.charge 边框");
+        let border_width = border.1 - border.0 + 1;
+        assert!(
+            (border_width as isize - 82).abs() <= 2,
+            "浮起层宽度应放大到约 72*1.14=82 px，实际 {border_width}"
+        );
+
+        release(&window, button_center(1.0));
+        render(&offscreen_adapter(), 324, 72);
+        assert!(selected.borrow().is_empty(), "浮起后未移动松手不应触发点击");
+        assert!(swapped.borrow().is_empty(), "浮起后未移动松手不应改变顺序");
+        assert_eq!(client_bar.get_drag_index(), -1);
+        assert!(!client_bar.get_drag_moved());
+        assert_eq!(client_bar.get_return_index(), 1, "松手后应回落到原位");
+
+        advance(200);
+        render(&offscreen_adapter(), 324, 72);
+        assert_eq!(client_bar.get_return_index(), -1, "回落结束后应移除浮起层");
+        assert!(selected.borrow().is_empty());
+        assert!(swapped.borrow().is_empty());
+
+        // “全部”按钮不能浮起，长按松手仍是点击。
+        press(&window, button_center(0.0));
+        render(&offscreen_adapter(), 324, 72);
+        assert_eq!(client_bar.get_drag_index(), -1);
+        advance(250);
+        render(&offscreen_adapter(), 324, 72);
+        assert!(!client_bar.get_drag_moved(), "全部按钮不能浮起");
+        release(&window, button_center(0.0));
+        render(&offscreen_adapter(), 324, 72);
+        assert_eq!(*selected.borrow(), [""], "全部按钮长按松手仍按点击处理");
+    });
+}
+
+fn quick_click_does_not_lift() {
+    with_frozen_clock(|advance| {
+        let window = client_bar_window();
+        let theme = window.global::<harness::Theme>();
+        theme.set_mode(harness::ThemeMode::Light);
+        let client_bar = window.global::<harness::ClientBarData>();
+        let model = Rc::new(VecModel::from(client_items(&[
+            "example-alpha",
+            "example-beta",
+        ])));
+        set_items(&client_bar, &model);
+
+        let selected = Rc::new(RefCell::new(Vec::<String>::new()));
+        let swapped = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+        {
+            let selected = Rc::clone(&selected);
+            client_bar.on_plugin_selected(move |id| selected.borrow_mut().push(id.to_string()));
+        }
+        {
+            let swapped = Rc::clone(&swapped);
+            client_bar.on_order_swapped(move |first, second| {
+                swapped
+                    .borrow_mut()
+                    .push((first.to_string(), second.to_string()));
+            });
+        }
+
+        press(&window, button_center(1.0));
+        render(&offscreen_adapter(), 324, 72);
+        advance(100);
+        render(&offscreen_adapter(), 324, 72);
+        assert!(!client_bar.get_drag_moved(), "未满 180 ms 不应浮起");
+        release(&window, button_center(1.0));
+        render(&offscreen_adapter(), 324, 72);
+        assert!(!client_bar.get_drag_moved());
+        assert_eq!(client_bar.get_drag_index(), -1);
+        assert_eq!(client_bar.get_return_index(), -1);
+        assert_eq!(*selected.borrow(), ["example-alpha"]);
+        assert!(swapped.borrow().is_empty());
+    });
+}
+
+fn lifted_overlay_border_and_content_stay_centered_together() {
+    with_frozen_clock(|advance| {
+        let window = client_bar_window();
+        let theme = window.global::<harness::Theme>();
+        theme.set_mode(harness::ThemeMode::Light);
+        let charge = to_rgb(theme.get_charge());
+        // client_items 给第一个软件按钮分配 color_idx = 1，cat_color(1) 对应 Theme.cat_2。
+        let icon_color = to_rgb(theme.get_cat_2());
+        let client_bar = window.global::<harness::ClientBarData>();
+        let model = Rc::new(VecModel::from(client_items(&[
+            "example-alpha",
+            "example-beta",
+        ])));
+        set_items(&client_bar, &model);
+        client_bar.set_selected_plugin_id("".into());
+        let rest_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let rest_icon = color_x_bounds_in_rect(&rest_frame, 324, 108..180, 0..72, icon_color)
+            .expect("静止时应能找到第一个软件按钮的图标");
+        let rest_center = (rest_icon.0 + rest_icon.1) as f32 / 2.0;
+
+        // 偏离按钮中心 20 px 按下，浮起过程中中心仍保持在原位。
+        let grab_pos = LogicalPosition::new(124.0, 36.0);
+        press(&window, grab_pos);
+        render(&offscreen_adapter(), 324, 72);
+        advance(180);
+        render(&offscreen_adapter(), 324, 72);
+        assert!(client_bar.get_drag_moved());
+
+        advance(120);
+        let lifted_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let lifted_border = color_span_in_row(&lifted_frame, 324, 36, charge)
+            .expect("浮起后应绘制 Theme.charge 边框");
+        let lifted_icon = color_x_bounds_in_rect(&lifted_frame, 324, 90..200, 0..72, icon_color)
+            .expect("浮起层内应包含软件图标");
+        let border_center = (lifted_border.0 + lifted_border.1) as f32 / 2.0;
+        let icon_center = (lifted_icon.0 + lifted_icon.1) as f32 / 2.0;
+        assert!(
+            (border_center - icon_center).abs() <= 1.0,
+            "边框中心 {border_center} 与内容中心 {icon_center} 应一致"
+        );
+        assert!(
+            (border_center - rest_center).abs() <= 1.0,
+            "浮起前后中心应不变：rest={rest_center}, lifted={border_center}"
+        );
+
+        // 拖动 36 px 后立即渲染（不推进时钟），边框与内容应直接同步跟手。
+        move_pointer(&window, LogicalPosition::new(160.0, 36.0));
+        let moved_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let moved_border = color_span_in_row(&moved_frame, 324, 36, charge)
+            .expect("拖动中应绘制 Theme.charge 边框");
+        let moved_icon = color_x_bounds_in_rect(&moved_frame, 324, 126..236, 0..72, icon_color)
+            .expect("拖动中应能找到浮起层图标");
+        let moved_border_center = (moved_border.0 + moved_border.1) as f32 / 2.0;
+        let moved_icon_center = (moved_icon.0 + moved_icon.1) as f32 / 2.0;
+        assert!(
+            (moved_border_center - moved_icon_center).abs() <= 1.0,
+            "拖动中边框中心 {moved_border_center} 与内容中心 {moved_icon_center} 应一致"
+        );
+        assert!(
+            (moved_border_center - (rest_center + 36.0)).abs() <= 1.5,
+            "拖动 36 px 后中心应立即跟手：expected={}, actual={moved_border_center}",
+            rest_center + 36.0
+        );
+        release(&window, LogicalPosition::new(160.0, 36.0));
+    });
+}
+
+fn icon_center_x(
+    frame: &[Rgb8Pixel],
+    width: usize,
+    x_range: std::ops::Range<usize>,
+    target: Rgb8Pixel,
+) -> Option<f32> {
+    let bounds = color_x_bounds_in_rect(frame, width, x_range, 0..72, target)?;
+    Some((bounds.0 + bounds.1) as f32 / 2.0)
+}
+
+/// 取消拖动时已让位的相邻按钮应按 Theme.motion_reorder 滑回原位；正常换位落位保持瞬时无闪动。
+fn cancel_drag_slides_shifted_button_back_and_swap_snaps() {
+    with_frozen_clock(|advance| {
+        let window = client_bar_window();
+        let theme = window.global::<harness::Theme>();
+        theme.set_mode(harness::ThemeMode::Light);
+        // client_items 给第 2 个软件按钮（example-beta）分配 color_idx = 2，cat_color(2) = Theme.cat_3。
+        let beta_color = to_rgb(theme.get_cat_3());
+        let client_bar = window.global::<harness::ClientBarData>();
+        let model = Rc::new(VecModel::from(client_items(&[
+            "example-alpha",
+            "example-beta",
+            "example-gamma",
+        ])));
+        set_items(&client_bar, &model);
+        client_bar.set_selected_plugin_id("".into());
+        let rest_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let rest_beta = icon_center_x(&rest_frame, 324, 180..252, beta_color)
+            .expect("静止时应找到 example-beta 图标");
+        let shifted_expected = rest_beta - 72.0;
+
+        // 1a. 调用 cancel-drag（Esc 路径）：相邻按钮应平滑滑回原位
+        press(&window, button_center(1.0));
+        move_pointer(&window, button_center(2.0));
+        advance(200);
+        let shifted_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let shifted_beta = icon_center_x(&shifted_frame, 324, 108..252, beta_color)
+            .expect("拖动中应找到让位后的 example-beta");
+        assert!(
+            (shifted_beta - shifted_expected).abs() <= 1.5,
+            "让位完成后应在槽位 1：expected={shifted_expected}, actual={shifted_beta}"
+        );
+        client_bar.invoke_cancel_drag();
+        let _ = render_pixels(&offscreen_adapter(), 324, 72);
+        advance(80);
+        let mid_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let mid_beta = icon_center_x(&mid_frame, 324, 108..252, beta_color)
+            .expect("回滑中途应找到 example-beta");
+        assert!(
+            mid_beta > shifted_expected + 8.0 && mid_beta < rest_beta - 4.0,
+            "cancel-drag 后 80 ms 时相邻按钮应处于回滑途中：shifted={shifted_expected}, mid={mid_beta}, rest={rest_beta}"
+        );
+        advance(120);
+        let end_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let end_beta =
+            icon_center_x(&end_frame, 324, 180..252, beta_color).expect("回滑结束后应回到原槽位");
+        assert!(
+            (end_beta - rest_beta).abs() <= 1.5,
+            "cancel-drag 后 200 ms 应回到原位：rest={rest_beta}, end={end_beta}"
+        );
+        release(&window, button_center(2.0));
+
+        // 1b. 拖出可视行松手：相邻按钮应平滑滑回原位
+        press(&window, button_center(1.0));
+        move_pointer(&window, button_center(2.0));
+        advance(200);
+        render(&offscreen_adapter(), 324, 72);
+        move_pointer(&window, LogicalPosition::new(350.0, 36.0));
+        release(&window, LogicalPosition::new(350.0, 36.0));
+        let _ = render_pixels(&offscreen_adapter(), 324, 72);
+        // 40 ms 时回落的浮起层仍在右侧，尚未越过滑回中的 example-beta（60-80 ms 会从其上方掠过）。
+        advance(40);
+        let mid_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let mid_beta = icon_center_x(&mid_frame, 324, 108..252, beta_color)
+            .expect("拖出松手回滑中途应找到 example-beta");
+        assert!(
+            mid_beta > shifted_expected + 8.0 && mid_beta < rest_beta - 4.0,
+            "拖出可视行松手后 40 ms 时相邻按钮应在回滑途中：shifted={shifted_expected}, mid={mid_beta}, rest={rest_beta}"
+        );
+        advance(160);
+        let end_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let end_beta = icon_center_x(&end_frame, 324, 180..252, beta_color)
+            .expect("拖出松手回滑结束后应回到原位");
+        assert!(
+            (end_beta - rest_beta).abs() <= 1.5,
+            "拖出松手 200 ms 后应回到原位：rest={rest_beta}, end={end_beta}"
+        );
+
+        // 1c. 按钮行变少导致松手取消：已让位的相邻按钮应平滑滑回原位
+        press(&window, button_center(1.0));
+        move_pointer(&window, button_center(3.0));
+        advance(200);
+        render(&offscreen_adapter(), 324, 72);
+        model.remove(3);
+        render(&offscreen_adapter(), 324, 72);
+        release(&window, button_center(3.0));
+        let _ = render_pixels(&offscreen_adapter(), 324, 72);
+        // 40 ms 时回落的浮起层仍在右侧，尚未越过滑回中的 example-beta（60-80 ms 会从其上方掠过）。
+        advance(40);
+        let mid_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let mid_beta = icon_center_x(&mid_frame, 324, 108..252, beta_color)
+            .expect("行缩短取消回滑中途应找到 example-beta");
+        assert!(
+            mid_beta > shifted_expected + 8.0 && mid_beta < rest_beta - 4.0,
+            "行变少取消后 40 ms 时相邻按钮应在回滑途中：shifted={shifted_expected}, mid={mid_beta}, rest={rest_beta}"
+        );
+        advance(160);
+        let end_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let end_beta = icon_center_x(&end_frame, 324, 180..252, beta_color)
+            .expect("行缩短取消回滑结束后应回到原位");
+        assert!(
+            (end_beta - rest_beta).abs() <= 1.5,
+            "行变少取消 200 ms 后应回到原位：rest={rest_beta}, end={end_beta}"
+        );
+
+        // 1d. 正常松手换位：相邻按钮瞬时落位，不向旧槽位回跳
+        let swap_model = Rc::clone(&model);
+        client_bar.on_order_swapped(move |first, second| {
+            let mut items: Vec<_> = swap_model.iter().collect();
+            let from = items.iter().position(|i| i.plugin_id == first);
+            let to = items.iter().position(|i| i.plugin_id == second);
+            if let (Some(from), Some(to)) = (from, to) {
+                let item = items.remove(from);
+                items.insert(to, item);
+                swap_model.set_vec(items);
+            }
+        });
+        press(&window, button_center(1.0));
+        move_pointer(&window, button_center(2.0));
+        advance(200);
+        render(&offscreen_adapter(), 324, 72);
+        release(&window, button_center(2.0));
+        let swapped_now = render_pixels(&offscreen_adapter(), 324, 72);
+        let beta_now = icon_center_x(&swapped_now, 324, 108..252, beta_color)
+            .expect("正常换位后应立即在槽位 1 找到 example-beta");
+        assert!(
+            (beta_now - shifted_expected).abs() <= 1.5,
+            "正常换位后应瞬时留在槽位 1：expected={shifted_expected}, actual={beta_now}"
+        );
+        advance(80);
+        let swapped_mid = render_pixels(&offscreen_adapter(), 324, 72);
+        let beta_mid = icon_center_x(&swapped_mid, 324, 108..252, beta_color)
+            .expect("正常换位 80 ms 后仍应在槽位 1 找到 example-beta");
+        assert!(
+            (beta_mid - shifted_expected).abs() <= 1.5,
+            "正常换位 80 ms 后不应漂移：expected={shifted_expected}, actual={beta_mid}"
+        );
+    });
+}
+
+/// 拖动被取消后松手不触发点击、不排序；下一次按下恢复正常。
+fn cancelled_press_never_clicks_or_reorders_until_next_press() {
+    let window = client_bar_window();
+    let client_bar = window.global::<harness::ClientBarData>();
+    let model = Rc::new(VecModel::from(client_items(&[
+        "example-alpha",
+        "example-beta",
+    ])));
+    set_items(&client_bar, &model);
+
+    let selected = Rc::new(RefCell::new(Vec::<String>::new()));
+    let swapped = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+    {
+        let selected = Rc::clone(&selected);
+        client_bar.on_plugin_selected(move |id| selected.borrow_mut().push(id.to_string()));
+    }
+    {
+        let swapped = Rc::clone(&swapped);
+        client_bar.on_order_swapped(move |first, second| {
+            swapped
+                .borrow_mut()
+                .push((first.to_string(), second.to_string()));
+        });
+    }
+
+    // 2a. 浮起后 cancel-drag（Esc 路径），再松手不应点击或排序
+    press(&window, button_center(1.0));
+    move_pointer(&window, button_center(2.0));
+    assert!(client_bar.get_drag_moved());
+    client_bar.invoke_cancel_drag();
+    release(&window, button_center(1.0));
+    assert!(selected.borrow().is_empty(), "浮起取消后松手不得触发点击");
+    assert!(swapped.borrow().is_empty(), "浮起取消后松手不得触发排序");
+
+    // 下一次按下点击恢复正常
+    press(&window, button_center(1.0));
+    release(&window, button_center(1.0));
+    assert_eq!(*selected.borrow(), ["example-alpha"]);
+
+    // 2b. 未浮起时 cancel-drag（Esc 路径），再松手不应点击
+    press(&window, button_center(2.0));
+    assert_eq!(client_bar.get_drag_index(), 2);
+    client_bar.invoke_cancel_drag();
+    release(&window, button_center(2.0));
+    assert_eq!(
+        *selected.borrow(),
+        ["example-alpha"],
+        "未浮起取消后松手也不得触发点击"
+    );
+
+    // 下一次按下恢复正常
+    press(&window, button_center(2.0));
+    release(&window, button_center(2.0));
+    assert_eq!(*selected.borrow(), ["example-alpha", "example-beta"]);
+
+    // 2c. 按住期间列表刷新将当前位置换成另一个软件，松手不应选中新软件
+    let replaced = client_items(&["example-replaced", "example-beta"]);
+    press(&window, button_center(1.0));
+    model.set_row_data(1, replaced[1].clone());
+    render(&offscreen_adapter(), 324, 72);
+    release(&window, button_center(1.0));
+    assert_eq!(
+        *selected.borrow(),
+        ["example-alpha", "example-beta"],
+        "刷新替换按钮后松手不得选中新软件"
+    );
+    assert!(swapped.borrow().is_empty());
+
+    // 下一次按下恢复正常，可以选中替换后的软件
+    press(&window, button_center(1.0));
+    release(&window, button_center(1.0));
+    assert_eq!(
+        *selected.borrow(),
+        ["example-alpha", "example-beta", "example-replaced"]
+    );
+}
+
+/// 按住行尾按钮时若后台刷新将该按钮移除，应立即取消拖动并停止长按与边缘滚动计时器。
+fn removing_tail_button_during_press_cancels_drag_and_stops_timers() {
+    with_frozen_clock(|advance| {
+        let window = client_bar_window();
+        let client_bar = window.global::<harness::ClientBarData>();
+        let model = Rc::new(VecModel::from(client_items(&[
+            "example-alpha",
+            "example-beta",
+        ])));
+        set_items(&client_bar, &model);
+
+        // 3a. 未浮起时移除行尾按钮：拖动取消且长按计时器不再触发浮起
+        press(&window, button_center(2.0));
+        render(&offscreen_adapter(), 324, 72);
+        assert_eq!(client_bar.get_drag_index(), 2);
+        model.remove(2);
+        render(&offscreen_adapter(), 324, 72);
+        assert_eq!(
+            client_bar.get_drag_index(),
+            -1,
+            "行尾按钮消失应立即取消拖动"
+        );
+        assert!(!client_bar.get_drag_moved());
+        advance(250);
+        render(&offscreen_adapter(), 324, 72);
+        assert!(!client_bar.get_drag_moved(), "长按计时器应已停止");
+        release(&window, button_center(2.0));
+
+        // 3b. 浮起并停留在边缘滚动区时移除行尾按钮：拖动取消且边缘滚动计时器停止
+        let many = Rc::new(VecModel::from(client_items(&[
+            "aa", "bb", "cc", "dd", "ee",
+        ])));
+        set_items(&client_bar, &many);
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(150.0, 36.0),
+                delta_x: 0.0,
+                delta_y: -1000.0,
+            });
+        render(&offscreen_adapter(), 324, 72);
+        // 5 个软件宽 108 + 72*5 + 16 = 484，视口宽 324，滚到底后 content-x = -160，
+        // 末项 ee 在视口 [236, 308)，中心在 272。
+        press(&window, LogicalPosition::new(272.0, 36.0));
+        render(&offscreen_adapter(), 324, 72);
+        assert_eq!(client_bar.get_drag_index(), 5, "应按住末项 ee");
+        move_pointer(&window, LogicalPosition::new(4.0, 36.0));
+        render(&offscreen_adapter(), 324, 72);
+        assert!(client_bar.get_drag_moved());
+        many.remove(5);
+        render(&offscreen_adapter(), 324, 72);
+        assert_eq!(
+            client_bar.get_drag_index(),
+            -1,
+            "行尾按钮消失应立即取消拖动"
+        );
+        assert!(!client_bar.get_drag_moved());
+        let drag_x_after_cancel = client_bar.get_drag_x();
+        advance(64);
+        render(&offscreen_adapter(), 324, 72);
+        assert_eq!(
+            client_bar.get_drag_x(),
+            drag_x_after_cancel,
+            "边缘滚动计时器应已停止"
+        );
+        release(&window, LogicalPosition::new(4.0, 36.0));
+    });
+}
+
+/// 只有左键按下才进入长按与拖动；右键与中键不得浮起或留下状态。
+fn non_left_mouse_button_press_does_not_start_drag() {
+    with_frozen_clock(|advance| {
+        let window = client_bar_window();
+        let client_bar = window.global::<harness::ClientBarData>();
+        let model = Rc::new(VecModel::from(client_items(&[
+            "example-alpha",
+            "example-beta",
+        ])));
+        set_items(&client_bar, &model);
+
+        let selected = Rc::new(RefCell::new(Vec::<String>::new()));
+        let swapped = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+        {
+            let selected = Rc::clone(&selected);
+            client_bar.on_plugin_selected(move |id| selected.borrow_mut().push(id.to_string()));
+        }
+        {
+            let swapped = Rc::clone(&swapped);
+            client_bar.on_order_swapped(move |first, second| {
+                swapped
+                    .borrow_mut()
+                    .push((first.to_string(), second.to_string()));
+            });
+        }
+
+        for button in [PointerEventButton::Right, PointerEventButton::Middle] {
+            press_button(&window, button_center(1.0), button);
+            render(&offscreen_adapter(), 324, 72);
+            assert_eq!(
+                client_bar.get_drag_index(),
+                -1,
+                "非左键按下不得设置 drag_index：{button:?}"
+            );
+            assert!(!client_bar.get_drag_moved());
+            advance(250);
+            render(&offscreen_adapter(), 324, 72);
+            assert!(
+                !client_bar.get_drag_moved(),
+                "非左键长按不得浮起：{button:?}"
+            );
+            move_pointer(&window, button_center(2.0));
+            render(&offscreen_adapter(), 324, 72);
+            assert!(
+                !client_bar.get_drag_moved(),
+                "非左键拖动不得浮起：{button:?}"
+            );
+            assert_eq!(client_bar.get_drag_index(), -1);
+            release_button(&window, button_center(2.0), button);
+            render(&offscreen_adapter(), 324, 72);
+            assert_eq!(client_bar.get_drag_index(), -1);
+            assert_eq!(client_bar.get_return_index(), -1);
+            assert!(selected.borrow().is_empty());
+            assert!(swapped.borrow().is_empty());
+        }
+    });
+}
+
+/// 回落动画期间再次按下任意按钮时浮起层不消失；按下回落中的按钮时从当前位置接续不跳变。
+fn press_during_return_animation_preserves_and_resumes_overlay() {
+    with_frozen_clock(|advance| {
+        let window = client_bar_window();
+        let theme = window.global::<harness::Theme>();
+        theme.set_mode(harness::ThemeMode::Light);
+        let alpha_color = to_rgb(theme.get_cat_2());
+        let client_bar = window.global::<harness::ClientBarData>();
+        let model = Rc::new(VecModel::from(client_items(&[
+            "example-alpha",
+            "example-beta",
+        ])));
+        set_items(&client_bar, &model);
+
+        let selected = Rc::new(RefCell::new(Vec::<String>::new()));
+        {
+            let selected = Rc::clone(&selected);
+            client_bar.on_plugin_selected(move |id| selected.borrow_mut().push(id.to_string()));
+        }
+
+        // 5a. 回落期间按下另一个按钮：回落动画照常播完，浮起层不消失
+        // 落点须留在槽位 1 内（槽位 1/2 中点为 180），松手才会取消回落到槽位 1 而非触发换位。
+        press(&window, button_center(1.0));
+        move_pointer(&window, LogicalPosition::new(176.0, 36.0));
+        render(&offscreen_adapter(), 324, 72);
+        release(&window, LogicalPosition::new(176.0, 36.0));
+        let _ = render_pixels(&offscreen_adapter(), 324, 72);
+        assert_eq!(client_bar.get_return_index(), 1);
+        advance(40);
+        let returning_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let before_other = icon_center_x(&returning_frame, 324, 100..260, alpha_color)
+            .expect("回落动画 40 ms 时浮起层图标应可见");
+        assert!(
+            before_other > 152.0,
+            "回落 40 ms 时浮起层图标应仍在原槽位右侧：{before_other}"
+        );
+        press(&window, button_center(2.0));
+        let pressed_other = render_pixels(&offscreen_adapter(), 324, 72);
+        assert_eq!(
+            client_bar.get_return_index(),
+            1,
+            "按下其他按钮不应清空回落状态"
+        );
+        let after_other = icon_center_x(&pressed_other, 324, 100..260, alpha_color)
+            .expect("按下其他按钮后浮起层图标应仍可见");
+        assert!(
+            after_other > 152.0,
+            "按下其他按钮后浮起层不得瞬间跳回槽位：{after_other}"
+        );
+        advance(160);
+        render(&offscreen_adapter(), 324, 72);
+        assert_eq!(client_bar.get_return_index(), -1, "回落动画应照常播完");
+        release(&window, button_center(2.0));
+        assert_eq!(*selected.borrow(), ["example-beta"]);
+
+        // 5b. 回落期间按下回落中的按钮并继续拖动：从当前位置接续，不跳回原槽位
+        press(&window, button_center(1.0));
+        move_pointer(&window, LogicalPosition::new(178.0, 36.0));
+        render(&offscreen_adapter(), 324, 72);
+        release(&window, LogicalPosition::new(178.0, 36.0));
+        let _ = render_pixels(&offscreen_adapter(), 324, 72);
+        advance(40);
+        let before_resume = render_pixels(&offscreen_adapter(), 324, 72);
+        let before_center = icon_center_x(&before_resume, 324, 100..260, alpha_color)
+            .expect("回落 40 ms 时应找到浮起中的 example-alpha 图标");
+        assert!(
+            before_center > 152.0,
+            "回落 40 ms 时图标应仍在原槽位右侧：{before_center}"
+        );
+        press(&window, button_center(1.0));
+        render(&offscreen_adapter(), 324, 72);
+        assert_eq!(
+            client_bar.get_return_index(),
+            1,
+            "按下回落中的按钮本身也应保留当前回落位置"
+        );
+        move_pointer(&window, LogicalPosition::new(154.0, 36.0));
+        let resumed = render_pixels(&offscreen_adapter(), 324, 72);
+        let resumed_center = icon_center_x(&resumed, 324, 100..260, alpha_color)
+            .expect("接续拖动后应找到 example-alpha 图标");
+        assert!(
+            (resumed_center - before_center).abs() <= 4.0,
+            "从回落中接续拖动不应跳变：before={before_center}, resumed={resumed_center}"
+        );
+        release(&window, LogicalPosition::new(154.0, 36.0));
+    });
+}
+
+/// 打开带悬停标签的客户端按钮行离屏窗口（高度包含按钮行下方的标签区域）。
+fn client_tip_window() -> harness::ClientTipHarness {
+    install_platform();
+    let window = harness::ClientTipHarness::new().unwrap();
+    window.show().unwrap();
+    window.window().set_size(LogicalSize::new(324.0, 120.0));
+    render(&offscreen_adapter(), 324, 120);
+    window
+}
+
+/// 悬停标签跟随拖动、相邻按钮滑动、淡入淡出及列表刷新移除按钮后消失。
+fn client_tip_follows_drag_transitions_and_clears_on_remove() {
+    with_frozen_clock(|advance| {
+        let window = client_tip_window();
+        let theme = window.global::<harness::Theme>();
+        theme.set_mode(harness::ThemeMode::Light);
+        let charge = to_rgb(theme.get_charge());
+        // client_items 给第一个软件按钮分配 color_idx = 1，cat_color(1) 对应 Theme.cat_2。
+        let alpha_color = to_rgb(theme.get_cat_2());
+        let client_bar = window.global::<harness::ClientBarData>();
+        let model = Rc::new(VecModel::from(client_items(&[
+            "example-alpha",
+            "example-beta",
+            "example-gamma",
+        ])));
+        client_bar.set_items(ModelRc::from(Rc::clone(&model)));
+        render(&offscreen_adapter(), 324, 120);
+
+        // 1. 悬停淡入完成后，拖动中标签中心与浮起图层中心逐帧一致、文字不变且位于边框下缘之下。
+        move_pointer(&window, button_center(1.0));
+        render(&offscreen_adapter(), 324, 120);
+        advance(120);
+        render(&offscreen_adapter(), 324, 120);
+        assert!(window.get_tip_visible());
+        assert_eq!(window.get_tip_opacity(), 1.0);
+        assert_eq!(window.get_tip_text(), "example-alpha");
+        assert!((window.get_tip_center() - button_center(1.0).x).abs() <= 0.5);
+
+        press(&window, button_center(1.0));
+        move_pointer(&window, LogicalPosition::new(170.0, 36.0));
+        render(&offscreen_adapter(), 324, 120);
+        assert!(client_bar.get_drag_moved());
+        advance(120);
+        for x in [170.0_f32, 216.0, 250.0] {
+            move_pointer(&window, LogicalPosition::new(x, 36.0));
+            let frame = render_pixels(&offscreen_adapter(), 324, 120);
+            let border =
+                color_span_in_row(&frame, 324, 36, charge).expect("拖动中应绘制 Theme.charge 边框");
+            let overlay_center = (border.0 + border.1) as f32 / 2.0;
+            let overlay_bottom = (72..90)
+                .rev()
+                .find(|&y| color_span_in_row(&frame, 324, y, charge).is_some())
+                .expect("应能找到浮起图层下缘边框");
+            assert_eq!(
+                window.get_tip_text(),
+                "example-alpha",
+                "拖动经过其他按钮时文字不得改变：x={x}"
+            );
+            assert!(
+                (window.get_tip_center() - overlay_center).abs() <= 1.0,
+                "拖动中标签中心与浮起图层中心应逐帧一致：x={x}, tip={}, overlay={overlay_center}",
+                window.get_tip_center()
+            );
+            assert!(
+                window.get_tip_y() > overlay_bottom as f32,
+                "标签应位于放大后边框下缘之下：tip_y={}, overlay_bottom={overlay_bottom}",
+                window.get_tip_y()
+            );
+        }
+
+        // 取消回落期间标签仍跟随浮起图层且保持原文字。
+        client_bar.invoke_cancel_drag();
+        render(&offscreen_adapter(), 324, 120);
+        advance(60);
+        let returning_frame = render_pixels(&offscreen_adapter(), 324, 120);
+        let returning_icon = icon_center_x(&returning_frame, 324, 100..290, alpha_color)
+            .expect("回落 60 ms 时应能找到浮起图层图标");
+        assert_eq!(window.get_tip_text(), "example-alpha");
+        assert!(
+            (window.get_tip_center() - returning_icon).abs() <= 1.5,
+            "回落期间标签中心应跟随浮起图层：tip={}, icon={returning_icon}",
+            window.get_tip_center()
+        );
+        advance(140);
+        render(&offscreen_adapter(), 324, 120);
+        release(&window, LogicalPosition::new(250.0, 36.0));
+
+        // 2. 相邻按钮移动时立即换名、不透明度不降到 0、中间帧位置介于两按钮中心之间。
+        move_pointer(&window, button_center(1.0));
+        render(&offscreen_adapter(), 324, 120);
+        advance(120);
+        render(&offscreen_adapter(), 324, 120);
+        assert_eq!(window.get_tip_opacity(), 1.0);
+        assert_eq!(window.get_tip_text(), "example-alpha");
+
+        move_pointer(&window, button_center(2.0));
+        render(&offscreen_adapter(), 324, 120);
+        assert_eq!(window.get_tip_text(), "example-beta");
+        assert!(window.get_tip_opacity() > 0.0, "相邻按钮切换时不得消失");
+        advance(60);
+        render(&offscreen_adapter(), 324, 120);
+        assert_eq!(window.get_tip_text(), "example-beta");
+        assert!(window.get_tip_opacity() > 0.0, "滑动途中不透明度不得降到 0");
+        assert!(
+            window.get_tip_center() > button_center(1.0).x
+                && window.get_tip_center() < button_center(2.0).x,
+            "滑动 60 ms 时中心应介于两按钮之间：{}",
+            window.get_tip_center()
+        );
+        advance(60);
+        render(&offscreen_adapter(), 324, 120);
+        assert!((window.get_tip_center() - button_center(2.0).x).abs() <= 0.5);
+        assert_eq!(window.get_tip_opacity(), 1.0);
+
+        // 3. 离开后 60 ms 仍可见并保留原文字与位置，120 ms 后不可见。
+        move_pointer(&window, LogicalPosition::new(10.0, 100.0));
+        render(&offscreen_adapter(), 324, 120);
+        assert!(window.get_tip_visible());
+        assert_eq!(window.get_tip_text(), "example-beta");
+        advance(60);
+        render(&offscreen_adapter(), 324, 120);
+        assert!(window.get_tip_visible(), "离开 60 ms 时标签应仍可见");
+        assert!(
+            window.get_tip_opacity() > 0.0 && window.get_tip_opacity() < 1.0,
+            "离开 60 ms 时应处于淡出途中：{}",
+            window.get_tip_opacity()
+        );
+        assert_eq!(window.get_tip_text(), "example-beta");
+        assert!((window.get_tip_center() - button_center(2.0).x).abs() <= 0.5);
+        advance(60);
+        render(&offscreen_adapter(), 324, 120);
+        assert_eq!(window.get_tip_opacity(), 0.0);
+        assert!(!window.get_tip_visible(), "离开 120 ms 后标签应不可见");
+
+        // 从隐藏状态出现时直接在目标位置淡入，不从旧位置滑来。
+        move_pointer(&window, button_center(1.0));
+        render(&offscreen_adapter(), 324, 120);
+        assert!(window.get_tip_visible());
+        assert_eq!(window.get_tip_text(), "example-alpha");
+        assert!(
+            (window.get_tip_center() - button_center(1.0).x).abs() <= 0.5,
+            "从隐藏状态出现时应直接落在目标位置：{}",
+            window.get_tip_center()
+        );
+        advance(120);
+        render(&offscreen_adapter(), 324, 120);
+
+        // 4. 列表刷新移除当前悬停按钮后标签消失。
+        move_pointer(&window, button_center(3.0));
+        render(&offscreen_adapter(), 324, 120);
+        advance(120);
+        render(&offscreen_adapter(), 324, 120);
+        assert!(window.get_tip_visible());
+        assert_eq!(window.get_tip_text(), "example-gamma");
+        model.remove(3);
+        render(&offscreen_adapter(), 324, 120);
+        advance(120);
+        render(&offscreen_adapter(), 324, 120);
+        assert_eq!(window.get_tip_opacity(), 0.0);
+        assert!(!window.get_tip_visible(), "移除悬停按钮后标签应消失");
+    });
+}
+
 /// 离屏平台整个进程只能安装一次，且界面窗口只能在安装平台的线程里创建，
 /// 因此这几项放在同一个测试里顺序执行。
 #[test]
@@ -924,7 +1865,17 @@ fn client_bar_row_behaviour() {
     assert_eq!(mask.invoke_visible_width(-15.0, 30.0, 50.0), 15.0);
     assert_eq!(mask.invoke_visible_width(52.0, 10.0, 50.0), 0.0);
     drop(window);
+    selection_transition_keeps_bar_and_fill_aligned_and_dips_height();
+    long_press_lifts_without_moving_and_release_does_not_click();
+    quick_click_does_not_lift();
+    lifted_overlay_border_and_content_stay_centered_together();
     small_pointer_movement_is_still_a_click();
     drag_is_cancelled_when_the_row_shrinks_before_release();
     drop_outside_visible_viewport_never_writes_order();
+    cancel_drag_slides_shifted_button_back_and_swap_snaps();
+    cancelled_press_never_clicks_or_reorders_until_next_press();
+    removing_tail_button_during_press_cancels_drag_and_stops_timers();
+    non_left_mouse_button_press_does_not_start_drag();
+    press_during_return_animation_preserves_and_resumes_overlay();
+    client_tip_follows_drag_transitions_and_clears_on_remove();
 }

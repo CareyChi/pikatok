@@ -130,7 +130,7 @@ pub(super) fn win32_handle(window: &slint::Window) -> io::Result<*mut std::ffi::
         .ok_or_else(|| io::Error::other("原生窗口尚未创建"))?
 }
 
-/// 整个窗口（含系统画的边框）的不透明度，用于电量面板渐显渐隐（ui.md §2.3）。
+/// 整个窗口（含系统画的边框）的不透明度，用于电量面板渐显渐隐与主窗口淡入（ui.md §2.3）。
 ///
 /// 显示窗口时扩展样式会被重写，须在 `show` 之后调用。
 #[cfg(target_os = "windows")]
@@ -151,6 +151,43 @@ pub fn set_window_alpha(window: &slint::Window, alpha: u8) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// 移除窗口的 `WS_EX_LAYERED` 样式，恢复普通窗口绘制与系统隐藏动画。
+#[cfg(target_os = "windows")]
+pub fn clear_window_alpha(window: &slint::Window) -> io::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::SetLastError,
+        UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongW, SetWindowLongW, WS_EX_LAYERED},
+    };
+
+    let hwnd = win32_handle(window)?;
+    let layered = WS_EX_LAYERED as i32;
+    // SAFETY: 句柄属于界面线程上存活的窗口，调用不涉及指针参数。
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        if style & layered == 0 {
+            return Ok(());
+        }
+        SetLastError(0);
+        if SetWindowLongW(hwnd, GWL_EXSTYLE, style & !layered) == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error().unwrap_or(0) != 0 {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 通过 DWM 遮蔽或解除遮蔽窗口，用于在自绘淡入首帧画完前避免闪烁。
+#[cfg(target_os = "windows")]
+pub fn set_window_cloaked(window: &slint::Window, cloaked: bool) -> io::Result<()> {
+    use windows::Win32::{Foundation::HWND, Graphics::Dwm::DWMWA_CLOAK};
+
+    let hwnd = HWND(win32_handle(window)?);
+    let cloaked = windows::core::BOOL::from(cloaked);
+    set_attribute(hwnd, DWMWA_CLOAK, &cloaked).map_err(io::Error::other)
 }
 
 /// 把置顶窗口提到最上层，不改变焦点。

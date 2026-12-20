@@ -94,11 +94,14 @@ pub fn query_session_models(
         .collect::<rusqlite::Result<_>>()?)
 }
 
+/// 键为 (插件, 会话)，双空键表示合并的未知会话。
+pub type SessionPrimaryModels = HashMap<(Option<String>, Option<String>), String>;
+
 /// 侧栏一次查出所有会话的主模型，避免每行一次查询。常用日期/插件/计价筛选复用小时汇总。
 pub fn query_session_primary_models(
     db: &Connection,
     filter: &LedgerFilter,
-) -> Result<HashMap<Option<String>, String>, StoreError> {
+) -> Result<SessionPrimaryModels, StoreError> {
     let rollup = filter.model.is_none()
         && filter.models.is_none()
         && filter.project_id.is_none()
@@ -115,7 +118,7 @@ pub fn query_session_primary_models(
         );
         (
             format!(
-                "{rows}, per_model AS (SELECT session, model, SUM({TOKENS}) n FROM session_rows GROUP BY session, model)"
+                "{rows}, per_model AS (SELECT plugin_id, session, model, SUM({TOKENS}) n FROM session_rows GROUP BY plugin_id,session, model)"
             ),
             values,
         )
@@ -123,18 +126,20 @@ pub fn query_session_primary_models(
         let (clause, values) = predicate(filter);
         (
             format!(
-                "WITH per_model AS (SELECT session, model, SUM({TOKENS}) n FROM usage_events u {clause} GROUP BY session, model)"
+                "WITH per_model(plugin_id,session,model,n) AS (SELECT CASE WHEN session IS NOT NULL THEN plugin_id END AS p, session, model, SUM({TOKENS}) n FROM usage_events u {clause} GROUP BY p,session, model)"
             ),
             values,
         )
     };
     let sql = format!("{source}, ranked AS (
-          SELECT session, model, ROW_NUMBER() OVER (PARTITION BY session ORDER BY n DESC, model) rank
+          SELECT plugin_id,session, model, ROW_NUMBER() OVER (PARTITION BY plugin_id,session ORDER BY n DESC, model) rank
           FROM per_model)
-        SELECT session, model FROM ranked WHERE rank = 1");
+        SELECT plugin_id, session, model FROM ranked WHERE rank = 1");
     Ok(db
         .prepare_cached(&sql)?
-        .query_map(params_from_iter(values), |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(params_from_iter(values), |r| {
+            Ok(((r.get(0)?, r.get(1)?), r.get(2)?))
+        })?
         .collect::<rusqlite::Result<_>>()?)
 }
 
@@ -215,14 +220,15 @@ mod tests {
             let sidebar = query_session_primary_models(&db, &filter).unwrap();
             for key in [None, Some("s"), Some("T")] {
                 assert_eq!(
-                    sidebar.get(&key.map(String::from)),
+                    sidebar.get(&(key.map(|_| "fictional".to_owned()), key.map(String::from))),
                     fetch(&scope(key, &filter)).first().map(|m| &m.model)
                 );
             }
         }
         assert_eq!(fetch(&scope(None, &base))[0].effort, None);
         assert_eq!(
-            query_session_primary_models(&db, &base).unwrap()[&Some("T".into())],
+            query_session_primary_models(&db, &base).unwrap()
+                [&(Some("fictional".into()), Some("T".into()))],
             "d"
         );
     }

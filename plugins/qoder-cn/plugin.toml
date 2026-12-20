@@ -1,6 +1,7 @@
 #:schema ../plugin.schema.json
 [plugin]
 api_version = 1
+min_app = "0.1.0"
 id = "qoder-cn"
 name = "Qoder-CN CLI"
 badge = "QN"
@@ -85,6 +86,27 @@ subagent = { path = "/isSidechain" }
 
 
 # 会话详情投影：只在用户打开会话时读取，不进入统计扫描。
+[[stream.rule]]
+when = [{ path = "/type", eq = "ai-title" }]
+[stream.rule.session_info]
+session = { path = "/sessionId" }
+title = { path = "/aiTitle" }
+time = { path = "/timestamp", time = "rfc3339" }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "user" }, { path = "/message/role", eq = "user" }, { path = "/isMeta", ne = true }, { path = "/isCompactSummary", ne = true }, { path = "/isApiErrorMessage", ne = true }, { path = "/toolUseResult", exists = false }, { path = "/message/content/0/type", ne = "tool_result" }, { path = "/message/content", matches = "\\S" }, { not = { path = "/message/content", matches = "(?i)^\\s*(?:</?(?:environment_context|environment_details|system[-_]reminder|system-instruction|command-(?:name|message|args)|local-command-[\\w-]+|tool(?:_result|_response)|ide_(?:opened_file|selection|open_info)|attached_files|file_contents|user_info|workspace_context|turn_aborted|agent-instructions|instructions|subagent_notification|skill|skills_instructions|permissions instructions|app-context|open_files|environment|runtime_context)\\b|#\\s*AGENTS\\.md\\s+instructions\\b|\\[Request interrupted by user\\b|This session is being continued from a previous conversation\\b|This is the .*environment context\\b)" } }]
+[stream.rule.session_info]
+session = { path = "/sessionId" }
+prompt = { path = "/message/content" }
+time = { path = "/timestamp", time = "rfc3339" }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "user" }, { path = "/message/role", eq = "user" }, { path = "/isMeta", ne = true }, { path = "/isCompactSummary", ne = true }, { path = "/isApiErrorMessage", ne = true }, { path = "/toolUseResult", exists = false }, { path = "/message/content/0/type", ne = "tool_result" }, { path = "/message/content/0", exists = true }]
+[stream.rule.session_info]
+session = { path = "/sessionId" }
+prompt = { find = { path = "/message/content" }, where = [{ path = "/type", eq = "text" }, { path = "/text", matches = "\\S" }, { not = { path = "/text", matches = "(?i)^\\s*(?:</?(?:environment_context|environment_details|system[-_]reminder|system-instruction|command-(?:name|message|args)|local-command-[\\w-]+|tool(?:_result|_response)|ide_(?:opened_file|selection|open_info)|attached_files|file_contents|user_info|workspace_context|turn_aborted|agent-instructions|instructions|subagent_notification|skill|skills_instructions|permissions instructions|app-context|open_files|environment|runtime_context)\\b|#\\s*AGENTS\\.md\\s+instructions\\b|\\[Request interrupted by user\\b|This session is being continued from a previous conversation\\b|This is the .*environment context\\b)" } }], value = "/text" }
+time = { path = "/timestamp", time = "rfc3339" }
+
 [[transcript]]
 session = { path = "/sessionId" }
 stream = "sessions"

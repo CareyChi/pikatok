@@ -33,7 +33,7 @@ export global ClientBarData {
     out property <length> all_button_width: 108px;
     out property <length> button_spacing: Theme.zero;
 
-    // 拖拽交换：拖动中的按钮序号与落点序号，-1 表示没有；本次按压是否移动过指针。
+    // 拖拽交换：拖动中的按钮序号与落点序号，-1 表示没有；drag_moved 表示已浮起（长按或超过阈值）。
     in-out property <int> drag_index: -1;
     in-out property <int> drop_index: -1;
     in-out property <bool> drag_moved: false;
@@ -45,6 +45,10 @@ export global ClientBarData {
     in-out property <length> return-x;
     in-out property <string> return-id;
     in-out property <bool> drag-inside: true;
+    // 一次按压一旦被取消就整体作废，松手不点击、不排序；下一次左键按下时清除。
+    in-out property <bool> drag-cancelled: false;
+    // 正常换位落位时相邻按钮须瞬时归位，避免与模型换位叠加产生闪动；取消路径保持为 false 以平滑滑回。
+    in-out property <bool> shift-instant: false;
     public function cancel-drag() {
         if !Theme.reduce_motion && self.drag_moved && self.drag_index > 0
             && self.drag_index < self.items.length && self.items[self.drag_index].plugin_id == self.drag-id {
@@ -52,9 +56,13 @@ export global ClientBarData {
             self.return-id = self.drag-id;
             self.return-x = max(self.all_button_width, self.drag-x - self.grab-x);
         }
+        if self.drag_index > 0 {
+            self.drag-cancelled = true;
+        }
         self.drag_index = -1;
         self.drop_index = -1;
         self.drag-id = "";
+        self.drag_moved = false;
     }
     callback plugin_selected(string);
     // 两个软件按钮交换位置；“全部”固定在最左，不参与交换。
@@ -169,13 +177,19 @@ component ClientButton {
         let content-x = root.x + mx;
         let visible-x = root.scroll-x + content-x;
         ClientBarData.drag-x = content-x;
-        ClientBarData.drag-inside = visible-x >= Theme.zero && visible-x < root.viewport-width
+        let inside = visible-x >= Theme.zero && visible-x < root.viewport-width
             && my >= Theme.zero && my < root.height;
+        if ClientBarData.drag-inside != inside {
+            ClientBarData.drag-inside = inside;
+        }
         let target = ClientBarData.drop_at(content-x);
-        ClientBarData.drop_index = ClientBarData.drag-inside && target > 0 && target < ClientBarData.items.length ? target : -1;
+        let next-drop = inside && target > 0 && target < ClientBarData.items.length ? target : -1;
+        if ClientBarData.drop_index != next-drop {
+            ClientBarData.drop_index = next-drop;
+        }
     }
 
-    // 结束拖动：落到另一软件按钮时插入该位置。
+    // 结束拖动：落到另一软件按钮时插入该位置，浮起层接续落回目标槽位。
     function commit-drag() {
         let source = ClientBarData.drag_index;
         let target = ClientBarData.drop_index;
@@ -186,70 +200,83 @@ component ClientButton {
             ClientBarData.cancel-drag();
             return;
         }
-        ClientBarData.order_swapped(
-            ClientBarData.items[source].plugin_id,
-            ClientBarData.items[target].plugin_id);
+        let source-id = ClientBarData.items[source].plugin_id;
+        let target-id = ClientBarData.items[target].plugin_id;
+        if !Theme.reduce_motion {
+            ClientBarData.return-x = max(ClientBarData.all_button_width, ClientBarData.drag-x - ClientBarData.grab-x);
+            ClientBarData.return-id = source-id;
+            ClientBarData.return-index = target;
+        }
+        ClientBarData.shift-instant = true;
+        ClientBarData.order_swapped(source-id, target-id);
         ClientBarData.drag_index = -1;
         ClientBarData.drop_index = -1;
+        ClientBarData.drag-id = "";
+        ClientBarData.drag_moved = false;
     }
 
+    private property <bool> release-was-lifted: false;
+    private property <bool> shift-animated: !ClientBarData.shift-instant && !Theme.reduce_motion;
     private property <length> shift: ClientBarData.drag_moved && ClientBarData.drop_index > 0
         ? ClientBarData.drag_index < root.index && root.index <= ClientBarData.drop_index ? -root.width
         : ClientBarData.drag_index > root.index && root.index >= ClientBarData.drop_index ? root.width : Theme.zero
         : Theme.zero;
     private property <bool> lifted: ClientBarData.drag_moved && ClientBarData.drag_index == root.index && ClientBarData.drag-id == root.item.plugin_id;
-    private property <string> current-key: root.item.plugin_id;
-    changed current-key => {
-        if ClientBarData.drag_index == root.index && root.current-key != ClientBarData.drag-id { ClientBarData.cancel-drag(); }
-    }
     private property <float> hover-level: !root.selected && i-touch.has-hover ? 1 : 0;
-    animate hover-level { duration: Theme.motion_hover; easing: ease-out; }
-    animate shift { duration: Theme.motion_reorder; easing: ease-out; }
+    animate hover-level { duration: !root.selected && i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+    animate shift { duration: root.shift-animated ? Theme.motion_reorder : Theme.motion_instant; easing: ease-out; }
     Rectangle {
         x: root.shift;
         width: root.width;
         opacity: root.lifted || (ClientBarData.return-index == root.index && root.item.plugin_id == ClientBarData.return-id) || (root.index > 0 && ClientBarData.motion-items.length > 0) ? 0 : 1;
-        background: Theme.surface.mix(Theme.transparent_color, root.hover-level);
+        background: Theme.hover_fill.mix(Theme.transparent_color, root.hover-level);
         ClientFace { item: root.item; }
     }
 
     i-touch := TouchArea {
         mouse-cursor: pointer;
         pointer-event(event) => {
-            if event.kind == PointerEventKind.cancel && ClientBarData.drag_index == root.index {
-                ClientBarData.cancel-drag();
-            } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left && ClientBarData.drag_index == root.index {
-                if ClientBarData.drag_moved { root.locate-drop(self.mouse-x, self.mouse-y); }
-                root.commit-drag();
-            }
-        }
-        clicked => {
-            // 位移未超过阈值的按压是点击，超过阈值的按压是拖拽（ui.md §4.1）。
-            if (!ClientBarData.drag_moved) {
-                root.activate();
-            }
-        }
-        changed pressed => {
-            if (self.pressed) {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                root.release-was-lifted = false;
+                ClientBarData.drag-cancelled = false;
+                ClientBarData.drag-id = root.draggable ? root.item.plugin_id : "";
                 ClientBarData.drag_index = root.draggable ? root.index : -1;
-                ClientBarData.drag-id = root.item.plugin_id;
                 ClientBarData.drag-inside = true;
-                ClientBarData.return-index = -1;
                 ClientBarData.grab-x = self.mouse-x;
                 ClientBarData.drag-x = root.x + self.mouse-x;
                 ClientBarData.drop_index = -1;
                 ClientBarData.drag_moved = false;
+            } else if event.kind == PointerEventKind.cancel && ClientBarData.drag_index == root.index {
+                ClientBarData.cancel-drag();
+            } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left && ClientBarData.drag_index == root.index {
+                root.release-was-lifted = ClientBarData.drag_moved;
+                if ClientBarData.drag_moved {
+                    root.locate-drop(self.mouse-x, self.mouse-y);
+                    root.commit-drag();
+                } else {
+                    ClientBarData.drag_index = -1;
+                    ClientBarData.drop_index = -1;
+                    ClientBarData.drag-id = "";
+                }
+            }
+        }
+        clicked => {
+            // 未浮起的按压按点击处理；长按满 drag_hold 或位移超过阈值后浮起，松手不触发点击（ui.md §4.1）。
+            // 一次按压一旦被取消，松手同样不触发点击。
+            if (!root.release-was-lifted && !ClientBarData.drag_moved && !ClientBarData.drag-cancelled) {
+                root.activate();
             }
         }
         moved => {
             // 只有正在拖动的按钮才记录落点。
             if (root.draggable && ClientBarData.drag_index == root.index) {
-                // 指针位移超过阈值才算拖拽，未超过时松手仍按点击处理（ui.md §4.1）。
+                // 指针位移超过阈值立即浮起并开始拖动（ui.md §4.1）。
                 let dx = self.mouse-x - self.pressed-x;
                 let dy = self.mouse-y - self.pressed-y;
                 if (!ClientBarData.drag_moved) {
                     let distance = Math.sqrt((dx / 1px) * (dx / 1px) + (dy / 1px) * (dy / 1px));
                     if (distance > Theme.drag_threshold / 1px) {
+                        ClientBarData.shift-instant = false;
                         ClientBarData.drag_moved = true;
                     }
                 }
@@ -311,10 +338,25 @@ export component ClientTip inherits Rectangle {
 export component ClientBar {
     height: Theme.client_bar_height;
 
-    // 悬停提示的软件名与它指向的按钮中心，由调用方用 ClientTip 画出
-    out property <string> tip-text: "";
-    out property <length> tip-center: Theme.zero;
-    private property <string> tip-id: "";
+    // 悬停提示的软件名、位置与显隐状态，由调用方用 ClientTip 画出
+    out property <string> tip-text: root.tip-last-text;
+    out property <length> tip-center: i-flick.content-x + root.tip-content-x;
+    out property <length> tip-y: root.drag-overlay-active && root.overlay-scale > 1
+        ? Math.ceil((Theme.client_bar_height * (1 + root.overlay-scale) / 2) / 1phx) * 1phx
+        : Theme.client_bar_height;
+    out property <float> tip-opacity: root.tip-shown-opacity;
+    out property <bool> tip-visible: root.tip-active || root.tip-shown-opacity > 0;
+    private property <int> hover-index: -1;
+    private property <string> hover-id: "";
+    private property <bool> hover-valid: root.hover-index > 0
+        && root.hover-index < ClientBarData.items.length
+        && ClientBarData.items[root.hover-index].plugin_id == root.hover-id;
+    changed hover-valid => {
+        if !root.hover-valid && root.hover-index > 0 {
+            root.hover-index = -1;
+            root.hover-id = "";
+        }
+    }
 
     private property <int> revision: ClientBarData.revision;
     private property <float> end: 1;
@@ -339,62 +381,344 @@ export component ClientBar {
         triggered => { ClientBarData.motion-items = []; root.advancing = false; }
     }
 
-    // Whole-row coordinates, not scoped to the old or new button.
-    private property <int> phase: 0;
+    // 单一进度驱动选中切换：强调条与选中底共用位置和宽度，前半程收拢到底、后半程展开至满高。
+    pure function slot-x(index: int) -> length {
+        return index <= 0 ? Theme.zero : ClientBarData.all_button_width + (index - 1) * ClientBarData.button_width;
+    }
+    pure function slot-w(index: int) -> length {
+        return index <= 0 ? ClientBarData.all_button_width : ClientBarData.button_width;
+    }
+    pure function ease-in-out(t: float) -> float {
+        let k = 2 - 2 * t;
+        return t <= 0 ? 0 : t >= 1 ? 1 : t < 0.5 ? 4 * t * t * t : 1 - k * k * k / 2;
+    }
+    pure function fill-at(u: float, start: float) -> float {
+        if u < 0.5 {
+            let p = clamp(u * 2, 0, 1);
+            return start * (1 - p * p * (3 - 2 * p));
+        }
+        let p = clamp((u - 0.5) * 2, 0, 1);
+        return p * p * (3 - 2 * p);
+    }
+
     private property <bool> initialized: false;
-    private property <bool> has-slid: false;
-    private property <int> target-index: 0;
-    private property <int> line-index: 0;
-    private property <length> line-x: line-index == 0 ? Theme.zero : ClientBarData.all_button_width + (line-index - 1) * ClientBarData.button_width;
-    private property <length> line-width: line-index == 0 ? ClientBarData.all_button_width : ClientBarData.button_width;
-    private property <float> fill: phase == 0 ? 1 : 0;
-    animate line-x, line-width { duration: root.has-slid ? Theme.motion_slide : Theme.motion_instant; easing: ease-in-out; }
-    animate fill { duration: root.phase == 0 ? Theme.motion_edge_in : Theme.motion_edge_out; easing: root.phase == 0 ? ease-out : ease-in; }
+    private property <int> sel-target: 0;
+    private property <length> sel-from-x: Theme.zero;
+    private property <length> sel-from-w: ClientBarData.all_button_width;
+    private property <float> sel-from-fill: 1;
+    private property <bool> sel-moving: false;
+    private property <duration> sel-started;
+    private property <float> sel-u: !root.sel-moving || Theme.motion_slide == 0ms ? 1
+        : clamp((animation-tick() - root.sel-started) / Theme.motion_slide, 0, 1);
+    private property <float> sel-eased: root.ease-in-out(root.sel-u);
+    private property <float> sel-fill: !root.sel-moving ? 1 : root.fill-at(root.sel-u, root.sel-from-fill);
+    private property <length> line-x: !root.sel-moving
+        ? root.slot-x(root.sel-target)
+        : root.sel-from-x + (root.slot-x(root.sel-target) - root.sel-from-x) * root.sel-eased;
+    private property <length> line-width: !root.sel-moving
+        ? root.slot-w(root.sel-target)
+        : root.sel-from-w + (root.slot-w(root.sel-target) - root.sel-from-w) * root.sel-eased;
+    changed sel-u => {
+        if root.sel-moving && root.sel-u >= 1 {
+            root.sel-moving = false;
+        }
+    }
     function pick(index: int) {
-        root.target-index = index;
         root.reveal(index);
-        if !root.initialized || Theme.reduce_motion {
-            root.line-index = index;
-            root.phase = 0;
+        if !root.initialized || Theme.reduce_motion || Theme.motion_slide == 0ms {
+            root.sel-target = index;
+            root.sel-from-x = root.slot-x(index);
+            root.sel-from-w = root.slot-w(index);
+            root.sel-from-fill = 1;
+            root.sel-moving = false;
             root.initialized = true;
-        } else if root.line-index != index || root.phase != 0 {
-            root.has-slid = true;
-            if root.phase == 2 {
-                root.line-index = index;
-                i-slide-timer.running = false;
-                i-slide-timer.running = true;
-            } else { root.phase = 1; }
+        } else if root.sel-target != index || root.sel-moving {
+            let cur-x = root.line-x;
+            let cur-w = root.line-width;
+            let cur-fill = root.sel-fill;
+            root.sel-from-x = cur-x;
+            root.sel-from-w = cur-w;
+            root.sel-from-fill = cur-fill;
+            root.sel-target = index;
+            root.sel-started = animation-tick();
+            root.sel-moving = true;
         }
     }
     function reveal(index: int) {
-        let left = index == 0 ? Theme.zero : ClientBarData.all_button_width + (index - 1) * ClientBarData.button_width;
-        let right = left + (index == 0 ? ClientBarData.all_button_width : ClientBarData.button_width);
+        let left = root.slot-x(index);
+        let right = left + root.slot-w(index);
         let visible = i-flick.content-x + left < Theme.zero ? -left
             : i-flick.content-x + right > i-flick.width ? i-flick.width - right : i-flick.content-x;
         i-flick.content-x = clamp(visible, min(Theme.zero, i-flick.width - i-flick.content-width), Theme.zero);
     }
-    Timer {
-        running: root.phase == 1;
-        interval: Theme.motion_edge_out;
-        triggered => { root.line-index = root.target-index; root.phase = 2; i-slide-timer.running = true; }
+
+    // 在按钮行级校验被按住的软件仍在原下标；行尾项被移除时其按钮实例已销毁，此处仍能立即取消并停止计时器。
+    private property <bool> drag-valid: ClientBarData.drag_index > 0
+        && ClientBarData.drag_index < ClientBarData.items.length
+        && ClientBarData.items[ClientBarData.drag_index].plugin_id == ClientBarData.drag-id;
+    changed drag-valid => {
+        if !root.drag-valid && ClientBarData.drag_index > 0 {
+            ClientBarData.cancel-drag();
+        }
     }
-    i-slide-timer := Timer {
-        running: root.phase == 2;
-        interval: Theme.motion_slide;
-        triggered => { self.running = false; root.phase = 0; }
+
+    // 长按满 drag_hold（180 ms）未松手即浮起，触发一次后随 drag_moved 变为 true 自动停止。
+    i-hold-timer := Timer {
+        running: root.drag-valid && !ClientBarData.drag_moved;
+        interval: Theme.drag_hold;
+        triggered => {
+            if root.drag-valid && !ClientBarData.drag_moved {
+                ClientBarData.shift-instant = false;
+                ClientBarData.drag_moved = true;
+            }
+        }
     }
+
+    // 浮起与回落共用同一个元素与 lift 程度量；静止时不读取 animation-tick。
+    private property <bool> drag-lifted: root.drag-valid && ClientBarData.drag_moved;
+    private property <bool> drag-returning: ClientBarData.return-index > 0
+        && ClientBarData.return-index < ClientBarData.items.length
+        && ClientBarData.items[ClientBarData.return-index].plugin_id == ClientBarData.return-id;
+    private property <bool> lifting: false;
+    private property <duration> lift-started;
+    private property <float> lift-from: 0;
+    private property <float> lift-u: !root.lifting || Theme.motion_lift == 0ms ? 1
+        : clamp((animation-tick() - root.lift-started) / Theme.motion_lift, 0, 1);
+    private property <float> lift-eased: 1 - (1 - root.lift-u) * (1 - root.lift-u) * (1 - root.lift-u);
+    private property <float> last-lift: 1;
+    private property <bool> returning: false;
+    private property <duration> return-started;
+    private property <float> return-from-lift: 0;
+    private property <float> return-u: !root.returning || Theme.motion_reorder == 0ms ? 1
+        : clamp((animation-tick() - root.return-started) / Theme.motion_reorder, 0, 1);
+    private property <float> return-eased: 1 - (1 - root.return-u) * (1 - root.return-u) * (1 - root.return-u);
+    private property <float> lift: root.drag-returning
+        ? root.return-from-lift * (1 - root.return-eased)
+        : root.drag-lifted
+            ? (root.lifting ? root.lift-from + (1 - root.lift-from) * root.lift-eased : 1)
+            : 0;
+    changed lift-u => {
+        if root.lifting && root.lift-u >= 1 {
+            root.lifting = false;
+        }
+    }
+    changed return-u => {
+        if root.returning && root.return-u >= 1 {
+            if root.drag-returning {
+                root.tip-last-text = root.overlay-name;
+                root.tip-last-x = root.slot-x(ClientBarData.return-index) + ClientBarData.button_width / 2;
+            }
+            root.returning = false;
+            ClientBarData.return-index = -1;
+            ClientBarData.return-id = "";
+        }
+    }
+    changed drag-lifted => {
+        if root.drag-lifted {
+            if root.drag-returning && ClientBarData.return-id == ClientBarData.drag-id {
+                let resume-x = root.overlay-base-x;
+                let resume-lift = root.lift;
+                ClientBarData.grab-x = ClientBarData.drag-x - resume-x;
+                root.lift-from = resume-lift;
+            } else {
+                root.lift-from = 0;
+            }
+            if root.drag-returning {
+                root.returning = false;
+                ClientBarData.return-index = -1;
+                ClientBarData.return-id = "";
+            }
+            root.last-lift = 1;
+            if Theme.motion_lift > 0ms {
+                root.lift-started = animation-tick();
+                root.lifting = true;
+            } else {
+                root.lifting = false;
+            }
+        } else if !root.drag-returning {
+            root.last-lift = root.lifting ? root.lift-from + (1 - root.lift-from) * root.lift-eased : 1;
+            root.lifting = false;
+            root.lift-from = 0;
+        }
+    }
+    changed drag-returning => {
+        if root.drag-returning {
+            root.return-from-lift = root.lifting
+                ? root.lift-from + (1 - root.lift-from) * root.lift-eased
+                : root.last-lift;
+            root.lifting = false;
+            root.lift-from = 0;
+            root.last-lift = 1;
+            if Theme.motion_reorder > 0ms {
+                root.return-started = animation-tick();
+                root.returning = true;
+            } else {
+                root.returning = false;
+                ClientBarData.return-index = -1;
+                ClientBarData.return-id = "";
+            }
+        } else {
+            root.returning = false;
+        }
+    }
+    private property <length> clamped-drag-x: clamp(
+        ClientBarData.drag-x - ClientBarData.grab-x,
+        ClientBarData.all_button_width,
+        max(ClientBarData.all_button_width, i-flick.content-width - ClientBarData.button_width)
+    );
+    private property <length> clamped-return-x: clamp(
+        ClientBarData.return-x,
+        ClientBarData.all_button_width,
+        max(ClientBarData.all_button_width, i-flick.content-width - ClientBarData.button_width)
+    );
+    private property <length> overlay-base-x: root.drag-returning
+        ? root.clamped-return-x + (root.slot-x(ClientBarData.return-index) - root.clamped-return-x) * root.return-eased
+        : root.clamped-drag-x;
+    private property <float> target-scale: Theme.reduce_motion ? 1 : Theme.drag_scale;
+    private property <float> overlay-scale: 1 + (root.target-scale - 1) * root.lift;
+
+    private property <bool> drag-overlay-active: root.drag-lifted || root.drag-returning;
+    private property <int> overlay-index: root.drag-returning
+        ? ClientBarData.return-index
+        : ClientBarData.drag_index;
+    private property <string> overlay-id: root.drag-overlay-active
+        ? ClientBarData.items[root.overlay-index].plugin_id
+        : "";
+    private property <string> overlay-name: root.drag-overlay-active
+        ? ClientBarData.items[root.overlay-index].name
+        : "";
+    private property <length> overlay-content-x: root.overlay-base-x + ClientBarData.button_width / 2;
+
+    private property <string> tip-target-id: root.drag-overlay-active
+        ? root.overlay-id
+        : (root.hover-valid ? root.hover-id : "");
+    private property <string> tip-target-name: root.drag-overlay-active
+        ? root.overlay-name
+        : (root.hover-valid ? ClientBarData.items[root.hover-index].name : "");
+    private property <bool> tip-active: root.tip-target-id != "";
+
+    // 保留淡出期间的文字与内容坐标；从隐藏出现时直接落位，不从旧位置滑入。
+    private property <string> tip-last-text: "";
+    private property <length> tip-last-x: Theme.zero;
+
+    private property <bool> tip-opacity-moving: false;
+    private property <duration> tip-opacity-started;
+    private property <float> tip-opacity-from: 0;
+    private property <float> tip-opacity-to: 0;
+    private property <float> tip-opacity-u: !root.tip-opacity-moving || Theme.motion_hover == 0ms ? 1
+        : clamp((animation-tick() - root.tip-opacity-started) / Theme.motion_hover, 0, 1);
+    private property <float> tip-opacity-eased: 1 - (1 - root.tip-opacity-u) * (1 - root.tip-opacity-u) * (1 - root.tip-opacity-u);
+    private property <float> tip-shown-opacity: root.tip-opacity-moving
+        ? root.tip-opacity-from + (root.tip-opacity-to - root.tip-opacity-from) * root.tip-opacity-eased
+        : root.tip-opacity-to;
+    changed tip-opacity-u => {
+        if root.tip-opacity-moving && root.tip-opacity-u >= 1 {
+            root.tip-opacity-moving = false;
+        }
+    }
+
+    private property <bool> tip-sliding: false;
+    private property <duration> tip-slide-started;
+    private property <length> tip-slide-from-x: Theme.zero;
+    private property <length> tip-slide-to-x: Theme.zero;
+    private property <float> tip-slide-u: !root.tip-sliding || Theme.motion_hover == 0ms ? 1
+        : clamp((animation-tick() - root.tip-slide-started) / Theme.motion_hover, 0, 1);
+    private property <float> tip-slide-eased: 1 - (1 - root.tip-slide-u) * (1 - root.tip-slide-u) * (1 - root.tip-slide-u);
+    private property <length> tip-content-x: root.drag-overlay-active
+        ? root.overlay-content-x
+        : root.tip-sliding
+            ? root.tip-slide-from-x + (root.tip-slide-to-x - root.tip-slide-from-x) * root.tip-slide-eased
+            : root.tip-last-x;
+    changed tip-slide-u => {
+        if root.tip-sliding && root.tip-slide-u >= 1 {
+            root.tip-last-x = root.tip-slide-to-x;
+            root.tip-sliding = false;
+        }
+    }
+
+    function sync-tip-opacity(want-active: bool) {
+        let target: float = want-active ? 1 : 0;
+        let current = root.tip-shown-opacity;
+        if Theme.motion_hover == 0ms || current == target {
+            root.tip-opacity-from = target;
+            root.tip-opacity-to = target;
+            root.tip-opacity-moving = false;
+        } else {
+            root.tip-opacity-from = current;
+            root.tip-opacity-to = target;
+            root.tip-opacity-started = animation-tick();
+            root.tip-opacity-moving = true;
+        }
+    }
+
+    changed drag-overlay-active => {
+        if root.drag-overlay-active {
+            root.tip-last-text = root.overlay-name;
+            root.tip-last-x = root.overlay-content-x;
+            root.tip-sliding = false;
+        }
+    }
+    changed overlay-content-x => {
+        if root.drag-overlay-active {
+            root.tip-last-x = root.overlay-content-x;
+        }
+    }
+    changed tip-target-name => {
+        if root.tip-active {
+            root.tip-last-text = root.tip-target-name;
+        }
+    }
+    changed tip-target-id => {
+        if root.drag-overlay-active {
+            root.tip-last-text = root.overlay-name;
+            root.tip-last-x = root.overlay-content-x;
+            root.tip-sliding = false;
+            root.sync-tip-opacity(true);
+        } else if root.tip-target-id != "" {
+            let next-x = root.slot-x(root.hover-index) + root.slot-w(root.hover-index) / 2;
+            let was-visible = root.tip-shown-opacity > 0;
+            let cur-x = root.tip-sliding
+                ? root.tip-slide-from-x + (root.tip-slide-to-x - root.tip-slide-from-x) * root.tip-slide-eased
+                : root.tip-last-x;
+            root.tip-last-text = root.tip-target-name;
+            if !was-visible || Theme.motion_hover == 0ms || cur-x == next-x {
+                root.tip-last-x = next-x;
+                root.tip-slide-from-x = next-x;
+                root.tip-slide-to-x = next-x;
+                root.tip-sliding = false;
+            } else {
+                root.tip-slide-from-x = cur-x;
+                root.tip-slide-to-x = next-x;
+                root.tip-slide-started = animation-tick();
+                root.tip-sliding = true;
+            }
+            root.sync-tip-opacity(true);
+        } else {
+            if root.tip-sliding {
+                root.tip-last-x = root.tip-slide-from-x + (root.tip-slide-to-x - root.tip-slide-from-x) * root.tip-slide-eased;
+                root.tip-sliding = false;
+            }
+            root.sync-tip-opacity(false);
+        }
+    }
+
     private property <length> pointer-x: ClientBarData.drag-x + i-flick.content-x;
     private property <int> scroll-direction: pointer-x < Theme.zero || pointer-x >= i-flick.width ? 0
         : pointer-x < Theme.space_20 ? 1 : pointer-x > i-flick.width - Theme.space_20 ? -1 : 0;
     Timer {
-        running: ClientBarData.drag_index > 0 && ClientBarData.drag_moved && ClientBarData.drag-inside && root.scroll-direction != 0;
+        running: root.drag-valid && ClientBarData.drag_moved && ClientBarData.drag-inside && root.scroll-direction != 0;
         interval: Theme.drag_scroll_tick;
         triggered => {
             let next = clamp(i-flick.content-x + root.scroll-direction * Theme.space_8, min(Theme.zero, i-flick.width - i-flick.content-width), Theme.zero);
             let delta = i-flick.content-x - next;
             i-flick.content-x = next;
             ClientBarData.drag-x += delta;
-            ClientBarData.drop_index = clamp(ClientBarData.drop_at(ClientBarData.drag-x), 1, ClientBarData.items.length - 1);
+            if ClientBarData.items.length > 1 {
+                let next-drop = clamp(ClientBarData.drop_at(ClientBarData.drag-x), 1, ClientBarData.items.length - 1);
+                if ClientBarData.drop_index != next-drop {
+                    ClientBarData.drop_index = next-drop;
+                }
+            }
         }
     }
 
@@ -404,7 +728,6 @@ export component ClientBar {
             if (i-flick.content-width <= i-flick.width || event.delta-y == 0) {
                 return reject;
             }
-            root.tip-text = "";
             i-flick.content-x = clamp(i-flick.content-x + event.delta-y, i-flick.width - i-flick.content-width, Theme.zero);
             return accept;
         }
@@ -416,7 +739,7 @@ export component ClientBar {
             Rectangle {
                 x: root.line-x;
                 width: root.line-width;
-                height: round(Theme.client_bar_height * root.fill / 1phx) * 1phx;
+                height: round(Theme.client_bar_height * root.sel-fill / 1phx) * 1phx;
                 y: Theme.client_bar_height - self.height;
                 background: Theme.charge_off;
             }
@@ -436,14 +759,24 @@ export component ClientBar {
                     viewport-width: i-flick.width;
                     init => { if self.selected { root.pick(index); } }
                     changed selected => { if self.selected { root.pick(index); } }
+                    private property <string> tip-item-id: item.plugin_id;
+                    changed tip-item-id => {
+                        if (self.hovered && item.plugin_id != "") {
+                            root.hover-index = index;
+                            root.hover-id = item.plugin_id;
+                        } else if (self.hovered && root.hover-index == index) {
+                            root.hover-index = -1;
+                            root.hover-id = "";
+                        }
+                    }
                     changed hovered => {
                         // “全部”的名称已写在按钮上
                         if (self.hovered && item.plugin_id != "") {
-                            root.tip-id = item.plugin_id;
-                            root.tip-text = item.name;
-                            root.tip-center = self.absolute-position.x - root.absolute-position.x + self.width / 2;
-                        } else if (root.tip-id == item.plugin_id) {
-                            root.tip-text = "";
+                            root.hover-index = index;
+                            root.hover-id = item.plugin_id;
+                        } else if (root.hover-id == item.plugin_id) {
+                            root.hover-index = -1;
+                            root.hover-id = "";
                         }
                     }
                     focused => {
@@ -472,34 +805,19 @@ export component ClientBar {
         }
     }
 
-    if ClientBarData.return-index > 0 && ClientBarData.return-index < ClientBarData.items.length
-        && ClientBarData.items[ClientBarData.return-index].plugin_id == ClientBarData.return-id : Rectangle {
-        private property <float> landing: 0;
-        private property <float> magnification: Theme.drag_scale + (1 - Theme.drag_scale) * self.landing;
-        x: i-flick.content-x + ClientBarData.return-x + (ClientBarData.all_button_width + (ClientBarData.return-index - 1) * ClientBarData.button_width - ClientBarData.return-x) * landing - (self.width - ClientBarData.button_width) / 2;
-        width: ClientBarData.button_width * self.magnification; height: Theme.client_bar_height * self.magnification;
+    if root.drag-lifted || root.drag-returning : Rectangle {
+        width: ClientBarData.button_width * root.overlay-scale;
+        height: Theme.client_bar_height * root.overlay-scale;
+        x: i-flick.content-x + root.overlay-base-x - (self.width - ClientBarData.button_width) / 2;
         y: (Theme.client_bar_height - self.height) / 2;
         background: Theme.surface;
-        animate landing { duration: Theme.motion_reorder; easing: ease-out; }
-        Timer {
-            interval: Theme.motion_next_tick; running: parent.landing == 0;
-            triggered => { parent.landing = 1; }
-        }
-        Timer {
-            interval: Theme.motion_next_tick; running: parent.landing >= 1;
-            triggered => { ClientBarData.return-index = -1; }
-        }
-        ClientFace { item: ClientBarData.items[ClientBarData.return-index]; magnification: parent.magnification; }
-    }
-    if ClientBarData.drag_index > 0 && ClientBarData.drag_index < ClientBarData.items.length && ClientBarData.items[ClientBarData.drag_index].plugin_id == ClientBarData.drag-id && ClientBarData.drag_moved : Rectangle {
-        private property <float> magnification: Theme.reduce_motion ? 1 : Theme.drag_scale;
-        x: i-flick.content-x + clamp(ClientBarData.drag-x - ClientBarData.grab-x - (self.width - ClientBarData.button_width) / 2, ClientBarData.all_button_width, i-flick.content-width - self.width);
-        width: ClientBarData.button_width * self.magnification;
-        height: Theme.client_bar_height * self.magnification;
-        y: (Theme.client_bar_height - self.height) / 2;
-        background: Theme.surface;
-        border-color: Theme.charge;
+        border-color: Theme.charge.with-alpha(root.lift);
         border-width: Theme.border_width;
-        ClientFace { item: ClientBarData.items[ClientBarData.drag_index]; magnification: parent.magnification; }
+        ClientFace {
+            item: root.drag-returning
+                ? ClientBarData.items[ClientBarData.return-index]
+                : ClientBarData.items[ClientBarData.drag_index];
+            magnification: root.overlay-scale;
+        }
     }
 }

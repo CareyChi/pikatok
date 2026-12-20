@@ -227,6 +227,8 @@ pub enum WriteRequest {                // 写线程的输入，覆盖全部写�
 | K13 | 推理强度与会话标识 | 标准记录可选 `effort`（api_version 仍为 1），迁移 8；按客户端记录或会话目录归组，按用量摘要重读保留去重键和金额 | 虚构样本覆盖有无强度、优先级、压缩与会话目录；迁移、重读与汇总对照 | ✔ 完成 |
 | K14 | 会话读取器 | 从已计量请求找到已授权本机文件，优先主文件；后台批次、取消与代际隔离、变更失效、按位置取全文、文件增长及无映射回退；正文不入库 | 1/20/150 MiB 虚构负载、根目录隔离和重读；生产 Reader 集成 | 进行中 |
 | K15 | 耗时与首字时间存储 | [data-model.md](data-model.md)：model 两个可选字段与速率函数，迁移 10，明细写入读回，`daily_rollup` 与 `session_hours` 的合计列 | `cargo test -p model -p store`：升级、更新、删除、重建后合计与明细一致 | ✔ 完成 |
+| K16 | 会话信息存储与查询 | [data-model.md](data-model.md) §2；按插件与会话保存命名元数据，分组一次取得，不逐条查库 | 迁移、重复写、跨文件先后、同标识插件隔离；百万条请求首屏分组及命名查询 ≤ 100 ms（不含界面绘制） | ✔ 完成 |
+| K17 | 小时用量序列 | 依 `usage_events_ts` 索引一次范围查询 `usage_events`，按整数 `(ts - 起点) / 3600000` 分桶；滚动范围的锚点分钟并入第 24 桶。字段与日序列一致，可按插件过滤；沿用整数计价，不新增表、迁移或汇总 | 各小时可加总字段等于同范围总量；比例由分子分母求得。验证边界、插件筛选与百万条请求下的查询耗时和计划 | ✔ 完成 |
 
 ## 3. 插件框架（plugin crate）
 
@@ -269,6 +271,7 @@ pub fn eval(expr: &Expr, scope: &Scope) -> Result<Value, EvalError>;
 | E11 | 按需会话投影 | [plugin-spec.md](plugin-spec.md) §4.7 复用 stream、表达式与数组展开，六种消息类别；SQLite 只读绑定，分文件来源纳入授权 | 十五个内置插件虚构样本、混合流与根目录边界；schema 同步 | 进行中 |
 | E12 | 耗时字段与时间差表达式 | [plugin-spec.md](plugin-spec.md) §5、§8、§11：`emit.duration_ms`、`emit.first_token_ms`、`elapsed`，schema 同步，去重摘要排除 | `cargo test -p plugin -p ingest` | ✔ 完成 |
 | E13 | 内置插件的耗时取值 | 9 个用量插件按 [sources.md](sources.md) §2.0 声明 `duration_ms` 与 `first_token_ms`，样本与期望结果同步 | 内置插件样本；新旧清单去重摘要一致 | ✔ 完成 |
+| E14 | 规则输出会话信息 | [plugin-spec.md](plugin-spec.md) §4.3、§5.2、§11；与用量独立的声明、Schema 和摘要规则 | 仅会话与混合输出、旧清单兼容、去重摘要不变 | ✔ 完成 |
 
 ## 4. 用量引擎（ingest crate）
 
@@ -393,6 +396,7 @@ impl Watcher { pub fn start(discovery: &Discovery, tx: crossbeam_channel::Sender
 | I06 | 首次导入与重读 | 全量扫描、按文件分批提交、进度信号；首次导入保留二级索引，按完整文件/批次提交；恢复以已提交进度为准（[data-model.md](data-model.md) §2）；app 侧接入：启动时读 `plugins` 表并按 E05 比对，内置插件首次出现时以 `enabled: Some(true)` 写入行；导入期间的新写入照常处理；`reread_plugin` 分两阶段：① 对 `files` 表中该插件的每一行，文件仍存在、或已消失且 `drop_vanished` 为真时发出 `reset_file`（已消失且不删除的保留其历史记录），并丢弃内存中该插件的全部文件状态；② 全部清除发出后，按当前清单的根目录与数据流重新发现文件并从头读取。全部完成后 `reread_done`；中途退出时摘要未更新，下次启动整体重来 | C07 生成的 1 GB 合成日志 ≤ 20 s（[requirements.md](requirements.md) §4）；单测：重读后无重复计数；重读不沿用旧偏移；同一记录出现在两个文件且 `on_duplicate = "max"` 时，改规则后的重读结果不与旧值合并；数据流删除后其旧文件不再读取；去重键变化后已消失文件的旧记录被删除 | ✔ 完成 |
 | I07 | 内置插件样本测试 | 遍历 `plugins/*` 运行用量样本（含分步增量用例），比对原始输出与按去重策略合并后的最终记录（[plugin-spec.md](plugin-spec.md) §9.1） | 测试通过 | ✔ 完成 |
 | I08 | 首次与增量扫描 | 限量并发读取、字节预筛和目录剪枝，稳定合并到单写线程；保留索引并向概览发送节流进度 | 两次本机隔离扫描、串行逐条比对，以及会话分组/首批数据显示延迟 | 进行中 |
+| I09 | 会话信息采集 | [plugin-spec.md](plugin-spec.md) §5.2；共用文件扫描、游标和事务；读时截断提示词 | 多格式、跨文件顺序、跳过注入、增量和旧库补名；已消失日志的历史不变 | ✔ 完成 |
 
 ## 5. 计价（pricing crate）
 
@@ -482,10 +486,11 @@ pub enum QuotaOutcome {
 | Q02 | 凭据读取 | `root_file`/`path`/钥匙串候选、平台限定、`json`/`text` 格式、`fields`（值须为字符串或数字；`text` 内容为 JSON 对象或数组时拒绝）、`expires_at`；每次重新读取、不缓存 | 单测：候选顺序、过期、字段缺失、字段取到对象 | ✔ 完成 |
 | Q03 | 请求执行 | 模板（输入、凭据、前序响应引用）、`query` 与 `if_input`、`body` 序列化、代入编码与控制字符检查、可选输入省略、主机与端口规则、凭据只发往 `hosts`、HTTPS 与不降级的同主机重定向、超时与大小上限、日志脱敏（[plugin-spec.md](plugin-spec.md) §6.2、§6.4） | 单测（替换 `HttpClient`）：每条规则一个用例 | ✔ 完成 |
 | Q04 | 错误分类与报告映射 | [plugin-spec.md](plugin-spec.md) §6.3 错误规则与缺省分类；§7 窗口与余额映射（`each`/`where`/`optional`、比例计算、单位与币种、`id` 重复） | 单测 | ✔ 完成 |
-| Q05 | 刷新计划与快照 | 刷新间隔取账户设置，未设置时依次取设置 `quota_refresh_secs`、插件 `refresh_secs`、设置 `default_refresh_secs`，计划间隔不小于 60 秒；查询轮次之间有全局最小间隔 60 秒：每轮开始时把本地时间记入设置文件 `quota.last_refresh_at`，启动时若距记录不足 60 秒，首轮推迟到“记录时间 + 60 秒”，手动与面板触发的刷新在下限内保持待处理、到点执行一次；打开面板时刷新获取时间超过 60 秒的账户；失败保留上次数据并按计划继续（不追加重试）；快照变化才写、保留 180 天；被动与主动来源按时间合并；余额可用天数（过去 7 日余额下降量的日均） | 单测：计划时序、间隔优先级、全局下限与记录、合并、可用天数 | ✔ 完成 |
+| Q05 | 刷新计划与快照 | 刷新间隔取账户设置，未设置时依次取设置 `quota_refresh_secs`、插件 `refresh_secs`、设置 `default_refresh_secs`，计划间隔不小于 60 秒；查询轮次之间有全局最小间隔 60 秒：每轮开始时把本地时间记入设置文件 `quota.last_refresh_at`，启动时若距记录不足 60 秒，首轮推迟到“记录时间 + 60 秒”，手动与面板触发的刷新在下限内保持待处理、到点执行一次；打开面板时刷新获取时间超过 60 秒的账户；查询失败时保留上次数据。非“仅手动”账户遇到连接失败或超时（`network`），从本次查询发起时刻起算 60 秒再重试，仍为 `network` 则每 60 秒再试，不限次数；成功或遇到其他错误即回到账户自己的刷新间隔。仅手动账户不自动重试，其他错误不追加重试。重试遵守轮次间 60 秒全局最小间隔，期间保留错误提示；快照变化才写、保留 180 天；被动与主动来源按时间合并；余额可用天数（过去 7 日余额下降量的日均） | 单测：计划时序、间隔优先级、全局下限与记录、合并、可用天数 | ✔ 完成 |
 | Q06 | 阈值提醒 | 窗口阈值与余额阈值；`alerts_sent` 去重与重新生效（[data-model.md](data-model.md) §2）；系统通知（Windows 与 Linux） | 单测：同周期不重复；手动：Windows 上通知弹出 | 进行中 |
 | Q07 | 额度样本测试与工具 | 遍历 `plugins/*` 运行额度样本（模拟响应、期望请求、期望报告）；`pikatok-report plugin run --quota` | 测试通过；手动运行示例插件 | ✔ 完成 |
 | Q08 | 启动时重复弹出相同的额度提醒 | 现象：启动时有额度不足会连续弹出两次相同的系统通知（[bugs.md](bugs.md) B09）。疑似根因：默认阈值 [80, 95]，启动首查时窗口已用 ≥95% 会对两个阈值各发一条，正文不含阈值而相同（`crates/quota/src/alerts.rs` 的 `evaluate_alerts`，既有测试 `multiple_thresholds_notify_once_each_and_ignore_other_currencies`）。修复：同一窗口一次评估越过多个阈值只发一条通知，各已越过的阈值都写入已通知记录；先写复现测试，改既有测试契约，不改去重与重新生效规则 | 单测复现并修复；`cargo test -p quota`、`cargo test -p app --lib quota_service` | 未开始 |
+| Q09 | 额度网络错误重试 | `crates/quota/src/schedule.rs`；按本节 Q05 调度 | 单测：网络失败 60 秒后重试、连续网络失败、成功后恢复账户间隔、其他错误不重试、仅手动不重试；轮次满足全局下限 | 未开始 |
 
 ## 7. 内置插件（plugins/）
 
@@ -536,7 +541,8 @@ pub enum QuotaOutcome {
 | G32 | `novita` | 余额 | ✔ 完成 |
 | G33 | `xiaomi-mimo` | 余额 | ✔ 完成 |
 | G34 | `xiaomi-mimo-token-plan` | 套餐 | ✔ 完成 |
-| G43 | `claude-code`、`codebuddy`、`workbuddy`、`qoder-cn`、`pi`、`deepseek-harness`、`opencode`、`mcode` | 会话标题 `session_title`（只取客户端的标题字段；标题在另一个文件的 `codex`、`kimi-code`、`antigravity`、`codebuddy-ide` 与未记录标题的 `raccoon-work`、`box-agent` 暂不提供，仍显示会话标识或“未知会话”） | ✔ 完成 |
+| G43 | `claude-code`、`codebuddy`、`workbuddy`、`qoder-cn`、`pi`、`deepseek-harness`、`opencode`、`mcode` | 从用量记录提取既有 `session_title`（K12）；独立名称及父关系见 G44 | ✔ 完成 |
+| G44 | 有本机结构依据的内置用量插件 | 按 [sources.md](sources.md) §2.19 声明可核实的真实标题、首条用户提示词及父会话；同步访问声明与虚构样本，无可靠字段不猜 | ✔ 完成 |
 | G35 | `zhipu-balance` | 余额 | 未开始 |
 | G36 | `zenmux` | 订阅窗口 | ✔ 完成 |
 | G37 | `opencode-go` | 用量窗口 | 未开始 |
@@ -622,9 +628,10 @@ pub enum QuotaOutcome {
 | --- | --- | --- | --- | --- |
 | C01 | CI | §9.2 的工作流与脚本（已从 Pikalot-Monitor 适配，脚本测试与 actionlint 本机通过）；Linux 依赖白名单在 X01 定出渲染后端后核定 | 推送后 CI 在 `main` 通过；首个含 `Cargo.toml` 的推送产出四个目标的开发版 | ✔ 完成 |
 | C02 | 首个正式版 | §9.1 图标与版本信息；README 的安装说明与 Linux 运行依赖；按 §9.2 产出首个正式版 | Windows x64 包在未装 VC++ 运行库的系统上解压即可运行；Linux 包通过 CI 的依赖检查，README 注明 Linux 包未经实机验证 | 未开始 |
-| C03 | 版本检查 | 设置中手动检查 GitHub 最新 Release 并显示结果；自动检查、下载与安装见 C09 | 手动 | 进行中 |
+| C03 | 版本检查 | 设置中手动检查 GitHub 最新 Release 并显示结果；自动检查见 C11，下载与安装见 C09 | 手动 | 进行中 |
 | C04 | 性能测量 | 启动、内存、导入、查询的测量方法与记录，数据用 C07 生成 | 产出 [requirements.md](requirements.md) §4.1 的一行记录 | 进行中 |
 | C07 | 合成数据 | 自行定义一个虚构的 `jsonl` 格式及其插件清单（按 [plugin-spec.md](plugin-spec.md) 编写，放在 `crates/ingest/tests/fixtures/synthetic/`），生成可指定规模的该格式日志；向数据库填充指定条数的合成请求（分布于多个插件、模型、项目、档位与计价状态） | 生成 1 GB 日志与百万条请求各一次，供 I06、K07 验收 | ✔ 完成 |
 | C08 | 发行目录布局 | 内置插件与价格表移出可执行文件，改为程序目录下的外部文件，价格数据合为单一 `prices.json`（[architecture.md](architecture.md) §4）；构建脚本复制到构建输出目录；§9.2 的打包与产物核对同步；性能测量脚本复制整个布局 | `cargo test --workspace`；本机构建的程序目录含 `data/builtin/` 且启动后插件与价格可用；推送后 CI 通过，产物内容与 §9.2 一致 | 进行中 |
 | C09 | 软件更新 | [ui.md](ui.md) §4.9 的检查、版本比较、下载与校验、安装与回滚、新进程交接（Windows）；设置 `[update]`（[data-model.md](data-model.md) §3）；检查与下载的出站主机进入主机列表；Linux 只检查并打开发行页 | 单测：版本比较、摘要与大小校验、安装与回滚（临时目录，不碰程序自身）；手动：用本机构建与模拟发行页走一遍 | 未开始 |
 | C10 | 模拟更新 | [ui.md](ui.md) §4.6 开发者：设置 `[developer]`（[data-model.md](data-model.md) §3）；`simulate_update` 开启时版本检查把当前通道的最佳候选视为新版本，下载、校验、安装与交接流程不变 | 单测：开启时同版本与更低版本的发行版判为可更新，关闭时行为不变；手动：开启后走完一次真实更新 | 未开始 |
+| C11 | 周期检查更新 | `crates/app/src/update_service.rs`；[ui.md](ui.md) §4.6、§4.9 | 单测：周期触发、关闭不触发、忙时跳过不补查、周期检查失败保留已有新版本状态 | 未开始 |

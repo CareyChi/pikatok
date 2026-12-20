@@ -706,13 +706,14 @@ pub fn attach(window: &MainWindow, update: &UpdateHandle) {
             );
             match action {
                 UpdateClickAction::StartSelfUpdate => {
+                    // 下载状态由后台确认；入队并不意味着候选仍适用于最新设置。
                     if let Some(window) = weak.upgrade()
                         && !window.get_update_card_mode()
+                        && let Err(error) =
+                            control.start_update_with_geometry(capture_geometry(&window))
+                        && !matches!(error, crate::update_service::UpdateServiceError::Busy)
                     {
-                        match control.start_update_with_geometry(capture_geometry(&window)) {
-                            Ok(()) => enter_card(&window),
-                            Err(error) => eprintln!("启动软件更新失败：{error}"),
-                        }
+                        eprintln!("启动软件更新失败：{error}");
                     }
                 }
                 UpdateClickAction::OpenReleasePage(url) => {

@@ -1,10 +1,13 @@
 mod mapping;
 
 use memchr::memmem::Finder;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use jiff::Timestamp;
-use model::{DuplicatePolicy, QuotaWindow, UsageRecord};
+use model::{DuplicatePolicy, QuotaWindow, SessionInfo, UsageRecord};
 use plugin::{
     Condition, DeltaState, Each, EvalError, Expr, FileInfo, Position, Rule, Scope, Stream,
     eval_condition, eval_expr,
@@ -55,6 +58,7 @@ impl FileContext {
 #[derive(Debug, Default)]
 pub struct Output {
     pub records: Vec<(UsageRecord, DuplicatePolicy)>,
+    pub session_info: Vec<SessionInfo>,
     pub quota: Vec<(Vec<QuotaWindow>, Timestamp)>,
     pub bad_records: u64,
     pub last_error: Option<String>,
@@ -66,12 +70,23 @@ impl Output {
         *failed = true;
         self.last_error = Some(error.to_string());
     }
+
+    fn rule_error(&mut self, rule: &Rule, error: &Failure, failed: &mut bool) {
+        if rule.session_info.is_some() && rule.emit.is_none() && rule.quota.is_none() {
+            self.last_error = Some(error.to_string());
+        } else {
+            self.fail(error, failed);
+        }
+    }
 }
 
 pub struct StreamRunner {
     plugin_id: String,
     stream: Stream,
     prefilter: Option<Prefilter>,
+    metadata_only: bool,
+    // set / document_context 中直接作为 prompt 使用的字符串只能跨行保存其短名。
+    prompt_vars: BTreeSet<String>,
 }
 
 impl StreamRunner {
@@ -82,6 +97,7 @@ impl StreamRunner {
             if let Some(vars) = &rule.set
                 && rule.when.is_none()
                 && rule.emit.is_none()
+                && rule.session_info.is_none()
                 && rule.quota.is_none()
                 && rule.each.is_none()
                 && vars.iter().all(|(key, expr)| {
@@ -107,11 +123,36 @@ impl StreamRunner {
             plugin_id: plugin_id.into(),
             stream: stream.clone(),
             prefilter,
+            prompt_vars: prompt_context_keys(stream),
+            metadata_only: stream.rule.iter().any(|r| r.session_info.is_some())
+                && stream
+                    .rule
+                    .iter()
+                    .all(|r| r.emit.is_none() && r.quota.is_none()),
         })
     }
 
     pub fn prefilter(&self) -> Option<Prefilter> {
         self.prefilter.clone()
+    }
+
+    pub(crate) fn metadata_only(&self) -> bool {
+        self.metadata_only
+    }
+
+    /// 旧清单的检查点可能保留了本版才用于 prompt 的变量；恢复和中间批均不能再写回原串。
+    pub(crate) fn restore_checkpoint(
+        &self,
+        saved: &mut Map<String, Json>,
+    ) -> Result<FileContext, IngestError> {
+        if let Some(vars) = saved.get_mut("vars").and_then(Json::as_object_mut) {
+            for name in &self.prompt_vars {
+                if let Some(value) = vars.get_mut(name) {
+                    shorten_prompt(value);
+                }
+            }
+        }
+        FileContext::from_state(saved)
     }
 
     pub fn document_context(
@@ -139,6 +180,7 @@ impl StreamRunner {
                     },
                     position,
                     &mut staged,
+                    self.prompt_vars.contains(name),
                 )
                 .map_err(Failure::manifest)?;
             }
@@ -185,17 +227,22 @@ impl StreamRunner {
             match when {
                 Ok(false) => continue,
                 Err(error) => {
-                    out.fail(&Failure::eval("when", &error), &mut failed);
+                    out.rule_error(rule, &Failure::eval("when", &error), &mut failed);
                     continue;
                 }
                 Ok(true) => {}
             }
             if let Some(vars) = &rule.set {
                 for (name, expr) in vars {
-                    if let Err(error) =
-                        set_var(name, expr, &scope, self.position(index, "set"), ctx)
-                    {
-                        out.fail(&error, &mut failed);
+                    if let Err(error) = set_var(
+                        name,
+                        expr,
+                        &scope,
+                        self.position(index, "set"),
+                        ctx,
+                        self.prompt_vars.contains(name),
+                    ) {
+                        out.rule_error(rule, &error, &mut failed);
                     }
                 }
             }
@@ -214,12 +261,16 @@ impl StreamRunner {
                         Ok(true) => execute(element, out, &mut element_failed),
                         Ok(false) => {}
                         Err(error) => {
-                            out.fail(&Failure::eval("each.where", &error), &mut element_failed);
+                            out.rule_error(
+                                rule,
+                                &Failure::eval("each.where", &error),
+                                &mut element_failed,
+                            );
                         }
                     }
                 });
                 if let Err(error) = result {
-                    out.fail(&error, &mut failed);
+                    out.rule_error(rule, &error, &mut failed);
                 }
             } else {
                 execute(scope, out, &mut failed);
@@ -249,6 +300,16 @@ impl StreamRunner {
                 Err(error) => out.fail(&error, failed),
             }
         }
+        if let Some(info) = &rule.session_info {
+            match fields.session_info(info, &self.plugin_id) {
+                Ok(Some(info)) => out.session_info.push(info),
+                Ok(None) => {}
+                Err(error) => {
+                    // 诊断指出声明中的字段，不记录字段值，也不将会话信息算作未识别用量。
+                    out.last_error = Some(error.to_string());
+                }
+            }
+        }
     }
 }
 
@@ -266,6 +327,7 @@ fn set_var(
     scope: &Scope<'_>,
     position: Position<'_>,
     ctx: &mut FileContext,
+    prompt: bool,
 ) -> Result<(), Failure> {
     let field = format!("{}.{}", position.field, name);
     let scope = Scope {
@@ -276,13 +338,69 @@ fn set_var(
         }),
         ..*scope
     };
-    let value = eval_expr(expr, &scope, &mut ctx.delta)
+    // prompt 的间接来源也不得借助 keyed elapsed 等把正文留在持久的用量状态。
+    let value = if prompt {
+        eval_expr(expr, &scope, &mut DeltaState::default())
+    } else {
+        eval_expr(expr, &scope, &mut ctx.delta)
+    };
+    let mut value = value
         .and_then(|value| value.map(to_json).transpose())
         .map_err(|error| Failure::eval(&field, &error))?
         .unwrap_or(Json::Null);
+    if prompt {
+        shorten_prompt(&mut value);
+    }
     check_var(&field, &value)?;
     ctx.vars.insert(name.into(), value);
     Ok(())
+}
+
+fn shorten_prompt(value: &mut Json) {
+    if let Json::String(text) = value {
+        *value = model::prompt_preview(text).map_or(Json::Null, Json::String);
+    }
+}
+
+/// 只沿会把字符串本身送入提示词的边回溯；条件、map 的查表键等并非正文。
+fn prompt_context_keys(stream: &Stream) -> BTreeSet<String> {
+    fn refs(expr: &Expr, keys: &mut BTreeSet<String>) {
+        if let Some(key) = &expr.ctx {
+            keys.insert(key.clone());
+        }
+        for list in [&expr.first, &expr.concat].into_iter().flatten() {
+            for item in list {
+                refs(item, keys);
+            }
+        }
+        if let Some(inner) = expr.regex.as_deref() {
+            refs(inner, keys);
+        }
+    }
+    let mut keys = BTreeSet::new();
+    for expr in stream
+        .rule
+        .iter()
+        .filter_map(|r| r.session_info.as_ref()?.prompt.as_ref())
+    {
+        refs(expr, &mut keys);
+    }
+    loop {
+        let before = keys.len();
+        for (key, src) in stream
+            .document_context
+            .iter()
+            .chain(stream.rule.iter().filter_map(|r| r.set.as_ref()))
+            .flatten()
+        {
+            if keys.contains(key) {
+                refs(src, &mut keys);
+            }
+        }
+        if before == keys.len() {
+            return keys;
+        }
+    }
 }
 
 fn conditions(conditions: Option<&[Condition]>, scope: &Scope<'_>) -> Result<bool, EvalError> {

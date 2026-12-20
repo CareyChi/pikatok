@@ -193,7 +193,7 @@ fn row_border_runs(
     runs
 }
 
-/// 从静止画面上/下边框行量出 6 个按钮的左右范围，并要求两行结果一致。
+/// 从静止画面上/下边框行量出 7 个按钮的左右范围，并要求两行结果一致。
 fn measure_range_buttons(
     w: u32,
     rgb: &[u8],
@@ -207,13 +207,13 @@ fn measure_range_buttons(
     let bottom_runs = row_border_runs(w, rgb, scale, geom.bottom_row, geom.bottom_inset, is_border);
     assert_eq!(
         top_runs.len(),
-        6,
-        "静止画面上边框行应量出 6 个按钮，实际 {top_runs:?}"
+        7,
+        "静止画面上边框行应量出 7 个按钮，实际 {top_runs:?}"
     );
     assert_eq!(
         bottom_runs.len(),
-        6,
-        "静止画面下边框行应量出 6 个按钮，实际 {bottom_runs:?}"
+        7,
+        "静止画面下边框行应量出 7 个按钮，实际 {bottom_runs:?}"
     );
     for (i, (t, b)) in top_runs.iter().zip(&bottom_runs).enumerate() {
         assert!(
@@ -290,7 +290,7 @@ fn check_range_box_frame(
     Ok(((left, right), crossed_gap))
 }
 
-/// 列表行悬停：60 ms 进入终值；移开后 60 ms 仍为中间值、130 ms 回到静止底色。
+/// 列表行悬停（docs/ui.md §2.3）：进入 100 ms、离开 200 ms。
 fn verify_ledger_row_hover(rig: &Rig, win: &MainWindow, scale: f32) {
     let theme = win.global::<Theme>();
     let rest = color(theme.get_row_bg());
@@ -307,26 +307,34 @@ fn verify_ledger_row_hover(rig: &Rig, win: &MainWindow, scale: f32) {
     };
     pointer(win, 100., 10.);
     rig.draw((40, 426, 40, 26), scale);
-    rig.advance(200);
+    rig.advance(250);
     assert_eq!(sample(), rest, "静止列表行应为 row_bg 底色");
 
     pointer(win, 100., 439.);
     rig.draw((40, 426, 40, 26), scale);
     rig.advance(60);
-    assert_eq!(sample(), hovered, "悬停 60ms 后列表行底色应已到终值");
+    let enter_mid = sample();
+    assert!(
+        distance(rest, enter_mid) > 0
+            && distance(enter_mid, hovered) > 0
+            && distance(rest, enter_mid) + distance(enter_mid, hovered) == distance(rest, hovered),
+        "悬停进入 60ms 时列表行底色应处于中间值：{rest:?} -> {enter_mid:?} -> {hovered:?}"
+    );
+    rig.advance(40);
+    assert_eq!(sample(), hovered, "悬停 100ms 后列表行底色应已到终值");
 
     pointer(win, 100., 10.);
     rig.draw((40, 426, 40, 26), scale);
-    rig.advance(60);
+    rig.advance(100);
     let mid = sample();
     assert!(
         distance(hovered, mid) > 0
             && distance(mid, rest) > 0
             && distance(hovered, mid) + distance(mid, rest) == distance(hovered, rest),
-        "移开 60ms 后应处于中间值：{hovered:?} -> {mid:?} -> {rest:?}"
+        "移开 100ms 后应处于中间值：{hovered:?} -> {mid:?} -> {rest:?}"
     );
-    rig.advance(70);
-    assert_eq!(sample(), rest, "移开 130ms 后列表行底色应回到原色");
+    rig.advance(100);
+    assert_eq!(sample(), rest, "移开 200ms 后列表行底色应回到原色");
 }
 fn color(c: slint::Color) -> [u8; 3] {
     [c.red(), c.green(), c.blue()]
@@ -640,7 +648,7 @@ fn production_motion_frames() {
             }
         }
         pointer(&win, 1138., 20.);
-        s.record("U64-hover", (1040, 0, 120, 40), [15, 45, 75, 105]);
+        s.record("U64-hover", (1040, 0, 120, 40), [15, 30, 45, 60]);
         win.window().dispatch_event(WindowEvent::PointerExited);
         win.set_active_view(MainView::Pricing);
         s.record("U65-navigation", (0, 0, 330, 40), [20, 70, 140, 215]);
@@ -655,7 +663,7 @@ fn production_motion_frames() {
         let range_y = (theme.get_titlebar_height() + theme.get_client_bar_height()).round() as u32;
         let range_crop = (0, range_y, 900, 44);
         let geom = RangeRowGeometry::from_theme(&theme, range_y, scale);
-        // 切换前的静止画面：从按钮上/下边框行量出 6 个按钮与 5 个空隙。
+        // 切换前的静止画面：从按钮上/下边框行量出 7 个按钮与 6 个空隙。
         let (rest_w, _, rest_rgb) = rig.draw(range_crop, scale);
         let buttons = measure_range_buttons(rest_w, &rest_rgb, scale, &geom, hairline, yellow);
         let gaps: Vec<(f32, f32)> = buttons.windows(2).map(|w| (w[0].1, w[1].0)).collect();
@@ -668,7 +676,7 @@ fn production_motion_frames() {
                 (scale * 100.) as u32
             );
         }
-        let target_btn = buttons[3];
+        let target_btn = buttons[4];
         win.set_active_preset(RangePreset::ThisMonth);
         let mut crossed_sample = None;
         let margin = geom.top_inset.max(geom.bottom_inset);
@@ -735,43 +743,67 @@ fn production_motion_frames() {
             "终点黄框应与“本月”按钮边界 {target_btn:?} 相差不超过 1 逻辑像素，实际 {end_box:?}"
         );
         clients.set_selected_plugin_id("N".into());
+        // 强调条与选中底同步滑动 240 ms（ease-in-out），前半程收拢到底、后半程展开至满高。
         s.record_with(
             "U68-client",
             (0, 40, 425, 73),
-            [35, 130, 255, 410],
+            [40, 120, 180, 240],
             |time, w, rgb| {
                 let at = |x, y| pixel(w, rgb, scale, x, y);
-                let line: Vec<_> = (1..425).filter(|x| at(*x as f32, 71.3) == yellow).collect();
+                let line: Vec<usize> = (0..425).filter(|x| at(*x as f32, 71.3) == yellow).collect();
                 let ends = (*line.first().expect("底部亮条"), *line.last().unwrap());
+                let probe_left = (ends.0 + 2).min(424) as f32;
+                let probe_right = ends.1.saturating_sub(2) as f32;
+                let fill_height = (0..70)
+                    .filter(|&y| {
+                        at(probe_left, y as f32) == fill || at(probe_right, y as f32) == fill
+                    })
+                    .count();
+                let fill_row: Vec<_> = (0..425).filter(|x| at(*x as f32, 68.) == fill).collect();
+                if let (Some(&fl), Some(&fr)) = (fill_row.first(), fill_row.last()) {
+                    assert!(
+                        (fl as isize - ends.0 as isize).abs() <= 1
+                            && (fr as isize - ends.1 as isize).abs() <= 1,
+                        "第 {time}ms 强调条 {ends:?} 与选中底 ({fl}, {fr}) 应保持对齐"
+                    );
+                }
                 match time {
-                    35 => {
+                    40 => {
                         assert!(
-                            ends.0 <= 2 && (105..=109).contains(&ends.1),
-                            "收底时不能提前滑动：{ends:?}"
+                            ends.0 > 0 && ends.1 > 108,
+                            "40ms 时强调条应已开始同步向右滑动：{ends:?}"
                         );
-                        assert!(at(4., 4.) != fill && at(4., 60.) == fill && at(254., 60.) != fill);
+                        assert!(
+                            fill_height > 0 && fill_height < 70,
+                            "40ms 时选中底应处于收拢中：{fill_height}"
+                        );
                     }
-                    130 | 255 => {
-                        let limits = if time == 130 {
-                            (2..100, 100..195)
-                        } else {
-                            (145..245, 230..325)
-                        };
+                    120 => {
                         assert!(
-                            limits.0.contains(&ends.0) && limits.1.contains(&ends.1),
-                            "第 {time}ms 的条位置：{ends:?}"
+                            (105..=150).contains(&ends.0) && (195..=240).contains(&ends.1),
+                            "120ms 时强调条应位于中段：{ends:?}"
+                        );
+                        assert_eq!(
+                            fill_height, 0,
+                            "120ms（半程）时选中底应已完全收拢到底：{fill_height}"
+                        );
+                    }
+                    180 => {
+                        assert!(
+                            ends.0 > 180 && ends.1 > 270,
+                            "180ms 时强调条应继续滑向目标：{ends:?}"
                         );
                         assert!(
-                            (4..410).step_by(12).all(|x| at(x as f32, 69.) != fill),
-                            "平移时不可以先展开底色"
+                            fill_height > 0 && fill_height < 70,
+                            "180ms 时选中底应处于重新展开中：{fill_height}"
                         );
                     }
                     _ => {
-                        assert!((251..=253).contains(&ends.0) && (322..=324).contains(&ends.1));
                         assert!(
-                            at(254., 4.) != fill && at(254., 60.) == fill && at(4., 60.) != fill,
-                            "最后一段应只在新项向上展开"
+                            (251..=253).contains(&ends.0) && (322..=324).contains(&ends.1),
+                            "240ms 时强调条应到达目标：{ends:?}"
                         );
+                        assert!(fill_height >= 68, "240ms 时选中底应恢复满高：{fill_height}");
                     }
                 }
             },

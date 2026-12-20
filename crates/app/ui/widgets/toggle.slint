@@ -30,7 +30,7 @@ export component Toggle {
     private property <float> checked_t: root.enabled && root.checked ? 1 : 0;
     animate checked_t { duration: Theme.motion_hover; easing: ease-out; }
     private property <float> hover_t: root.enabled && root.hovered ? 1 : 0;
-    animate hover_t { duration: Theme.motion_hover; easing: ease-out; }
+    animate hover_t { duration: root.enabled && root.hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
 
     private property <color> track: !root.enabled ? Theme.disabled_surface
         : Theme.charge.mix(Theme.charge_off, root.checked_t);

@@ -49,14 +49,18 @@ use store::ChangeSignal;
 mod probe {
     slint::slint! {
         #[edition = "1.19"]
-        import { LedgerData, LedgerView } from "../ui/views/ledger.slint";
+        import { LedgerData, LedgerDimension, LedgerView } from "../ui/views/ledger.slint";
         import { Theme, ThemeMode } from "../ui/theme.slint";
-        export { LedgerData, Theme, ThemeMode }
+        export { LedgerData, LedgerDimension, Theme, ThemeMode }
         export component CollapseProbe inherits Window {
             out property <length> collapsed: view.collapsed;
             out property <length> offset: view.scroll_offset;
             out property <length> upper-height: upper.height;
             out property <length> view-y: view.y;
+            out property <length> back-top-x: view.back_top_x;
+            out property <length> back-top-y: view.back_top_y;
+            out property <length> back-top-w: view.back_top_w;
+            out property <length> back-top-h: view.back_top_h;
 
             upper := Rectangle {
                 y: 0px;
@@ -582,6 +586,15 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
     verify_error_state_when_database_missing();
     verify_session_dimension(&sw_win, shots.as_deref());
     verify_scroll_collapse(&sw_win, shots.as_deref());
+    println!("[ledger] start: verify_back_top_shadow");
+    reset_offscreen_state(&sw_win);
+    verify_back_top_shadow(&sw_win);
+    println!("[ledger] start: verify_switch_scroll_to_top");
+    reset_offscreen_state(&sw_win);
+    verify_switch_scroll_to_top(&sw_win);
+    println!("[ledger] start: verify_resume_overview_position");
+    reset_offscreen_state(&sw_win);
+    verify_resume_overview_position(&sw_win);
     println!("[ledger] start: effort_column_content_dimensions_and_screenshots");
     reset_offscreen_state(&sw_win);
     effort_column_content_dimensions_and_screenshots(&sw_win);
@@ -732,6 +745,7 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
 
     // 4. 数据变更原地刷新：保留展开组与抽屉，表格不复位
     let reset_seq = data.get_view_reset_seq();
+    let scroll_top_seq = data.get_scroll_top_seq();
     write_records(
         &db_path,
         dir.path(),
@@ -764,6 +778,7 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
     assert!(data.get_drawer_open());
     assert_eq!(data.get_selected_request_id(), first.row_id);
     assert_eq!(data.get_view_reset_seq(), reset_seq);
+    assert_eq!(data.get_scroll_top_seq(), scroll_top_seq);
 
     // 5. 键盘移动选中与 Esc
     data.invoke_step_selected_row(1);
@@ -813,7 +828,7 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
     wait_rows(&data, 4);
 
     data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Model);
-    assert_ne!(data.get_view_reset_seq(), reset_seq);
+    assert_ne!(data.get_scroll_top_seq(), scroll_top_seq);
     assert_loading_before_results(&data, 4);
     wait_rows(&data, 2);
 
@@ -1153,11 +1168,17 @@ fn verify_settings_during_wave(
     let second = row(1);
     let third = row(2);
     let reset = data.get_view_reset_seq();
+    let scroll_top_seq = data.get_scroll_top_seq();
     tick(25);
     settings
         .update(|s| s.money.display = SettingsCurrency::Cny)
         .unwrap();
     assert_eq!(data.get_view_reset_seq(), reset, "金额重排不重置视口");
+    assert_eq!(
+        data.get_scroll_top_seq(),
+        scroll_top_seq,
+        "金额重排不触发回顶"
+    );
     assert!(row(0).cost_text.starts_with('¥') && row(0).highlighted);
     assert_eq!(row(1), second, "从当前第二行转向新金额，不能一次替换整表");
     assert_eq!(row(2), third);
@@ -1173,8 +1194,8 @@ fn verify_settings_during_wave(
     assert!(row(1).cost_text.starts_with('¥'));
     tick(69);
     assert!(row(1).cost_text.starts_with('$'));
-    // 旧批次在 220ms 左右到期（120ms 淡入 + 100ms 保持），不得熄灭后来才更新的同一个位置。
-    tick(249);
+    // 旧批次在 170ms 左右到期（120ms 淡入 + 50ms 保持），不得熄灭后来才更新的同一个位置。
+    tick(199);
     assert!(row(0).highlighted && row(1).highlighted);
     tick(1000);
     assert!(!data.get_revealing() && !row(0).highlighted && !row(1).highlighted);
@@ -1303,6 +1324,7 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
 
     // 4. 扫描新增 1 条：新增行带标记，已有行下移 1 行，表格不复位
     let reset_seq = data.get_view_reset_seq();
+    let scroll_top_seq = data.get_scroll_top_seq();
     write_records(
         &db_path,
         dir.path(),
@@ -1335,6 +1357,7 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     assert_eq!(moved.shift_rows, 1);
     assert_eq!(data.get_insert_new_rows(), 1);
     assert_eq!(data.get_view_reset_seq(), reset_seq);
+    assert_eq!(data.get_scroll_top_seq(), scroll_top_seq);
 
     assert!(
         newest.input_text.ends_with('B')
@@ -1819,7 +1842,7 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
     assert_eq!(window.get_collapsed(), 0.0);
     assert_eq!(window.get_offset(), 0.0);
 
-    // 整表重读时直接回到顶部（不经过动画）
+    // view_reset_seq 直接回到顶部（不经过动画）
     set_rows(40);
     assert_eq!(wheel(&mut now, -300.0), (201.0, 99.0));
     data.set_view_reset_seq(data.get_view_reset_seq() + 1);
@@ -1845,8 +1868,9 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
     settle(sw);
     assert_eq!(window.get_offset(), 0.0);
 
-    // 表格滚动后回到顶部按钮出现；点击后动画中途处于起点与 0 之间，结束后为 0
+    // 表格滚动后回到顶部按钮出现；等出现过渡（160 ms）完成后再断言文字并截图
     assert_eq!(wheel(&mut now, -350.0), (201.0, 149.0));
+    advance(&mut now, 200);
     shoot_back_to_top(&window, sw, shots);
 
     let theme = window.global::<probe::Theme>();
@@ -1884,6 +1908,7 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
     settle(sw);
     assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
     assert_eq!(window.get_view_y(), 201.0);
+    advance(&mut now, 200);
     {
         let theme = window.global::<probe::Theme>();
         let (width, _height, pixels) = render_frame(sw);
@@ -1968,8 +1993,785 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
     advance(&mut now, 300);
     assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
 
+    // 回到顶部按钮出现与消失的中间时刻透明度在 (0, 1) 之间，完全消失后不可见且点击无效
+    sw.set_size(LogicalSize::new(960.0, 500.0));
+    theme.set_mode(probe::ThemeMode::Light);
+    theme.set_reduce_motion(false);
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(10.0, 10.0),
+    });
+    settle(sw);
+    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
+    settle(sw);
+    advance(&mut now, 200);
+    let button_state = |win: &probe::CollapseProbe, sw: &Rc<MinimalSoftwareWindow>| {
+        let theme = win.global::<probe::Theme>();
+        let surface = color_rgb(theme.get_surface());
+        let text = color_rgb(theme.get_text());
+        let view_y = win.get_view_y().round() as usize;
+        let toolbar_h = (theme.get_control_height() + theme.get_space_16()).round() as usize;
+        let (width, _, pixels) = render_frame(sw);
+        let center_x = width / 2;
+        let mut has_exact_text = false;
+        let mut has_visible_change = false;
+        for y in (view_y + 10)..(view_y + toolbar_h - 10) {
+            for x in (center_x - 85)..(center_x + 85) {
+                let px = pixels[y * width + x];
+                let rgb = [px.red, px.green, px.blue];
+                if rgb == text {
+                    has_exact_text = true;
+                }
+                if rgb != surface {
+                    has_visible_change = true;
+                }
+            }
+        }
+        (has_exact_text, has_visible_change)
+    };
+    assert_eq!(button_state(&window, sw), (false, false));
+    RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+    dispatch_wheel(-350.0);
+    settle(sw);
+    advance(&mut now, 40);
+    let (mid_in_exact, mid_in_changed) = button_state(&window, sw);
+    assert!(
+        !mid_in_exact && mid_in_changed,
+        "回到顶部按钮出现中途应处于半透明过渡态：exact={mid_in_exact}, changed={mid_in_changed}"
+    );
+    advance(&mut now, 200);
+    let (shown_exact, _) = button_state(&window, sw);
+    assert!(shown_exact, "回到顶部按钮出现完成后应绘出完整文字色");
+
+    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
+    settle(sw);
+    advance(&mut now, 40);
+    let (mid_out_exact, mid_out_changed) = button_state(&window, sw);
+    assert!(
+        !mid_out_exact && mid_out_changed,
+        "回到顶部按钮消失中途应处于半透明过渡态：exact={mid_out_exact}, changed={mid_out_changed}"
+    );
+    advance(&mut now, 200);
+    assert_eq!(button_state(&window, sw), (false, false));
+    let hidden_pos = LogicalPosition::new(
+        sw.size().width as f32 / 2.0,
+        window.get_view_y() + (theme.get_control_height() + theme.get_space_16()) / 2.0,
+    );
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: hidden_pos,
+    });
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: hidden_pos,
+        button,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: hidden_pos,
+            button,
+        });
+    settle(sw);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
+    assert_eq!(button_state(&window, sw), (false, false));
+
+    // 工具行空白处、工具行按钮、表头行的滚轮均转给表格滚动（未延伸与延伸到顶）
+    let wheel_at = |now: &mut Duration, position: LogicalPosition, delta_y: f32| {
+        RENDER_CLOCK.with(|c| c.set(Some((*now, None))));
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position,
+                delta_x: 0.0,
+                delta_y,
+            });
+        settle(sw);
+        advance(now, 150);
+        window.get_collapsed() + window.get_offset()
+    };
+    let toolbar_h = theme.get_control_height() + theme.get_space_16();
+    let header_h = theme.get_row_height_table();
+    let toolbar_blank = |view_y: f32| LogicalPosition::new(340.0, view_y + toolbar_h / 2.0);
+    let toolbar_button = |view_y: f32| LogicalPosition::new(36.0, view_y + toolbar_h / 2.0);
+    let header_row = |view_y: f32| LogicalPosition::new(400.0, view_y + toolbar_h + header_h / 2.0);
+
+    // 未延伸时分别滚动工具行空白处、工具行按钮、表头
+    for (name, pos) in [
+        ("工具行空白处", toolbar_blank(201.0)),
+        ("工具行按钮", toolbar_button(201.0)),
+        ("表头", header_row(201.0)),
+    ] {
+        data.set_view_reset_seq(data.get_view_reset_seq() + 1);
+        settle(sw);
+        assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
+        let next = wheel_at(&mut now, pos, -40.0);
+        assert!(next > 0.0, "未延伸时在{name}滚动应增加总位移：after={next}");
+    }
+
+    // 延伸到顶后在这两行再滚，位移继续增加
+    let mut total = wheel_at(&mut now, toolbar_blank(window.get_view_y()), -200.0);
+    assert_eq!(window.get_collapsed(), 201.0);
+    assert_eq!(window.get_view_y(), 0.0);
+    for (name, pos) in [
+        ("工具行空白处", toolbar_blank(0.0)),
+        ("工具行按钮", toolbar_button(0.0)),
+        ("表头", header_row(0.0)),
+    ] {
+        let next = wheel_at(&mut now, pos, -40.0);
+        assert!(
+            next > total,
+            "延伸到顶后在{name}滚动应继续增加总位移：before={total}, after={next}"
+        );
+        total = next;
+    }
+
+    verify_effort_tip_and_row_hover_transitions(&window, sw, &mut now);
+    verify_switch_scroll_top_probe(&window, sw, &mut now);
+
     RENDER_CLOCK.with(|c| c.set(None));
     window.hide().unwrap();
+}
+
+/// 切换操作触发的平滑回顶探针：动画期间滚轮与滚动条拖动不打断、不触发加载下一页、
+/// 中途再次切换从当前位置继续不重来、已在顶部与减少动画立即通知到位。
+fn verify_switch_scroll_top_probe(
+    window: &probe::CollapseProbe,
+    sw: &Rc<MinimalSoftwareWindow>,
+    now: &mut Duration,
+) {
+    let data = window.global::<probe::LedgerData>();
+    let theme = window.global::<probe::Theme>();
+    sw.set_size(LogicalSize::new(960.0, 500.0));
+    theme.set_reduce_motion(false);
+    data.set_requests(ModelRc::new(VecModel::from(vec![Default::default(); 40])));
+    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
+    settle(sw);
+
+    let finished: Rc<std::cell::RefCell<Vec<i32>>> = Rc::default();
+    let finished_log = Rc::clone(&finished);
+    let loads = Rc::new(Cell::new(0));
+    let load_counter = Rc::clone(&loads);
+    let loads_at_finish = Rc::new(Cell::new(0));
+    let loads_at_finish_cb = Rc::clone(&loads_at_finish);
+    let loads_for_finish = Rc::clone(&loads);
+    data.on_scroll_top_finished(move |seq| {
+        loads_at_finish_cb.set(loads_for_finish.get());
+        finished_log.borrow_mut().push(seq);
+    });
+    data.on_load_more_requested(move || load_counter.set(load_counter.get() + 1));
+
+    let advance = |now: &mut Duration, ms: u64| {
+        let steps = ms.div_ceil(8).max(1);
+        for i in 1..=steps {
+            let dt = (ms as f64 * i as f64 / steps as f64).round() as u64;
+            RENDER_CLOCK.with(|c| c.set(Some((*now + Duration::from_millis(dt), None))));
+            settle(sw);
+        }
+        *now += Duration::from_millis(ms);
+    };
+
+    // 1. 已在顶部时立即通知到位
+    let seq = data.get_scroll_top_seq() + 1;
+    data.set_scroll_top_seq(seq);
+    settle(sw);
+    assert_eq!(finished.borrow().as_slice(), &[seq]);
+    finished.borrow_mut().clear();
+
+    // 2. 滚动到 300px 后触发回顶：途中滚轮与拖动滚动条不打断、不触发加载下一页
+    RENDER_CLOCK.with(|c| c.set(Some((*now, None))));
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(400.0, 340.0),
+            delta_x: 0.0,
+            delta_y: -300.0,
+        });
+    settle(sw);
+    advance(now, 150);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (201.0, 99.0));
+
+    data.set_has_more(true);
+    data.set_load_more_row(0);
+    loads.set(0);
+
+    let seq1 = data.get_scroll_top_seq() + 1;
+    RENDER_CLOCK.with(|c| c.set(Some((*now, None))));
+    data.set_scroll_top_seq(seq1);
+    settle(sw);
+    advance(now, 100);
+    let mid1 = window.get_collapsed() + window.get_offset();
+    assert!(
+        mid1 > 0.0 && mid1 < 300.0,
+        "切换回顶动画中途位置应在 (0, 300) 之间：{mid1}"
+    );
+    assert!(finished.borrow().is_empty());
+    assert_eq!(loads.get(), 0, "回顶动画期间不应触发加载下一页");
+
+    // 滚轮与滚动条拖动均不打断回顶动画
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(400.0, 340.0),
+            delta_x: 0.0,
+            delta_y: -240.0,
+        });
+    let view_top = window.get_view_y();
+    let list_top =
+        view_top + theme.get_control_height() + theme.get_space_16() + theme.get_row_height_table();
+    let visible_h = 500.0 - list_top;
+    let content_h = 40.0 * theme.get_row_height_table();
+    let scrollable = content_h - visible_h;
+    let thumb_h = (visible_h * visible_h / content_h).max(24.0);
+    let thumb_y = list_top + (visible_h - thumb_h) * window.get_offset() / scrollable;
+    let drag_start = LogicalPosition::new(956.0, thumb_y + 10.0);
+    let drag_end = LogicalPosition::new(956.0, thumb_y + 160.0);
+    let button = PointerEventButton::Left;
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: drag_start,
+    });
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: drag_start,
+        button,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: drag_end });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: drag_end,
+            button,
+        });
+    settle(sw);
+    advance(now, 20);
+    let after_input = window.get_collapsed() + window.get_offset();
+    assert!(
+        after_input <= mid1,
+        "滚轮与滚动条拖动不应打断回顶动画：before={mid1}, after={after_input}"
+    );
+    assert!(finished.borrow().is_empty());
+
+    // 动画中再次触发切换：从当前位置继续到顶部，不重来（总计 320 ms 内到位），只通知最新 seq
+    let seq2 = data.get_scroll_top_seq() + 1;
+    data.set_scroll_top_seq(seq2);
+    settle(sw);
+    advance(now, 160);
+    let mid2 = window.get_collapsed() + window.get_offset();
+    assert!(
+        mid2 > 0.0 && mid2 < after_input,
+        "第二次切换回顶动画中途位置应在 (0, {after_input}) 之间：{mid2}"
+    );
+    assert!(finished.borrow().is_empty());
+    assert_eq!(loads.get(), 0, "回顶动画期间不应触发加载下一页");
+
+    // 到位后只通知最新 seq；探针未模拟 reload 置 loading/has_more=false，故回到顶部后按正常规则触发加载
+    advance(now, 60);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
+    assert_eq!(finished.borrow().as_slice(), &[seq2]);
+    assert_eq!(
+        loads_at_finish.get(),
+        0,
+        "回顶完成回调时不应已触发加载下一页"
+    );
+    assert_eq!(
+        loads.get(),
+        1,
+        "回到顶部且允许加载时应按正常规则触发加载下一页"
+    );
+    finished.borrow_mut().clear();
+
+    // 3. 减少动画时立即复位并通知到位
+    theme.set_reduce_motion(true);
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(400.0, 340.0),
+            delta_x: 0.0,
+            delta_y: -300.0,
+        });
+    settle(sw);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (201.0, 99.0));
+    let seq3 = data.get_scroll_top_seq() + 1;
+    data.set_scroll_top_seq(seq3);
+    settle(sw);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
+    assert_eq!(finished.borrow().as_slice(), &[seq3]);
+
+    data.set_has_more(false);
+    data.set_load_more_row(-1);
+    theme.set_reduce_motion(false);
+}
+
+/// 真实主窗口下切换维度的平滑回顶：
+/// 结果先到/后到两种次序、动画中途再次切换只显示最后结果、在顶部无等待、
+/// 减少动画立即复位、定期刷新不改变滚动位置。
+fn verify_switch_scroll_to_top(sw: &Rc<MinimalSoftwareWindow>) {
+    use app::bridge::main_window::ui::LedgerDimension as UiDimension;
+
+    let dir = TempDir::new("u-reset-ledger");
+    let db_path = dir.path().join("pikatok.db");
+    write_test_price_override(dir.path());
+    seed_ledger_db(&db_path, dir.path());
+
+    let window = MainWindow::new().unwrap();
+    let (signals_tx, signals) = unbounded();
+    let bridge = Bridge::new((), dir.path().join("settings.toml"), None, signals).unwrap();
+    let (writer, writes) = unbounded();
+    let usage = spawn_usage(UsageConfig {
+        db_path: db_path.clone(),
+        builtin: Vec::new(),
+        user_plugin_dir: dir.path().join("plugins"),
+        env: plugin::Environment::current().unwrap(),
+        sender: writer.clone(),
+        passive: None,
+    })
+    .unwrap();
+    let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
+    let mut ruler = RangeRulerState::new(seed_range(), &settings.get().money);
+    let views = MainViews::attach(
+        &window,
+        &bridge,
+        ViewEnv {
+            data_dir: dir.path().to_path_buf(),
+            db_path: db_path.clone(),
+            writer,
+            usage: usage.control.clone(),
+        },
+        Rc::clone(&settings),
+        &mut ruler,
+    );
+
+    sw.set_size(LogicalSize::new(960.0, 640.0));
+    window.show().unwrap();
+    views.window_shown();
+
+    let data = window.global::<LedgerData>();
+    let theme = window.global::<Theme>();
+    wait_rows(&data, 2);
+
+    let mut now = render_time();
+    RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+    let advance = |now: &mut Duration, ms: u64, drain: bool| {
+        let steps = ms.div_ceil(8).max(1);
+        for i in 1..=steps {
+            let dt = (ms as f64 * i as f64 / steps as f64).round() as u64;
+            RENDER_CLOCK.with(|c| c.set(Some((*now + Duration::from_millis(dt), None))));
+            if drain {
+                drain_offscreen_events();
+            }
+            settle(sw);
+        }
+        *now += Duration::from_millis(ms);
+    };
+    let scroll_down = |now: &mut Duration, delta_y: f32| {
+        RENDER_CLOCK.with(|c| c.set(Some((*now, None))));
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(400.0, 520.0),
+                delta_x: 0.0,
+                delta_y,
+            });
+        settle(sw);
+        advance(now, 180, true);
+    };
+    let wait_bg = || {
+        let until = Instant::now() + Duration::from_millis(120);
+        while Instant::now() < until {
+            drain_offscreen_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drain_offscreen_events();
+    };
+
+    // 1. 列表在顶部时切换：时钟冻结仍无额外等待
+    data.invoke_dimension_changed(UiDimension::Request);
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 500, true);
+    assert!(!data.get_revealing());
+    assert_eq!(data.get_requests().row_count(), 201);
+    assert_eq!(data.get_list_collapsed(), 0.0);
+    assert_eq!(data.get_list_offset(), 0.0);
+
+    // 2. 结果先到：动画中间帧位置介于原位置与 0 之间且显示旧内容，到位后显示新内容
+    scroll_down(&mut now, -300.0);
+    let scrolled_total = data.get_list_collapsed() + data.get_list_offset();
+    assert!(scrolled_total > 0.0);
+    data.invoke_dimension_changed(UiDimension::Project);
+    settle(sw);
+    wait_bg();
+    advance(&mut now, 120, true);
+    let mid_total = data.get_list_collapsed() + data.get_list_offset();
+    assert!(
+        mid_total > 0.0 && mid_total < scrolled_total,
+        "切换动画中间帧应在 (0, {scrolled_total}) 之间：{mid_total}"
+    );
+    assert!(data.get_loading());
+    assert_eq!(data.get_requests().row_count(), 201);
+    assert_eq!(data.get_requests().row_data(0).unwrap().row_kind, 1);
+
+    advance(&mut now, 220, true);
+    assert_eq!(data.get_list_collapsed(), 0.0);
+    assert_eq!(data.get_list_offset(), 0.0);
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 500, true);
+    assert_eq!(data.get_requests().row_count(), 4);
+    assert_eq!(
+        names(&data),
+        [
+            "team-b/service-core",
+            "team-a/service-core",
+            "super-long-project-repository-name-for-truncation",
+            "未知项目",
+        ]
+    );
+
+    // 3. 结果后到：动画先到达顶部，之后结果到来直接应用
+    data.invoke_dimension_changed(UiDimension::Request);
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 500, true);
+    assert_eq!(data.get_requests().row_count(), 201);
+
+    scroll_down(&mut now, -300.0);
+    assert!(data.get_list_collapsed() + data.get_list_offset() > 0.0);
+    data.invoke_dimension_changed(UiDimension::Project);
+    settle(sw);
+    advance(&mut now, 340, false);
+    assert_eq!(data.get_list_collapsed(), 0.0);
+    assert_eq!(data.get_list_offset(), 0.0);
+    assert!(data.get_loading());
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 500, true);
+    assert_eq!(data.get_list_collapsed(), 0.0);
+    assert_eq!(data.get_list_offset(), 0.0);
+    assert_eq!(data.get_requests().row_count(), 4);
+
+    // 4. 动画中再次切换：从当前位置继续不重来，只显示最后一次结果
+    data.invoke_dimension_changed(UiDimension::Request);
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 500, true);
+    scroll_down(&mut now, -300.0);
+    let total_before = data.get_list_collapsed() + data.get_list_offset();
+    assert!(total_before > 0.0);
+    data.invoke_dimension_changed(UiDimension::Project);
+    settle(sw);
+    wait_bg();
+    advance(&mut now, 120, true);
+    let mid_double = data.get_list_collapsed() + data.get_list_offset();
+    assert!(mid_double > 0.0 && mid_double < total_before);
+    assert_eq!(data.get_requests().row_count(), 201);
+
+    data.invoke_dimension_changed(UiDimension::Model);
+    wait_bg();
+    advance(&mut now, 220, true);
+    assert_eq!(data.get_list_collapsed(), 0.0);
+    assert_eq!(data.get_list_offset(), 0.0);
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 500, true);
+    assert_eq!(
+        names(&data),
+        ["Example Sonnet 4", "example-unknown-preview-202612"]
+    );
+
+    // 5. 减少动画时立即复位且无等待
+    data.invoke_dimension_changed(UiDimension::Request);
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 500, true);
+    theme.set_reduce_motion(true);
+    scroll_down(&mut now, -300.0);
+    assert!(data.get_list_collapsed() + data.get_list_offset() > 0.0);
+    data.invoke_dimension_changed(UiDimension::Model);
+    settle(sw);
+    assert_eq!(data.get_list_collapsed(), 0.0);
+    assert_eq!(data.get_list_offset(), 0.0);
+    pump_until(
+        || !data.get_loading() && !data.get_revealing(),
+        Duration::from_secs(5),
+    );
+    assert_eq!(
+        names(&data),
+        ["Example Sonnet 4", "example-unknown-preview-202612"]
+    );
+
+    // 6. 定期刷新不改变滚动位置（仅做上方新增行补偿）
+    theme.set_reduce_motion(false);
+    data.invoke_dimension_changed(UiDimension::Request);
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 500, true);
+    scroll_down(&mut now, -300.0);
+    let collapsed_before = data.get_list_collapsed();
+    let offset_before = data.get_list_offset();
+    assert!(collapsed_before > 0.0 && offset_before > 0.0);
+    let scroll_top_seq = data.get_scroll_top_seq();
+    let insert_seq = data.get_insert_seq();
+    write_records(
+        &db_path,
+        dir.path(),
+        vec![record(
+            6,
+            60,
+            "example-sonnet-4",
+            Some("/workspace/team-a/service-core"),
+            [1_000, 0, 0, 100],
+        )],
+    );
+    signals_tx
+        .send(ChangeSignal::Usage {
+            plugin_id: "example-alpha".into(),
+            days: BTreeSet::from([date(2026, 12, 7)]),
+        })
+        .unwrap();
+    pump_until(
+        || data.get_insert_seq() == insert_seq + 1,
+        Duration::from_secs(5),
+    );
+    settle(sw);
+    assert_eq!(data.get_scroll_top_seq(), scroll_top_seq);
+    assert_eq!(data.get_list_collapsed(), collapsed_before);
+    assert_eq!(data.get_list_offset(), offset_before + 34.0);
+
+    // 7. 在设置页改变筛选后切回概览：LedgerView 在 begin_scroll_reset 之后才创建，
+    //    新建的 LedgerView.init 应通知滚动复位完成，使新结果能显示。
+    window.set_settings_open(true);
+    window.invoke_settings_toggled(true);
+    settle(sw);
+    assert_eq!(views.page(), Some(Page::Settings));
+    assert!(data.get_list_collapsed() > 0.0 && data.get_list_offset() > 0.0);
+
+    // 在设置页改变时间范围筛选后切回概览：LedgerView 在 begin_scroll_reset 之后才创建，
+    // 新建的 LedgerView.init 应通知滚动复位完成，使新结果能显示。
+    ruler.select(RangeSelection::Custom {
+        start: date(2026, 12, 1).at(0, 0, 0, 0),
+        end: Some(date(2026, 12, 1).at(1, 0, 0, 0)),
+    });
+    assert_eq!(views.page(), Some(Page::Settings));
+
+    window.set_settings_open(false);
+    window.invoke_settings_toggled(false);
+    assert_eq!(views.page(), Some(Page::Overview));
+    assert!(data.get_loading());
+    wait_bg();
+    assert!(
+        data.get_loading(),
+        "LedgerView 尚未创建时应等待 scroll_top_finished（row_count={}, error={:?}）",
+        data.get_requests().row_count(),
+        data.get_error_text(),
+    );
+    settle(sw);
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 500, true);
+    assert_eq!(data.get_list_collapsed(), 0.0);
+    assert_eq!(data.get_list_offset(), 0.0);
+    assert_eq!(data.get_requests().row_count(), 0);
+
+    ruler.select(seed_range());
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 500, true);
+    assert!(!data.get_revealing());
+    assert!(data.get_requests().row_count() > 200);
+
+    RENDER_CLOCK.with(|c| c.set(None));
+    views.window_hidden();
+    drop(views);
+    drop(settings);
+    usage.stop().unwrap();
+    drop((signals_tx, writes));
+    bridge.join().unwrap();
+}
+
+/// 思考等级悬停浮层（不按下指针）与相邻列表行悬停过渡（进入 100 ms / 离开 200 ms）。
+fn verify_effort_tip_and_row_hover_transitions(
+    window: &probe::CollapseProbe,
+    sw: &Rc<MinimalSoftwareWindow>,
+    now: &mut Duration,
+) {
+    let data = window.global::<probe::LedgerData>();
+    let theme = window.global::<probe::Theme>();
+    sw.set_size(LogicalSize::new(960.0, 500.0));
+    theme.set_mode(probe::ThemeMode::Dark);
+    theme.set_reduce_motion(false);
+    data.set_requests(ModelRc::new(VecModel::from(vec![Default::default(); 1])));
+    let rows = VecModel::from(
+        [
+            ("high +1", "high · 10\nlow · 5"),
+            (
+                "medium +2",
+                "medium · 999,000\nlow · 500,000\nminimal · 100,000",
+            ),
+            ("", ""),
+            ("", ""),
+            ("", ""),
+        ]
+        .into_iter()
+        .map(|(effort_text, effort_tip)| {
+            let mut row = data.get_requests().row_data(0).unwrap();
+            row.row_kind = 0;
+            row.effort_text = effort_text.into();
+            row.effort_tip = effort_tip.into();
+            row
+        })
+        .collect::<Vec<_>>(),
+    );
+    data.set_requests(ModelRc::new(rows));
+    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
+    settle(sw);
+
+    let advance = |now: &mut Duration, ms: u64| {
+        let steps = ms.div_ceil(8).max(1);
+        for i in 1..=steps {
+            let dt = (ms as f64 * i as f64 / steps as f64).round() as u64;
+            RENDER_CLOCK.with(|c| c.set(Some((*now + Duration::from_millis(dt), None))));
+            settle(sw);
+        }
+        *now += Duration::from_millis(ms);
+    };
+    let s8 = theme.get_space_8();
+    let s12 = theme.get_space_12();
+    let pad_r = theme.get_table_pad_right();
+    let date_x = s12 + 16.0 + s8;
+    let name_x = date_x + 88.0 + s8;
+    let fixed_no_name = date_x + 88.0 + s8 + 88.0 + s8 + s8 * 6.0 + pad_r;
+    let logical_w = sw.size().width as f32 / window.window().scale_factor();
+    let name_w = (logical_w - fixed_no_name - 84.0 * 6.0).clamp(120.0, 180.0);
+    let effort_origin_x = name_x + name_w + s8;
+    let effort_center_x = effort_origin_x + 44.0;
+    let view_y = window.get_view_y();
+    let toolbar_h = theme.get_control_height() + theme.get_space_16();
+    let row_h = theme.get_row_height_table();
+    let row0_top = view_y + toolbar_h + row_h;
+    let row0_y = row0_top + row_h / 2.0;
+    let row1_top = row0_top + row_h;
+    let row1_y = row1_top + row_h / 2.0;
+    let tip0_top = (row1_top + theme.get_space_4()).round() as usize;
+    let tip1_top = (row1_top + row_h + theme.get_space_4()).round() as usize;
+    let hairline = color_rgb(theme.get_hairline());
+
+    let has_tip_border = |sw: &Rc<MinimalSoftwareWindow>, x0: usize, x1: usize, y: usize| {
+        let (width, _, pixels) = render_frame(sw);
+        let hits = (x0..x1)
+            .filter(|&x| {
+                let px = pixels[y * width + x];
+                [px.red, px.green, px.blue] == hairline
+            })
+            .count();
+        hits * 4 >= (x1 - x0) * 3
+    };
+    let origin = effort_origin_x.round() as usize;
+
+    // 1. 只发送 PointerMoved（不按下）到多档单元格即出现浮层，移开即消失，直接移到另一行显示新行内容
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(10.0, 10.0),
+    });
+    advance(now, 250);
+    assert!(!has_tip_border(sw, origin + 12, origin + 52, tip0_top));
+    assert!(!has_tip_border(sw, origin + 12, origin + 100, tip1_top));
+
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(effort_center_x, row0_y),
+    });
+    settle(sw);
+    assert!(
+        has_tip_border(sw, origin + 12, origin + 52, tip0_top),
+        "仅 PointerMoved 到第 0 行思考等级单元格时应出现浮层"
+    );
+
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(60.0, row0_y),
+    });
+    settle(sw);
+    assert!(
+        !has_tip_border(sw, origin + 12, origin + 52, tip0_top),
+        "指针移出思考等级单元格后应隐藏浮层"
+    );
+
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(effort_center_x, row0_y),
+    });
+    settle(sw);
+    assert!(has_tip_border(sw, origin + 12, origin + 52, tip0_top));
+
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(effort_center_x, row1_y),
+    });
+    settle(sw);
+    assert!(
+        !has_tip_border(sw, origin + 12, origin + 52, tip0_top),
+        "直接移到第 1 行后旧行浮层应消失"
+    );
+    assert!(
+        has_tip_border(sw, origin + 12, origin + 100, tip1_top),
+        "直接移到第 1 行单元格后应显示新行（更宽）浮层"
+    );
+
+    // 项目维度不显示思考等级列，即使行数据带 effort_tip 也不出现浮层
+    data.set_dimension(probe::LedgerDimension::Project);
+    settle(sw);
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(effort_center_x, row0_y),
+    });
+    settle(sw);
+    assert!(
+        !has_tip_border(sw, origin + 12, origin + 52, tip0_top),
+        "项目维度不应显示思考等级列或悬停浮层"
+    );
+    data.set_dimension(probe::LedgerDimension::Model);
+    settle(sw);
+
+    // 2. 指针从一行移到相邻行，在中间时刻两行背景色都处于过渡值
+    let row_bg = color_rgb(theme.get_row_bg());
+    let charge_off = color_rgb(theme.get_charge_off());
+    let dist = |a: [u8; 3], b: [u8; 3]| -> u32 {
+        a.into_iter()
+            .zip(b)
+            .map(|(x, y)| u32::from(x.abs_diff(y)))
+            .sum()
+    };
+    let is_between = |px: [u8; 3]| {
+        dist(px, row_bg) > 0
+            && dist(px, charge_off) > 0
+            && dist(px, row_bg) + dist(px, charge_off) == dist(row_bg, charge_off)
+    };
+    let sample_rows = |sw: &Rc<MinimalSoftwareWindow>| {
+        let (width, _, pixels) = render_frame(sw);
+        let x = 500usize;
+        let p0 = pixels[row0_y.round() as usize * width + x];
+        let p1 = pixels[row1_y.round() as usize * width + x];
+        ([p0.red, p0.green, p0.blue], [p1.red, p1.green, p1.blue])
+    };
+
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(500.0, row0_y),
+    });
+    settle(sw);
+    advance(now, 250);
+    assert_eq!(sample_rows(sw), (charge_off, row_bg));
+
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(500.0, row1_y),
+    });
+    settle(sw);
+    advance(now, 50);
+    let (mid0, mid1) = sample_rows(sw);
+    assert!(
+        is_between(mid0),
+        "离开行在 50ms 时应处于过渡值：{charge_off:?} -> {mid0:?} -> {row_bg:?}"
+    );
+    assert!(
+        is_between(mid1),
+        "进入行在 50ms 时应处于过渡值：{row_bg:?} -> {mid1:?} -> {charge_off:?}"
+    );
+
+    advance(now, 70);
+    let (t120_0, t120_1) = sample_rows(sw);
+    assert_eq!(
+        t120_1, charge_off,
+        "进入行在 120ms 时应已到悬停终值（100ms）"
+    );
+    assert!(
+        is_between(t120_0),
+        "离开行在 120ms 时仍应处于过渡值（200ms）：{t120_0:?}"
+    );
+
+    advance(now, 100);
+    assert_eq!(sample_rows(sw), (row_bg, charge_off));
 }
 
 /// 输出回到顶部按钮可见状态的浅色与深色离屏截图，并断言按钮文字已绘出。
@@ -2012,6 +2814,286 @@ fn shoot_back_to_top(
 fn color_rgb(color: slint::Color) -> [u8; 3] {
     let color = color.to_argb_u8();
     [color.red, color.green, color.blue]
+}
+
+/// 回到顶部按钮的软件渲染多层阴影：下缘外 2、6、12 px 依次由深变浅且均不同于无按钮时，
+/// 18 px 处与无按钮时相同；浅色与深色各测一次；按钮隐藏后恢复（ui.md §4.3）。
+fn verify_back_top_shadow(sw: &Rc<MinimalSoftwareWindow>) {
+    sw.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    sw.set_size(LogicalSize::new(960.0, 500.0));
+    let window = probe::CollapseProbe::new().unwrap();
+    window.show().unwrap();
+    let theme = window.global::<probe::Theme>();
+    theme.set_reduce_motion(true);
+    let data = window.global::<probe::LedgerData>();
+    data.set_requests(ModelRc::new(VecModel::from(vec![Default::default(); 40])));
+    settle(sw);
+
+    let btn_h = (theme.get_control_height() + theme.get_space_16() - theme.get_border_width())
+        .round() as usize;
+    let offsets = [2usize, 6, 12, 18];
+    let side_offsets = [2usize, 6, 10, 14];
+    let luma = |rgb: [u8; 3]| {
+        0.2126 * f64::from(rgb[0]) + 0.7152 * f64::from(rgb[1]) + 0.0722 * f64::from(rgb[2])
+    };
+    let pixel_rgb = |pixels: &[PremultipliedRgbaColor], width: usize, x: usize, y: usize| {
+        let px = pixels[y * width + x];
+        [px.red, px.green, px.blue]
+    };
+    let sample_offsets = |win: &probe::CollapseProbe, sw: &Rc<MinimalSoftwareWindow>| {
+        let view_y = win.get_view_y().round() as usize;
+        let (width, _height, pixels) = render_frame(sw);
+        let cx = width / 2;
+        offsets.map(|d| pixel_rgb(&pixels, width, cx, view_y + btn_h + d))
+    };
+    let btn_bounds_px = |win: &probe::CollapseProbe, sw: &Rc<MinimalSoftwareWindow>| {
+        let scale = f64::from(sw.scale_factor());
+        let left_f = f64::from(win.get_back_top_x()) * scale;
+        let right_f = f64::from(win.get_back_top_x() + win.get_back_top_w()) * scale;
+        let top_f = f64::from(win.get_view_y() + win.get_back_top_y()) * scale;
+        let bottom_f =
+            f64::from(win.get_view_y() + win.get_back_top_y() + win.get_back_top_h()) * scale;
+        (left_f, right_f, top_f, bottom_f)
+    };
+
+    for (mode, name) in [
+        (probe::ThemeMode::Light, "light"),
+        (probe::ThemeMode::Dark, "dark"),
+    ] {
+        theme.set_mode(mode);
+        data.set_view_reset_seq(data.get_view_reset_seq() + 1);
+        settle(sw);
+        let baseline = sample_offsets(&window, sw);
+        let (bw, _, base_pixels) = render_frame(sw);
+        let base_view_y = window.get_view_y().round() as usize;
+
+        // 向下滚动足够距离使按钮完全显示
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(400.0, 340.0),
+                delta_x: 0.0,
+                delta_y: -350.0,
+            });
+        settle(sw);
+        assert!(
+            window.get_collapsed() >= 200.0,
+            "{name} 模式下应已滚动延伸并显示回到顶部按钮"
+        );
+        let shown = sample_offsets(&window, sw);
+        assert_ne!(shown[0], baseline[0], "{name} 2px 处应与无按钮时不同");
+        assert_ne!(shown[1], baseline[1], "{name} 6px 处应与无按钮时不同");
+        assert_ne!(shown[2], baseline[2], "{name} 12px 处应与无按钮时不同");
+        assert!(
+            luma(shown[0]) < luma(shown[1]) && luma(shown[1]) < luma(shown[2]),
+            "{name} 阴影应随距离由深变浅：2px={:?}, 6px={:?}, 12px={:?}",
+            shown[0],
+            shown[1],
+            shown[2]
+        );
+        assert_eq!(
+            shown[3], baseline[3],
+            "{name} 18px 处应与无按钮时相同：shown={:?}, baseline={:?}",
+            shown[3], baseline[3]
+        );
+
+        // 左、右两侧外缘取样：直接由按钮布局坐标与缩放比例换算物理像素边缘，
+        // 分别取距各自外缘相同的整数物理像素位置（left = floor(left_f) - d，right = ceil(right_f) + d - 1）。
+        let (sw_w, _, shown_pixels) = render_frame(sw);
+        assert_eq!(sw_w, bw);
+        let (left_f, right_f, top_f, bottom_f) = btn_bounds_px(&window, sw);
+        let left_outer = left_f.floor() as usize;
+        let right_outer = right_f.ceil() as usize;
+        let btn_top_px = top_f.round() as usize;
+        let btn_bottom_px = bottom_f.round() as usize;
+        let top_y = btn_top_px + 1;
+        let mid_y = (btn_top_px + btn_bottom_px) / 2;
+        let base_mid_y = base_view_y + btn_h / 2;
+        let left_top = side_offsets.map(|d| pixel_rgb(&shown_pixels, sw_w, left_outer - d, top_y));
+        let right_top =
+            side_offsets.map(|d| pixel_rgb(&shown_pixels, sw_w, right_outer + d - 1, top_y));
+        let left_mid = side_offsets.map(|d| pixel_rgb(&shown_pixels, sw_w, left_outer - d, mid_y));
+        let right_mid =
+            side_offsets.map(|d| pixel_rgb(&shown_pixels, sw_w, right_outer + d - 1, mid_y));
+        let left_base =
+            side_offsets.map(|d| pixel_rgb(&base_pixels, sw_w, left_outer - d, base_mid_y));
+        let right_base =
+            side_offsets.map(|d| pixel_rgb(&base_pixels, sw_w, right_outer + d - 1, base_mid_y));
+        for i in 0..3 {
+            assert_ne!(
+                left_mid[i], left_base[i],
+                "{name} 左侧 {}px 应有阴影",
+                side_offsets[i]
+            );
+            assert_ne!(
+                right_mid[i], right_base[i],
+                "{name} 右侧 {}px 应有阴影",
+                side_offsets[i]
+            );
+        }
+        assert!(
+            luma(left_mid[0]) < luma(left_mid[1]) && luma(left_mid[1]) < luma(left_mid[2]),
+            "{name} 左侧阴影应由深变浅：{left_mid:?}"
+        );
+        assert!(
+            luma(right_mid[0]) < luma(right_mid[1]) && luma(right_mid[1]) < luma(right_mid[2]),
+            "{name} 右侧阴影应由深变浅：{right_mid:?}"
+        );
+        assert_eq!(left_mid[3], left_base[3], "{name} 左侧 14px 处应无阴影");
+        assert_eq!(right_mid[3], right_base[3], "{name} 右侧 14px 处应无阴影");
+        assert_eq!(
+            left_top, left_mid,
+            "{name} 左侧顶端应与中段一致（无顶部圆角凸起）"
+        );
+        assert_eq!(
+            right_top, right_mid,
+            "{name} 右侧顶端应与中段一致（无顶部圆角凸起）"
+        );
+        // d = 6、10、14 处无半像素边界差异，必须逐通道完全相等。
+        // d = 2 处对应第 2 层阴影（sx = 12 * 2 / 16 = 1.5px）：
+        // 软件渲染器对 .5 向正方向（或远离零）取整，左缘 427 - 1.5 = 425.5 → 426（不含像素 425），
+        // 右缘 533 + 1.5 = 534.5 → 535（含像素 534），导致右侧比左侧多叠 1 层阴影。
+        let layer_alpha = f64::from(theme.get_shadow_layer_color().to_argb_u8().alpha) / 255.0;
+        for c in 0..3 {
+            let one_layer =
+                (f64::from(left_mid[0][c].max(right_mid[0][c])) * layer_alpha).ceil() as u8;
+            assert!(
+                left_mid[0][c].abs_diff(right_mid[0][c]) <= one_layer,
+                "{name} 左右 2px 处阴影差超过 1 层（one_layer={one_layer}, left_f={left_f}, right_f={right_f}）：left={left_mid:?}, right={right_mid:?}"
+            );
+        }
+        for i in 1..side_offsets.len() {
+            assert_eq!(
+                left_mid[i], right_mid[i],
+                "{name} 左右 {}px 处阴影应完全对称（left_f={left_f}, right_f={right_f}）",
+                side_offsets[i]
+            );
+        }
+
+        // 隐藏按钮后恢复
+        data.set_view_reset_seq(data.get_view_reset_seq() + 1);
+        settle(sw);
+        let restored = sample_offsets(&window, sw);
+        assert_eq!(restored, baseline, "{name} 按钮隐藏后下缘各处应恢复原底色");
+    }
+
+    // 淡入到一半时，按钮矩形内部不应透出阴影
+    theme.set_reduce_motion(false);
+    let mut now = render_time();
+    RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+    let popup_half = (theme.get_motion_popup() / 2) as u64;
+    for (mode, name) in [
+        (probe::ThemeMode::Light, "light"),
+        (probe::ThemeMode::Dark, "dark"),
+    ] {
+        theme.set_mode(mode);
+        let surface = color_rgb(theme.get_surface());
+        let hairline = color_rgb(theme.get_hairline());
+        data.set_view_reset_seq(data.get_view_reset_seq() + 1);
+        settle(sw);
+        now += Duration::from_millis(240);
+        RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+        settle(sw);
+
+        RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(400.0, 340.0),
+                delta_x: 0.0,
+                delta_y: -350.0,
+            });
+        settle(sw);
+        let steps = popup_half.div_ceil(8).max(1);
+        for i in 1..=steps {
+            let dt = (popup_half as f64 * i as f64 / steps as f64).round() as u64;
+            RENDER_CLOCK.with(|c| c.set(Some((now + Duration::from_millis(dt), None))));
+            settle(sw);
+        }
+        now += Duration::from_millis(popup_half);
+
+        assert!(
+            window.get_collapsed() >= 200.0,
+            "{name} 淡入一半时应已延伸：collapsed={}, view_y={}",
+            window.get_collapsed(),
+            window.get_view_y()
+        );
+        let view_y = window.get_view_y().round() as usize;
+        let (fw, _, fade_pixels) = render_frame(sw);
+        let (left_f, right_f, top_f, bottom_f) = btn_bounds_px(&window, sw);
+        let border_left_x = left_f.round() as usize;
+        let border_right_x = right_f.round() as usize;
+        let btn_top_px = top_f.round() as usize;
+        let btn_bottom_px = bottom_f.round() as usize;
+        assert!(
+            btn_top_px <= view_y
+                && btn_bottom_px >= view_y + btn_h - 8
+                && btn_bottom_px <= view_y + btn_h,
+            "{name} 淡入中按钮纵向坐标异常：view_y={view_y}, btn_h={btn_h}, top_f={top_f}, bottom_f={bottom_f}"
+        );
+        let border_px = pixel_rgb(&fade_pixels, fw, border_left_x, view_y + 2);
+        assert!(
+            border_px != surface && border_px != hairline,
+            "{name} 淡入一半时按钮边框应处于半透明过渡态：x={border_left_x}, px={border_px:?}, left_f={left_f}, right_f={right_f}"
+        );
+        let inner_left = border_left_x + 2;
+        let inner_right = border_right_x.saturating_sub(2);
+        for y in [view_y + 2, btn_bottom_px.saturating_sub(1)] {
+            for x in inner_left..inner_right {
+                let px = pixel_rgb(&fade_pixels, fw, x, y);
+                // 8 位预乘 alpha 混合（back_top_t 约 0.5）下同色叠加存在 ±1 取整误差，而阴影会使亮度明显降低
+                assert!(
+                    px.into_iter().zip(surface).all(|(a, b)| a.abs_diff(b) <= 1),
+                    "{name} 淡入一半时按钮内部 ({x}, {y}) 不应出现阴影：actual={px:?}, surface={surface:?}"
+                );
+            }
+        }
+        now += Duration::from_millis(240);
+        RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+        settle(sw);
+    }
+    RENDER_CLOCK.with(|c| c.set(None));
+    theme.set_reduce_motion(true);
+
+    // 导出浅色、深色 2 倍缩放按钮区域截图
+    if let Some(shot_dir) = std::env::var_os("PIKATOK_SHADOW_SHOT_DIR").map(PathBuf::from) {
+        fs::create_dir_all(&shot_dir).unwrap();
+        sw.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
+        sw.set_size(LogicalSize::new(960.0, 500.0));
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(400.0, 340.0),
+                delta_x: 0.0,
+                delta_y: -350.0,
+            });
+        settle(sw);
+        for (mode, name) in [
+            (probe::ThemeMode::Light, "light"),
+            (probe::ThemeMode::Dark, "dark"),
+        ] {
+            theme.set_mode(mode);
+            let (width, height, pixels) = render_frame(sw);
+            let cx = width / 2;
+            let x0 = cx.saturating_sub(280);
+            let x1 = (cx + 280).min(width);
+            let y1 = 168.min(height);
+            let cw = x1 - x0;
+            let mut crop = Vec::with_capacity(cw * y1);
+            for y in 0..y1 {
+                crop.extend_from_slice(&pixels[y * width + x0..y * width + x1]);
+            }
+            write_png(
+                &crop,
+                cw,
+                y1,
+                &shot_dir.join(format!("back-top-shadow-{name}-2x.png")),
+            );
+        }
+        sw.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    }
+
+    window.hide().unwrap();
 }
 
 fn effort_column_content_dimensions_and_screenshots(sw: &Rc<MinimalSoftwareWindow>) {
@@ -2217,7 +3299,7 @@ fn effort_column_content_dimensions_and_screenshots(sw: &Rc<MinimalSoftwareWindo
         .collect();
     assert_eq!(detail_efforts, vec!["high", "high", "medium", "xhigh", "—"]);
 
-    // 3. 项目维度：项目汇总行留空。
+    // 3. 项目维度：界面不显示思考等级列，汇总行字段留空。
     ledger_data.invoke_dimension_changed(UiDimension::Project);
     wait_loaded(&window, &sw);
     let project_rows: Vec<_> = ledger_data.get_requests().iter().collect();
@@ -2253,6 +3335,496 @@ fn effort_column_content_dimensions_and_screenshots(sw: &Rc<MinimalSoftwareWindo
     }
 
     window.hide().unwrap();
+}
+
+/// 返回概览时恢复表格位置（ui.md §4.3）：
+/// a. 概览滚到延伸+表内偏移后进入设置再返回，位置一致；
+/// b. 同样状态进入设置、隐藏窗口再显示后返回概览，位置一致；
+/// c. 回顶动画中途进入设置再返回，列表在顶部且显示新维度；
+/// d. 返回概览后尚未布局就再次离开，再返回仍为最初位置；
+/// e. 返回概览时列表为空，之后新增数据仍停在顶部；
+/// g. 回到顶部按钮动画中途或点击后立即进入设置再返回，停在顶部。
+fn verify_resume_overview_position(sw: &Rc<MinimalSoftwareWindow>) {
+    use app::bridge::main_window::ui::LedgerDimension as UiDimension;
+
+    let dir = TempDir::new("fe-fix-g-resume");
+    let db_path = dir.path().join("pikatok.db");
+    write_test_price_override(dir.path());
+    seed_ledger_db(&db_path, dir.path());
+
+    let window = MainWindow::new().unwrap();
+    let (signals_tx, signals) = unbounded();
+    let bridge = Bridge::new((), dir.path().join("settings.toml"), None, signals).unwrap();
+    let (writer, writes) = unbounded();
+    let usage = spawn_usage(UsageConfig {
+        db_path: db_path.clone(),
+        builtin: Vec::new(),
+        user_plugin_dir: dir.path().join("plugins"),
+        env: plugin::Environment::current().unwrap(),
+        sender: writer.clone(),
+        passive: None,
+    })
+    .unwrap();
+    let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
+    let mut ruler = RangeRulerState::new(seed_range(), &settings.get().money);
+    let views = MainViews::attach(
+        &window,
+        &bridge,
+        ViewEnv {
+            data_dir: dir.path().to_path_buf(),
+            db_path: db_path.clone(),
+            writer,
+            usage: usage.control.clone(),
+        },
+        Rc::clone(&settings),
+        &mut ruler,
+    );
+
+    sw.set_size(LogicalSize::new(960.0, 640.0));
+    window.show().unwrap();
+    views.window_shown();
+
+    let data = window.global::<LedgerData>();
+    let theme = window.global::<Theme>();
+    theme.set_reduce_motion(false);
+    wait_rows(&data, 2);
+
+    let mut now = render_time();
+    RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+    let advance = |now: &mut Duration, ms: u64, drain: bool| {
+        let steps = ms.div_ceil(8).max(1);
+        for i in 1..=steps {
+            let dt = (ms as f64 * i as f64 / steps as f64).round() as u64;
+            RENDER_CLOCK.with(|c| c.set(Some((*now + Duration::from_millis(dt), None))));
+            if drain {
+                drain_offscreen_events();
+            }
+            settle(sw);
+        }
+        *now += Duration::from_millis(ms);
+    };
+    let scroll_down = |now: &mut Duration, delta_y: f32| {
+        RENDER_CLOCK.with(|c| c.set(Some((*now, None))));
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(400.0, 520.0),
+                delta_x: 0.0,
+                delta_y,
+            });
+        settle(sw);
+        advance(now, 180, true);
+    };
+    let wait_bg = || {
+        let until = Instant::now() + Duration::from_millis(120);
+        while Instant::now() < until {
+            drain_offscreen_events();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drain_offscreen_events();
+    };
+    let open_settings = || {
+        window.set_settings_open(true);
+        window.invoke_settings_toggled(true);
+        settle(sw);
+        assert_eq!(views.page(), Some(Page::Settings));
+    };
+    let close_settings = || {
+        window.set_settings_open(false);
+        window.invoke_settings_toggled(false);
+        assert_eq!(views.page(), Some(Page::Overview));
+    };
+
+    // 切到请求维度并滚到上半区收起且表内也有偏移
+    data.invoke_dimension_changed(UiDimension::Request);
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 500, true);
+    assert_eq!(data.get_requests().row_count(), 201);
+    scroll_down(&mut now, -300.0);
+    let collapsed = data.get_list_collapsed();
+    let offset = data.get_list_offset();
+    assert!(
+        collapsed > 0.0 && offset > 0.0,
+        "应同时有延伸与表内偏移：collapsed={collapsed}, offset={offset}"
+    );
+
+    // a. 进入设置再返回，位置一致
+    open_settings();
+    close_settings();
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 100, true);
+    assert!(
+        (data.get_list_collapsed() - collapsed).abs() <= 0.5
+            && (data.get_list_offset() - offset).abs() <= 0.5,
+        "a. 返回概览后位置应一致：expected=({collapsed}, {offset}), actual=({}, {})",
+        data.get_list_collapsed(),
+        data.get_list_offset()
+    );
+
+    // b. 同样状态进入设置，隐藏窗口再显示，返回概览，位置一致
+    open_settings();
+    views.window_hidden();
+    assert_eq!(views.page(), None);
+    views.window_shown();
+    assert_eq!(views.page(), Some(Page::Settings));
+    close_settings();
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 100, true);
+    assert!(
+        (data.get_list_collapsed() - collapsed).abs() <= 0.5
+            && (data.get_list_offset() - offset).abs() <= 0.5,
+        "b. 设置页隐藏再显示后返回概览位置应一致：expected=({collapsed}, {offset}), actual=({}, {})",
+        data.get_list_collapsed(),
+        data.get_list_offset()
+    );
+
+    // b 附：停在概览页隐藏再显示，位置同样保留
+    views.window_hidden();
+    assert_eq!(views.page(), None);
+    views.window_shown();
+    assert_eq!(views.page(), Some(Page::Overview));
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 100, true);
+    assert!(
+        (data.get_list_collapsed() - collapsed).abs() <= 0.5
+            && (data.get_list_offset() - offset).abs() <= 0.5,
+        "b. 概览页隐藏再显示后位置应一致：expected=({collapsed}, {offset}), actual=({}, {})",
+        data.get_list_collapsed(),
+        data.get_list_offset()
+    );
+
+    // c. 概览滚动后切换维度，回顶动画中途进入设置再返回：列表在顶部，显示新维度的行
+    let scrolled_total = data.get_list_collapsed() + data.get_list_offset();
+    assert!(scrolled_total > 0.0);
+    data.invoke_dimension_changed(UiDimension::Project);
+    settle(sw);
+    wait_bg();
+    advance(&mut now, 120, true);
+    let mid_total = data.get_list_collapsed() + data.get_list_offset();
+    assert!(
+        mid_total > 0.0 && mid_total < scrolled_total,
+        "c. 回顶动画中途位置应在 (0, {scrolled_total}) 之间：{mid_total}"
+    );
+    open_settings();
+    close_settings();
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 500, true);
+    assert!(!data.get_revealing(), "c. 返回后波浪刷新应已结束");
+    assert_eq!(data.get_list_collapsed(), 0.0, "c. 返回后收起量应为 0");
+    assert_eq!(data.get_list_offset(), 0.0, "c. 返回后表内偏移应为 0");
+    assert_eq!(
+        names(&data),
+        [
+            "team-b/service-core",
+            "team-a/service-core",
+            "super-long-project-repository-name-for-truncation",
+            "未知项目",
+        ]
+    );
+
+    // d. 返回概览后尚未布局完成就再次离开，再返回：收起量与表格偏移都与最初一致
+    data.invoke_dimension_changed(UiDimension::Request);
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 500, true);
+    scroll_down(&mut now, -300.0);
+    let collapsed_d = data.get_list_collapsed();
+    let offset_d = data.get_list_offset();
+    assert!(collapsed_d > 0.0 && offset_d > 0.0);
+    // d1. 返回后尚未绘制任何帧（LedgerView 尚未完成布局）就立即再次离开
+    open_settings();
+    close_settings();
+    open_settings();
+    close_settings();
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 100, true);
+    assert!(
+        (data.get_list_collapsed() - collapsed_d).abs() <= 0.5
+            && (data.get_list_offset() - offset_d).abs() <= 0.5,
+        "d1. 尚未绘制即再次离开并返回后收起量与表内偏移应仍为最初位置：expected=({collapsed_d}, {offset_d}), actual=({}, {})",
+        data.get_list_collapsed(),
+        data.get_list_offset()
+    );
+    // d2. 返回后仅绘制首帧（不等定时器与后续布局），确认不会在 collapse_range=0 时提前恢复并清掉待恢复值
+    open_settings();
+    close_settings();
+    {
+        let size = sw.size();
+        let mut buffer =
+            vec![PremultipliedRgbaColor::default(); size.width as usize * size.height as usize];
+        slint::platform::update_timers_and_animations();
+        sw.request_redraw();
+        sw.draw_if_needed(|renderer| {
+            renderer.render(&mut buffer, size.width as usize);
+        });
+    }
+    if data.get_returning_to_page() {
+        assert_eq!(
+            data.get_list_collapsed(),
+            0.0,
+            "d2. 待恢复期间收起量应仍为 0"
+        );
+        assert_eq!(
+            data.get_list_offset(),
+            0.0,
+            "d2. 待恢复期间表内偏移应仍为 0"
+        );
+    } else {
+        assert!(
+            (data.get_list_collapsed() - collapsed_d).abs() <= 0.5
+                && (data.get_list_offset() - offset_d).abs() <= 0.5,
+            "d2. 首帧若已恢复则收起量与表内偏移必须分别正确（不得把总偏移写入表内偏移）：expected=({collapsed_d}, {offset_d}), actual=({}, {})",
+            data.get_list_collapsed(),
+            data.get_list_offset()
+        );
+    }
+    open_settings();
+    close_settings();
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 100, true);
+    assert!(
+        (data.get_list_collapsed() - collapsed_d).abs() <= 0.5
+            && (data.get_list_offset() - offset_d).abs() <= 0.5,
+        "d2. 尚未布局完成即再次离开并返回后收起量与表内偏移应仍为最初位置：expected=({collapsed_d}, {offset_d}), actual=({}, {})",
+        data.get_list_collapsed(),
+        data.get_list_offset()
+    );
+
+    // e. 返回概览时列表为空，之后加入数据：停在顶部
+    open_settings();
+    {
+        let mut conn = store::open(&db_path).unwrap();
+        store::reset_file(
+            &mut conn,
+            "example-alpha",
+            "main",
+            &dir.path().join("alpha.jsonl"),
+            &TimeZone::system(),
+        )
+        .unwrap();
+    }
+    close_settings();
+    pump_until(
+        || !data.get_loading() && data.get_requests().row_count() == 0,
+        Duration::from_secs(5),
+    );
+    advance(&mut now, 500, true);
+    assert!(!data.get_revealing());
+    assert_eq!(data.get_list_collapsed(), 0.0);
+    assert_eq!(data.get_list_offset(), 0.0);
+
+    seed_ledger_db(&db_path, dir.path());
+    signals_tx
+        .send(ChangeSignal::Usage {
+            plugin_id: "example-alpha".into(),
+            days: BTreeSet::from([date(2026, 12, 7)]),
+        })
+        .unwrap();
+    pump_until(
+        || !data.get_loading() && data.get_requests().row_count() > 200,
+        Duration::from_secs(5),
+    );
+    advance(&mut now, 500, true);
+    assert!(!data.get_revealing());
+    assert_eq!(data.get_list_collapsed(), 0.0, "e. 新增数据后不应跳滚延伸");
+    assert_eq!(data.get_list_offset(), 0.0, "e. 新增数据后不应跳滚偏移");
+
+    // f. 会话阅读器打开状态下进入设置再返回：首次恢复后收起量、普通表偏移与侧栏偏移分别正确
+    {
+        let extra_sessions: Vec<_> = (0u32..40)
+            .map(|i| {
+                let mut rec = record(
+                    1000 + i,
+                    -20_000 - i64::from(i) * 10,
+                    "example-sonnet-4",
+                    Some("/workspace/team-a/service-core"),
+                    [1_000, 5_000, 0, 500],
+                );
+                rec.session = Some(format!("sess-resume-{i:02}"));
+                rec
+            })
+            .collect();
+        write_records(&db_path, dir.path(), extra_sessions);
+    }
+    signals_tx
+        .send(ChangeSignal::Usage {
+            plugin_id: "example-alpha".into(),
+            days: BTreeSet::from([date(2026, 12, 7)]),
+        })
+        .unwrap();
+    data.invoke_dimension_changed(UiDimension::Session);
+    pump_until(
+        || !data.get_loading() && data.get_requests().row_count() >= 40,
+        Duration::from_secs(5),
+    );
+    advance(&mut now, 500, true);
+    scroll_down(&mut now, -320.0);
+    let collapsed_s = data.get_list_collapsed();
+    let table_offset_s = data.get_list_offset();
+    assert!(
+        collapsed_s > 0.0 && table_offset_s > 0.0,
+        "f. 打开阅读器前应同时有延伸与表内偏移：collapsed={collapsed_s}, offset={table_offset_s}"
+    );
+    let session = window.global::<app::bridge::main_window::ui::SessionData>();
+    let target_session = data.get_requests().row_data(0).unwrap();
+    data.invoke_group_toggled(target_session.group_key.clone());
+    assert!(session.get_opened());
+    advance(&mut now, 400, true);
+    assert!(session.get_progress() > 0.999);
+    // 滚一下侧栏，确保侧栏偏移非零
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(100.0, 400.0),
+            delta_x: 0.0,
+            delta_y: -120.0,
+        });
+    advance(&mut now, 120, true);
+    let side_offset_s = data.get_list_offset();
+    let saved_table_s = session.get_saved_table_offset();
+    assert!(
+        (saved_table_s - table_offset_s).abs() <= 0.5,
+        "f. 打开阅读器后保存的普通表偏移应不变：expected={table_offset_s}, actual={saved_table_s}"
+    );
+    assert!(
+        side_offset_s > 0.0,
+        "f. 侧栏滚动后偏移应大于 0：{side_offset_s}"
+    );
+    // 会话阅读器打开时在工具行与表头位置滚动，普通表格保存的位移不变
+    for (name, y) in [("工具行", 22.0), ("表头", 56.0)] {
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(400.0, y),
+                delta_x: 0.0,
+                delta_y: -120.0,
+            });
+        advance(&mut now, 120, true);
+        assert!(
+            (session.get_saved_table_offset() - saved_table_s).abs() <= 0.5,
+            "f. 会话阅读器打开时在{name}滚动，保存的普通表偏移应不变：expected={saved_table_s}, actual={}",
+            session.get_saved_table_offset()
+        );
+    }
+
+    open_settings();
+    close_settings();
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 100, true);
+    assert!(
+        (data.get_list_collapsed() - collapsed_s).abs() <= 0.5,
+        "f. 阅读器返回概览后收起量应一致：expected={collapsed_s}, actual={}",
+        data.get_list_collapsed()
+    );
+    assert!(
+        (session.get_saved_table_offset() - saved_table_s).abs() <= 0.5,
+        "f. 阅读器返回概览后保存的普通表偏移应一致：expected={saved_table_s}, actual={}",
+        session.get_saved_table_offset()
+    );
+    assert!(
+        (data.get_list_offset() - side_offset_s).abs() <= 0.5,
+        "f. 阅读器返回概览后侧栏偏移应一致：expected={side_offset_s}, actual={}",
+        data.get_list_offset()
+    );
+
+    // 关闭会话阅读器后，普通表格的收起量与表内偏移也应分别正确恢复
+    assert!(data.invoke_handle_escape());
+    advance(&mut now, 400, true);
+    assert!(
+        (data.get_list_collapsed() - collapsed_s).abs() <= 0.5
+            && (data.get_list_offset() - saved_table_s).abs() <= 0.5,
+        "f. 关闭阅读器后收起量与表内偏移应分别恢复：expected=({collapsed_s}, {saved_table_s}), actual=({}, {})",
+        data.get_list_collapsed(),
+        data.get_list_offset()
+    );
+
+    // g. 点击“回到顶部”按钮：动画中途与点击后立即进入设置再返回，均停在顶部
+    data.invoke_dimension_changed(UiDimension::Request);
+    settle(sw);
+    wait_bg();
+    advance(&mut now, 500, true);
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 500, true);
+    let click_back_top = |now: &mut Duration| {
+        let pos = LogicalPosition::new(
+            sw.size().width as f32 / 2.0,
+            theme.get_titlebar_height()
+                + theme.get_client_bar_height()
+                + theme.get_range_row_height()
+                + (theme.get_control_height() + theme.get_space_16()) / 2.0,
+        );
+        let button = PointerEventButton::Left;
+        RENDER_CLOCK.with(|c| c.set(Some((*now, None))));
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position: pos });
+        window.window().dispatch_event(WindowEvent::PointerPressed {
+            position: pos,
+            button,
+        });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased {
+                position: pos,
+                button,
+            });
+    };
+
+    // g1. 动画进行到约一半时进入设置再返回
+    scroll_down(&mut now, -300.0);
+    advance(&mut now, 200, true);
+    let before_g1 = data.get_list_collapsed() + data.get_list_offset();
+    assert!(before_g1 > 0.0, "g1. 点击前应已滚动：{before_g1}");
+    click_back_top(&mut now);
+    settle(sw);
+    advance(&mut now, 160, true);
+    let mid_g1 = data.get_list_collapsed() + data.get_list_offset();
+    assert!(
+        data.get_back_topping(),
+        "g1. 动画中途 back_topping 应为 true"
+    );
+    assert!(
+        mid_g1 > 0.0 && mid_g1 < before_g1,
+        "g1. 回顶动画中途位置应在 (0, {before_g1}) 之间：{mid_g1}"
+    );
+    open_settings();
+    assert!(
+        !data.get_back_topping(),
+        "g1. 进入设置后 back_topping 应已复位为 false"
+    );
+    close_settings();
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 500, true);
+    assert_eq!(data.get_list_collapsed(), 0.0, "g1. 返回后收起量应为 0");
+    assert_eq!(data.get_list_offset(), 0.0, "g1. 返回后表内偏移应为 0");
+
+    // g2. 点击回到顶部按钮后立即（未推进时间）进入设置再返回
+    scroll_down(&mut now, -300.0);
+    advance(&mut now, 200, true);
+    let before_g2 = data.get_list_collapsed() + data.get_list_offset();
+    assert!(before_g2 > 0.0, "g2. 点击前应已滚动：{before_g2}");
+    click_back_top(&mut now);
+    assert!(
+        data.get_back_topping(),
+        "g2. 点击后应立即将 back_topping 置为 true"
+    );
+    open_settings();
+    assert!(
+        !data.get_back_topping(),
+        "g2. 进入设置后 back_topping 应已复位为 false"
+    );
+    close_settings();
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    advance(&mut now, 500, true);
+    assert_eq!(data.get_list_collapsed(), 0.0, "g2. 返回后收起量应为 0");
+    assert_eq!(data.get_list_offset(), 0.0, "g2. 返回后表内偏移应为 0");
+
+    RENDER_CLOCK.with(|c| c.set(None));
+    views.window_hidden();
+    drop(views);
+    drop(settings);
+    usage.stop().unwrap();
+    drop((signals_tx, writes));
+    bridge.join().unwrap();
 }
 
 /// 速率列与详情抽屉“速率”“首字时间”两行的显示（ui.md §4.3、plugin-spec.md §5）。

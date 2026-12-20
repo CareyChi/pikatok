@@ -1,0 +1,2 @@
+# 只放行此虚构会话标题样本，不放行其他数据库。
+!/fixtures/usage/titles/roots/summaries/conversation_summaries.db

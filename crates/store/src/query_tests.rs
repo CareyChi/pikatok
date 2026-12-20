@@ -751,7 +751,8 @@ fn usage_groups_by_dimension_and_status() {
         groups(UsageDimension::Session, None, LedgerStatusFilter::All),
         [
             group("", 1, 500, M, 0, 0, "2026-12-04T02:00:00Z"),
-            group("sess-1", 3, 900, 6 * M, 7 * M, 0, "2026-12-07T01:15:00Z"),
+            group("sess-1", 1, 600, 0, 7 * M, 0, "2026-12-01T03:00:00Z"),
+            group("sess-1", 2, 300, 6 * M, 0, 0, "2026-12-07T01:15:00Z"),
             group("sess-2", 1, 300, 0, 7 * M, 0, "2026-12-06T16:30:00Z"),
             group("sess-ancient", 1, 700, 5 * M, 0, 0, "2026-11-29T03:00:00Z"),
             group("sess-beta-today", 1, 800, 0, 0, 1, "2026-12-07T02:00:00Z"),
@@ -867,6 +868,9 @@ fn every_usage_group_has_matching_ledger_rows() {
                         }
                         UsageGroupKey::Session(session) => {
                             unknown_session_seen |= session.is_none();
+                            if group.session_plugin.is_some() {
+                                filter.plugin_id = group.session_plugin.clone();
+                            }
                             filter.session_value = Some(session.clone());
                         }
                     }
@@ -1373,6 +1377,200 @@ fn db_with_requests(tz: &TimeZone, stamps: &[&str]) -> (TestDir, Connection) {
     )
     .unwrap();
     (dir, db)
+}
+
+#[test]
+fn hourly_trailing_minute_and_half_open_boundaries() {
+    let stamps = [
+        "2026-12-06T10:24:59.999Z",
+        "2026-12-06T10:25:00Z",
+        "2026-12-06T11:24:59.999Z",
+        "2026-12-06T11:25:00Z",
+        "2026-12-07T09:25:00Z",
+        "2026-12-07T10:25:00Z",
+        "2026-12-07T10:25:59.999Z",
+        "2026-12-07T10:26:00Z",
+    ];
+    let tz = TimeZone::get("Asia/Kolkata").unwrap();
+    let (_dir, db) = db_with_requests(&tz, &stamps);
+    let (start, end) = (stamps[1].parse().unwrap(), stamps[7].parse().unwrap());
+    let points = super::query_hourly_series(&db, start, end, 24, None).unwrap();
+    assert_eq!(
+        points
+            .iter()
+            .map(|p| (p.bucket, p.totals.tokens.input))
+            .collect::<Vec<_>>(),
+        [(0, 2 + 4), (1, 8), (23, 16 + 32 + 64)]
+    );
+}
+
+#[test]
+fn hourly_local_day_uses_elapsed_hours_across_clock_changes_and_half_hour_offsets() {
+    fn check(zone: &str, day: Date, count: usize, stamps: &[&str], expected: &[(usize, u64)]) {
+        let tz = TimeZone::get(zone).unwrap();
+        let (_dir, db) = db_with_requests(&tz, stamps);
+        let dates = DateRange {
+            start: day,
+            end: day,
+        };
+        let (start, end) = local_date_range_bounds(dates, &tz).unwrap();
+        assert_eq!(
+            (end.duration_since(start).as_secs() as u64).div_ceil(3600) as usize,
+            count
+        );
+        let points = super::query_hourly_series(&db, start, end, count, None).unwrap();
+        let observed: Vec<_> = points
+            .iter()
+            .map(|p| (p.bucket, p.totals.tokens.input))
+            .collect();
+        assert_eq!(observed, expected, "{day} {zone}");
+        let summary = query_overview(&db, dates, None).unwrap();
+        assert_eq!(
+            points.iter().map(|p| p.totals.requests).sum::<u64>(),
+            summary.totals.requests
+        );
+        assert_eq!(
+            points.iter().map(|p| p.totals.tokens.input).sum::<u64>(),
+            summary.totals.tokens.input
+        );
+        assert_eq!(
+            points.iter().map(|p| p.totals.cost.usd_nano).sum::<i64>(),
+            summary.totals.cost.usd_nano
+        );
+    }
+    // 纽约的两个 01:30 必须占不同桶；春季 01:59 后直接是 03:00，桶仍相邻。
+    check(
+        "America/New_York",
+        date(2026, 11, 1),
+        25,
+        &[
+            "2026-11-01T03:59:59.999Z",
+            "2026-11-01T04:00:00Z",
+            "2026-11-01T05:30:00Z",
+            "2026-11-01T06:30:00Z",
+            "2026-11-02T04:59:59.999Z",
+            "2026-11-02T05:00:00Z",
+        ],
+        &[(0, 2), (1, 4), (2, 8), (24, 16)],
+    );
+    check(
+        "America/New_York",
+        date(2026, 3, 8),
+        23,
+        &[
+            "2026-03-08T04:59:59.999Z",
+            "2026-03-08T05:00:00Z",
+            "2026-03-08T06:59:59.999Z",
+            "2026-03-08T07:00:00Z",
+            "2026-03-09T03:59:59.999Z",
+            "2026-03-09T04:00:00Z",
+        ],
+        &[(0, 2), (1, 4), (2, 8), (22, 16)],
+    );
+    // 印度本地小时边界在 UTC xx:30；豪勋爵岛回拨半小时后末桶只有 30 分钟。
+    check(
+        "Asia/Kolkata",
+        date(2026, 12, 7),
+        24,
+        &[
+            "2026-12-06T18:29:59.999Z",
+            "2026-12-06T18:30:00Z",
+            "2026-12-06T19:29:59.999Z",
+            "2026-12-06T19:30:00Z",
+            "2026-12-07T18:29:59.999Z",
+            "2026-12-07T18:30:00Z",
+        ],
+        &[(0, 6), (1, 8), (23, 16)],
+    );
+    check(
+        "Australia/Lord_Howe",
+        date(2026, 4, 5),
+        25,
+        &[
+            "2026-04-04T12:59:59.999Z",
+            "2026-04-04T13:00:00Z",
+            "2026-04-04T14:45:00Z",
+            "2026-04-04T15:15:00Z",
+            "2026-04-05T13:29:59.999Z",
+            "2026-04-05T13:30:00Z",
+        ],
+        &[(0, 2), (1, 4), (2, 8), (24, 16)],
+    );
+}
+
+#[test]
+fn hourly_sums_agree_with_readings_for_all_plugins_and_each_filter() {
+    let tz = TimeZone::get("Asia/Shanghai").unwrap();
+    let (_dir, db) = setup_populated_db(&tz);
+    let start = "2026-12-06T02:00:00Z".parse().unwrap();
+    let end = "2026-12-07T02:01:00Z".parse().unwrap();
+    let range = UsageRange::between(start, end, &tz).unwrap();
+    for plugin in [
+        None,
+        Some("plugin-beta"),
+        Some("plugin-alpha"),
+        Some("absent"),
+    ] {
+        let points = super::query_hourly_series(&db, start, end, 24, plugin).unwrap();
+        let mut actual = super::UsageTotals::default();
+        let mut unpriced = 0;
+        for point in points {
+            actual.requests += point.totals.requests;
+            super::add_tokens(&mut actual.tokens, &point.totals.tokens).unwrap();
+            actual.cost.add_assign(point.totals.cost).unwrap();
+            unpriced += point.unpriced_requests;
+        }
+        let summary = query_overview(&db, range, plugin).unwrap();
+        assert_eq!(actual, summary.totals);
+        assert_eq!(unpriced, summary.unpriced_requests);
+    }
+}
+
+/// 合成一百万条每秒一条的计费明细；计时只包含与 UI 相同的查询和 Rust 结果合并。
+#[test]
+#[ignore = "百万明细基准独立运行，避免与常规测试争用资源"]
+fn million_event_hourly_window_query() {
+    let db = Connection::open_in_memory().unwrap();
+    for migration in crate::MIGRATIONS {
+        db.execute_batch(migration).unwrap();
+    }
+    db.execute_batch(
+        "INSERT INTO files(id,plugin_id,stream_id,path,file_key,size,mtime,offset,bad_records,inapplicable,read_at)
+         VALUES(1,'one','demo','/demo/one','a',0,0,0,0,0,0),(2,'two','demo','/demo/two','b',0,0,0,0,0,0);
+         WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<999999)
+         INSERT INTO usage_events(plugin_id,file_id,dedup,ts,model,subagent,granularity,input,cache_read,
+             cache_write_5m,cache_write_1h,output,reasoning,status,currency,cost)
+         SELECT CASE i%2 WHEN 0 THEN 'one' ELSE 'two' END,1+i%2,CAST(i AS BLOB),i*1000,'demo',
+             0,0,9,4,2,1,7,2,0,'USD',9 FROM n;",
+    ).unwrap();
+    let start = Timestamp::from_second(900_000).unwrap();
+    let end = Timestamp::from_second(986_460).unwrap();
+    for plugin in [None, Some("one")] {
+        let now = std::time::Instant::now();
+        let points = super::query_hourly_series(&db, start, end, 24, plugin).unwrap();
+        let elapsed = now.elapsed();
+        assert_eq!(points.len(), 24);
+        assert_eq!(
+            points.iter().map(|p| p.totals.requests).sum::<u64>(),
+            if plugin.is_none() { 86_460 } else { 43_230 }
+        );
+        let explain = format!("EXPLAIN QUERY PLAN {}", super::HOURLY_SERIES_SQL);
+        let plan = db
+            .prepare(&explain)
+            .unwrap()
+            .query_map(
+                rusqlite::params![start.as_millisecond(), end.as_millisecond(), 23, plugin],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("SEARCH usage_events USING INDEX usage_events_ts"))
+        );
+        eprintln!("hourly/1M {plugin:?}: {elapsed:?}, {plan:?}");
+    }
 }
 
 /// 范围内各查询入口读到的输入 token 合计须一致，返回该值与按日序列。
@@ -1890,4 +2088,330 @@ fn timed_totals_match_direct_events_across_dimensions_partial_ranges_and_missing
         .collect();
     assert_eq!(by_session.get("s1"), Some(&(400, 5000)));
     assert_eq!(by_session.get("s2"), Some(&(0, 0)));
+}
+
+#[test]
+fn session_metadata_is_independent_of_usage_order_plugin_and_source() {
+    use crate::write::{UsageBatchItem, write_usage_group};
+    let dir = TestDir::new();
+    let mut db = open(dir.db()).unwrap();
+    let tz = TimeZone::UTC;
+    rebuild_rollup(&mut db, None, &tz).unwrap();
+    let pricer = test_pricer();
+    let ts = "2026-12-07T01:00:00Z";
+    let source = |plugin, name| file_state(plugin, "main", name, 0, None, false, ts);
+    let a = source("plugin-a", "usage.jsonl");
+    let b = source("plugin-b", "usage.jsonl");
+    let ma = source("plugin-a", "info.jsonl");
+    let ma2 = source("plugin-a", "more.json");
+    let mb = source("plugin-b", "info.jsonl");
+    let meta = |p: &str,
+                id: &str,
+                t: Option<&str>,
+                text: Option<&str>,
+                parent: Option<&str>,
+                time: Option<&str>| model::SessionInfo {
+        plugin_id: p.into(),
+        session: id.into(),
+        title: t.map(str::to_owned),
+        prompt: text.map(str::to_owned),
+        parent: parent.map(str::to_owned),
+        time: time.map(|v| v.parse().unwrap()),
+    };
+    let send = |db: &mut Connection, file: &FileState, infos: &[model::SessionInfo]| {
+        write_usage_group(
+            db,
+            &[UsageBatchItem {
+                records: &[],
+                infos,
+                file: UsageFile::State(file),
+                bulk: false,
+                ranked: false,
+            }],
+            &pricer,
+            &tz,
+        )
+        .unwrap();
+    };
+    let make = |p: &str, id: &str, t: Option<&str>| {
+        let mut r = record(id, p, "main", ts, "model-usd-t0", Some(id), None, 40);
+        r.session_title = t.map(str::to_owned);
+        (r, DuplicatePolicy::Ignore)
+    };
+    let resolve = |db: &Connection| {
+        let groups = query_usage_groups(
+            db,
+            UsageDimension::Session,
+            DateRange {
+                start: date(2026, 12, 7),
+                end: date(2026, 12, 7),
+            },
+            &tz,
+            None,
+            LedgerStatusFilter::All,
+        )
+        .unwrap();
+        let rows = query_ledger_page(db, &LedgerFilter::default(), None, 20)
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), groups.len());
+        for r in rows {
+            let g = groups
+                .iter()
+                .find(|g| {
+                    g.session_plugin.as_deref() == Some(&r.plugin_id)
+                        && g.key == UsageGroupKey::Session(r.session.clone())
+                })
+                .unwrap();
+            assert_eq!(
+                (&g.session_title, g.session_is_child),
+                (&r.session_title, r.session_is_child)
+            );
+            assert_eq!(g.totals.requests, 1);
+        }
+        groups
+            .into_iter()
+            .map(|g| {
+                let UsageGroupKey::Session(Some(s)) = g.key else {
+                    panic!()
+                };
+                (
+                    (g.session_plugin.unwrap(), s),
+                    (g.session_title, g.session_is_child),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    // A 的元信息先到，B 的用量先到；父与祖先只有元信息，没有计费行。
+    send(
+        &mut db,
+        &ma,
+        &[
+            meta(
+                "plugin-a",
+                "leaf",
+                None,
+                Some("unused"),
+                Some("middle"),
+                None,
+            ),
+            meta("plugin-a", "middle", None, None, Some("root"), None),
+            meta(
+                "plugin-a",
+                "root",
+                None,
+                Some("  fictional   root\ntext forever "),
+                None,
+                None,
+            ),
+            meta("plugin-a", "root", None, Some("later"), None, None),
+            meta(
+                "plugin-a",
+                "cycle",
+                None,
+                Some("cycle name"),
+                Some("other"),
+                None,
+            ),
+            meta("plugin-a", "other", None, None, Some("cycle"), None),
+            meta("plugin-a", "orphan", None, None, Some("absent"), None),
+            meta(
+                "plugin-a",
+                "dated",
+                Some("old"),
+                None,
+                None,
+                Some("2026-12-01T00:00:00Z"),
+            ),
+        ],
+    );
+    write_usage(
+        &mut db,
+        &[
+            make("plugin-a", "leaf", None),
+            make("plugin-a", "cycle", None),
+            make("plugin-a", "orphan", None),
+            make("plugin-a", "dated", Some("usage title")),
+        ],
+        UsageFile::State(&a),
+        &pricer,
+        &tz,
+    )
+    .unwrap();
+    write_usage(
+        &mut db,
+        &[make("plugin-b", "leaf", None)],
+        UsageFile::State(&b),
+        &pricer,
+        &tz,
+    )
+    .unwrap();
+    send(
+        &mut db,
+        &mb,
+        &[
+            meta("plugin-b", "leaf", Some("first"), None, None, None),
+            meta("plugin-b", "leaf", Some("last"), None, None, None),
+        ],
+    );
+    let g = resolve(&db);
+    let key = |p: &str, s: &str| (p.to_owned(), s.to_owned());
+    assert_eq!(
+        g[&key("plugin-a", "leaf")],
+        (Some("fictional ro…".into()), true)
+    );
+    assert_eq!(
+        g[&key("plugin-a", "cycle")],
+        (Some("cycle name".into()), false)
+    );
+    assert_eq!(g[&key("plugin-a", "orphan")], (Some("absent".into()), true));
+    assert_eq!(g[&key("plugin-b", "leaf")], (Some("last".into()), false));
+    assert_eq!(
+        g[&key("plugin-a", "dated")],
+        (Some("usage title".into()), false)
+    );
+    send(
+        &mut db,
+        &ma2,
+        &[
+            meta(
+                "plugin-a",
+                "dated",
+                Some("newest"),
+                None,
+                None,
+                Some("2026-12-08T01:00:00Z"),
+            ),
+            meta("plugin-a", "dated", Some("stale"), None, None, Some(ts)),
+        ],
+    );
+    assert_eq!(
+        resolve(&db)[&key("plugin-a", "dated")],
+        (Some("newest".into()), false)
+    );
+    crate::reset_file(&mut db, &ma2.plugin_id, &ma2.stream_id, &ma2.path, &tz).unwrap();
+    assert_eq!(
+        resolve(&db)[&key("plugin-a", "dated")],
+        (Some("usage title".into()), false)
+    );
+    crate::reset_file(&mut db, &ma.plugin_id, &ma.stream_id, &ma.path, &tz).unwrap();
+    assert_eq!(resolve(&db)[&key("plugin-a", "leaf")], (None, false));
+    assert_eq!(
+        resolve(&db)[&key("plugin-b", "leaf")],
+        (Some("last".into()), false)
+    );
+}
+
+#[test]
+fn v10_migration_preserves_existing_usage_title_and_backfills_separate_metadata() {
+    use crate::write::{UsageBatchItem, write_usage_group};
+    let dir = TestDir::new();
+    let mut db = Connection::open(dir.db()).unwrap();
+    crate::migrate(&mut db, &dir.db(), &crate::MIGRATIONS[..10]).unwrap();
+    let tz = TimeZone::UTC;
+    rebuild_rollup(&mut db, None, &tz).unwrap();
+    let ts = "2026-12-07T06:00:00Z";
+    let file = file_state("plugin-a", "main", "usage.json", 0, None, false, ts);
+    let mut event = record(
+        "unit",
+        "plugin-a",
+        "main",
+        ts,
+        "model-usd-t0",
+        Some("unit"),
+        None,
+        83,
+    );
+    event.session_title = Some("old label".into());
+    write_usage(
+        &mut db,
+        &[(event, DuplicatePolicy::Ignore)],
+        UsageFile::State(&file),
+        &test_pricer(),
+        &tz,
+    )
+    .unwrap();
+    drop(db);
+    let mut db = open(dir.db()).unwrap();
+    let read = |db: &Connection| {
+        let rows = query_ledger_page(db, &LedgerFilter::default(), None, 5)
+            .unwrap()
+            .rows;
+        assert_eq!(rows.len(), 1);
+        (rows[0].tokens.input, rows[0].session_title.clone())
+    };
+    assert_eq!(read(&db), (83, Some("old label".into())));
+    let info = model::SessionInfo {
+        plugin_id: "plugin-a".into(),
+        session: "unit".into(),
+        title: Some("new label".into()),
+        time: Some("2026-12-08T00:00:00Z".parse().unwrap()),
+        parent: None,
+        prompt: None,
+    };
+    let metadata = file_state("plugin-a", "index", "titles.json", 0, None, false, ts);
+    let batch = UsageBatchItem {
+        records: &[],
+        infos: std::slice::from_ref(&info),
+        file: UsageFile::State(&metadata),
+        bulk: false,
+        ranked: false,
+    };
+    for expected in [true, false] {
+        let outcomes =
+            write_usage_group(&mut db, std::slice::from_ref(&batch), &test_pricer(), &tz).unwrap();
+        assert_eq!(outcomes[0].names_changed, expected);
+        assert!(outcomes[0].stats.affected_days.is_empty());
+    }
+    assert_eq!(read(&db), (83, Some("new label".into())));
+}
+
+/// 合成 100 万计费明细，2000 会话横跨两个插件，2000 个名称中混用标题、子代理与旧用量标题。
+/// 独立运行，防止大量样本与常规测试争用资源。仅计完整会话查询，不含建库与界面绘制。
+#[test]
+#[ignore = "独立百万明细性能基准，避免与普通测试并行干扰"]
+fn million_event_session_names_first_query() {
+    let db = Connection::open_in_memory().unwrap();
+    for migration in &crate::MIGRATIONS[..8] {
+        db.execute_batch(migration).unwrap();
+    }
+    db.execute_batch("INSERT INTO files(id,plugin_id,stream_id,path,file_key,size,mtime,offset,bad_records,inapplicable,read_at) VALUES
+       (1,'one','demo','/demo/a','a',0,0,0,0,0,0),(2,'two','demo','/demo/b','b',0,0,0,0,0,0);
+       WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<999999)
+       INSERT INTO usage_events(id,plugin_id,file_id,dedup,ts,model,session,session_title,subagent,granularity,input,cache_read,cache_write_5m,cache_write_1h,output,reasoning,status)
+       SELECT i+1,CASE i/500000 WHEN 0 THEN 'one' ELSE 'two' END,1+i/500000,CAST(i AS BLOB),i*600,'m','s'||((i/500)%1000),
+              CASE WHEN i%1500=0 THEN 'old' END,0,0,9,0,0,0,1,0,1 FROM n;").unwrap();
+    for migration in &crate::MIGRATIONS[8..] {
+        db.execute_batch(migration).unwrap();
+    }
+    db.execute_batch(
+        "INSERT INTO session_info(plugin_id,session,title,title_ts,parent)
+       SELECT plugin_id,session,CASE WHEN id%3=1 THEN 'title' END,ts,CASE WHEN id%3=2 THEN 's0' END
+       FROM usage_events WHERE (id-1)%500=0;",
+    )
+    .unwrap();
+    let t = std::time::Instant::now();
+    let groups = query_usage_groups(
+        &db,
+        UsageDimension::Session,
+        DateRange {
+            start: date(1970, 1, 1),
+            end: date(1970, 1, 7),
+        },
+        &TimeZone::UTC,
+        None,
+        LedgerStatusFilter::All,
+    )
+    .unwrap();
+    let elapsed = t.elapsed();
+    assert_eq!(groups.len(), 2000);
+    assert_eq!(
+        groups.iter().map(|g| g.totals.requests).sum::<u64>(),
+        1_000_000
+    );
+    eprintln!("million-event, 2000 sessions: {elapsed:?} (query + resolve, without UI)");
+    assert!(
+        elapsed < std::time::Duration::from_millis(100),
+        "{elapsed:?}"
+    );
 }

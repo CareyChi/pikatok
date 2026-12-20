@@ -68,6 +68,8 @@ fn new_database_has_current_schema_and_connection_settings() {
         "usage_events",
         "daily_rollup",
         "session_hours",
+        "session_info",
+        "session_info_sources",
         "app_state",
         "pricing_state",
         "quota_accounts",
@@ -81,12 +83,14 @@ fn new_database_has_current_schema_and_connection_settings() {
     }
     assert_eq!(
         objects.iter().filter(|(kind, _)| kind == "table").count(),
-        14
+        16
     );
     for index in [
         "usage_events_ts",
         "usage_session_model_time",
         "usage_session_known_title",
+        "usage_plugin_session_title",
+        "session_info_sources_key",
         "usage_events_plugin_ts",
         "usage_events_model_ts",
         "usage_events_project_ts",
@@ -156,23 +160,20 @@ fn reopening_preserves_data_and_read_only_cannot_write() {
 fn newer_database_is_rejected_without_changing_file() {
     let dir = TestDir::new();
     let connection = Connection::open(dir.db()).unwrap();
-    connection.execute_batch("CREATE TABLE example (value TEXT); INSERT INTO example VALUES ('kept'); PRAGMA user_version = 11;").unwrap();
+    let supported = crate::MIGRATIONS.len() as i64;
+    connection
+        .execute_batch("CREATE TABLE example (value TEXT); INSERT INTO example VALUES ('kept');")
+        .unwrap();
+    connection
+        .pragma_update(None, "user_version", supported + 1)
+        .unwrap();
     drop(connection);
     let before = fs::read(dir.db()).unwrap();
-    assert!(matches!(
-        open(dir.db()),
-        Err(StoreError::NewerVersion {
-            found: 11,
-            supported: 10
-        })
-    ));
-    assert!(matches!(
-        open_read_only(dir.db()),
-        Err(StoreError::NewerVersion {
-            found: 11,
-            supported: 10
-        })
-    ));
+    for result in [open(dir.db()), open_read_only(dir.db())] {
+        assert!(
+            matches!(result, Err(StoreError::NewerVersion{found,supported:limit}) if found==supported+1 && limit==supported)
+        );
+    }
     assert_eq!(before, fs::read(dir.db()).unwrap());
 }
 

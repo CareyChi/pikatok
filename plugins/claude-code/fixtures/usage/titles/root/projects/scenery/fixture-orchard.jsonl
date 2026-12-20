@@ -1,0 +1,6 @@
+{"type":"user","sessionId":"fixture-orchard","timestamp":"2026-01-05T10:00:00Z","message":{"role":"user","content":"<system-reminder>fixture generated reminder</system-reminder>"}}
+{"type":"user","sessionId":"fixture-orchard","timestamp":"2026-01-05T10:00:00Z","message":{"role":"user","content":[{"type":"tool_result","content":"fictional tool result"},{"type":"text","text":"fictional wrapper"}]}}
+{"type":"user","sessionId":"fixture-orchard","timestamp":"2026-01-05T10:00:00Z","message":{"role":"user","content":[{"type":"text","text":"  Look\n at this 🍊 orchard   tree"}]}}
+{"type":"ai-title","sessionId":"fixture-orchard","aiTitle":"果园旧名"}
+{"type":"custom-title","sessionId":"fixture-orchard","customTitle":"果园新名"}
+{"type":"user","timestamp":"2026-01-05T10:00:04Z","sessionId":"fixture-orchard","message":{"role":"user","content":"A string prompt"}}

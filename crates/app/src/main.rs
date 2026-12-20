@@ -2,7 +2,6 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeSet,
     error::Error,
     io,
     path::{Path, PathBuf},
@@ -25,8 +24,8 @@ use app::bridge::{
         effective_min_window_size,
         plugins::PluginsChanged,
         range_chart::{apply_chart_metric, sync_chart},
-        range_model::RangeSelection,
-        range_series_reader, ruler_error_text,
+        range_model::{RangeSelection, RangeSnapshot},
+        range_series_reader_at, ruler_error_text,
         ui::{
             MainWindow, PanelWindow, PluginIcons, RangePreset, ResizeEdge, StartupData, Theme,
             ThemeMode,
@@ -67,7 +66,6 @@ use app::{
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use ingest::IngestError;
-use jiff::civil::Date;
 use slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use slint::{
     CloseRequestResponse, ComponentHandle, LogicalSize, ModelRc, PhysicalPosition, VecModel,
@@ -201,6 +199,9 @@ const PANEL_TICK: Duration = Duration::from_millis(100);
 /// 电量面板渐显渐隐的时长与帧间隔（ui.md §2.3）。
 const PANEL_FADE: Duration = Duration::from_millis(160);
 const PANEL_FADE_FRAME: Duration = Duration::from_millis(16);
+/// 主窗口淡入等待首帧通知的上限，超时后直接解除遮蔽开始淡入。
+#[cfg(target_os = "windows")]
+const MAIN_WINDOW_FIRST_PAINT_TIMEOUT: Duration = Duration::from_millis(300);
 
 thread_local! {
     /// 界面线程的事件处理：各事件源把数据放进通道后唤醒它。
@@ -506,6 +507,32 @@ fn panel_fade_duration() -> Duration {
     }
 }
 
+/// 线性渐显渐隐一帧；返回 `(不透明度, 是否已结束)`。
+fn fade_step_value(from: f32, to: f32, progress: f32) -> (f32, bool) {
+    let clamped = progress.clamp(0.0, 1.0);
+    (from + (to - from) * clamped, clamped >= 1.0)
+}
+
+fn fade_progress(started: Instant, duration: Duration) -> f32 {
+    started.elapsed().as_secs_f32() / duration.as_secs_f32()
+}
+
+/// 按 `PANEL_FADE_FRAME` 间隔重复推进一次不透明度过渡；`on_step` 收到 `(不透明度, 是否结束)`，
+/// 调用方须在 `finished` 为 `true` 时停止 `timer`。
+fn start_fade_timer(
+    timer: &slint::Timer,
+    from: f32,
+    to: f32,
+    duration: Duration,
+    mut on_step: impl FnMut(f32, bool) + 'static,
+) {
+    let started = Instant::now();
+    timer.start(slint::TimerMode::Repeated, PANEL_FADE_FRAME, move || {
+        let (opacity, finished) = fade_step_value(from, to, fade_progress(started, duration));
+        on_step(opacity, finished);
+    });
+}
+
 /// 从当前不透明度渐变到显示或隐藏，渐隐结束后撤下窗口；`duration` 为零时直接到终点。
 fn fade_panel(
     panel: &PanelWindow,
@@ -522,33 +549,32 @@ fn fade_panel(
     };
     let to = if visible { 1.0 } else { 0.0 };
     if duration.is_zero() {
-        fade_step(panel, popup, from, to, 1.0);
+        fade_step(panel, popup, to, to, true);
         return;
     }
-    fade_step(panel, popup, from, to, 0.0);
-    let started = Instant::now();
+    fade_step(panel, popup, to, from, false);
     let panel_weak = panel.as_weak();
     let popup_weak = Rc::downgrade(popup);
-    popup
-        .borrow()
-        .fade
-        .start(slint::TimerMode::Repeated, PANEL_FADE_FRAME, move || {
+    start_fade_timer(
+        &popup.borrow().fade,
+        from,
+        to,
+        duration,
+        move |opacity, finished| {
             if let (Some(panel), Some(popup)) = (panel_weak.upgrade(), popup_weak.upgrade()) {
-                let progress = started.elapsed().as_secs_f32() / duration.as_secs_f32();
-                fade_step(&panel, &popup, from, to, progress.min(1.0));
+                fade_step(&panel, &popup, to, opacity, finished);
             }
-        });
+        },
+    );
 }
 
 fn fade_step(
     panel: &PanelWindow,
     popup: &Rc<RefCell<PanelPopup>>,
-    from: f32,
     to: f32,
-    progress: f32,
+    opacity: f32,
+    finished: bool,
 ) {
-    let opacity = from + (to - from) * progress;
-    let finished = progress >= 1.0;
     {
         let mut popup = popup.borrow_mut();
         popup.opacity = opacity;
@@ -634,10 +660,9 @@ fn check_panel_pointer(
     panel: &PanelWindow,
     popup: &Rc<RefCell<PanelPopup>>,
     cursor: Option<app::platform::PhysicalPoint>,
-    now: Instant,
 ) {
     let rect = popup.borrow().visible.then(|| panel_rect(panel));
-    if popup.borrow_mut().hover.tick(rect, cursor, now) {
+    if popup.borrow_mut().hover.tick(rect, cursor) {
         hide_panel(panel, popup, panel_fade_duration());
     }
 }
@@ -662,12 +687,137 @@ fn prime_hidden_panel(panel: &PanelWindow) {
     }
 }
 
-enum RulerSignal {
-    Days(BTreeSet<Date>),
-    Full,
+type AsyncSeriesResult = (u64, Result<RangeSeries, StoreError>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MainShowFadeInput {
+    is_windows: bool,
+    has_native_window: bool,
+    reduce_motion: bool,
+    already_visible: bool,
+    minimized: bool,
+    update_card_mode: bool,
+    fade_in_progress: bool,
 }
 
-type AsyncSeriesResult = (u64, Result<RangeSeries, StoreError>);
+/// 判断本次显示主窗口是否播放自绘淡入（Windows 上原生窗口已存在且从隐藏变为可见）。
+fn should_fade_main_window_show(input: MainShowFadeInput) -> bool {
+    input.is_windows
+        && input.has_native_window
+        && !input.reduce_motion
+        && !input.already_visible
+        && !input.minimized
+        && !input.update_card_mode
+        && !input.fade_in_progress
+}
+
+#[cfg(target_os = "windows")]
+thread_local! {
+    static MAIN_WINDOW_FADE: RefCell<Weak<MainWindowFade>> = const { RefCell::new(Weak::new()) };
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct MainWindowFadeState {
+    generation: u64,
+    active: bool,
+    awaiting_paint: bool,
+    cloaked: bool,
+    layered: bool,
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Default)]
+struct MainWindowFade {
+    state: RefCell<MainWindowFadeState>,
+    timer: slint::Timer,
+}
+
+#[cfg(target_os = "windows")]
+fn cancel_main_window_fade(main_window: &MainWindow, fade: &Rc<MainWindowFade>) {
+    fade.timer.stop();
+    let (clear_layered, uncloak) = {
+        let mut state = fade.state.borrow_mut();
+        state.generation = state.generation.wrapping_add(1);
+        state.active = false;
+        state.awaiting_paint = false;
+        (
+            std::mem::take(&mut state.layered),
+            std::mem::take(&mut state.cloaked),
+        )
+    };
+    if clear_layered && let Err(error) = app::platform::clear_window_alpha(main_window.window()) {
+        eprintln!("清除主窗口分层样式失败：{error}");
+    }
+    if uncloak && let Err(error) = app::platform::set_window_cloaked(main_window.window(), false) {
+        eprintln!("解除主窗口遮蔽失败：{error}");
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn main_fade_step(
+    main_window: &MainWindow,
+    fade: &Rc<MainWindowFade>,
+    generation: u64,
+    opacity: f32,
+    finished: bool,
+) {
+    let active = {
+        let state = fade.state.borrow();
+        state.active && state.generation == generation
+    };
+    if !active {
+        fade.timer.stop();
+        return;
+    }
+    if let Err(error) =
+        app::platform::set_window_alpha(main_window.window(), (opacity * 255.0).round() as u8)
+    {
+        eprintln!("设置主窗口不透明度失败：{error}");
+        cancel_main_window_fade(main_window, fade);
+        return;
+    }
+    if finished {
+        fade.timer.stop();
+        let clear_layered = {
+            let mut state = fade.state.borrow_mut();
+            state.active = false;
+            std::mem::take(&mut state.layered)
+        };
+        if clear_layered && let Err(error) = app::platform::clear_window_alpha(main_window.window())
+        {
+            eprintln!("清除主窗口分层样式失败：{error}");
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn begin_main_window_fade(main_window: &MainWindow, fade: &Rc<MainWindowFade>, generation: u64) {
+    let uncloak = {
+        let mut state = fade.state.borrow_mut();
+        if !state.active || !state.awaiting_paint || state.generation != generation {
+            return;
+        }
+        state.awaiting_paint = false;
+        std::mem::take(&mut state.cloaked)
+    };
+    if uncloak && let Err(error) = app::platform::set_window_cloaked(main_window.window(), false) {
+        eprintln!("解除主窗口遮蔽失败：{error}");
+    }
+    let main_weak = main_window.as_weak();
+    let fade_weak = Rc::downgrade(fade);
+    start_fade_timer(
+        &fade.timer,
+        0.0,
+        1.0,
+        PANEL_FADE,
+        move |opacity, finished| {
+            if let (Some(main), Some(fade)) = (main_weak.upgrade(), fade_weak.upgrade()) {
+                main_fade_step(&main, &fade, generation, opacity, finished);
+            }
+        },
+    );
+}
 
 struct MainWindowController<R> {
     ruler: RangeRulerState,
@@ -680,6 +830,8 @@ struct MainWindowController<R> {
     geometry_dirty: bool,
     geometry_applied: bool,
     visible: bool,
+    #[cfg(target_os = "windows")]
+    show_fade: Rc<MainWindowFade>,
     async_tx: Sender<AsyncSeriesResult>,
     async_rx: Receiver<AsyncSeriesResult>,
 }
@@ -758,7 +910,7 @@ fn query_main_window_work_area(
 
 impl<R> MainWindowController<R>
 where
-    R: Fn(RangeSelection, Option<&str>) -> Result<RangeSeries, StoreError>,
+    R: Fn(RangeSnapshot, Option<&str>) -> Result<RangeSeries, StoreError>,
 {
     fn new(db_path: PathBuf, read: R, settings: Rc<SharedSettings>) -> Self {
         let current = settings.get();
@@ -780,6 +932,8 @@ where
             geometry_dirty: false,
             geometry_applied: false,
             visible: false,
+            #[cfg(target_os = "windows")]
+            show_fade: Rc::new(MainWindowFade::default()),
             async_tx,
             async_rx,
         }
@@ -787,9 +941,13 @@ where
 
     fn sync_ruler_to_ui(&self, main_window: &MainWindow) {
         sync_chart(main_window, &self.ruler);
+        self.sync_ruler_controls_to_ui(main_window);
+    }
 
+    fn sync_ruler_controls_to_ui(&self, main_window: &MainWindow) {
         main_window.set_active_preset(match self.ruler.selection() {
             RangeSelection::Today => RangePreset::Today,
+            RangeSelection::Last24Hours => RangePreset::Last24h,
             RangeSelection::Last7Days => RangePreset::Last7d,
             RangeSelection::Last30Days => RangePreset::Last30d,
             RangeSelection::ThisMonth => RangePreset::ThisMonth,
@@ -817,41 +975,22 @@ where
         main_window.set_ruler_error(self.ruler.error().unwrap_or("").into());
     }
 
-    fn reload_series(&mut self, main_window: &MainWindow) {
-        let selection = self.ruler.selection();
-        let plugin = self.ruler.plugin_id().map(str::to_owned);
-
-        if self.loader.should_use_background() {
-            self.ruler.set_loading(true);
-            self.sync_ruler_to_ui(main_window);
-            let tx = self.async_tx.clone();
-            if let Err(error) =
-                self.loader
-                    .spawn_background(selection, plugin, move |req_id, result| {
-                        let _ = tx.send((req_id, result));
-                        wake_ui();
-                    })
-            {
-                eprintln!("启动范围尺后台查询失败：{error}");
-                self.ruler.apply_error(ruler_error_text());
-                self.sync_ruler_to_ui(main_window);
-            }
-            return;
+    fn reload_series(&mut self, main_window: &MainWindow, snapshot: RangeSnapshot) {
+        let tx = self.async_tx.clone();
+        if let Err(error) = self.loader.load_at(
+            main_window,
+            &mut self.ruler,
+            snapshot,
+            &self.read,
+            move |req_id, result| {
+                let _ = tx.send((req_id, result));
+                wake_ui();
+            },
+        ) {
+            eprintln!("查询范围尺序列失败：{error}");
+            self.ruler.apply_error(ruler_error_text());
         }
-
-        let _ = self.loader.bump_request_id();
-        let read = &self.read;
-        match self
-            .loader
-            .query_sync(|| read(selection, plugin.as_deref()))
-        {
-            Ok((series, _elapsed)) => self.ruler.apply_series(series),
-            Err(error) => {
-                eprintln!("查询范围尺日序列失败：{error}");
-                self.ruler.apply_error(ruler_error_text());
-            }
-        }
-        self.sync_ruler_to_ui(main_window);
+        self.sync_ruler_controls_to_ui(main_window);
     }
 
     fn drain_async_results(&mut self, main_window: &MainWindow) {
@@ -871,19 +1010,6 @@ where
         }
         if updated {
             self.sync_ruler_to_ui(main_window);
-        }
-    }
-
-    fn handle_signal(&mut self, signal: RulerSignal, main_window: &MainWindow) {
-        let change = match signal {
-            RulerSignal::Days(days) => ChangeSignal::Usage {
-                plugin_id: String::new(),
-                days,
-            },
-            RulerSignal::Full => ChangeSignal::Repriced,
-        };
-        if self.ruler.should_refresh(&change) {
-            self.reload_series(main_window);
         }
     }
 
@@ -988,13 +1114,78 @@ where
             .set_reduce_motion(reduce_motion);
         panel.global::<Theme>().set_reduce_motion(reduce_motion);
 
-        let first_native = !main_window.window().has_winit_window();
+        let has_native_window = main_window.window().has_winit_window();
+        let first_native = !has_native_window;
+        let card_mode = main_window.get_update_card_mode();
+        let minimized = main_window
+            .window()
+            .with_winit_window(|w| w.is_minimized().unwrap_or(false))
+            .unwrap_or(false);
+        #[cfg(target_os = "windows")]
+        let fade_in_progress = self.show_fade.state.borrow().active;
+        #[cfg(not(target_os = "windows"))]
+        let fade_in_progress = false;
+        if minimized && fade_in_progress {
+            self.cancel_show_fade(main_window);
+        }
+        let mut should_fade = should_fade_main_window_show(MainShowFadeInput {
+            is_windows: cfg!(target_os = "windows"),
+            has_native_window,
+            reduce_motion,
+            already_visible: self.visible || main_window.window().is_visible(),
+            minimized,
+            update_card_mode: card_mode,
+            fade_in_progress,
+        });
+        #[cfg(target_os = "windows")]
+        let mut cloaked = false;
+        #[cfg(target_os = "windows")]
+        if should_fade {
+            match app::platform::set_window_cloaked(main_window.window(), true) {
+                Ok(()) => cloaked = true,
+                Err(error) => {
+                    eprintln!("遮蔽主窗口失败：{error}");
+                    should_fade = false;
+                }
+            }
+        }
         if let Err(error) = main_window.show() {
+            #[cfg(target_os = "windows")]
+            if cloaked
+                && let Err(uncloak_error) =
+                    app::platform::set_window_cloaked(main_window.window(), false)
+            {
+                eprintln!("解除主窗口遮蔽失败：{uncloak_error}");
+            }
             eprintln!("显示主窗口失败：{error}");
             return;
         }
+        #[cfg(target_os = "windows")]
+        let mut layered = false;
+        #[cfg(target_os = "windows")]
+        if should_fade {
+            // 扩展样式在 show 时会被重写，alpha 须在此后设置。
+            match app::platform::set_window_alpha(main_window.window(), 0) {
+                Ok(()) => layered = true,
+                Err(error) => {
+                    eprintln!("设置主窗口不透明度失败：{error}");
+                    if let Err(clear_error) =
+                        app::platform::clear_window_alpha(main_window.window())
+                    {
+                        eprintln!("清除主窗口分层样式失败：{clear_error}");
+                    }
+                    if cloaked
+                        && let Err(uncloak_error) =
+                            app::platform::set_window_cloaked(main_window.window(), false)
+                    {
+                        eprintln!("解除主窗口遮蔽失败：{uncloak_error}");
+                    }
+                    cloaked = false;
+                    should_fade = false;
+                }
+            }
+        }
 
-        let card_mode = main_window.get_update_card_mode();
         if !card_mode {
             self.sync_work_area_constraints(main_window, None, !self.geometry.maximized);
         }
@@ -1015,10 +1206,66 @@ where
         refresh_window_frames(panel, main_window);
         main_window.set_is_maximized(self.geometry.maximized);
         self.visible = true;
-        self.reload_series(main_window);
+
+        #[cfg(target_os = "windows")]
+        if should_fade {
+            let generation = {
+                let mut state = self.show_fade.state.borrow_mut();
+                state.generation = state.generation.wrapping_add(1);
+                state.active = true;
+                state.awaiting_paint = true;
+                state.cloaked = cloaked;
+                state.layered = layered;
+                state.generation
+            };
+            MAIN_WINDOW_FADE.set(Rc::downgrade(&self.show_fade));
+            let timeout_main = main_window.as_weak();
+            let timeout_fade = Rc::downgrade(&self.show_fade);
+            self.show_fade.timer.start(
+                slint::TimerMode::SingleShot,
+                MAIN_WINDOW_FIRST_PAINT_TIMEOUT,
+                move || {
+                    if let (Some(main), Some(fade)) =
+                        (timeout_main.upgrade(), timeout_fade.upgrade())
+                    {
+                        begin_main_window_fade(&main, &fade, generation);
+                    }
+                },
+            );
+            let main_weak = main_window.as_weak();
+            app::platform::on_first_handoff_paint(move |paint| {
+                if let Err(error) = paint {
+                    eprintln!("等待主窗口首帧呈现失败：{error}");
+                }
+                let _ = slint::invoke_from_event_loop(move || {
+                    let fade = MAIN_WINDOW_FADE.with_borrow(Weak::upgrade);
+                    if let (Some(main), Some(fade)) = (main_weak.upgrade(), fade) {
+                        begin_main_window_fade(&main, &fade, generation);
+                    }
+                });
+            });
+            let requested = main_window
+                .window()
+                .with_winit_window(|w| w.request_redraw())
+                .is_some();
+            if !requested {
+                self.cancel_show_fade(main_window);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = should_fade;
+    }
+
+    fn cancel_show_fade(
+        &self,
+        #[cfg_attr(not(target_os = "windows"), allow(unused))] main_window: &MainWindow,
+    ) {
+        #[cfg(target_os = "windows")]
+        cancel_main_window_fade(main_window, &self.show_fade);
     }
 
     fn hide(&mut self, main_window: &MainWindow) {
+        self.cancel_show_fade(main_window);
         self.flush_geometry();
         self.visible = false;
         let _ = main_window.hide();
@@ -1186,7 +1433,7 @@ fn register_language_listener<R>(
     main_ctrl: &Rc<RefCell<MainWindowController<R>>>,
     initial_language: app::settings::Language,
 ) where
-    R: Fn(RangeSelection, Option<&str>) -> Result<RangeSeries, StoreError> + 'static,
+    R: Fn(RangeSnapshot, Option<&str>) -> Result<RangeSeries, StoreError> + 'static,
 {
     // 视图模块经 ViewContext 持有 SharedSettings，此处须用弱引用避免循环引用阻止退出。
     let views = Rc::downgrade(views);
@@ -1224,7 +1471,7 @@ fn register_window_callbacks<R>(
     shared_settings: &Rc<SharedSettings>,
     open_main: impl Fn() + Clone + 'static,
 ) where
-    R: Fn(RangeSelection, Option<&str>) -> Result<RangeSeries, StoreError> + 'static,
+    R: Fn(RangeSnapshot, Option<&str>) -> Result<RangeSeries, StoreError> + 'static,
 {
     {
         let open_main = open_main.clone();
@@ -1320,8 +1567,12 @@ fn register_window_callbacks<R>(
     }
     {
         let main_weak = main_window.as_weak();
+        let views = Rc::downgrade(views);
         main_window.on_minimize_requested(move || {
             if let Some(m) = main_weak.upgrade() {
+                if let Some(views) = views.upgrade() {
+                    views.window_minimized();
+                }
                 m.window().with_winit_window(|w| w.set_minimized(true));
             }
         });
@@ -1385,6 +1636,7 @@ fn register_window_callbacks<R>(
         let panel_weak = panel.as_weak();
         let main_weak = main_window.as_weak();
         let ctrl = Rc::downgrade(main_ctrl);
+        let views = Rc::downgrade(views);
         main_window
             .window()
             .on_winit_window_event(move |_win, event| {
@@ -1406,6 +1658,13 @@ fn register_window_callbacks<R>(
                                     (w.is_maximized(), w.is_minimized().unwrap_or(false))
                                 })
                                 .unwrap_or((false, false));
+                            if let Some(views) = views.upgrade() {
+                                if minimized || size.width == 0 || size.height == 0 {
+                                    views.window_minimized();
+                                } else {
+                                    views.window_restored();
+                                }
+                            }
                             m.set_is_maximized(maximized);
                             let scale = m.window().scale_factor();
                             let mut c = ctrl.borrow_mut();
@@ -1492,10 +1751,14 @@ fn register_window_callbacks<R>(
         let main_weak = main_window.as_weak();
         let ctrl = Rc::downgrade(main_ctrl);
         let settings = Rc::downgrade(shared_settings);
+        let views = Rc::downgrade(views);
         let select_range = Rc::new(move |selection: RangeSelection| {
-            let (Some(m), Some(ctrl), Some(settings)) =
-                (main_weak.upgrade(), ctrl.upgrade(), settings.upgrade())
-            else {
+            let (Some(m), Some(ctrl), Some(settings), Some(views)) = (
+                main_weak.upgrade(),
+                ctrl.upgrade(),
+                settings.upgrade(),
+                views.upgrade(),
+            ) else {
                 return;
             };
             if !ctrl.borrow_mut().ruler.select(selection) {
@@ -1505,12 +1768,13 @@ fn register_window_callbacks<R>(
             if let Err(error) = settings.update(|s| selection.write_to(&mut s.overview)) {
                 eprintln!("保存时间范围失败：{error}");
             }
-            ctrl.borrow_mut().reload_series(&m);
+            ctrl.borrow_mut().reload_series(&m, views.range_snapshot());
         });
         let select = Rc::clone(&select_range);
         main_window.on_preset_selected(move |preset| {
             select(match preset {
                 RangePreset::Today => RangeSelection::Today,
+                RangePreset::Last24h => RangeSelection::Last24Hours,
                 RangePreset::Last7d => RangeSelection::Last7Days,
                 RangePreset::Last30d => RangeSelection::Last30Days,
                 RangePreset::ThisMonth => RangeSelection::ThisMonth,
@@ -1652,7 +1916,7 @@ fn run_ui<C: 'static>(
     let shared_settings = SharedSettings::new(settings.clone(), bridge.settings_saver());
     let main_ctrl = Rc::new(RefCell::new(MainWindowController::new(
         db_path.to_path_buf(),
-        range_series_reader(db_path)?,
+        range_series_reader_at(db_path)?,
         Rc::clone(&shared_settings),
     )));
     let handoff = update.startup_handoff();
@@ -1724,17 +1988,14 @@ fn run_ui<C: 'static>(
         &mut main_ctrl.borrow_mut().ruler,
     ));
     views.set_quota_control(quota.control.clone());
-    // 所选客户端变化后，范围柱状图按该软件重查日序列（ui.md §4.1）
+    // Shell 分发同一快照之前，先把客户端筛选交给柱状图。
     {
-        let main_weak = main_window.as_weak();
-        let ctrl = Rc::clone(&main_ctrl);
+        let ctrl = Rc::downgrade(&main_ctrl);
         views.on_plugin_changed(move |plugin| {
-            let Some(main) = main_weak.upgrade() else {
-                return;
-            };
-            let mut c = ctrl.borrow_mut();
-            if c.ruler.set_plugin_id(plugin.map(str::to_owned)) {
-                c.reload_series(&main);
+            if let Some(ctrl) = ctrl.upgrade() {
+                ctrl.borrow_mut()
+                    .ruler
+                    .set_plugin_id(plugin.map(str::to_owned));
             }
         });
     }
@@ -1883,21 +2144,23 @@ fn run_ui<C: 'static>(
         });
     }
 
-    // 写线程变更信号转发至范围尺与面板的刷新通道
-    let (ruler_signals_tx, ruler_signals_rx) = unbounded();
+    // 与读数、客户端按钮和账本同一次分发。慢的柱查询仍在后台使用这次快照。
+    {
+        let window = main_window.as_weak();
+        let ctrl = Rc::downgrade(&main_ctrl);
+        views.on_chart_refresh(move |snapshot| {
+            if let (Some(main), Some(ctrl)) = (window.upgrade(), ctrl.upgrade()) {
+                let mut ctrl = ctrl.borrow_mut();
+                if ctrl.visible {
+                    ctrl.reload_series(&main, snapshot);
+                }
+            }
+        });
+    }
     let (panel_signals_tx, panel_signals_rx) = unbounded::<PanelSignal>();
     bridge.on_refresh(move |signal| {
         if let Some(signal) = PanelSignal::from_change(signal) {
             let _ = panel_signals_tx.send(signal);
-        }
-        match signal {
-            ChangeSignal::Usage { days, .. } | ChangeSignal::Purged { days } => {
-                let _ = ruler_signals_tx.send(RulerSignal::Days(days.clone()));
-            }
-            ChangeSignal::PricerApplied | ChangeSignal::Repriced | ChangeSignal::RollupRebuilt => {
-                let _ = ruler_signals_tx.send(RulerSignal::Full);
-            }
-            _ => {}
         }
         wake_ui();
     });
@@ -1962,7 +2225,6 @@ fn run_ui<C: 'static>(
                 }
             };
             if from_handoff {
-                main_ctrl.borrow_mut().reload_series(&main_window);
                 views.window_shown();
             } else if tray.is_none() {
                 main_ctrl.borrow_mut().show(&main_window, &panel);
@@ -2228,11 +2490,6 @@ fn run_ui<C: 'static>(
             }
             let mut c = ctrl_pump.borrow_mut();
             c.drain_async_results(&main_win);
-            for signal in ruler_signals_rx.try_iter() {
-                if c.visible {
-                    c.handle_signal(signal, &main_win);
-                }
-            }
         }
         while activate_rx.try_recv().is_ok() {
             open_main_tx();
@@ -2271,7 +2528,11 @@ fn run_ui<C: 'static>(
                 }
                 TrayAction::OpenMainWindow => open_main_tx(),
                 TrayAction::Quit => {
-                    ctrl_pump.borrow_mut().flush_geometry();
+                    let mut ctrl = ctrl_pump.borrow_mut();
+                    if let Some(main_win) = main_weak.upgrade() {
+                        ctrl.cancel_show_fade(&main_win);
+                    }
+                    ctrl.flush_geometry();
                     request_quit();
                     return;
                 }
@@ -2285,7 +2546,6 @@ fn run_ui<C: 'static>(
                 &panel_win,
                 &popup,
                 app::platform::windows::cursor_position(),
-                Instant::now(),
             );
             let (visible, awaiting_leave) = {
                 let popup = popup.borrow();
@@ -2342,6 +2602,7 @@ fn run_ui<C: 'static>(
         }
     }
     result?;
+    main_ctrl.borrow_mut().cancel_show_fade(&main_window);
     main_ctrl.borrow_mut().flush_geometry();
     Ok(())
 }
@@ -2872,6 +3133,59 @@ mod tests {
     }
 
     #[test]
+    fn main_window_fade_decision_covers_all_skip_conditions() {
+        let base = MainShowFadeInput {
+            is_windows: true,
+            has_native_window: true,
+            reduce_motion: false,
+            already_visible: false,
+            minimized: false,
+            update_card_mode: false,
+            fade_in_progress: false,
+        };
+        assert!(should_fade_main_window_show(base));
+        assert!(!should_fade_main_window_show(MainShowFadeInput {
+            is_windows: false,
+            ..base
+        }));
+        assert!(!should_fade_main_window_show(MainShowFadeInput {
+            has_native_window: false,
+            ..base
+        }));
+        assert!(!should_fade_main_window_show(MainShowFadeInput {
+            reduce_motion: true,
+            ..base
+        }));
+        assert!(!should_fade_main_window_show(MainShowFadeInput {
+            already_visible: true,
+            ..base
+        }));
+        assert!(!should_fade_main_window_show(MainShowFadeInput {
+            minimized: true,
+            ..base
+        }));
+        assert!(!should_fade_main_window_show(MainShowFadeInput {
+            update_card_mode: true,
+            ..base
+        }));
+        assert!(!should_fade_main_window_show(MainShowFadeInput {
+            fade_in_progress: true,
+            ..base
+        }));
+    }
+
+    #[test]
+    fn fade_step_value_clamps_progress_and_marks_completion() {
+        assert_eq!(fade_step_value(0.0, 1.0, -0.2), (0.0, false));
+        assert_eq!(fade_step_value(0.0, 1.0, 0.0), (0.0, false));
+        assert_eq!(fade_step_value(0.0, 1.0, 0.5), (0.5, false));
+        assert_eq!(fade_step_value(0.0, 1.0, 1.0), (1.0, true));
+        assert_eq!(fade_step_value(0.0, 1.0, 1.4), (1.0, true));
+        assert_eq!(fade_step_value(1.0, 0.0, 0.25), (0.75, false));
+        assert_eq!(fade_step_value(1.0, 0.0, 1.0), (0.0, true));
+    }
+
+    #[test]
     fn language_listener_does_not_block_shutdown_after_ui_drops() {
         use slint::platform::{
             Platform, PlatformError, WindowAdapter,
@@ -2932,7 +3246,7 @@ mod tests {
             let shared_settings = SharedSettings::new(settings.clone(), bridge.settings_saver());
             let main_ctrl = Rc::new(RefCell::new(MainWindowController::new(
                 db_path.clone(),
-                range_series_reader(&db_path).unwrap(),
+                range_series_reader_at(&db_path).unwrap(),
                 Rc::clone(&shared_settings),
             )));
             let views = Rc::new(MainViews::attach(

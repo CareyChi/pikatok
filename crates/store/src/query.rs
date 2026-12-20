@@ -324,6 +324,9 @@ pub enum UsageGroupKey {
 pub struct UsageGroup {
     pub key: UsageGroupKey,
     pub session_title: Option<String>,
+    /// 已知会话按插件划分；未知会话保留原有统计口径。
+    pub session_plugin: Option<String>,
+    pub session_is_child: bool,
     /// `totals.cost` 只含已计价请求。
     pub totals: UsageTotals,
     /// 本组未计价请求数；等于 `totals.requests` 时本组金额未知，不能当作 0。
@@ -374,6 +377,8 @@ pub struct LedgerRow {
     pub provider: Option<String>,
     pub service_tier: ServiceTier,
     pub session: Option<String>,
+    pub session_title: Option<String>,
+    pub session_is_child: bool,
     pub project_id: Option<i64>,
     pub project_path: Option<String>,
     pub subagent: bool,
@@ -526,6 +531,65 @@ pub fn query_daily_series(
                 unpriced_requests: unpriced,
             });
         }
+    }
+    Ok(series)
+}
+
+/// 与日序列相同的读数，桶号按起点之后实际经过的小时从 0 起算。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HourlySeriesPoint {
+    pub bucket: usize,
+    pub totals: UsageTotals,
+    pub unpriced_requests: u64,
+}
+
+const HOURLY_SERIES_SQL: &str = "SELECT MIN((ts - ?1) / 3600000, ?3) AS bucket,
+        IFNULL(currency, ''), COUNT(*), SUM(input), SUM(cache_read), SUM(cache_write_5m),
+        SUM(cache_write_1h), SUM(output), SUM(reasoning), SUM(IFNULL(cost, 0)), SUM(status <> 0)
+     FROM usage_events WHERE ts >= ?1 AND ts < ?2 AND (?4 IS NULL OR plugin_id = ?4)
+     GROUP BY 1, 2 ORDER BY 1, 2";
+
+/// 在半开区间内一次按时间索引读取小时序列，仅返回非空桶。滚动窗口末尾包含的
+/// 锚点一分钟并入末桶。起止时刻与桶数须取自同一范围；夏令时按实际经过的小时分桶。
+pub fn query_hourly_series(
+    connection: &Connection,
+    start: Timestamp,
+    end: Timestamp,
+    bucket_count: usize,
+    plugin_id: Option<&str>,
+) -> Result<Vec<HourlySeriesPoint>, StoreError> {
+    if bucket_count == 0 || end <= start {
+        return Ok(Vec::new());
+    }
+    let mut statement = connection.prepare_cached(HOURLY_SERIES_SQL)?;
+    let mut rows = statement.query(params![
+        start.as_millisecond(),
+        end.as_millisecond(),
+        bucket_count - 1,
+        plugin_id,
+    ])?;
+    let mut series: Vec<HourlySeriesPoint> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let bucket: usize = row.get(0)?;
+        let point = match series.last_mut() {
+            Some(last) if last.bucket == bucket => last,
+            _ => {
+                series.push(HourlySeriesPoint {
+                    bucket,
+                    totals: UsageTotals::default(),
+                    unpriced_requests: 0,
+                });
+                series.last_mut().expect("已添加小时桶")
+            }
+        };
+        let currency: String = row.get(1)?;
+        point.totals.add_rollup_row(
+            non_negative_u64(row.get(2)?, "requests")?,
+            &read_tokens(row, 3)?,
+            &currency,
+            row.get(9)?,
+        )?;
+        point.unpriced_requests += non_negative_u64(row.get(10)?, "requests")?;
     }
     Ok(series)
 }
@@ -777,6 +841,8 @@ pub fn query_usage_groups(
                 Ok(UsageGroup {
                     key,
                     session_title: None,
+                    session_plugin: None,
+                    session_is_child: false,
                     totals,
                     unpriced_requests,
                     last_ts: Timestamp::from_millisecond(last_ts)?,
@@ -814,7 +880,7 @@ pub(crate) fn session_usage_rows(
     if lo < hi {
         let a = push_param(&mut values, lo.into());
         let b = push_param(&mut values, hi.into());
-        branches.push(format!("SELECT CASE known WHEN 1 THEN session END, model, unpriced, currency, requests, input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, cost, last_ts, timed_output, timed_duration_ms FROM session_hours WHERE bucket >= {a} AND bucket < {b}{}", extra(" AND unpriced = 1")));
+        branches.push(format!("SELECT CASE known WHEN 1 THEN plugin_id END, CASE known WHEN 1 THEN session END, model, unpriced, currency, requests, input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, cost, last_ts, timed_output, timed_duration_ms FROM session_hours WHERE bucket >= {a} AND bucket < {b}{}", extra(" AND unpriced = 1")));
     }
     let edges = if lo < hi {
         [(start, lo), (hi, end)]
@@ -824,14 +890,14 @@ pub(crate) fn session_usage_rows(
     for (a, b) in edges.into_iter().filter(|(a, b)| a < b) {
         let a = push_param(&mut values, a.into());
         let b = push_param(&mut values, b.into());
-        branches.push(format!("SELECT session, model, status <> 0, IFNULL(currency,''), 1, input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, IFNULL(cost,0), ts, CASE WHEN duration_ms > 0 THEN output ELSE 0 END, CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END FROM usage_events WHERE ts >= {a} AND ts < {b}{}", extra(" AND status <> 0")));
+        branches.push(format!("SELECT CASE WHEN session IS NOT NULL THEN plugin_id END, session, model, status <> 0, IFNULL(currency,''), 1, input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, IFNULL(cost,0), ts, CASE WHEN duration_ms > 0 THEN output ELSE 0 END, CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END FROM usage_events WHERE ts >= {a} AND ts < {b}{}", extra(" AND status <> 0")));
     }
     if branches.is_empty() {
-        branches.push("SELECT NULL,'',0,'',0,0,0,0,0,0,0,0,0,0,0 WHERE 0".into());
+        branches.push("SELECT NULL,NULL,'',0,'',0,0,0,0,0,0,0,0,0,0,0 WHERE 0".into());
     }
     (
         format!(
-            "WITH session_rows(session,model,unpriced,currency,requests,input,cache_read,cache_write_5m,cache_write_1h,output,reasoning,cost,last_ts,timed_output,timed_duration_ms) AS ({})",
+            "WITH RECURSIVE session_rows(plugin_id,session,model,unpriced,currency,requests,input,cache_read,cache_write_5m,cache_write_1h,output,reasoning,cost,last_ts,timed_output,timed_duration_ms) AS ({})",
             branches.join(" UNION ALL ")
         ),
         values,
@@ -855,27 +921,53 @@ fn query_session_usage_groups(
         plugin_id,
         status,
     );
+    // 先按账本口径聚合，再仅沿这些会话的父链寻找名称；UNION 去重也终止环。
+    // session_info 的复合主键与已有用量标题的部分索引各按 (plugin_id,session) 定位。
     let sql = format!(
-        "{source}
-        SELECT session,SUM(requests), SUM(input), SUM(cache_read), SUM(cache_write_5m),
-               SUM(cache_write_1h), SUM(output), SUM(reasoning),
-               SUM(CASE WHEN currency='USD' THEN cost ELSE 0 END),
-               SUM(CASE WHEN currency='CNY' THEN cost ELSE 0 END),
-               SUM(CASE WHEN unpriced THEN requests ELSE 0 END), MAX(last_ts),
-               MAX(currency NOT IN ('','USD','CNY') OR (currency='' AND cost<>0)),
-               (SELECT t.session_title FROM usage_events t WHERE t.session = s.session
-                AND t.session_title IS NOT NULL ORDER BY t.ts DESC,t.id DESC LIMIT 1),
-               SUM(timed_output), SUM(timed_duration_ms)
-        FROM session_rows s GROUP BY session ORDER BY session"
+        "{source}, groups AS MATERIALIZED (
+           SELECT plugin_id,session,SUM(requests) n,SUM(input) i,SUM(cache_read) cr,
+                  SUM(cache_write_5m) cw5,SUM(cache_write_1h) cw1,SUM(output) o,SUM(reasoning) r,
+                  SUM(CASE WHEN currency='USD' THEN cost ELSE 0 END) usd,
+                  SUM(CASE WHEN currency='CNY' THEN cost ELSE 0 END) cny,
+                  SUM(CASE WHEN unpriced THEN requests ELSE 0 END) unp,MAX(last_ts) ts,
+                  MAX(currency NOT IN ('','USD','CNY') OR (currency='' AND cost<>0)) bad,
+                  SUM(timed_output) timed,SUM(timed_duration_ms) duration
+           FROM session_rows GROUP BY plugin_id,session
+         ), needed(plugin_id,session) AS (
+           SELECT plugin_id,session FROM groups UNION
+           {parent_edges}
+         )
+         SELECT k.session,g.n,g.i,g.cr,g.cw5,g.cw1,g.o,g.r,g.usd,g.cny,g.unp,g.ts,g.bad,
+                {best_title},
+                g.timed,g.duration,k.plugin_id,i.prompt,i.parent
+         FROM needed k LEFT JOIN groups g ON g.plugin_id IS k.plugin_id AND g.session IS k.session
+         {name_joins}
+         ORDER BY k.session,k.plugin_id",
+        parent_edges = crate::session_names::PARENT_EDGES,
+        best_title = crate::session_names::BEST_TITLE,
+        name_joins = crate::session_names::NAME_JOINS
     );
     let mut stmt = connection.prepare_cached(&sql)?;
-    let rows = stmt.query_and_then(params_from_iter(values), |r| {
+    let mut rows = stmt.query(params_from_iter(values))?;
+    let mut groups = Vec::new();
+    let mut names = crate::session_names::Names::default();
+    while let Some(r) = rows.next()? {
+        let session: Option<String> = r.get(0)?;
+        let plugin: Option<String> = r.get(16)?;
+        if let (Some(p), Some(s)) = (&plugin, &session) {
+            names.add(p, s, r.get(13)?, r.get(17)?, r.get(18)?);
+        }
+        if r.get::<_, Option<i64>>(1)?.is_none() {
+            continue;
+        } // 只为命名而加载的祖先，不另建统计行。
         if r.get::<_, bool>(12)? {
             return Err(StoreError::InvalidStoredValue("cost / currency"));
         }
-        Ok(UsageGroup {
-            key: UsageGroupKey::Session(r.get(0)?),
-            session_title: r.get(13)?,
+        groups.push(UsageGroup {
+            key: UsageGroupKey::Session(session),
+            session_plugin: plugin,
+            session_title: None,
+            session_is_child: false,
             totals: UsageTotals {
                 requests: non_negative_u64(r.get(1)?, "requests")?,
                 tokens: read_tokens(r, 2)?,
@@ -888,9 +980,14 @@ fn query_session_usage_groups(
             last_ts: Timestamp::from_millisecond(r.get(11)?)?,
             timed_output: non_negative_u64(r.get(14)?, "timed_output")?,
             timed_duration_ms: non_negative_u64(r.get(15)?, "timed_duration_ms")?,
-        })
-    })?;
-    rows.collect()
+        });
+    }
+    for g in &mut groups {
+        if let (Some(p), UsageGroupKey::Session(Some(s))) = (&g.session_plugin, &g.key) {
+            (g.session_title, g.session_is_child) = names.resolve(p, s);
+        }
+    }
+    Ok(groups)
 }
 
 /// 有用量记录（任意时间）的插件标识，按标识升序。
@@ -1015,6 +1112,12 @@ pub fn query_ledger_page(
     } else {
         None
     };
+    let mut names = crate::session_names::Names::for_page(connection, &rows)?;
+    for row in &mut rows {
+        if let Some(id) = &row.session {
+            (row.session_title, row.session_is_child) = names.resolve(&row.plugin_id, id);
+        }
+    }
     Ok(LedgerPage { rows, next_cursor })
 }
 
@@ -1473,6 +1576,8 @@ fn read_ledger_row(row: &Row<'_>) -> Result<LedgerRow, StoreError> {
         provider: row.get(5)?,
         service_tier: row.get::<_, String>(6)?.parse()?,
         session: row.get(7)?,
+        session_title: None,
+        session_is_child: false,
         project_id: row.get(8)?,
         project_path: row.get(9)?,
         subagent: row.get(10)?,

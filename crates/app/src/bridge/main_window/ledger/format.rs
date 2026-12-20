@@ -113,6 +113,19 @@ pub enum LedgerDimension {
     Request,
 }
 
+/// 所有账本位置复用；缺少会话标识的请求不采用上游单条消息的标题。
+pub(super) fn session_name(id: Option<&str>, title: Option<&str>, child: bool) -> String {
+    let Some(id) = id else {
+        return crate::tr!("未知会话");
+    };
+    let name = title.unwrap_or(id);
+    if child {
+        format!("{name} · {}", crate::tr!("子代理"))
+    } else {
+        name.to_owned()
+    }
+}
+
 /// 展开汇总行时对应的明细筛选目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupExpandTarget {
@@ -121,7 +134,7 @@ pub enum GroupExpandTarget {
     /// `None` 表示未知项目（未关联工作目录）。
     Project(Option<i64>),
     /// `None` 表示无会话标识。
-    Session(Option<String>),
+    Session(Option<String>, Option<String>),
 }
 
 /// 合并展示名称并排序后的汇总行数据。
@@ -149,11 +162,9 @@ pub struct FormulaLineData {
 /// 详情抽屉的计价算式与未计价原因。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FormulaDisplay {
-    pub basis_line: String,
     pub tier_line: String,
     pub lines: Vec<FormulaLineData>,
     pub total_text: String,
-    pub source_text: String,
     pub unpriced_reason: String,
 }
 
@@ -478,19 +489,21 @@ pub fn merge_and_sort_groups(
                 .collect()
         }
         LedgerDimension::Session => {
-            let mut by_session: BTreeMap<Option<String>, (MergedUsageGroup, Option<Timestamp>)> =
+            let mut by_session: BTreeMap<_, (MergedUsageGroup, Option<Timestamp>)> =
                 BTreeMap::new();
             for group in groups {
                 let UsageGroupKey::Session(session) = group.key else {
                     continue;
                 };
                 let title = group.session_title.filter(|title| !title.is_empty());
-                if let Some((existing, title_ts)) = by_session.get_mut(&session) {
+                let identity = (group.session_plugin.clone(), session.clone());
+                if let Some((existing, title_ts)) = by_session.get_mut(&identity) {
                     if session.is_some()
                         && let Some(title) = title
                         && title_ts.is_none_or(|ts| group.last_ts > ts)
                     {
-                        existing.display_name = title;
+                        existing.display_name =
+                            session_name(session.as_deref(), Some(&title), group.session_is_child);
                         *title_ts = Some(group.last_ts);
                     }
                     accumulate_totals(&mut existing.totals, &group.totals);
@@ -508,18 +521,21 @@ pub fn merge_and_sort_groups(
                 let title_ts = title.as_ref().map(|_| group.last_ts);
                 let (key, display_name) = match &session {
                     Some(id) => (
-                        format!("session:some:{id}"),
-                        title.unwrap_or_else(|| id.clone()),
+                        match &group.session_plugin {
+                            Some(p) => format!("session:{}:{p}:{id}", p.len()),
+                            None => format!("session:some:{id}"),
+                        },
+                        session_name(Some(id), title.as_deref(), group.session_is_child),
                     ),
-                    None => ("session:none".to_owned(), crate::tr!("未知会话")),
+                    None => ("session:none".to_owned(), session_name(None, None, false)),
                 };
                 by_session.insert(
-                    session.clone(),
+                    identity,
                     (
                         MergedUsageGroup {
                             key,
                             display_name,
-                            target: GroupExpandTarget::Session(session),
+                            target: GroupExpandTarget::Session(group.session_plugin, session),
                             totals: group.totals,
                             unpriced_requests: group.unpriced_requests,
                             last_ts: group.last_ts,
@@ -754,12 +770,6 @@ fn ledger_row_to_usage_record(row: &LedgerRow) -> UsageRecord {
     }
 }
 
-fn format_source_url(url: &str) -> &str {
-    url.strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or(url)
-}
-
 fn field_display_label(field: &str) -> String {
     match field {
         "input" => crate::tr!("新增输入"),
@@ -807,21 +817,10 @@ pub fn build_formula(
     if row.priced.status != PricingStatus::Priced {
         let name = matched_model.map_or(row.model.as_str(), |model| model.name.as_str());
         let unpriced_reason = build_unpriced_reason(row, name, explanation.tier_rule.as_deref());
-        let source_text = matched_model
-            .map(|m| {
-                crate::tr!(
-                    "价格来源 {} · 核对于 {}",
-                    format_source_url(&m.source_url),
-                    m.checked
-                )
-            })
-            .unwrap_or_default();
         return FormulaDisplay {
-            basis_line: String::new(),
             tier_line: String::new(),
             lines: Vec::new(),
             total_text: String::new(),
-            source_text,
             unpriced_reason,
         };
     }
@@ -832,11 +831,6 @@ pub fn build_formula(
         .map(|m| m.currency)
         .or_else(|| matched_model.map(|m| m.currency))
         .unwrap_or(Currency::Usd);
-
-    let basis_line = match matched_model {
-        Some(model) => format_basis_line(model.basis, &row.tokens),
-        None => String::new(),
-    };
 
     let tier_line = match (row.priced.tier, matched_model, matched_group) {
         (Some(tier_idx), Some(model), Some(group)) => {
@@ -870,22 +864,10 @@ pub fn build_formula(
         .map(|money| format_nano_money_six(money.nano, money.currency))
         .unwrap_or_default();
 
-    let source_text = matched_model
-        .map(|m| {
-            crate::tr!(
-                "价格来源 {} · 核对于 {}",
-                format_source_url(&m.source_url),
-                m.checked
-            )
-        })
-        .unwrap_or_default();
-
     FormulaDisplay {
-        basis_line,
         tier_line,
         lines,
         total_text,
-        source_text,
         unpriced_reason: String::new(),
     }
 }
@@ -930,45 +912,6 @@ pub fn build_converted_line(
         crate::tr!("折算金额"),
         format_nano_money_six_display(converted, display_currency)
     )
-}
-
-fn format_basis_line(basis: Basis, tokens: &TokenCounts) -> String {
-    match basis {
-        Basis::InputOnly => crate::tr!(
-            "计档量 {} = 新增输入 {}",
-            format_u64_commas(tokens.input),
-            format_u64_commas(tokens.input)
-        ),
-        Basis::PromptTotal => {
-            let cache_write = tokens.cache_write_5m.saturating_add(tokens.cache_write_1h);
-            let total = tokens
-                .input
-                .saturating_add(tokens.cache_read)
-                .saturating_add(cache_write);
-            let mut parts = Vec::new();
-            if tokens.input > 0 {
-                parts.push(crate::tr!("新增输入 {}", format_u64_commas(tokens.input)));
-            }
-            if tokens.cache_read > 0 {
-                parts.push(crate::tr!(
-                    "缓存输入 {}",
-                    format_u64_commas(tokens.cache_read)
-                ));
-            }
-            if cache_write > 0 {
-                parts.push(crate::tr!("写入缓存 {}", format_u64_commas(cache_write)));
-            }
-            if parts.is_empty() {
-                crate::tr!("计档量 {}", format_u64_commas(total))
-            } else {
-                crate::tr!(
-                    "计档量 {} = {}",
-                    format_u64_commas(total),
-                    parts.join(" + ")
-                )
-            }
-        }
-    }
 }
 
 fn format_tier_decision_line(
@@ -1241,6 +1184,8 @@ mod tests {
             // 同属 Example Sonnet 的两个原名：合计 $1.50 + ¥7.00 = $2.50（按汇率 7.0）
             UsageGroup {
                 key: UsageGroupKey::Model("example-sonnet".into()),
+                session_plugin: None,
+                session_is_child: false,
                 session_title: None,
                 totals: UsageTotals {
                     requests: 2,
@@ -1264,6 +1209,8 @@ mod tests {
             },
             UsageGroup {
                 key: UsageGroupKey::Model("example-sonnet-20250929".into()),
+                session_plugin: None,
+                session_is_child: false,
                 session_title: None,
                 totals: UsageTotals {
                     requests: 1,
@@ -1288,6 +1235,8 @@ mod tests {
             // 较高消耗的独立模型：$3.00
             UsageGroup {
                 key: UsageGroupKey::Model("example-opus".into()),
+                session_plugin: None,
+                session_is_child: false,
                 session_title: None,
                 totals: UsageTotals {
                     requests: 1,
@@ -1305,6 +1254,8 @@ mod tests {
             // 全未计价模型：排在最后，即便时间最新
             UsageGroup {
                 key: UsageGroupKey::Model("example-unpriced".into()),
+                session_plugin: None,
+                session_is_child: false,
                 session_title: None,
                 totals: UsageTotals {
                     requests: 4,
@@ -1365,6 +1316,8 @@ mod tests {
     fn session_group(session: Option<&str>, title: Option<&str>, ts: &str) -> UsageGroup {
         UsageGroup {
             key: UsageGroupKey::Session(session.map(str::to_owned)),
+            session_plugin: None,
+            session_is_child: false,
             session_title: title.map(str::to_owned),
             totals: UsageTotals {
                 requests: 1,
@@ -1406,7 +1359,7 @@ mod tests {
         assert_eq!(titled.display_name, "标题");
         assert_eq!(
             titled.target,
-            GroupExpandTarget::Session(Some("session-example-1".into()))
+            GroupExpandTarget::Session(None, Some("session-example-1".into()))
         );
         let untitled = merged
             .iter()
@@ -1415,14 +1368,14 @@ mod tests {
         assert_eq!(untitled.display_name, "none");
         assert_eq!(
             untitled.target,
-            GroupExpandTarget::Session(Some("none".into()))
+            GroupExpandTarget::Session(None, Some("none".into()))
         );
         let unknown = merged
             .iter()
             .find(|group| group.key == "session:none")
             .unwrap();
         assert_eq!(unknown.display_name, crate::tr!("未知会话"));
-        assert_eq!(unknown.target, GroupExpandTarget::Session(None));
+        assert_eq!(unknown.target, GroupExpandTarget::Session(None, None));
     }
 
     #[test]
@@ -1477,7 +1430,10 @@ mod tests {
             .unwrap();
         assert_eq!(two.display_name, "最新标题");
         assert_eq!(two.totals.requests, 4);
-        assert_eq!(two.target, GroupExpandTarget::Session(Some("two".into())));
+        assert_eq!(
+            two.target,
+            GroupExpandTarget::Session(None, Some("two".into()))
+        );
     }
 
     #[test]
@@ -1486,6 +1442,8 @@ mod tests {
         const LARGE: i64 = 1 << 53;
         let group = |model: &str, usd_nano: i64, last_ts: &str| UsageGroup {
             key: UsageGroupKey::Model(model.into()),
+            session_plugin: None,
+            session_is_child: false,
             session_title: None,
             totals: UsageTotals {
                 requests: 1,
@@ -1668,6 +1626,8 @@ mod tests {
             provider: Some("example".into()),
             service_tier: ServiceTier::Standard,
             session: Some("sess-1".into()),
+            session_title: None,
+            session_is_child: false,
             project_id: Some(1),
             project_path: Some("/work/demo".into()),
             subagent: false,
@@ -1699,17 +1659,9 @@ mod tests {
         };
 
         let formula = build_formula(&row, &table, &matcher);
-        assert_eq!(
-            formula.basis_line,
-            "计档量 238,412 = 新增输入 1,200 + 缓存输入 230,000 + 写入缓存 7,212"
-        );
         assert_eq!(formula.tier_line, "238,412 > 200,000 → 第 2 档");
         assert_eq!(formula.lines.len(), 4);
         assert_eq!(formula.total_text, "$0.244290");
-        assert_eq!(
-            formula.source_text,
-            "价格来源 example.com/pricing · 核对于 2026-12-07"
-        );
         assert_eq!(format_detail_tier(&row), "第 2 档");
     }
 

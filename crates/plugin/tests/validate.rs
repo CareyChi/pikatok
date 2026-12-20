@@ -564,3 +564,147 @@ fn elapsed_and_timing_emit_fields_are_validated() {
         vec![]
     );
 }
+
+#[test]
+fn session_info_fields_are_expressions_and_usage_is_optional() {
+    let source = format!(
+        "{BASE}[[stream]]\nid='events'\nglobs=['*.jsonl']\nformat='jsonl'\n\
+         [[stream.rule]]\n[stream.rule.session_info]\nsession={{path='/sid'}}\n\
+         title={{path='/name'}}\nprompt={{path='/input'}}\nparent={{ctx='up'}}\n\
+         time={{path='/ts',time='unix_ms'}}\n"
+    );
+    let manifest = parse_manifest(&source).unwrap();
+    assert!(manifest.stream[0].rule[0].emit.is_none());
+    assert!(validate(&manifest, &host()).is_empty());
+    assert!(parse_manifest(&source.replace("session={path='/sid'}\n", "")).is_err());
+    check(
+        &source.replace(",time='unix_ms'", ""),
+        R::Emit,
+        "stream[0].rule[0].session_info.time",
+    );
+    check(
+        &source.replace(
+            "prompt={path='/input'}",
+            "prompt={path='/input',const='ambiguous'}",
+        ),
+        R::Expression,
+        "stream[0].rule[0].session_info.prompt",
+    );
+}
+
+#[test]
+fn prompt_aliases_cannot_change_persisted_usage_or_copy_into_unrelated_context() {
+    let source = format!(
+        "{BASE}[[stream]]\nid='events'\nglobs=['*.jsonl']\nformat='jsonl'\n\
+         [[stream.rule]]\nset={{ raw={{path='/input'}}, sid={{path='/sid'}} }}\n\
+         [[stream.rule]]\nset={{ preview={{first=[{{ctx='raw'}}]}} }}\n\
+         [[stream.rule]]\nemit.timestamp={{const=0,time='unix_ms'}}\nemit.dedup=[{{const='dedup'}}]\n\
+         emit.model={{const='m'}}\nemit.input={{const=1}}\nemit.output={{const=1}}\n\
+         emit.session={{ctx='sid'}}\nemit.session_title={{ctx='raw'}}\n\
+         [stream.rule.session_info]\nsession={{ctx='sid'}}\nprompt={{ctx='preview'}}\n"
+    );
+    check(
+        &source,
+        R::PromptPrivacy,
+        "stream[0].rule[2].emit.session_title",
+    );
+    let valid = source.replace(
+        "emit.session_title={ctx='raw'}",
+        "emit.session_title={path='/name'}",
+    );
+    assert!(validate(&parse_manifest(&valid).unwrap(), &host()).is_empty());
+    check(
+        &valid.replace(
+            "raw={path='/input'}",
+            "raw={path='/input'}, copy={path='/input'}",
+        ),
+        R::PromptPrivacy,
+        "stream[0].rule[0].set.copy",
+    );
+    let stateful_alias = valid.replace(
+        "raw={path='/input'}",
+        "raw={first=[{path='/input'},{elapsed=[{const=0,time='unix_ms'},{const=1,time='unix_ms'}],key={path='/input'}}]}",
+    );
+    check(
+        &stateful_alias,
+        R::PromptPrivacy,
+        "stream[0].rule[0].set.raw",
+    );
+    let usage_only = source.split("[stream.rule.session_info]").next().unwrap();
+    assert!(validate(&parse_manifest(usage_only).unwrap(), &host()).is_empty());
+}
+
+#[test]
+fn prompt_from_sqlite_cursor_is_rejected_but_distinct_column_is_allowed() {
+    let source = format!(
+        "{BASE}[[stream]]\nid='events'\nglobs=['*.db']\nformat='sqlite'\n\
+         query='SELECT event_id, content FROM sessions WHERE content >= :cursor ORDER BY content'\n\
+         cursor='content'\n[[stream.rule]]\n[stream.rule.session_info]\n\
+         session={{path='/event_id',as='string'}}\nprompt={{path='/content'}}\n"
+    );
+    check(&source, R::PromptPrivacy, "stream[0].cursor");
+    let valid = source
+        .replace(
+            "content >= :cursor ORDER BY content",
+            "event_id >= :cursor ORDER BY event_id",
+        )
+        .replace("cursor='content'", "cursor='event_id'");
+    assert!(validate(&parse_manifest(&valid).unwrap(), &host()).is_empty());
+}
+
+#[test]
+fn prompt_and_title_cannot_share_a_source_on_the_same_record_type() {
+    let source = format!(
+        "{BASE}[[stream]]\nid='events'\nglobs=['*.jsonl']\nformat='jsonl'\n\
+         [[stream.rule]]\nwhen=[{{path='/kind',eq='user'}}]\n\
+         [stream.rule.session_info]\nsession={{path='/sid'}}\nprompt={{path='/text'}}\n\
+         [[stream.rule]]\nwhen=[{{path='/kind',eq='title'}}]\n\
+         [stream.rule.session_info]\nsession={{path='/sid'}}\ntitle={{path='/text'}}\n"
+    );
+    assert!(validate(&parse_manifest(&source).unwrap(), &host()).is_empty());
+    check(
+        &source.replace("eq='title'", "eq='user'"),
+        R::PromptPrivacy,
+        "stream[0].rule[1].session_info.title",
+    );
+}
+
+#[test]
+fn prompt_find_projection_conflicts_with_the_same_array_content_but_not_its_sibling() {
+    let stream = format!(
+        "{BASE}[[stream]]\nid='events'\nglobs=['*.jsonl']\nformat='jsonl'\n\
+         [[stream.rule]]\n[stream.rule.session_info]\nsession={{path='/sid'}}\n\
+         title={{path='/messages/0/name'}}\n\
+         prompt={{find={{path='/messages'}},where=[{{path='/role',eq='user'}}],value='/text'}}\n"
+    );
+    assert!(validate(&parse_manifest(&stream).unwrap(), &host()).is_empty());
+    for path in ["/messages/0/text", "/messages/0", "/messages"] {
+        check(
+            &stream.replace("/messages/0/name", path),
+            R::PromptPrivacy,
+            "stream[0].rule[0].session_info.title",
+        );
+    }
+}
+
+#[test]
+fn prompt_json_record_paths_are_related_to_their_document_context_paths() {
+    for (root, same_source) in [("", "/body"), ("/rows", "/rows/0/body")] {
+        let source = format!(
+            "{BASE}[[stream]]\nid='events'\nglobs=['*.json']\nformat='json'\nrecords='{root}'\n\
+             document_context={{ stored={{path='{same_source}'}} }}\n\
+             [[stream.rule]]\n[stream.rule.session_info]\nsession={{path='/sid'}}\n\
+             prompt={{path='/body'}}\n"
+        );
+        check(
+            &source,
+            R::PromptPrivacy,
+            "stream[0].document_context.stored",
+        );
+        let valid = source.replace(
+            &format!("stored={{path='{same_source}'}}"),
+            "stored={path='/title'}",
+        );
+        assert!(validate(&parse_manifest(&valid).unwrap(), &host()).is_empty());
+    }
+}

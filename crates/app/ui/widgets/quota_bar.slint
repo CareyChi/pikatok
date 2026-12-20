@@ -26,17 +26,6 @@ export global QuotaBarMetrics {
     public pure function segment-width(bar-width: length) -> length {
         max(Theme.zero, (bar-width - self.bar-gap * (self.segment-count - 1)) / self.segment-count)
     }
-
-    // 比例（0..1）映射到条内横坐标：与同比例填充右端一致。
-    // 0 落在最左，1 落在最右，段边界（0.25、0.5、0.75）落在前一段右端。
-    public pure function ratio-to-x(bar-width: length, ratio: float) -> length {
-        let clamped = clamp(ratio, 0.0, 1.0);
-        let scaled = clamped * self.segment-count;
-        let seg = clamped == 0.0 ? 0 : clamp(Math.ceil(scaled) - 1, 0, self.segment-count - 1);
-        let local = clamped == 0.0 ? 0.0 : scaled - seg;
-        let sw = self.segment-width(bar-width);
-        seg * (sw + self.bar-gap) + local * sw
-    }
 }
 
 // 额度条的一段：熄灭部分用 charge-off，点亮部分按剩余比例着色。

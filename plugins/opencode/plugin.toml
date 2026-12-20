@@ -1,6 +1,7 @@
 #:schema ../plugin.schema.json
 [plugin]
 api_version = 1
+min_app = "0.1.0"
 id = "opencode"
 name = "OpenCode"
 badge = "OC"
@@ -36,15 +37,37 @@ file = true
 id = "session-messages"
 globs = [".", "opencode.db"]
 format = "sqlite"
+# 各来源单独保存数字水位（不含标题、正文及会话标识），兼容既有整数用量游标。
 query = """
-SELECT m.id AS id, m.session_id AS session_id, m.type AS type, m.time_updated AS time_updated,
-       m.data AS data, s.directory AS directory, s.title AS session_title
-FROM session_message AS m
-LEFT JOIN session_v2 AS s ON s.id = m.session_id
-WHERE m.time_updated >= :cursor AND m.type IN ('assistant', 'compaction')
-ORDER BY m.time_updated ASC, m.id ASC
+SELECT * FROM (
+  WITH saved AS (SELECT
+         CASE WHEN typeof(:cursor)='text' THEN coalesce(json_extract(:cursor,'$[0]'),0) ELSE :cursor END AS w0,
+         CASE WHEN typeof(:cursor)='text' THEN coalesce(json_extract(:cursor,'$[1]'),0) ELSE 0 END AS w1),
+  inputs AS (
+    SELECT 0 AS lane, m.time_updated AS mark, m.id AS tie,
+           m.id, m.session_id, m.type, m.time_updated,
+           CASE WHEN m.type='user' THEN
+             CASE WHEN json_valid(m.data) AND json_type(m.data,'$.text')='text'
+               THEN json_object('text',json_extract(m.data,'$.text')) ELSE '{}' END
+             ELSE m.data END AS data,
+           s.directory, s.title AS session_title, NULL AS parent_id, NULL AS named_at
+    FROM session_message AS m
+    LEFT JOIN session_v2 AS s ON s.id=m.session_id
+    WHERE m.time_updated >= (SELECT w0 FROM saved) AND m.type IN ('assistant','compaction','user')
+    UNION ALL
+    SELECT 1, s.time_updated, s.id,
+           NULL, s.id, 'session_info', NULL, NULL, NULL, s.title, s.parent_id, s.time_updated
+    FROM session_v2 AS s WHERE s.time_updated >= (SELECT w1 FROM saved)
+  )
+  SELECT inputs.*,
+         json_array(coalesce(max(CASE WHEN lane=0 THEN mark END) OVER w, w0),
+               coalesce(max(CASE WHEN lane=1 THEN mark END) OVER w, w1)) AS resume
+  FROM inputs CROSS JOIN saved
+  WINDOW w AS (ORDER BY lane, mark, tie ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+  ORDER BY lane, mark, tie
+)
 """
-cursor = "time_updated"
+cursor = "resume"
 json_columns = ["data"]
 
 # 一次模型响应：有完成时间与 tokens 才是用量（中止的记录没有 tokens）。
@@ -91,6 +114,21 @@ emit.session = { path = "/session_id" }
 emit.session_title = { path = "/session_title" }
 emit.cwd = { path = "/directory" }
 
+
+[[stream.rule]]
+when = [{ path = "/lane", eq = 1 }]
+[stream.rule.session_info]
+session = { path = "/session_id" }
+title = { path = "/session_title" }
+parent = { path = "/parent_id" }
+time = { path = "/named_at", time = "unix_ms" }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "user" }, { path = "/data/text", matches = "\\S" }, { not = { path = "/data/text", matches = "(?i)^\\s*(?:</?(?:environment_context|environment_details|system[-_]reminder|system-instruction|command-(?:name|message|args)|local-command-[\\w-]+|tool(?:_result|_response)|ide_(?:opened_file|selection|open_info)|attached_files|file_contents|user_info|workspace_context|turn_aborted|agent-instructions|instructions|subagent_notification|skill|skills_instructions|permissions instructions|app-context|open_files|environment|runtime_context)\\b|#\\s*AGENTS\\.md\\s+instructions\\b|\\[Request interrupted by user\\b|This session is being continued from a previous conversation\\b|This is the .*environment context\\b)" } }]
+[stream.rule.session_info]
+session = { path = "/session_id" }
+prompt = { path = "/data/text" }
+time = { path = "/time_updated", time = "unix_ms" }
 
 # 会话详情投影：只在用户打开会话时读取，不进入统计扫描。
 [[transcript]]

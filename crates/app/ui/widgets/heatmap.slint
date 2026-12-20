@@ -18,7 +18,7 @@ export struct BarTrack {
     start: BarPose,
     end: BarPose,
     index: int,
-    // 中断快照的起点已包含旧视口的标签间隔，不再按插值后的槽位二次过滤。
+    // 中断快照的起点已包含旧视口的标签间隔（或柱高比例），不再二次套用间隔过滤或 2 px 下限。
     sampled-start: bool,
 }
 
@@ -57,24 +57,29 @@ export global HeatmapData {
     in property <[BarTrack]> tracks;
     in property <[BarTrack]> dates;
     in property <[AxisTrack]> axis-tracks;
+    private property <duration> total-duration: max(Theme.motion_chart, Theme.motion_bar_exit);
     private property <bool> moving;
     out property <bool> morphing: moving;
     private property <duration> started;
+    private property <float> total-elapsed: !moving || total-duration == 0ms ? 1 :
+        clamp((animation-tick() - started) / total-duration, 0, 1);
     private property <float> elapsed: !moving || Theme.motion_chart == 0ms ? 1 :
         clamp((animation-tick() - started) / Theme.motion_chart, 0, 1);
     out property <float> blend: 1 - (1 - elapsed) * (1 - elapsed) * (1 - elapsed);
-    // 移除柱在 320 ms 过渡的前一半（160 ms）内完成归零与淡出。
-    private property <float> exit-elapsed: clamp(elapsed * 2, 0, 1);
-    out property <float> exit-blend: 1 - (1 - exit-elapsed) * (1 - exit-elapsed) * (1 - exit-elapsed);
-    changed elapsed => { if (elapsed >= 1) { moving = false; } }
+    // 终点为 0 的柱（被移除或数值变为 0）在 Theme.motion_bar_exit（200 ms）内以二次 ease-in 缩短到 0。
+    private property <float> exit-elapsed: !moving || Theme.motion_bar_exit == 0ms ? 1 :
+        clamp((animation-tick() - started) / Theme.motion_bar_exit, 0, 1);
+    out property <float> exit-blend: exit-elapsed * exit-elapsed;
+    changed total-elapsed => { if (total-elapsed >= 1) { moving = false; } }
     public function transition(animate-it: bool) {
         started = animation-tick();
-        moving = animate-it && Theme.motion_chart > 0ms;
+        moving = animate-it && total-duration > 0ms;
     }
 
-    // 由实际绘制此图的组件提供测量值；绘制与 Rust 重定目标共用下面两个纯函数。
+    // 由实际绘制此图的组件提供测量值；绘制与 Rust 重定目标共用这些值。
     in-out property <length> date-plot-width;
     in-out property <length> date-label-width;
+    in-out property <length> bar-plot-height;
     public pure function date-slot-alpha(center: float, span: float) -> float {
         let step = date-plot-width * span;
         if span <= 0 || step <= Theme.zero || date-label-width > date-plot-width { return 0; }

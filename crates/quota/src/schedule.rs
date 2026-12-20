@@ -10,7 +10,7 @@ use std::{
 };
 
 use jiff::Timestamp;
-use model::{Account, QuotaReport};
+use model::{Account, QuotaErrorKind, QuotaReport};
 
 use crate::{CredentialReader, FetchCtx, HttpClient, QuotaEngine, QuotaError, SecretStore};
 
@@ -117,9 +117,10 @@ impl QuotaEngine {
                                 now,
                             },
                         );
-                        if let Ok(report) = &result {
-                            plan.fetched(account.id, report.fetched_at);
-                        }
+                        plan.finished(
+                            account.id,
+                            result.as_ref().map(|r| r.fetched_at).map_err(|e| e.kind),
+                        );
                         let finished = QuotaOutcome::Finished {
                             account_id: account.id,
                             result,
@@ -187,12 +188,18 @@ struct Entry {
     interval: Option<Duration>,
     attempted_at: Option<Timestamp>,
     fetched_at: Option<Timestamp>,
+    last_network_error: bool,
     pending: bool,
 }
 
 impl Entry {
     fn due_in(&self, now: Timestamp) -> Option<Duration> {
         let interval = self.interval?;
+        let interval = if self.last_network_error {
+            interval.min(Duration::from_secs(MIN_INTERVAL_SECS))
+        } else {
+            interval
+        };
         Some(remaining(self.attempted_at, now, interval).unwrap_or_default())
     }
 }
@@ -237,6 +244,7 @@ impl Plan {
                     interval,
                     attempted_at: fetched_at,
                     fetched_at,
+                    last_network_error: false,
                     pending: false,
                 },
             };
@@ -303,9 +311,12 @@ impl Plan {
         Some(entry.account.clone())
     }
 
-    fn fetched(&mut self, id: i64, at: Timestamp) {
+    fn finished(&mut self, id: i64, result: Result<Timestamp, QuotaErrorKind>) {
         if let Some(entry) = self.entries.get_mut(&id) {
-            entry.fetched_at = Some(at);
+            entry.last_network_error = matches!(result, Err(QuotaErrorKind::Network));
+            if let Ok(at) = result {
+                entry.fetched_at = Some(at);
+            }
         }
     }
 
@@ -392,6 +403,75 @@ mod tests {
     }
 
     #[test]
+    fn network_retry_uses_attempt_start_and_success_restores_interval() {
+        let mut plan = plan(vec![account(1, Some(300))]);
+        for start in [0, 60, 120] {
+            assert_eq!(take(&mut plan, start), Some(1));
+            plan.finished(1, Err(QuotaErrorKind::Network));
+            assert_eq!(plan.wait(at(start + 42)), Some(Duration::from_secs(18)));
+            assert_eq!(take(&mut plan, start + 59), None);
+        }
+        assert_eq!(take(&mut plan, 180), Some(1));
+        plan.finished(1, Ok(at(198)));
+        assert_eq!(plan.wait(at(198)), Some(Duration::from_secs(282)));
+        assert_eq!(take(&mut plan, 479), None);
+        assert_eq!(take(&mut plan, 480), Some(1));
+    }
+
+    #[test]
+    fn http_errors_end_network_retry_without_discarding_last_success() {
+        for kind in [QuotaErrorKind::RateLimited, QuotaErrorKind::HttpStatus] {
+            let mut stored = account(1, Some(300));
+            stored.fetched_at = Some(at(-600));
+            let mut plan = plan(vec![stored]);
+            assert_eq!(take(&mut plan, 0), Some(1));
+            plan.finished(1, Err(QuotaErrorKind::Network));
+            assert_eq!(take(&mut plan, 60), Some(1));
+            plan.finished(1, Err(kind));
+            assert_eq!(plan.entries[&1].fetched_at, Some(at(-600)));
+            assert_eq!(take(&mut plan, 120), None);
+            assert_eq!(take(&mut plan, 359), None);
+            assert_eq!(take(&mut plan, 360), Some(1));
+        }
+    }
+
+    #[test]
+    fn network_error_does_not_enable_manual_or_change_short_interval() {
+        let mut plan = plan(vec![account(1, Some(0)), account(2, Some(30))]);
+        plan.trigger(Some(1));
+        assert_eq!(take(&mut plan, 0), Some(1));
+        plan.finished(1, Err(QuotaErrorKind::Network));
+        assert_eq!(take(&mut plan, 0), Some(2));
+        plan.finished(2, Err(QuotaErrorKind::Network));
+        plan.panel_opened(at(59));
+        assert_eq!(take(&mut plan, 59), None);
+        assert_eq!(take(&mut plan, 60), Some(2));
+        plan.finished(2, Ok(at(60)));
+        assert_eq!(take(&mut plan, 60), None);
+        assert_eq!(take(&mut plan, 120), Some(2));
+        assert_eq!(take(&mut plan, 120), None);
+    }
+
+    #[test]
+    fn reconfigure_preserves_network_retry_but_removal_clears_it() {
+        let mut plan = plan(vec![account(1, Some(300)), account(2, Some(300))]);
+        for id in [1, 2] {
+            assert_eq!(take(&mut plan, 0), Some(id));
+            plan.finished(id, Err(QuotaErrorKind::Network));
+        }
+        plan.configure(vec![account(1, Some(600))], 300, |_| Some(None));
+        let mut readded = account(2, Some(300));
+        readded.fetched_at = Some(at(0));
+        plan.configure(vec![account(1, Some(600)), readded], 300, |_| Some(None));
+        assert_eq!(take(&mut plan, 59), None);
+        assert_eq!(take(&mut plan, 60), Some(1));
+        plan.finished(1, Ok(at(60)));
+        assert_eq!(take(&mut plan, 60), None);
+        assert_eq!(take(&mut plan, 299), None);
+        assert_eq!(take(&mut plan, 300), Some(2));
+    }
+
+    #[test]
     fn longest_waiting_account_goes_first() {
         let mut plan = plan(vec![account(1, Some(60)), account(2, Some(60))]);
         assert_eq!(take(&mut plan, 0), Some(1));
@@ -403,7 +483,7 @@ mod tests {
     fn panel_refreshes_only_data_older_than_sixty_seconds() {
         let mut plan = plan(vec![account(1, None), account(2, Some(0))]);
         assert_eq!(take(&mut plan, 0), Some(1));
-        plan.fetched(1, at(0));
+        plan.finished(1, Ok(at(0)));
         plan.panel_opened(at(59));
         assert_eq!(take(&mut plan, 59), None);
         plan.panel_opened(at(61));

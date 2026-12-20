@@ -231,3 +231,24 @@ fn tokens_per_second_handles_zero_missing_and_normal_values() {
     let rate = tokens_per_second(100, Some(4000)).unwrap();
     assert!((rate - 25.0).abs() < 1e-12);
 }
+
+#[test]
+fn prompt_preview_counts_unicode_scalars_and_collapses_whitespace() {
+    for (raw, expected) in [
+        ("", None),
+        (" \n\t　", None),
+        ("  你好\r\n\t世界　🙂  ", Some("你好 世界 🙂")),
+        ("abcdefghijkl  \n ", Some("abcdefghijkl")),
+        ("one  two\nthree", Some("one two thre…")),
+        (
+            "甲乙丙丁戊己庚辛壬癸子丑寅",
+            Some("甲乙丙丁戊己庚辛壬癸子丑…"),
+        ),
+        (
+            "🙂🙃🙂🙃🙂🙃🙂🙃🙂🙃🙂🙃💚",
+            Some("🙂🙃🙂🙃🙂🙃🙂🙃🙂🙃🙂🙃…"),
+        ),
+    ] {
+        assert_eq!(prompt_preview(raw).as_deref(), expected);
+    }
+}

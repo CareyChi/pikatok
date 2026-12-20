@@ -256,7 +256,7 @@ component ModelRow {
 
     Rectangle {
         private property <float> hover_amount: i-touch.has-hover ? 1 : 0;
-        animate hover_amount { duration: Theme.motion_hover; easing: ease-out; }
+        animate hover_amount { duration: i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
         private property <float> select_amount: root.selected ? 1 : 0;
         animate select_amount { duration: Theme.motion_hover; easing: ease-out; }
         background: Theme.charge_off.mix(Theme.bg.with-alpha(self.hover_amount), self.select_amount);

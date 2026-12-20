@@ -49,3 +49,125 @@ fn builtin_plugins_match_repository_and_load() {
         );
     }
 }
+
+#[test]
+fn session_group_names_and_detail_keys_are_plugin_scoped_and_localized() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use app::bridge::main_window::ledger::{
+        format::{GroupExpandTarget, LedgerDimension, merge_and_sort_groups},
+        query::build_detail_filter,
+    };
+    use app::{i18n, settings::Currency};
+    use jiff::tz::TimeZone;
+    use pricing::{PriceMatcher, PriceTable};
+    use store::{
+        DateRange, LedgerStatusFilter, UsageDimension, query_ledger_page, query_usage_groups,
+    };
+
+    // 本测试二进制只有此例修改全局语言；每个语言的断言顺序执行，退出时还原。
+    struct ResetLanguage;
+    impl Drop for ResetLanguage {
+        fn drop(&mut self) {
+            i18n::apply(None);
+        }
+    }
+    let _reset = ResetLanguage;
+    let db = store::open(":memory:").unwrap();
+    db.execute_batch(
+        "INSERT INTO files(id,plugin_id,stream_id,path,file_key,size,mtime,offset,bad_records,inapplicable,read_at) VALUES
+            (1,'fixture-a','usage','a.jsonl','a',0,0,0,0,0,0),
+            (2,'fixture-b','usage','b.jsonl','b',0,0,0,0,0,0);
+         INSERT INTO usage_events(id,plugin_id,file_id,dedup,ts,model,session,subagent,granularity,input,cache_read,cache_write_5m,cache_write_1h,output,reasoning,status) VALUES
+            (1,'fixture-a',1,X'01',1704067200000,'m','root',0,0,1,0,0,0,2,0,1),
+            (2,'fixture-a',1,X'02',1704067200001,'m','same',1,0,1,0,0,0,3,0,1),
+            (3,'fixture-b',2,X'01',1704067200002,'m','same',0,0,1,0,0,0,4,0,1),
+            (4,'fixture-b',2,X'02',1704067200003,'m',NULL,0,0,1,0,0,0,5,0,1),
+            (5,'fixture-b',2,X'03',1704067200004,'m','bare',0,0,1,0,0,0,6,0,1);
+         INSERT INTO session_info(plugin_id,session,title,title_ts,parent) VALUES
+            ('fixture-a','root','Root name',1704067200000,NULL),
+            ('fixture-a','same',NULL,NULL,'root'),
+            ('fixture-b','same','Separate name',1704067200002,NULL);"
+    ).unwrap();
+    let english = plugin::parse_manifest(include_str!("../../../plugins/lang-en/plugin.toml"))
+        .unwrap()
+        .language
+        .unwrap()
+        .messages;
+    let day = "2024-01-01".parse().unwrap();
+    let range = DateRange {
+        start: day,
+        end: day,
+    };
+    let matcher = PriceMatcher::new(Arc::new(PriceTable { models: Vec::new() }));
+    let status = LedgerStatusFilter::All;
+
+    for (messages, child, unknown) in [
+        (None, "Root name · 子代理", "未知会话"),
+        (Some(english), "Root name · Subagent", "Unknown session"),
+    ] {
+        i18n::apply(messages);
+        let source = query_usage_groups(
+            &db,
+            UsageDimension::Session,
+            range,
+            &TimeZone::UTC,
+            None,
+            status,
+        )
+        .unwrap();
+        let rendered = merge_and_sort_groups(
+            LedgerDimension::Session,
+            source,
+            &matcher,
+            Currency::Usd,
+            None,
+        );
+        let mut observed = BTreeMap::new();
+        for group in &rendered {
+            assert_eq!(group.totals.requests, 1);
+            let GroupExpandTarget::Session(plugin, session) = &group.target else {
+                panic!("只应返回会话组");
+            };
+            assert!(
+                observed
+                    .insert(
+                        (plugin.as_deref(), session.as_deref()),
+                        group.display_name.as_str()
+                    )
+                    .is_none()
+            );
+            let filter =
+                build_detail_filter(range.into(), &TimeZone::UTC, None, &group.target, status)
+                    .unwrap();
+            let page = query_ledger_page(&db, &filter, None, 10).unwrap();
+            assert_eq!(page.rows.len(), 1);
+            let detail = &page.rows[0];
+            assert_eq!(&detail.session, session);
+            if let Some(expected) = plugin {
+                assert_eq!(&detail.plugin_id, expected);
+            }
+            match (plugin.as_deref(), session.as_deref()) {
+                (Some("fixture-a"), Some("same")) => {
+                    assert!(detail.session_is_child);
+                    assert_eq!(detail.session_title.as_deref(), Some("Root name"));
+                }
+                (Some("fixture-b"), Some("same")) => {
+                    assert!(!detail.session_is_child);
+                    assert_eq!(detail.session_title.as_deref(), Some("Separate name"));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(observed.len(), 5);
+        assert_eq!(observed[&(Some("fixture-a"), Some("root"))], "Root name");
+        assert_eq!(observed[&(Some("fixture-a"), Some("same"))], child);
+        assert_eq!(
+            observed[&(Some("fixture-b"), Some("same"))],
+            "Separate name"
+        );
+        assert_eq!(observed[&(Some("fixture-b"), Some("bare"))], "bare");
+        assert_eq!(observed[&(None, None)], unknown);
+    }
+}

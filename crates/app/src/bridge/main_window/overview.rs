@@ -26,7 +26,7 @@ use super::{
     format_currency_totals_plain, money_conversion,
     overview_quota::{QuotaBlockRow, QuotaTier, QuotaWindow, quota_block},
     plugin_meta::read_plugin_metas,
-    range_model::RangeSelection,
+    range_model::{RangeSelection, RangeSnapshot},
     ui::{MainWindow, OverviewData, QuotaBlockTier, QuotaBlockTone, QuotaRowView, QuotaWindowView},
     views::{Navigation, ViewContext, ViewModule},
 };
@@ -49,11 +49,11 @@ enum LoadError {
 
 fn load(
     db_path: &Path,
-    selection: RangeSelection,
+    selection: RangeSnapshot,
     plugin_id: Option<&str>,
 ) -> Result<OverviewReport, LoadError> {
     let connection = store::open_read_only(db_path)?;
-    let resolved = selection.resolve_now(|| store::query_first_usage_day(&connection))?;
+    let resolved = selection.resolve(|| store::query_first_usage_day(&connection))?;
     // 读数行不再显示与上一个范围的增减（ui.md §4.2），不需要比较范围。
     Ok(query_overview_range_report(
         &connection,
@@ -114,19 +114,6 @@ fn quota_row_view(row: QuotaBlockRow) -> QuotaRowView {
         error: error.into(),
         five_hour: quota_window_view(row.five_hour),
         weekly: quota_window_view(row.weekly),
-    }
-}
-
-/// 变更是否落在所选范围或其比较范围内。
-fn affects(signal: &ChangeSignal, selection: RangeSelection) -> bool {
-    match signal {
-        ChangeSignal::Usage { days, .. } | ChangeSignal::Purged { days } => selection.watches(days),
-        ChangeSignal::FileReset { .. }
-        | ChangeSignal::PricerApplied
-        | ChangeSignal::Repriced
-        | ChangeSignal::RollupRebuilt
-        | ChangeSignal::PluginChanged { .. } => true,
-        _ => false,
     }
 }
 
@@ -415,7 +402,7 @@ impl Overview {
         };
         let (sender, receiver) = bounded(1);
         let db_path = self.context.env.db_path.clone();
-        let selection = self.context.range();
+        let selection = self.context.range_snapshot();
         let plugin = self.context.plugin();
         let window = self.context.window.clone();
         self.bg_threads.retain(|handle| !handle.is_finished());
@@ -612,10 +599,14 @@ impl ViewModule for Overview {
         self.reload();
     }
 
-    fn data_changed(&mut self, signal: &ChangeSignal) {
-        if affects(signal, self.context.range()) {
-            self.reload();
+    fn refresh_snapshot(&mut self, signal: Option<&ChangeSignal>) {
+        self.reload();
+        if let Some(signal) = signal {
+            self.data_changed(signal);
         }
+    }
+
+    fn data_changed(&mut self, signal: &ChangeSignal) {
         if matches!(
             signal,
             ChangeSignal::QuotaChanged { .. }
@@ -669,17 +660,20 @@ mod tests {
 
     #[test]
     fn usage_changes_in_the_range_or_its_comparison_drive_refresh() {
-        let selection = RangeSelection::Custom {
-            start: date(2026, 12, 1).at(0, 0, 0, 0),
-            end: Some(date(2026, 12, 8).at(0, 0, 0, 0)),
+        let selection = RangeSnapshot {
+            selection: RangeSelection::Custom {
+                start: date(2026, 12, 1).at(0, 0, 0, 0),
+                end: Some(date(2026, 12, 8).at(0, 0, 0, 0)),
+            },
+            at: Timestamp::now(),
         };
         let usage = |day| ChangeSignal::Usage {
             plugin_id: "example".into(),
             days: BTreeSet::from([day]),
         };
-        assert!(affects(&usage(date(2026, 11, 24)), selection));
-        assert!(!affects(&usage(date(2026, 11, 23)), selection));
-        assert!(affects(&ChangeSignal::Repriced, selection));
+        assert!(selection.should_refresh(&usage(date(2026, 11, 24))));
+        assert!(!selection.should_refresh(&usage(date(2026, 11, 23))));
+        assert!(selection.should_refresh(&ChangeSignal::Repriced));
     }
 
     #[test]

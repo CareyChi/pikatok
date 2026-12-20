@@ -45,6 +45,8 @@ pub struct Overview {
 pub enum OverviewRange {
     #[serde(rename = "today")]
     Today,
+    #[serde(rename = "24h")]
+    Last24Hours,
     #[default]
     #[serde(rename = "7d")]
     Last7Days,
@@ -800,6 +802,7 @@ mod tests {
         let path = dir.path().join("settings.toml");
         for (value, range) in [
             ("today", OverviewRange::Today),
+            ("24h", OverviewRange::Last24Hours),
             ("7d", OverviewRange::Last7Days),
             ("30d", OverviewRange::Last30Days),
             ("month", OverviewRange::ThisMonth),
@@ -809,6 +812,13 @@ mod tests {
             let (settings, issue) = Settings::load(&path).unwrap();
             assert!(issue.is_none());
             assert_eq!(settings.overview.range, range);
+            settings.save(&path).unwrap();
+            assert!(
+                fs::read_to_string(&path)
+                    .unwrap()
+                    .contains(&format!("range = \"{value}\""))
+            );
+            assert_eq!(Settings::load(&path).unwrap().0.overview.range, range);
         }
         for body in [
             "range = \"week\"",

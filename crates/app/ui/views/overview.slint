@@ -77,6 +77,12 @@ export component OverviewView inherits Rectangle {
     private property <length> drawer_left: i-top.x + i-divider.x;
     private property <length> drawer_w: max(Theme.zero, root.width - self.drawer_left);
 
+    // 读数选中块与时间范围共用三次缓入缓出曲线。
+    pure function ease-in-out(t: float) -> float {
+        let k = 2 - 2 * t;
+        return t <= 0 ? 0 : t >= 1 ? 1 : t < 0.5 ? 4 * t * t * t : 1 - k * k * k / 2;
+    }
+
     // 收起严格沿同一条三次缓出曲线倒放；反向时以剩余相位决定时长。
     private property <float> clock-phase: 0;
     private property <duration> travel: Theme.motion_instant;
@@ -107,6 +113,13 @@ export component OverviewView inherits Rectangle {
     } }
     background: Theme.bg;
     clip: true;
+
+    // 底层滚轮转发：上半区空白与未处理滚轮的控件将滚轮落到这里，统一交由表格滚动
+    TouchArea {
+        scroll-event(event) => {
+            return i-ledger.scroll_by(event.delta-y) ? EventResult.accept : EventResult.reject;
+        }
+    }
 
     VerticalLayout {
         spacing: Theme.zero;
@@ -143,10 +156,12 @@ export component OverviewView inherits Rectangle {
                     // 读数行：细线分隔，无卡片底色；点击读数切换柱状图指标
                     i-readouts := Rectangle {
                         // 读数列宽按 14 : 14 : 14 : 9 : 9 分配（ui.md §4.2 读数行）
+                        private property <length> x0: round(self.absolute-position.x / 1phx) * 1phx - self.absolute-position.x;
                         private property <length> x1: round((self.absolute-position.x + self.width * 14 / 60) / 1phx) * 1phx - self.absolute-position.x;
                         private property <length> x2: round((self.absolute-position.x + self.width * 28 / 60) / 1phx) * 1phx - self.absolute-position.x;
                         private property <length> x3: round((self.absolute-position.x + self.width * 42 / 60) / 1phx) * 1phx - self.absolute-position.x;
                         private property <length> x4: round((self.absolute-position.x + self.width * 51 / 60) / 1phx) * 1phx - self.absolute-position.x;
+                        private property <length> x5: round((self.absolute-position.x + self.width) / 1phx) * 1phx - self.absolute-position.x;
 
                         x: Theme.zero;
                         y: Theme.zero;
@@ -161,15 +176,91 @@ export component OverviewView inherits Rectangle {
                             metric4.title-natural + Theme.space_16 > metric4.width
                             ? Theme.font_size_compact_label : Theme.font_size_lg;
 
-                        // Normalized geometry follows a resize immediately, without replaying the slide.
-                        private property <float> start: root.chart-metric == 0 ? 0 : root.chart-metric == 1 ? 14 : root.chart-metric == 2 ? 28 : root.chart-metric == 3 ? 42 : 51;
-                        private property <float> units: root.chart-metric < 3 ? 14 : 9;
-                        animate start, units { duration: Theme.motion_slide; easing: ease-in-out; }
+                        // 选中底与左侧强调条合为一个滑动块：滑动中保留亚像素，终点直接落到物理像素对齐的 target-x / target-w。
+                        private property <int> metric: root.chart-metric;
+                        private property <bool> shown: OverviewData.loaded;
+                        private property <bool> reduced: Theme.reduce_motion;
+                        private property <length> readout-width: self.width;
+                        private property <length> unit-phx: 1phx;
+                        private property <bool> sel-ready: false;
+                        private property <int> sel-target: 0;
+                        private property <length> target-x: self.sel-target == 0 ? self.x0
+                            : self.sel-target == 1 ? self.x1
+                            : self.sel-target == 2 ? self.x2
+                            : self.sel-target == 3 ? self.x3
+                            : self.x4;
+                        private property <length> target-w: self.sel-target == 0 ? self.x1 - self.x0
+                            : self.sel-target == 1 ? self.x2 - self.x1
+                            : self.sel-target == 2 ? self.x3 - self.x2
+                            : self.sel-target == 3 ? self.x4 - self.x3
+                            : self.x5 - self.x4;
+                        private property <length> sel-from-x: Theme.zero;
+                        private property <length> sel-from-w: Theme.zero;
+                        private property <bool> sel-moving: false;
+                        private property <duration> sel-started: 0ms;
+                        private property <float> sel-u: !self.sel-moving || Theme.motion_slide == 0ms ? 1
+                            : clamp((animation-tick() - self.sel-started) / Theme.motion_slide, 0, 1);
+                        private property <float> sel-eased: root.ease-in-out(self.sel-u);
+                        private property <length> sel-x: !self.sel-moving
+                            ? self.target-x
+                            : self.sel-from-x + (self.target-x - self.sel-from-x) * self.sel-eased;
+                        private property <length> sel-w: !self.sel-moving
+                            ? self.target-w
+                            : self.sel-from-w + (self.target-w - self.sel-from-w) * self.sel-eased;
+                        init => {
+                            self.sel-target = self.metric;
+                            self.sel-moving = false;
+                            self.sel-ready = true;
+                        }
+                        changed sel-u => {
+                            if self.sel-moving && self.sel-u >= 1 {
+                                self.sel-moving = false;
+                            }
+                        }
+                        changed readout-width => {
+                            self.sel-moving = false;
+                        }
+                        changed unit-phx => {
+                            self.sel-moving = false;
+                        }
+                        changed reduced => {
+                            if self.reduced {
+                                self.sel-moving = false;
+                            }
+                        }
+                        changed shown => {
+                            self.sel-target = self.metric;
+                            self.sel-moving = false;
+                        }
+                        changed metric => {
+                            if !self.sel-ready || !self.shown || Theme.reduce_motion || Theme.motion_slide == 0ms {
+                                self.sel-target = self.metric;
+                                self.sel-moving = false;
+                            } else if self.sel-target != self.metric {
+                                let cur-x = self.sel-x;
+                                let cur-w = self.sel-w;
+                                self.sel-from-x = cur-x;
+                                self.sel-from-w = cur-w;
+                                self.sel-target = self.metric;
+                                self.sel-started = animation-tick();
+                                self.sel-moving = true;
+                            }
+                        }
 
                         if OverviewData.loaded : Rectangle {
-                            x: round(i-readouts.width * i-readouts.start / 60 / 1phx) * 1phx;
-                            width: i-readouts.width * i-readouts.units / 60;
+                            x: i-readouts.sel-x;
+                            y: Theme.zero;
+                            width: i-readouts.sel-w;
+                            height: parent.height;
                             background: Theme.charge_off;
+
+                            Rectangle {
+                                x: Theme.zero;
+                                y: Theme.zero;
+                                width: Theme.selected_stroke(1phx);
+                                height: parent.height;
+                                background: Theme.charge;
+                            }
                         }
                         if !OverviewData.loaded : Text {
                             width: 100%;
@@ -193,7 +284,6 @@ export component OverviewView inherits Rectangle {
                             label: @tr("折算金额");
                             value: OverviewData.cost;
                             selected: root.chart-metric == 0;
-                            edge-visible: self.selected && i-readouts.start == 0;
                             clicked => {
                                 if !SessionData.opened && root.reveal == 0 { root.metric-selected(0); }
                             }
@@ -210,7 +300,6 @@ export component OverviewView inherits Rectangle {
                             label: @tr("Token 用量");
                             value: OverviewData.tokens;
                             selected: root.chart-metric == 1;
-                            edge-visible: self.selected && i-readouts.start == 14;
                             clicked => {
                                 if !SessionData.opened && root.reveal == 0 { root.metric-selected(1); }
                             }
@@ -227,7 +316,6 @@ export component OverviewView inherits Rectangle {
                             label: @tr("请求数");
                             value: OverviewData.requests;
                             selected: root.chart-metric == 2;
-                            edge-visible: self.selected && i-readouts.start == 28;
                             clicked => {
                                 if !SessionData.opened && root.reveal == 0 { root.metric-selected(2); }
                             }
@@ -244,7 +332,6 @@ export component OverviewView inherits Rectangle {
                             label: @tr("缓存命中率");
                             value: OverviewData.hit_rate;
                             selected: root.chart-metric == 3;
-                            edge-visible: self.selected && i-readouts.start == 42;
                             clicked => {
                                 if !SessionData.opened && root.reveal == 0 { root.metric-selected(3); }
                             }
@@ -261,7 +348,6 @@ export component OverviewView inherits Rectangle {
                             label: @tr("输出占比");
                             value: OverviewData.output_share;
                             selected: root.chart-metric == 4;
-                            edge-visible: self.selected && i-readouts.start == 51;
                             clicked => {
                                 if !SessionData.opened && root.reveal == 0 { root.metric-selected(4); }
                             }
@@ -401,6 +487,7 @@ export component OverviewView inherits Rectangle {
         height: root.height - self.y;
         reveal: root.reveal;
         collapse_range: anchor.y;
+        collapsible: true;
     }
     // 请求详情抽屉（ui.md §4.3）：位于概览区最上层，上缘贴日期按钮行下沿，
     // 下缘到窗口底部，左缘与订阅额度左侧分隔线对齐，不随表格延伸变化。

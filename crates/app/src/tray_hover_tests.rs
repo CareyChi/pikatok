@@ -1,7 +1,7 @@
 //! 真实悬停分派、首扫状态、空账户读取和面板显示；仅窗口适配器与指针是离屏的。
 
 use super::*;
-use app::platform::{PANEL_LEAVE_DELAY, PhysicalPoint};
+use app::platform::PhysicalPoint;
 use slint::{
     EventLoopError, Model,
     platform::{
@@ -277,9 +277,8 @@ fn tray_hover_opens_empty_panel_during_import_and_survives_late_startup_warmup()
         // 已排队的预热可能晚于托盘回调；再次收到悬停也不能让真实窗口与 visible 标志脱节。
         prime_hidden_panel(&panel);
         tray_panel.open(action, !scanning, &progress);
-        let now = Instant::now();
-        for dt in [Duration::ZERO, PANEL_LEAVE_DELAY, Duration::from_secs(2)] {
-            check_panel_pointer(&panel, &popup, Some(point), now + dt);
+        for _ in 0..2 {
+            check_panel_pointer(&panel, &popup, Some(point));
             assert!(
                 popup.borrow().visible && panel.get_panel_visible() && panel.window().is_visible(),
                 "{desc}：停在图标上不应收起，期望显示={}，窗口实际显示={}，最后映射={:?}",
@@ -294,16 +293,13 @@ fn tray_hover_opens_empty_panel_during_import_and_survives_late_startup_warmup()
             inside_work(panel_rect(&panel)),
             "{desc}：空账户回报后仍在工作区内"
         );
-        eprintln!("{desc}: work={work:?} anchor={anchor:?} bounds={bounds:?} hold=2000ms");
-        // 反例：离开真实边界后仍会按时收起，不靠禁用离开检测蒙混过关。
+        eprintln!("{desc}: work={work:?} anchor={anchor:?} bounds={bounds:?}");
+        // 反例：离开真实边界后第一次检查即收起，不靠禁用离开检测蒙混过关。
         let outside = Some(PhysicalPoint {
             x: work.x - 30,
             y: work.y - 30,
         });
-        let leave = now + Duration::from_secs(3);
-        check_panel_pointer(&panel, &popup, outside, leave);
-        assert!(popup.borrow().visible);
-        check_panel_pointer(&panel, &popup, outside, leave + PANEL_LEAVE_DELAY);
+        check_panel_pointer(&panel, &popup, outside);
         assert!(!popup.borrow().visible && !panel.get_panel_visible());
         hide_panel(&panel, &popup, Duration::ZERO);
     }
@@ -313,4 +309,58 @@ fn tray_hover_opens_empty_panel_during_import_and_survives_late_startup_warmup()
     bridge.join().unwrap();
     drop((panel, main));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn diagonal_move_from_icon_to_panel_keeps_panel_open_and_leaving_hides_immediately() {
+    let rect = |x: i32, y: i32, width: i32, height: i32| PhysicalRect {
+        x,
+        y,
+        width,
+        height,
+    };
+    let pt = |x: i32, y: i32| PhysicalPoint { x, y };
+    // 四个方向：(面板, 图标, 斜向移入面板途中的空隙点, 离开点)
+    let cases = [
+        // 底部任务栏
+        (
+            rect(1552, 792, 360, 240),
+            rect(1700, 1040, 24, 32),
+            pt(1580, 1036),
+            pt(1551, 1036),
+        ),
+        // 顶部任务栏
+        (
+            rect(100, 100, 360, 240),
+            rect(260, 60, 24, 24),
+            pt(120, 90),
+            pt(120, 80),
+        ),
+        // 左侧任务栏
+        (
+            rect(100, 100, 360, 240),
+            rect(60, 200, 24, 24),
+            pt(90, 110),
+            pt(90, 341),
+        ),
+        // 右侧任务栏
+        (
+            rect(100, 100, 360, 240),
+            rect(480, 200, 24, 24),
+            pt(470, 330),
+            pt(470, 99),
+        ),
+    ];
+    for (panel, icon, diagonal, outside) in cases {
+        let mut hover = app::platform::PanelHover::default();
+        assert!(hover.enter(icon));
+        assert!(
+            !hover.tick(Some(panel), Some(diagonal)),
+            "斜向途中点 {diagonal:?} 不应收起面板 {panel:?}（图标 {icon:?}）"
+        );
+        assert!(
+            hover.tick(Some(panel), Some(outside)),
+            "离开点 {outside:?} 第一次检查即应收起面板 {panel:?}（图标 {icon:?}）"
+        );
+    }
 }

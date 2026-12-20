@@ -301,7 +301,11 @@ fn 主题令牌_与设计文档一致() {
     );
     assert_eq!(
         theme.get_row_update(),
-        slint::Color::from_argb_u8(0xFF, 0xFF, 0xF5, 0xDC)
+        slint::Color::from_argb_u8(0xFF, 0xFF, 0xFA, 0xEE)
+    );
+    assert_eq!(
+        theme.get_hover_fill(),
+        slint::Color::from_argb_u8(0xFF, 0xEC, 0xE8, 0xDF)
     );
     assert_eq!(
         theme.get_charge_hover(),
@@ -323,23 +327,27 @@ fn 主题令牌_与设计文档一致() {
     );
     assert_eq!(
         theme.get_bg(),
-        slint::Color::from_argb_u8(0xFF, 0x15, 0x14, 0x13)
+        slint::Color::from_argb_u8(0xFF, 0x14, 0x14, 0x15)
     );
     assert_eq!(
         theme.get_surface(),
-        slint::Color::from_argb_u8(0xFF, 0x1E, 0x1D, 0x1B)
+        slint::Color::from_argb_u8(0xFF, 0x1D, 0x1D, 0x1D)
     );
     assert_eq!(
         theme.get_row_bg(),
-        slint::Color::from_argb_u8(0xFF, 0x15, 0x14, 0x13)
+        slint::Color::from_argb_u8(0xFF, 0x14, 0x14, 0x15)
     );
     assert_eq!(
         theme.get_row_bg_sub(),
-        slint::Color::from_argb_u8(0xFF, 0x1E, 0x1D, 0x1B)
+        slint::Color::from_argb_u8(0xFF, 0x1D, 0x1D, 0x1D)
     );
     assert_eq!(
         theme.get_row_update(),
-        slint::Color::from_argb_u8(0xFF, 0x32, 0x30, 0x2D)
+        slint::Color::from_argb_u8(0xFF, 0x23, 0x22, 0x20)
+    );
+    assert_eq!(
+        theme.get_hover_fill(),
+        slint::Color::from_argb_u8(0xFF, 0x3D, 0x3A, 0x36)
     );
     assert_eq!(
         theme.get_hairline(),
@@ -397,7 +405,12 @@ fn 主题令牌_与设计文档一致() {
     assert_eq!(theme.get_table_pad_right(), 36.0);
     // ui.md §2.3：动效时长
     theme.set_reduce_motion(false);
-    assert_eq!(theme.get_motion_chart_swap(), 560);
+    assert_eq!(theme.get_motion_chart_swap(), 360);
+    assert_eq!(theme.get_motion_row_hover_in(), 100);
+    assert_eq!(theme.get_motion_row_hover_out(), 200);
+    assert_eq!(theme.get_hold_row_update(), 50);
+    // ui.md §2.3：拖拽放大倍率（不随减少动画变化）
+    assert!((theme.get_drag_scale() - 1.14).abs() < 0.0001);
     assert_eq!(theme.get_motion_popup(), 160);
     assert_eq!(theme.get_popup_leave(), 80);
     assert_eq!(theme.get_motion_date_popup(), 220);
@@ -407,6 +420,8 @@ fn 主题令牌_与设计文档一致() {
     assert_eq!(theme.get_motion_theme(), 240);
     theme.set_reduce_motion(true);
     assert_eq!(theme.get_motion_chart_swap(), 0);
+    assert_eq!(theme.get_motion_row_hover_in(), 0);
+    assert_eq!(theme.get_motion_row_hover_out(), 0);
     assert_eq!(theme.get_motion_popup(), 0);
     assert_eq!(theme.get_popup_leave(), 80);
     assert_eq!(theme.get_motion_date_popup(), 0);
@@ -493,18 +508,29 @@ fn 透明色令牌_完全透明() {
 }
 
 #[test]
-fn 阴影令牌_默认为零() {
+fn 阴影令牌_与主题定义一致() {
     let binding = probe();
     let theme = Theme::get(&binding);
-    // ui.md §1.2 不用卡片阴影，默认零偏移、零模糊
-    assert_eq!(theme.get_shadow_offset_x(), 0.0);
-    assert_eq!(theme.get_shadow_offset_y(), 0.0);
-    assert_eq!(theme.get_shadow_blur(), 0.0);
-    assert_eq!(theme.get_shadow_spread(), 0.0);
-    assert_eq!(
-        theme.get_shadow_color(),
-        slint::Color::from_argb_u8(0, 0, 0, 0)
-    );
+    // theme.slint：纵向偏移 4px、模糊 16px、16 层叠加；总不透明度浅色 28%、深色 70%（±1.5 个百分点）
+    assert_eq!(theme.get_shadow_offset_y(), 4.0);
+    assert_eq!(theme.get_shadow_blur(), 16.0);
+    let layers = theme.get_shadow_layers();
+    assert_eq!(layers, 16);
+    for (mode, target) in [(ThemeMode::Light, 0.28_f64), (ThemeMode::Dark, 0.70_f64)] {
+        theme.set_mode(mode);
+        let c = theme.get_shadow_layer_color().to_argb_u8();
+        assert_eq!(
+            (c.red, c.green, c.blue),
+            (0, 0, 0),
+            "{mode:?} 阴影色应为纯黑"
+        );
+        let a = f64::from(c.alpha) / 255.0;
+        let total = 1.0 - (1.0 - a).powi(layers);
+        assert!(
+            (total - target).abs() <= 0.015,
+            "{mode:?} {layers} 层叠加总不透明度 {total:.4} 超出目标 {target:.2} ±0.015"
+        );
+    }
 }
 
 #[test]
@@ -521,7 +547,7 @@ fn 主题渐变_未启用时切换立即到位() {
     assert_eq!(theme.get_shade(), 1.0);
     assert_eq!(
         theme.get_bg(),
-        slint::Color::from_argb_u8(0xFF, 0x15, 0x14, 0x13)
+        slint::Color::from_argb_u8(0xFF, 0x14, 0x14, 0x15)
     );
     theme.set_mode(ThemeMode::Light);
     assert_eq!(theme.get_shade(), 0.0);
@@ -658,6 +684,6 @@ fn 主题渐变_减少动画时立即到位() {
     assert_eq!(theme.get_shade(), 1.0);
     assert_eq!(
         theme.get_bg(),
-        slint::Color::from_argb_u8(0xFF, 0x15, 0x14, 0x13)
+        slint::Color::from_argb_u8(0xFF, 0x14, 0x14, 0x15)
     );
 }

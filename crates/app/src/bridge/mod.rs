@@ -256,7 +256,9 @@ fn dispatch_signals(
         };
         if matches!(
             signal,
-            ChangeSignal::Usage { .. } | ChangeSignal::FileReset { .. }
+            ChangeSignal::Usage { .. }
+                | ChangeSignal::FileReset { .. }
+                | ChangeSignal::SessionNamesChanged { .. }
         ) && (importing() || deferred)
         {
             if deadline.is_some_and(|d| Instant::now() < d) {
@@ -306,6 +308,13 @@ mod tests {
             tx.send(ChangeSignal::Usage {
                 plugin_id: id.into(),
                 days: Default::default(),
+            })
+            .unwrap();
+        }
+        // 混合同一批和不同插件的名称通知，不额外启动读取；末尾重建信号保证最终名称可见。
+        for id in ["a", "b", "c"] {
+            tx.send(ChangeSignal::SessionNamesChanged {
+                plugin_id: id.into(),
             })
             .unwrap();
         }

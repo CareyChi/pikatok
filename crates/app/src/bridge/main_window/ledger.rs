@@ -10,7 +10,7 @@ pub mod query;
 mod session;
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::{HashMap, VecDeque},
     rc::Rc,
     sync::{Arc, Mutex},
@@ -45,7 +45,7 @@ use super::{
     range_model::RangeSelection,
     ui::{
         LedgerData, LedgerDetail, LedgerDimension as UiDimension, LedgerFormulaLine,
-        LedgerRequestItem, LedgerStatusFilter as UiStatusFilter, MainWindow, Theme,
+        LedgerRequestItem, LedgerStatusFilter as UiStatusFilter, MainView, MainWindow, Theme,
     },
     views::{Navigation, ViewContext, ViewModule},
 };
@@ -74,10 +74,16 @@ struct RequestList {
     load_failed: bool,
 }
 
-/// 跨查询保留已经亮起的行；滚动视口在切换时回顶，保持期也跟随原行搬到新槽。
-struct TintHold {
-    slot: Rc<Cell<usize>>,
-    timer: slint::Timer,
+/// 滚回顶部动画期间到达的最新一次切换结果；动画到位后立刻应用。
+enum PendingApply {
+    Groups {
+        loaded: GroupsLoadResult,
+        model_efforts: Option<Vec<ModelEffort>>,
+    },
+    Requests {
+        loaded: RequestsLoadResult,
+    },
+    Error,
 }
 
 type EffortCacheKey = (UsageRange, Option<String>, StoreStatusFilter);
@@ -146,8 +152,10 @@ pub struct Ledger {
     request_model: Rc<VecModel<LedgerRequestItem>>,
 
     switching: bool,
+    scroll_wait_seq: Option<i32>,
+    pending_apply: Option<PendingApply>,
     wave_timers: RefCell<Vec<slint::Timer>>,
-    tint_holds: Rc<RefCell<HashMap<usize, TintHold>>>,
+    tint_holds: Rc<RefCell<HashMap<usize, slint::Timer>>>,
     money: (Currency, Option<ExchangeRates>),
 
     // 后台结果队列与在途线程句柄
@@ -196,6 +204,8 @@ impl Ledger {
             pricing,
             request_model,
             switching: false,
+            scroll_wait_seq: None,
+            pending_apply: None,
             wave_timers: RefCell::new(Vec::new()),
             tint_holds: Rc::default(),
             money,
@@ -302,6 +312,13 @@ impl Ledger {
                 ledger.borrow_mut().step_selected_row(delta);
             }
         });
+
+        let weak = Rc::downgrade(ledger);
+        data.on_scroll_top_finished(move |seq| {
+            if let Some(ledger) = weak.upgrade() {
+                ledger.borrow_mut().on_scroll_top_finished(seq);
+            }
+        });
     }
 
     fn refresh_money(&mut self, money: (Currency, Option<ExchangeRates>)) {
@@ -352,9 +369,100 @@ impl Ledger {
             data.set_unpriced_count(SharedString::new());
             data.set_dimension(to_ui_dimension(self.dimension));
             data.set_status_filter(to_ui_status(self.filter_status));
+            self.begin_scroll_reset(&win);
         }
 
         self.spawn_initial();
+    }
+
+    fn view_is_visible(win: &MainWindow) -> bool {
+        win.window().is_visible()
+            && !win.get_settings_open()
+            && win.get_active_view() == MainView::Overview
+    }
+
+    fn begin_scroll_reset(&mut self, win: &MainWindow) {
+        self.pending_apply = None;
+        let data = win.global::<LedgerData>();
+        let session = win.global::<super::ui::SessionData>();
+        let reduced = win.global::<Theme>().get_reduce_motion();
+        let in_session = session.get_opened() || session.get_progress() > 0.0;
+        let restoring = data.get_returning_to_page();
+
+        if restoring {
+            // 恢复尚未执行时用户改变筛选，清除待恢复位置并按已在顶部处理。
+            data.invoke_clear_resume();
+            data.set_list_offset(0.0);
+            data.set_list_collapsed(0.0);
+        }
+
+        if !Self::view_is_visible(win) {
+            self.scroll_wait_seq = None;
+            data.set_list_offset(0.0);
+            data.set_list_collapsed(0.0);
+            data.set_view_reset_seq(data.get_view_reset_seq().wrapping_add(1));
+            return;
+        }
+        if in_session {
+            self.scroll_wait_seq = None;
+            data.set_view_reset_seq(data.get_view_reset_seq().wrapping_add(1));
+            return;
+        }
+        let seq = data.get_scroll_top_seq().wrapping_add(1);
+        let at_top = data.get_list_offset() <= 0.0 && data.get_list_collapsed() <= 0.0;
+        if reduced || restoring {
+            self.scroll_wait_seq = None;
+            data.set_list_offset(0.0);
+            data.set_list_collapsed(0.0);
+        } else if self.scroll_wait_seq.is_none() && at_top {
+            self.scroll_wait_seq = None;
+        } else {
+            self.scroll_wait_seq = Some(seq);
+        }
+        data.set_scroll_top_seq(seq);
+    }
+
+    fn on_scroll_top_finished(&mut self, seq: i32) {
+        if self.scroll_wait_seq != Some(seq) {
+            return;
+        }
+        self.scroll_wait_seq = None;
+        if let Some(pending) = self.pending_apply.take() {
+            self.commit_pending(pending);
+        }
+    }
+
+    fn deliver_pending(&mut self, pending: PendingApply) {
+        if self.scroll_wait_seq.is_some() {
+            if let Some(win) = self.context.window.upgrade()
+                && !Self::view_is_visible(&win)
+            {
+                self.scroll_wait_seq = None;
+                self.pending_apply = None;
+                let data = win.global::<LedgerData>();
+                data.set_list_offset(0.0);
+                data.set_list_collapsed(0.0);
+                data.set_view_reset_seq(data.get_view_reset_seq().wrapping_add(1));
+            } else {
+                self.pending_apply = Some(pending);
+                return;
+            }
+        }
+        self.commit_pending(pending);
+    }
+
+    fn commit_pending(&mut self, pending: PendingApply) {
+        match pending {
+            PendingApply::Groups {
+                loaded,
+                model_efforts,
+            } => self.apply_groups(loaded, model_efforts),
+            PendingApply::Requests { loaded } => self.apply_requests(loaded),
+            PendingApply::Error => {
+                self.switching = false;
+                self.show_error();
+            }
+        }
     }
 
     /// 按当前维度读取首屏：汇总维度读分组，“请求”维度读第一页请求。
@@ -387,7 +495,7 @@ impl Ledger {
         let generation = self.generation;
         let db_path = self.context.env.db_path.clone();
         let data_dir = self.context.env.data_dir.clone();
-        let selection = self.context.range();
+        let selection = self.context.range_snapshot();
         let tz = self.tz.clone();
         let plugin_id = self.context.plugin();
         let status = self.filter_status;
@@ -437,7 +545,7 @@ impl Ledger {
             });
         match spawned {
             Ok(handle) => self.bg_threads.push(handle),
-            Err(_) => self.show_error(),
+            Err(_) => self.deliver_pending(PendingApply::Error),
         }
     }
 
@@ -592,7 +700,7 @@ impl Ledger {
         self.request_list.loading = true;
         let db_path = self.context.env.db_path.clone();
         let data_dir = self.context.env.data_dir.clone();
-        let selection = self.context.range();
+        let selection = self.context.range_snapshot();
         let tz = self.tz.clone();
         let plugin_id = self.context.plugin();
         let status = self.filter_status;
@@ -621,7 +729,7 @@ impl Ledger {
             });
         match spawned {
             Ok(handle) => self.bg_threads.push(handle),
-            Err(_) => self.show_error(),
+            Err(_) => self.deliver_pending(PendingApply::Error),
         }
     }
 
@@ -718,8 +826,13 @@ impl Ledger {
                         continue;
                     }
                     match result {
-                        Ok((loaded, model_efforts)) => self.apply_groups(loaded, model_efforts),
-                        Err(_) => self.show_error(),
+                        Ok((loaded, model_efforts)) => {
+                            self.deliver_pending(PendingApply::Groups {
+                                loaded,
+                                model_efforts,
+                            });
+                        }
+                        Err(_) => self.deliver_pending(PendingApply::Error),
                     }
                 }
                 BgResponse::GroupDetails {
@@ -739,10 +852,10 @@ impl Ledger {
                         continue;
                     }
                     match result {
-                        Ok(loaded) => self.apply_requests(loaded),
+                        Ok(loaded) => self.deliver_pending(PendingApply::Requests { loaded }),
                         Err(_) => {
                             self.request_list.loading = false;
-                            self.show_error();
+                            self.deliver_pending(PendingApply::Error);
                         }
                     }
                 }
@@ -814,6 +927,16 @@ impl Ledger {
             } else {
                 SharedString::new()
             });
+            let empty = match self.dimension {
+                LedgerDimension::Request => self.request_list.rows.is_empty(),
+                LedgerDimension::Model | LedgerDimension::Project | LedgerDimension::Session => {
+                    self.groups.is_empty()
+                }
+            };
+            if empty {
+                // 加载完成且没有任何行时清除待恢复位置，避免之后新增数据突然跳滚。
+                data.invoke_clear_resume();
+            }
         }
     }
 
@@ -1121,11 +1244,8 @@ impl Ledger {
                 && (self.switching || format_changed || data.get_revealing())
                 && data.get_has_snapshot();
             data.set_revealing(false);
-            if self.switching {
-                data.set_view_reset_seq(data.get_view_reset_seq().wrapping_add(1));
-            }
             if animate {
-                self.display_wave(&win, flat, self.switching);
+                self.display_wave(&win, flat);
             } else {
                 sync_rows(&self.request_model, flat);
             }
@@ -1151,45 +1271,21 @@ impl Ledger {
 
     // 切换结果或金额格式改变时从屏上现存行出发，视口外立刻到位；
     // 只撤销尚未显示的批次，不截断已显示行的提示保持期。
-    fn display_wave(&self, win: &MainWindow, rows: Vec<LedgerRequestItem>, reset_scroll: bool) {
+    fn display_wave(&self, win: &MainWindow, rows: Vec<LedgerRequestItem>) {
         let data = win.global::<LedgerData>();
         let theme = win.global::<Theme>();
         let step = theme.get_row_update_step() as u64;
         let cap = theme.get_row_update_cap() as u64;
         let hold = (theme.get_motion_hover() + theme.get_hold_row_update()) as u64;
         let row_height = theme.get_row_height_table();
-        let count = (data.get_list_height() / row_height).ceil() as usize;
-        let previous_first = self.first_visible_row();
-        let first = if reset_scroll { 0 } else { previous_first };
-        let end = if reset_scroll {
-            count
-        } else {
-            ((data.get_list_offset().max(0.) + data.get_list_height()) / row_height).ceil() as usize
-        };
+        let first = self.first_visible_row();
+        let end = ((data.get_list_offset().max(0.) + data.get_list_height()) / row_height).ceil()
+            as usize;
         let reduced = theme.get_reduce_motion();
         let model = &self.request_model;
-        // 查询期间维持滚动位置。切换结果回到顶部前，先把前一视口的旧行搬到新视口，
-        // 这样下方尚未轮到的行仍然是刚才看到的内容，而不是旧表的前几行。
-        let mut holds = self.tint_holds.borrow_mut();
-        holds.retain(|_, held| held.timer.running());
-        if reset_scroll && previous_first > 0 {
-            let visible: Vec<_> = model
-                .iter()
-                .enumerate()
-                .skip(previous_first)
-                .take(count)
-                .map(|(index, row)| (row, holds.remove(&index)))
-                .collect();
-            holds.clear();
-            for (slot, (row, hold)) in visible.into_iter().enumerate() {
-                if let Some(hold) = hold {
-                    hold.slot.set(slot);
-                    holds.insert(slot, hold);
-                }
-                model.set_row_data(slot, row);
-            }
-        }
-        drop(holds);
+        self.tint_holds
+            .borrow_mut()
+            .retain(|_, timer| timer.running());
         let final_len = rows.len();
         let last_slot = model.row_count().max(final_len).min(end);
         let mut batches = std::collections::BTreeMap::<u64, Vec<(usize, LedgerRequestItem)>>::new();
@@ -1265,15 +1361,13 @@ impl Ledger {
                     holds.remove(index);
                     target.set_row_data(*index, row.clone());
                     if row.highlighted {
-                        let slot = Rc::new(Cell::new(*index));
-                        let held = Rc::clone(&slot);
+                        let index = *index;
                         let target = Rc::clone(&target);
                         let timer = slint::Timer::default();
                         timer.start(
                             slint::TimerMode::SingleShot,
                             Duration::from_millis(hold),
                             move || {
-                                let index = held.get();
                                 if let Some(mut row) = target.row_data(index)
                                     && row.highlighted
                                 {
@@ -1282,7 +1376,7 @@ impl Ledger {
                                 }
                             },
                         );
-                        holds.insert(*index, TintHold { slot, timer });
+                        holds.insert(index, timer);
                     }
                 }
             };
@@ -1373,7 +1467,12 @@ impl Ledger {
             plugin_name: meta.name.into(),
             plugin_badge: meta.badge.into(),
             plugin_color_idx: color_idx,
-            session_text: row.session.clone().unwrap_or_else(|| "—".to_owned()).into(),
+            session_text: format::session_name(
+                row.session.as_deref(),
+                row.session_title.as_deref(),
+                row.session_is_child,
+            )
+            .into(),
             project_text: row
                 .project_path
                 .clone()
@@ -1401,11 +1500,9 @@ impl Ledger {
             cost_text: cost_text.into(),
             has_reported_cost,
             reported_cost_text: reported_cost_text.into(),
-            basis_line: formula.basis_line.into(),
             tier_line: formula.tier_line.into(),
             total_text: formula.total_text.into(),
             converted_line: converted_line.into(),
-            source_text: formula.source_text.into(),
             unpriced_reason: formula.unpriced_reason.into(),
             can_add_price,
             add_price_label: add_price_label.into(),
@@ -1521,8 +1618,18 @@ impl Ledger {
 
     fn signal_affects_range(&self, signal: &ChangeSignal) -> bool {
         match signal {
+            ChangeSignal::SessionNamesChanged { plugin_id }
+            | ChangeSignal::FileReset { plugin_id, .. } => {
+                // 模型/项目下展开的请求同样可能打开名称抽屉；先更新其缓存行。
+                name_change_visible(
+                    self.dimension,
+                    self.expanded_group.is_some(),
+                    self.context.plugin().as_deref(),
+                    plugin_id,
+                )
+            }
             ChangeSignal::Usage { days, .. } | ChangeSignal::Purged { days } => {
-                self.context.range().watches(days)
+                self.context.range_snapshot().watches(days)
             }
             ChangeSignal::PricerApplied | ChangeSignal::Repriced | ChangeSignal::RollupRebuilt => {
                 true
@@ -1533,6 +1640,47 @@ impl Ledger {
 }
 
 impl ViewModule for Ledger {
+    fn pause_overview(&mut self) {
+        // 概览的 Slint 子树会卸载；总位移要与新组件 init 回写的实时偏移分开保存。
+        if let Some(window) = self.context.window.upgrade() {
+            let data = window.global::<LedgerData>();
+            if self.scroll_wait_seq.is_some() || self.switching || data.get_back_topping() {
+                // 回顶动画中途或维度切换未完成时离开，返回时应在顶部。
+                data.invoke_clear_resume();
+                data.set_back_topping(false);
+            } else if !data.get_returning_to_page() {
+                let session = window.global::<super::ui::SessionData>();
+                let reading = session.get_opened() || session.get_progress() > 0.;
+                let table_offset = if reading {
+                    session.get_saved_table_offset()
+                } else {
+                    data.get_list_offset()
+                };
+                data.set_resume_scroll(data.get_list_collapsed() + table_offset);
+                data.set_resume_side_offset(if reading { data.get_list_offset() } else { -1. });
+            }
+        }
+        self.active = false;
+        self.pending_apply = None;
+        self.scroll_wait_seq = None;
+        self.cancel_wave();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn resume_overview(&mut self) {
+        if self.generation == 0 {
+            self.activate();
+        } else {
+            self.active = true;
+            self.refresh_snapshot(None);
+        }
+    }
+
+    fn refresh_snapshot(&mut self, _signal: Option<&ChangeSignal>) {
+        self.efforts_dirty = true;
+        self.refresh();
+    }
+
     fn activate(&mut self) {
         self.active = true;
         self.reload();
@@ -1541,6 +1689,8 @@ impl ViewModule for Ledger {
     fn deactivate(&mut self) {
         self.close_session(true);
         self.active = false;
+        self.scroll_wait_seq = None;
+        self.pending_apply = None;
         self.cancel_wave();
         for (index, _) in self.tint_holds.borrow_mut().drain() {
             if let Some(mut row) = self.request_model.row_data(index)
@@ -1704,6 +1854,19 @@ fn sync_rows(model: &VecModel<LedgerRequestItem>, rows: Vec<LedgerRequestItem>) 
     }
 }
 
+fn name_change_visible(
+    dimension: LedgerDimension,
+    expanded: bool,
+    selected_plugin: Option<&str>,
+    changed: &str,
+) -> bool {
+    selected_plugin.is_none_or(|plugin| plugin == changed)
+        && (matches!(
+            dimension,
+            LedgerDimension::Session | LedgerDimension::Request
+        ) || expanded)
+}
+
 fn to_ui_dimension(dim: LedgerDimension) -> UiDimension {
     match dim {
         LedgerDimension::Model => UiDimension::Model,
@@ -1739,6 +1902,17 @@ fn from_ui_status(status: UiStatusFilter) -> StoreStatusFilter {
 #[cfg(test)]
 mod wave_tests {
     use super::{LedgerRequestItem, VecModel, mark_inserted_rows, wave_delay};
+    #[test]
+    fn names_are_not_date_scoped_and_expanded_drawers_refresh_only_within_plugin() {
+        use super::{LedgerDimension::*, name_change_visible};
+        assert!(name_change_visible(Session, false, None, "a"));
+        assert!(name_change_visible(Request, false, Some("a"), "a"));
+        for dim in [Model, Project] {
+            assert!(!name_change_visible(dim, false, None, "a"));
+            assert!(name_change_visible(dim, true, Some("a"), "a"));
+            assert!(!name_change_visible(dim, true, Some("b"), "a"));
+        }
+    }
     #[test]
     fn import_keeps_the_viewport_anchor_when_existing_groups_reorder() {
         let group = |key: &'static str| LedgerRequestItem {

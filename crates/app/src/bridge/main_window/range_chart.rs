@@ -4,12 +4,14 @@
 
 use std::collections::BTreeMap;
 
+use super::range_model::HourRange;
 use jiff::{
-    ToSpan,
+    SignedDuration, ToSpan,
     civil::{Date, Weekday},
+    tz::TimeZone,
 };
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
-use store::{DailySeriesPoint, DateRange};
+use store::{DailySeriesPoint, DateRange, HourlySeriesPoint};
 
 use super::{
     RangeRulerState, converted_nano, days_between, format_nano_money, format_tokens_short,
@@ -72,6 +74,8 @@ impl ChartMetric {
 /// 单根柱的绘制数据。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChartBarData {
+    /// 与显示文字无关的小时标识；日、月沿用完整日期。
+    key: Option<String>,
     /// 柱下日期标签，月/日两位数（`04/09`）。
     pub day_label: String,
     /// 悬停标签里的日期。
@@ -110,6 +114,7 @@ const MONTHLY_AGGREGATE_DAYS: usize = 92;
 
 /// 一根柱的原始数据：柱下标签、悬停标签里的日期与取值。
 struct Bucket {
+    key: Option<String>,
     /// 柱下标签：每日为月/日（`04/09`），按月聚合为年/月（`26/09`）。
     label: String,
     /// 悬停标签里的日期。
@@ -137,6 +142,47 @@ pub fn build_chart(
         daily_buckets(&by_day, range, metric, display, rates)
     };
 
+    finish_chart(buckets, metric, display)
+}
+
+pub fn build_hour_chart(
+    points: &[HourlySeriesPoint],
+    hours: HourRange,
+    tz: &TimeZone,
+    metric: ChartMetric,
+    display: SettingsCurrency,
+    rates: Option<ExchangeRates>,
+) -> ChartData {
+    let by_bucket: BTreeMap<_, _> = points.iter().map(|p| (p.bucket, p)).collect();
+    let buckets = (0..hours.count)
+        .rev()
+        .map(|i| {
+            let start = hours.start + SignedDuration::from_hours(i as i64);
+            // 半小时夏令时切换日的最后一桶可能不满一小时，不能越过本地午夜；
+            // 滚动窗末桶仍显示到锚点，而非包含当前分钟的查询上界。
+            let end = (start + SignedDuration::from_hours(1)).min(hours.end);
+            let from = start.to_zoned(tz.clone());
+            let to = end.to_zoned(tz.clone());
+            let label = format!("{:02}:{:02}", from.hour(), from.minute());
+            let day = crate::tr!("{}年{}月{}日", from.year(), from.month(), from.day());
+            let tooltip = format!("{day} {label}–{:02}:{:02}", to.hour(), to.minute());
+            let kind = if hours.rolling { "r" } else { "h" };
+            let value = by_bucket.get(&i).map_or_else(
+                || missing_value(metric),
+                |p| usage_value(&p.totals, p.unpriced_requests, metric, display, rates),
+            );
+            Bucket {
+                key: Some(format!("{kind}:{}", start.as_second())),
+                label,
+                tooltip,
+                value,
+            }
+        })
+        .collect();
+    finish_chart(buckets, metric, display)
+}
+
+fn finish_chart(buckets: Vec<Bucket>, metric: ChartMetric, display: SettingsCurrency) -> ChartData {
     let max_value = buckets
         .iter()
         .filter_map(|bucket| amount(&bucket.value))
@@ -146,6 +192,7 @@ pub fn build_chart(
     let bars = buckets
         .into_iter()
         .map(|bucket| ChartBarData {
+            key: bucket.key,
             day_label: bucket.label,
             tooltip_date: bucket.tooltip,
             value_text: value_text(&bucket.value, metric, display),
@@ -182,6 +229,7 @@ fn daily_buckets(
         .map(|offset| {
             let day = subtract_days(range.end, offset as i64);
             Bucket {
+                key: None,
                 label: format!("{:02}/{:02}", day.month(), day.day()),
                 tooltip: crate::tr!("{}年{}月{}日", day.year(), day.month(), day.day()),
                 value: day_bucket_value(by_day, day, metric, display, rates),
@@ -256,6 +304,7 @@ impl MonthAccum {
     /// 转成柱数据：柱下标签写年/月（`26/09`），悬停标签写“YYYY年M月”。
     fn into_bucket(self, metric: ChartMetric) -> Bucket {
         Bucket {
+            key: None,
             label: format!("{:02}/{:02}", self.year.rem_euclid(100), self.month),
             tooltip: crate::tr!("{}年{}月", self.year, self.month),
             value: self.agg.into_value(metric),
@@ -318,47 +367,100 @@ fn mix(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-fn pose_at(track: &BarTrack, t: f32) -> BarPose {
+fn bar_height_ratio(ratio: f32, min_ratio: f32) -> f32 {
+    if ratio <= 0. {
+        0.
+    } else {
+        ratio.clamp(0., 1.).max(min_ratio)
+    }
+}
+
+fn pose_at(track: &BarTrack, t: f32, height_t: f32, min_ratio: f32) -> BarPose {
     let (a, b) = (&track.start, &track.end);
+    let start_h = if track.sampled_start {
+        a.ratio.clamp(0., 1.)
+    } else {
+        bar_height_ratio(a.ratio, min_ratio)
+    };
+    let end_h = bar_height_ratio(b.ratio, min_ratio);
     BarPose {
         center: mix(a.center, b.center, t),
         span: mix(a.span, b.span, t),
-        ratio: mix(a.ratio, b.ratio, t),
+        ratio: mix(start_h, end_h, height_t),
         alpha: mix(a.alpha, b.alpha, t),
     }
 }
 
 /// 最近日期在前。先按完整日/月对应；两批日期完全不交叠时才从右端按序对应。
+#[cfg(test)]
 fn bar_tracks(
     old: Vec<BarTrack>,
     bars: &[RangeBar],
     t: f32,
     exit_t: f32,
+    min_ratio: f32,
     animate: bool,
     date_opacity: Option<&dyn Fn(&BarTrack) -> f32>,
 ) -> Vec<BarTrack> {
+    let keys = bars
+        .iter()
+        .map(|b| b.tooltip_date.clone())
+        .collect::<Vec<_>>();
+    keyed_bar_tracks(
+        old,
+        bars,
+        &keys,
+        t,
+        exit_t,
+        min_ratio,
+        animate,
+        date_opacity,
+    )
+}
+
+// 跨预设时按同一小时的绝对时刻匹配；同一滚动范围刷新时按序号原位接续。
+#[allow(clippy::too_many_arguments)]
+fn keyed_bar_tracks(
+    old: Vec<BarTrack>,
+    bars: &[RangeBar],
+    keys: &[slint::SharedString],
+    t: f32,
+    exit_t: f32,
+    min_ratio: f32,
+    animate: bool,
+    date_opacity: Option<&dyn Fn(&BarTrack) -> f32>,
+) -> Vec<BarTrack> {
+    let rolling_refresh = keys.first().is_some_and(|k| k.starts_with("r:"))
+        && old.iter().any(|t| t.index >= 0 && t.date.starts_with("r:"));
+    let normalize = |key: &slint::SharedString| -> slint::SharedString {
+        key.strip_prefix("r:")
+            .or_else(|| key.strip_prefix("h:"))
+            .map_or_else(|| key.clone(), Into::into)
+    };
     let mut remaining: BTreeMap<_, _> = old
         .into_iter()
         .filter_map(|mut track| {
-            let exiting = date_opacity.is_none() && track.index < 0 && track.end.ratio <= 0.;
-            let mut sampled = pose_at(&track, if exiting { exit_t } else { t });
+            let exiting = date_opacity.is_none() && track.end.ratio <= 0.;
+            let height_t = if exiting { exit_t } else { t };
+            let mut sampled = pose_at(&track, t, height_t, min_ratio);
             if let Some(opacity) = date_opacity {
                 sampled.alpha = opacity(&track);
-                track.sampled_start = true;
             }
+            track.sampled_start = true;
             track.start = sampled;
             (track.index >= 0
                 || (track.start.alpha > 0. && (date_opacity.is_some() || track.start.ratio > 0.)))
-                .then(|| (track.date.clone(), track))
+                .then(|| (normalize(&track.date), track))
         })
         .collect();
-    let by_rank = !bars
-        .iter()
-        .any(|bar| remaining.contains_key(&bar.tooltip_date));
+    let by_rank = rolling_refresh
+        || !keys
+            .iter()
+            .any(|key| remaining.contains_key(&normalize(key)));
     let ranks: BTreeMap<_, _> = remaining
         .values()
         .filter(|track| track.index >= 0)
-        .map(|track| (track.index, track.date.clone()))
+        .map(|track| (track.index, normalize(&track.date)))
         .collect();
     let mut result = Vec::with_capacity(bars.len());
     for (i, bar) in bars.iter().enumerate() {
@@ -369,17 +471,18 @@ fn bar_tracks(
             alpha: 1.,
         };
         let key = if by_rank {
-            ranks.get(&(i as i32))
+            ranks.get(&(i as i32)).cloned()
         } else {
-            Some(&bar.tooltip_date)
+            Some(normalize(&keys[i]))
         };
-        let old = key.and_then(|key| remaining.remove(key));
+        let old = key.and_then(|key| remaining.remove(&key));
         let start = if !animate {
             end.clone()
         } else if let Some(mut track) = old {
             let mut pose = track.start.clone();
-            if date_opacity.is_some() && track.label != bar.day_label {
+            if !rolling_refresh && date_opacity.is_some() && track.label != bar.day_label {
                 // 无共同日期时几何按右起序号接续，但两个不同日期的文字不能瞬间替换。
+                // “近 24 小时”原位刷新时直接换字、保持不透明度不变，不整排先淡出再淡入。
                 track.end = BarPose {
                     alpha: 0.,
                     ..end.clone()
@@ -397,19 +500,22 @@ fn bar_tracks(
             }
         };
         result.push(BarTrack {
-            date: bar.tooltip_date.clone(),
+            date: keys[i].clone(),
             label: bar.day_label.clone(),
             index: i as i32,
-            sampled_start: animate && date_opacity.is_some(),
+            sampled_start: animate,
             start,
             end,
         });
     }
     if animate {
         for mut track in remaining.into_values() {
+            if date_opacity.is_none() && track.start.ratio <= 0. {
+                continue;
+            }
             track.end = BarPose {
                 ratio: 0.,
-                alpha: 0.,
+                alpha: if date_opacity.is_some() { 0. } else { 1. },
                 ..track.start.clone()
             };
             track.index = -1;
@@ -455,6 +561,11 @@ pub fn sync_chart(window: &MainWindow, state: &RangeRulerState) {
         return;
     }
     let chart = state.chart();
+    let keys: Vec<slint::SharedString> = chart
+        .bars
+        .iter()
+        .map(|bar| bar.key.as_deref().unwrap_or(&bar.tooltip_date).into())
+        .collect();
     let bars: Vec<RangeBar> = chart
         .bars
         .into_iter()
@@ -467,6 +578,12 @@ pub fn sync_chart(window: &MainWindow, state: &RangeRulerState) {
         .collect();
     let motion = window.global::<HeatmapGlobal>();
     if window.get_chart_bars().iter().eq(bars.iter().cloned())
+        && motion
+            .get_tracks()
+            .iter()
+            .filter(|t| t.index >= 0)
+            .map(|t| t.date)
+            .eq(keys.iter().cloned())
         && window.get_chart_axis_zero() == chart.axis_zero.as_str()
         && window.get_chart_axis_half() == chart.axis_half.as_str()
         && window.get_chart_axis_max() == chart.axis_max.as_str()
@@ -475,18 +592,25 @@ pub fn sync_chart(window: &MainWindow, state: &RangeRulerState) {
     }
     let t = motion.get_blend();
     let exit_t = motion.get_exit_blend();
+    let plot_h = motion.get_bar_plot_height();
+    let min_bar_h = window
+        .global::<super::ui::Theme>()
+        .get_ruler_bar_min_height();
+    let min_ratio = if plot_h > 0. { min_bar_h / plot_h } else { 0. };
     let old: Vec<_> = motion.get_tracks().iter().collect();
     let animate = !old.is_empty()
         && window.window().is_visible()
         && !window.global::<super::ui::Theme>().get_reduce_motion();
-    motion.set_tracks(ModelRc::new(VecModel::from(bar_tracks(
-        old, &bars, t, exit_t, animate, None,
+    motion.set_tracks(ModelRc::new(VecModel::from(keyed_bar_tracks(
+        old, &bars, &keys, t, exit_t, min_ratio, animate, None,
     ))));
-    motion.set_dates(ModelRc::new(VecModel::from(bar_tracks(
+    motion.set_dates(ModelRc::new(VecModel::from(keyed_bar_tracks(
         motion.get_dates().iter().collect(),
         &bars,
+        &keys,
         t,
         t,
+        0.,
         animate,
         Some(&|track| motion.invoke_date_opacity(track.clone(), t)),
     ))));
@@ -597,11 +721,9 @@ pub struct HeatmapData {
     pub months: Vec<HeatMonthData>,
 }
 
-/// 大于任何窗口宽度下 Slint 能补出的空列数。
-const HEATMAP_PAD_WEEKS: i32 = 156;
-
-/// 按所选范围生成热力图：每天一块，列为周（从左到右由远到近，最右一列含终点）、
-/// 行为星期（周日在上）；首列起点之前与末列终点之后的格不画（ui.md §4.2）。
+/// 按固定 13 个月生成热力图：第一列是去年同月 1 日所在周（周日起），
+/// 最后一列是范围终点所在周；第一列画满整周（早于去年同月 1 日不显示数据），
+/// 末列终点之后的格不画，分档最大值取显示范围内的最大值（ui.md §4.2）。
 pub fn build_heatmap(
     series: &[DailySeriesPoint],
     range: DateRange,
@@ -611,13 +733,14 @@ pub fn build_heatmap(
 ) -> HeatmapData {
     let by_day: BTreeMap<Date, &DailySeriesPoint> =
         series.iter().map(|point| (point.day, point)).collect();
-    let first = week_start(range.start);
+    let display_start = jiff::civil::date(range.end.year() - 1, range.end.month(), 1);
+    let first = week_start(display_start);
     let weeks = days_between(first, week_start(range.end)).max(0) as usize / 7 + 1;
 
     let days: Vec<(Date, bool)> = (0..weeks * 7)
         .map(|offset| {
             let day = add_days(first, offset as i64);
-            (day, day >= range.start && day <= range.end)
+            (day, day >= display_start && day <= range.end)
         })
         .collect();
     let values: Vec<DayValue> = days
@@ -658,13 +781,10 @@ pub fn build_heatmap(
     }
 
     let mut months = Vec::new();
-    let pad_days = i64::from(HEATMAP_PAD_WEEKS) * 7;
-    let label_start = subtract_days(first, pad_days);
-    for offset in 0..(pad_days + (weeks * 7) as i64) {
-        let day = add_days(label_start, offset);
-        if day.day() == 1 && day <= range.end {
+    for (offset, &(day, in_range)) in days.iter().enumerate() {
+        if in_range && day.day() == 1 {
             months.push(HeatMonthData {
-                week: (offset / 7) as i32 - HEATMAP_PAD_WEEKS,
+                week: (offset / 7) as i32,
                 index: 0,
                 label: crate::tr!("{}月", day.month()),
             });
@@ -733,11 +853,26 @@ fn day_value(
     display: SettingsCurrency,
     rates: Option<ExchangeRates>,
 ) -> DayValue {
-    let totals = &point.totals;
+    usage_value(
+        &point.totals,
+        point.unpriced_requests,
+        metric,
+        display,
+        rates,
+    )
+}
+
+fn usage_value(
+    totals: &store::UsageTotals,
+    unpriced_requests: u64,
+    metric: ChartMetric,
+    display: SettingsCurrency,
+    rates: Option<ExchangeRates>,
+) -> DayValue {
     let tokens = &totals.tokens;
     match metric {
         ChartMetric::Cost => {
-            if totals.requests > 0 && point.unpriced_requests == totals.requests {
+            if totals.requests > 0 && unpriced_requests == totals.requests {
                 // 当日请求全部未计价：金额未知，不能当作 0。
                 DayValue::Unknown
             } else {
@@ -851,6 +986,131 @@ mod tests {
     }
 
     #[test]
+    fn rolling_hour_labels_wrap_midnight_and_keep_empty_metric_semantics() {
+        let tz = TimeZone::get("Asia/Kolkata").unwrap();
+        let at = "2026-12-20T04:55:47Z".parse().unwrap();
+        let hours = super::super::range_model::RangeSelection::Last24Hours
+            .resolve(at, &tz, None)
+            .unwrap()
+            .hours
+            .unwrap();
+        let chart = build_hour_chart(
+            &[],
+            hours,
+            &tz,
+            ChartMetric::CacheHitRate,
+            SettingsCurrency::Usd,
+            None,
+        );
+        assert_eq!(chart.bars.len(), 24);
+        assert_eq!(chart.bars[0].tooltip_date, "2026年12月20日 09:25–10:25");
+        assert_eq!(chart.bars[10].tooltip_date, "2026年12月19日 23:25–00:25");
+        assert_eq!(chart.bars[23].day_label, "10:25");
+        assert_eq!(chart.bars[0].value_text, "—");
+        assert_eq!(chart.bars[0].ratio, 0.);
+    }
+
+    #[test]
+    fn today_partial_hour_on_lord_howe_ends_at_midnight() {
+        let tz = TimeZone::get("Australia/Lord_Howe").unwrap();
+        let at = "2026-10-04T12:59:00Z".parse().unwrap();
+        let hours = super::super::range_model::RangeSelection::Today
+            .resolve(at, &tz, None)
+            .unwrap()
+            .hours
+            .unwrap();
+        let chart = build_hour_chart(
+            &[],
+            hours,
+            &tz,
+            ChartMetric::Requests,
+            SettingsCurrency::Usd,
+            None,
+        );
+        assert_eq!(chart.bars.len(), 24);
+        assert_eq!(chart.bars[0].tooltip_date, "2026年10月4日 23:30–00:00");
+    }
+
+    #[test]
+    fn fall_back_keeps_both_occurrences_of_the_local_hour() {
+        let tz = TimeZone::get("America/New_York").unwrap();
+        let at = "2026-11-01T07:05:00Z".parse().unwrap();
+        let hours = super::super::range_model::RangeSelection::Today
+            .resolve(at, &tz, None)
+            .unwrap()
+            .hours
+            .unwrap();
+        let chart = build_hour_chart(
+            &[],
+            hours,
+            &tz,
+            ChartMetric::Requests,
+            SettingsCurrency::Usd,
+            None,
+        );
+        assert_eq!(
+            chart
+                .bars
+                .iter()
+                .map(|b| b.day_label.as_str())
+                .collect::<Vec<_>>(),
+            ["02:00", "01:00", "01:00", "00:00"]
+        );
+        assert_ne!(chart.bars[1].key, chart.bars[2].key);
+        assert_eq!(chart.bars[0].tooltip_date, "2026年11月1日 02:00–03:00");
+        assert_eq!(chart.bars[0].value_text, "0");
+    }
+
+    #[test]
+    fn rolling_refresh_keeps_the_height_and_position_of_each_previous_slot() {
+        let ts = |s: &str| s.parse().unwrap();
+        let bars = |at, offset| {
+            let h = super::super::range_model::RangeSelection::Last24Hours
+                .resolve(at, &TimeZone::UTC, None)
+                .unwrap()
+                .hours
+                .unwrap();
+            let chart = build_hour_chart(
+                &[],
+                h,
+                &TimeZone::UTC,
+                ChartMetric::Requests,
+                SettingsCurrency::Usd,
+                None,
+            );
+            let keys = chart
+                .bars
+                .iter()
+                .map(|b| b.key.as_deref().unwrap().into())
+                .collect::<Vec<_>>();
+            let bars = chart
+                .bars
+                .into_iter()
+                .enumerate()
+                .map(|(i, b)| RangeBar {
+                    day_label: b.day_label.into(),
+                    tooltip_date: b.tooltip_date.into(),
+                    ratio: (i as f32 + offset) / 50.,
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>();
+            (keys, bars)
+        };
+        let (old_keys, old_bars) = bars(ts("2026-12-20T10:25:30Z"), 1.);
+        let first = keyed_bar_tracks(vec![], &old_bars, &old_keys, 1., 1., 0., false, None);
+        for next in ["2026-12-20T10:26:00Z", "2026-12-20T11:25:00Z"] {
+            let (keys, current) = bars(ts(next), 5.);
+            let tracks = keyed_bar_tracks(first.clone(), &current, &keys, 1., 1., 0., true, None);
+            assert_eq!(tracks.len(), 24);
+            for (i, track) in tracks.iter().enumerate() {
+                assert_eq!(track.start.center, track.end.center);
+                assert_eq!(track.start.ratio, old_bars[i].ratio);
+                assert_eq!(track.end.ratio, current[i].ratio);
+            }
+        }
+    }
+
+    #[test]
     fn bar_morph_matches_dates_then_right_edge_and_retargets_at_visible_height() {
         let bar = |date: &str, ratio| RangeBar {
             tooltip_date: date.into(),
@@ -863,6 +1123,7 @@ mod tests {
             &[bar("04/03", 1.), bar("04/02", 0.4)],
             1.,
             1.,
+            0.,
             false,
             None,
         );
@@ -871,6 +1132,7 @@ mod tests {
             &[bar("04/04", 0.8), bar("04/03", 0.6)],
             1.,
             1.,
+            0.,
             true,
             None,
         );
@@ -884,33 +1146,96 @@ mod tests {
         );
         assert_eq!((moved[1].start.center, moved[1].end.center), (0.75, 0.25));
         assert_eq!(
-            (moved[2].date.as_str(), moved[2].end.ratio, moved[2].index),
-            ("04/02", 0., -1)
+            (
+                moved[2].date.as_str(),
+                moved[2].end.ratio,
+                moved[2].end.alpha,
+                moved[2].index
+            ),
+            ("04/02", 0., 1., -1)
         );
+        // 100 ms / 200 ms：二次 ease-in 的 exit_t = 0.25，透明度不单独淡出。
         let again = bar_tracks(
             moved.clone(),
             &[bar("05/04", 1.), bar("05/03", 0.1)],
             0.5,
-            0.875,
+            0.25,
+            0.,
             true,
             None,
         );
         assert_eq!((again[0].start.center, again[0].start.ratio), (0.75, 0.4));
         assert_eq!((again[1].start.center, again[1].start.ratio), (0.5, 0.8));
         assert_eq!(again[2].date.as_str(), "04/02");
-        assert!((again[2].start.ratio - 0.4 * (1. - 0.875)).abs() < 1e-6);
-        assert!((again[2].start.alpha - (1. - 0.875)).abs() < 1e-6);
+        assert!((again[2].start.ratio - 0.4 * (1. - 0.25)).abs() < 1e-6);
+        assert!((again[2].start.alpha - 1.).abs() < 1e-6);
+        assert!(again[2].sampled_start);
         assert_eq!(again[2].index, -1);
         let finished = bar_tracks(
             moved,
             &[bar("05/04", 1.), bar("05/03", 0.1)],
             0.53125,
             1.,
+            0.,
             true,
             None,
         );
         assert_eq!(finished.len(), 2);
         assert!(finished.iter().all(|track| track.date.as_str() != "04/02"));
+    }
+
+    #[test]
+    fn value_dropping_to_zero_shrinks_monotonically_without_min_height_pause() {
+        let bar = |date: &str, ratio| RangeBar {
+            tooltip_date: date.into(),
+            day_label: date.into(),
+            ratio,
+            ..Default::default()
+        };
+        let min_ratio = 2.0_f32 / 72.0_f32;
+        let initial = bar_tracks(
+            vec![],
+            &[bar("12/07", 0.005)],
+            1.,
+            1.,
+            min_ratio,
+            false,
+            None,
+        );
+        let dropping = bar_tracks(initial, &[bar("12/07", 0.)], 1., 1., min_ratio, true, None);
+        assert!((dropping[0].start.ratio - min_ratio).abs() < 1e-6);
+        assert_eq!(dropping[0].end.ratio, 0.);
+        assert!(dropping[0].sampled_start);
+
+        let samples: Vec<f32> = [0.0_f32, 50., 100., 150., 180., 195., 200.]
+            .into_iter()
+            .map(|ms| {
+                let exit_t = (ms / 200.).powi(2);
+                let t = 1. - (1. - (ms / 320.).min(1.)).powi(3);
+                pose_at(&dropping[0], t, exit_t, min_ratio).ratio
+            })
+            .collect();
+        assert!((samples[0] - min_ratio).abs() < 1e-6);
+        assert!(samples.windows(2).all(|pair| pair[0] > pair[1]));
+        assert!(samples[4] < min_ratio);
+        assert_eq!(*samples.last().unwrap(), 0.);
+
+        // 150 ms 时中断（高度已低于 2 px 下限），继续保持 0 时不弹回 2 px。
+        let mid_exit = (150.0_f32 / 200.0_f32).powi(2);
+        let mid_t = 1. - (1. - 150.0_f32 / 320.0_f32).powi(3);
+        let retargeted = bar_tracks(
+            dropping,
+            &[bar("12/07", 0.)],
+            mid_t,
+            mid_exit,
+            min_ratio,
+            true,
+            None,
+        );
+        assert!(retargeted[0].sampled_start);
+        assert!(retargeted[0].start.ratio < min_ratio);
+        assert!((retargeted[0].start.ratio - min_ratio * (1. - mid_exit)).abs() < 1e-6);
+        assert_eq!(retargeted[0].end.ratio, 0.);
     }
 
     fn point(
@@ -1000,7 +1325,7 @@ mod tests {
     }
 
     #[test]
-    fn today_has_a_single_bar() {
+    fn single_custom_day_has_a_single_bar() {
         let today = date(2026, 12, 7);
         let chart = build_chart(
             &[point(today, 1, 0, tokens(0, 0, 0, 0), 0, 0)],
@@ -1204,7 +1529,7 @@ mod tests {
 
     #[test]
     fn heatmap_puts_each_day_in_its_week_column_and_weekday_row() {
-        // 2026-12-01 是周二、12-07 是周一：首列从 11-29（周日）起，末列到 12-12（周六）止
+        // 终点 2026-12-07（周一）：显示 2025-12-01 起 13 个月，首列自 2025-11-30（周日）起，共 54 列
         let heat = build_heatmap(
             &[],
             week(),
@@ -1212,15 +1537,31 @@ mod tests {
             SettingsCurrency::Usd,
             sample_rates(),
         );
-        assert_eq!(heat.cells.len(), 14);
+        let first = date(2025, 11, 30);
+        assert_eq!(heat.cells.len(), 54 * 7);
         assert_eq!((heat.cells[0].week, heat.cells[0].weekday), (0, 0));
         assert!(!heat.cells[0].in_range);
-        // 12-01 在首列第 3 行，12-07 在次列第 2 行
-        assert_eq!((heat.cells[2].week, heat.cells[2].weekday), (0, 2));
-        assert_eq!(heat.cells[2].tooltip_date, "2026年12月1日");
-        assert_eq!((heat.cells[8].week, heat.cells[8].weekday), (1, 1));
-        assert_eq!(heat.cells[8].tooltip_date, "2026年12月7日");
-        assert!(!heat.cells[13].in_range);
+        // 2025-12-01 在首列第 2 行（周一），在显示范围内但无数据
+        assert!((heat.cells[1].in_range) && heat.cells[1].level == 0);
+        let dec1_offset = days_between(first, date(2026, 12, 1)) as usize;
+        let dec7_offset = days_between(first, date(2026, 12, 7)) as usize;
+        assert_eq!(
+            (
+                heat.cells[dec1_offset].week,
+                heat.cells[dec1_offset].weekday
+            ),
+            (52, 2)
+        );
+        assert_eq!(heat.cells[dec1_offset].tooltip_date, "2026年12月1日");
+        assert_eq!(
+            (
+                heat.cells[dec7_offset].week,
+                heat.cells[dec7_offset].weekday
+            ),
+            (53, 1)
+        );
+        assert_eq!(heat.cells[dec7_offset].tooltip_date, "2026年12月7日");
+        assert!(!heat.cells.last().unwrap().in_range);
         // 范围内没有记录：全部是无数据档
         assert!(
             heat.cells
@@ -1233,6 +1574,15 @@ mod tests {
     #[test]
     fn heatmap_levels_follow_the_quartiles_of_the_maximum() {
         let series = vec![
+            // 早于去年同月 1 日（2025-12-01）的超大值不显示，也不拉高分档最大值。
+            point(
+                date(2025, 11, 29),
+                1,
+                0,
+                tokens(0, 0, 0, 0),
+                999_000_000_000,
+                0,
+            ),
             point(
                 date(2026, 12, 2),
                 1,
@@ -1266,7 +1616,7 @@ mod tests {
                 0,
             ),
         ];
-        // 12-01 到 12-05 落在同一周，序号 2…6
+        // 2025-12-01 起至 2026-12-05：首列 2025-11-30，末列 2026-11-29，共 53 列
         let heat = build_heatmap(
             &series,
             DateRange {
@@ -1277,13 +1627,15 @@ mod tests {
             SettingsCurrency::Usd,
             sample_rates(),
         );
-        assert_eq!(heat.cells.len(), 7);
-        assert_eq!(heat.cells[2].level, 0);
-        assert_eq!(heat.cells[3].level, 1);
-        assert_eq!(heat.cells[4].level, 2);
-        assert_eq!(heat.cells[5].level, 3);
-        assert_eq!(heat.cells[6].level, 4);
-        assert_eq!(heat.cells[6].value_text, "$40.00");
+        let first = date(2025, 11, 30);
+        let idx = |day: Date| days_between(first, day) as usize;
+        assert_eq!(heat.cells.len(), 53 * 7);
+        assert_eq!(heat.cells[idx(date(2026, 12, 1))].level, 0);
+        assert_eq!(heat.cells[idx(date(2026, 12, 2))].level, 1);
+        assert_eq!(heat.cells[idx(date(2026, 12, 3))].level, 2);
+        assert_eq!(heat.cells[idx(date(2026, 12, 4))].level, 3);
+        assert_eq!(heat.cells[idx(date(2026, 12, 5))].level, 4);
+        assert_eq!(heat.cells[idx(date(2026, 12, 5))].value_text, "$40.00");
     }
 
     #[test]
@@ -1306,10 +1658,12 @@ mod tests {
             SettingsCurrency::Usd,
             sample_rates(),
         );
-        assert_eq!(heat.cells[2].level, 1);
-        assert_eq!(heat.cells[3].level, 3);
-        assert_eq!(heat.cells[4].level, 4);
-        assert_eq!(heat.cells[4].value_text, "100%");
+        let first = date(2025, 11, 30);
+        let idx = |day: Date| days_between(first, day) as usize;
+        assert_eq!(heat.cells[idx(date(2026, 12, 1))].level, 1);
+        assert_eq!(heat.cells[idx(date(2026, 12, 2))].level, 3);
+        assert_eq!(heat.cells[idx(date(2026, 12, 3))].level, 4);
+        assert_eq!(heat.cells[idx(date(2026, 12, 3))].value_text, "100%");
     }
 
     #[test]
@@ -1326,13 +1680,14 @@ mod tests {
             SettingsCurrency::Usd,
             sample_rates(),
         );
-        assert_eq!(heat.cells[3].level, 0);
-        assert_eq!(heat.cells[3].value_text, "—");
+        let idx = days_between(date(2025, 11, 30), date(2026, 12, 2)) as usize;
+        assert_eq!(heat.cells[idx].level, 0);
+        assert_eq!(heat.cells[idx].value_text, "—");
     }
 
     #[test]
     fn heatmap_labels_the_week_that_holds_the_first_of_a_month() {
-        // 11-30（周一）到 12-13（周日）：首列从 11-29 起，末列到 12-19 止
+        // 终点 2026-12-13（周日）：2025-12-01 起共 13 个月，首列 2025-11-30，末列 2026-12-13
         let heat = build_heatmap(
             &[],
             DateRange {
@@ -1343,14 +1698,22 @@ mod tests {
             SettingsCurrency::Usd,
             sample_rates(),
         );
-        assert_eq!(heat.cells.len(), 21);
-        // 12-01（周二）落在首列，且是距终点最近的月份。
+        assert_eq!(heat.cells.len(), 55 * 7);
+        assert_eq!(heat.months.len(), 13);
+        assert_eq!(
+            (
+                heat.months[0].week,
+                heat.months[0].index,
+                heat.months[0].label.as_str()
+            ),
+            (0, 12, "12月")
+        );
         let latest = heat.months.last().unwrap();
         assert_eq!(
             (latest.week, latest.index, latest.label.as_str()),
-            (0, 0, "12月")
+            (52, 0, "12月")
         );
-        assert!(heat.months.iter().any(|month| month.week < 0));
+        assert!(heat.months.iter().all(|month| month.week >= 0));
         assert!(
             heat.months
                 .windows(2)
@@ -1368,8 +1731,103 @@ mod tests {
             SettingsCurrency::Usd,
             sample_rates(),
         );
+        assert_eq!(before_december.months.len(), 13);
+        assert_eq!(before_december.months[0].label.as_str(), "11月");
+        assert_eq!(before_december.months[0].week, 0);
         let latest = before_december.months.last().unwrap();
         assert_eq!((latest.index, latest.label.as_str()), (0, "11月"));
-        assert!(before_december.months.iter().all(|month| month.week < 0));
+        assert!(before_december.months.iter().all(|month| month.week >= 0));
+    }
+
+    #[test]
+    fn heatmap_cross_year_and_leap_year_february_start_columns() {
+        // 跨年：终点 2026-01-15 → 起点 2025-01-01（周三），首列 2024-12-29（周日），共 55 列
+        let cross_year = build_heatmap(
+            &[],
+            DateRange {
+                start: date(2026, 1, 1),
+                end: date(2026, 1, 15),
+            },
+            ChartMetric::Cost,
+            SettingsCurrency::Usd,
+            sample_rates(),
+        );
+        assert_eq!(cross_year.cells.len(), 55 * 7);
+        assert_eq!(cross_year.months.len(), 13);
+        assert_eq!(
+            (
+                cross_year.months[0].week,
+                cross_year.months[0].label.as_str()
+            ),
+            (0, "1月")
+        );
+        assert_eq!(
+            (
+                cross_year.months.last().unwrap().week,
+                cross_year.months.last().unwrap().index,
+                cross_year.months.last().unwrap().label.as_str()
+            ),
+            (52, 0, "1月")
+        );
+        assert!(!cross_year.cells[2].in_range); // 2024-12-31
+        assert!(cross_year.cells[3].in_range); // 2025-01-01
+
+        // 闰年 2 月 29 日：起点 2023-02-01（周三），首列 2023-01-29（周日），共 57 列
+        let leap_end = build_heatmap(
+            &[],
+            DateRange {
+                start: date(2024, 2, 1),
+                end: date(2024, 2, 29),
+            },
+            ChartMetric::Cost,
+            SettingsCurrency::Usd,
+            sample_rates(),
+        );
+        assert_eq!(leap_end.cells.len(), 57 * 7);
+        assert_eq!(leap_end.months.len(), 13);
+        assert_eq!(
+            (leap_end.months[0].week, leap_end.months[0].label.as_str()),
+            (0, "2月")
+        );
+        assert_eq!(
+            (
+                leap_end.months.last().unwrap().week,
+                leap_end.months.last().unwrap().label.as_str()
+            ),
+            (52, "2月")
+        );
+        assert!(!leap_end.cells[2].in_range); // 2023-01-31
+        assert!(leap_end.cells[3].in_range); // 2023-02-01
+        assert_eq!(
+            leap_end.cells[days_between(date(2023, 1, 29), date(2024, 2, 29)) as usize]
+                .tooltip_date,
+            "2024年2月29日"
+        );
+
+        // 跨闰年 2 月：终点 2025-02-28 → 起点 2024-02-01（周四），首列 2024-01-28（周日），共 57 列
+        let spans_leap = build_heatmap(
+            &[],
+            DateRange {
+                start: date(2025, 2, 1),
+                end: date(2025, 2, 28),
+            },
+            ChartMetric::Cost,
+            SettingsCurrency::Usd,
+            sample_rates(),
+        );
+        assert_eq!(spans_leap.cells.len(), 57 * 7);
+        assert_eq!(spans_leap.months.len(), 13);
+        assert_eq!(
+            (
+                spans_leap.months[0].week,
+                spans_leap.months[0].label.as_str()
+            ),
+            (0, "2月")
+        );
+        assert!(!spans_leap.cells[3].in_range); // 2024-01-31
+        assert!(spans_leap.cells[4].in_range); // 2024-02-01
+        let feb29_idx = days_between(date(2024, 1, 28), date(2024, 2, 29)) as usize;
+        assert!(spans_leap.cells[feb29_idx].in_range);
+        assert_eq!(spans_leap.cells[feb29_idx].tooltip_date, "2024年2月29日");
     }
 }

@@ -1,5 +1,7 @@
 //! 清单的静态校验。
 
+mod prompt;
+
 use std::collections::HashSet;
 use std::net::IpAddr;
 
@@ -43,6 +45,7 @@ pub enum Rule {
     OptionalInput,
     QuotaTime,
     Emit,
+    PromptPrivacy,
     Each,
     Report,
     StreamFormat,
@@ -969,19 +972,35 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
                 "JSON 数据流须指定记录指针",
             );
         }
+        let prompts = prompt::Sources::new(stream);
+        if let Some(cursor) = &stream.cursor
+            && matches!(stream.format, StreamFormat::Sqlite)
+            && prompts.uses_cursor(cursor)
+        {
+            v.error(
+                Rule::PromptPrivacy,
+                &format!("{p}.cursor"),
+                "提示词来源不能用作 SQLite 游标",
+            );
+        }
         if let Some(context) = &stream.document_context {
             for (name, e) in context {
-                v.expr(e, &format!("{p}.document_context.{name}"), false);
+                let location = format!("{p}.document_context.{name}");
+                v.expr(e, &location, false);
+                prompts.check_set(&mut v, &location, name, e, prompt::Site::Document);
             }
         }
         for (j, rule) in stream.rule.iter().enumerate() {
             let p = format!("{p}.rule[{j}]");
+            let site = prompt::Site::rule(rule);
             if let Some(conditions) = &rule.when {
                 v.conditions(conditions, &format!("{p}.when"));
             }
             if let Some(set) = &rule.set {
                 for (name, e) in set {
-                    v.expr(e, &format!("{p}.set.{name}"), false);
+                    let location = format!("{p}.set.{name}");
+                    v.expr(e, &location, false);
+                    prompts.check_set(&mut v, &location, name, e, site.without_each());
                 }
             }
             if let Some(each) = &rule.each {
@@ -1014,7 +1033,9 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
                     if expr.is_none() && ["timestamp", "model", "input", "output"].contains(&name) {
                         v.error(Rule::Emit, &format!("{p}.{name}"), "缺少必填字段");
                     }
-                    v.opt_expr(expr, &format!("{p}.{name}"), each);
+                    let location = format!("{p}.{name}");
+                    v.opt_expr(expr, &location, each);
+                    prompts.check(&mut v, &location, expr.as_ref(), site);
                 }
                 if emit.timestamp.as_ref().is_some_and(|e| e.time.is_none()) {
                     v.error(
@@ -1028,10 +1049,32 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
                         v.error(Rule::Emit, &format!("{p}.dedup"), "去重键不能为空");
                     }
                     for (k, e) in dedup.iter().enumerate() {
-                        v.expr(e, &format!("{p}.dedup[{k}]"), each);
+                        let location = format!("{p}.dedup[{k}]");
+                        v.expr(e, &location, each);
+                        prompts.check(&mut v, &location, Some(e), site);
                     }
                 } else {
                     v.error(Rule::Emit, &format!("{p}.dedup"), "缺少去重键");
+                }
+            }
+            if let Some(info) = &rule.session_info {
+                let p = format!("{p}.session_info");
+                v.expr(&info.session, &format!("{p}.session"), each);
+                prompts.check(&mut v, &format!("{p}.session"), Some(&info.session), site);
+                for (name, expr) in [
+                    ("title", &info.title),
+                    ("prompt", &info.prompt),
+                    ("parent", &info.parent),
+                    ("time", &info.time),
+                ] {
+                    let location = format!("{p}.{name}");
+                    v.opt_expr(expr, &location, each);
+                    if name != "prompt" {
+                        prompts.check(&mut v, &location, expr.as_ref(), site);
+                    }
+                }
+                if info.time.as_ref().is_some_and(|expr| expr.time.is_none()) {
+                    v.error(Rule::Emit, &format!("{p}.time"), "时间表达式须带 time");
                 }
             }
             if rule.quota.is_some() && rule.quota_time.as_ref().is_none_or(|e| e.time.is_none()) {
@@ -1043,8 +1086,16 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
             }
             v.opt_expr(&rule.quota_time, &format!("{p}.quota_time"), each);
             if let Some(windows) = &rule.quota {
+                prompts.check(
+                    &mut v,
+                    &format!("{p}.quota_time"),
+                    rule.quota_time.as_ref(),
+                    site,
+                );
                 for (k, w) in windows.iter().enumerate() {
-                    v.window(w, &format!("{p}.quota[{k}]"), false, each);
+                    let location = format!("{p}.quota[{k}]");
+                    v.window(w, &location, false, each);
+                    prompts.check_window(&mut v, &location, w, site);
                 }
             }
         }

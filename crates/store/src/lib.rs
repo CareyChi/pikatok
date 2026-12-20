@@ -10,6 +10,7 @@ mod quota;
 mod quota_history;
 mod rollup;
 mod session_models;
+mod session_names;
 mod write;
 mod writer;
 
@@ -24,13 +25,14 @@ pub use profiles::{
     ProfileAttribution, query_latest_switch, query_profile_attribution, query_profiles,
 };
 pub use query::{
-    CurrencyTotals, DailySeriesPoint, DateRange, LedgerCursor, LedgerFilter, LedgerPage, LedgerRow,
-    LedgerStatusFilter, OverviewSummary, PanelSummary, PluginBreakdown, SessionCursor, SessionPage,
-    SessionSummary, StreamStats, UnpricedModelCount, UnpricedSummary, UsageDimension, UsageGroup,
-    UsageGroupKey, UsageRange, UsageTotals, local_date_range_bounds, query_daily_series,
-    query_first_usage_day, query_ledger_page, query_overview, query_overview_range_report,
-    query_panel_summary, query_sessions_page, query_stream_stats, query_unpriced_models,
-    query_unpriced_summary, query_usage_groups, query_usage_plugin_ids, query_usage_totals,
+    CurrencyTotals, DailySeriesPoint, DateRange, HourlySeriesPoint, LedgerCursor, LedgerFilter,
+    LedgerPage, LedgerRow, LedgerStatusFilter, OverviewSummary, PanelSummary, PluginBreakdown,
+    SessionCursor, SessionPage, SessionSummary, StreamStats, UnpricedModelCount, UnpricedSummary,
+    UsageDimension, UsageGroup, UsageGroupKey, UsageRange, UsageTotals, local_date_range_bounds,
+    query_daily_series, query_first_usage_day, query_hourly_series, query_ledger_page,
+    query_overview, query_overview_range_report, query_panel_summary, query_sessions_page,
+    query_stream_stats, query_unpriced_models, query_unpriced_summary, query_usage_groups,
+    query_usage_plugin_ids, query_usage_totals,
 };
 pub use quota::{
     QuotaSnapshot, QuotaState, query_alert_sent, query_quota_snapshots, query_quota_state,
@@ -38,7 +40,7 @@ pub use quota::{
 pub use quota_history::query_balance_days_left;
 pub use rollup::rebuild_rollup;
 pub use session_models::{
-    ModelEffort, SessionModel, query_model_efforts, query_session_models,
+    ModelEffort, SessionModel, SessionPrimaryModels, query_model_efforts, query_session_models,
     query_session_primary_models,
 };
 pub use write::{UsageFile, WriteStats, reprice, reprice_with_state, reset_file, write_usage};
@@ -63,6 +65,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migration_8.sql"),
     include_str!("migration_9.sql"),
     include_str!("migration_10.sql"),
+    include_str!("migration_11.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 

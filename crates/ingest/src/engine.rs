@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use jiff::Timestamp;
-use model::{DuplicatePolicy, FileState, QuotaWindow, UsageRecord};
+use model::{DuplicatePolicy, FileState, QuotaWindow, SessionInfo, UsageRecord};
 use plugin::{
     Compression, Environment, FileInfo, LoadedPlugin, PluginStatus, Stream, StreamFormat, UserRoot,
 };
@@ -43,6 +43,20 @@ pub trait UsageSink {
     }
     fn ranked_batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState) {
         self.batch(records, file);
+    }
+    /// 用量、独立会话信息和游标属于同一输入批。仅消费用量的报表无需接收名称。
+    fn batch_with_session_info(
+        &mut self,
+        records: Vec<(UsageRecord, DuplicatePolicy)>,
+        _session_info: Vec<SessionInfo>,
+        file: FileState,
+        ranked: bool,
+    ) {
+        if ranked {
+            self.ranked_batch(records, file);
+        } else {
+            self.batch(records, file);
+        }
     }
     /// 一批记录与读到该处的文件状态，在同一事务提交。
     fn batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState);
@@ -549,7 +563,7 @@ impl UsageEngine {
                     return Err(IngestError::Cancelled);
                 }
                 match rx.recv().expect("文件读取线程必须报告完成") {
-                    Piece::Batch(records, state) => {
+                    Piece::Batch(records, session_info, state) => {
                         let state = *state;
                         self.states.insert(
                             (
@@ -559,7 +573,10 @@ impl UsageEngine {
                             ),
                             state.clone(),
                         );
-                        if ranked && !constrained.contains(&file.plugin_id) {
+                        let ranked = ranked && !constrained.contains(&file.plugin_id);
+                        if !session_info.is_empty() {
+                            sink.batch_with_session_info(records, session_info, state, ranked);
+                        } else if ranked {
                             sink.ranked_batch(records, state);
                         } else {
                             sink.batch(records, state);
@@ -680,19 +697,35 @@ enum ReadOutcome {
     Database(Option<Box<SqliteStamp>>),
 }
 enum Piece {
-    Batch(Vec<(UsageRecord, DuplicatePolicy)>, Box<FileState>),
+    Batch(
+        Vec<(UsageRecord, DuplicatePolicy)>,
+        Vec<SessionInfo>,
+        Box<FileState>,
+    ),
     Quota(Reports),
     Done(Result<ReadOutcome, IngestError>),
 }
 struct FilePipe(Sender<Piece>);
 
 trait BatchSink {
-    fn batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState);
+    fn batch(
+        &mut self,
+        records: Vec<(UsageRecord, DuplicatePolicy)>,
+        session_info: Vec<SessionInfo>,
+        file: FileState,
+    );
     fn passive_quota(&mut self, reports: Reports);
 }
 impl BatchSink for FilePipe {
-    fn batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState) {
-        let _ = self.0.send(Piece::Batch(records, Box::new(file)));
+    fn batch(
+        &mut self,
+        records: Vec<(UsageRecord, DuplicatePolicy)>,
+        session_info: Vec<SessionInfo>,
+        file: FileState,
+    ) {
+        let _ = self
+            .0
+            .send(Piece::Batch(records, session_info, Box::new(file)));
     }
     fn passive_quota(&mut self, reports: Reports) {
         let _ = self.0.send(Piece::Quota(reports));
@@ -846,6 +879,7 @@ struct Run<'a> {
     ctx: FileContext,
     out: Output,
     records: Vec<(UsageRecord, DuplicatePolicy)>,
+    session_info: Vec<SessionInfo>,
     quota: Vec<(Vec<QuotaWindow>, Timestamp)>,
     items: usize,
     /// 最近一次送出的状态；读完前的状态以 `UNIX_EPOCH` 作修改时间，使中断后的扫描必定续读。
@@ -871,8 +905,9 @@ impl<'a> Run<'a> {
         limit: usize,
         resume: Option<&FileState>,
     ) -> Result<Self, IngestError> {
+        let mut checkpoint = resume.map_or_else(Map::new, |prev| prev.context.clone());
         let ctx = match resume {
-            Some(prev) => FileContext::from_state(&prev.context)?,
+            Some(_) => entry.runner.restore_checkpoint(&mut checkpoint)?,
             None => FileContext::default(),
         };
         let committed = FileState {
@@ -884,7 +919,7 @@ impl<'a> Run<'a> {
             mtime: Timestamp::UNIX_EPOCH,
             offset: resume.map_or(0, |prev| prev.offset),
             cursor: resume.and_then(|prev| prev.cursor.clone()),
-            context: resume.map_or_else(Map::new, |prev| prev.context.clone()),
+            context: checkpoint,
             bad_records: resume.map_or(0, |prev| prev.bad_records),
             last_error: resume.and_then(|prev| prev.last_error.clone()),
             inapplicable: false,
@@ -902,6 +937,7 @@ impl<'a> Run<'a> {
             ctx,
             out: Output::default(),
             records: Vec::new(),
+            session_info: Vec::new(),
             quota: Vec::new(),
             items: 0,
             last_error: committed.last_error.clone(),
@@ -987,7 +1023,9 @@ impl<'a> Run<'a> {
         state.size = result.size;
         state.mtime = result.mtime;
         state.offset = result.offset;
-        state.bad_records += result.bad_lines;
+        if !entry.runner.metadata_only() {
+            state.bad_records += result.bad_lines;
+        }
         if result.last_error.is_some() {
             state.last_error = result.last_error;
         }
@@ -1071,7 +1109,9 @@ impl<'a> Run<'a> {
         state.size = result.size;
         state.mtime = result.mtime;
         state.cursor = result.cursor;
-        state.bad_records += result.bad_lines;
+        if !entry.runner.metadata_only() {
+            state.bad_records += result.bad_lines;
+        }
         if result.last_error.is_some() {
             state.last_error = result.last_error;
         }
@@ -1080,7 +1120,9 @@ impl<'a> Run<'a> {
                 self.sqlite_complete = true;
             }
             // 被锁：没有新内容时保持原状态，等下次变化。
-            ReadStatus::Locked if self.records.is_empty() => return Ok(()),
+            ReadStatus::Locked if self.records.is_empty() && self.session_info.is_empty() => {
+                return Ok(());
+            }
             ReadStatus::Locked => {}
             ReadStatus::Inapplicable(reason) => {
                 state.inapplicable = true;
@@ -1109,7 +1151,7 @@ impl<'a> Run<'a> {
         }
         self.ctx = FileContext::default();
         self.base_bad = 0;
-        self.bad = 1;
+        self.bad = u64::from(!self.entry.runner.metadata_only());
         self.last_error = Some(error.to_string());
         let mut state = self.snapshot();
         state.size = self.file.size;
@@ -1132,12 +1174,16 @@ impl<'a> Run<'a> {
         );
         self.items += 1;
         self.records.append(&mut self.out.records);
+        self.session_info.append(&mut self.out.session_info);
         self.quota.append(&mut self.out.quota);
-        self.bad += std::mem::take(&mut self.out.bad_records);
+        let bad = std::mem::take(&mut self.out.bad_records);
+        if !entry.runner.metadata_only() {
+            self.bad += bad;
+        }
         if let Some(error) = self.out.last_error.take() {
             self.last_error = Some(error);
         }
-        if self.items >= self.limit || self.records.len() >= self.limit {
+        if self.items >= self.limit || self.records.len() + self.session_info.len() >= self.limit {
             let mut state = self.snapshot();
             state.offset = item.end_offset;
             if let Some(cursor) = item.cursor {
@@ -1167,7 +1213,8 @@ impl<'a> Run<'a> {
     }
 
     fn finish(&mut self, state: FileState, prev: Option<&FileState>, sqlite: bool) {
-        let nothing_new = self.records.is_empty() && self.quota.is_empty();
+        let nothing_new =
+            self.records.is_empty() && self.quota.is_empty() && self.session_info.is_empty();
         if nothing_new && prev.is_some_and(|prev| unchanged_state(prev, &state, sqlite)) {
             return;
         }
@@ -1176,14 +1223,16 @@ impl<'a> Run<'a> {
 
     /// 送出累积的记录与状态。记录超过批上限时，前面的批沿用上一次的状态，只有最后一批推进状态。
     fn send(&mut self, state: FileState) {
-        let mut records = std::mem::take(&mut self.records);
+        let mut records = std::mem::take(&mut self.records).into_iter();
+        let mut info = std::mem::take(&mut self.session_info).into_iter();
         self.items = 0;
-        while records.len() > self.limit {
-            let rest = records.split_off(self.limit);
-            self.sink.batch(records, self.committed.clone());
-            records = rest;
+        while records.len().saturating_add(info.len()) > self.limit {
+            let batch: Vec<_> = records.by_ref().take(self.limit).collect();
+            let entries = info.by_ref().take(self.limit - batch.len()).collect();
+            self.sink.batch(batch, entries, self.committed.clone());
         }
-        self.sink.batch(records, state.clone());
+        self.sink
+            .batch(records.collect(), info.collect(), state.clone());
         if !self.quota.is_empty() {
             let reports = std::mem::take(&mut self.quota);
             self.sink.passive_quota(reports);

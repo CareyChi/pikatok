@@ -22,7 +22,7 @@ use slint::platform::{
 };
 use slint::{ComponentHandle, LogicalPosition, Model, PhysicalSize};
 use std::time::{Duration, Instant};
-use store::{CurrencyTotals, DailySeriesPoint, DateRange, UsageTotals};
+use store::{CurrencyTotals, DailySeriesPoint, DateRange, HourlySeriesPoint, UsageTotals};
 
 struct Offscreen(Rc<MinimalSoftwareWindow>);
 
@@ -97,7 +97,10 @@ fn chart_metric_selection_switches_metric_property_and_bars() {
         point(today, 2, 0, 20_000, 5_000, 3_000, 60_000_000_000),
         point(date(2026, 12, 6), 1, 1, 0, 0, 0, 0),
     ];
-    state.apply_series(RangeSeries { resolved, points });
+    state.apply_series(RangeSeries {
+        resolved,
+        points: points.into(),
+    });
 
     // 缺省指标为折算金额
     sync_chart(&window, &state);
@@ -258,16 +261,20 @@ fn monthly_aggregation_pools_ratio_numerator_and_denominator() {
     assert_eq!(output.bars[0].value_text, "25%");
     assert!((output.bars[0].ratio - 100.0 / 400.0).abs() < 1e-6);
 }
-// 逐月推算展示范围内的月初及其相对首列的周偏移。
-fn expected_heatmap_months(
-    first: jiff::civil::Date,
-    end: jiff::civil::Date,
-) -> Vec<(i32, i32, String)> {
-    let pad_start = first.checked_sub((156 * 7).days()).unwrap();
-    let mut month = pad_start.first_of_month();
-    if month < pad_start {
-        month = month.checked_add(1.months()).unwrap();
-    }
+// 逐月推算固定 13 个月展示范围内的月初及其相对首列的周偏移。
+fn expected_heatmap_months(end: jiff::civil::Date) -> Vec<(i32, i32, String)> {
+    let display_start = date(end.year() - 1, end.month(), 1);
+    let sunday_offset = match display_start.weekday() {
+        jiff::civil::Weekday::Sunday => 0,
+        jiff::civil::Weekday::Monday => 1,
+        jiff::civil::Weekday::Tuesday => 2,
+        jiff::civil::Weekday::Wednesday => 3,
+        jiff::civil::Weekday::Thursday => 4,
+        jiff::civil::Weekday::Friday => 5,
+        jiff::civil::Weekday::Saturday => 6,
+    };
+    let first = display_start.checked_sub(sunday_offset.days()).unwrap();
+    let mut month = display_start;
     let mut expected = Vec::new();
     while month <= end {
         let days = first.until(month).unwrap().get_days();
@@ -281,7 +288,7 @@ fn expected_heatmap_months(
     expected
 }
 
-/// “全部”范围改画热力图、切回其他范围恢复柱状图（ui.md §4.2 热力图）。
+/// “全部”范围改画固定 13 个月热力图、切回其他范围恢复柱状图（ui.md §4.2 热力图）。
 #[test]
 fn all_range_shows_the_heatmap_and_other_ranges_restore_the_bars() {
     common::init_resources();
@@ -293,7 +300,7 @@ fn all_range_shows_the_heatmap_and_other_ranges_restore_the_bars() {
     sync_chart(&window, &state);
     assert!(!heatmap.get_active());
 
-    // 2026-12-01（周二）到 2026-12-07（周一）：首列自 11-29（周日）起，共两列
+    // 终点 2026-12-07：固定显示 2025-12-01 起 13 个月，首列自 2025-11-30（周日）起，共 54 列
     let resolved = RangeSelection::All
         .resolve(
             "2026-12-07T12:00:00Z".parse().unwrap(),
@@ -306,25 +313,31 @@ fn all_range_shows_the_heatmap_and_other_ranges_restore_the_bars() {
         points: vec![
             point(date(2026, 12, 2), 2, 0, 10_000, 0, 0, 20_000_000_000),
             point(date(2026, 12, 7), 1, 0, 5_000, 0, 0, 10_000_000_000),
-        ],
+        ]
+        .into(),
     });
     sync_chart(&window, &state);
 
+    let first = date(2025, 11, 30);
+    let offset = |d: jiff::civil::Date| first.until(d).unwrap().get_days() as usize;
     assert!(heatmap.get_active());
     let cells = heatmap.get_cells();
-    assert_eq!(cells.row_count(), 14);
-    // 首列周日 11-29 在范围外，不画
+    assert_eq!(cells.row_count(), 54 * 7);
+    // 首列周日 2025-11-30 早于 2025-12-01，不显示数据
     assert!(!cells.row_data(0).unwrap().in_range);
-    // 12-02 在首列周三：最大值，第 4 档
-    let dec2 = cells.row_data(3).unwrap();
-    assert_eq!((dec2.week, dec2.weekday, dec2.level), (0, 3, 4));
+    // 2025-12-01 在显示范围内但无数据，按无数据底色画
+    assert!(cells.row_data(1).unwrap().in_range);
+    assert_eq!(cells.row_data(1).unwrap().level, 0);
+    // 12-02 在第 52 列周三：最大值，第 4 档
+    let dec2 = cells.row_data(offset(date(2026, 12, 2))).unwrap();
+    assert_eq!((dec2.week, dec2.weekday, dec2.level), (52, 3, 4));
     assert_eq!(dec2.tooltip_date, "2026年12月2日");
     assert_eq!(dec2.value_text, "$20.00");
-    // 12-07 在次列周一：最大值的一半，第 2 档
-    let dec7 = cells.row_data(8).unwrap();
-    assert_eq!((dec7.week, dec7.weekday, dec7.level), (1, 1, 2));
+    // 12-07 在末列周一：最大值的一半，第 2 档
+    let dec7 = cells.row_data(offset(date(2026, 12, 7))).unwrap();
+    assert_eq!((dec7.week, dec7.weekday, dec7.level), (53, 1, 2));
     assert_eq!(dec7.value_text, "$10.00");
-    // 首列从 11-29 起，标签覆盖其前 156 周至终点所在月。
+    // 月份固定 13 个月，无负周列，最近月份 index 为 0
     let months = heatmap.get_months();
     let actual: Vec<_> = (0..months.row_count())
         .map(|index| {
@@ -332,12 +345,11 @@ fn all_range_shows_the_heatmap_and_other_ranges_restore_the_bars() {
             (month.week, month.index, month.label.to_string())
         })
         .collect();
-    assert_eq!(
-        actual,
-        expected_heatmap_months(date(2026, 11, 29), date(2026, 12, 7))
-    );
-    assert!(actual.iter().any(|month| month.0 < 0));
-    assert_eq!(actual.last().unwrap(), &(0, 0, "12月".to_string()));
+    assert_eq!(actual.len(), 13);
+    assert_eq!(actual, expected_heatmap_months(date(2026, 12, 7)));
+    assert!(actual.iter().all(|month| month.0 >= 0));
+    assert_eq!(actual[0], (0, 12, "12月".to_string()));
+    assert_eq!(actual.last().unwrap(), &(52, 0, "12月".to_string()));
     assert!(
         actual
             .windows(2)
@@ -348,9 +360,15 @@ fn all_range_shows_the_heatmap_and_other_ranges_restore_the_bars() {
     assert!(apply_chart_metric(&window, &mut state, 1));
     assert!(heatmap.get_active());
     let cells = heatmap.get_cells();
-    assert_eq!(cells.row_data(3).unwrap().value_text, "10.0K");
-    assert_eq!(cells.row_data(3).unwrap().level, 4);
-    assert_eq!(cells.row_data(8).unwrap().level, 2);
+    assert_eq!(
+        cells
+            .row_data(offset(date(2026, 12, 2)))
+            .unwrap()
+            .value_text,
+        "10.0K"
+    );
+    assert_eq!(cells.row_data(offset(date(2026, 12, 2))).unwrap().level, 4);
+    assert_eq!(cells.row_data(offset(date(2026, 12, 7))).unwrap().level, 2);
 
     // 切到近 7 天：热力图模式置假，图表位置画回柱状图
     assert!(state.select(RangeSelection::Last7Days));
@@ -359,7 +377,7 @@ fn all_range_shows_the_heatmap_and_other_ranges_restore_the_bars() {
     assert_eq!(window.get_chart_bars().row_count(), 7);
 }
 
-/// 热力图在无数据、只有 1 天与周数很多时的数据（ui.md §4.2 热力图）。
+/// 热力图在无数据与多种宽度下的固定 13 个月列数、月份与列距（ui.md §4.2 热力图）。
 #[test]
 fn heatmap_covers_no_data_single_day_and_many_weeks() {
     common::init_resources();
@@ -367,42 +385,48 @@ fn heatmap_covers_no_data_single_day_and_many_weeks() {
     let heatmap = window.global::<HeatmapData>();
     let now = "2026-12-07T12:00:00Z".parse().unwrap();
 
-    // 无数据：只有今天一列，范围内的一天为无数据档
+    // 无数据：仍固定 13 个月（54 列），今天在显示范围内且为无数据档
     let mut state = RangeRulerState::new(RangeSelection::All, &Money::default());
     let resolved = RangeSelection::All
         .resolve(now, &TimeZone::UTC, None)
         .unwrap();
     state.apply_series(RangeSeries {
         resolved,
-        points: Vec::new(),
+        points: Vec::<DailySeriesPoint>::new().into(),
     });
     sync_chart(&window, &state);
     assert!(heatmap.get_active());
     let cells = heatmap.get_cells();
-    assert_eq!(cells.row_count(), 7);
-    // 2026-12-07 是周一
-    let today = cells.row_data(1).unwrap();
+    assert_eq!(cells.row_count(), 54 * 7);
+    let today_idx = date(2025, 11, 30)
+        .until(date(2026, 12, 7))
+        .unwrap()
+        .get_days() as usize;
+    let today = cells.row_data(today_idx).unwrap();
     assert!(today.in_range);
     assert_eq!(today.level, 0);
     assert_eq!(today.value_text, "$0.00");
     assert_eq!(cells.row_data(0).unwrap().level, 0);
     assert!(!cells.row_data(0).unwrap().in_range);
 
-    // 周数很多：块覆盖全部周，最右一列含终点，月份逐月标注
+    // 有数据时：块覆盖固定 13 个月，最右一列含终点，更早数据不显示
     let mut state = RangeRulerState::new(RangeSelection::All, &Money::default());
     let resolved = RangeSelection::All
-        .resolve(now, &TimeZone::UTC, Some(date(2025, 12, 1)))
+        .resolve(now, &TimeZone::UTC, Some(date(2024, 1, 1)))
         .unwrap();
     state.apply_series(RangeSeries {
         resolved,
-        points: vec![point(date(2026, 12, 7), 1, 0, 0, 0, 0, 10_000_000_000)],
+        points: vec![
+            point(date(2025, 1, 1), 1, 0, 0, 0, 0, 999_000_000_000),
+            point(date(2026, 12, 7), 1, 0, 0, 0, 0, 10_000_000_000),
+        ]
+        .into(),
     });
     sync_chart(&window, &state);
     assert!(heatmap.get_active());
     let cells = heatmap.get_cells();
-    assert_eq!(cells.row_count() % 7, 0);
-    assert!(cells.row_count() >= 53 * 7);
-    // 末列周一即终点 2026-12-07：唯一有记录的一天，最大值档
+    assert_eq!(cells.row_count(), 54 * 7);
+    // 末列周一即终点 2026-12-07：显示范围内唯一有记录的一天，最大值档
     let last = cells.row_data(cells.row_count() - 6).unwrap();
     assert_eq!(last.tooltip_date, "2026年12月7日");
     assert_eq!(last.value_text, "$10.00");
@@ -427,11 +451,8 @@ fn heatmap_covers_no_data_single_day_and_many_weeks() {
             (month.week, month.index, month.label.to_string())
         })
         .collect();
-    assert_eq!(
-        months,
-        expected_heatmap_months(date(2025, 11, 30), date(2026, 12, 7))
-    );
-    verify_many_weeks_rendering(
+    assert_eq!(months, expected_heatmap_months(date(2026, 12, 7)));
+    verify_three_widths_rendering(
         cells,
         months,
         std::env::var_os("PIKATOK_SHOT_DIR").map(PathBuf::from),
@@ -460,22 +481,20 @@ mod range_chart_probe {
     }
 }
 
-/// 在独立离屏窗口中渲染多周热力图，核对补位列颜色与最新周列位置，并按需输出截图。
-fn verify_many_weeks_rendering(
+/// 在三种宽度下渲染热力图：列数与首末月份相同，列距随宽度递增，首末列贴边，首列画满整周。
+fn verify_three_widths_rendering(
     cells: Vec<(i32, i32, bool, i32, String, String)>,
     months: Vec<(i32, i32, String)>,
     shots: Option<PathBuf>,
 ) {
+    let expected_weeks = cells.len() / 7;
+    let expected_first_month = months.first().unwrap().2.clone();
+    let expected_last_month = months.last().unwrap().2.clone();
     std::thread::spawn(move || {
         let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         slint::platform::set_platform(Box::new(Offscreen(Rc::clone(&adapter))))
             .expect("安装热力图离屏软件渲染平台");
         let probe = range_chart_probe::RangeChartProbe::new().unwrap();
-        let size = PhysicalSize::new(1200, 200);
-        adapter.set_size(size);
-        probe.set_chart_width(size.width as f32);
-        probe.show().unwrap();
-
         let heatmap = probe.global::<range_chart_probe::HeatmapData>();
         let cells = cells
             .into_iter()
@@ -505,48 +524,78 @@ fn verify_many_weeks_rendering(
         heatmap.set_active(true);
 
         let theme = probe.global::<range_chart_probe::Theme>();
-        // 静态坐标及颜色断言比较最终画面；中间帧在可步进时钟用例中验证。
         theme.set_reduce_motion(true);
-        for (mode, suffix) in [
-            (range_chart_probe::ThemeMode::Light, "light"),
-            (range_chart_probe::ThemeMode::Dark, "dark"),
-        ] {
-            theme.set_mode(mode);
-            let pixels = render_pixels(&adapter, size);
-            assert_many_weeks_layout(
-                &pixels,
-                size,
-                color_rgb(theme.get_charge_off()),
-                [
-                    color_rgb(theme.get_heat_1()),
-                    color_rgb(theme.get_heat_2()),
-                    color_rgb(theme.get_heat_3()),
-                    color_rgb(theme.get_heat_4()),
-                ],
-                theme.get_space_4(),
-                heatmap.get_cells().row_count(),
+        probe.show().unwrap();
+
+        let mut pitches = Vec::new();
+        for width in [600u32, 900, 1200] {
+            let size = PhysicalSize::new(width, 200);
+            adapter.set_size(size);
+            probe.set_chart_width(size.width as f32);
+            assert_eq!(heatmap.get_cells().row_count() / 7, expected_weeks);
+            let model_months = heatmap.get_months();
+            assert_eq!(
+                model_months.row_data(0).unwrap().label.as_str(),
+                expected_first_month
             );
-            if let Some(dir) = &shots {
-                write_png(
+            assert_eq!(
+                model_months
+                    .row_data(model_months.row_count() - 1)
+                    .unwrap()
+                    .label
+                    .as_str(),
+                expected_last_month
+            );
+            for (mode, suffix) in [
+                (range_chart_probe::ThemeMode::Light, "light"),
+                (range_chart_probe::ThemeMode::Dark, "dark"),
+            ] {
+                theme.set_mode(mode);
+                let pixels = render_pixels(&adapter, size);
+                let col_pitch = assert_fixed_columns_layout(
                     &pixels,
                     size,
-                    &dir.join(format!("heatmap-many-weeks-{suffix}.png")),
+                    color_rgb(theme.get_charge_off()),
+                    [
+                        color_rgb(theme.get_heat_1()),
+                        color_rgb(theme.get_heat_2()),
+                        color_rgb(theme.get_heat_3()),
+                        color_rgb(theme.get_heat_4()),
+                    ],
+                    theme.get_space_4(),
+                    expected_weeks,
                 );
+                if mode == range_chart_probe::ThemeMode::Light {
+                    pitches.push(col_pitch);
+                }
+                if width == 1200
+                    && let Some(dir) = &shots
+                {
+                    write_png(
+                        &pixels,
+                        size,
+                        &dir.join(format!("heatmap-many-weeks-{suffix}.png")),
+                    );
+                }
             }
         }
+        assert!(
+            pitches.windows(2).all(|pair| pair[0] < pair[1]),
+            "窗口变宽时横向列距应严格增大: {pitches:?}"
+        );
     })
     .join()
     .unwrap();
 }
 
-fn assert_many_weeks_layout(
+fn assert_fixed_columns_layout(
     pixels: &[PremultipliedRgbaColor],
     size: PhysicalSize,
     charge_off: [u8; 3],
     heat_colors: [[u8; 3]; 4],
     space_4: f32,
-    cell_count: usize,
-) {
+    weeks: usize,
+) -> f32 {
     let width = size.width as usize;
     let height = size.height as usize;
     let palette = [
@@ -577,39 +626,30 @@ fn assert_many_weeks_layout(
     assert_ne!(heat_4_bounds.0, usize::MAX, "最新一天应绘出 heat_4 格子");
 
     let cell_size = heat_4_bounds.2 - heat_4_bounds.0 + 1;
-    let cell_gap = (space_4 / 2.0).round() as usize;
-    let pitch = cell_size + cell_gap;
-    let grid_y = heat_4_bounds.1 - pitch;
-    let grid_width = width - grid_x;
-    let space_4 = space_4.round() as usize;
-    let weeks = cell_count / 7;
-    let max_weeks = ((grid_width + cell_gap) / (space_4 + cell_gap)).max(1);
-    let data_weeks = weeks.min(max_weeks);
-    let shown_weeks = data_weeks.max((grid_width + cell_gap) / pitch);
-    assert!(shown_weeks > weeks, "测试窗口应产生左侧补位列");
+    let row_gap = (space_4 / 2.0).round() as usize;
+    let row_pitch = cell_size + row_gap;
+    let grid_y = heat_4_bounds.1.saturating_sub(row_pitch);
 
-    // 第 0 列是全部补位格；每一行都使用 charge_off。
+    // 首列画满整周：每一行中心都是 charge_off。
     let first_cell_x = grid_x + cell_size / 2;
     for weekday in 0..7 {
-        let y = grid_y + weekday * pitch + cell_size / 2;
+        let y = (grid_y + weekday * row_pitch + cell_size / 2).min(height - 1);
         let pixel = pixels[y * width + first_cell_x];
         assert_eq!(
             [pixel.red, pixel.green, pixel.blue],
             charge_off,
-            "最左侧补位列第 {weekday} 行应使用 charge_off 色"
+            "宽度 {width} 下首列第 {weekday} 行应画满为 charge_off 色"
         );
     }
 
-    // 12 月 7 日是周一（第 1 行）；它所在的最新周必须是最右侧数据列。
-    let latest_week_x = heat_4_bounds.0;
-    let rightmost_column_x = grid_x + (shown_weeks - 1) * pitch;
-    assert_eq!(latest_week_x, rightmost_column_x, "最新一周应位于最右侧列");
+    // 最后一列贴右缘（允许圆角与像素取整带来的 2 px 以内误差）。
     assert!(
-        width - (rightmost_column_x + cell_size) < pitch,
-        "最右侧数据列应贴近图表可绘区域右缘"
+        width - (heat_4_bounds.2 + 1) <= 2,
+        "宽度 {width} 下最后一列应贴近右缘，实际右距 {}",
+        width - (heat_4_bounds.2 + 1)
     );
-    assert!(heat_4_bounds.1 >= grid_y + pitch);
     assert!(heat_4_bounds.3 < height);
+    (heat_4_bounds.0 - grid_x) as f32 / (weeks - 1) as f32
 }
 
 fn render_pixels(
@@ -630,6 +670,14 @@ fn render_pixels(
 fn color_rgb(color: slint::Color) -> [u8; 3] {
     let color = color.to_argb_u8();
     [color.red, color.green, color.blue]
+}
+
+/// 像素转为可比较的 [red, green, blue, alpha]：PremultipliedRgbaColor 未实现 PartialEq。
+fn rgba(pixels: &[PremultipliedRgbaColor]) -> Vec<[u8; 4]> {
+    pixels
+        .iter()
+        .map(|p| [p.red, p.green, p.blue, p.alpha])
+        .collect()
 }
 
 fn write_png(pixels: &[PremultipliedRgbaColor], size: PhysicalSize, path: &Path) {
@@ -841,10 +889,13 @@ fn interrupted_date_labels_preserve_the_exact_visible_pixels() {
                 None,
             )
             .unwrap();
-        let points = (0..30)
+        let points: Vec<_> = (0..30)
             .map(|i| point(day - i.days(), 1, 0, 2 + i as u64, 0, 0, 1_000_000_000))
             .collect();
-        state.apply_series(RangeSeries { resolved, points });
+        state.apply_series(RangeSeries {
+            resolved,
+            points: points.into(),
+        });
         sync_chart(&window, state);
     };
     dates(&mut state, RangeSelection::Last7Days, 7);
@@ -935,7 +986,7 @@ fn chart_motion_tracks_time_scatter_interruption_and_endpoints() {
         let resolved = selection
             .resolve(now, &TimeZone::UTC, Some(date(2026, 12, 1)))
             .unwrap();
-        let points = (1..=18)
+        let points: Vec<_> = (1..=18)
             .map(|i| {
                 point(
                     date(2026, 12, i),
@@ -948,7 +999,10 @@ fn chart_motion_tracks_time_scatter_interruption_and_endpoints() {
                 )
             })
             .collect();
-        s.apply_series(RangeSeries { resolved, points });
+        s.apply_series(RangeSeries {
+            resolved,
+            points: points.into(),
+        });
         sync_chart(&window, s);
     };
     update(&mut state, RangeSelection::Last7Days);
@@ -1000,18 +1054,18 @@ fn chart_motion_tracks_time_scatter_interruption_and_endpoints() {
     let bars = frame(350, "morph-end");
     assert!(bars != initial);
     let swap_ms = theme.get_motion_chart_swap() as u64;
-    let swap_at = |num: u64| num * swap_ms / 900;
+    let swap_at = |num: u64| num * swap_ms / 360;
     let swap_start = 350;
     update(&mut state, RangeSelection::All);
     frame(swap_start, "swap-start");
-    let guard_early = swap_at(105);
-    let guard_late = swap_at(615);
+    let guard_early = swap_at(60);
+    let guard_late = swap_at(240);
     for dt in [
         guard_early,
-        swap_at(245),
-        swap_at(475),
+        swap_at(120),
+        swap_at(180),
         guard_late,
-        swap_at(755),
+        swap_at(300),
     ] {
         let scene = frame(swap_start + dt, &format!("swap-{dt}"));
         if dt == guard_early || dt == guard_late {
@@ -1026,11 +1080,11 @@ fn chart_motion_tracks_time_scatter_interruption_and_endpoints() {
         }
     }
     // 同一个进度倒放，中途换回柱状图的第一帧不得跳回端点。
-    let turn_t = swap_start + swap_at(760);
+    let turn_t = swap_start + swap_at(300);
     let before = frame(turn_t, "turn-before");
     update(&mut state, RangeSelection::ThisMonth);
     assert!(frame(turn_t, "turn-after") == before, "反向第一帧不得跳变");
-    for dt in [swap_at(130), swap_at(310), swap_at(510), swap_at(710)] {
+    for dt in [swap_at(60), swap_at(120), swap_at(180), swap_at(240)] {
         frame(turn_t + dt, &format!("reverse-{dt}"));
     }
     let reverse_end = turn_t + swap_ms + 30;
@@ -1081,9 +1135,161 @@ fn chart_motion_tracks_time_scatter_interruption_and_endpoints() {
     }
 }
 
-/// 切换为更少柱数时，被移除的柱在 80 ms 内已低于起始高度，170 ms 时其位置无残留柱色像素（ui.md §2.3）。
+/// 柱图与热力图切换总长 360 ms：1/3（120 ms）处下一种开始出现、上一种还剩一半；反向对称。
 #[test]
-fn removed_bars_shrink_by_80ms_and_clear_by_170ms() {
+fn swap_overlap_starts_incoming_at_one_third_and_outgoing_is_half() {
+    common::init_resources();
+    let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(std::cell::Cell::new(10));
+    slint::platform::set_platform(Box::new(Clock(adapter.clone(), clock.clone()))).unwrap();
+    let window = MainWindow::new().unwrap();
+    let theme = window.global::<Theme>();
+    theme.set_mode(ThemeMode::Light);
+    theme.set_reduce_motion(false);
+    let bar_rgb = color_rgb(theme.get_chart_bar());
+
+    let now = "2026-12-18T12:00:00Z".parse().unwrap();
+    let mut state = RangeRulerState::new(RangeSelection::ThisMonth, &Money::default());
+    let apply_range = |s: &mut RangeRulerState, selection: RangeSelection| {
+        s.select(selection);
+        let resolved = selection
+            .resolve(now, &TimeZone::UTC, Some(date(2026, 12, 1)))
+            .unwrap();
+        let points: Vec<_> = (1..=18)
+            .map(|i| {
+                point(
+                    date(2026, 12, i),
+                    i as u64,
+                    0,
+                    (19 - i as u64) * 4000,
+                    0,
+                    0,
+                    i64::from(i) * 100_000_000,
+                )
+            })
+            .collect();
+        s.apply_series(RangeSeries {
+            resolved,
+            points: points.into(),
+        });
+        sync_chart(&window, s);
+    };
+
+    apply_range(&mut state, RangeSelection::ThisMonth);
+    window.show().unwrap();
+    let size = PhysicalSize::new(1080, 720);
+    adapter.set_size(size);
+    let width = size.width as usize;
+    let initial = render_pixels(&adapter, size);
+    let bar_bottom = initial
+        .chunks_exact(width)
+        .rposition(|row| row.iter().any(|p| [p.red, p.green, p.blue] == bar_rgb))
+        .expect("初始画面应显示柱状图");
+    let chart_top = bar_bottom.saturating_sub(96);
+    let chart_bottom = (bar_bottom + 24).min(size.height as usize);
+    let bar_x = (0..width)
+        .rfind(|&x| {
+            let p = initial[(bar_bottom - 4) * width + x];
+            [p.red, p.green, p.blue] == bar_rgb
+        })
+        .expect("应找到最右侧柱")
+        .saturating_sub(4);
+    let bar_height_of = |pixels: &[PremultipliedRgbaColor]| -> usize {
+        (chart_top..=bar_bottom)
+            .find(|&y| {
+                let p = pixels[y * width + bar_x];
+                [p.red, p.green, p.blue] == bar_rgb
+            })
+            .map_or(0, |top_y| bar_bottom - top_y + 1)
+    };
+    let has_green_heat = |pixels: &[PremultipliedRgbaColor]| -> bool {
+        pixels
+            .chunks_exact(width)
+            .skip(chart_top)
+            .take(chart_bottom - chart_top)
+            .any(|row| {
+                row[..width * 2 / 3]
+                    .iter()
+                    .any(|p| p.green > p.red.saturating_add(2))
+            })
+    };
+
+    let initial_h = bar_height_of(&initial);
+    assert!(initial_h >= 40, "起始柱高应足够大以便测量");
+    assert!(!has_green_heat(&initial));
+
+    // 正向：柱图 → 热力图
+    clock.set(100);
+    apply_range(&mut state, RangeSelection::All);
+    render_pixels(&adapter, size);
+
+    // 120 ms（1/3）：柱高剩一半，热力图刚开始出现（尚未绘出绿色格子）
+    clock.set(220);
+    let fwd_third = render_pixels(&adapter, size);
+    let h_third = bar_height_of(&fwd_third);
+    assert!(
+        (h_third as i32 - (initial_h / 2) as i32).abs() <= 2,
+        "正向 1/3 处柱高 ({h_third}) 应约为初始高度 ({initial_h}) 的一半"
+    );
+    assert!(!has_green_heat(&fwd_third), "正向 1/3 处热力图不应提前出现");
+
+    // 180 ms（1/2）：柱仍在消失且热力图已出现，二者重叠
+    clock.set(280);
+    let fwd_mid = render_pixels(&adapter, size);
+    assert!(bar_height_of(&fwd_mid) > 0, "正向 1/2 处柱图应尚未完全消失");
+    assert!(has_green_heat(&fwd_mid), "正向 1/2 处热力图应已开始出现");
+
+    // 240 ms（2/3）：柱图完全消失
+    clock.set(340);
+    let fwd_two_thirds = render_pixels(&adapter, size);
+    assert_eq!(
+        bar_height_of(&fwd_two_thirds),
+        0,
+        "正向 2/3 处柱图应完全消失"
+    );
+    assert!(has_green_heat(&fwd_two_thirds));
+
+    // 360 ms（1）：热力图完成
+    clock.set(460);
+    let heat_done = render_pixels(&adapter, size);
+    assert_eq!(bar_height_of(&heat_done), 0);
+    assert!(has_green_heat(&heat_done));
+
+    // 反向：热力图 → 柱图
+    apply_range(&mut state, RangeSelection::ThisMonth);
+    render_pixels(&adapter, size);
+
+    // 120 ms（swap = 2/3）：热力图尚在，柱图刚开始出现（高度为 0）
+    clock.set(580);
+    let rev_third = render_pixels(&adapter, size);
+    assert!(has_green_heat(&rev_third), "反向 1/3 处热力图应仍可见");
+    assert_eq!(bar_height_of(&rev_third), 0, "反向 1/3 处柱图不应提前出现");
+
+    // 180 ms（swap = 1/2）：二者重叠
+    clock.set(640);
+    let rev_mid = render_pixels(&adapter, size);
+    assert!(has_green_heat(&rev_mid), "反向 1/2 处热力图应尚未完全消失");
+    assert!(bar_height_of(&rev_mid) > 0, "反向 1/2 处柱图应已开始出现");
+
+    // 240 ms（swap = 1/3）：柱图恢复到一半高度
+    clock.set(700);
+    let rev_two_thirds = render_pixels(&adapter, size);
+    let h_rev = bar_height_of(&rev_two_thirds);
+    assert!(
+        (h_rev as i32 - (initial_h / 2) as i32).abs() <= 2,
+        "反向 2/3 处柱高 ({h_rev}) 应约为初始高度 ({initial_h}) 的一半"
+    );
+
+    // 360 ms（swap = 0）：精确回到初始柱高
+    clock.set(820);
+    let rev_done = render_pixels(&adapter, size);
+    assert_eq!(bar_height_of(&rev_done), initial_h);
+    assert!(!has_green_heat(&rev_done));
+}
+
+/// 被移除的柱与数值变为 0 的柱都在 200 ms（ease-in 二次）内连续缩短到 0，不淡出透明度，不残留柱色像素。
+#[test]
+fn exiting_bars_shrink_monotonically_and_clear_by_200ms() {
     common::init_resources();
     let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     let clock = Rc::new(std::cell::Cell::new(10));
@@ -1097,19 +1303,29 @@ fn removed_bars_shrink_by_80ms_and_clear_by_170ms() {
     let now = "2026-12-18T12:00:00Z".parse().unwrap();
     let end_day = date(2026, 12, 18);
     let mut state = RangeRulerState::new(RangeSelection::Last30Days, &Money::default());
-    let apply_range = |s: &mut RangeRulerState, selection: RangeSelection| {
+    let apply_range = |s: &mut RangeRulerState, selection: RangeSelection, zero_end: bool| {
         s.select(selection);
         let resolved = selection
             .resolve(now, &TimeZone::UTC, Some(end_day - 29.days()))
             .unwrap();
-        let points = (0..30)
-            .map(|i| point(end_day - i.days(), 1, 0, 100, 0, 0, 10_000_000_000))
+        let points: Vec<_> = (0..30)
+            .map(|i| {
+                let cost = if zero_end && i == 0 {
+                    0
+                } else {
+                    10_000_000_000
+                };
+                point(end_day - i.days(), 1, 0, 100, 0, 0, cost)
+            })
             .collect();
-        s.apply_series(RangeSeries { resolved, points });
+        s.apply_series(RangeSeries {
+            resolved,
+            points: points.into(),
+        });
         sync_chart(&window, s);
     };
 
-    apply_range(&mut state, RangeSelection::Last30Days);
+    apply_range(&mut state, RangeSelection::Last30Days, false);
     window.show().unwrap();
     let size = PhysicalSize::new(1080, 720);
     adapter.set_size(size);
@@ -1132,36 +1348,462 @@ fn removed_bars_shrink_by_80ms_and_clear_by_170ms() {
         .take_while(|&x| rgb(&initial, x, mid_y) == bar_rgb)
         .last()
         .unwrap();
-    let bar_x = (left_x + right_x) / 2;
+    let removed_x = (left_x + right_x) / 2;
     let bg_rgb = rgb(&initial, right_x + 2, mid_y);
     let initial_top = (0..=bar_bottom)
-        .find(|&y| rgb(&initial, bar_x, y) == bar_rgb)
+        .find(|&y| rgb(&initial, removed_x, y) == bar_rgb)
         .expect("应找到最左侧柱顶");
     let initial_height = bar_bottom - initial_top + 1;
     assert!(initial_height >= 40, "起始柱高应足够大以便测量");
 
     // 切换为更少柱数（30 → 7），最左侧柱进入移除动画。
     clock.set(20);
-    apply_range(&mut state, RangeSelection::Last7Days);
+    apply_range(&mut state, RangeSelection::Last7Days, false);
     render_pixels(&adapter, size);
 
-    // 80 ms：移除中的柱高度已小于起始高度且仍在淡出收起。
-    clock.set(100);
-    let at_80 = render_pixels(&adapter, size);
-    let top_80 = (initial_top..=bar_bottom)
-        .find(|&y| rgb(&at_80, bar_x, y) != bg_rgb)
-        .expect("80 ms 时移除中的柱应仍可见");
-    let height_80 = bar_bottom - top_80 + 1;
+    let mut heights = Vec::new();
+    for dt in [0u64, 60, 120, 170, 195] {
+        clock.set(20 + dt);
+        let pixels = render_pixels(&adapter, size);
+        let h = (initial_top..=bar_bottom)
+            .find(|&y| rgb(&pixels, removed_x, y) != bg_rgb)
+            .map_or(0, |top_y| bar_bottom - top_y + 1);
+        heights.push(h);
+        if dt == 120 {
+            assert_eq!(
+                rgb(&pixels, removed_x, bar_bottom - 4),
+                bar_rgb,
+                "移除中的柱不应单独淡出透明度"
+            );
+        }
+    }
     assert!(
-        height_80 < initial_height,
-        "80 ms 时移除柱高度 ({height_80}) 应小于起始高度 ({initial_height})"
+        heights.windows(2).all(|pair| pair[0] > pair[1]),
+        "被移除柱高度应在多个时刻严格递减: {heights:?}"
     );
 
-    // 170 ms：移除动画已完成（160 ms），原位置无任何柱色残留。
-    clock.set(190);
-    let at_170 = render_pixels(&adapter, size);
+    // 205 ms：移除动画已完成（200 ms），原位置无任何柱色残留。
+    clock.set(225);
+    let at_205 = render_pixels(&adapter, size);
     let residual = (initial_top..=bar_bottom)
-        .filter(|&y| rgb(&at_170, bar_x, y) != bg_rgb)
+        .filter(|&y| rgb(&at_205, removed_x, y) != bg_rgb)
         .count();
-    assert_eq!(residual, 0, "170 ms 时被移除柱所在位置不应有柱色像素残留");
+    assert_eq!(residual, 0, "205 ms 时被移除柱所在位置不应有柱色像素残留");
+
+    // 等待上一段 30 → 7 的 320 ms 形态过渡彻底完成后，再定位今日柱。
+    clock.set(360);
+    let settled = render_pixels(&adapter, size);
+    let zero_right = (0..width)
+        .rfind(|&x| rgb(&settled, x, mid_y) == bar_rgb)
+        .expect("应找到最右侧今日柱");
+    let zero_left = (0..=zero_right)
+        .rev()
+        .take_while(|&x| rgb(&settled, x, mid_y) == bar_rgb)
+        .last()
+        .unwrap();
+    let zero_x = (zero_left + zero_right) / 2;
+
+    clock.set(360);
+    apply_range(&mut state, RangeSelection::Last7Days, true);
+    render_pixels(&adapter, size);
+
+    let mut zero_heights = Vec::new();
+    for dt in [0u64, 60, 120, 170, 195] {
+        clock.set(360 + dt);
+        let pixels = render_pixels(&adapter, size);
+        let h = (initial_top..=bar_bottom)
+            .find(|&y| rgb(&pixels, zero_x, y) != bg_rgb)
+            .map_or(0, |top_y| bar_bottom - top_y + 1);
+        zero_heights.push(h);
+        if dt == 120 {
+            assert_eq!(
+                rgb(&pixels, zero_x, bar_bottom - 4),
+                bar_rgb,
+                "归零中的柱不应单独淡出透明度"
+            );
+        }
+    }
+    assert!(
+        zero_heights.windows(2).all(|pair| pair[0] > pair[1]),
+        "数值变为 0 的柱高度应在多个时刻严格递减: {zero_heights:?}"
+    );
+
+    clock.set(565);
+    let zero_done = render_pixels(&adapter, size);
+    let zero_residual = (initial_top..=bar_bottom)
+        .filter(|&y| rgb(&zero_done, zero_x, y) != bg_rgb)
+        .count();
+    assert_eq!(zero_residual, 0, "205 ms 时数值变为 0 的柱不应有像素残留");
+}
+
+/// 热力图最右一周列有月份标签时，结束位置贴在右缘内侧、字形不被裁切。
+#[test]
+fn heatmap_last_column_month_label_clamped_within_right_edge() {
+    common::init_resources();
+    let (window, _) = offscreen_window();
+
+    // 2027-01-02 为周六，1 月 1 日（周五）与其在同一末周列，故“1月”落在最后一周列。
+    let mut state = RangeRulerState::new(RangeSelection::All, &Money::default());
+    let resolved = RangeSelection::All
+        .resolve(
+            "2027-01-02T12:00:00Z".parse().unwrap(),
+            &TimeZone::UTC,
+            Some(date(2026, 1, 1)),
+        )
+        .unwrap();
+    state.apply_series(RangeSeries {
+        resolved,
+        points: vec![point(date(2027, 1, 2), 1, 0, 1000, 0, 500, 1_000_000_000)].into(),
+    });
+    sync_chart(&window, &state);
+    let heatmap_data = window.global::<HeatmapData>();
+    let months = heatmap_data.get_months();
+    let last = months.row_data(months.row_count() - 1).unwrap();
+    let weeks = heatmap_data.get_cells().row_count() / 7;
+    assert_eq!(last.week as usize, weeks - 1);
+
+    // 在独立线程的 RangeChartProbe 上对比“12月”置于中间列与末列的实绘字形宽度，确保末列零裁切。
+    std::thread::spawn(move || {
+        let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Offscreen(Rc::clone(&adapter))))
+            .expect("安装热力图月份标签离屏软件渲染平台");
+        let probe = range_chart_probe::RangeChartProbe::new().unwrap();
+        let heatmap = probe.global::<range_chart_probe::HeatmapData>();
+        let theme = probe.global::<range_chart_probe::Theme>();
+        theme.set_mode(range_chart_probe::ThemeMode::Light);
+        theme.set_reduce_motion(true);
+
+        let cells: Vec<_> = (0..weeks * 7)
+            .map(|idx| range_chart_probe::HeatCell {
+                week: (idx / 7) as i32,
+                weekday: (idx % 7) as i32,
+                in_range: true,
+                level: 1,
+                tooltip_date: "2027年1月2日".into(),
+                value_text: "$1.00".into(),
+            })
+            .collect();
+        heatmap.set_cells(slint::ModelRc::new(slint::VecModel::from(cells)));
+        heatmap.set_active(true);
+
+        let size = PhysicalSize::new(600, 200);
+        adapter.set_size(size);
+        probe.set_chart_width(size.width as f32);
+        probe.show().unwrap();
+
+        let width = size.width as usize;
+        let glyph_bounds = |base: &[[u8; 4]], img: &[[u8; 4]]| {
+            let mut min_x = usize::MAX;
+            let mut max_x = 0usize;
+            for y in 0..30usize {
+                for x in 0..width {
+                    let i = y * width + x;
+                    if base[i] != img[i] {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                    }
+                }
+            }
+            assert_ne!(min_x, usize::MAX, "月份标签区域应有可见字形像素");
+            (min_x, max_x)
+        };
+
+        heatmap.set_months(slint::ModelRc::new(slint::VecModel::from(Vec::<
+            range_chart_probe::HeatMonth,
+        >::new())));
+        let empty = rgba(&render_pixels(&adapter, size));
+
+        heatmap.set_months(slint::ModelRc::new(slint::VecModel::from(vec![
+            range_chart_probe::HeatMonth {
+                week: (weeks / 2) as i32,
+                index: 0,
+                label: "12月".into(),
+            },
+        ])));
+        let mid_img = rgba(&render_pixels(&adapter, size));
+        let (mid_min, mid_max) = glyph_bounds(&empty, &mid_img);
+
+        heatmap.set_months(slint::ModelRc::new(slint::VecModel::from(vec![
+            range_chart_probe::HeatMonth {
+                week: (weeks - 1) as i32,
+                index: 0,
+                label: "12月".into(),
+            },
+        ])));
+        let last_img = rgba(&render_pixels(&adapter, size));
+        let (last_min, last_max) = glyph_bounds(&empty, &last_img);
+
+        assert!(last_max < width, "最右月份标签不应超出图表右缘");
+        assert_eq!(
+            last_max - last_min,
+            mid_max - mid_min,
+            "最右月份标签字形宽度应与未贴边列一致（不被裁切）"
+        );
+    })
+    .join()
+    .unwrap();
+}
+
+/// 悬停标签尚未显示时在热力图格子间移动会重新计时 100 ms；已显示后移到第三格不隐藏、不重新等待。
+#[test]
+fn chart_tip_timer_restarts_on_cell_change_before_shown() {
+    common::init_resources();
+    let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(std::cell::Cell::new(100));
+    slint::platform::set_platform(Box::new(Clock(adapter.clone(), clock.clone()))).unwrap();
+
+    let probe = range_chart_probe::RangeChartProbe::new().unwrap();
+    let heatmap = probe.global::<range_chart_probe::HeatmapData>();
+    let theme = probe.global::<range_chart_probe::Theme>();
+    theme.set_mode(range_chart_probe::ThemeMode::Light);
+    theme.set_reduce_motion(true);
+
+    let weeks = 10usize;
+    let cells: Vec<_> = (0..weeks * 7)
+        .map(|idx| range_chart_probe::HeatCell {
+            week: (idx / 7) as i32,
+            weekday: (idx % 7) as i32,
+            in_range: true,
+            level: (idx % 4 + 1) as i32,
+            tooltip_date: format!("2026年12月{}日", idx % 28 + 1).into(),
+            value_text: "$10.00".into(),
+        })
+        .collect();
+    heatmap.set_cells(slint::ModelRc::new(slint::VecModel::from(cells)));
+    heatmap.set_active(true);
+
+    let size = PhysicalSize::new(600, 200);
+    adapter.set_size(size);
+    probe.set_chart_width(size.width as f32);
+    probe.show().unwrap();
+
+    let idle = rgba(&render_pixels(&adapter, size));
+
+    // 进入格子 A（等待 60 ms，未满 100 ms）
+    probe.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(180.0, 70.0),
+    });
+    clock.set(160);
+    assert!(
+        rgba(&render_pixels(&adapter, size)) == idle,
+        "进入 A 格 60 ms 时悬停标签不应显示"
+    );
+
+    // 移到格子 B：重新计时 100 ms；再过 60 ms（距进入 A 已 120 ms，距进入 B 仅 60 ms）仍未显示
+    probe.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(400.0, 70.0),
+    });
+    clock.set(220);
+    assert!(
+        rgba(&render_pixels(&adapter, size)) == idle,
+        "移至 B 格后应重新计时，距 B 格 60 ms 时标签仍不应显示"
+    );
+
+    // 距进入 B 格 110 ms：标签显示
+    clock.set(270);
+    assert!(
+        rgba(&render_pixels(&adapter, size)) != idle,
+        "距 B 格 110 ms 时悬停标签应已显示"
+    );
+
+    // 已显示后移到格子 C：仅过 10 ms 仍保持显示，不重新等待
+    probe.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(520.0, 70.0),
+    });
+    clock.set(280);
+    assert!(
+        rgba(&render_pixels(&adapter, size)) != idle,
+        "标签已显示后移至 C 格不应隐藏重新计时"
+    );
+}
+
+/// 24 根小时柱在窄宽与常规宽度下横轴标签互不重叠、最右标签不越界，且第 0 根为窄数字时不压窄其余标签。
+#[test]
+fn hourly_24_bars_labels_do_not_overlap_or_overflow_right_edge() {
+    common::init_resources();
+    let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    slint::platform::set_platform(Box::new(Offscreen(Rc::clone(&adapter))))
+        .expect("安装小时柱标签离屏软件渲染平台");
+
+    let probe = range_chart_probe::RangeChartProbe::new().unwrap();
+    let heatmap = probe.global::<range_chart_probe::HeatmapData>();
+    let theme = probe.global::<range_chart_probe::Theme>();
+    theme.set_mode(range_chart_probe::ThemeMode::Light);
+    theme.set_reduce_motion(true);
+
+    // 第 0 根故意用最窄数字 "01:11"，其余包含较宽数字 "08:08" 等，验证标签宽度不依赖第 0 根。
+    let bars: Vec<_> = (0..24)
+        .map(|i| {
+            let label = if i == 0 {
+                "01:11".to_string()
+            } else {
+                format!("{:02}:08", (24 - i) % 24)
+            };
+            range_chart_probe::RangeBar {
+                day_label: label.into(),
+                tooltip_date: "2026年12月20日".into(),
+                value_text: "$1.00".into(),
+                ratio: (i as f32 + 1.0) / 24.0,
+            }
+        })
+        .collect();
+    probe.set_bars(slint::ModelRc::new(slint::VecModel::from(bars)));
+    heatmap.set_active(false);
+    probe.show().unwrap();
+
+    for width in [420u32, 720u32] {
+        let size = PhysicalSize::new(width, 200);
+        adapter.set_size(size);
+        probe.set_chart_width(width as f32);
+        let pixels = rgba(&render_pixels(&adapter, size));
+
+        let plot_w = heatmap.get_date_plot_width();
+        let date_w = heatmap.get_date_label_width();
+        let plot_x = width as f32 - plot_w;
+        let date_max_x = (plot_w - date_w).max(0.0);
+        let space_4 = theme.get_space_4();
+
+        let mut visible_boxes: Vec<(f32, f32)> = (0..24)
+            .filter_map(|slot| {
+                let center = 1.0 - (slot as f32 + 0.5) / 24.0;
+                let span = 1.0 / 24.0;
+                (heatmap.invoke_date_slot_alpha(center, span) > 0.5).then(|| {
+                    let x = plot_x + (center * plot_w - date_w / 2.0).clamp(0.0, date_max_x);
+                    (x, x + date_w)
+                })
+            })
+            .collect();
+        visible_boxes.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        assert!(
+            visible_boxes.len() >= 2,
+            "宽度 {width} 下应至少显示 2 个小时标签"
+        );
+        for pair in visible_boxes.windows(2) {
+            assert!(
+                pair[0].1 + space_4 <= pair[1].0 + 0.01,
+                "宽度 {width} 下相邻小时标签重叠或间距不足: {pair:?}, space_4={space_4}"
+            );
+        }
+        let rightmost = visible_boxes.last().unwrap();
+        assert!(
+            rightmost.1 <= width as f32 + 0.01,
+            "宽度 {width} 下最右小时标签越界: {rightmost:?}"
+        );
+
+        // 实绘校验：底部标签带中存在非背景字形像素
+        let w = width as usize;
+        let h = size.height as usize;
+        let bg = pixels[(h - 1) * w];
+        let label_ink = (h - 22..h).any(|y| {
+            let rx_start = rightmost.0.max(0.0) as usize;
+            let rx_end = (rightmost.1.ceil() as usize).min(w);
+            (rx_start..rx_end).any(|x| pixels[y * w + x] != bg)
+        });
+        assert!(label_ink, "宽度 {width} 下最右小时标签区域应有实绘字形");
+    }
+}
+
+/// “近 24 小时”原位刷新时，全部 HH:mm 标签变化但不淡出淡入，中间帧标签始终完全可见。
+#[test]
+fn rolling_refresh_keeps_labels_fully_visible_mid_transition() {
+    common::init_resources();
+    let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    let clock = Rc::new(std::cell::Cell::new(10));
+    slint::platform::set_platform(Box::new(Clock(adapter.clone(), clock.clone()))).unwrap();
+
+    let window = MainWindow::new().unwrap();
+    let theme = window.global::<Theme>();
+    let heatmap = window.global::<HeatmapData>();
+    theme.set_mode(ThemeMode::Light);
+    theme.set_reduce_motion(false);
+
+    let mut state = RangeRulerState::new(RangeSelection::Last24Hours, &Money::default());
+    let apply_rolling = |state: &mut RangeRulerState, at: &str, scale: i64| {
+        let resolved = RangeSelection::Last24Hours
+            .resolve(at.parse().unwrap(), &TimeZone::UTC, None)
+            .unwrap();
+        let points: Vec<_> = (0..24)
+            .map(|bucket| HourlySeriesPoint {
+                bucket,
+                totals: UsageTotals {
+                    requests: 1,
+                    tokens: TokenCounts {
+                        input: 1000,
+                        cache_read: 0,
+                        cache_write_5m: 0,
+                        cache_write_1h: 0,
+                        output: 200,
+                        reasoning: 0,
+                    },
+                    cost: CurrencyTotals {
+                        usd_nano: (bucket as i64 + 1) * scale * 100_000_000,
+                        cny_nano: 0,
+                    },
+                },
+                unpriced_requests: 0,
+            })
+            .collect();
+        state.apply_series(RangeSeries::hourly(resolved, points, TimeZone::UTC));
+        sync_chart(&window, state);
+    };
+
+    apply_rolling(&mut state, "2026-12-20T10:25:30Z", 1);
+    window.show().unwrap();
+    let size = PhysicalSize::new(1080, 720);
+    adapter.set_size(size);
+    let width = size.width as usize;
+    let tone = color_rgb(theme.get_chart_bar());
+
+    let initial = render_pixels(&adapter, size);
+    let bar_bottom = initial
+        .chunks_exact(width)
+        .rposition(|row| row.iter().any(|p| [p.red, p.green, p.blue] == tone))
+        .expect("初始画面应显示 24 小时柱");
+    let date_band = |image: &[PremultipliedRgbaColor]| {
+        image
+            .chunks_exact(width)
+            .skip(bar_bottom + 3)
+            .take(22)
+            .flat_map(|row| {
+                row[100..width * 3 / 5]
+                    .iter()
+                    .map(|p| [p.red, p.green, p.blue])
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // 推进一分钟触发原位刷新：24 个 HH:mm 标签全部由 *:25 变为 *:26
+    clock.set(1000);
+    apply_rolling(&mut state, "2026-12-20T10:26:00Z", 2);
+
+    let dates = heatmap.get_dates();
+    assert_eq!(dates.row_count(), 24, "原位刷新不应新增退场旧标签轨道");
+    for i in 0..dates.row_count() {
+        let track = dates.row_data(i).unwrap();
+        assert!(track.index >= 0);
+        if heatmap.invoke_date_slot_alpha(track.end.center, track.end.span) > 0.5 {
+            assert_eq!(track.start.alpha, 1.0);
+            assert_eq!(track.end.alpha, 1.0);
+        }
+    }
+
+    let mut frames = Vec::new();
+    for dt in [0u64, 60, 120, 180, 240, 320] {
+        clock.set(1000 + dt);
+        let band = date_band(&render_pixels(&adapter, size));
+        assert!(
+            band.iter().any(|p| *p != band[0]),
+            "原位刷新 {dt} ms 帧的横轴标签不应消失"
+        );
+        frames.push((dt, band));
+    }
+    let settled = &frames.last().unwrap().1;
+    for (dt, band) in &frames[..frames.len() - 1] {
+        let changed = band.iter().zip(settled).filter(|(a, b)| a != b).count();
+        assert_eq!(
+            changed, 0,
+            "原位刷新 {dt} ms 帧的标签字形应与结束帧完全一致（直接换字、不透明度保持 1）"
+        );
+    }
 }

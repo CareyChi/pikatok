@@ -106,12 +106,12 @@ export component DetailDrawer inherits Rectangle {
 
                     Rectangle {
                         private property <float> hover_t: i-close-touch.has-hover ? 1.0 : 0.0;
-                        animate hover_t { duration: Theme.motion_hover; easing: ease-out; }
+                        animate hover_t { duration: i-close-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
                         width: Theme.control_height;
                         height: Theme.control_height;
                         cross-axis-self-alignment: center;
                         border-radius: Theme.radius_control;
-                        background: Theme.charge_off.mix(Theme.transparent_color, self.hover_t);
+                        background: Theme.hover_fill.mix(Theme.transparent_color, self.hover_t);
                         accessible-role: button;
                         accessible-label: @tr("关闭");
 
@@ -167,6 +167,7 @@ export component DetailDrawer inherits Rectangle {
                     alignment: start;
 
                     LetterMark {
+                        cross-axis-self-alignment: center;
                         text: LedgerData.detail.plugin_badge;
                         plugin-id: LedgerData.detail.plugin_id;
                         color: LedgerData.cat_color(LedgerData.detail.plugin_color_idx);
@@ -176,33 +177,43 @@ export component DetailDrawer inherits Rectangle {
                         horizontal-stretch: 1;
                         spacing: Theme.space_4;
 
-                        Text {
-                            text: LedgerData.detail.plugin_name;
-                            color: Theme.text;
-                            font-size: Theme.font_size_md;
-                            font-family: Theme.font_ui;
-                            font-weight: Theme.font_weight_strong;
-                            wrap: no-wrap;
-                            overflow: elide;
-                        }
-
                         HorizontalLayout {
-                            spacing: Theme.space_4;
+                            spacing: Theme.space_8;
                             alignment: start;
 
                             Text {
-                                text: LedgerData.detail.date_text;
-                                color: Theme.text_dim;
-                                font-size: Theme.font_size_xs;
-                                font-family: Theme.font_mono;
+                                horizontal-stretch: 0;
+                                min-width: 0px;
+                                text: LedgerData.detail.plugin_name;
+                                color: Theme.text;
+                                font-size: Theme.font_size_md;
+                                font-family: Theme.font_ui;
+                                font-weight: Theme.font_weight_strong;
                                 wrap: no-wrap;
+                                overflow: elide;
+                                vertical-alignment: center;
                             }
 
-                            if LedgerData.detail.tier_badge != "" : Tag {
-                                text: LedgerData.detail.tier_badge;
-                                tone: TagTone.charge;
-                                outline: true;
+                            if LedgerData.detail.tier_badge != "" : Rectangle {
+                                horizontal-stretch: 0;
+                                width: i-tier-tag.preferred-width;
+                                height: i-tier-tag.height;
+                                cross-axis-self-alignment: center;
+
+                                i-tier-tag := Tag {
+                                    text: LedgerData.detail.tier_badge;
+                                    tone: TagTone.charge;
+                                    outline: true;
+                                }
                             }
+                        }
+
+                        Text {
+                            text: LedgerData.detail.date_text;
+                            color: Theme.text_dim;
+                            font-size: Theme.font_size_xs;
+                            font-family: Theme.font_mono;
+                            wrap: no-wrap;
                         }
                     }
                 }
@@ -368,14 +379,6 @@ export component DetailDrawer inherits Rectangle {
                         font-family: Theme.font_ui;
                     }
 
-                    if LedgerData.detail.basis_line != "" : Text {
-                        text: LedgerData.detail.basis_line;
-                        color: Theme.text;
-                        font-size: Theme.font_size_xs;
-                        font-family: Theme.font_mono;
-                        wrap: word-wrap;
-                    }
-
                     if LedgerData.detail.tier_line != "" : Text {
                         text: LedgerData.detail.tier_line;
                         color: LedgerData.detail.tier_badge != "" ? Theme.charge_ink : Theme.text_dim;
@@ -453,14 +456,6 @@ export component DetailDrawer inherits Rectangle {
                     // 折合展示币种的金额与所用汇率（ui.md §4.3）
                     if LedgerData.detail.converted_line != "" : Text {
                         text: LedgerData.detail.converted_line;
-                        color: Theme.text_dim;
-                        font-size: Theme.font_size_xs;
-                        font-family: Theme.font_ui;
-                        wrap: word-wrap;
-                    }
-
-                    if LedgerData.detail.source_text != "" : Text {
-                        text: LedgerData.detail.source_text;
                         color: Theme.text_dim;
                         font-size: Theme.font_size_xs;
                         font-family: Theme.font_ui;

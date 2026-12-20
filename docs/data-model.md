@@ -28,7 +28,7 @@
 | `approved_access` | TEXT NULL | 用户批准时的访问声明内容（JSON：读取路径、访问主机、`url` 输入及缺省值），只用于授权对话框标出新增项；内置插件为空 |
 | `extra_roots` | TEXT | 用户手动添加的根目录，JSON 数组 `[{ "id": 根目录 id 或 null, "path": 路径 }]` |
 | `usage_digest` | TEXT NULL | 插件用量部分（`[[root]]`、`[[stream]]`）的摘要；为空或与当前插件不同时按 I06 重读，重读完成后写入 |
-| `dedup_digest` | TEXT NULL | 决定去重键取值的部分的摘要：各数据流的 `dedup`、`on_duplicate`、`document_context` 与规则的 `set`（不含仅用于推理强度与计时字段的上下文变量，规则见 [plugin-spec.md](plugin-spec.md) §11）；与当前插件不同时，重读同时删除该插件来自已消失文件的记录（这些记录的去重键无法按新组成重算，保留会与重读产生的记录重复计数） |
+| `dedup_digest` | TEXT NULL | 决定去重键取值的部分的摘要：各数据流的 `dedup`、`on_duplicate`、`document_context` 与规则的 `set`（不含仅用于推理强度、计时或独立会话信息的上下文；纯会话信息流也不改变用量去重摘要，规则见 [plugin-spec.md](plugin-spec.md) §11）；与当前插件不同时，重读同时删除该插件来自已消失文件的记录（这些记录的去重键无法按新组成重算，保留会与重读产生的记录重复计数） |
 
 插件版本、来源（内置或用户）、加载错误只在内存中，不入库。
 
@@ -96,7 +96,14 @@
 
 ### `session_hours`
 
-迁移 9 的 UTC 整小时会话摘要按小时、插件、会话、模型、计价状态与币种区分，保存请求数、各 token、费用、最近时间，以及有耗时的请求的输出 token 合计与耗时合计（迁移 10）；更新、删除或替换请求时与原始行在同一事务增减。会话查询合并范围内的完整小时，两端不满一小时的部分仍从原始行读取；最新非空的客户端标题取自相应请求。此表不保存对话、工具参数或程序日志。
+迁移 9 的 UTC 整小时会话摘要按小时、插件、会话、模型、计价状态与币种区分，保存请求数、各 token、费用、最近时间，以及有耗时的请求的输出 token 合计与耗时合计（迁移 10）；更新、删除或替换请求时与原始行在同一事务增减。会话查询合并范围内的完整小时，两端不满一小时的部分仍从原始行读取；分组的标题与独立会话信息一起解析。此表不保存对话、工具参数或程序日志。
+
+### `session_info`
+
+迁移 11 新建本地会话信息表。复合主键 `(plugin_id, session)`：相同标识在不同插件中是不同会话。`title` 为真实标题，`title_ts` 为其来源时间（可空）；`prompt` 仅存 [plugin-spec.md](plugin-spec.md) §5.2 截断后的首条提示词短名，`parent` 为同插件的父标识。不存完整提示词。命名元数据不构成请求，不写入小时/日计数，不改变 token 或金额。
+
+会话信息、用量与文件进度交给同一写线程，在同一事务内合并。`session_info_sources` 按 `(file_id, session)` 唯一保存各文件的候选，用读取顺序区分无时间的标题、首条提示词与父标识。重读一个文件只移除该来源，再以 `session_info_sources_key(plugin_id, session)` 重选仍存在的其他来源；清除插件数据与重建同样处理两表。
+会话列表成批读取名称与父关系，不按行发起查询。独立名称使用 `session_info` 复合主键；用量内的非空标题另有部分索引 `usage_plugin_session_title(plugin_id, session, ts DESC, id DESC)`，不索引无标题明细。显示顺序见 [ui.md](ui.md) §4.3。
 
 ### `daily_rollup`
 
@@ -197,7 +204,7 @@ display = "USD"             # 展示币种（全体金额统一）：USD | CNY |
 # 汇率不在设置文件中：由程序联网取得，缓存在数据目录的 `rates.json`（`fetched_at` 与以 USD 为基准的各币种汇率），无手填项。
 
 [overview]
-range = "7d"                # today | 7d | 30d | month | all | custom
+range = "7d"                # today | 24h | 7d | 30d | month | all | custom；24h 恢复近 24 小时，锚点取刷新时的当前分钟
 # custom_start = "2026-11-10T00:00"   # 本地时间，精确到分钟
 # custom_end = "2026-12-09T02:14"
 # custom_end_now = false    # 为 true 时终点随当前时刻，忽略 custom_end
@@ -212,7 +219,7 @@ order = "remaining"         # 账户排序：remaining（剩余比例升序）| 
 order = []                # 软件顺序（插件 id 数组），设置的插件列表与概览客户端按钮共用；未列出的插件排在最后，按 id 排序
 
 [update]
-automatic = false           # 启动时自动检查更新
+automatic = false           # 自动检查更新：开启后启动时检查一次，之后距上次检查（含手动）结束满 5 分钟再检查；关闭后不再自动检查
 channel = "release"        # 更新通道：release（正式版）| nightly（每日构建）
 
 [developer]

@@ -22,14 +22,14 @@ use super::{
     money_conversion,
     overview::{LoadSlot, PollOutcome, sync_rows},
     plugin_meta::{PluginMeta, PluginMetas, insert_plugin},
-    range_model::RangeSelection,
+    range_model::RangeSnapshot,
     ui::{ClientBarData, ClientItem, ClientMotion, MainView, MainWindow, Theme},
     views::ViewContext,
 };
 use crate::{
     bridge::panel::PANEL_EMPTY_VALUE,
     rates::ExchangeRates,
-    settings::{Currency as SettingsCurrency, Money as MoneySettings, Settings},
+    settings::{Currency as SettingsCurrency, Settings},
 };
 
 #[derive(Debug, Error)]
@@ -48,9 +48,9 @@ struct Load {
     plugins: PluginMetas,
 }
 
-fn load(db_path: &Path, data_dir: &Path, selection: RangeSelection) -> Result<Load, LoadError> {
+fn load(db_path: &Path, data_dir: &Path, selection: RangeSnapshot) -> Result<Load, LoadError> {
     let connection = store::open_read_only(db_path)?;
-    let resolved = selection.resolve_now(|| store::query_first_usage_day(&connection))?;
+    let resolved = selection.resolve(|| store::query_first_usage_day(&connection))?;
     let (registry, _) = crate::usage::load_plugin_registry(
         db_path,
         crate::resources::builtin_plugins(),
@@ -78,7 +78,7 @@ fn load(db_path: &Path, data_dir: &Path, selection: RangeSelection) -> Result<Lo
 }
 
 /// 插件列表随任意时间的用量记录变化；金额随所选范围的数据变化。
-fn affects(signal: &ChangeSignal) -> bool {
+pub(super) fn affects(signal: &ChangeSignal) -> bool {
     matches!(
         signal,
         ChangeSignal::Usage { .. }
@@ -245,14 +245,15 @@ pub struct ClientBar {
 impl ClientBar {
     /// 在此注册 `ClientBarData` 上的回调。
     pub fn attach(window: &MainWindow, context: ViewContext) -> Rc<RefCell<Self>> {
-        let money = money_conversion(&context.settings.get().money);
+        let settings = context.settings.get();
+        let money = money_conversion(&settings.money);
         let module = Rc::new(RefCell::new(Self {
             context,
             items: Rc::default(),
             load_slot: LoadSlot::default(),
             worker: None,
             money,
-            order: Vec::new(),
+            order: settings.plugins.order,
             known: Vec::new(),
         }));
         let data = window.global::<ClientBarData>();
@@ -298,7 +299,11 @@ impl ClientBar {
         let settings = Rc::clone(&module.borrow().context.settings);
         settings.on_change(move |settings| {
             if let Some(module) = weak.upgrade() {
-                module.borrow_mut().on_settings_changed(settings);
+                let changed = module.borrow_mut().update_settings(settings);
+                if changed {
+                    let context = module.borrow().context.clone();
+                    context.settings_refresh();
+                }
             }
         });
 
@@ -306,21 +311,14 @@ impl ClientBar {
     }
 
     /// 设置里的软件顺序变化时重读；其余设置变化只影响金额换算。
-    fn on_settings_changed(&mut self, settings: &Settings) {
-        if settings.plugins.order != self.order {
-            self.reload();
-            return;
+    fn update_settings(&mut self, settings: &Settings) -> bool {
+        let money = money_conversion(&settings.money);
+        if self.order == settings.plugins.order && self.money == money {
+            return false;
         }
-        self.on_money_changed(&settings.money);
-    }
-
-    fn on_money_changed(&mut self, money: &MoneySettings) {
-        let next = money_conversion(money);
-        if self.money == next {
-            return;
-        }
-        self.money = next;
-        self.reload();
+        self.order.clone_from(&settings.plugins.order);
+        self.money = money;
+        true
     }
 
     /// 按钮选中软件；空标识为“全部”。
@@ -336,7 +334,7 @@ impl ClientBar {
         let (sender, receiver) = bounded(1);
         let db_path = self.context.env.db_path.clone();
         let data_dir = self.context.env.data_dir.clone();
-        let selection = self.context.range();
+        let selection = self.context.range_snapshot();
         let window = self.context.window.clone();
         let spawned = thread::Builder::new()
             .name("pikatok-client-bar-query".into())
@@ -358,13 +356,6 @@ impl ClientBar {
                 eprintln!("启动客户端按钮后台查询失败：{error}");
                 self.load_slot.clear_pending();
             }
-        }
-    }
-
-    /// 写线程发出变更信号时按需重读。
-    pub fn data_changed(&mut self, signal: &ChangeSignal) {
-        if affects(signal) {
-            self.reload();
         }
     }
 
@@ -416,6 +407,12 @@ impl ClientBar {
             // 隐藏的筛选栏不运行时间轴，再次打开从当前模型直接显示。
             data.set_motion_items(ModelRc::default());
             data.set_sampled_fraction(1.);
+        } else if dragging
+            .is_some_and(|id| data.get_drag_moved() && data.get_drag_id().as_str() == id)
+        {
+            // 拖动松手的回落由 client_bar.slint 的浮起层接续；其余按钮已让位，不叠加轨迹层。
+            data.set_motion_items(ModelRc::default());
+            data.set_sampled_fraction(1.);
         } else if self.items.row_count() != 0
             && !old
                 .iter()
@@ -425,8 +422,6 @@ impl ClientBar {
             let fraction = data.get_sampled_fraction();
             let previous: Vec<_> = data.get_motion_items().iter().collect();
             let mut tracks = Vec::new();
-            let drag =
-                dragging.filter(|id| data.get_drag_moved() && data.get_drag_id().as_str() == *id);
             for item in new
                 .iter()
                 .chain(old.iter())
@@ -442,15 +437,8 @@ impl ClientBar {
                 let source = old.iter().position(|r| r.plugin_id == id);
                 let target = new.iter().position(|r| r.plugin_id == id);
                 let previous = previous.iter().find(|r| r.item.plugin_id == id);
-                let landing = drag == Some(id.as_str());
-                let from = if landing {
-                    (data.get_drag_x() - data.get_grab_x() - data.get_all_button_width())
-                        / data.get_button_width()
-                } else if let Some(t) = previous {
+                let from = if let Some(t) = previous {
                     t.from + (t.to - t.from) * fraction
-                } else if drag.is_some() && !landing {
-                    // Other items have already yielded during a drag.
-                    target.or(source).unwrap_or(0) as f32
                 } else {
                     source.or(target).unwrap_or(0) as f32
                 };
@@ -463,11 +451,7 @@ impl ClientBar {
                     to: target.map_or(from, |v| v as f32),
                     start_alpha,
                     end_alpha: if target.is_some() { 1.0 } else { 0.0 },
-                    start_scale: if landing {
-                        window.global::<Theme>().get_drag_scale()
-                    } else {
-                        1.0
-                    },
+                    start_scale: 1.0,
                 });
             }
             data.set_motion_items(ModelRc::new(VecModel::from(tracks)));

@@ -626,3 +626,138 @@ fn detection_declarations_match_editor_cases_and_reject_markers_in_declared_data
         );
     }
 }
+
+#[test]
+fn session_info_only_changes_replay_present_files_and_preserve_vanished_usage() {
+    let dir = Temp::new();
+    let original = dir.load(&[builtin("example-agent", USAGE)], &[]);
+    let saved = row(&original[0], true);
+    let plan = |text: &str, state: &PluginStateRow| {
+        let loaded = dir.load(
+            &[builtin("example-agent", text)],
+            std::slice::from_ref(state),
+        );
+        assert!(loaded[0].errors.is_empty(), "{:?}", loaded[0].errors);
+        compare_digests(&loaded, std::slice::from_ref(state))
+    };
+    let extra = r#"
+[[stream]]
+id = "names"
+globs = ["names/*.json"]
+format = "json"
+records = "/names"
+document_context = { sid = {path="/id"} }
+[[stream.rule]]
+session_info = {session={ctx="sid"},title={path="/name"}}
+"#;
+    let mixed = format!(
+        "{USAGE}\nsession_info = {{session={{ctx='session'}}, parent={{ctx='ancestor'}}}}\n"
+    );
+    let helper =
+        "[[stream.rule]]\nwhen=[{path='/kind',eq='link'}]\nset={ancestor={path='/parent'}}\n";
+    let mixed = mixed.replacen("[[stream.rule]]", &format!("{helper}\n[[stream.rule]]"), 1);
+    for text in [
+        format!("{USAGE}{extra}"),
+        mixed.clone(),
+        format!("{mixed}{extra}"),
+    ] {
+        let actions = plan(&text, &saved);
+        assert_eq!(actions.len(), 1);
+        assert!(actions[0].reread_needed && !actions[0].drop_vanished);
+        assert_eq!(
+            actions[0].dedup_digest,
+            original[0].digests.as_ref().unwrap().dedup
+        );
+    }
+    // 已有上下文过去未被引用，本次只增加使用它的输出，也不得删除消失文件。
+    let old_with_helper = mixed.split("\nsession_info =").next().unwrap();
+    let original = dir.load(&[builtin("example-agent", old_with_helper)], &[]);
+    let actions = plan(&mixed, &row(&original[0], true));
+    assert_eq!(actions.len(), 1);
+    assert!(!actions[0].drop_vanished);
+    // 真正改了所属请求的键时仍需裁决历史，不能被以上特例覆盖。
+    let changed = mixed.replace(
+        "emit.dedup = [{ ctx = \"session\" }",
+        "emit.dedup = [{ ctx = \"ancestor\" }",
+    );
+    assert!(plan(&changed, &saved)[0].drop_vanished);
+}
+
+#[test]
+fn session_only_set_and_guard_do_not_drop_vanished_usage_on_upgrade() {
+    let dir = Temp::new();
+    let load = |text: &str| {
+        let mut plugins = dir.load(&[builtin("example-agent", text)], &[]);
+        let plugin = plugins.remove(0);
+        assert!(plugin.errors.is_empty(), "{:?}", plugin.errors);
+        plugin
+    };
+    let original = load(USAGE);
+    let extra = r#"
+[[stream.rule]]
+set = { name_ready = { path = "/ready" }, parent_id = { path = "/parent" } }
+[[stream.rule]]
+when = [{ ctx = "name_ready", eq = true }]
+set = { display_name = {path = "/name"} }
+session_info = {session={ctx="session"}, title={ctx="display_name"}, parent={ctx="parent_id"}}
+"#;
+    let text = format!("{USAGE}{extra}");
+    let changed = load(&text);
+    let plan = |plugin: &LoadedPlugin, saved: &PluginStateRow| {
+        compare_digests(std::slice::from_ref(plugin), std::slice::from_ref(saved))
+    };
+    let assert_preserved = |plugin: &LoadedPlugin, saved: &PluginStateRow| {
+        let actions = plan(plugin, saved);
+        assert_eq!(actions.len(), 1);
+        assert!(actions[0].reread_needed && !actions[0].drop_vanished);
+    };
+    let saved = row(&original, true);
+    assert_preserved(&changed, &saved);
+    let canonical = row(&changed, true);
+    assert_preserved(&original, &canonical);
+
+    // 从两个修前清单的实际导入记录取得；分别对应尚未输出会话信息的清单，
+    // 以及已经有会话信息、但旧算法仍把受条件约束的 set 算入的清单。
+    for (usage, dedup) in [
+        (
+            "a4580331358fedd19a89daa15010e31470a7a15c9ea71dbb8dbc9e969d149e88",
+            "e497f1ee977944fe5e36fc4e4ec040f040df34315c8d30c663b51121598cc0fa",
+        ),
+        (
+            "a7bd267065abf31a1b99592042c9bf8b8ae4e69b0111e7c633606de823322b81",
+            "c7a6b9051f35f120936d81fc2b61a677e43823ace35b6bf5603aeef8ee2b398f",
+        ),
+    ] {
+        let mut prior = canonical.clone();
+        prior.usage_digest = Some(usage.into());
+        prior.dedup_digest = Some(dedup.into());
+        assert_preserved(&changed, &prior);
+        for field in ["name_ready", "display_name"] {
+            let shared = load(&text.replace(
+                "emit.dedup = [{ ctx = \"session\" }",
+                &format!("emit.dedup = [{{ ctx = \"{field}\" }}"),
+            ));
+            assert!(plan(&shared, &saved)[0].drop_vanished);
+            assert!(plan(&shared, &prior)[0].drop_vanished);
+        }
+    }
+
+    let names_edited = load(
+        &text
+            .replace("/name", "/new_title")
+            .replace("/ready", "/new_ready")
+            .replace("/parent", "/new_parent"),
+    );
+    assert_preserved(&names_edited, &canonical);
+    assert_preserved(&changed, &row(&names_edited, true));
+
+    let accounting = text.replace(
+        "emit.dedup = [{ ctx = \"session\" }",
+        "emit.dedup = [{ ctx = \"display_name\" }",
+    );
+    let accounting_saved = row(&load(&accounting), true);
+    let changed_shared_guard = load(&accounting.replace("/ready", "/new_ready"));
+    assert!(plan(&changed_shared_guard, &accounting_saved)[0].drop_vanished);
+    let changed_shared_set = load(&accounting.replace("/name", "/new_title"));
+    assert!(plan(&changed_shared_set, &accounting_saved)[0].drop_vanished);
+}

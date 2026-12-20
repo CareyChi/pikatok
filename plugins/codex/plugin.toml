@@ -1,6 +1,7 @@
 #:schema ../plugin.schema.json
 [plugin]
 api_version = 1
+min_app = "0.1.0"
 id = "codex"
 name = "Codex CLI"
 badge = "CX"
@@ -145,6 +146,25 @@ set = { request_started = { path = "/timestamp" } }
 [[stream.rule]]
 when = [{ path = "/type", eq = "token_usage_record" }]
 set = { request_from = { ctx = "request_started" }, request_to = { path = "/timestamp" } }
+[[stream.rule]]
+when = [{ path = "/type", eq = "session_meta" }]
+[stream.rule.session_info]
+session = { path = "/payload/id" }
+parent = { first = [{ path = "/payload/parent_thread_id" }, { path = "/payload/source/subagent/thread_spawn/parent_thread_id" }] }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "event_msg" }, { path = "/payload/type", eq = "user_message" }, { path = "/payload/message", matches = "\\S" }, { not = { path = "/payload/message", matches = "(?i)^\\s*(?:</?(?:environment_context|environment_details|system[-_]reminder|system-instruction|command-(?:name|message|args)|local-command-[\\w-]+|tool(?:_result|_response)|ide_(?:opened_file|selection|open_info)|attached_files|file_contents|user_info|workspace_context|turn_aborted|agent-instructions|instructions|subagent_notification|skill|skills_instructions|permissions instructions|app-context|open_files|environment|runtime_context)\\b|#\\s*AGENTS\\.md\\s+instructions\\b|\\[Request interrupted by user\\b|This session is being continued from a previous conversation\\b|This is the .*environment context\\b)" } }]
+[stream.rule.session_info]
+session = { ctx = "session" }
+prompt = { path = "/payload/message" }
+time = { path = "/timestamp", time = "rfc3339" }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "response_item" }, { path = "/payload/type", eq = "message" }, { path = "/payload/role", eq = "user" }, { path = "/payload/content/0", exists = true }]
+[stream.rule.session_info]
+session = { ctx = "session" }
+prompt = { find = { path = "/payload/content" }, where = [{ path = "/type", eq = "input_text" }, { path = "/text", matches = "\\S" }, { not = { path = "/text", matches = "(?i)^\\s*(?:</?(?:environment_context|environment_details|system[-_]reminder|system-instruction|command-(?:name|message|args)|local-command-[\\w-]+|tool(?:_result|_response)|ide_(?:opened_file|selection|open_info)|attached_files|file_contents|user_info|workspace_context|turn_aborted|agent-instructions|instructions|subagent_notification|skill|skills_instructions|permissions instructions|app-context|open_files|environment|runtime_context)\\b|#\\s*AGENTS\\.md\\s+instructions\\b|\\[Request interrupted by user\\b|This session is being continued from a previous conversation\\b|This is the .*environment context\\b)" } }], value = "/text" }
+time = { path = "/timestamp", time = "rfc3339" }
 
 [[stream]]
 id = "zstd"
@@ -270,6 +290,25 @@ set = { request_started = { path = "/timestamp" } }
 [[stream.rule]]
 when = [{ path = "/type", eq = "token_usage_record" }]
 set = { request_from = { ctx = "request_started" }, request_to = { path = "/timestamp" } }
+[[stream.rule]]
+when = [{ path = "/type", eq = "session_meta" }]
+[stream.rule.session_info]
+session = { path = "/payload/id" }
+parent = { first = [{ path = "/payload/parent_thread_id" }, { path = "/payload/source/subagent/thread_spawn/parent_thread_id" }] }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "event_msg" }, { path = "/payload/type", eq = "user_message" }, { path = "/payload/message", matches = "\\S" }, { not = { path = "/payload/message", matches = "(?i)^\\s*(?:</?(?:environment_context|environment_details|system[-_]reminder|system-instruction|command-(?:name|message|args)|local-command-[\\w-]+|tool(?:_result|_response)|ide_(?:opened_file|selection|open_info)|attached_files|file_contents|user_info|workspace_context|turn_aborted|agent-instructions|instructions|subagent_notification|skill|skills_instructions|permissions instructions|app-context|open_files|environment|runtime_context)\\b|#\\s*AGENTS\\.md\\s+instructions\\b|\\[Request interrupted by user\\b|This session is being continued from a previous conversation\\b|This is the .*environment context\\b)" } }]
+[stream.rule.session_info]
+session = { ctx = "session" }
+prompt = { path = "/payload/message" }
+time = { path = "/timestamp", time = "rfc3339" }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "response_item" }, { path = "/payload/type", eq = "message" }, { path = "/payload/role", eq = "user" }, { path = "/payload/content/0", exists = true }]
+[stream.rule.session_info]
+session = { ctx = "session" }
+prompt = { find = { path = "/payload/content" }, where = [{ path = "/type", eq = "input_text" }, { path = "/text", matches = "\\S" }, { not = { path = "/text", matches = "(?i)^\\s*(?:</?(?:environment_context|environment_details|system[-_]reminder|system-instruction|command-(?:name|message|args)|local-command-[\\w-]+|tool(?:_result|_response)|ide_(?:opened_file|selection|open_info)|attached_files|file_contents|user_info|workspace_context|turn_aborted|agent-instructions|instructions|subagent_notification|skill|skills_instructions|permissions instructions|app-context|open_files|environment|runtime_context)\\b|#\\s*AGENTS\\.md\\s+instructions\\b|\\[Request interrupted by user\\b|This session is being continued from a previous conversation\\b|This is the .*environment context\\b)" } }], value = "/text" }
+time = { path = "/timestamp", time = "rfc3339" }
 
 [[credential]]
 id = "session"
@@ -474,3 +513,36 @@ kind = "event"
 when = [{ path = "/type", eq = "compacted" }]
 text = { const = "压缩" }
 time = { path = "/timestamp" }
+
+[[stream]]
+id = "session-names"
+globs = ["session_index.jsonl"]
+format = "jsonl"
+
+[[stream.rule]]
+when = [{ path = "/thread_name", exists = true }]
+[stream.rule.session_info]
+session = { path = "/id" }
+title = { path = "/thread_name" }
+time = { path = "/updated_at", time = "rfc3339" }
+
+[[stream]]
+id = "thread-names"
+globs = ["state_*.sqlite"]
+format = "sqlite"
+query = "SELECT t.id, t.name, t.title AS first_prompt, t.updated_at AS cursor_s,\n       e.parent_thread_id AS parent_id\nFROM threads AS t LEFT JOIN thread_spawn_edges AS e ON e.child_thread_id = t.id\nWHERE t.updated_at >= :cursor ORDER BY t.updated_at, t.id"
+cursor = "cursor_s"
+
+[[stream.rule]]
+[stream.rule.session_info]
+session = { path = "/id" }
+title = { path = "/name" }
+parent = { path = "/parent_id" }
+time = { path = "/cursor_s", time = "unix_s" }
+
+[[stream.rule]]
+when = [{ path = "/first_prompt", matches = "\\S" }, { not = { path = "/first_prompt", matches = "(?i)^\\s*(?:</?(?:environment_context|environment_details|system[-_]reminder|system-instruction|command-(?:name|message|args)|local-command-[\\w-]+|tool(?:_result|_response)|ide_(?:opened_file|selection|open_info)|attached_files|file_contents|user_info|workspace_context|turn_aborted|agent-instructions|instructions|subagent_notification|skill|skills_instructions|permissions instructions|app-context|open_files|environment|runtime_context)\\b|#\\s*AGENTS\\.md\\s+instructions\\b|\\[Request interrupted by user\\b|This session is being continued from a previous conversation\\b|This is the .*environment context\\b)" } }]
+[stream.rule.session_info]
+session = { path = "/id" }
+prompt = { path = "/first_prompt" }
+time = { path = "/cursor_s", time = "unix_s" }

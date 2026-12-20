@@ -53,6 +53,8 @@ pub struct PluginDigests {
     pub access: String,
     pub usage: String,
     pub dedup: String,
+    /// 老清单中既有上下文后来只供标题使用时，仍识别其原有去重摘要。
+    previous_session_context: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -256,10 +258,21 @@ fn prepare_plugin(
     // E01 类型只支持反序列化。用同一份已校验清单的 TOML 树提取摘要字段。
     let raw: Table = text.parse().map_err(ManifestError::from)?;
     let access = access_declaration(&raw);
+    let dedup = dedup_declaration(&raw, SessionContext::WithSet);
+    let mut previous_session_context = Vec::new();
+    if tables(&raw, "stream").any(|s| tables(s, "rule").any(|r| r.contains_key("session_info"))) {
+        for old in [SessionContext::Retain, SessionContext::OutputOnly] {
+            let prior = dedup_declaration(&raw, old);
+            if prior != dedup {
+                previous_session_context.push(digest(&prior)?);
+            }
+        }
+    }
     let digests = PluginDigests {
         access: digest(&access)?,
         usage: digest(&select(&raw, &["root", "stream"]))?,
-        dedup: digest(&dedup_declaration(&raw))?,
+        dedup: digest(&dedup)?,
+        previous_session_context,
     };
     plugin.status = status(
         plugin.source,
@@ -304,8 +317,13 @@ pub fn compare_digests(plugins: &[LoadedPlugin], rows: &[PluginStateRow]) -> Vec
             let row = rows.get(plugin.id.as_str());
             let old_usage = row.and_then(|row| row.usage_digest.as_deref());
             let old_dedup = row.and_then(|row| row.dedup_digest.as_deref());
-            let drop_vanished = old_dedup != Some(digests.dedup.as_str());
-            let reread_needed = drop_vanished || old_usage != Some(digests.usage.as_str());
+            let drop_vanished = old_dedup != Some(digests.dedup.as_str())
+                && !digests
+                    .previous_session_context
+                    .iter()
+                    .any(|previous| old_dedup == Some(previous.as_str()));
+            let reread_needed = old_dedup != Some(digests.dedup.as_str())
+                || old_usage != Some(digests.usage.as_str());
             reread_needed.then(|| RereadAction {
                 id: plugin.id.clone(),
                 reread_needed,
@@ -411,7 +429,14 @@ fn normalize_strings(values: &mut Vec<Value>, lowercase: bool) {
 // - 推强度上下文沿用旧规则：只排除仅被 emit.effort 直接读取、且未被任何其他位置（含其他 set）引用的变量；
 // - 计时上下文允许沿 set 依赖做间接闭包，只从 emit.duration_ms、emit.first_token_ms 出发；
 // - 未声明这两个计时字段的清单结果与旧算法逐字节一致。
-fn excluded_display_context(stream: &Table) -> BTreeSet<&str> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionContext {
+    Retain,
+    OutputOnly,
+    WithSet,
+}
+
+fn excluded_display_context(stream: &Table, mode: SessionContext) -> BTreeSet<&str> {
     fn refs<'a>(value: &'a Value, into: &mut BTreeSet<&'a str>) {
         match value {
             Value::Table(t) => {
@@ -430,11 +455,55 @@ fn excluded_display_context(stream: &Table) -> BTreeSet<&str> {
     let mut timing_roots = BTreeSet::new();
     let mut other_roots = BTreeSet::new();
     let mut set_deps: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let with_set = mode == SessionContext::WithSet
+        && tables(stream, "rule").any(|r| r.contains_key("session_info"));
     if let Some(doc) = stream.get("document_context") {
-        refs(doc, &mut other_roots);
+        if with_set && let Some(vars) = doc.as_table() {
+            for (name, expr) in vars {
+                refs(expr, set_deps.entry(name).or_default());
+            }
+        } else {
+            refs(doc, &mut other_roots);
+        }
     }
     for rule in tables(stream, "rule") {
+        let info_only = rule.contains_key("session_info")
+            && !["emit", "quota", "set"]
+                .iter()
+                .any(|key| rule.contains_key(*key));
+        let sets = rule.get("set").and_then(Value::as_table);
+        let metadata_output = rule.contains_key("session_info")
+            && !rule.contains_key("emit")
+            && !rule.contains_key("quota");
+        if with_set
+            && metadata_output
+            && let Some(sets) = sets
+        {
+            timing_roots.extend(sets.keys().map(String::as_str));
+        }
         for (key, value) in rule {
+            let control = matches!(key.as_str(), "when" | "each");
+            // 条件限定这个 set 何时生效；若该变量也参与用量，它及条件依赖都必须保留。
+            if with_set
+                && control
+                && !rule.contains_key("emit")
+                && !rule.contains_key("quota")
+                && let Some(sets) = sets
+            {
+                for target in sets.keys() {
+                    refs(value, set_deps.entry(target).or_default());
+                }
+                if metadata_output {
+                    refs(value, &mut timing_roots);
+                }
+                continue;
+            }
+            if key == "session_info" || (info_only && control) {
+                if mode != SessionContext::Retain {
+                    refs(value, &mut timing_roots);
+                }
+                continue;
+            }
             if key == "emit" {
                 if let Some(emit) = value.as_table() {
                     for (field, expr) in emit {
@@ -499,13 +568,34 @@ fn excluded_display_context(stream: &Table) -> BTreeSet<&str> {
     excluded
 }
 
-fn dedup_declaration(raw: &Table) -> Table {
+fn dedup_declaration(raw: &Table, mode: SessionContext) -> Table {
     let streams = tables(raw, "stream").filter_map(|stream| {
+        let has_info = tables(stream, "rule").any(|r| r.contains_key("session_info"));
+        if has_info
+            && !tables(stream, "rule").any(|r| r.contains_key("emit") || r.contains_key("quota"))
+        {
+            // 独立元数据流没有可重新裁决的用量，即使它有自己的上下文。
+            return None;
+        }
         let mut fields = select(stream, &["document_context"]);
-        let excluded = excluded_display_context(stream);
+        let excluded = excluded_display_context(stream, mode);
+        if has_info
+            && mode != SessionContext::Retain
+            && let Some(Value::Table(doc)) = fields.get_mut("document_context")
+        {
+            // 旧算法保留了仅供 effort / 耗时使用的文档上下文，只跳过本次新增的元数据专用变量。
+            let prior = excluded_display_context(stream, SessionContext::Retain);
+            doc.retain(|key, _| !excluded.contains(key) || prior.contains(key));
+            if doc.is_empty() {
+                fields.remove("document_context");
+            }
+        }
         let rules: Vec<_> = tables(stream, "rule")
             .filter_map(|rule| {
                 let mut fields = select(rule, &["set", "on_duplicate"]);
+                if rule.contains_key("session_info") && !rule.contains_key("emit") {
+                    fields.remove("on_duplicate");
+                }
                 if !excluded.is_empty()
                     && let Some(Value::Table(set)) = fields.get_mut("set")
                 {

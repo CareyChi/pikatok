@@ -30,9 +30,9 @@ export component Button {
     accessible-label: root.text;
 
     private property <float> hover_t: root.enabled && root.hovered ? 1 : 0;
-    animate hover_t { duration: Theme.motion_hover; easing: ease-out; }
+    animate hover_t { duration: root.enabled && root.hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
     private property <float> active_t: root.enabled && (root.hovered || root.pressed) ? 1 : 0;
-    animate active_t { duration: Theme.motion_hover; easing: ease-out; }
+    animate active_t { duration: root.enabled && root.hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
 
     private property <color> fg: !root.enabled ? Theme.disabled_text
         : root.primary ? Theme.on_charge
@@ -40,7 +40,8 @@ export component Button {
         : Theme.text;
     private property <color> bg: !root.enabled ? Theme.disabled_surface
         : root.primary ? Theme.charge_hover.mix(Theme.charge, root.hover_t)
-        : Theme.surface;
+        : root.danger ? Theme.surface
+        : Theme.hover_fill.mix(Theme.surface, root.hover_t);
     private property <color> border: !root.enabled ? Theme.hairline
         : root.primary ? Theme.charge_border
         : root.danger ? Theme.low

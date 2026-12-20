@@ -286,46 +286,93 @@ component QuotaGroup inherits Rectangle {
     }
 }
 
-// 块内滚动区：高度由父级给定，账户放不下时在块内滚动；滚动条画在块右侧的留白里
+// 块内滚动区：高度由父级给定，账户放不下时在块内滚动；滚动条画在块右侧的留白里。
+// 自行处理滚轮事件，避免 Slint Flickable 在已到头时仍吞掉滚轮（并按 800 ms 捕获）导致
+// “停顿超过 200 ms 后再滚带动表格”失效。
 component QuotaScroller inherits Rectangle {
     in property <bool> interactive: true;
     in property <[QuotaRowView]> rows;
     callback show_tip(string, length, length);
     callback hide_tip();
 
-    i-scroll := Flickable {
+    private property <length> max_scroll: max(Theme.zero, i-content.min-height - self.height);
+    private property <length> scroll_target: Theme.zero;
+    private property <length> scroll_offset: clamp(root.scroll_target, Theme.zero, root.max_scroll);
+    animate scroll_offset { duration: Theme.motion_scroll; easing: ease-out; }
+
+    changed max_scroll => {
+        if root.scroll_target > root.max_scroll {
+            root.scroll_target = root.max_scroll;
+        }
+    }
+
+    // 本轮连续滚动是否由额度块占用：只要额度块因滚轮滚动过，同一轮（间隔 ≤ 200 ms）
+    // 内后续滚轮事件都留在额度块里，到头也不带动下方表格。
+    // 直接记录上次事件时间戳比较，避免 Slint 合并同一回调里的 Timer running=false/true。
+    private property <bool> wheel-locked: false;
+    private property <duration> last-wheel-at;
+
+    // 包裹可视区：QuotaHover 在内层不处理滚轮，事件会冒泡到这里；不会抢走悬停状态。
+    i-wheel := TouchArea {
         x: Theme.zero;
         y: Theme.zero;
         width: parent.width;
         height: parent.height;
-        min-width: Theme.zero;
-        min-height: Theme.zero;
-        content-width: self.width;
-        content-height: max(self.height, i-content.min-height);
 
-        accessible-role: list;
+        scroll-event(event) => {
+            if event.delta-y == 0px || root.max_scroll <= Theme.zero {
+                return EventResult.reject;
+            }
+            let now = animation-tick();
+            if root.wheel-locked && (now - root.last-wheel-at) <= 200ms {
+                root.last-wheel-at = now;
+                root.scroll_target = clamp(root.scroll_target - event.delta-y, Theme.zero, root.max_scroll);
+                return EventResult.accept;
+            }
+            let can_scroll = (event.delta-y < 0px && root.scroll_target < root.max_scroll)
+                || (event.delta-y > 0px && root.scroll_target > Theme.zero);
+            if can_scroll {
+                root.wheel-locked = true;
+                root.last-wheel-at = now;
+                root.scroll_target = clamp(root.scroll_target - event.delta-y, Theme.zero, root.max_scroll);
+                return EventResult.accept;
+            }
+            root.wheel-locked = false;
+            return EventResult.reject;
+        }
 
-        i-content := VerticalLayout {
-            // 内容宽度恒为可视宽度减 4 px：内容右缘与滚动条移到块外之前一致，可滚动与不可滚动时相同
-            width: i-scroll.width - Theme.space_4;
-            spacing: Theme.space_8;
+        i-viewport := Rectangle {
+            x: Theme.zero;
+            y: Theme.zero;
+            width: parent.width;
+            height: parent.height;
+            clip: true;
+            accessible-role: list;
 
-            for row in root.rows : QuotaGroup {
-                entry: row;
-                show_tip(detail, top, bottom) => {
-                    root.show_tip(detail, top, bottom);
-                }
-                hide_tip() => {
-                    root.hide_tip();
+            i-content := VerticalLayout {
+                x: Theme.zero;
+                y: -root.scroll_offset;
+                // 内容宽度恒为可视宽度减 4 px：内容右缘与滚动条移到块外之前一致，可滚动与不可滚动时相同
+                width: i-viewport.width - Theme.space_4;
+                spacing: Theme.space_8;
+
+                for row in root.rows : QuotaGroup {
+                    entry: row;
+                    show_tip(detail, top, bottom) => {
+                        root.show_tip(detail, top, bottom);
+                    }
+                    hide_tip() => {
+                        root.hide_tip();
+                    }
                 }
             }
         }
     }
 
-    // 右缘滚动条：内容放不下时显示，浮在内容上方（声明在 Flickable 之后，故绘制在其上）。
+    // 右缘滚动条：内容放不下时显示，浮在内容上方（声明在可视区之后，故绘制在其上）。
     // 轨道画在块右侧的留白里：留白宽 16 px（概览上半区 padding-right），
     // 轨道右缘距窗口内容区右缘 4 px，故轨道 x = 块右缘 + 16 − 4 − 轨道宽。
-    if i-scroll.content-height > i-scroll.height : i-track := Rectangle {
+    if root.max_scroll > Theme.zero : i-track := Rectangle {
         x: parent.width + Theme.space_16 - Theme.space_4 - self.width;
         y: Theme.zero;
         width: Theme.space_4;
@@ -334,9 +381,9 @@ component QuotaScroller inherits Rectangle {
 
         i-thumb := Rectangle {
             y: max(Theme.zero, min(i-track.height - self.height,
-                (-i-scroll.content-y) / (i-scroll.content-height - i-track.height) * (i-track.height - self.height)));
+                root.scroll_offset / root.max_scroll * (i-track.height - self.height)));
             width: i-track.width;
-            height: max(Theme.space_24, i-track.height * i-track.height / i-scroll.content-height);
+            height: max(Theme.space_24, i-track.height * i-track.height / (i-track.height + root.max_scroll));
             border-radius: Theme.radius_small;
             background: Theme.text_dim;
         }
@@ -350,11 +397,11 @@ component QuotaScroller inherits Rectangle {
 
         key-pressed(event) => {
             if event.text == Key.DownArrow {
-                i-scroll.content-y = max(min(Theme.zero, i-scroll.height - i-scroll.content-height), i-scroll.content-y - Theme.row_height_list);
+                root.scroll_target = clamp(root.scroll_target + Theme.row_height_list, Theme.zero, root.max_scroll);
                 return accept;
             }
             if event.text == Key.UpArrow {
-                i-scroll.content-y = min(Theme.zero, i-scroll.content-y + Theme.row_height_list);
+                root.scroll_target = clamp(root.scroll_target - Theme.row_height_list, Theme.zero, root.max_scroll);
                 return accept;
             }
             return reject;

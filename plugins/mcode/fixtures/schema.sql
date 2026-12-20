@@ -19,5 +19,15 @@ CREATE TABLE local_runtime_token_usage (
 
 CREATE TABLE local_runtime_sessions (
   session_id TEXT PRIMARY KEY,
-  title TEXT
+  title TEXT,
+  parent_session_id TEXT,
+  updated_at_ms INTEGER
+);
+
+CREATE TABLE local_runtime_message_rows (
+  id INTEGER PRIMARY KEY,
+  session_id TEXT NOT NULL,
+  role TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  data_json TEXT NOT NULL
 );

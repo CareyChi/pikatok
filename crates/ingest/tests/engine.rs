@@ -148,6 +148,7 @@ fn engine(dir: &TestDir, streams: &str, states: Vec<FileState>) -> UsageEngine {
 #[derive(Debug)]
 enum Event {
     Batch(Vec<(UsageRecord, DuplicatePolicy)>, Box<FileState>),
+    Names(Vec<model::SessionInfo>),
     Reset(PathBuf),
     Done(String, String, String),
     Quota(Vec<(Vec<QuotaWindow>, Timestamp)>),
@@ -184,6 +185,16 @@ impl Recorder {
 }
 
 impl UsageSink for Recorder {
+    fn batch_with_session_info(
+        &mut self,
+        records: Vec<(UsageRecord, DuplicatePolicy)>,
+        session_info: Vec<model::SessionInfo>,
+        file: FileState,
+        _: bool,
+    ) {
+        self.0.push(Event::Names(session_info));
+        self.batch(records, file);
+    }
     fn batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState) {
         self.0.push(Event::Batch(records, Box::new(file)));
     }
@@ -281,6 +292,85 @@ fn undeclared_compression_is_decided_by_extension() {
 }
 
 #[test]
+fn session_metadata_travels_with_its_checkpoint_for_all_four_source_forms() {
+    let dir = TestDir::new();
+    let mixed = r#"
+[stream.rule.session_info]
+session={const="fictional-same"}
+title={const="fictional title"}
+"#;
+    let prompt_rule = r#"
+[[stream.rule]]
+when=[{path="/kind",eq="name"}]
+[stream.rule.session_info]
+session={const="fictional-same"}
+prompt={path="/text"}
+"#;
+    let streams = format!("{JSONL}{mixed}{prompt_rule}{SQLITE}{mixed}{JSON_DOC}{mixed}");
+    append(&dir.path("plain.jsonl"), &line(1, 4));
+    fs::write(
+        dir.path("packed.jsonl.zst"),
+        zstd::stream::encode_all(line(2, 3).as_bytes(), 1).unwrap(),
+    )
+    .unwrap();
+    fs::write(dir.path("doc.json"), r#"{"items":[{"id":"doc","in":1}]}"#).unwrap();
+    let conn = Connection::open(dir.path("fictional.db")).unwrap();
+    conn.execute_batch("CREATE TABLE events(id INTEGER PRIMARY KEY,total INTEGER); INSERT INTO events VALUES(1,20)").unwrap();
+    drop(conn);
+    let mut all = Recorder::default();
+    let (mut e, mut info, mut count) = (engine(&dir, &streams, vec![]), 0, 0);
+    let report = e.scan_all(&mut all).unwrap();
+    assert_eq!((report.files_read, report.failures.len()), (4, 0));
+    for event in &all.0 {
+        match event {
+            Event::Names(rows) => {
+                for row in rows {
+                    assert_eq!(row.session, "fictional-same");
+                    assert_eq!(row.title.as_deref(), Some("fictional title"));
+                }
+                info += rows.len();
+            }
+            Event::Batch(rows, _) => count += rows.len(),
+            _ => {}
+        }
+    }
+    assert_eq!((count, info), (4, 4));
+    let log = dir.path("plain.jsonl");
+    append(
+        &log,
+        "{\"kind\":\"name\",\"text\":\"  fictional  private body\"}\n",
+    );
+    let mut next = Recorder::default();
+    engine(&dir, &streams, all.states())
+        .on_fs_events(&[log], &mut next)
+        .unwrap();
+    assert!(
+        next.batches()
+            .iter()
+            .all(|(rows, state)| rows.is_empty() && state.bad_records == 0)
+    );
+    let names: Vec<_> = next
+        .0
+        .iter()
+        .filter_map(|e| {
+            if let Event::Names(v) = e {
+                Some(v)
+            } else {
+                None
+            }
+        })
+        .flatten()
+        .collect();
+    assert_eq!(names.len(), 1);
+    assert_eq!(names[0].prompt.as_deref(), Some("fictional pr…"));
+    assert!(
+        !serde_json::to_string(&next.batches()[0].1.context)
+            .unwrap()
+            .contains("private")
+    );
+}
+
+#[test]
 fn truncated_file_is_read_again_from_the_start_with_a_fresh_context() {
     let dir = TestDir::new();
     let log = dir.path("a.jsonl");
@@ -298,6 +388,67 @@ fn truncated_file_is_read_again_from_the_start_with_a_fresh_context() {
     assert_eq!(ids(batches[0].0), ["r7"]);
     // 基准清空：输出等于新文件的累计值，不与旧文件的 200 相减。
     assert_eq!(outputs(batches[0].0), [30]);
+}
+
+#[test]
+fn rejected_metadata_document_reports_source_problem_not_unrecognized_usage() {
+    let dir = TestDir::new();
+    fs::write(dir.path("bad.json"), "{!").unwrap();
+    let streams = r#"
+[[stream]]
+id="labels"
+globs=["*.json"]
+format="json"
+records=""
+[[stream.rule]]
+[stream.rule.session_info]
+session={path="/id"}
+title={path="/name"}
+"#;
+    let mut sink = Recorder::default();
+    engine(&dir, streams, vec![]).scan_all(&mut sink).unwrap();
+    assert_eq!(sink.states().len(), 1);
+    assert_eq!(sink.states()[0].bad_records, 0);
+    assert!(sink.states()[0].last_error.is_some());
+}
+
+#[test]
+fn resuming_an_old_prompt_variable_does_not_copy_original_into_a_new_checkpoint() {
+    let dir = TestDir::new();
+    let log = dir.path("legacy.jsonl");
+    let streams = r#"
+[[stream]]
+id="info"
+globs=["*.jsonl"]
+format="jsonl"
+[[stream.rule]]
+when=[{path="/kind",eq="header"}]
+set={label={path="/message"}}
+[[stream.rule]]
+when=[{path="/kind",eq="usage"}]
+[stream.rule.session_info]
+session={const="fictional-legacy"}
+prompt={ctx="label"}
+"#;
+    append(&log, "{\"kind\":\"header\",\"message\":\"temporary\"}\n");
+    let mut first = Recorder::default();
+    engine(&dir, streams, vec![]).scan_all(&mut first).unwrap();
+    let mut states = first.states();
+    states[0].context.get_mut("vars").unwrap()["label"] =
+        serde_json::json!(format!("0123456789ab{}", "private-tail".repeat(200)));
+    append(&log, "{\"kind\":\"usage\"}\n");
+    let mut next = Recorder::default();
+    engine(&dir, streams, states).scan_all(&mut next).unwrap();
+    assert!(
+        next.0
+            .iter()
+            .any(|e| matches!(e,Event::Names(v) if v[0].prompt.as_deref()==Some("0123456789ab…")))
+    );
+    assert!(next.states().iter().all(|s| {
+        !serde_json::to_string(&s.context)
+            .unwrap()
+            .contains("private-tail")
+    }));
 }
 
 #[test]
@@ -404,6 +555,7 @@ fn reread_clears_everything_first_then_reads_from_the_start() {
                 format!("reset {}", path.file_name().unwrap().to_str().unwrap())
             }
             Event::Batch(records, _) => format!("batch {}", records.len()),
+            Event::Names(rows) => format!("names {}", rows.len()),
             Event::Done(..) => "done".into(),
             Event::Quota(reports) => format!("quota {}", reports.len()),
         })
@@ -964,4 +1116,109 @@ duration_ms = { elapsed = [{ ctx = "start_ts", time = "rfc3339" }, { path = "/ts
             .collect::<Vec<_>>(),
         vec![(5, Some(3000)), (7, Some(3000)), (8, None), (5, None),]
     );
+}
+
+/// 对内置清单的真实扫描入口运行虚构标题样本：元数据错误不增加 bad_records，
+/// 因而还须检查持久化后插件状态实际使用的 last_error。
+#[test]
+fn builtin_title_samples_have_no_persisted_find_errors() {
+    use std::collections::{BTreeSet, HashMap};
+
+    let builtin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let temp = TestDir::new();
+    let mut db = store::open(temp.path("test.db")).unwrap();
+    let mut count = 0;
+    for entry in fs::read_dir(builtin).unwrap() {
+        let dir = entry.unwrap().path();
+        if !dir.join("plugin.toml").is_file() {
+            continue;
+        }
+        let text = fs::read_to_string(dir.join("plugin.toml")).unwrap();
+        let manifest = plugin::parse_manifest(&text).unwrap();
+        let targets: BTreeSet<_> = manifest
+            .stream
+            .iter()
+            .filter(|s| {
+                s.rule.iter().any(|r| {
+                    r.session_info
+                        .as_ref()
+                        .and_then(|info| info.prompt.as_ref())
+                        .is_some_and(|prompt| prompt.find.is_some())
+                })
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        if targets.is_empty() {
+            continue;
+        }
+        let id = manifest.plugin.id;
+        let mut loaded = load_plugins(
+            &[BuiltinPlugin {
+                directory: &id,
+                manifest: &text,
+            }],
+            &temp.path("empty-plugins"),
+            &HostInfo {
+                api_version: 1,
+                version: "1.0.0".parse().unwrap(),
+                other_ids: vec![],
+            },
+            &[],
+        )
+        .unwrap();
+        plugin::enable_explicit_builtins(&mut loaded, &[]);
+        assert_eq!(loaded[0].status, PluginStatus::Enabled, "{id}");
+        // 在独立根目录扫描，避免 SQLite 客户端向仓库中的样本生成 sidecar。
+        let source = dir.join("fixtures/usage/titles/root");
+        let sample = temp.path(&id);
+        for entry in walkdir::WalkDir::new(&source) {
+            let entry = entry.unwrap();
+            if entry.file_type().is_file() {
+                let target = sample.join(entry.path().strip_prefix(&source).unwrap());
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+        let roots = HashMap::from([(
+            id.clone(),
+            vec![plugin::UserRoot {
+                id: None,
+                path: sample,
+            }],
+        )]);
+        let mut capture = Recorder::default();
+        let report = UsageEngine::new(&loaded, &env(&temp), &roots, vec![], file_key)
+            .unwrap()
+            .scan_all(&mut capture)
+            .unwrap();
+        assert!(report.failures.is_empty(), "{id}: {:?}", report.failures);
+        store::register_plugin(&db, &id, None).unwrap();
+        let pricer: model::Pricer = Arc::new(|_| panic!("标题样本不应触发计价"));
+        for (rows, state) in capture.batches() {
+            if targets.contains(&state.stream_id) {
+                store::write_usage(
+                    &mut db,
+                    rows,
+                    store::UsageFile::State(state),
+                    &pricer,
+                    &jiff::tz::TimeZone::UTC,
+                )
+                .unwrap();
+            }
+        }
+        let stats = store::query_stream_stats(&db, Some(&id)).unwrap();
+        assert_eq!(
+            stats
+                .iter()
+                .map(|x| x.stream_id.clone())
+                .collect::<BTreeSet<_>>(),
+            targets,
+            "{id}: 未覆盖全部 find 数据流"
+        );
+        for stat in stats {
+            assert_eq!(stat.last_error, None, "{id}/{}", stat.stream_id);
+        }
+        count += 1;
+    }
+    assert!(count > 0, "应有含 find 的内置标题清单");
 }

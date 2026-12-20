@@ -1,8 +1,4 @@
-use std::{
-    io,
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::{io, path::Path, time::Duration};
 
 #[cfg(any(target_os = "linux", test))]
 pub mod linux;
@@ -22,8 +18,6 @@ pub const PANEL_LOGICAL_WIDTH: f32 = 360.0;
 pub const PANEL_DEFAULT_LOGICAL_HEIGHT: f32 = 240.0;
 /// 电量面板与任务栏/屏幕边缘的逻辑像素间距。
 pub const PANEL_GAP_LOGICAL: f32 = 8.0;
-/// 指针离开面板与托盘图标后到收起面板的等待时间（ui.md §3.2）。
-pub const PANEL_LEAVE_DELAY: Duration = Duration::from_millis(300);
 
 /// 物理像素矩形（屏幕坐标，副显示器可为负）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,14 +101,12 @@ pub struct PanelHover {
     icon: Option<PhysicalRect>,
     /// 点击图标后置真，指针离开图标之前不再弹出。
     clicked: bool,
-    outside_since: Option<Instant>,
 }
 
 impl PanelHover {
     /// 指针停在托盘图标上：记下图标位置，返回是否应弹出面板。
     pub fn enter(&mut self, icon: PhysicalRect) -> bool {
         self.icon = Some(icon);
-        self.outside_since = None;
         !self.clicked
     }
 
@@ -134,12 +126,7 @@ impl PanelHover {
     }
 
     /// 按光标位置推进状态，返回面板是否应收起；`panel` 只在面板可见时给出。
-    pub fn tick(
-        &mut self,
-        panel: Option<PhysicalRect>,
-        cursor: Option<PhysicalPoint>,
-        now: Instant,
-    ) -> bool {
+    pub fn tick(&mut self, panel: Option<PhysicalRect>, cursor: Option<PhysicalPoint>) -> bool {
         let Some(icon) = self.icon else {
             return false;
         };
@@ -147,14 +134,9 @@ impl PanelHover {
         if !cursor.is_some_and(|point| icon.contains(point)) {
             self.clicked = false;
         }
-        let outside = panel.is_some_and(|panel| {
+        panel.is_some_and(|panel| {
             !cursor.is_some_and(|point| pointer_keeps_panel(panel, icon, point))
-        });
-        if !outside {
-            self.outside_since = None;
-            return false;
-        }
-        now.duration_since(*self.outside_since.get_or_insert(now)) >= PANEL_LEAVE_DELAY
+        })
     }
 }
 
@@ -320,7 +302,9 @@ pub use window_frame::{
     set_window_region,
 };
 #[cfg(target_os = "windows")]
-pub use window_frame::{raise_window, set_window_alpha, set_window_topmost};
+pub use window_frame::{
+    clear_window_alpha, raise_window, set_window_alpha, set_window_cloaked, set_window_topmost,
+};
 
 pub mod user_env;
 
@@ -390,34 +374,32 @@ mod tests {
     }
 
     #[test]
-    fn panel_hides_only_after_the_pointer_stays_away() {
-        let start = Instant::now();
-        let ms = |value| start + Duration::from_millis(value);
+    fn panel_hides_immediately_when_pointer_leaves() {
         let away = Some(at(100, 100));
         let mut hover = PanelHover::default();
         assert!(hover.enter(ICON));
-        assert!(!hover.tick(Some(PANEL), away, ms(0)));
-        assert!(!hover.tick(Some(PANEL), away, ms(299)));
-        // 回到面板内重新计时
-        assert!(!hover.tick(Some(PANEL), Some(at(1600, 900)), ms(300)));
-        assert!(!hover.tick(Some(PANEL), away, ms(400)));
-        assert!(hover.tick(Some(PANEL), away, ms(700)));
+        // 停在面板、图标或两者之间空隙内都不收起
+        assert!(!hover.tick(Some(PANEL), Some(at(1600, 900))));
+        assert!(!hover.tick(Some(PANEL), Some(at(1712, 1050))));
+        assert!(!hover.tick(Some(PANEL), Some(at(1560, 1036))));
+        // 离开后第一次检查即收起
+        assert!(hover.tick(Some(PANEL), away));
+        assert!(hover.tick(Some(PANEL), None));
     }
 
     #[test]
     fn clicking_the_icon_blocks_the_panel_until_the_pointer_leaves() {
-        let now = Instant::now();
         let mut hover = PanelHover::default();
         assert!(hover.enter(ICON));
         hover.click();
         assert!(!hover.enter(ICON));
-        assert!(!hover.tick(None, Some(at(1712, 1050)), now));
+        assert!(!hover.tick(None, Some(at(1712, 1050))));
         assert!(hover.awaiting_leave());
         hover.leave();
         assert!(hover.enter(ICON));
         // 托盘没有报告离开时按光标位置解除
         hover.click();
-        assert!(!hover.tick(None, Some(at(100, 100)), now));
+        assert!(!hover.tick(None, Some(at(100, 100))));
         assert!(hover.enter(ICON));
     }
 }

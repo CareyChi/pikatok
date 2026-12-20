@@ -25,9 +25,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use jiff::{ToSpan, civil::Date};
+use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use model::TokenCounts;
-use store::{ChangeSignal, CurrencyTotals, DailySeriesPoint, StoreError};
+use store::{ChangeSignal, CurrencyTotals, DailySeriesPoint, HourlySeriesPoint, StoreError};
 
 pub use crate::rates::parse_rate_nano;
 use crate::{
@@ -37,7 +37,7 @@ use crate::{
 
 use self::{
     range_chart::{ChartData, ChartMetric, HeatmapData},
-    range_model::{RangeSelection, ResolvedRange},
+    range_model::{RangeSelection, RangeSnapshot, ResolvedRange},
 };
 
 /// 主窗口默认逻辑尺寸与最小逻辑尺寸（ui.md §4；decisions.md D116）。
@@ -186,26 +186,88 @@ impl WindowGeometry {
 
 type RangeListener = Box<dyn FnMut(RangeSelection) + 'static>;
 
-/// 一次日序列读取：读取时解析出的范围与其逐日数据。
-pub struct RangeSeries {
-    pub resolved: ResolvedRange,
-    pub points: Vec<DailySeriesPoint>,
+/// 保留日序列和小时序列各自的原生粒度；没有记录的桶由图表补齐。
+pub enum RangePoints {
+    Daily(Vec<DailySeriesPoint>),
+    Hourly(Vec<HourlySeriesPoint>, TimeZone),
 }
 
-/// 打开一条只读连接，返回在其上解析所选范围并读取日序列的函数。
+impl From<Vec<DailySeriesPoint>> for RangePoints {
+    fn from(points: Vec<DailySeriesPoint>) -> Self {
+        Self::Daily(points)
+    }
+}
+
+impl RangePoints {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Daily(rows) => rows.len(),
+            Self::Hourly(rows, _) => rows.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+pub struct RangeSeries {
+    pub resolved: ResolvedRange,
+    pub points: RangePoints,
+}
+
+impl RangeSeries {
+    pub fn hourly(resolved: ResolvedRange, points: Vec<HourlySeriesPoint>, zone: TimeZone) -> Self {
+        Self {
+            resolved,
+            points: RangePoints::Hourly(points, zone),
+        }
+    }
+}
+
+/// 独立读取时以调用时刻为准；同一次刷新改用带快照的入口。
 pub fn range_series_reader(
     db_path: &Path,
 ) -> Result<
     impl Fn(RangeSelection, Option<&str>) -> Result<RangeSeries, StoreError> + use<>,
     StoreError,
 > {
-    let connection = store::open_read_only(db_path)?;
+    let read = range_series_reader_at(db_path)?;
     Ok(move |selection: RangeSelection, plugin_id: Option<&str>| {
-        let resolved = selection.resolve_now(|| store::query_first_usage_day(&connection))?;
-        Ok(RangeSeries {
-            points: store::query_daily_series(&connection, resolved.range, plugin_id)?,
-            resolved,
-        })
+        read(
+            RangeSnapshot {
+                selection,
+                at: Timestamp::now(),
+            },
+            plugin_id,
+        )
+    })
+}
+
+/// 用调度方捕获的时刻解析，只执行所需粒度的一次序列查询。
+pub fn range_series_reader_at(
+    db_path: &Path,
+) -> Result<
+    impl Fn(RangeSnapshot, Option<&str>) -> Result<RangeSeries, StoreError> + use<>,
+    StoreError,
+> {
+    let connection = store::open_read_only(db_path)?;
+    Ok(move |snapshot: RangeSnapshot, plugin_id: Option<&str>| {
+        let resolved = snapshot.resolve(|| store::query_first_usage_day(&connection))?;
+        if let Some(hours) = resolved.hours {
+            let rows = store::query_hourly_series(
+                &connection,
+                hours.start,
+                hours.end,
+                hours.count,
+                plugin_id,
+            )?;
+            Ok(RangeSeries::hourly(resolved, rows, TimeZone::system()))
+        } else {
+            Ok(RangeSeries {
+                points: store::query_daily_series(&connection, resolved.range, plugin_id)?.into(),
+                resolved,
+            })
+        }
     })
 }
 
@@ -214,6 +276,8 @@ pub struct RangeRulerState {
     selection: RangeSelection,
     /// 最近一次读到的日序列；首次读取前为空。
     series: Option<RangeSeries>,
+    /// 小时查询等待时，其间的设置、语言或指标重绘仍使用现有图形。
+    series_is_heatmap: bool,
     loading: bool,
     error: Option<String>,
     display_currency: SettingsCurrency,
@@ -231,6 +295,7 @@ impl RangeRulerState {
         Self {
             selection,
             series: None,
+            series_is_heatmap: false,
             loading: false,
             error: None,
             display_currency,
@@ -283,6 +348,7 @@ impl RangeRulerState {
     }
 
     pub fn apply_series(&mut self, series: RangeSeries) {
+        self.series_is_heatmap = self.selection == RangeSelection::All;
         self.series = Some(series);
         self.loading = false;
         self.error = None;
@@ -307,15 +373,11 @@ impl RangeRulerState {
 
     /// 判断写线程的变更信号是否影响所选范围。
     pub fn should_refresh(&self, signal: &ChangeSignal) -> bool {
-        match signal {
-            ChangeSignal::Usage { days, .. } | ChangeSignal::Purged { days } => {
-                self.selection.watches(days)
-            }
-            ChangeSignal::PricerApplied | ChangeSignal::Repriced | ChangeSignal::RollupRebuilt => {
-                true
-            }
-            _ => false,
+        RangeSnapshot {
+            selection: self.selection,
+            at: Timestamp::now(),
         }
+        .should_refresh(signal)
     }
 
     /// 柱状图当前指标（ui.md §4.1）。
@@ -331,13 +393,23 @@ impl RangeRulerState {
     /// 范围内每天一根柱的数据与纵坐标三档，最近的日期在最左（ui.md §4.1）。
     pub fn chart(&self) -> ChartData {
         match &self.series {
-            Some(series) => range_chart::build_chart(
-                &series.points,
-                series.resolved.days,
-                self.chart_metric,
-                self.display_currency,
-                self.rates,
-            ),
+            Some(series) => match &series.points {
+                RangePoints::Daily(points) => range_chart::build_chart(
+                    points,
+                    series.resolved.days,
+                    self.chart_metric,
+                    self.display_currency,
+                    self.rates,
+                ),
+                RangePoints::Hourly(points, tz) => range_chart::build_hour_chart(
+                    points,
+                    series.resolved.hours.expect("小时序列包含小时范围"),
+                    tz,
+                    self.chart_metric,
+                    self.display_currency,
+                    self.rates,
+                ),
+            },
             None => ChartData {
                 metric: self.chart_metric,
                 bars: Vec::new(),
@@ -351,12 +423,19 @@ impl RangeRulerState {
     /// 范围为“全部”时热力图的块与月份标签（ui.md §4.2）；
     /// 其他范围与尚无日序列时为 `None`，图表位置画柱状图。
     pub fn heatmap(&self) -> Option<HeatmapData> {
-        if self.selection != RangeSelection::All {
+        let keep_heatmap = matches!(
+            self.selection,
+            RangeSelection::Today | RangeSelection::Last24Hours
+        ) && self.series_is_heatmap;
+        if self.selection != RangeSelection::All && !keep_heatmap {
             return None;
         }
         let series = self.series.as_ref()?;
+        let RangePoints::Daily(points) = &series.points else {
+            return None;
+        };
         Some(range_chart::build_heatmap(
-            &series.points,
+            points,
             series.resolved.days,
             self.chart_metric,
             self.display_currency,
@@ -365,7 +444,7 @@ impl RangeRulerState {
     }
 }
 
-/// 日序列查询调度器：快速查询（≤ 16 ms）直接走界面线程只读连接，慢查询转后台线程回填。
+/// 小时序列一律在后台查询；日序列在一次查询超过 16 ms 后转后台。
 pub struct DailySeriesLoader {
     db_path: Option<PathBuf>,
     next_request_id: u64,
@@ -394,6 +473,30 @@ impl DailySeriesLoader {
 
     pub fn should_use_background(&self) -> bool {
         self.prefer_background && self.db_path.is_some()
+    }
+
+    /// 同步日序列直接绘制；后台结果到达前不改图形或设置加载状态。
+    pub fn load_at(
+        &mut self,
+        window: &ui::MainWindow,
+        ruler: &mut RangeRulerState,
+        snapshot: RangeSnapshot,
+        read_sync: impl FnOnce(RangeSnapshot, Option<&str>) -> Result<RangeSeries, StoreError>,
+        on_done: impl FnOnce(u64, Result<RangeSeries, StoreError>) + Send + 'static,
+    ) -> Result<(), StoreError> {
+        if matches!(
+            snapshot.selection,
+            RangeSelection::Today | RangeSelection::Last24Hours
+        ) || self.should_use_background()
+        {
+            self.spawn_background_at(snapshot, ruler.plugin_id().map(str::to_owned), on_done)?;
+        } else {
+            self.bump_request_id();
+            let (series, _) = self.query_sync(|| read_sync(snapshot, ruler.plugin_id()))?;
+            ruler.apply_series(series);
+            range_chart::sync_chart(window, ruler);
+        }
+        Ok(())
     }
 
     pub fn current_request_id(&self) -> u64 {
@@ -426,6 +529,22 @@ impl DailySeriesLoader {
         plugin_id: Option<String>,
         on_done: impl FnOnce(u64, Result<RangeSeries, StoreError>) + Send + 'static,
     ) -> io::Result<u64> {
+        self.spawn_background_at(
+            RangeSnapshot {
+                selection,
+                at: Timestamp::now(),
+            },
+            plugin_id,
+            on_done,
+        )
+    }
+
+    pub fn spawn_background_at(
+        &mut self,
+        snapshot: RangeSnapshot,
+        plugin_id: Option<String>,
+        on_done: impl FnOnce(u64, Result<RangeSeries, StoreError>) + Send + 'static,
+    ) -> io::Result<u64> {
         let db_path = self
             .db_path
             .clone()
@@ -435,8 +554,8 @@ impl DailySeriesLoader {
         let handle = thread::Builder::new()
             .name("pikatok-ruler-query".into())
             .spawn(move || {
-                let result = range_series_reader(&db_path)
-                    .and_then(|read| read(selection, plugin_id.as_deref()));
+                let result = range_series_reader_at(&db_path)
+                    .and_then(|read| read(snapshot, plugin_id.as_deref()));
                 on_done(request_id, result);
             })?;
         self.bg_threads.push(handle);
@@ -610,6 +729,86 @@ mod tests {
     use super::*;
 
     #[test]
+    fn first_hourly_selection_keeps_drawn_bars_until_the_worker_returns() {
+        use slint::{
+            ComponentHandle, Model,
+            platform::{
+                Platform, PlatformError, WindowAdapter,
+                software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+            },
+        };
+        struct Offscreen(Rc<MinimalSoftwareWindow>);
+        impl Platform for Offscreen {
+            fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+                Ok(self.0.clone())
+            }
+        }
+        let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        slint::platform::set_platform(Box::new(Offscreen(adapter))).unwrap();
+        let window = ui::MainWindow::new().unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("pikatok-hourly-dispatch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("test.db");
+        drop(store::open(&db).unwrap());
+        let at: Timestamp = "2026-12-08T03:40:00Z".parse().unwrap();
+        for (previous_selection, selection) in [
+            (RangeSelection::Last7Days, RangeSelection::Today),
+            (RangeSelection::All, RangeSelection::Last24Hours),
+        ] {
+            let mut loader = DailySeriesLoader::new(Some(db.clone()));
+            let mut ruler = RangeRulerState::new(previous_selection, &MoneySettings::default());
+            let previous = RangeSnapshot {
+                selection: ruler.selection(),
+                at,
+            };
+            ruler.apply_series(range_series_reader_at(&db).unwrap()(previous, None).unwrap());
+            range_chart::sync_chart(&window, &ruler);
+            let old_bars: Vec<_> = window.get_chart_bars().iter().collect();
+            let heat = window.global::<ui::HeatmapData>();
+            let was_heatmap = heat.get_active();
+            assert_eq!(was_heatmap, previous_selection == RangeSelection::All);
+            let old_cells: Vec<_> = heat.get_cells().iter().collect();
+            if !was_heatmap {
+                assert_eq!(old_bars.len(), 7);
+            }
+            ruler.select(selection);
+            // 实际保存新预设会通知设置订阅，重绘发生在查询开始之前。
+            range_chart::sync_chart(&window, &ruler);
+            let snapshot = RangeSnapshot { selection, at };
+            let (tx, rx) = std::sync::mpsc::channel();
+            loader
+                .load_at(
+                    &window,
+                    &mut ruler,
+                    snapshot,
+                    |_, _| panic!("首次小时查询不可在界面线程同步读取"),
+                    move |id, result| tx.send((thread::current().id(), id, result)).unwrap(),
+                )
+                .unwrap();
+            assert!(!ruler.is_loading() && !window.get_ruler_loading());
+            range_chart::sync_chart(&window, &ruler);
+            assert_eq!(heat.get_active(), was_heatmap);
+            if was_heatmap {
+                assert_eq!(heat.get_cells().iter().collect::<Vec<_>>(), old_cells);
+            } else {
+                assert_eq!(window.get_chart_bars().iter().collect::<Vec<_>>(), old_bars);
+            }
+            let (worker, id, result) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_ne!(worker, thread::current().id());
+            assert_eq!(id, loader.current_request_id());
+            let series = result.unwrap();
+            assert!(matches!(series.points, RangePoints::Hourly(_, _)));
+            let expected = snapshot.resolve(|| Ok(None)).unwrap().hours.unwrap().count;
+            ruler.apply_series(series);
+            range_chart::sync_chart(&window, &ruler);
+            assert!(!heat.get_active());
+            assert_eq!(window.get_chart_bars().row_count(), expected);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn range_changes_notify_listeners_once() {
         let mut state = RangeRulerState::new(RangeSelection::Last7Days, &MoneySettings::default());
         let observed = Rc::new(RefCell::new(Vec::new()));
@@ -621,6 +820,18 @@ mod tests {
         // 同一个按钮再点一次不重复通知
         assert!(!state.select(RangeSelection::Today));
         assert_eq!(*observed.borrow(), vec![RangeSelection::Today]);
+    }
+
+    #[test]
+    fn rolling_window_reloads_on_in_range_usage() {
+        let today = jiff::Zoned::now().date();
+        let state = RangeRulerState::new(RangeSelection::Last24Hours, &MoneySettings::default());
+        let usage = |d| ChangeSignal::Purged {
+            days: [d].into_iter().collect(),
+        };
+        assert!(state.should_refresh(&usage(today)));
+        assert!(state.should_refresh(&usage(today - 1.day())));
+        assert!(!state.should_refresh(&usage(today - 7.days())));
     }
 
     #[test]
@@ -647,7 +858,11 @@ mod tests {
 
         assert!(state.should_refresh(&ChangeSignal::Repriced));
         assert!(state.should_refresh(&ChangeSignal::RollupRebuilt));
-        assert!(!state.should_refresh(&ChangeSignal::PluginChanged { id: "p".into() }));
+        assert!(state.should_refresh(&ChangeSignal::PluginChanged { id: "p".into() }));
+        assert!(state.should_refresh(&ChangeSignal::FileReset {
+            plugin_id: "p".into(),
+            stream_id: "main".into(),
+        }));
     }
 
     fn sample_rates() -> ExchangeRates {

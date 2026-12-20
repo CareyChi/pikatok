@@ -1532,6 +1532,16 @@
             }
           ]
         },
+        "session_info": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionInfoEmit"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "set": {
           "type": [
             "object",
@@ -1552,6 +1562,58 @@
         }
       },
       "additionalProperties": false
+    },
+    "SessionInfoEmit": {
+      "type": "object",
+      "properties": {
+        "parent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "prompt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "$ref": "#/$defs/Expr"
+        },
+        "time": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "session"
+      ]
     },
     "Stream": {
       "type": "object",

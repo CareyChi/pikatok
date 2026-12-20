@@ -1159,11 +1159,21 @@ impl DbRow {
     }
 }
 
-/// 样本目录的 `expected.jsonl`、`expected-final.jsonl` 与 `expected-quota.jsonl`（文件不存在时为 `None`）。
+/// 样本目录：用量明细及最终账本必需；额度与会话信息有对应期望文件时才比对。
 struct Expected {
     raw: Vec<Canon>,
     finals: Vec<Canon>,
     quota: Option<Vec<QuotaGroup>>,
+    session_info: Option<Vec<GoldenSessionInfo>>,
+}
+
+#[derive(PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoldenSessionInfo {
+    session: String,
+    title: Option<String>,
+    prompt: Option<String>,
+    parent: Option<String>,
 }
 
 /// 一次导入的产出：原始记录、被动额度、插件与读取问题。
@@ -1181,6 +1191,17 @@ struct Recording {
 }
 
 impl UsageSink for Recording {
+    fn batch_with_session_info(
+        &mut self,
+        records: Vec<(UsageRecord, DuplicatePolicy)>,
+        session_info: Vec<model::SessionInfo>,
+        file: FileState,
+        ranked: bool,
+    ) {
+        self.raw.extend(records.iter().cloned());
+        self.inner
+            .batch_with_session_info(records, session_info, file, ranked);
+    }
     fn batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState) {
         self.raw.extend(records.iter().cloned());
         self.inner.batch(records, file);
@@ -1386,6 +1407,17 @@ fn run_case(
             &mut failures,
         );
 
+        if let Some(expected_info) = expected.session_info {
+            let actual = final_session_info(&db, &manifest.plugin.id)?;
+            if actual != expected_info {
+                // 不回显提示词或标题，即使开发者误用真实数据作样本。
+                failures.push(format!(
+                    "步骤 {number} 会话信息不符：期望 {} 项，实际 {} 项；字段内容不回显",
+                    expected_info.len(),
+                    actual.len()
+                ));
+            }
+        }
         match &expected.quota {
             Some(quota) => compare(
                 &format!("步骤 {number} 被动额度"),
@@ -1604,6 +1636,25 @@ fn final_rows(db: &Path, plugin_id: &str) -> Result<Vec<Canon>, Box<dyn Error>> 
         .collect()
 }
 
+fn final_session_info(
+    db: &Path,
+    plugin_id: &str,
+) -> Result<Vec<GoldenSessionInfo>, Box<dyn Error>> {
+    let connection = store::open_read_only(db)?;
+    let mut statement = connection.prepare(
+        "SELECT session,title,prompt,parent FROM session_info WHERE plugin_id=?1 ORDER BY session",
+    )?;
+    let rows = statement.query_map([plugin_id], |r| {
+        Ok(GoldenSessionInfo {
+            session: r.get(0)?,
+            title: r.get(1)?,
+            prompt: r.get(2)?,
+            parent: r.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 fn read_expected(plugin_id: &str, step: &Path) -> Result<Expected, Box<dyn Error>> {
     let raw = read_lines(&step.join("expected.jsonl"))?
         .iter()
@@ -1624,7 +1675,26 @@ fn read_expected(plugin_id: &str, step: &Path) -> Result<Expected, Box<dyn Error
     } else {
         None
     };
-    Ok(Expected { raw, finals, quota })
+    let info_path = step.join("expected-session-info.jsonl");
+    let session_info = if info_path.try_exists()? {
+        let mut entries = read_lines(&info_path)?
+            .into_iter()
+            .map(|v| {
+                serde_json::from_value::<GoldenSessionInfo>(v)
+                    .map_err(|_| "expected-session-info.jsonl：无效的会话信息结构")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by(|a, b| a.session.cmp(&b.session));
+        Some(entries)
+    } else {
+        None
+    };
+    Ok(Expected {
+        raw,
+        finals,
+        quota,
+        session_info,
+    })
 }
 
 /// 读取 JSON Lines；空行跳过，每行必须是 JSON 值。

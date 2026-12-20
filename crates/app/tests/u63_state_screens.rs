@@ -162,7 +162,6 @@ fn panels(out: &Path, scale: f32, name: &'static str, dark: bool) {
             fills: rows(vec![1., 1., 0.16, 0.]),
             tier: QuotaBlockTier::Mid,
             tone,
-            tick: 0.6,
             percent: "54%".into(),
             reset: "2 天后恢复".into(),
             ..Default::default()

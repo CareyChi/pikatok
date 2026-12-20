@@ -29,8 +29,8 @@ use super::{
     plugins::PluginSettings,
     pricing::Pricing,
     profiles::ProfileSettings,
-    range_model::RangeSelection,
-    ui::{ClientBarData, MainView, MainWindow},
+    range_model::{RangeSelection, RangeSnapshot},
+    ui::{ClientBarData, LedgerData, MainView, MainWindow},
 };
 use crate::{
     bridge::{Bridge, SettingsSaver},
@@ -83,6 +83,14 @@ pub trait ViewModule {
     fn data_changed(&mut self, _signal: &ChangeSignal) {}
     /// 主窗口被打开，与当前页面无关。
     fn window_shown(&mut self) {}
+    /// 暂别概览与返回时不把时间推进当作用户切换筛选。
+    fn pause_overview(&mut self) {
+        self.deactivate();
+    }
+    fn resume_overview(&mut self) {
+        self.activate();
+    }
+    fn refresh_snapshot(&mut self, _signal: Option<&ChangeSignal>) {}
     /// 其他视图跳转到本视图；随后切换页面并调用 `activate`。
     fn navigate(&mut self, _target: &Navigation) {}
     /// 界面语言变化；重新推送由 Rust 拼装的文字。
@@ -160,14 +168,18 @@ pub struct ViewContext {
     pub window: slint::Weak<MainWindow>,
     pub env: Rc<ViewEnv>,
     pub settings: Rc<SharedSettings>,
-    range: Rc<Cell<RangeSelection>>,
+    range: Rc<Cell<RangeSnapshot>>,
     plugin: Rc<RefCell<Option<String>>>,
     shell: Weak<Shell>,
 }
 
 impl ViewContext {
-    /// 时间范围的当前选中项；读取时用 `RangeSelection::resolve_now` 解析。
+    /// 当前范围预设。后台查询使用本次界面刷新时冻结的时刻。
     pub fn range(&self) -> RangeSelection {
+        self.range.get().selection
+    }
+
+    pub(super) fn range_snapshot(&self) -> RangeSnapshot {
         self.range.get()
     }
 
@@ -179,6 +191,12 @@ impl ViewContext {
     /// 选中客户端软件。在下一轮事件循环执行，可在本模块的回调中直接调用。
     pub fn select_plugin(&self, plugin: Option<String>) {
         select_plugin_later(self.shell.clone(), plugin);
+    }
+
+    pub(super) fn settings_refresh(&self) {
+        if let Some(shell) = self.shell.upgrade() {
+            shell.reload_snapshot(None);
+        }
     }
 
     /// 模型移除了当前客户端。只修正筛选；排队期间主动选择了其他项时不再回退。
@@ -201,7 +219,7 @@ impl ViewContext {
     /// 界面语言变化：通知全部视图模块重新推送由 Rust 拼装的文字。
     pub fn language_changed(&self) {
         if let Some(shell) = self.shell.upgrade() {
-            shell.dispatcher.borrow().language_changed();
+            shell.language_changed();
         }
     }
 }
@@ -223,12 +241,28 @@ impl Dispatcher {
 
     /// `None` 表示主窗口已隐藏。
     fn show(&mut self, page: Option<Page>) {
+        self.show_with_filter(page, false);
+    }
+
+    fn show_with_filter(&mut self, page: Option<Page>, filter_changed: bool) {
         if self.page == page {
             return;
         }
-        self.each_on(self.page, |module| module.deactivate());
+        self.each_on(self.page, |module| {
+            if self.page == Some(Page::Overview) && page.is_some() {
+                module.pause_overview();
+            } else {
+                module.deactivate();
+            }
+        });
         self.page = page;
-        self.each_on(page, |module| module.activate());
+        self.each_on(page, |module| {
+            if page == Some(Page::Overview) && !filter_changed {
+                module.resume_overview();
+            } else {
+                module.activate();
+            }
+        });
     }
 
     fn range_changed(&self, range: RangeSelection) {
@@ -261,45 +295,115 @@ impl Dispatcher {
     }
 }
 
+type ChartListener = Box<dyn Fn(RangeSnapshot)>;
 type PluginListener = Box<dyn Fn(Option<&str>)>;
 
 struct Shell {
     window: slint::Weak<MainWindow>,
     visible: Cell<bool>,
+    minimized: Cell<bool>,
+    filter_changed_while_away: Cell<bool>,
+    now: Box<dyn Fn() -> Timestamp>,
     dispatcher: RefCell<Dispatcher>,
     plugin: Rc<RefCell<Option<String>>>,
     client_bar: RefCell<Option<Rc<RefCell<ClientBar>>>>,
+    range: Rc<Cell<RangeSnapshot>>,
+    chart_refresh: RefCell<Option<ChartListener>>,
     plugin_listeners: RefCell<Vec<PluginListener>>,
 }
 
 impl Shell {
+    fn begin_refresh(&self, selection: RangeSelection) -> RangeSnapshot {
+        let snapshot = RangeSnapshot {
+            selection,
+            at: (self.now)(),
+        };
+        self.range.set(snapshot);
+        snapshot
+    }
+
     fn reload_client_bar(&self) {
         if let Some(client_bar) = self.client_bar.borrow().as_ref() {
             client_bar.borrow_mut().reload();
         }
     }
 
-    fn window_shown(&self) {
-        self.dispatcher.borrow().window_shown();
+    fn refresh_header(&self) {
         self.reload_client_bar();
-        self.sync();
+        if let Some(chart) = self.chart_refresh.borrow().as_ref() {
+            chart(self.range.get());
+        }
+    }
+
+    fn reload_snapshot(&self, signal: Option<&ChangeSignal>) {
+        if self.dispatcher.borrow().page != Some(Page::Overview) {
+            // 设置与定价页只同步插件可用性，窗口隐藏时不查询；返回概览或再次显示时一起追至新时刻。
+            if self.dispatcher.borrow().page.is_some() {
+                self.reload_client_bar();
+            }
+            return;
+        }
+        let snapshot = RangeSnapshot {
+            selection: self.range.get().selection,
+            at: (self.now)(),
+        };
+        if signal.is_some_and(|s| !snapshot.should_refresh(s)) {
+            // 其他日期的数据也可能伴随客户端列表变化。只同步列表，不推进四处共享的时刻。
+            self.reload_client_bar();
+            return;
+        }
+        self.range.set(snapshot);
+        self.dispatcher
+            .borrow()
+            .each_on(Some(Page::Overview), |m| m.refresh_snapshot(signal));
+        self.refresh_header();
+    }
+
+    fn window_shown(&self) {
+        self.minimized.set(false);
+        self.dispatcher.borrow().window_shown();
+        if !self.sync() {
+            self.reload_snapshot(None);
+        }
     }
 
     fn range_changed(&self, range: RangeSelection) {
+        self.begin_refresh(range);
+        if self.dispatcher.borrow().page != Some(Page::Overview) {
+            self.filter_changed_while_away.set(true);
+        }
         self.dispatcher.borrow().range_changed(range);
-        self.reload_client_bar();
+        if self.dispatcher.borrow().page.is_some() {
+            self.reload_client_bar();
+        }
+        // 范围尺此时仍在执行 select；返回后装配层用同一快照重载柱图。
     }
 
     fn data_changed(&self, signal: &ChangeSignal) {
-        self.dispatcher.borrow().data_changed(signal);
-        if let Some(client_bar) = self.client_bar.borrow().as_ref() {
-            client_bar.borrow_mut().data_changed(signal);
+        if super::client_bar::affects(signal) {
+            self.reload_snapshot(Some(signal));
+            if self.dispatcher.borrow().page != Some(Page::Overview) {
+                self.dispatcher.borrow().data_changed(signal);
+            }
+        } else {
+            self.dispatcher.borrow().data_changed(signal);
         }
     }
 
     fn language_changed(&self) {
-        self.dispatcher.borrow().language_changed();
-        self.reload_client_bar();
+        if self.dispatcher.borrow().page == Some(Page::Overview) {
+            self.begin_refresh(self.range.get().selection);
+            self.dispatcher
+                .borrow()
+                .each_on(Some(Page::Overview), |module| {
+                    module.pause_overview();
+                    module.resume_overview();
+                });
+            self.refresh_header();
+        } else {
+            self.dispatcher.borrow().language_changed();
+            self.reload_client_bar();
+        }
     }
 
     /// 选中客户端软件：写入选择并通知可见页面与柱状图；
@@ -314,6 +418,9 @@ impl Shell {
     }
 
     fn update_plugin_filter(&self, plugin: Option<&str>) {
+        if self.plugin.borrow().as_deref() == plugin {
+            return;
+        }
         *self.plugin.borrow_mut() = plugin.map(str::to_owned);
         let Some(window) = self.window.upgrade() else {
             return;
@@ -321,14 +428,21 @@ impl Shell {
         window
             .global::<ClientBarData>()
             .set_selected_plugin_id(plugin.unwrap_or_default().into());
-        self.dispatcher.borrow().plugin_changed(plugin);
         for listener in self.plugin_listeners.borrow().iter() {
             listener(plugin);
+        }
+        if self.dispatcher.borrow().page == Some(Page::Overview) {
+            self.begin_refresh(self.range.get().selection);
+            self.dispatcher.borrow().plugin_changed(plugin);
+            self.refresh_header();
+        } else {
+            // 切回概览时统一取时并按新的用户筛选首次载入。
+            self.filter_changed_while_away.set(true);
         }
     }
 
     /// 按窗口状态更新可见页面。
-    fn sync(&self) {
+    fn sync(&self) -> bool {
         let page = self
             .window
             .upgrade()
@@ -342,7 +456,24 @@ impl Shell {
                     MainView::Pricing => Page::Pricing,
                 }
             });
-        self.dispatcher.borrow_mut().show(page);
+        if self.dispatcher.borrow().page == page {
+            return false;
+        }
+        if page == Some(Page::Overview) {
+            self.begin_refresh(self.range.get().selection);
+        }
+        if page == Some(Page::Overview) && self.filter_changed_while_away.replace(false) {
+            if let Some(window) = self.window.upgrade() {
+                window.global::<LedgerData>().invoke_clear_resume();
+            }
+            self.dispatcher.borrow_mut().show_with_filter(page, true);
+        } else {
+            self.dispatcher.borrow_mut().show(page);
+        }
+        if page == Some(Page::Overview) {
+            self.refresh_header();
+        }
+        page == Some(Page::Overview)
     }
 }
 
@@ -384,7 +515,7 @@ thread_local! {
 /// 主窗口的视图模块集合。
 pub struct MainViews {
     shell: Rc<Shell>,
-    range: Rc<Cell<RangeSelection>>,
+    range: Rc<Cell<RangeSnapshot>>,
     plugin: Rc<RefCell<Option<String>>>,
     plugins: Rc<RefCell<PluginSettings>>,
     pricing: Rc<RefCell<Pricing>>,
@@ -402,17 +533,37 @@ impl MainViews {
         settings: Rc<SharedSettings>,
         ruler: &mut RangeRulerState,
     ) -> Self {
+        Self::attach_with_clock(window, bridge, env, settings, ruler, Timestamp::now)
+    }
+
+    /// 使用同一时钟冻结刷新边界；测试可在离屏窗口中精确推进时刻。
+    pub fn attach_with_clock<C>(
+        window: &MainWindow,
+        bridge: &Bridge<C>,
+        env: ViewEnv,
+        settings: Rc<SharedSettings>,
+        ruler: &mut RangeRulerState,
+        now: impl Fn() -> Timestamp + 'static,
+    ) -> Self {
         // 启动时选中“全部”（ui.md §4.1）
         let plugin = Rc::new(RefCell::new(None));
+        let range = Rc::new(Cell::new(RangeSnapshot {
+            selection: ruler.selection(),
+            at: now(),
+        }));
         let shell = Rc::new(Shell {
             window: window.as_weak(),
             visible: Cell::new(false),
+            minimized: Cell::new(false),
+            filter_changed_while_away: Cell::new(false),
+            now: Box::new(now),
             dispatcher: RefCell::default(),
             plugin: Rc::clone(&plugin),
             client_bar: RefCell::default(),
+            range: Rc::clone(&range),
+            chart_refresh: RefCell::default(),
             plugin_listeners: RefCell::default(),
         });
-        let range = Rc::new(Cell::new(ruler.selection()));
         let context = ViewContext {
             window: window.as_weak(),
             env: Rc::new(env),
@@ -457,9 +608,7 @@ impl MainViews {
         });
 
         let weak = Rc::downgrade(&shell);
-        let selected = Rc::clone(&range);
         ruler.on_range_changed(move |next| {
-            selected.set(next);
             if let Some(shell) = weak.upgrade() {
                 shell.range_changed(next);
             }
@@ -511,8 +660,30 @@ impl MainViews {
         self.shell.window_shown();
     }
 
+    /// 最小化事件不清空选区或当前表格。
+    pub fn window_minimized(&self) {
+        self.shell.minimized.set(true);
+    }
+
+    /// 系统任务栏还原与重复的尺寸通知分开处理；托盘主动唤起已消费此标记。
+    pub fn window_restored(&self) {
+        if self.shell.visible.get() && self.shell.minimized.replace(false) {
+            self.shell.window_shown();
+        }
+    }
+
     /// 主窗口隐藏后调用。
     pub fn window_hidden(&self) {
+        let dispatcher = self.shell.dispatcher.borrow();
+        if matches!(dispatcher.page, Some(Page::Settings | Page::Pricing)) {
+            // 暂停的概览可能仍保存打开的阅读器；关闭窗口时必须释放正文预览。
+            dispatcher.each_on(Some(Page::Overview), |module| module.deactivate());
+            if let Some(window) = self.shell.window.upgrade() {
+                // 只清除阅读器侧栏位移，保留普通表的待恢复滚动位置。
+                window.global::<LedgerData>().set_resume_side_offset(-1.0);
+            }
+        }
+        drop(dispatcher);
         self.shell.visible.set(false);
         self.shell.sync();
     }
@@ -522,6 +693,15 @@ impl MainViews {
         navigate_later(Rc::downgrade(&self.shell), target);
     }
 
+    pub fn range_snapshot(&self) -> RangeSnapshot {
+        self.range.get()
+    }
+
+    /// 写线程信号分发至各视图后，把同一快照交给柱状图。
+    pub fn on_chart_refresh(&self, refresh: impl Fn(RangeSnapshot) + 'static) {
+        self.shell.chart_refresh.replace(Some(Box::new(refresh)));
+    }
+
     /// 当前可见页面；主窗口隐藏时为 `None`。
     pub fn page(&self) -> Option<Page> {
         self.shell.dispatcher.borrow().page
@@ -529,7 +709,7 @@ impl MainViews {
 
     /// 视图模块看到的时间范围选中项。
     pub fn range(&self) -> RangeSelection {
-        self.range.get()
+        self.range.get().selection
     }
 
     /// 界面语言变化：通知全部视图模块重新推送由 Rust 拼装的文字。

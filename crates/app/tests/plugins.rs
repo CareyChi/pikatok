@@ -578,6 +578,161 @@ fn check_drag_insert_and_page_pan(harness: &Harness) {
     assert_ne!(clicks.borrow().last().map(String::as_str), Some("demo-0"));
 }
 
+/// 真实按住浮起（不展开、不改序）、短按展开、落位后移除预览，以及左侧目录选中块滑动。
+fn check_long_press_and_nav_slide(harness: &Harness) {
+    harness.window.set_settings_open(false);
+    harness.render();
+    harness.window.global::<Theme>().set_mode(ThemeMode::Light);
+    harness.window.global::<Theme>().set_reduce_motion(false);
+    harness.window.set_settings_open(true);
+    let rows: Vec<_> = (0..12)
+        .map(|i| PluginRow {
+            id: format!("demo-{i}").into(),
+            name: format!("Example {i}").into(),
+            group: PluginGroup::Found,
+            group_head: i == 0,
+            ..Default::default()
+        })
+        .collect();
+    harness
+        .data()
+        .set_rows(Rc::new(slint::VecModel::from(rows)).into());
+    let moves = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&moves);
+    harness.data().on_reorder_requested(move |from, to| {
+        seen.borrow_mut().push((from.to_string(), to.to_string()));
+    });
+    let clicks = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&clicks);
+    harness
+        .data()
+        .on_expand_toggled(move |id| seen.borrow_mut().push(id.to_string()));
+    harness.render();
+
+    let window = harness.window.window();
+    let button = PointerEventButton::Left;
+    let at = |y| LogicalPosition::new(320., y);
+
+    // 短按（未满 180 ms 且未移动）仍按点击展开行。
+    harness.click(320., 178.);
+    assert_eq!(harness.data().get_dragging_id(), "");
+    assert_eq!(clicks.borrow().as_slice(), ["demo-0"]);
+    clicks.borrow_mut().clear();
+
+    // 按住不动 180 ms 后浮起；松手不展开行、不改变顺序、落位后移除预览。
+    window.dispatch_event(WindowEvent::PointerMoved { position: at(178.) });
+    window.dispatch_event(WindowEvent::PointerPressed {
+        position: at(178.),
+        button,
+    });
+    harness.pump();
+    assert_eq!(harness.data().get_dragging_id(), "");
+    harness.pump_until(|| harness.data().get_dragging_id() == "demo-0");
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position: at(178.),
+        button,
+    });
+    harness.pump();
+    assert!(harness.data().get_landing());
+    assert!(!harness.data().get_dropping());
+    harness.pump_until(|| !harness.data().get_landing());
+    assert_eq!(harness.data().get_dragging_id(), "");
+    assert!(clicks.borrow().is_empty());
+    assert!(moves.borrow().is_empty());
+
+    // 拖动落位后预览移除，且按目标位置回调重排。
+    window.dispatch_event(WindowEvent::PointerMoved { position: at(178.) });
+    window.dispatch_event(WindowEvent::PointerPressed {
+        position: at(178.),
+        button,
+    });
+    window.dispatch_event(WindowEvent::PointerMoved { position: at(264.) });
+    harness.render();
+    assert_eq!(harness.data().get_dragging_id(), "demo-0");
+    assert_eq!(harness.data().get_drop_target_id(), "demo-2");
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position: at(264.),
+        button,
+    });
+    harness.pump();
+    assert!(harness.data().get_landing());
+    assert!(harness.data().get_dropping());
+    harness.pump_until(|| !harness.data().get_landing());
+    assert_eq!(harness.data().get_dragging_id(), "");
+    assert_eq!(
+        moves.borrow().as_slice(),
+        [("demo-0".into(), "demo-2".into())]
+    );
+    assert!(clicks.borrow().is_empty());
+
+    // 左侧目录选中块：首次打开直接位于第 0 项，切换时中间时刻介于起点与终点之间。
+    let render_once = || {
+        harness.pump();
+        let size = harness.screen.size();
+        let (width, height) = (size.width as usize, size.height as usize);
+        let mut buffer = vec![PremultipliedRgbaColor::default(); width * height];
+        harness.screen.request_redraw();
+        harness.screen.draw_if_needed(|renderer| {
+            renderer.render(&mut buffer, width);
+        });
+        (width, height, buffer)
+    };
+    let charge = harness.window.global::<Theme>().get_charge();
+    let target = [charge.red(), charge.green(), charge.blue()];
+    let bar_top = |width: usize, height: usize, buffer: &[PremultipliedRgbaColor]| {
+        (75..height.min(360)).find(|&y| {
+            (0..width.min(24)).any(|x| {
+                let p = buffer[y * width + x];
+                p.red.abs_diff(target[0]) <= 12
+                    && p.green.abs_diff(target[1]) <= 12
+                    && p.blue.abs_diff(target[2]) <= 12
+            })
+        })
+    };
+    let mut start_y = None;
+    harness.pump_until(|| {
+        let (width, height, buffer) = render_once();
+        start_y = bar_top(width, height, &buffer);
+        start_y.is_some()
+    });
+    let y0 = start_y.unwrap();
+    let y2 = y0 + 2 * 32;
+    let nav_target = LogicalPosition::new(60., y2 as f32 + 14.);
+    window.dispatch_event(WindowEvent::PointerMoved {
+        position: nav_target,
+    });
+    window.dispatch_event(WindowEvent::PointerPressed {
+        position: nav_target,
+        button,
+    });
+    window.dispatch_event(WindowEvent::PointerReleased {
+        position: nav_target,
+        button,
+    });
+    window.dispatch_event(WindowEvent::PointerExited);
+    let mut mid_y = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let (width, height, buffer) = render_once();
+        if let Some(y) = bar_top(width, height, &buffer)
+            && y > y0 + 2
+        {
+            mid_y = Some(y);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mid = mid_y.expect("目录选中块应离开起点并滑向目标项");
+    assert!(
+        mid > y0 && mid < y2,
+        "目录选中块中间时刻应介于两项之间：start={y0}, mid={mid}, end={y2}"
+    );
+    harness.pump_until(|| {
+        let (width, height, buffer) = render_once();
+        bar_top(width, height, &buffer).is_some_and(|y| y.abs_diff(y2) <= 2)
+    });
+}
+
 #[test]
 fn plugin_section_and_consent_dialog() {
     common::init_resources();
@@ -586,6 +741,7 @@ fn plugin_section_and_consent_dialog() {
     let harness = Harness::new();
     // Slint 后端为进程级单例，真实拖动与设置流程共用一次设定。
     check_drag_insert_and_page_pan(&harness);
+    check_long_press_and_nav_slide(&harness);
     harness.data().set_rows(slint::ModelRc::default());
     harness.window.global::<Theme>().set_reduce_motion(false);
     harness.window.set_settings_open(false);

@@ -55,6 +55,7 @@ export enum MainView {
 
 export enum RangePreset {
     today,
+    last_24h,
     last_7d,
     last_30d,
     this_month,
@@ -74,7 +75,7 @@ export enum ResizeEdge {
 }
 
 // 标题栏左侧按钮：与客户端按钮同样式（ui.md §4.1）——无各自的边框与圆角，占满标题栏高度，
-// 悬停为 charge-off 底，选中为整块 charge 底加 on-charge 文字（不画底部亮条）；按钮间由调用方用竖分隔线隔开。
+// 悬停为 hover-fill 底，选中为整块 charge 底加 on-charge 文字（不画底部亮条）；按钮间由调用方用竖分隔线隔开。
 component TitleNavButton {
     in property <string> label: "";
     in property <bool> active: false;
@@ -93,12 +94,12 @@ component TitleNavButton {
         root.clicked();
     }
 
-    private property <float> hover-level: i-touch.has-hover ? 1 : 0;
-    animate hover-level { duration: Theme.motion_hover; easing: ease-out; }
+    private property <float> hover-level: !root.active && i-touch.has-hover ? 1 : 0;
+    animate hover-level { duration: !root.active && i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
 
     // 选中时整块按钮底色为 charge（ui.md §4.1），不画底部亮条
     Rectangle {
-        background: Theme.charge_off.mix(Theme.transparent_color, root.hover-level);
+        background: Theme.hover_fill.mix(Theme.transparent_color, root.hover-level);
     }
 
     SelectionSlice { left: root.selection-left; span: root.selection-width; }
@@ -178,7 +179,7 @@ component UpdateActionButton {
     accessible-label: root.text;
 
     private property <float> hover-level: i-touch.has-hover ? 1 : 0;
-    animate hover-level { duration: Theme.motion_hover; easing: ease-out; }
+    animate hover-level { duration: i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
 
     Rectangle {
         border-radius: Theme.radius_control;
@@ -228,6 +229,7 @@ component UpdateActionButton {
 component PresetChip {
     in property <string> label: "";
     in property <bool> active: false;
+    out property <length> text-width: i-label.preferred-width;
     callback clicked();
 
     height: Theme.preset_height;
@@ -241,8 +243,8 @@ component PresetChip {
         root.clicked();
     }
 
-    private property <float> hover-level: i-touch.has-hover ? 1 : 0;
-    animate hover-level { duration: Theme.motion_hover; easing: ease-out; }
+    private property <float> hover-level: i-touch.has-hover && !root.active ? 1 : 0;
+    animate hover-level { duration: i-touch.has-hover && !root.active ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
     private property <float> surface-level: root.active ? 1 : 0;
     animate surface-level { duration: Theme.motion_hover; easing: ease-out; }
     private property <float> active-level: root.active ? 1 : 0;
@@ -257,20 +259,19 @@ component PresetChip {
             root.hover-level
         );
 
-        HorizontalLayout {
-            padding-left: Theme.space_8;
-            padding-right: Theme.space_8;
-            alignment: center;
-
-            Text {
-                text: root.label;
-                color: Theme.charge_ink.mix(Theme.text_dim, root.active-level);
-                font-size: Theme.font_size_lg;
-                font-family: Theme.font_ui;
-                wrap: no-wrap;
-                overflow: elide;
-                vertical-alignment: center;
-            }
+        i-label := Text {
+            x: Theme.space_8;
+            y: Theme.zero;
+            width: max(Theme.zero, parent.width - Theme.space_8 * 2);
+            height: parent.height;
+            text: root.label;
+            color: Theme.charge_ink.mix(Theme.text_dim, root.active-level);
+            font-size: Theme.font_size_lg;
+            font-family: Theme.font_ui;
+            wrap: no-wrap;
+            overflow: elide;
+            horizontal-alignment: center;
+            vertical-alignment: center;
         }
     }
 
@@ -315,15 +316,15 @@ component TitleIconButton {
     out property <bool> hovered: i-touch.has-hover;
 
     private property <float> danger-level: self.danger && self.hovered ? 1 : 0;
-    animate danger-level { duration: Theme.motion_hover; easing: ease-out; }
+    animate danger-level { duration: self.danger && self.hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
     private property <float> fill-level: !self.danger && (self.active || self.hovered) ? 1 : 0;
-    animate fill-level { duration: Theme.motion_hover; easing: ease-out; }
+    animate fill-level { duration: !self.danger && self.hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
     out property <color> danger-ink: self.danger-level < Theme.close_ink_threshold ? Theme.text : Theme.on_status;
 
     Rectangle {
         opacity: root.danger ? root.danger-level : 1;
         background: root.danger ? Theme.low
-            : Theme.charge_off.mix(Theme.transparent_color, root.fill-level);
+            : Theme.hover_fill.mix(Theme.transparent_color, root.fill-level);
     }
 
     @children
@@ -358,8 +359,19 @@ component FilterHeader {
     i-ranges := HorizontalLayout {
         private property <RangePreset> preset: root.active_preset;
         private property <bool> sliding: false;
-        private property <length> target-x: root.active_preset == RangePreset.today ? r-today.x : root.active_preset == RangePreset.last_7d ? r-week.x : root.active_preset == RangePreset.last_30d ? r-monthdays.x : root.active_preset == RangePreset.this_month ? r-month.x : root.active_preset == RangePreset.all ? r-all.x : r-custom.x;
-        private property <length> target-w: root.active_preset == RangePreset.today ? r-today.width : root.active_preset == RangePreset.last_7d ? r-week.width : root.active_preset == RangePreset.last_30d ? r-monthdays.width : root.active_preset == RangePreset.this_month ? r-month.width : root.active_preset == RangePreset.all ? r-all.width : r-custom.width;
+        private property <length> max-label-w: max(
+            max(
+                max(r-today.text-width, r-week.text-width),
+                max(r-monthdays.text-width, r-month.text-width)
+            ),
+            max(r-hours.text-width, max(r-all.text-width, r-custom.text-width))
+        );
+        private property <length> chip-width: max(
+            Theme.preset_min_width,
+            self.max-label-w + Theme.space_8 * 2
+        );
+        private property <length> target-x: root.active_preset == RangePreset.today ? r-today.x : root.active_preset == RangePreset.last_24h ? r-hours.x : root.active_preset == RangePreset.last_7d ? r-week.x : root.active_preset == RangePreset.last_30d ? r-monthdays.x : root.active_preset == RangePreset.this_month ? r-month.x : root.active_preset == RangePreset.all ? r-all.x : r-custom.x;
+        private property <length> target-w: self.chip-width;
         out property <length> box-x: self.target-x;
         out property <length> box-w: self.target-w;
         animate box-x, box-w { duration: self.sliding ? Theme.motion_slide : Theme.motion_instant; easing: ease-in-out; }
@@ -382,13 +394,23 @@ component FilterHeader {
         alignment: start;
 
         r-today := PresetChip {
+            width: i-ranges.chip-width;
             label: @tr("今天");
             active: root.active_preset == RangePreset.today;
             clicked => {
                 root.preset_selected(RangePreset.today);
             }
         }
+        r-hours := PresetChip {
+            width: i-ranges.chip-width;
+            label: @tr("近 24 小时");
+            active: root.active_preset == RangePreset.last_24h;
+            clicked => {
+                root.preset_selected(RangePreset.last_24h);
+            }
+        }
         r-week := PresetChip {
+            width: i-ranges.chip-width;
             label: @tr("近 7 天");
             active: root.active_preset == RangePreset.last_7d;
             clicked => {
@@ -396,6 +418,7 @@ component FilterHeader {
             }
         }
         r-monthdays := PresetChip {
+            width: i-ranges.chip-width;
             label: @tr("近 30 天");
             active: root.active_preset == RangePreset.last_30d;
             clicked => {
@@ -403,6 +426,7 @@ component FilterHeader {
             }
         }
         r-month := PresetChip {
+            width: i-ranges.chip-width;
             label: @tr("本月");
             active: root.active_preset == RangePreset.this_month;
             clicked => {
@@ -410,6 +434,7 @@ component FilterHeader {
             }
         }
         r-all := PresetChip {
+            width: i-ranges.chip-width;
             label: @tr("全部");
             active: root.active_preset == RangePreset.all;
             clicked => {
@@ -417,7 +442,7 @@ component FilterHeader {
             }
         }
         r-custom := CustomRangeButton {
-            width: Theme.custom_range_width;
+            width: i-ranges.chip-width;
             active: root.active_preset == RangePreset.custom;
             start: root.custom_start;
             end: root.custom_end;
@@ -490,10 +515,12 @@ component FilterHeader {
         background: Theme.hairline;
     }
 
-    if i-clients.tip-text != "" : ClientTip {
+    ClientTip {
         text: i-clients.tip-text;
         x: clamp(i-clients.tip-center - self.width / 2, Theme.zero, max(Theme.zero, root.width - self.width));
-        y: Theme.client_bar_height;
+        y: i-clients.tip-y;
+        opacity: i-clients.tip-opacity;
+        visible: i-clients.tip-visible;
     }
 }
 
@@ -595,6 +622,41 @@ export component MainWindow inherits Window {
     private property <bool> update_popup_hover: false;
     private property <bool> update_popup_leaving: false;
     private property <bool> update_popup_open: root.update_popup_hover && root.update_has_new_version && !root.update_in_progress && !root.update_card_mode;
+
+    // 页面切换过渡（ui.md §2.3）：0 概览，1 定价，2 设置。
+    // 静止时 page-moving 为 false，page-progress 短路为 1，不保留 animation-tick() 绑定。
+    private property <int> page-key: root.settings_open ? 2 : (root.active_view == MainView.pricing ? 1 : 0);
+    private property <float> page-from: 0;
+    private property <bool> page-moving: false;
+    private property <duration> page-started: 0ms;
+    private property <float> page-progress: !root.page-moving || Theme.motion_page == 0ms ? 1 :
+        clamp((animation-tick() - root.page-started) / Theme.motion_page, 0, 1);
+    private property <float> page-eased:
+        1 - (1 - root.page-progress) * (1 - root.page-progress) * (1 - root.page-progress);
+    private property <float> page-opacity: root.page-from + (1 - root.page-from) * root.page-eased;
+    private property <length> page-offset-y: Theme.page_shift * (1 - root.page-opacity);
+
+    function start_page_transition() {
+        if Theme.reduce_motion || Theme.motion_page == 0ms {
+            root.page-from = 1;
+            root.page-moving = false;
+        } else {
+            root.page-from = root.page-moving && root.page-progress < 1 ? root.page-opacity : 0;
+            root.page-started = animation-tick();
+            root.page-moving = true;
+        }
+    }
+
+    changed page-progress => {
+        if root.page-progress >= 1 {
+            root.page-moving = false;
+            root.page-from = 0;
+        }
+    }
+
+    changed page-key => {
+        root.start_page_transition();
+    }
     function sync_color_scheme() {
         Palette.color-scheme = root.theme_dark ? ColorScheme.dark : ColorScheme.light;
     }
@@ -790,7 +852,8 @@ export component MainWindow inherits Window {
                             label: @tr("设置");
                             active: root.settings_open;
                             clicked => {
-                                root.set_settings(!root.settings_open);
+                                // 只打开：已在设置页时 set_settings 不做任何事
+                                root.set_settings(true);
                             }
                         }
                     }
@@ -1059,124 +1122,134 @@ export component MainWindow inherits Window {
                 // —— 主体区（筛选区 + 视图内容，或设置覆盖层）——
                 Rectangle {
                     vertical-stretch: 1;
+                    clip: true;
 
-                    VerticalLayout {
-                        spacing: Theme.zero;
-
-                        // 筛选区（客户端按钮与时间范围）：只在概览显示（ui.md §4.1）
-                        if !root.settings_open && root.active_view == MainView.overview : UpdateContentLayer {
-                            fading: root.update_content_fading;
-                            stagger: 28ms;
-                            height: i-filter.height;
-
-                            i-filter := FilterHeader {
-                                width: parent.width;
-                                active_preset: root.active_preset;
-                                custom_start: root.custom_start;
-                                custom_end: root.custom_end;
-                                custom_end_now: root.custom_end_now;
-                                loading: root.ruler_loading;
-                                error_text: root.ruler_error;
-
-                                preset_selected(preset) => {
-                                    root.preset_selected(preset);
-                                }
-                                custom_range_applied(start, end, end-now) => {
-                                    root.custom_range_applied(start, end, end-now);
-                                }
-                            }
-                        }
-
-                        // 视图内容
-                        UpdateContentLayer {
-                            fading: root.update_content_fading;
-                            stagger: 56ms;
-                            vertical-stretch: 1;
-                            background: Theme.bg;
-
-                            if !root.settings_open && root.active_view == MainView.overview : OverviewView {
-                                width: 100%;
-                                height: 100%;
-                                chart-bars: root.chart_bars;
-                                chart-axis-zero: root.chart_axis_zero;
-                                chart-axis-half: root.chart_axis_half;
-                                chart-axis-max: root.chart_axis_max;
-                                chart-metric: root.chart-metric;
-                                metric-selected(metric) => {
-                                    root.chart-metric-selected(metric);
-                                }
-                            }
-
-                            if !root.settings_open && root.active_view == MainView.pricing : PricingView {
-                                width: 100%;
-                                height: 100%;
-                            }
-                        }
-                    }
-
-                    // 设置覆盖层
-                    if root.settings_open : UpdateContentLayer {
-                        fading: root.update_content_fading;
-                        stagger: 28ms;
+                    // 页面切换过渡层：标题栏与按钮组不参与；内部 UpdateContentLayer 独立淡出缩放，透明度相乘。
+                    Rectangle {
+                        x: Theme.zero;
+                        y: root.page-offset-y;
                         width: 100%;
                         height: 100%;
-                        background: Theme.bg;
+                        opacity: root.page-opacity;
 
                         VerticalLayout {
                             spacing: Theme.zero;
 
-                            Rectangle {
-                                height: Theme.titlebar_height;
-                                background: Theme.surface;
+                            // 筛选区（客户端按钮与时间范围）：只在概览显示（ui.md §4.1）
+                            if !root.settings_open && root.active_view == MainView.overview : UpdateContentLayer {
+                                fading: root.update_content_fading;
+                                stagger: 28ms;
+                                height: i-filter.height;
 
-                                HorizontalLayout {
-                                    padding-left: Theme.space_16;
-                                    padding-right: Theme.space_8;
-                                    alignment: space-between;
-
-                                    Text {
-                                        text: @tr("设置");
-                                        color: Theme.text;
-                                        font-size: Theme.font_size_lg;
-                                        font-family: Theme.font_ui;
-                                        wrap: no-wrap;
-                                        overflow: elide;
-                                        vertical-alignment: center;
-                                    }
-
-                                    TitleIconButton {
-                                        label: @tr("关闭设置");
-                                        clicked => {
-                                            root.set_settings(false);
-                                        }
-
-                                        Path {
-                                            width: Theme.icon_size;
-                                            height: Theme.icon_size;
-                                            x: (parent.width - self.width) / 2;
-                                            y: (parent.height - self.height) / 2;
-                                            viewbox-x: 0;
-                                            viewbox-y: 0;
-                                            viewbox-width: 16;
-                                            viewbox-height: 16;
-                                            stroke: Theme.text;
-                                            stroke-width: Theme.icon_stroke;
-                                            fill: Theme.transparent_color;
-                                            commands: "M 4 4 L 12 12 M 12 4 L 4 12";
-                                        }
-                                    }
-                                }
-
-                                Rectangle {
-                                    y: parent.height - Theme.border_width;
+                                i-filter := FilterHeader {
                                     width: parent.width;
-                                    height: Theme.border_width;
-                                    background: Theme.hairline;
+                                    active_preset: root.active_preset;
+                                    custom_start: root.custom_start;
+                                    custom_end: root.custom_end;
+                                    custom_end_now: root.custom_end_now;
+                                    loading: root.ruler_loading;
+                                    error_text: root.ruler_error;
+
+                                    preset_selected(preset) => {
+                                        root.preset_selected(preset);
+                                    }
+                                    custom_range_applied(start, end, end-now) => {
+                                        root.custom_range_applied(start, end, end-now);
+                                    }
                                 }
                             }
 
-                            SettingsView {
+                            // 视图内容
+                            UpdateContentLayer {
+                                fading: root.update_content_fading;
+                                stagger: 56ms;
                                 vertical-stretch: 1;
+                                background: Theme.bg;
+
+                                if !root.settings_open && root.active_view == MainView.overview : OverviewView {
+                                    width: 100%;
+                                    height: 100%;
+                                    chart-bars: root.chart_bars;
+                                    chart-axis-zero: root.chart_axis_zero;
+                                    chart-axis-half: root.chart_axis_half;
+                                    chart-axis-max: root.chart_axis_max;
+                                    chart-metric: root.chart-metric;
+                                    metric-selected(metric) => {
+                                        root.chart-metric-selected(metric);
+                                    }
+                                }
+
+                                if !root.settings_open && root.active_view == MainView.pricing : PricingView {
+                                    width: 100%;
+                                    height: 100%;
+                                }
+                            }
+                        }
+
+                        // 设置覆盖层
+                        if root.settings_open : UpdateContentLayer {
+                            fading: root.update_content_fading;
+                            stagger: 28ms;
+                            width: 100%;
+                            height: 100%;
+                            background: Theme.bg;
+
+                            VerticalLayout {
+                                spacing: Theme.zero;
+
+                                Rectangle {
+                                    height: Theme.titlebar_height;
+                                    background: Theme.surface;
+
+                                    HorizontalLayout {
+                                        padding-left: Theme.space_16;
+                                        padding-right: Theme.space_8;
+                                        alignment: space-between;
+
+                                        Text {
+                                            text: @tr("设置");
+                                            color: Theme.text;
+                                            font-size: Theme.font_size_lg;
+                                            font-family: Theme.font_ui;
+                                            wrap: no-wrap;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+
+                                        TitleIconButton {
+                                            label: @tr("关闭设置");
+                                            clicked => {
+                                                root.set_settings(false);
+                                            }
+
+                                            Path {
+                                                width: Theme.icon_size;
+                                                height: Theme.icon_size;
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                                viewbox-x: 0;
+                                                viewbox-y: 0;
+                                                viewbox-width: 16;
+                                                viewbox-height: 16;
+                                                stroke: Theme.text;
+                                                stroke-width: Theme.icon_stroke;
+                                                fill: Theme.transparent_color;
+                                                commands: "M 4 4 L 12 12 M 12 4 L 4 12";
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        y: parent.height - Theme.border_width;
+                                        width: parent.width;
+                                        height: Theme.border_width;
+                                        background: Theme.hairline;
+                                    }
+                                }
+
+                                SettingsView {
+                                    vertical-stretch: 1;
+                                }
                             }
                         }
                     }

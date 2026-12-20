@@ -73,6 +73,10 @@ pub enum ChangeSignal {
         plugin_id: String,
         days: BTreeSet<Date>,
     },
+    /// 展示名已改变，名称独立于计费日期，不刷新日汇总。
+    SessionNamesChanged {
+        plugin_id: String,
+    },
     PricerApplied,
     Repriced,
     RollupRebuilt,
@@ -178,7 +182,9 @@ pub fn spawn_writer(
 
                 if matches!(
                     first,
-                    WriteRequest::Usage { .. } | WriteRequest::UsageRanked { .. }
+                    WriteRequest::Usage { .. }
+                        | WriteRequest::UsageWithSessionInfo { .. }
+                        | WriteRequest::UsageRanked { .. }
                 ) {
                     let mut group = Vec::new();
                     let mut total_records = 0usize;
@@ -192,6 +198,7 @@ pub fn spawn_writer(
                         match requests.try_recv() {
                             Ok(
                                 req @ (WriteRequest::Usage { .. }
+                                | WriteRequest::UsageWithSessionInfo { .. }
                                 | WriteRequest::UsageRanked { .. }),
                             ) => {
                                 push_usage_request(req, &mut group, &mut total_records);
@@ -216,7 +223,8 @@ pub fn spawn_writer(
                     let bulk_flag = original_pragmas.is_some();
                     let items: Vec<UsageBatchItem<'_>> = group
                         .iter()
-                        .map(|(records, file, ranked)| UsageBatchItem {
+                        .map(|(records, file, ranked, infos)| UsageBatchItem {
+                            infos,
                             records,
                             file: UsageFile::State(file),
                             bulk: bulk_flag || *ranked,
@@ -224,7 +232,11 @@ pub fn spawn_writer(
                         })
                         .collect();
                     let outcomes = write_usage_group(&mut connection, &items, &pricer, &tz)?;
+                    let mut renamed = BTreeSet::new();
                     for outcome in outcomes {
+                        if outcome.names_changed {
+                            renamed.insert(outcome.plugin_id.clone());
+                        }
                         if outcome.stats.affected_days.is_empty() && !outcome.status_changed {
                             continue;
                         }
@@ -232,6 +244,9 @@ pub fn spawn_writer(
                             plugin_id: outcome.plugin_id,
                             days: outcome.stats.affected_days,
                         });
+                    }
+                    for plugin_id in renamed {
+                        let _ = notifications.send(ChangeSignal::SessionNamesChanged { plugin_id });
                     }
                     continue;
                 }
@@ -268,7 +283,12 @@ pub fn spawn_writer(
     })
 }
 
-type QueuedUsage = (Vec<(UsageRecord, DuplicatePolicy)>, FileState, bool);
+type QueuedUsage = (
+    Vec<(UsageRecord, DuplicatePolicy)>,
+    FileState,
+    bool,
+    Vec<model::SessionInfo>,
+);
 
 fn push_usage_request(
     request: WriteRequest,
@@ -278,11 +298,20 @@ fn push_usage_request(
     match request {
         WriteRequest::Usage { records, file } => {
             *total_records += records.len();
-            group.push((records, file, false));
+            group.push((records, file, false, Vec::new()));
         }
         WriteRequest::UsageRanked { records, file } => {
             *total_records += records.len();
-            group.push((records, file, true));
+            group.push((records, file, true, Vec::new()));
+        }
+        WriteRequest::UsageWithSessionInfo {
+            records,
+            file,
+            ranked,
+            session_info,
+        } => {
+            *total_records += records.len() + session_info.len();
+            group.push((records, file, ranked, session_info));
         }
         _ => unreachable!("只传入用量写请求"),
     }
@@ -307,7 +336,9 @@ fn apply_request(
     original_pragmas: &mut Option<BulkPragmas>,
 ) -> Result<Option<ChangeSignal>, StoreError> {
     let signal = match request {
-        WriteRequest::Usage { .. } | WriteRequest::UsageRanked { .. } => {
+        WriteRequest::Usage { .. }
+        | WriteRequest::UsageWithSessionInfo { .. }
+        | WriteRequest::UsageRanked { .. } => {
             unreachable!("用量写请求已在主循环批量处理")
         }
         WriteRequest::ResetFile {

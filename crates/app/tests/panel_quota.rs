@@ -617,7 +617,6 @@ fn set_single_window(panel: &PanelWindow, ratio: f32) {
         fills: ModelRc::new(VecModel::from(fills)),
         tier: QuotaBlockTier::Ok,
         tone: QuotaTone::Charge,
-        tick: ratio,
         percent: format!("{}%", (ratio * 100.0).round() as u32).into(),
         reset: "1:00 后".into(),
         exhausted: false,
@@ -648,24 +647,20 @@ fn rgb_dist(pixel: slint::Rgb8Pixel, color: slint::Color) -> f32 {
 }
 
 #[test]
-fn tick_center_matches_fill_right_edge_for_four_segment_bar() {
+fn quota_bar_has_no_tick_graphic_below_it() {
     let (panel, software) = offscreen_panel();
     panel.global::<Theme>().set_mode(ThemeMode::Light);
     let ok = panel.global::<Theme>().get_ok();
-    let charge_off = panel.global::<Theme>().get_charge_off();
     let surface = panel.global::<Theme>().get_surface();
     let is_ok =
         |pixel: slint::Rgb8Pixel| (pixel.r, pixel.g, pixel.b) == (ok.red(), ok.green(), ok.blue());
-    let is_filled = |pixel: slint::Rgb8Pixel| rgb_dist(pixel, ok) < rgb_dist(pixel, charge_off);
 
-    // 高倍缩放下测量，消除 1px 刻度在半像素处取整带来的偏差。
     const SCALE: usize = 4;
     let width = 360 * SCALE;
     let height = 560 * SCALE;
     let bar_width = 116 * SCALE;
-    let scale_f = SCALE as f32;
 
-    // 用 100% 满条定位四段条的左端、底边与中线。
+    // 用 100% 满条定位四段条的左端与底边。
     set_single_window(&panel, 1.0);
     let full = render_panel_buffer_scaled(&software, SCALE);
     let (bar_mid_y, bar_left, _) = (0..height)
@@ -683,53 +678,145 @@ fn tick_center_matches_fill_right_edge_for_four_segment_bar() {
         .expect("未找到额度条底边")
         + 1;
 
-    for (ratio, expected_edge) in [
-        (0.00_f32, 0.00_f32),
-        (0.25_f32, 26.75_f32),
-        (0.50_f32, 56.50_f32),
-        (0.56_f32, 65.92_f32),
-        (0.75_f32, 86.25_f32),
-        (1.00_f32, 116.00_f32),
-    ] {
+    for ratio in [0.00_f32, 0.25_f32, 0.50_f32, 0.56_f32, 0.75_f32, 1.00_f32] {
         set_single_window(&panel, ratio);
         let buffer = render_panel_buffer_scaled(&software, SCALE);
-
-        let fill_right = if ratio == 0.0 {
-            0.0_f32
-        } else {
-            let row = &buffer[bar_mid_y * width..(bar_mid_y + 1) * width];
-            let right_x = row[bar_left..bar_left + bar_width]
-                .iter()
-                .rposition(|&pixel| is_filled(pixel))
-                .expect("未找到填充右端");
-            (right_x + 1) as f32 / scale_f
-        };
 
         let x_start = bar_left.saturating_sub(6 * SCALE);
         let x_end = (bar_left + bar_width + 6 * SCALE).min(width);
         let y_start = bar_bottom + 2 * SCALE;
         let y_end = (bar_bottom + 8 * SCALE).min(height);
-        let mut weighted_x = 0.0_f32;
-        let mut weight_sum = 0.0_f32;
-        for y in y_start..y_end {
-            for x in x_start..x_end {
-                let weight = rgb_dist(buffer[y * width + x], surface);
-                if weight > 1.0 {
-                    weighted_x += (x as f32 + 0.5) * weight;
-                    weight_sum += weight;
-                }
+        let non_surface = (y_start..y_end)
+            .flat_map(|y| (x_start..x_end).map(move |x| (x, y)))
+            .any(|(x, y)| rgb_dist(buffer[y * width + x], surface) > 1.0);
+        assert!(!non_surface, "ratio={ratio}: 额度条下方不应绘制刻度图形");
+    }
+}
+
+/// 在离屏缓冲中找到给定矩形区域内首行文字带里“余额”标签与金额的纵向中心，断言两者对齐。
+fn assert_balance_row_aligned(
+    buffer: &[slint::Rgb8Pixel],
+    width: usize,
+    height: usize,
+    scale: usize,
+    surface: slint::Color,
+    hairline: slint::Color,
+    case: &str,
+) {
+    let is_ink = |pixel: slint::Rgb8Pixel| rgb_dist(pixel, surface) > 16.0;
+    let is_hairline = |pixel: slint::Rgb8Pixel| {
+        (pixel.r, pixel.g, pixel.b) == (hairline.red(), hairline.green(), hairline.blue())
+    };
+    // 定位读数区与额度区之间的整行 hairline 分隔线。
+    let divider_y = (0..height)
+        .find(|&y| {
+            let row = &buffer[y * width..(y + 1) * width];
+            (10 * scale..width - 10 * scale).all(|x| is_hairline(row[x]))
+        })
+        .unwrap_or_else(|| panic!("{case}: 未找到额度区分隔线"));
+
+    let x_start = width / 2;
+    let x_end = width - 4 * scale;
+    let y_start = divider_y + 2 * scale;
+    let y_end = height.saturating_sub(4 * scale);
+
+    // 找到额度区右半侧第一段非背景像素所在的水平行带（即第一条 BalanceText）。
+    let row_has_ink = |y: usize| (x_start..x_end).any(|x| is_ink(buffer[y * width + x]));
+    let band_top = (y_start..y_end)
+        .find(|&y| row_has_ink(y))
+        .unwrap_or_else(|| panic!("{case}: 未找到余额行文字"));
+    let band_bottom = (band_top..y_end)
+        .take_while(|&y| row_has_ink(y))
+        .last()
+        .unwrap()
+        + 1;
+
+    // 按水平空白间距最大的缝隙将“余额”标签与金额拆开。
+    let ink_cols: Vec<usize> = (x_start..x_end)
+        .filter(|&x| (band_top..band_bottom).any(|y| is_ink(buffer[y * width + x])))
+        .collect();
+    let (_, split_idx) = ink_cols
+        .windows(2)
+        .enumerate()
+        .map(|(idx, pair)| (pair[1] - pair[0], idx))
+        .max_by_key(|&(gap, _)| gap)
+        .unwrap_or_else(|| panic!("{case}: 未能区分余额标签与金额"));
+    let label_x_end = ink_cols[split_idx] + 1;
+    let amount_x_start = ink_cols[split_idx + 1];
+
+    let vertical_center = |xs: std::ops::Range<usize>| {
+        let mut top = usize::MAX;
+        let mut bottom = 0;
+        for y in band_top..band_bottom {
+            if xs.clone().any(|x| is_ink(buffer[y * width + x])) {
+                top = top.min(y);
+                bottom = bottom.max(y);
             }
         }
-        assert!(weight_sum > 0.0, "ratio={ratio}: 未找到节奏刻度像素");
-        let tick_center = (weighted_x / weight_sum - bar_left as f32) / scale_f;
+        assert!(top <= bottom, "{case}: 文字区域为空");
+        (top + bottom) as f32 / 2.0
+    };
 
-        assert!(
-            (tick_center - expected_edge).abs() <= 0.5,
-            "ratio={ratio}: tick_center={tick_center:.2}, expected={expected_edge:.2}"
-        );
-        assert!(
-            (tick_center - fill_right).abs() <= 0.5,
-            "ratio={ratio}: tick_center={tick_center:.2}, fill_right={fill_right:.2}"
-        );
-    }
+    let label_center = vertical_center(x_start..label_x_end);
+    let amount_center = vertical_center(amount_x_start..x_end);
+    let diff = (label_center - amount_center).abs();
+    assert!(
+        diff <= scale as f32,
+        "{case}: 余额标签中心 y={label_center} 与金额中心 y={amount_center} 相差 {diff}px（允许 <= {scale}px）"
+    );
+}
+
+#[test]
+fn balance_label_and_amount_are_vertically_aligned() {
+    let (panel, software) = offscreen_panel();
+    panel.global::<Theme>().set_mode(ThemeMode::Light);
+    let surface = panel.global::<Theme>().get_surface();
+    let hairline = panel.global::<Theme>().get_hairline();
+
+    const SCALE: usize = 2;
+    let width = 360 * SCALE;
+    let height = 560 * SCALE;
+
+    // 1. 账户名同一行显示余额（inline_balance = true）
+    let inline_accounts = [data(
+        1,
+        "A",
+        vec![balance("balance:main", "86.20", Unit::Money(Currency::Cny))],
+    )];
+    let inline_groups = quota_groups(&inline_accounts, &now(), QuotaOrder::Remaining);
+    assert!(inline_groups[0].windows.is_empty() && inline_groups[0].balances.len() == 1);
+    show_quota(&panel, true, false, Some(&inline_groups));
+    let buffer = render_panel_buffer_scaled(&software, SCALE);
+    assert_balance_row_aligned(
+        &buffer,
+        width,
+        height,
+        SCALE,
+        surface,
+        hairline,
+        "inline_balance",
+    );
+
+    // 2. 独立余额行（inline_balance = false）
+    let row_accounts = [data(
+        2,
+        "A",
+        vec![
+            balance("balance:a", "86.20", Unit::Money(Currency::Cny)),
+            balance("balance:b", "12.35", Unit::Money(Currency::Usd)),
+        ],
+    )];
+    let row_groups = quota_groups(&row_accounts, &now(), QuotaOrder::Remaining);
+    assert!(row_groups[0].windows.is_empty() && row_groups[0].balances.len() == 2);
+    show_quota(&panel, true, false, Some(&row_groups));
+    let buffer = render_panel_buffer_scaled(&software, SCALE);
+    assert_balance_row_aligned(
+        &buffer,
+        width,
+        height,
+        SCALE,
+        surface,
+        hairline,
+        "balance_row",
+    );
 }

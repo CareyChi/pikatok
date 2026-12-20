@@ -15,7 +15,7 @@ use store::{
 use super::format::GroupExpandTarget;
 use crate::bridge::main_window::{
     plugin_meta::{PluginMetas, read_plugin_metas},
-    range_model::RangeSelection,
+    range_model::RangeSnapshot,
 };
 use crate::pricing_sync::load_effective_table;
 
@@ -71,7 +71,10 @@ pub fn build_detail_filter(
         GroupExpandTarget::Project(project_id) => {
             filter.project_id = Some(*project_id);
         }
-        GroupExpandTarget::Session(session) => {
+        GroupExpandTarget::Session(plugin, session) => {
+            if let Some(plugin) = plugin {
+                filter.plugin_id = Some(plugin.clone());
+            }
             filter.session_value = Some(session.clone());
         }
     }
@@ -83,15 +86,13 @@ pub fn load_groups(
     db_path: &Path,
     data_dir: &Path,
     dimension: UsageDimension,
-    selection: RangeSelection,
+    selection: RangeSnapshot,
     tz: &TimeZone,
     plugin_id: Option<&str>,
     status: LedgerStatusFilter,
 ) -> Result<GroupsLoadResult, StoreError> {
     let conn = open_read_only(db_path)?;
-    let range = selection
-        .resolve_now(|| query_first_usage_day(&conn))?
-        .range;
+    let range = selection.resolve(|| query_first_usage_day(&conn))?.range;
     let groups = query_usage_groups(&conn, dimension, range, tz, plugin_id, status)?;
     let unpriced_total = groups.iter().map(|group| group.unpriced_requests).sum();
     let pricing = EffectivePricing::load(data_dir);
@@ -147,16 +148,14 @@ pub fn build_request_filter(
 pub fn load_requests(
     db_path: &Path,
     data_dir: &Path,
-    selection: RangeSelection,
+    selection: RangeSnapshot,
     tz: &TimeZone,
     plugin_id: Option<&str>,
     status: LedgerStatusFilter,
     limit: usize,
 ) -> Result<RequestsLoadResult, StoreError> {
     let conn = open_read_only(db_path)?;
-    let range = selection
-        .resolve_now(|| query_first_usage_day(&conn))?
-        .range;
+    let range = selection.resolve(|| query_first_usage_day(&conn))?.range;
     let filter = build_request_filter(range, tz, plugin_id.map(str::to_owned), status)?;
     let page = query_ledger_page(&conn, &filter, None, limit)?;
     // 工具行的未计价提示按范围内的未计价请求数计；状态筛选为“未计价”时提示不显示

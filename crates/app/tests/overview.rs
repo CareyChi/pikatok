@@ -519,7 +519,8 @@ mod overview_collapse_probe {
         import { OverviewData, OverviewView } from "../ui/views/overview.slint";
         import { LedgerData, LedgerDetail, LedgerDimension, LedgerFormulaLine } from "../ui/views/ledger.slint";
         import { SessionData } from "../ui/views/session.slint";
-        export { OverviewData, LedgerData, LedgerDetail, LedgerDimension, LedgerFormulaLine, SessionData }
+        import { QuotaBlockTier, QuotaBlockTone, QuotaRowView, QuotaWindowView } from "../ui/widgets/quota_block.slint";
+        export { OverviewData, LedgerData, LedgerDetail, LedgerDimension, LedgerFormulaLine, SessionData, QuotaBlockTier, QuotaBlockTone, QuotaRowView, QuotaWindowView }
         export component OverviewCollapseProbe inherits Window {
             out property <length> collapsed: view.chart-collapsed;
             out property <length> chart-height: view.chart-container-height;
@@ -655,6 +656,252 @@ fn verify_overview_chart_collapse(adapter: &Rc<MinimalSoftwareWindow>) {
     probe.hide().unwrap();
 }
 
+/// 验证概览页上半区（读数、图表、额度块空白处）滚轮与表格滚动一致、向回可还原，
+/// 且抽屉打开时在抽屉上滚动不影响表格（ui.md §4.2、§4.3）。
+fn verify_overview_upper_wheel(adapter: &Rc<MinimalSoftwareWindow>) {
+    let size = PhysicalSize::new(986, 616);
+    adapter.set_size(size);
+    let probe = overview_collapse_probe::OverviewCollapseProbe::new().unwrap();
+    probe.show().unwrap();
+    let overview = probe.global::<overview_collapse_probe::OverviewData>();
+    overview.set_loaded(true);
+    overview.set_quota_loaded(true);
+    overview.set_has_accounts(true);
+    let ledger = probe.global::<overview_collapse_probe::LedgerData>();
+    ledger.set_requests(slint::ModelRc::new(slint::VecModel::from(vec![
+        Default::default();
+        40
+    ])));
+    let settle = || {
+        let mut buf = vec![PremultipliedRgbaColor::default(); (size.width * size.height) as usize];
+        for _ in 0..2 {
+            slint::platform::update_timers_and_animations();
+            adapter.request_redraw();
+            adapter.draw_if_needed(|renderer| {
+                renderer.render(&mut buf, size.width as usize);
+            });
+        }
+    };
+    let wait_ms = |ms: u64| {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < deadline {
+            settle();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        settle();
+    };
+    let wheel_at = |x: f32, y: f32, delta_y: f32| {
+        let position = LogicalPosition::new(x, y);
+        probe
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        probe.window().dispatch_event(WindowEvent::PointerScrolled {
+            position,
+            delta_x: 0.0,
+            delta_y,
+        });
+        settle();
+        wait_ms(180);
+        (probe.get_collapsed(), ledger.get_list_offset())
+    };
+
+    settle();
+    wait_ms(10);
+    let divider_x = probe.get_quota_divider_x();
+
+    // 以表格上滚动 -60 的结果作为基准
+    let expected = wheel_at(400.0, 360.0, -60.0);
+    assert!(expected.0 > 0.0, "基准滚轮应触发延伸：{expected:?}");
+    assert_eq!(wheel_at(400.0, 360.0, 80.0), (0.0, 0.0));
+
+    // 分别在读数、图表、额度块空白处滚动，结果与表格一致且向回可还原
+    for (name, x, y) in [
+        ("读数", 200.0, 48.0),
+        ("图表", 300.0, 140.0),
+        ("额度块空白处", divider_x + 120.0, 120.0),
+    ] {
+        let got = wheel_at(x, y, -60.0);
+        assert_eq!(got, expected, "{name} 滚轮效果应与表格一致");
+        let restored = wheel_at(x, y, 80.0);
+        assert_eq!(restored, (0.0, 0.0), "{name} 向回滚动应还原");
+    }
+
+    // 抽屉打开时，在抽屉上滚动不影响表格
+    ledger.set_drawer_open(true);
+    settle();
+    wait_ms(350);
+    assert!(probe.get_drawer_visible());
+    let before = (probe.get_collapsed(), ledger.get_list_offset());
+    let after = wheel_at(divider_x + 120.0, 300.0, -120.0);
+    assert_eq!(after, before, "抽屉打开时在抽屉上滚动不应影响表格");
+
+    probe.hide().unwrap();
+}
+
+/// 验证订阅额度块滚动到头后，同一轮连续滚动（间隔 ≤ 200 ms）不带动表格；
+/// 停顿超过 200 ms、新一轮开始已到头、或内容放得下时才滚动表格（U103）。
+fn verify_quota_scroll_lock(adapter: &Rc<MinimalSoftwareWindow>) {
+    let size = PhysicalSize::new(986, 616);
+    adapter.set_size(size);
+    let probe = overview_collapse_probe::OverviewCollapseProbe::new().unwrap();
+    probe.show().unwrap();
+    let overview = probe.global::<overview_collapse_probe::OverviewData>();
+    overview.set_loaded(true);
+    overview.set_quota_loaded(true);
+    overview.set_has_accounts(true);
+    let ledger = probe.global::<overview_collapse_probe::LedgerData>();
+    ledger.set_requests(slint::ModelRc::new(slint::VecModel::from(vec![
+        Default::default();
+        40
+    ])));
+
+    let make_rows = |count: usize| {
+        let win = |present: bool, label: &str| overview_collapse_probe::QuotaWindowView {
+            present,
+            label: label.into(),
+            percent: "60%".into(),
+            countdown: "2h 后刷新".into(),
+            countdown_short: "2h".into(),
+            fills: slint::ModelRc::new(slint::VecModel::from(vec![1.0f32, 1.0, 0.4, 0.0])),
+            tier: overview_collapse_probe::QuotaBlockTier::Mid,
+            tone: overview_collapse_probe::QuotaBlockTone::Charge,
+            tick: 0.5,
+        };
+        let rows: Vec<_> = (0..count)
+            .map(|i| overview_collapse_probe::QuotaRowView {
+                badge: "EX".into(),
+                plugin_id: "".into(),
+                color_index: (i % 6) as i32,
+                hover_text: format!("示例账户 {i}").into(),
+                error: "".into(),
+                five_hour: win(true, "5小时"),
+                weekly: win(true, "周"),
+            })
+            .collect();
+        slint::ModelRc::new(slint::VecModel::from(rows))
+    };
+
+    struct ResumeClock;
+    impl Drop for ResumeClock {
+        fn drop(&mut self) {
+            let current = platform_time();
+            TEST_CLOCK.with(|c| c.set(Some((current, Some(Instant::now())))));
+        }
+    }
+
+    let settle = || {
+        let mut buf = vec![PremultipliedRgbaColor::default(); (size.width * size.height) as usize];
+        for _ in 0..2 {
+            slint::platform::update_timers_and_animations();
+            adapter.request_redraw();
+            adapter.draw_if_needed(|renderer| {
+                renderer.render(&mut buf, size.width as usize);
+            });
+        }
+    };
+    let base = platform_time();
+    let _resume = ResumeClock;
+    let clock_ms = Cell::new(0_u64);
+    let set_clock = |ms: u64| {
+        clock_ms.set(ms);
+        TEST_CLOCK.with(|c| c.set(Some((base + Duration::from_millis(ms), None))));
+    };
+    let advance = |ms: u64| {
+        set_clock(clock_ms.get() + ms);
+        settle();
+    };
+
+    set_clock(0);
+    overview.set_quota_rows(make_rows(10));
+    settle();
+    // 越过数据刷新后的 1 ms 抑制定时器
+    advance(10);
+
+    let quota_pos = LogicalPosition::new(probe.get_quota_divider_x() + 120.0, 88.0);
+    probe.window().dispatch_event(WindowEvent::PointerMoved {
+        position: quota_pos,
+    });
+    let scroll_quota = |delta_y: f32| {
+        probe.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: quota_pos,
+            delta_x: 0.0,
+            delta_y,
+        });
+        settle();
+    };
+
+    // 1. 连续滚到底并继续滚动，表格位置保持不变；每次滚动都重置 200 ms 计时
+    for _ in 0..6 {
+        scroll_quota(-120.0);
+        advance(50);
+    }
+    assert_eq!(
+        (probe.get_collapsed(), ledger.get_list_offset()),
+        (0.0, 0.0)
+    );
+    // 连续在到头状态每隔 100 ms 再滚，累计超过 200 ms 仍被同一轮占用拦截
+    advance(100);
+    scroll_quota(-120.0);
+    advance(100);
+    scroll_quota(-120.0);
+    advance(180);
+    assert_eq!(
+        (probe.get_collapsed(), ledger.get_list_offset()),
+        (0.0, 0.0),
+        "同一轮连续滚动到头后继续滚动不应带动表格"
+    );
+
+    // 2. 停顿超过 200 ms 后再滚一次，表格开始滚动（距上一下滚轮共 201 ms）
+    advance(21);
+    scroll_quota(-60.0);
+    advance(180);
+    let after_pause = (probe.get_collapsed(), ledger.get_list_offset());
+    assert!(
+        after_pause.0 > 0.0,
+        "停顿 201 ms 后再滚应带动表格：{after_pause:?}"
+    );
+
+    // 3. 新一轮开始时额度块已到底：直接滚动表格，后续同轮事件继续滚动表格
+    advance(201);
+    scroll_quota(-60.0);
+    advance(50);
+    let mid_round = probe.get_collapsed();
+    assert!(mid_round > after_pause.0, "新一轮已到底时首下应直接滚表格");
+    scroll_quota(-60.0);
+    advance(180);
+    assert!(
+        probe.get_collapsed() > mid_round,
+        "新一轮已到底时后续同轮滚动应继续滚表格"
+    );
+
+    // 4. 额度放得下时直接滚动表格
+    probe.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(400.0, 360.0),
+        delta_x: 0.0,
+        delta_y: 1000.0,
+    });
+    // 等待平滑滚动动画（Theme.motion_scroll = 120 ms）结束
+    advance(180);
+    assert_eq!(
+        (probe.get_collapsed(), ledger.get_list_offset()),
+        (0.0, 0.0)
+    );
+    overview.set_quota_rows(make_rows(2));
+    settle();
+    advance(10);
+    probe.window().dispatch_event(WindowEvent::PointerMoved {
+        position: quota_pos,
+    });
+    scroll_quota(-60.0);
+    advance(180);
+    assert!(
+        probe.get_collapsed() > 0.0,
+        "额度内容放得下时滚轮应直接带动表格"
+    );
+
+    probe.hide().unwrap();
+}
+
 /// 验证请求详情抽屉的滑入/滑出动画、对齐几何与会话阅读器互斥（ui.md §4.3）。
 fn verify_overview_request_drawer(adapter: &Rc<MinimalSoftwareWindow>) {
     let size = PhysicalSize::new(986, 616);
@@ -775,9 +1022,7 @@ fn verify_overview_request_drawer(adapter: &Rc<MinimalSoftwareWindow>) {
         has_reported_cost: true,
         reported_cost_text: "$0.10".into(),
         total_text: "$0.10".into(),
-        basis_line: "basis".into(),
         tier_line: "tier".into(),
-        source_text: "example.com".into(),
         ..Default::default()
     };
     let make_lines = |count: usize, tag: &str| {
@@ -1028,6 +1273,8 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     fs::write(&blocked_plugins, "").unwrap();
 
     verify_overview_chart_collapse(&adapter);
+    verify_overview_upper_wheel(&adapter);
+    verify_quota_scroll_lock(&adapter);
     verify_overview_request_drawer(&adapter);
     let screen = Screen {
         adapter,
@@ -1276,10 +1523,10 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     assert!(hovered);
     window.window().dispatch_event(WindowEvent::PointerExited);
 
-    // 键盘：先经过标题栏三个按钮（概览、定价、设置）、客户端按钮与六个时间范围按钮，
+    // 键盘：先经过标题栏三个按钮（概览、定价、设置）、客户端按钮与七个时间范围按钮，
     // 其后是五个读数，逐个切换柱状图指标。
     let client_bar = window.global::<ClientBarData>();
-    let header_stops = 3 + client_bar.get_items().row_count() + 6;
+    let header_stops = 3 + client_bar.get_items().row_count() + 7;
     for _ in 0..header_stops {
         press(&window, Key::Tab);
     }

@@ -1,6 +1,7 @@
 #:schema ../plugin.schema.json
 [plugin]
 api_version = 1
+min_app = "0.1.0"
 id = "box-agent"
 name = "Box-Agent"
 version = "1.0.0"
@@ -192,6 +193,13 @@ output = { path = "/data/usage/completion_tokens" }
 
 
 # 会话详情投影：只在用户打开会话时读取，不进入统计扫描。
+[[stream.rule]]
+when = [{ path = "/event", eq = "turn.input" }, { path = "/data/content", matches = "\\S" }, { not = { path = "/data/content", matches = "(?i)^\\s*(?:</?(?:environment_context|environment_details|system[-_]reminder|system-instruction|command-(?:name|message|args)|local-command-[\\w-]+|tool(?:_result|_response)|ide_(?:opened_file|selection|open_info)|attached_files|file_contents|user_info|workspace_context|turn_aborted|agent-instructions|instructions|subagent_notification|skill|skills_instructions|permissions instructions|app-context|open_files|environment|runtime_context)\\b|#\\s*AGENTS\\.md\\s+instructions\\b|\\[Request interrupted by user\\b|This session is being continued from a previous conversation\\b|This is the .*environment context\\b)" } }]
+[stream.rule.session_info]
+session = { path = "/session_id" }
+prompt = { path = "/data/content" }
+time = { path = "/timestamp", time = "rfc3339" }
+
 [[transcript]]
 session = { path = "/session_id" }
 stream = "sessions"

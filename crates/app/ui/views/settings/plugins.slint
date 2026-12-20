@@ -416,7 +416,7 @@ component PluginSummary inherits Rectangle {
     border-width: i-focus.has-focus ? Theme.focus_ring_width : Theme.zero;
     border-color: Theme.focus_ring;
     private property <float> hover_amount: i-touch.has-hover ? 1 : 0;
-    animate hover_amount { duration: Theme.motion_hover; easing: ease-out; }
+    animate hover_amount { duration: i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
     background: Theme.charge_off.with-alpha(self.hover_amount);
 
     HorizontalLayout {
@@ -512,54 +512,88 @@ component PluginSummary inherits Rectangle {
     }
 
     private property <bool> suppress_click;
+    private property <bool> hold_pending;
+    private property <bool> drag_moved;
+
+    function start_drag(x: length, y: length, grab: length, moved: bool) {
+        root.suppress_click = true;
+        root.drag_moved = moved;
+        root.hold_pending = false;
+        PluginsData.dragging_group = root.info.group;
+        PluginsData.source_index = root.slot;
+        PluginsData.target_index = root.slot;
+        PluginsData.origin_x = root.slot_x;
+        PluginsData.origin_y = root.slot_y;
+        PluginsData.target_y = root.slot_y;
+        PluginsData.source_width = root.slot_width;
+        PluginsData.source_height = root.slot_height;
+        PluginsData.grab_y = grab;
+        PluginsData.drag_row = root.info;
+        PluginsData.drag_x = x;
+        PluginsData.drag_y = y;
+        PluginsData.notice_tip = "";
+        PluginsData.dragging_id = root.info.id;
+    }
+
     i-touch := TouchArea {
         enabled: !root.passive;
         mouse-cursor: pointer;
         pointer-event(event) => {
             if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
                 root.suppress_click = PluginsData.landing;
+                root.drag_moved = false;
+                root.hold_pending = !PluginsData.landing;
                 PluginsData.row_pressed = !PluginsData.landing;
             } else if event.kind == PointerEventKind.move && self.pressed && PluginsData.row_pressed {
                 // 从未移动的触点读取窗口坐标，且在建立拖动状态前完成读取。
                 let x = self.absolute-position.x + self.mouse-x;
                 let y = self.absolute-position.y + self.mouse-y;
-                if PluginsData.dragging_id == ""
-                    && (abs(self.mouse-x - self.pressed-x) > Theme.drag_threshold
-                        || abs(self.mouse-y - self.pressed-y) > Theme.drag_threshold) {
-                    root.suppress_click = true;
-                    PluginsData.dragging_group = root.info.group;
-                    PluginsData.source_index = root.slot;
-                    PluginsData.target_index = root.slot;
-                    PluginsData.origin_x = root.slot_x;
-                    PluginsData.origin_y = root.slot_y;
-                    PluginsData.target_y = root.slot_y;
-                    PluginsData.source_width = root.slot_width;
-                    PluginsData.source_height = root.slot_height;
-                    PluginsData.grab_y = self.absolute-position.y + self.pressed-y - root.slot_y;
-                    PluginsData.drag_row = root.info;
-                    PluginsData.drag_x = x;
-                    PluginsData.drag_y = y;
-                    PluginsData.notice_tip = "";
-                    PluginsData.dragging_id = root.info.id;
-                }
-                if PluginsData.dragging_id == root.info.id {
+                if PluginsData.dragging_id == "" {
+                    if abs(self.mouse-x - self.pressed-x) > Theme.drag_threshold
+                        || abs(self.mouse-y - self.pressed-y) > Theme.drag_threshold {
+                        root.start_drag(x, y, self.absolute-position.y + self.pressed-y - root.slot_y, true);
+                    }
+                } else if PluginsData.dragging_id == root.info.id {
+                    if !root.drag_moved && (self.mouse-x != self.pressed-x || self.mouse-y != self.pressed-y) {
+                        root.drag_moved = true;
+                    }
                     PluginsData.drag_x = x;
                     PluginsData.drag_y = y;
                 }
             } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left {
+                root.hold_pending = false;
                 PluginsData.row_pressed = false;
                 if !PluginsData.landing && PluginsData.dragging_id == root.info.id {
-                    PluginsData.drag_x = self.absolute-position.x + self.mouse-x;
-                    PluginsData.drag_y = self.absolute-position.y + self.mouse-y;
-                    PluginsData.dropping = true;
+                    if root.drag_moved {
+                        PluginsData.drag_x = self.absolute-position.x + self.mouse-x;
+                        PluginsData.drag_y = self.absolute-position.y + self.mouse-y;
+                    }
+                    PluginsData.dropping = root.drag_moved;
                     PluginsData.landing = true;
                 }
             } else if event.kind == PointerEventKind.cancel {
+                root.hold_pending = false;
+                root.drag_moved = false;
                 PluginsData.end_drag();
             }
         }
         clicked => {
             if !root.suppress_click { root.clicked(); }
+        }
+    }
+
+    i-hold := Timer {
+        interval: Theme.drag_hold;
+        running: root.hold_pending && PluginsData.row_pressed && i-touch.pressed
+            && PluginsData.dragging_id == "" && !PluginsData.landing;
+        triggered => {
+            root.hold_pending = false;
+            if i-touch.pressed && PluginsData.row_pressed
+                && PluginsData.dragging_id == "" && !PluginsData.landing {
+                let x = i-touch.absolute-position.x + i-touch.pressed-x;
+                let y = i-touch.absolute-position.y + i-touch.pressed-y;
+                root.start_drag(x, y, y - root.slot_y, false);
+            }
         }
     }
 
@@ -629,26 +663,39 @@ component PluginHeader inherits HorizontalLayout {
     }
 }
 
-// 真实拖动的触点留在槽位中；拖影在设置滚动区内容的上方，由实体像素尺寸放大。
+// 真实拖动的触点留在槽位中；预览始终挂载，由 lift 与 land_t 连续衔接浮起、跟手与落位。
 export component PluginDragPreview inherits Rectangle {
     in property <length> viewport_x;
     in property <length> viewport_y;
     in property <length> viewport_width;
-    private property <float> lift: !PluginsData.landing && !Theme.reduce_motion ? Theme.drag_scale : 1;
+    private property <float> lift: PluginsData.dragging_id != "" && !PluginsData.landing ? 1 : 0;
+    animate lift {
+        duration: PluginsData.dragging_id == "" ? Theme.motion_instant
+            : PluginsData.landing ? Theme.motion_reorder
+            : Theme.motion_lift;
+        easing: ease-out;
+    }
+    private property <float> land_t: PluginsData.landing ? 1 : 0;
+    animate land_t {
+        duration: PluginsData.landing ? Theme.motion_reorder : Theme.motion_instant;
+        easing: ease-out;
+    }
+    private property <float> lift_scale: Theme.reduce_motion ? 1 : 1 + (Theme.drag_scale_row - 1) * root.lift;
+    private property <length> drag_top: PluginsData.drag_y - PluginsData.grab_y;
+    private property <length> dest_top: PluginsData.dropping && PluginsData.drop_target_id != ""
+        ? PluginsData.target_y : PluginsData.origin_y;
     private property <length> top: PluginsData.landing
-        ? (PluginsData.dropping && PluginsData.drop_target_id != "" ? PluginsData.target_y : PluginsData.origin_y)
-        : PluginsData.drag_y - PluginsData.grab_y;
-    animate lift { duration: Theme.motion_reorder; easing: ease-out; }
-    animate top { duration: PluginsData.landing ? Theme.motion_reorder : Theme.motion_instant; easing: ease-out; }
+        ? root.drag_top + (root.dest_top - root.drag_top) * root.land_t
+        : root.drag_top;
 
-    width: min(root.viewport_width, PluginsData.source_width * self.lift);
-    height: Theme.row_height_list * self.lift;
+    width: min(root.viewport_width, PluginsData.source_width * root.lift_scale);
+    height: Theme.row_height_list * root.lift_scale;
     x: clamp(PluginsData.origin_x - root.viewport_x
-        + (PluginsData.source_width - self.width) / 2, Theme.zero, root.viewport_width - self.width);
-    y: self.top - root.viewport_y + (Theme.row_height_list - self.height) / 2;
+        + (PluginsData.source_width - self.width) / 2, Theme.zero, max(Theme.zero, root.viewport_width - self.width));
+    y: root.top - root.viewport_y + (Theme.row_height_list - self.height) / 2;
     background: Theme.surface;
     border-width: Theme.border_width;
-    border-color: Theme.charge;
+    border-color: Theme.charge.with-alpha(root.lift);
     border-radius: Theme.radius_control;
 
     PluginHeader {
@@ -969,13 +1016,22 @@ export component PluginsSection inherits VerticalLayout {
                     && PluginsData.drag_y >= self.absolute-position.y
                     && PluginsData.drag_y < self.absolute-position.y + self.height;
                 changed hit => {
-                    if self.hit {
-                        PluginsData.drop_target_id = item.id;
-                        PluginsData.target_index = index;
-                        PluginsData.target_y = self.absolute-position.y
-                            + (index > PluginsData.source_index ? self.height - PluginsData.source_height : Theme.zero);
-                    } else if PluginsData.drop_target_id == item.id {
-                        PluginsData.drop_target_id = "";
+                    if !PluginsData.landing {
+                        if self.hit {
+                            let next_y = self.absolute-position.y
+                                + (index > PluginsData.source_index ? self.height - PluginsData.source_height : Theme.zero);
+                            if PluginsData.drop_target_id != item.id {
+                                PluginsData.drop_target_id = item.id;
+                            }
+                            if PluginsData.target_index != index {
+                                PluginsData.target_index = index;
+                            }
+                            if PluginsData.target_y != next_y {
+                                PluginsData.target_y = next_y;
+                            }
+                        } else if PluginsData.drop_target_id == item.id {
+                            PluginsData.drop_target_id = "";
+                        }
                     }
                 }
                 property <length> offset: self.source || PluginsData.dragging_id == ""

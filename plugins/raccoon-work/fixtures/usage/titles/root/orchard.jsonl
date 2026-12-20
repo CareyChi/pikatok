@@ -1,0 +1,4 @@
+{"event":"session.start","session_id":"fixture-orchard","timestamp":"2026-01-05T10:00:00Z","data":{"title":"Fixed session label"}}
+{"event":"llm.request","timestamp":"2026-01-05T10:00:00Z","session_id":"fixture-orchard","data":{"title":"Fixed request label"}}
+{"event":"turn.input","session_id":"fixture-orchard","timestamp":"2026-01-05T10:00:00Z","data":{"content":"<system-reminder>fixture generated reminder</system-reminder>"}}
+{"event":"turn.input","session_id":"fixture-orchard","timestamp":"2026-01-05T10:00:00Z","data":{"content":"  Look\n at this 🍊 orchard   tree"}}

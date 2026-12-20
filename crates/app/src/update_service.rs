@@ -5,16 +5,16 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Sender, unbounded};
+use crossbeam_channel::{RecvTimeoutError, Sender, unbounded};
 use jiff::Timestamp;
-use quota::UreqClient;
+use quota::{HttpClient, HttpRequest, HttpResponse, QuotaError, UreqClient};
 
 use crate::{
     bridge::SettingsFile,
@@ -202,13 +202,25 @@ impl Default for UpdateServiceConfig {
 type ChangeListener = Box<dyn Fn(UpdateState) + Send>;
 type HandoffReadyListener = Box<dyn FnOnce() + Send>;
 
+#[derive(Default)]
+struct Availability {
+    update: Option<UpdateAvailable>,
+    settings_generation: u64,
+}
+
+struct UpdateCandidate {
+    update: UpdateAvailable,
+    settings_generation: u64,
+}
+
 struct Shared {
     state: RwLock<UpdateState>,
-    available: RwLock<Option<UpdateAvailable>>,
+    available: RwLock<Availability>,
     channel: RwLock<UpdateChannel>,
     listeners: Mutex<Vec<ChangeListener>>,
     handoff_ready: Mutex<Option<HandoffReadyListener>>,
     cancel: AtomicBool,
+    update_queued: AtomicBool,
     allow_self_update: bool,
     handoff: Option<StartupHandoff>,
 }
@@ -224,15 +236,45 @@ impl Shared {
     fn available(&self) -> Option<UpdateAvailable> {
         self.available
             .read()
-            .map(|guard| guard.clone())
-            .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .update
+            .clone()
+    }
+
+    fn candidate(&self) -> Option<UpdateCandidate> {
+        let available = self
+            .available
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Some(UpdateCandidate {
+            update: available.update.clone()?,
+            settings_generation: available.settings_generation,
+        })
+    }
+
+    fn candidate_settings_match(&self, candidate: &UpdateCandidate) -> bool {
+        self.available
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .settings_generation
+            == candidate.settings_generation
     }
 
     fn set_available(&self, value: Option<UpdateAvailable>) {
-        match self.available.write() {
-            Ok(mut guard) => *guard = value,
-            Err(poisoned) => *poisoned.into_inner() = value,
-        }
+        self.available
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .update = value;
+    }
+
+    fn invalidate_available(&self) {
+        let mut available = self
+            .available
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 仅设置失效才推进代号；普通周期结果不会使已点击的真实版本失效。
+        available.settings_generation = available.settings_generation.wrapping_add(1);
+        available.update = None;
     }
 
     fn channel(&self) -> UpdateChannel {
@@ -278,11 +320,18 @@ impl Shared {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CheckKind {
+    Startup,
+    Manual(UpdateChannel),
+    Periodic,
+}
+
 enum Command {
-    AutoCheck,
-    ManualCheck(UpdateChannel),
+    Check(CheckKind),
     ApplySettings(UpdateSettings, bool),
-    StartUpdate(Option<WindowSettings>),
+    StartUpdate(UpdateCandidate, Option<WindowSettings>),
+    PeriodicFinished(PeriodicCheckResult),
     WindowGeometry(WindowSettings),
     Stop,
 }
@@ -317,11 +366,15 @@ impl UpdateControl {
 
     /// 手动检查指定通道的更新（设置页“检查版本更新”或切换通道时调用）。
     pub fn check_now(&self, channel: UpdateChannel) -> Result<(), UpdateServiceError> {
-        if self.shared.state().is_busy() {
+        // 同通道合并；切换通道不能被旧的“正在检查”吞掉。
+        let state = self.shared.state();
+        if state.is_updating()
+            || (state == UpdateState::Checking && channel == self.shared.channel())
+        {
             return Ok(());
         }
         self.tx
-            .send(Command::ManualCheck(channel))
+            .send(Command::Check(CheckKind::Manual(channel)))
             .map_err(|_| UpdateServiceError::Closed)
     }
 
@@ -331,7 +384,7 @@ impl UpdateControl {
             return Ok(());
         }
         self.tx
-            .send(Command::AutoCheck)
+            .send(Command::Check(CheckKind::Startup))
             .map_err(|_| UpdateServiceError::Closed)
     }
 
@@ -365,16 +418,22 @@ impl UpdateControl {
         if self.shared.state().is_busy() {
             return Err(UpdateServiceError::Busy);
         }
-        let Some(available) = self.shared.available() else {
+        let Some(candidate) = self.shared.candidate() else {
             return Err(UpdateServiceError::NoUpdateAvailable);
         };
-        if available.channel != self.shared.channel() {
+        if candidate.update.channel != self.shared.channel() {
             return Err(UpdateServiceError::ChannelMismatch);
+        }
+        if self.shared.update_queued.swap(true, Ordering::SeqCst) {
+            return Err(UpdateServiceError::Busy);
         }
         self.shared.cancel.store(false, Ordering::SeqCst);
         self.tx
-            .send(Command::StartUpdate(geometry))
-            .map_err(|_| UpdateServiceError::Closed)
+            .send(Command::StartUpdate(candidate, geometry))
+            .map_err(|_| {
+                self.shared.update_queued.store(false, Ordering::SeqCst);
+                UpdateServiceError::Closed
+            })
     }
 
     pub fn update_window_geometry(
@@ -503,8 +562,66 @@ fn map_rollback_status(status: update_check::apply::RollbackStatus) -> RollbackS
     }
 }
 
+type CheckResult = Result<UpdateCheckOutcome, UpdateCheckError>;
+
+struct PeriodicCheckResult {
+    real: CheckResult,
+    simulated: Option<CheckResult>,
+}
+
+impl PeriodicCheckResult {
+    fn resolve(self, simulate: bool) -> CheckResult {
+        if simulate {
+            self.simulated.unwrap_or(self.real)
+        } else {
+            self.real
+        }
+    }
+}
+
+// 每个检查持有自己的一份答复；两次本地解析共用同一次 HTTPS 请求。
+struct ReleaseResponse<'a> {
+    client: &'a dyn HttpClient,
+    response: OnceLock<HttpResponse>,
+}
+
+impl HttpClient for ReleaseResponse<'_> {
+    fn send(&self, request: &HttpRequest, timeout: Duration) -> Result<HttpResponse, QuotaError> {
+        let fetched;
+        let response = if let Some(response) = self.response.get() {
+            response
+        } else {
+            fetched = self.client.send(request, timeout)?;
+            self.response.get_or_init(|| fetched)
+        };
+        Ok(HttpResponse {
+            status: response.status,
+            location: response.location.clone(),
+            body: response.body.clone(),
+        })
+    }
+}
+
+fn check_periodic(
+    http: &dyn HttpClient,
+    channel: UpdateChannel,
+    current_version: &str,
+    os: &str,
+    arch: &str,
+) -> PeriodicCheckResult {
+    let http = ReleaseResponse {
+        client: http,
+        response: OnceLock::new(),
+    };
+    let real = update_check::check_update(&http, channel, current_version, os, arch, false);
+    // 只有“已经最新”可能因模拟开关而改变；保留真实结果供静默检查采用。
+    let simulated = matches!(real, Ok(UpdateCheckOutcome::UpToDate))
+        .then(|| update_check::check_update(&http, channel, current_version, os, arch, true));
+    PeriodicCheckResult { real, simulated }
+}
+
 /// 供状态机调用的外部操作抽象，便于测试注入假实现。
-trait UpdateOps: Send + 'static {
+trait UpdateOps: Send + Sync + 'static {
     type Receipt: Send + 'static;
 
     fn check(
@@ -515,6 +632,14 @@ trait UpdateOps: Send + 'static {
         arch: &str,
         simulate: bool,
     ) -> Result<UpdateCheckOutcome, UpdateCheckError>;
+
+    fn check_periodic(
+        &self,
+        channel: UpdateChannel,
+        current_version: &str,
+        os: &str,
+        arch: &str,
+    ) -> PeriodicCheckResult;
 
     fn download(
         &self,
@@ -564,6 +689,16 @@ impl UpdateOps for SystemUpdateOps {
         simulate: bool,
     ) -> Result<UpdateCheckOutcome, UpdateCheckError> {
         update_check::check_update(&UreqClient, channel, current_version, os, arch, simulate)
+    }
+
+    fn check_periodic(
+        &self,
+        channel: UpdateChannel,
+        current_version: &str,
+        os: &str,
+        arch: &str,
+    ) -> PeriodicCheckResult {
+        check_periodic(&UreqClient, channel, current_version, os, arch)
     }
 
     fn download(
@@ -653,75 +788,152 @@ fn spawn_with_ops<O: UpdateOps>(
     config: UpdateServiceConfig,
     ops: O,
 ) -> Result<UpdateHandle, UpdateServiceError> {
+    spawn_with_interval(config, ops, Duration::from_secs(5 * 60))
+}
+
+/// 跳过同步下载、安装或重启占用的全部周期，不补发，保留既有检查节拍。
+fn skip_busy_deadlines(due: Instant, finished: Instant, interval: Duration) -> Instant {
+    if finished < due {
+        return due;
+    }
+    // 余数小于检查周期（生产值 300 秒）。
+    let remainder = (finished - due).as_nanos() % interval.as_nanos();
+    finished + (interval - Duration::from_nanos(remainder as u64))
+}
+
+fn spawn_with_interval<O: UpdateOps>(
+    config: UpdateServiceConfig,
+    ops: O,
+    interval: Duration,
+) -> Result<UpdateHandle, UpdateServiceError> {
     let (tx, rx) = unbounded();
     let shared = Arc::new(Shared {
         state: RwLock::new(UpdateState::Idle),
-        available: RwLock::new(None),
+        available: RwLock::new(Availability::default()),
         channel: RwLock::new(config.settings.channel),
         listeners: Mutex::new(Vec::new()),
         handoff_ready: Mutex::new(None),
         cancel: AtomicBool::new(false),
+        update_queued: AtomicBool::new(false),
         allow_self_update: config.allow_self_update,
         handoff: config.handoff.clone(),
     });
     let worker_shared = Arc::clone(&shared);
     let thread = thread::Builder::new()
         .name("pikatok-update-service".into())
-        .spawn(move || {
+        .spawn(move || thread::scope(|scope| {
+            let (finished, replies) = unbounded();
+            // 一个在途周期请求；None 的归属表示请求已让位，迟到结果只能丢弃。
+            let mut flight: Option<(UpdateChannel, Option<CheckKind>)> = None;
             let mut settings = config.settings.clone();
             let mut simulate_update = config.simulate_update;
             let mut pending = VecDeque::new();
-            while let Some(command) = pending.pop_front().or_else(|| rx.recv().ok()) {
+            // 首次自动检查仍由界面空闲事件触发；只在实际检查结束或用户打开开关后计时。
+            let mut deadline = None;
+            loop {
+                let command = if let Some(command) = pending.pop_front() {
+                    command
+                } else if flight.is_some() {
+                    crossbeam_channel::select_biased! {
+                        recv(rx) -> msg => match msg { Ok(cmd) => cmd, Err(_) => break },
+                        recv(replies) -> result => Command::PeriodicFinished(result.expect("周期检查发送端仍在")),
+                    }
+                } else if let Some(due) = deadline {
+                    match rx.recv_deadline(due) {
+                        Ok(command) => command,
+                        Err(RecvTimeoutError::Timeout) => Command::Check(CheckKind::Periodic),
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    let Ok(command) = rx.recv() else { break };
+                    command
+                };
                 match command {
                     Command::Stop => break,
                     Command::ApplySettings(next, simulate) => {
+                        if next.automatic != settings.automatic {
+                            deadline = next.automatic.then(|| Instant::now() + interval);
+                        }
                         let channel_changed = next.channel != settings.channel;
                         let simulation_disabled = simulate_update && !simulate;
+                        if channel_changed
+                            && let Some((_, owner)) = &mut flight
+                            && matches!(owner.take(), Some(CheckKind::Manual(_)))
+                        {
+                            worker_shared.set_state(UpdateState::Idle);
+                        }
                         settings = next;
                         simulate_update = simulate;
                         worker_shared.set_channel(settings.channel);
                         if (channel_changed || simulation_disabled)
                             && !worker_shared.state().is_updating()
                         {
-                            worker_shared.set_available(None);
+                            worker_shared.invalidate_available();
                             if !worker_shared.state().is_busy() {
                                 worker_shared.set_state(UpdateState::Idle);
                             }
                         }
                     }
-                    Command::AutoCheck => {
-                        if !(settings.automatic || simulate_update)
-                            || worker_shared.state().is_busy()
-                        {
-                            continue;
+                    Command::PeriodicFinished(result) => {
+                        if let Some((_, Some(owner))) = flight.take() {
+                            let simulate = simulate_update && matches!(owner, CheckKind::Manual(_));
+                            apply_check_result(&worker_shared, &ops, owner, result.resolve(simulate));
+                            deadline = settings.automatic.then(|| Instant::now() + interval);
+                        } else if let Some(due) = deadline {
+                            deadline = Some(skip_busy_deadlines(due, Instant::now(), interval));
                         }
-                        run_check(
-                            &worker_shared,
-                            &ops,
-                            &config,
-                            settings.channel,
-                            false,
-                            simulate_update,
-                        );
                     }
-                    Command::ManualCheck(channel) => {
+                    Command::Check(kind) => {
+                        let channel = match kind {
+                            CheckKind::Manual(channel) => channel,
+                            CheckKind::Startup if settings.automatic || simulate_update => settings.channel,
+                            CheckKind::Periodic if settings.automatic => settings.channel,
+                            _ => continue,
+                        };
+                        if let Some((running_channel, owner)) = &mut flight {
+                            if matches!(kind, CheckKind::Startup | CheckKind::Periodic) {
+                                continue;
+                            }
+                            if *running_channel == channel && owner.is_some() {
+                                *owner = Some(kind);
+                                worker_shared.set_state(UpdateState::Checking);
+                                continue;
+                            }
+                            // 切换通道后的真实手动检查不能复用旧通道结果。
+                            if matches!(owner.take(), Some(CheckKind::Manual(_))) {
+                                worker_shared.set_state(UpdateState::Idle);
+                            }
+                        }
                         if worker_shared.state().is_busy() {
-                            continue;
+                            if let Some(due) = deadline {
+                                deadline = Some(skip_busy_deadlines(due, Instant::now(), interval));
+                            }
+                        } else if matches!(kind, CheckKind::Periodic) {
+                            flight = Some((channel, Some(kind)));
+                            let (ops, config, finished) = (&ops, &config, finished.clone());
+                            scope.spawn(move || {
+                                let result = ops.check_periodic(channel, &config.current_version, &config.os, &config.arch);
+                                let _ = finished.send(result);
+                            });
+                        } else {
+                            worker_shared.set_state(UpdateState::Checking);
+                            let result = ops.check(channel, &config.current_version, &config.os, &config.arch, simulate_update);
+                            apply_check_result(&worker_shared, &ops, kind, result);
+                            deadline = settings.automatic.then(|| Instant::now() + interval);
                         }
-                        run_check(
-                            &worker_shared,
-                            &ops,
-                            &config,
-                            channel,
-                            true,
-                            simulate_update,
-                        );
                     }
-                    Command::StartUpdate(mut geometry) => {
-                        if !config.allow_self_update || worker_shared.state().is_busy() {
+                    Command::StartUpdate(candidate, mut geometry) => {
+                        if !config.allow_self_update
+                            || worker_shared.state().is_busy()
+                            || !worker_shared.candidate_settings_match(&candidate)
+                        {
+                            worker_shared.update_queued.store(false, Ordering::SeqCst);
                             continue;
                         }
-                        run_update(&worker_shared, &ops, &config, settings.channel, || {
+                        if let Some((_, owner)) = &mut flight {
+                            *owner = None;
+                        }
+                        run_update(&worker_shared, &ops, &config, settings.channel, candidate.update, || {
                             // 下载与安装在此线程执行，交接前取走期间收到的最新几何。
                             for command in rx.try_iter() {
                                 match command {
@@ -731,11 +943,16 @@ fn spawn_with_ops<O: UpdateOps>(
                             }
                             geometry
                         });
+                        worker_shared.update_queued.store(false, Ordering::SeqCst);
+                        // 同步下载/安装期间没有消费超时；跨过的截止点跳过，不排队补查。
+                        if let Some(due) = deadline {
+                            deadline = Some(skip_busy_deadlines(due, Instant::now(), interval));
+                        }
                     }
                     Command::WindowGeometry(_) => {}
                 }
             }
-        })
+        }))
         .map_err(UpdateServiceError::Spawn)?;
 
     Ok(UpdateHandle {
@@ -744,22 +961,13 @@ fn spawn_with_ops<O: UpdateOps>(
     })
 }
 
-fn run_check<O: UpdateOps>(
+fn apply_check_result<O: UpdateOps>(
     shared: &Shared,
     ops: &O,
-    config: &UpdateServiceConfig,
-    channel: UpdateChannel,
-    manual: bool,
-    simulate_update: bool,
+    kind: CheckKind,
+    result: Result<UpdateCheckOutcome, UpdateCheckError>,
 ) {
-    shared.set_state(UpdateState::Checking);
-    match ops.check(
-        channel,
-        &config.current_version,
-        &config.os,
-        &config.arch,
-        simulate_update,
-    ) {
+    match result {
         Ok(UpdateCheckOutcome::Available(available)) => {
             shared.set_available(Some(available.clone()));
             shared.set_state(UpdateState::Available(available));
@@ -778,17 +986,14 @@ fn run_check<O: UpdateOps>(
                 no_release: true,
             });
         }
-        Err(error) => {
-            if manual {
-                shared.set_state(UpdateState::Failed {
-                    stage: UpdateStage::Check,
-                    message: error.to_string(),
-                });
-            } else {
-                // ui.md §4.9：自动检查失败不提示。
-                shared.set_state(UpdateState::Idle);
-            }
-        }
+        Err(error) => match kind {
+            CheckKind::Manual(_) => shared.set_state(UpdateState::Failed {
+                stage: UpdateStage::Check,
+                message: error.to_string(),
+            }),
+            CheckKind::Startup => shared.set_state(UpdateState::Idle),
+            CheckKind::Periodic => {}
+        },
     }
 }
 
@@ -797,11 +1002,9 @@ fn run_update<O: UpdateOps>(
     ops: &O,
     config: &UpdateServiceConfig,
     current_channel: UpdateChannel,
+    available: UpdateAvailable,
     latest_geometry: impl FnOnce() -> Option<WindowSettings>,
 ) {
-    let Some(available) = shared.available() else {
-        return;
-    };
     if available.channel != current_channel {
         shared.set_state(UpdateState::Failed {
             stage: UpdateStage::Check,
@@ -809,6 +1012,7 @@ fn run_update<O: UpdateOps>(
         });
         return;
     }
+    shared.set_available(Some(available.clone()));
     let version = available.version.clone();
     let total = available.asset.as_ref().map_or(0, |asset| asset.size);
 
@@ -1032,10 +1236,14 @@ mod tests {
     type HandoffFn = Box<dyn Fn(u64, &str, &str) -> Result<(), StepFailure> + Send + Sync>;
     type RollbackFn = Box<dyn Fn(u64) -> Result<(), String> + Send + Sync>;
 
+    type PeriodicCheckFn =
+        Box<dyn Fn(UpdateChannel, &str, &str, &str) -> PeriodicCheckResult + Send + Sync>;
+
     struct FakeOps {
         check_calls: Arc<AtomicUsize>,
         rollback_calls: Arc<AtomicUsize>,
         check_fn: CheckFn,
+        periodic_check_fn: Option<PeriodicCheckFn>,
         download_fn: DownloadFn,
         install_fn: InstallFn,
         handoff_fn: HandoffFn,
@@ -1048,6 +1256,7 @@ mod tests {
                 check_calls: Arc::new(AtomicUsize::new(0)),
                 rollback_calls: Arc::new(AtomicUsize::new(0)),
                 check_fn: Box::new(|_, _, _, _, _| Ok(UpdateCheckOutcome::UpToDate)),
+                periodic_check_fn: None,
                 download_fn: Box::new(|_, staging_dir, progress, _| {
                     let dir = staging_dir.join("extracted");
                     fs::create_dir_all(&dir).unwrap();
@@ -1081,6 +1290,24 @@ mod tests {
         ) -> Result<UpdateCheckOutcome, UpdateCheckError> {
             self.check_calls.fetch_add(1, Ordering::SeqCst);
             (self.check_fn)(channel, current_version, os, arch, simulate)
+        }
+
+        fn check_periodic(
+            &self,
+            channel: UpdateChannel,
+            current_version: &str,
+            os: &str,
+            arch: &str,
+        ) -> PeriodicCheckResult {
+            if let Some(check) = &self.periodic_check_fn {
+                self.check_calls.fetch_add(1, Ordering::SeqCst);
+                check(channel, current_version, os, arch)
+            } else {
+                PeriodicCheckResult {
+                    real: self.check(channel, current_version, os, arch, false),
+                    simulated: None,
+                }
+            }
         }
 
         fn download(
@@ -1261,6 +1488,474 @@ mod tests {
     }
 
     #[test]
+    fn periodic_checks_arm_on_enable_and_stop_on_disable() {
+        let temp = TempDir::new();
+        let config = test_config(&temp);
+        let mut settings = config.settings.clone();
+        let interval = Duration::from_millis(40);
+        let (started, checks) = unbounded();
+        let (resume, wait) = unbounded();
+        let mut ops = FakeOps::new();
+        ops.check_fn = Box::new(move |_, _, _, _, simulate| {
+            started.send((Instant::now(), simulate)).unwrap();
+            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            Ok(UpdateCheckOutcome::UpToDate)
+        });
+        let handle = spawn_with_interval(config, ops, interval).unwrap();
+        settings.automatic = false;
+        handle.apply_settings(settings.clone(), true).unwrap();
+        assert_eq!(
+            checks.recv_timeout(interval * 2),
+            Err(RecvTimeoutError::Timeout)
+        );
+        let enabled_at = Instant::now();
+        settings.automatic = true;
+        handle.apply_settings(settings.clone(), true).unwrap();
+        let (at, simulated) = checks.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(at >= enabled_at + interval);
+        assert!(!simulated, "周期检查不模拟");
+        settings.automatic = false;
+        handle.apply_settings(settings, true).unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(
+            checks.recv_timeout(interval * 2),
+            Err(RecvTimeoutError::Timeout)
+        );
+        handle.stop().unwrap();
+    }
+
+    #[test]
+    fn periodic_failure_keeps_available_and_success_replaces_or_clears_it() {
+        let temp = TempDir::new();
+        let mut config = test_config(&temp);
+        config.settings.automatic = true;
+        let old = sample_available("0.2.0");
+        let new = sample_available("0.3.0");
+        let (started, checks) = unbounded();
+        let (respond, outcomes) = unbounded();
+        let mut ops = FakeOps::new();
+        ops.check_fn = Box::new(move |_, _, _, _, _| {
+            started.send(()).unwrap();
+            outcomes.recv_timeout(Duration::from_secs(3)).unwrap()
+        });
+        let handle = spawn_with_interval(config, ops, Duration::from_millis(40)).unwrap();
+        let rx = attach_recorder(&handle);
+        handle.check_now(UpdateChannel::Release).unwrap();
+        let next = || checks.recv_timeout(Duration::from_secs(3)).unwrap();
+        next();
+        respond
+            .send(Ok(UpdateCheckOutcome::Available(old.clone())))
+            .unwrap();
+        collect_until(&rx, |s| matches!(s, UpdateState::Available(_)));
+
+        next();
+        assert_eq!(handle.state(), UpdateState::Available(old.clone()));
+        respond.send(Err(UpdateCheckError::Network)).unwrap();
+        next();
+        assert_eq!(handle.state(), UpdateState::Available(old.clone()));
+        assert_eq!(handle.available(), Some(old));
+        assert!(rx.try_recv().is_err());
+        respond
+            .send(Ok(UpdateCheckOutcome::Available(new.clone())))
+            .unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            UpdateState::Available(new.clone())
+        );
+        assert_eq!(handle.available(), Some(new));
+
+        next();
+        // 本轮成功后不再周期查询。
+        handle
+            .apply_settings(
+                UpdateSettings {
+                    automatic: false,
+                    channel: UpdateChannel::Release,
+                },
+                false,
+            )
+            .unwrap();
+        respond.send(Ok(UpdateCheckOutcome::UpToDate)).unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            UpdateState::UpToDate { .. }
+        ));
+        assert!(handle.available().is_none());
+        handle.stop().unwrap();
+    }
+
+    #[test]
+    fn manual_click_promotes_blocked_periodic_check_without_another_request() {
+        let temp = TempDir::new();
+        let config = test_config(&temp);
+        let mut settings = config.settings.clone();
+        let (started, checks) = unbounded();
+        let (resume, gate) = unbounded();
+        let mut ops = FakeOps::new();
+        let count = ops.check_calls.clone();
+        ops.check_fn = Box::new(move |_, _, _, _, _| {
+            started.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(3)).unwrap();
+            Err(UpdateCheckError::Network)
+        });
+        let handle = spawn_with_interval(config, ops, Duration::from_millis(20)).unwrap();
+        let rx = attach_recorder(&handle);
+        settings.automatic = true;
+        handle.apply_settings(settings.clone(), false).unwrap();
+        checks.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(handle.state(), UpdateState::Idle);
+        handle.check_now(settings.channel).unwrap();
+        // 正在进行的请求尚未返回，设置页已经收到了手动检查状态。
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UpdateState::Checking
+        );
+        settings.automatic = false;
+        handle.apply_settings(settings, false).unwrap();
+        resume.send(()).unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UpdateState::Failed {
+                stage: UpdateStage::Check,
+                ..
+            }
+        ));
+        handle.stop().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn promotion_uses_simulated_result_from_the_same_http_response() {
+        struct GatedHttp {
+            entered: Sender<()>,
+            proceed: Receiver<()>,
+        }
+
+        impl HttpClient for GatedHttp {
+            fn send(&self, _: &HttpRequest, _: Duration) -> Result<HttpResponse, QuotaError> {
+                self.entered.send(()).unwrap();
+                self.proceed.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(HttpResponse {
+                    status: 200,
+                    location: None,
+                    body: br#"[{"tag_name":"v0.1.0","published_at":"2025-12-12T10:00:00Z"}]"#
+                        .to_vec(),
+                })
+            }
+        }
+
+        let temp = TempDir::new();
+        let mut config = test_config(&temp);
+        config.os = "linux".into(); // 发行页模式不要求 Windows 安装包资产。
+        let mut settings = config.settings.clone();
+        let (entered, requests) = unbounded();
+        let (respond, proceed) = unbounded();
+        let http = GatedHttp { entered, proceed };
+        let mut ops = FakeOps::new();
+        let count = Arc::clone(&ops.check_calls);
+        ops.periodic_check_fn = Some(Box::new(move |channel, version, os, arch| {
+            check_periodic(&http, channel, version, os, arch)
+        }));
+        let handle = spawn_with_interval(config, ops, Duration::from_millis(20)).unwrap();
+        let states = attach_recorder(&handle);
+        settings.automatic = true;
+        handle.apply_settings(settings.clone(), true).unwrap();
+        requests.recv_timeout(Duration::from_secs(2)).unwrap();
+        handle.check_now(settings.channel).unwrap();
+        assert_eq!(
+            states.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UpdateState::Checking
+        );
+        settings.automatic = false;
+        handle.apply_settings(settings, true).unwrap();
+        respond.send(()).unwrap();
+        assert!(matches!(
+            states.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UpdateState::Available(available) if available.version == "0.1.0"
+        ));
+        assert!(requests.is_empty(), "提升为模拟手动检查不追加 HTTP 请求");
+        handle.stop().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn update_click_starts_download_before_periodic_reply_and_keeps_clicked_version() {
+        let temp = TempDir::new();
+        let mut config = test_config(&temp);
+        config.settings.automatic = true;
+        let mut settings = config.settings.clone();
+        let (entered, checking) = unbounded();
+        let (finish, gate) = unbounded();
+        let (began, download) = unbounded();
+        let (cancel, pause) = unbounded();
+        let first = AtomicBool::new(true);
+        let mut ops = FakeOps::new();
+        ops.check_fn = Box::new(move |_, _, _, _, _| {
+            if first.swap(false, Ordering::Relaxed) {
+                Ok(UpdateCheckOutcome::Available(sample_available("0.2.0")))
+            } else {
+                entered.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(3)).unwrap();
+                Ok(UpdateCheckOutcome::UpToDate)
+            }
+        });
+        ops.download_fn = Box::new(move |version, _, _, _| {
+            began.send(version.version.clone()).unwrap();
+            pause.recv_timeout(Duration::from_secs(3)).unwrap();
+            Err(DownloadError::Cancelled)
+        });
+        let handle = spawn_with_interval(config, ops, Duration::from_millis(20)).unwrap();
+        let rx = attach_recorder(&handle);
+        handle.trigger_auto_check().unwrap();
+        collect_until(&rx, |s| matches!(s, UpdateState::Available(_)));
+        checking.recv_timeout(Duration::from_secs(3)).unwrap();
+        handle.start_update().unwrap();
+        assert_eq!(
+            download.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "0.2.0"
+        );
+        finish.send(()).unwrap();
+        cancel.send(()).unwrap();
+        collect_until(&rx, |s| matches!(s, UpdateState::Available(_)));
+        // 下一次周期探测开始，证明前一次迟到结果已经处理过，而非碰巧尚未到达。
+        checking.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            handle.state(),
+            UpdateState::Available(sample_available("0.2.0"))
+        );
+        assert_eq!(handle.available(), Some(sample_available("0.2.0")));
+        settings.automatic = false;
+        handle.apply_settings(settings, false).unwrap();
+        finish.send(()).unwrap();
+        handle.stop().unwrap();
+    }
+
+    #[test]
+    fn disabling_simulation_invalidates_a_queued_install_with_or_without_manual_recheck() {
+        for recheck in [false, true] {
+            let temp = TempDir::new();
+            let mut config = test_config(&temp);
+            config.simulate_update = true;
+            let settings = config.settings.clone();
+            let (checked, check_modes) = unbounded();
+            let (offered, offer) = unbounded();
+            let (continue_worker, paused_worker) = unbounded();
+            let downloads = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&downloads);
+            let mut ops = FakeOps::new();
+            ops.check_fn = Box::new(move |_, _, _, _, simulate| {
+                checked.send(simulate).unwrap();
+                if simulate {
+                    Ok(UpdateCheckOutcome::Available(sample_available("0.1.0")))
+                } else {
+                    Ok(UpdateCheckOutcome::UpToDate)
+                }
+            });
+            ops.download_fn = Box::new(move |_, _, _, _| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Err(DownloadError::Cancelled)
+            });
+            let handle = spawn_with_ops(config, ops).unwrap();
+            handle.on_change(Box::new(move |state| {
+                if matches!(state, UpdateState::Available(_)) {
+                    offered.send(()).unwrap();
+                    paused_worker.recv_timeout(Duration::from_secs(3)).unwrap();
+                }
+            }));
+            handle.trigger_auto_check().unwrap();
+            offer.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(check_modes.recv_timeout(Duration::from_secs(2)).unwrap());
+
+            // 界面已经看到模拟版本，但后台在等待：精确控制三个命令的消费顺序。
+            handle.apply_settings(settings.clone(), false).unwrap();
+            if recheck {
+                handle.check_now(settings.channel).unwrap();
+            }
+            handle.start_update().unwrap();
+            continue_worker.send(()).unwrap();
+            let control = handle.control();
+            handle.stop().unwrap();
+
+            assert_eq!(downloads.load(Ordering::SeqCst), 0);
+            assert_eq!(control.available(), None);
+            if recheck {
+                assert!(matches!(control.state(), UpdateState::UpToDate { .. }));
+                assert!(!check_modes.try_recv().unwrap());
+            } else {
+                assert_eq!(control.state(), UpdateState::Idle);
+            }
+            assert!(check_modes.is_empty());
+        }
+    }
+
+    #[test]
+    fn manual_completion_resets_period_without_catch_up() {
+        let temp = TempDir::new();
+        let mut config = test_config(&temp);
+        config.settings.automatic = true;
+        let interval = Duration::from_millis(40);
+        let (started, checks) = unbounded();
+        let (respond, wait) = unbounded();
+        let mut ops = FakeOps::new();
+        ops.check_fn = Box::new(move |_, _, _, _, _| {
+            started.send(Instant::now()).unwrap();
+            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            Ok(UpdateCheckOutcome::UpToDate)
+        });
+        let handle = spawn_with_interval(config, ops, interval).unwrap();
+        // 排队手动检查，与启动检查在同一个工作线程先后执行。
+        handle.trigger_auto_check().unwrap();
+        handle
+            .control
+            .tx
+            .send(Command::Check(CheckKind::Manual(UpdateChannel::Release)))
+            .unwrap();
+        checks.recv_timeout(Duration::from_secs(3)).unwrap();
+        respond.send(()).unwrap();
+        checks.recv_timeout(Duration::from_secs(3)).unwrap();
+        thread::sleep(interval * 3);
+        let release = Instant::now();
+        respond.send(()).unwrap();
+        let periodic = checks.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(periodic >= release + interval);
+        handle
+            .apply_settings(
+                UpdateSettings {
+                    automatic: false,
+                    channel: UpdateChannel::Release,
+                },
+                false,
+            )
+            .unwrap();
+        respond.send(()).unwrap();
+        handle.stop().unwrap();
+    }
+
+    #[test]
+    fn deadline_during_download_is_skipped_not_replayed_on_cancel() {
+        let temp = TempDir::new();
+        let mut config = test_config(&temp);
+        config.settings.automatic = true;
+        let interval = Duration::from_millis(80);
+        let (started, checks) = unbounded();
+        let (entered, downloading) = unbounded();
+        let (release, wait) = unbounded();
+        let (proceed, gate) = unbounded();
+        let first = AtomicBool::new(true);
+        let mut ops = FakeOps::new();
+        ops.check_fn = Box::new(move |_, _, _, _, _| {
+            started.send(Instant::now()).unwrap();
+            if first.swap(false, Ordering::Relaxed) {
+                gate.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            Ok(UpdateCheckOutcome::Available(sample_available("0.2.0")))
+        });
+        ops.download_fn = Box::new(move |_, _, _, _| {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(3)).unwrap();
+            Err(DownloadError::Cancelled)
+        });
+        let handle = spawn_with_interval(config, ops, interval).unwrap();
+        handle.trigger_auto_check().unwrap();
+        // 预排下载，消除测试线程与下一次短周期之间的调度竞态。
+        handle
+            .control
+            .tx
+            .send(Command::StartUpdate(
+                UpdateCandidate {
+                    update: sample_available("0.2.0"),
+                    settings_generation: 0,
+                },
+                None,
+            ))
+            .unwrap();
+        proceed.send(()).unwrap();
+        checks.recv_timeout(Duration::from_secs(3)).unwrap();
+        downloading.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            checks.recv_timeout(interval * 2),
+            Err(RecvTimeoutError::Timeout)
+        );
+        let cancelled = Instant::now();
+        release.send(()).unwrap();
+        let next = checks.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(next > cancelled);
+        handle.stop().unwrap();
+    }
+
+    #[test]
+    fn missed_busy_deadlines_preserve_phase_even_after_sleep() {
+        let t = Instant::now();
+        let period = Duration::from_secs(300);
+        let due = t + period;
+        for (finish, next) in [(299, 300), (300, 600), (360, 600), (100_000, 100_200)] {
+            assert_eq!(
+                skip_busy_deadlines(due, t + Duration::from_secs(finish), period),
+                t + Duration::from_secs(next)
+            );
+        }
+    }
+
+    #[test]
+    fn channel_change_during_promoted_check_starts_new_channel_and_discards_old_result() {
+        let temp = TempDir::new();
+        let config = test_config(&temp);
+        let mut settings = config.settings.clone();
+        let (started, checks) = unbounded();
+        let (respond_release, release_outcomes) = unbounded();
+        let (respond_nightly, nightly_outcomes) = unbounded();
+        let mut ops = FakeOps::new();
+        let count = Arc::clone(&ops.check_calls);
+        ops.check_fn = Box::new(move |channel, _, _, _, _| {
+            started.send(channel).unwrap();
+            match channel {
+                UpdateChannel::Release => release_outcomes
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap(),
+                UpdateChannel::Nightly => nightly_outcomes
+                    .recv_timeout(Duration::from_secs(3))
+                    .unwrap(),
+            }
+        });
+        let handle = spawn_with_interval(config, ops, Duration::from_millis(20)).unwrap();
+        let rx = attach_recorder(&handle);
+        settings.automatic = true;
+        handle.apply_settings(settings.clone(), false).unwrap();
+        let next = || checks.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(next(), UpdateChannel::Release);
+        handle.check_now(UpdateChannel::Release).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UpdateState::Checking
+        );
+        handle.check_now(UpdateChannel::Release).unwrap();
+
+        // 与设置页相同：应用通道设置后立即请求新通道；不能等待旧请求。
+        settings.channel = UpdateChannel::Nightly;
+        settings.automatic = false;
+        handle.apply_settings(settings, false).unwrap();
+        handle.check_now(UpdateChannel::Nightly).unwrap();
+        assert_eq!(next(), UpdateChannel::Nightly);
+        let mut available = sample_available("0.3.0");
+        available.channel = UpdateChannel::Nightly;
+        respond_nightly
+            .send(Ok(UpdateCheckOutcome::Available(available.clone())))
+            .unwrap();
+        collect_until(&rx, |s| *s == UpdateState::Available(available.clone()));
+
+        respond_release
+            .send(Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))))
+            .unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(100)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        assert_eq!(handle.available(), Some(available));
+        handle.stop().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn latest_window_geometry_is_on_disk_before_handoff() {
         let temp = TempDir::new();
         let path = temp.path().join("settings.toml");
@@ -1354,6 +2049,47 @@ mod tests {
         ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         handle.stop().unwrap();
         assert!(entered_rx.is_empty());
+    }
+
+    #[test]
+    fn repeated_update_request_does_not_retry_after_failure() {
+        let temp = TempDir::new();
+        let mut ops = FakeOps::new();
+        ops.check_fn =
+            Box::new(|_, _, _, _, _| Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let (entered_tx, entered_rx) = unbounded();
+        let (release_tx, release_rx) = unbounded();
+        ops.download_fn = Box::new(move |_, _, _, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Err(DownloadError::ChecksumMismatch)
+        });
+        let handle = spawn_with_ops(test_config(&temp), ops).unwrap();
+        let states = attach_recorder(&handle);
+        handle.check_now(UpdateChannel::Release).unwrap();
+        collect_until(&states, |s| matches!(s, UpdateState::Available(_)));
+        handle.start_update().unwrap();
+        assert!(matches!(
+            handle.start_update(),
+            Err(UpdateServiceError::Busy)
+        ));
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        release_tx.send(()).unwrap();
+        collect_until(&states, |s| matches!(s, UpdateState::Failed { .. }));
+        while handle.control.shared.update_queued.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(handle.state(), UpdateState::Failed { .. }));
+        handle.start_update().unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        release_tx.send(()).unwrap();
+        collect_until(&states, |s| matches!(s, UpdateState::Failed { .. }));
+        handle.stop().unwrap();
     }
 
     #[test]

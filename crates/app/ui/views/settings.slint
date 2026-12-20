@@ -32,20 +32,9 @@ component AnchorItem {
         border-radius: Theme.radius_control;
         border-width: i-focus.has-focus ? Theme.focus_ring_width : Theme.zero;
         border-color: Theme.focus_ring;
-        private property <float> hover_amount: i-touch.has-hover ? 1 : 0;
-        animate hover_amount { duration: Theme.motion_hover; easing: ease-out; }
-        private property <float> select_amount: root.selected ? 1 : 0;
-        animate select_amount { duration: Theme.motion_hover; easing: ease-out; }
-        background: Theme.charge_off.mix(Theme.surface.with-alpha(self.hover_amount), self.select_amount);
-    }
-
-    // 选中项左侧强调条（ui.md §4.6）
-    if root.selected: Rectangle {
-        x: Theme.zero;
-        y: Theme.zero;
-        width: Theme.selected_bar_width;
-        height: parent.height;
-        background: Theme.charge;
+        private property <float> hover_amount: !root.selected && i-touch.has-hover ? 1 : 0;
+        animate hover_amount { duration: !root.selected && i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+        background: Theme.hover_fill.with-alpha(self.hover_amount);
     }
 
     HorizontalLayout {
@@ -148,94 +137,127 @@ export component SettingsView inherits Rectangle {
         && i-page.content-y <= i-page.height - i-page.content-height
         ? (DeveloperData.unlocked ? 10 : 9)
         : root.section_at(root.scroll_top);
-    // 滚动后提示框不再对着原来的位置
+    // 滚动后提示框不再对着原来的位置；滚动开始时取消未完成的按住计时与拖动
     changed scroll_top => {
         PluginsData.notice_tip = "";
-        if PluginsData.dragging_id != "" { PluginsData.end_drag(); }
+        if PluginsData.row_pressed || PluginsData.dragging_id != "" { PluginsData.end_drag(); }
     }
 
     HorizontalLayout {
-        VerticalLayout {
+        i-nav := Rectangle {
             width: Theme.settings_nav_width;
-            padding: Theme.space_8;
-            spacing: Theme.space_4;
-            alignment: start;
+            private property <bool> nav_ready: false;
+            private property <length> sel_y: Theme.space_8 + root.active_section * (Theme.control_height + Theme.space_4);
+            private property <length> sel_h: Theme.control_height;
+            animate sel_y, sel_h {
+                duration: i-nav.nav_ready ? Theme.motion_slide : Theme.motion_instant;
+                easing: ease-in-out;
+            }
+            init => {
+                self.nav_ready = true;
+            }
 
-            AnchorItem {
-                label: @tr("插件");
-                selected: root.active_section == 0;
-                clicked => {
-                    root.jump_to(i-plugins.y);
+            // 整个侧栏唯一的选中底与左侧强调条，位于目录项文字下层（ui.md §2.3、§4.6）
+            Rectangle {
+                x: Theme.space_8;
+                y: i-nav.sel_y;
+                width: max(Theme.zero, i-nav.width - Theme.space_8 * 2);
+                height: i-nav.sel_h;
+                border-radius: Theme.radius_control;
+                background: Theme.charge_off;
+
+                Rectangle {
+                    x: Theme.zero;
+                    y: Theme.zero;
+                    width: Theme.selected_bar_width;
+                    height: parent.height;
+                    background: Theme.charge;
                 }
             }
-            AnchorItem {
-                label: @tr("账户");
-                selected: root.active_section == 1;
-                clicked => {
-                    root.jump_to(i-accounts.y);
+
+            VerticalLayout {
+                width: parent.width;
+                height: parent.height;
+                padding: Theme.space_8;
+                spacing: Theme.space_4;
+                alignment: start;
+
+                AnchorItem {
+                    label: @tr("插件");
+                    selected: root.active_section == 0;
+                    clicked => {
+                        root.jump_to(i-plugins.y);
+                    }
                 }
-            }
-            AnchorItem {
-                label: @tr("提醒");
-                selected: root.active_section == 2;
-                clicked => {
-                    root.jump_to(i-alerts.y);
+                AnchorItem {
+                    label: @tr("账户");
+                    selected: root.active_section == 1;
+                    clicked => {
+                        root.jump_to(i-accounts.y);
+                    }
                 }
-            }
-            AnchorItem {
-                label: @tr("刷新");
-                selected: root.active_section == 3;
-                clicked => {
-                    root.jump_to(i-refresh.y);
+                AnchorItem {
+                    label: @tr("提醒");
+                    selected: root.active_section == 2;
+                    clicked => {
+                        root.jump_to(i-alerts.y);
+                    }
                 }
-            }
-            AnchorItem {
-                label: @tr("配置");
-                selected: root.active_section == 4;
-                clicked => {
-                    root.jump_to(i-profiles.y);
+                AnchorItem {
+                    label: @tr("刷新");
+                    selected: root.active_section == 3;
+                    clicked => {
+                        root.jump_to(i-refresh.y);
+                    }
                 }
-            }
-            AnchorItem {
-                label: @tr("币种");
-                selected: root.active_section == 5;
-                clicked => {
-                    root.jump_to(i-currency.y);
+                AnchorItem {
+                    label: @tr("配置");
+                    selected: root.active_section == 4;
+                    clicked => {
+                        root.jump_to(i-profiles.y);
+                    }
                 }
-            }
-            AnchorItem {
-                label: @tr("外观");
-                selected: root.active_section == 6;
-                clicked => {
-                    root.jump_to(i-appearance.y);
+                AnchorItem {
+                    label: @tr("币种");
+                    selected: root.active_section == 5;
+                    clicked => {
+                        root.jump_to(i-currency.y);
+                    }
                 }
-            }
-            AnchorItem {
-                label: @tr("启动");
-                selected: root.active_section == 7;
-                clicked => {
-                    root.jump_to(i-startup.y);
+                AnchorItem {
+                    label: @tr("外观");
+                    selected: root.active_section == 6;
+                    clicked => {
+                        root.jump_to(i-appearance.y);
+                    }
                 }
-            }
-            AnchorItem {
-                label: @tr("数据");
-                selected: root.active_section == 8;
-                clicked => {
-                    root.jump_to(i-storage.y);
+                AnchorItem {
+                    label: @tr("启动");
+                    selected: root.active_section == 7;
+                    clicked => {
+                        root.jump_to(i-startup.y);
+                    }
                 }
-            }
-            AnchorItem {
-                label: @tr("关于");
-                selected: root.active_section == 9;
-                clicked => {
-                    root.jump_to(i-about.y);
+                AnchorItem {
+                    label: @tr("数据");
+                    selected: root.active_section == 8;
+                    clicked => {
+                        root.jump_to(i-storage.y);
+                    }
                 }
-            }
-            if DeveloperData.unlocked : AnchorItem {
-                label: @tr("开发者");
-                selected: root.active_section == 10;
-                clicked => {
-                    root.jump_to(i-developer.y);
+                AnchorItem {
+                    label: @tr("关于");
+                    selected: root.active_section == 9;
+                    clicked => {
+                        root.jump_to(i-about.y);
+                    }
+                }
+                if DeveloperData.unlocked : AnchorItem {
+                    label: @tr("开发者");
+                    selected: root.active_section == 10;
+                    clicked => {
+                        root.jump_to(i-developer.y);
+                    }
                 }
             }
         }
@@ -282,7 +304,9 @@ export component SettingsView inherits Rectangle {
         }
     }
 
-    if PluginsData.dragging_id != "": Rectangle {
+    // 始终挂载预览容器，使 lift 能从 0 渐变到 1 并在落位后无跳变隐藏。
+    Rectangle {
+        visible: PluginsData.dragging_id != "";
         x: i-page.absolute-position.x - root.absolute-position.x;
         y: i-page.absolute-position.y - root.absolute-position.y;
         width: i-page.width;

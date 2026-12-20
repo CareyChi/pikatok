@@ -22,7 +22,7 @@ use std::{
 
 pub(super) struct Metadata {
     models: Vec<store::SessionModel>,
-    sidebar: Option<HashMap<Option<String>, String>>,
+    sidebar: Option<store::SessionPrimaryModels>,
 }
 #[derive(Default)]
 pub(super) struct Session {
@@ -215,7 +215,7 @@ impl Ledger {
         let Some(group) = self.groups.get(index) else {
             return;
         };
-        let GroupExpandTarget::Session(id) = &group.target else {
+        let GroupExpandTarget::Session(source_plugin, id) = &group.target else {
             return;
         };
         let ctx_plugin = self.context.plugin();
@@ -274,7 +274,10 @@ impl Ledger {
             d.set_model_label("".into());
             d.set_models_tip("".into());
             self.session.full.clear();
-            let plugin = ctx_plugin.as_deref().unwrap_or("");
+            let plugin = source_plugin
+                .as_deref()
+                .or(ctx_plugin.as_deref())
+                .unwrap_or("");
             d.set_plugin_id(plugin.into());
             d.set_plugin_badge(if plugin.is_empty() {
                 "".into()
@@ -295,7 +298,7 @@ impl Ledger {
                 self.context.env.db_path.clone(),
                 self.context.env.data_dir.clone(),
                 id.clone(),
-                ctx_plugin.clone(),
+                source_plugin.clone().or_else(|| ctx_plugin.clone()),
                 move || {
                     if !pending.swap(true, Ordering::AcqRel) {
                         let pending = pending.clone();
@@ -377,8 +380,11 @@ impl Ledger {
                 .groups
                 .iter()
                 .map(|g| {
-                    if let GroupExpandTarget::Session(k) = &g.target {
-                        names.get(k).map_or("", String::as_str).into()
+                    if let GroupExpandTarget::Session(p, k) = &g.target {
+                        names
+                            .get(&(p.clone(), k.clone()))
+                            .map_or("", String::as_str)
+                            .into()
                     } else {
                         "".into()
                     }

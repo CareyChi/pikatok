@@ -60,7 +60,11 @@ export global LightTokens {
     // 概览柱状图的柱色
     out property <color> chart_bar: #EDBF52;
     // 已有行内容变化时的提示底色
-    out property <color> row_update: #FFF5DC;
+    out property <color> row_update: #FFFAEE;
+    // 悬停底色
+    out property <color> hover_fill: #ECE8DF;
+    // 回到顶部按钮单层阴影色（16 层叠加后约 28% 黑，ui.md §4.3）
+    out property <color> shadow_layer_color: rgba(0, 0, 0, 0.0203);
     // 表格新增行的提示底色（ui.md §2.1）：#C85A66，不透明度 30%
     out property <color> row_new: rgba(200, 90, 102, 0.3);
     // 图标底板：两种主题都是白色，图标画在它上面
@@ -76,10 +80,10 @@ export global LightTokens {
 
 // —— 深色令牌（ui.md §2.1 深色列）——
 export global DarkTokens {
-    out property <color> bg: #151413;
-    out property <color> surface: #1E1D1B;
-    out property <color> row_bg: #151413;
-    out property <color> row_bg_sub: #1E1D1B;
+    out property <color> bg: #141415;
+    out property <color> surface: #1D1D1D;
+    out property <color> row_bg: #141415;
+    out property <color> row_bg_sub: #1D1D1D;
     out property <color> hairline: #302E2B;
     out property <color> text: #EDEEF0;
     out property <color> text_mid: #BFC2C8;
@@ -108,7 +112,11 @@ export global DarkTokens {
     // 概览柱状图的柱色
     out property <color> chart_bar: #E6C158;
     // 已有行内容变化时的提示底色
-    out property <color> row_update: #32302D;
+    out property <color> row_update: #232220;
+    // 悬停底色
+    out property <color> hover_fill: #3D3A36;
+    // 回到顶部按钮单层阴影色（16 层叠加后约 70% 黑，ui.md §4.3）
+    out property <color> shadow_layer_color: rgba(0, 0, 0, 0.0725);
     // 表格新增行的提示底色（ui.md §2.1）：#B5505B，不透明度 35%
     out property <color> row_new: rgba(181, 80, 91, 0.35);
     // 图标底板：两种主题都是白色，图标画在它上面
@@ -210,6 +218,8 @@ export global Theme {
     out property <color> chart_bar: mix_c(LightTokens.chart_bar, DarkTokens.chart_bar, shade);
     // 表格新增行的提示底色（ui.md §2.1、§4.3）
     out property <color> row_new: mix_c(LightTokens.row_new, DarkTokens.row_new, shade);
+    // 悬停底色
+    out property <color> hover_fill: mix_c(LightTokens.hover_fill, DarkTokens.hover_fill, shade);
     // 图标底板（ui.md §2.4）
     out property <color> icon_plate: mix_c(LightTokens.icon_plate, DarkTokens.icon_plate, shade);
     out property <color> cat_1: mix_c(LightTokens.cat_1, DarkTokens.cat_1, shade);
@@ -280,15 +290,15 @@ export global Theme {
     out property <length> radius_bar_top: 3px;
     // 开关滑块圆角（滑块直径的一半）
     out property <length> radius_toggle: 7px;
+    // 热力图格子圆角
+    out property <length> radius_heat_cell: 2px;
 
     // —— 阴影 ——
-    // ui.md §1.2 不用卡片阴影，故默认全部为零、不可见；
-    // 变量只在本文件定义，需要阴影时改这里，组件内不写数值。
-    out property <color> shadow_color: transparent;
-    out property <length> shadow_offset_x: 0px;
-    out property <length> shadow_offset_y: 0px;
-    out property <length> shadow_blur: 0px;
-    out property <length> shadow_spread: 0px;
+    // 只用于回到顶部按钮；软件渲染多层叠加参数也只在本文件定义，组件内不写数值。
+    out property <color> shadow_layer_color: mix_c(LightTokens.shadow_layer_color, DarkTokens.shadow_layer_color, shade);
+    out property <length> shadow_offset_y: 4px;
+    out property <length> shadow_blur: 16px;
+    out property <int> shadow_layers: 16;
 
     // —— 尺寸 ——
     out property <length> border_width: 1px;
@@ -323,10 +333,9 @@ export global Theme {
     out property <length> client_bar_height: 72px;
     out property <length> client_bar_pad_top: 8px;
     out property <length> client_icon_size: 28px;
-    // 时间范围行高与“自定义”按钮宽度（ui.md §4.1）
+    // 时间范围行高（ui.md §4.1）
     out property <length> range_row_height: 42px;
     out property <length> table_pad_right: 36px;
-    out property <length> custom_range_width: 64px;
     // 概览读数行与柱状图高度（ui.md §4.2）
     out property <length> overview_readout_height: 72px;
     out property <length> overview_chart_height: 104px;
@@ -336,6 +345,8 @@ export global Theme {
     out property <length> ruler_bar_min_height: 2px;
     out property <length> segment_height: 28px;
     out property <length> preset_height: 24px;
+    out property <length> preset_min_width: 76px;
+    out property <length> page_shift: 8px;
     out property <length> settings_nav_width: 120px;
     out property <length> zero: 0px;
 
@@ -353,14 +364,16 @@ export global Theme {
 
     // U63: all interruptible UI transitions resolve to their endpoint under reduced motion.
     out property <duration> motion_hover: reduce_motion ? 0ms : 120ms;
-    out property <duration> motion_row_hover_in: reduce_motion ? 0ms : 50ms;
+    out property <duration> motion_hover_in: reduce_motion ? 0ms : 60ms;
+    out property <duration> motion_row_hover_in: reduce_motion ? 0ms : 100ms;
+    out property <duration> motion_row_hover_out: reduce_motion ? 0ms : 200ms;
     out property <duration> motion_slide: reduce_motion ? 0ms : 240ms;
-    out property <duration> motion_edge_out: reduce_motion ? 0ms : 90ms;
-    out property <duration> motion_edge_in: reduce_motion ? 0ms : 140ms;
     out property <duration> motion_chart: reduce_motion ? 0ms : 320ms;
-    out property <duration> motion_chart_swap: reduce_motion ? 0ms : 560ms;
+    out property <duration> motion_chart_swap: reduce_motion ? 0ms : 360ms;
+    out property <duration> motion_bar_exit: reduce_motion ? 0ms : 200ms;
+    out property <duration> motion_page: reduce_motion ? 0ms : 160ms;
     out property <duration> motion_reorder: reduce_motion ? 0ms : 200ms;
-    out property <duration> hold_row_update: 100ms;
+    out property <duration> hold_row_update: 50ms;
     out property <duration> row_update_step: 18ms;
     out property <duration> row_update_cap: 400ms;
     out property <duration> motion_popup: reduce_motion ? 0ms : 160ms;
@@ -370,8 +383,11 @@ export global Theme {
     out property <duration> motion_drawer: reduce_motion ? 0ms : 240ms;
     out property <duration> motion_theme: reduce_motion ? 0ms : 240ms;
     out property <duration> popup_leave: 80ms;
+    out property <duration> drag_hold: 180ms;
+    out property <duration> motion_lift: reduce_motion ? 0ms : 120ms;
     out property <duration> drag_scroll_tick: 16ms;
-    out property <float> drag_scale: 1.08;
+    out property <float> drag_scale: 1.14;
+    out property <float> drag_scale_row: 1.03;
     out property <length> font_size_compact_label: 15px;
     public pure function selected_stroke(pixel: length) -> length { return round(selected_bar_width / pixel) * pixel; }
     out property <color> row_update: mix_c(LightTokens.row_update, DarkTokens.row_update, shade);

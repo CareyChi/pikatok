@@ -3,7 +3,7 @@
 import { Theme } from "theme.slint";
 import { Button } from "widgets/button.slint";
 import { LetterMark } from "widgets/letter_mark.slint";
-import { QuotaBar, QuotaBarMetrics, QuotaBlockTier } from "widgets/quota_bar.slint";
+import { QuotaBar, QuotaBlockTier } from "widgets/quota_bar.slint";
 
 // 电量格颜色档位；dim 用于出错账户与回满时间已过的窗口
 export enum QuotaTone {
@@ -20,8 +20,6 @@ export struct QuotaWindowRow {
     // 额度条填充色的四档，按剩余比例由 Rust 给出
     tier: QuotaBlockTier,
     tone: QuotaTone,
-    // 窗口剩余时间比例；小于 0 表示不画节奏刻度
-    tick: float,
     percent: string,
     reset: string,
     exhausted: bool,
@@ -66,8 +64,6 @@ component WindowRow {
     in property <bool> dimmed;
 
     private property <length> bar_width: 116px;
-    // 刻度横向位置与四段条共用同一换算，确保与同比例填充右端对齐
-    private property <length> tick_x: QuotaBarMetrics.ratio-to-x(root.bar_width, root.entry.tick);
     // 填充色按 Rust 给的档位取（ui.md §4.4）：ok、tier-mid、ahead、low
     private property <color> tier_color: root.entry.tier == QuotaBlockTier.ok ? Theme.ok
         : root.entry.tier == QuotaBlockTier.mid ? Theme.tier_mid
@@ -102,18 +98,6 @@ component WindowRow {
                 width: root.bar_width;
                 fills: root.entry.fills;
                 bar-color: root.bar_color;
-            }
-
-            // 节奏刻度
-            if root.entry.tick >= 0 : Path {
-                x: root.tick_x - self.width / 2;
-                y: parent.height - self.height;
-                width: 7px;
-                height: 4px;
-                viewbox-width: 7;
-                viewbox-height: 4;
-                commands: "M 0 4 L 3.5 0 L 7 4 Z";
-                fill: Theme.text_dim;
             }
         }
 
@@ -153,8 +137,6 @@ component BalanceText inherits HorizontalLayout {
     Cell {
         text: root.amount;
         color: root.dimmed ? Theme.text_dim : Theme.text;
-        font-family: Theme.font_mono;
-        font-size: Theme.font_size_md;
         horizontal-stretch: 0;
         min-width: self.preferred-width;
     }

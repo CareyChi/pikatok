@@ -41,6 +41,158 @@ fn file() -> FileInfo<'static> {
     }
 }
 
+#[test]
+fn session_info_joins_context_without_storing_prompt_in_checkpoint_or_diagnostics() {
+    let runner = runner(&format!(
+        r#"
+[[stream.rule]]
+when = [{{path="/kind",eq="header"}}]
+set = {{ s = {{path="/sid"}} }}
+[[stream.rule]]
+when = [{{path="/kind",eq="user"}},{{not={{path="/text",matches="^<"}}}}]
+[stream.rule.session_info]
+session = {{ctx="s"}}
+prompt = {{path="/text"}}
+[[stream.rule]]
+when = [{{path="/kind",eq="work"}}]
+{EMIT}
+[stream.rule.session_info]
+session = {{ctx="s"}}
+title = {{path="/label"}}
+parent = {{path="/parent"}}
+time = {{const=1700000000,time="unix_s"}}
+"#
+    ));
+    let mut ctx = FileContext::default();
+    let mut out = Output::default();
+    for value in [
+        json!({"kind":"header","sid":"example-session"}),
+        json!({"kind":"user","text":"<fixture>injected"}),
+        json!({"kind":"user","text":"  abcdef\r\n  ghijk 🪁 fixture-only-tail"}),
+        json!({"kind":"work","id":"r","parent":"p","label":"fictional title longer than twelve"}),
+    ] {
+        runner.process(&item(&value, None), file(), &mut ctx, &mut out);
+    }
+    assert_eq!(
+        (out.records.len(), out.session_info.len(), out.bad_records),
+        (1, 2, 0)
+    );
+    assert_eq!(out.session_info[0].prompt.as_deref(), Some("abcdef ghijk…"));
+    let label = &out.session_info[1];
+    assert_eq!(label.session, "example-session");
+    assert_eq!(label.plugin_id, "example");
+    assert_eq!(label.parent.as_deref(), Some("p"));
+    assert_eq!(label.time.unwrap().as_second(), 1_700_000_000);
+    assert_eq!(
+        label.title.as_deref(),
+        Some("fictional title longer than twelve")
+    );
+    assert!(
+        !serde_json::to_string(&ctx.to_state())
+            .unwrap()
+            .contains("abcdef")
+    );
+    let mut out = Output::default();
+    runner.process(
+        &item(
+            &json!({"kind":"work","id":"r2","label":{"private-text":"never show"}}),
+            None,
+        ),
+        file(),
+        &mut ctx,
+        &mut out,
+    );
+    assert_eq!((out.records.len(), out.bad_records), (1, 0));
+    assert_eq!(out.last_error.as_deref(), Some("Type: session_info.title"));
+}
+
+#[test]
+fn invalid_each_in_a_metadata_only_rule_is_not_a_failed_usage_record() {
+    let runner = runner(
+        r#"
+[[stream.rule]]
+each={path="/entries"}
+[stream.rule.session_info]
+session={const="fictional-session"}
+title={item="/label"}
+"#,
+    );
+    let mut out = Output::default();
+    runner.process(
+        &item(&json!({"entries":false}), None),
+        file(),
+        &mut FileContext::default(),
+        &mut out,
+    );
+    assert_eq!(out.bad_records, 0);
+    assert_eq!(out.last_error.as_deref(), Some("Type: each.path"));
+}
+
+#[test]
+fn even_indirect_prompt_context_only_checkpoints_the_preview_before_usage_exists() {
+    let runner = runner(
+        r#"
+[[stream.rule]]
+when = [{path="/kind",eq="user"}]
+set = { raw = {path="/text"}, session = {path="/id"} }
+[[stream.rule]]
+when = [{path="/kind",eq="link"}]
+set = { next = {first=[{ctx="raw"}]} }
+[[stream.rule]]
+when = [{path="/kind",eq="emit"}]
+[stream.rule.session_info]
+session={ctx="session"}
+prompt={ctx="next"}
+"#,
+    );
+    let mut ctx = FileContext::default();
+    let mut out = Output::default();
+    let secret = format!(
+        "   一二三四五六七八九十一二   {}",
+        "fixture-private".repeat(180)
+    );
+    runner.process(
+        &item(
+            &json!({"kind":"user","text":secret,"id":"keep-this-session-id-unabridged"}),
+            None,
+        ),
+        file(),
+        &mut ctx,
+        &mut out,
+    );
+    assert_eq!(out.bad_records, 0);
+    assert_eq!(ctx.vars["raw"], json!("一二三四五六七八九十一二…"));
+    let checkpoint = ctx.to_state();
+    assert!(
+        !serde_json::to_string(&checkpoint)
+            .unwrap()
+            .contains("fixture-private")
+    );
+    let mut resumed = FileContext::from_state(&checkpoint).unwrap();
+    for kind in ["link", "emit"] {
+        runner.process(
+            &item(&json!({"kind":kind}), None),
+            file(),
+            &mut resumed,
+            &mut out,
+        );
+    }
+    assert_eq!(out.session_info.len(), 1);
+    assert_eq!(
+        out.session_info[0].session,
+        "keep-this-session-id-unabridged"
+    );
+    assert_eq!(
+        out.session_info[0].prompt.as_deref(),
+        Some("一二三四五六七八九十一二…")
+    );
+    assert!(
+        !serde_json::to_string(&resumed.to_state())
+            .unwrap()
+            .contains("fixture-private")
+    );
+}
+
 fn item<'a>(value: &'a Value, raw: Option<&'a [u8]>) -> Item<'a> {
     Item {
         value,

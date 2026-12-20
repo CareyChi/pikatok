@@ -1,0 +1,2 @@
+{"type":"message","role":"user","sessionId":"fixture-nested","timestamp":1767607200000,"content":[{"type":"input_text","text":"Nest"}]}
+{"type":"message","role":"user","sessionId":"fixture-nested","timestamp":1767607204000,"content":"A string prompt"}

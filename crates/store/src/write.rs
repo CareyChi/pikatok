@@ -51,6 +51,7 @@ pub struct WriteStats {
 
 pub(crate) struct UsageBatchItem<'a> {
     pub records: &'a [(UsageRecord, DuplicatePolicy)],
+    pub infos: &'a [model::SessionInfo],
     pub file: UsageFile<'a>,
     pub bulk: bool,
     pub ranked: bool,
@@ -59,6 +60,7 @@ pub(crate) struct UsageBatchItem<'a> {
 pub(crate) struct BatchOutcome {
     pub plugin_id: String,
     pub status_changed: bool,
+    pub names_changed: bool,
     pub stats: WriteStats,
 }
 
@@ -86,6 +88,7 @@ pub(crate) fn write_usage_batch(
         connection,
         &[UsageBatchItem {
             records,
+            infos: &[],
             file,
             bulk,
             ranked: false,
@@ -108,6 +111,7 @@ pub(crate) fn write_ranked(
         connection,
         &[UsageBatchItem {
             records,
+            infos: &[],
             file: UsageFile::State(file),
             bulk: true,
             ranked: true,
@@ -169,6 +173,8 @@ pub(crate) fn write_usage_group(
                 )
             }
         };
+        let info_changed =
+            crate::session_names::write_infos(&tx, file_id, &plugin_id, batch.infos)?;
         let mut stats = WriteStats::default();
         // 先在同文件同批次内按 dedup 预合并同策略重复记录，省去大量流式增量造成的反复 SQLite UPDATE 与触发器开销。
         let mut coalesced: Vec<(Cow<'_, UsageRecord>, DuplicatePolicy)> =
@@ -337,6 +343,7 @@ pub(crate) fn write_usage_group(
         outcomes.push(BatchOutcome {
             plugin_id,
             status_changed,
+            names_changed: info_changed,
             stats,
         });
     }
@@ -602,6 +609,7 @@ pub fn reset_file(
             }
         }
         tx.execute("DELETE FROM usage_events WHERE file_id = ?1", [id])?;
+        crate::session_names::reset_file_infos(&tx, id)?;
         tx.execute("DELETE FROM files WHERE id = ?1", [id])?;
     }
     tx.commit()?;

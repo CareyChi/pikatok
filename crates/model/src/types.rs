@@ -49,6 +49,45 @@ pub struct UsageRecord {
     /// 从发出到收到首个输出的毫秒数；未提供时为空。
     pub first_token_ms: Option<u64>,
 }
+/// 与用量同批写入；提示词进入此结构前已截短，不携带对话原文。
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    pub plugin_id: String,
+    pub session: String,
+    pub title: Option<String>,
+    pub prompt: Option<String>,
+    pub parent: Option<String>,
+    pub time: Option<jiff::Timestamp>,
+}
+
+impl std::fmt::Debug for SessionInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionInfo")
+            .field("plugin_id", &self.plugin_id)
+            .field("has_title", &self.title.is_some())
+            .field("has_prompt", &self.prompt.is_some())
+            .field("has_parent", &self.parent.is_some())
+            .field("time", &self.time)
+            .finish_non_exhaustive()
+    }
+}
+
+/// 折叠空白，最多读取 13 个规范化 Unicode 标量以判断是否省略。
+pub fn prompt_preview(raw: &str) -> Option<String> {
+    let mut chars = raw
+        .split_whitespace()
+        .enumerate()
+        .flat_map(|(i, word)| (i != 0).then_some(' ').into_iter().chain(word.chars()));
+    let mut preview: String = chars.by_ref().take(12).collect();
+    if preview.is_empty() {
+        return None;
+    }
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    Some(preview)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DuplicatePolicy {
     Ignore,
@@ -219,6 +258,13 @@ pub enum WriteRequest {
     UsageRanked {
         records: Vec<(UsageRecord, DuplicatePolicy)>,
         file: FileState,
+    },
+    /// 同一文件的会话元数据、用量及增量偏移必须一起提交。
+    UsageWithSessionInfo {
+        records: Vec<(UsageRecord, DuplicatePolicy)>,
+        file: FileState,
+        session_info: Vec<SessionInfo>,
+        ranked: bool,
     },
     ResetFile {
         plugin_id: String,

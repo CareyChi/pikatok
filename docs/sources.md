@@ -141,7 +141,7 @@
 ### 2.8 `antigravity`
 
 - 状态：已核实（2026-12-07，agy 1.5.25，仅 `antigravity-cli` 目录）。
-- 根目录：`{home}/.gemini/antigravity-cli/brain`。`antigravity/brain` 与 `antigravity-ide/brain` 本机只有 `task.md` 等产物与 `overview.txt`，无 transcript；`antigravity-acp/brain` 本机不存在。三者未接入，待取得样本后核实。
+- 用量日志目录：`{home}/.gemini/antigravity-cli/brain`。单独的会话摘要数据库见 §2.19。`antigravity/brain` 与 `antigravity-ide/brain` 本机只有 `task.md` 等产物与 `overview.txt`，无 transcript；`antigravity-acp/brain` 本机不存在。三者未接入，待取得样本后核实。
 - 文件：`*/.system_generated/logs/transcript_full.jsonl`，会话 id 取 brain 下的目录名。`transcript.jsonl` 与 `chunks/transcript_full/` 不接入：分块中的 token 行是 `transcript_full.jsonl` 的子集，`transcript.jsonl` 未逐行比对。
 - 记录：`/type` = `PLANNER_RESPONSE` 且 `/status` 为 `DONE` 或 `ERROR`；或 `/type` = `CHECKPOINT` 且 `/status` = `DONE`。`ERROR` 与 `CHECKPOINT` 行的 token 与其他行均不重复，计为实际消耗。
 - 字段：时间 `/created_at`（rfc3339，秒精度）；模型 `/model`。`CHECKPOINT` 没有模型字段，模型记 `unknown`（未定价）；`PLANNER_RESPONSE` 的模型缺失时记为解析失败。
@@ -238,11 +238,11 @@
 
 - 状态：已核实（2026-12-07，Windows；Linux 路径未核实）。
 - 根目录：Windows `{local_data}` 下的 `CodeBuddyExtension`（实测存在，下含 `Cache`、`Data`、`Logs`）；Linux `{data}`（未核实）下的 `CodeBuddyExtension`。
-- 文件：`Data/**/history/*/*/index.json`（`json`，`records = "/requests"`）。会话列表 `history/*/index.json` 与 `.index_bak.json` 不匹配；`history` 下的消息文件不接入。
+- 用量文件：`Data/**/history/*/*/index.json`（`json`，`records = "/requests"`）。会话列表 `history/*/index.json` 只提供 §2.19 的名称，不产出用量；`.index_bak.json` 和 `history` 下的消息文件不用于用量统计。
 - 记录：`/state` = `complete` 且 `/usage` 为对象。`usage` 只出现在 `complete` 请求上，`running`、`canceled` 请求没有。请求 `type` 实测为 `craft`、`system-inject`，不按此字段过滤。
 - token：`input` = `inputTokens − cacheTokens − cachedWriteTokens`；`cache_read` = `cacheTokens`；`cache_write_5m` = `cachedWriteTokens`（本机全为 0）；`output` = `outputTokens`。`totalTokens` = `inputTokens + outputTokens` 对全部 `complete` 请求成立，即 `inputTokens` 含缓存；`cachedMissTokens` = `inputTokens − cacheTokens − cachedWriteTokens` 同样成立。`credit`、`lastTokens` 不映射。
 - 时间：请求的 `startedAt`（unix 毫秒，`complete` 请求全部存在）。请求对象没有完成时间。
-- 模型：请求对象与 `index.json` 均无模型字段。模型在同一会话目录的消息文件中：`extra` 为字符串化的 JSON，含 `modelId`、`modelName`、`requestId`（对应索引中的请求 id）与 `statsSnapshot`。插件规范不支持跨文件取值与字符串内 JSON 解析，模型记为 `unknown`（未定价）。
+- 模型：请求对象与 `index.json` 均无模型字段。模型在同一会话目录的消息文件中：`extra` 为字符串化的 JSON，含 `modelId`、`modelName`、`requestId`（对应索引中的请求 id）与 `statsSnapshot`。用量规则不跨文件拼接这些请求字段，模型记为 `unknown`（未定价）；§2.19 的跨文件关联只用于会话命名。
 - 去重：请求 `id`，`replace`。本机请求 id 唯一，文件之间无重复。
 - 与客户端统计对照：消息中的 `statsSnapshot`（客户端写入）与索引 `usage` 对照，52 条有快照的 `complete` 请求的 `inputTokens`、`cachedInputTokens`、`outputTokens` 逐条一致；另 2 条 `complete` 请求没有快照。`statsSnapshot.thinkingTokens` 与 `outputTokens` 的包含关系未核实，不映射推理字段。
 - 核实记录（2026-12-07）：`plugin run --usage` 只读运行，解析失败 0 条；预览与独立复算一致。
@@ -298,21 +298,29 @@
 - 未在本机命中、按上游入口声明：[Gemini CLI](https://google-gemini.github.io/gemini-cli/)、[OpenCode](https://opencode.ai/docs/)、[Grok Build](https://github.com/xai-org/grok-build)、[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)、[Oh My Pi](https://github.com/can1357/oh-my-pi)、[ZCode](https://github.com/zai-org/ZCode)。CodeBuddy CLI 的 npm/脚本入口见[安装文档](https://www.codebuddy.cn/docs/cli/installation)；IDE 与桌面安装见[官方页面](https://www.codebuddy.cn/downloads/)。
 - 每份声明只列可执行入口、安装载荷中的特征文件或系统登记。18 份内置 agent 清单的 `paths`（如有）都已指向具体安装文件，无需把目录迁移为文件；空目录或只剩日志、配置的目录不会命中。自定义盘符通过 PATH 或卸载注册项识别；不扫描磁盘，不把日志目录、用户数据目录或 npm 缓存当作安装。缺省 npm shim、用户 bin 和桌面入口为补充候选；没有 Linux 实机验证；除上述命中外未逐一验证其他安装器版本。卸载后仍遗留可执行入口或注册项时，仅据这些标志无法区分损坏安装。
 
-### 2.19 会话标题（`session_title`）
+### 2.19 会话名称来源
 
-核实日期 2026-12-12，依据本机真实日志的键名与计数（只看键名，不入库）。标题只取客户端写成“标题”的字段；来源是否为模型生成或用户命名，除键名外未确认。
+一次请求可以没有标题；后写的标题、单独的会话索引和状态库也可提供名称。名称按**插件标识与会话标识**关联，不按文件名猜测；使用父会话名称不会将子会话的用量并入父会话。下表只记字段结构。下列声明的输出格式与优先级见 [plugin-spec.md](plugin-spec.md) §5.2 和 [ui.md](ui.md) §4.3。
 
-| 插件 | 标题来源 | 说明 |
+| 插件 | 真正标题 | 没有标题时的提示词／父会话来源 |
 | --- | --- | --- |
-| `claude-code` | 主会话文件中 `type = "ai-title"` 记录的 `aiTitle`；`type = "custom-title"` 记录的 `customTitle` | 同一文件后出现的覆盖先出现的；不取 `agent-name`、`last-prompt`、`slug`；标题记录须在用量行之前 |
-| `codebuddy`、`workbuddy` | `type = "ai-title"` 记录的 `aiTitle` | 不取 `session-meta` 内的标题（出现在首条用量行之后）与 `summary` |
-| `qoder-cn` | `type = "ai-title"` 记录的 `aiTitle` | 本机 78 个文件中仅 1 个有该记录 |
-| `pi` | `type = "session_info"` 记录的 `name` | 不取 `compaction.summary` |
-| `deepseek-harness` | `type = "session/title"` 记录的 `data.title`（同一文件多条时后者覆盖；39 个文件中 38 个有，其中 36 个的标题在首条用量之前） | 不取 `session/title-llm-request` |
-| `opencode` | 表 `session_v2` 的列 `title` | 经 `LEFT JOIN` 在查询中取出；不取 `slug` |
-| `mcode` | 表 `local_runtime_sessions` 的列 `title`，按 `session_id` 关联 | 本机 134 行中 129 行非空；不取 `agent_name` 与 JSON 列 |
+| `codex` | `session_index.jsonl` 的 `id/thread_name`，或版本化 `state_*.sqlite` 中 `threads.id/name` | `threads.title` 存首条输入，只能作短名；rollout 的 `event_msg.user_message`、`response_item` 用户正文也可提供短名，跳过环境块。父关系取 `session_meta.payload` 的 `parent_thread_id` 或 `source.subagent.thread_spawn.parent_thread_id`，以及库表 `thread_spawn_edges`。 |
+| `antigravity` | `antigravity-cli/conversation_summaries.db` 的 `conversation_summaries.title`，按 `conversation_id` 关联 | brain 日志的 `USER_INPUT.content`：包装格式只取 `<USER_REQUEST>` 内文本，普通用户文本也可用；父会话为摘要表 `parent_conversation_id`。 |
+| `codebuddy`、`workbuddy` | `type = "ai-title"` 的 `aiTitle`，与首条用量的位置无关 | 用户 `message.content` 中类型为 `input_text` 的块，兼容 `text`；子代理文件在 `projects/<项目>/<父会话>/subagents/` 时，父标识取中间的会话目录，不取项目目录。该父路径以 WorkBuddy 本机结构核实；CodeBuddy 本机无子代理文件，不把同格式样本算作实机证据。 |
+| `qoder-cn` | `ai-title.aiTitle`；仅在实际有该记录时使用 | 首条 `user.message.content`，排除系统注入、工具返回。 |
+| `codebuddy-ide` | `history/<项目>/index.json` 的 `conversations[].name`，按该项 `id` 匹配请求索引所在的会话目录 | 独立的 `messages/*.json` 没有可靠的首条提示词来源，不从文件扫描顺序猜测。原生名称缺失时按会话标识显示；列表文件本身不产生请求。 |
+| `kimi-code` | 会话目录 `state.json` 中 `isCustomTitle = true` 的 `title` | 同字段在 `isCustomTitle = false` 时只作为短名；wire 的 `agent.message.appended` 中真实用户内容也可提供短名。 |
+| `deepseek-harness` | `type = "session/title"` 的 `data.title`，不取 `session/title-llm-request` | `user/message` 的 `data.content`；父标识取会话头的 `parentSession`。明文、zstd 使用相同记录结构。 |
+| `raccoon-work` | 不用 `session.start` 的固定 `data.title` | 只取 `turn.input` 的 `data.content`、`data.prompt` 或 `data.title` 作为提示词短名。 |
+| `box-agent` | 不用 `llm.request` 的固定 `data.title` | 真实 `turn.input.data.content` 提供短名。 |
+| `claude-code` | `ai-title.aiTitle`、`custom-title.customTitle`；不用 `agent-name`、`last-prompt`、`slug` | 首条 `user.message.content` 字符串或文本块；忽略工具返回与注入提醒。 |
+| `pi` | `type = "session_info"` 的 `name`；不用 `compaction.summary` | `type = "message"` 且 `message.role = "user"` 的首条真实输入。 |
+| `opencode` | `session_v2.title`，不取 `slug` | `session_message` 中用户消息的 `data.text`；父标识取 `session_v2.parent_id`。 |
+| `mcode` | `local_runtime_sessions.title`，按 `session_id` 关联，不取 `agent_name` | `local_runtime_message_rows` 中用户角色的 `data_json.msg_content`；父标识取 `local_runtime_sessions.parent_session_id`。 |
+| `gemini-cli`、`grok-build`、`oh-my-pi`、`zcode` | 无本机样本证明的新增来源 | 不凭同类客户端推测字段。 |
 
-暂不提供：`codex`（标题在根目录 `session_index.jsonl` 与状态库，不在同一文件）、`kimi-code`（会话目录的 `state.json`）、`antigravity`（`conversation_summaries.db` 在访问根目录之外）、`codebuddy-ide`（会话列表文件不在插件的 glob 内）——均需跨文件读取；`raccoon-work`、`box-agent` 的用量记录提供会话标识，但没有标题字段；`gemini-cli`、`grok-build`、`zcode`、`oh-my-pi` 无本机数据，无标题键记载。
+表中来源核实日期：2026-12-20；其中原有随用量保存的标题字段亦在 2026-12-12 核实。没有本机样本的来源已在对应行单列。提示词仅在读取时合并空白、去首尾空白，前 12 个 Unicode 字符之外以“…”代替；本文不列任何实际会话的字段值。
+OpenCode 按 `session_message.time_updated`、`session_v2.time_updated` 分别保存增量水位；MCode 分别保存用量 `id`、会话 `updated_at_ms`、消息 `id`。每个库使用同一条只读查询，只有标题更新时不等待新的用量或消息，也不把名称记录当作用量。
 
 ### 2.20 按需会话内容
 

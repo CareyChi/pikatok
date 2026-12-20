@@ -280,6 +280,7 @@ pub struct Rule {
     pub set: Option<BTreeMap<String, Expr>>,
     pub each: Option<Each>,
     pub emit: Option<Emit>,
+    pub session_info: Option<SessionInfoEmit>,
     pub quota: Option<Vec<Window>>,
     pub quota_time: Option<Expr>,
     #[serde(default, deserialize_with = "duplicate_policy::deserialize")]
@@ -294,6 +295,16 @@ pub struct Each {
     #[serde(rename = "where")]
     pub r#where: Option<Vec<Condition>>,
 }
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionInfoEmit {
+    pub session: Expr,
+    pub title: Option<Expr>,
+    pub prompt: Option<Expr>,
+    pub parent: Option<Expr>,
+    pub time: Option<Expr>,
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Emit {

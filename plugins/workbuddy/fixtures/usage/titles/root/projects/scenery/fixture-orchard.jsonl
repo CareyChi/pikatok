@@ -1,0 +1,4 @@
+{"type":"message","role":"user","sessionId":"fixture-orchard","timestamp":1767607200000,"content":[{"type":"input_text","text":"<system-reminder>fixture generated reminder</system-reminder>"}]}
+{"type":"message","role":"user","sessionId":"fixture-orchard","timestamp":1767607200000,"content":[{"type":"input_text","text":"  Look\n at this 🍊 orchard   tree"}]}
+{"type":"ai-title","sessionId":"fixture-orchard","timestamp":1767607200001,"aiTitle":"果园新名"}
+{"type":"message","role":"user","sessionId":"fixture-orchard","timestamp":1767607204000,"content":"A string prompt"}

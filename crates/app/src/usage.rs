@@ -12,7 +12,8 @@ use crossbeam_channel::{Receiver, Sender, at, never, select_biased, unbounded};
 use ingest::{IngestError, ScanProgress, ScanReport, UsageEngine, UsageSink, Watcher};
 use jiff::Timestamp;
 use model::{
-    DuplicatePolicy, ExtraRoot, FileState, PluginPatch, QuotaWindow, UsageRecord, WriteRequest,
+    DuplicatePolicy, ExtraRoot, FileState, PluginPatch, QuotaWindow, SessionInfo, UsageRecord,
+    WriteRequest,
 };
 use plugin::{
     BuiltinPlugin, Environment, HostInfo, LoadedPlugin, PluginSource, PluginStateRow, PluginStatus,
@@ -113,6 +114,21 @@ impl UsageSink for WriterSink {
     fn ranked_batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState) {
         self.wait_for_queue();
         self.request(WriteRequest::UsageRanked { records, file });
+    }
+    fn batch_with_session_info(
+        &mut self,
+        records: Vec<(UsageRecord, DuplicatePolicy)>,
+        session_info: Vec<SessionInfo>,
+        file: FileState,
+        ranked: bool,
+    ) {
+        self.wait_for_queue();
+        self.request(WriteRequest::UsageWithSessionInfo {
+            records,
+            file,
+            session_info,
+            ranked,
+        });
     }
     fn batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState) {
         self.wait_for_queue();

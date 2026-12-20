@@ -1,10 +1,12 @@
 use std::{collections::HashSet, fmt};
 
 use jiff::Timestamp;
-use model::{Currency, Decimal, Granularity, Money, QuotaWindow, TokenCounts, Unit, UsageRecord};
+use model::{
+    Currency, Decimal, Granularity, Money, QuotaWindow, SessionInfo, TokenCounts, Unit, UsageRecord,
+};
 use plugin::{
-    DeltaState, Emit, EvalError, Expr, FieldType, Position, Scope, Stream, StringExpr, Value,
-    Window, eval_expr, eval_field,
+    DeltaState, Emit, EvalError, Expr, FieldType, Position, Scope, SessionInfoEmit, Stream,
+    StringExpr, Value, Window, eval_expr, eval_field,
 };
 use serde_json::Value as Json;
 
@@ -284,6 +286,52 @@ impl<'a, 'd> Fields<'a, 'd> {
             duration_ms: duration_ms?,
             first_token_ms: first_token_ms?,
         })
+    }
+
+    pub(super) fn session_info(
+        &mut self,
+        emit: &SessionInfoEmit,
+        plugin_id: &str,
+    ) -> Result<Option<SessionInfo>, Failure> {
+        // 名称表达式可读取本行与已有变量，但不向用量的 delta/elapsed 检查点写入基准或关联键。
+        let mut scratch = DeltaState::default();
+        let mut fields = Fields::new(Scope { ..self.scope }, &mut scratch, self.position);
+        fields.project_session_info(emit, plugin_id)
+    }
+
+    fn project_session_info(
+        &mut self,
+        emit: &SessionInfoEmit,
+        plugin_id: &str,
+    ) -> Result<Option<SessionInfo>, Failure> {
+        let session = self.required::<String>("session_info.session", Some(&emit.session))?;
+        if session.trim().is_empty() {
+            return Err(Failure::new("session_info.session", "Missing"));
+        }
+        let prompt = self
+            .field::<String>("session_info.prompt", emit.prompt.as_ref(), false)?
+            .as_deref()
+            .and_then(model::prompt_preview);
+        let title = self
+            .field::<String>("session_info.title", emit.title.as_ref(), false)?
+            .filter(|s| !s.trim().is_empty())
+            .as_deref()
+            .and_then(normalize_session_title);
+        let parent = self
+            .field::<String>("session_info.parent", emit.parent.as_ref(), false)?
+            .filter(|s| !s.trim().is_empty());
+        if title.is_none() && prompt.is_none() && parent.is_none() {
+            return Ok(None);
+        }
+        let time = self.field::<Timestamp>("session_info.time", emit.time.as_ref(), false)?;
+        Ok(Some(SessionInfo {
+            plugin_id: plugin_id.into(),
+            session,
+            title,
+            prompt,
+            parent,
+            time,
+        }))
     }
 
     pub(super) fn quota(
