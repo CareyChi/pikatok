@@ -119,6 +119,16 @@ fn install_platform() {
     });
 }
 
+/// 切到内置英文词条：测试环境可能没有中文字体，标签与提示文字用 ASCII 才有字形。
+/// 须在窗口创建之后调用。
+fn use_english() {
+    let english = plugin::parse_manifest(include_str!("../../../plugins/lang-en/plugin.toml"))
+        .unwrap()
+        .language
+        .unwrap();
+    app::i18n::apply(Some(english.messages));
+}
+
 fn adapter() -> Rc<MinimalSoftwareWindow> {
     ADAPTER.with(|cell| cell.borrow().clone().expect("离屏窗口尚未创建"))
 }
@@ -312,15 +322,20 @@ fn find_boxes(
     boxes
 }
 
-/// 测量 NoticeTag 内图标与文字的墨迹垂直中心（物理像素）。
-fn measure_icon_and_text_centers(
+/// NoticeTag 图标相对标签框中心的设计下移量（逻辑像素）：图标路径在 16 格里的几何中心为 y=8.8
+/// （`M 8 3.3 … 14.3`），格中心为 8，下移 0.8 格（`icon_size` 16px），使图标与中文笔画垂直居中。
+const NOTICE_ICON_SHIFT: f64 = 0.8;
+
+/// 测量 NoticeTag 内图标的墨迹垂直中心（物理像素，按像素边计）；图标是标签内最左侧的一段墨迹，
+/// 与右侧文字的字体无关。
+fn measure_icon_center(
     pixels: &[Rgb8Pixel],
     width: usize,
     rect: (usize, usize, usize, usize),
     bg: [u8; 3],
     fg: [u8; 3],
     scale: f32,
-) -> (f64, f64, f64, f64) {
+) -> f64 {
     let inset = (scale * 2.0).ceil() as usize;
     let x0 = rect.0 + inset;
     let x1 = rect.2.saturating_sub(inset);
@@ -337,67 +352,45 @@ fn measure_icon_and_text_centers(
         .sqrt();
         (d_bg / full_dist).clamp(0.0, 1.0)
     };
-    let mut col_ink = Vec::new();
-    for x in x0..=x1 {
-        let sum: f64 = (y0..=y1).map(|y| coverage(pixels[y * width + x])).sum();
-        col_ink.push((x, sum > 0.15));
-    }
-    // 找第一个非空段（图标）与其余非空列（文字）
-    let icon_start = col_ink
-        .iter()
-        .position(|(_, has)| *has)
-        .expect("未找到图标墨迹")
-        + x0;
-    let icon_end = col_ink
-        .iter()
-        .skip(icon_start - x0)
-        .position(|(_, has)| !*has)
-        .map(|i| icon_start + i - 1)
+    let col_has_ink = |x: usize| -> bool {
+        (y0..=y1)
+            .map(|y| coverage(pixels[y * width + x]))
+            .sum::<f64>()
+            > 0.15
+    };
+    let icon_start = (x0..=x1).find(|&x| col_has_ink(x)).expect("未找到图标墨迹");
+    let icon_end = (icon_start..=x1)
+        .find(|&x| !col_has_ink(x))
+        .map(|x| x - 1)
         .expect("未找到图标与文字之间的间隙");
-    let text_start = col_ink
-        .iter()
-        .skip(icon_end + 1 - x0)
-        .position(|(_, has)| *has)
-        .map(|i| icon_end + 1 + i)
-        .expect("未找到文字墨迹");
-    let text_end = col_ink
-        .iter()
-        .rposition(|(_, has)| *has)
-        .map(|i| x0 + i)
-        .unwrap();
-
-    let stats = |xs: usize, xe: usize| -> (f64, f64) {
-        let (mut wsum, mut ysum) = (0.0, 0.0);
-        let (mut min_y, mut max_y) = (usize::MAX, 0usize);
-        for y in y0..=y1 {
-            for x in xs..=xe {
-                let c = coverage(pixels[y * width + x]);
-                if c > 0.15 {
-                    wsum += c;
-                    ysum += c * (y as f64 + 0.5);
-                    min_y = min_y.min(y);
-                    max_y = max_y.max(y);
-                }
+    let (mut min_y, mut max_y) = (usize::MAX, 0usize);
+    for y in y0..=y1 {
+        for x in icon_start..=icon_end {
+            if coverage(pixels[y * width + x]) > 0.15 {
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
             }
         }
-        let centroid = ysum / wsum;
-        let bbox_center = (min_y as f64 + max_y as f64 + 1.0) / 2.0;
-        (centroid, bbox_center)
-    };
-    let (icon_c, icon_b) = stats(icon_start, icon_end);
-    let (text_c, text_b) = stats(text_start, text_end);
-    (icon_c, text_c, icon_b, text_b)
+    }
+    (min_y as f64 + max_y as f64 + 1.0) / 2.0
+}
+
+/// 图标中心应落在标签框（上下边框像素之间）中心下方 `NOTICE_ICON_SHIFT × 缩放` 处，容差 1 物理像素。
+fn icon_center_ok(icon_center: f64, rect: (usize, usize, usize, usize), scale: f32) -> bool {
+    let box_center = (rect.1 + rect.3 + 1) as f64 / 2.0;
+    (icon_center - (box_center + NOTICE_ICON_SHIFT * scale as f64)).abs() <= 1.0
 }
 
 fn check_hover_tip_component_wraps_and_animates() {
     install_platform();
     with_frozen_clock(|advance| {
         let window = HoverTipHarness::new().unwrap();
+        use_english();
         window.global::<Theme>().set_mode(ThemeMode::Light);
         window.show().unwrap();
         window.window().set_size(LogicalSize::new(480.0, 300.0));
         window.set_tip_max_width(220.0);
-        window.set_tip_text("短提示".into());
+        window.set_tip_text("Short tip".into());
         render_pixels(480, 300);
 
         assert!(!window.get_actual_visible());
@@ -411,7 +404,7 @@ fn check_hover_tip_component_wraps_and_animates() {
 
         // 长文本超宽换行，宽度受 tip_max_width 限制且高度增加
         window.set_tip_text(
-            "这是一段非常长的特别提示文本，用来验证 HoverTip 在超过 tip_max_width 时会自动换行并且高度正确增长。".into(),
+            "This is a very long special notice text used to verify that HoverTip wraps automatically once it exceeds tip_max_width and that its height grows accordingly.".into(),
         );
         render_pixels(480, 300);
         let long_w = window.get_actual_width();
@@ -462,6 +455,7 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
     install_platform();
     with_frozen_clock(|advance| {
         let window = SettingsTipHarness::new().unwrap();
+        use_english();
         let theme = window.global::<Theme>();
         theme.set_mode(ThemeMode::Light);
         theme.set_reduce_motion(false);
@@ -472,7 +466,7 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
         let text_dim = rgb(theme.get_text_dim());
         let charge_off = rgb(theme.get_charge_off());
 
-        let notice_full = "这是一条虚构的特别提示全文，用于验证悬停弹出、渐显渐隐与超宽换行。";
+        let notice_full = "A fictional special notice used to verify hover popup, fade in and out, and wrapping of over-wide text.";
         let mut r0 = sample_row("example-a", "Alpha", PluginGroup::Found, true);
         r0.notice = notice_full.into();
         r0.has_usage = true;
@@ -482,12 +476,12 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
 
         let mut r2 = sample_row(
             "example-long",
-            "这是一个非常非常非常非常非常非常非常长的插件名称用于验证省略号不会挤掉标注",
+            "A very very very very very very very very very very very very very very very very very very very very very very very very long plugin name used to verify that the ellipsis does not squeeze out the tags",
             PluginGroup::Missing,
             true,
         );
         r2.has_usage = true;
-        r2.notice = "未安装项的特别提示".into();
+        r2.notice = "Notice of a missing item".into();
 
         let data = window.global::<PluginsData>();
         data.set_rows(ModelRc::from(Rc::new(VecModel::from(vec![
@@ -751,7 +745,7 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
                     PluginGroup::Found,
                     i == 0,
                 );
-                r.notice = format!("提示 {i}").into();
+                r.notice = format!("Notice {i}").into();
                 r
             })
             .collect();
@@ -786,7 +780,9 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
                     i == 0,
                 );
                 if i == 11 {
-                    r.notice = "底部提示第一行\n底部提示第二行\n底部提示第三行".into();
+                    r.notice =
+                        "Bottom notice line one\nBottom notice line two\nBottom notice line three"
+                            .into();
                 }
                 r
             })
@@ -839,7 +835,7 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
             failures.push("底部行测试未找到位于视口下部的 NoticeTag".into());
         }
 
-        // 5. 图标与文字垂直居中对齐（1.0、1.5、2.0）
+        // 5. 图标相对标签框的垂直位置（1.0、1.5、2.0），与字体无关
         move_to(&window, LogicalPosition::new(20.0, 20.0));
         data.set_notice_tip("".into());
         data.set_rows(ModelRc::from(Rc::new(VecModel::from(vec![r0.clone()]))));
@@ -866,14 +862,16 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
                 failures.push(format!("scale={scale} 应找到唯一 NoticeTag：{boxes:?}"));
                 continue;
             }
-            let (ic, tc, ib, tb) =
-                measure_icon_and_text_centers(&frame, pw, boxes[0], surface, low_text, scale);
-            let diff_c = (ic - tc).abs();
-            let diff_b = (ib - tb).abs();
-            if diff_b > 1.0 {
+            let icon = measure_icon_center(&frame, pw, boxes[0], surface, low_text, scale);
+            if !icon_center_ok(icon, boxes[0], scale) {
                 failures.push(format!(
-                    "scale={scale:.1}: bbox_diff={diff_b:.2}px (centroid_diff={diff_c:.2}px)"
+                    "scale={scale:.1}: 图标中心 {icon:.2} 偏离标签框 {:?} 中心下方 {NOTICE_ICON_SHIFT}×缩放 超过 1px",
+                    boxes[0]
                 ));
+            }
+            // 负例：图标上移 2 逻辑像素时检查必须判失败
+            if icon_center_ok(icon - 2.0 * scale as f64, boxes[0], scale) {
+                failures.push(format!("scale={scale:.1}: 图标上移 2px 未被判出"));
             }
         }
 
@@ -931,6 +929,7 @@ fn check_notice_tip_cleared_on_reload_and_reenter() {
     install_platform();
     with_frozen_clock(|advance| {
         let window = SettingsReenterHarness::new().unwrap();
+        use_english();
         let theme = window.global::<Theme>();
         theme.set_mode(ThemeMode::Light);
         theme.set_reduce_motion(false);
@@ -938,7 +937,7 @@ fn check_notice_tip_cleared_on_reload_and_reenter() {
         let low = rgb(theme.get_low());
         let text_dim = rgb(theme.get_text_dim());
 
-        let notice_full = "重载或重入设置页后不应残留的特别提示。";
+        let notice_full = "A special notice that must not linger after reloading or re-entering the settings page.";
         let mut r0 = sample_row("reload-a", "Alpha", PluginGroup::Found, true);
         r0.notice = notice_full.into();
         let r1 = sample_row("reload-b", "Beta", PluginGroup::Found, false);
@@ -1051,4 +1050,5 @@ fn settings_notice_tip_all() {
     check_hover_tip_component_wraps_and_animates();
     check_settings_notice_tip_interaction_alignment_and_has_usage();
     check_notice_tip_cleared_on_reload_and_reenter();
+    app::i18n::apply(None);
 }

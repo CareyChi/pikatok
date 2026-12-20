@@ -3,7 +3,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -18,7 +18,7 @@ use app::bridge::main_window::ui::{
     ThemeMode,
 };
 use slint::{
-    ComponentHandle, EventLoopError, LogicalPosition, ModelRc, PhysicalSize, Rgb8Pixel,
+    ComponentHandle, EventLoopError, LogicalPosition, Model, ModelRc, PhysicalSize, Rgb8Pixel,
     SharedPixelBuffer, VecModel,
     platform::{
         EventLoopProxy, Platform, PlatformError, WindowAdapter, WindowEvent,
@@ -135,147 +135,61 @@ fn px_diff(a: Rgb8Pixel, b: Rgb8Pixel) -> u8 {
         .max(a.b.abs_diff(b.b))
 }
 
+/// 墨迹的纵向范围（物理像素，含两端）。
 #[derive(Clone, Copy, Debug)]
-struct BoxPx {
-    x0: usize,
+struct InkRows {
     y0: usize,
-    x1: usize,
     y1: usize,
 }
 
-/// 在给定物理像素矩形内按与背景色的最大通道差寻找墨迹包围盒。
-fn ink_bbox(frame: &Frame, bg: Rgb8Pixel, region: BoxPx, threshold: u8) -> Option<BoxPx> {
-    let w = frame.size.width as usize;
-    let h = frame.size.height as usize;
-    let x1 = region.x1.min(w.saturating_sub(1));
-    let y1 = region.y1.min(h.saturating_sub(1));
-    let (mut min_x, mut min_y, mut max_x, mut max_y) = (usize::MAX, usize::MAX, 0, 0);
-    for y in region.y0..=y1 {
-        for x in region.x0..=x1 {
-            if px_diff(frame.at(x, y), bg) >= threshold {
-                min_x = min_x.min(x);
+/// 两帧之差的纵向范围：任一通道相差不小于阈值的像素。两帧只有目标文字不同时，即该文字的墨迹。
+fn diff_rows(a: &Frame, b: &Frame, threshold: u8) -> Option<InkRows> {
+    let (w, h) = (a.size.width as usize, a.size.height as usize);
+    assert_eq!(a.size, b.size, "两帧尺寸应相同");
+    let (mut min_y, mut max_y) = (usize::MAX, 0);
+    for y in 0..h {
+        for x in 0..w {
+            if px_diff(a.at(x, y), b.at(x, y)) >= threshold {
                 min_y = min_y.min(y);
-                max_x = max_x.max(x);
                 max_y = max_y.max(y);
             }
         }
     }
-    (min_x <= max_x && min_y <= max_y).then_some(BoxPx {
-        x0: min_x,
+    (min_y <= max_y).then_some(InkRows {
         y0: min_y,
-        x1: max_x,
         y1: max_y,
     })
 }
 
-/// 在矩形内按纵向空白切分文本行带，返回每一行的 (y0, y1)。
-fn row_bands(
-    frame: &Frame,
-    bg: Rgb8Pixel,
-    region: BoxPx,
-    threshold: u8,
-    min_gap: usize,
-    min_pixels: usize,
-) -> Vec<(usize, usize)> {
-    let w = frame.size.width as usize;
-    let h = frame.size.height as usize;
-    let x1 = region.x1.min(w.saturating_sub(1));
-    let y1 = region.y1.min(h.saturating_sub(1));
-    let mut bands: Vec<(usize, usize)> = Vec::new();
-    let mut cur: Option<(usize, usize)> = None;
-    let mut gap = 0usize;
-    for y in region.y0..=y1 {
-        let count = (region.x0..=x1)
-            .filter(|&x| px_diff(frame.at(x, y), bg) >= threshold)
-            .count();
-        if count >= min_pixels {
-            match cur {
-                Some((_, ref mut end)) => *end = y,
-                None => cur = Some((y, y)),
-            }
-            gap = 0;
-        } else if let Some(b) = cur {
-            gap += 1;
-            if gap > min_gap {
-                bands.push(b);
-                cur = None;
-                gap = 0;
-            }
-        }
-    }
-    if let Some(b) = cur {
-        bands.push(b);
-    }
-    bands
-}
+/// 占位文字：无墨迹但非空，保持行高与布局结构不变。
+const BLANK: &str = " ";
+/// 界面文字参照：无下伸部的大写字母，ASCII 在任何回退字体下都有字形。
+const UI_REF: &str = "HHH";
+/// 数字参照：不含货币符号与逗号。
+const NUM_REF: &str = "128.40";
 
-/// 在单行带内按横向空白切分墨迹簇（用于分离左侧界面文字与右侧等宽数字）。
-fn col_clusters(
-    frame: &Frame,
-    bg: Rgb8Pixel,
-    region: BoxPx,
-    threshold: u8,
-    min_gap: usize,
-) -> Vec<BoxPx> {
-    let w = frame.size.width as usize;
-    let h = frame.size.height as usize;
-    let x1 = region.x1.min(w.saturating_sub(1));
-    let y1 = region.y1.min(h.saturating_sub(1));
-    let mut out = Vec::new();
-    let mut cur: Option<(usize, usize)> = None;
-    let mut gap = 0usize;
-    for x in region.x0..=x1 {
-        let has_ink = (region.y0..=y1).any(|y| px_diff(frame.at(x, y), bg) >= threshold);
-        if has_ink {
-            match cur {
-                Some((_, ref mut end)) => *end = x,
-                None => cur = Some((x, x)),
-            }
-            gap = 0;
-        } else if let Some((cx0, cx1)) = cur {
-            gap += 1;
-            if gap > min_gap {
-                if let Some(bb) = ink_bbox(
-                    frame,
-                    bg,
-                    BoxPx {
-                        x0: cx0,
-                        y0: region.y0,
-                        x1: cx1,
-                        y1,
-                    },
-                    threshold,
-                ) {
-                    out.push(bb);
-                }
-                cur = None;
-                gap = 0;
-            }
-        }
-    }
-    if let Some((cx0, cx1)) = cur
-        && let Some(bb) = ink_bbox(
-            frame,
-            bg,
-            BoxPx {
-                x0: cx0,
-                y0: region.y0,
-                x1: cx1,
-                y1,
-            },
-            threshold,
-        )
-    {
-        out.push(bb);
-    }
-    out
+/// 同一状态下出三帧：两侧都为占位文字、只显示界面文字、只显示数字；
+/// 后两帧与第一帧之差分别是界面文字与数字的墨迹。返回两者包围盒与底边差（数字 - 界面文字）。
+fn measure_pair(
+    tag: &str,
+    scale: f32,
+    capture: &mut dyn FnMut(&str, &str) -> Frame,
+) -> (InkRows, InkRows, i32) {
+    let base = capture(BLANK, BLANK);
+    let ui_frame = capture(UI_REF, BLANK);
+    let num_frame = capture(BLANK, NUM_REF);
+    let ui = diff_rows(&ui_frame, &base, 90)
+        .unwrap_or_else(|| panic!("{tag} scale={scale} 界面文字没有墨迹"));
+    let num = diff_rows(&num_frame, &base, 90)
+        .unwrap_or_else(|| panic!("{tag} scale={scale} 数字没有墨迹"));
+    (ui, num, num.y1 as i32 - ui.y1 as i32)
 }
 
 fn shot_dir() -> PathBuf {
     std::env::var_os("PIKATOK_NUM_SHOT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(r"D:\Project\General\pikatok\.claude\agent-runs\num-spec\shots")
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.claude/agent-runs/num-spec/shots")
         })
 }
 
@@ -383,7 +297,24 @@ fn ledger_sample_item() -> LedgerRequestItem {
     }
 }
 
-fn set_drawer_data(ledger: &LedgerData<'_>) {
+fn formula_line(label: &str, amount: &str) -> LedgerFormulaLine {
+    LedgerFormulaLine {
+        label: label.into(),
+        tokens_text: "1000".into(),
+        unit_price_text: "2.00".into(),
+        amount_text: amount.into(),
+    }
+}
+
+/// 面板里“今日”与“余额”两处固定文字来自界面词条，用词条注入 ASCII 文字做参照。
+fn set_panel_words(today: &str, balance: &str) {
+    app::i18n::apply(Some(BTreeMap::from([
+        ("今日".to_owned(), today.to_owned()),
+        ("余额".to_owned(), balance.to_owned()),
+    ])));
+}
+
+fn set_drawer_data(ledger: &LedgerData<'_>, formula: &Rc<VecModel<LedgerFormulaLine>>) {
     ledger.set_selected_request_id(1);
     ledger.set_drawer_open(true);
     let mut detail = ledger.get_detail();
@@ -407,43 +338,13 @@ fn set_drawer_data(ledger: &LedgerData<'_>) {
     detail.tier_line = "".into();
     detail.converted_line = "".into();
     ledger.set_detail(detail);
-    ledger.set_formula_lines(ModelRc::new(VecModel::from(vec![LedgerFormulaLine {
-        label: "HHH".into(),
-        tokens_text: "1000".into(),
-        unit_price_text: "2.00".into(),
-        amount_text: "12.34".into(),
-    }])));
-}
-
-fn row_pair_diff(
-    frame: &Frame,
-    bg: Rgb8Pixel,
-    region: BoxPx,
-    scale: f32,
-    tag: &str,
-) -> (BoxPx, BoxPx, i32) {
-    let thresh = 90;
-    let gap = (scale * 12.0).round().max(8.0) as usize;
-    let clusters = col_clusters(frame, bg, region, thresh, gap);
-    assert!(
-        clusters.len() >= 2,
-        "{tag} 在 scale={scale} 未找到左右文字簇：{clusters:?}"
-    );
-    let ui = clusters[0];
-    let num = clusters[clusters.len() - 1];
-    let diff = num.y1 as i32 - ui.y1 as i32;
-    (ui, num, diff)
+    ledger.set_formula_lines(ModelRc::from(formula.clone()));
 }
 
 #[test]
 fn num_baseline_alignment() {
     let screen = Screen::new();
     let shots = shot_dir();
-    let white = Rgb8Pixel {
-        r: 255,
-        g: 255,
-        b: 255,
-    };
 
     // —— MainWindow：列表行、请求抽屉、会话弹框 ——
     let main = MainWindow::new().expect("创建 MainWindow 失败");
@@ -455,7 +356,9 @@ fn num_baseline_alignment() {
     let ledger = main.global::<LedgerData>();
     ledger.set_has_snapshot(true);
     ledger.set_dimension(LedgerDimension::Model);
-    ledger.set_requests(ModelRc::new(VecModel::from(vec![ledger_sample_item()])));
+    let requests = Rc::new(VecModel::from(vec![ledger_sample_item()]));
+    ledger.set_requests(ModelRc::from(requests.clone()));
+    let formula = Rc::new(VecModel::from(vec![formula_line(UI_REF, NUM_REF)]));
 
     let session = main.global::<SessionData>();
     session.set_opened(false);
@@ -481,10 +384,18 @@ fn num_baseline_alignment() {
         hidden_step: false,
     }])));
     session.set_directory(ModelRc::new(VecModel::from(Vec::<SessionTurn>::new())));
-    session.set_model_rows(ModelRc::new(VecModel::from(vec![SessionModelRow {
-        label: "Horizon-H1".into(),
-        cost: "128.40".into(),
-    }])));
+    // 第二行用很长的固定文字撑定弹框宽度，第一行的文字与数字增减时弹框不变宽变窄。
+    let tip_rows = Rc::new(VecModel::from(vec![
+        SessionModelRow {
+            label: UI_REF.into(),
+            cost: NUM_REF.into(),
+        },
+        SessionModelRow {
+            label: "W".repeat(24).into(),
+            cost: "0".into(),
+        },
+    ]));
+    session.set_model_rows(ModelRc::from(tip_rows.clone()));
 
     let ui_em = theme.get_base_ui_em();
     let mono_em = theme.get_base_mono_em();
@@ -495,67 +406,29 @@ fn num_baseline_alignment() {
 
     for &scale in &[1.0f32, 1.5, 2.0] {
         screen.set_size(main.window(), scale, 1085, 732);
-        let s = |v: f32| (v * scale).round() as usize;
 
         // 1) 列表汇总行（HHH 与 128.40）
         session.set_opened(false);
         ledger.set_drawer_open(false);
-        screen.advance(16);
-
-        let measure_ledger = |f: &Frame| {
-            // 扫描表格区域：左侧“HHH”在 110..260，右侧“128.40”在 410..560（避开“思考等级”列 high 的 g 下伸部）
-            let region = BoxPx {
-                x0: s(20.0),
-                y0: s(375.0),
-                x1: s(1060.0),
-                y1: s(480.0),
-            };
-            let bands = row_bands(f, white, region, 90, s(4.0).max(3), s(4.0).max(3));
-            let gap = s(8.0).max(6);
-            let mut found = None;
-            for (y0, y1) in bands {
-                let left = col_clusters(
-                    f,
-                    white,
-                    BoxPx {
-                        x0: s(110.0),
-                        y0,
-                        x1: s(260.0),
-                        y1,
-                    },
-                    90,
-                    gap,
-                );
-                let right = col_clusters(
-                    f,
-                    white,
-                    BoxPx {
-                        x0: s(410.0),
-                        y0,
-                        x1: s(560.0),
-                        y1,
-                    },
-                    90,
-                    gap,
-                );
-                if let (Some(u), Some(n)) = (left.first(), right.last()) {
-                    found = Some((*u, *n, n.y1 as i32 - u.y1 as i32));
-                }
-            }
-            found.unwrap_or_else(|| panic!("scale={scale} 未在列表汇总行找到 HHH 与 128.40"))
+        screen.advance(500);
+        let mut capture_ledger = |ui: &str, num: &str| {
+            let mut item = ledger_sample_item();
+            item.name_text = ui.into();
+            item.cost_text = num.into();
+            requests.set_row_data(0, item);
+            screen.advance(16);
+            screen.draw()
         };
 
         // 对齐前（偏移清零）
         theme.set_base_ui_em(0.0);
         theme.set_base_mono_em(0.0);
-        let ledger_before = screen.draw();
-        let (_, _, l_before) = measure_ledger(&ledger_before);
+        let (_, _, l_before) = measure_pair("列表行", scale, &mut capture_ledger);
 
         // 对齐后（恢复探针度量）
         theme.set_base_ui_em(ui_em);
         theme.set_base_mono_em(mono_em);
-        let ledger_after = screen.draw();
-        let (lu, ln, l_after) = measure_ledger(&ledger_after);
+        let (lu, ln, l_after) = measure_pair("列表行", scale, &mut capture_ledger);
         println!(
             "scale={scale:.1} ledger: before={l_before:+}px, after={l_after:+}px (ui y={}..{}, num y={}..{})",
             lu.y0, lu.y1, ln.y0, ln.y1
@@ -565,73 +438,26 @@ fn num_baseline_alignment() {
             "列表行 scale={scale} 基线底边差超出 1px：{l_after}px"
         );
         if scale < 1.9 {
-            save_png(&ledger_after, &shots, &format!("ledger_{scale:.1}"));
+            let frame = capture_ledger(UI_REF, NUM_REF);
+            save_png(&frame, &shots, &format!("ledger_{scale:.1}"));
         }
 
         // 2) 请求抽屉费用算式行（HHH 与 12.34）
-        set_drawer_data(&ledger);
-        screen.advance(16);
-        let find_drawer_formula = |f: &Frame| {
-            // 抽屉在右侧 1/3（x ≈ 725..1085）
-            let region = BoxPx {
-                x0: s(735.0),
-                y0: s(200.0),
-                x1: s(1075.0),
-                y1: s(680.0),
-            };
-            let bands = row_bands(f, white, region, 90, s(4.0).max(3), s(4.0).max(3));
-            let gap = s(8.0).max(6);
-            // 费用算式行位于倒数第二个非空行（最后一行是“合计 128.40”）
-            let candidates: Vec<_> = bands
-                .into_iter()
-                .filter_map(|(y0, y1)| {
-                    let clusters = col_clusters(
-                        f,
-                        white,
-                        BoxPx {
-                            x0: region.x0,
-                            y0,
-                            x1: region.x1,
-                            y1,
-                        },
-                        90,
-                        gap,
-                    );
-                    if clusters.len() >= 2 {
-                        Some((y0, y1, clusters))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            assert!(
-                candidates.len() >= 2,
-                "抽屉 scale={scale} 未找到费用算式行与合计行：{candidates:?}"
-            );
-            let (y0, y1, _) = &candidates[candidates.len() - 2];
-            row_pair_diff(
-                f,
-                white,
-                BoxPx {
-                    x0: region.x0,
-                    y0: *y0,
-                    x1: region.x1,
-                    y1: *y1,
-                },
-                scale,
-                "drawer_formula",
-            )
+        set_drawer_data(&ledger, &formula);
+        screen.advance(500);
+        let mut capture_drawer = |ui: &str, num: &str| {
+            formula.set_row_data(0, formula_line(ui, num));
+            screen.advance(16);
+            screen.draw()
         };
 
         theme.set_base_ui_em(0.0);
         theme.set_base_mono_em(0.0);
-        let drawer_before = screen.draw();
-        let (_, _, d_before) = find_drawer_formula(&drawer_before);
+        let (_, _, d_before) = measure_pair("请求抽屉", scale, &mut capture_drawer);
 
         theme.set_base_ui_em(ui_em);
         theme.set_base_mono_em(mono_em);
-        let drawer_after = screen.draw();
-        let (du, dn, d_after) = find_drawer_formula(&drawer_after);
+        let (du, dn, d_after) = measure_pair("请求抽屉", scale, &mut capture_drawer);
         println!(
             "scale={scale:.1} drawer: before={d_before:+}px, after={d_after:+}px (ui y={}..{}, num y={}..{})",
             du.y0, du.y1, dn.y0, dn.y1
@@ -641,90 +467,39 @@ fn num_baseline_alignment() {
             "请求抽屉 scale={scale} 基线底边差超出 1px：{d_after}px"
         );
         if scale < 1.9 {
-            save_png(&drawer_after, &shots, &format!("drawer_{scale:.1}"));
+            let frame = capture_drawer(UI_REF, NUM_REF);
+            save_png(&frame, &shots, &format!("drawer_{scale:.1}"));
         }
 
-        // 3) 会话模型弹框行（Horizon-H1 与 128.40）
+        // 3) 会话模型弹框行（HHH 与 128.40）：悬停到 model_label 弹出
         ledger.set_drawer_open(false);
         session.set_opened(true);
-        screen.advance(16);
-        let _ = screen.draw();
-        // 移到空白处获取无弹框底图
+        screen.advance(500);
         let side = session.get_sidebar_width();
         let overlay = session.get_overlay_y();
         main.window().dispatch_event(WindowEvent::PointerMoved {
-            position: LogicalPosition::new(side + 10.0, overlay + 300.0),
-        });
-        screen.advance(16);
-        let sess_base = screen.draw();
-
-        // 悬停到 model_label
-        main.window().dispatch_event(WindowEvent::PointerMoved {
             position: LogicalPosition::new(side + 60.0, overlay + 22.0),
         });
-        screen.advance(16);
-
-        let find_tip = |f: &Frame| {
-            let x0 = s(side + 20.0);
-            let y0 = s(overlay + 38.0);
-            let x1 = f.size.width as usize - 1;
-            let y1 = s(overlay + 140.0).min(f.size.height as usize - 1);
-            let (mut min_x, mut min_y, mut max_x, mut max_y) = (usize::MAX, usize::MAX, 0, 0);
-            for y in y0..=y1 {
-                for x in x0..=x1 {
-                    if px_diff(f.at(x, y), sess_base.at(x, y)) > 20 {
-                        min_x = min_x.min(x);
-                        min_y = min_y.min(y);
-                        max_x = max_x.max(x);
-                        max_y = max_y.max(y);
-                    }
-                }
-            }
-            assert!(
-                min_x <= max_x && min_y <= max_y,
-                "会话弹框 scale={scale} 未检测到弹出"
+        screen.advance(500);
+        let mut capture_tip = |ui: &str, num: &str| {
+            tip_rows.set_row_data(
+                0,
+                SessionModelRow {
+                    label: ui.into(),
+                    cost: num.into(),
+                },
             );
-            let pad = s(6.0).max(5);
-            let inner = BoxPx {
-                x0: min_x + pad,
-                y0: min_y + pad,
-                x1: max_x.saturating_sub(pad),
-                y1: max_y.saturating_sub(pad),
-            };
-            let bands = row_bands(f, white, inner, 90, s(3.0).max(2), s(3.0).max(2));
-            let row_region = if let Some(&(by0, by1)) = bands.first() {
-                BoxPx {
-                    x0: inner.x0,
-                    y0: by0,
-                    x1: inner.x1,
-                    y1: by1,
-                }
-            } else {
-                inner
-            };
-            let gap = s(8.0).max(6);
-            let clusters = col_clusters(f, white, row_region, 90, gap);
-            assert!(
-                clusters.len() >= 2,
-                "session_popup scale={scale} tip=({min_x}..{max_x},{min_y}..{max_y}) inner={inner:?} 未找到左右文字簇：{clusters:?}"
-            );
-            let ui = clusters[0];
-            let num = clusters[clusters.len() - 1];
-            (ui, num, num.y1 as i32 - ui.y1 as i32)
+            screen.advance(16);
+            screen.draw()
         };
 
         theme.set_base_ui_em(0.0);
         theme.set_base_mono_em(0.0);
-        let sess_before = screen.draw();
-        let (_, _, s_before) = find_tip(&sess_before);
+        let (_, _, s_before) = measure_pair("会话弹框", scale, &mut capture_tip);
 
         theme.set_base_ui_em(ui_em);
         theme.set_base_mono_em(mono_em);
-        let sess_after = screen.draw();
-        if scale < 1.9 {
-            save_png(&sess_after, &shots, &format!("session_{scale:.1}"));
-        }
-        let (su, sn, s_after) = find_tip(&sess_after);
+        let (su, sn, s_after) = measure_pair("会话弹框", scale, &mut capture_tip);
         println!(
             "scale={scale:.1} session_popup: before={s_before:+}px, after={s_after:+}px (ui y={}..{}, num y={}..{})",
             su.y0, su.y1, sn.y0, sn.y1
@@ -733,6 +508,10 @@ fn num_baseline_alignment() {
             s_after.abs() <= 1,
             "会话弹框 scale={scale} 基线底边差超出 1px：{s_after}px"
         );
+        if scale < 1.9 {
+            let frame = capture_tip(UI_REF, NUM_REF);
+            save_png(&frame, &shots, &format!("session_{scale:.1}"));
+        }
 
         // 4) 日期弹窗截图（1.0 与 1.5 缩放）
         if scale < 1.9 {
@@ -759,13 +538,17 @@ fn num_baseline_alignment() {
 
     drop(main);
 
-    // —— PanelWindow：“余额”行（来自 panel_quota.slint，两者同为界面字体） ——
+    // —— PanelWindow：“今日”与“余额”行（今日、余额两处文字经词条注入为 ASCII） ——
     let panel = PanelWindow::new().expect("创建 PanelWindow 失败");
     let p_theme = panel.global::<Theme>();
     p_theme.set_mode(ThemeMode::Light);
     p_theme.set_reduce_motion(true);
-    panel.set_today_value("128.40".into());
+    panel.set_today_value(NUM_REF.into());
     panel.set_quota_ready(true);
+    let balances = Rc::new(VecModel::from(vec![QuotaBalanceRow {
+        amount: NUM_REF.into(),
+        estimate: "".into(),
+    }]));
     panel.set_quota_groups(ModelRc::new(VecModel::from(vec![QuotaGroup {
         badge: "AC".into(),
         plugin_id: "".into(),
@@ -777,10 +560,7 @@ fn num_baseline_alignment() {
         empty: false,
         inline_balance: true,
         windows: ModelRc::default(),
-        balances: ModelRc::new(VecModel::from(vec![QuotaBalanceRow {
-            amount: "128.40".into(),
-            estimate: "".into(),
-        }])),
+        balances: ModelRc::from(balances.clone()),
     }])));
     let p_ui_em = p_theme.get_base_ui_em();
     let p_mono_em = p_theme.get_base_mono_em();
@@ -791,39 +571,26 @@ fn num_baseline_alignment() {
         screen.advance(16);
         let ph = panel.get_panel_height().ceil().max(120.0) as u32;
         screen.set_size(panel.window(), scale, 360, ph);
-        let s = |v: f32| (v * scale).round() as usize;
         screen.advance(16);
-        let p_frame = screen.draw();
         if scale < 1.9 {
+            let p_frame = screen.draw();
             save_png(&p_frame, &shots, &format!("panel_{scale:.1}"));
         }
-        // “今日”与同排大号金额（panel.slint + readout.slint）基线底边对齐测量
-        let measure_panel_today = |f: &Frame| {
-            let today_region = BoxPx {
-                x0: s(10.0),
-                y0: s(10.0),
-                x1: s(200.0),
-                y1: s(64.0),
-            };
-            let gap = s(5.0).max(4);
-            let clusters = col_clusters(f, white, today_region, 90, gap);
-            assert!(
-                clusters.len() >= 2,
-                "面板今日行 scale={scale} 未找到“今日”与金额簇：{clusters:?}"
-            );
-            let ui = clusters[0];
-            let num = clusters[clusters.len() - 1];
-            (ui, num, num.y1 as i32 - ui.y1 as i32)
+
+        // “今日”与同排大号金额（panel.slint + readout.slint）基线底边对齐
+        let mut capture_today = |ui: &str, num: &str| {
+            set_panel_words(ui, UI_REF);
+            panel.set_today_value(num.into());
+            screen.advance(16);
+            screen.draw()
         };
         p_theme.set_base_ui_em(0.0);
         p_theme.set_base_mono_em(0.0);
-        let p_before_frame = screen.draw();
-        let (_, _, pt_before) = measure_panel_today(&p_before_frame);
+        let (_, _, pt_before) = measure_pair("面板今日行", scale, &mut capture_today);
 
         p_theme.set_base_ui_em(p_ui_em);
         p_theme.set_base_mono_em(p_mono_em);
-        let p_after_frame = screen.draw();
-        let (ptu, ptn, pt_after) = measure_panel_today(&p_after_frame);
+        let (ptu, ptn, pt_after) = measure_pair("面板今日行", scale, &mut capture_today);
         println!(
             "scale={scale:.1} panel_today: before={pt_before:+}px, after={pt_after:+}px (ui y={}..{}, num y={}..{})",
             ptu.y0, ptu.y1, ptn.y0, ptn.y1
@@ -832,22 +599,22 @@ fn num_baseline_alignment() {
             pt_after.abs() <= 1,
             "面板今日行 scale={scale} 基线底边差超出 1px：{pt_after}px"
         );
-        // 余额文字在额度区第一行右侧（“余额”与金额间距 4px；两者在 panel_quota.slint 中同为界面字体）
-        let region = BoxPx {
-            x0: s(180.0),
-            y0: s(68.0),
-            x1: s(348.0),
-            y1: s(ph as f32 - 8.0),
+        panel.set_today_value(NUM_REF.into());
+
+        // “余额”与金额同为界面字体（panel_quota.slint）
+        let mut capture_balance = |ui: &str, num: &str| {
+            set_panel_words(UI_REF, ui);
+            balances.set_row_data(
+                0,
+                QuotaBalanceRow {
+                    amount: num.into(),
+                    estimate: "".into(),
+                },
+            );
+            screen.advance(16);
+            screen.draw()
         };
-        let gap = s(2.5).max(2);
-        let clusters = col_clusters(&p_frame, white, region, 90, gap);
-        assert!(
-            clusters.len() >= 2,
-            "面板余额行 scale={scale} 未找到“余额”与金额簇：{clusters:?}"
-        );
-        let pu = clusters[0];
-        let pn = clusters[clusters.len() - 1];
-        let p_bottom_diff = pn.y1 as i32 - pu.y1 as i32;
+        let (pu, pn, p_bottom_diff) = measure_pair("面板余额行", scale, &mut capture_balance);
         let p_center_diff_2x = (pn.y0 as i32 + pn.y1 as i32) - (pu.y0 as i32 + pu.y1 as i32);
         println!(
             "scale={scale:.1} panel_balance (panel_quota.slint, both font_ui): bottom_diff={p_bottom_diff:+}px, center_diff={:+.1}px (ui y={}..{}, num y={}..{})",
@@ -863,4 +630,5 @@ fn num_baseline_alignment() {
             p_center_diff_2x as f32 / 2.0
         );
     }
+    app::i18n::apply(None);
 }

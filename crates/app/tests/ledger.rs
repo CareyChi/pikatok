@@ -2818,7 +2818,6 @@ fn verify_effort_tip_and_row_hover_transitions(
     let tip1_top = (row1_top + row_h + theme.get_space_4()).round() as usize;
     let tip_border = color_rgb(theme.get_text_dim());
     let tip_surface = color_rgb(theme.get_surface());
-    let tip_text = color_rgb(theme.get_text());
     let dist_rgb = |a: [u8; 3], b: [u8; 3]| -> u32 {
         a.into_iter()
             .zip(b)
@@ -2846,6 +2845,22 @@ fn verify_effort_tip_and_row_hover_transitions(
         let px = pixels[y * width + x];
         [px.red, px.green, px.blue]
     };
+    let sample_coords = |sw: &Rc<MinimalSoftwareWindow>, coords: &[(usize, usize, [u8; 3])]| {
+        let (width, _, pixels) = render_frame(sw);
+        coords
+            .iter()
+            .map(|&(x, y, _)| {
+                let px = pixels[y * width + x];
+                [px.red, px.green, px.blue]
+            })
+            .collect::<Vec<_>>()
+    };
+    let is_translucent = |full: &[(usize, usize, [u8; 3])], hidden: &[[u8; 3]], mid: &[[u8; 3]]| {
+        full.iter()
+            .zip(hidden)
+            .zip(mid)
+            .any(|((&(_, _, a), &b), &c)| c != a && c != b)
+    };
     let origin = effort_origin_x.round() as usize;
 
     // 1. 只发送 PointerMoved（不按下）到多档单元格即渐显浮层（120ms），移开渐隐（120ms）并保留文字，
@@ -2867,14 +2882,16 @@ fn verify_effort_tip_and_row_hover_transitions(
         has_tip_border(sw, origin + 12, origin + 52, tip0_top),
         "仅 PointerMoved 到第 0 行思考等级单元格并等待 160ms 后应完整显示浮层"
     );
-    let tip0_text_coords: Vec<(usize, usize)> = {
+    // 文字像素取与浮层底色差异明显的点（不依赖字体笔画能否达到纯文字色）
+    let tip0_text_coords: Vec<(usize, usize, [u8; 3])> = {
         let (width, _, pixels) = render_frame(sw);
         let mut coords = Vec::new();
         for y in (tip0_top + 8)..(tip0_top + 36) {
             for x in (origin + 8)..(origin + 90) {
                 let px = pixels[y * width + x];
-                if [px.red, px.green, px.blue] == tip_text {
-                    coords.push((x, y));
+                let rgb = [px.red, px.green, px.blue];
+                if dist_rgb(rgb, tip_surface) >= 24 {
+                    coords.push((x, y, rgb));
                 }
             }
         }
@@ -2895,21 +2912,17 @@ fn verify_effort_tip_and_row_hover_transitions(
         is_between_rgb(fade_out_border, base_border0, tip_border),
         "渐隐 40ms 时浮层边框应为半透明过渡色：{tip_border:?} -> {fade_out_border:?} -> {base_border0:?}"
     );
-    let fade_out_text_mid = {
-        let (width, _, pixels) = render_frame(sw);
-        tip0_text_coords.iter().any(|&(x, y)| {
-            let px = pixels[y * width + x];
-            is_between_rgb([px.red, px.green, px.blue], tip_surface, tip_text)
-        })
-    };
-    assert!(
-        fade_out_text_mid,
-        "渐隐 40ms 时思考等级浮层文字不应清空，应处于半透明过渡态"
-    );
+    let fade_out_px = sample_coords(sw, &tip0_text_coords);
     advance(now, 120);
     assert!(
         !has_tip_border(sw, origin + 12, origin + 52, tip0_top),
         "指针移出思考等级单元格并等待渐隐结束后应隐藏浮层"
+    );
+    // 文字像素既不等于完全显示、也不等于完全隐藏时的值，即处于半透明过渡态（未被清空）
+    let hidden_px = sample_coords(sw, &tip0_text_coords);
+    assert!(
+        is_translucent(&tip0_text_coords, &hidden_px, &fade_out_px),
+        "渐隐 40ms 时思考等级浮层文字不应清空，应处于半透明过渡态"
     );
 
     // 再次进入单元格：渐显中途（40ms）边框与文字均处于半透明过渡态
@@ -2922,15 +2935,9 @@ fn verify_effort_tip_and_row_hover_transitions(
         is_between_rgb(fade_in_border, base_border0, tip_border),
         "渐显 40ms 时浮层边框应为半透明过渡色：{base_border0:?} -> {fade_in_border:?} -> {tip_border:?}"
     );
-    let fade_in_text_mid = {
-        let (width, _, pixels) = render_frame(sw);
-        tip0_text_coords.iter().any(|&(x, y)| {
-            let px = pixels[y * width + x];
-            is_between_rgb([px.red, px.green, px.blue], tip_surface, tip_text)
-        })
-    };
+    let fade_in_px = sample_coords(sw, &tip0_text_coords);
     assert!(
-        fade_in_text_mid,
+        is_translucent(&tip0_text_coords, &hidden_px, &fade_in_px),
         "渐显 40ms 时思考等级浮层文字应处于半透明过渡态"
     );
     advance(now, 120);
@@ -3957,6 +3964,13 @@ fn verify_columns_alignment_transitions_and_sidebar(sw: &Rc<MinimalSoftwareWindo
     window.show().unwrap();
     let data = window.global::<probe::LedgerData>();
     let theme = window.global::<probe::Theme>();
+    // 墨迹检查依赖字形：系统缺中文字体时中文画成空白，故第 1 至 4 段用英文界面（全部被测文字为 ASCII），
+    // 第 5 段的中文侧栏宽检查前切回内置中文。
+    let english = plugin::parse_manifest(include_str!("../../../plugins/lang-en/plugin.toml"))
+        .unwrap()
+        .language
+        .unwrap();
+    app::i18n::apply(Some(english.messages));
     theme.set_mode(probe::ThemeMode::Light);
     theme.set_reduce_motion(false);
     window.set_reveal(0.0);
@@ -3984,14 +3998,15 @@ fn verify_columns_alignment_transitions_and_sidebar(sw: &Rc<MinimalSoftwareWindo
         cache_write_text: "7,212".into(),
         output_text: "654.3K".into(),
         speed_text: "152".into(),
-        speed_unit: "tok/s".into(),
-        unpriced: row_kind == 1 && cost == "未定价",
+        // 末字符与表头 "Speed" 相同（同为 d、同字号），右缘比较不受不同末字形右侧留白差异影响
+        speed_unit: "tok/d".into(),
+        unpriced: row_kind == 1 && cost == "Unpriced",
         ..Default::default()
     };
     let req_model = Rc::new(VecModel::from(vec![
         make_row(0, "high", "$150.97"),
         make_row(1, "high", "$0.24"),
-        make_row(1, "—", "未定价"),
+        make_row(1, "—", "Unpriced"),
     ]));
     data.set_requests(ModelRc::from(req_model.clone()));
     data.set_view_reset_seq(data.get_view_reset_seq() + 1);
@@ -4069,13 +4084,13 @@ fn verify_columns_alignment_transitions_and_sidebar(sw: &Rc<MinimalSoftwareWindo
         let (uy0, uy1) = y_range(3.0);
 
         let right_cols = [
-            ("实际消耗", cols.cost_x, cols.cost_w),
-            ("命中率", cols.hit_rate_x, cols.hit_rate_w),
-            ("新增输入", cols.left_opt_x, cols.left_opt_w),
-            ("缓存输入", cols.cache_read_x, cols.cache_read_w),
-            ("写入缓存", cols.cw_right_x, cols.cw_right_w),
-            ("输出", cols.output_x, cols.output_w),
-            ("速率", cols.speed_x, cols.speed_w),
+            ("Actual cost", cols.cost_x, cols.cost_w),
+            ("Hit rate", cols.hit_rate_x, cols.hit_rate_w),
+            ("New input", cols.left_opt_x, cols.left_opt_w),
+            ("Cache read", cols.cache_read_x, cols.cache_read_w),
+            ("Cache write", cols.cw_right_x, cols.cw_right_w),
+            ("Output", cols.output_x, cols.output_w),
+            ("Speed", cols.speed_x, cols.speed_w),
         ];
         println!("[align] scale={scale:.1} width=1085");
         for (label, cx, cw) in right_cols {
@@ -4337,10 +4352,10 @@ fn verify_columns_alignment_transitions_and_sidebar(sw: &Rc<MinimalSoftwareWindo
         let sy0 = (view_y + toolbar_h + row_h + 3.0).round() as usize;
         let sy1 = (view_y + toolbar_h + row_h * 2.0 - 3.0).round() as usize;
         for (label, cx, cw) in [
-            ("实际消耗", c_mid.cost_x, c_mid.cost_w),
-            ("缓存输入", c_mid.cache_read_x, c_mid.cache_read_w),
-            ("输出", c_mid.output_x, c_mid.output_w),
-            ("速率", c_mid.speed_x, c_mid.speed_w),
+            ("Actual cost", c_mid.cost_x, c_mid.cost_w),
+            ("Cache read", c_mid.cache_read_x, c_mid.cache_read_w),
+            ("Output", c_mid.output_x, c_mid.output_w),
+            ("Speed", c_mid.speed_x, c_mid.speed_w),
         ] {
             let x0 = cx.floor().max(0.0) as usize;
             let x1 = (cx + cw).ceil().min(pw as f32) as usize;
@@ -4456,6 +4471,8 @@ fn verify_columns_alignment_transitions_and_sidebar(sw: &Rc<MinimalSoftwareWindo
     );
     data.set_hide_input(false);
     advance(&mut now, 260);
+
+    app::i18n::apply(None);
 
     // 5. 会话展开侧栏：未展开时按钮组宽不变，中文展开后侧栏宽为 250
     window.set_reveal(0.0);

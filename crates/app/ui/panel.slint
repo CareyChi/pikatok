@@ -149,10 +149,14 @@ export component PanelWindow inherits Window {
                                 vertical-alignment: center;
                             }
 
-                            VerticalLayout {
-                                alignment: center;
+                            // Readout 比行高更高时布局居中会贴顶，这里用绝对定位让数字相对行中线上下对称溢出
+                            Rectangle {
+                                width: i-readout.preferred-width;
 
-                                Readout {
+                                i-readout := Readout {
+                                    width: self.preferred-width;
+                                    height: self.preferred-height;
+                                    y: (parent.height - self.height) / 2;
                                     value: root.today_value;
                                     size: i-value-measure.preferred-width > root.value_space ? ReadoutSize.large : ReadoutSize.hero;
                                     ref-size: Theme.font_size_md;
