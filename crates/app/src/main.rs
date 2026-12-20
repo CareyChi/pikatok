@@ -1128,7 +1128,7 @@ where
         if minimized && fade_in_progress {
             self.cancel_show_fade(main_window);
         }
-        let mut should_fade = should_fade_main_window_show(MainShowFadeInput {
+        let should_fade = should_fade_main_window_show(MainShowFadeInput {
             is_windows: cfg!(target_os = "windows"),
             has_native_window,
             reduce_motion,
@@ -1137,6 +1137,8 @@ where
             update_card_mode: card_mode,
             fade_in_progress,
         });
+        #[cfg(target_os = "windows")]
+        let mut should_fade = should_fade;
         #[cfg(target_os = "windows")]
         let mut cloaked = false;
         #[cfg(target_os = "windows")]

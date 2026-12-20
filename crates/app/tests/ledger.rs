@@ -2820,7 +2820,6 @@ fn color_rgb(color: slint::Color) -> [u8; 3] {
 /// 18 px 处与无按钮时相同；浅色与深色各测一次；按钮隐藏后恢复（ui.md §4.3）。
 fn verify_back_top_shadow(sw: &Rc<MinimalSoftwareWindow>) {
     sw.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
-    sw.set_size(LogicalSize::new(960.0, 500.0));
     let window = probe::CollapseProbe::new().unwrap();
     window.show().unwrap();
     let theme = window.global::<probe::Theme>();
@@ -2855,205 +2854,240 @@ fn verify_back_top_shadow(sw: &Rc<MinimalSoftwareWindow>) {
             f64::from(win.get_view_y() + win.get_back_top_y() + win.get_back_top_h()) * scale;
         (left_f, right_f, top_f, bottom_f)
     };
+    let is_int = |v: f64| (v - v.round()).abs() < 1e-6;
+    let is_half = |v: f64| ((v - v.floor()) - 0.5).abs() < 1e-6;
 
-    for (mode, name) in [
-        (probe::ThemeMode::Light, "light"),
-        (probe::ThemeMode::Dark, "dark"),
-    ] {
-        theme.set_mode(mode);
-        data.set_view_reset_seq(data.get_view_reset_seq() + 1);
-        settle(sw);
-        let baseline = sample_offsets(&window, sw);
-        let (bw, _, base_pixels) = render_frame(sw);
-        let base_view_y = window.get_view_y().round() as usize;
-
-        // 向下滚动足够距离使按钮完全显示
-        window
-            .window()
-            .dispatch_event(WindowEvent::PointerScrolled {
-                position: LogicalPosition::new(400.0, 340.0),
-                delta_x: 0.0,
-                delta_y: -350.0,
-            });
-        settle(sw);
-        assert!(
-            window.get_collapsed() >= 200.0,
-            "{name} 模式下应已滚动延伸并显示回到顶部按钮"
-        );
-        let shown = sample_offsets(&window, sw);
-        assert_ne!(shown[0], baseline[0], "{name} 2px 处应与无按钮时不同");
-        assert_ne!(shown[1], baseline[1], "{name} 6px 处应与无按钮时不同");
-        assert_ne!(shown[2], baseline[2], "{name} 12px 处应与无按钮时不同");
-        assert!(
-            luma(shown[0]) < luma(shown[1]) && luma(shown[1]) < luma(shown[2]),
-            "{name} 阴影应随距离由深变浅：2px={:?}, 6px={:?}, 12px={:?}",
-            shown[0],
-            shown[1],
-            shown[2]
-        );
-        assert_eq!(
-            shown[3], baseline[3],
-            "{name} 18px 处应与无按钮时相同：shown={:?}, baseline={:?}",
-            shown[3], baseline[3]
-        );
-
-        // 左、右两侧外缘取样：直接由按钮布局坐标与缩放比例换算物理像素边缘，
-        // 分别取距各自外缘相同的整数物理像素位置（left = floor(left_f) - d，right = ceil(right_f) + d - 1）。
-        let (sw_w, _, shown_pixels) = render_frame(sw);
-        assert_eq!(sw_w, bw);
-        let (left_f, right_f, top_f, bottom_f) = btn_bounds_px(&window, sw);
-        let left_outer = left_f.floor() as usize;
-        let right_outer = right_f.ceil() as usize;
-        let btn_top_px = top_f.round() as usize;
-        let btn_bottom_px = bottom_f.round() as usize;
-        let top_y = btn_top_px + 1;
-        let mid_y = (btn_top_px + btn_bottom_px) / 2;
-        let base_mid_y = base_view_y + btn_h / 2;
-        let left_top = side_offsets.map(|d| pixel_rgb(&shown_pixels, sw_w, left_outer - d, top_y));
-        let right_top =
-            side_offsets.map(|d| pixel_rgb(&shown_pixels, sw_w, right_outer + d - 1, top_y));
-        let left_mid = side_offsets.map(|d| pixel_rgb(&shown_pixels, sw_w, left_outer - d, mid_y));
-        let right_mid =
-            side_offsets.map(|d| pixel_rgb(&shown_pixels, sw_w, right_outer + d - 1, mid_y));
-        let left_base =
-            side_offsets.map(|d| pixel_rgb(&base_pixels, sw_w, left_outer - d, base_mid_y));
-        let right_base =
-            side_offsets.map(|d| pixel_rgb(&base_pixels, sw_w, right_outer + d - 1, base_mid_y));
-        for i in 0..3 {
-            assert_ne!(
-                left_mid[i], left_base[i],
-                "{name} 左侧 {}px 应有阴影",
-                side_offsets[i]
-            );
-            assert_ne!(
-                right_mid[i], right_base[i],
-                "{name} 右侧 {}px 应有阴影",
-                side_offsets[i]
-            );
-        }
-        assert!(
-            luma(left_mid[0]) < luma(left_mid[1]) && luma(left_mid[1]) < luma(left_mid[2]),
-            "{name} 左侧阴影应由深变浅：{left_mid:?}"
-        );
-        assert!(
-            luma(right_mid[0]) < luma(right_mid[1]) && luma(right_mid[1]) < luma(right_mid[2]),
-            "{name} 右侧阴影应由深变浅：{right_mid:?}"
-        );
-        assert_eq!(left_mid[3], left_base[3], "{name} 左侧 14px 处应无阴影");
-        assert_eq!(right_mid[3], right_base[3], "{name} 右侧 14px 处应无阴影");
-        assert_eq!(
-            left_top, left_mid,
-            "{name} 左侧顶端应与中段一致（无顶部圆角凸起）"
-        );
-        assert_eq!(
-            right_top, right_mid,
-            "{name} 右侧顶端应与中段一致（无顶部圆角凸起）"
-        );
-        // d = 6、10、14 处无半像素边界差异，必须逐通道完全相等。
-        // d = 2 处对应第 2 层阴影（sx = 12 * 2 / 16 = 1.5px）：
-        // 软件渲染器对 .5 向正方向（或远离零）取整，左缘 427 - 1.5 = 425.5 → 426（不含像素 425），
-        // 右缘 533 + 1.5 = 534.5 → 535（含像素 534），导致右侧比左侧多叠 1 层阴影。
-        let layer_alpha = f64::from(theme.get_shadow_layer_color().to_argb_u8().alpha) / 255.0;
-        for c in 0..3 {
-            let one_layer =
-                (f64::from(left_mid[0][c].max(right_mid[0][c])) * layer_alpha).ceil() as u8;
-            assert!(
-                left_mid[0][c].abs_diff(right_mid[0][c]) <= one_layer,
-                "{name} 左右 2px 处阴影差超过 1 层（one_layer={one_layer}, left_f={left_f}, right_f={right_f}）：left={left_mid:?}, right={right_mid:?}"
-            );
-        }
-        for i in 1..side_offsets.len() {
-            assert_eq!(
-                left_mid[i], right_mid[i],
-                "{name} 左右 {}px 处阴影应完全对称（left_f={left_f}, right_f={right_f}）",
-                side_offsets[i]
-            );
-        }
-
-        // 隐藏按钮后恢复
-        data.set_view_reset_seq(data.get_view_reset_seq() + 1);
-        settle(sw);
-        let restored = sample_offsets(&window, sw);
-        assert_eq!(restored, baseline, "{name} 按钮隐藏后下缘各处应恢复原底色");
-    }
-
-    // 淡入到一半时，按钮矩形内部不应透出阴影
-    theme.set_reduce_motion(false);
-    let mut now = render_time();
-    RENDER_CLOCK.with(|c| c.set(Some((now, None))));
-    let popup_half = (theme.get_motion_popup() / 2) as u64;
-    for (mode, name) in [
-        (probe::ThemeMode::Light, "light"),
-        (probe::ThemeMode::Dark, "dark"),
-    ] {
-        theme.set_mode(mode);
-        let surface = color_rgb(theme.get_surface());
-        let hairline = color_rgb(theme.get_hairline());
-        data.set_view_reset_seq(data.get_view_reset_seq() + 1);
-        settle(sw);
-        now += Duration::from_millis(240);
-        RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+    // 两种相差 1 物理像素的窗口宽度使居中按钮边线分别落在整数与 .5 半像素位置，
+    // 确保本机也能覆盖不同字体宽度在 CI 上触发的半像素取整场景。
+    let mut saw_integer_edge = false;
+    let mut saw_half_pixel_edge = false;
+    for win_w in [960.0_f32, 961.0_f32] {
+        sw.set_size(LogicalSize::new(win_w, 500.0));
         settle(sw);
 
-        RENDER_CLOCK.with(|c| c.set(Some((now, None))));
-        window
-            .window()
-            .dispatch_event(WindowEvent::PointerScrolled {
-                position: LogicalPosition::new(400.0, 340.0),
-                delta_x: 0.0,
-                delta_y: -350.0,
-            });
-        settle(sw);
-        let steps = popup_half.div_ceil(8).max(1);
-        for i in 1..=steps {
-            let dt = (popup_half as f64 * i as f64 / steps as f64).round() as u64;
-            RENDER_CLOCK.with(|c| c.set(Some((now + Duration::from_millis(dt), None))));
+        for (mode, name) in [
+            (probe::ThemeMode::Light, "light"),
+            (probe::ThemeMode::Dark, "dark"),
+        ] {
+            theme.set_mode(mode);
+            data.set_view_reset_seq(data.get_view_reset_seq() + 1);
             settle(sw);
-        }
-        now += Duration::from_millis(popup_half);
+            let baseline = sample_offsets(&window, sw);
+            let (bw, _, base_pixels) = render_frame(sw);
+            let base_view_y = window.get_view_y().round() as usize;
 
-        assert!(
-            window.get_collapsed() >= 200.0,
-            "{name} 淡入一半时应已延伸：collapsed={}, view_y={}",
-            window.get_collapsed(),
-            window.get_view_y()
-        );
-        let view_y = window.get_view_y().round() as usize;
-        let (fw, _, fade_pixels) = render_frame(sw);
-        let (left_f, right_f, top_f, bottom_f) = btn_bounds_px(&window, sw);
-        let border_left_x = left_f.round() as usize;
-        let border_right_x = right_f.round() as usize;
-        let btn_top_px = top_f.round() as usize;
-        let btn_bottom_px = bottom_f.round() as usize;
-        assert!(
-            btn_top_px <= view_y
-                && btn_bottom_px >= view_y + btn_h - 8
-                && btn_bottom_px <= view_y + btn_h,
-            "{name} 淡入中按钮纵向坐标异常：view_y={view_y}, btn_h={btn_h}, top_f={top_f}, bottom_f={bottom_f}"
-        );
-        let border_px = pixel_rgb(&fade_pixels, fw, border_left_x, view_y + 2);
-        assert!(
-            border_px != surface && border_px != hairline,
-            "{name} 淡入一半时按钮边框应处于半透明过渡态：x={border_left_x}, px={border_px:?}, left_f={left_f}, right_f={right_f}"
-        );
-        let inner_left = border_left_x + 2;
-        let inner_right = border_right_x.saturating_sub(2);
-        for y in [view_y + 2, btn_bottom_px.saturating_sub(1)] {
-            for x in inner_left..inner_right {
-                let px = pixel_rgb(&fade_pixels, fw, x, y);
-                // 8 位预乘 alpha 混合（back_top_t 约 0.5）下同色叠加存在 ±1 取整误差，而阴影会使亮度明显降低
-                assert!(
-                    px.into_iter().zip(surface).all(|(a, b)| a.abs_diff(b) <= 1),
-                    "{name} 淡入一半时按钮内部 ({x}, {y}) 不应出现阴影：actual={px:?}, surface={surface:?}"
+            // 向下滚动足够距离使按钮完全显示
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerScrolled {
+                    position: LogicalPosition::new(400.0, 340.0),
+                    delta_x: 0.0,
+                    delta_y: -350.0,
+                });
+            settle(sw);
+            assert!(
+                window.get_collapsed() >= 200.0,
+                "{name} (w={win_w}) 模式下应已滚动延伸并显示回到顶部按钮"
+            );
+            let shown = sample_offsets(&window, sw);
+            assert_ne!(
+                shown[0], baseline[0],
+                "{name} (w={win_w}) 2px 处应与无按钮时不同"
+            );
+            assert_ne!(
+                shown[1], baseline[1],
+                "{name} (w={win_w}) 6px 处应与无按钮时不同"
+            );
+            assert_ne!(
+                shown[2], baseline[2],
+                "{name} (w={win_w}) 12px 处应与无按钮时不同"
+            );
+            assert!(
+                luma(shown[0]) < luma(shown[1]) && luma(shown[1]) < luma(shown[2]),
+                "{name} (w={win_w}) 阴影应随距离由深变浅：2px={:?}, 6px={:?}, 12px={:?}",
+                shown[0],
+                shown[1],
+                shown[2]
+            );
+            assert_eq!(
+                shown[3], baseline[3],
+                "{name} (w={win_w}) 18px 处应与无按钮时相同：shown={:?}, baseline={:?}",
+                shown[3], baseline[3]
+            );
+
+            // 左、右两侧外缘取样：直接由按钮布局坐标与缩放比例换算物理像素边缘，
+            // 分别取距各自外缘相同的整数物理像素位置（left = floor(left_f) - d，right = ceil(right_f) + d - 1）。
+            let (sw_w, _, shown_pixels) = render_frame(sw);
+            assert_eq!(sw_w, bw);
+            let (left_f, right_f, top_f, bottom_f) = btn_bounds_px(&window, sw);
+            if is_int(left_f) && is_int(right_f) {
+                saw_integer_edge = true;
+            } else if is_half(left_f) && is_half(right_f) {
+                saw_half_pixel_edge = true;
+            }
+            let left_outer = left_f.floor() as usize;
+            let right_outer = right_f.ceil() as usize;
+            let btn_top_px = top_f.round() as usize;
+            let btn_bottom_px = bottom_f.round() as usize;
+            let top_y = btn_top_px + 1;
+            let mid_y = (btn_top_px + btn_bottom_px) / 2;
+            let base_mid_y = base_view_y + btn_h / 2;
+            let left_top =
+                side_offsets.map(|d| pixel_rgb(&shown_pixels, sw_w, left_outer - d, top_y));
+            let right_top =
+                side_offsets.map(|d| pixel_rgb(&shown_pixels, sw_w, right_outer + d - 1, top_y));
+            let left_mid =
+                side_offsets.map(|d| pixel_rgb(&shown_pixels, sw_w, left_outer - d, mid_y));
+            let right_mid =
+                side_offsets.map(|d| pixel_rgb(&shown_pixels, sw_w, right_outer + d - 1, mid_y));
+            let left_base =
+                side_offsets.map(|d| pixel_rgb(&base_pixels, sw_w, left_outer - d, base_mid_y));
+            let right_base = side_offsets
+                .map(|d| pixel_rgb(&base_pixels, sw_w, right_outer + d - 1, base_mid_y));
+            for i in 0..3 {
+                assert_ne!(
+                    left_mid[i], left_base[i],
+                    "{name} (w={win_w}) 左侧 {}px 应有阴影",
+                    side_offsets[i]
+                );
+                assert_ne!(
+                    right_mid[i], right_base[i],
+                    "{name} (w={win_w}) 右侧 {}px 应有阴影",
+                    side_offsets[i]
                 );
             }
+            assert!(
+                luma(left_mid[0]) < luma(left_mid[1]) && luma(left_mid[1]) < luma(left_mid[2]),
+                "{name} (w={win_w}) 左侧阴影应由深变浅：{left_mid:?}"
+            );
+            assert!(
+                luma(right_mid[0]) < luma(right_mid[1]) && luma(right_mid[1]) < luma(right_mid[2]),
+                "{name} (w={win_w}) 右侧阴影应由深变浅：{right_mid:?}"
+            );
+            assert_eq!(
+                left_mid[3], left_base[3],
+                "{name} (w={win_w}) 左侧 14px 处应无阴影"
+            );
+            assert_eq!(
+                right_mid[3], right_base[3],
+                "{name} (w={win_w}) 右侧 14px 处应无阴影"
+            );
+            assert_eq!(
+                left_top, left_mid,
+                "{name} (w={win_w}) 左侧顶端应与中段一致（无顶部圆角凸起）"
+            );
+            assert_eq!(
+                right_top, right_mid,
+                "{name} (w={win_w}) 右侧顶端应与中段一致（无顶部圆角凸起）"
+            );
+            // 所有取样距离统一判定“左右差不超过 1 层阴影”：
+            // 按钮居中且左右边线因字体宽度落在半像素（如 429.5、530.5），或某层阴影偏移 sx 落在半像素
+            // （如 d = 2 时 sx = 12 * 2 / 16 = 1.5px）时，软件渲染器对 .5 固定向一侧取整，
+            // 左右各处都可能出现一侧比另一侧多叠 1 层阴影。
+            let layer_alpha = f64::from(theme.get_shadow_layer_color().to_argb_u8().alpha) / 255.0;
+            for (i, d) in side_offsets.iter().enumerate() {
+                for c in 0..3 {
+                    let one_layer =
+                        (f64::from(left_mid[i][c].max(right_mid[i][c])) * layer_alpha).ceil() as u8;
+                    assert!(
+                        left_mid[i][c].abs_diff(right_mid[i][c]) <= one_layer,
+                        "{name} (w={win_w}) 左右 {d}px 处阴影差超过 1 层（one_layer={one_layer}, left_f={left_f}, right_f={right_f}）：left={left_mid:?}, right={right_mid:?}"
+                    );
+                }
+            }
+
+            // 隐藏按钮后恢复
+            data.set_view_reset_seq(data.get_view_reset_seq() + 1);
+            settle(sw);
+            let restored = sample_offsets(&window, sw);
+            assert_eq!(
+                restored, baseline,
+                "{name} (w={win_w}) 按钮隐藏后下缘各处应恢复原底色"
+            );
         }
-        now += Duration::from_millis(240);
+
+        // 淡入到一半时，按钮矩形内部不应透出阴影
+        theme.set_reduce_motion(false);
+        let mut now = render_time();
         RENDER_CLOCK.with(|c| c.set(Some((now, None))));
-        settle(sw);
+        let popup_half = (theme.get_motion_popup() / 2) as u64;
+        for (mode, name) in [
+            (probe::ThemeMode::Light, "light"),
+            (probe::ThemeMode::Dark, "dark"),
+        ] {
+            theme.set_mode(mode);
+            let surface = color_rgb(theme.get_surface());
+            let hairline = color_rgb(theme.get_hairline());
+            data.set_view_reset_seq(data.get_view_reset_seq() + 1);
+            settle(sw);
+            now += Duration::from_millis(240);
+            RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+            settle(sw);
+
+            RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerScrolled {
+                    position: LogicalPosition::new(400.0, 340.0),
+                    delta_x: 0.0,
+                    delta_y: -350.0,
+                });
+            settle(sw);
+            let steps = popup_half.div_ceil(8).max(1);
+            for i in 1..=steps {
+                let dt = (popup_half as f64 * i as f64 / steps as f64).round() as u64;
+                RENDER_CLOCK.with(|c| c.set(Some((now + Duration::from_millis(dt), None))));
+                settle(sw);
+            }
+            now += Duration::from_millis(popup_half);
+
+            assert!(
+                window.get_collapsed() >= 200.0,
+                "{name} (w={win_w}) 淡入一半时应已延伸：collapsed={}, view_y={}",
+                window.get_collapsed(),
+                window.get_view_y()
+            );
+            let view_y = window.get_view_y().round() as usize;
+            let (fw, _, fade_pixels) = render_frame(sw);
+            let (left_f, right_f, top_f, bottom_f) = btn_bounds_px(&window, sw);
+            let border_left_x = left_f.round() as usize;
+            let border_right_x = right_f.round() as usize;
+            let btn_top_px = top_f.round() as usize;
+            let btn_bottom_px = bottom_f.round() as usize;
+            assert!(
+                btn_top_px <= view_y
+                    && btn_bottom_px >= view_y + btn_h - 8
+                    && btn_bottom_px <= view_y + btn_h,
+                "{name} (w={win_w}) 淡入中按钮纵向坐标异常：view_y={view_y}, btn_h={btn_h}, top_f={top_f}, bottom_f={bottom_f}"
+            );
+            let border_px = pixel_rgb(&fade_pixels, fw, border_left_x, view_y + 2);
+            assert!(
+                border_px != surface && border_px != hairline,
+                "{name} (w={win_w}) 淡入一半时按钮边框应处于半透明过渡态：x={border_left_x}, px={border_px:?}, left_f={left_f}, right_f={right_f}"
+            );
+            let inner_left = border_left_x + 2;
+            let inner_right = border_right_x.saturating_sub(2);
+            for y in [view_y + 2, btn_bottom_px.saturating_sub(1)] {
+                for x in inner_left..inner_right {
+                    let px = pixel_rgb(&fade_pixels, fw, x, y);
+                    // 8 位预乘 alpha 混合（back_top_t 约 0.5）下同色叠加存在 ±1 取整误差，而阴影会使亮度明显降低
+                    assert!(
+                        px.into_iter().zip(surface).all(|(a, b)| a.abs_diff(b) <= 1),
+                        "{name} (w={win_w}) 淡入一半时按钮内部 ({x}, {y}) 不应出现阴影：actual={px:?}, surface={surface:?}"
+                    );
+                }
+            }
+            now += Duration::from_millis(240);
+            RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+            settle(sw);
+        }
+        RENDER_CLOCK.with(|c| c.set(None));
+        theme.set_reduce_motion(true);
     }
-    RENDER_CLOCK.with(|c| c.set(None));
-    theme.set_reduce_motion(true);
+    assert!(
+        saw_integer_edge && saw_half_pixel_edge,
+        "两种窗口宽度应分别覆盖整数与半像素按钮边线：saw_integer_edge={saw_integer_edge}, saw_half_pixel_edge={saw_half_pixel_edge}"
+    );
 
     // 导出浅色、深色 2 倍缩放按钮区域截图
     if let Some(shot_dir) = std::env::var_os("PIKATOK_SHADOW_SHOT_DIR").map(PathBuf::from) {

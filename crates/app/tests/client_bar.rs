@@ -526,14 +526,36 @@ fn client_bar_lists_plugins_and_filters_overview_and_ledger() {
             .unwrap();
     };
     // 概览可见时，同样的真实写入要产生模型驱动的淡入/淡出和相邻让位。
-    render(&offscreen_adapter(), 1160, 720);
+    let tick = |ms| {
+        FROZEN_CLOCK.set(Some(
+            FROZEN_CLOCK.get().unwrap() + Duration::from_millis(ms),
+        ));
+        pump(events);
+    };
+    let unfreeze = || {
+        let virtual_end = FROZEN_CLOCK.replace(None).unwrap();
+        let ahead = virtual_end
+            .saturating_sub(Offscreen.duration_since_start())
+            .as_millis() as u64;
+        CLOCK_OFFSET.set(CLOCK_OFFSET.get() + ahead + 1);
+    };
     let button_image = || {
         let frame = render_pixels(&offscreen_adapter(), 1160, 720);
         (42..109)
             .flat_map(|y| frame[y * 1160 + 109..y * 1160 + 249].iter().copied())
             .collect::<Vec<_>>()
     };
+    // 切回概览后冻结时钟并推进至全部动画（页面过渡 160ms、选中滑动 240ms、轨迹 200ms）结束，避免快机在动画中途截到基准图。
+    FROZEN_CLOCK.set(Some(Offscreen.duration_since_start()));
+    render(&offscreen_adapter(), 1160, 720);
+    tick(8);
+    render(&offscreen_adapter(), 1160, 720);
+    tick(250);
+    render(&offscreen_adapter(), 1160, 720);
+    tick(8);
+    assert_eq!(client_bar.get_motion_items().row_count(), 0);
     let single = button_image();
+    unfreeze();
     state(b, true);
     pump_until(events, || visible() == [b, a]);
     let incoming = client_bar
@@ -555,12 +577,6 @@ fn client_bar_lists_plugins_and_filters_overview_and_ledger() {
         client_bar.get_motion_items().row_count() == 0
     });
     FROZEN_CLOCK.set(Some(Offscreen.duration_since_start()));
-    let tick = |ms| {
-        FROZEN_CLOCK.set(Some(
-            FROZEN_CLOCK.get().unwrap() + Duration::from_millis(ms),
-        ));
-        pump(events);
-    };
     let before = button_image();
     state(b, false);
     pump_until(events, || visible() == [a]);
@@ -605,16 +621,15 @@ fn client_bar_lists_plugins_and_filters_overview_and_ledger() {
     let _ = button_image();
     tick(8);
     assert_eq!(client_bar.get_motion_items().row_count(), 0);
+    // 同样推进至全部可能残留的动画结束再截最终帧，确保与基准图逐像素可比。
+    render(&offscreen_adapter(), 1160, 720);
+    tick(250);
     let after = button_image();
     assert!(
         after == single,
         "最终颜色和槽位应与只启用第一个客户端时逐像素相同"
     );
-    let virtual_end = FROZEN_CLOCK.replace(None).unwrap();
-    let ahead = virtual_end
-        .saturating_sub(Offscreen.duration_since_start())
-        .as_millis() as u64;
-    CLOCK_OFFSET.set(CLOCK_OFFSET.get() + ahead + 1);
+    unfreeze();
     assert!(
         before != middle && middle != after && before != after,
         "真实停用必须有中间帧，最后落在原来第一格"
