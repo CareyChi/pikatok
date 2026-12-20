@@ -128,12 +128,24 @@ struct OffscreenPlatform {
 // 截取同一实际查询的不同帧时冻结平台时钟；其余测试继续使用实时时钟。
 thread_local! {
     static RENDER_CLOCK: Cell<Option<(Duration, Option<Instant>)>> = const { Cell::new(None) };
+    static CLOCK_OFFSET: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 fn render_time() -> Duration {
     static START: OnceLock<Instant> = OnceLock::new();
     match RENDER_CLOCK.with(Cell::get) {
         Some((base, tick)) => base + tick.map_or(Duration::ZERO, |t| t.elapsed()),
-        None => START.get_or_init(Instant::now).elapsed(),
+        None => START.get_or_init(Instant::now).elapsed() + CLOCK_OFFSET.with(Cell::get),
+    }
+}
+/// 解除冻结并补齐偏移，防止平台时钟倒退影响 Slint 动画与定时器。
+fn unfreeze_render_clock() {
+    let Some((base, tick)) = RENDER_CLOCK.with(|c| c.replace(None)) else {
+        return;
+    };
+    let virtual_end = base + tick.map_or(Duration::ZERO, |t| t.elapsed());
+    let real_now = render_time();
+    if virtual_end > real_now {
+        CLOCK_OFFSET.with(|o| o.set(o.get() + (virtual_end - real_now)));
     }
 }
 impl Platform for OffscreenPlatform {
@@ -565,7 +577,7 @@ fn assert_loading_before_results(data: &LedgerData, prior_rows: usize) {
 
 /// 重置离屏平台与线程局部时钟，避免前一段的队列事件、缩放比例或冻结时钟影响后一段。
 fn reset_offscreen_state(sw_win: &Rc<MinimalSoftwareWindow>) {
-    RENDER_CLOCK.with(|c| c.set(None));
+    unfreeze_render_clock();
     offscreen_events().lock().unwrap().clear();
     sw_win.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
     sw_win.set_size(LogicalSize::new(1160.0, 640.0));
@@ -2126,7 +2138,7 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
     verify_effort_tip_and_row_hover_transitions(&window, sw, &mut now);
     verify_switch_scroll_top_probe(&window, sw, &mut now);
 
-    RENDER_CLOCK.with(|c| c.set(None));
+    unfreeze_render_clock();
     window.hide().unwrap();
 }
 
@@ -2568,7 +2580,7 @@ fn verify_switch_scroll_to_top(sw: &Rc<MinimalSoftwareWindow>) {
     assert!(!data.get_revealing());
     assert!(data.get_requests().row_count() > 200);
 
-    RENDER_CLOCK.with(|c| c.set(None));
+    unfreeze_render_clock();
     views.window_hidden();
     drop(views);
     drop(settings);
@@ -3081,7 +3093,7 @@ fn verify_back_top_shadow(sw: &Rc<MinimalSoftwareWindow>) {
             RENDER_CLOCK.with(|c| c.set(Some((now, None))));
             settle(sw);
         }
-        RENDER_CLOCK.with(|c| c.set(None));
+        unfreeze_render_clock();
         theme.set_reduce_motion(true);
     }
     assert!(
@@ -3852,7 +3864,7 @@ fn verify_resume_overview_position(sw: &Rc<MinimalSoftwareWindow>) {
     assert_eq!(data.get_list_collapsed(), 0.0, "g2. 返回后收起量应为 0");
     assert_eq!(data.get_list_offset(), 0.0, "g2. 返回后表内偏移应为 0");
 
-    RENDER_CLOCK.with(|c| c.set(None));
+    unfreeze_render_clock();
     views.window_hidden();
     drop(views);
     drop(settings);
