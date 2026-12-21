@@ -68,7 +68,9 @@ pub struct QuotaWindow {
 /// 一个订阅账户组。
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuotaBlockRow {
+    pub account_id: i64,
     pub plugin_id: String,
+    pub badge_plugin: String,
     /// 字母标文字与分类板颜色序号，与电量面板一致。
     pub badge: String,
     pub color_index: i32,
@@ -109,7 +111,9 @@ pub fn quota_block(accounts: &[AccountData], now: &Zoned, order: QuotaOrder) -> 
                 return None;
             }
             Some(QuotaBlockRow {
+                account_id: group.account_id,
                 plugin_id: data.account.plugin_id.clone(),
+                badge_plugin: group.badge_plugin,
                 badge: group.badge,
                 color_index: group.color_index,
                 name: group.name,
@@ -291,6 +295,8 @@ mod tests {
 
     fn account(id: i64, snapshots: Vec<QuotaSnapshot>) -> AccountData {
         AccountData {
+            group_declarations: Vec::new(),
+            all_groups_hidden: false,
             account: Account {
                 id,
                 plugin_id: "synthetic-plugin".into(),

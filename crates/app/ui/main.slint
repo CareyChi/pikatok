@@ -4,12 +4,13 @@
 // 客户端按钮行、时间范围行与范围柱状图、设置覆盖层与键盘快捷键。
 // 颜色与尺寸全部引用 Theme，不写字面量。
 import { Palette } from "std-widgets.slint";
+import { AccountDragState } from "widgets/account_drag.slint";
 import { Theme, ThemeMode } from "theme.slint";
 import { NumMetricsProbe } from "widgets/num_text.slint";
 import { SelectionGeometry, SelectionSlice } from "widgets/selection_slice.slint";
 import { RangeBar } from "widgets/range_chart.slint";
 import { CustomRangeButton, DateRangeData, CalendarDayCell } from "widgets/date_range_popup.slint";
-import { ClientBar, ClientBarData, ClientItem, ClientTip } from "client_bar.slint";
+import { ClientBar, ClientBarData, ClientItem, ClientTip, ClientDragOverlay } from "client_bar.slint";
 import { OverviewData, OverviewView } from "views/overview.slint";
 import { SessionData } from "views/session.slint";
 import { LedgerData } from "views/ledger.slint";
@@ -23,7 +24,7 @@ import { StartupData } from "views/settings/startup.slint";
 import { StorageData } from "views/settings/data.slint";
 import { AboutData } from "views/settings/about.slint";
 import { DeveloperData } from "views/settings/developer.slint";
-import { AccountsData } from "views/settings/accounts.slint";
+import { AccountsData, AccountsLoadState } from "views/settings/accounts.slint";
 import { AlertsData } from "views/settings/alerts.slint";
 import { ProfilesData, ProfileSwitchDialog } from "views/settings/profiles.slint";
 import { UpdateCard } from "views/update_card.slint";
@@ -352,6 +353,7 @@ component FilterHeader {
     height: Theme.client_bar_height + Theme.range_row_height;
 
     i-clients := ClientBar {
+        external-drag-overlay: true;
         y: Theme.zero;
         width: parent.width;
     }
@@ -627,6 +629,12 @@ export component MainWindow inherits Window {
     // 页面切换过渡（ui.md §2.3）：0 概览，1 定价，2 设置。
     // 静止时 page-moving 为 false，page-progress 短路为 1，不保留 animation-tick() 绑定。
     private property <int> page-key: root.settings_open ? 2 : (root.active_view == MainView.pricing ? 1 : 0);
+    // 页面和额度重载可卸载正在落位的行。由常驻窗口清理未提交的手势，而不是靠行的 Timer。
+    private property <int> account-drag-page: root.update_card_mode ? 0
+        : root.settings_open ? (AccountsData.load_state == AccountsLoadState.ready ? 2 : 0)
+        : root.active_view == MainView.overview && OverviewData.quota_loaded
+            && OverviewData.quota_rows.length > 0 && OverviewData.has_accounts ? 1 : 0;
+    changed account-drag-page => { AccountDragState.keep-scope(root.account-drag-page); }
     private property <float> page-from: 0;
     private property <bool> page-moving: false;
     private property <duration> page-started: 0ms;
@@ -878,9 +886,10 @@ export component MainWindow inherits Window {
                     // 版本号：名称右侧 8；检测到新版本时渐隐（ui.md §4.1、§2.3）
                     i-version := Text {
                         x: i-name.x + i-name.width + Theme.space_8;
+                        y: i-name.y;
                         // 放不下时截断，不压到右侧按钮组
                         width: min(self.preferred-width, max(Theme.zero, i-right.x - self.x - Theme.space_8));
-                        height: parent.height;
+                        height: i-name.height;
                         text: root.update_current_version;
                         color: Theme.text_dim;
                         font-size: Theme.font_size_sm;
@@ -898,7 +907,7 @@ export component MainWindow inherits Window {
                     // New 标签：与版本号同一位置渐显（ui.md §4.1）
                     i-badge := Rectangle {
                         x: i-version.x;
-                        y: (parent.height - self.height) / 2;
+                        y: i-name.y + (i-name.height - self.height) / 2;
                         width: i-badge-text.preferred-width + Theme.icon_size + Theme.space_4 + 5px * 2;
                         height: max(Theme.icon_size, i-badge-text.preferred-height) + 1px * 2;
                         background: Theme.badge_new;
@@ -930,6 +939,7 @@ export component MainWindow inherits Window {
                             y: (parent.height - self.height) / 2;
                             width: self.preferred-width;
                             height: self.preferred-height;
+                            vertical-alignment: center;
                             text: @tr("New");
                             color: Theme.badge_new_text;
                             font-size: Theme.font_size_xs;
@@ -1283,6 +1293,12 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+            }
+
+            // 绘制层独立于主体裁剪；没有触摸区域，手势仍由原客户端栏处理。
+            if !root.settings_open && root.active_view == MainView.overview && !root.update_card_mode : ClientDragOverlay {
+                x: ClientBarData.lift-x - parent.absolute-position.x - (self.width - ClientBarData.button_width) / 2;
+                y: ClientBarData.lift-y - parent.absolute-position.y + (Theme.client_bar_height - self.height) / 2;
             }
 
             // 更新时拦截主内容的指针操作并允许左键拖动窗口，仍可操作上层卡片。

@@ -28,3 +28,16 @@ each = { response = "balance", path = "/balance_infos" }
 id = { item = "/currency" }
 amount = { item = "/total_available" }
 currency = { item = "/currency" }
+
+[[pricing.source]]
+id = "mimo-official"
+url = "https://mimo.mi.com/docs/en-US/price/pay-as-you-go"
+provider = "mimo"
+first_party = true
+format = "table"
+rows = "Overseas Pricing of the Model"
+required_headers = ["Inference Type", "Model Name", "Input (Cache Hit)", "Input (Cache Miss)", "Output"]
+fill = ["Inference Type"]
+filters = {"Inference Type" = "^Real-time API$"}
+fields = {"model" = "Model Name", "input" = "Input (Cache Miss)", "output" = "Output", "cache_read" = "Input (Cache Hit)"}
+required_models = ["mimo-v2.6-pro", "mimo-v2.6-flash"]

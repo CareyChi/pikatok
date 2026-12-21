@@ -27,6 +27,37 @@ fn decimal(text: &str) -> Option<Value> {
 }
 
 #[test]
+fn find_conditionally_omits_only_on_exact_raw_numeric_equality() {
+    let selector = r#"
+find = { path = "/rows" }
+where = [{ path = "/kind", eq = "short" }]
+value = "/reset"
+unless = { item = "/remaining", eq = 1 }
+"#;
+    for (remaining, omitted) in [
+        ("1", true),
+        ("1.000000000000", true),
+        ("1e0", true),
+        ("0.999999999999", false),
+        (r#""1""#, false),
+        ("null", false),
+    ] {
+        let record = serde_json::from_str(&format!(
+            r#"{{"rows":[{{"kind":"other","remaining":1,"reset":"wrong"}},{{"kind":"short","remaining":{remaining},"reset":"known"}}]}}"#
+        )).unwrap();
+        let scope = Scope {
+            record: &record,
+            ..Scope::default()
+        };
+        assert_eq!(
+            eval(selector, &scope).unwrap(),
+            if omitted { None } else { string("known") },
+            "{remaining}"
+        );
+    }
+}
+
+#[test]
 fn sources_follow_their_own_scopes() {
     let record = json!({"x": 7, "a/b": {"~": true}});
     let item = json!({"x": 8});

@@ -78,3 +78,18 @@ records = "/conversations"
 session = { path = "/id" }
 title = { path = "/name" }
 time = { path = "/lastMessageAt", time = "rfc3339" }
+
+[[pricing.source]]
+id = "tencent-hunyuan"
+url = "https://www.tencentcloud.com/document/product/1300/78937"
+provider = "tencent"
+first_party = true
+format = "table"
+required_headers = ["Model (API Parameter)", "Input Tokens (USD / million tokens)", "Output Tokens (USD / million tokens)", "Cache (USD / million tokens)"]
+filters = {"Model (API Parameter)" = "^hy(?:3|4(?:-flash|-preview)?)(?: \\(To Be Discontinued\\))?$"}
+fields = {"model" = "Model (API Parameter)", "input" = "Input Tokens (USD / million tokens)", "output" = "Output Tokens (USD / million tokens)", "cache_read" = "Cache (USD / million tokens)"}
+required_models = ["hy4", "hy4-flash"]
+
+[[pricing.source.model_rewrites]]
+pattern = " \\(to be discontinued\\)$"
+replacement = ""

@@ -27,3 +27,14 @@ headers = { Authorization = "Bearer {{input.api_key}}" }
 id = "main"
 amount = { div = [{ response = "balance", path = "/availableBalance" }, { const = 10000 }] }
 currency = "USD"
+
+[[pricing.source]]
+id = "novita-models"
+url = "https://api.novita.ai/v3/openai/models"
+provider = "novita"
+first_party = false
+format = "json"
+rows = "/data"
+filters = {"/pricing/prompt/price_per_m_decimal" = "^[0-9]+(?:\\.[0-9]+)?$", "/pricing/completion/price_per_m_decimal" = "^[0-9]+(?:\\.[0-9]+)?$"}
+fields = {"model" = "/id", "input" = "/pricing/prompt/price_per_m_decimal", "output" = "/pricing/completion/price_per_m_decimal", "cache_read" = "/pricing/input_cache_read/price_per_m_decimal"}
+required_models = ["tencent/hy4", "deepseek/deepseek-v4.1-flash-1214"]

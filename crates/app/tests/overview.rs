@@ -553,6 +553,7 @@ mod quota_countdown_probe {
     slint::slint! {
         #[edition = "1.19"]
         import { Theme } from "../ui/theme.slint";
+        import { AccountDragState } from "../ui/widgets/account_drag.slint";
         import {
             QuotaBlock,
             QuotaBlockTier,
@@ -565,13 +566,17 @@ mod quota_countdown_probe {
             in property <[QuotaRowView]> rows: [];
             // 额度块宽度：窄块放不下倒计时，宽块放得下
             in property <length> block-width: 240px;
+            callback reordered(int, int);
+            in property <bool> quota-page: true;
+            changed quota-page => { AccountDragState.keep-scope(root.quota-page ? 1 : 0); }
             width: 700px;
             height: 120px;
             background: Theme.bg;
             // 块贴左上角：未设 x 时 Window 内的块水平居中，字母标不在悬停测试的坐标 (12, 14) 上
-            block := QuotaBlock {
+            if root.quota-page : QuotaBlock {
                 x: 0px;
                 rows: root.rows;
+                reorder(source,target) => { root.reordered(source,target); }
                 has-accounts: true;
                 width: root.block-width;
                 height: 100%;
@@ -781,6 +786,10 @@ fn verify_quota_scroll_lock(adapter: &Rc<MinimalSoftwareWindow>) {
         };
         let rows: Vec<_> = (0..count)
             .map(|i| overview_collapse_probe::QuotaRowView {
+                account_id: i as i32 + 1,
+                group_offset: 0,
+                group_count: 1,
+                badge_plugin: Default::default(),
                 badge: "EX".into(),
                 plugin_id: "".into(),
                 color_index: (i % 6) as i32,
@@ -1291,6 +1300,7 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     verify_overview_metric_motion(&adapter);
     verify_overview_refresh_button(&adapter);
     verify_quota_hover_tip_fade(&adapter);
+    verify_account_group_drag(&adapter);
     let screen = Screen {
         adapter,
         directory: std::env::var_os("PIKATOK_OVERVIEW_SHOTS")
@@ -1735,6 +1745,10 @@ fn overview_quota_countdown_is_omitted_when_the_short_text_does_not_fit(
             tick: 0.5,
         };
     let row = |countdown: &str, short: &str| quota_countdown_probe::QuotaRowView {
+        account_id: 1,
+        group_offset: 0,
+        group_count: 1,
+        badge_plugin: Default::default(),
         badge: "EX".into(),
         plugin_id: "".into(),
         color_index: 0,
@@ -2203,6 +2217,35 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>) {
         adapter.set_size(ps);
         let _ = render_rgb(adapter, ps, true);
         let (_, full) = render_rgb(adapter, ps, true);
+        // Locate the static icon and adjacent text by ink, not the 24 px button hit box.
+        let s = |x: u32| (x as f32 * scale).round() as u32;
+        let mut icon_x = u32::MAX;
+        for x in s(632)..s(940) {
+            if (0..s(32)).any(|y| dist(pixel_at(&full, ps.width, x, y), TEXT_MID) <= 24) {
+                icon_x = x;
+                break;
+            }
+        }
+        assert_ne!(icon_x, u32::MAX);
+        let ink_y = |xs: std::ops::Range<u32>, ink: [u8; 3]| {
+            let mut bounds = (u32::MAX, 0);
+            for x in xs {
+                for y in 0..s(32) {
+                    if dist(pixel_at(&full, ps.width, x, y), ink) <= 48 {
+                        bounds = (bounds.0.min(y), bounds.1.max(y));
+                    }
+                }
+            }
+            assert!(bounds.0 < bounds.1, "未找到标题行墨迹边界");
+            (bounds.0 + bounds.1) as f32 / (2.0 * scale)
+        };
+        let text_y = ink_y(s(632)..icon_x.saturating_sub(s(3)), [0x6B, 0x67, 0x5F]);
+        let icon_y = ink_y(icon_x.saturating_sub(s(2))..icon_x + s(18), TEXT_MID);
+        eprintln!("quota-title {label}: ink center title={text_y:.3} icon={icon_y:.3}");
+        assert!(
+            (text_y - icon_y).abs() <= 0.5001,
+            "标题和刷新图标视觉中心差超过 0.5 逻辑 px: {text_y} vs {icon_y}"
+        );
         if let Some(dir) = &shot_dir {
             let cx = (628.0 * scale) as u32;
             let cw = (304.0 * scale) as u32;
@@ -2354,6 +2397,88 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>) {
     probe.hide().unwrap();
 }
 
+fn verify_account_group_drag(adapter: &Rc<MinimalSoftwareWindow>) {
+    // Real QuotaBlock + synthetic window input: dragging its second stripe must move the whole account.
+    let size = PhysicalSize::new(700, 120);
+    adapter.set_size(size);
+    let probe = quota_countdown_probe::QuotaCountdownProbe::new().unwrap();
+    probe
+        .window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    let row = |account_id, group_offset, group_count| quota_countdown_probe::QuotaRowView {
+        account_id,
+        group_offset,
+        group_count,
+        ..Default::default()
+    };
+    probe.set_rows(slint::ModelRc::new(slint::VecModel::from(vec![
+        row(71, 0, 2),
+        row(71, 1, 2),
+        row(53, 0, 1),
+    ])));
+    let placed = Rc::new(Cell::new(None));
+    let recv = Rc::clone(&placed);
+    probe.on_reordered(move |source, target| recv.set(Some((source, target))));
+    probe.show().unwrap();
+    let clock = FrozenClockGuard::new();
+    clock.set_ms(0);
+    let _ = render_rgb(adapter, size, true);
+    let _ = render_rgb(adapter, size, true);
+    let release_drag = |t: u64, end: LogicalPosition| {
+        let start = LogicalPosition::new(40.0, 51.0);
+        let button = PointerEventButton::Left;
+        clock.set_ms(t);
+        probe
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position: start });
+        probe.window().dispatch_event(WindowEvent::PointerPressed {
+            position: start,
+            button,
+        });
+        clock.set_ms(t + 200);
+        let _ = render_rgb(adapter, size, true);
+        probe
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position: end });
+        let _ = render_rgb(adapter, size, true);
+        probe.window().dispatch_event(WindowEvent::PointerReleased {
+            position: end,
+            button,
+        });
+        let _ = render_rgb(adapter, size, true);
+    };
+    let settle = |t: u64| {
+        clock.set_ms(t);
+        let _ = render_rgb(adapter, size, true);
+    };
+    let valid_drop = LogicalPosition::new(40.0, 91.0);
+    release_drag(1000, valid_drop);
+    settle(1600);
+    assert_eq!(
+        placed.take(),
+        Some((71, 53)),
+        "第二条额度行拖动整组，只发一次稳定账户 ID"
+    );
+    release_drag(2000, LogicalPosition::new(300.0, 91.0));
+    settle(2600);
+    assert_eq!(placed.take(), None, "落在额度块外不写入顺序");
+
+    // Leave while the valid drop is settling. Destroying the row owns no timer
+    // afterwards, so the persistent page must release the shared gesture state.
+    release_drag(3000, valid_drop);
+    assert_eq!(placed.get(), None);
+    probe.set_quota_page(false);
+    settle(3250);
+    settle(3600);
+    assert_eq!(placed.get(), None, "未完成落位不写入已卸载的页");
+    probe.set_quota_page(true);
+    settle(3700);
+    release_drag(4000, valid_drop);
+    settle(4600);
+    assert_eq!(placed.take(), Some((71, 53)), "返回额度页仍能开始新拖动");
+    probe.hide().unwrap();
+}
+
 /// 验证额度块账户悬停提示使用 HoverTip 淡入淡出（Theme.motion_tip），且消失期间保留原文字。
 fn verify_quota_hover_tip_fade(adapter: &Rc<MinimalSoftwareWindow>) {
     let probe = quota_countdown_probe::QuotaCountdownProbe::new().unwrap();
@@ -2374,6 +2499,10 @@ fn verify_quota_hover_tip_fade(adapter: &Rc<MinimalSoftwareWindow>) {
         tick: 0.5,
     };
     let row = quota_countdown_probe::QuotaRowView {
+        account_id: 1,
+        group_offset: 0,
+        group_count: 1,
+        badge_plugin: Default::default(),
         badge: "EX".into(),
         plugin_id: "".into(),
         color_index: 0,

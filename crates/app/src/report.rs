@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use app::platform::file_key;
+use app::pricing_sync::{effective_plugin_price_table, load_price_layers, load_source_layer};
 use app::resources;
 use app::usage::{UsageConfig, WriterSink, read_file_states, read_plugin_rows, spawn_report_usage};
 use ingest::{ScanReport, UsageEngine, UsageSink};
@@ -29,9 +30,7 @@ use plugin::{
     BuiltinPlugin, Environment, HostInfo, InputType, Manifest, PluginKind, PluginSource,
     PluginStatus, UserRoot, compare_digests, load_plugins, parse_manifest, validate,
 };
-use pricing::{
-    PriceTable, UPDATE_FILE, load_builtin_layer, make_pricer_with_plugin_prices, parse_price_table,
-};
+use pricing::{PriceTable, make_pricer_with_plugin_prices, parse_price_table};
 use quota::{FetchCtx, QuotaEngine, SecretError, SecretStore, SystemCredentialReader, UreqClient};
 use serde_json::{Map, Value, json};
 use store::spawn_writer;
@@ -354,13 +353,23 @@ fn checked_manifest(text: &str) -> Result<(Manifest, Option<Arc<PriceTable>>), V
 
 fn single_plugin_pricer(
     context: &Context,
-    id: &str,
+    manifest: &Manifest,
     plugin_prices: Option<Arc<PriceTable>>,
-) -> Pricer {
-    let prices = plugin_prices
-        .into_iter()
-        .map(|table| (id.to_owned(), table));
-    make_pricer_with_plugin_prices(Arc::clone(&context.prices), prices.collect())
+) -> Result<Pricer, pricing::PriceError> {
+    let mut prices = BTreeMap::new();
+    if let Some(embedded) = plugin_prices {
+        let table = effective_plugin_price_table(
+            &context.prices,
+            None,
+            &embedded,
+            manifest.plugin.prices_priority,
+        )?;
+        prices.insert(manifest.plugin.id.clone(), Arc::new(table));
+    }
+    Ok(make_pricer_with_plugin_prices(
+        Arc::clone(&context.prices),
+        prices,
+    ))
 }
 
 fn report_problems(out: &mut dyn Write, dir: &Path, problems: &[String]) -> io::Result<()> {
@@ -437,7 +446,7 @@ fn summary(
                 let id = manifest.plugin.id;
                 match prices {
                     Some(table) => {
-                        plugin_prices.insert(id.clone(), table);
+                        plugin_prices.insert(id.clone(), (table, manifest.plugin.prices_priority));
                     }
                     None => {
                         plugin_prices.remove(&id);
@@ -459,17 +468,17 @@ fn summary(
 
     let data = DataDir::open(args.data_dir.as_deref())?;
     let db = data.path.join(DB_FILE);
-    // 数据目录带有价格更新文件时按其内置层计价
-    let update = data.path.join(UPDATE_FILE);
-    let prices = if update.try_exists()? {
-        let layer = load_builtin_layer(&context.prices, &update);
-        if let Some(error) = layer.update_error {
-            writeln!(err, "价格更新文件无效：{error}")?;
-        }
-        Arc::new(layer.table)
-    } else {
-        Arc::clone(&context.prices)
-    };
+    let layer = load_source_layer(&data.path, &context.prices);
+    let trusted = layer.update_error.is_none();
+    if let Some(error) = layer.update_error {
+        writeln!(err, "定价来源缓存无效：{error}")?;
+    }
+    let empty = PriceTable { models: Vec::new() };
+    let source = if trusted { &layer.table } else { &empty };
+    let (prices, overrides, override_error) = load_price_layers(&data.path, source);
+    if let Some(error) = override_error {
+        writeln!(err, "用户覆盖价格无效：{error}")?;
+    }
     let user_plugin_dir = data.path.join("plugins");
     let connection = store::open(&db)?;
     if args.data_dir.is_some() {
@@ -488,7 +497,8 @@ fn summary(
                     let manifest = plugin.manifest.as_ref().expect("已授权插件有清单");
                     match plugin_price_table(manifest) {
                         Ok(Some(table)) => {
-                            plugin_prices.insert(plugin.id, table);
+                            plugin_prices
+                                .insert(plugin.id, (table, manifest.plugin.prices_priority));
                         }
                         Ok(None) => {}
                         Err(problem) => {
@@ -503,7 +513,22 @@ fn summary(
             return Ok(false);
         }
     }
-    let pricer = make_pricer_with_plugin_prices(prices, plugin_prices);
+    let mut effective = BTreeMap::new();
+    for (id, (plugin_prices, priority)) in plugin_prices {
+        if !trusted && !priority {
+            continue;
+        }
+        effective.insert(
+            id,
+            Arc::new(effective_plugin_price_table(
+                source,
+                overrides.as_ref(),
+                &plugin_prices,
+                priority,
+            )?),
+        );
+    }
+    let pricer = make_pricer_with_plugin_prices(prices, effective);
     let writer = spawn_writer(connection, pricer, context.tz.clone())?;
     let usage = spawn_report_usage(UsageConfig {
         db_path: db.clone(),
@@ -1053,7 +1078,7 @@ fn plugin_run(
     }
 
     let mut engine = UsageEngine::new(&plugins, &context.env, &user_roots, Vec::new(), file_key)?;
-    let pricer = single_plugin_pricer(context, &manifest.plugin.id, plugin_prices);
+    let pricer = single_plugin_pricer(context, &manifest, plugin_prices)?;
     if args.files.is_empty() {
         let streams = manifest
             .stream
@@ -1332,7 +1357,7 @@ fn plugin_test(dir: &Path, context: &Context, out: &mut dyn Write) -> Result<boo
         )?;
         return Ok(false);
     }
-    let pricer = single_plugin_pricer(context, &manifest.plugin.id, plugin_prices);
+    let pricer = single_plugin_pricer(context, &manifest, plugin_prices)?;
     let mut passed = 0;
     for case in &cases {
         let name = case
@@ -2766,7 +2791,7 @@ quota = [
     }
 
     #[test]
-    fn run_usage_prefers_the_imported_manifest_prices() {
+    fn run_usage_prefers_manifest_prices_only_when_flagged() {
         let work = TempDir::new("pikatok-report-test-plugin-prices").expect("临时目录");
         let manifest_path = work.path().join(MANIFEST_FILE);
         copy_manifest(work.path());
@@ -2774,7 +2799,7 @@ quota = [
         let plugin_prices = PRICES.replace(r#""input": "3.00""#, r#""input": "4.00""#);
         let manifest = manifest.replacen(
             "[plugin]",
-            &format!("[plugin]\nprices_json = '''\n{plugin_prices}\n'''"),
+            &format!("[plugin]\nprices_priority = true\nprices_json = '''\n{plugin_prices}\n'''"),
             1,
         );
         fs::write(&manifest_path, manifest).expect("写入内嵌价格表");

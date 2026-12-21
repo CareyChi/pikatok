@@ -2,7 +2,15 @@
   "windows": [
     {
       "id": "orchid-s",
-      "group": "Orchid Models",
+      "group": "Gemini Models",
+      "label": "5h",
+      "used_ppm": 0,
+      "unit": "percent",
+      "window_minutes": 300
+    },
+    {
+      "id": "cedar-s",
+      "group": "Claude and GPT models",
       "label": "5h",
       "used_ppm": 0,
       "unit": "percent",
@@ -10,12 +18,21 @@
     },
     {
       "id": "orchid-w",
-      "group": "Orchid Models",
+      "group": "Gemini Models",
       "label": "7d",
-      "used_ppm": 200000,
+      "used_ppm": 0,
       "unit": "percent",
       "window_minutes": 10080,
       "resets_at": "2030-01-04T19:30:00Z"
+    },
+    {
+      "id": "cedar-w",
+      "group": "Claude and GPT models",
+      "label": "7d",
+      "used_ppm": 312500,
+      "unit": "percent",
+      "window_minutes": 10080,
+      "resets_at": "2030-01-06T09:00:00Z"
     }
   ],
   "balances": [],

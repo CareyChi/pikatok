@@ -5,7 +5,7 @@
     "data": {
       "groups": [
         {
-          "name": "Orchid Models",
+          "name": "Gemini Models",
           "buckets": [
             {
               "id": "orchid-w",
@@ -22,7 +22,7 @@
           ]
         },
         {
-          "name": "Cedar Models",
+          "name": "Claude and GPT models",
           "buckets": [
             {
               "id": "cedar-s",
@@ -33,7 +33,7 @@
             {
               "id": "cedar-w",
               "window": "weekly",
-              "remaining_fraction": 0.75,
+              "remaining_fraction": 1,
               "reset_time": "2030-01-02T00:15:00Z"
             }
           ]

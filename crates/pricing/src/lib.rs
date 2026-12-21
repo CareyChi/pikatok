@@ -5,13 +5,14 @@ mod calc;
 mod matching;
 mod overrides;
 mod pricer;
+pub mod sources;
 mod update;
 pub use builtin::builtin_price_table;
 pub use calc::{CalcError, CalculatedPrice, calculate};
 pub use matching::PriceMatcher;
 pub use overrides::{
-    OVERRIDES_FILE, RepricePlan, RequestCombo, load_overrides, merge_overrides, parse_overrides,
-    plan_reprice, save_overrides, table_digests,
+    OVERRIDES_FILE, RepricePlan, RequestCombo, billing_table_digests, load_overrides,
+    merge_overrides, parse_overrides, plan_reprice, save_overrides, table_digests,
 };
 pub use pricer::{explain, make_pricer, make_pricer_with_plugin_prices, price};
 pub use update::{
@@ -379,18 +380,30 @@ fn hash_optional(hash: &mut Sha256, value: Option<u64>) {
     }
 }
 
-/// 对一个模型及其所有价格行计算稳定的 SHA-256 摘要；`name` 不计入。
+/// 编索引时保留规则摘要；展示与 HTTP 元数据永远不参与。
 pub fn model_digest(model: &PriceModel) -> [u8; 32] {
     let mut hash = Sha256::new();
-    hash.update(b"pikatok-price-model-v1");
-    for value in [
-        &model.id,
-        &model.provider,
-        &model.source_url,
-        &model.checked.to_string(),
-    ] {
-        hash_string(&mut hash, value);
+    hash.update(b"pikatok-price-model-v2");
+    hash_string(&mut hash, &model.id);
+    let mut matches: Vec<_> = model
+        .matches
+        .iter()
+        .map(|rule| rule.to_lowercase())
+        .collect();
+    matches.sort_unstable();
+    matches.dedup();
+    hash.update((matches.len() as u64).to_be_bytes());
+    for value in matches {
+        hash_string(&mut hash, &value);
     }
+    hash.update(billing_model_digest(model));
+    hash.finalize().into()
+}
+
+/// 请求已重新匹配时，只比较实际影响计价的语义。
+pub fn billing_model_digest(model: &PriceModel) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"pikatok-price-billing-v1");
     hash_string(
         &mut hash,
         match model.currency {
@@ -405,12 +418,6 @@ pub fn model_digest(model: &PriceModel) -> [u8; 32] {
             Basis::InputOnly => "input_only",
         },
     );
-    let mut matches = model.matches.clone();
-    matches.sort();
-    hash.update((matches.len() as u64).to_be_bytes());
-    for value in matches {
-        hash_string(&mut hash, &value);
-    }
     let mut groups: Vec<_> = model.groups.iter().collect();
     groups
         .sort_by(|a, b| (a.from, a.service_tier.as_str()).cmp(&(b.from, b.service_tier.as_str())));

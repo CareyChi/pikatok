@@ -44,13 +44,32 @@ fn copy_builtin_data() {
     }
     fs::create_dir_all(builtin.join("plugins")).expect("创建内置数据目录失败");
     fs::copy(&prices, builtin.join("prices.json")).expect("复制内置价格表失败");
+    let mut inventory = vec![("prices.json".to_owned(), prices)];
     for entry in fs::read_dir(&plugins).expect("读取内置插件目录失败") {
         let entry = entry.expect("读取内置插件目录项失败");
         let manifest = entry.path().join("plugin.toml");
         if manifest.is_file() {
-            let directory = builtin.join("plugins").join(entry.file_name());
+            let name = entry
+                .file_name()
+                .into_string()
+                .expect("插件目录名不是 UTF-8");
+            let directory = builtin.join("plugins").join(&name);
             fs::create_dir(&directory).expect("创建内置插件目录失败");
-            fs::copy(manifest, directory.join("plugin.toml")).expect("复制内置插件清单失败");
+            fs::copy(&manifest, directory.join("plugin.toml")).expect("复制内置插件清单失败");
+            inventory.push((format!("plugins/{name}/plugin.toml"), manifest));
         }
     }
+    // 内置清单应与 CI 发布的文件逐字匹配；表由已编译的这个版本持有，
+    // 不依赖可能因崩溃而被截断或因替换而不再可信的磁盘清单。
+    assert!(inventory.len() > 1, "缺少内置插件清单");
+    inventory.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut generated = String::from("const UPDATE_INVENTORY: &[(&str, &[u8])] = &[\n");
+    for (relative, source) in inventory {
+        use std::fmt::Write as _;
+        let source = source.to_str().expect("内置资源路径不是 UTF-8");
+        writeln!(generated, "    ({relative:?}, include_bytes!({source:?})),").unwrap();
+    }
+    generated.push_str("];\n");
+    fs::write(Path::new(&out_dir).join("update_inventory.rs"), generated)
+        .expect("写入更新资源清单失败");
 }

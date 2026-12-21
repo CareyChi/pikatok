@@ -6,7 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use app::pricing_sync::{
@@ -14,10 +14,10 @@ use app::pricing_sync::{
 };
 use jiff::{Timestamp, civil::date, tz::TimeZone};
 use model::{
-    Currency, DuplicatePolicy, FileState, Granularity, Money, PricingStatus, ServiceTier,
-    TokenCounts, UsageRecord, WriteRequest, dedup_key,
+    Currency, DuplicatePolicy, FileState, Granularity, Money, PricingStatus, RepriceGroup,
+    ServiceTier, TokenCounts, UsageRecord, WriteRequest, dedup_key,
 };
-use pricing::{make_pricer, parse_price_table, table_digests};
+use pricing::{billing_table_digests, make_pricer, parse_price_table};
 use serde_json::json;
 use store::{
     ChangeSignal, DateRange, LedgerFilter, open, open_read_only, query_ledger_page,
@@ -50,6 +50,24 @@ impl TestDir {
 impl Drop for TestDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn wait_signals(
+    signals: &crossbeam_channel::Receiver<ChangeSignal>,
+    expected: usize,
+    matches_signal: impl Fn(&ChangeSignal) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seen = 0;
+    while seen < expected {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .expect("等待写线程信号超时");
+        let signal = signals.recv_timeout(remaining).expect("等待写线程信号超时");
+        if matches_signal(&signal) {
+            seen += 1;
+        }
     }
 }
 
@@ -240,7 +258,7 @@ fn override_prices_unpriced_model_and_skips_unchanged_combos() {
     let reader = open_read_only(&db_path).unwrap();
     assert_eq!(
         query_pricing_state(&reader).unwrap(),
-        table_digests(&builtin)
+        billing_table_digests(&builtin)
     );
     drop(reader);
 
@@ -263,8 +281,16 @@ fn override_prices_unpriced_model_and_skips_unchanged_combos() {
     assert_eq!(
         updated.repriced_groups,
         vec![
-            (Some("example-cloud".into()), "example-beta".into()),
-            (Some("example-cloud".into()), "example-gamma".into()),
+            RepriceGroup {
+                plugin_id: "example-plugin".into(),
+                provider: Some("example-cloud".into()),
+                model: "example-beta".into()
+            },
+            RepriceGroup {
+                plugin_id: "example-plugin".into(),
+                provider: Some("example-cloud".into()),
+                model: "example-gamma".into()
+            },
         ]
     );
     assert_eq!(updated.batches, 2);
@@ -337,7 +363,7 @@ fn override_prices_unpriced_model_and_skips_unchanged_combos() {
     assert_eq!(totals.cost.usd_nano, 5_700_000_000);
     assert_eq!(
         query_pricing_state(&reader).unwrap(),
-        table_digests(&updated.table)
+        billing_table_digests(&updated.table)
     );
 }
 
@@ -369,6 +395,9 @@ fn invalid_override_falls_back_to_builtin_and_builtin_upgrade_reprices() {
             file: synthetic_file(),
         })
         .unwrap();
+    wait_signals(&writer.signals, 1, |s| {
+        matches!(s, ChangeSignal::Usage { .. })
+    });
 
     // 写入损坏的覆盖文件：按 pricing.md §8.3 整体不生效并回退到内置表，同时返回错误。
     fs::write(overrides_path(&dir.0), "[[model]\nid = broken").unwrap();
@@ -399,7 +428,11 @@ fn invalid_override_falls_back_to_builtin_and_builtin_upgrade_reprices() {
     assert!(upgraded.override_error.is_none());
     assert_eq!(
         upgraded.repriced_groups,
-        vec![(Some("example-cloud".into()), "example-alpha".into())]
+        vec![RepriceGroup {
+            plugin_id: "example-plugin".into(),
+            provider: Some("example-cloud".into()),
+            model: "example-alpha".into()
+        }]
     );
     assert_eq!(upgraded.batches, 1);
 
@@ -417,7 +450,7 @@ fn invalid_override_falls_back_to_builtin_and_builtin_upgrade_reprices() {
     );
     assert_eq!(
         query_pricing_state(&reader).unwrap(),
-        table_digests(&builtin_v2)
+        billing_table_digests(&builtin_v2)
     );
 }
 
@@ -547,6 +580,9 @@ fn bundled_plugin_aliases_reprice_previously_unknown_history() {
             })
             .unwrap();
     }
+    wait_signals(&writer.signals, ids.len() * 2, |s| {
+        matches!(s, ChangeSignal::PluginChanged { .. })
+    });
     app::pricing_sync::sync_pricing(&dir.0, &db, &writer.sender, &writer.signals).unwrap();
     assert_eq!(total(), by_total);
     for id in &ids {
@@ -558,6 +594,9 @@ fn bundled_plugin_aliases_reprice_previously_unknown_history() {
             })
             .unwrap();
     }
+    wait_signals(&writer.signals, ids.len(), |s| {
+        matches!(s, ChangeSignal::PluginChanged { .. })
+    });
     app::pricing_sync::sync_pricing(&dir.0, &db, &writer.sender, &writer.signals).unwrap();
     writer.join().unwrap();
     let restart = spawn_writer(
@@ -620,12 +659,9 @@ fn disabled_authorized_price_upgrades_history_and_revocation_retains_only_the_sn
             installed: Some(true),
         })
         .unwrap();
-    for _ in 0..2 {
-        assert!(matches!(
-            writer.signals.recv().unwrap(),
-            ChangeSignal::PluginChanged { .. }
-        ));
-    }
+    wait_signals(&writer.signals, 2, |s| {
+        matches!(s, ChangeSignal::PluginChanged { .. })
+    });
     sync(&writer, &empty);
     let record = |key, name| {
         (
@@ -640,6 +676,9 @@ fn disabled_authorized_price_upgrades_history_and_revocation_retains_only_the_sn
             file: synthetic_file(),
         })
         .unwrap();
+    wait_signals(&writer.signals, 1, |s| {
+        matches!(s, ChangeSignal::Usage { .. })
+    });
     sync(&writer, &empty);
     let reader = open_read_only(&path).unwrap();
     let amounts = || {
@@ -682,6 +721,9 @@ fn disabled_authorized_price_upgrades_history_and_revocation_retains_only_the_sn
             installed: Some(false),
         })
         .unwrap();
+    wait_signals(&writer.signals, 2, |s| {
+        matches!(s, ChangeSignal::PluginChanged { .. })
+    });
     sync(&writer, &empty);
     assert_eq!(amounts(), first);
     writer.join().unwrap();
@@ -714,6 +756,9 @@ fn disabled_authorized_price_upgrades_history_and_revocation_retains_only_the_sn
             file: synthetic_file(),
         })
         .unwrap();
+    wait_signals(&writer.signals, 1, |s| {
+        matches!(s, ChangeSignal::Usage { .. })
+    });
     assert_eq!(
         sync(&writer, &empty).batches,
         0,
@@ -726,4 +771,191 @@ fn disabled_authorized_price_upgrades_history_and_revocation_retains_only_the_sn
     assert_eq!(amounts()[1].2, Some(6_000_000_000));
     assert_eq!(amounts()[2].2, Some(3_000_000_000));
     writer.join().unwrap();
+}
+
+#[test]
+fn effective_price_priority_and_change_are_scoped_to_the_plugin_that_won() {
+    let dir = TestDir::new();
+    let path = dir.db_path();
+    let conn = open(&path).unwrap();
+    let user_dir = dir.0.join("plugins");
+    let folder = user_dir.join("example-plugin");
+    fs::create_dir_all(&folder).unwrap();
+    let write_manifest = |quotes: &str, priority| {
+        fs::write(folder.join("plugin.toml"), format!(
+            "[plugin]\napi_version=1\nid='example-plugin'\nname='Example'\nversion='1.0.0'\nkind='agent'\nprices_priority={priority}\nprices_json='''{quotes}'''\n"
+        )).unwrap();
+    };
+    let builtin = parse_price_table(BUILTIN_V1).unwrap();
+    write_manifest(BUILTIN_V2, true);
+    let (list, _) = app::usage::load_plugin_registry(&path, &[], &user_dir).unwrap();
+    let access = list[0].digests.as_ref().unwrap().access.clone();
+    let writer = spawn_writer(conn, make_pricer(Arc::new(builtin.clone())), TimeZone::UTC).unwrap();
+    writer
+        .sender
+        .send(WriteRequest::PluginState {
+            id: "example-plugin".into(),
+            patch: model::PluginPatch {
+                enabled: Some(true),
+                approved_digest: Some(Some(access)),
+                approved_access: None,
+                extra_roots: None,
+                usage_digest: None,
+                dedup_digest: None,
+            },
+        })
+        .unwrap();
+    wait_signals(
+        &writer.signals,
+        1,
+        |s| matches!(s, ChangeSignal::PluginChanged { id } if id == "example-plugin"),
+    );
+    let sync = || {
+        sync_pricing_with_builtin(&dir.0, &path, &builtin, &writer.sender, &writer.signals, 32)
+            .unwrap()
+    };
+    assert!(sync().plugin_price_errors.is_empty());
+
+    for (n, id) in ["example-plugin", "unrelated-plugin"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut file = synthetic_file();
+        file.plugin_id = id.into();
+        let mut record = synthetic_record(
+            n as u64,
+            Some("example-cloud"),
+            "example-alpha",
+            1_000_000,
+            100_000,
+        );
+        record.plugin_id = id.into();
+        writer
+            .sender
+            .send(WriteRequest::Usage {
+                records: vec![(record, DuplicatePolicy::Ignore)],
+                file,
+            })
+            .unwrap();
+        wait_signals(
+            &writer.signals,
+            1,
+            |s| matches!(s, ChangeSignal::Usage { plugin_id, .. } if plugin_id == id),
+        );
+    }
+    assert!(sync().repriced_groups.is_empty());
+    let reader = open_read_only(&path).unwrap();
+    let costs = || {
+        let mut query = reader
+            .prepare("SELECT cost FROM usage_events ORDER BY plugin_id")
+            .unwrap();
+        query
+            .query_map([], |r| r.get::<_, i64>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(costs(), [6_000_000_000, 3_000_000_000]);
+
+    let metadata = BUILTIN_V2
+        .replace("2026-06-15", "2026-12-22")
+        .replace("https://example.com/pricing", "https://example.com/fresh");
+    write_manifest(&metadata, true);
+    assert_eq!(sync().batches, 0, "核对日期、网址变化不重算");
+
+    write_manifest(&metadata, false);
+    let scoped = sync();
+    assert_eq!(
+        scoped.repriced_groups,
+        [RepriceGroup {
+            plugin_id: "example-plugin".into(),
+            provider: Some("example-cloud".into()),
+            model: "example-alpha".into(),
+        }]
+    );
+    assert_eq!(costs(), [3_000_000_000, 3_000_000_000]);
+
+    write_manifest(&metadata, true);
+    let manual = parse_price_table(&metadata.replace("4.00", "5.00")).unwrap();
+    pricing::save_overrides(overrides_path(&dir.0), &manual).unwrap();
+    assert_eq!(sync().repriced_groups.len(), 2);
+    assert_eq!(costs(), [7_000_000_000, 7_000_000_000]);
+    writer.join().unwrap();
+}
+
+#[test]
+fn unreadable_price_history_never_runs_reprice_or_replaces_last_good_runtime_pricer() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    app::resources::init(
+        &root.join("plugins"),
+        &root.join("crates/pricing/data/prices.json"),
+    )
+    .unwrap();
+    let dir = TestDir::new();
+    let path = dir.db_path();
+    let writer = spawn_writer(
+        open(&path).unwrap(),
+        make_pricer(Arc::new(app::resources::builtin_prices().clone())),
+        TimeZone::UTC,
+    )
+    .unwrap();
+    let send = |key| {
+        let record = synthetic_record(key, Some("openai"), "gpt-5.4-mini", 10_000, 1_000);
+        writer
+            .sender
+            .send(WriteRequest::Usage {
+                records: vec![(record, DuplicatePolicy::Ignore)],
+                file: synthetic_file(),
+            })
+            .unwrap();
+        wait_signals(&writer.signals, 1, |s| {
+            matches!(s, ChangeSignal::Usage { .. })
+        });
+    };
+    let startup =
+        || app::pricing_sync::sync_pricing(&dir.0, &path, &writer.sender, &writer.signals).unwrap();
+    send(1);
+    assert!(startup().update_error.is_none());
+    let reader = open_read_only(&path).unwrap();
+    let old = query_pricing_state(&reader).unwrap();
+    let cache_file = dir.0.join(pricing::sources::CACHE_FILE);
+    for malformed in [
+        "{not-json",
+        r#"{"version":99,"history":{"models":[]},"sources":{}}"#,
+    ] {
+        fs::write(&cache_file, malformed).unwrap();
+        let report = app::pricing_sync::sync_pricing_with_progress(
+            &dir.0,
+            &path,
+            &writer.sender,
+            &writer.signals,
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(report.update_error.is_some());
+        assert_eq!(report.batches, 0);
+        assert!(report.repriced_groups.is_empty());
+        assert_eq!(query_pricing_state(&reader).unwrap(), old);
+    }
+    // 运行中保留内存里的上一份成功计价器，因此新记录仍按原价。
+    send(2);
+    // 模拟一次冷启动：没有可验证的历史，禁止拿可能偏低的离线价覆盖现行价。
+    let report = startup();
+    assert!(report.update_error.is_some());
+    assert_eq!(report.batches, 0);
+    assert_eq!(query_pricing_state(&reader).unwrap(), old);
+    send(3);
+    writer.join().unwrap();
+    let costs = reader
+        .prepare("SELECT cost FROM usage_events ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get::<_, Option<i64>>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(costs.len(), 3);
+    assert!(costs[0].is_some());
+    assert_eq!(costs[1], costs[0]);
+    assert_eq!(costs[2], None);
+    assert_eq!(query_pricing_state(&reader).unwrap(), old);
 }

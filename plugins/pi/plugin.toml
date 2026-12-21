@@ -139,7 +139,7 @@ each = { path = "/message/content", where = [{ path = "/type", eq = "text" }] }
 text = { item = "/text" }
 time = { path = "/timestamp" }
 model = { path = "/message/model" }
-effort = { path = "/message/thinkingLevel" }
+effort = { first = [{ path = "/message/thinkingLevel" }, { ctx = "effort" }] }
 
 [[transcript]]
 stream = "sessions"

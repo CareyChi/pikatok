@@ -392,6 +392,8 @@ fn state_machine_covers_navigation_override_restore_and_reprice() {
     );
     state.apply_loaded(
         LoadedPricingData {
+            cached_sources: Default::default(),
+            private_rows: Default::default(),
             builtin: builtin.clone(),
             overrides: PriceTable { models: Vec::new() },
             effective: builtin.clone(),
@@ -493,6 +495,45 @@ fn state_machine_covers_navigation_override_restore_and_reprice() {
     assert!(matches!(state.reprice, RepriceStatus::Failed(_)));
     state.set_reprice_finished(Ok(()));
     assert_eq!(state.reprice, RepriceStatus::Idle);
+}
+
+#[test]
+fn scoped_rows_never_open_the_override_editor_and_unquoted_siblings_are_offline() {
+    let table = sample_builtin_table();
+    let row = table.models[0].clone();
+    let mut state = PricingState {
+        effective: table.clone(),
+        builtin: table,
+        ..Default::default()
+    };
+    state.cached_sources.insert(
+        row.source_url.clone(),
+        (
+            "fixture live".into(),
+            "2026-12-22T00:10:00Z".into(),
+            std::collections::BTreeSet::from([row.id.clone()]),
+        ),
+    );
+    assert_eq!(
+        super::source_label(&row, &state, ModelOrigin::Builtin),
+        "fixture live"
+    );
+    let mut absent = row.clone();
+    absent.id = "never-quoted".into();
+    absent.matches = vec!["never-quoted".into()];
+    assert_ne!(
+        super::source_label(&absent, &state, ModelOrigin::Builtin),
+        "fixture live"
+    );
+    let mut private = row.clone();
+    private.id = "scope-fixture".into();
+    state
+        .private_rows
+        .insert(private.id.clone(), ("fixture".into(), private.clone()));
+    state.selection = Selection::Model(private.id.clone());
+    assert!(state.selected_model().is_some());
+    state.start_edit_selected();
+    assert!(state.editor.is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -661,6 +702,8 @@ fn offscreen_render_pricing_views_and_escape_handling() {
     let mut state = PricingState::default();
     state.apply_loaded(
         LoadedPricingData {
+            cached_sources: Default::default(),
+            private_rows: Default::default(),
             builtin,
             overrides,
             effective,

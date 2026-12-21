@@ -396,7 +396,7 @@ export component RangeChart inherits Rectangle {
             private property <bool> exiting: root.managed ? HeatmapData.tracks[slot].end.ratio <= 0 : false;
             private property <bool> sampled-start: root.managed ? HeatmapData.tracks[slot].sampled-start : false;
             private property <float> t: HeatmapData.blend;
-            private property <float> height-t: self.exiting ? HeatmapData.exit-blend : HeatmapData.blend;
+            private property <float> height-t: self.exiting ? (HeatmapData.tracks[slot].quick-exit ? HeatmapData.removed-blend : HeatmapData.exit-blend) : HeatmapData.blend;
             private property <float> center: root.managed ? HeatmapData.tracks[slot].start.center * (1 - self.t) + HeatmapData.tracks[slot].end.center * self.t : 1 - (slot + 0.5) / root.count;
             private property <float> span: root.managed ? HeatmapData.tracks[slot].start.span * (1 - self.t) + HeatmapData.tracks[slot].end.span * self.t : 1 / root.count;
             private property <length> start-h: root.managed ? (self.sampled-start ? clamp(HeatmapData.tracks[slot].start.ratio, 0, 1) * root.plot-h : root.bar_height(HeatmapData.tracks[slot].start.ratio, root.plot-h)) : root.bar_height(root.bars[slot].ratio, root.plot-h);

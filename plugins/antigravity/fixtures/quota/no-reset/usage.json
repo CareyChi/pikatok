@@ -5,18 +5,35 @@
     "data": {
       "groups": [
         {
-          "name": "Orchid Models",
+          "name": "Gemini Models",
           "buckets": [
             {
               "id": "orchid-w",
               "window": "weekly",
-              "remaining_fraction": 0.8,
+              "remaining_fraction": 0.999999999999,
               "reset_time": "2030-01-04T19:30:00Z"
             },
             {
               "id": "orchid-s",
               "window": "5h",
+              "remaining_fraction": 1,
+              "reset_time": "2030-01-01T05:00:00Z"
+            }
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "buckets": [
+            {
+              "id": "cedar-s",
+              "window": "5h",
               "remaining_fraction": 1
+            },
+            {
+              "id": "cedar-w",
+              "window": "weekly",
+              "remaining_fraction": 0.6875,
+              "reset_time": "2030-01-06T09:00:00Z"
             }
           ]
         }

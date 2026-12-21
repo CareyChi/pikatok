@@ -79,11 +79,13 @@ impl PricingControl {
 pub struct PricingService {
     pub control: PricingControl,
     thread: JoinHandle<()>,
+    pub sources: Option<crate::price_sources::SourceService>,
 }
 
 impl PricingService {
     /// 完成已提交的重算后退出，释放写请求发送端；须在写线程 join 前调用。
     pub fn stop(self) -> Result<(), PricingServiceError> {
+        drop(self.sources);
         let _ = self.control.0.send(Message::Stop);
         self.thread
             .join()
@@ -145,6 +147,7 @@ pub fn spawn_pricing_service(
         .map_err(PricingServiceError::Spawn)?;
     Ok(PricingService {
         control: PricingControl(sender),
+        sources: None,
         thread,
     })
 }

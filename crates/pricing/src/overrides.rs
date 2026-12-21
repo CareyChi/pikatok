@@ -158,7 +158,7 @@ fn format_unit_price(
         .transpose()
 }
 
-fn serialize_table(table: &PriceTable) -> Result<String, PriceError> {
+pub(crate) fn serialize_table(table: &PriceTable) -> Result<String, PriceError> {
     let mut models = Vec::with_capacity(table.models.len());
     for model in &table.models {
         let mut prices = Vec::new();
@@ -345,6 +345,20 @@ pub fn table_digests(table: &PriceTable) -> BTreeMap<String, String> {
         .models
         .iter()
         .map(|model| (model.id.clone(), hex_encode(&model_digest(model))))
+        .collect()
+}
+
+/// 模型匹配已重算后，单价、档位、币种与日期的稳定摘要。
+pub fn billing_table_digests(table: &PriceTable) -> BTreeMap<String, String> {
+    table
+        .models
+        .iter()
+        .map(|model| {
+            (
+                model.id.clone(),
+                hex_encode(&crate::billing_model_digest(model)),
+            )
+        })
         .collect()
 }
 

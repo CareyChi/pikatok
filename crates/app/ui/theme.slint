@@ -80,10 +80,10 @@ export global LightTokens {
 
 // —— 深色令牌（ui.md §2.1 深色列）——
 export global DarkTokens {
-    out property <color> bg: #141415;
-    out property <color> surface: #1D1D1D;
-    out property <color> row_bg: #141415;
-    out property <color> row_bg_sub: #1D1D1D;
+    out property <color> bg: #131417;
+    out property <color> surface: #1C1D20;
+    out property <color> row_bg: #131417;
+    out property <color> row_bg_sub: #1C1D20;
     out property <color> hairline: #302E2B;
     out property <color> text: #EDEEF0;
     out property <color> text_mid: #BFC2C8;
@@ -92,7 +92,7 @@ export global DarkTokens {
     out property <color> charge_hover: #FFDE6E;
     out property <color> charge_border: #FFE38C;
     out property <color> charge_ink: #FFD23F;
-    out property <color> charge_off: #2D2B29;
+    out property <color> charge_off: #2B2C2F;
     out property <color> ahead: #F0A04B;
     out property <color> low: #F06A6A;
     out property <color> ok: #5CC08F;
@@ -112,11 +112,11 @@ export global DarkTokens {
     // 概览柱状图的柱色
     out property <color> chart_bar: #E6C158;
     // 已有行内容变化时的提示底色
-    out property <color> row_update: #232220;
+    out property <color> row_update: #1D1C1C;
     // 透明底控件的悬停底色
-    out property <color> hover_fill: #222121;
+    out property <color> hover_fill: #212225;
     // surface 底控件的悬停底色
-    out property <color> hover_surface: #282726;
+    out property <color> hover_surface: #272829;
     // 表格新增行的提示底色（ui.md §2.1）：#B5505B，不透明度 35%
     out property <color> row_new: rgba(181, 80, 91, 0.35);
     // 图标底板：两种主题都是白色，图标画在它上面
@@ -376,15 +376,17 @@ export global Theme {
     out property <duration> motion_slide: reduce_motion ? 0ms : 240ms;
     out property <duration> motion_chart: reduce_motion ? 0ms : 320ms;
     out property <duration> motion_chart_swap: reduce_motion ? 0ms : 360ms;
+    out property <duration> motion_bar_removed: reduce_motion ? 0ms : 100ms;
     out property <duration> motion_bar_exit: reduce_motion ? 0ms : 200ms;
     out property <duration> motion_page: reduce_motion ? 0ms : 160ms;
     out property <duration> motion_reorder: reduce_motion ? 0ms : 200ms;
     out property <duration> hold_row_update: 50ms;
-    out property <duration> row_update_step: 18ms;
-    out property <duration> row_update_cap: 400ms;
+    out property <duration> row_update_step: 12ms;
+    out property <duration> row_update_cap: 280ms;
     out property <duration> motion_popup: reduce_motion ? 0ms : 160ms;
     out property <duration> motion_date_popup: reduce_motion ? 0ms : 220ms;
     out property <duration> motion_scroll: reduce_motion ? 0ms : 120ms;
+    out property <duration> motion_back_top_collapse: reduce_motion ? 0ms : 160ms;
     out property <duration> motion_back_top: reduce_motion ? 0ms : 320ms;
     out property <duration> motion_drawer: reduce_motion ? 0ms : 240ms;
     out property <duration> motion_theme: reduce_motion ? 0ms : 240ms;

@@ -1,0 +1,204 @@
+// 各排序入口共用位移阈值、让位和落点规则。槽位不动，内容移动，命中始终使用原槽位。
+import { Theme } from "../theme.slint";
+
+export global ReorderRules {
+    public pure function crossed(x: length, y: length, px: length, py: length) -> bool {
+        return abs(x - px) > Theme.drag_threshold || abs(y - py) > Theme.drag_threshold;
+    }
+    public pure function shift(index: int, from: int, to: int, extent: length) -> length {
+        return index > from && index <= to ? -extent
+            : index < from && index >= to ? extent : 0px;
+    }
+    public pure function landing_top(y: length, height: length, source_height: length, down: bool) -> length {
+        return down ? y + height - source_height : y;
+    }
+}
+
+export global AccountDragState {
+    in-out property <int> scope;
+    in-out property <int> source;
+    in-out property <int> target;
+    in-out property <int> from;
+    in-out property <int> to;
+    in-out property <length> px;
+    in-out property <length> py;
+    in-out property <length> grab;
+    in-out property <length> dest;
+    in-out property <length> target-top;
+    in-out property <length> target-bottom;
+    in-out property <length> extent;
+    in-out property <bool> landing;
+    // 与列表行的寿命无关；主窗口在换页或列表卸载时清理尚未提交的拖动。
+    public function keep-scope(active-scope: int) {
+        if self.scope != 0 && self.scope != active-scope { self.reset(); }
+    }
+    public function cancel-scope(scope: int) {
+        if self.scope == scope { self.reset(); }
+    }
+    function reset() {
+        self.scope = 0;
+        self.source = 0;
+        self.target = 0;
+        self.landing = false;
+    }
+}
+
+// 账户列表与额度列表使用同一个手势和动画；同账户的相邻分组共用 source、extent 与最终位移。
+export component AccountDragSlot inherits Rectangle {
+    in property <int> scope;
+    in property <int> account-id;
+    in property <int> index;
+    in property <int> group-offset;
+    in property <int> group-count: 1;
+    in property <length> gap;
+    in property <length> handle-width: self.width;
+    in property <length> handle-height: self.height;
+    in property <bool> interactive: true;
+    in property <length> visible-top: self.absolute-position.y;
+    in property <length> visible-bottom: self.absolute-position.y + self.height;
+    callback reordered(int, int);
+    callback hover-at(length, length, length);
+    callback hide-tip();
+    private property <length> step: self.height + self.gap;
+    private property <length> group-top: self.absolute-position.y - self.group-offset * self.step;
+    private property <length> group-height: max(1, self.group-count) * self.step - self.gap;
+    private property <int> group-index: self.index - self.group-offset;
+    private property <bool> active: AccountDragState.scope == root.scope;
+    private property <bool> source: self.active && AccountDragState.source == root.account-id;
+    private property <bool> hit: self.active && !AccountDragState.landing && self.group-offset == 0
+        && AccountDragState.px >= self.absolute-position.x && AccountDragState.px < self.absolute-position.x + self.width
+        && AccountDragState.py >= self.visible-top && AccountDragState.py < self.visible-bottom
+        && AccountDragState.py >= self.group-top && AccountDragState.py < self.group-top + self.group-height + self.gap;
+    function track-target() {
+        AccountDragState.target = root.account-id;
+        AccountDragState.to = root.group-index;
+        AccountDragState.target-top = root.group-top;
+        AccountDragState.target-bottom = root.group-top + root.group-height + root.gap;
+        AccountDragState.dest = ReorderRules.landing_top(root.group-top, root.group-height,
+            AccountDragState.extent - root.gap, root.group-index > AccountDragState.from);
+    }
+    changed hit => {
+        if !AccountDragState.landing && root.active && root.group-offset == 0 {
+            if self.hit { root.track-target(); }
+            else if AccountDragState.target == root.account-id { AccountDragState.target = 0; }
+        }
+    }
+    // 若前一帧滚轮缓动仍在收尾，实际命中行没变时也更新落点几何。
+    changed group-top => {
+        if root.hit && AccountDragState.target == root.account-id { root.track-target(); }
+    }
+    private property <float> land: self.source && AccountDragState.landing ? 1 : 0;
+    animate land { duration: AccountDragState.landing ? Theme.motion_reorder : 0ms; easing: ease-out; }
+    private property <float> lift: self.source && !AccountDragState.landing ? 1 : 0;
+    animate lift { duration: root.source ? Theme.motion_lift : 0ms; easing: ease-out; }
+    private property <length> shift: !self.active || self.source || AccountDragState.target == 0 ? 0px
+        : ReorderRules.shift(self.group-index, AccountDragState.from, AccountDragState.to, AccountDragState.extent);
+    animate shift { duration: root.active ? Theme.motion_reorder : 0ms; easing: ease-out; }
+    private property <length> delta: AccountDragState.py - AccountDragState.grab - self.group-top;
+    private property <length> displacement: self.source
+        ? self.delta + ((AccountDragState.target != 0 ? AccountDragState.dest - self.group-top : 0px) - self.delta) * self.land
+        : self.shift;
+    private property <bool> pending;
+    private property <bool> owner;
+    private property <length> down-x;
+    private property <length> down-y;
+
+    function begin(x: length, y: length) {
+        if !root.interactive || !root.pending || AccountDragState.scope != 0 { return; }
+        root.pending = false;
+        root.owner = true;
+        root.hide-tip();
+        AccountDragState.from = root.group-index;
+        AccountDragState.to = AccountDragState.from;
+        AccountDragState.source = root.account-id;
+        AccountDragState.target = root.account-id;
+        AccountDragState.dest = root.group-top;
+        AccountDragState.target-top = root.group-top;
+        AccountDragState.target-bottom = root.group-top + root.group-height + root.gap;
+        AccountDragState.grab = root.down-y - root.group-top;
+        AccountDragState.extent = root.group-height + root.gap;
+        AccountDragState.px = x;
+        AccountDragState.py = y;
+        AccountDragState.scope = root.scope;
+    }
+    function cancel() {
+        root.pending = false;
+        if root.owner {
+            root.owner = false;
+            AccountDragState.cancel-scope(root.scope);
+        }
+    }
+    changed active => { if !self.active && root.owner { root.owner = false; } }
+    changed interactive => { if !self.interactive { self.cancel(); } }
+    changed account-id => { if root.owner && root.account-id != AccountDragState.source { root.cancel(); } }
+    height: body.preferred-height;
+    z: self.source ? 1 : 0;
+    body := Rectangle {
+        y: root.displacement;
+        width: root.width;
+        height: self.preferred-height;
+        background: root.source ? Theme.surface : Theme.transparent_color;
+        border-color: Theme.charge.with-alpha(root.lift);
+        border-width: root.source ? Theme.border_width : 0px;
+        border-radius: Theme.radius_control;
+        transform-scale: Theme.reduce_motion ? 1 : 1 + (Theme.drag_scale_row - 1) * root.lift;
+        VerticalLayout { @children }
+    }
+
+    touch := TouchArea {
+        x: 0px;
+        y: 0px;
+        enabled: root.interactive;
+        width: max(0px, min(root.width, root.handle-width));
+        height: min(root.height, root.handle-height);
+        mouse-cursor: root.source ? grabbing : grab;
+        changed has-hover => {
+            if self.has-hover && !root.active {
+                root.hover-at(self.mouse-x, root.absolute-position.y, root.absolute-position.y + root.height);
+            } else { root.hide-tip(); }
+        }
+        pointer-event(e) => {
+            let x = self.absolute-position.x + self.mouse-x;
+            let y = self.absolute-position.y + self.mouse-y;
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.left && AccountDragState.scope == 0 {
+                root.down-x = x;
+                root.down-y = y;
+                root.pending = true;
+            } else if e.kind == PointerEventKind.move {
+                if !root.active && self.has-hover {
+                    root.hover-at(self.mouse-x, root.absolute-position.y, root.absolute-position.y + root.height);
+                }
+                if self.pressed && root.pending && ReorderRules.crossed(x, y, root.down-x, root.down-y) {
+                    root.begin(x, y);
+                }
+                if root.owner && root.active && !AccountDragState.landing { AccountDragState.px = x; AccountDragState.py = y; }
+            } else if e.kind == PointerEventKind.up && e.button == PointerEventButton.left {
+                root.pending = false;
+                if root.owner && root.active {
+                    // Release may arrive outside the last hovered section.
+                    if x < root.absolute-position.x || x >= root.absolute-position.x + root.width
+                        || y < root.visible-top || y >= root.visible-bottom
+                        || y < AccountDragState.target-top || y >= AccountDragState.target-bottom {
+                        AccountDragState.target = 0;
+                    }
+                    AccountDragState.landing = true;
+                }
+            } else if e.kind == PointerEventKind.cancel { root.cancel(); }
+        }
+    }
+    Timer {
+        interval: Theme.drag_hold;
+        running: root.pending && touch.pressed;
+        triggered => { root.begin(root.down-x, root.down-y); }
+    }
+    Timer {
+        interval: max(Theme.motion_next_tick, Theme.motion_reorder);
+        running: root.owner && root.source && AccountDragState.landing;
+        triggered => {
+            let from = AccountDragState.source;
+            let to = AccountDragState.target;
+            root.cancel();
+            if to != 0 && from != to { root.reordered(from, to); }
+        }
+    }
+}

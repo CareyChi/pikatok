@@ -27,6 +27,7 @@ thiserror = "2"
 toml_edit = { version = "0.22", features = ["serde"] }
 slint = { version = "1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "unstable-winit-030"] }
 ureq = "3"
+url = "2"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -35,7 +36,6 @@ keyring = { version = "3.6.3", features = ["async-secret-service", "async-io", "
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 notify-rust = "4.19"
 slint = { version = "1.19.1", default-features = false, features = ["backend-winit-x11", "backend-winit-wayland"] }
-url = "2"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6.3", features = ["windows-native"] }

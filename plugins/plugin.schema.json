@@ -38,6 +38,16 @@
     "plugin": {
       "$ref": "#/$defs/PluginInfo"
     },
+    "pricing": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Pricing"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "quota": {
       "anyOf": [
         {
@@ -903,6 +913,16 @@
             }
           ]
         },
+        "unless": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Unless"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "value": {
           "type": [
             "string",
@@ -1204,6 +1224,10 @@
             "null"
           ]
         },
+        "prices_priority": {
+          "type": "boolean",
+          "default": false
+        },
         "version": {
           "type": "string"
         }
@@ -1225,6 +1249,21 @@
         "language"
       ]
     },
+    "Pricing": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SourceSpec"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "source"
+      ]
+    },
     "Quota": {
       "type": "object",
       "properties": {
@@ -1244,6 +1283,12 @@
           ],
           "items": {
             "$ref": "#/$defs/QuotaError"
+          }
+        },
+        "group": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QuotaGroup"
           }
         },
         "hosts": {
@@ -1392,6 +1437,41 @@
         "bad_response",
         "program_missing",
         "program_failed"
+      ]
+    },
+    "QuotaGroup": {
+      "type": "object",
+      "properties": {
+        "badge_plugin": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "default_visible": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "order": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "toggle_label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "order"
       ]
     },
     "QuotaMapping": {
@@ -1672,6 +1752,311 @@
       "additionalProperties": false,
       "required": [
         "session"
+      ]
+    },
+    "SourceFields": {
+      "description": "JSON Pointer、列名、捕获组名或 `=literal`；空项表示来源不提供。",
+      "type": "object",
+      "properties": {
+        "cache_read": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "cache_write_1h": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "cache_write_5m": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "input": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "output": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "output_max": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "prompt_max": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "provider": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "service_tier": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "SourceFormat": {
+      "type": "string",
+      "enum": [
+        "json",
+        "table",
+        "regex"
+      ]
+    },
+    "SourceProvider": {
+      "description": "第三方提供方到命名空间的映射，不认识的上游不得作为原厂价。",
+      "type": "object",
+      "properties": {
+        "first_party": {
+          "type": "boolean"
+        },
+        "provider": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "provider",
+        "first_party"
+      ]
+    },
+    "SourceRewrite": {
+      "type": "object",
+      "properties": {
+        "pattern": {
+          "type": "string"
+        },
+        "replacement": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "pattern",
+        "replacement"
+      ]
+    },
+    "SourceSeries": {
+      "type": "object",
+      "properties": {
+        "exclude": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "fields": {
+          "$ref": "#/$defs/SourceFields",
+          "default": {
+            "cache_read": null,
+            "cache_write_1h": null,
+            "cache_write_5m": null,
+            "input": null,
+            "model": null,
+            "name": null,
+            "output": null,
+            "output_max": null,
+            "prompt_max": null,
+            "provider": null,
+            "service_tier": null
+          }
+        },
+        "filters": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        }
+      },
+      "additionalProperties": false
+    },
+    "SourceSpec": {
+      "type": "object",
+      "properties": {
+        "aliases": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "basis": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "exclude": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "fields": {
+          "$ref": "#/$defs/SourceFields"
+        },
+        "fill": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "filters": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "first_party": {
+          "type": "boolean"
+        },
+        "format": {
+          "$ref": "#/$defs/SourceFormat"
+        },
+        "id": {
+          "type": "string"
+        },
+        "max_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "default": null,
+          "minimum": 0
+        },
+        "model_rewrites": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SourceRewrite"
+          }
+        },
+        "payload": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "provider": {
+          "type": "string"
+        },
+        "provider_map": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/SourceProvider"
+          },
+          "default": {}
+        },
+        "redirect_hosts": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "required_headers": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "required_models": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "rows": {
+          "type": "string",
+          "default": ""
+        },
+        "series": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SourceSeries"
+          }
+        },
+        "transpose": {
+          "type": "boolean",
+          "default": false
+        },
+        "unit": {
+          "$ref": "#/$defs/SourceUnit",
+          "default": "per_million"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "url",
+        "provider",
+        "first_party",
+        "format",
+        "fields"
+      ]
+    },
+    "SourceUnit": {
+      "type": "string",
+      "enum": [
+        "per_token",
+        "per_million"
       ]
     },
     "Stream": {
@@ -2043,6 +2428,23 @@
       "required": [
         "stream",
         "kind"
+      ]
+    },
+    "Unless": {
+      "type": "object",
+      "properties": {
+        "eq": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "item": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "item",
+        "eq"
       ]
     },
     "UserEnvVar": {

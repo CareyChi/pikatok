@@ -59,6 +59,7 @@ pub struct Manifest {
     #[serde(default)]
     pub transcript: Vec<Transcript>,
     pub quota: Option<Quota>,
+    pub pricing: Option<Pricing>,
     pub language: Option<Language>,
 }
 
@@ -91,8 +92,16 @@ pub struct PluginInfo {
     pub homepage: Option<String>,
     pub min_app: Option<String>,
     pub prices_json: Option<String>,
+    #[serde(default)]
+    pub prices_priority: bool,
     pub notes: Option<String>,
     pub notice: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Pricing {
+    pub source: Vec<pricing::sources::SourceSpec>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -382,6 +391,7 @@ pub struct Expr {
     #[serde(rename = "where")]
     pub r#where: Option<Vec<Condition>>,
     pub value: Option<String>,
+    pub unless: Option<Unless>,
     pub map: Option<Box<Self>>,
     #[schemars(with = "Option<BTreeMap<String, serde_json::Value>>")]
     pub table: Option<BTreeMap<String, toml::Value>>,
@@ -401,6 +411,13 @@ pub struct Expr {
 pub enum ExprKey {
     Flag(bool),
     Expr(Box<Expr>),
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Unless {
+    pub item: String,
+    pub eq: i64,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
@@ -439,8 +456,19 @@ pub struct Quota {
     pub request: Vec<QuotaRequest>,
     #[serde(default)]
     pub command: Vec<QuotaCommand>,
+    #[serde(default)]
+    pub group: Vec<QuotaGroup>,
     pub error: Option<Vec<QuotaError>>,
     pub report: QuotaMapping,
+}
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaGroup {
+    pub name: String,
+    pub order: i32,
+    pub default_visible: Option<bool>,
+    pub toggle_label: Option<String>,
+    pub badge_plugin: Option<String>,
 }
 impl Quota {
     pub fn has_response(&self, id: &str) -> bool {

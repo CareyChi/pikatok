@@ -8,6 +8,7 @@ base64 = "0.23"
 globset = "0.4"
 jiff = "0.2"
 model = { path = "../model" }
+pricing = { path = "../pricing" }
 png = "0.18"
 regex = "1"
 schemars = "1"

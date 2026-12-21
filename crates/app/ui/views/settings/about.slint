@@ -118,8 +118,10 @@ component ChannelPicker inherits Rectangle {
 
 export global AboutData {
     in property <string> version;
-    // 自动检查更新：默认关（ui.md §4.6）
+    // 自动安装偏好：每日构建强制开、仅 Windows 显示。
     in-out property <bool> update_automatic;
+    in property <bool> update_automatic_supported;
+    in property <bool> update_automatic_locked;
     // 更新通道：0 为正式版，1 为每日构建
     in-out property <int> update_channel_index;
     // 检查结果文字
@@ -159,11 +161,12 @@ export component AboutSection inherits VerticalLayout {
         }
     }
 
-    FieldRow {
-        label: @tr("自动检查更新");
+    if AboutData.update_automatic_supported : FieldRow {
+        label: @tr("自动更新");
 
         Toggle {
             checked <=> AboutData.update_automatic;
+            enabled: !AboutData.update_automatic_locked;
             toggled => {
                 AboutData.automatic_toggled(self.checked);
             }

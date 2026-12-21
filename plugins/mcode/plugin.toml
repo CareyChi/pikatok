@@ -148,3 +148,13 @@ tool_name = { item = "/tool_name" }
 text = { item = "/tool_call_result_data" }
 time = { path = "/created_at_ms", time = "unix_ms" }
 turn = { path = "/turn_id" }
+
+[[pricing.source]]
+id = "minimax-international"
+url = "https://platform.minimax.io/docs/pricing/overview.md"
+provider = "minimax"
+first_party = true
+format = "regex"
+rows = "(?m)^\\|[ \\t]+\\*\\*(?P<model>MiniMax-M(?:4(?:-Highspeed)?|3\\.1-Flash))\\*\\*[ \\t]+\\|[ \\t]+\\\\?\\$(?P<input>[0-9]+(?:\\.[0-9]+)?)[ \\t]+\\|[ \\t]+\\\\?\\$(?P<output>[0-9]+(?:\\.[0-9]+)?)[ \\t]+\\|[ \\t]+\\\\?\\$(?P<hit>[0-9]+(?:\\.[0-9]+)?)[ \\t]+\\|"
+fields = {"model" = "model", "input" = "input", "output" = "output", "cache_read" = "hit"}
+required_models = ["minimax-m4", "minimax-m3.1-flash"]

@@ -6,38 +6,32 @@ use std::{
     cell::RefCell,
     path::{Path, PathBuf},
     rc::{Rc, Weak},
-    sync::Arc,
     thread,
 };
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use jiff::Zoned;
-use pricing::{
-    ModelChange, PriceError, PriceTable, load_overrides, merge_overrides, save_overrides,
-};
-use quota::{HttpClient, UreqClient};
+use pricing::{PriceTable, load_overrides, merge_overrides, save_overrides};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use store::{ChangeSignal, open_read_only, query_unpriced_models};
 
 use self::model::{
     ALL_SERVICE_TIERS, EditGroupDraft, EditTierDraft, LoadState, LoadedPricingData, ModelOrigin,
     PendingNavigation, PricingState, RepriceStatus, STEP_CHART_HEIGHT, STEP_CHART_WIDTH, Selection,
-    UpdateStatus, basis_label, build_step_chart, currency_code, format_micro_price,
-    format_thousands, service_tier_from_index, service_tier_index, service_tier_label,
+    basis_label, build_step_chart, currency_code, format_micro_price, format_thousands,
+    service_tier_from_index, service_tier_index, service_tier_label,
 };
 use super::{
     ui::{
-        MainWindow, PricingAxisLabel, PricingChangeItem, PricingData, PricingEditGroup,
-        PricingEditTier, PricingGroupCard, PricingLoadState, PricingModelDetail, PricingModelItem,
+        MainWindow, PricingAxisLabel, PricingData, PricingEditGroup, PricingEditTier,
+        PricingGroupCard, PricingLoadState, PricingModelDetail, PricingModelItem,
         PricingModelSource, PricingRepriceState, PricingTierRow, PricingUnpricedItem,
-        PricingUpdateFailure, PricingUpdateState,
     },
     views::{Navigation, ViewContext, ViewModule},
 };
 use crate::{
-    price_update::{PriceApply, PriceCheck, apply_price_update, check_price_update},
+    price_sources::{FetchReport, RefreshControl},
     pricing_sync::{load_builtin, overrides_path},
-    update_check::CheckFailure,
 };
 
 /// 价格覆盖保存后通知外部执行重算的窄接口（装配时注入实现）。
@@ -59,18 +53,111 @@ enum BackgroundEvent {
     Saved {
         result: Result<(PriceTable, PriceTable, Option<String>), String>,
     },
-    UpdateChecked(PriceCheck),
-    UpdateApplied(Result<PriceApply, PriceError>),
+}
+
+/// Refresh generation and pending work are independent of the editor's save state.
+#[derive(Default)]
+struct SnapshotReload {
+    seq: u64,
+    pending: bool,
+}
+
+#[derive(Default)]
+struct BackgroundEffects {
+    rebuild_editor: bool,
+    reprice: bool,
+}
+
+impl SnapshotReload {
+    fn begin_load(&mut self, state: &mut PricingState) -> Option<u64> {
+        if state.editor.is_some() || state.saving {
+            self.pending = true;
+            return None;
+        }
+        self.pending = false;
+        self.seq = self.seq.wrapping_add(1);
+        state.load_state = LoadState::Loading;
+        Some(self.seq)
+    }
+
+    fn begin_save(&mut self, state: &mut PricingState) -> bool {
+        if state.saving {
+            return false;
+        }
+
+        // A load may have read the old override file already. Invalidate its
+        // event even when it arrives after Saved and the editor is gone.
+        self.seq = self.seq.wrapping_add(1);
+        if state.load_state == LoadState::Loading {
+            state.load_state = LoadState::Ready;
+            self.pending = true;
+        }
+        state.saving = true;
+        state.save_error = None;
+        true
+    }
+
+    fn can_flush(&self, state: &PricingState) -> bool {
+        self.pending
+            && state.editor.is_none()
+            && !state.saving
+            && state.load_state == LoadState::Ready
+    }
+
+    fn apply_event(
+        &mut self,
+        state: &mut PricingState,
+        event: BackgroundEvent,
+        today: jiff::civil::Date,
+    ) -> Option<BackgroundEffects> {
+        let mut effects = BackgroundEffects::default();
+        match event {
+            BackgroundEvent::Loaded { seq, result } => {
+                if seq != self.seq {
+                    return None;
+                }
+                if state.saving {
+                    self.pending = true;
+                    return None;
+                }
+                if state.editor.is_some() {
+                    state.load_state = LoadState::Ready;
+                    self.pending = true;
+                    return Some(effects);
+                }
+                match result {
+                    Ok(data) => {
+                        state.apply_loaded(data, today);
+                        effects.rebuild_editor = state.editor.is_some();
+                    }
+                    Err(error) => state.apply_load_error(error),
+                }
+            }
+            BackgroundEvent::Saved { result } => {
+                if !state.saving {
+                    return None;
+                }
+                match result {
+                    Ok((overrides, effective, select_id)) => {
+                        state.commit_saved(overrides, effective, select_id);
+                        effects.reprice = true;
+                    }
+                    Err(error) => state.fail_save(error),
+                }
+            }
+        }
+        Some(effects)
+    }
 }
 
 pub struct Pricing {
     pub context: ViewContext,
     state: PricingState,
     reprice_trigger: Option<Box<dyn RepriceTrigger>>,
-    http: Arc<dyn HttpClient>,
+    public_sources: Option<RefreshControl>,
     bg_tx: Sender<BackgroundEvent>,
     bg_rx: Receiver<BackgroundEvent>,
-    load_seq: u64,
+    snapshot_reload: SnapshotReload,
     workers: Vec<thread::JoinHandle<()>>,
 }
 
@@ -90,17 +177,17 @@ impl Pricing {
             context,
             state: PricingState::default(),
             reprice_trigger: None,
-            http: Arc::new(UreqClient),
+            public_sources: None,
             bg_tx,
             bg_rx,
-            load_seq: 0,
+            snapshot_reload: SnapshotReload::default(),
             workers: Vec::new(),
         }));
 
         bind_callbacks(window, Rc::downgrade(&module));
         sync_options(window);
         sync_ui(window, &module.borrow().state, true);
-        sync_update(window, &module.borrow().state.update);
+
         module
     }
 
@@ -109,9 +196,40 @@ impl Pricing {
         self.reprice_trigger = Some(trigger);
     }
 
-    /// 替换价格表下载使用的 HTTP 客户端（测试注入假实现）。
-    pub fn set_http_client(&mut self, http: Arc<dyn HttpClient>) {
-        self.http = http;
+    pub fn set_source_control(&mut self, control: RefreshControl) {
+        self.public_sources = Some(control);
+    }
+    pub fn report_fetch_started(&self) {
+        if let Some(win) = self.context.window.upgrade() {
+            win.global::<PricingData>().set_fetching(true);
+        }
+    }
+    pub fn report_sources(&mut self, report: FetchReport) {
+        self.state.source_report = report;
+        if let Some(window) = self.context.window.upgrade() {
+            let data = window.global::<PricingData>();
+            data.set_fetching(false);
+            data.set_last_fetch(self.state.source_report.checked_at.as_str().into());
+            let rows: Vec<SharedString> = self
+                .state
+                .source_report
+                .rows
+                .iter()
+                .map(|(id, url, status)| format!("{id} · {status}\n{url}").into())
+                .collect();
+            data.set_source_rows(ModelRc::new(VecModel::from(rows)));
+            data.set_fetch_error(
+                self.state
+                    .source_report
+                    .error
+                    .as_deref()
+                    .unwrap_or_default()
+                    .into(),
+            );
+            // Reload only if this view already has data (a hidden unopened view stays inert).
+            self.snapshot_reload.pending = true;
+            self.flush_source_reload();
+        }
     }
 
     /// 接收外部重算进度（已完成数、总数）并刷新标题栏指示器。
@@ -132,85 +250,22 @@ impl Pricing {
         let mut changed = false;
         let mut rebuild_editor = false;
         let mut trigger_reprice = false;
-        let mut reload = false;
-        let mut recheck = false;
-        let mut update_changed = false;
 
         while let Ok(event) = self.bg_rx.try_recv() {
-            match event {
-                BackgroundEvent::Loaded { seq, result } => {
-                    if seq != self.load_seq {
-                        continue;
-                    }
-                    match result {
-                        Ok(data) => {
-                            let had_editor = self.state.editor.is_some();
-                            self.state.apply_loaded(data, today_date());
-                            rebuild_editor = !had_editor && self.state.editor.is_some();
-                        }
-                        Err(error) => {
-                            self.state.apply_load_error(error);
-                        }
-                    }
-                    changed = true;
-                }
-                BackgroundEvent::Saved { result } => {
-                    match result {
-                        Ok((overrides, effective, select_id)) => {
-                            self.state.commit_saved(overrides, effective, select_id);
-                            trigger_reprice = true;
-                        }
-                        Err(error) => {
-                            self.state.fail_save(error);
-                        }
-                    }
-                    changed = true;
-                }
-                BackgroundEvent::UpdateChecked(result) => {
-                    self.state.update = result.into();
-                    update_changed = true;
-                }
-                BackgroundEvent::UpdateApplied(result) => {
-                    match result {
-                        Ok(PriceApply::Saved) => {
-                            self.state.update = UpdateStatus::Idle;
-                            reload = true;
-                            trigger_reprice = true;
-                        }
-                        Ok(PriceApply::Stale) => {
-                            self.state.update = UpdateStatus::Idle;
-                            recheck = true;
-                        }
-                        Err(error) => {
-                            eprintln!("保存价格更新失败：{error}");
-                            if let UpdateStatus::Available {
-                                applying,
-                                save_failed,
-                                ..
-                            } = &mut self.state.update
-                            {
-                                *applying = false;
-                                *save_failed = true;
-                            }
-                        }
-                    }
-                    update_changed = true;
-                }
+            if let Some(effects) =
+                self.snapshot_reload
+                    .apply_event(&mut self.state, event, today_date())
+            {
+                changed = true;
+                rebuild_editor |= effects.rebuild_editor;
+                trigger_reprice |= effects.reprice;
             }
         }
 
         if changed {
             self.sync_all(rebuild_editor);
         }
-        if update_changed {
-            self.sync_update_only();
-        }
-        if reload {
-            self.start_load();
-        }
-        if recheck {
-            self.start_update_check();
-        }
+        self.flush_source_reload();
         if trigger_reprice && let Some(trigger) = &self.reprice_trigger {
             trigger.trigger_reprice();
         }
@@ -228,11 +283,17 @@ impl Pricing {
         }
     }
 
+    fn flush_source_reload(&mut self) {
+        if self.snapshot_reload.can_flush(&self.state) {
+            self.start_load();
+        }
+    }
+
     fn start_load(&mut self) {
+        let Some(seq) = self.snapshot_reload.begin_load(&mut self.state) else {
+            return;
+        };
         self.reap_finished_workers();
-        self.load_seq = self.load_seq.wrapping_add(1);
-        let seq = self.load_seq;
-        self.state.load_state = LoadState::Loading;
         self.sync_all(false);
 
         let data_dir = self.context.env.data_dir.clone();
@@ -266,9 +327,10 @@ impl Pricing {
         effective: PriceTable,
         select_model_id: Option<String>,
     ) {
+        if !self.snapshot_reload.begin_save(&mut self.state) {
+            return;
+        }
         self.reap_finished_workers();
-        self.state.saving = true;
-        self.state.save_error = None;
         self.sync_all(false);
 
         let path = overrides_path(&self.context.env.data_dir);
@@ -293,86 +355,18 @@ impl Pricing {
                 self.state
                     .fail_save(crate::tr!("保存价格覆盖失败：{}", error));
                 self.sync_all(false);
+                self.flush_source_reload();
             }
         }
     }
 
     /// 只在用户点击时联网。请求最长等到超时，退出时不等它。
-    fn start_update_check(&mut self) {
-        if matches!(
-            self.state.update,
-            UpdateStatus::Checking | UpdateStatus::Available { applying: true, .. }
-        ) {
-            return;
-        }
-        self.state.update = UpdateStatus::Checking;
-        self.sync_update_only();
-
-        let http = Arc::clone(&self.http);
-        let data_dir = self.context.env.data_dir.clone();
-        let tx = self.bg_tx.clone();
-        let window = self.context.window.clone();
-        thread::Builder::new()
-            .name("pikatok-price-check".into())
-            .spawn(move || {
-                let result = check_price_update(http.as_ref(), &data_dir);
-                let _ = tx.send(BackgroundEvent::UpdateChecked(result));
-                let _ = window.upgrade_in_event_loop(|win| {
-                    win.global::<PricingData>().invoke_poll_background();
-                });
-            })
-            .expect("启动价格检查线程失败");
-    }
-
-    fn start_update_apply(&mut self) {
-        let UpdateStatus::Available {
-            update,
-            applying,
-            save_failed,
-        } = &mut self.state.update
-        else {
-            return;
-        };
-        if *applying {
-            return;
-        }
-        *applying = true;
-        *save_failed = false;
-        let update = Arc::clone(update);
-        self.sync_update_only();
-
-        let data_dir = self.context.env.data_dir.clone();
-        let tx = self.bg_tx.clone();
-        let window = self.context.window.clone();
-        let handle = thread::Builder::new()
-            .name("pikatok-price-apply".into())
-            .spawn(move || {
-                let result = apply_price_update(&data_dir, &update);
-                let _ = tx.send(BackgroundEvent::UpdateApplied(result));
-                let _ = window.upgrade_in_event_loop(|win| {
-                    win.global::<PricingData>().invoke_poll_background();
-                });
-            })
-            .expect("启动价格保存线程失败");
-        self.workers.push(handle);
-    }
-
-    fn cancel_update(&mut self) {
-        if matches!(
-            self.state.update,
-            UpdateStatus::Available {
-                applying: false,
-                ..
+    fn start_update_check(&self) {
+        if let Some(source) = &self.public_sources {
+            source.fetch_now();
+            if let Some(win) = self.context.window.upgrade() {
+                win.global::<PricingData>().set_fetching(true);
             }
-        ) {
-            self.state.update = UpdateStatus::Idle;
-            self.sync_update_only();
-        }
-    }
-
-    fn sync_update_only(&self) {
-        if let Some(window) = self.context.window.upgrade() {
-            sync_update(&window, &self.state.update);
         }
     }
 
@@ -395,9 +389,6 @@ impl ViewModule for Pricing {
     }
 
     fn data_changed(&mut self, signal: &ChangeSignal) {
-        if self.state.editor.is_some() || self.state.saving {
-            return;
-        }
         if matches!(
             signal,
             ChangeSignal::Usage { .. }
@@ -454,7 +445,84 @@ fn load_pricing_snapshot(data_dir: &Path, db_path: &Path) -> Result<LoadedPricin
         Vec::new()
     };
 
+    let mut private_rows = std::collections::BTreeMap::new();
+    let mut cached_sources = std::collections::BTreeMap::new();
+    if db_path.exists() {
+        let (plugins, _) = crate::usage::load_plugin_registry(
+            db_path,
+            crate::resources::builtin_plugins(),
+            &data_dir.join("plugins"),
+        )
+        .map_err(|_| crate::tr!("读取插件定价失败"))?;
+        let (official, third) = crate::price_sources::declared_sources(&plugins)?;
+        for (source, category) in official
+            .iter()
+            .map(|s| (s, crate::tr!("官方实时价")))
+            .chain(third.iter().map(|s| (s, crate::tr!("第三方参考价"))))
+        {
+            if let Some((check, ids)) = layer.checked.get(&source.key()) {
+                cached_sources.entry(source.url.clone()).or_insert_with(|| {
+                    (
+                        format!("{category} · {}", source.id),
+                        check.clone(),
+                        ids.clone(),
+                    )
+                });
+            }
+        }
+        for p in plugins.into_iter().filter(|p| p.authorized()) {
+            let Some(info) = p.manifest.as_ref().map(|m| &m.plugin) else {
+                continue;
+            };
+            let Some(raw) = info.prices_json.as_deref() else {
+                continue;
+            };
+            let embedded = pricing::parse_price_table(raw).map_err(|e| e.to_string())?;
+            let scoped = crate::pricing_sync::effective_plugin_price_table(
+                &builtin,
+                override_error.is_none().then_some(&overrides),
+                &embedded,
+                info.prices_priority,
+            )
+            .map_err(|e| e.to_string())?;
+            let matcher = pricing::PriceMatcher::new(std::sync::Arc::new(scoped));
+            for sub in &embedded.models {
+                let model = matcher
+                    .find(Some(&sub.provider), &sub.id)
+                    .or_else(|| {
+                        sub.matches
+                            .iter()
+                            .find_map(|alias| matcher.find(Some(&sub.provider), alias))
+                    })
+                    .map(|(m, _)| m)
+                    .unwrap_or(sub);
+                let mut row = model.clone();
+                // Virtual IDs cannot alias any serializable pricing ID (NUL is not a valid match name).
+                row.id = format!("\0plugin:{}:{}", p.id, sub.id);
+                let tier = if row.source_url == sub.source_url {
+                    if info.prices_priority {
+                        crate::tr!("优先内置价")
+                    } else {
+                        crate::tr!("补充内置价")
+                    }
+                } else if overrides
+                    .models
+                    .iter()
+                    .any(|m| m.source_url == row.source_url && m.id == model.id)
+                {
+                    crate::tr!("用户定价")
+                } else if let Some((name, _, _)) = cached_sources.get(&row.source_url) {
+                    name.clone()
+                } else {
+                    crate::tr!("官方离线快照")
+                };
+                private_rows.insert(row.id.clone(), (format!("{} · {tier}", p.id), row));
+            }
+        }
+    }
     Ok(LoadedPricingData {
+        cached_sources,
+        private_rows,
         builtin,
         overrides,
         effective,
@@ -485,24 +553,6 @@ fn bind_callbacks(window: &MainWindow, weak: Weak<RefCell<Pricing>>) {
         data.on_check_update(move || {
             if let Some(module) = weak.upgrade() {
                 module.borrow_mut().start_update_check();
-            }
-        });
-    }
-
-    {
-        let weak = weak.clone();
-        data.on_apply_update(move || {
-            if let Some(module) = weak.upgrade() {
-                module.borrow_mut().start_update_apply();
-            }
-        });
-    }
-
-    {
-        let weak = weak.clone();
-        data.on_cancel_update(move || {
-            if let Some(module) = weak.upgrade() {
-                module.borrow_mut().cancel_update();
             }
         });
     }
@@ -935,6 +985,7 @@ fn bind_callbacks(window: &MainWindow, weak: Weak<RefCell<Pricing>>) {
             if let Some(module) = weak.upgrade() {
                 let mut m = module.borrow_mut();
                 m.state.cancel_edit();
+                m.flush_source_reload();
                 m.sync_all(true);
             }
         });
@@ -961,6 +1012,17 @@ fn sync_options(window: &MainWindow) {
 /// 将 `PricingState` 同步到 `PricingData`（供运行时与离屏渲染测试共用）。
 pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor: bool) {
     let data = window.global::<PricingData>();
+    if state.source_report.checked_at.is_empty() && !state.cached_sources.is_empty() {
+        if let Some(last) = state.cached_sources.values().map(|(_, at, _)| at).max() {
+            data.set_last_fetch(last.as_str().into());
+        }
+        let rows: Vec<SharedString> = state
+            .cached_sources
+            .iter()
+            .map(|(url, (label, at, _))| format!("{label} · {at}\n{url}").into())
+            .collect();
+        data.set_source_rows(ModelRc::new(VecModel::from(rows)));
+    }
 
     match &state.load_state {
         LoadState::Loading => {
@@ -997,14 +1059,38 @@ pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor:
         .collect();
 
     let models = state.filtered_models();
+    let overrides: std::collections::HashSet<&str> = state
+        .overrides
+        .models
+        .iter()
+        .map(|m| m.id.as_str())
+        .collect();
+    let builtin: std::collections::HashSet<&str> =
+        state.builtin.models.iter().map(|m| m.id.as_str()).collect();
     let model_items: Vec<PricingModelItem> = models
         .iter()
-        .map(|model| PricingModelItem {
-            id: model.id.as_str().into(),
-            name: model.name.as_str().into(),
-            provider: model.provider.as_str().into(),
-            source: to_slint_source(state.model_origin(&model.id)),
-            selected: matches!(&state.selection, Selection::Model(id) if id == &model.id),
+        .map(|model| {
+            let id = model.id.as_str();
+            let origin = if state.private_rows.contains_key(id) {
+                ModelOrigin::Plugin
+            } else if !builtin.contains(id) {
+                ModelOrigin::Custom
+            } else if overrides.contains(id) {
+                ModelOrigin::Overridden
+            } else {
+                ModelOrigin::Builtin
+            };
+            let label = source_label(model, state, origin);
+            let checked = checked_text(state, model, origin);
+            PricingModelItem {
+                metadata: format!("{label} · {} · {checked}", model.source_url).into(),
+                provenance: label.into(),
+                id: id.into(),
+                name: model.name.as_str().into(),
+                provider: model.provider.as_str().into(),
+                source: to_slint_source(origin),
+                selected: matches!(&state.selection,Selection::Model(selected) if selected==id),
+            }
         })
         .collect();
 
@@ -1021,7 +1107,11 @@ pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor:
     } else if let Some(model) = state.selected_model() {
         data.set_has_selected_unpriced(false);
         data.set_has_selected_model(true);
-        data.set_detail(build_detail(model, state.model_origin(&model.id)));
+        let origin = state.model_origin(&model.id);
+        let mut detail = build_detail(model, origin);
+        detail.provenance = source_label(model, state, origin).into();
+        detail.checked = checked_text(state, model, origin).into();
+        data.set_detail(detail);
     } else {
         data.set_has_selected_unpriced(false);
         data.set_has_selected_model(false);
@@ -1110,59 +1200,6 @@ pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor:
     sync_reprice(&data, &state.reprice);
 }
 
-/// 同步在线更新区。只在其状态变化时调用，避免重置改动列表的滚动位置。
-fn sync_update(window: &MainWindow, status: &UpdateStatus) {
-    let data = window.global::<PricingData>();
-    let mut changes = Vec::new();
-    let mut apply_failed = false;
-    let state = match status {
-        UpdateStatus::Idle => PricingUpdateState::Idle,
-        UpdateStatus::Checking => PricingUpdateState::Checking,
-        UpdateStatus::NoChanges => PricingUpdateState::NoChanges,
-        UpdateStatus::NotPublished => PricingUpdateState::NotPublished,
-        UpdateStatus::Failed(failure) => {
-            data.set_update_failure(match failure {
-                CheckFailure::Network => PricingUpdateFailure::Network,
-                CheckFailure::Status(status) => {
-                    data.set_update_status((*status).into());
-                    PricingUpdateFailure::Status
-                }
-                CheckFailure::Response => PricingUpdateFailure::Response,
-            });
-            PricingUpdateState::Failed
-        }
-        UpdateStatus::Available {
-            update,
-            applying,
-            save_failed,
-        } => {
-            changes = update
-                .changes()
-                .iter()
-                .map(|change| {
-                    let (name, added) = match change {
-                        ModelChange::Added { name, .. } => (name, true),
-                        ModelChange::Replaced { name, .. } => (name, false),
-                    };
-                    PricingChangeItem {
-                        name: name.as_str().into(),
-                        added,
-                    }
-                })
-                .collect();
-            apply_failed = *save_failed;
-            if *applying {
-                PricingUpdateState::Applying
-            } else {
-                PricingUpdateState::Available
-            }
-        }
-    };
-    data.set_update_changes(ModelRc::new(VecModel::from(changes)));
-    data.set_update_apply_failed(apply_failed);
-    data.set_update_state(state);
-}
-
 fn sync_reprice(data: &PricingData<'_>, status: &RepriceStatus) {
     match status {
         RepriceStatus::Idle => {
@@ -1201,9 +1238,49 @@ fn to_slint_source(origin: ModelOrigin) -> PricingModelSource {
         ModelOrigin::Builtin => PricingModelSource::Builtin,
         ModelOrigin::Overridden => PricingModelSource::Overridden,
         ModelOrigin::Custom => PricingModelSource::Custom,
+        ModelOrigin::Plugin => PricingModelSource::Plugin,
     }
 }
 
+fn checked_text(state: &PricingState, model: &pricing::PriceModel, origin: ModelOrigin) -> String {
+    if origin == ModelOrigin::Builtin
+        && let Some((_, at, _)) = cached_label(state, model)
+    {
+        return at.clone();
+    }
+    model.checked.to_string()
+}
+
+fn cached_label<'a>(
+    state: &'a PricingState,
+    model: &pricing::PriceModel,
+) -> Option<&'a model::VerifiedSource> {
+    state
+        .cached_sources
+        .get(&model.source_url)
+        .filter(|(_, _, ids)| {
+            ids.contains(&model.id) || model.matches.iter().any(|alias| ids.contains(alias))
+        })
+}
+fn source_label(model: &pricing::PriceModel, state: &PricingState, origin: ModelOrigin) -> String {
+    match origin {
+        ModelOrigin::Custom | ModelOrigin::Overridden => crate::tr!("用户定价"),
+        ModelOrigin::Plugin => state
+            .private_rows
+            .get(&model.id)
+            .map(|(name, _)| name.clone())
+            .unwrap_or_default(),
+        ModelOrigin::Builtin => cached_label(state, model)
+            .map(|(s, _, _)| s.clone())
+            .unwrap_or_else(|| {
+                let host = url::Url::parse(&model.source_url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_owned))
+                    .unwrap_or_default();
+                format!("{} · {host}", crate::tr!("官方离线快照"))
+            }),
+    }
+}
 fn build_detail(model: &pricing::PriceModel, origin: ModelOrigin) -> PricingModelDetail {
     let currency = model.currency;
     let unit_label = format!("{} / 1M", currency_code(currency));
@@ -1284,6 +1361,7 @@ fn build_detail(model: &pricing::PriceModel, origin: ModelOrigin) -> PricingMode
         .collect();
 
     PricingModelDetail {
+        provenance: Default::default(),
         name: model.name.as_str().into(),
         provider: if model.provider.is_empty() {
             "—".into()
@@ -1299,6 +1377,174 @@ fn build_detail(model: &pricing::PriceModel, origin: ModelOrigin) -> PricingMode
         can_restore_builtin: origin == ModelOrigin::Overridden,
         can_delete_custom: origin == ModelOrigin::Custom,
         groups: ModelRc::new(VecModel::from(groups)),
+    }
+}
+
+#[cfg(test)]
+mod snapshot_race_tests {
+    use super::*;
+    use ::model::{Currency, ServiceTier};
+    use jiff::civil::{Date, date};
+    use pricing::{Basis, PriceGroup, PriceModel, PriceTier};
+
+    fn prices(input: i64, today: Date) -> PriceTable {
+        PriceTable {
+            models: vec![PriceModel {
+                id: "example".into(),
+                name: "Example".into(),
+                provider: "example".into(),
+                currency: Currency::Usd,
+                basis: Basis::PromptTotal,
+                matches: vec!["example".into()],
+                source_url: "https://example.com/pricing".into(),
+                checked: today,
+                groups: vec![PriceGroup {
+                    from: today,
+                    service_tier: ServiceTier::Standard,
+                    tiers: vec![PriceTier {
+                        prompt_max: None,
+                        output_max: None,
+                        input: Some(input),
+                        output: None,
+                        cache_read: None,
+                        cache_write_5m: None,
+                        cache_write_1h: None,
+                    }],
+                }],
+            }],
+        }
+    }
+
+    fn snapshot(input: i64, today: Date) -> LoadedPricingData {
+        let table = prices(input, today);
+        LoadedPricingData {
+            builtin: table.clone(),
+            overrides: table.clone(),
+            effective: table,
+            cached_sources: Default::default(),
+            private_rows: Default::default(),
+            override_error: None,
+            update_error: None,
+            unpriced: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn stale_snapshot_cannot_clear_saving_or_roll_back_commit() {
+        let today = date(2026, 12, 22);
+        let mut state = PricingState::default();
+        let mut reload = SnapshotReload::default();
+        state.apply_loaded(snapshot(100, today), today);
+
+        // Automatic load read the old file first but hasn't completed its database scan.
+        let stale = reload.begin_load(&mut state).unwrap();
+        state.start_edit_selected();
+        assert!(reload.begin_save(&mut state));
+        assert!(!reload.begin_save(&mut state));
+        assert!(reload.pending);
+        assert!(!reload.can_flush(&state));
+        assert_eq!(state.load_state, LoadState::Ready);
+
+        let late_error = BackgroundEvent::Loaded {
+            seq: stale,
+            result: Err("stale load error".into()),
+        };
+        assert!(reload.apply_event(&mut state, late_error, today).is_none());
+        assert!(state.saving);
+        assert!(state.editor.is_some());
+        assert!(state.save_error.is_none());
+        assert_eq!(state.load_state, LoadState::Ready);
+
+        state.source_report.checked_at = "latest source check".into();
+        let saved = reload
+            .apply_event(
+                &mut state,
+                BackgroundEvent::Saved {
+                    result: Ok((
+                        prices(900, today),
+                        prices(900, today),
+                        Some("example".into()),
+                    )),
+                },
+                today,
+            )
+            .unwrap();
+        assert!(saved.reprice);
+        assert!(!state.saving);
+        assert!(state.editor.is_none());
+
+        // The stale snapshot can even arrive in the same dispatch loop after Saved.
+        let late_snapshot = BackgroundEvent::Loaded {
+            seq: stale,
+            result: Ok(snapshot(100, today)),
+        };
+        assert!(
+            reload
+                .apply_event(&mut state, late_snapshot, today)
+                .is_none()
+        );
+        assert_eq!(
+            state.overrides.models[0].groups[0].tiers[0].input,
+            Some(900)
+        );
+        assert_eq!(
+            state.effective.models[0].groups[0].tiers[0].input,
+            Some(900)
+        );
+        assert!(reload.can_flush(&state));
+
+        let fresh = reload.begin_load(&mut state).unwrap();
+        assert_ne!(fresh, stale);
+        assert!(!reload.pending);
+        let mut refreshed = snapshot(900, today);
+        refreshed.update_error = Some("fresh source status".into());
+        assert!(
+            reload
+                .apply_event(
+                    &mut state,
+                    BackgroundEvent::Loaded {
+                        seq: fresh,
+                        result: Ok(refreshed),
+                    },
+                    today,
+                )
+                .is_some()
+        );
+        assert_eq!(
+            state.effective.models[0].groups[0].tiers[0].input,
+            Some(900)
+        );
+        assert_eq!(state.source_report.checked_at, "latest source check");
+        assert_eq!(state.update_error.as_deref(), Some("fresh source status"));
+    }
+
+    #[test]
+    fn failed_save_keeps_pending_source_reload_until_editor_closes() {
+        let today = date(2026, 12, 22);
+        let mut state = PricingState::default();
+        let mut reload = SnapshotReload::default();
+        state.apply_loaded(snapshot(100, today), today);
+        state.start_edit_selected();
+        assert!(reload.begin_save(&mut state));
+        assert!(reload.begin_load(&mut state).is_none());
+        assert!(
+            !reload
+                .apply_event(
+                    &mut state,
+                    BackgroundEvent::Saved {
+                        result: Err("disk write failed".into()),
+                    },
+                    today,
+                )
+                .unwrap()
+                .reprice
+        );
+        assert_eq!(state.save_error.as_deref(), Some("disk write failed"));
+        assert!(state.editor.is_some());
+        assert!(reload.pending);
+        assert!(!reload.can_flush(&state));
+        state.cancel_edit();
+        assert!(reload.can_flush(&state));
     }
 }
 

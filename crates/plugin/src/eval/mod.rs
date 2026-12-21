@@ -668,6 +668,13 @@ impl Evaluator<'_, '_> {
         let pointer = expr.value.as_deref().ok_or(EvalError::Form("value"))?;
         for value in &values {
             if condition::all(conditions, self.scope, value)? {
+                if let Some(unless) = &expr.unless
+                    && let Some(Json::Number(raw)) = value.pointer(&unless.item)
+                    && number::compare_json_numbers(&raw.to_string(), &unless.eq.to_string())?
+                        .is_eq()
+                {
+                    return Ok(None);
+                }
                 return from_json(value.pointer(pointer));
             }
         }

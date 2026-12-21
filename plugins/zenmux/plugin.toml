@@ -39,3 +39,23 @@ used = { response = "subscription", path = "/data/quota_7_day/used_flows" }
 limit = { response = "subscription", path = "/data/quota_7_day/max_flows" }
 unit = "credits"
 resets_at = { response = "subscription", path = "/data/quota_7_day/resets_at", time = "rfc3339" }
+
+[[pricing.source]]
+id = "zenmux-models"
+url = "https://zenmux.ai/api/v1/models"
+provider = "zenmux"
+first_party = false
+format = "json"
+rows = "/data"
+filters = {"/pricings/prompt/0/unit" = "^perMTokens$", "/pricings/prompt/0/currency" = "^USD$", "/pricings/prompt/0/value" = "^[0-9]+(?:\\.[0-9]{1,6})?$", "/pricings/completion/0/unit" = "^perMTokens$", "/pricings/completion/0/currency" = "^USD$", "/pricings/completion/0/value" = "^[0-9]+(?:\\.[0-9]{1,6})?$"}
+fields = {"model" = "/id", "input" = "/pricings/prompt/0/value", "output" = "/pricings/completion/0/value"}
+required_models = ["meituan/longcat-2.6-flash-preview", "google/gemini-helium"]
+
+[[pricing.source.series]]
+fields = {}
+exclude = {"/pricings/prompt/1/value" = ".", "/pricings/completion/1/value" = ".", "/pricings/input_cache_read/1/value" = ".", "/pricings/prompt/0/conditions" = ".", "/pricings/completion/0/conditions" = ".", "/pricings/input_cache_read/0/conditions" = ".", "/pricings/input_cache_read/0/value" = "."}
+
+[[pricing.source.series]]
+fields = {"cache_read" = "/pricings/input_cache_read/0/value"}
+filters = {"/pricings/input_cache_read/0/unit" = "^perMTokens$", "/pricings/input_cache_read/0/currency" = "^USD$", "/pricings/input_cache_read/0/value" = "^[0-9]+(?:\\.[0-9]{1,6})?$"}
+exclude = {"/pricings/prompt/1/value" = ".", "/pricings/completion/1/value" = ".", "/pricings/input_cache_read/1/value" = ".", "/pricings/prompt/0/conditions" = ".", "/pricings/completion/0/conditions" = ".", "/pricings/input_cache_read/0/conditions" = "."}

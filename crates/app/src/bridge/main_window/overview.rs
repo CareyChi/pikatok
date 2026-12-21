@@ -108,6 +108,10 @@ fn quota_row_view(row: QuotaBlockRow) -> QuotaRowView {
         .collect::<Vec<_>>()
         .join(" · ");
     QuotaRowView {
+        group_offset: 0,
+        group_count: 1,
+        account_id: row.account_id as i32,
+        badge_plugin: row.badge_plugin.into(),
         badge: row.badge.into(),
         plugin_id: row.plugin_id.into(),
         color_index: row.color_index,
@@ -336,6 +340,16 @@ impl Drop for Overview {
 
 impl Overview {
     pub(super) fn set_quota_control(window: &MainWindow, quota: QuotaControl) {
+        let weak = window.as_weak();
+        window
+            .global::<OverviewData>()
+            .on_reorder_quota(move |from, to| {
+                if let Some(window) = weak.upgrade() {
+                    window
+                        .global::<super::ui::AccountsData>()
+                        .invoke_reorder_overview(from, to);
+                }
+            });
         window.global::<OverviewData>().on_refresh_quota(move || {
             if let Err(error) = quota.refresh_all() {
                 eprintln!("请求刷新额度失败：{error}");
@@ -530,10 +544,16 @@ impl Overview {
         let block = quota_block(accounts, &Zoned::now(), order);
         let data = window.global::<OverviewData>();
         data.set_has_accounts(block.has_accounts);
-        sync_rows(
-            &self.quota_rows,
-            block.rows.into_iter().map(quota_row_view).collect(),
-        );
+        let mut rows: Vec<_> = block.rows.into_iter().map(quota_row_view).collect();
+        // 同一账户已按规则相邻；一次线性扫描给 UI 稳定的整组拖动边界。
+        for group in rows.chunk_by_mut(|a, b| a.account_id == b.account_id) {
+            let count = group.len() as i32;
+            for (offset, row) in group.iter_mut().enumerate() {
+                row.group_offset = offset as i32;
+                row.group_count = count;
+            }
+        }
+        sync_rows(&self.quota_rows, rows);
         data.set_quota_loaded(true);
     }
 

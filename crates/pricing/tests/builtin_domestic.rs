@@ -19,25 +19,28 @@ fn model<'a>(table: &'a PriceTable, id: &str) -> &'a PriceModel {
 }
 
 #[test]
-fn domestic_files_are_cny_with_source_and_checked_date() {
+fn domestic_snapshots_are_usd_with_source_and_checked_date() {
     for provider in DOMESTIC {
         let table = vendor_table(provider);
         for model in &table.models {
-            assert_eq!(model.currency, Currency::Cny, "{}", model.id);
+            assert_eq!(model.currency, Currency::Usd, "{}", model.id);
             assert!(!model.source_url.is_empty(), "{} 缺少来源链接", model.id);
-            assert_eq!(model.checked.to_string(), "2026-12-07", "{}", model.id);
+            assert_eq!(model.checked.to_string(), "2026-12-22", "{}", model.id);
         }
     }
 }
 
 #[test]
-fn domestic_price_groups_start_no_later_than_2025_01_01() {
+fn domestic_history_still_has_an_initial_group_per_tier() {
     for provider in DOMESTIC {
         let table = vendor_table(provider);
         for model in &table.models {
-            for group in &model.groups {
+            for service_tier in model.groups.iter().map(|group| group.service_tier) {
                 assert!(
-                    group.from.to_string().as_str() <= "2025-01-01",
+                    model.groups.iter().any(|group| {
+                        group.service_tier == service_tier
+                            && group.from.to_string().as_str() <= "2025-01-01"
+                    }),
                     "{} 的生效日晚于 2025-01-01，历史请求会未定价",
                     model.id
                 );
@@ -49,11 +52,15 @@ fn domestic_price_groups_start_no_later_than_2025_01_01() {
 #[test]
 fn zhipu_glm_51_upper_bound_of_32k_half_open_range_is_31999() {
     let table = vendor_table("zhipu");
-    let tiers = &model(&table, "glm-5.1").groups[0].tiers;
+    let groups = &model(&table, "glm-5.1").groups;
+    let tiers = &groups[0].tiers;
 
     assert_eq!(tiers.len(), 2);
     assert_eq!(tiers[0].prompt_max, Some(31999));
     assert_eq!(tiers[1].prompt_max, None);
+    assert_eq!(groups[1].from.to_string(), "2026-12-21");
+    assert_eq!(groups[1].tiers.len(), 1);
+    assert_eq!(groups[1].tiers[0].prompt_max, None);
 }
 
 #[test]

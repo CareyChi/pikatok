@@ -322,6 +322,8 @@ pub enum UsageGroupKey {
 /// 用量汇总中的一组。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageGroup {
+    /// Token totals by plugin, computed in the same indexed model aggregate.
+    pub plugin_tokens: BTreeMap<String, u128>,
     pub key: UsageGroupKey,
     pub session_title: Option<String>,
     /// 已知会话按插件划分；未知会话保留原有统计口径。
@@ -749,6 +751,11 @@ pub fn query_usage_groups(
             return query_session_usage_groups(connection, range, tz, plugin_id, status);
         }
     };
+    let plugin_column = if dimension == UsageDimension::Model && plugin_id.is_none() {
+        "r.plugin_id"
+    } else {
+        "NULL"
+    };
     let status_condition = match status {
         LedgerStatusFilter::All => "",
         LedgerStatusFilter::Unpriced => "WHERE r.status <> 0",
@@ -763,13 +770,14 @@ pub fn query_usage_groups(
          SELECT {key_column}, {path_column}, (r.status <> 0), r.currency,
                 SUM(r.requests), SUM(r.input), SUM(r.cache_read), SUM(r.cache_write_5m),
                 SUM(r.cache_write_1h), SUM(r.output), SUM(r.reasoning), SUM(r.cost),
-                SUM(r.timed_output), SUM(r.timed_duration_ms)
+                SUM(r.timed_output), SUM(r.timed_duration_ms), {plugin_column}
          FROM usage_rows r
          LEFT JOIN projects p ON p.id = r.project_id
          {status_condition}
-         GROUP BY {key_column}, (r.status <> 0), r.currency"
+         GROUP BY {key_column}, (r.status <> 0), r.currency, {plugin_column}"
     ))?;
     let mut rows = statement.query(params_from_iter(values))?;
+    let mut plugin_tokens = BTreeMap::<UsageGroupKey, BTreeMap<String, u128>>::new();
     let mut groups: BTreeMap<UsageGroupKey, (UsageTotals, u64, u64, u64)> = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let key = match dimension {
@@ -792,6 +800,24 @@ pub fn query_usage_groups(
         let cost: i64 = row.get(11)?;
         let timed_output = non_negative_u64(row.get(12)?, "timed_output")?;
         let timed_duration_ms = non_negative_u64(row.get(13)?, "timed_duration_ms")?;
+        if let Some(provider) = row.get::<_, Option<String>>(14)? {
+            let total = [
+                tokens.input,
+                tokens.cache_read,
+                tokens.cache_write_5m,
+                tokens.cache_write_1h,
+                tokens.output,
+                tokens.reasoning,
+            ]
+            .into_iter()
+            .map(u128::from)
+            .sum::<u128>();
+            *plugin_tokens
+                .entry(key.clone())
+                .or_default()
+                .entry(provider)
+                .or_default() += total;
+        }
         let (totals, unpriced_requests, group_timed_output, group_timed_duration_ms) =
             groups.entry(key).or_default();
         totals.add_rollup_row(requests, &tokens, &currency, cost)?;
@@ -843,6 +869,7 @@ pub fn query_usage_groups(
                     .optional()?
                     .ok_or(StoreError::InconsistentRollup)?;
                 Ok(UsageGroup {
+                    plugin_tokens: plugin_tokens.remove(&key).unwrap_or_default(),
                     key,
                     session_title: None,
                     session_plugin: None,
@@ -968,6 +995,7 @@ fn query_session_usage_groups(
             return Err(StoreError::InvalidStoredValue("cost / currency"));
         }
         groups.push(UsageGroup {
+            plugin_tokens: BTreeMap::new(),
             key: UsageGroupKey::Session(session),
             session_plugin: plugin,
             session_title: None,

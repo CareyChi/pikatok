@@ -1,0 +1,492 @@
+[
+  {
+    "id": "byteplus-official",
+    "url": "https://docs.byteplus.com/en/docs/modelark/model-pricing?redirect=1",
+    "provider": "byteplus",
+    "first_party": true,
+    "format": "table",
+    "unit": "per_million",
+    "payload": "\"MDContent\"\\s*:\\s*(?P<payload>\"(?:\\\\.|[^\"\\\\])*\")",
+    "rows": "Large language models.*Non\\\\?-audio input$",
+    "fields": {
+      "model": "Model ID",
+      "input": "Input",
+      "output": "Output",
+      "cache_read": "Cached input"
+    },
+    "required_models": [
+      "dola-seed-2-1-turbo-260628",
+      "seed-2-0-lite-260428"
+    ],
+    "required_headers": [
+      "Provider",
+      "Model ID",
+      "Prompt length (K tokens)",
+      "Input",
+      "Cached input",
+      "Cache storage",
+      "Output"
+    ],
+    "fill": [
+      "Provider",
+      "Model ID"
+    ],
+    "filters": {
+      "Provider": "^ByteDance$",
+      "Model ID": "^(?:dola-)?seed-[a-z0-9-]+$"
+    },
+    "series": [
+      {
+        "fields": {
+          "prompt_max": "=128000"
+        },
+        "filters": {
+          "Prompt length (K tokens)": "^\\[0, 128\\]$"
+        }
+      },
+      {
+        "fields": {
+          "prompt_max": "=256000"
+        },
+        "filters": {
+          "Prompt length (K tokens)": "^(?:\\[0|\\(128), 256\\]$"
+        }
+      }
+    ]
+  },
+  {
+    "id": "litellm",
+    "url": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+    "provider": "litellm",
+    "first_party": false,
+    "format": "json",
+    "unit": "per_token",
+    "rows": "/*",
+    "fields": {
+      "model": "@key",
+      "input": "/input_cost_per_token",
+      "output": "/output_cost_per_token",
+      "cache_read": "/cache_read_input_token_cost",
+      "provider": "/litellm_provider"
+    },
+    "required_models": [
+      "claude-sonnet-5-5",
+      "gemini-helium"
+    ],
+    "filters": {
+      "/mode": "^chat$",
+      "/input_cost_per_token": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+      "/output_cost_per_token": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+      "@key": "^(?:claude-[a-z0-9.-]+|gpt-[a-z0-9.-]+|o[1-9][a-z0-9.-]*|(?:gemini/gemini|deepseek/deepseek|moonshot/kimi|minimax/minimax|zai/glm|xai/grok)[a-z0-9._:-]*)$"
+    },
+    "provider_map": {
+      "anthropic": {
+        "provider": "anthropic",
+        "first_party": true
+      },
+      "openai": {
+        "provider": "openai",
+        "first_party": true
+      },
+      "gemini": {
+        "provider": "google",
+        "first_party": true
+      },
+      "deepseek": {
+        "provider": "deepseek",
+        "first_party": true
+      },
+      "moonshot": {
+        "provider": "moonshot",
+        "first_party": true
+      },
+      "minimax": {
+        "provider": "minimax",
+        "first_party": true
+      },
+      "zai": {
+        "provider": "zhipu",
+        "first_party": true
+      },
+      "xai": {
+        "provider": "xai",
+        "first_party": true
+      }
+    },
+    "model_rewrites": [
+      {
+        "pattern": "^(?:gemini|zai)/",
+        "replacement": ""
+      }
+    ],
+    "series": [
+      {
+        "fields": {},
+        "exclude": {
+          "/litellm_provider": "^anthropic$",
+          "@keys_except:cache_creation_input_token_cost_above_1hr,cache_creation_input_token_cost_above_12hr": "(?i)^(?:[a-z0-9_]+_)?(?:cost|price)(?:_[a-z0-9]+)*_above_"
+        }
+      },
+      {
+        "fields": {
+          "cache_write_5m": "/cache_creation_input_token_cost",
+          "cache_write_1h": "/cache_creation_input_token_cost_above_1hr"
+        },
+        "filters": {
+          "/litellm_provider": "^anthropic$"
+        },
+        "exclude": {
+          "@keys_except:cache_creation_input_token_cost_above_1hr,cache_creation_input_token_cost_above_12hr": "(?i)^(?:[a-z0-9_]+_)?(?:cost|price)(?:_[a-z0-9]+)*_above_"
+        }
+      },
+      {
+        "fields": {
+          "prompt_max": "=32000"
+        },
+        "filters": {
+          "/input_cost_per_token_above_32k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/output_cost_per_token_above_32k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+        },
+        "exclude": {
+          "@keys_except:cache_creation_input_token_cost_above_1hr,cache_creation_input_token_cost_above_12hr,input_cost_per_token_above_32k_tokens,output_cost_per_token_above_32k_tokens,cache_read_input_token_cost_above_32k_tokens": "(?i)^(?:[a-z0-9_]+_)?(?:cost|price)(?:_[a-z0-9]+)*_above_"
+        }
+      },
+      {
+        "fields": {
+          "input": "/input_cost_per_token_above_32k_tokens",
+          "output": "/output_cost_per_token_above_32k_tokens",
+          "cache_read": "/cache_read_input_token_cost_above_32k_tokens"
+        },
+        "filters": {
+          "/input_cost_per_token_above_32k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/output_cost_per_token_above_32k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+        },
+        "exclude": {
+          "@keys_except:cache_creation_input_token_cost_above_1hr,cache_creation_input_token_cost_above_12hr,input_cost_per_token_above_32k_tokens,output_cost_per_token_above_32k_tokens,cache_read_input_token_cost_above_32k_tokens": "(?i)^(?:[a-z0-9_]+_)?(?:cost|price)(?:_[a-z0-9]+)*_above_"
+        }
+      },
+      {
+        "fields": {
+          "prompt_max": "=100000"
+        },
+        "filters": {
+          "/input_cost_per_token_above_100k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/output_cost_per_token_above_100k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+        },
+        "exclude": {
+          "@keys_except:cache_creation_input_token_cost_above_1hr,cache_creation_input_token_cost_above_12hr,input_cost_per_token_above_100k_tokens,output_cost_per_token_above_100k_tokens,cache_read_input_token_cost_above_100k_tokens": "(?i)^(?:[a-z0-9_]+_)?(?:cost|price)(?:_[a-z0-9]+)*_above_"
+        }
+      },
+      {
+        "fields": {
+          "input": "/input_cost_per_token_above_100k_tokens",
+          "output": "/output_cost_per_token_above_100k_tokens",
+          "cache_read": "/cache_read_input_token_cost_above_100k_tokens"
+        },
+        "filters": {
+          "/input_cost_per_token_above_100k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/output_cost_per_token_above_100k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+        },
+        "exclude": {
+          "@keys_except:cache_creation_input_token_cost_above_1hr,cache_creation_input_token_cost_above_12hr,input_cost_per_token_above_100k_tokens,output_cost_per_token_above_100k_tokens,cache_read_input_token_cost_above_100k_tokens": "(?i)^(?:[a-z0-9_]+_)?(?:cost|price)(?:_[a-z0-9]+)*_above_"
+        }
+      },
+      {
+        "fields": {
+          "prompt_max": "=128000"
+        },
+        "filters": {
+          "/input_cost_per_token_above_128k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/output_cost_per_token_above_128k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+        },
+        "exclude": {
+          "@keys_except:cache_creation_input_token_cost_above_1hr,cache_creation_input_token_cost_above_12hr,input_cost_per_token_above_128k_tokens,output_cost_per_token_above_128k_tokens,cache_read_input_token_cost_above_128k_tokens": "(?i)^(?:[a-z0-9_]+_)?(?:cost|price)(?:_[a-z0-9]+)*_above_"
+        }
+      },
+      {
+        "fields": {
+          "input": "/input_cost_per_token_above_128k_tokens",
+          "output": "/output_cost_per_token_above_128k_tokens",
+          "cache_read": "/cache_read_input_token_cost_above_128k_tokens"
+        },
+        "filters": {
+          "/input_cost_per_token_above_128k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/output_cost_per_token_above_128k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+        },
+        "exclude": {
+          "@keys_except:cache_creation_input_token_cost_above_1hr,cache_creation_input_token_cost_above_12hr,input_cost_per_token_above_128k_tokens,output_cost_per_token_above_128k_tokens,cache_read_input_token_cost_above_128k_tokens": "(?i)^(?:[a-z0-9_]+_)?(?:cost|price)(?:_[a-z0-9]+)*_above_"
+        }
+      },
+      {
+        "fields": {
+          "prompt_max": "=200000"
+        },
+        "filters": {
+          "/input_cost_per_token_above_200k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/output_cost_per_token_above_200k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+        },
+        "exclude": {
+          "@keys_except:cache_creation_input_token_cost_above_1hr,cache_creation_input_token_cost_above_12hr,input_cost_per_token_above_200k_tokens,output_cost_per_token_above_200k_tokens,cache_read_input_token_cost_above_200k_tokens": "(?i)^(?:[a-z0-9_]+_)?(?:cost|price)(?:_[a-z0-9]+)*_above_"
+        }
+      },
+      {
+        "fields": {
+          "input": "/input_cost_per_token_above_200k_tokens",
+          "output": "/output_cost_per_token_above_200k_tokens",
+          "cache_read": "/cache_read_input_token_cost_above_200k_tokens"
+        },
+        "filters": {
+          "/input_cost_per_token_above_200k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/output_cost_per_token_above_200k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+        },
+        "exclude": {
+          "@keys_except:cache_creation_input_token_cost_above_1hr,cache_creation_input_token_cost_above_12hr,input_cost_per_token_above_200k_tokens,output_cost_per_token_above_200k_tokens,cache_read_input_token_cost_above_200k_tokens": "(?i)^(?:[a-z0-9_]+_)?(?:cost|price)(?:_[a-z0-9]+)*_above_"
+        }
+      },
+      {
+        "fields": {
+          "prompt_max": "=256000"
+        },
+        "filters": {
+          "/input_cost_per_token_above_256k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/output_cost_per_token_above_256k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+        },
+        "exclude": {
+          "@keys_except:cache_creation_input_token_cost_above_1hr,cache_creation_input_token_cost_above_12hr,input_cost_per_token_above_256k_tokens,output_cost_per_token_above_256k_tokens,cache_read_input_token_cost_above_256k_tokens": "(?i)^(?:[a-z0-9_]+_)?(?:cost|price)(?:_[a-z0-9]+)*_above_"
+        }
+      },
+      {
+        "fields": {
+          "input": "/input_cost_per_token_above_256k_tokens",
+          "output": "/output_cost_per_token_above_256k_tokens",
+          "cache_read": "/cache_read_input_token_cost_above_256k_tokens"
+        },
+        "filters": {
+          "/input_cost_per_token_above_256k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/output_cost_per_token_above_256k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+        },
+        "exclude": {
+          "@keys_except:cache_creation_input_token_cost_above_1hr,cache_creation_input_token_cost_above_12hr,input_cost_per_token_above_256k_tokens,output_cost_per_token_above_256k_tokens,cache_read_input_token_cost_above_256k_tokens": "(?i)^(?:[a-z0-9_]+_)?(?:cost|price)(?:_[a-z0-9]+)*_above_"
+        }
+      },
+      {
+        "fields": {
+          "prompt_max": "=272000"
+        },
+        "filters": {
+          "/input_cost_per_token_above_272k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/output_cost_per_token_above_272k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+        },
+        "exclude": {
+          "@keys_except:cache_creation_input_token_cost_above_1hr,cache_creation_input_token_cost_above_12hr,input_cost_per_token_above_272k_tokens,output_cost_per_token_above_272k_tokens,cache_read_input_token_cost_above_272k_tokens": "(?i)^(?:[a-z0-9_]+_)?(?:cost|price)(?:_[a-z0-9]+)*_above_"
+        }
+      },
+      {
+        "fields": {
+          "input": "/input_cost_per_token_above_272k_tokens",
+          "output": "/output_cost_per_token_above_272k_tokens",
+          "cache_read": "/cache_read_input_token_cost_above_272k_tokens"
+        },
+        "filters": {
+          "/input_cost_per_token_above_272k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/output_cost_per_token_above_272k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+        },
+        "exclude": {
+          "@keys_except:cache_creation_input_token_cost_above_1hr,cache_creation_input_token_cost_above_12hr,input_cost_per_token_above_272k_tokens,output_cost_per_token_above_272k_tokens,cache_read_input_token_cost_above_272k_tokens": "(?i)^(?:[a-z0-9_]+_)?(?:cost|price)(?:_[a-z0-9]+)*_above_"
+        }
+      },
+      {
+        "fields": {
+          "prompt_max": "=512000"
+        },
+        "filters": {
+          "/input_cost_per_token_above_512k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/output_cost_per_token_above_512k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+        },
+        "exclude": {
+          "@keys_except:cache_creation_input_token_cost_above_1hr,cache_creation_input_token_cost_above_12hr,input_cost_per_token_above_512k_tokens,output_cost_per_token_above_512k_tokens,cache_read_input_token_cost_above_512k_tokens": "(?i)^(?:[a-z0-9_]+_)?(?:cost|price)(?:_[a-z0-9]+)*_above_"
+        }
+      },
+      {
+        "fields": {
+          "input": "/input_cost_per_token_above_512k_tokens",
+          "output": "/output_cost_per_token_above_512k_tokens",
+          "cache_read": "/cache_read_input_token_cost_above_512k_tokens"
+        },
+        "filters": {
+          "/input_cost_per_token_above_512k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/output_cost_per_token_above_512k_tokens": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+        },
+        "exclude": {
+          "@keys_except:cache_creation_input_token_cost_above_1hr,cache_creation_input_token_cost_above_12hr,input_cost_per_token_above_512k_tokens,output_cost_per_token_above_512k_tokens,cache_read_input_token_cost_above_512k_tokens": "(?i)^(?:[a-z0-9_]+_)?(?:cost|price)(?:_[a-z0-9]+)*_above_"
+        }
+      }
+    ]
+  },
+  {
+    "id": "models.dev",
+    "url": "https://models.dev/api.json",
+    "provider": "models.dev",
+    "first_party": false,
+    "format": "json",
+    "unit": "per_million",
+    "rows": "/*/models/*",
+    "fields": {
+      "model": "@key",
+      "input": "/cost/input",
+      "output": "/cost/output",
+      "cache_read": "/cost/cache_read",
+      "provider": "@parent"
+    },
+    "filters": {
+      "/cost/input": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+      "/cost/output": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+      "@key": "^(?:[a-zA-Z0-9][a-zA-Z0-9._:-]*/){0,2}[a-zA-Z0-9][a-zA-Z0-9._:+-]*$"
+    },
+    "required_models": [
+      "claude-sonnet-5-5",
+      "gemini-helium"
+    ],
+    "provider_map": {
+      "anthropic": {
+        "provider": "anthropic",
+        "first_party": true
+      },
+      "openai": {
+        "provider": "openai",
+        "first_party": true
+      },
+      "google": {
+        "provider": "google",
+        "first_party": true
+      },
+      "deepseek": {
+        "provider": "deepseek",
+        "first_party": true
+      },
+      "xai": {
+        "provider": "xai",
+        "first_party": true
+      },
+      "moonshotai": {
+        "provider": "moonshot",
+        "first_party": true
+      },
+      "minimax": {
+        "provider": "minimax",
+        "first_party": true
+      },
+      "zai": {
+        "provider": "zhipu",
+        "first_party": true
+      },
+      "novita-ai": {
+        "provider": "novita",
+        "first_party": false
+      },
+      "opencode": {
+        "provider": "opencode",
+        "first_party": false
+      },
+      "ollama-cloud": {
+        "provider": "ollama",
+        "first_party": false
+      },
+      "zenmux": {
+        "provider": "zenmux",
+        "first_party": false
+      },
+      "openrouter": {
+        "provider": "openrouter",
+        "first_party": false
+      }
+    },
+    "series": [
+      {
+        "fields": {},
+        "exclude": {
+          "/cost/tiers/0": ".",
+          "/cost/context_over_200k": ".",
+          "@parent": "^(?:anthropic|minimax)$"
+        }
+      },
+      {
+        "fields": {},
+        "filters": {
+          "@parent": "^minimax$",
+          "@key": "(?i)^minimax-"
+        },
+        "exclude": {
+          "/cost/tiers/0": ".",
+          "/cost/context_over_200k": "."
+        }
+      },
+      {
+        "fields": {
+          "cache_write_5m": "/cost/cache_write"
+        },
+        "filters": {
+          "@parent": "^anthropic$"
+        },
+        "exclude": {
+          "/cost/tiers/0": ".",
+          "/cost/context_over_200k": "."
+        }
+      },
+      {
+        "fields": {
+          "prompt_max": "/cost/tiers/0/tier/size"
+        },
+        "filters": {
+          "/cost/tiers/0/tier/type": "^context$",
+          "/cost/tiers/0/input": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/cost/tiers/0/output": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+        },
+        "exclude": {
+          "/cost/tiers/1": "."
+        }
+      },
+      {
+        "fields": {
+          "input": "/cost/tiers/0/input",
+          "output": "/cost/tiers/0/output",
+          "cache_read": "/cost/tiers/0/cache_read"
+        },
+        "filters": {
+          "/cost/tiers/0/tier/type": "^context$",
+          "/cost/tiers/0/input": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/cost/tiers/0/output": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+        },
+        "exclude": {
+          "/cost/tiers/1": "."
+        }
+      }
+    ]
+  },
+  {
+    "id": "openrouter",
+    "url": "https://openrouter.ai/api/v1/models",
+    "provider": "openrouter",
+    "first_party": false,
+    "format": "json",
+    "rows": "/data",
+    "unit": "per_token",
+    "filters": {
+      "/pricing/prompt": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+      "/pricing/completion": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+    },
+    "exclude": {
+      "/pricing/input_cache_read": "^-"
+    },
+    "fields": {
+      "model": "/id",
+      "input": "/pricing/prompt",
+      "output": "/pricing/completion",
+      "cache_read": "/pricing/input_cache_read"
+    },
+    "required_models": [
+      "prime-intellect/intellect-4",
+      "meta/muse-glimmer-1.5"
+    ]
+  }
+]

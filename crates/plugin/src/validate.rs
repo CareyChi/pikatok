@@ -54,6 +54,7 @@ pub enum Rule {
     LanguageCode,
     LanguageMessage,
     Placeholder,
+    PricingSource,
 }
 
 /// 占位符：`{}` 按出现顺序取参数，`{N}` 按序号取参数。
@@ -208,6 +209,15 @@ impl Validator<'_> {
             || matches!(e.key, Some(ExprKey::Flag(false)))
             || (matches!(e.key, Some(ExprKey::Expr(_))) && e.elapsed.is_none())
             || e.raw_hash == Some(false);
+        if let Some(unless) = &e.unless
+            && (e.find.is_none() || e.default.is_some() || !unless.item.starts_with('/'))
+        {
+            self.error(
+                Rule::Expression,
+                &format!("{p}.unless"),
+                "unless 仅用于无默认值的 find，且 item 须为 JSON Pointer",
+            );
+        }
         if forms.iter().filter(|x| **x).count() != 1 || bad_parts {
             self.error(Rule::Expression, p, "表达式必须且只能使用一种完整写法");
         }
@@ -727,6 +737,25 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
         violations: Vec::new(),
     };
     let info = &manifest.plugin;
+    if info.prices_priority && info.prices_json.is_none() {
+        v.error(
+            Rule::PricingSource,
+            "plugin.prices_priority",
+            "优先内置价需要 prices_json",
+        );
+    }
+    if let Some(pricing) = &manifest.pricing {
+        let mut ids = HashSet::new();
+        for (i, source) in pricing.source.iter().enumerate() {
+            let location = format!("pricing.source[{i}]");
+            if !ids.insert(source.id.as_str()) {
+                v.error(Rule::PricingSource, &location, "来源标识重复");
+            }
+            if let Err(error) = source.validate() {
+                v.error(Rule::PricingSource, &location, &error.to_string());
+            }
+        }
+    }
     if let Some(d) = &manifest.detect {
         use crate::schema;
         use regex::Regex;
@@ -1249,6 +1278,40 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
         }
         if quota.refresh_secs.is_some_and(|n| n < 60) {
             v.error(Rule::Report, "quota.refresh_secs", "刷新间隔不能小于 60 秒");
+        }
+        let mut groups = HashSet::new();
+        for (i, group) in quota.group.iter().enumerate() {
+            let p = format!("quota.group[{i}]");
+            if group.name.trim().is_empty() || !groups.insert(&group.name) {
+                v.error(
+                    Rule::DuplicateId,
+                    &format!("{p}.name"),
+                    "分组名不能为空或重复",
+                );
+            }
+            if group.default_visible == Some(false)
+                && group
+                    .toggle_label
+                    .as_ref()
+                    .is_none_or(|label| label.trim().is_empty())
+            {
+                v.error(
+                    Rule::Report,
+                    &format!("{p}.toggle_label"),
+                    "默认隐藏的分组须有开关文案",
+                );
+            }
+            if group.badge_plugin.as_ref().is_some_and(|id| {
+                !regex::Regex::new(r"^[a-z0-9][a-z0-9-]{1,39}$")
+                    .unwrap()
+                    .is_match(id)
+            }) {
+                v.error(
+                    Rule::Report,
+                    &format!("{p}.badge_plugin"),
+                    "角标插件标识无效",
+                );
+            }
         }
         let mut ids = HashSet::new();
         for (i, request) in quota.request.iter().enumerate() {

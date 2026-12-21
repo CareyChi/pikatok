@@ -243,6 +243,18 @@ pub fn set_window_cloaked(window: &slint::Window, cloaked: bool) -> io::Result<(
     result
 }
 
+/// 在已有 HWND 上以不激活方式恢复最小化。
+#[cfg(windows)]
+pub fn show_minimized_without_activation(window: &slint::Window) -> io::Result<()> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWMINNOACTIVE, ShowWindow};
+    let handle = win32_handle(window)?;
+    // SAFETY: 句柄属于界面线程上的窗口；ShowWindow 返回此前的可见状态。
+    unsafe {
+        ShowWindow(handle, SW_SHOWMINNOACTIVE);
+    }
+    Ok(())
+}
+
 /// 把置顶窗口提到最上层，不改变焦点。
 #[cfg(target_os = "windows")]
 pub fn raise_window(window: &slint::Window) -> io::Result<()> {

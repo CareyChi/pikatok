@@ -603,6 +603,41 @@ fn plugin_filter_limits_every_aggregate_to_that_plugin() {
     assert_eq!(only_beta.unpriced.by_plugin["plugin-beta"], 1);
     assert_eq!(only_beta.previous.requests, 0);
 
+    let groups = query_usage_groups(
+        &conn,
+        UsageDimension::Model,
+        range,
+        &tz,
+        None,
+        LedgerStatusFilter::All,
+    )
+    .unwrap();
+    let (alpha, beta_tokens) = groups.iter().fold((0, 0), |(alpha, beta), group| {
+        (
+            alpha
+                + group
+                    .plugin_tokens
+                    .get("plugin-alpha")
+                    .copied()
+                    .unwrap_or(0),
+            beta + group.plugin_tokens.get("plugin-beta").copied().unwrap_or(0),
+        )
+    });
+    assert!(alpha > 0 && beta_tokens > 800);
+    assert!(
+        query_usage_groups(
+            &conn,
+            UsageDimension::Model,
+            range,
+            &tz,
+            beta,
+            LedgerStatusFilter::All
+        )
+        .unwrap()
+        .iter()
+        .all(|group| group.plugin_tokens.is_empty())
+    );
+
     // 上一范围内只有 plugin-alpha 的 r5。
     let only_alpha = report(previous, Some("plugin-alpha"));
     assert_eq!(only_alpha.summary.totals.requests, 4);

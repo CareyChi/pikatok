@@ -1,0 +1,767 @@
+//! Minimal public shapes. No full pages or authenticated records are needed.
+use plugin::parse_manifest;
+use pricing::{
+    PriceModel,
+    sources::{SourceError, extract},
+};
+
+macro_rules! prices {
+    ($plugin:literal, $body:expr) => {{
+        let manifest = parse_manifest(include_str!(concat!(
+            "../../../plugins/",
+            $plugin,
+            "/plugin.toml"
+        )))
+        .unwrap();
+        let pricing = manifest.pricing.unwrap();
+        let body: &str = $body;
+        extract(
+            &pricing.source[0],
+            body.as_bytes(),
+            jiff::civil::date(2026, 12, 21),
+        )
+        .unwrap_or_else(|error| panic!("{}: {error}", $plugin))
+        .models
+    }};
+}
+
+fn assert_quote(models: &[PriceModel], id: &str, input: i64, output: i64, read: Option<i64>) {
+    let model = models.iter().find(|row| row.id == id).expect(id);
+    let row = &model.groups[0].tiers[0];
+    assert_eq!(
+        (row.input, row.output, row.cache_read),
+        (Some(input), Some(output), read),
+        "{id}"
+    );
+}
+
+fn table(headers: &[&str], rows: &[&[&str]]) -> String {
+    let header = headers
+        .iter()
+        .map(|v| format!("<th>{v}</th>"))
+        .collect::<String>();
+    let rows = rows
+        .iter()
+        .map(|row| {
+            let cells = row
+                .iter()
+                .map(|v| format!("<td>{v}</td>"))
+                .collect::<String>();
+            format!("<tr>{cells}</tr>")
+        })
+        .collect::<String>();
+    format!("<table><tr>{header}</tr>{rows}</table>")
+}
+
+#[test]
+fn stepfun_tencent_and_mimo_select_the_text_realtime_tariffs() {
+    let body = format!(
+        "<h3>Pricing for Multimodal Reasoning Models</h3>{}",
+        table(
+            &[
+                "Model",
+                "Billing unit",
+                "Input (cache miss)",
+                "Input (cache hit)",
+                "Output"
+            ],
+            &[
+                &["step-5", "1M tokens", "$1.00", "$0.10", "$2.70"],
+                &["step-3.7-flash", "1M tokens", "$0.20", "$0.04", "$1.15"]
+            ]
+        )
+    );
+    assert_quote(
+        &prices!("stepfun", &body),
+        "step-5",
+        1_000_000,
+        2_700_000,
+        Some(100_000),
+    );
+    let body = "<table><tr><td>Model (API Parameter)</td><td>Input Tokens (USD / million tokens)</td><td>Output Tokens (USD / million tokens)</td><td>Cache (USD / million tokens)</td></tr>\
+        <tr><td>hy4</td><td>0.834</td><td>2.501</td><td>0.042</td></tr>\
+        <tr><td>hy4-flash</td><td>0.07</td><td>0.281</td><td>0.003</td></tr>\
+        <tr><td>deepseek/deepseek-v4-pro</td><td>0.66</td><td>1.98</td><td>0.022</td></tr></table>";
+    let models = prices!("codebuddy", &body);
+    assert_quote(&models, "hy4", 834_000, 2_501_000, Some(42_000));
+    assert_eq!(models.len(), 2);
+    let headers = [
+        "Inference Type",
+        "Model Name",
+        "Input (Cache Hit)",
+        "Input (Cache Miss)",
+        "Output",
+    ];
+    let domestic = table(
+        &headers,
+        &[&["Real-time API", "mimo-v2.6-pro", "¥0.025", "¥3", "¥6"]],
+    );
+    let international = table(
+        &headers,
+        &[
+            &[
+                "Real-time API",
+                "mimo-v2.6-pro",
+                "$0.0036",
+                "$0.435",
+                "$0.87",
+            ],
+            &["", "mimo-v2.6-flash", "$0.0028", "$0.14", "$0.28"],
+            &["Batch API", "mimo-v2.6-pro", "$0.0018", "$0.2175", "$0.435"],
+        ],
+    );
+    let body = format!(
+        "<h2>Domestic Pricing of the Model</h2>{domestic}<h2>Overseas Pricing of the Model</h2>{international}"
+    );
+    let models = prices!("xiaomi-mimo", &body);
+    assert_quote(&models, "mimo-v2.6-pro", 435_000, 870_000, Some(3_600));
+    assert_quote(&models, "mimo-v2.6-flash", 140_000, 280_000, Some(2_800));
+}
+
+#[test]
+fn gateways_are_scoped_and_dont_confuse_units_or_discount_rules() {
+    let novita = r#"{"data":[
+        {"id":"tencent/hy4","pricing":{"prompt":{"price_per_m":4170,"price_per_m_decimal":"0.417"},"completion":{"price_per_m_decimal":"1.2505"},"input_cache_read":{"price_per_m_decimal":"0.021"}}},
+        {"id":"deepseek/deepseek-v4.1-flash-1214","pricing":{"prompt":{"price_per_m_decimal":"0.30"},"completion":{"price_per_m_decimal":"1.20"}}}
+    ]}"#;
+    let models = prices!("novita", novita);
+    assert_quote(
+        &models,
+        "novita/tencent/hy4",
+        417_000,
+        1_250_500,
+        Some(21_000),
+    );
+    assert_eq!(
+        models
+            .iter()
+            .find(|v| v.id.ends_with("/hy4"))
+            .unwrap()
+            .matches,
+        ["novita/tencent/hy4"]
+    );
+    let router = r#"{"data":[
+        {"id":"prime-intellect/intellect-4","pricing":{"prompt":"1e-7","completion":"0.0000004","input_cache_read":"0.00000001"}},
+        {"id":"meta/muse-glimmer-1.5","pricing":{"prompt":"0.0000003","completion":"1.2e-6","input_cache_read":"4e-8"}}
+    ]}"#;
+    assert_quote(
+        &prices!("openrouter", router),
+        "openrouter/prime-intellect/intellect-4",
+        100_000,
+        400_000,
+        Some(10_000),
+    );
+    let zenmux = r#"{"data":[
+        {"id":"meituan/longcat-2.6-flash-preview","pricings":{"prompt":[{"unit":"perMTokens","currency":"USD","value":0.75}],"completion":[{"unit":"perMTokens","currency":"USD","value":3}],"input_cache_read":[{"unit":"perMTokens","currency":"USD","value":0.015}]}},
+        {"id":"google/gemini-helium","pricings":{"prompt":[{"unit":"perMTokens","currency":"USD","value":1.5}],"completion":[{"unit":"perMTokens","currency":"USD","value":7.5}],"input_cache_read":[{"unit":"perMTokens","currency":"USD","value":0.075}]}},
+        {"id":"unsupported/ambiguous","pricings":{"prompt":[{"unit":"perMTokens","currency":"USD","value":1.5},{"unit":"perMTokens","currency":"USD","value":2}],"completion":[{"unit":"perMTokens","currency":"USD","value":7.5}]}},
+        {"id":"unsupported/submicro","pricings":{"prompt":[{"unit":"perMTokens","currency":"USD","value":0.44785478}],"completion":[{"unit":"perMTokens","currency":"USD","value":2.23927388}]}}
+    ]}"#;
+    let models = prices!("zenmux", zenmux);
+    assert_quote(
+        &models,
+        "zenmux/google/gemini-helium",
+        1_500_000,
+        7_500_000,
+        Some(75_000),
+    );
+    assert_eq!(models.len(), 2);
+    let ollama = table(
+        &["Model", "Input", "Cached input", "Output"],
+        &[
+            &["beam", "$0.125", "$0.015", "$0.40"],
+            &["gemma4", "$0.14", "$0.05", "$0.40"],
+            &["beam (Off-Peak)", "$0.06", "$0.009", "$0.20"],
+            &["clef", "$0.24", "-", "-"],
+        ],
+    );
+    let models = prices!("ollama-cloud", &ollama);
+    assert_quote(&models, "ollama/beam", 125_000, 400_000, Some(15_000));
+    assert_eq!(models.len(), 2);
+    let opencode = format!(
+        "<h1>Console models</h1><h2>Pricing</h2>{}",
+        table(
+            &["Model", "Input", "Output", "Cached Read", "Cached Write"],
+            &[
+                &["Claude Sonnet 5.5", "$2.00", "$10.00", "$0.10", "$2.50"],
+                &["Gemini Helium", "$1.50", "$7.50", "$0.075", "-"],
+            ]
+        )
+    );
+    assert_quote(
+        &prices!("opencode", &opencode),
+        "opencode/claude-sonnet-5-5",
+        2_000_000,
+        10_000_000,
+        Some(100_000),
+    );
+}
+
+#[test]
+fn origin_markdown_and_small_embedded_shapes_keep_exact_amounts() {
+    let anth = "| Claude Sonnet 5.5 | $2 / MTok | $2.50 / MTok | $4 / MTok | $0.10 / MTok<sup>2</sup> | $10 / MTok |\n| Claude Fable 5.2 | $8 / MTok | $10 / MTok | $16 / MTok | $0.20 / MTok | $40 / MTok |";
+    assert_quote(
+        &prices!("claude-code", anth),
+        "claude-sonnet-5-5",
+        2_000_000,
+        10_000_000,
+        Some(100_000),
+    );
+    let openai = "### Standard pricing data\n| Model | Short context input | Short context output | Short context cached input | Short context 30m write | Long context input | Long context output | Long context cached input | Long context 30m write |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- |\n| gpt-6.3-astra | $8 | $40 | $0.40 | $10 | $16 | $60 | $0.8 | $20 |\n\n| Model | Input | Output | Cached input |\n| --- | --- | --- | --- |\n| gpt-5.4-mini | $0.75 | $4.50 | $0.075 |";
+    let models = prices!("codex", openai);
+    assert_quote(
+        &models,
+        "gpt-6.3-astra",
+        8_000_000,
+        40_000_000,
+        Some(400_000),
+    );
+    assert_eq!(
+        models
+            .iter()
+            .find(|v| v.id == "gpt-6.3-astra")
+            .unwrap()
+            .groups[0]
+            .tiers[0]
+            .prompt_max,
+        Some(272_000)
+    );
+    let kimi = r#"[[jsx(link,{children:`kimi-k3.1-pro`}),`$2.00 / MTok`,`$10.00 / MTok`,`$0.20 / MTok`,`$2.00 / MTok`,`$4.00 / MTok`],[`kimi-k2.7-code`,`$0.95 / MTok`,`$4.00 / MTok`,`$0.19 / MTok`]]"#;
+    assert_quote(
+        &prices!("kimi-code", kimi),
+        "kimi-k2.7-code",
+        950_000,
+        4_000_000,
+        Some(190_000),
+    );
+    let minimax = "| **MiniMax-M4** | \\$0.80 | \\$3.10 | \\$0.05 |\n| **MiniMax-M3.1-Flash** | \\$0.15 | \\$0.60 | \\$0.015 |\n| **MiniMax-M4** US Hosting (by partners) | \\$1.20 | \\$4.65 | \\$0.075 |";
+    assert_quote(
+        &prices!("minimax-coding", minimax),
+        "minimax-m4",
+        800_000,
+        3_100_000,
+        Some(50_000),
+    );
+    let zai = r#"### Latest Models
+| Model | Input | Cached Input | Output |
+| :- | :- | :- | :- |
+| GLM-5.4 | \$1.4 | \$0.26 | \$4.4 |
+| GLM-5.3-Flash | \$0.15 | \$0.03 | \$0.50 |"#;
+    assert_quote(
+        &prices!("zcode", zai),
+        "glm-5.4",
+        1_400_000,
+        4_400_000,
+        Some(260_000),
+    );
+    let xai = "## Models\n| Model | Input / 1M tokens | Cached input / 1M tokens | Output / 1M tokens |\n| --- | --- | --- | --- |\n| grok-4.7 (< 200k prompt tokens) | $2 | $0.50 | $6 |\n| grok-4.7 (≥ 200k prompt tokens) | $4 | $1 | $12 |\n| grok-4.6 (< 200k prompt tokens) | $2 | $0.50 | $6 |\n| grok-4.6 (≥ 200k prompt tokens) | $4 | $1 | $12 |";
+    let models = prices!("grok-build", xai);
+    assert_quote(&models, "grok-4.7", 2_000_000, 6_000_000, Some(500_000));
+    assert_eq!(models[0].groups[0].tiers[0].prompt_max, Some(199_999));
+    let ds = "| MODEL | MODEL | MODEL | deepseek-flash(1) | deepseek-v4-pro |\n| PRICING(2) | 1M INPUT TOKENS / (CACHE HIT) | PEAK | $0.006 | $0.044 |\n| PRICING(2) | 1M INPUT TOKENS / (CACHE MISS) | PEAK | $0.3 | $1.32 |\n| PRICING(2) | 1M OUTPUT TOKENS | PEAK | $1.2 | $3.96 |";
+    assert_quote(
+        &prices!("deepseek", ds),
+        "deepseek-v4.1-flash-1214",
+        300_000,
+        1_200_000,
+        Some(6_000),
+    );
+}
+
+fn gemini_flat(id: &str, free: &str, input: &str, output: &str, hit: &str) -> String {
+    format!(
+        r#"## Gemini {{#{id}}}
+
+Standard
+
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;{free}&lt;/th&gt;&lt;th&gt;{input}&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price (including thinking tokens)&lt;/td&gt;&lt;td&gt;{free}&lt;/td&gt;&lt;td&gt;{output}&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Context caching price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;{hit}&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+"#
+    )
+}
+
+fn gemini_required_models() -> String {
+    gemini_flat(
+        "gemini-4-carbon",
+        "Not available",
+        "$4.00",
+        "$20.00",
+        "$0.20",
+    ) + &gemini_flat("gemini-4-neon", "Not available", "$3.00", "$15.00", "$0.15")
+        + &gemini_flat(
+            "gemini-helium",
+            "Free of charge",
+            "$1.50",
+            "$7.50",
+            "$0.075 Implicit caching only (explicit caching is not supported).",
+        )
+        + &gemini_flat(
+            "gemini-4-hydrogen",
+            "Free of charge",
+            "$1.50",
+            "$7.50",
+            "$0.075",
+        )
+        + &gemini_flat(
+            "gemini-3.5-flash-lite",
+            "Free of charge",
+            "$0.30 (text / image / video / audio)",
+            "$2.50",
+            "$0.03\n$1.00 / 1,000,000 tokens per hour (storage price)",
+        )
+}
+
+#[test]
+fn escaped_html_pricing_uses_only_published_international_and_paid_tables() {
+    let tiered = r#"## Gemini 3.1 Pro Preview {#gemini-3.1-pro-preview}
+
+*[`gemini-3.1-pro-preview`](/docs/models/gemini-3.1-pro-preview#customtools)*
+
+Standard
+
+&lt;table&gt;
+&lt;thead&gt;&lt;tr&gt;&lt;th&gt;Feature&lt;/th&gt;&lt;th&gt;Free Tier&lt;/th&gt;&lt;th&gt;Paid Tier, per 1M tokens in USD&lt;/th&gt;&lt;/tr&gt;&lt;/thead&gt;
+&lt;tbody&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Not available&lt;/th&gt;&lt;th&gt;$2.00, prompts &lt;= 200k tokens
+$4.00, prompts &gt; 200k tokens&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price (including thinking tokens)&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$12.00, prompts &lt;= 200k tokens
+$18.00, prompts &gt; 200k&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Context caching price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$0.20, prompts &lt;= 200k tokens
+$0.40, prompts &gt; 200k
+$4.50 / 1,000,000 tokens per hour (storage price)&lt;/td&gt;&lt;/tr&gt;
+&lt;/tbody&gt;
+&lt;/table&gt;
+"#;
+    let scheduled = gemini_flat(
+        "gemini-3.8-flash",
+        "Free of charge",
+        "$0.75 through December 31, 2026.\n$1.50 starting January 1, 2027.",
+        "$3.75 through December 31, 2026.\n$7.50 starting January 1, 2027.",
+        "$0.075 through December 31, 2026.\n$0.15 starting January 1, 2027.",
+    );
+    let audio_and_image = gemini_flat(
+        "gemini-tts-demo",
+        "Free of charge",
+        "$0.50 (text)",
+        "$10.00 (audio)",
+        "Not available",
+    ) + &gemini_flat(
+        "gemini-image-demo",
+        "Not available",
+        "$0.50 (text/image)",
+        "$3.00 (text and thinking)\n$60.00 (images)",
+        "Not available",
+    );
+    let google = gemini_required_models()
+        + &gemini_flat(
+            "gemini-next-text",
+            "Not available",
+            "$0.25 (text / image / video)\n$0.50 (audio)",
+            "$1.50",
+            "$0.025 (text / image / video)\n$0.05 (audio)\n$1.00 / 1,000,000 tokens per hour (storage price)",
+        )
+        + tiered
+        + &scheduled
+        + &audio_and_image;
+    let models = prices!("gemini-cli", &google);
+    assert_eq!(models, prices!("antigravity", &google));
+    assert_eq!(models.len(), 7);
+    assert_quote(&models, "gemini-helium", 1_500_000, 7_500_000, Some(75_000));
+    assert_quote(
+        &models,
+        "gemini-3.5-flash-lite",
+        300_000,
+        2_500_000,
+        Some(30_000),
+    );
+    assert_quote(
+        &models,
+        "gemini-next-text",
+        250_000,
+        1_500_000,
+        Some(25_000),
+    );
+    let pro = models
+        .iter()
+        .find(|row| row.id == "gemini-3.1-pro-preview")
+        .expect("gemini-3.1-pro-preview");
+    let tiers = &pro.groups[0].tiers;
+    assert_eq!(tiers.len(), 2);
+    assert_eq!(
+        (
+            tiers[0].prompt_max,
+            tiers[0].input,
+            tiers[0].output,
+            tiers[0].cache_read
+        ),
+        (
+            Some(200_000),
+            Some(2_000_000),
+            Some(12_000_000),
+            Some(200_000)
+        )
+    );
+    assert_eq!(
+        (
+            tiers[1].prompt_max,
+            tiers[1].input,
+            tiers[1].output,
+            tiers[1].cache_read
+        ),
+        (None, Some(4_000_000), Some(18_000_000), Some(400_000))
+    );
+    for excluded in ["gemini-3.8-flash", "gemini-tts-demo", "gemini-image-demo"] {
+        assert!(
+            models.iter().all(|row| row.id != excluded),
+            "{excluded} 不应被提取"
+        );
+    }
+    let qwen = r#"<Tab title="Singapore">
+<table><tr><td>qwen4-max </td><td>International</td><td>Non-thinking and thinking modes</td><td>0\<Token≤1M</td><td>\$1.5</td><td>\$4.5</td></tr>
+<tr><td>qwen3.8-max </td><td>International</td><td>Non-thinking and thinking modes</td><td>0\<Token≤1M</td><td>\$2</td><td>\$6</td></tr></table></Tab>"#;
+    assert_quote(
+        &prices!("qoder-cn", qwen),
+        "qwen3.8-max",
+        2_000_000,
+        6_000_000,
+        None,
+    );
+    let sense = "The model's API is priced at US$0.15 per million input tokens and US$0.60 per million output tokens, with cached input tokens priced at US$0.015 per million tokens.";
+    assert_quote(
+        &prices!("raccoon-work", sense),
+        "sensenova-6.9-flash",
+        150_000,
+        600_000,
+        Some(15_000),
+    );
+}
+
+#[test]
+fn google_pricing_guards_headings_sections_caching_thresholds_and_required_models() {
+    let body = gemini_required_models()
+        // ### 锚点不得被当成模型标题
+        + r#"### Notes {#notes}
+
+Standard
+
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Not available&lt;/th&gt;&lt;th&gt;$1.00&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;th&gt;$2.00&lt;/th&gt;&lt;/tr&gt;
+&lt;/table&gt;
+### Notes Valid {#notes-valid}
+
+Standard
+
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Not available&lt;/th&gt;&lt;th&gt;$1.00&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$2.00&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+"#
+        // 标题与 Standard 之间有普通 ### 及更深标题时仍可提取
+        + r#"## Gemini With Subheading {#gemini-with-sub}
+
+### Overview
+Details about this model.
+
+#### Capabilities
+Text and multimodal input.
+
+Standard
+
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Free of charge&lt;/th&gt;&lt;th&gt;$0.40&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price&lt;/td&gt;&lt;td&gt;Free of charge&lt;/td&gt;&lt;td&gt;$1.60&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Context caching price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;Free of charge&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+"#
+        // 页面上确实没有缓存行（表尾或其他特性行紧随输出行）时仍可提取
+        + r#"## Gemini No Cache End {#gemini-no-cache-end}
+
+Standard
+
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Not available&lt;/th&gt;&lt;th&gt;$0.60&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$2.40&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+
+## Gemini No Cache Grounding {#gemini-no-cache-grounding}
+
+Standard
+
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Not available&lt;/th&gt;&lt;th&gt;$0.70&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$2.80&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Grounding with Google Search&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$35 / 1,000 requests&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+"#
+        // 不跨二级标题：无 Standard 表的模型不得吃掉下一节模型的价格
+        + r#"## Gemini Empty Section {#gemini-empty-section}
+
+Coming soon.
+
+## Gemini Next Section {#gemini-next-section}
+
+Standard
+
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Not available&lt;/th&gt;&lt;th&gt;$0.80&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$3.20&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+"#
+        // 缩进的二级标题同样终止当前模型小节
+        + r#"## Gemini Indented Next Empty {#gemini-indented-next-empty}
+
+Coming soon.
+
+  ## Gemini Indented Next Target {#gemini-indented-next-target}
+
+Standard
+
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Not available&lt;/th&gt;&lt;th&gt;$0.90&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$3.60&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+"#
+        // Batch / Flex / Priority 小节不得当成 Standard（含缩进、粗体强调与 HTML 标题）
+        + r#"## Gemini Batch Only {#gemini-batch-only}
+
+### Batch
+
+Standard
+
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Not available&lt;/th&gt;&lt;th&gt;$0.50&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$2.50&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+
+## Gemini Indented Batch {#gemini-indented-batch}
+
+  ### Batch
+
+Standard
+
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Not available&lt;/th&gt;&lt;th&gt;$0.50&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$2.50&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+
+## Gemini Bold Batch {#gemini-bold-batch}
+
+### **Batch**
+
+Standard
+
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Not available&lt;/th&gt;&lt;th&gt;$0.50&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$2.50&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+
+## Gemini Html Batch {#gemini-html-batch}
+
+<h3>Batch</h3>
+
+Standard
+
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Not available&lt;/th&gt;&lt;th&gt;$0.50&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$2.50&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+
+## Gemini Flex Prose {#gemini-flex-prose}
+
+### Flex
+
+50% discount from Standard
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Not available&lt;/th&gt;&lt;th&gt;$0.50&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$2.50&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+
+## Gemini Priority Only {#gemini-priority-only}
+
+### Priority
+
+Standard
+
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Not available&lt;/th&gt;&lt;th&gt;$2.00&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$8.00&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+"#
+        // 仅缓存单元格含未来价时整个模型不提取（含 Implicit 与存储价后缀跨行未来价、分档缓存未来价）
+        + &gemini_flat(
+            "gemini-cache-future",
+            "Free of charge",
+            "$1.00",
+            "$5.00",
+            "$0.10 through December 31, 2026.\n$0.20 starting January 1, 2027.",
+        )
+        + &gemini_flat(
+            "gemini-cache-implicit-future",
+            "Free of charge",
+            "$1.00",
+            "$5.00",
+            "$0.10 Implicit caching only (explicit caching is not supported).\n$0.15 starting January 1, 2027.",
+        )
+        + &gemini_flat(
+            "gemini-cache-storage-future",
+            "Free of charge",
+            "$1.00",
+            "$5.00",
+            "$0.10\n$1.00 / 1,000,000 tokens per hour (storage price)\n$0.15 starting January 1, 2027.",
+        )
+        + r#"## Gemini Tier Cache Future {#gemini-tier-cache-future}
+
+Standard
+
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Not available&lt;/th&gt;&lt;th&gt;$2.00, prompts &lt;= 200k tokens
+$4.00, prompts &gt; 200k tokens&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$12.00, prompts &lt;= 200k tokens
+$18.00, prompts &gt; 200k&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Context caching price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$0.20, prompts &lt;= 200k tokens
+$0.40, prompts &gt; 200k
+$4.50 / 1,000,000 tokens per hour (storage price)
+$0.30 starting January 1, 2027.&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+"#
+        // 分档阈值不一致或非 200k 时整个模型不提取
+        + r#"## Gemini Tier Mismatch Input {#gemini-tier-mismatch-input}
+
+Standard
+
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Not available&lt;/th&gt;&lt;th&gt;$2.00, prompts &lt;= 200k tokens
+$4.00, prompts &gt; 256k tokens&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$12.00, prompts &lt;= 200k tokens
+$18.00, prompts &gt; 200k&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+
+## Gemini Tier Mismatch Output {#gemini-tier-mismatch-output}
+
+Standard
+
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Not available&lt;/th&gt;&lt;th&gt;$2.00, prompts &lt;= 200k tokens
+$4.00, prompts &gt; 200k tokens&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$12.00, prompts &lt;= 128k tokens
+$18.00, prompts &gt; 128k&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+
+## Gemini Tier Mismatch Cache {#gemini-tier-mismatch-cache}
+
+Standard
+
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Not available&lt;/th&gt;&lt;th&gt;$2.00, prompts &lt;= 200k tokens
+$4.00, prompts &gt; 200k tokens&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$12.00, prompts &lt;= 200k tokens
+$18.00, prompts &gt; 200k&lt;/td&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Context caching price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$0.20, prompts &lt;= 200k tokens
+$0.40, prompts &gt; 128k&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+
+## Gemini Tier Other Limit {#gemini-tier-other-limit}
+
+Standard
+
+&lt;table&gt;
+&lt;tr&gt;&lt;th&gt;Input price&lt;/th&gt;&lt;th&gt;Not available&lt;/th&gt;&lt;th&gt;$2.00, prompts &lt;= 128k tokens
+$4.00, prompts &gt; 128k tokens&lt;/th&gt;&lt;/tr&gt;
+&lt;tr&gt;&lt;td&gt;Output price&lt;/td&gt;&lt;td&gt;Not available&lt;/td&gt;&lt;td&gt;$12.00, prompts &lt;= 128k tokens
+$18.00, prompts &gt; 128k&lt;/td&gt;&lt;/tr&gt;
+&lt;/table&gt;
+"#;
+
+    let models = prices!("gemini-cli", &body);
+    assert_eq!(models, prices!("antigravity", &body));
+    assert_quote(&models, "gemini-helium", 1_500_000, 7_500_000, Some(75_000));
+    assert_quote(
+        &models,
+        "gemini-3.5-flash-lite",
+        300_000,
+        2_500_000,
+        Some(30_000),
+    );
+    assert_quote(&models, "gemini-with-sub", 400_000, 1_600_000, None);
+    assert_quote(&models, "gemini-no-cache-end", 600_000, 2_400_000, None);
+    assert_quote(
+        &models,
+        "gemini-no-cache-grounding",
+        700_000,
+        2_800_000,
+        None,
+    );
+    assert_quote(&models, "gemini-next-section", 800_000, 3_200_000, None);
+    assert_eq!(models.len(), 9);
+    for excluded in [
+        "notes",
+        "notes-valid",
+        "gemini-empty-section",
+        "gemini-indented-next-empty",
+        "gemini-indented-next-target",
+        "gemini-batch-only",
+        "gemini-indented-batch",
+        "gemini-bold-batch",
+        "gemini-html-batch",
+        "gemini-flex-prose",
+        "gemini-priority-only",
+        "gemini-cache-future",
+        "gemini-cache-implicit-future",
+        "gemini-cache-storage-future",
+        "gemini-tier-cache-future",
+        "gemini-tier-mismatch-input",
+        "gemini-tier-mismatch-output",
+        "gemini-tier-mismatch-cache",
+        "gemini-tier-other-limit",
+    ] {
+        assert!(
+            models.iter().all(|row| row.id != excluded),
+            "{excluded} 不应被提取"
+        );
+    }
+
+    // 缺少必需模型（如 gemini-4-carbon）时报错
+    let missing_required =
+        gemini_flat("gemini-4-neon", "Not available", "$3.00", "$15.00", "$0.15")
+            + &gemini_flat(
+                "gemini-helium",
+                "Free of charge",
+                "$1.50",
+                "$7.50",
+                "$0.075",
+            )
+            + &gemini_flat(
+                "gemini-4-hydrogen",
+                "Free of charge",
+                "$1.50",
+                "$7.50",
+                "$0.075",
+            )
+            + &gemini_flat(
+                "gemini-3.5-flash-lite",
+                "Free of charge",
+                "$0.30",
+                "$2.50",
+                "$0.03",
+            );
+    for manifest_src in [
+        include_str!("../../../plugins/gemini-cli/plugin.toml"),
+        include_str!("../../../plugins/antigravity/plugin.toml"),
+    ] {
+        let manifest = parse_manifest(manifest_src).unwrap();
+        let err = extract(
+            &manifest.pricing.unwrap().source[0],
+            missing_required.as_bytes(),
+            jiff::civil::date(2026, 12, 22),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SourceError::MissingRequired),
+            "缺少必需模型应报 MissingRequired，实际为：{err}"
+        );
+    }
+}

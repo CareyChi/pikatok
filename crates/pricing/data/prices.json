@@ -991,18 +991,17 @@
         "mimo/mimo-v2.6-pro"
       ],
       "provider": "mimo",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
       "source_url": "https://mimo.mi.com/docs/en-US/price/pay-as-you-go",
-      "checked": "2026-12-07",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "3.00",
-          "cache_write_5m": "0",
-          "cache_read": "0.025",
-          "output": "6.00"
+          "input": "0.435",
+          "output": "0.87",
+          "cache_read": "0.0036"
         }
       ]
     },
@@ -1014,18 +1013,17 @@
         "mimo/mimo-v2.6-flash"
       ],
       "provider": "mimo",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
       "source_url": "https://mimo.mi.com/docs/en-US/price/pay-as-you-go",
-      "checked": "2026-12-07",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "1.00",
-          "cache_write_5m": "0",
-          "cache_read": "0.02",
-          "output": "2.00"
+          "input": "0.14",
+          "output": "0.28",
+          "cache_read": "0.0028"
         }
       ]
     },
@@ -1037,18 +1035,17 @@
         "mimo/mimo-v2.6-pro-ultraspeed"
       ],
       "provider": "mimo",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
       "source_url": "https://mimo.mi.com/docs/en-US/price/pay-as-you-go",
-      "checked": "2026-12-07",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "30.00",
-          "cache_write_5m": "0",
-          "cache_read": "0.25",
-          "output": "60.00"
+          "input": "4.35",
+          "output": "8.7",
+          "cache_read": "0.036"
         }
       ]
     },
@@ -1060,17 +1057,17 @@
         "minimax/MiniMax-M4"
       ],
       "provider": "minimax",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://platform.minimax.cn/docs/pricing/overview",
-      "checked": "2026-12-07",
+      "source_url": "https://platform.minimax.io/docs/pricing/overview.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "5",
-          "cache_read": "0.3",
-          "output": "20"
+          "input": "0.8",
+          "output": "3.1",
+          "cache_read": "0.05"
         }
       ]
     },
@@ -1082,17 +1079,17 @@
         "minimax/MiniMax-M3.1-Flash"
       ],
       "provider": "minimax",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://platform.minimax.cn/docs/pricing/overview",
-      "checked": "2026-12-07",
+      "source_url": "https://platform.minimax.io/docs/pricing/overview.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "1",
-          "cache_read": "0.1",
-          "output": "4"
+          "input": "0.15",
+          "output": "0.6",
+          "cache_read": "0.015"
         }
       ]
     },
@@ -1104,40 +1101,40 @@
         "minimax/MiniMax-M3"
       ],
       "provider": "minimax",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://platform.minimax.cn/docs/pricing/overview",
-      "checked": "2026-12-07",
+      "source_url": "https://platform.minimax.io/docs/pricing/overview.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 512000,
-          "input": "2.10",
-          "cache_read": "0.42",
-          "output": "8.40"
+          "input": "0.3",
+          "output": "1.2",
+          "cache_read": "0.06"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "4.20",
-          "cache_read": "0.84",
-          "output": "16.80"
+          "input": "0.6",
+          "output": "2.4",
+          "cache_read": "0.12"
         },
         {
           "from": "2025-01-01",
           "service_tier": "priority",
           "prompt_max": 512000,
-          "input": "3.15",
-          "cache_read": "0.63",
-          "output": "12.60"
+          "input": "0.45",
+          "output": "1.8",
+          "cache_read": "0.09"
         },
         {
           "from": "2025-01-01",
           "service_tier": "priority",
-          "input": "6.30",
-          "cache_read": "1.26",
-          "output": "25.20"
+          "input": "0.9",
+          "output": "3.6",
+          "cache_read": "0.18"
         }
       ]
     },
@@ -1149,19 +1146,19 @@
         "moonshot/kimi-k3.1-pro"
       ],
       "provider": "moonshot",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://platform.kimi.com/docs/pricing/chat",
-      "checked": "2026-12-07",
+      "source_url": "https://platform.kimi.ai/docs/pricing/chat",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "13",
-          "cache_write_5m": "13",
-          "cache_write_1h": "26",
-          "cache_read": "1.3",
-          "output": "68"
+          "input": "2",
+          "output": "10",
+          "cache_read": "0.2",
+          "cache_write_5m": "2",
+          "cache_write_1h": "4"
         }
       ]
     },
@@ -1173,19 +1170,19 @@
         "moonshot/kimi-k3.1-pro-highspeed"
       ],
       "provider": "moonshot",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://platform.kimi.com/docs/pricing/chat",
-      "checked": "2026-12-07",
+      "source_url": "https://platform.kimi.ai/docs/pricing/chat",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "26",
-          "cache_write_5m": "26",
-          "cache_write_1h": "52",
-          "cache_read": "1.3",
-          "output": "136"
+          "input": "4",
+          "output": "20",
+          "cache_read": "0.2",
+          "cache_write_5m": "4",
+          "cache_write_1h": "8"
         }
       ]
     },
@@ -1197,19 +1194,19 @@
         "moonshot/kimi-k3"
       ],
       "provider": "moonshot",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://platform.kimi.com/docs/pricing/chat",
-      "checked": "2026-12-07",
+      "source_url": "https://platform.kimi.ai/docs/pricing/chat",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "20",
-          "cache_write_5m": "20",
-          "cache_write_1h": "40",
-          "cache_read": "2",
-          "output": "100"
+          "input": "3",
+          "output": "15",
+          "cache_read": "0.3",
+          "cache_write_5m": "3",
+          "cache_write_1h": "6"
         }
       ]
     },
@@ -1221,17 +1218,17 @@
         "moonshot/kimi-k2.7-code"
       ],
       "provider": "moonshot",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://platform.kimi.com/docs/pricing/chat",
-      "checked": "2026-12-07",
+      "source_url": "https://platform.kimi.ai/docs/pricing/chat",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "6.5",
-          "cache_read": "1.3",
-          "output": "27"
+          "input": "0.95",
+          "output": "4",
+          "cache_read": "0.19"
         }
       ]
     },
@@ -1243,17 +1240,17 @@
         "moonshot/kimi-k2.7-code-highspeed"
       ],
       "provider": "moonshot",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://platform.kimi.com/docs/pricing/chat",
-      "checked": "2026-12-07",
+      "source_url": "https://platform.kimi.ai/docs/pricing/chat",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "13",
-          "cache_read": "2.6",
-          "output": "54"
+          "input": "1.9",
+          "output": "8",
+          "cache_read": "0.38"
         }
       ]
     },
@@ -1265,17 +1262,17 @@
         "moonshot/kimi-k2.6"
       ],
       "provider": "moonshot",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://platform.kimi.com/docs/pricing/chat",
-      "checked": "2026-12-07",
+      "source_url": "https://platform.kimi.ai/docs/pricing/chat",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "6.5",
-          "cache_read": "1.1",
-          "output": "27"
+          "input": "0.95",
+          "output": "4",
+          "cache_read": "0.16"
         }
       ]
     },
@@ -2386,17 +2383,17 @@
         "qwen/qwen4-max"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "10",
-          "output": "30"
+          "input": "1.5",
+          "output": "4.5"
         }
       ]
     },
@@ -2408,17 +2405,17 @@
         "qwen/qwen3.8-max"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "12",
-          "output": "36"
+          "input": "2",
+          "output": "6"
         }
       ]
     },
@@ -2430,17 +2427,17 @@
         "qwen/qwen3.8-max-0902"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "12",
-          "output": "36"
+          "input": "2",
+          "output": "6"
         }
       ]
     },
@@ -2454,17 +2451,17 @@
         "qwen/qwen3.7-max-2026-05-20"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "12",
-          "output": "36"
+          "input": "2.5",
+          "output": "7.5"
         }
       ]
     },
@@ -2476,17 +2473,17 @@
         "qwen/qwen3.7-max-2026-06-08"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "12",
-          "output": "36"
+          "input": "2.5",
+          "output": "7.5"
         }
       ]
     },
@@ -2500,17 +2497,17 @@
         "qwen/qwen3.7-max-2026-05-17"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "12",
-          "output": "36"
+          "input": "2.5",
+          "output": "7.5"
         }
       ]
     },
@@ -2522,16 +2519,16 @@
         "qwen/qwen-max"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "2.4",
-          "output": "9.6"
+          "input": "1.6",
+          "output": "6.4"
         }
       ]
     },
@@ -2543,24 +2540,24 @@
         "qwen/qwen3.7-plus"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 256000,
-          "input": "2",
-          "output": "8"
+          "input": "0.4",
+          "output": "1.6"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "6",
-          "output": "24"
+          "input": "1.2",
+          "output": "4.8"
         }
       ]
     },
@@ -2572,24 +2569,24 @@
         "qwen/qwen3.7-plus-2026-05-26"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 256000,
-          "input": "2",
-          "output": "8"
+          "input": "0.4",
+          "output": "1.6"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "6",
-          "output": "24"
+          "input": "1.2",
+          "output": "4.8"
         }
       ]
     },
@@ -2601,24 +2598,24 @@
         "qwen/qwen3.6-plus"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 256000,
-          "input": "2",
-          "output": "12"
+          "input": "0.5",
+          "output": "3"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "8",
-          "output": "48"
+          "input": "2",
+          "output": "6"
         }
       ]
     },
@@ -2630,24 +2627,24 @@
         "qwen/qwen3.6-plus-2026-04-02"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 256000,
-          "input": "2",
-          "output": "12"
+          "input": "0.5",
+          "output": "3"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "8",
-          "output": "48"
+          "input": "2",
+          "output": "6"
         }
       ]
     },
@@ -2663,31 +2660,45 @@
         "qwen/qwen3.5-plus-2026-04-20"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 128000,
-          "input": "0.8",
-          "output": "4.8"
+          "input": "0.119328",
+          "output": "0.715969"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 256000,
-          "input": "2",
-          "output": "12"
+          "input": "0.298320",
+          "output": "1.789923"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "4",
-          "output": "24"
+          "input": "0.596641",
+          "output": "3.579845"
+        },
+        {
+          "from": "2026-12-21",
+          "service_tier": "standard",
+          "prompt_max": 256000,
+          "input": "0.4",
+          "output": "2.4"
+        },
+        {
+          "from": "2026-12-21",
+          "service_tier": "standard",
+          "prompt_max": 1000000,
+          "input": "0.5",
+          "output": "3"
         }
       ]
     },
@@ -2699,16 +2710,16 @@
         "qwen/qwen-plus-2025-01-25"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "0.8",
-          "output": "2"
+          "input": "0.4",
+          "output": "1.2"
         }
       ]
     },
@@ -2720,16 +2731,16 @@
         "qwen/qwen-plus-2025-01-12"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
       "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "0.8",
-          "output": "2"
+          "input": "0.119328",
+          "output": "0.298320"
         }
       ]
     },
@@ -2741,16 +2752,16 @@
         "qwen/qwen-plus-2024-12-20"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
       "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "0.8",
-          "output": "2"
+          "input": "0.119328",
+          "output": "0.298320"
         }
       ]
     },
@@ -2762,17 +2773,17 @@
         "qwen/qwen3.8-flash"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "0.8",
-          "output": "2.7"
+          "input": "0.15",
+          "output": "0.47"
         }
       ]
     },
@@ -2786,31 +2797,31 @@
         "qwen/qwen3.7-flash-2026-07-15"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 32000,
-          "input": "0.2",
-          "output": "0.8"
+          "input": "0.03",
+          "output": "0.13"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 256000,
-          "input": "0.6",
-          "output": "2.4"
+          "input": "0.1",
+          "output": "0.4"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "1.2",
-          "output": "4.8"
+          "input": "0.2",
+          "output": "0.8"
         }
       ]
     },
@@ -2824,24 +2835,24 @@
         "qwen/qwen3.6-flash-2026-04-16"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 256000,
-          "input": "1.2",
-          "output": "7.2"
+          "input": "0.25",
+          "output": "1.5"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "4.8",
-          "output": "28.8"
+          "input": "1",
+          "output": "4"
         }
       ]
     },
@@ -2855,31 +2866,38 @@
         "qwen/qwen3.5-flash-2026-02-23"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 128000,
-          "input": "0.2",
-          "output": "2"
+          "input": "0.029832",
+          "output": "0.298320"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 256000,
-          "input": "0.8",
-          "output": "8"
+          "input": "0.119328",
+          "output": "1.193282"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "1.2",
-          "output": "12"
+          "input": "0.178992",
+          "output": "1.789923"
+        },
+        {
+          "from": "2026-12-21",
+          "service_tier": "standard",
+          "prompt_max": 1000000,
+          "input": "0.1",
+          "output": "0.4"
         }
       ]
     },
@@ -2893,31 +2911,45 @@
         "qwen/qwen-flash-2025-07-28"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 128000,
-          "input": "0.15",
-          "output": "1.5"
+          "input": "0.022374",
+          "output": "0.223740"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 256000,
-          "input": "0.6",
-          "output": "6"
+          "input": "0.089496",
+          "output": "0.894961"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "1.2",
-          "output": "12"
+          "input": "0.178992",
+          "output": "1.789923"
+        },
+        {
+          "from": "2026-12-21",
+          "service_tier": "standard",
+          "prompt_max": 256000,
+          "input": "0.05",
+          "output": "0.4"
+        },
+        {
+          "from": "2026-12-21",
+          "service_tier": "standard",
+          "prompt_max": 1000000,
+          "input": "0.25",
+          "output": "2"
         }
       ]
     },
@@ -2931,38 +2963,38 @@
         "qwen/qwen3-coder-flash-2025-07-28"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 32000,
-          "input": "1",
-          "output": "4"
+          "input": "0.3",
+          "output": "1.5"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 128000,
-          "input": "1.5",
-          "output": "6"
+          "input": "0.5",
+          "output": "2.5"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 256000,
-          "input": "2.5",
-          "output": "10"
+          "input": "0.8",
+          "output": "4"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "5",
-          "output": "25"
+          "input": "1.6",
+          "output": "9.6"
         }
       ]
     },
@@ -2974,17 +3006,17 @@
         "qwen/qwen4-35b-a3b"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "0.4",
-          "output": "2.4"
+          "input": "0.06",
+          "output": "0.36"
         }
       ]
     },
@@ -2996,17 +3028,17 @@
         "qwen/qwen3.8-2.4t-a95b"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "12",
-          "output": "36"
+          "input": "2",
+          "output": "6"
         }
       ]
     },
@@ -3018,17 +3050,17 @@
         "qwen/qwen3.8-27b"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
-          "input": "3",
-          "output": "12"
+          "input": "0.5",
+          "output": "3"
         }
       ]
     },
@@ -3040,17 +3072,24 @@
         "qwen/qwen3.6-35b-a3b"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 256000,
-          "input": "1.8",
-          "output": "10.8"
+          "input": "0.268488",
+          "output": "1.610930"
+        },
+        {
+          "from": "2026-12-21",
+          "service_tier": "standard",
+          "prompt_max": 256000,
+          "input": "0.375",
+          "output": "2.25"
         }
       ]
     },
@@ -3062,17 +3101,24 @@
         "qwen/qwen3.6-27b"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 256000,
-          "input": "3",
-          "output": "18"
+          "input": "0.447481",
+          "output": "2.684884"
+        },
+        {
+          "from": "2026-12-21",
+          "service_tier": "standard",
+          "prompt_max": 256000,
+          "input": "0.6",
+          "output": "3.6"
         }
       ]
     },
@@ -3084,24 +3130,31 @@
         "qwen/qwen3.5-397b-a17b"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 128000,
-          "input": "1.2",
-          "output": "7.2"
+          "input": "0.178992",
+          "output": "1.073954"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 256000,
-          "input": "3",
-          "output": "18"
+          "input": "0.447481",
+          "output": "2.684884"
+        },
+        {
+          "from": "2026-12-21",
+          "service_tier": "standard",
+          "prompt_max": 256000,
+          "input": "0.6",
+          "output": "3.6"
         }
       ]
     },
@@ -3113,24 +3166,31 @@
         "qwen/qwen3.5-122b-a10b"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 128000,
-          "input": "0.8",
-          "output": "6.4"
+          "input": "0.119328",
+          "output": "0.954625"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 256000,
-          "input": "2",
-          "output": "16"
+          "input": "0.298320",
+          "output": "2.386564"
+        },
+        {
+          "from": "2026-12-21",
+          "service_tier": "standard",
+          "prompt_max": 256000,
+          "input": "0.4",
+          "output": "3.2"
         }
       ]
     },
@@ -3142,24 +3202,31 @@
         "qwen/qwen3.5-27b"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 128000,
-          "input": "0.6",
-          "output": "4.8"
+          "input": "0.089496",
+          "output": "0.715969"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 256000,
-          "input": "1.8",
-          "output": "14.4"
+          "input": "0.268488",
+          "output": "2.147907"
+        },
+        {
+          "from": "2026-12-21",
+          "service_tier": "standard",
+          "prompt_max": 256000,
+          "input": "0.3",
+          "output": "2.4"
         }
       ]
     },
@@ -3171,24 +3238,31 @@
         "qwen/qwen3.5-35b-a3b"
       ],
       "provider": "qwen",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://help.aliyun.com/zh/model-studio/model-pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 128000,
-          "input": "0.4",
-          "output": "3.2"
+          "input": "0.059664",
+          "output": "0.477313"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 256000,
-          "input": "1.6",
-          "output": "12.8"
+          "input": "0.238656",
+          "output": "1.909251"
+        },
+        {
+          "from": "2026-12-21",
+          "service_tier": "standard",
+          "prompt_max": 256000,
+          "input": "0.25",
+          "output": "2"
         }
       ]
     },
@@ -3517,17 +3591,17 @@
         "zhipu/glm-5.4"
       ],
       "provider": "zhipu",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://docs.bigmodel.cn/cn/guide/start/pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://docs.z.ai/guides/overview/pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "8",
-          "cache_read": "2",
-          "output": "28"
+          "input": "1.4",
+          "output": "4.4",
+          "cache_read": "0.26"
         }
       ]
     },
@@ -3539,17 +3613,17 @@
         "zhipu/glm-5.3"
       ],
       "provider": "zhipu",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://docs.bigmodel.cn/cn/guide/start/pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://docs.z.ai/guides/overview/pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "8",
-          "cache_read": "2",
-          "output": "28"
+          "input": "1.4",
+          "output": "4.4",
+          "cache_read": "0.26"
         }
       ]
     },
@@ -3561,17 +3635,17 @@
         "zhipu/glm-5.3-flash"
       ],
       "provider": "zhipu",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://docs.bigmodel.cn/cn/guide/start/pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://docs.z.ai/guides/overview/pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "0.8",
-          "cache_read": "0.23",
-          "output": "2.8"
+          "input": "0.15",
+          "output": "0.5",
+          "cache_read": "0.03"
         }
       ]
     },
@@ -3583,17 +3657,17 @@
         "zhipu/glm-5.3-flashx"
       ],
       "provider": "zhipu",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://docs.bigmodel.cn/cn/guide/start/pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://docs.z.ai/guides/overview/pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "2",
-          "cache_read": "0.57",
-          "output": "7"
+          "input": "0.37",
+          "output": "1.25",
+          "cache_read": "0.075"
         }
       ]
     },
@@ -3605,17 +3679,17 @@
         "zhipu/glm-5.3-flashx-legal"
       ],
       "provider": "zhipu",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://docs.bigmodel.cn/cn/guide/start/pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://docs.z.ai/guides/overview/pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "2",
-          "cache_read": "0.57",
-          "output": "7"
+          "input": "0.37",
+          "output": "1.25",
+          "cache_read": "0.075"
         }
       ]
     },
@@ -3627,17 +3701,17 @@
         "zhipu/glm-5.2"
       ],
       "provider": "zhipu",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://docs.bigmodel.cn/cn/guide/start/pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://docs.z.ai/guides/overview/pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "8",
-          "cache_read": "2",
-          "output": "28"
+          "input": "1.4",
+          "output": "4.4",
+          "cache_read": "0.26"
         }
       ]
     },
@@ -3649,25 +3723,32 @@
         "zhipu/glm-5.1"
       ],
       "provider": "zhipu",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://docs.bigmodel.cn/cn/guide/start/pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://docs.z.ai/guides/overview/pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 31999,
-          "input": "6",
-          "cache_read": "1.3",
-          "output": "24"
+          "input": "0.894961",
+          "cache_read": "0.193908",
+          "output": "3.579845"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "8",
-          "cache_read": "2",
-          "output": "28"
+          "input": "1.193282",
+          "cache_read": "0.298320",
+          "output": "4.176486"
+        },
+        {
+          "from": "2026-12-21",
+          "service_tier": "standard",
+          "input": "1.4",
+          "output": "4.4",
+          "cache_read": "0.26"
         }
       ]
     },
@@ -3679,25 +3760,25 @@
         "zhipu/glm-5-turbo"
       ],
       "provider": "zhipu",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
       "source_url": "https://docs.bigmodel.cn/cn/guide/start/pricing",
-      "checked": "2026-12-07",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 31999,
-          "input": "5",
-          "cache_read": "1.2",
-          "output": "22"
+          "input": "0.745801",
+          "cache_read": "0.178992",
+          "output": "3.281525"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "7",
-          "cache_read": "1.8",
-          "output": "26"
+          "input": "1.044122",
+          "cache_read": "0.268488",
+          "output": "3.878166"
         }
       ]
     },
@@ -3709,25 +3790,32 @@
         "zhipu/glm-5"
       ],
       "provider": "zhipu",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://docs.bigmodel.cn/cn/guide/start/pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://docs.z.ai/guides/overview/pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 31999,
-          "input": "4",
-          "cache_read": "1",
-          "output": "18"
+          "input": "0.596641",
+          "cache_read": "0.149160",
+          "output": "2.684884"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "6",
-          "cache_read": "1.5",
-          "output": "22"
+          "input": "0.894961",
+          "cache_read": "0.223740",
+          "output": "3.281525"
+        },
+        {
+          "from": "2026-12-21",
+          "service_tier": "standard",
+          "input": "1",
+          "output": "3.2",
+          "cache_read": "0.2"
         }
       ]
     },
@@ -3739,35 +3827,42 @@
         "zhipu/glm-4.7"
       ],
       "provider": "zhipu",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://docs.bigmodel.cn/cn/guide/start/pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://docs.z.ai/guides/overview/pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 31999,
           "output_max": 199,
-          "input": "2",
-          "cache_read": "0.4",
-          "output": "8"
+          "input": "0.298320",
+          "cache_read": "0.059664",
+          "output": "1.193282"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 31999,
-          "input": "3",
-          "cache_read": "0.6",
-          "output": "14"
+          "input": "0.447481",
+          "cache_read": "0.089496",
+          "output": "2.088243"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 199999,
-          "input": "4",
-          "cache_read": "0.8",
-          "output": "16"
+          "input": "0.596641",
+          "cache_read": "0.119328",
+          "output": "2.386564"
+        },
+        {
+          "from": "2026-12-21",
+          "service_tier": "standard",
+          "input": "0.6",
+          "output": "2.2",
+          "cache_read": "0.11"
         }
       ]
     },
@@ -3779,35 +3874,42 @@
         "zhipu/glm-4.5-air"
       ],
       "provider": "zhipu",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://docs.bigmodel.cn/cn/guide/start/pricing",
-      "checked": "2026-12-07",
+      "source_url": "https://docs.z.ai/guides/overview/pricing.md",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 31999,
           "output_max": 199,
-          "input": "0.8",
-          "cache_read": "0.16",
-          "output": "2"
+          "input": "0.119328",
+          "cache_read": "0.023866",
+          "output": "0.298320"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 31999,
-          "input": "0.8",
-          "cache_read": "0.16",
-          "output": "6"
+          "input": "0.119328",
+          "cache_read": "0.023866",
+          "output": "0.894961"
         },
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 127999,
-          "input": "1.2",
-          "cache_read": "0.24",
-          "output": "8"
+          "input": "0.178992",
+          "cache_read": "0.035798",
+          "output": "1.193282"
+        },
+        {
+          "from": "2026-12-21",
+          "service_tier": "standard",
+          "input": "0.2",
+          "output": "1.1",
+          "cache_read": "0.03"
         }
       ]
     },
@@ -3819,17 +3921,17 @@
         "tencent/hy3"
       ],
       "provider": "tencent",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://cloud.tencent.com/document/product/1823/130055",
-      "checked": "2026-12-19",
+      "source_url": "https://www.tencentcloud.com/document/product/1300/78937",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "1",
-          "cache_read": "0.25",
-          "output": "4"
+          "input": "0.132",
+          "output": "0.528",
+          "cache_read": "0.033"
         }
       ]
     },
@@ -3843,17 +3945,17 @@
         "tencent/hy4-free"
       ],
       "provider": "tencent",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://cloud.tencent.com/document/product/1823/130055",
-      "checked": "2026-12-19",
+      "source_url": "https://www.tencentcloud.com/document/product/1300/78937",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "6",
-          "cache_read": "0.3",
-          "output": "18"
+          "input": "0.834",
+          "output": "2.501",
+          "cache_read": "0.042"
         }
       ]
     },
@@ -3865,17 +3967,17 @@
         "tencent/hy4-preview"
       ],
       "provider": "tencent",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://cloud.tencent.com/document/product/1823/130055",
-      "checked": "2026-12-19",
+      "source_url": "https://www.tencentcloud.com/document/product/1300/78937",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "6",
-          "cache_read": "0.3",
-          "output": "18"
+          "input": "0.834",
+          "output": "2.501",
+          "cache_read": "0.042"
         }
       ]
     },
@@ -3889,17 +3991,17 @@
         "tencent/hy4-flash-free"
       ],
       "provider": "tencent",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://cloud.tencent.com/document/product/1823/130055",
-      "checked": "2026-12-19",
+      "source_url": "https://www.tencentcloud.com/document/product/1300/78937",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "0.5",
-          "cache_read": "0.02",
-          "output": "2"
+          "input": "0.07",
+          "output": "0.281",
+          "cache_read": "0.003"
         }
       ]
     },
@@ -3911,17 +4013,17 @@
         "stepfun/step-5"
       ],
       "provider": "stepfun",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://platform.stepfun.com/docs/zh/guides/pricing/details",
-      "checked": "2026-12-19",
+      "source_url": "https://platform.stepfun.ai/docs/en/guides/pricing/details",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
-          "input": "7",
-          "cache_read": "0.70",
-          "output": "20"
+          "input": "1",
+          "output": "2.7",
+          "cache_read": "0.1"
         }
       ]
     }

@@ -3,8 +3,12 @@
 #![cfg(windows)]
 
 use std::{
-    fs, io,
-    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    fs,
+    io::{self, Read},
+    os::windows::{
+        fs::MetadataExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    },
     path::{Component, Path, PathBuf},
     process::{Child, Command},
     ptr::null_mut,
@@ -21,7 +25,10 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{resources::BUILTIN_DIR, update_service::UPDATE_DIR_NAME};
+use crate::{
+    resources::BUILTIN_DIR,
+    update_service::{RestartPresentation, UPDATE_DIR_NAME},
+};
 
 /// 安装目录中可执行文件名。
 pub const EXE_NAME: &str = "pikatok.exe";
@@ -65,6 +72,8 @@ pub struct Handoff {
     pub old_pid: u32,
     pub backup_dir: PathBuf,
     pub ready_event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<RestartPresentation>,
 }
 
 /// 安装或交接失败时的结构化回滚状态。
@@ -411,6 +420,24 @@ pub fn write_handoff(
 
 /// 读取并校验交接文件。
 pub fn read_handoff(path: &Path, install_dir: &Path) -> Result<Handoff, InstallError> {
+    let invalid_path = || InstallError::InvalidHandoff {
+        path: path.to_path_buf(),
+        reason: "交接文件位置无效".into(),
+    };
+    let parent = path.parent().ok_or_else(invalid_path)?;
+    if path.file_name().and_then(|n| n.to_str()) != Some(HANDOFF_FILE_NAME) {
+        return Err(invalid_path());
+    }
+    validate_backup_dir(path, parent, install_dir)?;
+    verify_plain_dir(&install_dir.join(UPDATE_DIR_NAME))
+        .and_then(|()| verify_plain_dir(parent))
+        .and_then(|()| verify_plain_file(path))
+        .map_err(|source| InstallError::Io {
+            step: "校验交接路径",
+            path: path.to_path_buf(),
+            source,
+            rollback: RollbackStatus::NotMoved,
+        })?;
     let bytes = fs::read(path).map_err(|source| InstallError::Io {
         step: "读取交接文件",
         path: path.to_path_buf(),
@@ -450,6 +477,15 @@ fn validate_handoff(
         });
     }
     validate_backup_dir(path, &handoff.backup_dir, install_dir)?;
+    if !path
+        .parent()
+        .is_some_and(|parent| same_install_dir(parent, &handoff.backup_dir))
+    {
+        return Err(InstallError::InvalidHandoff {
+            path: path.to_path_buf(),
+            reason: "交接文件与备份目录不一致".into(),
+        });
+    }
     let Some(event_suffix) = handoff.ready_event.strip_prefix(READY_EVENT_PREFIX) else {
         return Err(InstallError::InvalidHandoff {
             path: path.to_path_buf(),
@@ -571,11 +607,21 @@ pub fn handoff_and_launch(
     old_version: &str,
     new_version: &str,
 ) -> Result<Handoff, InstallError> {
-    handoff_and_launch_with(
+    handoff_and_launch_presenting(receipt, old_version, new_version, None)
+}
+
+pub fn handoff_and_launch_presenting(
+    receipt: &InstallReceipt,
+    old_version: &str,
+    new_version: &str,
+    restore: Option<RestartPresentation>,
+) -> Result<Handoff, InstallError> {
+    handoff_and_launch_with_presentation(
         receipt,
         old_version,
         new_version,
         READY_TIMEOUT,
+        restore,
         |new_exe, handoff_path| {
             let child = Command::new(new_exe)
                 .arg(HANDOFF_ARG)
@@ -597,6 +643,20 @@ pub fn handoff_and_launch_with<F>(
 where
     F: FnOnce(&Path, &Path) -> io::Result<Option<Child>>,
 {
+    handoff_and_launch_with_presentation(receipt, old_version, new_version, timeout, None, launch)
+}
+
+fn handoff_and_launch_with_presentation<F>(
+    receipt: &InstallReceipt,
+    old_version: &str,
+    new_version: &str,
+    timeout: Duration,
+    restore: Option<RestartPresentation>,
+    launch: F,
+) -> Result<Handoff, InstallError>
+where
+    F: FnOnce(&Path, &Path) -> io::Result<Option<Child>>,
+{
     let old_pid = std::process::id();
     let ready_event = next_ready_event_name(old_pid);
     let event = create_named_event(&ready_event).map_err(|source| InstallError::Io {
@@ -613,6 +673,7 @@ where
         old_pid,
         backup_dir: receipt.backup_dir.clone(),
         ready_event,
+        restore,
     };
     write_handoff(&handoff_path, &handoff, &receipt.install_dir)?;
 
@@ -720,19 +781,203 @@ fn wait_for_old_exit_with_timeout(
     wait_for_process_exit(handoff.old_pid, timeout)
 }
 
-/// 新进程侧：旧进程退出后再次校验备份目录并清理。
+/// 交接成功且旧进程退出后清理整个更新根；普通启动同样可收尾。
 pub fn cleanup_backup(handoff: &Handoff, install_dir: &Path) -> Result<(), InstallError> {
-    validate_backup_dir(&handoff.backup_dir, &handoff.backup_dir, install_dir)?;
-    match fs::remove_dir_all(&handoff.backup_dir) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(InstallError::Io {
-            step: "清理备份目录",
-            path: handoff.backup_dir.clone(),
-            source,
-            rollback: RollbackStatus::NotMoved,
-        }),
+    let handoff_path = handoff.backup_dir.join(HANDOFF_FILE_NAME);
+    validate_handoff(&handoff_path, handoff, install_dir)?;
+    cleanup_stale_update(install_dir)
+}
+
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+// 发行包由同一个构建的价格表和插件清单组成；不会信任更新根内可改写的元数据。
+include!(concat!(env!("OUT_DIR"), "/update_inventory.rs"));
+
+fn plain_metadata(path: &Path) -> io::Result<fs::Metadata> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "更新路径存在重解析点",
+        ));
     }
+    Ok(metadata)
+}
+
+fn verify_plain_dir(path: &Path) -> io::Result<()> {
+    if plain_metadata(path)?.is_dir() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "更新路径不是目录",
+        ))
+    }
+}
+
+fn verify_plain_file(path: &Path) -> io::Result<()> {
+    if plain_metadata(path)?.is_file() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "更新路径不是普通文件",
+        ))
+    }
+}
+
+pub(crate) fn verify_update_paths(root: &Path) -> io::Result<()> {
+    for path in [root.to_path_buf(), root.join("staging")] {
+        match verify_plain_dir(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn validate_update_tree(path: &Path) -> io::Result<()> {
+    // 提取器所生成的包只有少数目录；限制异常遗留树的遍历开销。
+    const MAX_DEPTH: usize = 32;
+    const MAX_ENTRIES: usize = 16384;
+    fn visit(path: &Path, depth: usize, count: &mut usize) -> io::Result<()> {
+        if depth > MAX_DEPTH {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "更新目录层级过深",
+            ));
+        }
+        verify_plain_dir(path)?;
+        for entry in fs::read_dir(path)? {
+            *count += 1;
+            if *count > MAX_ENTRIES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "更新目录条目过多",
+                ));
+            }
+            let child = entry?.path();
+            let metadata = plain_metadata(&child)?;
+            if metadata.is_dir() {
+                visit(&child, depth + 1, count)?;
+            }
+        }
+        Ok(())
+    }
+    visit(path, 0, &mut 0)
+}
+
+fn verify_inventory(
+    install_dir: &Path,
+    running_exe: &Path,
+    inventory: &[(&str, &[u8])],
+) -> io::Result<()> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "安装文件不完整");
+    let install = fs::canonicalize(install_dir)?;
+    let exe = install.join(EXE_NAME);
+    let exe_meta = plain_metadata(&exe)?;
+    if !exe_meta.is_file() || exe_meta.len() == 0 || fs::canonicalize(running_exe)? != exe {
+        return Err(invalid());
+    }
+    let data = install.join("data");
+    verify_plain_dir(&data)?;
+    let builtin = install.join(BUILTIN_DIR);
+    verify_plain_dir(&builtin)?;
+
+    // 每个相对路径来自当前已运行程序的构建产物。依次验证目录以拒绝中间重解析点；
+    // 读取的字节数由编译进来的清单限制，既能发现截断也能发现同长损坏。
+    let mut buffer = [0u8; 8192];
+    for &(relative, expected) in inventory {
+        let mut path = builtin.clone();
+        let mut components = Path::new(relative).components().peekable();
+        while let Some(Component::Normal(name)) = components.next() {
+            path.push(name);
+            if components.peek().is_some() {
+                verify_plain_dir(&path)?;
+            } else {
+                if fs::canonicalize(&path)? != path {
+                    return Err(invalid());
+                }
+                let meta = plain_metadata(&path)?;
+                if !meta.is_file() || meta.len() != expected.len() as u64 {
+                    return Err(invalid());
+                }
+                let mut file = fs::File::open(&path)?;
+                for chunk in expected.chunks(buffer.len()) {
+                    file.read_exact(&mut buffer[..chunk.len()])?;
+                    if buffer[..chunk.len()] != *chunk {
+                        return Err(invalid());
+                    }
+                }
+                if file.read(&mut buffer[..1])? != 0 {
+                    return Err(invalid());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn inventory_error(path: &Path, source: io::Error) -> InstallError {
+    InstallError::Io {
+        step: "校验当前安装完整性",
+        path: path.to_path_buf(),
+        source,
+        rollback: RollbackStatus::NotMoved,
+    }
+}
+
+/// 交接时在告诉旧进程退出之前校验，而不是先退出再发现资源不完整。
+pub fn verify_current_install(install_dir: &Path) -> Result<(), InstallError> {
+    let exe = std::env::current_exe().map_err(|e| inventory_error(install_dir, e))?;
+    verify_inventory(install_dir, &exe, UPDATE_INVENTORY)
+        .map_err(|e| inventory_error(install_dir, e))
+}
+
+pub fn cleanup_stale_update(install_dir: &Path) -> Result<(), InstallError> {
+    cleanup_with(install_dir, || {
+        let exe = std::env::current_exe()?;
+        verify_inventory(install_dir, &exe, UPDATE_INVENTORY)
+    })
+}
+
+fn cleanup_with(
+    install_dir: &Path,
+    verify: impl Fn() -> io::Result<()>,
+) -> Result<(), InstallError> {
+    let path = install_dir.join(UPDATE_DIR_NAME);
+    let cleanup = || -> io::Result<()> {
+        match verify_plain_dir(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        let install = fs::canonicalize(install_dir)?;
+        if fs::canonicalize(&path)? != install.join(UPDATE_DIR_NAME) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "更新目录越界"));
+        }
+        verify()?;
+        validate_update_tree(&path)?;
+        fs::remove_dir_all(&path)
+    };
+    for attempt in 0..=5 {
+        match cleanup() {
+            Ok(()) => return Ok(()),
+            // 短暂的旧进程占用有上限；其它错误直接报告并留存备份。
+            Err(error) if matches!(error.raw_os_error(), Some(5 | 32 | 33)) && attempt < 5 => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(source) => {
+                return Err(InstallError::Io {
+                    step: "清理更新目录",
+                    path,
+                    source,
+                    rollback: RollbackStatus::NotMoved,
+                });
+            }
+        }
+    }
+    unreachable!()
 }
 
 fn wait_for_process_exit(pid: u32, timeout: Duration) -> Result<(), InstallError> {
@@ -1034,6 +1279,7 @@ mod tests {
             old_pid: 4242,
             backup_dir: backup_dir.clone(),
             ready_event: format!("{READY_EVENT_PREFIX}4242-1"),
+            restore: None,
         };
         write_handoff(&path, &original, &install_dir).unwrap();
         let loaded = read_handoff(&path, &install_dir).unwrap();
@@ -1139,8 +1385,53 @@ mod tests {
             ..handoff
         };
         wait_for_old_exit_with_timeout(&exited, &f.install_dir, Duration::from_secs(1)).unwrap();
-        cleanup_backup(&exited, &f.install_dir).unwrap();
-        assert!(!f.backup_dir.exists());
+        cleanup_fixture(&f.install_dir, NEW_INVENTORY).unwrap();
+        assert!(!f.install_dir.join(UPDATE_DIR_NAME).exists());
+    }
+
+    const OLD_INVENTORY: &[(&str, &[u8])] = &[
+        ("prices.json", b"old-prices"),
+        ("plugins/example/plugin.toml", b"old-plugin"),
+    ];
+    const NEW_INVENTORY: &[(&str, &[u8])] = &[
+        ("prices.json", b"new-prices"),
+        ("plugins/example/plugin.toml", b"new-plugin"),
+    ];
+
+    fn cleanup_fixture(install: &Path, inventory: &[(&str, &[u8])]) -> Result<(), InstallError> {
+        cleanup_with(install, || {
+            verify_inventory(install, &install.join(EXE_NAME), inventory)
+        })
+    }
+
+    #[test]
+    fn startup_cleans_only_update_root_and_rejects_incomplete_install() {
+        let f = Fixture::new();
+        let root = f.install_dir.join(UPDATE_DIR_NAME);
+        let builtin = f.install_dir.join(BUILTIN_DIR);
+        let plugin = builtin.join("plugins/example/plugin.toml");
+        let user_file = f.install_dir.join("data").join("user.fixture");
+        fs::write(&user_file, b"preserve").unwrap();
+        fs::write(&plugin, b"old").unwrap();
+        assert!(cleanup_fixture(&f.install_dir, OLD_INVENTORY).is_err());
+        assert!(root.exists());
+        fs::write(&plugin, b"bad-plugin").unwrap(); // 同长度损坏也须保留备份。
+        assert!(cleanup_fixture(&f.install_dir, OLD_INVENTORY).is_err());
+        assert!(root.exists());
+        fs::remove_file(&plugin).unwrap();
+        assert!(cleanup_fixture(&f.install_dir, OLD_INVENTORY).is_err());
+        assert!(root.exists());
+        fs::write(plugin, b"old-plugin").unwrap();
+        fs::write(f.install_dir.join(EXE_NAME), []).unwrap();
+        assert!(cleanup_fixture(&f.install_dir, OLD_INVENTORY).is_err());
+        assert!(root.exists());
+        fs::write(f.install_dir.join(EXE_NAME), b"old-exe").unwrap();
+        assert!(
+            verify_inventory(&f.install_dir, &f.package_dir.join(EXE_NAME), OLD_INVENTORY).is_err()
+        );
+        cleanup_fixture(&f.install_dir, OLD_INVENTORY).unwrap();
+        assert!(!root.exists());
+        assert_eq!(fs::read(user_file).unwrap(), b"preserve");
     }
 
     #[test]

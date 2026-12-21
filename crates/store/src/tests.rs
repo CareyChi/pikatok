@@ -61,7 +61,7 @@ fn new_database_has_current_schema_and_connection_settings() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    for table in [
+    let expected_tables = [
         "plugins",
         "files",
         "projects",
@@ -74,18 +74,20 @@ fn new_database_has_current_schema_and_connection_settings() {
         "app_state",
         "pricing_state",
         "quota_accounts",
+        "quota_group_visibility",
         "quota_snapshots",
         "quota_state",
         "alerts_sent",
         "profiles",
         "switch_log",
-    ] {
-        assert!(objects.contains(&("table".into(), table.into())), "{table}");
-    }
+    ];
     assert_eq!(
         objects.iter().filter(|(kind, _)| kind == "table").count(),
-        17
+        expected_tables.len()
     );
+    for table in expected_tables {
+        assert!(objects.contains(&("table".into(), table.into())), "{table}");
+    }
     for index in [
         "usage_events_ts",
         "usage_session_model_time",

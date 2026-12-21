@@ -1175,15 +1175,15 @@ fn verify_settings_during_wave(
         .unwrap();
     assert!(data.get_revealing(), "软件顺序广播不得结束逐行更新");
     assert!(row(0).highlighted, "已经亮起的行不得被无关设置熄灭");
-    tick(17);
-    assert_eq!(row(1), next, "第二行尚未到原定的 18ms");
-    tick(19);
+    tick(11);
+    assert_eq!(row(1), next, "第二行尚未到原定的 12ms");
+    tick(13);
     assert!(row(1).row_kind == 1 && row(1).highlighted);
     let second = row(1);
     let third = row(2);
     let reset = data.get_view_reset_seq();
     let scroll_top_seq = data.get_scroll_top_seq();
-    tick(25);
+    tick(18);
     settings
         .update(|s| s.money.display = SettingsCurrency::Cny)
         .unwrap();
@@ -1196,17 +1196,17 @@ fn verify_settings_during_wave(
     assert!(row(0).cost_text.starts_with('¥') && row(0).highlighted);
     assert_eq!(row(1), second, "从当前第二行转向新金额，不能一次替换整表");
     assert_eq!(row(2), third);
-    tick(42);
+    tick(29);
     assert_eq!(row(1), second);
-    tick(44);
+    tick(31);
     assert!(row(1).cost_text.starts_with('¥') && row(1).highlighted);
-    tick(50);
+    tick(40);
     settings
         .update(|s| s.money.display = SettingsCurrency::Usd)
         .unwrap();
     assert!(row(0).cost_text.starts_with('$'));
     assert!(row(1).cost_text.starts_with('¥'));
-    tick(69);
+    tick(53);
     assert!(row(1).cost_text.starts_with('$'));
     // 旧批次在 170ms 左右到期（120ms 淡入 + 50ms 保持），不得熄灭后来才更新的同一个位置。
     tick(199);
@@ -1232,10 +1232,10 @@ fn verify_settings_during_wave(
     notify(SettingsCurrency::Cny, 8_000_000_000);
     assert_ne!(row(0).cost_text, old_first);
     assert_eq!(row(1), old_second);
-    tick(1033);
+    tick(1031);
     notify(SettingsCurrency::Jpy, 151_000_000_000);
     assert_eq!(row(1), old_second);
-    tick(1039);
+    tick(1033);
     assert_ne!(row(1).cost_text, old_second.cost_text);
     app::rates::set_current_snapshot(old_rates);
     settings
@@ -1891,26 +1891,14 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
     shoot_back_to_top(&window, sw, shots);
 
     let theme = window.global::<probe::Theme>();
-    let position = LogicalPosition::new(
-        sw.size().width as f32 / 2.0,
-        (theme.get_control_height() + theme.get_space_16()) / 2.0,
-    );
     let button = PointerEventButton::Left;
-    let assert_sync_ratio = |label: &str, c0: f32, t0: f32, c: f32, o: f32| {
-        let rc = c / c0;
-        let rt = o / t0;
-        let err_o = (rc * t0 - o).abs();
-        let err_c = (rt * c0 - c).abs();
-        println!(
-            "[back_top] {label}: collapsed={c:.2} ({rc:.4}), offset={o:.2} ({rt:.4}), err_c={err_c:.3}, err_o={err_o:.3}"
-        );
-        assert!(
-            err_c <= 1.0 && err_o <= 1.0,
-            "{label}: 延伸与偏移比例不一致：c={c}/{c0} ({rc:.4}), o={o}/{t0} ({rt:.4})"
-        );
-    };
     let click_back_top = |now: &mut Duration| {
         RENDER_CLOCK.with(|c| c.set(Some((*now, None))));
+        // The toolbar moves with the ledger when the chart is only partially collapsed.
+        let position = LogicalPosition::new(
+            sw.size().width as f32 / 2.0,
+            window.get_view_y() + (theme.get_control_height() + theme.get_space_16()) / 2.0,
+        );
         window
             .window()
             .dispatch_event(WindowEvent::PointerMoved { position });
@@ -1924,22 +1912,47 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
     };
     click_back_top(&mut now);
     let mut elapsed_back = 0u64;
+    let mut last_offset = 149.0;
     for dt in [40u64, 60, 60, 60, 60] {
         advance(&mut now, dt);
         elapsed_back += dt;
         let c = window.get_collapsed();
         let o = window.get_offset();
+        let collapse_remaining = (1.0 - elapsed_back as f32 / 160.0).max(0.0).powi(3);
         assert!(
-            c > 0.0 && c < 201.0 && o > 0.0 && o < 149.0,
-            "回顶 {elapsed_back}ms 中途两者均应在 (0, 初始值) 内：c={c}, o={o}"
+            (c - 201.0 * collapse_remaining).abs() <= 1.0,
+            "160ms collapse: t={elapsed_back}, c={c}"
         );
-        assert_sync_ratio(&format!("click t={elapsed_back}ms"), 201.0, 149.0, c, o);
+        assert!(
+            o > 0.0 && o < last_offset,
+            "320ms table: t={elapsed_back}, offset={o}, previous={last_offset}"
+        );
+        last_offset = o;
         assert_eq!(window.get_upper_height(), 201.0);
         assert_eq!(window.get_view_y(), 201.0 - c);
     }
     advance(&mut now, 60);
     assert_eq!((window.get_offset(), window.get_collapsed()), (0.0, 0.0));
     assert_eq!(window.get_view_y(), 201.0);
+
+    // Partial extension starts with the table at zero. The independent collapse must
+    // never create a transient table offset, even though the return clock is 320 ms.
+    assert_eq!(wheel(&mut now, -100.0), (100.0, 0.0));
+    advance(&mut now, 200);
+    click_back_top(&mut now);
+    let mut last_collapse = 100.0;
+    for _ in 0..20 {
+        advance(&mut now, 16);
+        let collapse = window.get_collapsed();
+        assert!(collapse <= last_collapse + 0.01);
+        assert_eq!(
+            window.get_offset(),
+            0.0,
+            "partial extension must not scroll the table"
+        );
+        last_collapse = collapse;
+    }
+    assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
 
     // 回顶途中滚轮打断：延伸上沿与内容相邻帧位移连续，终态满足普通规则（lag = 0）
     assert_eq!(wheel(&mut now, -350.0), (201.0, 149.0));
@@ -2348,36 +2361,23 @@ fn verify_switch_scroll_top_probe(
     data.set_load_more_row(0);
     loads.set(0);
 
-    let assert_switch_ratio = |label: &str, c: f32, o: f32| {
-        let rc = c / 201.0;
-        let rt = o / 99.0;
-        let err_o = (rc * 99.0 - o).abs();
-        let err_c = (rt * 201.0 - c).abs();
-        println!(
-            "[back_top] {label}: collapsed={c:.2} ({rc:.4}), offset={o:.2} ({rt:.4}), err_c={err_c:.3}, err_o={err_o:.3}"
-        );
-        assert!(
-            err_c <= 1.0 && err_o <= 1.0,
-            "{label}: 切换回顶延伸与偏移比例不一致：c={c}/201 ({rc:.4}), o={o}/99 ({rt:.4})"
-        );
-    };
     let seq1 = data.get_scroll_top_seq() + 1;
     RENDER_CLOCK.with(|c| c.set(Some((*now, None))));
     data.set_scroll_top_seq(seq1);
     settle(sw);
     advance(now, 40);
-    assert_switch_ratio("switch t=40ms", window.get_collapsed(), window.get_offset());
+    let c40 = window.get_collapsed();
+    let table40 = window.get_offset();
+    assert!((c40 - 201.0 * 0.75f32.powi(3)).abs() <= 1.0);
+    assert!(table40 > 0.0 && table40 < 99.0);
     advance(now, 60);
     let mid1 = window.get_collapsed() + window.get_offset();
     assert!(
         mid1 > 0.0 && mid1 < 300.0,
         "切换回顶动画中途位置应在 (0, 300) 之间：{mid1}"
     );
-    assert_switch_ratio(
-        "switch t=100ms",
-        window.get_collapsed(),
-        window.get_offset(),
-    );
+    assert!((window.get_collapsed() - 201.0 * 0.375f32.powi(3)).abs() <= 1.0);
+    assert!(window.get_offset() > 0.0 && window.get_offset() < table40);
     assert!(finished.borrow().is_empty());
     assert_eq!(loads.get(), 0, "回顶动画期间不应触发加载下一页");
 
@@ -2435,11 +2435,8 @@ fn verify_switch_scroll_top_probe(
         mid2 > 0.0 && mid2 < after_input,
         "第二次切换回顶动画中途位置应在 (0, {after_input}) 之间：{mid2}"
     );
-    assert_switch_ratio(
-        "switch t=280ms",
-        window.get_collapsed(),
-        window.get_offset(),
-    );
+    assert_eq!(window.get_collapsed(), 0.0);
+    assert!(window.get_offset() > 0.0);
     assert!(finished.borrow().is_empty());
     assert_eq!(loads.get(), 0, "回顶动画期间不应触发加载下一页");
 

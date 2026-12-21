@@ -72,3 +72,15 @@ id = { const = "mcp" }
 label = "MCP 月额度"
 used_percent = { item = "/percentage" }
 resets_at = { item = "/nextResetTime", time = "unix_ms" }
+
+[[pricing.source]]
+id = "zai-global"
+url = "https://docs.z.ai/guides/overview/pricing.md"
+provider = "zhipu"
+first_party = true
+format = "table"
+rows = "(?i)latest models|text models"
+required_headers = ["Model", "Input", "Cached Input", "Output"]
+filters = {"Model" = "^GLM-[0-9][0-9A-Za-z.-]*$", "Input" = "^\\\\?\\$[0-9]+(?:\\.[0-9]+)?$", "Output" = "^\\\\?\\$[0-9]+(?:\\.[0-9]+)?$"}
+fields = {"model" = "Model", "input" = "Input", "output" = "Output", "cache_read" = "Cached Input"}
+required_models = ["glm-5.4", "glm-5.3-flash"]

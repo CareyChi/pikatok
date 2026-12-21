@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use app::accounts::{AccountForm, manual_order, split_account_signals};
+use app::accounts::{AccountForm, split_account_signals};
 use app::bridge::Bridge;
 use app::bridge::main_window::accounts::{AccountSettings, AccountsConfig, AccountsTarget};
 use app::bridge::main_window::ui::{
@@ -382,6 +382,27 @@ impl Screen {
         window.dispatch_event(WindowEvent::PointerPressed { position, button });
         window.dispatch_event(WindowEvent::PointerReleased { position, button });
         window.dispatch_event(WindowEvent::PointerExited);
+        self.render();
+    }
+
+    /// 通过真实的 Slint 指针事件按住账户行，待长按计时到达，再移动并松手。
+    fn drag_account(&self, start: LogicalPosition, end: LogicalPosition) {
+        self.render();
+        let button = PointerEventButton::Left;
+        let window = self.window.window();
+        window.dispatch_event(WindowEvent::PointerMoved { position: start });
+        window.dispatch_event(WindowEvent::PointerPressed {
+            position: start,
+            button,
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        self.render();
+        window.dispatch_event(WindowEvent::PointerMoved { position: end });
+        self.render();
+        window.dispatch_event(WindowEvent::PointerReleased {
+            position: end,
+            button,
+        });
         self.render();
     }
 
@@ -818,7 +839,7 @@ fn account_flows(
     screen.set_settings_open(false);
 }
 
-/// 排序方式、上移下移与刷新间隔；结束时恢复按剩余比例。
+/// 排序方式、统一账户拖动与刷新间隔；结束时恢复按剩余比例。
 fn order_and_interval(
     screen: &Screen,
     dir: &Path,
@@ -844,14 +865,29 @@ fn order_and_interval(
     let manual = || {
         data.get_manual_rows()
             .iter()
-            .map(|row| (row.id, row.can_move_up, row.can_move_down))
+            .map(|row| row.id)
             .collect::<Vec<_>>()
     };
-    let [(first, false, true), (second, true, false)] = manual()[..] else {
-        panic!("手动组应有两行：{:?}", manual());
+    let order = || data.get_rows().iter().map(|row| row.id).collect::<Vec<_>>();
+    let disk_order = || {
+        // 读取统一排序的实际数据库字段，不用旧升降按键的“自动账户优先”规则二次排序。
+        accounts_in(db_path)
+            .into_iter()
+            .map(|row| (row.id, row.sort))
+            .collect::<Vec<_>>()
     };
-    let auto = data.get_auto_rows().row_data(0).unwrap();
-    assert!(!auto.can_move_up && !auto.can_move_down);
+    let expected_disk_order = |ids: &[i32]| {
+        ids.iter()
+            .enumerate()
+            .map(|(rank, &id)| (i64::from(id), rank as i32))
+            .collect::<Vec<_>>()
+    };
+    let [first, second] = manual()[..] else {
+        panic!("手动账户应有两行：{:?}", manual());
+    };
+    let auto = data.get_auto_rows().row_data(0).unwrap().id;
+    assert_eq!(order().len(), 3);
+    assert!(order().contains(&auto));
     screen.anchor(1);
     screen.shot("accounts-order-manual");
     screen.adapter.set_size(LogicalSize::new(960.0, 520.0));
@@ -860,32 +896,60 @@ fn order_and_interval(
     screen.adapter.set_size(LogicalSize::new(1160.0, 640.0));
     screen.anchor(1);
 
-    // 指针：单击一次“下移”即生效，再单击一次另一行的“下移”移回
-    for expected in [[second, first], [first, second]] {
-        screen.click(LogicalPosition::new(983.0, 270.0));
-        screen.pump_until("单击移动账户", || {
-            manual().iter().map(|row| row.0).eq(expected)
+    // 账户锚点下首个账户的中心为 y=173，三条测试账户都没有展开的分组或下拉。
+    let row_y = |index: usize| 173.0 + index as f32 * 42.0;
+    let row_pos = |index| LogicalPosition::new(205.0, row_y(index));
+    let move_row = |from: i32, to: i32| {
+        let mut expected = order();
+        let at = expected.iter().position(|&id| id == from).unwrap();
+        let target = expected.iter().position(|&id| id == to).unwrap();
+        assert_ne!(at, target);
+        expected.remove(at);
+        expected.insert(target, from);
+        screen.drag_account(row_pos(at), row_pos(target));
+        let persisted = expected_disk_order(&expected);
+        // Reordering projects optimistically, while the writer commits asynchronously.
+        screen.pump_until("长按拖动后界面与账本顺序一致", || {
+            order() == expected && disk_order() == persisted
         });
-    }
+    };
 
-    // 键盘：从“添加账户”依次经过排序、自动账户的间隔与开关、首个手动账户的间隔，到“下移”。
-    // 移动后焦点留在同一账户上，到组端时换到另一个方向，连续按键来回移动。
-    data.invoke_cancel_requested();
-    for _ in 0..5 {
-        screen.press(Key::Tab);
+    // 按剩余比例时也能拖动；以实际可见顺序为基准保存，自动切到手动排序。
+    data.invoke_order_selected(0);
+    assert_eq!(data.get_order_index(), 0);
+    screen.render();
+    let initial = order();
+    screen.click(row_pos(0));
+    assert_eq!(order(), initial, "短按账户名不应排序");
+    move_row(auto, first);
+    assert_eq!(data.get_order_index(), 1);
+    assert_eq!(settings.get().quota.order, QuotaOrder::Manual);
+    screen.pump_until("拖动后手动排序落盘", || {
+        Settings::load(&path).is_ok_and(|(loaded, _)| loaded.quota.order == QuotaOrder::Manual)
+    });
+
+    // 反向拖动一次，随后保留自动账户第一行，并将两条手动账户倒序。
+    move_row(auto, first);
+    for (index, id) in [auto, second, first].into_iter().enumerate() {
+        let current = order();
+        if current[index] != id {
+            move_row(id, current[index]);
+        }
     }
-    for expected in [[second, first], [first, second], [second, first]] {
-        screen.press(Key::Space);
-        screen.pump_until("移动账户", || {
-            manual().iter().map(|row| row.0).eq(expected)
-        });
-    }
-    let mut rows = accounts_in(db_path);
-    rows.sort_by_key(manual_order);
-    assert_eq!(
-        rows.iter().map(|account| account.id).collect::<Vec<_>>(),
-        [i64::from(auto.id), i64::from(second), i64::from(first)]
-    );
+    assert_eq!(order(), [auto, second, first]);
+    assert_eq!(manual(), [second, first]);
+
+    // 销毁再创建设置页面，重新加载账户后顺序不变。
+    module.borrow_mut().deactivate();
+    screen.set_settings_open(false);
+    screen.render();
+    screen.set_settings_open(true);
+    module.borrow_mut().activate();
+    screen.anchor(1);
+    screen.pump_until("重开设置保留顺序", || {
+        data.get_load_state() == AccountsLoadState::Ready && order() == [auto, second, first]
+    });
+    assert_eq!(disk_order(), expected_disk_order(&[auto, second, first]));
 
     // 间隔：自动账户也可改
     let stored = |id: i32| {
@@ -896,7 +960,7 @@ fn order_and_interval(
             .refresh_secs
     };
     for (id, choice, secs) in [
-        (auto.id, 6, Some(0)),
+        (auto, 6, Some(0)),
         (first, 3, Some(900)),
         (second, 1, Some(60)),
     ] {
@@ -931,7 +995,9 @@ fn order_and_interval(
 
     // 指针点选展开的选项：单击“5 分钟”行（窗口坐标，与截图中的行位置一致），选中并收起，设置保持打开
     screen.press(Key::Return);
-    screen.click(LogicalPosition::new(852.0, 399.0));
+    let row = order().iter().position(|&id| id == second).unwrap();
+    let option_center = row_y(row) + 14.0 + 42.0 * 2.5; // 28px 控件后第 3 个选项。
+    screen.click(LogicalPosition::new(950.0, option_center));
     screen.pump_until("指针选择间隔", || {
         data.get_manual_rows()
             .iter()
@@ -941,10 +1007,8 @@ fn order_and_interval(
     assert!(screen.window.get_settings_open());
 
     // 移回原顺序，后续步骤按“先保存的账户在前”进行
-    data.invoke_move_requested(second, false);
-    screen.pump_until("移回原顺序", || {
-        manual().iter().map(|row| row.0).eq([first, second])
-    });
+    move_row(second, first);
+    assert_eq!(manual(), [first, second]);
     data.invoke_order_selected(0);
     assert_eq!(data.get_order_index(), 0);
     assert_eq!(settings.get().quota.order, QuotaOrder::Remaining);
@@ -959,6 +1023,9 @@ fn views_flows(
     signals: Receiver<ChangeSignal>,
     quota: &QuotaControl,
 ) {
+    // 在接通 Bridge 前，前半段的写库通知已排队；验证真实内置清单下的突发合并。
+    let backlog = signals.len();
+    assert!(backlog >= 2, "夹具应带有待处理的账户及额度通知");
     let bridge = Bridge::new((), settings_path.to_path_buf(), None, signals).unwrap();
     let usage = spawn_usage(UsageConfig {
         db_path: db_path.to_path_buf(),
@@ -988,14 +1055,35 @@ fn views_flows(
     views.window_shown();
 
     // —— 从主窗口外打开添加账户 ——
+    assert_eq!(views.page(), Some(Page::Overview));
+    assert!(!screen.window.get_settings_open());
+    screen.render();
+    let navigate_started = Instant::now();
     views.navigate(Navigation::Accounts(AccountsTarget::Add));
+    screen.pump_until("外部添加请求切到设置页", || {
+        views.page() == Some(Page::Settings) && screen.window.get_settings_open()
+    });
+    screen.pump_until("添加账户导航加载账户数据", || {
+        accounts.get_load_state() != AccountsLoadState::Loading
+    });
+    assert_eq!(accounts.get_load_state(), AccountsLoadState::Ready);
     screen.pump_until("打开添加账户", || {
         accounts.get_step() == AccountsStep::Choose
     });
-    assert!(screen.window.get_settings_open());
-    assert_eq!(views.page(), Some(Page::Settings));
     assert!(accounts.get_plugins().row_count() > 0);
+    eprintln!(
+        "[account-nav] {} queued signals, {} built-in manifests, ready in {:.3}s",
+        backlog,
+        app::resources::builtin_plugins().len(),
+        navigate_started.elapsed().as_secs_f64()
+    );
     screen.shot("navigate-add");
+
+    // 同一个页面的“添加账户”实际按钮也打开表单（程序内指针）。
+    accounts.invoke_cancel_requested();
+    screen.anchor(1);
+    screen.click(LogicalPosition::new(1095.0, 95.0));
+    assert_eq!(accounts.get_step(), AccountsStep::Choose);
 
     // —— 打开指定账户的编辑 ——
     let plugin_id = app::resources::builtin_plugins()
@@ -1025,7 +1113,7 @@ fn views_flows(
     screen.pump_until("写入账户", || {
         id = accounts_in(db_path)
             .into_iter()
-            .find(|account| account.plugin_id == plugin_id)
+            .find(|account| account.plugin_id == plugin_id && account.label == "示例账户")
             .map_or(0, |account| account.id);
         id != 0
     });

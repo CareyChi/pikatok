@@ -1,6 +1,8 @@
 //! 会话详情与界面绑定。查询与日志读取均在后台，回填只认当前订阅。
 mod projection;
-use super::super::ui::{MainWindow, SessionData, SessionModelRow, SessionRow, SessionTurn};
+use super::super::ui::{
+    MainWindow, SessionData, SessionModelRow, SessionRow, SessionStagger, SessionTurn,
+};
 use super::{
     BgResponse, Ledger, build_detail_filter, build_request_filter,
     format::{GroupExpandTarget, format_group_cost, format_token_count},
@@ -11,7 +13,8 @@ use projection::Projection;
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    ops::Range,
     rc::Rc,
     sync::{
         Arc,
@@ -37,6 +40,70 @@ pub(super) struct Session {
     replacement: Option<Vec<crate::session_detail::Item>>,
     full: HashMap<(usize, bool), Receiver<Result<String, ingest::transcript::Error>>>,
 }
+struct RevealLane {
+    range: Range<i32>,
+    top: i32,
+}
+struct RevealWave {
+    started: i64,
+    lanes: [RevealLane; 2],
+}
+#[derive(Default)]
+struct RevealWaves {
+    active: VecDeque<RevealWave>,
+    previous: VecDeque<RevealWave>,
+}
+impl RevealWaves {
+    fn push(&mut self, started: i64, span: i64, lanes: [RevealLane; 2]) {
+        if lanes.iter().all(|lane| lane.range.is_empty()) {
+            return;
+        }
+        // 每帧内合并批次，过期即移除，最多保留一个错峰时窗。
+        self.active
+            .retain(|wave| started.saturating_sub(wave.started) < span);
+        if let Some(same) = self.active.back_mut().filter(|w| w.started == started) {
+            for (prior, next) in same.lanes.iter_mut().zip(lanes) {
+                if !next.range.is_empty() {
+                    if prior.range.is_empty() {
+                        *prior = next;
+                    } else {
+                        prior.range = prior.range.start.min(next.range.start)
+                            ..prior.range.end.max(next.range.end);
+                        prior.top = prior.top.min(next.top);
+                    }
+                }
+            }
+        } else {
+            self.active.push_back(RevealWave { started, lanes });
+        }
+    }
+
+    fn stagger(&self, index: i32, directory: bool, old: bool) -> SessionStagger {
+        let waves = if old { &self.previous } else { &self.active };
+        waves
+            .iter()
+            .rev()
+            .find_map(|wave| {
+                let lane = &wave.lanes[usize::from(directory)];
+                lane.range.contains(&index).then_some(SessionStagger {
+                    rank: index - lane.range.start.max(lane.top).min(index),
+                    started: wave.started,
+                })
+            })
+            .unwrap_or(SessionStagger {
+                rank: -1,
+                started: 0,
+            })
+    }
+
+    fn clear(&mut self, snapshot: bool) {
+        if snapshot {
+            self.previous = std::mem::take(&mut self.active);
+        } else {
+            self.active.clear();
+        }
+    }
+}
 impl Session {
     pub(super) fn attach(win: &MainWindow, ledger: &Rc<RefCell<Ledger>>) {
         let d = win.global::<SessionData>();
@@ -58,8 +125,45 @@ impl Session {
         bind!(on_step_session, |l, _w, step| {
             l.step_session(step);
         });
-        bind!(on_clear_previous, |_l, w| {
-            w.global::<SessionData>().set_previous(ModelRc::default());
+        let waves = Rc::new(RefCell::new(RevealWaves::default()));
+        let view = win.as_weak();
+        let motion = waves.clone();
+        d.on_clear_previous(move || {
+            motion.borrow_mut().previous.clear();
+            if let Some(window) = view.upgrade() {
+                let data = window.global::<SessionData>();
+                data.set_previous(ModelRc::default());
+                data.set_previous_directory(ModelRc::default());
+            }
+        });
+        let view = win.as_weak();
+        let motion = waves.clone();
+        d.on_append_wave(move |now, span| {
+            let Some(window) = view.upgrade() else { return };
+            let data = window.global::<SessionData>();
+            motion.borrow_mut().push(
+                now,
+                span,
+                [
+                    RevealLane {
+                        range: data.get_reveal_row()..data.get_rows().row_count() as i32,
+                        top: data.get_top_row(),
+                    },
+                    RevealLane {
+                        range: data.get_reveal_directory()..if data.get_directory_visible() {
+                            data.get_directory().row_count() as i32
+                        } else {
+                            data.get_reveal_directory()
+                        },
+                        top: data.get_top_directory(),
+                    },
+                ],
+            );
+        });
+        let motion = waves.clone();
+        d.on_clear_append_waves(move |snapshot| motion.borrow_mut().clear(snapshot));
+        d.on_append_stagger(move |index, directory, old, _revision| {
+            waves.borrow().stagger(index, directory, old)
         });
         bind!(on_poll, |l, w| {
             l.drain_session(&w);
@@ -151,6 +255,9 @@ impl Session {
         let data = win.global::<SessionData>();
         data.set_rows(ModelRc::default());
         data.set_previous(ModelRc::default());
+        data.set_previous_directory(ModelRc::default());
+        data.set_presented(false);
+        data.set_continue_exit(false);
         data.set_directory(ModelRc::default());
         data.set_status("".into());
         data.set_loading(false);
@@ -256,12 +363,43 @@ impl Ledger {
             self.session.ready = false;
             self.session.replacement = None;
             self.session.associated_plugin.clear();
-            d.set_previous(if had {
-                d.get_rows()
-            } else {
-                ModelRc::default()
-            });
-            d.set_previous_offset(d.get_stream_offset());
+            let reduced = win
+                .global::<crate::bridge::main_window::ui::Theme>()
+                .get_reduce_motion();
+            let snapshot = had && !reduced && d.get_presented();
+            let continuing = had
+                && !reduced
+                && !snapshot
+                && (d.get_previous().row_count() != 0
+                    || d.get_previous_directory().row_count() != 0);
+            if snapshot {
+                d.set_previous(d.get_rows());
+                d.set_previous_offset(d.get_stream_offset());
+                d.set_previous_top(d.get_top_row());
+                d.set_previous_bottom(d.get_bottom_row());
+                d.set_previous_directory(if d.get_directory_visible() {
+                    d.get_directory()
+                } else {
+                    ModelRc::default()
+                });
+                d.set_previous_directory_offset(d.get_directory_offset());
+                d.set_previous_directory_top(d.get_top_directory());
+                d.set_previous_directory_bottom(d.get_bottom_directory());
+                d.set_previous_turn(d.get_current_turn());
+                d.set_previous_plugin_id(d.get_plugin_id());
+                d.set_previous_plugin_name(d.get_plugin_name());
+                d.set_previous_plugin_badge(d.get_plugin_badge());
+            } else if !continuing {
+                d.set_previous(ModelRc::default());
+                d.set_previous_directory(ModelRc::default());
+            }
+            d.set_continue_exit(continuing);
+            d.set_reveal_ack(d.get_reveal_seq());
+            d.set_presented(false);
+            d.set_top_row(0);
+            d.set_bottom_row(0);
+            d.set_top_directory(0);
+            d.set_bottom_directory(0);
             self.session.body = Projection::default();
             d.set_rows(ModelRc::from(self.session.body.rows.clone()));
             d.set_directory(ModelRc::from(self.session.body.toc.clone()));
@@ -419,6 +557,8 @@ impl Ledger {
         let mut appended = false;
         let d = win.global::<SessionData>();
         let was_at_bottom = d.get_at_bottom();
+        let first_row = self.session.body.rows.row_count();
+        let first_directory = self.session.body.toc.row_count();
         if let Some(rx) = &self.session.stream {
             // 每次至多取完当前队列；新批次产生新的唤醒，让输入事件可穿插。
             for e in rx.try_iter().take(8) {
@@ -465,7 +605,6 @@ impl Ledger {
                         if !self.session.body.items.is_empty() {
                             self.session.body.replace(Vec::new(), win);
                         }
-                        d.set_previous(ModelRc::default());
                         d.set_status(crate::tr!("日志文件已不存在").into());
                         d.set_loading(false);
                     }
@@ -523,6 +662,26 @@ impl Ledger {
             d.set_follow_tail(was_at_bottom);
             d.set_append_seq(d.get_append_seq().wrapping_add(1));
         }
+        if (first_row > 0 || first_directory > 0)
+            && (first_row < self.session.body.rows.row_count()
+                || first_directory < self.session.body.toc.row_count())
+        {
+            // 同一显示帧内收到多批时，保留该帧尚未消费的最早范围。
+            let pending = d.get_reveal_ack() != d.get_reveal_seq();
+            let row = first_row as i32;
+            let directory = first_directory as i32;
+            d.set_reveal_row(if pending {
+                row.min(d.get_reveal_row())
+            } else {
+                row
+            });
+            d.set_reveal_directory(if pending {
+                directory.min(d.get_reveal_directory())
+            } else {
+                directory
+            });
+            d.set_reveal_seq(d.get_reveal_seq().wrapping_add(1));
+        }
     }
     fn full_session_text(&mut self, win: &MainWindow, id: i32, for_copy: bool) {
         let Ok(id) = usize::try_from(id) else {
@@ -561,5 +720,49 @@ impl Ledger {
                 let _ = weak.upgrade_in_event_loop(|w| w.global::<SessionData>().invoke_poll());
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod reveal_tests {
+    use super::*;
+
+    fn span(rows: Range<i32>, directory: Range<i32>) -> [RevealLane; 2] {
+        [
+            RevealLane {
+                range: rows,
+                top: 0,
+            },
+            RevealLane {
+                range: directory,
+                top: 0,
+            },
+        ]
+    }
+
+    #[test]
+    fn concurrent_append_waves_keep_independent_start_times_until_scroll_or_expiry() {
+        let mut waves = RevealWaves::default();
+        waves.push(100, 460, span(4..6, 1..2));
+        waves.push(145, 460, span(6..8, 2..3));
+        waves.push(145, 460, span(8..9, 3..4));
+        let t = waves.stagger(5, false, false);
+        assert_eq!((t.rank, t.started), (1, 100));
+        let t = waves.stagger(8, false, false);
+        assert_eq!((t.rank, t.started), (2, 145));
+        let t = waves.stagger(1, true, false);
+        assert_eq!((t.rank, t.started), (0, 100));
+        assert_eq!(waves.active.len(), 2);
+
+        waves.push(560, 460, span(10..11, 4..5));
+        assert_eq!(waves.stagger(5, false, false).rank, -1);
+        assert_eq!(waves.stagger(7, false, false).started, 145);
+        waves.clear(true); // 新会话不继承入场，旧会话退场仍用快照。
+        assert_eq!(waves.stagger(7, false, false).rank, -1);
+        assert_eq!(waves.stagger(7, false, true).started, 145);
+        waves.push(600, 460, span(2..3, 0..1));
+        waves.clear(false); // 滚动或减少动画立即完成当前波；不复活旧读入。
+        assert_eq!(waves.stagger(2, false, false).rank, -1);
+        assert_eq!(waves.stagger(7, false, true).started, 145);
     }
 }

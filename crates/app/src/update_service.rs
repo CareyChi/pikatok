@@ -1,7 +1,7 @@
 //! 软件更新后台服务：串联检查、下载、安装、交接与启动交接处理（C09d；ui.md §4.1、§4.9）。
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -58,7 +58,7 @@ fn resolve_current_version(build_version: Option<&str>, pkg_version: &str) -> St
     }
 }
 
-fn is_valid_build_version(value: &str) -> bool {
+pub(crate) fn is_valid_build_version(value: &str) -> bool {
     let Some((base, commit)) = value.split_once('+') else {
         return false;
     };
@@ -135,9 +135,47 @@ impl UpdateState {
 /// 新进程由更新交接启动时记录的信息，供更新卡片（U36）读取。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartupHandoff {
+    pub restore: Option<RestartPresentation>,
     pub old_version: String,
     pub new_version: String,
 }
+
+/// 静默重启沿用的窗口状态；未指定表示原有手动更新交接。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RestartPresentation {
+    Hidden,
+    Minimized { page: RestartPage },
+    Unfocused { page: RestartPage },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RestartPage {
+    Overview,
+    Pricing,
+    Settings,
+}
+
+#[derive(Clone)]
+pub struct AutoUpdateSnapshot {
+    pub presentation: RestartPresentation,
+    pub geometry: WindowSettings,
+    pub idle_for: Duration,
+    pub blocked: bool,
+}
+
+impl AutoUpdateSnapshot {
+    pub fn eligible(&self) -> bool {
+        !self.blocked
+            && self.idle_for
+                >= if self.presentation == RestartPresentation::Hidden {
+                    Duration::from_secs(120)
+                } else {
+                    Duration::from_secs(600)
+                }
+    }
+}
+
+type AutoUpdateGate = Arc<dyn Fn(UpdateChannel) -> Option<AutoUpdateSnapshot> + Send + Sync>;
 
 /// 更新服务调用错误。
 #[derive(Debug, thiserror::Error)]
@@ -221,6 +259,8 @@ struct Shared {
     handoff_ready: Mutex<Option<HandoffReadyListener>>,
     cancel: AtomicBool,
     update_queued: AtomicBool,
+    silent_update: AtomicBool,
+    auto_gate: OnceLock<AutoUpdateGate>,
     allow_self_update: bool,
     handoff: Option<StartupHandoff>,
 }
@@ -303,6 +343,13 @@ impl Shared {
             *guard = next;
             guard.clone()
         };
+        if self.silent_update.load(Ordering::Acquire) {
+            return;
+        }
+        self.notify(&notify);
+    }
+
+    fn notify(&self, notify: &UpdateState) {
         let listeners = match self.listeners.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -331,6 +378,7 @@ enum Command {
     Check(CheckKind),
     ApplySettings(UpdateSettings, bool),
     StartUpdate(UpdateCandidate, Option<WindowSettings>),
+    TryAutomatic,
     PeriodicFinished(PeriodicCheckResult),
     WindowGeometry(WindowSettings),
     Stop,
@@ -368,9 +416,7 @@ impl UpdateControl {
     pub fn check_now(&self, channel: UpdateChannel) -> Result<(), UpdateServiceError> {
         // 同通道合并；切换通道不能被旧的“正在检查”吞掉。
         let state = self.shared.state();
-        if state.is_updating()
-            || (state == UpdateState::Checking && channel == self.shared.channel())
-        {
+        if state == UpdateState::Checking && channel == self.shared.channel() {
             return Ok(());
         }
         self.tx
@@ -409,6 +455,23 @@ impl UpdateControl {
         geometry: WindowSettings,
     ) -> Result<(), UpdateServiceError> {
         self.queue_update(Some(geometry))
+    }
+
+    // 仅 Windows 界面注册。门闩必须在每次调用时取得当前界面状态。
+    pub fn set_auto_gate(
+        &self,
+        gate: impl Fn(UpdateChannel) -> Option<AutoUpdateSnapshot> + Send + Sync + 'static,
+    ) {
+        let _ = self.shared.auto_gate.set(Arc::new(gate));
+    }
+
+    pub fn try_automatic(&self) {
+        if self.shared.allow_self_update
+            && !self.shared.update_queued.load(Ordering::SeqCst)
+            && matches!(self.shared.state(), UpdateState::Available(_))
+        {
+            let _ = self.tx.send(Command::TryAutomatic);
+        }
     }
 
     fn queue_update(&self, geometry: Option<WindowSettings>) -> Result<(), UpdateServiceError> {
@@ -661,6 +724,7 @@ trait UpdateOps: Send + Sync + 'static {
         receipt: &Self::Receipt,
         old_version: &str,
         new_version: &str,
+        restore: Option<RestartPresentation>,
     ) -> Result<(), StepFailure>;
 
     fn rollback(&self, receipt: &Self::Receipt) -> Result<(), String>;
@@ -745,8 +809,14 @@ impl UpdateOps for SystemUpdateOps {
         receipt: &Self::Receipt,
         old_version: &str,
         new_version: &str,
+        restore: Option<RestartPresentation>,
     ) -> Result<(), StepFailure> {
-        match update_check::apply::handoff_and_launch(receipt, old_version, new_version) {
+        match update_check::apply::handoff_and_launch_presenting(
+            receipt,
+            old_version,
+            new_version,
+            restore,
+        ) {
             Ok(_) => Ok(()),
             Err(err) => Err(StepFailure {
                 rollback: map_rollback_status(err.rollback_status()),
@@ -761,6 +831,7 @@ impl UpdateOps for SystemUpdateOps {
         _receipt: &Self::Receipt,
         _old_version: &str,
         _new_version: &str,
+        _restore: Option<RestartPresentation>,
     ) -> Result<(), StepFailure> {
         Err(StepFailure {
             message: UpdateServiceError::UnsupportedPlatform.to_string(),
@@ -810,11 +881,13 @@ fn spawn_with_interval<O: UpdateOps>(
     let shared = Arc::new(Shared {
         state: RwLock::new(UpdateState::Idle),
         available: RwLock::new(Availability::default()),
-        channel: RwLock::new(config.settings.channel),
+        channel: RwLock::new(config.settings.channel_for(&config.current_version)),
         listeners: Mutex::new(Vec::new()),
         handoff_ready: Mutex::new(None),
         cancel: AtomicBool::new(false),
         update_queued: AtomicBool::new(false),
+        silent_update: AtomicBool::new(false),
+        auto_gate: OnceLock::new(),
         allow_self_update: config.allow_self_update,
         handoff: config.handoff.clone(),
     });
@@ -828,8 +901,9 @@ fn spawn_with_interval<O: UpdateOps>(
             let mut settings = config.settings.clone();
             let mut simulate_update = config.simulate_update;
             let mut pending = VecDeque::new();
-            // 首次自动检查仍由界面空闲事件触发；只在实际检查结束或用户打开开关后计时。
-            let mut deadline = None;
+            // 首次检查由界面发起，周期检查不受自动安装偏好影响。
+            let mut deadline = Some(Instant::now() + interval);
+            let mut auto_failures = HashSet::new();
             loop {
                 let command = if let Some(command) = pending.pop_front() {
                     command
@@ -851,10 +925,8 @@ fn spawn_with_interval<O: UpdateOps>(
                 match command {
                     Command::Stop => break,
                     Command::ApplySettings(next, simulate) => {
-                        if next.automatic != settings.automatic {
-                            deadline = next.automatic.then(|| Instant::now() + interval);
-                        }
-                        let channel_changed = next.channel != settings.channel;
+                        let channel_changed = next.channel_for(&config.current_version)
+                            != settings.channel_for(&config.current_version);
                         let simulation_disabled = simulate_update && !simulate;
                         if channel_changed
                             && let Some((_, owner)) = &mut flight
@@ -864,7 +936,7 @@ fn spawn_with_interval<O: UpdateOps>(
                         }
                         settings = next;
                         simulate_update = simulate;
-                        worker_shared.set_channel(settings.channel);
+                        worker_shared.set_channel(settings.channel_for(&config.current_version));
                         if (channel_changed || simulation_disabled)
                             && !worker_shared.state().is_updating()
                         {
@@ -878,7 +950,7 @@ fn spawn_with_interval<O: UpdateOps>(
                         if let Some((_, Some(owner))) = flight.take() {
                             let simulate = simulate_update && matches!(owner, CheckKind::Manual(_));
                             apply_check_result(&worker_shared, &ops, owner, result.resolve(simulate));
-                            deadline = settings.automatic.then(|| Instant::now() + interval);
+                            deadline = Some(Instant::now() + interval);
                         } else if let Some(due) = deadline {
                             deadline = Some(skip_busy_deadlines(due, Instant::now(), interval));
                         }
@@ -886,9 +958,7 @@ fn spawn_with_interval<O: UpdateOps>(
                     Command::Check(kind) => {
                         let channel = match kind {
                             CheckKind::Manual(channel) => channel,
-                            CheckKind::Startup if settings.automatic || simulate_update => settings.channel,
-                            CheckKind::Periodic if settings.automatic => settings.channel,
-                            _ => continue,
+                            CheckKind::Startup | CheckKind::Periodic => settings.channel_for(&config.current_version),
                         };
                         if let Some((running_channel, owner)) = &mut flight {
                             if matches!(kind, CheckKind::Startup | CheckKind::Periodic) {
@@ -919,7 +989,7 @@ fn spawn_with_interval<O: UpdateOps>(
                             worker_shared.set_state(UpdateState::Checking);
                             let result = ops.check(channel, &config.current_version, &config.os, &config.arch, simulate_update);
                             apply_check_result(&worker_shared, &ops, kind, result);
-                            deadline = settings.automatic.then(|| Instant::now() + interval);
+                            deadline = Some(Instant::now() + interval);
                         }
                     }
                     Command::StartUpdate(candidate, mut geometry) => {
@@ -933,7 +1003,7 @@ fn spawn_with_interval<O: UpdateOps>(
                         if let Some((_, owner)) = &mut flight {
                             *owner = None;
                         }
-                        run_update(&worker_shared, &ops, &config, settings.channel, candidate.update, || {
+                        run_update(&worker_shared, &ops, &config, settings.channel_for(&config.current_version), candidate.update, None, || {
                             // 下载与安装在此线程执行，交接前取走期间收到的最新几何。
                             for command in rx.try_iter() {
                                 match command {
@@ -945,6 +1015,47 @@ fn spawn_with_interval<O: UpdateOps>(
                         });
                         worker_shared.update_queued.store(false, Ordering::SeqCst);
                         // 同步下载/安装期间没有消费超时；跨过的截止点跳过，不排队补查。
+                        if let Some(due) = deadline {
+                            deadline = Some(skip_busy_deadlines(due, Instant::now(), interval));
+                        }
+                    }
+                    Command::TryAutomatic => {
+                        if !config.allow_self_update || simulate_update
+                            || !settings.automatic_for(&config.current_version)
+                            || worker_shared.state().is_busy()
+                        {
+                            continue;
+                        }
+                        let channel = settings.channel_for(&config.current_version);
+                        let Some(candidate) = worker_shared.candidate() else { continue };
+                        if candidate.update.channel != channel
+                            || auto_failures.contains(&candidate.update.version)
+                        {
+                            continue;
+                        }
+                        let Some(gate) = worker_shared.auto_gate.get() else { continue };
+                        if !gate(channel).is_some_and(|snapshot| snapshot.eligible())
+                            || worker_shared.update_queued.swap(true, Ordering::SeqCst)
+                        {
+                            continue;
+                        }
+                        if let Some((_, owner)) = &mut flight {
+                            *owner = None;
+                        }
+                        worker_shared.cancel.store(false, Ordering::SeqCst);
+                        worker_shared.silent_update.store(true, Ordering::Release);
+                        let available = candidate.update;
+                        run_update(&worker_shared, &ops, &config, channel, available.clone(), Some(gate.as_ref()), || None);
+                        let result = worker_shared.state();
+                        if matches!(result, UpdateState::Failed { .. }) {
+                            auto_failures.insert(available.version.clone());
+                        }
+                        if !matches!(result, UpdateState::Restarting { .. }) {
+                            worker_shared.set_state(UpdateState::Available(available));
+                            worker_shared.silent_update.store(false, Ordering::Release);
+                            worker_shared.update_queued.store(false, Ordering::SeqCst);
+                            worker_shared.notify(&worker_shared.state());
+                        }
                         if let Some(due) = deadline {
                             deadline = Some(skip_busy_deadlines(due, Instant::now(), interval));
                         }
@@ -1003,6 +1114,7 @@ fn run_update<O: UpdateOps>(
     config: &UpdateServiceConfig,
     current_channel: UpdateChannel,
     available: UpdateAvailable,
+    auto_gate: Option<&(dyn Fn(UpdateChannel) -> Option<AutoUpdateSnapshot> + Send + Sync)>,
     latest_geometry: impl FnOnce() -> Option<WindowSettings>,
 ) {
     if available.channel != current_channel {
@@ -1024,6 +1136,14 @@ fn run_update<O: UpdateOps>(
         },
     });
 
+    #[cfg(windows)]
+    if let Err(error) = update_check::apply::verify_update_paths(&config.temp_dir) {
+        shared.set_state(UpdateState::Failed {
+            stage: UpdateStage::Download,
+            message: format!("暂存目录无效：{error}"),
+        });
+        return;
+    }
     let staging_dir = config.temp_dir.join("staging");
     let mut on_progress = |progress: Progress| {
         shared.set_state(UpdateState::Downloading {
@@ -1055,15 +1175,11 @@ fn run_update<O: UpdateOps>(
         return;
     }
 
-    shared.set_state(UpdateState::Installing {
-        version: version.clone(),
-    });
-
     let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
     let backup_dir = config
         .temp_dir
         .join(format!("backup-{}-{seq}", std::process::id()));
-    if let Err(error) = fs::create_dir_all(&backup_dir) {
+    if let Err(error) = fs::create_dir(&backup_dir) {
         let _ = fs::remove_dir_all(&package_dir);
         shared.set_state(UpdateState::Failed {
             stage: UpdateStage::Install,
@@ -1071,6 +1187,24 @@ fn run_update<O: UpdateOps>(
         });
         return;
     }
+
+    // 下载后在作出任何替换之前重新取界面快照；前台或事务繁忙就放弃本次。
+    let restore = match auto_gate {
+        Some(gate) => match gate(current_channel).filter(|snapshot| snapshot.eligible()) {
+            Some(snapshot) => Some(snapshot),
+            None => {
+                let _ = fs::remove_dir_all(&package_dir);
+                let _ = fs::remove_dir(&backup_dir);
+                remove_empty_update_dirs(&config.temp_dir);
+                shared.set_state(UpdateState::Available(available));
+                return;
+            }
+        },
+        None => None,
+    };
+    shared.set_state(UpdateState::Installing {
+        version: version.clone(),
+    });
 
     let receipt = match ops.install(&package_dir, &config.install_dir, &backup_dir) {
         Ok(receipt) => receipt,
@@ -1102,16 +1236,19 @@ fn run_update<O: UpdateOps>(
         version: version.clone(),
     });
     // 等待重启标题完成 140 ms 淡出与 180 ms 淡入，再保存几何并启动新进程。
-    thread::sleep(Duration::from_millis(320));
+    if restore.is_none() {
+        thread::sleep(Duration::from_millis(320));
+    }
     let _ = fs::remove_dir_all(&package_dir);
+    let presentation = restore.as_ref().map(|state| state.presentation);
     let handoff = config
         .settings_file
-        .save_handoff_geometry(latest_geometry())
+        .save_handoff_geometry(restore.map(|state| state.geometry).or_else(latest_geometry))
         .map_err(|error| StepFailure {
             message: format!("保存更新窗口几何失败：{error}"),
             rollback: RollbackStatus::NotMoved,
         })
-        .and_then(|()| ops.handoff(&receipt, &config.current_version, &version));
+        .and_then(|()| ops.handoff(&receipt, &config.current_version, &version, presentation));
     match handoff {
         Ok(()) => {
             let listener = shared.handoff_ready.lock().unwrap().take();
@@ -1154,6 +1291,16 @@ fn run_update<O: UpdateOps>(
             });
         }
     }
+}
+
+/// 静默安装放弃后只移除空暂存目录，不触及先前保留的备份。
+fn remove_empty_update_dirs(root: &Path) {
+    #[cfg(windows)]
+    if update_check::apply::verify_update_paths(root).is_err() {
+        return;
+    }
+    let _ = fs::remove_dir(root.join("staging"));
+    let _ = fs::remove_dir(root);
 }
 
 /// 从命令行参数中解析 `--update-handoff <路径>`（D132）。
@@ -1334,6 +1481,7 @@ mod tests {
             receipt: &Self::Receipt,
             old_version: &str,
             new_version: &str,
+            _restore: Option<RestartPresentation>,
         ) -> Result<(), StepFailure> {
             (self.handoff_fn)(*receipt, old_version, new_version)
         }
@@ -1358,7 +1506,7 @@ mod tests {
             arch: "x86_64".into(),
             settings: UpdateSettings {
                 automatic: false,
-                channel: UpdateChannel::Release,
+                channel: Some(UpdateChannel::Release),
             },
             simulate_update: false,
             allow_self_update: true,
@@ -1428,100 +1576,158 @@ mod tests {
     }
 
     #[test]
-    fn auto_check_respects_setting_and_hides_errors() {
+    fn startup_and_periodic_check_even_without_automatic_install() {
         let temp = TempDir::new();
+        let mut config = test_config(&temp);
+        config.settings.automatic = false;
+        let (tx, checks) = unbounded();
+        let first = AtomicBool::new(true);
         let mut ops = FakeOps::new();
-        let check_calls = Arc::clone(&ops.check_calls);
-        let outcomes = Arc::new(Mutex::new(VecDeque::from([
-            Err(UpdateCheckError::Network),
-            Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))),
-        ])));
-        let outcomes_clone = Arc::clone(&outcomes);
-        ops.check_fn = Box::new(move |channel, _, _, _, _| {
-            assert_eq!(channel, UpdateChannel::Nightly);
-            outcomes_clone.lock().unwrap().pop_front().unwrap()
+        ops.check_fn = Box::new(move |channel, _, _, _, simulate| {
+            tx.send((channel, simulate)).unwrap();
+            if first.swap(false, Ordering::SeqCst) {
+                Err(UpdateCheckError::Network)
+            } else {
+                Ok(UpdateCheckOutcome::Available(sample_available("0.2.0")))
+            }
         });
-
-        let handle = spawn_with_ops(test_config(&temp), ops).unwrap();
-        let rx = attach_recorder(&handle);
-
-        // 自动检查和模拟更新均关闭时，触发不执行检查。
+        let handle = spawn_with_interval(config, ops, Duration::from_millis(80)).unwrap();
+        let states = attach_recorder(&handle);
         handle.trigger_auto_check().unwrap();
-        assert!(rx.recv_timeout(Duration::from_millis(80)).is_err());
-        assert_eq!(check_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(handle.state(), UpdateState::Idle);
-
-        // 开启自动检查并切换通道后，首次失败回到 Idle（不提示错误）。
-        handle
-            .apply_settings(
-                UpdateSettings {
-                    automatic: true,
-                    channel: UpdateChannel::Nightly,
-                },
-                false,
-            )
-            .unwrap();
-        handle.trigger_auto_check().unwrap();
-        let states = collect_until(&rx, |s| matches!(s, UpdateState::Idle));
-        assert_eq!(states, vec![UpdateState::Checking, UpdateState::Idle]);
-        assert_eq!(check_calls.load(Ordering::SeqCst), 1);
-
-        // 仅开启模拟更新时，启动检查仍成功进入 Available。
-        handle
-            .apply_settings(
-                UpdateSettings {
-                    automatic: false,
-                    channel: UpdateChannel::Nightly,
-                },
-                true,
-            )
-            .unwrap();
-        handle.trigger_auto_check().unwrap();
-        let states = collect_until(&rx, |s| matches!(s, UpdateState::Available(_)));
-        assert!(matches!(
-            states.as_slice(),
-            [UpdateState::Checking, UpdateState::Available(avail)] if avail.version == "0.2.0"
-        ));
-        assert_eq!(check_calls.load(Ordering::SeqCst), 2);
-
+        assert_eq!(
+            checks.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (UpdateChannel::Release, false)
+        );
+        assert_eq!(
+            collect_until(&states, |state| *state == UpdateState::Idle),
+            vec![UpdateState::Checking, UpdateState::Idle]
+        );
+        assert_eq!(
+            checks.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (UpdateChannel::Release, false)
+        );
+        assert_eq!(
+            collect_until(&states, |state| matches!(state, UpdateState::Available(_))),
+            vec![UpdateState::Available(sample_available("0.2.0"))]
+        );
         handle.stop().unwrap();
     }
 
     #[test]
-    fn periodic_checks_arm_on_enable_and_stop_on_disable() {
+    fn automatic_idle_threshold_depends_on_presentation() {
+        for (presentation, seconds) in [
+            (RestartPresentation::Hidden, 120),
+            (
+                RestartPresentation::Minimized {
+                    page: RestartPage::Settings,
+                },
+                600,
+            ),
+            (
+                RestartPresentation::Unfocused {
+                    page: RestartPage::Pricing,
+                },
+                600,
+            ),
+        ] {
+            let mut state = AutoUpdateSnapshot {
+                presentation,
+                geometry: WindowSettings::default(),
+                idle_for: Duration::from_secs(seconds - 1),
+                blocked: false,
+            };
+            assert!(!state.eligible());
+            state.idle_for += Duration::from_secs(1);
+            assert!(state.eligible());
+            state.blocked = true;
+            assert!(!state.eligible());
+        }
+    }
+
+    #[test]
+    fn silent_install_revalidates_after_download_and_retries_only_after_abandonment() {
         let temp = TempDir::new();
-        let config = test_config(&temp);
-        let mut settings = config.settings.clone();
-        let interval = Duration::from_millis(40);
-        let (started, checks) = unbounded();
-        let (resume, wait) = unbounded();
+        let mut config = test_config(&temp);
+        let update_dir = config.temp_dir.clone();
+        config.settings.automatic = true;
+        let available = sample_available("0.2.0");
+        let check_result = available.clone();
+        let (downloaded, downloads) = unbounded();
+        let (installed, installs) = unbounded();
+        let gate_count = Arc::new(AtomicUsize::new(0));
+        let gates = Arc::clone(&gate_count);
         let mut ops = FakeOps::new();
-        ops.check_fn = Box::new(move |_, _, _, _, simulate| {
-            started.send((Instant::now(), simulate)).unwrap();
-            wait.recv_timeout(Duration::from_secs(3)).unwrap();
-            Ok(UpdateCheckOutcome::UpToDate)
+        ops.check_fn =
+            Box::new(move |_, _, _, _, _| Ok(UpdateCheckOutcome::Available(check_result.clone())));
+        ops.download_fn = Box::new(move |_, staging, _, _| {
+            let extract = staging.join("fixture");
+            fs::create_dir_all(&extract).unwrap();
+            downloaded.send(()).unwrap();
+            Ok(extract)
         });
-        let handle = spawn_with_interval(config, ops, interval).unwrap();
-        settings.automatic = false;
-        handle.apply_settings(settings.clone(), true).unwrap();
-        assert_eq!(
-            checks.recv_timeout(interval * 2),
-            Err(RecvTimeoutError::Timeout)
-        );
-        let enabled_at = Instant::now();
-        settings.automatic = true;
-        handle.apply_settings(settings.clone(), true).unwrap();
-        let (at, simulated) = checks.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert!(at >= enabled_at + interval);
-        assert!(!simulated, "周期检查不模拟");
-        settings.automatic = false;
-        handle.apply_settings(settings, true).unwrap();
-        resume.send(()).unwrap();
-        assert_eq!(
-            checks.recv_timeout(interval * 2),
-            Err(RecvTimeoutError::Timeout)
-        );
+        ops.install_fn = Box::new(move |_, _, _| {
+            installed.send(()).unwrap();
+            Err(StepFailure {
+                message: "模拟安装失败".into(),
+                rollback: RollbackStatus::NotMoved,
+            })
+        });
+        let handle = spawn_with_ops(config, ops).unwrap();
+        let states = attach_recorder(&handle);
+        let control = handle.control();
+        control.set_auto_gate(move |_| {
+            let call = gates.fetch_add(1, Ordering::SeqCst);
+            // 首轮下载结束时回到前台；第二轮满足闲置，实际安装失败。
+            (call != 1).then_some(AutoUpdateSnapshot {
+                presentation: RestartPresentation::Hidden,
+                geometry: WindowSettings::default(),
+                idle_for: Duration::from_secs(120),
+                blocked: false,
+            })
+        });
+        handle.trigger_auto_check().unwrap();
+        collect_until(&states, |state| matches!(state, UpdateState::Available(_)));
+        for round in 0..2 {
+            control.try_automatic();
+            downloads.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(
+                states.recv_timeout(Duration::from_secs(3)).unwrap(),
+                UpdateState::Available(available.clone())
+            );
+            if round == 0 {
+                assert!(installs.try_recv().is_err());
+                assert!(!update_dir.exists(), "回到前台后应清理空更新根目录");
+            }
+        }
+        installs.recv_timeout(Duration::from_secs(3)).unwrap();
+        // 入队和 Stop 均在同一信道，确保第三次尝试已被消费。
+        control.tx.send(Command::TryAutomatic).unwrap();
         handle.stop().unwrap();
+        // 不因同一版本后台重试，也没有公布安装或下载的瞬时状态。
+        assert_eq!(gate_count.load(Ordering::SeqCst), 4);
+        assert!(downloads.is_empty());
+        assert!(states.is_empty());
+    }
+
+    #[test]
+    fn abandoned_install_cleanup_preserves_leftover_payloads() {
+        let temp = TempDir::new();
+        let root = temp.path().join(".pikatok-update");
+        let staging = root.join("staging");
+        let previous_backup = root.join("backup-previous");
+        fs::create_dir_all(&staging).unwrap();
+        fs::create_dir_all(&previous_backup).unwrap();
+        let backup_file = previous_backup.join("receipt.bin");
+        let staged_file = staging.join("retained.bin");
+        fs::write(&backup_file, b"old backup").unwrap();
+        fs::write(&staged_file, b"existing data").unwrap();
+
+        remove_empty_update_dirs(&root);
+        assert_eq!(fs::read(&staged_file).unwrap(), b"existing data");
+        fs::remove_file(staged_file).unwrap();
+        remove_empty_update_dirs(&root);
+        assert!(!staging.exists());
+        assert_eq!(fs::read(backup_file).unwrap(), b"old backup");
     }
 
     #[test]
@@ -1570,7 +1776,7 @@ mod tests {
             .apply_settings(
                 UpdateSettings {
                     automatic: false,
-                    channel: UpdateChannel::Release,
+                    channel: Some(UpdateChannel::Release),
                 },
                 false,
             )
@@ -1604,7 +1810,7 @@ mod tests {
         handle.apply_settings(settings.clone(), false).unwrap();
         checks.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(handle.state(), UpdateState::Idle);
-        handle.check_now(settings.channel).unwrap();
+        handle.check_now(settings.channel_for("0.1.0")).unwrap();
         // 正在进行的请求尚未返回，设置页已经收到了手动检查状态。
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(2)).unwrap(),
@@ -1661,7 +1867,7 @@ mod tests {
         settings.automatic = true;
         handle.apply_settings(settings.clone(), true).unwrap();
         requests.recv_timeout(Duration::from_secs(2)).unwrap();
-        handle.check_now(settings.channel).unwrap();
+        handle.check_now(settings.channel_for("0.1.0")).unwrap();
         assert_eq!(
             states.recv_timeout(Duration::from_secs(2)).unwrap(),
             UpdateState::Checking
@@ -1769,7 +1975,7 @@ mod tests {
             // 界面已经看到模拟版本，但后台在等待：精确控制三个命令的消费顺序。
             handle.apply_settings(settings.clone(), false).unwrap();
             if recheck {
-                handle.check_now(settings.channel).unwrap();
+                handle.check_now(settings.channel_for("0.1.0")).unwrap();
             }
             handle.start_update().unwrap();
             continue_worker.send(()).unwrap();
@@ -1822,7 +2028,7 @@ mod tests {
             .apply_settings(
                 UpdateSettings {
                     automatic: false,
-                    channel: UpdateChannel::Release,
+                    channel: Some(UpdateChannel::Release),
                 },
                 false,
             )
@@ -1931,7 +2137,7 @@ mod tests {
         handle.check_now(UpdateChannel::Release).unwrap();
 
         // 与设置页相同：应用通道设置后立即请求新通道；不能等待旧请求。
-        settings.channel = UpdateChannel::Nightly;
+        settings.channel = Some(UpdateChannel::Nightly);
         settings.automatic = false;
         handle.apply_settings(settings, false).unwrap();
         handle.check_now(UpdateChannel::Nightly).unwrap();
@@ -1946,13 +2152,15 @@ mod tests {
         respond_release
             .send(Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))))
             .unwrap();
-        assert_eq!(
-            rx.recv_timeout(Duration::from_millis(100)),
-            Err(RecvTimeoutError::Timeout)
-        );
-        assert_eq!(handle.available(), Some(available));
+        // 第三个请求证明：旧通道响应已被处理，周期检查也不会因自动安装关闭而中断。
+        assert_eq!(next(), UpdateChannel::Nightly);
+        assert_eq!(handle.available(), Some(available.clone()));
+        assert!(rx.is_empty());
+        respond_nightly
+            .send(Ok(UpdateCheckOutcome::Available(available)))
+            .unwrap();
         handle.stop().unwrap();
-        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(count.load(Ordering::SeqCst), 3);
     }
 
     #[test]
@@ -2179,7 +2387,7 @@ mod tests {
             .apply_settings(
                 UpdateSettings {
                     automatic: true,
-                    channel: UpdateChannel::Release,
+                    channel: Some(UpdateChannel::Release),
                 },
                 false,
             )
@@ -2614,7 +2822,7 @@ mod tests {
             .apply_settings(
                 UpdateSettings {
                     automatic: false,
-                    channel: UpdateChannel::Nightly,
+                    channel: Some(UpdateChannel::Nightly),
                 },
                 false,
             )

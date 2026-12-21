@@ -21,12 +21,30 @@ use quota::{
     AlertRecord, CredentialReader, HttpClient, QuotaCommand, QuotaEngine, QuotaError, QuotaOutcome,
     RefreshIo, ScheduledAccount, SystemClock, SystemCredentialReader, UreqClient, evaluate_alerts,
 };
-use store::{StoreError, open_read_only, query_accounts, query_alert_sent, query_quota_state};
+use store::{
+    StoreError, open_read_only, query_accounts, query_alert_sent, query_quota_group_visibility,
+    query_quota_state,
+};
 
 use crate::accounts::{AccountError, AccountForm, Accounts, AutoFailure};
 use crate::platform;
 use crate::secrets::{SecretStore, SystemSecretStore};
 use crate::settings::{self, Settings};
+
+pub(crate) fn quota_group_visible(
+    declarations: &[plugin::QuotaGroup],
+    overrides: &std::collections::BTreeMap<String, bool>,
+    group: Option<&str>,
+) -> bool {
+    group
+        .and_then(|name| declarations.iter().find(|entry| entry.name == name))
+        .is_none_or(|entry| {
+            overrides
+                .get(&entry.name)
+                .copied()
+                .unwrap_or(entry.default_visible.unwrap_or(true))
+        })
+}
 
 /// 额度快照的保留期（[data-model.md](../../../docs/data-model.md) `quota_snapshots`）。
 const SNAPSHOT_RETENTION: SignedDuration = SignedDuration::from_hours(180 * 24);
@@ -594,6 +612,35 @@ impl Worker {
         let Some(account) = self.known.iter().find(|account| account.id == account_id) else {
             return Ok(());
         };
+        let declarations = self
+            .plugins
+            .iter()
+            .find(|entry| entry.id == account.plugin_id)
+            .and_then(|entry| entry.manifest.as_ref())
+            .and_then(|manifest| manifest.quota.as_ref())
+            .map_or(&[][..], |quota| quota.group.as_slice());
+        let visible_report;
+        let report = if declarations
+            .iter()
+            .any(|group| group.default_visible == Some(false) || group.toggle_label.is_some())
+        {
+            let overrides =
+                query_quota_group_visibility(&open_read_only(&self.db_path)?, account_id)?;
+            visible_report = QuotaReport {
+                windows: report
+                    .windows
+                    .iter()
+                    .filter(|window| {
+                        quota_group_visible(declarations, &overrides, window.group.as_deref())
+                    })
+                    .cloned()
+                    .collect(),
+                ..report.clone()
+            };
+            &visible_report
+        } else {
+            report
+        };
         let sent = match self.sent.entry(account_id) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => entry.insert(query_alert_sent(
@@ -688,6 +735,25 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quota_group_visibility_only_applies_to_declared_windows() {
+        let groups = vec![plugin::QuotaGroup {
+            name: "extra".into(),
+            order: 1,
+            default_visible: Some(false),
+            toggle_label: Some("显示扩展".into()),
+            badge_plugin: None,
+        }];
+        let mut saved = std::collections::BTreeMap::new();
+        assert!(!super::quota_group_visible(&groups, &saved, Some("extra")));
+        assert!(super::quota_group_visible(&groups, &saved, Some("other")));
+        assert!(super::quota_group_visible(&groups, &saved, None));
+        saved.insert("extra".to_owned(), true);
+        saved.insert("other".to_owned(), false);
+        assert!(super::quota_group_visible(&groups, &saved, Some("extra")));
+        assert!(super::quota_group_visible(&groups, &saved, Some("other")));
+    }
+
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;

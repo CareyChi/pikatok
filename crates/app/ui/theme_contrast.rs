@@ -333,31 +333,31 @@ fn 主题令牌_与设计文档一致() {
     );
     assert_eq!(
         theme.get_bg(),
-        slint::Color::from_argb_u8(0xFF, 0x14, 0x14, 0x15)
+        slint::Color::from_argb_u8(0xFF, 0x13, 0x14, 0x17)
     );
     assert_eq!(
         theme.get_surface(),
-        slint::Color::from_argb_u8(0xFF, 0x1D, 0x1D, 0x1D)
+        slint::Color::from_argb_u8(0xFF, 0x1C, 0x1D, 0x20)
     );
     assert_eq!(
         theme.get_row_bg(),
-        slint::Color::from_argb_u8(0xFF, 0x14, 0x14, 0x15)
+        slint::Color::from_argb_u8(0xFF, 0x13, 0x14, 0x17)
     );
     assert_eq!(
         theme.get_row_bg_sub(),
-        slint::Color::from_argb_u8(0xFF, 0x1D, 0x1D, 0x1D)
+        slint::Color::from_argb_u8(0xFF, 0x1C, 0x1D, 0x20)
     );
     assert_eq!(
         theme.get_row_update(),
-        slint::Color::from_argb_u8(0xFF, 0x23, 0x22, 0x20)
+        slint::Color::from_argb_u8(0xFF, 0x1D, 0x1C, 0x1C)
     );
     assert_eq!(
         theme.get_hover_fill(),
-        slint::Color::from_argb_u8(0xFF, 0x22, 0x21, 0x21)
+        slint::Color::from_argb_u8(0xFF, 0x21, 0x22, 0x25)
     );
     assert_eq!(
         theme.get_hover_surface(),
-        slint::Color::from_argb_u8(0xFF, 0x28, 0x27, 0x26)
+        slint::Color::from_argb_u8(0xFF, 0x27, 0x28, 0x29)
     );
     assert_eq!(
         theme.get_hairline(),
@@ -377,7 +377,7 @@ fn 主题令牌_与设计文档一致() {
     );
     assert_eq!(
         theme.get_charge_off(),
-        slint::Color::from_argb_u8(0xFF, 0x2D, 0x2B, 0x29)
+        slint::Color::from_argb_u8(0xFF, 0x2B, 0x2C, 0x2F)
     );
     assert_eq!(
         theme.get_charge_hover(),
@@ -559,7 +559,7 @@ fn 主题渐变_未启用时切换立即到位() {
     assert_eq!(theme.get_shade(), 1.0);
     assert_eq!(
         theme.get_bg(),
-        slint::Color::from_argb_u8(0xFF, 0x14, 0x14, 0x15)
+        slint::Color::from_argb_u8(0xFF, 0x13, 0x14, 0x17)
     );
     theme.set_mode(ThemeMode::Light);
     assert_eq!(theme.get_shade(), 0.0);
@@ -696,6 +696,6 @@ fn 主题渐变_减少动画时立即到位() {
     assert_eq!(theme.get_shade(), 1.0);
     assert_eq!(
         theme.get_bg(),
-        slint::Color::from_argb_u8(0xFF, 0x14, 0x14, 0x15)
+        slint::Color::from_argb_u8(0xFF, 0x13, 0x14, 0x17)
     );
 }

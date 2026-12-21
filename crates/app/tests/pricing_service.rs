@@ -110,7 +110,7 @@ fn requests_during_reprice_are_combined_and_stop_waits_for_completion() {
     assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Progress(0, 1));
     assert!(matches!(
         writes.recv_timeout(WAIT).unwrap(),
-        WriteRequest::Reprice { .. }
+        WriteRequest::RepriceScoped { .. }
     ));
     signals.send(ChangeSignal::Repriced).unwrap();
     assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Progress(1, 1));
@@ -125,7 +125,7 @@ fn requests_during_reprice_are_combined_and_stop_waits_for_completion() {
     assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Progress(0, 1));
     assert!(matches!(
         writes.recv_timeout(WAIT).unwrap(),
-        WriteRequest::Reprice { .. }
+        WriteRequest::RepriceScoped { .. }
     ));
     signals.send(ChangeSignal::Repriced).unwrap();
     assert_eq!(events.recv_timeout(WAIT).unwrap(), Event::Progress(1, 1));

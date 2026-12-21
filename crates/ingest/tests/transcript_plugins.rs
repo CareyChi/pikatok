@@ -571,3 +571,113 @@ fn a_turn_inherits_only_its_declared_model_and_effort_and_keeps_them_on_append()
     })
     .unwrap();
 }
+
+#[test]
+fn built_in_turn_effort_comes_from_the_actual_assistant_request() {
+    let check =
+        |plugin: &str, stream: &str, rel: &str, rows: Vec<Value>, expected: &[(&str, &str)]| {
+            let dir = Temp::new();
+            let path = dir.0.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                &path,
+                rows.iter().map(|v| format!("{v}\n")).collect::<String>(),
+            )
+            .unwrap();
+            let source = Source::new(loaded(plugin), stream, &dir.0, &path, "fictional").unwrap();
+            let mut result = Vec::new();
+            read(&source, &AtomicBool::new(false), |batch| {
+                result.extend(batch.into_iter().filter(|m| m.kind == K::Assistant));
+            })
+            .unwrap();
+            assert_eq!(
+                result
+                    .iter()
+                    .map(|m| (m.model.as_str(), m.effort.as_str()))
+                    .collect::<Vec<_>>(),
+                expected,
+                "{plugin}"
+            );
+        };
+    check(
+        "antigravity",
+        "transcript",
+        "fictional/.system_generated/logs/transcript_full.jsonl",
+        vec![
+            json!({"type":"PLANNER_RESPONSE","content":"one","model":"gemini-helium-medium"}),
+            json!({"type":"PLANNER_RESPONSE","content":"two","model":"fictional-model"}),
+            json!({"type":"PLANNER_RESPONSE","content":"three","model":"gemini-helium-high"}),
+        ],
+        &[
+            ("gemini-helium", "medium"),
+            ("fictional-model", ""),
+            ("gemini-helium", "high"),
+        ],
+    );
+
+    let kimi = |text: &str, model: &str| {
+        json!({"type":"agent.message.appended","message":{
+        "message":{"role":"assistant","content":[{"type":"text","text":text}]},
+        "meta":{"model":{"model":model}}}})
+    };
+    check(
+        "kimi-code",
+        "wire",
+        "sessions/project/fictional/agents/main/wire.jsonl",
+        vec![
+            json!({"type":"profile.bind","thinkingEffort":"medium"}),
+            json!({"type":"llm.request","model":"model-one","thinkingEffort":"high"}),
+            kimi("first", "model-one"),
+            json!({"type":"llm.request","model":"model-two"}),
+            kimi("second", "model-two"),
+            json!({"type":"profile.bind"}),
+            json!({"type":"llm.request","model":"model-three"}),
+            kimi("third", "model-three"),
+        ],
+        &[
+            ("model-one", "high"),
+            ("model-two", "medium"),
+            ("model-three", ""),
+        ],
+    );
+
+    let deep = |text: &str, model: &str| {
+        json!({"type":"assistant/message","data":{"message":{
+        "source":{"model":model},"content":[{"type":"text","text":text}]}}})
+    };
+    check(
+        "deepseek-harness",
+        "sessions",
+        "sessions/project/fictional/session.v4.jsonl",
+        vec![
+            json!({"type":"request/header","data":{"header":{"config":{"reasoningEffort":"medium"}}}}),
+            deep("first", "model-one"),
+            json!({"type":"model/selection","data":{"reasoningEffort":"high"}}),
+            deep("second", "model-two"),
+            json!({"type":"model/selection","data":{}}),
+            deep("third", "model-three"),
+        ],
+        &[
+            ("model-one", "medium"),
+            ("model-two", "high"),
+            ("model-three", "medium"),
+        ],
+    );
+
+    let pi = |text: &str, effort: Option<&str>| {
+        json!({"type":"message","message":{
+        "role":"assistant","model":"fictional-model","thinkingLevel":effort,
+        "content":[{"type":"text","text":text}]}})
+    };
+    check(
+        "pi",
+        "sessions",
+        "project/fictional.jsonl",
+        vec![
+            json!({"type":"thinking_level_change","thinkingLevel":"high"}),
+            pi("inherited", None),
+            pi("direct", Some("low")),
+        ],
+        &[("fictional-model", "high"), ("fictional-model", "low")],
+    );
+}

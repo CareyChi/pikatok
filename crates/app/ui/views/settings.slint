@@ -1,5 +1,6 @@
 // 设置分段容器：单页滚动，左侧锚点目录（ui.md §4.6）。
 // 分段内容分别在 settings/ 下各自的文件中。
+import { AccountDragState } from "../widgets/account_drag.slint";
 import { Theme } from "../theme.slint";
 import { HoverTip, HoverTipText } from "../widgets/hover_tip.slint";
 import { PluginsData, PluginsSection, PluginClearPromptDialog, PluginDragPreview } from "settings/plugins.slint";
@@ -312,6 +313,8 @@ export component SettingsView inherits Rectangle {
             content-height: max(self.height, i-sections.preferred-height);
             // 鼠标滚轮和触屏仍可滚动；鼠标左键从按下开始始终归列表控件。
             mouse-drag-pan-enabled: false;
+            // 设置列表滚轮由 Flickable 拥有；内容坐标变化时使未提交的账户拖动失效。
+            changed content-y => { AccountDragState.cancel-scope(2); }
             flicked => {
                 root.following_accounts = false;
             }
@@ -326,7 +329,10 @@ export component SettingsView inherits Rectangle {
                     visible_top: i-page.absolute-position.y;
                     visible_bottom: i-page.absolute-position.y + i-page.height;
                 }
-                i-accounts := AccountsSection { }
+                i-accounts := AccountsSection {
+                    visible_top: i-page.absolute-position.y;
+                    visible_bottom: i-page.absolute-position.y + i-page.height;
+                }
                 i-alerts := AlertsSection { }
                 i-refresh := RefreshSection { }
                 i-profiles := ProfilesSection { }

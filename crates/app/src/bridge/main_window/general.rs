@@ -6,7 +6,6 @@
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeSet,
-    env,
     error::Error,
     ffi::OsStr,
     io,
@@ -34,7 +33,7 @@ use super::{
 use crate::{
     bridge::SettingsResult,
     i18n::{self, BUILTIN_LANGUAGE, LanguagePlugin},
-    platform, price_update, rates,
+    platform, price_sources, rates,
     resources::builtin_plugins,
     settings::{self, Currency, Language, Settings, UpdateChannel},
     update_check,
@@ -111,7 +110,10 @@ pub fn attach_update_settings(
         let Some(settings) = check_settings.upgrade() else {
             return;
         };
-        let channel = settings.get().update.channel;
+        let channel = settings
+            .get()
+            .update
+            .channel_for(&crate::update_service::current_version());
         if let Err(error) = update_for_check.check_now(channel) {
             eprintln!("检查更新失败：{error}");
         }
@@ -131,14 +133,26 @@ pub fn attach_update_settings(
                 eprintln!("保存设置失败：{error}");
                 return;
             }
-            if let Err(error) = update_for_simulation.check_now(settings.get().update.channel) {
+            if let Err(error) = update_for_simulation.check_now(
+                settings
+                    .get()
+                    .update
+                    .channel_for(&crate::update_service::current_version()),
+            ) {
                 eprintln!("检查更新失败：{error}");
             }
         });
 
-    let last_channel = Cell::new(settings.get().update.channel);
+    let last_channel = Cell::new(
+        settings
+            .get()
+            .update
+            .channel_for(&crate::update_service::current_version()),
+    );
     settings.on_change(move |current| {
-        let channel = current.update.channel;
+        let channel = current
+            .update
+            .channel_for(&crate::update_service::current_version());
         if last_channel.replace(channel) != channel
             && let Err(error) = update.check_now(channel)
         {
@@ -304,11 +318,11 @@ impl GeneralSettings {
         let worker = spawn_worker(&context, reply_sender.clone());
 
         let about = window.global::<AboutData>();
-        about.set_version(env!("CARGO_PKG_VERSION").into());
+        about.set_version(crate::update_service::current_version().into());
+        project_about_settings(window, &context.settings.get());
         let storage = window.global::<StorageData>();
         let data_dir = &context.env.data_dir;
         storage.set_data_dir(data_dir.display().to_string().into());
-        storage.set_portable(env::current_exe().is_ok_and(|exe| is_portable(data_dir, &exe)));
 
         // 主题改动立即作用于主窗口，设置页的选项同步显示
         let weak_window = context.window.clone();
@@ -316,6 +330,7 @@ impl GeneralSettings {
             if let Some(window) = weak_window.upgrade() {
                 apply_theme(&window, settings);
                 show_theme_index(&window, settings.general.theme);
+                project_about_settings(&window, settings);
             }
         });
 
@@ -555,9 +570,19 @@ impl GeneralSettings {
         }
     }
 
-    /// 切换“自动检查更新”：写入设置（更新服务由设置订阅者同步，ui.md §4.6）。
+    /// 切换“自动更新”：写入设置（更新服务由设置订阅者同步，ui.md §4.6）。
     fn set_update_automatic(&mut self, enable: bool) {
-        self.save(|settings| settings.update.automatic = enable);
+        if cfg!(windows)
+            && self
+                .context
+                .settings
+                .get()
+                .update
+                .channel_for(&crate::update_service::current_version())
+                != UpdateChannel::Nightly
+        {
+            self.save(|settings| settings.update.automatic = enable);
+        }
     }
 
     /// 切换更新通道：写入设置（更新服务同步与立即检查由设置订阅者触发，ui.md §4.6）。
@@ -565,7 +590,7 @@ impl GeneralSettings {
         let Some(channel) = update_channel(index) else {
             return;
         };
-        self.save(|settings| settings.update.channel = channel);
+        self.save(|settings| settings.update.channel = Some(channel));
     }
 
     fn unlock_developer(&mut self, window: &MainWindow) {
@@ -716,8 +741,7 @@ impl ViewModule for GeneralSettings {
         refresh.set_save_failed(self.file_save_failed);
 
         let about = window.global::<AboutData>();
-        about.set_update_automatic(settings.update.automatic);
-        about.set_update_channel_index(update_channel_index(settings.update.channel));
+        project_about_settings(&window, &settings);
         about.set_open_failed(false);
 
         let developer = window.global::<DeveloperData>();
@@ -847,6 +871,16 @@ fn update_channel(index: i32) -> Option<UpdateChannel> {
 }
 
 /// 更新通道设置值对应的选项序号。
+fn project_about_settings(window: &MainWindow, settings: &Settings) {
+    let about = window.global::<AboutData>();
+    let version = crate::update_service::current_version();
+    let channel = settings.update.channel_for(&version);
+    about.set_update_automatic_supported(cfg!(windows));
+    about.set_update_automatic_locked(channel == UpdateChannel::Nightly);
+    about.set_update_automatic(settings.update.automatic_for(&version));
+    about.set_update_channel_index(update_channel_index(channel));
+}
+
 fn update_channel_index(channel: UpdateChannel) -> i32 {
     match channel {
         UpdateChannel::Release => 0,
@@ -1029,7 +1063,14 @@ fn outbound_hosts(accounts: &[Account], plugins: &[LoadedPlugin]) -> Vec<String>
         rates::API_HOST.to_owned(),
     ]);
     hosts.extend(update_check::DOWNLOAD_HOSTS.map(str::to_owned));
-    hosts.extend(price_update::DOWNLOAD_HOSTS.map(str::to_owned));
+    if let Ok((official, third)) = price_sources::declared_sources(plugins) {
+        hosts.extend(
+            official
+                .iter()
+                .chain(&third)
+                .flat_map(|source| source.hosts().unwrap_or_default()),
+        );
+    }
     for account in accounts.iter().filter(|account| account.enabled) {
         let Some(manifest) = plugins
             .iter()
@@ -1068,11 +1109,6 @@ fn url_host(url: &str) -> Option<String> {
 fn purge_date(text: &str, today: Date) -> Option<Date> {
     let date: Date = text.parse().ok()?;
     (date.to_string() == text && date <= today).then_some(date)
-}
-
-/// 便携模式的数据目录是程序所在目录下的 `data`（architecture.md §5）。
-fn is_portable(data_dir: &Path, exe: &Path) -> bool {
-    exe.parent().is_some_and(|dir| data_dir == dir.join("data"))
 }
 
 /// 用系统默认程序打开目录或链接。
@@ -1210,26 +1246,27 @@ used_percent = { response = "usage", path = "/used" }
             account(true, "http://lan.example.com"),
             account(false, "https://off.example.com"),
         ];
-        assert_eq!(
-            outbound_hosts(&accounts, &plugins),
-            [
-                "api.example.com",
-                "api.frankfurter.dev",
-                "api.github.com",
-                "github.com",
-                "lan.example.com",
-                "relay.example.com:8443",
-                "release-assets.githubusercontent.com"
-            ]
-        );
-        assert_eq!(
-            outbound_hosts(&accounts[2..], &plugins),
-            [
-                "api.frankfurter.dev",
-                "api.github.com",
-                "github.com",
-                "release-assets.githubusercontent.com"
-            ]
+        let hosts = outbound_hosts(&accounts, &plugins);
+        assert!(hosts.iter().any(|h| h == "api.example.com"));
+        assert!(hosts.iter().any(|h| h == "relay.example.com:8443"));
+        assert!(hosts.iter().any(|h| h == "lan.example.com"));
+        assert!(!hosts.iter().any(|h| h == "off.example.com"));
+        let idle = outbound_hosts(&accounts[2..], &plugins);
+        for host in [
+            "api.frankfurter.dev",
+            "api.github.com",
+            "github.com",
+            "release-assets.githubusercontent.com",
+            "models.dev",
+            "openrouter.ai",
+            "raw.githubusercontent.com",
+        ] {
+            assert!(idle.iter().any(|h| h == host), "{host}");
+        }
+        assert!(
+            !idle
+                .iter()
+                .any(|h| h == "api.example.com" || h == "off.example.com")
         );
     }
 
@@ -1248,13 +1285,6 @@ used_percent = { response = "usage", path = "/used" }
         ] {
             assert_eq!(purge_date(text, today), None, "{text}");
         }
-    }
-
-    #[test]
-    fn portable_data_dir_sits_beside_the_executable() {
-        let exe = Path::new("apps/pikatok/pikatok.exe");
-        assert!(is_portable(Path::new("apps/pikatok/data"), exe));
-        assert!(!is_portable(Path::new("profile/pikatok"), exe));
     }
 
     #[test]

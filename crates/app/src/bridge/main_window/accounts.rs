@@ -28,9 +28,9 @@ use super::{
     ledger::format::plugin_color_index,
     plugin_meta::PluginMetas,
     ui::{
-        AccountField, AccountFieldError, AccountPluginChoice, AccountPreviewRow, AccountRow,
-        AccountsData, AccountsListError, AccountsLoadState, AccountsStep, AccountsTrialState,
-        CurrencyData, MainWindow,
+        AccountField, AccountFieldError, AccountGroupToggle, AccountPluginChoice,
+        AccountPreviewRow, AccountRow, AccountsData, AccountsListError, AccountsLoadState,
+        AccountsStep, AccountsTrialState, CurrencyData, MainWindow,
     },
     views::{Navigation, SharedSettings, ViewContext, ViewModule},
 };
@@ -85,6 +85,8 @@ struct PluginEntry {
 struct Loaded {
     accounts: Vec<Account>,
     plugins: BTreeMap<String, PluginEntry>,
+    visibility: BTreeMap<i64, BTreeMap<String, bool>>,
+    remaining_order: Vec<i64>,
 }
 
 enum Reply {
@@ -104,6 +106,7 @@ enum Reply {
     /// 启停或刷新间隔写入完成。
     Updated(Result<(), String>),
     Moved(Result<(), String>),
+    Reordered(Result<(), String>),
     Deleted {
         id: i64,
         result: Result<(), String>,
@@ -176,6 +179,7 @@ pub struct AccountSettings {
     generation: u64,
     auto_rows: Rc<VecModel<AccountRow>>,
     manual_rows: Rc<VecModel<AccountRow>>,
+    rows: Rc<VecModel<AccountRow>>,
     fields: Rc<VecModel<AccountField>>,
 }
 
@@ -205,10 +209,12 @@ impl AccountSettings {
         let worker = spawn_worker(config, outbox.clone());
         let auto_rows = Rc::new(VecModel::default());
         let manual_rows = Rc::new(VecModel::default());
+        let rows = Rc::new(VecModel::default());
         let fields = Rc::new(VecModel::default());
         let data = window.global::<AccountsData>();
         data.set_auto_rows(ModelRc::from(auto_rows.clone()));
         data.set_manual_rows(ModelRc::from(manual_rows.clone()));
+        data.set_rows(ModelRc::from(rows.clone()));
         data.set_fields(ModelRc::from(fields.clone()));
 
         let module = Rc::new(RefCell::new(Self {
@@ -232,6 +238,7 @@ impl AccountSettings {
             generation: 0,
             auto_rows,
             manual_rows,
+            rows,
             fields,
         }));
         let weak = Rc::downgrade(&module);
@@ -289,6 +296,30 @@ impl AccountSettings {
         let this = weak.clone();
         data.on_move_requested(move |id, up| {
             with(&this, |module, window| module.move_account(window, id, up));
+        });
+        let this = weak.clone();
+        data.on_group_visibility_requested(move |id, name, visible| {
+            with(&this, |module, window| {
+                module.set_group_visibility(window, id.into(), name.into(), visible);
+            });
+        });
+        let this = weak.clone();
+        data.on_reorder_requested(move |from, to| {
+            with(&this, |module, window| module.reorder(window, from, to));
+        });
+        let this = weak.clone();
+        data.on_reorder_overview(move |from, to| {
+            with(&this, |module, window| {
+                let rows = window.global::<super::ui::OverviewData>().get_quota_rows();
+                let mut ids: Vec<i64> = Vec::new();
+                for row in rows.iter() {
+                    let id = i64::from(row.account_id);
+                    if ids.last() != Some(&id) {
+                        ids.push(id);
+                    }
+                }
+                module.apply_reorder(window, ids.into_iter(), from, to);
+            });
         });
         let this = weak.clone();
         data.on_edit_requested(move |id| {
@@ -363,6 +394,7 @@ impl AccountSettings {
                 AccountsListError::None
             });
         self.show_order();
+        self.show_accounts();
     }
 
     fn quota(&self) -> Result<&QuotaControl, QuotaServiceError> {
@@ -370,7 +402,15 @@ impl AccountSettings {
     }
 
     fn reload(&mut self) {
+        let idle = self.requested == self.received;
         self.requested += 1;
+        if idle {
+            self.load_latest();
+        }
+    }
+
+    // 已有读取时只更新代次；结果回来后才启动最新一份，不为每条通知重读整套清单。
+    fn load_latest(&self) {
         if let Some(jobs) = &self.worker.jobs
             && jobs.send(self.requested).is_err()
         {
@@ -683,6 +723,57 @@ impl AccountSettings {
         }
     }
 
+    fn set_group_visibility(&mut self, window: &MainWindow, id: i64, name: String, visible: bool) {
+        let Some((_, manifest, _)) = self.account(id) else {
+            return;
+        };
+        if !manifest.quota.as_ref().is_some_and(|quota| {
+            quota
+                .group
+                .iter()
+                .any(|group| group.name == name && group.toggle_label.is_some())
+        }) {
+            return;
+        }
+        if let Err(error) = self.write(move |accounts| {
+            Reply::Updated(
+                accounts
+                    .set_group_visibility(id, name, visible)
+                    .map_err(|error| error.to_string()),
+            )
+        }) {
+            self.update_failed(window, &error.to_string());
+        }
+    }
+
+    fn reorder(&mut self, window: &MainWindow, from: i32, to: i32) {
+        let order: Vec<_> = self.rows.iter().map(|row| i64::from(row.id)).collect();
+        self.apply_reorder(window, order.into_iter(), from, to);
+    }
+
+    fn apply_reorder(
+        &mut self,
+        window: &MainWindow,
+        order: impl Iterator<Item = i64>,
+        from: i32,
+        to: i32,
+    ) {
+        let Some(order) = super::plugin_meta::reorder_account_ids(order, from.into(), to.into())
+        else {
+            return;
+        };
+        self.moved = from;
+        if let Err(error) = self.write(move |accounts| {
+            Reply::Reordered(
+                accounts
+                    .reorder_accounts(order)
+                    .map_err(|error| error.to_string()),
+            )
+        }) {
+            self.update_failed(window, &error.to_string());
+        }
+    }
+
     fn update_failed(&mut self, window: &MainWindow, error: &str) {
         eprintln!("修改账户失败：{error}");
         window
@@ -691,6 +782,7 @@ impl AccountSettings {
         // 重建行，使开关与下拉回到已保存的状态
         self.auto_rows.set_vec(Vec::new());
         self.manual_rows.set_vec(Vec::new());
+        self.rows.set_vec(Vec::new());
         self.show_accounts();
     }
 
@@ -722,7 +814,10 @@ impl AccountSettings {
         match reply {
             Reply::Loaded { request, loaded } => {
                 self.received = request;
-                if self.moving == 0 && request >= self.settled {
+                if request != self.requested {
+                    self.load_latest();
+                } else if self.moving == 0 && request >= self.settled {
+                    // 不显示过时代次，也不消耗刚写账后的导航目标。
                     self.show_loaded(window, loaded);
                 }
             }
@@ -765,6 +860,13 @@ impl AccountSettings {
                 self.reload();
                 self.settled = self.requested;
             }
+            Reply::Reordered(result) => {
+                match result {
+                    Ok(()) => self.select_order(window, 1),
+                    Err(error) => self.update_failed(window, &error),
+                }
+                self.reload();
+            }
             Reply::Deleted { id, result } => {
                 match result {
                     Ok(()) => {
@@ -799,6 +901,7 @@ impl AccountSettings {
 
     fn show_accounts(&self) {
         let (mut auto, mut manual) = (Vec::new(), Vec::new());
+        let mut unified = Vec::new();
         if let Some(loaded) = &self.loaded {
             let metas = PluginMetas::default();
             for account in &loaded.accounts {
@@ -814,6 +917,27 @@ impl AccountSettings {
                 let enabled_plugin = entry.is_some_and(|entry| entry.enabled);
                 let row = AccountRow {
                     id: account.id as i32,
+                    auto: account.auto,
+                    group_toggles: ModelRc::from(Rc::new(VecModel::from(
+                        entry
+                            .and_then(|entry| entry.manifest.as_ref())
+                            .and_then(|manifest| manifest.quota.as_ref())
+                            .into_iter()
+                            .flat_map(|quota| &quota.group)
+                            .filter_map(|group| {
+                                Some(AccountGroupToggle {
+                                    name: group.name.clone().into(),
+                                    label: crate::tr!(group.toggle_label.as_ref()?).into(),
+                                    visible: loaded
+                                        .visibility
+                                        .get(&account.id)
+                                        .and_then(|overrides| overrides.get(&group.name))
+                                        .copied()
+                                        .unwrap_or(group.default_visible.unwrap_or(true)),
+                                })
+                            })
+                            .collect::<Vec<_>>(),
+                    ))),
                     badge: badge.into(),
                     plugin_id: account.plugin_id.clone().into(),
                     color_index: plugin_color_index(&account.plugin_id),
@@ -829,6 +953,7 @@ impl AccountSettings {
                     can_move_up: false,
                     can_move_down: false,
                 };
+                unified.push(row.clone());
                 if account.auto {
                     auto.push(row);
                 } else {
@@ -836,6 +961,21 @@ impl AccountSettings {
                 }
             }
         }
+        if let Some(loaded) = &self.loaded
+            && self
+                .settings
+                .as_ref()
+                .is_some_and(|settings| settings.get().quota.order == QuotaOrder::Remaining)
+        {
+            unified.sort_by_key(|row| {
+                loaded
+                    .remaining_order
+                    .iter()
+                    .position(|&id| id == i64::from(row.id))
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        sync_rows(&self.rows, unified, self.moved);
         for (model, mut rows) in [(&self.auto_rows, auto), (&self.manual_rows, manual)] {
             let last = rows.len().saturating_sub(1);
             for (index, row) in rows.iter_mut().enumerate() {
@@ -890,7 +1030,9 @@ impl ViewModule for AccountSettings {
     fn data_changed(&mut self, signal: &ChangeSignal) {
         if matches!(
             signal,
-            ChangeSignal::AccountChanged { .. } | ChangeSignal::PluginChanged { .. }
+            ChangeSignal::AccountChanged { .. }
+                | ChangeSignal::PluginChanged { .. }
+                | ChangeSignal::QuotaChanged { .. }
         ) {
             self.reload();
         }
@@ -1077,9 +1219,13 @@ fn load(
         other_ids: Vec::new(),
     };
     let metas = PluginMetas::default();
+    let mut quota_metas = PluginMetas::default();
     let plugins = load_plugins(&builtins, &data_dir.join("plugins"), &host, &rows)?
         .into_iter()
         .map(|plugin| {
+            if let Some(manifest) = &plugin.manifest {
+                quota_metas.insert_manifest(&plugin.id, manifest);
+            }
             let name = plugin.manifest.as_ref().map_or_else(
                 || plugin.id.clone(),
                 |manifest| manifest.plugin.name.clone(),
@@ -1098,9 +1244,29 @@ fn load(
             (plugin.id, entry)
         })
         .collect();
-    let mut accounts = store::query_accounts(&store::open_read_only(db_path)?)?;
-    accounts.sort_by_key(|account| (account.sort, account.id));
-    Ok(Loaded { accounts, plugins })
+    let connection = store::open_read_only(db_path)?;
+    let accounts = store::query_accounts(&connection)?;
+    let mut visibility = BTreeMap::new();
+    for account in &accounts {
+        let switches = store::query_quota_group_visibility(&connection, account.id)?;
+        if !switches.is_empty() {
+            visibility.insert(account.id, switches);
+        }
+    }
+    let now = jiff::Zoned::now();
+    let quota = crate::bridge::panel_quota::load_accounts(db_path, &quota_metas, now.timestamp())?;
+    let mut remaining_order = Vec::new();
+    for group in crate::bridge::panel_quota::quota_groups(&quota, &now, QuotaOrder::Remaining) {
+        if remaining_order.last() != Some(&group.account_id) {
+            remaining_order.push(group.account_id);
+        }
+    }
+    Ok(Loaded {
+        accounts,
+        plugins,
+        visibility,
+        remaining_order,
+    })
 }
 
 fn toggle_form(account: &Account, enabled: bool) -> AccountForm {

@@ -256,6 +256,15 @@ pub struct SwitchLogEntry {
     pub written_keys: Vec<String>,
 }
 pub type Pricer = Arc<dyn Fn(&UsageRecord) -> Priced + Send + Sync>;
+
+/// 一组待重算的原始日志身份；不同插件即使使用相同服务商和模型也独立。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RepriceGroup {
+    pub plugin_id: String,
+    pub provider: Option<String>,
+    pub model: String,
+}
+
 pub enum WriteRequest {
     Usage {
         records: Vec<(UsageRecord, DuplicatePolicy)>,
@@ -311,6 +320,10 @@ pub enum WriteRequest {
         groups: Vec<(Option<String>, String)>,
         digests: Option<BTreeMap<String, String>>,
     },
+    RepriceScoped {
+        groups: Vec<RepriceGroup>,
+        digests: Option<BTreeMap<String, String>>,
+    },
     Purge {
         before: jiff::civil::Date,
     },
@@ -323,6 +336,14 @@ pub enum WriteRequest {
         result: Result<QuotaReport, (QuotaErrorKind, String)>,
     },
     AccountSave(Account),
+    AccountReorder {
+        order: Vec<i64>,
+    },
+    QuotaGroupVisibility {
+        account_id: i64,
+        group_name: String,
+        visible: bool,
+    },
     AccountDelete {
         id: i64,
     },

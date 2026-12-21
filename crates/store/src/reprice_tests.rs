@@ -540,3 +540,67 @@ fn query_pricing_combos_and_state_support_skipping_unchanged_groups() {
         .collect();
     assert_eq!(selected, vec![(Some("p1".into()), "model-b".into())]);
 }
+
+#[test]
+fn scoped_reprice_does_not_touch_other_plugins_or_unchanged_history() {
+    let mut db = memory_db();
+    let initial: Pricer = Arc::new(|_| priced("model-price", 0, 1_000, Currency::Usd));
+    for (plugin, day, key) in [
+        ("scope-a", "2026-01-02T01:00:00Z", 41),
+        ("scope-a", "2026-01-03T01:00:00Z", 42),
+        ("scope-b", "2026-01-03T01:00:00Z", 43),
+    ] {
+        let mut file = file();
+        file.plugin_id = plugin.into();
+        let mut record = record(key, None, "same-model", day, 100);
+        record.plugin_id = plugin.into();
+        write_usage(
+            &mut db,
+            &[(record, Ignore)],
+            UsageFile::State(&file),
+            &initial,
+            &TimeZone::UTC,
+        )
+        .unwrap();
+    }
+    db.execute_batch(
+        "CREATE TEMP TABLE changed(plugin_id TEXT NOT NULL, cost INTEGER);
+         CREATE TEMP TRIGGER watch_billing AFTER UPDATE OF cost ON usage_events BEGIN
+          INSERT INTO changed VALUES(NEW.plugin_id, NEW.cost); END;",
+    )
+    .unwrap();
+    let current: Pricer = Arc::new(|record| {
+        let day = record.ts.to_zoned(TimeZone::UTC).date();
+        let nano = if day >= date(2026, 1, 3) {
+            2_500
+        } else {
+            1_000
+        };
+        priced("model-price", 0, nano, Currency::Usd)
+    });
+    let groups = [model::RepriceGroup {
+        plugin_id: "scope-a".into(),
+        provider: None,
+        model: "same-model".into(),
+    }];
+    let digests = BTreeMap::from([("model-price".into(), "digest-latest".into())]);
+    let affected = crate::write::reprice_scoped_with_state(
+        &mut db,
+        &groups,
+        Some(&digests),
+        &current,
+        &TimeZone::UTC,
+    )
+    .unwrap();
+    assert_eq!(affected, BTreeSet::from([date(2026, 1, 3)]));
+    assert_eq!(query_pricing_state(&db).unwrap(), digests);
+    let changed = db
+        .prepare("SELECT plugin_id, cost FROM changed")
+        .unwrap()
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(changed, [("scope-a".into(), 2_500)]);
+    assert_rollup_matches_events(&db, &TimeZone::UTC);
+}

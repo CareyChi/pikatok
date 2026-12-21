@@ -4,6 +4,7 @@ pub mod data_dir;
 pub mod i18n;
 pub mod logging;
 pub mod platform;
+pub mod price_sources;
 pub mod price_update;
 pub mod pricing_service;
 pub mod pricing_sync;

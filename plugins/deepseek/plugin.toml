@@ -33,3 +33,20 @@ each = { response = "balance", path = "/balance_infos" }
 id = { item = "/currency" }
 amount = { item = "/total_balance" }
 currency = { item = "/currency" }
+
+[[pricing.source]]
+id = "deepseek-official"
+url = "https://api-docs.deepseek.com/quick_start/pricing.md"
+provider = "deepseek"
+first_party = true
+format = "regex"
+rows = "(?m)^\\| MODEL[ \\t]+\\|[^\\r\\n]*\\| deepseek-flash\\(1\\)[ \\t]+\\| deepseek-v4-pro[ \\t]+\\|[\\s\\S]*?^\\| PRICING\\(2\\)[ \\t]+\\| 1M INPUT TOKENS / \\(CACHE HIT\\)[ \\t]+\\| PEAK[ \\t]+\\|[ \\t]*\\$(?P<flash_hit>[0-9]+(?:\\.[0-9]+)?)[ \\t]*\\|[ \\t]*\\$(?P<pro_hit>[0-9]+(?:\\.[0-9]+)?)[^\\r\\n]*[\\s\\S]*?^\\| PRICING\\(2\\)[ \\t]+\\| 1M INPUT TOKENS / \\(CACHE MISS\\)[ \\t]+\\| PEAK[ \\t]+\\|[ \\t]*\\$(?P<flash_input>[0-9]+(?:\\.[0-9]+)?)[ \\t]*\\|[ \\t]*\\$(?P<pro_input>[0-9]+(?:\\.[0-9]+)?)[^\\r\\n]*[\\s\\S]*?^\\| PRICING\\(2\\)[ \\t]+\\| 1M OUTPUT TOKENS[ \\t]+\\| PEAK[ \\t]+\\|[ \\t]*\\$(?P<flash_output>[0-9]+(?:\\.[0-9]+)?)[ \\t]*\\|[ \\t]*\\$(?P<pro_output>[0-9]+(?:\\.[0-9]+)?)"
+aliases = {"deepseek-flash" = "deepseek-v4.1-flash-1214", "deepseek-v4-pro" = "deepseek-v4-pro-0813"}
+fields = {"model" = "=deepseek-flash"}
+required_models = ["deepseek-v4.1-flash-1214", "deepseek-v4-pro-0813"]
+
+[[pricing.source.series]]
+fields = {"model" = "=deepseek-flash", "input" = "flash_input", "output" = "flash_output", "cache_read" = "flash_hit"}
+
+[[pricing.source.series]]
+fields = {"model" = "=deepseek-v4-pro", "input" = "pro_input", "output" = "pro_output", "cache_read" = "pro_hit"}

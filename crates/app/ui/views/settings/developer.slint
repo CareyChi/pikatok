@@ -1,7 +1,8 @@
 // 设置：开发者分段（ui.md §4.6；dev-ui.md U40A）。
 import { Theme } from "../../theme.slint";
 import { Toggle } from "../../widgets/toggle.slint";
-import { SectionHeading, FieldRow } from "currency.slint";
+import { StorageData, WrappedText } from "data.slint";
+import { SectionHeading, FieldRow, FieldText, ErrorText } from "currency.slint";
 
 export global DeveloperData {
     in-out property <bool> unlocked;
@@ -23,6 +24,29 @@ export component DeveloperSection inherits VerticalLayout {
             checked <=> DeveloperData.simulate_update;
             toggled => {
                 DeveloperData.simulate_toggled(self.checked);
+            }
+        }
+    }
+
+    FieldRow {
+        label: @tr("出站主机");
+        alignment: stretch;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: start;
+
+            if StorageData.hosts_loading : FieldText {
+                text: @tr("加载中");
+                color: Theme.text_dim;
+            }
+
+            if StorageData.hosts_failed : ErrorText {
+                text: @tr("读取失败");
+            }
+
+            for host in StorageData.hosts : WrappedText {
+                text: host;
             }
         }
     }

@@ -27,3 +27,15 @@ headers = { Authorization = "Bearer {{input.api_key}}" }
 id = "main"
 amount = { response = "accounts", path = "/balance" }
 currency = "CNY"
+
+[[pricing.source]]
+id = "stepfun-official"
+url = "https://platform.stepfun.ai/docs/en/guides/pricing/details"
+provider = "stepfun"
+first_party = true
+format = "table"
+rows = "Pricing for (Multimodal Reasoning|Reasoning|Vision) Models"
+required_headers = ["Model", "Billing unit", "Input (cache miss)", "Output", "Input (cache hit)"]
+filters = {"Billing unit" = "^1M tokens$", "Model" = "^step-[0-9]"}
+fields = {"model" = "Model", "input" = "Input (cache miss)", "output" = "Output", "cache_read" = "Input (cache hit)"}
+required_models = ["step-5", "step-3.7-flash"]

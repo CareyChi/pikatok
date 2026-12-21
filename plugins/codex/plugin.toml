@@ -364,6 +364,8 @@ each = { path = "/payload/content", where = [{ path = "/type", in = ["input_text
 text = { item = "/text" }
 injected = { const = false }
 time = { path = "/timestamp" }
+model = { ctx = "model" }
+effort = { ctx = "effort" }
 
 [[transcript]]
 stream = "plain"
@@ -443,6 +445,8 @@ each = { path = "/payload/content", where = [{ path = "/type", in = ["input_text
 text = { item = "/text" }
 injected = { const = false }
 time = { path = "/timestamp" }
+model = { ctx = "model" }
+effort = { ctx = "effort" }
 
 [[transcript]]
 stream = "zstd"
@@ -546,3 +550,42 @@ when = [{ path = "/first_prompt", matches = "\\S" }, { not = { path = "/first_pr
 session = { path = "/id" }
 prompt = { path = "/first_prompt" }
 time = { path = "/cursor_s", time = "unix_s" }
+
+[[pricing.source]]
+id = "openai-official"
+url = "https://developers.openai.com/api/docs/pricing.md"
+provider = "openai"
+first_party = true
+format = "table"
+rows = "(Standard|Fast) pricing data$"
+required_headers = ["Model"]
+fields = {"model" = "Model"}
+required_models = ["gpt-6.3-astra", "gpt-5.4-mini"]
+
+[[pricing.source.series]]
+fields = {"model" = "Model", "input" = "Short context input", "output" = "Short context output", "cache_read" = "Short context cached input", "service_tier" = "=standard", "prompt_max" = "=272000", "cache_write_5m" = "Short context 30m write"}
+filters = {"@section" = "Standard pricing data", "Short context input" = "^\\$[0-9]+(?:\\.[0-9]+)?$", "Short context output" = "^\\$[0-9]+(?:\\.[0-9]+)?$"}
+
+[[pricing.source.series]]
+fields = {"model" = "Model", "input" = "Long context input", "output" = "Long context output", "cache_read" = "Long context cached input", "service_tier" = "=standard", "cache_write_5m" = "Long context 30m write"}
+filters = {"@section" = "Standard pricing data", "Long context input" = "^\\$[0-9]+(?:\\.[0-9]+)?$", "Long context output" = "^\\$[0-9]+(?:\\.[0-9]+)?$"}
+
+[[pricing.source.series]]
+fields = {"model" = "Model", "input" = "Input", "output" = "Output", "cache_read" = "Cached input", "service_tier" = "=standard"}
+filters = {"@section" = "Standard pricing data", "Input" = "^\\$[0-9]+(?:\\.[0-9]+)?$", "Output" = "^\\$[0-9]+(?:\\.[0-9]+)?$"}
+
+[[pricing.source.series]]
+fields = {"model" = "Model", "input" = "Short context input", "output" = "Short context output", "cache_read" = "Short context cached input", "service_tier" = "=priority", "prompt_max" = "=272000", "cache_write_5m" = "Short context 30m write"}
+filters = {"@section" = "Fast pricing data", "Short context input" = "^\\$[0-9]+(?:\\.[0-9]+)?$", "Short context output" = "^\\$[0-9]+(?:\\.[0-9]+)?$"}
+
+[[pricing.source.series]]
+fields = {"model" = "Model", "input" = "Long context input", "output" = "Long context output", "cache_read" = "Long context cached input", "service_tier" = "=priority", "cache_write_5m" = "Long context 30m write"}
+filters = {"@section" = "Fast pricing data", "Long context input" = "^\\$[0-9]+(?:\\.[0-9]+)?$", "Long context output" = "^\\$[0-9]+(?:\\.[0-9]+)?$"}
+
+[[pricing.source.series]]
+fields = {"model" = "Model", "input" = "Input", "output" = "Output", "cache_read" = "Cached input", "service_tier" = "=priority"}
+filters = {"@section" = "Fast pricing data", "Input" = "^\\$[0-9]+(?:\\.[0-9]+)?$", "Output" = "^\\$[0-9]+(?:\\.[0-9]+)?$"}
+
+[[pricing.source.model_rewrites]]
+pattern = " \\(<272k context length\\)$"
+replacement = ""

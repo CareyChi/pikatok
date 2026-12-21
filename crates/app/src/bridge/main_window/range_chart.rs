@@ -415,6 +415,7 @@ fn bar_tracks(
         min_ratio,
         animate,
         date_opacity,
+        exit_t,
     )
 }
 
@@ -429,7 +430,9 @@ fn keyed_bar_tracks(
     min_ratio: f32,
     animate: bool,
     date_opacity: Option<&dyn Fn(&BarTrack) -> f32>,
+    removed_t: f32,
 ) -> Vec<BarTrack> {
+    let count_changed = old.iter().filter(|track| track.index >= 0).count() != bars.len();
     let rolling_refresh = keys.first().is_some_and(|k| k.starts_with("r:"))
         && old.iter().any(|t| t.index >= 0 && t.date.starts_with("r:"));
     let normalize = |key: &slint::SharedString| -> slint::SharedString {
@@ -441,7 +444,13 @@ fn keyed_bar_tracks(
         .into_iter()
         .filter_map(|mut track| {
             let exiting = date_opacity.is_none() && track.end.ratio <= 0.;
-            let height_t = if exiting { exit_t } else { t };
+            let height_t = if exiting && track.quick_exit {
+                removed_t
+            } else if exiting {
+                exit_t
+            } else {
+                t
+            };
             let mut sampled = pose_at(&track, t, height_t, min_ratio);
             if let Some(opacity) = date_opacity {
                 sampled.alpha = opacity(&track);
@@ -503,6 +512,7 @@ fn keyed_bar_tracks(
             date: keys[i].clone(),
             label: bar.day_label.clone(),
             index: i as i32,
+            quick_exit: false,
             sampled_start: animate,
             start,
             end,
@@ -518,6 +528,7 @@ fn keyed_bar_tracks(
                 alpha: if date_opacity.is_some() { 0. } else { 1. },
                 ..track.start.clone()
             };
+            track.quick_exit = date_opacity.is_none() && (count_changed || track.quick_exit);
             track.index = -1;
             result.push(track);
         }
@@ -602,7 +613,15 @@ pub fn sync_chart(window: &MainWindow, state: &RangeRulerState) {
         && window.window().is_visible()
         && !window.global::<super::ui::Theme>().get_reduce_motion();
     motion.set_tracks(ModelRc::new(VecModel::from(keyed_bar_tracks(
-        old, &bars, &keys, t, exit_t, min_ratio, animate, None,
+        old,
+        &bars,
+        &keys,
+        t,
+        exit_t,
+        min_ratio,
+        animate,
+        None,
+        motion.get_removed_blend(),
     ))));
     motion.set_dates(ModelRc::new(VecModel::from(keyed_bar_tracks(
         motion.get_dates().iter().collect(),
@@ -613,6 +632,7 @@ pub fn sync_chart(window: &MainWindow, state: &RangeRulerState) {
         0.,
         animate,
         Some(&|track| motion.invoke_date_opacity(track.clone(), t)),
+        t,
     ))));
     motion.set_axis_tracks(ModelRc::from(
         axis_tracks(
@@ -1097,10 +1117,11 @@ mod tests {
             (keys, bars)
         };
         let (old_keys, old_bars) = bars(ts("2026-12-20T10:25:30Z"), 1.);
-        let first = keyed_bar_tracks(vec![], &old_bars, &old_keys, 1., 1., 0., false, None);
+        let first = keyed_bar_tracks(vec![], &old_bars, &old_keys, 1., 1., 0., false, None, 1.);
         for next in ["2026-12-20T10:26:00Z", "2026-12-20T11:25:00Z"] {
             let (keys, current) = bars(ts(next), 5.);
-            let tracks = keyed_bar_tracks(first.clone(), &current, &keys, 1., 1., 0., true, None);
+            let tracks =
+                keyed_bar_tracks(first.clone(), &current, &keys, 1., 1., 0., true, None, 1.);
             assert_eq!(tracks.len(), 24);
             for (i, track) in tracks.iter().enumerate() {
                 assert_eq!(track.start.center, track.end.center);

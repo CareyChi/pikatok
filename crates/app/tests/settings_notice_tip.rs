@@ -529,7 +529,7 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
 
         let mut failures: Vec<String> = Vec::new();
 
-        // 检查“有数据”中性描边标注位置与宽度（在第一行和未安装行均显示，且在 NoticeTag 左侧）
+        // 检查“有数据”中性描边标注位置与宽度（在第一行和未安装行均显示，且在 NoticeTag 右侧）
         let neutral_r0 = find_boxes(
             &base_frame,
             (lw as usize, lh as usize),
@@ -539,7 +539,7 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
             tag0.1.saturating_sub(2)..tag0.3 + 2,
             (30, 16),
         );
-        let has_usage_r0 = neutral_r0.iter().find(|b| b.2 < tag0.0).copied();
+        let has_usage_r0 = neutral_r0.iter().find(|b| b.0 > tag0.2).copied();
         if neutral_r0.len() < 2 {
             failures.push(format!(
                 "第一行应同时包含“有数据”与来源标签：{neutral_r0:?}"
@@ -550,7 +550,7 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
             failures.push(format!("“有数据”标注宽度不应被挤小：w={w_has_usage}"));
         }
 
-        // 未安装长名称行也应显示“有数据”，且在 NoticeTag 左侧、宽度与正常行一致
+        // 未安装长名称行也应显示“有数据”，且在 NoticeTag 右侧、宽度与正常行一致
         let neutral_r2 = find_boxes(
             &base_frame,
             (lw as usize, lh as usize),
@@ -560,7 +560,7 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
             tag2.1.saturating_sub(2)..tag2.3 + 2,
             (30, 16),
         );
-        let has_usage_r2 = neutral_r2.iter().find(|b| b.2 < tag2.0).copied();
+        let has_usage_r2 = neutral_r2.iter().find(|b| b.0 > tag2.2).copied();
         match has_usage_r2 {
             Some(b) => {
                 let w_r2 = b.2 - b.0 + 1;
@@ -571,7 +571,7 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
                 }
             }
             None => failures.push(format!(
-                "未安装长名称行也应显示“有数据”且位于“特别提示”左侧：{neutral_r2:?}"
+                "未安装长名称行也应显示“有数据”且位于“特别提示”右侧：{neutral_r2:?}"
             )),
         }
 
@@ -604,8 +604,8 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
         // 60ms 行悬停底色与提示框渐显中
         advance(60);
         let mid_in = render_pixels(lw as usize, lh as usize);
-        // 检查行悬停底色：取“有数据”标签左侧空白行区域采样
-        let hover_x = has_usage_r0.map(|b| b.0 - 20).unwrap_or(tag0.0 - 12);
+        // 检查行悬停底色：取“特别提示”左侧空白行区域采样
+        let hover_x = tag0.0 - 12;
         let hover_sample = mid_in[tag0.1 * lw as usize + hover_x];
         let surface_px = Rgb8Pixel::new(surface[0], surface[1], surface[2]);
         if !(dist(hover_sample, charge_off) < dist(surface_px, charge_off) / 2
@@ -907,7 +907,7 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
         if p_notice.len() != 1 {
             failures.push(format!("拖动预览应包含 NoticeTag：{p_notice:?}"));
         } else {
-            if !p_neutral.iter().any(|b| b.2 < p_notice[0].0) {
+            if p_neutral.len() != 2 || p_neutral[0].0 <= p_notice[0].2 {
                 failures.push(format!("拖动预览中应显示“有数据”标注：{p_neutral:?}"));
             }
             let p_tip_pos = LogicalPosition::new(

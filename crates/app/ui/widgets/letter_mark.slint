@@ -10,6 +10,9 @@ export component LetterMark {
     in property <color> color: Theme.cat_1;
     // 插件标识：清单里有图标时显示图标，否则显示字母标
     in property <string> plugin-id: "";
+    in property <string> badge-plugin: "";
+    in property <color> badge-background: Theme.surface;
+    private property <image> badge-icon: PluginIcons.icon-at(PluginIcons.revision, root.badge-plugin);
     // 边长；客户端按钮等处可放大到 28 px
     in property <length> size: 20px;
 
@@ -55,5 +58,25 @@ export component LetterMark {
         wrap: no-wrap;
         overflow: elide;
         max-width: parent.width;
+    }
+
+    if root.badge-plugin != "" && root.badge-icon.width > 0 : Rectangle {
+        width: root.size * 0.45;
+        height: self.width;
+        x: root.width - self.width;
+        y: root.height - self.height;
+        border-radius: 2px;
+        border-width: 1px;
+        border-color: root.badge-background;
+        background: Theme.icon_plate;
+
+        Image {
+            x: 1px;
+            y: 1px;
+            width: parent.width - 2px;
+            height: parent.height - 2px;
+            source: root.badge-icon;
+            image-fit: contain;
+        }
     }
 }

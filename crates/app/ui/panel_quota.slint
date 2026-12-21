@@ -34,6 +34,7 @@ export struct QuotaBalanceRow {
 
 export struct QuotaGroup {
     badge: string,
+    badge_plugin: string,
     // 插件标识：清单里有图标时字母标改画图标
     plugin_id: string,
     // 分类板序号 0…5
@@ -183,6 +184,7 @@ component Group inherits VerticalLayout {
             LetterMark {
                 text: root.group.badge;
                 plugin-id: root.group.plugin_id;
+                badge-plugin: root.group.badge_plugin;
                 color: root.dimmed ? Theme.text_dim
                     : root.group.color_index == 0 ? Theme.cat_1
                     : root.group.color_index == 1 ? Theme.cat_2

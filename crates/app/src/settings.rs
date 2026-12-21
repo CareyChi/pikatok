@@ -359,7 +359,24 @@ pub struct Plugins {
 #[serde(default)]
 pub struct UpdateSettings {
     pub automatic: bool,
-    pub channel: UpdateChannel,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<UpdateChannel>,
+}
+
+impl UpdateSettings {
+    pub fn channel_for(&self, version: &str) -> UpdateChannel {
+        self.channel.unwrap_or_else(|| {
+            if crate::update_service::is_valid_build_version(version) {
+                UpdateChannel::Nightly
+            } else {
+                UpdateChannel::Release
+            }
+        })
+    }
+
+    pub fn automatic_for(&self, version: &str) -> bool {
+        self.channel_for(version) == UpdateChannel::Nightly || self.automatic
+    }
 }
 
 /// 开发者设置（data-model.md §3）。
@@ -608,7 +625,7 @@ mod tests {
         assert_eq!(settings.quota.last_refresh_at(), None);
         assert!(settings.plugins.order.is_empty());
         assert!(!settings.update.automatic);
-        assert_eq!(settings.update.channel, UpdateChannel::Release);
+        assert_eq!(settings.update.channel, None);
         assert_eq!(settings.alerts.thresholds, [80, 95]);
         assert!(settings.alerts.balance_below.is_empty());
     }
@@ -870,6 +887,27 @@ mod tests {
     }
 
     #[test]
+    fn implicit_update_channel_follows_build_until_user_selects() {
+        let update = UpdateSettings::default();
+        assert_eq!(update.channel_for("0.1.0"), UpdateChannel::Release);
+        assert_eq!(update.channel_for("0.1.0+0123abcd"), UpdateChannel::Nightly);
+        assert!(!update.automatic_for("0.1.0"));
+        assert!(update.automatic_for("0.1.0+0123abcd"));
+        let raw = ser::to_string(&update).unwrap();
+        assert!(!raw.contains("channel"));
+        let mut explicit = UpdateSettings {
+            automatic: false,
+            channel: Some(UpdateChannel::Nightly),
+        };
+        assert!(explicit.automatic_for("0.1.0"));
+        assert!(!explicit.automatic);
+        explicit.channel = Some(UpdateChannel::Release);
+        assert!(!explicit.automatic_for("0.1.0+0123abcd"));
+        let saved = ser::to_string(&explicit).unwrap();
+        assert!(saved.contains("channel = \"release\""));
+    }
+
+    #[test]
     fn plugins_and_update_default_for_legacy_file_and_round_trip() {
         let dir = TempDir::new();
         let path = dir.path().join("settings.toml");
@@ -880,11 +918,11 @@ mod tests {
         assert!(issue.is_none());
         assert!(settings.plugins.order.is_empty());
         assert!(!settings.update.automatic);
-        assert_eq!(settings.update.channel, UpdateChannel::Release);
+        assert_eq!(settings.update.channel, None);
 
         settings.plugins.order = vec!["codex".into(), "claude-code".into()];
         settings.update.automatic = true;
-        settings.update.channel = UpdateChannel::Nightly;
+        settings.update.channel = Some(UpdateChannel::Nightly);
         settings.save(&path).unwrap();
 
         let text = fs::read_to_string(&path).unwrap();
@@ -895,7 +933,7 @@ mod tests {
         assert!(issue.is_none());
         assert_eq!(reloaded.plugins.order, ["codex", "claude-code"]);
         assert!(reloaded.update.automatic);
-        assert_eq!(reloaded.update.channel, UpdateChannel::Nightly);
+        assert_eq!(reloaded.update.channel, Some(UpdateChannel::Nightly));
 
         // 非法更新通道报错且不覆盖原文件。
         let invalid = "[update]\nchannel = \"beta\"\n";

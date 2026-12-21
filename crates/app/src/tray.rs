@@ -366,6 +366,10 @@ mod menu {
     }
 
     /// 预建菜单原生窗口，使其在首次右键前就绪且保持隐藏、未打开状态。
+    pub(super) fn is_open() -> bool {
+        MENU.with_borrow(|state| state.open.get())
+    }
+
     pub(super) fn prime(on_action: &OnAction) {
         if MENU.with_borrow(|state| state.open.get()) {
             return;
@@ -986,6 +990,11 @@ mod imp {
 }
 
 pub use imp::{TrayHandle, create_tray};
+
+#[cfg(windows)]
+pub fn menu_is_open() -> bool {
+    menu::is_open()
+}
 
 #[cfg(target_os = "windows")]
 pub fn prime_menu(on_action: impl Fn(TrayAction) + Send + Sync + 'static) {

@@ -104,6 +104,7 @@ each = { path = "/message/message/content", where = [{ path = "/type", eq = "tex
 text = { item = "/text" }
 time = { path = "/time" }
 model = { path = "/message/meta/model/model" }
+effort = { first = [{ ctx = "request_effort" }, { ctx = "profile_effort" }] }
 
 [[transcript]]
 stream = "wire"
@@ -161,3 +162,13 @@ when = [{ path = "/isCustomTitle", eq = false }, { path = "/title", matches = "\
 session = { regex = { file = "rel" }, pattern = "^sessions/[^/]+/([^/]+)/state\\.json$", group = 1 }
 prompt = { path = "/title" }
 time = { path = "/updatedAt", time = "unix_ms" }
+
+[[pricing.source]]
+id = "moonshot-kimi"
+url = "https://platform.kimi.ai/docs/pricing/chat"
+provider = "moonshot"
+first_party = true
+format = "regex"
+rows = "(?:\\[\\x60|children:\\x60)(?P<model>kimi-k[0-9a-z.-]+)\\x60(?:\\}\\))?,\\x60\\$(?P<input>[0-9]+(?:\\.[0-9]+)?) / MTok\\x60,\\x60\\$(?P<output>[0-9]+(?:\\.[0-9]+)?) / MTok\\x60,\\x60\\$(?P<hit>[0-9]+(?:\\.[0-9]+)?) / MTok\\x60(?:,\\x60\\$(?P<write5>[0-9]+(?:\\.[0-9]+)?) / MTok\\x60,\\x60\\$(?P<write1>[0-9]+(?:\\.[0-9]+)?) / MTok\\x60)?"
+fields = {"model" = "model", "input" = "input", "output" = "output", "cache_read" = "hit", "cache_write_5m" = "write5", "cache_write_1h" = "write1"}
+required_models = ["kimi-k3.1-pro", "kimi-k2.7-code"]

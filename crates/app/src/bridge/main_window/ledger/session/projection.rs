@@ -61,6 +61,35 @@ fn one_line(s: &str, limit: usize) -> String {
     }
     out
 }
+/// 模型和强度取同一条助手记录，不能把两个调用的元数据拼成一对。
+fn assistant_metadata<'a>(
+    assistants: impl Iterator<Item = (&'a str, &'a str)>,
+    fallback_models: impl Iterator<Item = &'a str>,
+) -> (&'a str, &'a str) {
+    let mut model_only = None;
+    let mut effort_only = None;
+    for (model, effort) in assistants {
+        let (model, effort) = (model.trim(), effort.trim());
+        match (model.is_empty(), effort.is_empty()) {
+            (false, false) => return (model, effort),
+            (false, true) => {
+                model_only.get_or_insert(model);
+            }
+            (true, false) => {
+                effort_only.get_or_insert(effort);
+            }
+            (true, true) => {}
+        }
+    }
+    if let Some(model) =
+        model_only.or_else(|| fallback_models.map(str::trim).find(|m| !m.is_empty()))
+    {
+        (model, "")
+    } else {
+        ("", effort_only.unwrap_or_default())
+    }
+}
+
 fn clock(s: &str) -> String {
     if let Ok(ts) = s.parse::<jiff::Timestamp>() {
         let dt = ts.to_zoned(jiff::tz::TimeZone::system());
@@ -430,18 +459,28 @@ impl Projection {
             return (Vec::new(), toc, false);
         }
         if let Some(id) = header_at {
-            let model = t
-                .assistant
-                .iter()
-                .chain(t.steps.iter().filter_map(|s| s.call.as_ref()))
-                .map(|n| &self.items[base + n].model)
-                .find(|v| !v.is_empty());
+            let (model, effort) = assistant_metadata(
+                t.assistant.iter().map(|n| {
+                    let item = &self.items[base + n];
+                    (
+                        item.model.as_str(),
+                        item.message.as_ref().map_or("", |m| m.effort.as_str()),
+                    )
+                }),
+                t.steps
+                    .iter()
+                    .filter_map(|s| s.call)
+                    .map(|n| self.items[base + n].model.as_str()),
+            );
+            let time = clock(&self.items[id].time);
             let mut h = row(1, num, id, "");
-            h.meta = match model {
-                Some(m) => format!("{} · {}", clock(&self.items[id].time), m),
-                None => clock(&self.items[id].time),
-            }
-            .into();
+            h.meta = [time.as_str(), model, effort]
+                .into_iter()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ")
+                .into();
             out.push(h);
         }
         let matches_step = |s: &crate::session_detail::Step| {
@@ -908,6 +947,35 @@ mod tests {
                 .any(|r| r.kind == 8 && r.text.ends_with("fictional output"))
         );
     }
+    #[test]
+    fn turn_metadata_prefers_a_complete_pair_without_combining_assistant_calls() {
+        assert_eq!(
+            assistant_metadata(
+                [("earlier", ""), ("", "low"), ("  actual  ", " high ")].into_iter(),
+                ["tool-model"].into_iter(),
+            ),
+            ("actual", "high")
+        );
+        assert_eq!(
+            assistant_metadata(
+                [("earlier", ""), ("", "low")].into_iter(),
+                ["tool-model"].into_iter(),
+            ),
+            ("earlier", "")
+        );
+        assert_eq!(
+            assistant_metadata(
+                [("  ", "low"), ("", "")].into_iter(),
+                ["  ", "tool-model"].into_iter(),
+            ),
+            ("tool-model", "")
+        );
+        assert_eq!(
+            assistant_metadata([("  ", "low")].into_iter(), std::iter::empty(),),
+            ("", "low")
+        );
+    }
+
     #[test]
     fn summary_row_omits_zeroes_and_joins_fields() {
         let view = Projection {

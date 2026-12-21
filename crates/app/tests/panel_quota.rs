@@ -96,6 +96,8 @@ fn balance(item: &str, amount: &str, unit: Unit) -> QuotaSnapshot {
 
 fn data(id: i64, label: &str, snapshots: Vec<QuotaSnapshot>) -> AccountData {
     AccountData {
+        group_declarations: Vec::new(),
+        all_groups_hidden: false,
         account: account(id, label),
         meta: PluginMeta {
             name: "示例插件".into(),
@@ -135,15 +137,19 @@ fn grouped_windows_keep_their_rows_and_balance_stays_with_the_account() {
     let names = |rows: &[app::bridge::panel_quota::GroupView]| {
         rows.iter().map(|row| row.name.clone()).collect::<Vec<_>>()
     };
-    assert_eq!(names(&rows), ["甲组", "乙组", "示例账户"]);
-    for (row, expected) in rows.iter().zip([["短甲", "长甲"], ["短乙", "长乙"]]) {
+    assert_eq!(names(&rows), ["示例账户", "乙组", "甲组"]);
+    for (row, expected) in rows
+        .iter()
+        .skip(1)
+        .zip([["短乙", "长乙"], ["短甲", "长甲"]])
+    {
         let labels: Vec<_> = row.windows.iter().map(|w| w.label.as_str()).collect();
         assert_eq!(labels, expected);
         assert!(row.balances.is_empty());
     }
-    assert!(rows[2].windows.is_empty());
-    assert_eq!(rows[2].balances.len(), 1);
-    assert_eq!(rows[2].balances[0].amount, "42 积分");
+    assert!(rows[0].windows.is_empty());
+    assert_eq!(rows[0].balances.len(), 1);
+    assert_eq!(rows[0].balances[0].amount, "42 积分");
     let manual = quota_groups(&accounts, &now(), QuotaOrder::Manual);
     assert_eq!(names(&manual), ["示例账户", "乙组", "甲组"]);
 }
@@ -221,7 +227,47 @@ fn elapsed_window_is_stale_and_leaves_sorting_and_tray() {
 }
 
 #[test]
-fn manual_order_lists_auto_accounts_first_then_follows_sort() {
+fn remaining_order_uses_tightest_visible_group_but_keeps_account_rows_adjacent() {
+    let grouped = |group: &str, item: &str, used| {
+        let mut snapshot = window(item, used, 300, 120);
+        snapshot.group = Some(group.into());
+        snapshot
+    };
+    let mut mixed = data(
+        1,
+        "混合账户",
+        vec![
+            grouped("标准", "standard", 70_000),
+            grouped("扩展", "secondary", 900_000),
+        ],
+    );
+    mixed.group_declarations = vec![
+        plugin::QuotaGroup {
+            name: "标准".into(),
+            order: 0,
+            default_visible: None,
+            toggle_label: None,
+            badge_plugin: None,
+        },
+        plugin::QuotaGroup {
+            name: "扩展".into(),
+            order: 1,
+            default_visible: Some(false),
+            toggle_label: Some("显示扩展".into()),
+            badge_plugin: Some("example-agent".into()),
+        },
+    ];
+    let normal = data(2, "中等账户", vec![window("general", 500_000, 300, 120)]);
+    let rows = quota_groups(&[mixed, normal], &now(), QuotaOrder::Remaining);
+    assert_eq!(
+        rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+        ["标准", "扩展", "中等账户"]
+    );
+    assert_eq!(rows[1].badge_plugin, "example-agent");
+}
+
+#[test]
+fn manual_order_interleaves_auto_and_manual_accounts_by_saved_sort() {
     let mut accounts = [
         data(1, "紧张账户", vec![window("5h", 960_000, 300, 60)]),
         data(2, "靠前账户", vec![window("5h", 100_000, 300, 60)]),
@@ -241,7 +287,7 @@ fn manual_order_lists_auto_accounts_first_then_follows_sort() {
 
     assert_eq!(
         names(QuotaOrder::Manual),
-        ["自动账户", "靠前账户", "紧张账户"]
+        ["靠前账户", "紧张账户", "自动账户"]
     );
     assert_eq!(
         names(QuotaOrder::Remaining),
@@ -660,6 +706,7 @@ fn set_single_window(panel: &PanelWindow, ratio: f32) {
         exhausted: false,
     };
     let group = QuotaGroup {
+        badge_plugin: "".into(),
         badge: "AA".into(),
         plugin_id: "synthetic-plugin".into(),
         color_index: 0,

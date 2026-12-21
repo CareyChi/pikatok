@@ -369,6 +369,31 @@ impl Accounts {
         Ok(())
     }
 
+    /// 按拖动前的显示顺序保存；未显示的账户保留在表尾。
+    pub fn reorder_accounts(&self, mut order: Vec<i64>) -> Result<(), AccountError> {
+        for account in query_accounts(&open_read_only(&self.db_path)?)? {
+            if !order.contains(&account.id) {
+                order.push(account.id);
+            }
+        }
+        self.commit(WriteRequest::AccountReorder { order })?;
+        Ok(())
+    }
+
+    pub fn set_group_visibility(
+        &self,
+        account_id: i64,
+        group_name: String,
+        visible: bool,
+    ) -> Result<(), AccountError> {
+        self.commit(WriteRequest::QuotaGroupVisibility {
+            account_id,
+            group_name,
+            visible,
+        })?;
+        Ok(())
+    }
+
     /// 按凭据是否存在生成或移除 `account = "auto"` 插件的账户。
     ///
     /// 凭据已过期视为存在；有被动额度规则的插件不因凭据消失而移除账户；

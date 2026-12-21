@@ -1112,8 +1112,27 @@ impl Ledger {
             (group.timed_duration_ms > 0).then_some(group.timed_duration_ms),
         );
 
+        let mut plugins: Vec<_> = group.plugin_tokens.iter().collect();
+        plugins.sort_unstable_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        let top_plugin = plugins
+            .first()
+            .map(|(id, _)| id.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let names = plugins
+            .into_iter()
+            .map(|(id, _)| self.plugin_metas.get(id).name)
+            .collect::<Vec<_>>()
+            .join(" · ");
         LedgerRequestItem {
             hit_rate_text: hit_rate(&group.totals.tokens).into(),
+            layout_locked: false,
+            layout_dimension: to_ui_dimension(self.dimension),
+            layout_hide_input: false,
+            layout_hide_cache_write: false,
+            model_plugin_badge: self.plugin_metas.get(&top_plugin).badge.into(),
+            model_plugin_id: top_plugin.into(),
+            model_plugins: names.into(),
             row_kind: 0,
             group_key: group.key.clone().into(),
             row_id: -1,
@@ -1160,6 +1179,13 @@ impl Ledger {
 
         LedgerRequestItem {
             hit_rate_text: hit_rate(&row.tokens).into(),
+            layout_locked: false,
+            layout_dimension: to_ui_dimension(self.dimension),
+            layout_hide_input: false,
+            layout_hide_cache_write: false,
+            model_plugin_id: row.plugin_id.clone().into(),
+            model_plugin_badge: self.plugin_metas.get(&row.plugin_id).badge.into(),
+            model_plugins: self.plugin_metas.get(&row.plugin_id).name.into(),
             row_kind: 1,
             group_key: group_key.into(),
             row_id: row.id as i32,
@@ -1253,6 +1279,20 @@ impl Ledger {
         self.cancel_wave();
         if let Some(win) = self.context.window.upgrade() {
             let data = win.global::<LedgerData>();
+            // Stamp the entire presentation with the generation's display rules before scheduling any row.
+            let single_plugin = !win
+                .global::<super::ui::ClientBarData>()
+                .get_selected_plugin_id()
+                .is_empty();
+            for row in &mut flat {
+                if single_plugin {
+                    row.model_plugin_id = SharedString::new();
+                }
+                row.layout_locked = true;
+                row.layout_dimension = to_ui_dimension(self.dimension);
+                row.layout_hide_input = data.get_hide_input();
+                row.layout_hide_cache_write = data.get_hide_cache_write();
+            }
             let animate = (!importing || self.switching)
                 && (self.switching || format_changed || data.get_revealing())
                 && data.get_has_snapshot();

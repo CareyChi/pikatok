@@ -32,6 +32,7 @@ export global OverviewData {
 
     callback add_account_activated();
     callback refresh_quota();
+    callback reorder_quota(int, int);
     // 后台读取结束，由 Rust 侧取走结果
     callback results_ready();
     callback quota_results_ready();
@@ -508,6 +509,7 @@ export component OverviewView inherits Rectangle {
                             min-height: Theme.zero;
                             has-accounts: OverviewData.has_accounts;
                             rows: OverviewData.quota_rows;
+                            reorder(from,to) => { OverviewData.reorder_quota(from,to); }
                             add-account => {
                                 if !SessionData.opened && root.reveal == 0 { OverviewData.add_account_activated(); }
                             }
@@ -530,9 +532,9 @@ export component OverviewView inherits Rectangle {
                     text: @tr("订阅额度");
                 }
 
-                // 刷新额度图标按钮：放在标题文字右侧 space_8 处，垂直居中；不改变标题行高度。
+                // 刷新额度图标按钮：放在标题文字右侧 5 px 处，垂直居中；不改变标题行高度。
                 i-refresh-btn := Rectangle {
-                    x: i-title.x + i-title.width + Theme.space_8;
+                    x: i-title.x + i-title.width + 5px;
                     y: i-title.y + (i-title.height - self.height) / 2;
                     width: Theme.space_24;
                     height: Theme.space_24;
@@ -607,7 +609,8 @@ export component OverviewView inherits Rectangle {
 
                     Path {
                         x: (parent.width - self.width) / 2;
-                        y: (parent.height - self.height) / 2;
+                        // 补偿箭头墨迹高于圆弧及文字基线差，使两者墨迹中心对齐。
+                        y: (parent.height - self.height) / 2 + 2px;
                         width: Theme.icon_size;
                         height: Theme.icon_size;
                         viewbox-x: 0;

@@ -191,3 +191,19 @@ kind = "event"
 when = [{ path = "/type", eq = "system" }, { path = "/subtype", in = ["compact_boundary", "microcompact_boundary", "interrupted"] }]
 text = { path = "/subtype" }
 time = { path = "/timestamp" }
+
+[[pricing.source]]
+id = "aliyun-international-qwen"
+url = "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md"
+provider = "qwen"
+first_party = true
+format = "regex"
+rows = "(?ms)<Tab title=\"Singapore\">[^\\r\\n]*(?:[\\s\\S]*?)<td\\b[^>]*>\\s*(?P<primary>qwen4-max)\\b[^<]*??</td>\\s*<td\\b[^>]*>\\s*International\\s*</td>\\s*<td\\b[^>]*>\\s*Non-thinking and thinking modes\\s*</td>\\s*<td\\b[^>]*>\\s*0\\\\?<Token≤1M\\s*</td>\\s*<td\\b[^>]*>\\s*\\\\?\\$(?P<i1>[0-9]+(?:\\.[0-9]+)?)\\s*</td>\\s*<td\\b[^>]*>\\s*\\\\?\\$(?P<o1>[0-9]+(?:\\.[0-9]+)?)\\s*</td>[\\s\\S]*?<td\\b[^>]*>\\s*(?P<secondary>qwen3\\.8-max)\\s[^<]*??</td>\\s*<td\\b[^>]*>\\s*International\\s*</td>\\s*<td\\b[^>]*>\\s*Non-thinking and thinking modes\\s*</td>\\s*<td\\b[^>]*>\\s*0\\\\?<Token≤1M\\s*</td>\\s*<td\\b[^>]*>\\s*\\\\?\\$(?P<i2>[0-9]+(?:\\.[0-9]+)?)\\s*</td>\\s*<td\\b[^>]*>\\s*\\\\?\\$(?P<o2>[0-9]+(?:\\.[0-9]+)?)\\s*</td>"
+fields = {"model" = "primary"}
+required_models = ["qwen4-max", "qwen3.8-max"]
+
+[[pricing.source.series]]
+fields = {"model" = "primary", "input" = "i1", "output" = "o1", "prompt_max" = "=1000000"}
+
+[[pricing.source.series]]
+fields = {"model" = "secondary", "input" = "i2", "output" = "o2", "prompt_max" = "=1000000"}

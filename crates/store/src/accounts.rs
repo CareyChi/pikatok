@@ -27,6 +27,49 @@ pub fn query_accounts(connection: &Connection) -> Result<Vec<Account>, StoreErro
     Ok(accounts)
 }
 
+/// 指定账户的分组覆盖值；没有记录表示沿用清单默认值。
+pub fn query_quota_group_visibility(
+    connection: &Connection,
+    account_id: i64,
+) -> Result<std::collections::BTreeMap<String, bool>, StoreError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT group_name, visible FROM quota_group_visibility WHERE account_id = ?1",
+    )?;
+    Ok(statement
+        .query_map([account_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?)
+}
+
+pub(crate) fn set_quota_group_visibility(
+    connection: &Connection,
+    account_id: i64,
+    group_name: &str,
+    visible: bool,
+) -> Result<(), StoreError> {
+    connection.execute(
+        "INSERT INTO quota_group_visibility(account_id, group_name, visible)
+         SELECT id, ?2, ?3 FROM quota_accounts WHERE id = ?1
+         ON CONFLICT(account_id, group_name) DO UPDATE SET visible=excluded.visible",
+        params![account_id, group_name, visible],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn reorder_accounts(
+    connection: &mut Connection,
+    order: &[i64],
+) -> Result<(), StoreError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let mut stmt = transaction.prepare("UPDATE quota_accounts SET sort=?1 WHERE id=?2")?;
+        for (sort, account_id) in (0_i32..).zip(order) {
+            stmt.execute(params![sort, account_id])?;
+        }
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
 pub(crate) fn save_account(
     connection: &mut Connection,
     account: &Account,
@@ -66,4 +109,51 @@ pub(crate) fn save_account(
 pub(crate) fn delete_account(connection: &Connection, id: i64) -> Result<(), StoreError> {
     connection.execute("DELETE FROM quota_accounts WHERE id = ?1", [id])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_group_choices_are_isolated_and_cascade_without_changing_account_order() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "PRAGMA foreign_keys=ON;
+            CREATE TABLE quota_accounts(id INTEGER PRIMARY KEY, sort INTEGER);
+            INSERT INTO quota_accounts VALUES (1, 10), (2, 20);",
+        )
+        .unwrap();
+        db.execute_batch(include_str!("migration_14.sql")).unwrap();
+
+        assert!(query_quota_group_visibility(&db, 1).unwrap().is_empty());
+        set_quota_group_visibility(&db, 1, "extra", true).unwrap();
+        set_quota_group_visibility(&db, 2, "extra", false).unwrap();
+        set_quota_group_visibility(&db, 1, "extra", false).unwrap();
+        assert_eq!(
+            query_quota_group_visibility(&db, 1).unwrap().get("extra"),
+            Some(&false)
+        );
+        assert_eq!(
+            query_quota_group_visibility(&db, 2).unwrap().get("extra"),
+            Some(&false)
+        );
+
+        reorder_accounts(&mut db, &[2, 1]).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT id FROM quota_accounts ORDER BY sort LIMIT 1",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2
+        );
+        delete_account(&db, 1).unwrap();
+        assert!(query_quota_group_visibility(&db, 1).unwrap().is_empty());
+        assert_eq!(
+            query_quota_group_visibility(&db, 2).unwrap().get("extra"),
+            Some(&false)
+        );
+    }
 }

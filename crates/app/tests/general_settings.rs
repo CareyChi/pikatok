@@ -384,16 +384,33 @@ fn general_settings_sections() {
     assert!(!currency.get_read_failed());
     assert_eq!(appearance.get_theme_index(), 0);
     assert!(!storage.get_hosts_failed());
+    let mut expected_hosts: std::collections::BTreeSet<String> = [
+        "api.frankfurter.dev",
+        "api.github.com",
+        "github.com",
+        "release-assets.githubusercontent.com",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    let mut declared = app::price_sources::supplemental().unwrap();
+    for &(_, manifest) in app::resources::builtin_plugins() {
+        let manifest: plugin::Manifest = toml_edit::de::from_str(manifest).unwrap();
+        if let Some(pricing) = manifest.pricing {
+            declared.extend(pricing.source);
+        }
+    }
+    for source in declared {
+        expected_hosts.extend(source.hosts().expect("valid public pricing hosts"));
+    }
     assert_eq!(
-        storage.get_hosts().iter().collect::<Vec<_>>(),
-        [
-            "api.frankfurter.dev",
-            "api.github.com",
-            "github.com",
-            "release-assets.githubusercontent.com"
-        ]
+        storage
+            .get_hosts()
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+        expected_hosts.iter().cloned().collect::<Vec<_>>()
     );
-    assert!(!storage.get_portable());
     let about = window.global::<AboutData>();
     assert_eq!(about.get_version(), "0.1.0");
     assert_eq!(about.get_update_text(), "");
@@ -411,15 +428,7 @@ fn general_settings_sections() {
             (!hosts.is_empty()).then_some((manifest.plugin.id, hosts))
         })
         .unwrap();
-    expected.extend(
-        [
-            "api.frankfurter.dev",
-            "api.github.com",
-            "github.com",
-            "release-assets.githubusercontent.com",
-        ]
-        .map(String::from),
-    );
+    expected.extend(expected_hosts);
     expected.sort();
     expected.dedup();
     // 空库不再假设检测型客户端已安装。为这个合成账户先提交确认安装，再验证其出站声明。
@@ -499,13 +508,17 @@ fn general_settings_sections() {
     // —— 更新设置：自动检查开关与更新通道 ——
     about.set_update_automatic(true);
     about.invoke_automatic_toggled(true);
-    assert!(settings.get().update.automatic);
+    assert_eq!(settings.get().update.automatic, cfg!(windows));
     about.set_update_channel_index(1);
     about.invoke_channel_selected(1);
-    assert_eq!(settings.get().update.channel, UpdateChannel::Nightly);
+    assert_eq!(settings.get().update.channel, Some(UpdateChannel::Nightly));
     pump_until(&tasks, "更新设置落盘", || {
         fs::read_to_string(&settings_path).is_ok_and(|text| {
-            text.contains("automatic = true") && text.contains("channel = \"nightly\"")
+            text.contains(if cfg!(windows) {
+                "automatic = true"
+            } else {
+                "automatic = false"
+            }) && text.contains("channel = \"nightly\"")
         })
     });
 
@@ -539,11 +552,30 @@ fn general_settings_sections() {
     assert_eq!(*checks.borrow(), vec![UpdateChannel::Nightly]);
     about.set_update_channel_index(0);
     about.invoke_channel_selected(0);
-    assert_eq!(settings.get().update.channel, UpdateChannel::Release);
+    assert_eq!(settings.get().update.channel, Some(UpdateChannel::Release));
     assert_eq!(
         *checks.borrow(),
         vec![UpdateChannel::Nightly, UpdateChannel::Release]
     );
+
+    // Daily forces auto-update without persisting or losing the stable-channel preference.
+    if cfg!(windows) {
+        about.set_update_automatic(false);
+        about.invoke_automatic_toggled(false);
+        assert!(!settings.get().update.automatic);
+        about.invoke_channel_selected(1);
+        pump_until(&tasks, "daily channel locks auto-update", || {
+            about.get_update_automatic_locked() && about.get_update_automatic()
+        });
+        about.invoke_automatic_toggled(false);
+        assert!(!settings.get().update.automatic);
+        about.invoke_channel_selected(0);
+        pump_until(
+            &tasks,
+            "stable channel restores the saved off preference",
+            || !about.get_update_automatic_locked() && !about.get_update_automatic(),
+        );
+    }
 
     // 离开设置并确认币种与主题落盘
     set_settings_open(&window, false);
@@ -698,6 +730,21 @@ fn screenshots(
 
         let about = window.global::<AboutData>();
         about.set_open_failed(false);
+        if cfg!(windows) {
+            about.invoke_channel_selected(0);
+            about.set_update_automatic(false);
+            about.invoke_automatic_toggled(false);
+            about.invoke_channel_selected(1);
+            pump_until(tasks, "daily screenshot projection", || {
+                about.get_update_automatic_locked() && about.get_update_automatic()
+            });
+            shot("automatic-daily-forced", 5);
+            about.invoke_channel_selected(0);
+            pump_until(tasks, "stable screenshot projection", || {
+                !about.get_update_automatic_locked() && !about.get_update_automatic()
+            });
+            shot("automatic-stable-restored", 5);
+        }
         for (file, text) in [
             ("about-checking", "正在检查更新…"),
             ("about-latest", "已是最新版本"),
@@ -753,7 +800,6 @@ fn screenshots(
         storage.set_date_invalid(false);
         storage.set_purge_failed(false);
         storage.set_hosts_failed(false);
-        storage.set_portable(true);
         storage.set_data_dir(
             format!(
                 r"D:\Example\{}pikatok\data",
@@ -769,7 +815,6 @@ fn screenshots(
         adapter.set_size(LogicalSize::new(960.0, 520.0));
         shot("data-long-min", 4);
         adapter.set_size(LogicalSize::new(1160.0, 640.0));
-        storage.set_portable(false);
         currency.set_read_failed(false);
         startup.set_read_failed(false);
     }

@@ -558,9 +558,11 @@ prompt={path="/text"}
     );
     let db_path = dir.path("usage.db");
     let db = store::open(&db_path).unwrap();
+    // 仅在临时测试库撤销 12–14 的结构，使其确实符合版本 11。
     db.execute_batch(
-        "DROP TABLE prompt_backfill_v12;
+        "DROP TABLE quota_group_visibility;
          ALTER TABLE quota_snapshots DROP COLUMN window_group;
+         DROP TABLE prompt_backfill_v12;
          PRAGMA user_version=11;",
     )
     .unwrap();

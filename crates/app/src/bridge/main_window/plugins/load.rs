@@ -474,6 +474,13 @@ fn access(manifest: &Manifest) -> Access {
         .iter()
         .flat_map(|quota| &quota.hosts)
         .map(|host| host.to_ascii_lowercase())
+        .chain(
+            manifest
+                .pricing
+                .iter()
+                .flat_map(|p| &p.source)
+                .flat_map(|s| s.hosts().unwrap_or_default()),
+        )
         .collect::<BTreeSet<_>>()
         .into_iter()
         .map(|name| AccessHost { name, added: false })

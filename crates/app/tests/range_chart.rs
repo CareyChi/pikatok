@@ -1287,9 +1287,9 @@ fn swap_overlap_starts_incoming_at_one_third_and_outgoing_is_half() {
     assert!(!has_green_heat(&rev_done));
 }
 
-/// 被移除的柱与数值变为 0 的柱都在 200 ms（ease-in 二次）内连续缩短到 0，不淡出透明度，不残留柱色像素。
+/// 被移除的柱用 100 ms、保留但数值归零的柱用 200 ms 连续缩短，不淡出透明度，不留残影。
 #[test]
-fn exiting_bars_shrink_monotonically_and_clear_by_200ms() {
+fn removed_bars_clear_by_100ms_while_zero_value_bars_keep_200ms() {
     common::init_resources();
     let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     let clock = Rc::new(std::cell::Cell::new(10));
@@ -1362,14 +1362,14 @@ fn exiting_bars_shrink_monotonically_and_clear_by_200ms() {
     render_pixels(&adapter, size);
 
     let mut heights = Vec::new();
-    for dt in [0u64, 60, 120, 170, 195] {
+    for dt in [0u64, 30, 60, 85, 97] {
         clock.set(20 + dt);
         let pixels = render_pixels(&adapter, size);
         let h = (initial_top..=bar_bottom)
             .find(|&y| rgb(&pixels, removed_x, y) != bg_rgb)
             .map_or(0, |top_y| bar_bottom - top_y + 1);
         heights.push(h);
-        if dt == 120 {
+        if dt == 60 {
             assert_eq!(
                 rgb(&pixels, removed_x, bar_bottom - 4),
                 bar_rgb,
@@ -1382,13 +1382,13 @@ fn exiting_bars_shrink_monotonically_and_clear_by_200ms() {
         "被移除柱高度应在多个时刻严格递减: {heights:?}"
     );
 
-    // 205 ms：移除动画已完成（200 ms），原位置无任何柱色残留。
-    clock.set(225);
-    let at_205 = render_pixels(&adapter, size);
+    // 105 ms：移除动画已完成（100 ms），原位置无任何柱色残留。
+    clock.set(125);
+    let at_105 = render_pixels(&adapter, size);
     let residual = (initial_top..=bar_bottom)
-        .filter(|&y| rgb(&at_205, removed_x, y) != bg_rgb)
+        .filter(|&y| rgb(&at_105, removed_x, y) != bg_rgb)
         .count();
-    assert_eq!(residual, 0, "205 ms 时被移除柱所在位置不应有柱色像素残留");
+    assert_eq!(residual, 0, "105 ms 时被移除柱所在位置不应有柱色像素残留");
 
     // 等待上一段 30 → 7 的 320 ms 形态过渡彻底完成后，再定位今日柱。
     clock.set(360);

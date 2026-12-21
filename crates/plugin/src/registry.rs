@@ -419,6 +419,25 @@ fn access_declaration(raw: &Table) -> Table {
             access.insert("command".into(), Value::Array(commands));
         }
     }
+    if let Some(declaration) = raw.get("pricing").and_then(Value::as_table) {
+        let mut pricing_hosts = Vec::new();
+        for source in tables(declaration, "source") {
+            if let Some(host) = source
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(pricing::sources::public_https_host)
+            {
+                pricing_hosts.push(Value::String(host.into()));
+            }
+            if let Some(Value::Array(hosts)) = source.get("redirect_hosts") {
+                pricing_hosts.extend(hosts.iter().cloned());
+            }
+        }
+        normalize_strings(&mut pricing_hosts, true);
+        if !pricing_hosts.is_empty() {
+            access.insert("pricing_hosts".into(), Value::Array(pricing_hosts));
+        }
+    }
     access
 }
 
@@ -653,5 +672,27 @@ mod quota_access_tests {
         assert_ne!(first, access("example", "['b','a']"));
         assert_ne!(first, access("example", "['a b']"));
         assert!(!access_declaration(&Table::new()).contains_key("command"));
+    }
+
+    #[test]
+    fn pricing_initial_and_redirect_hosts_are_part_of_access_not_usage() {
+        let make_raw = |host, redirects: &str| -> Table {
+            format!("[[pricing.source]]\nurl='https://{host}/prices'\nredirect_hosts={redirects}\n")
+                .parse()
+                .unwrap()
+        };
+        let raw = make_raw("p.example.com", "['a.example.com', 'b.example.com']");
+        let changed = make_raw("p.example.com", "['a.example.com', 'c.example.com']");
+        let reordered = make_raw("P.example.com", "['b.example.com', 'a.example.com']");
+        assert_ne!(access_declaration(&raw), access_declaration(&changed));
+        assert_eq!(access_declaration(&raw), access_declaration(&reordered));
+        assert_ne!(
+            access_declaration(&raw),
+            access_declaration(&make_raw(
+                "q.example.com",
+                "['a.example.com', 'b.example.com']"
+            ))
+        );
+        assert!(!access_declaration(&Table::new()).contains_key("pricing_hosts"));
     }
 }

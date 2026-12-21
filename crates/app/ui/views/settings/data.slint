@@ -14,7 +14,6 @@ export enum StoragePurgeState {
 
 export global StorageData {
     in property <string> data_dir;
-    in property <bool> portable;
     in property <bool> open_failed;
 
     in-out property <string> purge_date;
@@ -34,8 +33,8 @@ export global StorageData {
     callback purge_cancelled();
 }
 
-// 长路径与长主机名换行显示完整内容，不撑宽页面
-component WrappedText inherits Text {
+// 数据路径与主机名换行显示完整内容，不撑宽页面
+export component WrappedText inherits Text {
     min-height: Theme.control_height;
     color: Theme.text;
     font-size: Theme.font_size_md;
@@ -77,14 +76,6 @@ export component StorageSection inherits VerticalLayout {
                     StorageData.open_folder_requested();
                 }
             }
-        }
-    }
-
-    FieldRow {
-        label: @tr("便携模式");
-
-        FieldText {
-            text: StorageData.portable ? @tr("已启用") : @tr("未启用");
         }
     }
 
@@ -169,26 +160,4 @@ export component StorageSection inherits VerticalLayout {
         }
     }
 
-    FieldRow {
-        label: @tr("出站主机");
-        alignment: stretch;
-
-        VerticalLayout {
-            horizontal-stretch: 1;
-            alignment: start;
-
-            if StorageData.hosts_loading : FieldText {
-                text: @tr("加载中");
-                color: Theme.text_dim;
-            }
-
-            if StorageData.hosts_failed : ErrorText {
-                text: @tr("读取失败");
-            }
-
-            for host in StorageData.hosts : WrappedText {
-                text: host;
-            }
-        }
-    }
 }

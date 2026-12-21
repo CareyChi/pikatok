@@ -555,6 +555,20 @@ fn reprice_crosses_page_boundary_without_skipping_or_changing_other_groups() {
     )
     .unwrap();
     let groups = [(None, "example-model".to_owned())];
+    db.execute_batch(
+        "CREATE TEMP TABLE reprice_observed(provider TEXT);
+         CREATE TEMP TRIGGER watch_reprice_page AFTER UPDATE OF cost ON usage_events BEGIN
+          INSERT INTO reprice_observed VALUES (NEW.provider); END;",
+    )
+    .unwrap();
+    let observed_updates = |db: &Connection| {
+        db.query_row(
+            "SELECT COUNT(*), COUNT(provider) FROM reprice_observed",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
     let fail_last: Pricer = Arc::new(|record| {
         let mut result = priced("new", 1, 5);
         if record.tokens.input == 1000 {
@@ -574,6 +588,7 @@ fn reprice_crosses_page_boundary_without_skipping_or_changing_other_groups() {
         )
         .unwrap();
     assert_eq!(changed, 0);
+    assert_eq!(observed_updates(&db), (0, 0));
     compare_with_events(&db, &TimeZone::UTC);
     let new: Pricer = Arc::new(|record| {
         if record.tokens.input == 1000 {
@@ -590,11 +605,16 @@ fn reprice_crosses_page_boundary_without_skipping_or_changing_other_groups() {
         }
         priced("new", 1, 5)
     });
-    for _ in 0..2 {
+    for (expected_days, expected_updates) in [
+        (BTreeSet::from([date(2026, 1, 2)]), 1001),
+        (BTreeSet::new(), 0),
+    ] {
         assert_eq!(
             reprice(&mut db, &groups, &new, &TimeZone::UTC).unwrap(),
-            BTreeSet::from([date(2026, 1, 2)])
+            expected_days
         );
+        assert_eq!(observed_updates(&db), (expected_updates, 0));
+        db.execute("DELETE FROM reprice_observed", []).unwrap();
         let priced: i64 = db.query_row("SELECT COUNT(*) FROM usage_events WHERE cost = 5 AND price_model = 'new' AND tier = 1 AND price_from = '2025-01-01'", [], |row| row.get(0)).unwrap();
         assert_eq!(priced, 1001);
         let other: i64 = db

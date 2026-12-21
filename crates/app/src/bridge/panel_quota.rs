@@ -19,7 +19,6 @@ use model::{Account, Currency, Decimal, QuotaErrorKind, Unit};
 use slint::{ComponentHandle, ModelRc, PhysicalPosition, VecModel, WindowPosition};
 use store::{ChangeSignal, QuotaSnapshot, QuotaState};
 
-use crate::accounts::manual_order;
 use crate::bridge::Bridge;
 use crate::bridge::main_window::{
     format_nano_money, format_single_money,
@@ -68,6 +67,8 @@ pub fn quota_error_phrase(kind: QuotaErrorKind) -> String {
 pub struct AccountData {
     pub account: Account,
     pub meta: PluginMeta,
+    pub group_declarations: Vec<plugin::QuotaGroup>,
+    pub all_groups_hidden: bool,
     /// 从未主动查询（只有被动额度或刚添加）时为 `None`。
     pub state: Option<QuotaState>,
     /// 各项目的最近快照。
@@ -88,7 +89,19 @@ pub fn load_accounts(
         if !account.enabled {
             continue;
         }
-        let snapshots = store::query_quota_snapshots(&connection, account.id)?;
+        let declarations = metas.quota_groups(&account.plugin_id);
+        let mut snapshots = store::query_quota_snapshots(&connection, account.id)?;
+        let had_snapshots = !snapshots.is_empty();
+        if !declarations.is_empty() {
+            let overrides = store::query_quota_group_visibility(&connection, account.id)?;
+            snapshots.retain(|snapshot| {
+                crate::quota_service::quota_group_visible(
+                    declarations,
+                    &overrides,
+                    snapshot.group.as_deref(),
+                )
+            });
+        }
         let mut days_left = BTreeMap::new();
         for snapshot in snapshots
             .iter()
@@ -102,6 +115,8 @@ pub fn load_accounts(
         }
         accounts.push(AccountData {
             meta: metas.get(&account.plugin_id),
+            group_declarations: declarations.to_vec(),
+            all_groups_hidden: had_snapshots && snapshots.is_empty(),
             state: store::query_quota_state(&connection, account.id)?,
             snapshots,
             days_left,
@@ -161,6 +176,7 @@ pub struct GroupView {
     pub badge: String,
     /// 插件标识：清单里有图标时字母标改画图标。
     pub plugin_id: String,
+    pub badge_plugin: String,
     pub color_index: i32,
     pub name: String,
     pub plan: String,
@@ -208,24 +224,38 @@ fn quota_groups_with_money(
                     .or_default()
                     .push(snapshot);
             }
-            if buckets.is_empty() {
+            if buckets.is_empty() && !data.all_groups_hidden {
                 buckets.insert(None, Vec::new());
             }
-            buckets.into_iter().map(move |(key, windows)| {
-                (
-                    manual_order(&data.account),
-                    group_view(data, key, windows, now, money),
-                )
-            })
+            let mut groups: Vec<_> = buckets
+                .into_iter()
+                .map(|(key, windows)| {
+                    let position = data
+                        .group_declarations
+                        .iter()
+                        .find(|entry| Some(entry.name.as_str()) == key)
+                        .map(|entry| entry.order);
+                    (position, group_view(data, key, windows, now, money))
+                })
+                .collect();
+            groups.sort_by_key(|(position, _)| (position.is_none(), position.unwrap_or_default()));
+            let tightest = groups
+                .iter()
+                .map(|(_, group)| group.tightest())
+                .min()
+                .unwrap_or(u32::MAX);
+            groups
+                .into_iter()
+                .map(move |(_, group)| ((data.account.sort, data.account.id), tightest, group))
         })
         .collect();
     match order {
         QuotaOrder::Remaining => {
-            groups.sort_by_key(|((_, sort, id), group)| (group.tightest(), *sort, *id));
+            groups.sort_by_key(|((sort, id), tightest, _)| (*tightest, *sort, *id));
         }
-        QuotaOrder::Manual => groups.sort_by_key(|(manual, _)| *manual),
+        QuotaOrder::Manual => groups.sort_by_key(|(manual, _, _)| *manual),
     }
-    groups.into_iter().map(|(_, group)| group).collect()
+    groups.into_iter().map(|(_, _, group)| group).collect()
 }
 
 fn group_view(
@@ -260,6 +290,12 @@ fn group_view(
         window_group: group.map(str::to_owned),
         badge: data.meta.badge.clone(),
         plugin_id: data.account.plugin_id.clone(),
+        badge_plugin: data
+            .group_declarations
+            .iter()
+            .find(|entry| Some(entry.name.as_str()) == group)
+            .and_then(|entry| entry.badge_plugin.clone())
+            .unwrap_or_default(),
         color_index: plugin_color_index(&data.account.plugin_id),
         name: group.unwrap_or(&data.account.label).to_owned(),
         plan: state
@@ -727,6 +763,7 @@ fn slint_group(group: &GroupView) -> QuotaGroup {
         .collect();
     QuotaGroup {
         badge: group.badge.as_str().into(),
+        badge_plugin: group.badge_plugin.as_str().into(),
         plugin_id: group.plugin_id.as_str().into(),
         color_index: group.color_index,
         name: group.name.as_str().into(),

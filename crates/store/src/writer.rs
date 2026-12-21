@@ -16,7 +16,7 @@ use crate::{
     profiles::{append_switch_log, delete_profile, save_profile},
     quota::{clear_alert, passive_quota, prune_snapshots, quota_result, set_alert},
     rebuild_rollup, reprice_with_state, reset_file, restore_missing_indexes,
-    write::{UsageBatchItem, purge, write_usage_group},
+    write::{UsageBatchItem, purge, reprice_scoped_with_state, write_usage_group},
 };
 
 /// 连续写入合并进同一事务的上限：兼顾吞吐与导入期间界面每秒可见新数据。
@@ -415,6 +415,10 @@ fn apply_request(
             reprice_with_state(connection, &groups, digests.as_ref(), pricer, tz)?;
             Ok(ChangeSignal::Repriced)
         }
+        WriteRequest::RepriceScoped { groups, digests } => {
+            reprice_scoped_with_state(connection, &groups, digests.as_ref(), pricer, tz)?;
+            Ok(ChangeSignal::Repriced)
+        }
         WriteRequest::Purge { before } => {
             let days = purge(connection, before, tz)?;
             Ok(ChangeSignal::Purged { days })
@@ -430,6 +434,25 @@ fn apply_request(
         WriteRequest::AccountSave(account) => {
             let id = save_account(connection, &account)?;
             Ok(ChangeSignal::AccountChanged { id })
+        }
+        WriteRequest::AccountReorder { order } => {
+            crate::accounts::reorder_accounts(connection, &order)?;
+            Ok(ChangeSignal::AccountChanged {
+                id: order.first().copied().unwrap_or(0),
+            })
+        }
+        WriteRequest::QuotaGroupVisibility {
+            account_id,
+            group_name,
+            visible,
+        } => {
+            crate::accounts::set_quota_group_visibility(
+                connection,
+                account_id,
+                &group_name,
+                visible,
+            )?;
+            Ok(ChangeSignal::AccountChanged { id: account_id })
         }
         WriteRequest::AccountDelete { id } => {
             delete_account(connection, id)?;

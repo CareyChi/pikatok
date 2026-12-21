@@ -35,6 +35,23 @@ pub(super) fn insert_plugin<'a>(
     Some(order)
 }
 
+pub(super) fn reorder_account_ids(
+    order: impl Iterator<Item = i64>,
+    from: i64,
+    to: i64,
+) -> Option<Vec<i64>> {
+    let order: Vec<_> = order.map(|id| id.to_string()).collect();
+    insert_plugin(
+        order,
+        std::iter::empty(),
+        &from.to_string(),
+        &to.to_string(),
+    )?
+    .into_iter()
+    .map(|id| id.parse().ok())
+    .collect()
+}
+
 /// 插件的显示名称与字母标。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginMeta {
@@ -66,14 +83,29 @@ impl PluginMeta {
 }
 
 /// 某一时刻读取到的插件显示信息，按插件标识索引。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct PluginMetas {
     by_id: BTreeMap<String, PluginMeta>,
+    quota_groups: BTreeMap<String, Vec<plugin::QuotaGroup>>,
 }
 
 impl PluginMetas {
+    pub(crate) fn quota_groups(&self, plugin_id: &str) -> &[plugin::QuotaGroup] {
+        self.quota_groups.get(plugin_id).map_or(&[], Vec::as_slice)
+    }
+
     pub(super) fn insert(&mut self, id: String, meta: PluginMeta) {
         self.by_id.insert(id, meta);
+    }
+
+    /// 从已经通过校验的同一份清单提取展示与额度分组信息，不重复读插件。
+    pub(super) fn insert_manifest(&mut self, id: &str, manifest: &Manifest) {
+        self.insert(id.to_owned(), PluginMeta::from_manifest(manifest));
+        if let Some(quota) = &manifest.quota
+            && !quota.group.is_empty()
+        {
+            self.quota_groups.insert(id.to_owned(), quota.group.clone());
+        }
     }
 
     /// 取插件的显示名称与字母标。标识没有可用清单时，以标识本身作为名称。
@@ -89,14 +121,11 @@ impl PluginMetas {
 ///
 /// 只收录清单加载成功的插件；加载失败的插件由 [`PluginMetas::get`] 以标识显示。
 pub fn read_plugin_metas(data_dir: &Path) -> Result<PluginMetas, RegistryError> {
-    let by_id = read_plugin_manifests(data_dir)?
-        .into_iter()
-        .map(|(id, manifest)| {
-            let meta = PluginMeta::from_manifest(&manifest);
-            (id, meta)
-        })
-        .collect();
-    Ok(PluginMetas { by_id })
+    let mut metas = PluginMetas::default();
+    for (id, manifest) in read_plugin_manifests(data_dir)? {
+        metas.insert_manifest(&id, &manifest);
+    }
+    Ok(metas)
 }
 
 /// 读取内置插件与 `data_dir/plugins` 下的用户插件清单，按插件标识索引。

@@ -341,6 +341,7 @@ fn client_bar_lists_plugins_and_filters_overview_and_ledger() {
         overview.get_loaded() && overview.get_requests() == "2"
     });
     assert_eq!(overview.get_cost(), "$10.00");
+    main_window_drag_border_crosses_titlebar(&window);
 
     // 选中客户端按钮后概览只统计它
     client_bar.invoke_plugin_selected("example-alpha".into());
@@ -1417,6 +1418,79 @@ fn selection_transition_keeps_bar_and_fill_aligned_and_dips_height() {
             reduced_frame == direct_all_frame,
             "减少动画时切换应直接到位"
         );
+    });
+}
+
+/// A row-only harness would miss clipping by the real overview header or titlebar.
+fn main_window_drag_border_crosses_titlebar(window: &MainWindow) {
+    with_frozen_clock(|advance| {
+        let bar = window.global::<ClientBarData>();
+        let theme = window.global::<Theme>();
+        let (width, height) = (1160, 720);
+        let adapter = offscreen_adapter();
+        let frame = || render_pixels(&adapter, width, height);
+        frame();
+        advance(500);
+        let rest = frame();
+        let pos = LogicalPosition::new(144., 76.);
+        press(window, pos);
+        frame();
+        assert_eq!(bar.get_drag_index(), 1);
+        advance(180);
+        frame();
+        advance(150);
+        let lifted = frame();
+        assert!(bar.get_lift_active() && bar.get_lift_scale() > 1.1);
+        let seam = bar.get_lift_y().round() as usize;
+
+        let bottom = seam + theme.get_client_bar_height().round() as usize;
+        let charge = to_rgb(theme.get_charge());
+        // The long horizontal top and bottom strokes must both be painted OUTSIDE the row.
+        // Avoid the rounded edges, other titlebar controls and the overlay tooltip.
+        let changed_stroke = |y: usize| {
+            (116..172)
+                .filter(|x| {
+                    let i = y * width + x;
+                    let p = lifted[i];
+                    p != rest[i]
+                        && p.r.abs_diff(charge.r) <= 18
+                        && p.g.abs_diff(charge.g) <= 18
+                        && p.b.abs_diff(charge.b) <= 18
+                })
+                .count()
+        };
+        if let Some(directory) = std::env::var_os("PIKATOK_SHOT_DIR") {
+            let directory = Path::new(&directory);
+            fs::create_dir_all(directory).unwrap();
+            for (name, pixels) in [("rest", &rest), ("lifted", &lifted)] {
+                let mut ppm = format!("P6\n{width} {height}\n255\n").into_bytes();
+                for p in pixels.iter() {
+                    ppm.extend_from_slice(&[p.r, p.g, p.b]);
+                }
+                fs::write(directory.join(format!("client-lift-{name}.ppm")), ppm).unwrap();
+            }
+        }
+        assert!(
+            seam.abs_diff(theme.get_titlebar_height().round() as usize) <= 1,
+            "lift_y={seam}, titlebar={}, x={}, scale={}, alpha={}",
+            theme.get_titlebar_height(),
+            bar.get_lift_x(),
+            bar.get_lift_scale(),
+            bar.get_lift_alpha()
+        );
+        assert!(
+            (seam - 7..seam).any(|y| changed_stroke(y) >= 48),
+            "missing top stroke above titlebar/body seam {seam}"
+        );
+        assert!(
+            (bottom..bottom + 7).any(|y| changed_stroke(y) >= 48),
+            "missing bottom stroke below original row bottom {bottom}"
+        );
+        release(window, pos);
+        frame();
+        advance(240);
+        frame();
+        assert!(!bar.get_lift_active());
     });
 }
 

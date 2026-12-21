@@ -1,5 +1,6 @@
 // 设置：账户分段（ui.md §4.6；dev-ui.md U12）。
 // 数据与回调放在 AccountsData，由 src/bridge/main_window/accounts.rs 接入。
+import { AccountDragSlot } from "../../widgets/account_drag.slint";
 import { Theme } from "../../theme.slint";
 import { Button } from "../../widgets/button.slint";
 import { LetterMark } from "../../widgets/letter_mark.slint";
@@ -42,8 +43,16 @@ export enum AccountsListError {
     stale_secret,
 }
 
+export struct AccountGroupToggle {
+    name: string,
+    label: string,
+    visible: bool,
+}
+
 export struct AccountRow {
     id: int,
+    auto: bool,
+    group_toggles: [AccountGroupToggle],
     badge: string,
     // 插件标识：清单里有图标时字母标改画图标
     plugin_id: string,
@@ -90,6 +99,7 @@ export global AccountsData {
     in property <AccountsLoadState> load_state;
     in property <[AccountRow]> auto_rows;
     in property <[AccountRow]> manual_rows;
+    in property <[AccountRow]> rows;
     // 0：按剩余比例，1：手动
     in property <int> order_index;
     in property <AccountsListError> list_error;
@@ -128,6 +138,9 @@ export global AccountsData {
     callback cancel_requested();
     callback save_requested();
     callback toggle_requested(int, bool);
+    callback group_visibility_requested(int, string, bool);
+    callback reorder_requested(int, int);
+    callback reorder_overview(int, int);
     callback order_selected(int);
     callback interval_selected(int, int);
     // 账户 id 与是否上移
@@ -213,53 +226,6 @@ component RowCell inherits VerticalLayout {
     padding-bottom: (Theme.row_height_list - Theme.control_height) / 2;
 }
 
-component MoveButton inherits Button {
-    min-width: 32px;
-    max-width: 32px;
-}
-
-component MoveButtons inherits HorizontalLayout {
-    in property <AccountRow> info;
-    private property <bool> can_up: root.info.can_move_up;
-    private property <bool> can_down: root.info.can_move_down;
-
-    spacing: Theme.space_4;
-
-    // 移到组端后当前按钮不可用，焦点交给另一个
-    changed can_up => {
-        if !self.can_up && i-up.focused {
-            i-down.focus();
-        }
-    }
-    changed can_down => {
-        if !self.can_down && i-down.focused {
-            i-up.focus();
-        }
-    }
-
-    RowCell {
-        i-up := MoveButton {
-            text: "↑";
-            accessible-label: @tr("上移 {}", root.info.name);
-            enabled: root.can_up;
-            clicked => {
-                AccountsData.move_requested(root.info.id, true);
-            }
-        }
-    }
-
-    RowCell {
-        i-down := MoveButton {
-            text: "↓";
-            accessible-label: @tr("下移 {}", root.info.name);
-            enabled: root.can_down;
-            clicked => {
-                AccountsData.move_requested(root.info.id, false);
-            }
-        }
-    }
-}
-
 component RowControls inherits HorizontalLayout {
     in property <AccountRow> info;
     private property <[string]> intervals: [
@@ -281,9 +247,7 @@ component RowControls inherits HorizontalLayout {
         }
     }
 
-    if AccountsData.order_index == 1 : MoveButtons {
-        info: root.info;
-    }
+
 }
 
 component AutoAccount inherits HorizontalLayout {
@@ -765,6 +729,8 @@ component PreviewStep inherits VerticalLayout {
 }
 
 export component AccountsSection inherits VerticalLayout {
+    in property <length> visible_top: self.absolute-position.y;
+    in property <length> visible_bottom: self.absolute-position.y + self.height;
     spacing: Theme.space_8;
 
     private property <int> focus_add_seq: AccountsData.focus_add_seq;
@@ -846,27 +812,55 @@ export component AccountsSection inherits VerticalLayout {
             : @tr("旧密钥未删除");
     }
 
-    if AccountsData.load_state == AccountsLoadState.ready && AccountsData.auto_rows.length == 0 && AccountsData.manual_rows.length == 0 : DimText {
+    if AccountsData.load_state == AccountsLoadState.ready && AccountsData.rows.length == 0 : DimText {
         text: @tr("无账户");
     }
 
-    if AccountsData.load_state == AccountsLoadState.ready && AccountsData.auto_rows.length > 0 : VerticalLayout {
-        DimText {
-            text: @tr("自动");
-        }
+    if AccountsData.load_state == AccountsLoadState.ready : i-account-list := VerticalLayout {
+        for row[ri] in AccountsData.rows : AccountDragSlot {
+            scope: 2;
+            account-id: row.id;
+            index: ri;
+            visible-top: max(root.visible_top, i-account-list.absolute-position.y);
+            visible-bottom: min(root.visible_bottom, i-account-list.absolute-position.y + i-account-list.height);
+            handle-width: max(0px, self.width - 272px);
+            handle-height: Theme.row_height_list;
+            interactive: AccountsData.step == AccountsStep.closed;
+            reordered(from,to) => { AccountsData.reorder_requested(from,to); }
+            if row.auto : AutoAccount {
+                info: row;
+            }
 
-        for row in AccountsData.auto_rows : AutoAccount {
-            info: row;
-        }
-    }
+            if !row.auto : ManualAccount {
+                info: row;
+            }
 
-    if AccountsData.load_state == AccountsLoadState.ready && AccountsData.manual_rows.length > 0 : VerticalLayout {
-        DimText {
-            text: @tr("手动");
-        }
+            for group in row.group_toggles : HorizontalLayout {
+                spacing: Theme.space_8;
+                padding-left: 28px;
 
-        for row in AccountsData.manual_rows : ManualAccount {
-            info: row;
+                FieldText {
+                    horizontal-stretch: 1;
+                    height: Theme.row_height_list;
+                    text: group.label;
+                }
+
+                // 与启用开关同式：在行高内垂直居中，右缘与启用开关对齐
+                Rectangle {
+                    width: i-toggle.width;
+                    horizontal-stretch: 0;
+
+                    i-toggle := Toggle {
+                        y: (Theme.row_height_list - self.height) / 2;
+                        checked: group.visible;
+                        enabled: row.usable;
+                        accessible-label: group.label;
+                        toggled => {
+                            AccountsData.group_visibility_requested(row.id, group.name, self.checked);
+                        }
+                    }
+                }
+            }
         }
     }
 }

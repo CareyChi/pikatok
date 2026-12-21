@@ -697,11 +697,41 @@ pub fn reprice_with_state(
     pricer: &Pricer,
     tz: &TimeZone,
 ) -> Result<BTreeSet<Date>, StoreError> {
+    let groups = groups
+        .iter()
+        .map(|(provider, model)| (None, provider.as_deref(), model.as_str()));
+    reprice_transaction(connection, groups, digests, pricer, tz)
+}
+
+pub(crate) fn reprice_scoped_with_state(
+    connection: &mut Connection,
+    groups: &[model::RepriceGroup],
+    digests: Option<&BTreeMap<String, String>>,
+    pricer: &Pricer,
+    tz: &TimeZone,
+) -> Result<BTreeSet<Date>, StoreError> {
+    let groups = groups.iter().map(|group| {
+        (
+            Some(group.plugin_id.as_str()),
+            group.provider.as_deref(),
+            group.model.as_str(),
+        )
+    });
+    reprice_transaction(connection, groups, digests, pricer, tz)
+}
+
+fn reprice_transaction<'a>(
+    connection: &mut Connection,
+    groups: impl IntoIterator<Item = (Option<&'a str>, Option<&'a str>, &'a str)>,
+    digests: Option<&BTreeMap<String, String>>,
+    pricer: &Pricer,
+    tz: &TimeZone,
+) -> Result<BTreeSet<Date>, StoreError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     check_zone(&tx, tz)?;
     let mut affected = BTreeSet::new();
-    for (provider, model) in groups {
-        reprice_group(&tx, provider.as_deref(), model, pricer, tz, &mut affected)?;
+    for (plugin_id, provider, model) in groups {
+        reprice_group(&tx, plugin_id, provider, model, pricer, tz, &mut affected)?;
     }
     rebuild_days(&tx, &affected, tz)?;
     if let Some(digests) = digests {
@@ -713,22 +743,34 @@ pub fn reprice_with_state(
 
 fn reprice_group(
     tx: &Transaction<'_>,
+    plugin_id: Option<&str>,
     provider: Option<&str>,
     model: &str,
     pricer: &Pricer,
     tz: &TimeZone,
     affected: &mut BTreeSet<Date>,
 ) -> Result<(), StoreError> {
-    let ids = tx
-        .prepare_cached(
+    let row_id = |row: &Row<'_>| row.get::<_, i64>(0);
+    let ids = if let Some(plugin_id) = plugin_id {
+        tx.prepare_cached(
+            "SELECT id FROM usage_events
+             WHERE provider IS ?1 AND model = ?2 AND plugin_id = ?3 ORDER BY id",
+        )?
+        .query_map(params![provider, model, plugin_id], row_id)?
+        .collect::<Result<Vec<_>, _>>()?
+    } else {
+        tx.prepare_cached(
             "SELECT id FROM usage_events
              WHERE provider IS ?1 AND model = ?2 ORDER BY id",
         )?
-        .query_map(params![provider, model], |row| row.get::<_, i64>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
+        .query_map(params![provider, model], row_id)?
+        .collect::<Result<Vec<_>, _>>()?
+    };
     let mut update = tx.prepare_cached(
         "UPDATE usage_events SET status = ?1, price_model = ?2, price_from = ?3,
-           tier = ?4, currency = ?5, cost = ?6 WHERE id = ?7",
+           tier = ?4, currency = ?5, cost = ?6
+         WHERE id = ?7 AND (status IS NOT ?1 OR price_model IS NOT ?2 OR price_from IS NOT ?3
+           OR tier IS NOT ?4 OR currency IS NOT ?5 OR cost IS NOT ?6)",
     )?;
     for chunk in ids.chunks(REPRICE_CHUNK_SIZE) {
         let placeholders = vec!["?"; chunk.len()].join(", ");
@@ -755,7 +797,7 @@ fn reprice_group(
             let day = item.day(tz);
             let currency = price.cost.map(|money| currency_name(money.currency));
             let cost = price.cost.map(|money| money.nano);
-            update.execute(params![
+            let changed = update.execute(params![
                 i64::from(price.status),
                 price.price_model,
                 price.price_from.map(|date| date.to_string()),
@@ -764,7 +806,9 @@ fn reprice_group(
                 cost,
                 id,
             ])?;
-            affected.insert(day);
+            if changed != 0 {
+                affected.insert(day);
+            }
         }
     }
     Ok(())

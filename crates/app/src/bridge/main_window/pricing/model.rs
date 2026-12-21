@@ -1,19 +1,11 @@
 //! 价格视图的纯业务状态、整数价格格式化与解析、台阶图几何计算与表单校验（ui.md §4.5；pricing.md）。
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::collections::{HashMap, HashSet};
 
 use jiff::civil::Date;
 use model::{Currency, ServiceTier};
 use pricing::{Basis, PriceGroup, PriceModel, PriceTable, PriceTier, merge_overrides};
 use store::UnpricedModelCount;
-
-use crate::{
-    price_update::{AvailableUpdate, PriceCheck},
-    update_check::CheckFailure,
-};
 
 /// 台阶图默认画布尺寸（与 `pricing.slint` 中 `StepChart` 一致）。
 pub const STEP_CHART_WIDTH: f32 = 480.0;
@@ -34,6 +26,7 @@ pub enum ModelOrigin {
     Builtin,
     Overridden,
     Custom,
+    Plugin,
 }
 
 /// 数据加载状态。
@@ -143,37 +136,8 @@ impl EditValidationErrors {
     }
 }
 
-/// 在线价格更新的当前状态（ui.md §4.5）。
-#[derive(Debug, Default)]
-pub enum UpdateStatus {
-    #[default]
-    Idle,
-    Checking,
-    NoChanges,
-    NotPublished,
-    Failed(CheckFailure),
-    /// 有更新待确认。
-    Available {
-        update: Arc<AvailableUpdate>,
-        applying: bool,
-        save_failed: bool,
-    },
-}
-
-impl From<PriceCheck> for UpdateStatus {
-    fn from(result: PriceCheck) -> Self {
-        match result {
-            PriceCheck::NoChanges => Self::NoChanges,
-            PriceCheck::NotPublished => Self::NotPublished,
-            PriceCheck::Failed(failure) => Self::Failed(failure),
-            PriceCheck::Available(update) => Self::Available {
-                update: Arc::from(update),
-                applying: false,
-                save_failed: false,
-            },
-        }
-    }
-}
+pub type VerifiedSource = (String, String, std::collections::BTreeSet<String>);
+pub type SourceLabels = std::collections::BTreeMap<String, VerifiedSource>;
 
 /// 后台加载一次价格视图所需数据的结果。
 #[derive(Debug, Clone)]
@@ -181,6 +145,9 @@ pub struct LoadedPricingData {
     pub builtin: PriceTable,
     pub overrides: PriceTable,
     pub effective: PriceTable,
+    pub cached_sources: SourceLabels,
+    /// 插件专属的只读展示项，绝不写入全局覆盖。
+    pub private_rows: std::collections::BTreeMap<String, (String, PriceModel)>,
     pub override_error: Option<String>,
     pub update_error: Option<String>,
     pub unpriced: Vec<UnpricedModelCount>,
@@ -192,9 +159,12 @@ pub struct PricingState {
     pub builtin: PriceTable,
     pub overrides: PriceTable,
     pub effective: PriceTable,
+    pub cached_sources: SourceLabels,
+    /// 插件专属的只读展示项，绝不写入全局覆盖。
+    pub private_rows: std::collections::BTreeMap<String, (String, PriceModel)>,
     pub override_error: Option<String>,
     pub update_error: Option<String>,
-    pub update: UpdateStatus,
+    pub source_report: crate::price_sources::FetchReport,
     pub unpriced: Vec<UnpricedModelCount>,
     pub search_query: String,
     pub selection: Selection,
@@ -213,9 +183,11 @@ impl Default for PricingState {
             builtin: PriceTable { models: Vec::new() },
             overrides: PriceTable { models: Vec::new() },
             effective: PriceTable { models: Vec::new() },
+            cached_sources: Default::default(),
+            private_rows: Default::default(),
             override_error: None,
             update_error: None,
-            update: UpdateStatus::Idle,
+            source_report: Default::default(),
             unpriced: Vec::new(),
             search_query: String::new(),
             selection: Selection::None,
@@ -235,11 +207,12 @@ impl PricingState {
         self.builtin = data.builtin;
         self.overrides = data.overrides;
         self.effective = data.effective;
+        self.private_rows = data.private_rows;
+        self.cached_sources = data.cached_sources;
         self.override_error = data.override_error;
         self.update_error = data.update_error;
         self.unpriced = data.unpriced;
         self.load_state = LoadState::Ready;
-        self.saving = false;
 
         if let Some(nav) = self.pending_nav.take() {
             self.apply_navigation(&nav, today);
@@ -251,7 +224,6 @@ impl PricingState {
     /// 应用后台加载失败状态。
     pub fn apply_load_error(&mut self, message: impl Into<String>) {
         self.load_state = LoadState::Error(message.into());
-        self.saving = false;
     }
 
     /// 处理跨视图跳转（`Navigation::Pricing`）。
@@ -308,6 +280,7 @@ impl PricingState {
         self.effective
             .models
             .iter()
+            .chain(self.private_rows.values().map(|(_, m)| m))
             .filter(|m| {
                 q.is_empty()
                     || m.id.to_lowercase().contains(&q)
@@ -322,6 +295,9 @@ impl PricingState {
 
     /// 判断某个模型 id 的来源（内置 / 覆盖内置 / 自定义新增）。
     pub fn model_origin(&self, id: &str) -> ModelOrigin {
+        if self.private_rows.contains_key(id) {
+            return ModelOrigin::Plugin;
+        }
         let in_builtin = self.builtin.models.iter().any(|m| m.id == id);
         let in_override = self.overrides.models.iter().any(|m| m.id == id);
         match (in_builtin, in_override) {
@@ -390,7 +366,11 @@ impl PricingState {
     /// 当前选中的已定价模型详情。
     pub fn selected_model(&self) -> Option<&PriceModel> {
         match &self.selection {
-            Selection::Model(id) => self.effective.models.iter().find(|m| m.id == *id),
+            Selection::Model(id) => self
+                .private_rows
+                .get(id)
+                .map(|(_, m)| m)
+                .or_else(|| self.effective.models.iter().find(|m| m.id == *id)),
             _ => None,
         }
     }
@@ -421,6 +401,9 @@ impl PricingState {
 
     /// 编辑当前选中的已定价模型。
     pub fn start_edit_selected(&mut self) {
+        if matches!(&self.selection,Selection::Model(id) if self.private_rows.contains_key(id)) {
+            return;
+        }
         if let Some(model) = self.selected_model().cloned() {
             self.editor = Some(EditDraft::from_price_model(&model));
             self.editor_errors = EditValidationErrors::default();

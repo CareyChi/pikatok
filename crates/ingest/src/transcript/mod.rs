@@ -265,7 +265,7 @@ impl Source {
             .collect();
         // 只作为本进程内的识别值，不持久化；清单规则改了，即使文件版本没变也不能复用旧字段。
         use sha2::{Digest, Sha256};
-        let metadata = metadata::Plan::new(stream);
+        let metadata = metadata::Plan::new(stream, &manifest.transcript);
         let projection =
             Sha256::digest(format!("{:?}:{:?}", manifest.transcript, stream.rule).as_bytes())
                 .into();

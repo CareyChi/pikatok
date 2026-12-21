@@ -723,10 +723,17 @@ mod command_mapping_tests {
     }
 
     fn valid_body() -> Value {
-        serde_json::from_str(include_str!(
+        let mut body: Value = serde_json::from_str(include_str!(
             "../../../plugins/antigravity/fixtures/quota/no-reset/usage.json"
         ))
-        .unwrap()
+        .unwrap();
+        // 每个用例单独改变一组的名称或窗口，不受样本中其他完整组影响。
+        body.pointer_mut("/command/data/groups")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        body
     }
 
     struct Fake(Value);

@@ -140,6 +140,7 @@ pub enum GroupExpandTarget {
 /// 合并展示名称并排序后的汇总行数据。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergedUsageGroup {
+    pub plugin_tokens: BTreeMap<String, u128>,
     pub key: String,
     pub display_name: String,
     pub target: GroupExpandTarget,
@@ -414,6 +415,9 @@ pub fn merge_and_sort_groups(
                 let display_name = matcher.display_name(None, &raw_model).to_owned();
                 if let Some(existing) = by_name.get_mut(&display_name) {
                     accumulate_totals(&mut existing.totals, &group.totals);
+                    for (plugin, tokens) in group.plugin_tokens {
+                        *existing.plugin_tokens.entry(plugin).or_default() += tokens;
+                    }
                     existing.unpriced_requests = existing
                         .unpriced_requests
                         .saturating_add(group.unpriced_requests);
@@ -433,6 +437,7 @@ pub fn merge_and_sort_groups(
                     by_name.insert(
                         display_name.clone(),
                         MergedUsageGroup {
+                            plugin_tokens: group.plugin_tokens,
                             key,
                             display_name,
                             target: GroupExpandTarget::Models(vec![raw_model]),
@@ -476,6 +481,7 @@ pub fn merge_and_sort_groups(
                         }
                     };
                     Some(MergedUsageGroup {
+                        plugin_tokens: BTreeMap::new(),
                         key,
                         display_name,
                         target: GroupExpandTarget::Project(id),
@@ -533,6 +539,7 @@ pub fn merge_and_sort_groups(
                     identity,
                     (
                         MergedUsageGroup {
+                            plugin_tokens: BTreeMap::new(),
                             key,
                             display_name,
                             target: GroupExpandTarget::Session(group.session_plugin, session),
@@ -1183,6 +1190,7 @@ mod tests {
         let groups = vec![
             // 同属 Example Sonnet 的两个原名：合计 $1.50 + ¥7.00 = $2.50（按汇率 7.0）
             UsageGroup {
+                plugin_tokens: BTreeMap::new(),
                 key: UsageGroupKey::Model("example-sonnet".into()),
                 session_plugin: None,
                 session_is_child: false,
@@ -1208,6 +1216,7 @@ mod tests {
                 timed_duration_ms: 0,
             },
             UsageGroup {
+                plugin_tokens: BTreeMap::new(),
                 key: UsageGroupKey::Model("example-sonnet-20250929".into()),
                 session_plugin: None,
                 session_is_child: false,
@@ -1234,6 +1243,7 @@ mod tests {
             },
             // 较高消耗的独立模型：$3.00
             UsageGroup {
+                plugin_tokens: BTreeMap::new(),
                 key: UsageGroupKey::Model("example-opus".into()),
                 session_plugin: None,
                 session_is_child: false,
@@ -1253,6 +1263,7 @@ mod tests {
             },
             // 全未计价模型：排在最后，即便时间最新
             UsageGroup {
+                plugin_tokens: BTreeMap::new(),
                 key: UsageGroupKey::Model("example-unpriced".into()),
                 session_plugin: None,
                 session_is_child: false,
@@ -1315,6 +1326,7 @@ mod tests {
 
     fn session_group(session: Option<&str>, title: Option<&str>, ts: &str) -> UsageGroup {
         UsageGroup {
+            plugin_tokens: BTreeMap::new(),
             key: UsageGroupKey::Session(session.map(str::to_owned)),
             session_plugin: None,
             session_is_child: false,
@@ -1441,6 +1453,7 @@ mod tests {
         // 2^53 与 2^53+1 纳元在双精度浮点下相等
         const LARGE: i64 = 1 << 53;
         let group = |model: &str, usd_nano: i64, last_ts: &str| UsageGroup {
+            plugin_tokens: BTreeMap::new(),
             key: UsageGroupKey::Model(model.into()),
             session_plugin: None,
             session_is_child: false,
@@ -1481,6 +1494,7 @@ mod tests {
     fn summary_rows_sort_by_original_amount_when_no_rate_is_known() {
         // 展示币种 CNY、从未取得汇率：USD 分组不能折算，比较键取各币种原值的最大值
         let group = |key: &str, usd_nano: i64, cny_nano: i64, last_ts: &str| MergedUsageGroup {
+            plugin_tokens: BTreeMap::new(),
             key: key.to_owned(),
             display_name: key.to_owned(),
             target: GroupExpandTarget::Models(vec![key.to_owned()]),
@@ -1523,6 +1537,7 @@ mod tests {
     #[test]
     fn summary_rows_sort_by_converted_amount_when_rate_is_known() {
         let group = |key: &str, usd_nano: i64, cny_nano: i64| MergedUsageGroup {
+            plugin_tokens: BTreeMap::new(),
             key: key.to_owned(),
             display_name: key.to_owned(),
             target: GroupExpandTarget::Models(vec![key.to_owned()]),

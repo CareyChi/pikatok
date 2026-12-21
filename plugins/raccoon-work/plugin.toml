@@ -140,16 +140,16 @@ prices_json = '''
       "name": "SenseNova 6.9 Flash",
       "match": ["sn-sensenova-6-9-flash", "sn-sensenova-6-9-flash-p"],
       "provider": "sensenova",
-      "currency": "CNY",
+      "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://www.sensenova.cn/flash-6-9",
-      "checked": "2026-12-19",
+      "source_url": "https://www.sensetime.com/en/news/sensenova-6-9-flash-20261216-1725",
+      "checked": "2026-12-22",
       "prices": [
         {
           "from": "2025-01-01",
-          "input": "1",
-          "cache_read": "0.1",
-          "output": "4"
+          "input": "0.15",
+          "cache_read": "0.015",
+          "output": "0.60"
         }
       ]
     }
@@ -279,3 +279,13 @@ text = { path = "/event" }
 time = { path = "/timestamp" }
 turn = { path = "/turn_id" }
 model = { path = "/data/model" }
+
+[[pricing.source]]
+id = "sensenova-flash"
+url = "https://www.sensetime.com/en/news/sensenova-6-9-flash-20261216-1725"
+provider = "sensenova"
+first_party = true
+format = "regex"
+rows = "The model's API is priced at US\\$(?P<input>[0-9]+(?:\\.[0-9]+)?) per million input tokens and US\\$(?P<output>[0-9]+(?:\\.[0-9]+)?) per million output tokens, with cached input tokens priced at US\\$(?P<hit>[0-9]+(?:\\.[0-9]+)?) per million tokens"
+fields = {"model" = "=sensenova-6.9-flash", "input" = "input", "output" = "output", "cache_read" = "hit", "name" = "=SenseNova 6.9 Flash"}
+required_models = ["sensenova-6.9-flash"]

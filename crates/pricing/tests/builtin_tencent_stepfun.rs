@@ -7,7 +7,7 @@ use model::{Currency, Granularity, ServiceTier, TokenCounts, UsageRecord};
 use pricing::{PriceMatcher, calculate, parse_price_table};
 
 #[test]
-fn models_have_cny_prices_and_provenance() {
+fn models_have_usd_prices_and_provenance() {
     for (provider, ids) in [
         ("tencent", &["hy3", "hy4", "hy4-preview", "hy4-flash"][..]),
         ("stepfun", &["step-5"][..]),
@@ -15,9 +15,9 @@ fn models_have_cny_prices_and_provenance() {
         let table = vendor_table(provider);
         for &id in ids {
             let model = table.models.iter().find(|m| m.id == id).expect(id);
-            assert_eq!(model.currency, Currency::Cny, "{id}");
+            assert_eq!(model.currency, Currency::Usd, "{id}");
             assert!(!model.source_url.is_empty(), "{id} 缺少来源链接");
-            assert_eq!(model.checked.to_string(), "2026-12-19", "{id}");
+            assert_eq!(model.checked.to_string(), "2026-12-22", "{id}");
         }
     }
 }
@@ -69,8 +69,5 @@ fn hy4_flash_charges_for_input_cache_read_and_output() {
         duration_ms: None,
         first_token_ms: None,
     };
-    assert_eq!(
-        calculate(&usage, &matcher).unwrap().cost.nano,
-        2_520_000_000
-    );
+    assert_eq!(calculate(&usage, &matcher).unwrap().cost.nano, 354_000_000);
 }

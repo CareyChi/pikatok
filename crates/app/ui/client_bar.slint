@@ -65,6 +65,13 @@ export global ClientBarData {
         self.drag-id = "";
         self.drag_moved = false;
     }
+    // Rendered above the main shell clip; coordinates are absolute within the window.
+    in-out property <length> lift-x;
+    in-out property <length> lift-y;
+    in-out property <float> lift-scale: 1;
+    in-out property <float> lift-alpha;
+    in-out property <int> lift-index: -1;
+    in-out property <bool> lift-active;
     callback plugin_selected(string);
     // 两个软件按钮交换位置；“全部”固定在最左，不参与交换。
     callback order_swapped(string, string);
@@ -336,7 +343,23 @@ export component ClientTip inherits Rectangle {
     }
 }
 
+export component ClientDragOverlay inherits Rectangle {
+    private property <float> scale: ClientBarData.lift-scale;
+    private property <int> slot: ClientBarData.lift-index;
+    visible: ClientBarData.lift-active && root.slot > 0 && root.slot < ClientBarData.items.length;
+    width: ClientBarData.button_width * root.scale;
+    height: Theme.client_bar_height * root.scale;
+    background: Theme.surface;
+    border-color: Theme.charge.with-alpha(ClientBarData.lift-alpha);
+    border-width: Theme.border_width;
+    ClientFace {
+        magnification: root.scale;
+        item: ClientBarData.items[root.slot];
+    }
+}
+
 export component ClientBar {
+    in property <bool> external-drag-overlay;
     height: Theme.client_bar_height;
 
     // 悬停提示的软件名、位置与显隐状态，由调用方用 ClientTip 画出
@@ -668,10 +691,18 @@ export component ClientBar {
 
     changed drag-overlay-active => {
         if root.drag-overlay-active {
+            // A stationary long-press may not change either coordinate binding.
+            // Establish the world-space geometry before exposing the root overlay.
+            ClientBarData.lift-x = root.absolute-position.x + i-flick.content-x + root.overlay-base-x;
+            ClientBarData.lift-y = root.absolute-position.y;
+            ClientBarData.lift-index = root.overlay-index;
+            ClientBarData.lift-scale = root.overlay-scale;
+            ClientBarData.lift-alpha = root.lift;
             root.tip-last-text = root.overlay-name;
             root.tip-last-x = root.overlay-content-x;
             root.tip-sliding = false;
         }
+        ClientBarData.lift-active = root.drag-overlay-active;
     }
     changed overlay-content-x => {
         if root.drag-overlay-active {
@@ -820,19 +851,15 @@ export component ClientBar {
         }
     }
 
-    if root.drag-lifted || root.drag-returning : Rectangle {
-        width: ClientBarData.button_width * root.overlay-scale;
-        height: Theme.client_bar_height * root.overlay-scale;
+    private property <length> lift-x: root.absolute-position.x + i-flick.content-x + root.overlay-base-x;
+    private property <length> lift-y: root.absolute-position.y;
+    changed lift-x => { ClientBarData.lift-x = root.lift-x; }
+    changed lift-y => { ClientBarData.lift-y = root.lift-y; }
+    changed overlay-scale => { ClientBarData.lift-scale = root.overlay-scale; }
+    changed lift => { ClientBarData.lift-alpha = root.lift; }
+    changed overlay-index => { ClientBarData.lift-index = root.overlay-index; }
+    if !root.external-drag-overlay : ClientDragOverlay {
         x: i-flick.content-x + root.overlay-base-x - (self.width - ClientBarData.button_width) / 2;
         y: (Theme.client_bar_height - self.height) / 2;
-        background: Theme.surface;
-        border-color: Theme.charge.with-alpha(root.lift);
-        border-width: Theme.border_width;
-        ClientFace {
-            item: root.drag-returning
-                ? ClientBarData.items[ClientBarData.return-index]
-                : ClientBarData.items[ClientBarData.drag_index];
-            magnification: root.overlay-scale;
-        }
     }
 }

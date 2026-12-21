@@ -294,6 +294,7 @@ fn ledger_sample_item() -> LedgerRequestItem {
         shift_rows: 0,
         highlighted: false,
         retiring: false,
+        ..Default::default()
     }
 }
 
@@ -551,6 +552,7 @@ fn num_baseline_alignment() {
     }]));
     panel.set_quota_groups(ModelRc::new(VecModel::from(vec![QuotaGroup {
         badge: "AC".into(),
+        badge_plugin: "".into(),
         plugin_id: "".into(),
         color_index: 0,
         name: "Acme".into(),
@@ -631,4 +633,58 @@ fn num_baseline_alignment() {
         );
     }
     app::i18n::apply(None);
+}
+
+/// Raster measurement on the production titlebar, run with the batch visual acceptance.
+#[test]
+#[ignore = "T5-4 visual acceptance; records title glyph centers at three DPI levels"]
+fn batch3_titlebar_visual_center() {
+    let screen = Screen::new();
+    let main = MainWindow::new().expect("MainWindow");
+    let theme = main.global::<Theme>();
+    theme.set_mode(ThemeMode::Dark);
+    theme.set_reduce_motion(true);
+    for scale in [1.0f32, 1.5, 2.0] {
+        screen.set_size(main.window(), scale, 1120, 680);
+        main.set_update_has_new_version(false);
+        main.set_update_current_version("".into());
+        screen.advance(16);
+        let blank = screen.draw();
+        let round = |x: f32| (x * scale).round() as usize;
+        let coverage = |lo, hi, sample: &dyn Fn(usize, usize) -> bool| {
+            let mut rows =
+                (round(1.)..round(39.)).filter(|&y| (round(lo)..round(hi)).any(|x| sample(x, y)));
+            let first = rows.next().expect("titlebar glyph ink");
+            let last = rows.last().unwrap_or(first);
+            (first + last) as f32 / (2. * scale)
+        };
+        let title = coverage(506., 614., &|x, y| {
+            let p = blank.at(x, y);
+            p.r >= 130 && p.g >= 130 && p.b >= 130
+        });
+        main.set_update_current_version("0.1.0".into());
+        screen.advance(16);
+        let version_frame = screen.draw();
+        let version = coverage(600., 730., &|x, y| {
+            px_diff(version_frame.at(x, y), blank.at(x, y)) >= 85
+        });
+        main.set_update_has_new_version(true);
+        screen.advance(16);
+        let badge_frame = screen.draw();
+        let badge_start = (round(600.)..round(690.))
+            .find(|&x| {
+                (round(3.)..round(37.)).any(|y| {
+                    let p = badge_frame.at(x, y);
+                    p.r >= 135 && p.r.saturating_sub(p.g) >= 60
+                })
+            })
+            .expect("New badge") as f32
+            / scale;
+        let new = coverage(badge_start + 23., badge_start + 57., &|x, y| {
+            let p = badge_frame.at(x, y);
+            p.r >= 220 && p.g >= 145 && p.b >= 145
+        });
+        println!("T5-4: scale={scale:.1}; title={title:.3}; version={version:.3}; New={new:.3}");
+        assert!((title - version).abs() <= 0.5 && (title - new).abs() <= 0.5);
+    }
 }

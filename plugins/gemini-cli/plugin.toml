@@ -225,3 +225,26 @@ text = { first = [{ item = "/result/0/functionResponse/response/output" }, { ite
 failed = { map = { item = "/status" }, table = { error = true } }
 time = { path = "/timestamp" }
 model = { path = "/model" }
+
+[[pricing.source]]
+id = "google-ai-studio"
+url = "https://ai.google.dev/gemini-api/docs/pricing"
+provider = "google"
+first_party = true
+format = "regex"
+redirect_hosts = ["aistudio.google.com"]
+rows = "(?ms)^##[ \\t]+[^\\r\\n]*\\{#(?P<model>[a-z0-9][a-z0-9._-]*)\\}[^\\r\\n]*\\r?\\n(?:[ \\t]*(?:[^#< \\t\\r\\n][^\\r\\n]*|<(?:[^Hh\\r\\n][^\\r\\n]*|[Hh](?:[^2-6\\r\\n][^\\r\\n]*)?)?|#(?:[^#\\r\\n][^\\r\\n]*)?|(?:###+|<[Hh][3-6][^>\\r\\n]*>)(?:[ \\t*_]*(?:[^BFPbfp*_\\s][^\\r\\n]*|[Bb](?:[^Aa\\r\\n][^\\r\\n]*|[Aa](?:[^Tt\\r\\n][^\\r\\n]*|[Tt](?:[^Cc\\r\\n][^\\r\\n]*|[Cc](?:[^Hh\\r\\n][^\\r\\n]*)?)?)?)?|[Ff](?:[^Ll\\r\\n][^\\r\\n]*|[Ll](?:[^Ee\\r\\n][^\\r\\n]*|[Ee](?:[^Xx\\r\\n][^\\r\\n]*)?)?)?|[Pp](?:[^Rr\\r\\n][^\\r\\n]*|[Rr](?:[^Ii\\r\\n][^\\r\\n]*|[Ii](?:[^Oo\\r\\n][^\\r\\n]*|[Oo](?:[^Rr\\r\\n][^\\r\\n]*|[Rr](?:[^Ii\\r\\n][^\\r\\n]*|[Ii](?:[^Tt\\r\\n][^\\r\\n]*|[Tt](?:[^Yy\\r\\n][^\\r\\n]*)?)?)?)?)?)?)?)?)?)?\\r?\\n)*?^[ \\t]*(?:###+[ \\t]+)?Standard[ \\t]*(?:\\r?\\n\\s*|[ \\t]+)(?:<table>|&lt;table&gt;)\\s*(?:(?:<thead>|&lt;thead&gt;)[^$#]*?(?:</thead>|&lt;/thead&gt;)\\s*)?(?:(?:<tbody>|&lt;tbody&gt;)\\s*)?(?:<tr>|&lt;tr&gt;)\\s*(?:<th>|&lt;th&gt;)\\s*Input price(?:\\s*\\(text[^<&]*\\))?\\s*(?:</th>|&lt;/th&gt;)\\s*(?:<th>|&lt;th&gt;)\\s*(?:Free of charge|Not available)\\s*(?:</th>|&lt;/th&gt;)\\s*(?:(?:<th>|&lt;th&gt;)\\s*\\$(?P<input>[0-9]+(?:\\.[0-9]+)?)(?:\\s*\\(text[^)&<]*\\))?(?:\\s+\\$[0-9]+(?:\\.[0-9]+)?\\s*\\(audio\\))?\\s*(?:</th>|&lt;/th&gt;)\\s*(?:</tr>|&lt;/tr&gt;)\\s*(?:<tr>|&lt;tr&gt;)\\s*(?:<td>|&lt;td&gt;)\\s*Output price(?:\\s*\\(including thinking tokens\\))?\\s*(?:</td>|&lt;/td&gt;)\\s*(?:<td>|&lt;td&gt;)\\s*(?:Free of charge|Not available)\\s*(?:</td>|&lt;/td&gt;)\\s*(?:<td>|&lt;td&gt;)\\s*\\$(?P<output>[0-9]+(?:\\.[0-9]+)?)\\s*(?:</td>|&lt;/td&gt;)\\s*(?:</tr>|&lt;/tr&gt;)\\s*(?:(?:<tr>|&lt;tr&gt;)\\s*(?:<td>|&lt;td&gt;)\\s*Context caching price\\s*(?:</td>|&lt;/td&gt;)\\s*(?:<td>|&lt;td&gt;)\\s*(?:Free of charge|Not available)\\s*(?:</td>|&lt;/td&gt;)\\s*(?:<td>|&lt;td&gt;)\\s*(?:\\$(?P<hit>[0-9]+(?:\\.[0-9]+)?)(?:\\s*\\(text[^)&<]*\\))?(?:\\s+\\$[0-9]+(?:\\.[0-9]+)?\\s*\\(audio\\))?(?:\\s+(?:Implicit caching only[^<&\\r\\n$]*|\\$[0-9]+(?:\\.[0-9]+)?\\s*/\\s*1,000,000 tokens per hour[^<&\\r\\n$]*))?|Not available|Free of charge)\\s*(?:</td>|&lt;/td&gt;)|(?:</tbody>|&lt;/tbody&gt;|</table>|&lt;/table&gt;)|(?:<tr>|&lt;tr&gt;)\\s*(?:<td>|&lt;td&gt;|<th>|&lt;th&gt;)\\s*(?:[^Cc\\s<&]|[Cc](?:[^Oo<&]|[Oo](?:[^Nn<&]|[Nn](?:[^Tt<&]|[Tt](?:[^Ee<&]|[Ee](?:[^Xx<&]|[Xx](?:[^Tt<&]|[Tt](?:[^ \\t<&]|[ \\t]+(?:[^Cc<&]|[Cc](?:[^Aa<&]|[Aa](?:[^Cc<&]|[Cc](?:[^Hh<&]|[Hh](?:[^Ii<&]|[Ii](?:[^Nn<&]|[Nn][^Gg<&])))))))))))))))|(?:<th>|&lt;th&gt;)\\s*\\$(?P<input_short>[0-9]+(?:\\.[0-9]+)?),\\s*prompts\\s*(?:<=|&lt;=|≤)\\s*(?P<limit>200[kK])\\s*(?:tokens)?\\s+\\$(?P<input_long>[0-9]+(?:\\.[0-9]+)?),\\s*prompts\\s*(?:>|&gt;)\\s*200[kK]\\s*(?:tokens)?\\s*(?:</th>|&lt;/th&gt;)\\s*(?:</tr>|&lt;/tr&gt;)\\s*(?:<tr>|&lt;tr&gt;)\\s*(?:<td>|&lt;td&gt;)\\s*Output price(?:\\s*\\(including thinking tokens\\))?\\s*(?:</td>|&lt;/td&gt;)\\s*(?:<td>|&lt;td&gt;)\\s*(?:Free of charge|Not available)\\s*(?:</td>|&lt;/td&gt;)\\s*(?:<td>|&lt;td&gt;)\\s*\\$(?P<output_short>[0-9]+(?:\\.[0-9]+)?),\\s*prompts\\s*(?:<=|&lt;=|≤)\\s*200[kK]\\s*(?:tokens)?\\s+\\$(?P<output_long>[0-9]+(?:\\.[0-9]+)?),\\s*prompts\\s*(?:>|&gt;)\\s*200[kK]\\s*(?:tokens)?\\s*(?:</td>|&lt;/td&gt;)\\s*(?:</tr>|&lt;/tr&gt;)\\s*(?:(?:<tr>|&lt;tr&gt;)\\s*(?:<td>|&lt;td&gt;)\\s*Context caching price\\s*(?:</td>|&lt;/td&gt;)\\s*(?:<td>|&lt;td&gt;)\\s*(?:Free of charge|Not available)\\s*(?:</td>|&lt;/td&gt;)\\s*(?:<td>|&lt;td&gt;)\\s*(?:\\$(?P<hit_short>[0-9]+(?:\\.[0-9]+)?),\\s*prompts\\s*(?:<=|&lt;=|≤)\\s*200[kK]\\s*(?:tokens)?\\s+\\$(?P<hit_long>[0-9]+(?:\\.[0-9]+)?),\\s*prompts\\s*(?:>|&gt;)\\s*200[kK]\\s*(?:tokens)?(?:\\s+(?:Implicit caching only[^<&\\r\\n$]*|\\$[0-9]+(?:\\.[0-9]+)?\\s*/\\s*1,000,000 tokens per hour[^<&\\r\\n$]*))?|Not available|Free of charge)\\s*(?:</td>|&lt;/td&gt;)|(?:</tbody>|&lt;/tbody&gt;|</table>|&lt;/table&gt;)|(?:<tr>|&lt;tr&gt;)\\s*(?:<td>|&lt;td&gt;|<th>|&lt;th&gt;)\\s*(?:[^Cc\\s<&]|[Cc](?:[^Oo<&]|[Oo](?:[^Nn<&]|[Nn](?:[^Tt<&]|[Tt](?:[^Ee<&]|[Ee](?:[^Xx<&]|[Xx](?:[^Tt<&]|[Tt](?:[^ \\t<&]|[ \\t]+(?:[^Cc<&]|[Cc](?:[^Aa<&]|[Aa](?:[^Cc<&]|[Cc](?:[^Hh<&]|[Hh](?:[^Ii<&]|[Ii](?:[^Nn<&]|[Nn][^Gg<&]))))))))))))))))"
+fields = {"model" = "model"}
+required_models = ["gemini-4-carbon", "gemini-4-neon", "gemini-helium", "gemini-4-hydrogen", "gemini-3.5-flash-lite"]
+
+[[pricing.source.series]]
+filters = {"input" = ".+"}
+fields = {"input" = "input", "output" = "output", "cache_read" = "hit"}
+
+[[pricing.source.series]]
+filters = {"input_short" = ".+"}
+fields = {"input" = "input_short", "output" = "output_short", "cache_read" = "hit_short", "prompt_max" = "limit"}
+
+[[pricing.source.series]]
+filters = {"input_long" = ".+"}
+fields = {"input" = "input_long", "output" = "output_long", "cache_read" = "hit_long"}

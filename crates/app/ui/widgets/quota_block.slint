@@ -4,6 +4,7 @@
 // 额度条按剩余比例从左起填充，填充色按剩余比例分四档：ok、tier-mid、ahead、low。
 // 块的高度由调用方给定，账户放不下时在块内滚动；滚动条画在块右侧的留白里。
 import { Theme } from "../theme.slint";
+import { AccountDragSlot, AccountDragState } from "account_drag.slint";
 import { Button } from "button.slint";
 import { HoverTip, HoverTipText } from "hover_tip.slint";
 import { LetterMark } from "letter_mark.slint";
@@ -54,6 +55,10 @@ export struct QuotaWindowView {
 }
 
 export struct QuotaRowView {
+    account-id: int,
+    badge-plugin: string,
+    group-offset: int,
+    group-count: int,
     badge: string,
     // 插件标识：清单里有图标时字母标改画图标
     plugin-id: string,
@@ -65,21 +70,6 @@ export struct QuotaRowView {
     error: string,
     five-hour: QuotaWindowView,
     weekly: QuotaWindowView,
-}
-
-// 悬停详情的触发区：进入时报告内容与自身上下沿
-component QuotaHover inherits TouchArea {
-    in property <string> detail;
-    callback show_tip(string, length, length);
-    callback hide_tip();
-
-    changed has-hover => {
-        if self.has-hover && root.detail != "" {
-            root.show_tip(root.detail, self.absolute-position.y, self.absolute-position.y + self.height);
-        } else {
-            root.hide_tip();
-        }
-    }
 }
 
 // 一个窗口列：上行是周期标签与刷新倒计时，下行是额度条
@@ -186,8 +176,6 @@ component QuotaColumn inherits Rectangle {
 // 一个账户组：左侧插件图标，右侧 5 小时与每周两列并排
 component QuotaGroup inherits Rectangle {
     in property <QuotaRowView> entry;
-    callback show_tip(string, length, length);
-    callback hide_tip();
 
     private property <bool> dimmed: root.entry.error != "";
     // 两个窗口都在时排两列，只有一个时它占左列
@@ -232,6 +220,7 @@ component QuotaGroup inherits Rectangle {
         i-mark := LetterMark {
             text: root.entry.badge;
             plugin-id: root.entry.plugin-id;
+            badge-plugin: root.entry.badge-plugin;
             color: root.dimmed ? Theme.text_dim : root.category(root.entry.color-index);
         }
 
@@ -260,31 +249,6 @@ component QuotaGroup inherits Rectangle {
         }
     }
 
-    // 字母标悬停显示账户名与套餐
-    QuotaHover {
-        x: i-mark.x;
-        width: i-mark.width;
-        detail: root.entry.hover-text;
-        show_tip(detail, top, bottom) => {
-            root.show_tip(detail, top, bottom);
-        }
-        hide_tip() => {
-            root.hide_tip();
-        }
-    }
-
-    // 出错账户悬停看原因
-    QuotaHover {
-        x: i-mark.x + i-mark.width;
-        width: root.width - self.x;
-        detail: root.entry.error;
-        show_tip(detail, top, bottom) => {
-            root.show_tip(detail, top, bottom);
-        }
-        hide_tip() => {
-            root.hide_tip();
-        }
-    }
 }
 
 // 块内滚动区：高度由父级给定，账户放不下时在块内滚动；滚动条画在块右侧的留白里。
@@ -293,6 +257,7 @@ component QuotaGroup inherits Rectangle {
 component QuotaScroller inherits Rectangle {
     in property <bool> interactive: true;
     in property <[QuotaRowView]> rows;
+    callback reorder(int, int);
     callback show_tip(string, length, length);
     callback hide_tip();
 
@@ -321,6 +286,8 @@ component QuotaScroller inherits Rectangle {
         height: parent.height;
 
         scroll-event(event) => {
+            // 落位基于固定槽位，拖动期间此画布的滚轮不移动额度行或下方表格。
+            if AccountDragState.scope == 1 { return EventResult.accept; }
             if event.delta-y == 0px || root.max_scroll <= Theme.zero {
                 return EventResult.reject;
             }
@@ -357,14 +324,24 @@ component QuotaScroller inherits Rectangle {
                 width: i-viewport.width - Theme.space_4;
                 spacing: Theme.space_8;
 
-                for row in root.rows : QuotaGroup {
-                    entry: row;
-                    show_tip(detail, top, bottom) => {
-                        root.show_tip(detail, top, bottom);
+                for row[ri] in root.rows : AccountDragSlot {
+                    scope: 1;
+                    account-id: row.account-id;
+                    index: ri;
+                    group-offset: row.group-offset;
+                    group-count: row.group-count;
+                    gap: Theme.space_8;
+                    interactive: root.interactive;
+                    visible-top: i-viewport.absolute-position.y;
+                    visible-bottom: i-viewport.absolute-position.y + i-viewport.height;
+                    reordered(from,to) => { root.reorder(from,to); }
+                    hover-at(x,top,bottom) => {
+                        let detail = x < 20px ? row.hover-text : row.error;
+                        if detail != "" { root.show_tip(detail,top,bottom); }
+                        else { root.hide_tip(); }
                     }
-                    hide_tip() => {
-                        root.hide_tip();
-                    }
+                    hide-tip => { root.hide_tip(); }
+                    QuotaGroup { entry: row; }
                 }
             }
         }
@@ -421,6 +398,7 @@ export component QuotaBlock inherits Rectangle {
     in property <[QuotaRowView]> rows;
     in property <bool> has-accounts;
 
+    callback reorder(int, int);
     callback add-account();
 
     // 一个账户组的最大高度；块的下限高度按它给
@@ -467,6 +445,7 @@ export component QuotaBlock inherits Rectangle {
         width: root.width;
         height: root.height;
         rows: root.rows;
+        reorder(from,to) => { root.reorder(from,to); }
         show_tip(detail, top, bottom) => {
             root.tip_text = detail;
             root.tip_top = top - root.absolute-position.y;

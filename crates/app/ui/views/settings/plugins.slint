@@ -1,6 +1,7 @@
 // 设置：插件分段（ui.md §4.6；dev-ui.md U08）。
 // 数据与回调放在 PluginsData，由 src/bridge/main_window/plugins.rs 接入。
 // 本文件同时定义访问声明列表，授权对话框（consent.slint）共用。
+import { ReorderRules } from "../../widgets/account_drag.slint";
 import { Theme } from "../../theme.slint";
 import { Button } from "../../widgets/button.slint";
 import { LetterMark } from "../../widgets/letter_mark.slint";
@@ -564,17 +565,10 @@ component PluginSummary inherits Rectangle {
             vertical-alignment: center;
         }
 
-        if root.info.has_usage: VerticalLayout {
+        VerticalLayout {
+            width: 90px;
             alignment: center;
-            Tag {
-                text: @tr("有数据");
-                outline: true;
-            }
-        }
-
-        if root.info.notice != "": VerticalLayout {
-            alignment: center;
-            NoticeTag {
+            if root.info.notice != "": NoticeTag {
                 passive: root.passive;
                 notice: root.info.notice;
                 hover_changed(h) => {
@@ -601,8 +595,17 @@ component PluginSummary inherits Rectangle {
             }
         }
 
-        if root.info.version != "": DimText {
-            max-width: 96px;
+        VerticalLayout {
+            width: 70px;
+            alignment: center;
+            if root.info.has_usage: Tag {
+                text: @tr("有数据");
+                outline: true;
+            }
+        }
+
+        DimText {
+            width: 96px;
             text: root.info.version;
             wrap: no-wrap;
             overflow: elide;
@@ -610,6 +613,7 @@ component PluginSummary inherits Rectangle {
 
         VerticalLayout {
             alignment: center;
+            width: 72px;
             Tag {
                 text: root.info.origin == PluginOrigin.builtin ? @tr("内置")
                     : root.info.origin == PluginOrigin.user ? @tr("用户")
@@ -629,9 +633,10 @@ component PluginSummary inherits Rectangle {
             overflow: elide;
         }
 
-        if root.info.pending: VerticalLayout {
+        VerticalLayout {
+            width: 70px;
             alignment: center;
-            Tag {
+            if root.info.pending: Tag {
                 text: @tr("待授权");
                 tone: TagTone.charge;
                 outline: true;
@@ -674,8 +679,7 @@ component PluginSummary inherits Rectangle {
 
     function handle_move(x: length, y: length, px: length, py: length) {
         if PluginsData.dragging_id == "" {
-            if abs(x - px) > Theme.drag_threshold
-                || abs(y - py) > Theme.drag_threshold {
+            if ReorderRules.crossed(x, y, px, py) {
                 root.start_drag(x, y, py - root.slot_y, true);
             }
         } else if PluginsData.dragging_id == root.info.id {
@@ -1152,8 +1156,7 @@ export component PluginsSection inherits VerticalLayout {
                 changed hit => {
                     if !PluginsData.landing {
                         if self.hit {
-                            let next_y = self.absolute-position.y
-                                + (index > PluginsData.source_index ? self.height - PluginsData.source_height : Theme.zero);
+                            let next_y = ReorderRules.landing_top(self.absolute-position.y, self.height, PluginsData.source_height, index > PluginsData.source_index);
                             if PluginsData.drop_target_id != item.id {
                                 PluginsData.drop_target_id = item.id;
                             }
@@ -1170,8 +1173,7 @@ export component PluginsSection inherits VerticalLayout {
                 }
                 property <length> offset: self.source || PluginsData.dragging_id == ""
                     || PluginsData.drop_target_id == "" || (PluginsData.landing && !PluginsData.dropping) ? Theme.zero
-                    : index > PluginsData.source_index && index <= PluginsData.target_index ? -PluginsData.source_height
-                    : index < PluginsData.source_index && index >= PluginsData.target_index ? PluginsData.source_height : Theme.zero;
+                    : ReorderRules.shift(index, PluginsData.source_index, PluginsData.target_index, PluginsData.source_height);
                 animate offset { duration: PluginsData.dragging_id == "" ? Theme.motion_instant : Theme.motion_reorder; easing: ease-out; }
                 body := Rectangle {
                     y: slot.offset;

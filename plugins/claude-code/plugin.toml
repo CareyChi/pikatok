@@ -244,3 +244,26 @@ kind = "event"
 when = [{ path = "/type", eq = "system" }, { path = "/subtype", in = ["compact_boundary", "microcompact_boundary", "interrupted"] }]
 text = { path = "/subtype" }
 time = { path = "/timestamp" }
+
+[[pricing.source]]
+id = "anthropic-official"
+url = "https://platform.claude.com/docs/en/about-claude/pricing.md"
+provider = "anthropic"
+first_party = true
+format = "regex"
+rows = "(?m)^\\|[ \\t]*(?P<model>Claude [A-Za-z]+ [0-9]+(?:\\.[0-9]+)?)(?P<qual>[^|\\r\\n]*)\\|[ \\t]*\\$(?P<in>[0-9]+(?:\\.[0-9]+)?) / MTok[^|\\r\\n]*\\|[ \\t]*\\$(?P<w5>[0-9]+(?:\\.[0-9]+)?) / MTok[^|\\r\\n]*\\|[ \\t]*\\$(?P<w1>[0-9]+(?:\\.[0-9]+)?) / MTok[^|\\r\\n]*\\|[ \\t]*\\$(?P<hit>[0-9]+(?:\\.[0-9]+)?) / MTok[^|\\r\\n]*\\|[ \\t]*\\$(?P<out>[0-9]+(?:\\.[0-9]+)?) / MTok[^|\\r\\n]*\\|"
+aliases = {"claude-opus-4-5" = "claude-opus-4-5-20251101", "claude-opus-4-1" = "claude-opus-4-1-20250805", "claude-opus-4" = "claude-opus-4-20250514", "claude-sonnet-4-5" = "claude-sonnet-4-5-20250929", "claude-sonnet-4" = "claude-sonnet-4-20250514", "claude-haiku-4-5" = "claude-haiku-4-5-20251001"}
+fields = {"model" = "model", "input" = "in", "output" = "out", "cache_read" = "hit", "cache_write_5m" = "w5", "cache_write_1h" = "w1"}
+required_models = ["claude-fable-5-2", "claude-sonnet-5-5"]
+
+[[pricing.source.series]]
+fields = {"prompt_max" = "=100000"}
+filters = {"qual" = "up to 100,000 tokens"}
+
+[[pricing.source.series]]
+fields = {}
+exclude = {"qual" = "up to 100,000 tokens"}
+
+[[pricing.source.model_rewrites]]
+pattern = "[ .]+"
+replacement = "-"

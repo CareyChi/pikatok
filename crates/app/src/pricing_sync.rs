@@ -7,13 +7,16 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, Sender};
-use model::WriteRequest;
+use model::{RepriceGroup, WriteRequest};
 use pricing::{
-    BuiltinLayer, OVERRIDES_FILE, PriceError, PriceMatcher, PriceTable, RequestCombo, UPDATE_FILE,
-    load_builtin_layer, load_overrides, make_pricer_with_plugin_prices, merge_overrides,
-    parse_price_table, plan_reprice, table_digests,
+    OVERRIDES_FILE, PriceError, PriceMatcher, PriceTable, billing_table_digests, load_overrides,
+    make_pricer_with_plugin_prices, merge_overrides, parse_price_table,
+    sources::merge_price_layers,
 };
-use store::{ChangeSignal, StoreError, open_read_only, query_pricing_combos, query_pricing_state};
+use store::{
+    ChangeSignal, PricingCombo, StoreError, open_read_only, query_pricing_combos,
+    query_pricing_state,
+};
 
 use crate::{
     resources::{builtin_plugins, builtin_prices},
@@ -22,7 +25,7 @@ use crate::{
 
 const PLUGIN_PRICES_KEY: &str = "\0plugin-prices";
 
-/// 每次 `WriteRequest::Reprice` 携带的默认 `(provider, model)` 组合数上限。
+/// 每次 `WriteRequest::RepriceScoped` 携带的组合数上限。
 pub const DEFAULT_REPRICE_BATCH_SIZE: usize = 32;
 
 #[derive(Debug, thiserror::Error)]
@@ -49,9 +52,9 @@ pub struct PricingSyncReport {
     pub update_error: Option<PriceError>,
     /// 无效的内嵌价格表及所属插件标识。
     pub plugin_price_errors: Vec<(String, PriceError)>,
-    /// 本次经写线程重算的 `(provider, model)` 组合。
-    pub repriced_groups: Vec<(Option<String>, String)>,
-    /// 本次发出的 `WriteRequest::Reprice` 批次数（含仅更新 `pricing_state` 的空组合批次）。
+    /// 本次经写线程重算的 `(plugin_id, provider, model)` 组合。
+    pub repriced_groups: Vec<RepriceGroup>,
+    /// 本次发出的重算批次数（含仅更新 `pricing_state` 的空组合批次）。
     pub batches: usize,
     /// 等待写线程确认期间收到的其他变更信号，按到达顺序保留。
     pub other_signals: Vec<ChangeSignal>,
@@ -70,21 +73,114 @@ pub fn load_effective_table_with_builtin(
     data_dir: &Path,
     builtin: &PriceTable,
 ) -> (Arc<PriceTable>, Option<PriceError>) {
-    let path = overrides_path(data_dir);
-    let overrides = match load_overrides(&path) {
+    let (table, _, error) = load_price_layers(data_dir, builtin);
+    (table, error)
+}
+
+/// 生效的全局表、经校验的覆盖表及读取错误。
+pub fn load_price_layers(
+    data_dir: &Path,
+    source: &PriceTable,
+) -> (Arc<PriceTable>, Option<PriceTable>, Option<PriceError>) {
+    let overrides = match load_overrides(overrides_path(data_dir)) {
         Ok(Some(table)) => table,
-        Ok(None) => return (Arc::new(builtin.clone()), None),
-        Err(error) => return (Arc::new(builtin.clone()), Some(error)),
+        Ok(None) => return (Arc::new(source.clone()), None, None),
+        Err(error) => return (Arc::new(source.clone()), None, Some(error)),
     };
-    match merge_overrides(builtin, &overrides) {
-        Ok(merged) => (Arc::new(merged), None),
-        Err(error) => (Arc::new(builtin.clone()), Some(error)),
+    match merge_overrides(source, &overrides) {
+        Ok(merged) => (Arc::new(merged), Some(overrides), None),
+        Err(error) => (Arc::new(source.clone()), None, Some(error)),
     }
 }
 
-/// 读取数据目录对应的内置层：内置价格表叠加价格更新文件（pricing.md §8.1）。
-pub fn load_builtin(data_dir: &Path) -> BuiltinLayer {
-    load_builtin_layer(builtin_prices(), data_dir.join(UPDATE_FILE))
+/// 在全局官方、快照和第三方价格之上或之下加入本插件专用表，最后应用用户覆盖。
+pub fn effective_plugin_price_table(
+    source: &PriceTable,
+    overrides: Option<&PriceTable>,
+    embedded: &PriceTable,
+    priority: bool,
+) -> Result<PriceTable, PriceError> {
+    let layers = if priority {
+        [embedded, source]
+    } else {
+        [source, embedded]
+    };
+    let mut merged = merge_price_layers(&layers)?;
+    match overrides {
+        Some(overrides) => {
+            // 与已校验的全局重叠规则只能来自当前插件；用户价格继续优先。
+            let keep_ids: BTreeSet<_> = overrides.models.iter().map(|m| m.id.as_str()).collect();
+            let user_rules: BTreeSet<_> = overrides
+                .models
+                .iter()
+                .flat_map(|m| m.matches.iter().map(|rule| rule.to_lowercase()))
+                .collect();
+            merged.models.retain_mut(|m| {
+                if keep_ids.contains(m.id.as_str()) {
+                    return true;
+                }
+                m.matches
+                    .retain(|rule| !user_rules.contains(&rule.to_lowercase()));
+                !m.matches.is_empty()
+            });
+            merge_overrides(&merged, overrides)
+        }
+        None => Ok(merged),
+    }
+}
+
+/// 上次成功的来源价格与随包离线快照。旧 Release 下载文件不参与运行时定价。
+pub struct SourceLayer {
+    pub table: PriceTable,
+    pub update_error: Option<PriceError>,
+    pub checked: BTreeMap<String, (String, std::collections::BTreeSet<String>)>,
+}
+
+pub fn load_builtin(data_dir: &Path) -> SourceLayer {
+    load_source_layer(data_dir, builtin_prices())
+}
+
+pub fn load_source_layer(data_dir: &Path, baseline: &PriceTable) -> SourceLayer {
+    use pricing::sources::{CACHE_FILE, SourceCache, merge_price_layers};
+    let path = data_dir.join(CACHE_FILE);
+    let result = SourceCache::load(&path)
+        .map_err(|error| PriceError::Io {
+            path: path.display().to_string(),
+            source: std::io::Error::other(error.to_string()),
+        })
+        .and_then(|cache| {
+            let checked = cache
+                .sources
+                .into_iter()
+                .map(|(key, cached)| {
+                    let ids = cached
+                        .table
+                        .models
+                        .into_iter()
+                        .flat_map(|m| std::iter::once(m.id).chain(m.matches))
+                        .collect();
+                    (key, (cached.checked_at.to_string(), ids))
+                })
+                .collect();
+            let table = if cache.history.models.is_empty() {
+                baseline.clone()
+            } else {
+                merge_price_layers(&[&cache.history, baseline])?
+            };
+            Ok((table, checked))
+        });
+    match result {
+        Ok((table, checked)) => SourceLayer {
+            table,
+            checked,
+            update_error: None,
+        },
+        Err(error) => SourceLayer {
+            table: baseline.clone(),
+            checked: Default::default(),
+            update_error: Some(error),
+        },
+    }
 }
 
 /// 数据目录下的生效价格表及两个价格文件各自的错误。
@@ -113,7 +209,7 @@ pub fn sync_pricing(
     writer_tx: &Sender<WriteRequest>,
     signals: &Receiver<ChangeSignal>,
 ) -> Result<PricingSyncReport, PricingSyncError> {
-    sync_pricing_with_progress(data_dir, db_path, writer_tx, signals, |_, _| {})
+    sync_price_sources(data_dir, db_path, writer_tx, signals, true, |_, _| {})
 }
 
 /// 使用内置层同步，并在计划生成及各批确认后报告批次进度。
@@ -124,13 +220,42 @@ pub fn sync_pricing_with_progress(
     signals: &Receiver<ChangeSignal>,
     progress: impl FnMut(u64, u64),
 ) -> Result<PricingSyncReport, PricingSyncError> {
+    sync_price_sources(data_dir, db_path, writer_tx, signals, false, progress)
+}
+
+fn sync_price_sources(
+    data_dir: &Path,
+    db_path: &Path,
+    writer_tx: &Sender<WriteRequest>,
+    signals: &Receiver<ChangeSignal>,
+    initial: bool,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<PricingSyncReport, PricingSyncError> {
     let builtin = load_builtin(data_dir);
+    let valid = builtin.update_error.is_none();
+    if !initial && !valid {
+        // 运行中的计价器仍持有最后成功的价格，不用错误产生的回退表覆盖它。
+        let (table, override_error) = load_effective_table_with_builtin(data_dir, &builtin.table);
+        progress(0, 0);
+        return Ok(PricingSyncReport {
+            table,
+            override_error,
+            update_error: builtin.update_error,
+            plugin_price_errors: Vec::new(),
+            repriced_groups: Vec::new(),
+            batches: 0,
+            other_signals: Vec::new(),
+        });
+    }
+    let empty = PriceTable { models: Vec::new() };
+    let source = if valid { &builtin.table } else { &empty };
     let mut report = sync_pricing_with_manifests(
         data_dir,
         db_path,
         PricingSources {
-            builtin: &builtin.table,
+            builtin: source,
             manifests: builtin_plugins(),
+            reprice_history: valid,
         },
         writer_tx,
         signals,
@@ -177,6 +302,7 @@ pub fn sync_pricing_with_builtin_and_progress(
         PricingSources {
             builtin,
             manifests: &[],
+            reprice_history: true,
         },
         writer_tx,
         signals,
@@ -189,6 +315,7 @@ pub fn sync_pricing_with_builtin_and_progress(
 struct PricingSources<'a> {
     builtin: &'a PriceTable,
     manifests: &'a [(&'a str, &'a str)],
+    reprice_history: bool,
 }
 
 fn sync_pricing_with_manifests(
@@ -200,7 +327,7 @@ fn sync_pricing_with_manifests(
     batch_size: usize,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<PricingSyncReport, PricingSyncError> {
-    let (table, override_error) = load_effective_table_with_builtin(data_dir, sources.builtin);
+    let (table, overrides, override_error) = load_price_layers(data_dir, sources.builtin);
     let registry = load_plugin_registry(db_path, sources.manifests, &data_dir.join("plugins"));
     let mut plugin_prices = BTreeMap::new();
     let mut plugin_price_errors = Vec::new();
@@ -209,30 +336,38 @@ fn sync_pricing_with_manifests(
             if !plugin.authorized() {
                 continue;
             }
-            if let Some(json) = plugin
-                .manifest
-                .as_ref()
-                .and_then(|manifest| manifest.plugin.prices_json.as_deref())
-            {
-                match parse_price_table(json) {
-                    Ok(prices) => {
-                        plugin_prices.insert(plugin.id.clone(), Arc::new(prices));
-                    }
-                    Err(error) => plugin_price_errors.push((plugin.id.clone(), error)),
+            let Some(info) = plugin.manifest.as_ref().map(|m| &m.plugin) else {
+                continue;
+            };
+            if !sources.reprice_history && !info.prices_priority {
+                continue;
+            }
+            let Some(json) = info.prices_json.as_deref() else {
+                continue;
+            };
+            let prices = parse_price_table(json).and_then(|embedded| {
+                effective_plugin_price_table(
+                    sources.builtin,
+                    overrides.as_ref(),
+                    &embedded,
+                    info.prices_priority,
+                )
+            });
+            match prices {
+                Ok(prices) => {
+                    plugin_prices.insert(plugin.id.clone(), Arc::new(prices));
                 }
+                Err(error) => plugin_price_errors.push((plugin.id.clone(), error)),
             }
         }
     }
-    let plugin_digests: BTreeMap<_, _> = plugin_prices
-        .iter()
-        .map(|(id, prices)| (id.clone(), table_digests(prices)))
-        .collect();
+    let global = PriceMatcher::new(Arc::clone(&table));
     let matchers: BTreeMap<_, _> = plugin_prices
         .iter()
         .map(|(id, prices)| (id.clone(), PriceMatcher::new(Arc::clone(prices))))
         .collect();
+    let digests = PriceDigests::new(&table, &plugin_prices);
     let pricer = make_pricer_with_plugin_prices(Arc::clone(&table), plugin_prices);
-
     let mut other_signals = Vec::new();
     writer_tx
         .send(WriteRequest::SetPricer(pricer))
@@ -244,59 +379,9 @@ fn sync_pricing_with_manifests(
     )?;
     // 无法核验当前清单时，新写入只用全局价；不对已有金额执行重算。
     registry?;
-    let (mut stored_digests, combos) = {
-        let reader = open_read_only(db_path)?;
-        (
-            query_pricing_state(&reader)?,
-            query_pricing_combos(&reader)?,
-        )
-    };
-    let stored_plugin_digests: BTreeMap<String, BTreeMap<String, String>> = stored_digests
-        .remove(PLUGIN_PRICES_KEY)
-        .map(|json| serde_json::from_str(&json))
-        .transpose()?
-        .unwrap_or_default();
-    let request_combos: Vec<_> = combos
-        .iter()
-        .filter(|combo| {
-            !matchers.get(&combo.plugin_id).is_some_and(|matcher| {
-                matcher
-                    .find(combo.provider.as_deref(), &combo.model)
-                    .is_some()
-            })
-        })
-        .map(|combo| RequestCombo {
-            provider: combo.provider.clone(),
-            model: combo.model.clone(),
-            price_model: combo.price_model.clone(),
-        })
-        .collect();
-
-    let mut plan = plan_reprice(&table, &stored_digests, &request_combos);
-    if !plan.state_changed && !plan.groups.is_empty() {
-        // 历史快照可能保留已消失的模型，同一份表不应在每次启动时强制重算这些记录。
-        let matcher = PriceMatcher::new(Arc::clone(&table));
-        plan.groups
-            .retain(|(provider, model)| matcher.find(provider.as_deref(), model).is_some());
-    }
-
-    if stored_plugin_digests != plugin_digests {
-        let mut groups: BTreeSet<_> = plan.groups.into_iter().collect();
-        for combo in &combos {
-            if stored_plugin_digests.get(&combo.plugin_id) != plugin_digests.get(&combo.plugin_id) {
-                groups.insert((combo.provider.clone(), combo.model.clone()));
-            }
-        }
-        plan.groups = groups.into_iter().collect();
-        plan.state_changed = true;
-    }
-    if !plugin_digests.is_empty() {
-        plan.digests.insert(
-            PLUGIN_PRICES_KEY.to_owned(),
-            serde_json::to_string(&plugin_digests)?,
-        );
-    }
-    if plan.is_empty() {
+    if !sources.reprice_history {
+        // 无法知道离线价是否低于丢失的现行价。新记录只接受用户覆盖或优先内置价；
+        // 缓存恢复后再重算旧记录和这段时间的未计价记录。
         progress(0, 0);
         return Ok(PricingSyncReport {
             table,
@@ -308,31 +393,144 @@ fn sync_pricing_with_manifests(
             other_signals,
         });
     }
-
-    let requests = plan.to_requests(batch_size);
-    let batches = requests.len();
-    progress(0, batches as u64);
-    for (index, request) in requests.into_iter().enumerate() {
+    let (stored, combos) = {
+        let reader = open_read_only(db_path)?;
+        (
+            query_pricing_state(&reader)?,
+            query_pricing_combos(&reader)?,
+        )
+    };
+    let before = PriceDigests::load(stored)?;
+    let repriced_groups = plan_scoped_reprice(&global, &matchers, &before, &digests, &combos);
+    let next = if before != digests {
+        Some(digests.store()?)
+    } else {
+        None
+    };
+    let mut batches: Vec<_> = repriced_groups
+        .chunks(batch_size.max(1))
+        .map(|chunk| chunk.to_vec())
+        .collect();
+    if batches.is_empty() && next.is_some() {
+        batches.push(Vec::new());
+    }
+    let total = batches.len();
+    progress(0, total as u64);
+    let mut next = next;
+    for (index, groups) in batches.into_iter().enumerate() {
         writer_tx
-            .send(request)
+            .send(WriteRequest::RepriceScoped {
+                groups,
+                digests: if index + 1 == total {
+                    next.take()
+                } else {
+                    None
+                },
+            })
             .map_err(|_| PricingSyncError::WriterClosed)?;
         wait_for_signal(
             signals,
             |signal| matches!(signal, ChangeSignal::Repriced),
             &mut other_signals,
         )?;
-        progress((index + 1) as u64, batches as u64);
+        progress((index + 1) as u64, total as u64);
     }
-
     Ok(PricingSyncReport {
         table,
         override_error,
         update_error: None,
         plugin_price_errors,
-        repriced_groups: plan.groups,
-        batches,
+        repriced_groups,
+        batches: total,
         other_signals,
     })
+}
+
+#[derive(PartialEq, Eq)]
+struct PriceDigests {
+    global: BTreeMap<String, String>,
+    /// 只存与全局计价语义不同的条目，避免把大表为每个插件重复落盘。
+    scoped: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl PriceDigests {
+    fn new(global: &PriceTable, tables: &BTreeMap<String, Arc<PriceTable>>) -> Self {
+        let global = billing_table_digests(global);
+        let scoped = tables
+            .iter()
+            .filter_map(|(id, table)| {
+                let mut changed = billing_table_digests(table);
+                changed.retain(|model, digest| global.get(model) != Some(digest));
+                (!changed.is_empty()).then(|| (id.clone(), changed))
+            })
+            .collect();
+        Self { global, scoped }
+    }
+
+    fn load(mut stored: BTreeMap<String, String>) -> Result<Self, serde_json::Error> {
+        let scoped = stored
+            .remove(PLUGIN_PRICES_KEY)
+            .map(|encoded| serde_json::from_str(&encoded))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self {
+            global: stored,
+            scoped,
+        })
+    }
+
+    fn store(mut self) -> Result<BTreeMap<String, String>, serde_json::Error> {
+        if !self.scoped.is_empty() {
+            self.global.insert(
+                PLUGIN_PRICES_KEY.to_owned(),
+                serde_json::to_string(&self.scoped)?,
+            );
+        }
+        Ok(self.global)
+    }
+
+    fn get(&self, plugin: &str, model: &str) -> Option<&str> {
+        self.scoped
+            .get(plugin)
+            .and_then(|scope| scope.get(model))
+            .or_else(|| self.global.get(model))
+            .map(String::as_str)
+    }
+}
+
+fn plan_scoped_reprice(
+    global: &PriceMatcher,
+    matchers: &BTreeMap<String, PriceMatcher>,
+    before: &PriceDigests,
+    after: &PriceDigests,
+    combos: &[PricingCombo],
+) -> Vec<RepriceGroup> {
+    let mut affected = BTreeSet::new();
+    for combo in combos {
+        let provider = combo.provider.as_deref();
+        let matched = matchers
+            .get(&combo.plugin_id)
+            .and_then(|m| m.find(provider, &combo.model))
+            .or_else(|| global.find(provider, &combo.model))
+            .map(|(model, _)| model.id.as_str());
+        let old = combo.price_model.as_deref();
+        let changed = match matched {
+            Some(id) => {
+                old != Some(id)
+                    || before.get(&combo.plugin_id, id) != after.get(&combo.plugin_id, id)
+            }
+            // 无现行模型时旧金额是快照，不把已消失的模型排进每轮重算。
+            None => false,
+        };
+        if changed {
+            affected.insert(RepriceGroup {
+                plugin_id: combo.plugin_id.clone(),
+                provider: combo.provider.clone(),
+                model: combo.model.clone(),
+            });
+        }
+    }
+    affected.into_iter().collect()
 }
 
 fn wait_for_signal(

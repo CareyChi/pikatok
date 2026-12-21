@@ -1088,7 +1088,7 @@ fn reader_moves_one_live_dimension_group_over_unchanged_overview() {
         }
     }
     verify_session_tooltip_and_widths(&screen);
-    verify_session_lifecycle(&screen);
+    verify_session_lifecycle(&screen, false);
 }
 
 // 独立 release 进程，测完整入口：真实窗口组点击回调 → 数据库 → 已授权虚构插件 →
@@ -1824,7 +1824,7 @@ fn verify_session_tooltip_and_widths(screen: &Screen) {
     w.hide().unwrap();
 }
 
-fn verify_session_lifecycle(s: &Screen) {
+fn verify_session_lifecycle(s: &Screen, rapid: bool) {
     use app::{
         bridge::{
             Bridge,
@@ -1851,6 +1851,19 @@ fn verify_session_lifecycle(s: &Screen) {
             (file_id, now_ms),
         )
         .unwrap();
+    }
+    if rapid {
+        let db = store::open(&db_path).unwrap();
+        let file = temp.0.join("logs").join("last.jsonl");
+        fs::write(&file, "{\"role\":\"user\",\"text\":\"快切终点的独有问题\"}\n{\"role\":\"assistant\",\"text\":\"快切终点的独有回答\"}\n").unwrap();
+        db.execute(
+            "INSERT INTO files(plugin_id,stream_id,path,file_key,size,mtime,offset,bad_records,inapplicable,read_at) VALUES('fictional-measure','log',?1,'rapid-last',?2,0,0,0,0,0)",
+            (file.to_str().unwrap(), fs::metadata(&file).unwrap().len() as i64),
+        ).unwrap();
+        db.execute(
+            "INSERT INTO usage_events(plugin_id,file_id,dedup,ts,model,session,subagent,granularity,input,cache_read,cache_write_5m,cache_write_1h,output,reasoning,status,cost,currency) VALUES('fictional-measure',?1,X'03',?2,'fictional-model','rapid-final',0,0,7,3,0,0,4,0,0,1500,'USD')",
+            (db.last_insert_rowid(), now_ms - 1500),
+        ).unwrap();
     }
     let w = MainWindow::new().unwrap();
     let (signals_tx, signals) = crossbeam_channel::unbounded();
@@ -1921,6 +1934,54 @@ fn verify_session_lifecycle(s: &Screen) {
             "等待会话列表超时"
         );
     };
+    if rapid {
+        let find = |id: &str| {
+            ledger
+                .get_requests()
+                .iter()
+                .find(|r| r.name_text.as_str() == id)
+                .unwrap()
+                .group_key
+        };
+        let keys = ["other-session", "sample-session", "rapid-final"].map(find);
+        let start = Instant::now();
+        for selected in &keys {
+            ledger.invoke_group_toggled(selected.clone());
+            s.poll(clock);
+            assert_eq!(d.get_selected_key(), *selected);
+        }
+        let selection_ms = start.elapsed().as_millis();
+        assert!(selection_ms < 300, "三次切换超出 300ms：{selection_ms}");
+        let mut got_end = None;
+        loop {
+            s.poll(clock);
+            d.invoke_poll();
+            assert_eq!(d.get_selected_key(), keys[2]);
+            let rows = d.get_rows();
+            assert!(
+                !rows.iter().any(|r| r.text.contains("user 0:")
+                    || r.text.contains("assistant 0:")
+                    || r.text.contains("Token")),
+                "最新会话显示了旧读取或旧计量行"
+            );
+            if !d.get_loading() && rows.iter().any(|r| r.text.contains("快切终点的独有回答"))
+            {
+                let arrived = *got_end.get_or_insert_with(Instant::now);
+                if arrived.elapsed() >= Duration::from_millis(300) {
+                    break;
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(8),
+                "最终合成会话正文未到达：status={} rows={}",
+                d.get_status(),
+                rows.row_count()
+            );
+        }
+        eprintln!(
+            "真实隔离 Reader + UI 事件：三次选择 {selection_ms}ms，末次就绪后观察 300ms，未见旧正文回流。"
+        );
+    }
     let other_key = ledger
         .get_requests()
         .iter()
@@ -1971,4 +2032,263 @@ fn verify_session_lifecycle(s: &Screen) {
     drop((signals_tx, writes));
     bridge.join().unwrap();
     w.hide().unwrap();
+}
+
+/// 将虚构的阅读器数据交给正式 Slint 视图、时钟和软件渲染器；验证显示边界，不冒用桌面会话。
+#[test]
+#[ignore = "explicit frame-by-frame session acceptance"]
+fn batch3_session_transition_frames() {
+    use app::bridge::main_window::ui::SessionStagger;
+
+    let screen = Screen::new();
+    let folder = std::env::var_os("PIKATOK_BATCH3_SESSION_SHOTS").map(PathBuf::from);
+    if let Some(dir) = &folder {
+        fs::create_dir_all(dir).unwrap();
+    }
+    for (mode, name) in [(ThemeMode::Light, "light"), (ThemeMode::Dark, "dark")] {
+        let w = MainWindow::new().unwrap();
+        w.show().unwrap();
+        screen.resize(&w, 1., 1085, 678);
+        w.global::<Theme>().set_mode(mode);
+        scene(&w);
+        let d = w.global::<SessionData>();
+        let data = |title: &str| {
+            rows(
+                (0..12)
+                    .map(|i| {
+                        let text = if i == 0 {
+                            format!("{title}：{}", "首条很长，中英文 mixed. ".repeat(20))
+                        } else {
+                            format!("{title} · 第 {i} 条虚构消息")
+                        };
+                        SessionRow {
+                            kind: if i == 0 { 0 } else { 5 },
+                            turn: 0,
+                            item: i,
+                            rich: slint::StyledText::from_plain_text(&text),
+                            text: text.into(),
+                            ..Default::default()
+                        }
+                    })
+                    .collect(),
+            )
+        };
+        let toc = |name: &str| {
+            rows(
+                (0..3)
+                    .map(|i| SessionTurn {
+                        turn: i,
+                        question: format!("{name}目录 {}", i + 1).into(),
+                        answer: format!("{} 号虚构答复", i + 1).into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            )
+        };
+        d.on_directory_slot(|i| i);
+        d.on_append_stagger(|_, _, _, _| SessionStagger {
+            rank: -1,
+            started: 0,
+        });
+        let weak = w.as_weak();
+        d.on_clear_previous(move || {
+            if let Some(w) = weak.upgrade() {
+                w.global::<SessionData>().set_previous(ModelRc::default());
+                w.global::<SessionData>()
+                    .set_previous_directory(ModelRc::default());
+            }
+        });
+        let snap = |label: &str| {
+            let frame = screen.draw();
+            if let Some(dir) = &folder {
+                frame.save(dir, &format!("session-{name}-{label}"));
+            }
+            frame
+        };
+        d.set_rows(ModelRc::default());
+        d.set_directory(ModelRc::default());
+        d.set_status("".into());
+        d.set_loading(true);
+        d.set_opened(true);
+        screen.draw();
+        screen.advance(480);
+        let empty = snap("00-loading");
+        assert!(!d.get_presented(), "loading is not a presented transcript");
+        d.set_loading(false);
+        d.set_directory(toc("青禾"));
+        d.set_rows(data("青禾"));
+        screen.draw();
+        screen.advance(55);
+        snap("01-first-open-55ms");
+        screen.advance(500);
+        let settled = screen.draw();
+        assert!(d.get_presented());
+        assert!(
+            settled.body_ink_against(&empty, 405, 240) > 40,
+            "message glyphs must appear"
+        );
+
+        // 三行退场耗时 120 + 2×20 = 160ms，约第 107ms 开放下一批。
+        d.set_previous(d.get_rows());
+        d.set_previous_directory(d.get_directory());
+        d.set_previous_directory_top(0);
+        d.set_previous_directory_bottom(2);
+        d.set_previous_top(0);
+        d.set_previous_bottom(2);
+        d.set_presented(false);
+        d.set_selected_key("B".into());
+        d.set_directory(toc("早到乙"));
+        d.set_rows(data("早到乙"));
+        d.set_transition(d.get_transition() + 1);
+        screen.draw();
+        screen.advance(80);
+        snap("02-before-gate-80ms");
+        assert!(
+            !d.get_presented(),
+            "new rows arrived but are gated before two thirds"
+        );
+        screen.advance(38);
+        snap("03-overlap-118ms");
+        assert!(
+            d.get_presented(),
+            "new rows must start before the old layer ends"
+        );
+        assert!(
+            d.get_previous().row_count() > 0,
+            "overlap requires old rows"
+        );
+        screen.advance(64);
+        assert_eq!(d.get_previous().row_count(), 0, "exit snapshot expired");
+
+        // 300ms 内选择三次，只为最终选择送达迟到数据；不使用休眠和真实用户文件。
+        d.set_previous(d.get_rows());
+        d.set_previous_directory(d.get_directory());
+        d.set_previous_directory_top(0);
+        d.set_previous_directory_bottom(2);
+        d.set_previous_bottom(2);
+        d.set_presented(false);
+        d.set_rows(ModelRc::default());
+        d.set_directory(ModelRc::default());
+        d.set_loading(true);
+        for (i, key) in ["C", "D", "E"].iter().enumerate() {
+            d.set_selected_key((*key).into());
+            d.set_continue_exit(i != 0);
+            d.set_transition(d.get_transition() + 1);
+            screen.draw();
+            screen.advance(32);
+        }
+        screen.advance(160);
+        snap("04-after-gate-still-loading");
+        assert!(
+            !d.get_presented(),
+            "elapsed gate cannot substitute missing data"
+        );
+        d.set_loading(false);
+        d.set_directory(toc("末次戊"));
+        d.set_rows(data("末次戊"));
+        screen.draw();
+        screen.advance(65);
+        snap("05-late-enter");
+        assert!(d.get_presented());
+        assert_eq!(d.get_selected_key(), "E");
+        assert!(d.get_rows().row_data(0).unwrap().text.starts_with("末次戊"));
+
+        // 两批重叠的虚构输入验证实际事件与绘制；后端范围记账另有 RevealWaves 回归测试。
+        let windows = Rc::new(std::cell::RefCell::new(Vec::<(i32, i64)>::new()));
+        let starts = windows.clone();
+        let weak = w.as_weak();
+        d.on_append_wave(move |now, _| {
+            let window = weak.upgrade().unwrap();
+            starts
+                .borrow_mut()
+                .push((window.global::<SessionData>().get_reveal_row(), now));
+        });
+        let queried = windows.clone();
+        d.on_append_stagger(move |index, toc, old, _| {
+            if !toc
+                && !old
+                && let Some((_, started)) = queried.borrow().iter().find(|(row, _)| *row == index)
+            {
+                return SessionStagger {
+                    rank: 0,
+                    started: *started,
+                };
+            }
+            SessionStagger {
+                rank: -1,
+                started: 0,
+            }
+        });
+        let cleared = windows.clone();
+        d.on_clear_append_waves(move |_| cleared.borrow_mut().clear());
+        let short = |i: i32| {
+            let text = format!("追加示例第 {i} 条");
+            SessionRow {
+                kind: 5,
+                turn: 0,
+                item: i,
+                rich: slint::StyledText::from_plain_text(&text),
+                text: text.into(),
+                ..Default::default()
+            }
+        };
+        screen.advance(500);
+        let live = Rc::new(VecModel::from(vec![short(0)]));
+        d.set_rows(live.clone().into());
+        screen.draw();
+        for i in 1..=2 {
+            d.set_reveal_row(i);
+            live.push(short(i));
+            d.set_reveal_seq(d.get_reveal_seq() + 1);
+            screen.draw();
+            screen.advance(50);
+        }
+        {
+            let marks = windows.borrow();
+            assert_eq!(marks.len(), 2);
+            assert!((40..=65).contains(&(marks[1].1 - marks[0].1)));
+        }
+        snap("06-overlapping-append");
+        for i in 3..65 {
+            live.push(short(i));
+        }
+        screen.draw();
+        w.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(565., 430.),
+            delta_x: 0.,
+            delta_y: -290.,
+        });
+        screen.advance(48);
+        snap("07-scroll");
+        assert!(
+            windows.borrow().is_empty(),
+            "scroll must stop reveal immediately"
+        );
+        assert!(d.get_stream_offset() > 0., "body must scroll");
+        w.global::<Theme>().set_reduce_motion(true);
+        screen.draw();
+        screen.advance(8);
+        snap("06-reduce-motion");
+        d.set_rows(ModelRc::default());
+        d.set_directory(ModelRc::default());
+        for (label, msg) in [
+            ("07-empty", "会话没有可显示的消息"),
+            ("08-error", "读取失败"),
+        ] {
+            d.set_status(msg.into());
+            screen.advance(8);
+            let frame = snap(label);
+            assert!(
+                frame.body_ink_against(&empty, 405, 240) > 5,
+                "status must be drawn: {msg}"
+            );
+        }
+        w.hide().unwrap();
+    }
+}
+
+#[test]
+#[ignore = "explicit isolated reader race acceptance"]
+fn batch3_session_real_reader_rapid_switch() {
+    verify_session_lifecycle(&Screen::new(), true);
 }

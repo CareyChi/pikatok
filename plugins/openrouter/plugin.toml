@@ -33,3 +33,16 @@ id = "main"
 amount = { sub = [{ response = "balance", path = "/data/total_credits" }, { response = "balance", path = "/data/total_usage" }] }
 total = { response = "balance", path = "/data/total_credits" }
 currency = "USD"
+
+[[pricing.source]]
+id = "openrouter-models"
+url = "https://openrouter.ai/api/v1/models"
+provider = "openrouter"
+first_party = false
+format = "json"
+rows = "/data"
+unit = "per_token"
+filters = {"/pricing/prompt" = "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$", "/pricing/completion" = "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"}
+exclude = {"/pricing/input_cache_read" = "^-"}
+fields = {"model" = "/id", "input" = "/pricing/prompt", "output" = "/pricing/completion", "cache_read" = "/pricing/input_cache_read"}
+required_models = ["prime-intellect/intellect-4", "meta/muse-glimmer-1.5"]

@@ -64,7 +64,7 @@ use app::usage::{StartupReport, UsageConfig, UsageThread, load_usage_plugins};
 #[cfg(windows)]
 use app::{
     update_check::apply::{self, Handoff},
-    update_service::StartupHandoff,
+    update_service::{AutoUpdateSnapshot, RestartPage, RestartPresentation, StartupHandoff},
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use ingest::IngestError;
@@ -76,6 +76,8 @@ use slint::{
 use store::{ChangeSignal, StoreError};
 
 enum PricingEvent {
+    FetchStarted,
+    Sources(app::price_sources::FetchReport),
     Progress(u64, u64),
     Finished(Result<(), String>),
 }
@@ -219,6 +221,39 @@ thread_local! {
     static HANDOFF_PLATFORM_READY: RefCell<Option<HandoffPlatformReady>> = const { RefCell::new(None) };
     #[cfg(windows)]
     static HANDOFF_STARTUP_ERROR: RefCell<Option<Box<dyn Error>>> = const { RefCell::new(None) };
+    #[cfg(windows)]
+    static LAST_UI_ACTIVITY: Cell<Option<Instant>> = const { Cell::new(None) };
+    #[cfg(windows)]
+    static MAIN_WINDOW_FOCUSED: Cell<bool> = const { Cell::new(false) };
+    #[cfg(windows)]
+    static CREATING_SILENT_MAIN: Cell<bool> = const { Cell::new(false) };
+    #[cfg(windows)]
+    static UPDATE_HANDOFF_BUSY: Cell<bool> = const { Cell::new(false) };
+    #[cfg(windows)]
+    static AUTO_UPDATE_POLICY: RefCell<Option<AutoUpdatePolicy>> = const { RefCell::new(None) };
+}
+
+#[cfg(windows)]
+type AutoUpdatePolicy = Box<dyn Fn(app::settings::UpdateChannel) -> Option<AutoUpdateSnapshot>>;
+
+#[cfg(windows)]
+fn note_activity() {
+    LAST_UI_ACTIVITY.set(Some(Instant::now()));
+}
+
+#[cfg(windows)]
+fn note_window_activity(event: &winit::event::WindowEvent) {
+    use winit::event::WindowEvent;
+    if matches!(
+        event,
+        WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::KeyboardInput { .. }
+            | WindowEvent::Touch(_)
+            | WindowEvent::Ime(_)
+    ) {
+        note_activity();
+    }
 }
 
 fn run_ui_pump() {
@@ -1814,6 +1849,8 @@ fn register_window_callbacks<R>(
         let panel_weak = panel.as_weak();
         let main_weak = main_window.as_weak();
         panel.window().on_winit_window_event(move |_win, event| {
+            #[cfg(windows)]
+            note_window_activity(event);
             match event {
                 #[cfg(not(target_os = "windows"))]
                 winit::event::WindowEvent::Focused(false) => {
@@ -1955,6 +1992,14 @@ fn register_window_callbacks<R>(
         main_window
             .window()
             .on_winit_window_event(move |_win, event| {
+                #[cfg(windows)]
+                {
+                    note_window_activity(event);
+                    if let winit::event::WindowEvent::Focused(focused) = event {
+                        MAIN_WINDOW_FOCUSED.set(*focused);
+                        note_activity();
+                    }
+                }
                 match event {
                     winit::event::WindowEvent::ThemeChanged(theme) => {
                         if let (Some(p), Some(m)) = (panel_weak.upgrade(), main_weak.upgrade()) {
@@ -2165,6 +2210,85 @@ fn wait_for_handoff_platform(handoff: Handoff, install_dir: PathBuf) -> io::Resu
     Ok(())
 }
 
+#[cfg(windows)]
+fn automatic_page(window: &MainWindow) -> RestartPage {
+    if window.get_settings_open() {
+        RestartPage::Settings
+    } else if window.get_active_view() == app::bridge::main_window::ui::MainView::Pricing {
+        RestartPage::Pricing
+    } else {
+        RestartPage::Overview
+    }
+}
+
+#[cfg(windows)]
+async fn restore_automatic_window(
+    main: &MainWindow,
+    panel: &PanelWindow,
+    presentation: RestartPresentation,
+) -> Result<(), Box<dyn Error>> {
+    use app::bridge::main_window::ui::MainView;
+    let (page, minimize) = match presentation {
+        RestartPresentation::Hidden => return Ok(()),
+        RestartPresentation::Minimized { page } => (page, true),
+        RestartPresentation::Unfocused { page } => (page, false),
+    };
+    // Winit 初次显示的 active 标志取原生窗口属性；只有这个窗口禁用激活。
+    CREATING_SILENT_MAIN.set(true);
+    let native = main.window().winit_window().await;
+    CREATING_SILENT_MAIN.set(false);
+    let native = native?;
+    match page {
+        RestartPage::Overview => {}
+        RestartPage::Pricing => main.invoke_switch_view(MainView::Pricing),
+        RestartPage::Settings => {
+            main.set_settings_open(true);
+            main.invoke_settings_toggled(true);
+        }
+    }
+    apply_winit_theme(panel, Some(main), native.theme());
+    main.global::<Theme>().invoke_enable_theme_motion();
+    install_resize_frame(main.window())?;
+    let border = main.global::<Theme>().get_window_border();
+    main.set_compositor_frame(apply_frame_now(main.window(), border));
+    main.show()?;
+    if minimize {
+        app::platform::show_minimized_without_activation(main.window())?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn automatic_update_blocked(window: &MainWindow) -> bool {
+    use app::bridge::main_window::ui::{
+        AccountsData, OverviewData, PluginsData, PricingData, PricingRepriceState,
+        ProfileSwitchPhase, ProfilesData, StorageData, StoragePurgeState,
+    };
+    let accounts = window.global::<AccountsData>();
+    let profiles = window.global::<ProfilesData>();
+    let plugins = window.global::<PluginsData>();
+    let pricing = window.global::<PricingData>();
+    let storage = window.global::<StorageData>();
+    UPDATE_HANDOFF_BUSY.get()
+        || window.global::<OverviewData>().get_importing()
+        || accounts.get_editing()
+        || accounts.get_confirm_id() != 0
+        || profiles.get_editing()
+        || profiles.get_confirm_id() != 0
+        || profiles.get_switching()
+        || profiles.get_switch_phase() != ProfileSwitchPhase::Closed
+        || plugins.get_consent_open()
+        || plugins.get_clear_prompt_open()
+        || plugins.get_choosing_root_id()
+        || plugins.get_picking()
+        || pricing.get_editing()
+        || pricing.get_reprice_state() == PricingRepriceState::Running
+        || matches!(
+            storage.get_purge_state(),
+            StoragePurgeState::Confirm | StoragePurgeState::Running
+        )
+}
+
 fn run_ui<C: 'static>(
     context: UiContext<'_, C>,
     startup: UiStartup,
@@ -2241,7 +2365,9 @@ fn run_ui<C: 'static>(
         Rc::clone(&shared_settings),
     )));
     let handoff = update.startup_handoff();
-    if let Some(handoff) = &handoff {
+    if let Some(handoff) = &handoff
+        && handoff.restore.is_none()
+    {
         let (geometry, min_size) =
             update_ui::prepare_handoff(&main_window, &settings.window, &handoff.new_version);
         let mut ctrl = main_ctrl.borrow_mut();
@@ -2323,6 +2449,12 @@ fn run_ui<C: 'static>(
     {
         let control = pricing.control.clone();
         let events = pricing_events_tx;
+        if let Some(sources) = &pricing.sources {
+            views
+                .pricing()
+                .borrow_mut()
+                .set_source_control(sources.control.clone());
+        }
         views
             .pricing()
             .borrow_mut()
@@ -2442,6 +2574,75 @@ fn run_ui<C: 'static>(
         }
     };
 
+    #[cfg(windows)]
+    let auto_timer = {
+        note_activity();
+        MAIN_WINDOW_FOCUSED.set(false);
+        UPDATE_HANDOFF_BUSY.set(matches!(&startup, UiStartup::Handoff { .. }));
+        let weak = main_window.as_weak();
+        let ctrl = Rc::downgrade(&main_ctrl);
+        let popup = Rc::downgrade(&popup);
+        let settings = Rc::downgrade(&shared_settings);
+        let version = app::update_service::current_version();
+        AUTO_UPDATE_POLICY.set(Some(Box::new(move |channel| {
+            let window = weak.upgrade()?;
+            let ctrl = ctrl.upgrade()?;
+            let popup = popup.upgrade()?;
+            let settings = settings.upgrade()?.get();
+            if settings.developer.simulate_update
+                || !settings.update.automatic_for(&version)
+                || settings.update.channel_for(&version) != channel
+            {
+                return None;
+            }
+            let ctrl = ctrl.try_borrow().ok()?;
+            let presentation = if !ctrl.visible {
+                RestartPresentation::Hidden
+            } else {
+                let page = automatic_page(&window);
+                let (minimized, focused) = window
+                    .window()
+                    .with_winit_window(|native| (native.is_minimized(), native.has_focus()))?;
+                if minimized == Some(true) {
+                    RestartPresentation::Minimized { page }
+                } else if !focused && !MAIN_WINDOW_FOCUSED.get() {
+                    RestartPresentation::Unfocused { page }
+                } else {
+                    return None;
+                }
+            };
+            let geometry = ctrl.geometry.to_settings();
+            Some(AutoUpdateSnapshot {
+                presentation,
+                geometry,
+                idle_for: LAST_UI_ACTIVITY.get()?.elapsed(),
+                blocked: popup.try_borrow().ok()?.visible
+                    || app::tray::menu_is_open()
+                    || automatic_update_blocked(&window),
+            })
+        })));
+        let control = update.control();
+        control.set_auto_gate(move |channel| {
+            let (reply, answer) = crossbeam_channel::bounded(1);
+            slint::invoke_from_event_loop(move || {
+                let state = AUTO_UPDATE_POLICY
+                    .with_borrow(|policy| policy.as_ref().and_then(|p| p(channel)));
+                let _ = reply.send(state);
+            })
+            .ok()?;
+            answer.recv_timeout(Duration::from_secs(1)).ok().flatten()
+        });
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_secs(1),
+            move || {
+                control.try_automatic();
+            },
+        );
+        timer
+    };
+
     register_window_callbacks(
         &panel,
         &main_window,
@@ -2545,7 +2746,9 @@ fn run_ui<C: 'static>(
                 }
             };
             if from_handoff {
-                views.window_shown();
+                if main_ctrl.borrow().visible {
+                    views.window_shown();
+                }
             } else if tray.is_none() {
                 let run_shown_now = main_ctrl.borrow_mut().show(&main_window, &panel, &views);
                 if run_shown_now {
@@ -2598,6 +2801,7 @@ fn run_ui<C: 'static>(
             handoff,
             install_dir,
         } => {
+            let restore = handoff.restore;
             let handoff_backup = handoff.clone();
             let backup_install_dir = install_dir.clone();
             let cleanup_logger = Arc::clone(&logger);
@@ -2618,7 +2822,20 @@ fn run_ui<C: 'static>(
                                         ))
                                     })
                                     .transpose();
+                            if restore.is_some() {
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    UPDATE_HANDOFF_BUSY.set(false);
+                                    if let Err(error) = logged {
+                                        eprintln!("记录自动更新清理错误失败：{error}");
+                                    }
+                                    if let Err(error) = update.trigger_auto_check() {
+                                        eprintln!("触发启动检查更新失败：{error}");
+                                    }
+                                });
+                                return;
+                            }
                             let _ = main.upgrade_in_event_loop(move |main| {
+                                UPDATE_HANDOFF_BUSY.set(false);
                                 let result = logged.and_then(|_| {
                                     app::platform::set_window_topmost(main.window(), false)
                                 });
@@ -2640,37 +2857,55 @@ fn run_ui<C: 'static>(
                 }
             })));
 
-            let main = main_window.clone_strong();
-            let panel = panel.clone_strong();
-            let ctrl = Rc::clone(&main_ctrl);
-            slint::spawn_local(async move {
-                let result = async {
-                    let native = main.window().winit_window().await?;
-                    apply_winit_theme(&panel, Some(&main), native.theme());
-                    main.global::<Theme>().invoke_enable_theme_motion();
-                    install_resize_frame(main.window())?;
-                    let border = main.global::<Theme>().get_window_border();
-                    main.set_compositor_frame(apply_frame_now(main.window(), border));
-                    update_ui::apply_handoff_region(&main)?;
-                    main.show()?;
-                    update_ui::mark_handoff_shown();
-                    app::platform::set_window_topmost(main.window(), true)?;
-                    ctrl.borrow_mut().visible = true;
-                    app::platform::on_first_handoff_paint(move |paint| {
-                        if let Err(error) =
-                            paint.and_then(|()| wait_for_handoff_platform(handoff, install_dir))
-                        {
-                            notify_handoff_platform(Err(error));
-                        }
-                    });
-                    native.request_redraw();
-                    Ok::<(), Box<dyn Error>>(())
-                }
-                .await;
-                if let Err(error) = result {
-                    fail_handoff_startup(error);
-                }
-            })?;
+            if let Some(presentation) = restore {
+                let main = main_window.clone_strong();
+                let panel = panel.clone_strong();
+                let ctrl = Rc::clone(&main_ctrl);
+                slint::spawn_local(async move {
+                    let result = async {
+                        restore_automatic_window(&main, &panel, presentation).await?;
+                        ctrl.borrow_mut().visible = presentation != RestartPresentation::Hidden;
+                        wait_for_handoff_platform(handoff, install_dir)?;
+                        Ok::<(), Box<dyn Error>>(())
+                    }
+                    .await;
+                    if let Err(error) = result {
+                        fail_handoff_startup(error);
+                    }
+                })?;
+            } else {
+                let main = main_window.clone_strong();
+                let panel = panel.clone_strong();
+                let ctrl = Rc::clone(&main_ctrl);
+                slint::spawn_local(async move {
+                    let result = async {
+                        let native = main.window().winit_window().await?;
+                        apply_winit_theme(&panel, Some(&main), native.theme());
+                        main.global::<Theme>().invoke_enable_theme_motion();
+                        install_resize_frame(main.window())?;
+                        let border = main.global::<Theme>().get_window_border();
+                        main.set_compositor_frame(apply_frame_now(main.window(), border));
+                        update_ui::apply_handoff_region(&main)?;
+                        main.show()?;
+                        update_ui::mark_handoff_shown();
+                        app::platform::set_window_topmost(main.window(), true)?;
+                        ctrl.borrow_mut().visible = true;
+                        app::platform::on_first_handoff_paint(move |paint| {
+                            if let Err(error) =
+                                paint.and_then(|()| wait_for_handoff_platform(handoff, install_dir))
+                            {
+                                notify_handoff_platform(Err(error));
+                            }
+                        });
+                        native.request_redraw();
+                        Ok::<(), Box<dyn Error>>(())
+                    }
+                    .await;
+                    if let Err(error) = result {
+                        fail_handoff_startup(error);
+                    }
+                })?;
+            }
         }
     }
 
@@ -2729,6 +2964,8 @@ fn run_ui<C: 'static>(
         for event in pricing_events.try_iter() {
             let mut pricing = pricing_view.borrow_mut();
             match event {
+                PricingEvent::FetchStarted => pricing.report_fetch_started(),
+                PricingEvent::Sources(report) => pricing.report_sources(report),
                 PricingEvent::Progress(done, total) => pricing.report_reprice_progress(done, total),
                 PricingEvent::Finished(result) => pricing.report_reprice_finished(result),
             }
@@ -2815,9 +3052,15 @@ fn run_ui<C: 'static>(
             c.drain_async_results(&main_win);
         }
         while activate_rx.try_recv().is_ok() {
+            #[cfg(windows)]
+            note_activity();
             open_main_tx();
         }
         for action in actions.try_iter() {
+            #[cfg(windows)]
+            if !matches!(action, TrayAction::HoverLeave) {
+                note_activity();
+            }
             match action {
                 TrayAction::HoverEnter(_) | TrayAction::OpenPanel => {
                     tray_panel.open(action, startup_done, &progress);
@@ -2915,6 +3158,11 @@ fn run_ui<C: 'static>(
     let result = slint::run_event_loop_until_quit();
     // 释放处理闭包持有的托盘与设置保存句柄，设置线程才能退出。
     drop(UI_PUMP.take());
+    #[cfg(windows)]
+    {
+        drop(AUTO_UPDATE_POLICY.take());
+        drop(auto_timer);
+    }
     UI_SETTINGS.set(Weak::new());
     *activation = activation_thread.take();
     #[cfg(windows)]
@@ -2959,11 +3207,21 @@ fn run(startup: StartupMode) -> Result<(), Box<dyn Error>> {
                 issue.line, issue.column
             ))?;
         }
+        #[cfg(windows)]
+        if matches!(&startup, StartupMode::Handoff(_)) {
+            apply::verify_current_install(program_dir)?;
+        }
         let builtin_dir = program_dir.join(resources::BUILTIN_DIR);
         resources::init(
             &builtin_dir.join("plugins"),
             &builtin_dir.join("prices.json"),
         )?;
+        #[cfg(windows)]
+        if matches!(&startup, StartupMode::Normal(_))
+            && let Err(error) = apply::cleanup_stale_update(program_dir)
+        {
+            logger.write_line(&format!("启动清理更新目录失败：{error}"))?;
+        }
         assemble(startup, program_dir, &data_dir, &settings, &logger)
     })();
     if let Err(error) = &result {
@@ -3012,6 +3270,7 @@ fn assemble(
         UiStartup::Normal(_) => None,
         #[cfg(windows)]
         UiStartup::Handoff { handoff, .. } => Some(StartupHandoff {
+            restore: handoff.restore,
             old_version: handoff.old_version.clone(),
             new_version: handoff.new_version.clone(),
         }),
@@ -3065,6 +3324,24 @@ fn assemble(
                     wake_ui();
                 }),
             })?);
+        let source_events = pricing_events_tx.clone();
+        let source_start = pricing_events_tx.clone();
+        let source_reprice = pricing_service.control.clone();
+        pricing_service.sources = Some(app::price_sources::SourceService::spawn(
+            data_dir.to_path_buf(),
+            db_path.clone(),
+            move || {
+                let _ = source_start.send(PricingEvent::FetchStarted);
+                wake_ui();
+            },
+            move |report| {
+                if report.changed {
+                    let _ = source_reprice.request_reprice();
+                }
+                let _ = source_events.send(PricingEvent::Sources(report));
+                wake_ui();
+            },
+        )?);
         let rates_handle = rates_service.insert(spawn_rates_service(RatesServiceConfig {
             data_dir: data_dir.to_path_buf(),
             on_updated: Box::new(wake_ui),
@@ -3094,7 +3371,7 @@ fn assemble(
         let backend = slint::BackendSelector::new().backend_name("winit".into());
         #[cfg(target_os = "windows")]
         let backend = backend.with_winit_window_attributes_hook(|attributes| {
-            attributes.with_active(!CREATING_PANEL.get())
+            attributes.with_active(!CREATING_PANEL.get() && !CREATING_SILENT_MAIN.get())
         });
         backend.select()?;
         let bridge_ref = bridge.insert(Rc::new(Bridge::new_with_settings_file(

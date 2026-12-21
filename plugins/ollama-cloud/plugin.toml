@@ -36,3 +36,15 @@ id = "purchased"
 label = "已购买额度"
 amount = { response = "balance", path = "/purchased/balance_usd" }
 currency = "USD"
+
+[[pricing.source]]
+id = "ollama-cloud-pricing"
+url = "https://ollama.com/pricing"
+provider = "ollama"
+first_party = false
+format = "table"
+required_headers = ["Model", "Input", "Cached input", "Output"]
+filters = {"Input" = "^\\$[0-9]+(?:\\.[0-9]+)?$", "Output" = "^\\$[0-9]+(?:\\.[0-9]+)?$"}
+exclude = {"Model" = "(?i)off-peak"}
+fields = {"model" = "Model", "input" = "Input", "output" = "Output", "cache_read" = "Cached input"}
+required_models = ["beam", "gemma4"]
