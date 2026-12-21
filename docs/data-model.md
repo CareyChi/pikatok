@@ -11,6 +11,8 @@
 - 新增的表以新迁移加入，不修改已发布的迁移。
 - 迁移 12 在 `migration_12.sql` 中登记独立的会话短名回填待办 `prompt_backfill_v12`，并为待办保存失败尝试的文件标识、大小和修改时间。该回填不另设迁移。回填不重放账本；用量行、费用、请求数、日汇总、来源游标和插件摘要（`usage_digest`、`dedup_digest`）均逐项不变。
 
+- 迁移 14 仅建立账户额度组可见性，原有组按声明默认值显示；不对 v13 的快照作回填。
+
 ## 2. 数据表
 
 时间一律存 UTC Unix 毫秒（`INTEGER`）。金额存纳元（`INTEGER`），附币种。token 计数存 `INTEGER`。例外：额度来源返回的数值（`quota_snapshots` 的 `used`、`limit`、`amount`、`total` 与提醒阈值 `alerts_sent.threshold`）单位与精度由来源决定，存十进制字符串（`TEXT`）。插件 id、数据流 id 为插件清单中的字符串。
@@ -148,6 +150,10 @@
 
 自动账户每个插件至多一个：`UNIQUE(plugin_id) WHERE auto = 1`。
 
+### `quota_group_visibility`
+
+迁移 14 新建 `quota_group_visibility(account_id INTEGER NOT NULL, group_name TEXT NOT NULL, visible INTEGER NOT NULL CHECK(visible IN (0,1)))`，主键为 `(account_id, group_name)`；`account_id` 引用 `quota_accounts.id` 并级联删除。只写用户实际选择；无行时取声明默认值，未声明组仍显示。不改既有账户、快照、账本或分组名。拖动依旧写 `quota_accounts.sort`，按拖动前显示顺序整组挪位，选用 `quota.order = "manual"`；不为额度组另存顺序。
+
 ### `quota_snapshots`
 
 迁移 13 只新增可空的 `window_group` 列；不改已有额度项目标识、历史数据或用量账本。
@@ -227,8 +233,8 @@ order = "remaining"         # 账户排序：remaining（剩余比例升序）| 
 order = []                # 软件顺序（插件 id 数组），设置的插件列表与概览客户端按钮共用；未列出的插件排在最后，按 id 排序
 
 [update]
-automatic = false           # 自动检查更新：开启后启动时检查一次，之后距上次检查（含手动）结束满 5 分钟再检查；关闭后不再自动检查
-channel = "release"        # 更新通道：release（正式版）| nightly（每日构建）
+automatic = false           # Windows 正式版自动安装偏好；每日构建强制有效但不改此值。检查与提示不受此项控制
+# channel = "release"       # 仅用户主动选后写入 release 或 nightly；未写按实际构建（含 +提交号为 nightly，否则 release），保留原显式值
 
 [developer]
 unlocked = false            # 开发者设置已解锁（ui.md §4.6）

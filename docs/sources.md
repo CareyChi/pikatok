@@ -391,8 +391,8 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 **`antigravity`**
 
 - 来源：[官方 CLI usage 文档](https://antigravity.google/docs/cli/commands/usage)。2026-12-21 本机 agy 1.6.1 核实 `agy usage --json`，程序使用自己的登录状态，不需要插件读取令牌；本体每 300 秒查询一次。
-- 映射：成功响应的 `status` 为 `SUCCESS`。`command.data.groups[]` 的 `name` 为行标题；在各组的 `buckets[]` 中按 `window` 取 `5h` 和 `weekly`，不依赖返回顺序。`id` 标识窗口，`remaining_fraction` 是 0–1 的剩余比例。`reset_time` 为 RFC 3339 UTC；满额时可缺失，只留空该时间，不丢窗口。
-- 公开样本使用虚构组与数值；既不收录真实输出，也不保留账户信息。
+- 映射：成功响应的 `status` 为 `SUCCESS`。`command.data.groups[]` 的 `name` 为行标题；在各组的 `buckets[]` 中按 `window` 取 `5h` 和 `weekly`，不依赖返回顺序。`id` 标识窗口，`remaining_fraction` 是 0–1 的剩余比例。`reset_time` 为 RFC 3339 UTC；原始剩余比例恰好为 1 时不显示倒计时，保留额度窗口；比例未满且有重置时间时显示倒计时，即便显示精度下看起来已满。
+- 组名精确匹配：`Gemini Models` 默认显示并排在首行；`Claude and GPT models` 默认隐藏，开启后在次行显示 Claude 角标。5 小时窗口满额时，前者返回的 `reset_time` 为查询时刻加 5 小时，后者没有该字段；两种情况均不显示倒计时。公开样本保留协议组名，窗口标识、比例和时刻均为虚构，不含真实账户输出。
 
 **`claude-code`**
 
@@ -500,3 +500,47 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | `zcode` | [直链](https://raw.githubusercontent.com/zai-org/ZCode/main/packages/desktop/build/icons/512x512.png) | 2026-12-09 |
 | `zenmux` | [直链](https://avatars.githubusercontent.com/u/234901775?v=4) | 2026-12-09 |
 | `zhipu-coding` | [直链](https://bigmodel.cn/static/images/favicon.png) | 2026-12-09 |
+
+## 5. 按量定价来源
+
+登记单位是插件而不是客户端安装。官方来源须能不登录地稳定读出模型和按量单价；订阅价、免费额度、积分倍率或客户端支持某厂商均不等同于该厂商的 token 单价。中转和网关公布的售价只属于自己的命名空间。相同 URL 和规则可由多个清单共用一次请求。没有可核对的公开按量来源就不声明，保留逐插件原因；实测核对日、官方页面、单位、厂商归属以及模型抽查随对应声明维护。不把示例 URL、页面文本或未经验证的推测当作有效来源。
+
+内置第三方依次为 [LiteLLM](https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json)、[models.dev](https://models.dev/api.json) 和 [OpenRouter](https://openrouter.ai/api/v1/models)。第三方字段的单位要用相同模型的官方价核对，不能由字段名推定。第三方表与官方价不一致时按 [定价优先级](pricing.md) 选择，不能取平均。
+
+### 5.1 内置插件登记（2026-12-22 核对）
+
+这里的原厂与网关描述只用于定价命名空间；不代表这些客户端只支持对应厂商。网关只匹配自身前缀，Use Your Own Key（自带密钥，绕过网关）的用量不按网关收费。线上声明仅纳入能辨认模型、档位、用量单位的行，未录行继续按较低层来源或保持未定价；曾成功抓取过的模型后来未再出现或被过滤时，保留上次成功的价格。
+
+| 插件 | 类型和公开来源 | 已声明范围与限制 |
+| --- | --- | --- |
+| `antigravity`、`gemini-cli` | 原厂，[Google AI Studio](https://ai.google.dev/gemini-api/docs/pricing) | 首页重定向只允许到 `aistudio.google.com`；按结构自动抽取全部按 token 计价文本模型的 Standard 价（USD/百万，含文本/音频同格时仅取文本价、按提示长度分档如 `≤ 200k` / `> 200k` 逐档提取，不枚举型号）；单元格写有未来生效日或限时价（如 `gemini-3.8-flash`、`gemini-3.6-flash`）、纯音频/图像/视频/嵌入模型与未上页模型不抽取，已核价行由快照提供；Antigravity 的 Claude 路由不算 Google 自营 |
+| `claude-code` | 原厂，[Anthropic](https://platform.claude.com/docs/en/about-claude/pricing.md) | 标准文本输入、输出、缓存读及按 TTL 的写入；Haiku 5.5 保留输入档位，未抽取的 Fast 走快照 |
+| `codex` | 原厂，[OpenAI](https://developers.openai.com/api/docs/pricing.md) | 标准与 Fast；只在确有对应报价时录短/长档与缓存，不套用 Batch 等价 |
+| `deepseek`、`deepseek-harness` | 原厂，[DeepSeek](https://api-docs.deepseek.com/quick_start/pricing.md) | 对有错峰的两款记录明确的峰时目录等价价，不用低价估整天、不冒充实际账单。根据表内当前的服务版本映射 Flash/Pro 端点 |
+| `grok-build` | 原厂，[xAI](https://docs.x.ai/developers/models.md) | 重定向只允许到 `docs.grok.com`；文本标准价和严格小于 200,000 的整单档，其他层级走快照 |
+| `kimi-code` | 原厂，[Moonshot](https://platform.kimi.ai/docs/pricing/chat) | 匿名页面内嵌静态行，分别取不同型号及缓存时长，不运行页面脚本 |
+| `mcode`、`minimax-coding` | 原厂，[MiniMax](https://platform.minimax.io/docs/pricing/overview.md) | 国际自营实时推理；US Hosting (by partners) 和同表第三方不录，已核对的历史 M3 标准/优先价留在快照 |
+| `qoder-cn` | 母公司的原厂来源，[阿里云国际百炼](https://www.alibabacloud.com/help/en/model-studio/model-pricing.md) | 只取新加坡表明确标为 International 的通义千问等价价，不是 Qoder Credits 或自有账单；不套给其他原厂模型 |
+| `codebuddy`、`codebuddy-ide`、`workbuddy` | 母公司的原厂来源，[腾讯混元](https://www.tencentcloud.com/document/product/1300/78937) | 仅自有 Hy 文本模型国际目录价，包含缓存读；其他厂商和套餐折扣不从此表带入 |
+| `raccoon-work` | 原厂，[SenseTime](https://www.sensetime.com/en/news/sensenova-6-9-flash-20261216-1725) | 6.9 Flash 英文官方每百万 USD 报价；自营模型不与转售模型或账户积分混为一谈 |
+| `stepfun` | 原厂，[阶跃星辰](https://platform.stepfun.ai/docs/en/guides/pricing/details) | 英文页明示按百万 token 的推理模型；TTS/分钟/字符价不录 |
+| `xiaomi-mimo`、`xiaomi-mimo-token-plan` | 原厂，[小米 MiMo](https://mimo.mi.com/docs/en-US/price/pay-as-you-go) | Overseas → Real-time API，不匹配 Batch、中国区、音频或套餐配额 |
+| `zcode`、`zhipu-coding` | 原厂，[Z.AI](https://docs.z.ai/guides/overview/pricing.md) | 国际纯文本按量报价；存储小时费不是写入单价 |
+| `novita` | 网关，[Novita 模型接口](https://api.novita.ai/v3/openai/models) | 取 `price_per_m_decimal` 上的每百万 USD，不把内部缩放整数当美元 |
+| `openrouter` | 网关，[OpenRouter 模型接口](https://openrouter.ai/api/v1/models) | 输入、输出、缓存读字段为每 token USD，相同解析规则和内置后备共用请求 |
+| `zenmux` | 网关，[ZenMux 模型接口](https://zenmux.ai/api/v1/models) | 只收能无歧义合并的每百万 token USD 价，含分档、峰谷或未标条件相异价格的行不擅自取最便宜值 |
+| `ollama-cloud` | 网关，[Ollama Cloud](https://ollama.com/pricing) | 只取常规 PAYG，非本地 Ollama 或套餐，错峰和只有一侧价格的行不混入 |
+| `opencode` | 网关，[OpenCode Console Models](https://opencode.ai/docs/console/models/) | 用同页官方模型 ID 对照付费行；促销与原价混在一个单元格时不自动猜，也不适用于自带密钥 |
+| `box-agent` | 无自家公开按量价 | 多供应商 CLI；原有嵌入价仅对本插件补充，不推广成其他来源的正式价 |
+| `newapi`、`sub2api` | 无统一公开按量价 | 自建网关；各运营实例独立配渠道/倍率，不能认定任一网站报价适用于所有部署 |
+| `pi`、`oh-my-pi` | 无自家公开按量价 | 通用自带密钥客户端，不运营一个覆盖所有支持模型的统一售价 |
+| `lang-en` | 不适用 | 界面语言包，不承载用量或价格 |
+
+内置通用官方来源另有 [BytePlus ModelArk](https://docs.byteplus.com/en/docs/modelark/model-pricing?redirect=1)。没有对应的内置客户端插件，不冒用别家清单。报价来自内嵌 JSON 中的 Markdown，限定 ByteDance、文本 Standard、128K/256K；不视其他厂商为 BytePlus 原厂。原官网按量来源、后备映射和抓取规则由声明数据控制，不按用户账户或设备来选。
+
+### 5.2 第三方单位和归属
+
+- LiteLLM 的 `input_cost_per_token` 等按 USD/token 原始十进制读取；以 Claude Sonnet 5.5 的输入 `0.000002` 为例，即 USD 2/百万，和官方页一致。发现价格带条件但缺失对应输入或输出、或出现未映射的价格阈值时跳过该行，不按无上限基础价替代；明确按缓存时长的字段不是上下文档位。
+- models.dev 的 `cost.input` 等已经按 USD/百万；Claude Sonnet 5.5 的 `cost.input = 2` 与同一官方价格一致。只读有明确厂商映射和格式可判定的字段，不能把账户方案或同名转售模型当成原厂。
+- OpenRouter 的 `pricing.prompt`、`completion`、`input_cache_read` 同为 USD/token。自身的 `openrouter/厂商/模型` 命名确保不会越权覆盖裸模型。
+- 源数据出现与当前结构不可表示的组合、非 token 计量或不能判定的多档时，不回落到便宜档或填零。定价页所列来源状态反映最近一次获取和解析是否成功，并保留该来源上一次成功记录。
