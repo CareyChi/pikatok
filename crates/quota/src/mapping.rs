@@ -130,6 +130,15 @@ fn label(minutes: u32) -> String {
     }
 }
 fn window(mapping: &Window, scope: &Scope<'_>) -> Result<QuotaWindow, Failure> {
+    let group = match mapping.group.as_ref() {
+        None => None,
+        Some(expr) => Some(
+            string(Some(expr), scope, true)
+                .map_err(|_| Failure::Invalid)?
+                .filter(|name| !name.trim().is_empty())
+                .ok_or(Failure::Invalid)?,
+        ),
+    };
     let id = string(Some(&mapping.id), scope, true)?.ok_or(Failure::Missing)?;
     let unit = unit(
         string(mapping.unit.as_ref(), scope, false)?.as_deref(),
@@ -168,6 +177,7 @@ fn window(mapping: &Window, scope: &Scope<'_>) -> Result<QuotaWindow, Failure> {
         _ => return Err(Failure::Invalid),
     };
     Ok(QuotaWindow {
+        group,
         id,
         label: string(mapping.label.as_ref(), scope, false)?.or_else(|| window_minutes.map(label)),
         used_ppm,

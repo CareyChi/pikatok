@@ -163,6 +163,39 @@ pub(super) fn decimal_from_json(text: &str) -> Result<Decimal, EvalError> {
     Ok(number.plain()?.parse()?)
 }
 
+/// 将额度比例一次性舍入到 ppm，不经固定小数位中间值，以保留半值两侧的差异。
+pub(super) fn fraction_ppm_from_json(text: &str) -> Result<i128, EvalError> {
+    let Scientific {
+        sign,
+        point,
+        digits,
+    } = Scientific::parse(text)?;
+    if sign == 0 {
+        return Ok(0);
+    }
+    if sign < 0 || point > 1 || (point == 1 && digits != "1") {
+        return Err(EvalError::Range);
+    }
+    if point == 1 {
+        return Ok(1_000_000);
+    }
+    if point < -6 {
+        return Ok(0);
+    }
+
+    let zeroes = usize::try_from(-point).map_err(|_| EvalError::Range)?;
+    let mut decimal_digits =
+        std::iter::repeat_n(0_u8, zeroes).chain(digits.bytes().map(|digit| digit - b'0'));
+    let mut ppm = 0_i128;
+    for _ in 0..6 {
+        ppm = ppm * 10 + i128::from(decimal_digits.next().unwrap_or_default());
+    }
+    let guard = decimal_digits.next().unwrap_or_default();
+    let round_up =
+        guard > 5 || (guard == 5 && (ppm % 2 == 1 || decimal_digits.any(|digit| digit != 0)));
+    Ok(ppm + i128::from(round_up))
+}
+
 pub(super) fn plain_json_number(text: &str) -> Result<String, EvalError> {
     Scientific::parse(text)?.plain()
 }
@@ -238,4 +271,37 @@ pub(super) fn integer_from_json(text: &str) -> Result<i128, EvalError> {
     plain.push_str(&digits);
     plain.extend(std::iter::repeat_n('0', point as usize - digits.len()));
     plain.parse().map_err(|_| EvalError::Range)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_fraction_rounds_once_at_the_exact_ppm_boundary() {
+        for (source, expected) in [
+            ("0", 0),
+            ("1.000000000000", 1_000_000),
+            ("0.999999999993", 1_000_000),
+            ("0.199999499999", 199_999),
+            ("0.2000005", 200_000),
+            ("0.200000500001", 200_001),
+            ("0.2000015", 200_002),
+            ("5e-7", 0),
+            ("5.0000001e-7", 1),
+            ("2e-1000", 0),
+        ] {
+            assert_eq!(
+                fraction_ppm_from_json(source).unwrap(),
+                expected,
+                "{source}"
+            );
+        }
+        for invalid in ["-0.00000000001", "1.000000000001", "2", "1.1e10"] {
+            assert!(
+                matches!(fraction_ppm_from_json(invalid), Err(EvalError::Range)),
+                "{invalid}"
+            );
+        }
+    }
 }

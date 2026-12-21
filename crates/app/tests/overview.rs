@@ -164,6 +164,7 @@ fn save_account(writer: &Sender<WriteRequest>, label: &str, sort: i32) {
 /// 一个虚构额度窗口：标签、时长、已用百分比与距现在的重置秒数。
 fn quota_window(label: &str, minutes: u32, percent: u32, reset_in: i64) -> QuotaWindow {
     QuotaWindow {
+        group: None,
         id: label.into(),
         label: Some(label.into()),
         used_ppm: percent * 10_000,

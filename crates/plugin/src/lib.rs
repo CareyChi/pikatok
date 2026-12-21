@@ -425,18 +425,75 @@ pub enum Conversion {
     Int,
     Decimal,
     String,
+    FractionPpm,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = crate::schema::quota_sources_schema)]
 pub struct Quota {
     pub hosts: Vec<String>,
     pub account: AccountMode,
     pub refresh_secs: Option<u64>,
+    #[serde(default)]
     pub request: Vec<QuotaRequest>,
+    #[serde(default)]
+    pub command: Vec<QuotaCommand>,
     pub error: Option<Vec<QuotaError>>,
     pub report: QuotaMapping,
 }
+impl Quota {
+    pub fn has_response(&self, id: &str) -> bool {
+        self.request.iter().any(|r| r.id == id) || self.command.iter().any(|c| c.id == id)
+    }
+}
+
+/// 由发布者在构建期审核的程序与精确参数；不从用户插件目录加载。
+pub const SUPPORTED_QUOTA_COMMANDS: &[(&str, &[&str])] =
+    include!(concat!(env!("OUT_DIR"), "/quota_commands.rs"));
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = crate::schema::quota_command_schema)]
+pub struct QuotaCommand {
+    pub id: String,
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl QuotaCommand {
+    /// 程序位置由宿主解析，清单只能使用已经批准的固定调用形态。
+    pub fn is_supported(&self) -> bool {
+        self.valid_program()
+            && self.valid_args()
+            && SUPPORTED_QUOTA_COMMANDS.iter().any(|(p, args)| {
+                self.program == *p
+                    && self
+                        .args
+                        .iter()
+                        .map(String::as_str)
+                        .eq(args.iter().copied())
+            })
+    }
+
+    fn valid_program(&self) -> bool {
+        let name = &self.program;
+        !name.is_empty()
+            && name.len() <= 128
+            && name.as_bytes()[0].is_ascii_alphanumeric()
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+            && !name.ends_with('.')
+    }
+
+    fn valid_args(&self) -> bool {
+        self.args
+            .iter()
+            .all(|a| !a.contains("{{") && !a.contains("}}") && !a.chars().any(char::is_control))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountMode {
@@ -495,6 +552,8 @@ enum QuotaErrorKindSchema {
     Rejected,
     BadInput,
     BadResponse,
+    ProgramMissing,
+    ProgramFailed,
 }
 mod quota_error_kind {
     use super::QuotaErrorKindSchema as K;
@@ -511,6 +570,8 @@ mod quota_error_kind {
             K::Rejected => model::QuotaErrorKind::Rejected,
             K::BadInput => model::QuotaErrorKind::BadInput,
             K::BadResponse => model::QuotaErrorKind::BadResponse,
+            K::ProgramMissing => model::QuotaErrorKind::ProgramMissing,
+            K::ProgramFailed => model::QuotaErrorKind::ProgramFailed,
         })
     }
 }
@@ -534,6 +595,7 @@ pub struct Window {
     pub optional: Option<bool>,
     pub id: StringExpr,
     pub label: Option<StringExpr>,
+    pub group: Option<StringExpr>,
     pub used_percent: Option<Expr>,
     pub used: Option<Expr>,
     pub limit: Option<Expr>,

@@ -68,6 +68,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migration_10.sql"),
     include_str!("migration_11.sql"),
     include_str!("migration_12.sql"),
+    include_str!("migration_13.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 

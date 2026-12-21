@@ -34,6 +34,28 @@ pub(crate) fn detect_schema(schema: &mut Schema) {
     obj.insert("anyOf".to_owned(), Value::Array(any));
 }
 
+pub(crate) fn quota_sources_schema(schema: &mut Schema) {
+    schema.as_object_mut().expect("额度为对象").insert(
+        "anyOf".into(),
+        json!([
+            {"required":["request"], "properties":{"request":{"minItems":1}}},
+            {"required":["command"], "properties":{"command":{"minItems":1}}}
+        ]),
+    );
+}
+
+pub(crate) fn quota_command_schema(schema: &mut Schema) {
+    let p = schema
+        .as_object_mut()
+        .expect("额度命令为对象")
+        .get_mut("properties")
+        .unwrap();
+    p["id"]["pattern"] = json!(r"\S");
+    p["program"]["maxLength"] = json!(128);
+    p["program"]["pattern"] = json!(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9_-])?$");
+    p["args"]["items"]["not"] = json!({"pattern":r"\{\{|\}\}|[\u0000-\u001f\u007f-\u009f]"});
+}
+
 /// 生成插件清单的 JSON Schema。
 pub fn manifest_schema_json() -> String {
     let mut schema = SchemaGenerator::default().into_root_schema_for::<Manifest>();

@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::{Conversion, Expr, ExprKey, FilePart, TimeFormat};
 
 pub use condition::eval_condition;
-use number::{Number, integer_from_json, plain_json_number};
+use number::{Number, fraction_ppm_from_json, integer_from_json, plain_json_number};
 
 fn compiled_regex(pattern: &str) -> Result<Arc<Regex>, EvalError> {
     // 清单模式按字符串复用，生命周期与进程一致。
@@ -278,6 +278,15 @@ fn convert(value: Value, conversion: &Conversion) -> Result<Value, EvalError> {
         },
         Conversion::Decimal => Ok(Value::Decimal(to_decimal(value)?)),
         Conversion::String => Ok(Value::String(decimal_text(value)?)),
+        Conversion::FractionPpm => {
+            let text = match value {
+                Value::Json(Json::Number(number)) => number.to_string(),
+                Value::Integer(integer) => integer.to_string(),
+                Value::Decimal(decimal) => decimal.to_string(),
+                _ => return Err(EvalError::Type("0 到 1 的数字")),
+            };
+            Ok(Value::Integer(fraction_ppm_from_json(&text)?))
+        }
     }
 }
 
@@ -497,7 +506,10 @@ impl Evaluator<'_, '_> {
                 Some(json_value(&literal(default)?))
             }
             (Some(Value::Json(Json::Null)), None)
-                if !matches!(expr.r#as, Some(Conversion::String)) =>
+                if !matches!(
+                    expr.r#as,
+                    Some(Conversion::String | Conversion::FractionPpm)
+                ) =>
             {
                 None
             }

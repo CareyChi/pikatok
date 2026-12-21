@@ -21,7 +21,7 @@
 | `pi` | Pi | jsonl | — | 已核实（2026-12-07，本机会话数据，客户端版本未记录） |
 | `oh-my-pi` | Oh My Pi | jsonl | — | 已核实（2026-12-08，官方仓库，无本机数据，仅样本验证） |
 | `mcode` | MCode | sqlite | — | 已核实（2026-12-07，本机数据，客户端版本未记录） |
-| `antigravity` | Antigravity（agy） | jsonl | — | 已核实（2026-12-07，agy 1.5.25，仅 `antigravity-cli` 目录） |
+| `antigravity` | Antigravity（agy） | jsonl | 本机官方额度查询（§3.1） | 用量：2026-12-07，agy 1.5.25，仅 `antigravity-cli` 目录；额度：2026-12-21，agy 1.6.1 |
 | `kimi-code` | Kimi Code | jsonl | — | 已核实（2026-12-07，kimi-code 2.5.2） |
 | `zcode` | ZCode | sqlite | — | 已核实（2026-12-08，官方仓库，无本机数据，仅样本验证） |
 | `qoder-cn` | Qoder-CN CLI | jsonl | — | 已核实（2026-12-07，客户端 1.1.69–1.1.106） |
@@ -140,7 +140,7 @@
 
 ### 2.8 `antigravity`
 
-- 状态：已核实（2026-12-07，agy 1.5.25，仅 `antigravity-cli` 目录）。
+- 用量核实：2026-12-07，agy 1.5.25，仅 `antigravity-cli` 目录。额度的独立来源与版本见 §3.1，不从用量日志推算订阅余量。
 - 用量日志目录：`{home}/.gemini/antigravity-cli/brain`。单独的会话摘要数据库见 §2.19。`antigravity/brain` 与 `antigravity-ide/brain` 本机只有 `task.md` 等产物与 `overview.txt`，无 transcript；`antigravity-acp/brain` 本机不存在。三者未接入，待取得样本后核实。
 - 文件：`*/.system_generated/logs/transcript_full.jsonl`，会话 id 取 brain 下的目录名。`transcript.jsonl` 与 `chunks/transcript_full/` 不接入：分块中的 token 行是 `transcript_full.jsonl` 的子集，`transcript.jsonl` 未逐行比对。
 - 记录：`/type` = `PLANNER_RESPONSE` 且 `/status` 为 `DONE` 或 `ERROR`；或 `/type` = `CHECKPOINT` 且 `/status` = `DONE`。`ERROR` 与 `CHECKPOINT` 行的 token 与其他行均不重复，计为实际消耗。
@@ -362,6 +362,7 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | --- | --- | --- | --- |
 | `claude-code` | Claude 订阅窗口 | auto | 待核实（第三方实现为据，仅样本验证，不做真实查询） |
 | `codex` | ChatGPT 订阅窗口与额度点数（补充被动额度） | auto | 已核实（2026-12-07，官方客户端源码与真实账户查询；点数余额非空的情形未实测） |
+| `antigravity` | 按模型组展示 5 小时、每周窗口 | auto | 已核实（2026-12-21，官方 CLI 1.6.1 的本机输出结构，见 §3.1） |
 | `gemini-cli` | Gemini Code Assist 配额 | auto | 已核实（2026-12-07，官方客户端源码；未经真实账户验证） |
 | `deepseek` | DeepSeek 余额 | manual | 已核实（2026-12-07，官方文档；未经真实账户验证） |
 | `openrouter` | OpenRouter 余额 | manual | 已核实（2026-12-07，官方文档；未经真实账户验证） |
@@ -385,7 +386,13 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | `ollama-cloud` | Ollama Cloud 余额与窗口 | manual | 已核实（2026-12-07，官方文档与样本；未经真实账户验证） |
 | `command-code` | Command Code 额度 | manual | 暂缓（[pending.md](pending.md) P14） |
 
-### 3.1 订阅（复用客户端登录凭据）
+### 3.1 订阅（使用客户端登录态）
+
+**`antigravity`**
+
+- 来源：[官方 CLI usage 文档](https://antigravity.google/docs/cli/commands/usage)。2026-12-21 本机 agy 1.6.1 核实 `agy usage --json`，程序使用自己的登录状态，不需要插件读取令牌；本体每 300 秒查询一次。
+- 映射：成功响应的 `status` 为 `SUCCESS`。`command.data.groups[]` 的 `name` 为行标题；在各组的 `buckets[]` 中按 `window` 取 `5h` 和 `weekly`，不依赖返回顺序。`id` 标识窗口，`remaining_fraction` 是 0–1 的剩余比例。`reset_time` 为 RFC 3339 UTC；满额时可缺失，只留空该时间，不丢窗口。
+- 公开样本使用虚构组与数值；既不收录真实输出，也不保留账户信息。
 
 **`claude-code`**
 
@@ -455,7 +462,7 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | --- | --- |
 | Grok 订阅额度 | 响应为无公开定义的 protobuf，不是 JSON |
 | WorkBuddy 套餐 | 通过本机进程间通信代发请求 |
-| 通过子进程运行 `agy`、`claude` 读取用量 | 插件不能执行程序 |
+| 用任意本机程序或插件脚本采集用量或执行其他操作 | 用量采集仍只读本机数据；只允许额度查询使用受支持、已声明的固定程序与参数并读取 JSON（[plugin-spec.md](plugin-spec.md) §6.2.1） |
 | 火山方舟编程套餐 | 需要 AK/SK 签名算法，属于为单一平台定制的代码 |
 | 任何需要刷新 OAuth 令牌的查询 | 刷新会使客户端登录失效（[plugin-spec.md](plugin-spec.md) §3.4） |
 

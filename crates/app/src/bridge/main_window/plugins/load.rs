@@ -41,6 +41,7 @@ pub enum PathKind {
     Excluded,
     Credential,
     Keychain,
+    Command,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -449,6 +450,25 @@ fn access(manifest: &Manifest) -> Access {
         }
     }
 
+    for command in manifest.quota.iter().flat_map(|quota| &quota.command) {
+        let display = std::iter::once(&command.program)
+            .chain(&command.args)
+            .map(|part| {
+                if !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || b"-_./".contains(&ch))
+                {
+                    part.clone()
+                } else {
+                    // 保留参数边界；空串、空格、引号与不可见字符不应伪装成另一条声明。
+                    format!("{part:?}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        paths.push(path(PathKind::Command, display));
+    }
     let hosts = manifest
         .quota
         .iter()
@@ -488,5 +508,48 @@ fn path(kind: PathKind, value: String) -> AccessPath {
         kind,
         value,
         added: false,
+    }
+}
+
+#[cfg(test)]
+mod command_access_tests {
+    use super::*;
+
+    #[test]
+    fn command_arguments_keep_boundaries_and_mark_changes() {
+        let text = r#"
+[plugin]
+api_version = 1
+id = "example-local"
+name = "Example"
+version = "1.0.0"
+kind = "service"
+[quota]
+account = "auto"
+hosts = []
+[quota.report]
+[[quota.command]]
+id = "usage"
+program = "example-cli"
+args = ["usage", "--format", "two words", ""]
+"#;
+        let first = access(&parse_manifest(text).unwrap());
+        let command = first
+            .paths
+            .iter()
+            .find(|p| p.kind == PathKind::Command)
+            .unwrap();
+        assert_eq!(
+            command.value,
+            r#"example-cli usage --format "two words" """#
+        );
+        let mut changed = access(&parse_manifest(&text.replace("two words", "report")).unwrap());
+        changed.mark_added(&first);
+        assert!(
+            changed
+                .paths
+                .iter()
+                .any(|p| p.kind == PathKind::Command && p.added)
+        );
     }
 }

@@ -1,0 +1,9 @@
+{
+  "status": "DENIED",
+  "command": {
+    "name": "usage",
+    "data": {
+      "groups": []
+    }
+  }
+}

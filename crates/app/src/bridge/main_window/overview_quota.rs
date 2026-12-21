@@ -99,10 +99,11 @@ pub fn quota_block(accounts: &[AccountData], now: &Zoned, order: QuotaOrder) -> 
             let data = accounts
                 .iter()
                 .find(|data| data.account.id == group.account_id)?;
-            let five_hour = bar(&data.snapshots, FIVE_HOUR, at).map(|selected| {
+            let key = group.window_group.as_deref();
+            let five_hour = bar(&data.snapshots, key, FIVE_HOUR, at).map(|selected| {
                 selected.build(crate::tr!("{}小时", FIVE_HOUR.0 / 60), FIVE_HOUR.0, at)
             });
-            let weekly = bar(&data.snapshots, WEEKLY, at)
+            let weekly = bar(&data.snapshots, key, WEEKLY, at)
                 .map(|selected| selected.build(crate::tr!("周"), WEEKLY.0, at));
             if five_hour.is_none() && weekly.is_none() {
                 return None;
@@ -135,13 +136,16 @@ struct Selected<'a> {
 /// 取未过期且最新写入的一个。
 fn bar<'a>(
     snapshots: &'a [QuotaSnapshot],
+    group: Option<&str>,
     (minutes, label): (u32, &str),
     now: Timestamp,
 ) -> Option<Selected<'a>> {
     snapshots
         .iter()
         .filter(|snapshot| {
-            snapshot.window_minutes == Some(minutes) && snapshot.label.as_deref() == Some(label)
+            snapshot.group.as_deref() == group
+                && snapshot.window_minutes == Some(minutes)
+                && snapshot.label.as_deref() == Some(label)
         })
         .filter_map(|snapshot| {
             Some(Selected {
@@ -270,6 +274,7 @@ mod tests {
 
     fn window(item: &str, label: &str, minutes: u32, used_ppm: u32) -> QuotaSnapshot {
         QuotaSnapshot {
+            group: None,
             item: item.into(),
             at: after(-600),
             label: Some(label.into()),
@@ -310,6 +315,39 @@ mod tests {
             }),
             snapshots,
             days_left: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn grouped_windows_remain_two_pairs_instead_of_one_latest_pair() {
+        let entry = |key: &str, label: &str, minutes, used| {
+            let mut value = window(&format!("{key}-{label}"), label, minutes, used);
+            value.group = Some(key.into());
+            value
+        };
+        let rows = quota_block(
+            &[account(
+                1,
+                vec![
+                    entry("甲组", "5h", 300, 100_000),
+                    entry("乙组", "7d", 10_080, 700_000),
+                    entry("乙组", "5h", 300, 200_000),
+                    entry("甲组", "7d", 10_080, 600_000),
+                    entry("专用组", "专用周额度", 10_080, 110_000),
+                ],
+            )],
+            &now(),
+            QuotaOrder::Remaining,
+        )
+        .rows;
+        assert_eq!(rows.len(), 2);
+        for (row, (name, five, week)) in rows
+            .iter()
+            .zip([("乙组", "80%", "30%"), ("甲组", "90%", "40%")])
+        {
+            assert_eq!(row.name, name);
+            assert_eq!(row.five_hour.as_ref().unwrap().percent, five);
+            assert_eq!(row.weekly.as_ref().unwrap().percent, week);
         }
     }
 

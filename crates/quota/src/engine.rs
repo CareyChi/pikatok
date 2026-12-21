@@ -39,6 +39,7 @@ struct QuotaPlugin {
 pub struct QuotaEngine {
     env: Environment,
     plugins: BTreeMap<String, QuotaPlugin>,
+    commands: Option<Arc<dyn crate::CommandRunner>>,
     pub(crate) last_attempt: Option<Timestamp>,
     pub(crate) attempt_log: Option<Arc<dyn AttemptLog>>,
 }
@@ -72,9 +73,16 @@ impl QuotaEngine {
         Self {
             env,
             plugins,
+            commands: None,
             last_attempt: None,
             attempt_log: None,
         }
+    }
+
+    /// 显式安装本机额度命令执行器；引擎默认不能运行程序。
+    pub fn with_commands(mut self, commands: Arc<dyn crate::CommandRunner>) -> Self {
+        self.commands = Some(commands);
+        self
     }
 
     pub fn with_attempt_log(mut self, last: Option<Timestamp>, log: Arc<dyn AttemptLog>) -> Self {
@@ -97,7 +105,14 @@ impl QuotaEngine {
                 .map_err(|_| error(QuotaErrorKind::CredentialMissing, "无法解析凭据根目录"))?
                 .roots
         };
-        fetch_manifest(&plugin.manifest, &roots, &self.env, account, ctx)
+        fetch_manifest(
+            &plugin.manifest,
+            &roots,
+            &self.env,
+            account,
+            ctx,
+            self.commands.as_deref(),
+        )
     }
 
     pub(crate) fn trial(
@@ -146,6 +161,7 @@ pub(crate) fn fetch_manifest(
     env: &Environment,
     account: &Account,
     ctx: &FetchCtx,
+    commands: Option<&dyn crate::CommandRunner>,
 ) -> Result<QuotaReport, QuotaError> {
     let mut inputs = account.inputs.clone();
     for input in &manifest.input {
@@ -186,5 +202,5 @@ pub(crate) fn fetch_manifest(
         manifest,
         http: ctx.http,
     }
-    .fetch(&inputs, &credentials, ctx.now)
+    .fetch_with_commands(&inputs, &credentials, ctx.now, commands)
 }

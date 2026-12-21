@@ -96,6 +96,7 @@ export struct PluginAccess {
     paths: [PluginPathRow],
     hosts: [PluginHostRow],
     inputs: [PluginInputRow],
+    commands: [PluginHostRow],
 }
 
 export struct PluginErrorRow {
@@ -285,7 +286,7 @@ component AccessLine inherits HorizontalLayout {
     if root.added: AddedTag { }
 }
 
-// 将读取的路径、将访问的主机、url 类型输入及其缺省值（plugin-spec.md §2.2）
+// 将读取的路径、将访问的主机、url 类型输入及其缺省值、将运行的本机程序（plugin-spec.md §2.2）
 export component PluginAccessList inherits VerticalLayout {
     in property <PluginAccess> access;
     spacing: Theme.space_4;
@@ -331,6 +332,20 @@ export component PluginAccessList inherits VerticalLayout {
         label: input.label;
         value: input.default_value == "" ? "—" : input.default_value;
         added: input.added;
+    }
+
+    if root.access.commands.length > 0: SubHeading {
+        text: @tr("运行程序");
+    }
+    for command in root.access.commands: HorizontalLayout {
+        spacing: Theme.space_8;
+
+        BodyText {
+            horizontal-stretch: 1;
+            text: command.value;
+            vertical-alignment: top;
+        }
+        if command.added: AddedTag { }
     }
 }
 

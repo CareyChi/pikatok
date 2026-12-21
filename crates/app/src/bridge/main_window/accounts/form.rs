@@ -194,9 +194,12 @@ pub fn preview_rows(report: &QuotaReport, zone: &TimeZone) -> Vec<PreviewRow> {
         if let Some(reset) = window.resets_at {
             detail.push(crate::tr!("回满 {}", time_text(reset, zone)));
         }
+        let label = crate::tr!(window.label.as_deref().unwrap_or(&window.id));
         PreviewRow {
-            // 窗口名是清单中的显示文字，同样按原文整串查找。
-            label: crate::tr!(window.label.as_deref().unwrap_or(&window.id)),
+            label: match &window.group {
+                Some(group) => format!("{group} · {label}"),
+                None => label,
+            },
             // 向下取整，不高报剩余量
             value: crate::tr!(
                 "剩余 {}%",
@@ -380,6 +383,7 @@ used_percent = { response = "usage", path = "/used" }
         let report = QuotaReport {
             plan: None,
             windows: vec![QuotaWindow {
+                group: None,
                 id: "daily".into(),
                 label: None,
                 used_ppm: 255_001,

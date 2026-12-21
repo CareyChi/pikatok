@@ -179,6 +179,33 @@ fn newer_database_is_rejected_without_changing_file() {
 }
 
 #[test]
+fn quota_v13_migration_preserves_existing_window_and_account() {
+    let dir = TestDir::new();
+    let mut db = Connection::open(dir.db()).unwrap();
+    migrate(&mut db, &dir.db(), &crate::MIGRATIONS[..12]).unwrap();
+    db.execute_batch(
+        "INSERT INTO quota_accounts(id,plugin_id,auto,label,inputs,secret_refs,enabled,sort)
+        VALUES(1,'example',1,'demo','{}','{}',1,0);
+        INSERT INTO quota_snapshots(id,account_id,item,ts,label,used_ppm,unit,window_minutes)
+        VALUES(42,1,'window-a',100,'5h',120000,'percent',300);",
+    )
+    .unwrap();
+    drop(db);
+    let upgraded = open(dir.db()).unwrap();
+    let rows = crate::query_quota_snapshots(&upgraded, 1).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (
+            rows[0].item.as_str(),
+            rows[0].label.as_deref(),
+            rows[0].used_ppm,
+            rows[0].group.as_deref()
+        ),
+        ("window-a", Some("5h"), Some(120000), None)
+    );
+}
+
+#[test]
 fn upgrades_from_v1_and_creates_pricing_state() {
     let dir = TestDir::new();
     let connection = Connection::open(dir.db()).unwrap();

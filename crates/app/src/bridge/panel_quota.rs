@@ -58,6 +58,8 @@ pub fn quota_error_phrase(kind: QuotaErrorKind) -> String {
         QuotaErrorKind::Rejected => crate::tr!("服务端返回失败"),
         QuotaErrorKind::BadInput => crate::tr!("输入无效"),
         QuotaErrorKind::BadResponse => crate::tr!("响应无法解析"),
+        QuotaErrorKind::ProgramMissing => crate::tr!("找不到额度程序"),
+        QuotaErrorKind::ProgramFailed => crate::tr!("额度程序运行失败"),
     }
 }
 
@@ -154,6 +156,8 @@ pub struct BalanceView {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroupView {
     pub account_id: i64,
+    /// 缺省表示账户原有的一行；有组名时只含该组的窗口。
+    pub(crate) window_group: Option<String>,
     pub badge: String,
     /// 插件标识：清单里有图标时字母标改画图标。
     pub plugin_id: String,
@@ -196,7 +200,24 @@ fn quota_groups_with_money(
 ) -> Vec<GroupView> {
     let mut groups: Vec<_> = accounts
         .iter()
-        .map(|data| (manual_order(&data.account), group_view(data, now, money)))
+        .flat_map(|data| {
+            let mut buckets: BTreeMap<Option<&str>, Vec<&QuotaSnapshot>> = BTreeMap::new();
+            for snapshot in &data.snapshots {
+                buckets
+                    .entry(snapshot.group.as_deref())
+                    .or_default()
+                    .push(snapshot);
+            }
+            if buckets.is_empty() {
+                buckets.insert(None, Vec::new());
+            }
+            buckets.into_iter().map(move |(key, windows)| {
+                (
+                    manual_order(&data.account),
+                    group_view(data, key, windows, now, money),
+                )
+            })
+        })
         .collect();
     match order {
         QuotaOrder::Remaining => {
@@ -209,11 +230,12 @@ fn quota_groups_with_money(
 
 fn group_view(
     data: &AccountData,
+    group: Option<&str>,
+    mut snapshots: Vec<&QuotaSnapshot>,
     now: &Zoned,
     money: Option<(SettingsCurrency, Option<ExchangeRates>)>,
 ) -> GroupView {
     let state = data.state.as_ref();
-    let mut snapshots: Vec<_> = data.snapshots.iter().collect();
     snapshots.sort_by_key(|snapshot| (snapshot.window_minutes.unwrap_or(u32::MAX), &snapshot.item));
     let mut windows = Vec::new();
     let mut balances = Vec::new();
@@ -235,10 +257,11 @@ fn group_view(
         .map_or_else(String::new, quota_error_phrase);
     GroupView {
         account_id: data.account.id,
+        window_group: group.map(str::to_owned),
         badge: data.meta.badge.clone(),
         plugin_id: data.account.plugin_id.clone(),
         color_index: plugin_color_index(&data.account.plugin_id),
-        name: data.account.label.clone(),
+        name: group.unwrap_or(&data.account.label).to_owned(),
         plan: state
             .and_then(|state| state.plan.clone())
             .unwrap_or_default(),

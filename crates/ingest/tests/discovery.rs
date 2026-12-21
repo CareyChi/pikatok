@@ -292,3 +292,79 @@ fn declaration_order_wins_over_lexical_root_and_stream_names() {
         ]
     );
 }
+
+#[test]
+fn successive_scans_track_directory_and_file_changes() {
+    use std::io::Write;
+
+    let dir = TestDir::new();
+    let d = discovery(
+        &dir.0,
+        vec![root("logs", &dir.0)],
+        "[[stream]]\nid='logs'\nglobs=['**/*.jsonl']\nformat='jsonl'\nrule=[]",
+    );
+    assert!(d.list_files().unwrap().is_empty());
+    let path = dir.0.join("first.jsonl");
+    let mut file = fs::File::create(&path).unwrap();
+    file.write_all(b"a").unwrap();
+    file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000))
+        .unwrap();
+    drop(file);
+    let first = d.list_files().unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].size, 1);
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"bc")
+        .unwrap();
+    let updated = d.list_files().unwrap();
+    assert_eq!(updated.len(), 1);
+    assert_eq!(updated[0].path, path);
+    assert_eq!(updated[0].size, 3);
+    assert_ne!(updated[0].mtime, first[0].mtime);
+    assert_eq!(
+        updated[0].mtime,
+        jiff::Timestamp::try_from(fs::metadata(&path).unwrap().modified().unwrap()).unwrap()
+    );
+    fs::remove_file(path).unwrap();
+    assert!(d.list_files().unwrap().is_empty());
+    let nested = dir.0.join("new");
+    fs::create_dir(&nested).unwrap();
+    let child = nested.join("child.jsonl");
+    fs::write(&child, b"x").unwrap();
+    let files = d.list_files().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, child);
+    assert!(d.take_errors().is_empty());
+}
+
+#[test]
+fn refresh_reloads_json_root_and_reports_invalid_json() {
+    let dir = TestDir::new();
+    let config = dir.0.join("root.json");
+    for name in ["one", "two"] {
+        let folder = dir.0.join(name);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("item.jsonl"), b"x").unwrap();
+    }
+    fs::write(&config, r#"{"dir":"one"}"#).unwrap();
+    let d = discovery(
+        &dir.0,
+        vec![],
+        "[[root]]\njson_file='root.json'\npointer='/dir'\n[[stream]]\nid='logs'\nglobs=['*.jsonl']\nformat='jsonl'\nrule=[]",
+    );
+    for name in ["one", "two"] {
+        fs::write(&config, format!(r#"{{"dir":"{name}"}}"#)).unwrap();
+        d.refresh().unwrap();
+        let files = d.list_files().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, dir.0.join(name).join("item.jsonl"));
+    }
+    assert!(d.take_errors().is_empty());
+    fs::write(config, "{").unwrap();
+    d.refresh().unwrap();
+    assert!(d.list_files().unwrap().is_empty());
+    assert_eq!(d.take_errors().len(), 1);
+}

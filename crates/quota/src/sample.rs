@@ -44,6 +44,8 @@ pub struct SampleRun {
 pub enum SampleError {
     #[error("样本缺少请求 {0} 的模拟响应")]
     MissingResponse(String),
+    #[error("命令替身与调用不匹配：{0}")]
+    CommandMismatch(String),
 }
 
 struct SampleHttp<'a> {
@@ -98,7 +100,36 @@ impl CredentialReader for SampleFiles {
     }
 }
 
+/// 静态命令替身，绝不退回本机进程。
+struct SampleCommands {
+    values: BTreeMap<String, Result<Vec<u8>, model::QuotaErrorKind>>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl crate::CommandRunner for SampleCommands {
+    fn run(&self, spec: &plugin::QuotaCommand) -> Result<Vec<u8>, QuotaError> {
+        self.calls.lock().expect("命令记录锁").push(spec.id.clone());
+        self.values
+            .get(&spec.id)
+            .cloned()
+            .unwrap_or(Err(model::QuotaErrorKind::ProgramFailed))
+            .map_err(|kind| crate::request::error(kind, "模拟额度程序失败"))
+    }
+}
+
 pub fn run_sample(manifest: &Manifest, sample: &QuotaSample) -> Result<SampleRun, SampleError> {
+    run_sample_commands(manifest, sample, BTreeMap::new())
+}
+
+fn run_sample_commands(
+    manifest: &Manifest,
+    sample: &QuotaSample,
+    values: BTreeMap<String, Result<Vec<u8>, model::QuotaErrorKind>>,
+) -> Result<SampleRun, SampleError> {
+    let commands = SampleCommands {
+        values,
+        calls: Mutex::new(Vec::new()),
+    };
     let http = SampleHttp {
         ids: manifest
             .quota
@@ -137,6 +168,7 @@ pub fn run_sample(manifest: &Manifest, sample: &QuotaSample) -> Result<SampleRun
             fs: &SampleFiles,
             now: sample.now,
         },
+        Some(&commands),
     );
     let requests = http.requests.lock().expect("样本请求记录锁").clone();
     if let Some(id) = http
@@ -146,6 +178,11 @@ pub fn run_sample(manifest: &Manifest, sample: &QuotaSample) -> Result<SampleRun
         .find(|id| http.response(id).is_none())
     {
         return Err(SampleError::MissingResponse((*id).to_owned()));
+    }
+    let mut calls = commands.calls.into_inner().expect("命令记录锁");
+    calls.sort_unstable();
+    if !calls.iter().eq(commands.values.keys()) {
+        return Err(SampleError::CommandMismatch(calls.join(",")));
     }
     Ok(SampleRun { requests, result })
 }
@@ -296,7 +333,28 @@ pub fn check_sample(
         now,
         responses,
     };
-    let run = run_sample(&manifest, &sample)?;
+    let mut commands = BTreeMap::new();
+    if let Some(entries) = config.get("command") {
+        for entry in entries.as_array().ok_or("command 必须是数组")? {
+            let id = entry
+                .get("id")
+                .and_then(toml::Value::as_str)
+                .ok_or("command 缺少 id")?;
+            let outcome = match (
+                entry.get("file").and_then(toml::Value::as_str),
+                entry.get("error").and_then(toml::Value::as_str),
+            ) {
+                (Some(name), None) => Ok(fs::read(file(name)?)?),
+                (None, Some("program_missing")) => Err(model::QuotaErrorKind::ProgramMissing),
+                (None, Some("program_failed")) => Err(model::QuotaErrorKind::ProgramFailed),
+                _ => return Err("command 应指定 file 或程序错误之一".into()),
+            };
+            if commands.insert(id.to_owned(), outcome).is_some() {
+                return Err("命令替身 id 重复".into());
+            }
+        }
+    }
+    let run = run_sample_commands(&manifest, &sample, commands)?;
     let expected_requests = fs::read_to_string(file("expected-requests.jsonl")?)?
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -491,5 +549,7 @@ pub fn error_kind_name(kind: model::QuotaErrorKind) -> &'static str {
         Rejected => "rejected",
         BadInput => "bad_input",
         BadResponse => "bad_response",
+        ProgramMissing => "program_missing",
+        ProgramFailed => "program_failed",
     }
 }

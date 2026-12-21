@@ -8,7 +8,7 @@ use model::{QuotaErrorKind, QuotaReport};
 use plugin::{InputType, Manifest, QuotaRequest, Template};
 use serde_json::Value;
 
-const MAX_BODY: usize = 1024 * 1024;
+pub(crate) const MAX_BODY: usize = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{message}")]
@@ -115,6 +115,16 @@ impl QuotaExecutor<'_> {
         credentials: &BTreeMap<String, String>,
         now: jiff::Timestamp,
     ) -> Result<QuotaReport, QuotaError> {
+        self.fetch_with_commands(inputs, credentials, now, None)
+    }
+
+    pub(crate) fn fetch_with_commands(
+        &self,
+        inputs: &BTreeMap<String, String>,
+        credentials: &BTreeMap<String, String>,
+        now: jiff::Timestamp,
+        commands: Option<&dyn crate::CommandRunner>,
+    ) -> Result<QuotaReport, QuotaError> {
         let quota = self
             .manifest
             .quota
@@ -199,60 +209,111 @@ impl QuotaExecutor<'_> {
                     status_error(response.status)
                 }
             })?;
-            let scope = plugin::Scope {
-                record: &json,
-                inputs: Some(&visible_inputs),
-                responses: Some(&responses),
-                ..Default::default()
-            };
-            for rule in quota.error.as_deref().unwrap_or_default() {
-                if rule.request.as_ref().is_some_and(|id| id != &request.id)
-                    || rule
-                        .status
-                        .as_ref()
-                        .is_some_and(|codes| !codes.contains(&response.status))
-                {
-                    continue;
-                }
-                let mut matched = true;
-                for condition in rule.when.as_deref().unwrap_or_default() {
-                    if !plugin::eval_condition(condition, &scope)
-                        .map_err(|_| error(QuotaErrorKind::BadResponse, "错误条件求值失败"))?
-                    {
-                        matched = false;
-                        break;
-                    }
-                }
-                if matched {
-                    let mut message = if let Some(expr) = &rule.message {
-                        match plugin::eval_field(
-                            expr,
-                            &scope,
-                            &mut plugin::DeltaState::default(),
-                            plugin::FieldType::String,
-                            false,
-                        )
-                        .map_err(|_| error(QuotaErrorKind::BadResponse, "错误说明求值失败"))?
-                        {
-                            Some(plugin::Value::String(value)) => value,
-                            _ => "服务端返回错误".to_owned(),
-                        }
-                    } else {
-                        "服务端返回错误".to_owned()
-                    };
-                    redact(&mut message, self.manifest, inputs, credentials);
-                    return Err(QuotaError {
-                        kind: rule.kind,
-                        message,
-                    });
-                }
-            }
+            self.check_rules(
+                &request.id,
+                Some(response.status),
+                &json,
+                &responses,
+                &visible_inputs,
+                (inputs, credentials),
+            )?;
             if !success {
                 return Err(status_error(response.status));
             }
             responses.insert(request.id.clone(), json);
         }
+        for spec in &quota.command {
+            if !spec.is_supported() {
+                return Err(error(QuotaErrorKind::BadInput, "未授权的额度命令"));
+            }
+            let runner = commands
+                .ok_or_else(|| error(QuotaErrorKind::ProgramFailed, "未启用额度程序执行器"))?;
+            let body = runner.run(spec)?;
+            if body.len() > MAX_BODY {
+                return Err(error(QuotaErrorKind::BadResponse, "程序输出过大"));
+            }
+            let json = serde_json::from_slice(&body)
+                .map_err(|_| error(QuotaErrorKind::BadResponse, "程序输出不是 JSON"))?;
+            self.check_rules(
+                &spec.id,
+                None,
+                &json,
+                &responses,
+                &visible_inputs,
+                (inputs, credentials),
+            )?;
+            responses.insert(spec.id.clone(), json);
+        }
         crate::mapping::map_report(&quota.report, &responses, &visible_inputs, now)
+    }
+    /// 本机程序的错误仅保留类别，不把响应原文字段作为可持久化的错误文案。
+    fn check_rules(
+        &self,
+        request_id: &str,
+        status: Option<u16>,
+        json: &Value,
+        responses: &BTreeMap<String, Value>,
+        visible_inputs: &BTreeMap<String, Value>,
+        user_data: (&BTreeMap<String, String>, &BTreeMap<String, String>),
+    ) -> Result<(), QuotaError> {
+        let (inputs, credentials) = user_data;
+        let scope = plugin::Scope {
+            record: json,
+            inputs: Some(visible_inputs),
+            responses: Some(responses),
+            ..Default::default()
+        };
+        for rule in self
+            .manifest
+            .quota
+            .as_ref()
+            .and_then(|q| q.error.as_deref())
+            .unwrap_or_default()
+        {
+            if rule.request.as_ref().is_some_and(|id| id != request_id)
+                || rule
+                    .status
+                    .as_ref()
+                    .is_some_and(|codes| status.is_none_or(|s| !codes.contains(&s)))
+            {
+                continue;
+            }
+            let mut matched = true;
+            for condition in rule.when.as_deref().unwrap_or_default() {
+                if !plugin::eval_condition(condition, &scope)
+                    .map_err(|_| error(QuotaErrorKind::BadResponse, "错误条件求值失败"))?
+                {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                let mut message = if status.is_some()
+                    && let Some(expr) = &rule.message
+                {
+                    match plugin::eval_field(
+                        expr,
+                        &scope,
+                        &mut plugin::DeltaState::default(),
+                        plugin::FieldType::String,
+                        false,
+                    )
+                    .map_err(|_| error(QuotaErrorKind::BadResponse, "错误说明求值失败"))?
+                    {
+                        Some(plugin::Value::String(value)) => value,
+                        _ => "服务端返回错误".to_owned(),
+                    }
+                } else {
+                    "服务端返回错误".to_owned()
+                };
+                redact(&mut message, self.manifest, inputs, credentials);
+                return Err(QuotaError {
+                    kind: rule.kind,
+                    message,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -650,6 +711,148 @@ fn redirect_url(current: &str, location: &str) -> Result<String, QuotaError> {
         normalized.push_str(query);
     }
     Ok(format!("{scheme}://{authority}{normalized}"))
+}
+
+#[cfg(test)]
+mod command_mapping_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn manifest() -> Manifest {
+        plugin::parse_manifest(include_str!("../../../plugins/antigravity/plugin.toml")).unwrap()
+    }
+
+    fn valid_body() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../plugins/antigravity/fixtures/quota/no-reset/usage.json"
+        ))
+        .unwrap()
+    }
+
+    struct Fake(Value);
+
+    impl HttpClient for Fake {
+        fn send(&self, _: &HttpRequest, _: Duration) -> Result<HttpResponse, QuotaError> {
+            panic!("命令测试不应发出网络请求")
+        }
+    }
+
+    impl crate::CommandRunner for Fake {
+        fn run(&self, _: &plugin::QuotaCommand) -> Result<Vec<u8>, QuotaError> {
+            Ok(serde_json::to_vec(&self.0).unwrap())
+        }
+    }
+
+    fn fetch(manifest: &Manifest, body: Value) -> Result<QuotaReport, QuotaError> {
+        let fake = Fake(body);
+        let empty = BTreeMap::new();
+        QuotaExecutor {
+            manifest,
+            http: &fake,
+        }
+        .fetch_with_commands(&empty, &empty, jiff::Timestamp::UNIX_EPOCH, Some(&fake))
+    }
+
+    #[test]
+    fn command_error_ignores_response_message_expression() {
+        let mut manifest = manifest();
+        let rules = manifest.quota.as_mut().unwrap().error.as_mut().unwrap();
+        rules[0].message = Some(toml::from_str("path = '/detail'").unwrap());
+        let body = json!({"status": "FAILED", "detail": "private-synthetic-marker"});
+        let failure = fetch(&manifest, body).unwrap_err();
+        assert_eq!(failure.kind, QuotaErrorKind::Rejected);
+        assert_eq!(failure.message, "服务端返回错误");
+    }
+
+    #[test]
+    fn declared_group_cannot_be_missing_or_blank() {
+        let mut manifest = manifest();
+        let groups = "/command/data/groups";
+        let mut body = valid_body();
+        *body.pointer_mut(groups).unwrap() = json!([]);
+        assert_eq!(
+            fetch(&manifest, body).unwrap_err().kind,
+            QuotaErrorKind::BadResponse
+        );
+        for window in manifest
+            .quota
+            .as_mut()
+            .unwrap()
+            .report
+            .window
+            .as_mut()
+            .unwrap()
+        {
+            window.optional = Some(true);
+        }
+        for name in [
+            None,
+            Some(json!(null)),
+            Some(json!("")),
+            Some(json!(" \t\u{3000}")),
+        ] {
+            let mut body = valid_body();
+            let group = body.pointer_mut(groups).unwrap()[0]
+                .as_object_mut()
+                .unwrap();
+            group.remove("name");
+            if let Some(name) = name {
+                group.insert("name".into(), name);
+            }
+            assert_eq!(
+                fetch(&manifest, body).unwrap_err().kind,
+                QuotaErrorKind::BadResponse
+            );
+        }
+        for window in manifest
+            .quota
+            .as_mut()
+            .unwrap()
+            .report
+            .window
+            .as_mut()
+            .unwrap()
+        {
+            window.group = None;
+        }
+        let report = fetch(&manifest, valid_body()).unwrap();
+        assert_eq!(report.windows.len(), 2);
+        assert!(report.windows.iter().all(|w| w.group.is_none()));
+    }
+
+    #[test]
+    fn optional_fraction_rejects_present_non_numbers_but_allows_absent_bucket() {
+        let mut manifest = manifest();
+        for window in manifest
+            .quota
+            .as_mut()
+            .unwrap()
+            .report
+            .window
+            .as_mut()
+            .unwrap()
+        {
+            window.optional = Some(true);
+        }
+        let buckets = "/command/data/groups/0/buckets";
+        for bad in [json!("0.5"), json!("NaN"), Value::Null, json!(true)] {
+            let mut body = valid_body();
+            body.pointer_mut(buckets).unwrap()[0]["remaining_fraction"] = bad;
+            assert_eq!(
+                fetch(&manifest, body).unwrap_err().kind,
+                QuotaErrorKind::BadResponse
+            );
+        }
+        let mut body = valid_body();
+        body.pointer_mut(buckets)
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        let report = fetch(&manifest, body).unwrap();
+        assert_eq!(report.windows.len(), 1);
+        assert_eq!(report.windows[0].id, "orchid-s");
+    }
 }
 
 #[cfg(test)]

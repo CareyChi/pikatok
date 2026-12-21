@@ -62,6 +62,7 @@ fn account(id: i64, label: &str) -> Account {
 
 fn window(item: &str, used_ppm: u32, minutes: u32, resets_in: i64) -> QuotaSnapshot {
     QuotaSnapshot {
+        group: None,
         item: item.into(),
         at: after(-10),
         label: Some(item.into()),
@@ -78,6 +79,7 @@ fn window(item: &str, used_ppm: u32, minutes: u32, resets_in: i64) -> QuotaSnaps
 
 fn balance(item: &str, amount: &str, unit: Unit) -> QuotaSnapshot {
     QuotaSnapshot {
+        group: None,
         item: item.into(),
         at: after(-10),
         label: None,
@@ -109,6 +111,41 @@ fn data(id: i64, label: &str, snapshots: Vec<QuotaSnapshot>) -> AccountData {
         snapshots,
         days_left: BTreeMap::new(),
     }
+}
+
+#[test]
+fn grouped_windows_keep_their_rows_and_balance_stays_with_the_account() {
+    let grouped = |group: &str, item: &str, used, minutes| {
+        let mut w = window(item, used, minutes, 120);
+        w.group = Some(group.into());
+        w
+    };
+    let accounts = [data(
+        1,
+        "示例账户",
+        vec![
+            grouped("乙组", "长乙", 200_000, 10_080),
+            grouped("甲组", "短甲", 100_000, 300),
+            balance("points", "42", Unit::Credits),
+            grouped("甲组", "长甲", 900_000, 10_080),
+            grouped("乙组", "短乙", 300_000, 300),
+        ],
+    )];
+    let rows = quota_groups(&accounts, &now(), QuotaOrder::Remaining);
+    let names = |rows: &[app::bridge::panel_quota::GroupView]| {
+        rows.iter().map(|row| row.name.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(names(&rows), ["甲组", "乙组", "示例账户"]);
+    for (row, expected) in rows.iter().zip([["短甲", "长甲"], ["短乙", "长乙"]]) {
+        let labels: Vec<_> = row.windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, expected);
+        assert!(row.balances.is_empty());
+    }
+    assert!(rows[2].windows.is_empty());
+    assert_eq!(rows[2].balances.len(), 1);
+    assert_eq!(rows[2].balances[0].amount, "42 积分");
+    let manual = quota_groups(&accounts, &now(), QuotaOrder::Manual);
+    assert_eq!(names(&manual), ["示例账户", "乙组", "甲组"]);
 }
 
 #[test]
@@ -348,6 +385,7 @@ fn loads_enabled_accounts_with_state_and_balance_estimate() {
         result: Ok(QuotaReport {
             plan: Some("Pro".into()),
             windows: vec![QuotaWindow {
+                group: None,
                 id: "5h".into(),
                 label: Some("5h".into()),
                 used_ppm: 250_000,

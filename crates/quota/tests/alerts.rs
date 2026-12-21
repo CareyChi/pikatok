@@ -28,6 +28,7 @@ fn report(used_ppm: u32, reset_ms: Option<i64>, balance: &str) -> QuotaReport {
     QuotaReport {
         plan: None,
         windows: vec![QuotaWindow {
+            group: None,
             id: "weekly".into(),
             label: None,
             used_ppm,
@@ -73,6 +74,49 @@ fn apply(sent: &mut HashSet<AlertRecord>, decision: &AlertDecision) {
         };
         assert!(sent.insert((item.clone(), threshold.clone(), *period)));
     }
+}
+
+#[test]
+fn grouped_windows_notify_with_distinct_names_and_rearm_independently() {
+    let mut report = report(800_000, None, "10");
+    report.windows[0].id = "north-week".into();
+    report.windows[0].group = Some("北组".into());
+    report.windows[0].label = Some("每周".into());
+    let mut south = report.windows[0].clone();
+    south.id = "south-week".into();
+    south.group = Some("南组".into());
+    report.windows.push(south);
+
+    let evaluate = |report: &QuotaReport, sent: &HashSet<AlertRecord>| {
+        evaluate_alerts(42, "示例账户", report, &[80], &[], sent, ts(10), &builtin).unwrap()
+    };
+    let mut sent = HashSet::new();
+    let first = evaluate(&report, &sent);
+    assert_eq!(
+        first
+            .notifications
+            .iter()
+            .map(|n| n.body.as_str())
+            .collect::<Vec<_>>(),
+        ["北组 · 每周 已用 80%", "南组 · 每周 已用 80%"]
+    );
+    apply(&mut sent, &first);
+    assert_eq!(
+        sent,
+        HashSet::from([
+            ("north-week".into(), "80".into(), 0),
+            ("south-week".into(), "80".into(), 0),
+        ])
+    );
+    report.windows[0].used_ppm = 790_000;
+    let drop = evaluate(&report, &sent);
+    assert!(drop.notifications.is_empty());
+    apply(&mut sent, &drop);
+    assert_eq!(sent, HashSet::from([("south-week".into(), "80".into(), 0)]));
+    report.windows[0].used_ppm = 800_000;
+    let again = evaluate(&report, &sent);
+    assert_eq!(again.notifications.len(), 1);
+    assert_eq!(again.notifications[0].body, "北组 · 每周 已用 80%");
 }
 
 #[test]

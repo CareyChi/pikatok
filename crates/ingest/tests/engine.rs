@@ -134,6 +134,35 @@ fn file_key(path: &Path) -> io::Result<String> {
     Ok(path.display().to_string())
 }
 
+#[test]
+fn idle_scan_skips_identity_and_replacement_resets_offset() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let dir = TestDir::new();
+    let path = dir.path("identity.jsonl");
+    append(&path, &line(1, 10));
+    let mut runtime = UsageEngine::new(
+        &plugins(JSONL),
+        &env(&dir),
+        &Default::default(),
+        vec![],
+        |_| Ok(CALLS.fetch_add(1, Ordering::Relaxed).to_string()),
+    )
+    .unwrap();
+    let mut sink = Recorder::default();
+    assert_eq!(runtime.scan_all(&mut sink).unwrap().files_read, 1);
+    assert_eq!(runtime.scan_all(&mut sink).unwrap().files_read, 0);
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
+    fs::write(&path, line(2, 20) + &line(3, 30)).unwrap();
+    let mut replaced = Recorder::default();
+    assert_eq!(runtime.scan_all(&mut replaced).unwrap().files_read, 1);
+    assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+    let batches = replaced.batches();
+    assert_eq!(ids(batches[0].0), ["r2", "r3"]);
+    assert_eq!(batches[0].1.file_key, "1");
+    assert_eq!(batches[0].1.offset, fs::metadata(&path).unwrap().len());
+}
+
 fn engine(dir: &TestDir, streams: &str, states: Vec<FileState>) -> UsageEngine {
     UsageEngine::new(
         &plugins(streams),
@@ -903,17 +932,55 @@ fn sqlite_cursor_advances_and_failing_query_is_marked_inapplicable() {
 }
 
 #[test]
-fn active_wal_rechecks_commits_and_only_checkpointed_closed_sources_skip() {
+fn rollback_database_tracks_main_file_and_sidecars() {
+    let dir = TestDir::new();
+    let path = dir.path("events.db");
+    let client = Connection::open(&path).unwrap();
+    client.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE events(id INTEGER PRIMARY KEY,total INTEGER); INSERT INTO events VALUES(1,10)").unwrap();
+    let mut runtime = engine(&dir, SQLITE, vec![]);
+    let mut scan = || {
+        runtime
+            .scan_all(&mut Recorder::default())
+            .unwrap()
+            .files_read
+    };
+    assert_eq!(scan(), 1);
+    assert_eq!(scan(), 0);
+    client.execute("UPDATE events SET total=11", []).unwrap();
+    assert_eq!(scan(), 1);
+    assert_eq!(scan(), 0);
+    let journal = dir.path("events.db-journal");
+    fs::write(&journal, []).unwrap();
+    assert_eq!(scan(), 1);
+    fs::remove_file(journal).unwrap();
+    scan();
+    assert_eq!(scan(), 0);
+}
+
+#[test]
+fn idle_wal_skips_query_and_new_commits_are_read() {
     let dir = TestDir::new();
     let path = dir.path("events.db");
     let client = Connection::open(&path).unwrap();
     client.execute_batch("PRAGMA journal_mode=WAL;CREATE TABLE events(id INTEGER PRIMARY KEY,total INTEGER);INSERT INTO events VALUES(1,10);PRAGMA wal_checkpoint(TRUNCATE);INSERT INTO events VALUES(2,20);").unwrap();
-    let mut runtime = engine(&dir, SQLITE, vec![]);
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let mut runtime = UsageEngine::new(
+        &plugins(SQLITE),
+        &env(&dir),
+        &Default::default(),
+        vec![],
+        |path| {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            file_key(path)
+        },
+    )
+    .unwrap();
     let mut sink = Recorder::default();
     assert_eq!(runtime.scan_all(&mut sink).unwrap().files_read, 1);
     let mut idle = Recorder::default();
-    assert_eq!(runtime.scan_all(&mut idle).unwrap().files_read, 1);
-    assert_eq!(idle.batches()[0].1.cursor, Some(2.into()));
+    assert_eq!(runtime.scan_all(&mut idle).unwrap().files_read, 0);
+    assert!(idle.0.is_empty());
+    assert_eq!(CALLS.load(Ordering::Relaxed), 1);
     idle = Recorder::default();
     let before = fs::metadata(&path).unwrap().len();
     client
@@ -922,25 +989,63 @@ fn active_wal_rechecks_commits_and_only_checkpointed_closed_sources_skip() {
     assert_eq!(fs::metadata(&path).unwrap().len(), before);
     assert_eq!(runtime.scan_all(&mut idle).unwrap().files_read, 1);
     assert_eq!(idle.batches()[0].1.cursor, Some(3.into()));
+    let wal = dir.path("events.db-wal");
+    let version = |path: &Path| {
+        let meta = fs::metadata(path).unwrap();
+        (
+            meta.len(),
+            meta.modified().unwrap(),
+            fs::read(path).unwrap(),
+        )
+    };
+    let original = version(&wal);
     client
-        .execute_batch("PRAGMA wal_checkpoint(RESTART);")
+        .execute_batch("PRAGMA wal_checkpoint(PASSIVE)")
         .unwrap();
-    let wal = path.with_file_name("events.db-wal");
-    let size = fs::metadata(&wal).unwrap().len();
+    assert_eq!(version(&wal), original);
+    assert_eq!(
+        runtime
+            .scan_all(&mut Recorder::default())
+            .unwrap()
+            .files_read,
+        1
+    );
+    let main = version(&path);
     client
         .execute("UPDATE events SET total=76 WHERE id=3", [])
         .unwrap();
-    assert_eq!(fs::metadata(&path).unwrap().len(), before);
-    assert_eq!(fs::metadata(&wal).unwrap().len(), size);
+    // 模拟时间戳精度不足，只有 WAL 头能区分两代快照。
+    OpenOptions::new()
+        .write(true)
+        .open(&wal)
+        .unwrap()
+        .set_modified(original.1)
+        .unwrap();
+    let rewritten = version(&wal);
+    assert_eq!(version(&path), main);
+    assert_eq!((rewritten.0, rewritten.1), (original.0, original.1));
+    assert_ne!(&rewritten.2[12..24], &original.2[12..24]);
     let mut updated = Recorder::default();
-    assert_eq!(runtime.scan_all(&mut updated).unwrap().files_read, 1);
+    let calls = CALLS.load(Ordering::Relaxed);
+    let report = runtime.scan_all(&mut updated).unwrap();
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!(CALLS.load(Ordering::Relaxed), calls + 1, "{report:?}");
+    assert_eq!(report.files_read, 1);
     let batches = updated.batches();
     assert_eq!(batches[0].0[0].0.tokens.input, 76);
     client
         .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
         .unwrap();
     assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
-    // WAL 暂为空但客户端的共享映射仍在，不能从单次观察推出“从未写入”。
+    // WAL 截断和移除分别改变文件版本。
+    assert_eq!(
+        runtime
+            .scan_all(&mut Recorder::default())
+            .unwrap()
+            .files_read,
+        1
+    );
+    // 不完整的 WAL 头不能缓存。
     assert_eq!(
         runtime
             .scan_all(&mut Recorder::default())
@@ -963,6 +1068,18 @@ fn active_wal_rechecks_commits_and_only_checkpointed_closed_sources_skip() {
             .files_read,
         0
     );
+    assert!(!wal.exists());
+    let main = version(&path);
+    let reopened = Connection::open(&path).unwrap();
+    reopened
+        .execute("UPDATE events SET total=77 WHERE id=3", [])
+        .unwrap();
+    assert!(wal.exists());
+    assert_eq!(version(&path), main);
+    let mut appeared = Recorder::default();
+    assert_eq!(runtime.scan_all(&mut appeared).unwrap().files_read, 1);
+    assert_eq!(appeared.batches()[0].0[0].0.tokens.input, 77);
+    drop(reopened);
     // 重启时即使有已保存的文件游标，也不得从空代次缓存推知“无需读取”。
     let mut restarted = engine(&dir, SQLITE, vec![batches[0].1.clone()]);
     assert_eq!(

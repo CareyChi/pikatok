@@ -164,6 +164,9 @@ pub enum Unit {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaWindow {
+    /// 可选的展示分组。未分组的旧报告不增加字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub id: String,
     pub label: Option<String>,
     pub used_ppm: u32,
@@ -200,6 +203,8 @@ pub enum QuotaErrorKind {
     Rejected,
     BadInput,
     BadResponse,
+    ProgramMissing,
+    ProgramFailed,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {

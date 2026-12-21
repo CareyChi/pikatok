@@ -1,0 +1,26 @@
+{
+  "status": "SUCCESS",
+  "command": {
+    "name": "usage",
+    "data": {
+      "groups": [
+        {
+          "name": "Orchid Models",
+          "buckets": [
+            {
+              "id": "orchid-w",
+              "window": "weekly",
+              "remaining_fraction": 0.8,
+              "reset_time": "2030-01-04T19:30:00Z"
+            },
+            {
+              "id": "orchid-s",
+              "window": "5h",
+              "remaining_fraction": 1
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

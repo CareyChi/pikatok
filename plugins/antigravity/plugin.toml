@@ -150,3 +150,39 @@ session = { path = "/conversation_id" }
 title = { path = "/title" }
 parent = { path = "/parent_conversation_id" }
 time = { path = "/modified_ms", time = "unix_ms" }
+
+[quota]
+hosts = []
+account = "auto"
+refresh_secs = 300
+
+[[quota.command]]
+id = "usage"
+program = "agy"
+args = ["usage", "--json"]
+
+[[quota.error]]
+request = "usage"
+when = [{ not = { path = "/status", eq = "SUCCESS" } }]
+kind = "rejected"
+
+[[quota.error]]
+request = "usage"
+when = [{ path = "/command/data/groups", eq = [] }]
+kind = "bad_response"
+
+[[quota.report.window]]
+each = { response = "usage", path = "/command/data/groups" }
+group = { item = "/name" }
+id = { find = { item = "/buckets" }, where = [{ path = "/window", eq = "5h" }], value = "/id" }
+used_percent = { div = [{ sub = [{ const = 1000000 }, { find = { item = "/buckets" }, where = [{ path = "/window", eq = "5h" }], value = "/remaining_fraction", as = "fraction_ppm" }] }, { const = 10000 }] }
+window_minutes = { const = 300 }
+resets_at = { find = { item = "/buckets" }, where = [{ path = "/window", eq = "5h" }], value = "/reset_time", time = "rfc3339" }
+
+[[quota.report.window]]
+each = { response = "usage", path = "/command/data/groups" }
+group = { item = "/name" }
+id = { find = { item = "/buckets" }, where = [{ path = "/window", eq = "weekly" }], value = "/id" }
+used_percent = { div = [{ sub = [{ const = 1000000 }, { find = { item = "/buckets" }, where = [{ path = "/window", eq = "weekly" }], value = "/remaining_fraction", as = "fraction_ppm" }] }, { const = 10000 }] }
+window_minutes = { const = 10080 }
+resets_at = { find = { item = "/buckets" }, where = [{ path = "/window", eq = "weekly" }], value = "/reset_time", time = "rfc3339" }

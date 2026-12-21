@@ -410,6 +410,15 @@ fn access_declaration(raw: &Table) -> Table {
             access.insert("hosts".into(), Value::Array(hosts));
         }
     }
+    if let Some(quota) = raw.get("quota").and_then(Value::as_table) {
+        let commands: Vec<_> = tables(quota, "command")
+            .map(|command| Value::Table(select(command, &["program", "args"])))
+            .collect();
+        // 不引入空字段，旧插件已批准的访问摘要保持不变；参数顺序影响授权。
+        if !commands.is_empty() {
+            access.insert("command".into(), Value::Array(commands));
+        }
+    }
     access
 }
 
@@ -625,4 +634,24 @@ fn dedup_declaration(raw: &Table, mode: SessionContext) -> Table {
 fn digest(table: &Table) -> Result<String, toml::ser::Error> {
     let canonical = toml::to_string(table)?;
     Ok(format!("{:x}", Sha256::digest(canonical.as_bytes())))
+}
+
+#[cfg(test)]
+mod quota_access_tests {
+    use super::*;
+
+    #[test]
+    fn command_access_tracks_program_and_argument_boundaries_and_order() {
+        let access = |p: &str, a: &str| {
+            let raw: Table = format!("[[quota.command]]\nid='id'\nprogram='{p}'\nargs={a}")
+                .parse()
+                .unwrap();
+            access_declaration(&raw)
+        };
+        let first = access("example", "['a','b']");
+        assert_ne!(first, access("another", "['a','b']"));
+        assert_ne!(first, access("example", "['b','a']"));
+        assert_ne!(first, access("example", "['a b']"));
+        assert!(!access_declaration(&Table::new()).contains_key("command"));
+    }
 }

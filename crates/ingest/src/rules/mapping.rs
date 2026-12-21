@@ -445,6 +445,7 @@ impl<'a, 'd> Fields<'a, 'd> {
             }
         };
         Ok(QuotaWindow {
+            group: None,
             id,
             label: label.or_else(|| window_minutes.map(window_label)),
             used_ppm,

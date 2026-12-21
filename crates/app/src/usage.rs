@@ -574,6 +574,8 @@ fn run(
         return Ok(());
     }
 
+    // 待办只在迁移时生成。首次读取和回填写入后更新快照，空快照无需周期查库。
+    let mut title_targets: Option<Vec<store::PromptBackfillFile>> = None;
     let mut title_backfill_pending = true;
     let mut title_jobs = VecDeque::new();
     let mut title_writes_pending = false;
@@ -623,7 +625,7 @@ fn run(
                 }
                 Ok(Command::ScanNow) => {
                     scan_now(&mut engine, &mut sink, errors);
-                    title_backfill_pending = true;
+                    title_backfill_pending = title_targets.as_ref().is_none_or(|jobs| !jobs.is_empty());
                     last_scan = Instant::now();
                 }
                 Ok(Command::RefreshInterval(next)) => interval = Some(next),
@@ -652,6 +654,7 @@ fn run(
                             drain_discovery_errors(engine.discovery(), errors);
                             watcher = start_watcher(engine.discovery(), events_tx.clone(), errors);
                             pending_rereads = reread_plan(&plugins, &rows);
+                            title_targets = None;
                             title_backfill_pending = true;
                             title_jobs.clear();
                             if let Some(quota) = &config.passive
@@ -696,7 +699,7 @@ fn run(
             // 排在文件事件之前，持续的事件不会推迟到期的重扫。
             recv(timer) -> _ => {
                 scan_now(&mut engine, &mut sink, errors);
-                title_backfill_pending = true;
+                title_backfill_pending = title_targets.as_ref().is_none_or(|jobs| !jobs.is_empty());
                 last_scan = Instant::now();
             }
             recv(events) -> message => {
@@ -717,10 +720,11 @@ fn run(
                 if let Some((file, target)) = title_jobs.pop_front() {
                     title_writes_pending |= backfill_title_file(&mut engine, file, target, &mut sink, cancel, errors);
                 } else if std::mem::take(&mut title_backfill_pending) {
-                    if std::mem::take(&mut title_writes_pending) && !fence_title_writes(&mut sink, cancel)? {
-                        break;
+                    if std::mem::take(&mut title_writes_pending) {
+                        if !fence_title_writes(&mut sink, cancel)? {break;}
+                        title_targets = None;
                     }
-                    title_jobs = load_title_jobs(&engine, &config.db_path, errors);
+                    title_jobs = load_title_jobs(&engine, &config.db_path, errors, &mut title_targets);
                 }
             }
         }
@@ -793,18 +797,40 @@ fn load_title_jobs(
     reader: &UsageEngine,
     db_path: &Path,
     errors: &Sender<IngestError>,
+    cache: &mut Option<Vec<store::PromptBackfillFile>>,
 ) -> VecDeque<(DiscoveredFile, store::PromptBackfillFile)> {
-    let targets =
+    let targets = if let Some(targets) = cache {
+        targets
+    } else {
         match store::open_read_only(db_path).and_then(|db| store::pending_prompt_files(&db)) {
-            Ok(targets) if targets.is_empty() => return VecDeque::new(),
-            Ok(targets) => targets,
+            Ok(targets) => cache.insert(targets),
             Err(error) => {
                 eprintln!("读取旧短名待办失败：{error}");
                 return VecDeque::new();
             }
-        };
+        }
+    };
     let mut targets: HashMap<_, _> = targets
-        .into_iter()
+        .iter()
+        .filter(|t| {
+            if t.failed_stamp.is_none() {
+                return true;
+            }
+            // 历史路径不授予读取权限；先按当前来源匹配，再检查失败版本。
+            if !reader
+                .discovery()
+                .match_path(&t.path)
+                .iter()
+                .any(|(p, s, _)| p == &t.plugin_id && s == &t.stream_id)
+            {
+                return false;
+            }
+            match title_metadata(&t.path) {
+                Ok((size, mtime)) => t.needs_attempt(&t.file_key, size, &mtime.to_string()),
+                Err(e) => e.kind() != io::ErrorKind::NotFound,
+            }
+        })
+        .cloned()
         .map(|t| {
             (
                 (t.plugin_id.clone(), t.stream_id.clone(), t.path.clone()),
@@ -812,6 +838,9 @@ fn load_title_jobs(
             )
         })
         .collect();
+    if targets.is_empty() {
+        return VecDeque::new();
+    }
     match reader.discover_files() {
         Ok(files) => files
             .into_iter()
@@ -847,6 +876,14 @@ fn fence_title_writes(sink: &mut WriterSink, cancel: &AtomicBool) -> Result<bool
     Ok(false)
 }
 
+fn title_metadata(path: &Path) -> io::Result<(u64, Timestamp)> {
+    std::fs::metadata(path).and_then(|metadata| {
+        let mtime = Timestamp::try_from(metadata.modified()?)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Ok((metadata.len(), mtime))
+    })
+}
+
 fn backfill_title_file(
     reader: &mut UsageEngine,
     mut file: DiscoveredFile,
@@ -856,11 +893,7 @@ fn backfill_title_file(
     errors: &Sender<IngestError>,
 ) -> bool {
     // 队列可能经历暂停；用实际开始这一次读取时的版本，不能沿用较早的发现快照。
-    match std::fs::metadata(&file.path).and_then(|metadata| {
-        let mtime = Timestamp::try_from(metadata.modified()?)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        Ok((metadata.len(), mtime))
-    }) {
+    match title_metadata(&file.path) {
         Ok((size, mtime)) => {
             file.size = size;
             file.mtime = mtime;
@@ -1164,6 +1197,143 @@ mod tests {
     }
 
     /// 全新库导入三个日志文件：首次导入经重读读取，读取数须计入启动报告。
+    #[test]
+    fn title_cache_filters_failed_versions_and_reload_reads_new_jobs() {
+        let dir = TestDir::new();
+        let logs = dir.0.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let path = logs.join("synthetic.jsonl");
+        fs::write(&path, "{").unwrap();
+        let db_path = dir.0.join("pikatok.db");
+        let db = store::open(&db_path).unwrap();
+        let mut env = Environment::current().unwrap();
+        env.variables.clear();
+        env.variables.insert(
+            "PIKATOK_SYNTHETIC_LOG_DIR".into(),
+            logs.to_str().unwrap().into(),
+        );
+        let (sender, requests) = unbounded();
+        let config = UsageConfig {
+            db_path: db_path.clone(),
+            builtin: vec![(
+                "paper-observatory".into(),
+                MANIFEST.replace(
+                    "format = \"jsonl\"",
+                    "format = \"json\"\nrecords = \"/items\"",
+                ),
+            )],
+            user_plugin_dir: dir.0.join("plugins"),
+            env,
+            sender,
+            passive: None,
+        };
+        let (plugins, _) = load_usage_plugins(&config).unwrap();
+        let reader = UsageEngine::new(
+            &plugins,
+            &config.env,
+            &Default::default(),
+            vec![],
+            platform::file_key,
+        )
+        .unwrap();
+        let (errors, _) = unbounded();
+        let mut cache = None;
+        let jobs = |cache: &mut Option<Vec<store::PromptBackfillFile>>| {
+            load_title_jobs(&reader, &db_path, &errors, cache)
+        };
+        assert!(jobs(&mut cache).is_empty());
+        assert!(cache.as_ref().unwrap().is_empty());
+        db.execute(
+            "INSERT INTO files(id,plugin_id,stream_id,path,file_key,size,mtime,offset,bad_records,inapplicable,read_at)
+             VALUES(1,'paper-observatory','requests',?1,?2,0,0,0,0,0,0)",
+            (path.to_str().unwrap(), platform::file_key(&path).unwrap()),
+        ).unwrap();
+        db.execute_batch(
+            "INSERT INTO session_info_sources(file_id,plugin_id,session,prompt)
+                          VALUES(1,'paper-observatory','sample','abcdefghijkl…')",
+        )
+        .unwrap();
+        let enqueue = || {
+            db.execute_batch("INSERT INTO prompt_backfill_v12(source_seq,file_key,old_prompt)
+            SELECT s.seq,f.file_key,s.prompt FROM session_info_sources s JOIN files f ON f.id=s.file_id").unwrap();
+        };
+        enqueue();
+        // 即使库里已有新行，空缓存也不会重新查库。
+        assert!(jobs(&mut cache).is_empty());
+        assert_eq!(jobs(&mut None).len(), 1);
+
+        let (tx, writes) = unbounded();
+        let (ack, fenced) = unbounded();
+        let writer_db = store::open(&db_path).unwrap();
+        let consumer = thread::spawn(move || {
+            let mut pending = false;
+            for request in requests {
+                match request {
+                    WriteRequest::ImportFence(done) => {
+                        done.send(()).unwrap();
+                        if std::mem::take(&mut pending) {
+                            ack.send(()).unwrap();
+                        }
+                    }
+                    WriteRequest::BackfillPromptFailed {
+                        file_id,
+                        size,
+                        mtime,
+                        ..
+                    } => {
+                        assert_eq!(file_id, 1);
+                        writer_db
+                            .execute(
+                                "UPDATE prompt_backfill_v12 SET failed_size=?1,failed_mtime=?2",
+                                (size, mtime),
+                            )
+                            .unwrap();
+                        pending = true;
+                        tx.send(false).unwrap();
+                    }
+                    WriteRequest::BackfillPrompts { file_id, .. } => {
+                        assert_eq!(file_id, 1);
+                        writer_db
+                            .execute_batch("DELETE FROM prompt_backfill_v12")
+                            .unwrap();
+                        pending = true;
+                        tx.send(true).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let usage = spawn_usage(config).unwrap();
+        let wait = Duration::from_secs(5);
+        let quiet = Duration::from_millis(300);
+        usage.ready.recv_timeout(wait).unwrap();
+        assert!(!writes.recv_timeout(wait).unwrap());
+        usage.control.scan_now().unwrap();
+        fenced.recv_timeout(wait).unwrap();
+        cache = None;
+        assert!(jobs(&mut cache).is_empty());
+        let (size, time) = title_metadata(&path).unwrap();
+        assert_eq!(
+            cache.as_ref().unwrap()[0].failed_stamp,
+            Some((size, time.to_string()))
+        );
+        assert!(writes.recv_timeout(quiet).is_err());
+        fs::write(&path, r#"{"items":[]}"#).unwrap();
+        assert_eq!(jobs(&mut cache).len(), 1);
+        usage.control.scan_now().unwrap();
+        assert!(writes.recv_timeout(wait).unwrap());
+        usage.control.scan_now().unwrap();
+        fenced.recv_timeout(wait).unwrap();
+        assert!(writes.recv_timeout(quiet).is_err());
+        enqueue();
+        usage.control.scan_now().unwrap();
+        assert!(writes.recv_timeout(quiet).is_err());
+        usage.control.reload_plugins().unwrap();
+        assert!(writes.recv_timeout(wait).unwrap());
+        usage.stop().unwrap();
+        consumer.join().unwrap();
+    }
+
     #[test]
     fn first_import_counts_every_file_read_by_reread() {
         let dir = TestDir::new();

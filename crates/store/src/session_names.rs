@@ -98,6 +98,7 @@ pub(crate) fn reset_file_infos(tx: &Transaction<'_>, file: i64) -> Result<(), St
 }
 
 /// 历史来源只是筛选条件，路径本身不授予读取权限。
+#[derive(Clone)]
 pub struct PromptBackfillFile {
     pub id: i64,
     pub plugin_id: String,

@@ -5,6 +5,9 @@ pub use credential::{
     CredentialError, CredentialReader, CredentialValues, SystemCredentialReader, read_credential,
 };
 
+mod command;
+pub use command::{CommandRunner, SystemCommand};
+
 mod mapping;
 mod request;
 pub use request::{HttpClient, HttpRequest, HttpResponse, QuotaError, QuotaExecutor, UreqClient};

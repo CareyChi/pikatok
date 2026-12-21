@@ -1,0 +1,9 @@
+[
+  {
+    "program": "agy",
+    "args": [
+      "usage",
+      "--json"
+    ]
+  }
+]

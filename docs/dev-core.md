@@ -33,6 +33,7 @@
 - 计价测试覆盖：档位边界（等于阈值、阈值 + 1）、输出条件、缺失单价、多生效期、服务层级缺失、`provider/model` 匹配、取整。
 - store 测试用内存数据库或临时目录。
 - 不写照抄实现的测试；测试不访问网络：额度引擎测试替换 `HttpClient`，主机、HTTPS 与重定向校验在调用 `HttpClient` 之前完成，由单测直接覆盖。
+- 单个测试目标在本机运行超过 2 分钟时，按场景拆成可同时运行的多个目标。
 
 ### 1.5 公开仓库
 
@@ -118,6 +119,7 @@ pub struct FileState {                 // files 表一行（data-model.md §2）
 pub enum Unit { Percent, Tokens, Requests, Credits, Money(Currency) }
 
 pub struct QuotaWindow {               // plugin-spec.md §7.2
+    pub group: Option<String>,         // 主动窗口可按组展示；未分组时不序列化该字段
     pub id: String, pub label: Option<String>,
     pub used_ppm: u32,                 // 已用比例，百万分比；由 used_percent 或 used/limit 得出
     pub used: Option<Decimal>, pub limit: Option<Decimal>,
@@ -139,6 +141,7 @@ pub struct QuotaReport {               // 标准额度报告 v1
 pub enum QuotaErrorKind {              // plugin-spec.md §7.3
     CredentialMissing, CredentialExpired, CredentialRejected, RateLimited,
     HostNotAllowed, Network, HttpStatus, Rejected, BadInput, BadResponse,
+    ProgramMissing, ProgramFailed,
 }
 
 pub struct Account {                   // quota_accounts 一行
@@ -230,7 +233,7 @@ pub enum WriteRequest {                // 写线程的输入，覆盖全部写�
 | K16 | 会话信息存储与查询 | [data-model.md](data-model.md) §2；按插件与会话保存命名元数据，分组一次取得，不逐条查库 | 迁移、重复写、跨文件先后、同标识插件隔离；百万条请求首屏分组及命名查询 ≤ 100 ms（不含界面绘制） | ✔ 完成 |
 | K17 | 小时用量序列 | 依 `usage_events_ts` 索引一次范围查询 `usage_events`，按整数 `(ts - 起点) / 3600000` 分桶；滚动范围的锚点分钟并入第 24 桶。字段与日序列一致，可按插件过滤；沿用整数计价，不新增表、迁移或汇总 | 各小时可加总字段等于同范围总量；比例由分子分母求得。验证边界、插件筛选与百万条请求下的查询耗时和计划 | ✔ 完成 |
 | K18 | 概览列可见性与插件用量标记 | 列表后台按当前范围和单一插件取概览总量，不受状态筛选影响；和列表结果一次应用。插件列表后台从 `daily_rollup` 取有用量的不同插件，首次加载及用量更新时刷新 | 单插件低于、等于及超过 5%，全零、全部客户端；插件历史用量与安装状态无关 | ✔ 完成 |
-| K19 | 会话短名与迁移 12 | [data-model.md](data-model.md) §1、§2；首条提示词折叠空白，以 60 个 Unicode 标量为界，超长另加省略号；升级只登记独立的回填待办。按文件回填，启动先处理已排队的暂停命令，文件之间处理已排队的命令；暂停时不开始下一个文件，恢复后续作，不改变正常扫描的顺序或结果 | 核对 60 字边界、迁移登记；跳过坏记录与末尾半行，读到末尾且文件身份一致即消费待办，候选按前缀和长度决定补长与否；失败后同标识、同大小、同修改时间零读取，文件变化才重试；核对暂停与恢复，以及用量行、费用、请求数、日汇总、来源游标和插件摘要逐项不变。零读取用读取次数或等价指标断言，不以耗时判断 | ✔ 完成 |
+| K19 | 会话短名与迁移 12 | [data-model.md](data-model.md) §1、§2；首条提示词折叠空白，以 60 个 Unicode 标量为界，超长另加省略号；升级只登记独立的回填待办。按文件回填，启动先处理已排队的暂停命令，文件之间处理已排队的命令；暂停时不开始下一个文件，恢复后续作，不改变正常扫描的顺序或结果 | 核对 60 字边界、迁移登记；跳过坏记录与末尾半行，读到末尾且文件身份一致即消费待办，候选按前缀和长度决定补长与否；失败后同大小、同修改时间零读取，文件变化才重试；待办为空时不打开数据库，插件重载后重新读取待办；核对暂停与恢复，以及用量行、费用、请求数、日汇总、来源游标和插件摘要逐项不变。零读取用读取次数或等价指标断言，不以耗时判断 | ✔ 完成 |
 
 ## 3. 插件框架（plugin crate）
 
@@ -385,7 +388,7 @@ impl Watcher { pub fn start(discovery: &Discovery, tx: crossbeam_channel::Sender
                pub fn pause(&self); pub fn resume(&self); pub fn limited_roots(&self) -> Vec<PathBuf>; }   // limited_roots：监听数达到上限的根目录
 ```
 
-文件标识（`file_key`）由 app 的 `platform/` 提供（architecture.md §2.1），引擎通过注入的函数 `fn(&Path) -> io::Result<String>` 取得，ingest 不含平台分支。引擎（I06）按“`read_*` → `StreamRunner::process` → 每 1000 项或读完一个文件时 `UsageSink::batch`（`FileState.offset` 取最近一项的 `end_offset`，读完则取 `ReadResult.offset`；`context` 取 `FileContext::to_state()`）”组织；`reset = true` 时先以空 `FileContext` 开始。
+文件标识（`file_key`）由 app 的 `platform/` 提供（architecture.md §2.1），引擎通过注入的函数 `fn(&Path) -> io::Result<String>` 取得，ingest 不含平台分支。非 SQLite 文件的大小与修改时间（毫秒）都与上次处理时相同即视为未变化并跳过，不取文件标识；大小或修改时间变化时才取标识，标识变化从头重读，未变续读。同大小、同修改时间的文件替换不被发现。SQLite 来源在同一进程内保存快照：主库的大小、修改时间与前 100 字节头，以及 `-wal` 的长度、修改时间与前 32 字节头（含检查点序号与盐值，WAL 重置后必变）；快照与上次相同即跳过查询，`-wal` 不存在是合法状态；存在 `-journal`、`-wal` 不足 32 字节或读取失败时照常查询，读取失败或未读完时不记录快照，下一次必定重新查询。引擎（I06）按“`read_*` → `StreamRunner::process` → 每 1000 项或读完一个文件时 `UsageSink::batch`（`FileState.offset` 取最近一项的 `end_offset`，读完则取 `ReadResult.offset`；`context` 取 `FileContext::to_state()`）”组织；`reset = true` 时先以空 `FileContext` 开始。
 
 | 编号 | 任务 | 内容 | 验收 | 状态 |
 | --- | --- | --- | --- | --- |
@@ -438,9 +441,15 @@ pub struct QuotaEngine { /* 持有 PluginSet 的额度部分 */ }
 
 impl QuotaEngine {
     pub fn new(plugins: &[LoadedPlugin], env: Environment) -> Self;
+    pub fn with_commands(self, commands: Arc<dyn CommandRunner>) -> Self;
     pub fn fetch(&self, account: &Account, ctx: &FetchCtx) -> Result<QuotaReport, QuotaError>;
     /// 在额度线程上运行刷新计划，直到收到 `Stop` 或命令发送端关闭。
     pub fn run(&self, io: &RefreshIo<'_>, commands: &Receiver<QuotaCommand>, outcomes: &Sender<QuotaOutcome>);
+}
+
+// 系统实现 SystemCommand 只执行受支持的程序及固定参数；样本测试注入替身。
+pub trait CommandRunner: Send + Sync {
+    fn run(&self, spec: &plugin::QuotaCommand) -> Result<Vec<u8>, QuotaError>;
 }
 
 pub struct FetchCtx<'a> {
@@ -493,6 +502,8 @@ pub enum QuotaOutcome {
 | Q07 | 额度样本测试与工具 | 遍历 `plugins/*` 运行额度样本（模拟响应、期望请求、期望报告）；`pikatok-report plugin run --quota` | 测试通过；手动运行示例插件 | ✔ 完成 |
 | Q08 | 启动时重复弹出相同的额度提醒 | 现象：启动时有额度不足会连续弹出两次相同的系统通知（[bugs.md](bugs.md) B09）。疑似根因：默认阈值 [80, 95]，启动首查时窗口已用 ≥95% 会对两个阈值各发一条，正文不含阈值而相同（`crates/quota/src/alerts.rs` 的 `evaluate_alerts`，既有测试 `multiple_thresholds_notify_once_each_and_ignore_other_currencies`）。修复：同一窗口一次评估越过多个阈值只发一条通知，各已越过的阈值都写入已通知记录；先写复现测试，改既有测试契约，不改去重与重新生效规则 | 单测复现并修复；`cargo test -p quota`、`cargo test -p app --lib quota_service` | 未开始 |
 | Q09 | 额度网络错误重试 | `crates/quota/src/schedule.rs`；按本节 Q05 调度 | 单测：网络失败 60 秒后重试、连续网络失败、成功后恢复账户间隔、其他错误不重试、仅手动不重试；轮次满足全局下限 | 未开始 |
+| Q10 | 额度查询的本机程序来源 | `[[quota.command]]` 的固定参数、受信任查询组合、访问声明与重新批准；与 HTTP 共用映射及调度，补齐 Schema、生产入口、失败文案 | 清单拒绝越界声明及重复 id；程序名和参数在批准、详情均可见；替身测试成功、程序缺失、超时、非零退出、stdout 超限及非 JSON；Windows 不弹控制台 | 进行中 |
+| Q11 | 按模型组展示订阅额度 | 通用窗口 `group` 可选；官方客户端自取额度，每组一行，五小时与每周两列；保留满额但不提供回满时间的窗口 | 两组四窗口、缺回满时间、程序未安装、无效 JSON 四个虚构样本通过；标准报告、界面分组与真实查询脱敏核对，无分组旧插件展示不变 | 进行中 |
 
 ## 7. 内置插件（plugins/）
 

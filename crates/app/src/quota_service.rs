@@ -448,13 +448,15 @@ impl Worker {
     }
 
     fn start_engine(&self) -> Result<Engine, QuotaServiceError> {
-        let engine = QuotaEngine::new(&self.plugins, self.env.clone()).with_attempt_log(
-            *self.last.lock().unwrap(),
-            Arc::new(AttemptLog {
-                last: Arc::clone(&self.last),
-                on_attempt: Arc::clone(&self.on_attempt),
-            }),
-        );
+        let engine = QuotaEngine::new(&self.plugins, self.env.clone())
+            .with_commands(Arc::new(quota::SystemCommand))
+            .with_attempt_log(
+                *self.last.lock().unwrap(),
+                Arc::new(AttemptLog {
+                    last: Arc::clone(&self.last),
+                    on_attempt: Arc::clone(&self.on_attempt),
+                }),
+            );
         let (commands, command_queue) = mpsc::channel();
         let (outcome_sender, outcomes) = mpsc::channel();
         let messages = self.messages.clone();
@@ -1346,6 +1348,7 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
     fn passive_quota_creates_the_account_and_old_snapshots_are_pruned() {
         let dir = TestDir::new();
         let window = |used_ppm| QuotaWindow {
+            group: None,
             id: "primary".into(),
             label: None,
             used_ppm,

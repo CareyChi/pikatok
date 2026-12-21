@@ -761,3 +761,29 @@ session_info = {session={ctx="session"}, title={ctx="display_name"}, parent={ctx
     let changed_shared_set = load(&accounting.replace("/name", "/new_title"));
     assert!(plan(&changed_shared_set, &accounting_saved)[0].drop_vanished);
 }
+
+#[test]
+fn adding_a_command_to_an_approved_user_plugin_requires_new_approval() {
+    let dir = Temp::new();
+    dir.write("example", BASE);
+    let old = dir.load(&[], &[]).remove(0);
+    let approved = row(&old, true);
+    let (program, args) = plugin::SUPPORTED_QUOTA_COMMANDS.first().unwrap();
+    let args = serde_json::to_string(args).unwrap();
+    let with_command = format!(
+        "{BASE}[quota]\nhosts=[]\naccount='auto'\n[[quota.command]]\nid='read'\nprogram='{program}'\nargs={args}\n[[quota.report.window]]\nid='window'\nused_percent={{response='read',path='/percent'}}\n"
+    );
+    dir.write("example", &with_command);
+    let changed = dir.load(&[], &[approved]).remove(0);
+    assert_eq!(changed.status, PluginStatus::NeedsReapproval);
+    let approved = row(&changed, true);
+    assert_eq!(
+        dir.load(&[], std::slice::from_ref(&approved))[0].status,
+        PluginStatus::Enabled
+    );
+    dir.write("example", BASE);
+    assert_eq!(
+        dir.load(&[], &[approved])[0].status,
+        PluginStatus::NeedsReapproval
+    );
+}

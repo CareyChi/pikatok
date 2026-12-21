@@ -1,0 +1,44 @@
+{
+  "status": "SUCCESS",
+  "command": {
+    "name": "usage",
+    "data": {
+      "groups": [
+        {
+          "name": "Orchid Models",
+          "buckets": [
+            {
+              "id": "orchid-w",
+              "window": "weekly",
+              "remaining_fraction": 0.375000000111,
+              "reset_time": "2030-01-04T19:30:00Z"
+            },
+            {
+              "id": "orchid-s",
+              "window": "5h",
+              "remaining_fraction": 0.912500500001,
+              "reset_time": "2030-01-01T02:15:00Z"
+            }
+          ]
+        },
+        {
+          "name": "Cedar Models",
+          "buckets": [
+            {
+              "id": "cedar-s",
+              "window": "5h",
+              "remaining_fraction": 0.199999499999,
+              "reset_time": "2030-01-01T04:40:00Z"
+            },
+            {
+              "id": "cedar-w",
+              "window": "weekly",
+              "remaining_fraction": 0.75,
+              "reset_time": "2030-01-02T00:15:00Z"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

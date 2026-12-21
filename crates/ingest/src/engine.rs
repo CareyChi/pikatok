@@ -822,17 +822,10 @@ impl Reader<'_> {
         else {
             return Ok(ReadOutcome::Skipped);
         };
-        let key = match (self.file_key)(&file.path) {
-            Ok(key) => key,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(ReadOutcome::Skipped);
-            }
-            Err(error) => return Err(error.into()),
-        };
         let format = &entry.stream.format;
         let compressed = is_compressed(&file.path, entry.stream.compression.as_ref());
         let sqlite = matches!(format, StreamFormat::Sqlite);
-        // SQLite 普通元数据不反映 WAL 事务；仅在已检查点且无共享映射时使用同进程静止快径。
+        // SQLite 普通元数据不反映 WAL 事务；周期扫描同时比较主库与 WAL。
         // watch 事件始终重查游标；锁住、写入中或不能可靠识别日志格式均保守重查。
         let db_key = sqlite.then(|| {
             (
@@ -843,16 +836,14 @@ impl Reader<'_> {
         });
         let stamp = sqlite.then(|| SqliteStamp::read(&file.path)).flatten();
         let stable_db = self.progress.is_some()
-            && prev.is_some_and(|p| p.file_key == key)
+            && prev.is_some()
             && db_key
                 .as_ref()
                 .zip(stamp.as_ref())
                 .is_some_and(|(k, s)| self.sqlite_stamps.get(k).map(Box::as_ref) == Some(s));
         let unchanged = !sqlite
             && prev.is_some_and(|p| {
-                p.file_key == key
-                    && p.size == file.size
-                    && p.mtime.as_millisecond() == file.mtime.as_millisecond()
+                p.size == file.size && p.mtime.as_millisecond() == file.mtime.as_millisecond()
             });
         if unchanged || stable_db {
             if let Some(progress) = progress {
@@ -860,6 +851,13 @@ impl Reader<'_> {
             }
             return Ok(ReadOutcome::Skipped);
         }
+        let key = match (self.file_key)(&file.path) {
+            Ok(key) => key,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(ReadOutcome::Skipped);
+            }
+            Err(error) => return Err(error.into()),
+        };
         // jsonl 是否从头重读由打开文件时的实际大小决定（read_jsonl_inner 在处理首条记录前通知重置）。
         let resume = match format {
             StreamFormat::Jsonl => prev.filter(|p| !compressed && p.file_key == key),

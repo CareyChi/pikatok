@@ -1220,26 +1220,75 @@ fn model_of<T: Clone + 'static>(items: impl Iterator<Item = T>) -> ModelRc<T> {
 
 fn slint_access(access: &Access) -> PluginAccess {
     PluginAccess {
-        paths: model_of(access.paths.iter().map(|path| PluginPathRow {
-            kind: match path.kind {
+        paths: model_of(access.paths.iter().filter_map(|path| {
+            let kind = match path.kind {
                 PathKind::Detection => PluginPathKind::Detection,
                 PathKind::Root => PluginPathKind::Root,
                 PathKind::Files => PluginPathKind::Files,
                 PathKind::Excluded => PluginPathKind::Excluded,
                 PathKind::Credential => PluginPathKind::Credential,
                 PathKind::Keychain => PluginPathKind::Keychain,
-            },
-            value: path.value.as_str().into(),
-            added: path.added,
+                PathKind::Command => return None,
+            };
+            Some(PluginPathRow {
+                kind,
+                value: path.value.as_str().into(),
+                added: path.added,
+            })
         })),
         hosts: model_of(access.hosts.iter().map(|host| PluginHostRow {
             value: host.name.as_str().into(),
             added: host.added,
         })),
+        commands: model_of(
+            access
+                .paths
+                .iter()
+                .filter(|path| path.kind == PathKind::Command)
+                .map(|path| PluginHostRow {
+                    value: path.value.as_str().into(),
+                    added: path.added,
+                }),
+        ),
         inputs: model_of(access.inputs.iter().map(|input| PluginInputRow {
             label: input.label.as_str().into(),
             default_value: input.default.as_str().into(),
             added: input.added,
         })),
+    }
+}
+
+#[cfg(test)]
+mod access_row_tests {
+    use super::*;
+    use load::{AccessInput, AccessPath};
+
+    #[test]
+    fn programs_have_their_own_rows_and_keep_the_consent_marker() {
+        let value = r#"example-cli read "two words""#;
+        let data = Access {
+            paths: vec![AccessPath {
+                kind: PathKind::Command,
+                value: value.into(),
+                added: true,
+            }],
+            inputs: vec![AccessInput {
+                id: "url".into(),
+                label: "地址".into(),
+                default: "https://example.com".into(),
+                added: false,
+            }],
+            ..Default::default()
+        };
+        let access = slint_access(&data);
+        assert_eq!(access.paths.row_count(), 0);
+        assert_eq!(access.commands.row_count(), 1);
+        let command = access.commands.row_data(0).unwrap();
+        assert_eq!(command.value.as_str(), value);
+        assert!(command.added);
+        assert_eq!(access.inputs.row_count(), 1);
+        let input = access.inputs.row_data(0).unwrap();
+        assert_eq!(input.label.as_str(), "地址");
+        assert!(!input.added);
     }
 }

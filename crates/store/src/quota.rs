@@ -20,6 +20,7 @@ pub struct QuotaState {
 #[derive(Debug, PartialEq, Eq)]
 pub struct QuotaSnapshot {
     pub item: String,
+    pub group: Option<String>,
     pub at: Timestamp,
     pub label: Option<String>,
     pub used_ppm: Option<u32>,
@@ -59,7 +60,7 @@ pub fn query_quota_snapshots(
 ) -> Result<Vec<QuotaSnapshot>, StoreError> {
     let mut statement = connection.prepare_cached(
         "SELECT item, ts, label, used_ppm, used, \"limit\", unit, window_minutes,
-                resets_at, amount, total, currency
+                resets_at, amount, total, currency, window_group
          FROM quota_snapshots AS snapshot
          WHERE account_id = ?1 AND id = (
              SELECT latest.id FROM quota_snapshots AS latest
@@ -74,6 +75,7 @@ pub fn query_quota_snapshots(
             item: row.get(0)?,
             at: Timestamp::from_millisecond(row.get(1)?)?,
             label: row.get(2)?,
+            group: row.get(12)?,
             used_ppm: row.get(3)?,
             used: decimal(row.get(4)?, "used")?,
             limit: decimal(row.get(5)?, "limit")?,
@@ -129,6 +131,8 @@ fn read_error_kind(value: Option<String>) -> Result<Option<QuotaErrorKind>, Stor
             "rejected" => Ok(QuotaErrorKind::Rejected),
             "bad_input" => Ok(QuotaErrorKind::BadInput),
             "bad_response" => Ok(QuotaErrorKind::BadResponse),
+            "program_missing" => Ok(QuotaErrorKind::ProgramMissing),
+            "program_failed" => Ok(QuotaErrorKind::ProgramFailed),
             _ => Err(StoreError::InvalidStoredValue("error_kind")),
         })
         .transpose()
@@ -146,6 +150,8 @@ fn stored_error_kind(kind: QuotaErrorKind) -> &'static str {
         QuotaErrorKind::Rejected => "rejected",
         QuotaErrorKind::BadInput => "bad_input",
         QuotaErrorKind::BadResponse => "bad_response",
+        QuotaErrorKind::ProgramMissing => "program_missing",
+        QuotaErrorKind::ProgramFailed => "program_failed",
     }
 }
 
@@ -166,6 +172,7 @@ impl QuotaSnapshot {
             item: window.id,
             at,
             label: window.label,
+            group: window.group,
             used_ppm: Some(window.used_ppm),
             used: window.used,
             limit: window.limit,
@@ -182,6 +189,7 @@ impl QuotaSnapshot {
             item: format!("balance:{}", balance.id),
             at,
             label: balance.label,
+            group: None,
             used_ppm: None,
             used: None,
             limit: None,
@@ -199,12 +207,12 @@ impl QuotaSnapshot {
             .prepare_cached(
                 "INSERT INTO quota_snapshots
              (account_id, item, ts, label, used_ppm, used, \"limit\", unit,
-              window_minutes, resets_at, amount, total, currency)
-             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13
+              window_minutes, resets_at, amount, total, currency, window_group)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
              WHERE NOT COALESCE((
                  SELECT ts > ?3 OR (label, used_ppm, used, \"limit\", unit,
-                                    window_minutes, resets_at, amount, total, currency)
-                                   IS (?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                                    window_minutes, resets_at, amount, total, currency, window_group)
+                                   IS (?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  FROM quota_snapshots WHERE account_id = ?1 AND item = ?2
                  ORDER BY ts DESC, id DESC LIMIT 1
              ), 0)",
@@ -223,6 +231,7 @@ impl QuotaSnapshot {
                 self.amount.map(|value| value.to_string()),
                 self.total.map(|value| value.to_string()),
                 currency,
+                self.group,
             ])?;
         Ok(changed != 0)
     }

@@ -290,6 +290,16 @@ fn check_expression_pair(bad: &str, good: &str, rule: R, suffix: &str) {
 }
 
 #[test]
+fn passive_quota_rejects_group() {
+    check_expression_pair(
+        "quota_time={path='/at',time='unix_s'}\nquota=[{id='w',group='Group A',used_percent={path='/pct'}}]",
+        "quota_time={path='/at',time='unix_s'}\nquota=[{id='w',used_percent={path='/pct'}}]",
+        R::Report,
+        "quota[0].group",
+    );
+}
+
+#[test]
 fn expression_shape_rules() {
     for op in ["first", "max", "sum", "concat"] {
         check_expression_pair(
@@ -707,4 +717,108 @@ fn prompt_json_record_paths_are_related_to_their_document_context_paths() {
         );
         assert!(validate(&parse_manifest(&valid).unwrap(), &host()).is_empty());
     }
+}
+
+#[test]
+fn command_sources_share_response_ids_and_only_accept_trusted_fixed_argv() {
+    let (program, args) = plugin::SUPPORTED_QUOTA_COMMANDS
+        .first()
+        .expect("须提供内置额度查询能力");
+    let args = serde_json::to_string(args).unwrap();
+    let commands = format!("[[quota.command]]\nid='read'\nprogram='{program}'\nargs={args}\n");
+    let prefix = format!("{BASE}[quota]\nhosts=[]\naccount='auto'\n");
+    let mapping = r#"
+[[quota.error]]
+request="read"
+kind="program_failed"
+[[quota.report.window]]
+each={response="read",path="/groups"}
+id={item="/id"}
+group={item="/group"}
+used_percent={item="/pct"}
+"#;
+    let valid = format!("{prefix}{commands}{mapping}");
+    assert!(validate(&parse_manifest(&valid).unwrap(), &host()).is_empty());
+    for program_name in ["", "../query", "C:\\x", "./tool", "query;", "a b"] {
+        check(
+            &valid.replace(
+                &format!("program='{program}'"),
+                &format!("program='{program_name}'"),
+            ),
+            R::Command,
+            "quota.command[0].program",
+        );
+    }
+    check(
+        &valid.replace(&format!("args={args}"), "args=['{{input.arg}}']"),
+        R::Command,
+        "quota.command[0].args",
+    );
+    check(
+        &valid.replace(
+            &format!("program='{program}'"),
+            "program='unreviewed-quota-program'",
+        ),
+        R::Command,
+        "quota.command[0]",
+    );
+    check(
+        &valid.replace(&format!("args={args}"), "args=['--unreviewed']"),
+        R::Command,
+        "quota.command[0]",
+    );
+    check(
+        &valid.replace("response=\"read\"", "response=\"missing\""),
+        R::Reference,
+        "quota.report.window[0].each.response",
+    );
+    check(
+        &valid.replace("request=\"read\"", "request=\"missing\""),
+        R::Reference,
+        "quota.error[0].request",
+    );
+    check(
+        &valid.replace("id='read'", "id=''"),
+        R::Id,
+        "quota.command[0].id",
+    );
+    check(
+        &format!("{prefix}{commands}{commands}{mapping}"),
+        R::DuplicateId,
+        "quota.command[1].id",
+    );
+    let http = "[[quota.request]]\nid='read'\nmethod='GET'\nurl='https://example.com/quotas'\n";
+    check(
+        &format!("{prefix}{commands}{http}{mapping}"),
+        R::DuplicateId,
+        "quota.command[0].id",
+    );
+    check(
+        &format!("{prefix}{commands}{http}{mapping}"),
+        R::Host,
+        "quota.hosts",
+    );
+}
+
+#[test]
+fn fraction_ppm_is_only_allowed_in_active_window_percent() {
+    let quota = format!(
+        r#"{BASE}[quota]
+hosts=['example.com']
+account='manual'
+[[quota.request]]
+id='q'
+method='GET'
+url='https://example.com'
+[[quota.report.window]]
+id='w'
+used_percent={{sub=[{{const=100}},{{response='q',path='/ratio',as='fraction_ppm'}}]}}
+"#
+    );
+    assert_eq!(validate(&parse_manifest(&quota).unwrap(), &host()), vec![]);
+    check(
+        &format!("{quota}window_minutes={{response='q',path='/ratio',as='fraction_ppm'}}\n"),
+        R::Expression,
+        "quota.report.window[0].window_minutes.as",
+    );
 }

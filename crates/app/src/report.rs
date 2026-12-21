@@ -890,13 +890,9 @@ fn plugin_run_quota(
         sort: 0,
     };
     let scratch = TempDir::new("pikatok-report-quota")?;
-    let builtin = [BuiltinPlugin {
-        directory: &manifest.plugin.id,
-        manifest: &text,
-    }];
-    let mut plugins = load_plugins(&builtin, &scratch.path().join("plugins"), &host_info(), &[])?;
-    plugin::enable_explicit_builtins(&mut plugins, &[]);
-    let engine = QuotaEngine::new(&plugins, context.env.clone());
+    let plugins = quota_run_plugins(&manifest, &text, dir, scratch.path())?;
+    let engine = QuotaEngine::new(&plugins, context.env.clone())
+        .with_commands(Arc::new(quota::SystemCommand));
     match engine.fetch(
         &account,
         &FetchCtx {
@@ -916,6 +912,94 @@ fn plugin_run_quota(
             Ok(false)
         }
     }
+}
+
+/// 旧 HTTP 报表仍可检查任意目录。运行本机程序必须与发行包清单一致，
+/// 或者是用户在应用中已批准且仍启用、声明未改变的已安装插件。
+fn quota_run_plugins(
+    manifest: &Manifest,
+    text: &str,
+    dir: &Path,
+    scratch: &Path,
+) -> Result<Vec<plugin::LoadedPlugin>, Box<dyn Error>> {
+    let id = manifest.plugin.id.as_str();
+    let builtin = [BuiltinPlugin {
+        directory: id,
+        manifest: text,
+    }];
+    let commands = manifest
+        .quota
+        .as_ref()
+        .is_some_and(|q| !q.command.is_empty());
+    let empty_dir = scratch.join("plugins");
+    if !commands {
+        let mut plugins = load_plugins(&builtin, &empty_dir, &host_info(), &[])?;
+        plugin::enable_explicit_builtins(&mut plugins, &[]);
+        return Ok(plugins);
+    }
+    let exe = std::env::current_exe()?;
+    let platform = if cfg!(windows) {
+        app::data_dir::Platform::Windows
+    } else if cfg!(target_os = "macos") {
+        app::data_dir::Platform::MacOs
+    } else {
+        app::data_dir::Platform::Linux
+    };
+    let data = app::data_dir::resolve_data_dir(
+        &std::env::vars_os().collect(),
+        exe.parent().ok_or("无法确定程序目录")?,
+        platform,
+    )?;
+    let db = data.join(DB_FILE);
+    let rows = if db.try_exists()? {
+        read_plugin_rows(&db)?
+    } else {
+        Vec::new()
+    };
+    let shipped = resources::builtin_plugins()
+        .iter()
+        .any(|&(name, original)| name == id && original == text);
+    command_plugins(
+        (id, text),
+        dir,
+        &data.join("plugins"),
+        &empty_dir,
+        shipped,
+        &rows,
+    )
+}
+
+/// 只在此处为实跑接入注册表，绝不将任意传入目录当成受信任的内置插件。
+fn command_plugins(
+    (id, text): (&str, &str),
+    dir: &Path,
+    installed: &Path,
+    empty_dir: &Path,
+    shipped: bool,
+    rows: &[plugin::PluginStateRow],
+) -> Result<Vec<plugin::LoadedPlugin>, Box<dyn Error>> {
+    let approved_dir = installed.join(id);
+    let from_user_dir =
+        approved_dir.try_exists()? && fs::canonicalize(dir)? == fs::canonicalize(&approved_dir)?;
+    let mut plugins = if shipped && !from_user_dir {
+        let builtin = [BuiltinPlugin {
+            directory: id,
+            manifest: text,
+        }];
+        let mut plugins = load_plugins(&builtin, empty_dir, &host_info(), rows)?;
+        plugin::enable_explicit_builtins(&mut plugins, rows);
+        plugins
+    } else {
+        if !from_user_dir {
+            return Err("本机程序仅可从内置清单或已安装并批准的插件运行".into());
+        }
+        load_plugins(&[], installed, &host_info(), rows)?
+    };
+    plugins.retain(|p| p.id == id && p.status == PluginStatus::Enabled);
+    if plugins.is_empty() {
+        return Err("插件未启用、未经批准或访问声明已变化".into());
+    }
+    Ok(plugins)
 }
 
 fn plugin_run(
@@ -1944,6 +2028,7 @@ fn window_json(window: &QuotaWindow) -> Value {
     object.insert("unit".to_owned(), json!(unit));
     let optional = [
         ("label", window.label.as_ref().map(|label| json!(label))),
+        ("group", window.group.as_ref().map(|group| json!(group))),
         ("used", window.used.map(|used| json!(used.to_string()))),
         ("limit", window.limit.map(|limit| json!(limit.to_string()))),
         ("currency", currency.map(|code| json!(currency_code(code)))),
@@ -1975,8 +2060,9 @@ fn unit_parts(unit: Unit) -> (&'static str, Option<Currency>) {
     }
 }
 
-const WINDOW_KEYS: [&str; 9] = [
+const WINDOW_KEYS: [&str; 10] = [
     "id",
+    "group",
     "label",
     "used_ppm",
     "used",
@@ -2032,6 +2118,7 @@ fn parse_window(value: &Value) -> Result<QuotaWindow, String> {
     Ok(QuotaWindow {
         id: text_field(object, "id")?.ok_or("缺少 id")?,
         label: text_field(object, "label")?,
+        group: text_field(object, "group")?,
         used_ppm: u32::try_from(used_ppm).map_err(|_| "used_ppm 超出范围".to_owned())?,
         used: decimal_field(object, "used")?,
         limit: decimal_field(object, "limit")?,
@@ -2961,6 +3048,47 @@ quota = [
         );
         assert_eq!(code, 0, "{out}{err}");
         assert!(out.contains("标准记录 4 条，解析失败 1 条"), "{out}");
+    }
+
+    #[test]
+    fn command_report_requires_approved_installed_manifest() {
+        let sandbox = TempDir::new("report-command-approval").unwrap();
+        let installed = sandbox.path().join("plugins");
+        let dir = installed.join("example-quota-tool");
+        fs::create_dir_all(&dir).unwrap();
+        let source = "[plugin]\napi_version=1\nid='example-quota-tool'\nname='Demo'\nversion='1.0.0'\nkind='service'\n[quota]\nhosts=['example.invalid']\naccount='manual'\n[[quota.request]]\nid='quota'\nmethod='GET'\nurl='https://example.invalid/usage'\n[[quota.report.window]]\nid='sample'\nused_percent={response='quota',path='/value'}";
+        fs::write(dir.join(MANIFEST_FILE), source).unwrap();
+        let empty = sandbox.path().join("empty");
+        let select = |path: &Path, rows: &[plugin::PluginStateRow]| {
+            command_plugins(
+                ("example-quota-tool", source),
+                path,
+                &installed,
+                &empty,
+                false,
+                rows,
+            )
+        };
+        assert!(select(&dir, &[]).is_err());
+        let candidates = load_plugins(&[], &installed, &host_info(), &[]).unwrap();
+        let state = plugin::PluginStateRow {
+            id: "example-quota-tool".into(),
+            enabled: true,
+            last_detected: None,
+            approved_digest: Some(candidates[0].digests.as_ref().unwrap().access.clone()),
+            approved_access: None,
+            extra_roots: vec![],
+            usage_digest: None,
+            dedup_digest: None,
+        };
+        assert!(select(&dir, std::slice::from_ref(&state)).is_ok());
+        assert!(select(sandbox.path(), std::slice::from_ref(&state)).is_err());
+        fs::write(
+            dir.join(MANIFEST_FILE),
+            source.replace("example.invalid", "other.invalid"),
+        )
+        .unwrap();
+        assert!(select(&dir, &[state]).is_err());
     }
 
     #[test]

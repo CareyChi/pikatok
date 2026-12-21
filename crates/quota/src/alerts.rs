@@ -95,6 +95,10 @@ pub fn evaluate_alerts(
         if notify {
             // 窗口名是清单中的显示文字，同样按原文整串查找。
             let label = translate(window.label.as_deref().unwrap_or(&window.id), &[]);
+            let label = match &window.group {
+                Some(group) => format!("{group} · {label}"),
+                None => label,
+            };
             decision.notifications.push(AlertNotification {
                 title: translate(account_name, &[]),
                 body: translate(WINDOW_ALERT, &[&label, &(window.used_ppm / 10_000)]),

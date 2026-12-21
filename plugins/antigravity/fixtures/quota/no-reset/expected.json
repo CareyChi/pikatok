@@ -1,0 +1,23 @@
+{
+  "windows": [
+    {
+      "id": "orchid-s",
+      "group": "Orchid Models",
+      "label": "5h",
+      "used_ppm": 0,
+      "unit": "percent",
+      "window_minutes": 300
+    },
+    {
+      "id": "orchid-w",
+      "group": "Orchid Models",
+      "label": "7d",
+      "used_ppm": 200000,
+      "unit": "percent",
+      "window_minutes": 10080,
+      "resets_at": "2030-01-04T19:30:00Z"
+    }
+  ],
+  "balances": [],
+  "fetched_at": "2030-01-01T00:00:00Z"
+}

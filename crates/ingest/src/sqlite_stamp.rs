@@ -1,5 +1,4 @@
-//! 只有已检查点且没有活动共享索引的库才有静止快径。非空 WAL 的提交由 SQLite
-//! 自行取得一致快照；绝不用自行读取的 SHM 值取代 SQLite 对活数据库的游标查询。
+//! 在同一进程内比较主库和 WAL 的文件版本，内容仍由 SQLite 读取。
 use std::{
     fs::File,
     io::{self, Read},
@@ -10,6 +9,7 @@ use std::{
 pub(super) struct SqliteStamp {
     size: u64,
     modified: SystemTime,
+    wal: Option<(u64, SystemTime, [u8; 32])>,
     header: [u8; 100],
 }
 
@@ -20,18 +20,20 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 }
 impl SqliteStamp {
     pub(super) fn read(path: &Path) -> Option<Self> {
-        // 客户端可能仍在内存映射中发布新的代次。即便 WAL 当下大小为0，只要
-        // SHM 仍在，就保守读 SQLite；这也覆盖两个时间点之间连续写入再 TRUNCATE。
-        if sidecar(path, "-journal").try_exists().ok()?
-            || sidecar(path, "-shm").try_exists().ok()?
-        {
+        if sidecar(path, "-journal").try_exists().ok()? {
             return None;
         }
-        match std::fs::metadata(sidecar(path, "-wal")) {
-            Ok(m) if m.len() == 0 => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            _ => return None,
-        }
+        let wal = match File::open(sidecar(path, "-wal")) {
+            Ok(mut file) => {
+                let m = file.metadata().ok()?;
+                // 同长度覆写时用 WAL 头中的检查点序号和两段盐值区分代次。
+                let mut header = [0; 32];
+                file.read_exact(&mut header).ok()?;
+                Some((m.len(), m.modified().ok()?, header))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => return None,
+        };
         let mut db = File::open(path).ok()?;
         let m = db.metadata().ok()?;
         let mut header = [0; 100];
@@ -42,6 +44,7 @@ impl SqliteStamp {
         Some(Self {
             size: m.len(),
             modified: m.modified().ok()?,
+            wal,
             header,
         })
     }

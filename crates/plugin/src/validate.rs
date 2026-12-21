@@ -41,6 +41,7 @@ pub enum Rule {
     DeltaEach,
     Reference,
     Host,
+    Command,
     Url,
     OptionalInput,
     QuotaTime,
@@ -224,6 +225,18 @@ impl Validator<'_> {
                 "each 内不能使用带 key 的 elapsed",
             );
         }
+        if matches!(e.r#as, Some(crate::Conversion::FractionPpm))
+            && !(p.starts_with("quota.report.window[")
+                && p.split_once("].").is_some_and(|(_, field)| {
+                    field == "used_percent" || field.starts_with("used_percent.")
+                }))
+        {
+            self.error(
+                Rule::Expression,
+                &format!("{p}.as"),
+                "fraction_ppm 只用于主动额度窗口的使用比例",
+            );
+        }
         if e.r#as.is_some() && e.time.is_some() {
             self.error(Rule::Expression, p, "as 和 time 不能同时使用");
         }
@@ -267,7 +280,7 @@ impl Validator<'_> {
                 .manifest
                 .quota
                 .as_ref()
-                .is_some_and(|q| q.request.iter().any(|r| r.id == *id))
+                .is_some_and(|q| q.has_response(id))
         {
             self.error(Rule::Reference, &format!("{p}.response"), "请求不存在");
         }
@@ -363,7 +376,7 @@ impl Validator<'_> {
                 .manifest
                 .quota
                 .as_ref()
-                .is_some_and(|q| q.request.iter().any(|r| r.id == *id))
+                .is_some_and(|q| q.has_response(id))
         {
             self.error(Rule::Reference, &format!("{p}.response"), "请求不存在");
         }
@@ -373,6 +386,13 @@ impl Validator<'_> {
     }
 
     fn window(&mut self, w: &Window, p: &str, quota: bool, parent_each: bool) {
+        if !quota && w.group.is_some() {
+            self.error(
+                Rule::Report,
+                &format!("{p}.group"),
+                "group 仅用于主动额度窗口",
+            );
+        }
         if let Some(e) = &w.each {
             self.each(e, &format!("{p}.each"), quota);
         }
@@ -380,6 +400,7 @@ impl Validator<'_> {
         self.string_expr(&w.id, &format!("{p}.id"), each);
         for (name, value) in [
             ("label", &w.label),
+            ("group", &w.group),
             ("unit", &w.unit),
             ("currency", &w.currency),
         ] {
@@ -1209,7 +1230,11 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
         }
     }
     if let Some(quota) = &manifest.quota {
-        if quota.hosts.is_empty()
+        if quota.request.is_empty() && quota.command.is_empty() {
+            v.error(Rule::Report, "quota", "须声明至少一个额度来源");
+        }
+        if !quota.request.is_empty()
+            && quota.hosts.is_empty()
             && !manifest
                 .input
                 .iter()
@@ -1270,13 +1295,37 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
                 }
             }
         }
+        for (i, command) in quota.command.iter().enumerate() {
+            let p = format!("quota.command[{i}]");
+            if command.id.trim().is_empty() {
+                v.error(Rule::Id, &format!("{p}.id"), "命令标识不能为空");
+            }
+            if !ids.insert(&command.id) {
+                v.error(Rule::DuplicateId, &format!("{p}.id"), "额度来源标识重复");
+            }
+            if !command.valid_program() {
+                v.error(
+                    Rule::Command,
+                    &format!("{p}.program"),
+                    "只能使用程序名，不能使用路径",
+                );
+            } else if !command.valid_args() {
+                v.error(
+                    Rule::Command,
+                    &format!("{p}.args"),
+                    "只允许无模板、无控制字符的固定参数",
+                );
+            } else if !command.is_supported() {
+                v.error(Rule::Command, &p, "本体未授权此程序与参数组合");
+            }
+        }
         if let Some(errors) = &quota.error {
             for (i, error) in errors.iter().enumerate() {
                 let p = format!("quota.error[{i}]");
                 if error
                     .request
                     .as_ref()
-                    .is_some_and(|id| !quota.request.iter().any(|r| r.id == *id))
+                    .is_some_and(|id| !quota.has_response(id))
                 {
                     v.error(Rule::Reference, &format!("{p}.request"), "请求不存在");
                 }

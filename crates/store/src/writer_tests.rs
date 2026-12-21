@@ -949,6 +949,7 @@ fn quota_window(used_ppm: u32) -> model::QuotaWindow {
     model::QuotaWindow {
         id: "weekly".into(),
         label: None,
+        group: None,
         used_ppm,
         used: None,
         limit: None,
@@ -1062,7 +1063,10 @@ fn quota_snapshots_merge_and_prune_after_commit() {
         account_id,
         result: Ok(model::QuotaReport {
             plan: Some("example-plan".into()),
-            windows: vec![quota_window(20)],
+            windows: vec![model::QuotaWindow {
+                group: Some("示例窗口组".into()),
+                ..quota_window(20)
+            }],
             balances: vec![model::Balance {
                 id: "wallet".into(),
                 label: None,
@@ -1083,6 +1087,8 @@ fn quota_snapshots_merge_and_prune_after_commit() {
     assert_eq!(snapshots[0].amount, Some("1.25".parse().unwrap()));
     assert_eq!(snapshots[0].unit, model::Unit::Money(Currency::Usd));
     assert_eq!(snapshots[1].used_ppm, Some(20));
+    assert_eq!(snapshots[0].group, None);
+    assert_eq!(snapshots[1].group.as_deref(), Some("示例窗口组"));
 
     send(WriteRequest::QuotaResult {
         account_id,
@@ -1119,6 +1125,8 @@ fn quota_snapshots_merge_and_prune_after_commit() {
         (model::QuotaErrorKind::Rejected, "rejected"),
         (model::QuotaErrorKind::BadInput, "bad_input"),
         (model::QuotaErrorKind::BadResponse, "bad_response"),
+        (model::QuotaErrorKind::ProgramMissing, "program_missing"),
+        (model::QuotaErrorKind::ProgramFailed, "program_failed"),
     ];
     for (kind, identifier) in error_kinds {
         send(WriteRequest::QuotaResult {
@@ -1266,7 +1274,10 @@ fn quota_result_rolls_back_snapshots_when_state_write_fails() {
             account_id,
             result: Ok(model::QuotaReport {
                 plan: None,
-                windows: vec![quota_window(20)],
+                windows: vec![model::QuotaWindow {
+                    group: Some("示例窗口组".into()),
+                    ..quota_window(20)
+                }],
                 balances: Vec::new(),
                 fetched_at: Timestamp::UNIX_EPOCH,
             }),
@@ -1311,7 +1322,10 @@ fn writes_for_a_deleted_account_are_discarded() {
         account_id: deleted,
         result: Ok(model::QuotaReport {
             plan: None,
-            windows: vec![quota_window(20)],
+            windows: vec![model::QuotaWindow {
+                group: Some("示例窗口组".into()),
+                ..quota_window(20)
+            }],
             balances: Vec::new(),
             fetched_at: Timestamp::UNIX_EPOCH,
         }),
