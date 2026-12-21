@@ -558,8 +558,12 @@ prompt={path="/text"}
     );
     let db_path = dir.path("usage.db");
     let db = store::open(&db_path).unwrap();
-    db.execute_batch("DROP TABLE prompt_backfill_v12; PRAGMA user_version=11;")
-        .unwrap();
+    db.execute_batch(
+        "DROP TABLE prompt_backfill_v12;
+         ALTER TABLE quota_snapshots DROP COLUMN window_group;
+         PRAGMA user_version=11;",
+    )
+    .unwrap();
     db.execute(
         "INSERT INTO files(id,plugin_id,stream_id,path,file_key,size,mtime,offset,bad_records,inapplicable,read_at)
          VALUES(1,'fictional','titles',?1,?2,0,0,0,0,0,0)",
