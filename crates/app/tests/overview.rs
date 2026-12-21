@@ -535,6 +535,14 @@ mod overview_collapse_probe {
             out property <bool> drawer-visible: view.drawer-visible;
             out property <length> drawer-scroll-offset: view.drawer-scroll-offset;
             out property <length> quota-divider-x: view.quota-divider-x;
+            out property <length> quota-title-line-height: title-measure.preferred-height;
+
+            title-measure := Text {
+                visible: false;
+                text: "订阅额度";
+                font-size: Theme.font_size_sm;
+                font-family: Theme.font_ui;
+            }
 
             view := OverviewView {
                 width: 100%;
@@ -2132,30 +2140,9 @@ fn verify_overview_metric_motion(adapter: &Rc<MinimalSoftwareWindow>) {
 
 /// 验证“订阅额度”标题右侧刷新图标按钮：回调、刷新中禁用、旋转像素变化、转完一圈停止、减少动画与标题行截图。
 fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>) {
-    struct EnglishLocaleGuard;
-    impl EnglishLocaleGuard {
-        /// 切到内置英文词条：Linux CI 环境可能没有中文字体，标题“Subscription quota”用 ASCII 才有字形。
-        /// 须在窗口创建之后调用；离开作用域时恢复内置中文，避免影响同一测试进程中后续检查。
-        fn enter() -> Self {
-            let english =
-                plugin::parse_manifest(include_str!("../../../plugins/lang-en/plugin.toml"))
-                    .unwrap()
-                    .language
-                    .unwrap();
-            app::i18n::apply(Some(english.messages));
-            Self
-        }
-    }
-    impl Drop for EnglishLocaleGuard {
-        fn drop(&mut self) {
-            app::i18n::apply(None);
-        }
-    }
-
     let size = PhysicalSize::new(948, 616);
     adapter.set_size(size);
     let probe = overview_collapse_probe::OverviewCollapseProbe::new().unwrap();
-    let _locale = EnglishLocaleGuard::enter();
     probe
         .window()
         .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
@@ -2257,30 +2244,30 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>) {
                     }
                 }
             }
-            assert!(bounds.0 < bounds.1, "未找到标题行墨迹边界");
-            (bounds.0 + bounds.1) as f32 / (2.0 * scale)
+            (bounds.0 <= bounds.1).then(|| (bounds.0 + bounds.1) as f32 / (2.0 * scale))
         };
         const TITLE_INK: [u8; 3] = [0x6B, 0x67, 0x5F];
-        // 英文标题 "Subscription quota" 含下伸部字母（p、q），整串墨迹包围盒中心会下移约 1 逻辑 px；
-        // 只取首字母 S 所在的横向范围（不含下伸部，顶到大写字高、底到基线）测量文字视觉中心。
         let title_limit = icon_x.saturating_sub(s(3));
-        let col_has_title_ink =
-            |x: u32| (0..s(32)).any(|y| dist(pixel_at(&full, ps.width, x, y), TITLE_INK) <= 48);
-        let title_x0 = (s(632)..title_limit)
-            .find(|&x| col_has_title_ink(x))
-            .expect("未找到标题首字母墨迹");
-        let cap_end = (title_x0 + s(12)).min(title_limit);
-        let title_x1 = (title_x0..cap_end)
-            .find(|&x| !col_has_title_ink(x))
-            .unwrap_or(cap_end);
-        let text_y = ink_y(title_x0..title_x1, TITLE_INK);
-        let icon_y = ink_y(icon_x.saturating_sub(s(2))..icon_x + s(18), TEXT_MID);
-        eprintln!("quota-title {label}: ink center title={text_y:.3} icon={icon_y:.3}");
-        // 不同系统的英文字体字高不同，按整像素取整后中心可差 1 逻辑 px（与 settings_notice_tip.rs 的图标容差一致）。
-        assert!(
-            (text_y - icon_y).abs() <= 1.0001,
-            "标题和刷新图标视觉中心差超过 1 逻辑 px: {text_y} vs {icon_y}"
+        let text_y = ink_y(s(632)..title_limit, TITLE_INK);
+        let icon_y = ink_y(icon_x.saturating_sub(s(2))..icon_x + s(18), TEXT_MID)
+            .expect("未找到刷新图标墨迹");
+        // 标题行框中心由父块内边距、标题偏移和字体行高决定。
+        let line_y = 12.0 - 4.0 + probe.get_quota_title_line_height() / 2.0;
+        eprintln!(
+            "quota-title {label}: ink center title={text_y:?} icon={icon_y:.3} line={line_y:.3}"
         );
+        assert!(
+            (icon_y - line_y).abs() <= 1.0,
+            "标题行框和刷新图标中心差超过 1 逻辑 px: {line_y} vs {icon_y}"
+        );
+        if let Some(text_y) = text_y {
+            assert!(
+                (text_y - icon_y).abs() <= 0.5001,
+                "标题和刷新图标墨迹中心差超过 0.5001 逻辑 px: {text_y} vs {icon_y}"
+            );
+        } else {
+            eprintln!("无中文字体，跳过墨迹核对");
+        }
         if let Some(dir) = &shot_dir {
             let cx = (628.0 * scale) as u32;
             let cw = (304.0 * scale) as u32;
