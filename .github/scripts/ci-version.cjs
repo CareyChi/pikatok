@@ -53,7 +53,7 @@ function planRelease(mode, version, highest, sha) {
   return `${base}+${sha.slice(0, 8)}`;
 }
 
-// 发行目标：id 即资产名中的平台后缀，ext 为压缩格式。增删目标时，ci.yml 的 check 与 build 矩阵同步调整。
+// 发行目标：id 即资产名中的平台后缀，ext 为压缩格式。增删目标时，ci.yml 的检查与构建作业同步调整。
 const TARGETS = [
   { id: 'windows-x64', ext: 'zip' },
   { id: 'windows-arm64', ext: 'zip' },
