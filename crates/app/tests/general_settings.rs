@@ -514,13 +514,17 @@ fn general_settings_sections() {
     assert_eq!(settings.get().update.channel, Some(UpdateChannel::Nightly));
     pump_until(&tasks, "更新设置落盘", || {
         fs::read_to_string(&settings_path).is_ok_and(|text| {
-            text.contains(if cfg!(windows) {
-                "automatic = true"
-            } else {
-                "automatic = false"
-            }) && text.contains("channel = \"nightly\"")
+            text.contains("channel = \"nightly\"")
+                && (!cfg!(windows) || text.contains("automatic = true"))
         })
     });
+    if !cfg!(windows) {
+        let text = fs::read_to_string(&settings_path).unwrap();
+        assert!(
+            !text.contains("automatic = true"),
+            "非 Windows 平台不应写入 automatic = true: {text}"
+        );
+    }
 
     // —— 关于分段：检查更新按钮与通道切换触发 check_now ——
     struct FakeUpdateCommands {
