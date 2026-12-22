@@ -148,7 +148,7 @@
 - token：`input_tokens`（输入不含缓存）、`output_tokens`、`cache_read_tokens`。`cache_write_tokens` 本机未出现，不映射。
 - 去重：会话 + `step_index`，本机同一会话内带 token 的 `step_index` 唯一。
 - 工作目录：转录顶层没有工作目录字段，不接入 `cwd`。
-- 模型名归一化：去掉末尾的思考强度后缀（`low`、`medium`、`high`、`xhigh`、`max`、`thinking`），与价格表对齐；后缀不在末尾时保留原名。例如 `gemini-4-hydrogen-high`、`gemini-4-hydrogen-low` 归一化为 `gemini-4-hydrogen`。`gemini-4-hydrogen-tiered-high` 归一化为 `gemini-4-hydrogen-tiered`：`tiered` 不是强度后缀，该名不在价格表中，计为未定价。归一化后 `claude-sonnet-5-5`、`claude-opus-5-5`、`gemini-4-argon`、`gemini-4-carbon`、`gemini-4-hydrogen`、`gemini-4-neon`、`gemini-3.8-flash` 与价格表一致。
+- 模型名归一化：去掉末尾的思考强度后缀（`low`、`medium`、`high`、`xhigh`、`max`、`thinking`），与价格表对齐；后缀不在末尾时保留原名。例如 `gemini-4-hydrogen-high`、`gemini-4-hydrogen-low` 归一化为 `gemini-4-hydrogen`。`gemini-4-hydrogen-tiered-high` 归一化为 `gemini-4-hydrogen-tiered`：`tiered` 不是强度后缀，定价端在精确和前缀匹配失败后可按去发布标签的原厂规则匹配。归一化后 `claude-sonnet-5-5`、`claude-opus-5-5`、`gemini-4-argon`、`gemini-4-carbon`、`gemini-4-hydrogen`、`gemini-4-neon`、`gemini-3.8-flash` 与价格表一致。
 - 核实记录（2026-12-08，只读运行）：`plugin run` 解析失败 0 条；token 合计与独立脚本对全部带 token 行的求和一致。汇总模式下未计价的为 `gemini-4-hydrogen-tiered` 与 `unknown`（`CHECKPOINT`），其余已计价。
 - 待核实：`output_tokens` 是否含推理（本机无推理字段）；`antigravity/brain`、`antigravity-ide/brain` 的数据来源需样本；没有 transcript 的会话数据可能在 `conversations/*.db` 中，表结构未知。
 
@@ -163,7 +163,7 @@
 - 工作目录：`profile.bind` 行的 `/environmentDisclosure/cwd`，每个文件一条，早于该文件的第一条用量记录；增量续读时随上下文恢复。
 - 去重：`usage.record` 无消息 id 与服务商字段，去重键为会话 + `raw_hash`。文件内与跨文件均无重复行。
 - 口径：输入不含缓存已核实（`inputCacheRead` 大于 `inputOther` 的行占多数；同会话相邻调用的 `inputOther + inputCacheRead` 全部不减少）。输出含推理未核实（本机无推理字段），`output` 映射 `usage/output`。
-- 核实记录（2026-12-08，只读运行）：`plugin run` 解析失败 0 条；token 合计与独立脚本的求和一致。模型为两种上游名（`deepseek-v4.1-flash-eco`、`deepseek-v4.1-flash`），价格表中无 DeepSeek 条目，全部计为未定价。
+- 核实记录（2026-12-08，只读运行）：`plugin run` 解析失败 0 条；token 合计与独立脚本的求和一致。模型为两种上游名（`deepseek-v4.1-flash-eco`、`deepseek-v4.1-flash`），当时价格表中无 DeepSeek 条目；现行表可为有依据的 Flash 型号计价，`deepseek-v4.1-flash-eco` 仍无公开报价。
 
 ### 2.10 `zcode`
 
@@ -217,7 +217,7 @@
 - 时间：顶层 `timestamp`（unix 毫秒，UTC）。
 - 额度相关（未接入）：`providerData/rawUsage/quota`（含模型、`percent`、`reset_at` 等），额度另行处理。
 - 积分：`rawUsage/credit` 与 `original_credit` 为积分，不映射为费用。
-- 核实记录（2026-12-07）：`plugin run` 解析失败 0 条，逐行比对与期望一致；合计与 `providerData/usage` 汇总的 `inputTokens`、`outputTokens`、`totalTokens` 一致。混元 hy3、hy4 系列与 step-5 等按内置价格表计价（2026-12-19）；DeepSeek 按时段定价，计为未定价。
+- 核实记录（2026-12-07）：`plugin run` 解析失败 0 条，逐行比对与期望一致；合计与 `providerData/usage` 汇总的 `inputTokens`、`outputTokens`、`totalTokens` 一致。混元 hy3、hy4 系列与 step-5 等按内置价格表计价（2026-12-19）；DeepSeek 中有原厂报价的型号按 [pricing.md](pricing.md) 的时段与生效历史计算，未公布的型号不计价。
 
 #### `codebuddy`
 
@@ -232,7 +232,7 @@
 - 时间：顶层 `timestamp`（unix 毫秒）。
 - 额度相关（未接入）：`providerData/rawUsage/quota`（含 `model`、`percent`、`reset_at`）。
 - 积分：`rawUsage/credit` 为积分，不映射为费用。
-- 核实记录（2026-12-07）：`plugin run` 解析失败 0 条，逐行比对与期望一致；插件合计等于 `rawUsage.total_tokens` 之和。客户端 `providerData/usage` 汇总与之的差额，由 3 条无 `providerData/usage` 的记录与上述 13 条不一致记录完全解释。混元 hy3、hy4 系列与 step-5 等按内置价格表计价（2026-12-19）；DeepSeek 按时段定价，计为未定价。
+- 核实记录（2026-12-07）：`plugin run` 解析失败 0 条，逐行比对与期望一致；插件合计等于 `rawUsage.total_tokens` 之和。客户端 `providerData/usage` 汇总与之的差额，由 3 条无 `providerData/usage` 的记录与上述 13 条不一致记录完全解释。混元 hy3、hy4 系列与 step-5 等按内置价格表计价（2026-12-19）；DeepSeek 中有原厂报价的型号按 [pricing.md](pricing.md) 的时段与生效历史计算，未公布的型号不计价。
 
 ### 2.14 `codebuddy-ide`
 
@@ -280,8 +280,8 @@
 - 记录：`/event` 为 `llm.response`，从 `/data/model` 和 `/data/provider` 取模型与服务商。时间取 `/timestamp`（rfc3339），按 `/llm_call_id` 去重。
 - token：`/data/usage/prompt_tokens` 包含 `cached_tokens`，输入扣除缓存命中，缓存命中与 `/data/usage/completion_tokens` 单独记录。缺省缓存命中字段的响应按 0 记录缓存命中。
 - 模型：本机 `~/.office-raccoon/agent/config/model-profiles.json` 的 `profiles[*].raccoonThinkingModels` 列出 11 个模型 ID。8 个配置档的模型 ID 集合相同；模型项提供思考等级配置。Box-Agent 实测的 `sn-deepseek-v4-1-flash-1017`、`sn-minimax-m4` 均在此表中。
-- 计价：与 `box-agent` 使用同一组公开 API 等价价；原六行单位为 USD/百万 token，按输入、缓存命中、输出排列（2026-12-10 核对及生效）。Qwen4-Max 取 [OpenRouter 的 Alibaba Cloud Int. 标价](https://openrouter.ai/qwen/qwen4-max/)，MiniMax-M4 取 [MiniMax API 价](https://www.minimax.io/blog/m4)，GLM-5.3 和 GLM-5.3-Flash 取 [Z.ai API 价](https://docs.z.ai/guides/overview/pricing)，Kimi K3.1 Pro 取 [Moonshot API 价](https://platform.kimi.ai/)，DeepSeek V4.1 Flash 1017 固定采用 [DeepSeek API 谷价](https://api-docs.deepseek.com/quick_start/pricing/) $0.15 / $0.003 / $0.60。
-- 2026-12-19：八个模型均匹配原 ID 和末尾 `-p`。新增 DeepSeek V4.1 Flash 1214，按 [DeepSeek 官方谷价](https://api-docs.deepseek.com/quick_start/pricing/) 从 2026-12-14 起取 $0.15 / $0.003 / $0.60；[SenseNova 6.9 Flash](https://www.sensenova.cn/flash-6-9) 取 ¥1 / ¥0.1 / ¥4，未公布起价日，按价格表约定从 2025-01-01 起算。两者均为每百万 token 的可比 API 估算，不是客户端实付账单。
+- 计价：`box-agent` 和 `raccoon-work` 采用相同的公开 API 等价价，不是客户端积分或实际账单。Qwen4-Max 取 [OpenRouter 的 Alibaba Cloud Int. 标价](https://openrouter.ai/qwen/qwen4-max/)，MiniMax-M4 取 [MiniMax API 价](https://www.minimax.io/blog/m4)，GLM-5.3 与 GLM-5.3-Flash 取 [Z.ai API 价](https://docs.z.ai/guides/overview/pricing)，Kimi K3.1 Pro 取 [Moonshot API 价](https://platform.kimi.ai/)。这些没有生效日依据的报价按约定从 2025-01-01 起，不把核对日当成调价日。
+- 原 ID 与末尾 `-p` 均可匹配。`sn-deepseek-v4-1-flash-1017`、`…-1214` 自 2026-09-10 起按 [DeepSeek 官方](https://api-docs.deepseek.com/quick_start/pricing/) 两档及节假日选择单价，不用谷价代表全天；SenseNova 6.9 Flash 采用[商汤官方美元定价](https://www.sensetime.com/en/news/sensenova-6-9-flash-20261216-1725)，见 [price-notes.md](price-notes.md)。
 - `sn-sensenova-6-8-flash`、`sn-sensenova-6-8-flash-lite` 和三个 `raccoon-*` ID 暂无已核实的公开美元单价。[商汤官方模型列表](https://token.sensetime.com/docs/guides/account/model-list)
 
 ### 2.18 `box-agent`
@@ -468,38 +468,40 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 
 ## 4. 图标来源
 
-内置插件 `icon` 取自下表官方来源，缩放为 64 px PNG（官方源本身小于 64 px 的保持原尺寸，如 novita 为 33 px）。图标的商标归各自所有者，仅用于识别对应软件，不在本仓库的 MIT 许可范围内。
+内置插件 `icon` 取自下表官方来源，统一导出为 128×128 px 透明底 PNG（无白色底板，图形等比铺满画布）。标为“单色”的插件在清单中设置 `icon_monochrome = true`，运行时以当前主题文字色着色并保留透明像素；标为“彩色”的保留原色。图标的商标归各自所有者，仅用于识别对应软件，不在本仓库的 MIT 许可范围内。
 
-| 插件 id | 来源链接 | 核对日期 |
-| --- | --- | --- |
-| `antigravity` | [直链](https://antigravity.google/assets/image/antigravity-logo.png)；[来源页](https://antigravity.google/) | 2026-12-09 |
-| `claude-code` | [直链](https://code.claude.com/docs/mintlify-assets/_mintlify/favicons/claude-code/pLsy-mRpNksna2sx/_generated/favicon/apple-touch-icon.png)；[来源页](https://code.claude.com/docs/en/overview) | 2026-12-09 |
-| `codebuddy` | [直链](https://download.codebuddy.cn/web/website/946a8a71f9985f34f0bfdc87ce1af2c8d9635b9a/assets/logo.svg)；[来源页](https://www.codebuddy.cn/) | 2026-12-09 |
-| `codebuddy-ide` | [直链](https://download.codebuddy.cn/web/website/946a8a71f9985f34f0bfdc87ce1af2c8d9635b9a/assets/logo.svg)；[来源页](https://www.codebuddy.cn/) | 2026-12-09 |
-| `workbuddy` | [直链](https://assets.workbuddy.cn/web/workbuddy/8d3761213ef021b070a846bbf2be3aa044f7dcd0/assets/logo.svg)；[来源页](https://www.workbuddy.cn/) | 2026-12-09 |
-| `codex` | [直链](https://avatars.githubusercontent.com/u/14957082?v=4)；[来源页](https://developers.openai.com/codex/cli)（OpenAI 组织头像） | 2026-12-09 |
-| `deepseek` | [直链](https://www.deepseek.com/favicon.ico)；[来源页](https://www.deepseek.com/) | 2026-12-09 |
-| `deepseek-harness` | [直链](https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/master/apps/web/public/icon-512.png) | 2026-12-09 |
-| `gemini-cli` | [直链](https://raw.githubusercontent.com/google-gemini/gemini-cli/main/packages/vscode-ide-companion/assets/icon.png) | 2026-12-09 |
-| `grok-build` | [直链](https://avatars.githubusercontent.com/u/130314967?v=4)（xai-org 组织头像） | 2026-12-09 |
-| `kimi-code` | [直链](https://www.kimi.com/pwa-192.png) | 2026-12-09 |
-| `mcode` | [直链](https://agent.minimaxi.com/assets/logo/apple-touch_v2.png) | 2026-12-09 |
-| `minimax-coding` | [直链](https://avatars.githubusercontent.com/u/194880281?v=4)（MiniMax-AI 组织头像） | 2026-12-09 |
-| `newapi` | [直链](https://raw.githubusercontent.com/QuantumNous/new-api/main/web/public/logo.png) | 2026-12-09 |
-| `novita` | [直链](https://novita.ai/favicon.ico) | 2026-12-09 |
-| `oh-my-pi` | [直链](https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/browser-relay/extension/icons/omp-128.png) | 2026-12-09 |
-| `ollama-cloud` | [直链](https://ollama.com/public/apple-touch-icon.png) | 2026-12-09 |
-| `opencode` | [直链](https://opencode.ai/apple-touch-icon-v3.png) | 2026-12-09 |
-| `openrouter` | [直链](https://openrouter.ai/apple-touch-icon.png) | 2026-12-09 |
-| `pi` | [直链](https://pi.dev/favicon.svg) | 2026-12-09 |
-| `qoder-cn` | [直链](https://img.alicdn.com/imgextra/i4/O1CN01QkSxiCocd3D0prc8_!!6000000008124-2-tps-412-412.png)；[来源页](https://qoder.com/) | 2026-12-09 |
-| `stepfun` | [直链](https://www.stepfun.com/step_favicon.svg) | 2026-12-09 |
-| `sub2api` | [直链](https://raw.githubusercontent.com/Wei-Shaw/sub2api/main/assets/logo.svg) | 2026-12-09 |
-| `xiaomi-mimo` | [直链](https://mimo.mi.com/favicon.png) | 2026-12-09 |
-| `xiaomi-mimo-token-plan` | [直链](https://mimo.mi.com/favicon.png) | 2026-12-09 |
-| `zcode` | [直链](https://raw.githubusercontent.com/zai-org/ZCode/main/packages/desktop/build/icons/512x512.png) | 2026-12-09 |
-| `zenmux` | [直链](https://avatars.githubusercontent.com/u/234901775?v=4) | 2026-12-09 |
-| `zhipu-coding` | [直链](https://bigmodel.cn/static/images/favicon.png) | 2026-12-09 |
+| 插件 id | 来源链接 | 尺寸与底色 | 类型 | 处理方式 | 核对日期 |
+| --- | --- | --- | --- | --- | --- |
+| `antigravity` | [直链](https://antigravity.google/assets/image/antigravity-logo.png) | 128 px、透明底 | 彩色 | 裁掉透明留白，保留原渐变 | 2026-12-22 |
+| `box-agent` | [直链](https://avatars.githubusercontent.com/u/5978574?s=512) | 128 px、透明底 | 单色 | 浅灰底按亮度抠除，黑色线稿转为纯黑加 alpha | 2026-12-22 |
+| `claude-code` | [来源页](https://code.claude.com/docs/en/overview)（`site-logo-dark.svg` 字标中的星芒路径） | 128 px、透明底 | 彩色 | 取官方 SVG 星芒矢量渲染，`#d97757`，去深色底板 | 2026-12-22 |
+| `codebuddy` | [直链](https://download.codebuddy.cn/web/website/d14c01b13d4f1e11154cda61d6d103b1ffa0c01e/assets/logo.svg) | 128 px、透明底 | 彩色 | 官方圆形标志原样渲染，四角透明，满幅 | 2026-12-22 |
+| `codebuddy-ide` | [直链](https://download.codebuddy.cn/web/website/d14c01b13d4f1e11154cda61d6d103b1ffa0c01e/assets/logo.svg) | 128 px、透明底 | 彩色 | 官方圆形标志原样渲染，四角透明，满幅 | 2026-12-22 |
+| `codex` | [直链](https://openai.com/favicon.svg) | 128 px、透明底 | 单色 | 只保留花结路径，去圆底，纯黑 | 2026-12-22 |
+| `deepseek` | [直链](https://www.deepseek.com/favicon.ico) | 128 px、透明底 | 彩色 | 裁掉透明留白，保留品牌蓝 | 2026-12-22 |
+| `deepseek-harness` | [直链](https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/master/apps/web/public/favicon.svg) | 128 px、透明底 | 单色 | 官方黑色鲸矢量渲染 | 2026-12-22 |
+| `gemini-cli` | [直链](https://raw.githubusercontent.com/google-gemini/gemini-cli/main/packages/vscode-ide-companion/assets/icon.png) | 128 px、透明底 | 彩色 | 只保留渐变 `>` 符号，去深色底板与渐变边框 | 2026-12-22 |
+| `grok-build` | [直链](https://avatars.githubusercontent.com/u/130314967?v=4) | 128 px、透明底 | 单色 | 黑底按亮度抠除，白色图形转纯黑 | 2026-12-22 |
+| `kimi-code` | [来源页](https://www.kimi.com/resources/kimi-brand)（`kimi-logo-assets.zip` 内 `Logomark_Light.svg`） | 128 px、透明底 | 单色 | 去黑底板，K 与圆点转纯黑（圆点原为蓝色） | 2026-12-22 |
+| `mcode` | [直链](https://agent.minimaxi.com/assets/logo/apple-touch_v2.png) | 128 px、透明底 | 彩色 | 从四角漫水去白底，内缩去白边，保留原渐变 | 2026-12-22 |
+| `minimax-coding` | [来源页](https://github.com/MiniMax-AI/MiniMax-M1)（`repo-minimax-M1-logo-dark.png`，素材清单备选文件） | 128 px、透明底 | 彩色 | 取官方字标中的渐变波形，去掉 MINIMAX 文字 | 2026-12-22 |
+| `newapi` | [直链](https://raw.githubusercontent.com/QuantumNous/new-api/main/web/public/logo.png) | 128 px、透明底 | 彩色 | 裁掉透明留白，保留原色 | 2026-12-22 |
+| `novita` | [直链](https://novita.ai/logo/logo_small.svg) | 128 px、透明底 | 单色 | 官方黑色矢量渲染 | 2026-12-22 |
+| `oh-my-pi` | [直链](https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/browser-relay/extension/icons/omp-128.png) | 128 px、透明底 | 彩色 | 按官方扩展图标几何重绘矢量，保留紫色渐变 | 2026-12-22 |
+| `ollama-cloud` | [直链](https://raw.githubusercontent.com/ollama/ollama/main/docs/favicon.svg) | 128 px、透明底 | 单色 | 官方羊驼矢量改纯黑渲染 | 2026-12-22 |
+| `opencode` | [直链](https://opencode.ai/apple-touch-icon-v3.png) | 128 px、透明底 | 单色 | 按官方图标几何重绘方框，去黑底，内块用 42% alpha | 2026-12-22 |
+| `openrouter` | [直链](https://openrouter.ai/favicon/glyph.png) | 128 px、透明底 | 单色 | 黑色圆角底板按亮度抠除，白色图形转纯黑 | 2026-12-22 |
+| `pi` | [直链](https://pi.dev/favicon.svg) | 128 px、透明底 | 单色 | 官方矢量纯黑渲染 | 2026-12-22 |
+| `qoder-cn` | [直链](https://qoder.com/favIcon.svg) | 128 px、透明底 | 单色 | 去浅灰底板，图形矢量纯黑渲染 | 2026-12-22 |
+| `raccoon-work` | [直链](https://sta-volc.xiaohuanxiong.com/raccoon-website/prod/mime-v1/favicon.svg) | 128 px、透明底 | 单色 | 只渲染藏青路径并改纯黑，白色部分镂空 | 2026-12-22 |
+| `stepfun` | [直链](https://www.stepfun.com/step_favicon.svg) | 128 px、透明底 | 单色 | 去白色圆盘，保留阶梯方块，纯黑 | 2026-12-22 |
+| `sub2api` | [直链](https://raw.githubusercontent.com/Wei-Shaw/sub2api/main/assets/logo.svg) | 128 px、透明底 | 彩色 | 去深蓝底板与阴影，S 保留渐变并将浅端加深以在白底可见 | 2026-12-22 |
+| `workbuddy` | [直链](https://assets.workbuddy.cn/web/workbuddy/d14c01b13d4f1e11154cda61d6d103b1ffa0c01e/assets/logo.svg) | 128 px、透明底 | 彩色 | 官方圆形标志原样渲染，四角透明，满幅 | 2026-12-22 |
+| `xiaomi-mimo` | [来源页](https://mimo.mi.com/)（官网 static 资源 `site-mimo-code.svg`） | 128 px、透明底 | 单色 | 取官方 MIMO 字母字形，重排为 MI/MO 两行，去黑底与 Xiaomi 字样 | 2026-12-22 |
+| `xiaomi-mimo-token-plan` | [来源页](https://mimo.mi.com/)（官网 static 资源 `site-mimo-code.svg`） | 128 px、透明底 | 单色 | 同 `xiaomi-mimo` | 2026-12-22 |
+| `zcode` | [直链](https://raw.githubusercontent.com/zai-org/ZCode/main/packages/desktop/build/icons/512x512.png) | 128 px、透明底 | 单色 | 黑色底板按亮度抠除，白色 Z 转纯黑 | 2026-12-22 |
+| `zenmux` | [直链](https://cdn.marmot-cloud.com/storage/tbox-router/2025/08/18/mplTJpZ/big-logo.svg) | 128 px、透明底 | 单色 | 官方章鱼矢量纯黑渲染 | 2026-12-22 |
+| `zhipu-coding` | [直链](https://raw.githubusercontent.com/zai-org/ZCode/main/packages/desktop/build/icons/512x512.png) | 128 px、透明底 | 单色 | 官方组织头像与 `zcode` 图形相同，用同一张 | 2026-12-22 |
 
 ## 5. 按量定价来源
 
@@ -516,10 +518,10 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | `antigravity`、`gemini-cli` | 原厂，[Google AI Studio](https://ai.google.dev/gemini-api/docs/pricing) | 首页重定向只允许到 `aistudio.google.com`；按结构自动抽取全部按 token 计价文本模型的 Standard 价（USD/百万，含文本/音频同格时仅取文本价、按提示长度分档如 `≤ 200k` / `> 200k` 逐档提取，不枚举型号）；单元格写有未来生效日或限时价（如 `gemini-3.8-flash`、`gemini-3.6-flash`）、纯音频/图像/视频/嵌入模型与未上页模型不抽取，已核价行由快照提供；Antigravity 的 Claude 路由不算 Google 自营 |
 | `claude-code` | 原厂，[Anthropic](https://platform.claude.com/docs/en/about-claude/pricing.md) | 标准文本输入、输出、缓存读及按 TTL 的写入；Haiku 5.5 保留输入档位，未抽取的 Fast 走快照 |
 | `codex` | 原厂，[OpenAI](https://developers.openai.com/api/docs/pricing.md) | 标准与 Fast；只在确有对应报价时录短/长档与缓存，不套用 Batch 等价 |
-| `deepseek`、`deepseek-harness` | 原厂，[DeepSeek](https://api-docs.deepseek.com/quick_start/pricing.md) | 对有错峰的两款记录明确的峰时目录等价价，不用低价估整天、不冒充实际账单。根据表内当前的服务版本映射 Flash/Pro 端点 |
+| `deepseek`、`deepseek-harness` | 原厂，[DeepSeek](https://api-docs.deepseek.com/quick_start/pricing.md) | V4 Pro 与 V4.1 Flash 同时取高峰、空闲价；UTC+8 周一至五 09–12、14–18 为高峰，`cn` 放假日期全天空闲。Flash/Pro 按当前服务版本映射，历史分段见 [price-notes.md](price-notes.md) |
 | `grok-build` | 原厂，[xAI](https://docs.x.ai/developers/models.md) | 重定向只允许到 `docs.grok.com`；文本标准价和严格小于 200,000 的整单档，其他层级走快照 |
 | `kimi-code` | 原厂，[Moonshot](https://platform.kimi.ai/docs/pricing/chat) | 匿名页面内嵌静态行，分别取不同型号及缓存时长，不运行页面脚本 |
-| `mcode`、`minimax-coding` | 原厂，[MiniMax](https://platform.minimax.io/docs/pricing/overview.md) | 国际自营实时推理；US Hosting (by partners) 和同表第三方不录，已核对的历史 M3 标准/优先价留在快照 |
+| `mcode`、`minimax-coding` | 原厂，[MiniMax](https://platform.minimax.io/docs/pricing/overview.md) | 国际自营实时推理；不把 US Hosting (by partners) 或同表第三方当原厂；另取 MiniMax 转售 DeepSeek-V4.1-Flash-1214 两档，限 `minimax/` 命名空间，时窗及节假日同 DeepSeek，已核对的历史 M3 标准/优先价留在快照 |
 | `qoder-cn` | 母公司的原厂来源，[阿里云国际百炼](https://www.alibabacloud.com/help/en/model-studio/model-pricing.md) | 只取新加坡表明确标为 International 的通义千问等价价，不是 Qoder Credits 或自有账单；不套给其他原厂模型 |
 | `codebuddy`、`codebuddy-ide`、`workbuddy` | 母公司的原厂来源，[腾讯混元](https://www.tencentcloud.com/document/product/1300/78937) | 仅自有 Hy 文本模型国际目录价，包含缓存读；其他厂商和套餐折扣不从此表带入 |
 | `raccoon-work` | 原厂，[SenseTime](https://www.sensetime.com/en/news/sensenova-6-9-flash-20261216-1725) | 6.9 Flash 英文官方每百万 USD 报价；自营模型不与转售模型或账户积分混为一谈 |
@@ -527,9 +529,9 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | `xiaomi-mimo`、`xiaomi-mimo-token-plan` | 原厂，[小米 MiMo](https://mimo.mi.com/docs/en-US/price/pay-as-you-go) | Overseas → Real-time API，不匹配 Batch、中国区、音频或套餐配额 |
 | `zcode`、`zhipu-coding` | 原厂，[Z.AI](https://docs.z.ai/guides/overview/pricing.md) | 国际纯文本按量报价；存储小时费不是写入单价 |
 | `novita` | 网关，[Novita 模型接口](https://api.novita.ai/v3/openai/models) | 取 `price_per_m_decimal` 上的每百万 USD，不把内部缩放整数当美元 |
-| `openrouter` | 网关，[OpenRouter 模型接口](https://openrouter.ai/api/v1/models) | 输入、输出、缓存读字段为每 token USD，相同解析规则和内置后备共用请求 |
+| `openrouter` | 网关，[OpenRouter 模型接口](https://openrouter.ai/api/v1/models) | 输入、输出、缓存读字段为每 token USD，相同解析规则和内置后备共用请求。仅 `deepseek/deepseek-v4-pro-0813` 与 `~deepseek/deepseek-pro-latest` 用 UTC 工作日 01–04、06–10；基础字段为谷价，高峰取 overrides，不套用中国节假日 |
 | `zenmux` | 网关，[ZenMux 模型接口](https://zenmux.ai/api/v1/models) | 只收能无歧义合并的每百万 token USD 价，含分档、峰谷或未标条件相异价格的行不擅自取最便宜值 |
-| `ollama-cloud` | 网关，[Ollama Cloud](https://ollama.com/pricing) | 只取常规 PAYG，非本地 Ollama 或套餐，错峰和只有一侧价格的行不混入 |
+| `ollama-cloud` | 网关，[Ollama Cloud](https://ollama.com/pricing) | 只取常规 PAYG，非本地 Ollama 或套餐，仅 V4.1 Flash 和 V4 Pro 用 UTC 周一至五 12–18 峰价，其余为谷价，不套用中国节假日；其他只有一侧价格的错峰条目不混入 |
 | `opencode` | 网关，[OpenCode Console Models](https://opencode.ai/docs/console/models/) | 用同页官方模型 ID 对照付费行；促销与原价混在一个单元格时不自动猜，也不适用于自带密钥 |
 | `box-agent` | 无自家公开按量价 | 多供应商 CLI；原有嵌入价仅对本插件补充，不推广成其他来源的正式价 |
 | `newapi`、`sub2api` | 无统一公开按量价 | 自建网关；各运营实例独立配渠道/倍率，不能认定任一网站报价适用于所有部署 |

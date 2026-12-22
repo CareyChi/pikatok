@@ -66,12 +66,13 @@ pikatok 本体与数据来源解耦：本体不包含任何针对具体 Agent �
 | `id` | 是 | 插件标识 |
 | `name` | 是 | Agent 客户端或平台的显示名 |
 | `badge` | 否 | 字母标，1–2 个大写 ASCII 字母或数字；缺省由 `name` 生成（[ui.md](ui.md) §2.4） |
+| `icon_monochrome` | 否 | 布尔，默认 `false`。有 `icon` 且为 `true` 时以主题文字色绘制图形并保留透明度；彩色图保留原色。无图标时仍显示字母标 |
 | `icon` | 否 | 软件或平台的图标：PNG 文件的 base64（标准字母表，带填充，单行字符串）。图像须为正方形、边长 16–128 px，base64 长度不超过 32 KiB；不满足时清单校验失败。界面有 `icon` 时显示图标，否则显示字母标 |
 | `version` | 是 | 插件自身版本，语义化版本 |
 | `kind` | 是 | `agent`（Agent 客户端）、`service`（服务平台、中转站）或 `language`（界面语言，§13） |
 | `homepage` | 否 | 主页 |
 | `min_app` | 否 | 用到较新本体才有的能力时，声明所需最低本体版本；本体低于该版本时插件不启用，设置页提示所需版本 |
-| `prices_json` | 否 | 内嵌的 JSON 价格表字符串，格式与内置价格表相同（[pricing.md](pricing.md) §8.2）。只匹配该插件产出的用量记录 |
+| `prices_json` | 否 | 内嵌的 JSON 价格表字符串。价格行 `from` 可写 UTC 零点日期（`YYYY-MM-DD`）或带偏移的 RFC 3339 时刻；格式（含闰秒限制）与内置价格表相同（[pricing.md](pricing.md) §8.2）。只匹配该插件产出的用量记录 |
 | `notes` | 否 | 给维护者的一行说明（如适配的客户端版本范围），不在界面显示 |
 | `notice` | 否 | 特别提示：给用户的一段话，非空。设置的插件列表在名称右侧显示“特别提示”标签，悬停时弹出全文（[ui.md](ui.md) §4.6）。可经语言插件翻译（§13） |
 
@@ -761,10 +762,37 @@ resets_at = { item = "/reset_at", time = "rfc3339" }
 | `id`、`url`、`provider`、`first_party` | 本清单内唯一来源标识、固定 HTTPS 地址、厂商命名空间、是否厂商自营。转售源只匹配该命名空间 |
 | `format`、`rows` | `json` 用 JSON Pointer 找行；`table` 将 Markdown 或 HTML 表统一为表头、行与小节；`regex` 以命名捕获组取内嵌数据。只解释字段，不执行页面脚本 |
 | `fields`、`unit` | 字段映射：模型、输入输出、缓存、层级和输入/输出边界。JSON 行内使用指针，表格用列名或小节，正则用捕获组名；`per_token` 或 `per_million`，按十进制文本精确归一为 USD/百万 token |
+| `effective_from` | 可选。用 JSON Pointer、表头、正则命名捕获或 `=字面量` 指定各报价行的生效日期或时刻，格式与价格行 `from` 相同，可声明过去或将来生效。已配置却缺值或格式无效时，本次来源获取失败，保留上次成功结果；不退回观察时间。未配置时按 [pricing.md](pricing.md) §8.1 的首次起点或获取开始时刻处理 |
 | `filters`、`exclude` | 用正则筛选行。JSON 可用 `@keys` 检查当前对象的任一直属键名（值为 null 仍算存在），或用 `@keys_except:字段一,字段二` 跳过指定的精确键名；不会检查嵌套键或字段值 |
 | `required_headers`、`required_models` | 可选的预期表头、模型集合。声明的条件全部满足才接受整批；无有效报价、结构变化或输入超限均报该来源失败，保留上次结果 |
+| `series` | 在一个来源内声明多套 `{fields, filters, exclude}`，共用请求与来源级过滤；每组字段覆盖同名字段，其余继承来源定义 |
+| `basis`、`provider_map` | 默认计档量为 `prompt_total`，也可声明 `input_only`；按 `fields.provider` 得到的上游原值映射为 `{provider, first_party}`，未列出的上游不采用 |
+| `model_rewrites`、`aliases` | 先依声明顺序对小写模型名应用 `{pattern, replacement}`，再用 `aliases` 将该命名空间内的裸源名称映射为本地模型名，不改变自营/转售边界 |
+| `transpose`、`fill`、`payload` | 转置表可按列读取型号；普通表的 `fill` 只在指定列向后填补空格。`payload` 以正则的命名捕获 `payload` 取内嵌文本，再按所选格式解析 |
+| `max_bytes`、`redirect_hosts` | 可缩小单来源的解压后字节上限；跳转到不同主机前须在此列出允许的目标主机 |
+| `schedule` | 内联时段表 `{id, utc_offset_minutes, peak, holidays?, source_url, checked}`，字段约束与 [pricing.md](pricing.md) §4.3、§8 一致 |
+
+`fields` 除 `model`、`name`、`provider`、`service_tier`、`prompt_max`、`output_max` 和五种单价外，可按相同选择器分别给 `off_peak_input`、`off_peak_output`、`off_peak_cache_read`、`off_peak_cache_write_5m`、`off_peak_cache_write_1h`。只为确有谷价映射的系列使用来源时段，其余系列仍是全天价。原单价为峰价；若接口基础价其实是谷价，须将基础价与高峰覆盖显式映射到正确方向。
+
+`=字面量` 取常量。JSON 可按结构选取 `@key`、`@parent`；普通表支持 `@section`、`@row`、从 1 编号的 `@1` 等列。普通表的 `@next:列名` 只取**同表紧邻下一数据行**的对应原值，不能跨表或套用 `fill`；字段映射、筛选都可用。并排峰谷行应同时核对表头、行顺序及所需的标识列，不要假设任意下一行都是同一型号的谷价。字段映射缺失不是零。
 
 同地址、相同解析规则只请求一次。固定来源及内置插件来源不依赖对应客户端启用；用户插件必须已启用且获准，授权变化前不发请求。初始和重定向目标主机都须明确列入允许访问范围，逐跳检查；仅匿名 HTTPS GET，不带凭据、Cookie、用户输入、账本或设备信息。超时与解压后字节上限在后台执行，条件请求 304 或内容哈希未变时跳过解析。定价主机列入开发者出站主机。增量内容均为可选，API 版本保持 1。
+
+### 10.5 插件专属计价时段
+
+清单中的 `prices_json` 与内置和用户覆盖是同一种 JSON：可有顶层 `schedules`，价格行可有成对的 `schedule` 引用和 `off_peak` 对象，详见 [pricing.md](pricing.md) §8。联网来源用 §10.4 内联时段。若实际服务商不采用基础模型的时窗，可另声明 `[[pricing.schedule]]`，只作用于本插件的匹配记录，例如：
+
+```toml
+[[pricing.schedule]]
+models = ["example-pro*"]
+provider = "example"   # 可省略，此时不限定服务商
+utc_offset_minutes = 480
+peak = [{ days = [1,2,3,4,5], start = "09:00", end = "18:00" }]
+holidays = "cn"        # 可省略，此时只看星期与时间
+off_peak_percent = 50  # 空闲分项价 = 原峰价 × 50%
+```
+
+若全天一价，保留 `models` 和可选 `provider`，仅写 `flat = true`，不能与时窗、节假日或折扣比例混用。软件专属规则不把转售报价格式提升为原厂报价，也不会使未知模型凭空产生单价。
 
 ## 11. 版本与兼容
 

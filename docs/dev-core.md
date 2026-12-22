@@ -78,7 +78,7 @@ pub enum DuplicatePolicy { Ignore, Replace, Max }
 #[repr(u8)]
 pub enum PricingStatus {               // 数值写库，只增不改
     Priced = 0, UnpricedModel = 1, UnpricedVariant = 2,
-    UnpricedComponent = 3, TierUnmatched = 4, TierUnknown = 5,
+    UnpricedComponent = 3, TierUnmatched = 4, TierUnknown = 5, NoEffectivePrice = 6,
 }
 
 pub enum Currency { Usd, Cny }
@@ -428,7 +428,7 @@ impl PriceBook {
 | R05 | 内置价格表（Anthropic、OpenAI、Google 模型） | 对照官方价格页录入 Anthropic、OpenAI、Google 全部在售文本模型，含长上下文档位、缓存单价、服务层级；逐条写 `source_url` 与 `checked`；[pricing.md](pricing.md) §8.4 的核实点结论补入该文件 | 加载测试通过；逐条附来源链接交主会话核对 | ✔ 完成 |
 | R06 | 覆盖文件与重算 | 读写 `pricing-overrides.json`；`pricing_state` 迁移；按 [pricing.md](pricing.md) §9 的顺序换价、找出需重算的组合并经写线程分批重算；启动时比对发现程序升级带来的变化 | 单测：覆盖替换整条模型、为未定价模型添加价格后其请求被计价、条目摘要不变的组合不重算；手动：改价后账本金额更新 | ✔ 完成 |
 | R07 | 配置倍率 | [pricing.md](pricing.md) §7 | 单测 | ✔ 完成 |
-| R08 | 价格来源获取 | 启动、每 5 分钟及立即获取，每源独立并显示状态；发行价格文件仅供旧客户端 | 获取失败保留旧值、编辑中的价格不受影响 | 进行中 |
+| R08 | 价格来源获取 | 启动、按设置周期（默认 30 分钟，可选 5/10/30/60）及立即获取，每源独立并显示状态；发行价格文件仅供旧客户端 | 获取失败保留旧值、编辑中的价格不受影响 | 进行中 |
 | R09 | 内置价格表（其余平台模型） | 按官方美元表录入；仅有人民币价时依据核对日汇率一次换算，并在录入备注留原价、汇率与日期 | 同 R05，能由原价和汇率复算 | 进行中 |
 | R10 | 价格表 JSON 与展示名称 | 内置、覆盖、更新三种价格文件改为 [pricing.md](pricing.md) §8.2 的 JSON；模型加 `name`；界面按 §8.2「展示名称」显示 | `cargo test -p pricing`、`cargo test -p app`；转换前后全部模型的条目摘要一致 | 进行中 |
 | R11 | 展示币种与实时汇率 | [ui.md](ui.md) §4.6 币种、[pricing.md](pricing.md) §5、[architecture.md](architecture.md) §6.2：从 `api.frankfurter.dev` 取以 USD 为基准的汇率（`GET /v2/rates?base=USD&quotes=…`，超时 10 s，响应上限 1 MiB），启动时与运行中每 6 小时一次，成功后写 `rates.json`，失败保留旧值；展示币种九种；全体金额（价格表币种与账户余额币种）折算为展示币种，一律不加 `≈`；取代手填的 `usd_cny` 与 `DEFAULT_USD_CNY_NANO`；出站主机列表加入该主机 | 单测：折算（整数运算、四舍六入五成双）、缓存读写与失败保留旧值、响应校验（模拟服务只绑回环地址）；手动：切换币种 | 未开始 |
@@ -652,5 +652,5 @@ pub enum QuotaOutcome {
 | C08 | 发行目录布局 | 内置插件与价格表移出可执行文件，改为程序目录下的外部文件，价格数据合为单一 `prices.json`（[architecture.md](architecture.md) §4）；构建脚本复制到构建输出目录；§9.2 的打包与产物核对同步；性能测量脚本复制整个布局 | `cargo test --workspace`；本机构建的程序目录含 `data/builtin/` 且启动后插件与价格可用；推送后 CI 通过，产物内容与 §9.2 一致 | 进行中 |
 | C09 | 软件更新 | [ui.md](ui.md) §4.9 的检查、版本比较、下载与校验、安装与回滚、新进程交接（Windows）；设置 `[update]`（[data-model.md](data-model.md) §3）；检查与下载的出站主机进入主机列表；Linux 只检查并打开发行页 | 单测：版本比较、摘要与大小校验、安装与回滚（临时目录，不碰程序自身）；手动：用本机构建与模拟发行页走一遍 | 未开始 |
 | C10 | 模拟更新 | [ui.md](ui.md) §4.6 开发者：设置 `[developer]`（[data-model.md](data-model.md) §3）；`simulate_update` 开启时版本检查把当前通道的最佳候选视为新版本，下载、校验、安装与交接流程不变 | 单测：开启时同版本与更低版本的发行版判为可更新，关闭时行为不变；手动：开启后走完一次真实更新 | 未开始 |
-| C11 | 周期检查更新 | 启动、每 5 分钟及切换通道均检查，不受自动安装开关控制 | 开关关闭也检查、忙时跳过不补查、失败保留已有新版状态 | 进行中 |
+| C11 | 周期检查更新 | 启动、按设置的更新检测频率（默认 5 分钟，可选 5、10、30、60 分钟）及切换通道均检查，不受自动安装开关控制 | 开关关闭也检查、忙时跳过不补查、失败保留已有新版状态 | 进行中 |
 | C12 | 闲置自动安装与交接清理 | Windows 记录软件最近活动和前台状态，按通道、闲置阈值及互斥条件调度；成功后清理临时区、失败回滚 | 用独立临时构建检查三个非前台状态、回前台、失败抑制、恢复与损坏备份边界 | 进行中 |

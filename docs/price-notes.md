@@ -29,6 +29,22 @@
 - `claude-haiku-5-5`：定价页：Haiku 5.5 按完整 prompt 长度整单跳档，含缓存读写，100,000 边界属标准档。
 - `claude-haiku-4-5-20251001`：Haiku 4.5 价格明确；200K 窗口未列长上下文价，ID 日期不是 Released 日，总览与退役页的状态描述不一致。
 
+## DeepSeek
+
+下表价格单位为 **USD / 百万 token**，每组三数顺序为**缓存读取 / 新增输入 / 输出**。只有日期的首段从当日 UTC 零点起算；两次已公布到小时的调价按下表时刻切换。首段之前显示“早于价格生效日期”，不以现价估算。
+
+| 模型 | 生效起点 | 峰价（或全天价） | 谷价 |
+| --- | --- | --- | --- |
+| V4 Pro | 2026-04-24 | 0.145 / 1.74 / 3.48 | 全天一价 |
+| V4 Pro | `2026-08-17T00:00:00+08:00` | 0.044 / 1.32 / 3.96 | 0.022 / 0.66 / 1.98 |
+| V4 Flash | 2026-04-24 | 0.028 / 0.14 / 0.28 | 全天一价 |
+| V4 Flash | `2026-08-17T00:00:00+08:00` | 0.014 / 0.44 / 1.32 | 0.007 / 0.22 / 0.66 |
+| V4.1 Flash 与旧名 V4 Flash | `2026-09-10T04:00:00Z` | 0.006 / 0.30 / 1.20 | 0.003 / 0.15 / 0.60 |
+
+依据：[V4 预览发布](https://api-docs.deepseek.com/news/news260424)、[8 月调价](https://api-docs.deepseek.com/news/news260813)、[V4.1 Flash 发布](https://api-docs.deepseek.com/news/news260910)和[官方现价](https://api-docs.deepseek.com/quick_start/pricing/)。`deepseek-flash` 的 1017/1214 版本没有可核实的价格变化；旧名 `deepseek-v4-flash` 的早期两段保留。`deepseek-v4.1-flash-eco` 无公开依据，仍未定价。8 月切换即 08-16 16:00 UTC，9 月切换即北京时间 09-10 12:00。请求恰好到达边界即用新组，再按下述时窗选峰价或谷价。9 月价表明确工作日，8 月公告只列时间；本表统一按已声明的工作日窗口算等价费用。发布稿与更新日志对旧 Pro 端点的后续路由说法不同，不据此推导新价。
+
+原厂峰窗为 UTC+8 周一至五 09:00–12:00、14:00–18:00；[国务院办公厅 2026 年](https://www.gov.cn/zhengce/zhengceku/202511/content_7047091.htm)与 [2027 年](https://www.gov.cn/zhengce/zhengceku/202611/content_7085102.htm)通知中的放假日全天按谷价。调休周末按星期字面规则，未知年份不推算放假。CodeBuddy、WorkBuddy 没有另行公布的时段，按原厂；小浣熊两种客户端的 1017/1214 内嵌价从 09-10 04:00 UTC 起同样分峰谷。MiniMax 转售 1214 有相同两档和时窗，只在其自有命名空间采用。OpenRouter 与 Ollama 的专有窗口见 [sources.md](sources.md) 价格来源表，不借用中国假日；腾讯 TokenHub 有两价但无明确时窗，Novita、OpenCode、ZenMux 没有可核实的对应时段条款，均不从其他平台推算。订阅额度倍率不是按 token 的价格。
+
 ## Google
 
 **通用说明**
@@ -48,12 +64,12 @@
 - `gemini-4-neon`：只有隐式缓存读价；虽列有 1M 上下文窗口但未找到长上下文价格档；未推断模型类别；生效日未标明，按 D30 取 2025-01-01；2027-01-12 起写入价 3.75（标准）/ 6.75（Priority）。
 - `gemini-helium`：定价页 Gemini Helium 节：标准 $1.50 / $7.50（缓存读 $0.075），Priority $2.70 / $13.50（缓存读 $0.135）；只有隐式缓存读价；生效日未标明，按 D30 取 2025-01-01。模型页 “All Gemini 4 models” 表列入 Helium，故同样录 2027-01-12 写入组（标准 1.875、Priority 3.375）。
 - `gemini-4-hydrogen`：只有隐式缓存读价；长上下文价格档未找到；未录邀请制 Contributor 层级；生效日未标明，按 D30 取 2025-01-01；2027-01-12 起写入价 1.875（标准）/ 3.375（Priority）。
-- `gemini-4-argon`：已弃用；2026-12-19 的定价页已不再列出，checked 保持 2026-12-08；模型页称自 2026-12-15 起请求路由到 Carbon（按 Carbon 价计），本表不另录；不录 2027 写入组。
+- `gemini-4-argon`：标准介绍价自 2026-09-30 至 11-30 为输入 2.00、输出 10.00、缓存读 0.10（USD/百万 token）；12-01 起为 4.00、20.00、0.20。依据 [Google Cloud 发布公告](https://cloud.google.com/blog/products/ai-machine-learning/gemini-4-argon-available-on-google-cloud) 与 [Vertex AI 定价](https://cloud.google.com/vertex-ai/generative-ai/pricing)。12-01 前没有 Priority 报价依据，不沿用标准价；已弃用，不录 2027 写入组。
 - `gemini-3.6-flash`（层级：priority，生效日：2025-01-01）、`gemini-3.6-flash`（层级：priority，生效日：2027-01-01）、`gemini-4-neon`（层级：priority，生效日：2025-01-01）、`gemini-4-hydrogen`（层级：priority，生效日：2025-01-01）：2026-12-19 对照定价页一致。
 - `gemini-4-carbon`（层级：standard，生效日：2026-11-10）：优惠价（2026-11-10 至 2026-11-30），只公布输入与输出；来源：https://ai.google.dev/gemini-api/docs/changelog。2026-12-19 的定价页已不含此优惠价，该行未能在当前页面核对。
 - `gemini-4-carbon`（层级：standard，生效日：2026-12-01）：2026-12-19 对照定价页一致；生效日来源：https://ai.google.dev/gemini-api/docs/changelog
 - `gemini-4-carbon`（层级：priority，生效日：2026-12-01）：2026-12-19 对照定价页一致；生效日来源：https://ai.google.dev/gemini-api/docs/changelog
-- `gemini-4-argon`（层级：standard 与 priority，生效日：2026-12-01）：† 单次抓取，待复核；生效日来源：https://ai.google.dev/gemini-api/docs/changelog
+- `gemini-4-argon` 的 Priority 仍始于 2026-12-01；[Gemini 更新记录](https://ai.google.dev/gemini-api/docs/changelog) 与标准介绍价的证据分开使用。
 
 ## 小米 MiMo
 

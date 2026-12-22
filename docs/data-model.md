@@ -15,7 +15,7 @@
 
 ## 2. 数据表
 
-时间一律存 UTC Unix 毫秒（`INTEGER`）。金额存纳元（`INTEGER`），附币种。token 计数存 `INTEGER`。例外：额度来源返回的数值（`quota_snapshots` 的 `used`、`limit`、`amount`、`total` 与提醒阈值 `alerts_sent.threshold`）单位与精度由来源决定，存十进制字符串（`TEXT`）。插件 id、数据流 id 为插件清单中的字符串。
+事件时间存 UTC Unix 毫秒（`INTEGER`）。价格组生效边界 `price_from` 单独用文本保存，见下表。金额存纳元（`INTEGER`），附币种。token 计数存 `INTEGER`。例外：额度来源返回的数值（`quota_snapshots` 的 `used`、`limit`、`amount`、`total` 与提醒阈值 `alerts_sent.threshold`）单位与精度由来源决定，存十进制字符串（`TEXT`）。插件 id、数据流 id 为插件清单中的字符串。
 
 ### `plugins`
 
@@ -86,14 +86,16 @@
 | `input`、`cache_read`、`cache_write_5m`、`cache_write_1h`、`output`、`reasoning` | INTEGER | 标准记录 token 字段 |
 | `reported_cost` | INTEGER NULL | 客户端自报费用，纳元 |
 | `reported_currency` | TEXT NULL | — |
-| `status` | INTEGER | 计价状态（[pricing.md](pricing.md) §6），枚举值在 model crate 固定，只增不改 |
+| `status` | INTEGER | 计价状态（[pricing.md](pricing.md) §6），枚举值在 model crate 固定，只增不改；6 = `NoEffectivePrice`，请求早于所有生效组，与层级缺价不同 |
 | `price_model` | TEXT NULL | 命中的价格表模型 `id` |
-| `price_from` | TEXT NULL | 命中价格组的 `from` |
+| `price_from` | TEXT NULL | 命中价格组的绝对生效时刻：UTC 零点存 `YYYY-MM-DD`，其余存规范化的 UTC RFC 3339 文本（以 `Z` 结尾）。保存完整时刻及小数秒，不保留原始偏移写法。原有纯日期仍按 UTC 零点读取，无须改写行或重算旧金额 |
 | `tier` | INTEGER NULL | 档位序号，从 0 起 |
 | `currency` | TEXT NULL | — |
 | `cost` | INTEGER NULL | 金额，纳元；仅 `priced` 时非空 |
 
 约束与索引：`UNIQUE(plugin_id, dedup)`；`(ts)`；`(plugin_id, ts)`；`(model, ts)`；`(project_id, ts)`；`(session, ts)`；`(file_id)`；`(provider, model, price_model)`；部分索引 `(status) WHERE status <> 0`、`(ts) WHERE tier >= 1`。
+
+峰谷不另设账本列：详情按请求时间、插件的有效价格表及同一峰谷策略重建，结果给出 `peak` / `off_peak` 和实际分项单价；无时段则不显示时段标签。早于全部生效组时详情给出模型与最早生效边界：UTC 零点仅显示日期，其他时刻按本机时区显示年、月、日、时、分。未计价筛选按 `status <> 0`，包含状态 6。
 
 批量导入与增量写入期间均保留界面查询依赖的二级索引，读取线程并行并不改变单写线程的事务顺序。写线程可将连续的用量批次合并为单个事务，并在事务内聚合 `daily_rollup` 增减量；用量行、汇总与持久进度在同一事务原子提交，重新启动不从已完成文件的开头重复扫描。
 
@@ -129,7 +131,7 @@
 
 ### `pricing_state`
 
-`model_id` TEXT PK、`digest` TEXT：每个价格模型条目在上次重算完成时的摘要（[pricing.md](pricing.md) §9）。
+`model_id` TEXT PK、`digest` TEXT：上次完成重算的有效价格摘要，按受影响的（插件、provider、模型）组合跟踪，含有效时段、节假日及适用开关/插件规则，不含来源核对时间（[pricing.md](pricing.md) §9）。
 
 ### `app_state`
 
@@ -210,12 +212,16 @@
 [general]
 language = "zh-CN"          # zh-CN（内置）或语言插件 id；所选插件不可用时界面用简体中文，设置值保留
 theme = "system"            # system | light | dark
-usage_refresh_secs = 5      # 本机用量刷新间隔（秒）：2 | 5 | 10 | 30 | 60
+usage_refresh_secs = 5      # 手动刷新间隔（本机用量，秒）：2 | 5 | 10 | 30 | 60
 autostart = false
 
 [money]
 display = "USD"             # 展示币种（全体金额统一）：USD | CNY | EUR | JPY | GBP | HKD | TWD | KRW | SGD
 # 汇率不在设置文件中：由程序联网取得，缓存在数据目录的 `rates.json`（`fetched_at` 与以 USD 为基准的各币种汇率），无手填项。
+
+[pricing]
+peak_pricing = true         # 按请求时间区分峰谷；关闭即按峰价
+refresh_minutes = 30        # 定价自动获取间隔（分钟）：5 | 10 | 30 | 60，与版本检查无关
 
 [overview]
 range = "7d"                # today | 24h | 7d | 30d | month | all | custom；24h 恢复“24 小时”，锚点取刷新时的当前分钟
@@ -233,11 +239,13 @@ order = "remaining"         # 账户排序：remaining（剩余比例升序）| 
 order = []                # 软件顺序（插件 id 数组），设置的插件列表与概览客户端按钮共用；未列出的插件排在最后，按 id 排序
 
 [update]
+check_minutes = 5           # 更新检测频率（分钟）：5 | 10 | 30 | 60
 automatic = false           # Windows 正式版自动安装偏好；每日构建强制有效但不改此值。检查与提示不受此项控制
 # channel = "release"       # 仅用户主动选后写入 release 或 nightly；未写按实际构建（含 +提交号为 nightly，否则 release），保留原显式值
 
 [developer]
 unlocked = false            # 开发者设置已解锁（ui.md §4.6）
+tab_focus = false           # Tab 键切换焦点
 simulate_update = false     # 模拟更新：把当前通道最新的发行版视为新版本
 
 [alerts]
