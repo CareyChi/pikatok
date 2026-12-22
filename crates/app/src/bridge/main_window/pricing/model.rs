@@ -74,7 +74,7 @@ pub struct StepChartData {
 /// 编辑表单中的单个档位草稿。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EditTierDraft {
-    pub off_peak: Option<pricing::UnitPrices>,
+    pub off_peak: Option<[String; 5]>,
     pub prompt_max: String,
     pub output_max: String,
     pub input: String,
@@ -82,6 +82,37 @@ pub struct EditTierDraft {
     pub cache_read: String,
     pub cache_write_5m: String,
     pub cache_write_1h: String,
+}
+
+impl EditTierDraft {
+    pub(super) fn set_field(&mut self, field_index: i32, text: String) {
+        match field_index {
+            0 => self.prompt_max = text,
+            1 => self.output_max = text,
+            2 => self.input = text,
+            3 => self.output = text,
+            4 => self.cache_read = text,
+            5 => self.cache_write_5m = text,
+            6 => self.cache_write_1h = text,
+            7..=11 => {
+                if let Some(off_peak) = &mut self.off_peak {
+                    off_peak[(field_index - 7) as usize] = text;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn edit_price_fields(prices: &pricing::UnitPrices) -> [String; 5] {
+    [
+        prices.input,
+        prices.output,
+        prices.cache_read,
+        prices.cache_write_5m,
+        prices.cache_write_1h,
+    ]
+    .map(|value| value.map(format_micro_price_plain).unwrap_or_default())
 }
 
 /// 编辑表单中的单个价格组草稿。
@@ -573,7 +604,7 @@ impl EditDraft {
                     .tiers
                     .iter()
                     .map(|tier| EditTierDraft {
-                        off_peak: tier.off_peak.clone(),
+                        off_peak: tier.off_peak.as_ref().map(edit_price_fields),
                         prompt_max: tier.prompt_max.map(|v| v.to_string()).unwrap_or_default(),
                         output_max: tier.output_max.map(|v| v.to_string()).unwrap_or_default(),
                         input: tier.input.map(format_micro_price_plain).unwrap_or_default(),
@@ -753,61 +784,17 @@ pub fn validate_draft(
                     None
                 }
             };
-            let input = match parse_micro_price(&tier.input) {
-                Ok(v) => Some(v),
-                Err(msg) => {
-                    field_errs.push(match msg {
-                        "负" => crate::tr!("输入单价不能为负"),
-                        "小数" => crate::tr!("输入单价最多 6 位小数"),
-                        _ => crate::tr!("输入单价格式无效"),
-                    });
-                    None
-                }
-            };
-            let output = match parse_micro_price(&tier.output) {
-                Ok(v) => Some(v),
-                Err(msg) => {
-                    field_errs.push(match msg {
-                        "负" => crate::tr!("输出单价不能为负"),
-                        "小数" => crate::tr!("输出单价最多 6 位小数"),
-                        _ => crate::tr!("输出单价格式无效"),
-                    });
-                    None
-                }
-            };
-            let cache_read = match parse_micro_price(&tier.cache_read) {
-                Ok(v) => Some(v),
-                Err(msg) => {
-                    field_errs.push(match msg {
-                        "负" => crate::tr!("缓存读单价不能为负"),
-                        "小数" => crate::tr!("缓存读单价最多 6 位小数"),
-                        _ => crate::tr!("缓存读单价格式无效"),
-                    });
-                    None
-                }
-            };
-            let cache_write_5m = match parse_micro_price(&tier.cache_write_5m) {
-                Ok(v) => Some(v),
-                Err(msg) => {
-                    field_errs.push(match msg {
-                        "负" => crate::tr!("缓存写 5m 单价不能为负"),
-                        "小数" => crate::tr!("缓存写 5m 单价最多 6 位小数"),
-                        _ => crate::tr!("缓存写 5m 单价格式无效"),
-                    });
-                    None
-                }
-            };
-            let cache_write_1h = match parse_micro_price(&tier.cache_write_1h) {
-                Ok(v) => Some(v),
-                Err(msg) => {
-                    field_errs.push(match msg {
-                        "负" => crate::tr!("缓存写 1h 单价不能为负"),
-                        "小数" => crate::tr!("缓存写 1h 单价最多 6 位小数"),
-                        _ => crate::tr!("缓存写 1h 单价格式无效"),
-                    });
-                    None
-                }
-            };
+            let [input, output, cache_read, cache_write_5m, cache_write_1h] = parse_edit_prices(
+                [
+                    &tier.input,
+                    &tier.output,
+                    &tier.cache_read,
+                    &tier.cache_write_5m,
+                    &tier.cache_write_1h,
+                ],
+                false,
+                &mut field_errs,
+            );
 
             if let (Some(pm), Some(om)) = (prompt_max, output_max)
                 && !seen_bounds.insert((pm, om))
@@ -818,24 +805,33 @@ pub fn validate_draft(
             if tier.off_peak.is_some() != group.schedule.is_some() {
                 field_errs.push(crate::tr!("分时档位须同时提供空闲价与时段"));
             }
-            if let Some(off_peak) = &tier.off_peak {
+            let off_peak = tier.off_peak.as_ref().map(|prices| {
+                parse_edit_prices(prices.each_ref().map(String::as_str), true, &mut field_errs)
+            });
+            if let Some(off_peak) = off_peak {
                 let pairs = [
-                    (input, off_peak.input),
-                    (output, off_peak.output),
-                    (cache_read, off_peak.cache_read),
-                    (cache_write_5m, off_peak.cache_write_5m),
-                    (cache_write_1h, off_peak.cache_write_1h),
+                    (input, off_peak[0]),
+                    (output, off_peak[1]),
+                    (cache_read, off_peak[2]),
+                    (cache_write_5m, off_peak[3]),
+                    (cache_write_1h, off_peak[4]),
                 ];
                 if pairs
                     .iter()
-                    .any(|(base, off)| base.is_some_and(|p| p.is_some()) && off.is_none())
+                    .any(|(base, off)| base.is_some_and(|p| p.is_some()) && *off == Some(None))
                 {
                     field_errs.push(crate::tr!("已填写高峰价的字段须保留对应空闲价"));
                 }
             }
             if field_errs.is_empty() {
                 parsed_tiers.push(PriceTier {
-                    off_peak: tier.off_peak.clone(),
+                    off_peak: off_peak.map(|prices| pricing::UnitPrices {
+                        input: prices[0].unwrap(),
+                        output: prices[1].unwrap(),
+                        cache_read: prices[2].unwrap(),
+                        cache_write_5m: prices[3].unwrap(),
+                        cache_write_1h: prices[4].unwrap(),
+                    }),
                     prompt_max: prompt_max.unwrap(),
                     output_max: output_max.unwrap(),
                     input: input.unwrap(),
@@ -920,6 +916,42 @@ pub fn parse_positive_u64(text: &str) -> Result<Option<u64>, &'static str> {
         return Err("零");
     }
     Ok(Some(value))
+}
+
+fn parse_edit_prices(
+    fields: [&str; 5],
+    off_peak: bool,
+    errors: &mut Vec<String>,
+) -> [Option<Option<i64>>; 5] {
+    std::array::from_fn(|index| match parse_micro_price(fields[index]) {
+        Ok(value) => Some(value),
+        Err(reason) => {
+            let message = match (index, reason) {
+                (0, "负") => crate::tr!("输入单价不能为负"),
+                (0, "小数") => crate::tr!("输入单价最多 6 位小数"),
+                (0, _) => crate::tr!("输入单价格式无效"),
+                (1, "负") => crate::tr!("输出单价不能为负"),
+                (1, "小数") => crate::tr!("输出单价最多 6 位小数"),
+                (1, _) => crate::tr!("输出单价格式无效"),
+                (2, "负") => crate::tr!("缓存读单价不能为负"),
+                (2, "小数") => crate::tr!("缓存读单价最多 6 位小数"),
+                (2, _) => crate::tr!("缓存读单价格式无效"),
+                (3, "负") => crate::tr!("缓存写 5m 单价不能为负"),
+                (3, "小数") => crate::tr!("缓存写 5m 单价最多 6 位小数"),
+                (3, _) => crate::tr!("缓存写 5m 单价格式无效"),
+                (4, "负") => crate::tr!("缓存写 1h 单价不能为负"),
+                (4, "小数") => crate::tr!("缓存写 1h 单价最多 6 位小数"),
+                (4, _) => crate::tr!("缓存写 1h 单价格式无效"),
+                _ => unreachable!("价格分项索引来自长度为 5 的数组"),
+            };
+            errors.push(if off_peak {
+                format!("{}: {message}", crate::tr!("空闲"))
+            } else {
+                message
+            });
+            None
+        }
+    })
 }
 
 /// 纯整数解析单价字符串为微元/百万 token（`i64`），最多 6 位小数、非负；留空返回 `Ok(None)`。

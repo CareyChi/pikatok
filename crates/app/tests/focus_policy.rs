@@ -13,7 +13,24 @@ slint::slint! {
     #[edition = "1.19"]
     import { PanelWindow } from "../ui/panel.slint";
     import { MainWindow, Theme, AboutData, AccountsData, AlertsData, PluginsData } from "../ui/main.slint";
-    export { MainWindow, PanelWindow, Theme, AboutData, AccountsData, AlertsData, PluginsData }
+    import { DetailDrawer } from "../ui/views/request_drawer.slint";
+    import { SessionPanel, SessionData } from "../ui/views/session.slint";
+    import { LedgerData } from "../ui/views/ledger.slint";
+    import { FocusPolicy } from "../ui/widgets/focus_policy.slint";
+    export { MainWindow, PanelWindow, Theme, AboutData, AccountsData, AlertsData, PluginsData, SessionData, LedgerData, FocusPolicy }
+    export component ReaderKeysProbe inherits Window {
+        width: 1160px; height: 640px;
+        forward-focus: keys;
+        in-out property <bool> reader;
+        out property <bool> shortcut-focus: keys.has-focus;
+        private property <int> seq: FocusPolicy.release_seq;
+        changed seq => { keys.focus(); }
+        keys := FocusScope {
+            capture-key-pressed(e) => { return FocusPolicy.blocks_key(e.text) ? accept : reject; }
+            if !root.reader && LedgerData.drawer_open : DetailDrawer {}
+            if root.reader && SessionData.opened : SessionPanel {}
+        }
+    }
 }
 
 const WIDTH: u32 = 1160;
@@ -234,6 +251,87 @@ fn tab_moves_focus_only_when_enabled() {
     rig.key(&window, Key::Escape);
     assert!(!window.get_settings_open());
     window.hide().unwrap();
+}
+
+fn verify_detail_keyboard(reader: bool) {
+    let rig = Rig::new();
+    let probe = ReaderKeysProbe::new().unwrap();
+    probe.set_reader(reader);
+    probe.global::<Theme>().set_reduce_motion(true);
+    let closes = Rc::new(Cell::new(0));
+    let hit = Rc::clone(&closes);
+    probe
+        .global::<LedgerData>()
+        .on_close_drawer(move || hit.set(hit.get() + 1));
+    let hit = Rc::clone(&closes);
+    let weak = probe.as_weak();
+    probe.global::<SessionData>().on_close_requested(move || {
+        hit.set(hit.get() + 1);
+        weak.unwrap().global::<SessionData>().set_opened(false);
+    });
+    let open = || {
+        if reader {
+            probe.global::<SessionData>().set_opened(true);
+        } else {
+            probe.global::<LedgerData>().set_selected_request_id(7);
+            probe.global::<LedgerData>().set_drawer_open(true);
+        }
+    };
+    let key = |key: Key| {
+        let text: slint::SharedString = key.into();
+        probe
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        probe
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+        slint::platform::update_timers_and_animations();
+    };
+    open();
+    probe.show().unwrap();
+    probe
+        .window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    let idle = rig.settle();
+    key(Key::Tab);
+    key(Key::Return);
+    assert_eq!(closes.get(), 0, "默认禁用 Tab 时不应触发关闭");
+    assert!(idle == rig.draw(), "默认禁用 Tab 时不应画焦点框");
+    let ring = probe.global::<Theme>().get_focus_ring();
+    let ring = [ring.red(), ring.green(), ring.blue()];
+    probe.global::<FocusPolicy>().set_tab_enabled(true);
+    for (n, trigger) in [Key::Return, Key::Space].into_iter().enumerate() {
+        open();
+        let plain = rig.settle();
+        // 两个面板的首个可聚焦按钮都是右上角的关闭；只比较按钮旁新增的主题边框像素。
+        key(Key::Tab);
+        let focused = rig.draw();
+        let added = (0..58)
+            .flat_map(|y| {
+                (WIDTH as usize - 80..WIDTH as usize).map(move |x| y * WIDTH as usize + x)
+            })
+            .filter(|&i| plain[i] != focused[i] && focused[i] == ring)
+            .count();
+        assert!(
+            added >= 16,
+            "右上关闭按钮应可达并画焦点框，实际新边框像素 {added}"
+        );
+        key(trigger);
+        rig.settle();
+        assert_eq!(closes.get(), n + 1, "键盘激活应只关闭一次");
+        assert!(probe.get_shortcut_focus(), "关闭后应交还快捷键焦点");
+    }
+    probe.hide().unwrap();
+}
+
+#[test]
+fn drawer_close_tab_ring_and_both_activation_keys() {
+    verify_detail_keyboard(false);
+}
+
+#[test]
+fn reader_close_tab_ring_and_both_activation_keys() {
+    verify_detail_keyboard(true);
 }
 
 #[test]

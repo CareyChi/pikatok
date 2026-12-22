@@ -16,7 +16,10 @@ use crate::{
     profiles::{append_switch_log, delete_profile, save_profile},
     quota::{clear_alert, passive_quota, prune_snapshots, quota_result, set_alert},
     rebuild_rollup, reprice_with_state, reset_file, restore_missing_indexes,
-    write::{UsageBatchItem, purge, reprice_scoped_with_state, write_usage_group},
+    write::{
+        RepriceProgress, UsageBatchItem, purge, reprice_scoped_with_state,
+        write_usage_group_with_target,
+    },
 };
 
 /// 连续写入合并进同一事务的上限：兼顾吞吐与导入期间界面每秒可见新数据。
@@ -158,6 +161,7 @@ pub fn spawn_writer(
             let mut original_pragmas = None;
             let mut streaming_pragmas: Option<BulkPragmas> = None;
             let mut next_request: Option<WriteRequest> = None;
+            let mut transient_target = None;
             loop {
                 let first = match next_request.take() {
                     Some(req) => req,
@@ -231,7 +235,13 @@ pub fn spawn_writer(
                             ranked: *ranked,
                         })
                         .collect();
-                    let outcomes = write_usage_group(&mut connection, &items, &pricer, &tz)?;
+                    let outcomes = write_usage_group_with_target(
+                        &mut connection,
+                        &items,
+                        &pricer,
+                        &tz,
+                        transient_target.as_deref(),
+                    )?;
                     let mut renamed = BTreeSet::new();
                     for outcome in outcomes {
                         if outcome.names_changed {
@@ -267,6 +277,7 @@ pub fn spawn_writer(
                     &tz,
                     first,
                     &mut original_pragmas,
+                    &mut transient_target,
                 )? {
                     // 观察方关闭信号通道后，写线程仍须处理已入队的请求。
                     let _ = notifications.send(signal);
@@ -334,6 +345,7 @@ fn apply_request(
     tz: &TimeZone,
     request: WriteRequest,
     original_pragmas: &mut Option<BulkPragmas>,
+    transient_target: &mut Option<String>,
 ) -> Result<Option<ChangeSignal>, StoreError> {
     let signal = match request {
         WriteRequest::Usage { .. }
@@ -409,13 +421,30 @@ fn apply_request(
         }
         WriteRequest::SetPricer(next) => {
             *pricer = next;
+            *transient_target = None;
             Ok(ChangeSignal::PricerApplied)
+        }
+        WriteRequest::SetSyncPricer {
+            pricer: next,
+            target,
+        } => {
+            *pricer = next;
+            *transient_target = Some(target);
+            Ok(ChangeSignal::PricerApplied)
+        }
+        WriteRequest::FinishIdlePricingSync(done) => {
+            // 无需重算时，先前所有其他目标的记录已由同步器确认不存在。
+            connection.execute("DELETE FROM reprice_ingest", [])?;
+            *transient_target = None;
+            let _ = done.send(());
+            return Ok(None);
         }
         WriteRequest::Reprice { groups, digests } => {
             reprice_with_state(connection, &groups, digests.as_ref(), pricer, tz)?;
             Ok(ChangeSignal::Repriced)
         }
         WriteRequest::RepriceScoped {
+            plan,
             groups,
             legacy_before,
             digests,
@@ -424,10 +453,17 @@ fn apply_request(
                 connection,
                 &groups,
                 &legacy_before,
+                RepriceProgress {
+                    plan: plan.as_ref(),
+                    transient_target: transient_target.as_deref(),
+                },
                 digests.as_ref(),
                 pricer,
                 tz,
             )?;
+            if digests.is_some() {
+                *transient_target = None;
+            }
             Ok(ChangeSignal::Repriced)
         }
         WriteRequest::Purge { before } => {

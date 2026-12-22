@@ -41,6 +41,14 @@ export component Toggle {
         root.armed = false;
     }
 
+    public function activate() {
+        if root.enabled {
+            root.armed = true;
+            root.checked = !root.checked;
+            root.toggled();
+        }
+    }
+
     private property <color> track: !root.enabled ? Theme.disabled_surface
         : Theme.charge.mix(Theme.charge_off, root.checked_t);
     private property <color> knob: !root.enabled ? Theme.disabled_text
@@ -71,9 +79,7 @@ export component Toggle {
             }
         }
         clicked => {
-            root.armed = true;
-            root.checked = !root.checked;
-            root.toggled();
+            root.activate();
         }
     }
 
@@ -83,7 +89,7 @@ export component Toggle {
         enabled: root.enabled;
         key-pressed(event) => {
             if (event.text == Key.Space || event.text == Key.Return) {
-                i-touch.clicked();
+                root.activate();
                 return accept;
             }
             return reject;

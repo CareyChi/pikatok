@@ -193,6 +193,9 @@ pub enum WriteRequest {                // 写线程的输入，覆盖全部写�
     SetPricer(Pricer),
     Reprice { groups: Vec<(Option<String>, String)>,                          // （provider, model）
               digests: Option<BTreeMap<String, String>> },                    // 最后一批携带，同一事务写入 pricing_state（R06）
+    RepriceScoped { plan: Option<RepricePlan>, groups: Vec<RepriceGroup>,     // 按插件、provider、原始模型；多批计划首批带目标与范围
+                    legacy_before: Vec<(RepriceGroup, PriceFrom)>,
+                    digests: Option<BTreeMap<String, String>> },              // 各批进度、账目、日汇总同事务；末批保存完整摘要并清进度
     Purge { before: jiff::civil::Date },                                     // K09
     // 额度
     PassiveQuota { plugin_id: String, reports: Vec<(Vec<QuotaWindow>, jiff::Timestamp)> },  // 写入该插件的自动账户；不存在时 app 先发 AccountSave（label 为插件名）

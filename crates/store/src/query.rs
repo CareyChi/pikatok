@@ -3,7 +3,7 @@
 //! 所有查询走 `daily_rollup` 主键范围或 `usage_events` / `files` 既有索引，不做全表扫描；
 //! 金额按币种分开以整数纳元累计，不使用浮点数。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::{Span, Timestamp, civil::Date, tz::TimeZone};
 use model::{
@@ -14,6 +14,10 @@ use rusqlite::{
 };
 
 use crate::{OverviewReport, OverviewUnpriced, StoreError};
+
+#[path = "ledger_model_groups.rs"]
+mod ledger_model_groups;
+pub use ledger_model_groups::ModelIdentity;
 
 const ZERO_TOKENS: TokenCounts = TokenCounts {
     input: 0,
@@ -307,8 +311,8 @@ pub enum UsageDimension {
 /// 用量汇总的分组键。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum UsageGroupKey {
-    /// 库内模型原名。
-    Model(String),
+    /// 所属插件、服务商及日志模型原名，供调用方解析展示名称。
+    Model(ModelIdentity),
     Plugin(String),
     /// `id` 为 `None` 表示未关联工作目录的请求，此时 `path` 同为 `None`。
     Project {
@@ -351,6 +355,8 @@ pub struct LedgerFilter {
     pub model: Option<String>,
     /// 模型原名属于其中任一个（一个展示名称对应多个日志原名）；空列表不匹配任何请求。
     pub models: Option<Vec<String>>,
+    /// 展开账本展示名时的完整来源身份，空列表不匹配。
+    pub model_identities: Option<Vec<ModelIdentity>>,
     /// `Some(Some(id))` 筛选指定项目；`Some(None)` 筛选无项目；`None` 不限。
     pub project_id: Option<Option<i64>>,
     /// `Some(Some(value))` 筛选指定会话；`Some(None)` 筛选无会话；`None` 不限。
@@ -729,7 +735,7 @@ fn overview_with_unpriced(
 /// `tz` 须为日汇总所用时区。时间范围、插件与状态的含义同账本明细：把 [`UsageRange::bounds`]
 /// 连同分组键填入 [`LedgerFilter`] 即得各组的请求。
 ///
-/// 计数与金额的读取路径见 [`UsageRange`]；最近请求时间按组在 `usage_events` 上沿分组键与
+/// 模型维度保留服务商，直接聚合所选范围的请求；其他维度的计数与金额读取路径见 [`UsageRange`]；最近请求时间按组在 `usage_events` 上沿分组键与
 /// 时间倒序取第一条。两步在同一个读事务内。
 pub fn query_usage_groups(
     connection: &Connection,
@@ -740,21 +746,19 @@ pub fn query_usage_groups(
     status: LedgerStatusFilter,
 ) -> Result<Vec<UsageGroup>, StoreError> {
     let range: UsageRange = range.into();
+    if dimension == UsageDimension::Model {
+        return ledger_model_groups::query_model_groups(connection, range, tz, plugin_id, status);
+    }
     let Some((source, values)) = range.rows(plugin_id) else {
         return Ok(Vec::new());
     };
     let (key_column, path_column) = match dimension {
-        UsageDimension::Model => ("r.model", "NULL"),
+        UsageDimension::Model => unreachable!("模型维度在上方已提前返回"),
         UsageDimension::Plugin => ("r.plugin_id", "NULL"),
         UsageDimension::Project => ("r.project_id", "p.path"),
         UsageDimension::Session => {
             return query_session_usage_groups(connection, range, tz, plugin_id, status);
         }
-    };
-    let plugin_column = if dimension == UsageDimension::Model && plugin_id.is_none() {
-        "r.plugin_id"
-    } else {
-        "NULL"
     };
     let status_condition = match status {
         LedgerStatusFilter::All => "",
@@ -770,18 +774,17 @@ pub fn query_usage_groups(
          SELECT {key_column}, {path_column}, (r.status <> 0), r.currency,
                 SUM(r.requests), SUM(r.input), SUM(r.cache_read), SUM(r.cache_write_5m),
                 SUM(r.cache_write_1h), SUM(r.output), SUM(r.reasoning), SUM(r.cost),
-                SUM(r.timed_output), SUM(r.timed_duration_ms), {plugin_column}
+                SUM(r.timed_output), SUM(r.timed_duration_ms)
          FROM usage_rows r
          LEFT JOIN projects p ON p.id = r.project_id
          {status_condition}
-         GROUP BY {key_column}, (r.status <> 0), r.currency, {plugin_column}"
+         GROUP BY {key_column}, (r.status <> 0), r.currency"
     ))?;
     let mut rows = statement.query(params_from_iter(values))?;
-    let mut plugin_tokens = BTreeMap::<UsageGroupKey, BTreeMap<String, u128>>::new();
     let mut groups: BTreeMap<UsageGroupKey, (UsageTotals, u64, u64, u64)> = BTreeMap::new();
     while let Some(row) = rows.next()? {
         let key = match dimension {
-            UsageDimension::Model => UsageGroupKey::Model(row.get(0)?),
+            UsageDimension::Model => unreachable!("模型维度在上方已提前返回"),
             UsageDimension::Plugin => UsageGroupKey::Plugin(row.get(0)?),
             UsageDimension::Project => {
                 // `daily_rollup.project_id` 用 0 表示没有项目。
@@ -800,24 +803,6 @@ pub fn query_usage_groups(
         let cost: i64 = row.get(11)?;
         let timed_output = non_negative_u64(row.get(12)?, "timed_output")?;
         let timed_duration_ms = non_negative_u64(row.get(13)?, "timed_duration_ms")?;
-        if let Some(provider) = row.get::<_, Option<String>>(14)? {
-            let total = [
-                tokens.input,
-                tokens.cache_read,
-                tokens.cache_write_5m,
-                tokens.cache_write_1h,
-                tokens.output,
-                tokens.reasoning,
-            ]
-            .into_iter()
-            .map(u128::from)
-            .sum::<u128>();
-            *plugin_tokens
-                .entry(key.clone())
-                .or_default()
-                .entry(provider)
-                .or_default() += total;
-        }
         let (totals, unpriced_requests, group_timed_output, group_timed_duration_ms) =
             groups.entry(key).or_default();
         totals.add_rollup_row(requests, &tokens, &currency, cost)?;
@@ -845,7 +830,7 @@ pub fn query_usage_groups(
                     ..LedgerFilter::default()
                 };
                 match &key {
-                    UsageGroupKey::Model(model) => filter.model = Some(model.clone()),
+                    UsageGroupKey::Model(_) => unreachable!("模型维度在上方已提前返回"),
                     UsageGroupKey::Plugin(id) => filter.plugin_id = Some(id.clone()),
                     UsageGroupKey::Project { id, .. } => filter.project_id = Some(*id),
                     UsageGroupKey::Session(session) => filter.session_value = Some(session.clone()),
@@ -869,7 +854,7 @@ pub fn query_usage_groups(
                     .optional()?
                     .ok_or(StoreError::InconsistentRollup)?;
                 Ok(UsageGroup {
-                    plugin_tokens: plugin_tokens.remove(&key).unwrap_or_default(),
+                    plugin_tokens: BTreeMap::new(),
                     key,
                     session_title: None,
                     session_plugin: None,
@@ -1084,61 +1069,7 @@ pub fn query_ledger_page(
         return Ok(LedgerPage::default());
     }
     let fetch_limit = i64::try_from(limit.saturating_add(1)).map_err(|_| ModelError::Overflow)?;
-    let mut sql = String::from(
-        "SELECT u.id, u.plugin_id, f.stream_id, u.ts, u.model, u.provider, u.service_tier,
-                u.session, u.project_id, p.path, u.subagent, u.granularity,
-                u.input, u.cache_read, u.cache_write_5m, u.cache_write_1h, u.output, u.reasoning,
-                u.reported_cost, u.reported_currency,
-                u.status, u.price_model, u.price_from, u.tier, u.currency, u.cost, u.effort,
-                u.duration_ms, u.first_token_ms
-         FROM usage_events u
-         JOIN files f ON f.id = u.file_id
-         LEFT JOIN projects p ON p.id = u.project_id",
-    );
-    let mut conditions = Vec::new();
-    let mut values = Vec::new();
-    // 多个模型原名时逐名取一页再合并：每个分支按 (model, ts) 索引顺序读取，
-    // 避免 `IN` 对全部命中行排序。
-    let per_model = filter.models.as_ref().filter(|models| models.len() > 1);
-    if per_model.is_some() {
-        let rest = LedgerFilter {
-            models: None,
-            ..filter.clone()
-        };
-        append_ledger_filters(&rest, &mut conditions, &mut values);
-    } else {
-        append_ledger_filters(filter, &mut conditions, &mut values);
-    }
-    if let Some(cursor) = cursor {
-        let ts_param = push_param(&mut values, SqlValue::Integer(cursor.ts.as_millisecond()));
-        let id_param = push_param(&mut values, SqlValue::Integer(cursor.id));
-        conditions.push(format!("(u.ts, u.id) < ({ts_param}, {id_param})"));
-    }
-    let limit_param = push_param(&mut values, SqlValue::Integer(fetch_limit));
-    let mut order = "u.ts DESC, u.id DESC";
-    if let Some(models) = per_model {
-        let branches: Vec<_> = models
-            .iter()
-            .map(|model| {
-                let param = push_param(&mut values, SqlValue::Text(model.clone()));
-                let mut branch = conditions.clone();
-                branch.push(format!("u.model = {param}"));
-                format!(
-                    "SELECT id FROM (SELECT u.id FROM usage_events u WHERE {}
-                     ORDER BY u.ts DESC, u.id DESC LIMIT {limit_param})",
-                    branch.join(" AND ")
-                )
-            })
-            .collect();
-        conditions = vec![format!("u.id IN ({})", branches.join(" UNION ALL "))];
-        // 外层只按分支选出的 id 取行，不改走时间索引。
-        order = "+u.ts DESC, u.id DESC";
-    }
-    if !conditions.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&conditions.join(" AND "));
-    }
-    sql.push_str(&format!(" ORDER BY {order} LIMIT {limit_param}"));
+    let (sql, values) = ledger_page_query(filter, cursor, fetch_limit);
 
     let mut statement = connection.prepare(&sql)?;
     let mut rows = statement
@@ -1160,6 +1091,115 @@ pub fn query_ledger_page(
         }
     }
     Ok(LedgerPage { rows, next_cursor })
+}
+
+/// 小型别名组走独立索引分页。上限控制复合 SQL 的参数、分支数及外层候选量。
+const EXACT_MODEL_PAGE_BRANCH_CAP: usize = 32;
+
+fn ledger_page_query(
+    filter: &LedgerFilter,
+    cursor: Option<LedgerCursor>,
+    fetch_limit: i64,
+) -> (String, Vec<SqlValue>) {
+    let mut sql = String::from(
+        "SELECT u.id, u.plugin_id, f.stream_id, u.ts, u.model, u.provider, u.service_tier,
+                u.session, u.project_id, p.path, u.subagent, u.granularity,
+                u.input, u.cache_read, u.cache_write_5m, u.cache_write_1h, u.output, u.reasoning,
+                u.reported_cost, u.reported_currency,
+                u.status, u.price_model, u.price_from, u.tier, u.currency, u.cost, u.effort,
+                u.duration_ms, u.first_token_ms
+         FROM usage_events u
+         JOIN files f ON f.id = u.file_id
+         LEFT JOIN projects p ON p.id = u.project_id",
+    );
+    let mut conditions = Vec::new();
+    let mut values = Vec::new();
+    // 多个模型原名时逐名取一页再合并：每个分支按 (model, ts) 索引顺序读取，
+    // 避免 `IN` 对全部命中行排序。
+    let per_identity = filter.model_identities.as_deref().and_then(|ids| {
+        let mut unique = BTreeSet::new();
+        for id in ids {
+            unique.insert(id);
+            if unique.len() > EXACT_MODEL_PAGE_BRANCH_CAP {
+                return None;
+            }
+        }
+        (!unique.is_empty()).then_some(unique)
+    });
+    let per_model = match &per_identity {
+        Some(_) => None,
+        None => filter.models.as_deref().filter(|models| models.len() > 1),
+    };
+    if per_identity.is_some() || per_model.is_some() {
+        let mut rest = filter.clone();
+        if per_identity.is_some() {
+            rest.model_identities = None;
+            // 分支中已按共同的客户端筛掉不相容的身份；不让该条件改变时间索引选择。
+            rest.plugin_id = None;
+        }
+        if per_model.is_some() {
+            rest.models = None;
+        }
+        append_ledger_filters(&rest, &mut conditions, &mut values);
+    } else {
+        append_ledger_filters(filter, &mut conditions, &mut values);
+    }
+    if let Some(cursor) = cursor {
+        let ts_param = push_param(&mut values, SqlValue::Integer(cursor.ts.as_millisecond()));
+        let id_param = push_param(&mut values, SqlValue::Integer(cursor.id));
+        conditions.push(format!("(u.ts, u.id) < ({ts_param}, {id_param})"));
+    }
+    let limit_param = push_param(&mut values, SqlValue::Integer(fetch_limit));
+    let mut order = "u.ts DESC, u.id DESC";
+    let subquery = |branch: &[String]| {
+        format!(
+            "SELECT id FROM (SELECT u.id FROM usage_events u WHERE {}
+             ORDER BY u.ts DESC, u.id DESC LIMIT {limit_param})",
+            branch.join(" AND ")
+        )
+    };
+    let split_query = per_identity.is_some() || per_model.is_some();
+    let branches: Vec<_> = if let Some(ids) = per_identity {
+        ids.into_iter()
+            .filter(|id| {
+                filter
+                    .plugin_id
+                    .as_ref()
+                    .is_none_or(|plugin| plugin == &id.plugin_id)
+            })
+            .map(|id| {
+                let mut branch = conditions.clone();
+                branch.push(ledger_model_groups::identity_predicate(id, &mut values));
+                subquery(&branch)
+            })
+            .collect()
+    } else if let Some(models) = per_model {
+        models
+            .iter()
+            .map(|model| {
+                let param = push_param(&mut values, SqlValue::Text(model.clone()));
+                let mut branch = conditions.clone();
+                branch.push(format!("u.model = {param}"));
+                subquery(&branch)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if !branches.is_empty() {
+        conditions = vec![format!("u.id IN ({})", branches.join(" UNION ALL "))];
+        // 外层只按分支选出的 id 取行，不改走时间索引。
+        order = "+u.ts DESC, u.id DESC";
+    } else if split_query {
+        conditions.push("0".into());
+    }
+    if !conditions.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&conditions.join(" AND "));
+    }
+    sql.push_str(&format!(" ORDER BY {order} LIMIT {limit_param}"));
+
+    (sql, values)
 }
 
 /// 账本按会话分组并键集分页，排除 `session IS NULL` 的记录。
@@ -1540,6 +1580,9 @@ pub(crate) fn append_ledger_filters(
             .map(|model| push_param(values, SqlValue::Text(model.clone())))
             .collect();
         conditions.push(format!("u.model IN ({})", params.join(", ")));
+    }
+    if let Some(ids) = &filter.model_identities {
+        ledger_model_groups::append_identities(ids, conditions, values);
     }
     if let Some(project_id) = filter.project_id {
         match project_id {

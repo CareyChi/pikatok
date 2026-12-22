@@ -21,21 +21,21 @@ pub use multiplier::{
 };
 pub use overview_query::{OverviewReport, OverviewUnpriced};
 pub use pricing_state::{
-    LegacyVariantMinimum, PricingCombo, legacy_variant_minima, query_pricing_combos,
-    query_pricing_state,
+    LegacyVariantMinimum, PricingCombo, RepriceJournal, legacy_variant_minima,
+    query_pricing_combos, query_pricing_state, query_reprice_journal,
 };
 pub use profiles::{
     ProfileAttribution, query_latest_switch, query_profile_attribution, query_profiles,
 };
 pub use query::{
     CurrencyTotals, DailySeriesPoint, DateRange, HourlySeriesPoint, LedgerCursor, LedgerFilter,
-    LedgerPage, LedgerRow, LedgerStatusFilter, OverviewSummary, PanelSummary, PluginBreakdown,
-    SessionCursor, SessionPage, SessionSummary, StreamStats, UnpricedModelCount, UnpricedSummary,
-    UsageDimension, UsageGroup, UsageGroupKey, UsageRange, UsageTotals, local_date_range_bounds,
-    query_daily_series, query_first_usage_day, query_hourly_series, query_ledger_page,
-    query_overview, query_overview_range_report, query_panel_summary, query_rollup_plugin_ids,
-    query_sessions_page, query_stream_stats, query_unpriced_models, query_unpriced_summary,
-    query_usage_groups, query_usage_plugin_ids, query_usage_totals,
+    LedgerPage, LedgerRow, LedgerStatusFilter, ModelIdentity, OverviewSummary, PanelSummary,
+    PluginBreakdown, SessionCursor, SessionPage, SessionSummary, StreamStats, UnpricedModelCount,
+    UnpricedSummary, UsageDimension, UsageGroup, UsageGroupKey, UsageRange, UsageTotals,
+    local_date_range_bounds, query_daily_series, query_first_usage_day, query_hourly_series,
+    query_ledger_page, query_overview, query_overview_range_report, query_panel_summary,
+    query_rollup_plugin_ids, query_sessions_page, query_stream_stats, query_unpriced_models,
+    query_unpriced_summary, query_usage_groups, query_usage_plugin_ids, query_usage_totals,
 };
 pub use quota::{
     QuotaSnapshot, QuotaState, query_alert_sent, query_quota_snapshots, query_quota_state,
@@ -73,6 +73,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migration_12.sql"),
     include_str!("migration_13.sql"),
     include_str!("migration_14.sql"),
+    include_str!("migration_15.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 
@@ -161,11 +162,19 @@ pub fn ensure_indexes(connection: &mut Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+const COMBO_INDEX: &str = "usage_events_provider_model_price";
+
 fn index_definitions() -> impl Iterator<Item = &'static str> {
     MIGRATIONS[0]
         .split(';')
         .map(str::trim)
-        .filter(|line| line.starts_with("CREATE INDEX "))
+        .filter(|line| line.starts_with("CREATE INDEX ") && index_name(line) != COMBO_INDEX)
+        .chain(
+            MIGRATIONS[14]
+                .split(';')
+                .map(str::trim)
+                .filter(|sql| sql.starts_with("CREATE INDEX ")),
+        )
 }
 
 fn all_index_definitions() -> impl Iterator<Item = &'static str> {

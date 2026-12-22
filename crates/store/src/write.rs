@@ -128,6 +128,16 @@ pub(crate) fn write_usage_group(
     pricer: &Pricer,
     tz: &TimeZone,
 ) -> Result<Vec<BatchOutcome>, StoreError> {
+    write_usage_group_with_target(connection, batches, pricer, tz, None)
+}
+
+pub(crate) fn write_usage_group_with_target(
+    connection: &mut Connection,
+    batches: &[UsageBatchItem<'_>],
+    pricer: &Pricer,
+    tz: &TimeZone,
+    transient_target: Option<&str>,
+) -> Result<Vec<BatchOutcome>, StoreError> {
     for batch in batches {
         let limit = if batch.bulk {
             BULK_BATCH_SIZE
@@ -150,6 +160,7 @@ pub(crate) fn write_usage_group(
     let mut projects = HashMap::new();
     let mut insert_rec = None;
     let mut save_rec = None;
+    let mut record_pending = None;
     let mut rollup = RollupAppender::default();
     let mut outcomes = Vec::with_capacity(batches.len());
 
@@ -324,6 +335,15 @@ pub(crate) fn write_usage_group(
             } else {
                 stats.inserted += 1;
             }
+            if let Some(target) = transient_target {
+                batch_statement(
+                    &tx,
+                    &mut record_pending,
+                    "INSERT INTO reprice_ingest(plugin_id,dedup,target) VALUES (?1,?2,?3)
+                     ON CONFLICT(plugin_id,dedup) DO UPDATE SET target=excluded.target",
+                )?
+                .execute(params![record.plugin_id, record.dedup, target])?;
+            }
             let item = Contribution {
                 ts: record.ts,
                 plugin_id: record.plugin_id.clone(),
@@ -354,6 +374,7 @@ pub(crate) fn write_usage_group(
         insert_project,
         insert_rec,
         save_rec,
+        record_pending,
         rollup,
     ));
     tx.commit()?;
@@ -700,31 +721,47 @@ pub fn reprice_with_state(
     let groups = groups
         .iter()
         .map(|(provider, model)| (None, provider.as_deref(), model.as_str()));
-    reprice_transaction(connection, groups, &[], digests, pricer, tz)
+    reprice_transaction(connection, groups, &[], None, digests, pricer, tz)
+}
+
+#[derive(Default)]
+pub(crate) struct RepriceProgress<'a> {
+    pub plan: Option<&'a model::RepricePlan>,
+    pub transient_target: Option<&'a str>,
 }
 
 pub(crate) fn reprice_scoped_with_state(
     connection: &mut Connection,
     groups: &[model::RepriceGroup],
     legacy_before: &[(model::RepriceGroup, model::PriceFrom)],
+    progress: RepriceProgress<'_>,
     digests: Option<&BTreeMap<String, String>>,
     pricer: &Pricer,
     tz: &TimeZone,
 ) -> Result<BTreeSet<Date>, StoreError> {
-    let groups = groups.iter().map(|group| {
+    let scoped = groups.iter().map(|group| {
         (
             Some(group.plugin_id.as_str()),
             group.provider.as_deref(),
             group.model.as_str(),
         )
     });
-    reprice_transaction(connection, groups, legacy_before, digests, pricer, tz)
+    reprice_transaction(
+        connection,
+        scoped,
+        legacy_before,
+        Some((groups, progress)),
+        digests,
+        pricer,
+        tz,
+    )
 }
 
 fn reprice_transaction<'a>(
     connection: &mut Connection,
     groups: impl IntoIterator<Item = (Option<&'a str>, Option<&'a str>, &'a str)>,
     legacy_before: &[(model::RepriceGroup, model::PriceFrom)],
+    progress: Option<(&[model::RepriceGroup], RepriceProgress<'_>)>,
     digests: Option<&BTreeMap<String, String>>,
     pricer: &Pricer,
     tz: &TimeZone,
@@ -769,6 +806,23 @@ fn reprice_transaction<'a>(
             );
         }
     }
+    if let Some((scopes, progress)) = progress {
+        if digests.is_some()
+            && let Some(target) = progress.transient_target
+        {
+            // 定向核价：只读此前中断目标下真正写入的请求，不把其整个组合当成已处理。
+            let ids = tx
+                .prepare_cached(
+                    "SELECT u.id FROM reprice_ingest p CROSS JOIN usage_events u
+                 ON u.plugin_id=p.plugin_id AND u.dedup=p.dedup WHERE p.target<>?1",
+                )?
+                .query_map([target], |row| row.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            reprice_events(&tx, &ids, pricer, tz, &mut affected)?;
+            tx.execute("DELETE FROM reprice_ingest", [])?;
+        }
+        crate::pricing_state::checkpoint(&tx, progress.plan, scopes, digests.is_some())?;
+    }
     rebuild_days(&tx, &affected, tz)?;
     if let Some(digests) = digests {
         replace_pricing_state(&tx, digests)?;
@@ -802,6 +856,16 @@ fn reprice_group(
         .query_map(params![provider, model], row_id)?
         .collect::<Result<Vec<_>, _>>()?
     };
+    reprice_events(tx, &ids, pricer, tz, affected)
+}
+
+fn reprice_events(
+    tx: &Transaction<'_>,
+    ids: &[i64],
+    pricer: &Pricer,
+    tz: &TimeZone,
+    affected: &mut BTreeSet<Date>,
+) -> Result<(), StoreError> {
     let mut update = tx.prepare_cached(
         "UPDATE usage_events SET status = ?1, price_model = ?2, price_from = ?3,
            tier = ?4, currency = ?5, cost = ?6

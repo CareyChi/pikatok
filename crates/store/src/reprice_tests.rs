@@ -476,22 +476,23 @@ fn query_pricing_combos_and_state_support_skipping_unchanged_groups() {
     )
     .unwrap();
 
-    // 验证走覆盖索引 usage_events_provider_model_price，不扫描数据行。
-    let plan: String = db
-        .query_row(
-            "EXPLAIN QUERY PLAN
-             SELECT provider, model, price_model, COUNT(*)
-             FROM usage_events
-             GROUP BY provider, model, price_model
-             ORDER BY provider, model, price_model",
-            [],
-            |row| row.get(3),
-        )
-        .unwrap();
+    let sql = format!(
+        "EXPLAIN QUERY PLAN {}",
+        crate::pricing_state::PRICING_COMBOS_SQL
+    );
+    let plan = db
+        .prepare(&sql)
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("; ");
     assert!(
         plan.contains("COVERING INDEX usage_events_provider_model_price"),
         "{plan}"
     );
+    assert!(!plan.contains("TEMP B-TREE"), "{plan}");
 
     let combos = query_pricing_combos(&db).unwrap();
     assert_eq!(
@@ -588,6 +589,7 @@ fn scoped_reprice_does_not_touch_other_plugins_or_unchanged_history() {
         &mut db,
         &groups,
         &[],
+        crate::write::RepriceProgress::default(),
         Some(&digests),
         &current,
         &TimeZone::UTC,
@@ -651,6 +653,7 @@ fn legacy_status_reclassification_preserves_bills_and_rounds_fractional_cutoff_u
             conn,
             &[],
             &boundaries,
+            crate::write::RepriceProgress::default(),
             Some(&marker),
             &new,
             &TimeZone::UTC,
@@ -687,4 +690,138 @@ fn legacy_status_reclassification_preserves_bills_and_rounds_fractional_cutoff_u
         ]
     );
     assert_rollup_matches_events(&db, &TimeZone::UTC);
+}
+
+#[test]
+fn reprice_journal_migration_keeps_old_costs_and_rebuilds_exact_combo_index() {
+    let mut db = Connection::open_in_memory().unwrap();
+    for sql in &MIGRATIONS[..14] {
+        db.execute_batch(sql).unwrap();
+    }
+    let pricer: Pricer = Arc::new(|_| priced("archived", 0, 12345, Currency::Usd));
+    write_usage(
+        &mut db,
+        &[(
+            record(42, None, "archived", "2026-01-02T01:00:00Z", 10),
+            Ignore,
+        )],
+        UsageFile::State(&file()),
+        &pricer,
+        &TimeZone::UTC,
+    )
+    .unwrap();
+    let amount = |db: &Connection, table: &str| {
+        db.query_row(&format!("SELECT sum(cost) FROM {table}"), [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    for _ in 0..2 {
+        db.execute_batch(MIGRATIONS[14]).unwrap();
+        assert_eq!(amount(&db, "usage_events"), 12345);
+        assert_eq!(amount(&db, "daily_rollup"), 12345);
+        assert!(
+            crate::query_reprice_journal(&db, "synthetic")
+                .unwrap()
+                .target
+                .is_none()
+        );
+    }
+    crate::drop_secondary_indexes(&mut db).unwrap();
+    crate::ensure_indexes(&mut db).unwrap();
+    let columns = db.prepare("SELECT name FROM pragma_index_info('usage_events_provider_model_price') ORDER BY seqno").unwrap()
+        .query_map([], |r| r.get::<_,String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    assert_eq!(columns, ["provider", "model", "price_model", "plugin_id"]);
+}
+
+#[test]
+fn failure_to_checkpoint_rolls_back_billing_and_rollup_for_the_batch() {
+    let mut db = memory_db();
+    let old: Pricer = Arc::new(|_| priced("m", 0, 101, Currency::Usd));
+    let new: Pricer = Arc::new(|_| priced("m", 0, 222, Currency::Usd));
+    write_usage(
+        &mut db,
+        &[(record(1, None, "m", "2026-01-02T01:00:00Z", 10), Ignore)],
+        UsageFile::State(&file()),
+        &old,
+        &TimeZone::UTC,
+    )
+    .unwrap();
+    let group = model::RepriceGroup {
+        plugin_id: "example".into(),
+        provider: None,
+        model: "m".into(),
+    };
+    let groups = vec![group];
+    let plan = model::RepricePlan {
+        target: "synthetic".into(),
+        pending: groups.clone(),
+    };
+    db.execute_batch(
+        "CREATE TEMP TRIGGER deny_progress BEFORE UPDATE OF applied ON reprice_work
+                      BEGIN SELECT RAISE(ABORT,'synthetic interrupt'); END;",
+    )
+    .unwrap();
+    let error = crate::write::reprice_scoped_with_state(
+        &mut db,
+        &groups,
+        &[],
+        crate::write::RepriceProgress {
+            plan: Some(&plan),
+            transient_target: None,
+        },
+        None,
+        &new,
+        &TimeZone::UTC,
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("synthetic interrupt"));
+    for table in ["usage_events", "daily_rollup"] {
+        assert_eq!(
+            db.query_row(&format!("SELECT sum(cost) FROM {table}"), [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            101
+        );
+    }
+    let journal = crate::query_reprice_journal(&db, "synthetic").unwrap();
+    assert!(journal.target.is_none() && journal.applied.is_empty());
+}
+
+#[test]
+fn transient_ingest_checkpoint_failure_leaves_cursor_ledger_and_rollup_unchanged() {
+    let mut db = memory_db();
+    let pricer: Pricer = Arc::new(|_| priced("m", 0, 123, Currency::Usd));
+    db.execute_batch(
+        "CREATE TEMP TRIGGER deny_ingest_progress BEFORE INSERT ON reprice_ingest
+            BEGIN SELECT RAISE(ABORT,'synthetic ingest interrupt'); END;",
+    )
+    .unwrap();
+    let recs = [(record(2, None, "m", "2026-01-02T01:00:00Z", 10), Ignore)];
+    let f = file();
+    let batch = crate::write::UsageBatchItem {
+        records: &recs,
+        infos: &[],
+        file: UsageFile::State(&f),
+        bulk: false,
+        ranked: false,
+    };
+    let result = crate::write::write_usage_group_with_target(
+        &mut db,
+        &[batch],
+        &pricer,
+        &TimeZone::UTC,
+        Some("example-target"),
+    );
+    assert!(
+        matches!(result, Err(StoreError::Sqlite(error)) if error.to_string().contains("synthetic ingest interrupt"))
+    );
+    for table in ["files", "usage_events", "daily_rollup", "reprice_ingest"] {
+        let count = db
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
 }

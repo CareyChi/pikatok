@@ -212,6 +212,183 @@ fn future_only_source_does_not_turn_bundled_fallback_into_observed_reversion() {
 }
 
 #[test]
+fn batch9_undated_supplement_starts_at_observation_for_historic_winner() {
+    let high = parsed(&table(
+        &json!([{"from":"2026-01-01","input":"2","output":"7","cache_write_5m":"3"}]),
+    ));
+    let low = parsed(&table(
+        &json!([{"from":"2025-01-01","input":"90","output":"91","cache_read":"0.2","cache_write_5m":"92"}]),
+    ));
+    let empty = PriceTable { models: vec![] };
+    let at = "2026-01-20T12:34:56Z".parse().unwrap();
+    for (base, dated) in [(&high, vec![]), (&empty, vec![&high])] {
+        let history = reconcile_declared(&high, base, &[&high, &low], &dated, at).unwrap();
+        let groups = &history.models[0].groups;
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0], high.models[0].groups[0]);
+        assert_eq!(groups[1].from, at);
+        let tier = &groups[1].tiers[0];
+        assert_eq!(
+            (tier.input, tier.output),
+            (Some(2_000_000), Some(7_000_000))
+        );
+        assert_eq!(tier.cache_read, Some(200_000));
+        assert_eq!(tier.cache_write_5m, Some(3_000_000));
+        assert_eq!(tier.cache_write_1h, None);
+        let matcher = PriceMatcher::new(Arc::new(history.clone()));
+        for (t, nano) in [
+            ("2026-01-20T12:34:55.999Z", None),
+            ("2026-01-20T12:34:56Z", Some(200_000_000)),
+            ("2026-01-20T12:34:56.001Z", Some(200_000_000)),
+        ] {
+            let mut r = usage("sample", t);
+            r.tokens.input = 0;
+            r.tokens.cache_read = 1_000_000;
+            assert_eq!(price(&r, &matcher).cost.map(|c| c.nano), nano, "{t}");
+        }
+        let later = "2026-01-21".parse().unwrap();
+        let same = reconcile_declared(&history, base, &[&high, &low], &dated, later).unwrap();
+        assert_eq!(same.models[0].groups, *groups);
+        let mut changed = low.clone();
+        changed.models[0].groups[0].tiers[0].cache_read = Some(300_000);
+        let next = reconcile_declared(&same, base, &[&high, &changed], &dated, later).unwrap();
+        assert_eq!(&next.models[0].groups[..2], groups.as_slice());
+        assert_eq!(next.models[0].groups[2].tiers[0].cache_read, Some(300_000));
+    }
+}
+
+#[test]
+fn batch9_cache_observation_preserves_newer_effective_primary_quote() {
+    let base = parsed(&table(&json!([
+        {"from":"2026-01-01","input":"1","output":"2"},
+        {"from":"2026-01-15","input":"5","output":"7","cache_write_5m":"3"}
+    ])));
+    let declared = parsed(&table(
+        &json!([{"from":"2026-01-01","input":"4","output":"8"}]),
+    ));
+    let lower = parsed(&table(
+        &json!([{"from":"2025-01-01","input":"9","output":"9","cache_read":"0.6","cache_write_5m":"4"}]),
+    ));
+    let at = "2026-01-22".parse().unwrap();
+    let next =
+        reconcile_declared(&base, &base, &[&declared, &base, &lower], &[&declared], at).unwrap();
+    let tiers = &next.models[0].groups;
+    assert_eq!(tiers.len(), 3);
+    assert_eq!(tiers[1], base.models[0].groups[1]);
+    assert_eq!(tiers[2].from, at);
+    let t = &tiers[2].tiers[0];
+    assert_eq!((t.input, t.output), (Some(5_000_000), Some(7_000_000)));
+    assert_eq!(
+        (t.cache_read, t.cache_write_5m),
+        (Some(600_000), Some(3_000_000))
+    );
+}
+
+#[test]
+fn batch9_undated_supplement_uses_the_new_active_tier_boundaries() {
+    let bundled = parsed(&table(&json!([
+        {"from":"2026-01-01","input":"1","output":"2"},
+        {"from":"2026-01-15","prompt_max":10,"input":"5","output":"7","cache_write_5m":"3"},
+        {"from":"2026-01-15","input":"6","output":"8"}
+    ])));
+    let declared = parsed(&table(&json!([
+        {"from":"2026-01-01","input":"4","output":"8","cache_write_1h":"17"}
+    ])));
+    let lower = parsed(&table(&json!([
+        {"from":"2025-01-01","prompt_max":10,"input":"90","output":"91","cache_read":"0.2","cache_write_5m":"92"},
+        {"from":"2025-01-01","input":"95","output":"96","cache_read":"0.3"}
+    ])));
+    let as_of = "2026-01-22".parse().unwrap();
+    let next = reconcile_declared(
+        &bundled,
+        &bundled,
+        &[&declared, &bundled, &lower],
+        &[&declared],
+        as_of,
+    )
+    .unwrap();
+    let groups = &next.models[0].groups;
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0], declared.models[0].groups[0]);
+    assert_eq!(groups[1], bundled.models[0].groups[1]);
+    assert_eq!(groups[2].from, as_of);
+    assert_eq!(groups[2].tiers.len(), 2);
+    for (tier, input, output, read, short_write) in [
+        (
+            &groups[2].tiers[0],
+            5_000_000,
+            7_000_000,
+            200_000,
+            Some(3_000_000),
+        ),
+        (&groups[2].tiers[1], 6_000_000, 8_000_000, 300_000, None),
+    ] {
+        assert_eq!((tier.input, tier.output), (Some(input), Some(output)));
+        assert_eq!(tier.cache_read, Some(read));
+        assert_eq!(tier.cache_write_5m, short_write);
+        assert_eq!(tier.cache_write_1h, None);
+    }
+}
+
+#[test]
+fn batch9_same_second_declared_and_observed_quote_stays_at_its_first_boundary() {
+    let base = parsed(&table(
+        &json!([{"from":"2026-01-01","input":"1","output":"2"}]),
+    ));
+    let declared = parsed(&table(&json!([
+        {"from":"2026-01-20T12:34:56Z","input":"4","output":"8"}
+    ])));
+    let lower = parsed(&table(&json!([
+        {"from":"2025-01-01","input":"90","output":"91","cache_read":"0.2"}
+    ])));
+    let at = "2026-01-20T12:34:56Z".parse().unwrap();
+    let next_at = "2026-01-20T12:34:57Z".parse().unwrap();
+    let first =
+        reconcile_declared(&base, &base, &[&declared, &base, &lower], &[&declared], at).unwrap();
+    let groups = &first.models[0].groups;
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[1].from, at);
+    assert_eq!(groups[1].tiers[0].cache_read, Some(200_000));
+    // 304 still uses the same cached quote; it must not move the first observation forward.
+    let unchanged = reconcile_declared(
+        &first,
+        &base,
+        &[&declared, &base, &lower],
+        &[&declared],
+        next_at,
+    )
+    .unwrap();
+    assert_eq!(unchanged.models[0].groups, *groups);
+    let mut changed = lower.clone();
+    changed.models[0].groups[0].tiers[0].cache_read = Some(300_000);
+    let next = reconcile_declared(
+        &first,
+        &base,
+        &[&declared, &base, &changed],
+        &[&declared],
+        next_at,
+    )
+    .unwrap();
+    assert_eq!(&next.models[0].groups[..2], groups.as_slice());
+    assert_eq!(next.models[0].groups[2].tiers[0].cache_read, Some(300_000));
+    let mut correction = declared.clone();
+    let tier = &mut correction.models[0].groups[0].tiers[0];
+    tier.input = Some(5_000_000);
+    tier.cache_read = Some(900_000);
+    let corrected = reconcile_declared(
+        &first,
+        &base,
+        &[&correction, &base, &changed],
+        &[&correction],
+        next_at,
+    )
+    .unwrap();
+    assert_eq!(corrected.models[0].groups.len(), 2);
+    let t = &corrected.models[0].groups.last().unwrap().tiers[0];
+    assert_eq!((t.input, t.cache_read), (Some(5_000_000), Some(900_000)));
+}
+
+#[test]
 fn effective_declared_source_does_not_get_a_second_observation_boundary() {
     let base = parsed(&table(&json!([
         {"from":"2026-01-01","input":"4","output":"7"},

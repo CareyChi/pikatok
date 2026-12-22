@@ -7,15 +7,16 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, Sender};
-use model::{RepriceGroup, WriteRequest};
+use model::{RepriceGroup, RepricePlan, WriteRequest};
 use pricing::{
     OVERRIDES_FILE, PriceError, PriceMatcher, PriceTable, PricingPolicy, billing_table_digests,
     load_overrides, make_pricer_with_policy, merge_overrides, parse_price_table,
     sources::merge_price_layers,
 };
+use sha2::{Digest, Sha256};
 use store::{
     ChangeSignal, PricingCombo, StoreError, open_read_only, query_pricing_combos,
-    query_pricing_state,
+    query_pricing_state, query_reprice_journal,
 };
 
 use crate::{
@@ -354,6 +355,24 @@ pub fn pricing_policy<'a>(
     }
 }
 
+type RepriceTargetModel<'a> = (&'a str, &'a str, &'a [String], &'a [String], [u8; 32]);
+
+fn reprice_target_models(table: &PriceTable) -> Vec<RepriceTargetModel<'_>> {
+    table
+        .models
+        .iter()
+        .map(|m| {
+            (
+                m.id.as_str(),
+                m.provider.as_str(),
+                m.matches.as_slice(),
+                m.normalized_matches.as_slice(),
+                pricing::billing_model_digest(m),
+            )
+        })
+        .collect()
+}
+
 fn sync_pricing_with_manifests(
     data_dir: &Path,
     db_path: &Path,
@@ -423,10 +442,35 @@ fn sync_pricing_with_manifests(
         .map(|(id, prices)| (id.clone(), PriceMatcher::new(Arc::clone(prices))))
         .collect();
     let mut digests = PriceDigests::new(&table, &plugin_prices);
-    let pricer = make_pricer_with_policy(Arc::clone(&table), plugin_prices, policy.clone());
     let mut other_signals = Vec::new();
+    let managed = sources.reprice_history && registry.is_ok();
+    // 指纹源于配置而不是当前账本：期间新发现的日志组合不改变目标。
+    let target = if managed {
+        let mut digest = Sha256::new();
+        digest.update(serde_json::to_vec(&(
+            reprice_target_models(&table),
+            plugin_prices
+                .iter()
+                .map(|(id, table)| (id, reprice_target_models(table)))
+                .collect::<Vec<_>>(),
+            policy.peak_pricing,
+            &policy.plugin_rules,
+        ))?);
+        format!("{:x}", digest.finalize())
+    } else {
+        String::new()
+    };
+    let pricer = make_pricer_with_policy(Arc::clone(&table), plugin_prices, policy.clone());
+    let request = if managed {
+        WriteRequest::SetSyncPricer {
+            pricer,
+            target: target.clone(),
+        }
+    } else {
+        WriteRequest::SetPricer(pricer)
+    };
     writer_tx
-        .send(WriteRequest::SetPricer(pricer))
+        .send(request)
         .map_err(|_| PricingSyncError::WriterClosed)?;
     wait_for_signal(
         signals,
@@ -449,18 +493,41 @@ fn sync_pricing_with_manifests(
             other_signals,
         });
     }
-    let (stored, combos, legacy_minima) = {
-        let reader = open_read_only(db_path)?;
+    let (stored, combos, legacy_minima, journal) = {
+        // 三者必须来自同一快照，不能把未完成目标与别次提交的账目合并。
+        let mut conn = open_read_only(db_path)?;
+        let reader = conn.transaction().map_err(StoreError::from)?;
         let stored = query_pricing_state(&reader)?;
         let minima = if stored.contains_key(EFFECTIVE_DATES_KEY) {
             Vec::new()
         } else {
             store::legacy_variant_minima(&reader)?
         };
-        (stored, query_pricing_combos(&reader)?, minima)
+        (
+            stored,
+            query_pricing_combos(&reader)?,
+            minima,
+            query_reprice_journal(&reader, &target)?,
+        )
     };
     let before = PriceDigests::load(stored)?;
     let normal = plan_scoped_reprice(&global, &matchers, &before, &mut digests, &combos, &policy);
+    let finish = before != digests || journal.target.is_some() || journal.stale_ingest;
+    let next = if finish || !normal.is_empty() {
+        Some(digests.store()?)
+    } else {
+        None
+    };
+    let batch_size = batch_size.max(1);
+    let mut normal: BTreeSet<_> = normal.into_iter().collect();
+    for (group, applied) in journal.applied {
+        if applied.as_deref() == Some(target.as_str()) {
+            normal.remove(&group);
+        } else if applied.is_some() || journal.target.as_deref() == Some(target.as_str()) {
+            normal.insert(group);
+        }
+    }
+    let normal: Vec<_> = normal.into_iter().collect();
     let mut legacy_before = Vec::new();
     for (plugin_id, provider, model, timestamp) in legacy_minima {
         let matched = matchers
@@ -484,12 +551,6 @@ fn sync_pricing_with_manifests(
     let mut repriced_groups = normal.clone();
     repriced_groups.extend(legacy_before.iter().map(|(group, _)| group.clone()));
     repriced_groups.sort_unstable();
-    let next = if before != digests {
-        Some(digests.store()?)
-    } else {
-        None
-    };
-    let batch_size = batch_size.max(1);
     let mut batches: Vec<_> = normal
         .chunks(batch_size)
         .map(|chunk| (chunk.to_vec(), Vec::new()))
@@ -499,15 +560,29 @@ fn sync_pricing_with_manifests(
                 .map(|chunk| (Vec::new(), chunk.to_vec())),
         )
         .collect();
-    if batches.is_empty() && next.is_some() {
+    if batches.is_empty() && finish {
         batches.push((Vec::new(), Vec::new()));
     }
     let total = batches.len();
     progress(0, total as u64);
     let mut next = next;
+    let mut plan = (total > 1).then_some(RepricePlan {
+        target,
+        pending: normal,
+    });
+    if total == 0 {
+        let (done, confirmed) = std::sync::mpsc::channel();
+        writer_tx
+            .send(WriteRequest::FinishIdlePricingSync(done))
+            .map_err(|_| PricingSyncError::WriterClosed)?;
+        confirmed
+            .recv()
+            .map_err(|_| PricingSyncError::WriterClosed)?;
+    }
     for (index, (groups, legacy_before)) in batches.into_iter().enumerate() {
         writer_tx
             .send(WriteRequest::RepriceScoped {
+                plan: plan.take(),
                 groups,
                 legacy_before,
                 digests: if index + 1 == total {

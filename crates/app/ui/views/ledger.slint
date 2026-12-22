@@ -200,8 +200,9 @@ export global LedgerData {
 
     // Esc：关闭详情抽屉；已处理时返回 true（ui.md §4.8）
     public function handle_escape() -> bool {
-        if SessionData.opened { SessionData.close_requested(); return true; }
+        if SessionData.opened { SessionData.dismiss(); return true; }
         if drawer_open {
+            FocusPolicy.release();
             drawer_open = false;
             selected_request_id = -1;
             close_drawer();

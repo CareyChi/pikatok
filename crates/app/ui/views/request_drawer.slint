@@ -1,6 +1,6 @@
 // 请求详情抽屉（ui.md §4.3）：由 overview.slint 在概览区最上层实例化，
 // 宽与位置由概览左右分栏几何与滑入滑出进度决定。
-import { ReleaseTouchArea } from "../widgets/focus_policy.slint";
+import { FocusPolicy, ReleaseTouchArea } from "../widgets/focus_policy.slint";
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Button } from "../widgets/button.slint";
@@ -125,6 +125,8 @@ export component DetailDrawer inherits Rectangle {
                         background: Theme.hover_surface.mix(Theme.transparent_color, self.hover_t);
                         accessible-role: button;
                         accessible-label: @tr("关闭");
+                        accessible-action-default => { LedgerData.handle_escape(); }
+                        forward-focus: i-close-focus;
 
                         Path {
                             width: Theme.icon_size;
@@ -143,11 +145,27 @@ export component DetailDrawer inherits Rectangle {
 
                         i-close-touch := ReleaseTouchArea {
                             mouse-cursor: pointer;
-                            clicked => {
-                                LedgerData.drawer_open = false;
-                                LedgerData.selected_request_id = -1;
-                                LedgerData.close_drawer();
+                            clicked => { LedgerData.handle_escape(); }
+                        }
+                        i-close-focus := FocusScope {
+                            width: Theme.zero;
+                            enabled: LedgerData.drawer_open && FocusPolicy.tab_enabled;
+                            key-pressed(event) => {
+                                if event.text == Key.Return || event.text == Key.Space {
+                                    LedgerData.handle_escape();
+                                    return accept;
+                                }
+                                return reject;
                             }
+                        }
+                        if i-close-focus.has-focus && FocusPolicy.ring : Rectangle {
+                            x: -Theme.focus_ring_width;
+                            y: -Theme.focus_ring_width;
+                            width: parent.width + Theme.focus_ring_width * 2;
+                            height: parent.height + Theme.focus_ring_width * 2;
+                            border-radius: Theme.radius_control + Theme.focus_ring_width;
+                            border-width: Theme.focus_ring_width;
+                            border-color: Theme.focus_ring;
                         }
                     }
                 }

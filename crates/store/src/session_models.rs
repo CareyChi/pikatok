@@ -6,7 +6,7 @@ use jiff::Timestamp;
 use rusqlite::{Connection, params_from_iter, types::Value};
 
 use crate::query::{append_ledger_filters, session_usage_rows};
-use crate::{LedgerFilter, StoreError};
+use crate::{LedgerFilter, ModelIdentity, StoreError};
 
 const TOKENS: &str = "input + cache_read + cache_write_5m + cache_write_1h + output";
 
@@ -35,7 +35,7 @@ fn predicate(filter: &LedgerFilter) -> (String, Vec<Value>) {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelEffort {
-    pub model: String,
+    pub identity: ModelIdentity,
     pub effort: String,
     pub tokens: u64,
     pub last_ts: Timestamp,
@@ -49,19 +49,23 @@ pub fn query_model_efforts(
     let (clause, values) = predicate(filter);
     let join = if clause.is_empty() { "WHERE" } else { "AND" };
     let sql = format!(
-        "SELECT model, effort, SUM({TOKENS}) AS n, MAX(ts) AS last_ts
+        "SELECT plugin_id, provider, model, effort, SUM({TOKENS}) AS n, MAX(ts) AS last_ts
          FROM usage_events u {clause} {join} effort <> ''
-         GROUP BY model, effort ORDER BY model, n DESC, last_ts DESC, effort"
+         GROUP BY plugin_id, provider, model, effort ORDER BY plugin_id, provider, model, n DESC, last_ts DESC, effort"
     );
     let mut stmt = db.prepare_cached(&sql)?;
     let mut rows = stmt.query(params_from_iter(values))?;
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
         result.push(ModelEffort {
-            model: row.get(0)?,
-            effort: row.get(1)?,
-            tokens: row.get(2)?,
-            last_ts: Timestamp::from_millisecond(row.get(3)?)?,
+            identity: ModelIdentity {
+                plugin_id: row.get(0)?,
+                provider: row.get(1)?,
+                model: row.get(2)?,
+            },
+            effort: row.get(3)?,
+            tokens: row.get(4)?,
+            last_ts: Timestamp::from_millisecond(row.get(5)?)?,
         });
     }
     Ok(result)
@@ -120,6 +124,7 @@ pub fn query_session_primary_models(
 ) -> Result<SessionPrimaryModels, StoreError> {
     let rollup = filter.model.is_none()
         && filter.models.is_none()
+        && filter.model_identities.is_none()
         && filter.project_id.is_none()
         && filter.session.is_none()
         && filter.session_value.is_none();

@@ -50,15 +50,23 @@ pub struct EffectivePricing {
 impl EffectivePricing {
     /// 与写账计价器相同：先查请求所属插件的表，未命中时再查全局表。
     pub fn for_row(&self, row: &store::LedgerRow) -> &IndexedPrices {
+        self.for_identity(&row.plugin_id, row.provider.as_deref(), &row.model)
+    }
+
+    fn for_identity(&self, plugin: &str, provider: Option<&str>, model: &str) -> &IndexedPrices {
         self.scoped
-            .get(&row.plugin_id)
-            .filter(|prices| {
-                prices
-                    .matcher
-                    .find(row.provider.as_deref(), &row.model)
-                    .is_some()
-            })
+            .get(plugin)
+            .filter(|prices| prices.matcher.find(provider, model).is_some())
             .unwrap_or(&self.global)
+    }
+}
+
+impl super::format::ModelNames for EffectivePricing {
+    fn display<'a>(&'a self, id: &'a store::ModelIdentity) -> &'a str {
+        let provider = id.provider.as_deref();
+        self.for_identity(&id.plugin_id, provider, &id.model)
+            .matcher
+            .display_name(provider, &id.model)
     }
 }
 
@@ -192,7 +200,7 @@ pub fn build_detail_filter(
     };
     match target {
         GroupExpandTarget::Models(models) => {
-            filter.models = Some(models.clone());
+            filter.model_identities = Some(models.clone());
         }
         GroupExpandTarget::Project(project_id) => {
             filter.project_id = Some(*project_id);
@@ -327,3 +335,7 @@ mod column_tests {
 #[cfg(test)]
 #[path = "query_price_tests.rs"]
 mod price_tests;
+
+#[cfg(test)]
+#[path = "query_scoped_groups_tests.rs"]
+mod scoped_group_tests;

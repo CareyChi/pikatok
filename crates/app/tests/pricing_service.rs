@@ -92,7 +92,7 @@ fn requests_during_reprice_are_combined_and_stop_waits_for_completion() {
     service.control.request_reprice().unwrap();
     assert!(matches!(
         writes.recv_timeout(WAIT).unwrap(),
-        WriteRequest::SetPricer(_)
+        WriteRequest::SetSyncPricer { .. }
     ));
     for _ in 0..3 {
         service.control.request_reprice().unwrap();
@@ -118,7 +118,7 @@ fn requests_during_reprice_are_combined_and_stop_waits_for_completion() {
 
     assert!(matches!(
         writes.recv_timeout(WAIT).unwrap(),
-        WriteRequest::SetPricer(_)
+        WriteRequest::SetSyncPricer { .. }
     ));
     let stop = std::thread::spawn(move || service.stop());
     signals.send(ChangeSignal::PricerApplied).unwrap();

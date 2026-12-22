@@ -303,7 +303,15 @@ fn bulk_connection_settings_are_restored_after_repeated_requests() {
         (WriteRequest::EnsureIndexes, &initial),
     ] {
         assert_eq!(
-            apply_request(&mut db, &mut pricer, &TimeZone::UTC, request, &mut original).unwrap(),
+            apply_request(
+                &mut db,
+                &mut pricer,
+                &TimeZone::UTC,
+                request,
+                &mut original,
+                &mut None
+            )
+            .unwrap(),
             None
         );
         let actual = BulkPragmas::read(&db).unwrap();

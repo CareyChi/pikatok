@@ -229,7 +229,11 @@ impl PluginSchedule {
                             s.eq_ignore_ascii_case(rule)
                         }
                     })
-                    .then_some((self.provider.is_some(), prefix.is_none(), rule.len()))
+                    .then_some((
+                        self.provider.is_some(),
+                        prefix.is_none(),
+                        prefix.map_or(0, str::len),
+                    ))
             })
             .max()
     }

@@ -597,3 +597,41 @@ fn pricing_policy_hash_is_scoped_to_the_effective_rule() {
         fixed
     );
 }
+
+#[test]
+fn batch9_exact_schedule_ties_use_declaration_order_not_name_length() {
+    let matcher = PriceMatcher::new(Arc::new(period_table()));
+    let mut u = record();
+    u.provider = Some("vendor".into());
+    u.ts = "2026-08-22T00:00:00Z".parse().unwrap();
+    let flat = |name| serde_json::json!({"models":[name],"provider":"vendor","flat":true});
+    let off = |name| {
+        serde_json::json!({"models":[name],"provider":"vendor",
+        "utc_offset_minutes":0,"peak":[{"days":[1],"start":"09:00","end":"12:00"}],"off_peak_percent":25})
+    };
+    for (rules, expected) in [
+        (vec![flat("fixture"), off("fictional-one")], 22_000),
+        (vec![off("fictional-one"), flat("fixture")], 5_500),
+        (vec![flat("fi*"), off("fictional-*")], 5_500),
+        (vec![off("fictional-*"), flat("fictional-one")], 22_000),
+    ] {
+        let policy = pricing::PricingPolicy {
+            peak_pricing: true,
+            plugin_rules: BTreeMap::from([(
+                "fixture".into(),
+                rules
+                    .into_iter()
+                    .map(|r| serde_json::from_value(r).unwrap())
+                    .collect(),
+            )]),
+        };
+        assert_eq!(
+            pricing::explain_with_policy(&u, &matcher, &policy)
+                .priced
+                .cost
+                .unwrap()
+                .nano,
+            expected
+        );
+    }
+}

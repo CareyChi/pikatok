@@ -105,6 +105,7 @@ export struct PricingEditTier {
     cache_read_price: string,
     cache_write_5m_price: string,
     cache_write_1h_price: string,
+    off_peak_prices: [string],
     error_text: string,
 }
 
@@ -112,6 +113,7 @@ export struct PricingEditGroup {
     from_date: string,
     service_tier_index: int,
     service_tier_text: string,
+    has_schedule: bool,
     error_text: string,
     tiers: [PricingEditTier],
 }
@@ -1291,6 +1293,8 @@ component PricingEditor {
                                     }
                                 }
 
+                                if group.has_schedule : FieldLabel { text: @tr("高峰"); }
+
                                 HorizontalLayout {
                                     spacing: Theme.space_8;
 
@@ -1365,6 +1369,30 @@ component PricingEditor {
                                             enabled: !PricingData.saving;
                                             edited(val) => {
                                                 PricingData.edit_tier_field_changed(gidx, tidx, 6, val);
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if group.has_schedule : FieldLabel { text: @tr("空闲"); }
+
+                                if group.has_schedule : HorizontalLayout {
+                                    spacing: Theme.space_8;
+
+                                    for label[index] in [
+                                        @tr("输入"), @tr("输出"), @tr("缓存读"),
+                                        @tr("缓存写 5m"), @tr("缓存写 1h"),
+                                    ] : VerticalLayout {
+                                        spacing: Theme.space_4;
+                                        horizontal-stretch: 1;
+                                        FieldLabel { text: label; }
+                                        TextField {
+                                            min-width: 64px;
+                                            text: tier.off_peak_prices[index];
+                                            placeholder: index < 2 ? "0.00" : "—";
+                                            enabled: !PricingData.saving;
+                                            edited(val) => {
+                                                PricingData.edit_tier_field_changed(gidx, tidx, 7 + index, val);
                                             }
                                         }
                                     }

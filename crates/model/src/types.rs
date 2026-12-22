@@ -268,6 +268,12 @@ pub struct RepriceGroup {
     pub model: String,
 }
 
+/// 跨批重算的目标计价指纹与尚待处理的原始组合。
+pub struct RepricePlan {
+    pub target: String,
+    pub pending: Vec<RepriceGroup>,
+}
+
 pub enum WriteRequest {
     Usage {
         records: Vec<(UsageRecord, DuplicatePolicy)>,
@@ -319,11 +325,19 @@ pub enum WriteRequest {
         patch: PluginPatch,
     },
     SetPricer(Pricer),
+    /// 开始允许改写历史的同步；同步期间的普通用量写入也记录当前目标。
+    SetSyncPricer {
+        pricer: Pricer,
+        target: String,
+    },
+    /// 未开始任何重算批次，关闭本轮普通写入的临时记录。
+    FinishIdlePricingSync(std::sync::mpsc::Sender<()>),
     Reprice {
         groups: Vec<(Option<String>, String)>,
         digests: Option<BTreeMap<String, String>>,
     },
     RepriceScoped {
+        plan: Option<RepricePlan>,
         groups: Vec<RepriceGroup>,
         /// 仅纠正早于首次生效时刻的旧未计价状态，不重算已有金额。
         legacy_before: Vec<(RepriceGroup, crate::PriceFrom)>,

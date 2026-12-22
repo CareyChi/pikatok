@@ -457,9 +457,20 @@ fn model_efforts_follow_ledger_filters_and_order() {
     }
     let mut filter = LedgerFilter::default();
     let all = crate::query_model_efforts(&db, &filter).unwrap();
-    assert_eq!(all.len(), 5);
-    assert_eq!(all[0].model, "model-usd-t0");
-    assert_eq!(all[1].tokens, 344);
+    let distinct: std::collections::BTreeSet<_> =
+        all.iter().map(|e| (&e.identity.model, &e.effort)).collect();
+    assert_eq!(distinct.len(), 5);
+    assert_eq!(all.len(), 10);
+    assert_eq!(all[0].identity.model, "model-usd-t0");
+    assert_eq!(all[1].identity.plugin_id, "alpha");
+    assert_eq!(all[1].tokens, 172);
+    assert_eq!(
+        all.iter()
+            .filter(|e| e.effort == "z")
+            .map(|e| e.tokens)
+            .sum::<u64>(),
+        344
+    );
     filter.plugin_id = Some("alpha".into());
     filter.status = LedgerStatusFilter::Unpriced;
     let levels = crate::query_model_efforts(&db, &filter).unwrap();
@@ -718,7 +729,7 @@ fn summarize(groups: &[UsageGroup]) -> Vec<GroupSummary> {
         .iter()
         .map(|group| {
             let name = match &group.key {
-                UsageGroupKey::Model(model) => model.clone(),
+                UsageGroupKey::Model(model) => model.model.clone(),
                 UsageGroupKey::Plugin(id) => id.clone(),
                 UsageGroupKey::Project { path, .. } => path.clone().unwrap_or_default(),
                 UsageGroupKey::Session(session) => session.clone().unwrap_or_default(),
@@ -774,7 +785,8 @@ fn usage_groups_by_dimension_and_status() {
     assert_eq!(
         groups(UsageDimension::Model, None, LedgerStatusFilter::All),
         [
-            group("model-cny-t2", 2, 900, 0, 14 * M, 0, "2026-12-06T16:30:00Z"),
+            group("model-cny-t2", 1, 300, 0, 7 * M, 0, "2026-12-06T16:30:00Z"),
+            group("model-cny-t2", 1, 600, 0, 7 * M, 0, "2026-12-01T03:00:00Z"),
             group(
                 "model-tier-unknown",
                 1,
@@ -786,9 +798,26 @@ fn usage_groups_by_dimension_and_status() {
             ),
             group("model-unknown", 1, 400, 0, 0, 1, "2026-12-05T10:00:00Z"),
             group("model-usd-t0", 2, 600, 2 * M, 0, 0, "2026-12-07T01:15:00Z"),
-            group("model-usd-t1", 2, 900, 10 * M, 0, 0, "2026-12-07T01:15:00Z"),
+            group("model-usd-t1", 1, 200, 5 * M, 0, 0, "2026-12-07T01:15:00Z"),
+            group("model-usd-t1", 1, 700, 5 * M, 0, 0, "2026-11-29T03:00:00Z"),
         ]
     );
+    let model_rows = groups(UsageDimension::Model, None, LedgerStatusFilter::All);
+    for expected in [
+        group("model-cny-t2", 2, 900, 0, 14 * M, 0, "2026-12-06T16:30:00Z"),
+        group("model-usd-t1", 2, 900, 10 * M, 0, 0, "2026-12-07T01:15:00Z"),
+    ] {
+        let mut merged = group(&expected.0, 0, 0, 0, 0, 0, "");
+        for row in model_rows.iter().filter(|r| r.0 == expected.0) {
+            merged.1 += row.1;
+            merged.2 += row.2;
+            merged.3 += row.3;
+            merged.4 += row.4;
+            merged.5 += row.5;
+            merged.6 = merged.6.max(row.6.clone());
+        }
+        assert_eq!(merged, expected);
+    }
     assert_eq!(
         groups(UsageDimension::Plugin, None, LedgerStatusFilter::All),
         [
@@ -939,7 +968,7 @@ fn every_usage_group_has_matching_ledger_rows() {
                     };
                     match &group.key {
                         UsageGroupKey::Model(model) => {
-                            filter.models = Some(vec![model.clone()]);
+                            filter.model_identities = Some(vec![model.clone()]);
                         }
                         UsageGroupKey::Plugin(id) => filter.plugin_id = Some(id.clone()),
                         UsageGroupKey::Project { id, path } => {
@@ -1122,6 +1151,89 @@ fn ledger_keyset_pagination_and_filters() {
     // Limit 0
     assert!(
         query_ledger_page(&conn, &LedgerFilter::default(), None, 0)
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+}
+
+#[test]
+fn ledger_exact_model_aliases_use_bounded_index_branches_and_keep_global_cursor() {
+    let db = open(":memory:").unwrap();
+    db.execute_batch(
+        "INSERT INTO files(id,plugin_id,stream_id,path,file_key,size,mtime,offset,bad_records,inapplicable,read_at) VALUES
+           (1,'fixture-a','usage','a','a',0,0,0,0,0,0),(2,'fixture-b','usage','b','b',0,0,0,0,0,0);
+         WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<2048)
+         INSERT INTO usage_events(id,plugin_id,file_id,dedup,ts,model,provider,subagent,granularity,input,cache_read,cache_write_5m,cache_write_1h,output,reasoning,status)
+         SELECT i,'fixture-a',1,CAST(i AS BLOB),i+500,'noise','vendor',0,0,1,0,0,0,0,0,1 FROM seq;
+         INSERT INTO usage_events(id,plugin_id,file_id,dedup,ts,model,provider,subagent,granularity,input,cache_read,cache_write_5m,cache_write_1h,output,reasoning,status,currency,cost) VALUES
+           (2101,'fixture-a',1,X'0001',600,'alias-a',NULL,0,0,1,0,0,0,0,0,1,NULL,NULL),
+           (2102,'fixture-a',1,X'0002',600,'alias-b','vendor',0,0,1,0,0,0,0,0,1,NULL,NULL),
+           (2103,'fixture-a',1,X'0003',600,'alias-a','',0,0,1,0,0,0,0,0,1,NULL,NULL),
+           (2104,'fixture-b',2,X'0001',601,'alias-a',NULL,0,0,1,0,0,0,0,0,1,NULL,NULL),
+           (2105,'fixture-a',1,X'0005',601,'alias-a','vendor',0,0,1,0,0,0,0,0,1,NULL,NULL),
+           (2106,'fixture-a',1,X'0006',601,'alias-b','vendor',0,0,1,0,0,0,0,0,0,'USD',1),
+           (2107,'fixture-a',1,X'0007',599,'alias-b','vendor',0,0,1,0,0,0,0,0,1,NULL,NULL),
+           (2108,'fixture-a',1,X'0008',602,'alias-b','vendor',0,0,1,0,0,0,0,0,1,NULL,NULL);",
+    ).unwrap();
+    let identity = |model: &str, provider: Option<&str>| crate::ModelIdentity {
+        plugin_id: "fixture-a".into(),
+        provider: provider.map(str::to_owned),
+        model: model.into(),
+    };
+    let mut ids = vec![
+        identity("alias-a", None),
+        identity("alias-a", Some("")),
+        identity("alias-b", Some("vendor")),
+        identity("alias-b", Some("vendor")),
+    ];
+    let mut filter = LedgerFilter {
+        start: Some(Timestamp::from_millisecond(600).unwrap()),
+        end: Some(Timestamp::from_millisecond(602).unwrap()),
+        status: LedgerStatusFilter::Unpriced,
+        plugin_id: Some("fixture-a".into()),
+        model_identities: Some(ids.clone()),
+        ..Default::default()
+    };
+    let (sql, params) = super::ledger_page_query(&filter, None, 3);
+    let plan: Vec<String> = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .query_map(rusqlite::params_from_iter(params), |row| row.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        plan.iter()
+            .filter(|line| line.contains("SEARCH u USING INDEX usage_events_model_ts"))
+            .count(),
+        3,
+        "{plan:?}"
+    );
+
+    let read_ids = |filter: &LedgerFilter| {
+        let first = query_ledger_page(&db, filter, None, 2).unwrap();
+        let cursor = first.next_cursor.unwrap();
+        assert_eq!(cursor.id, 2102);
+        let second = query_ledger_page(&db, filter, Some(cursor), 2).unwrap();
+        assert_eq!(second.next_cursor, None);
+        first
+            .rows
+            .into_iter()
+            .chain(second.rows)
+            .map(|row| row.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(read_ids(&filter), [2103, 2102, 2101]);
+
+    for i in 0..super::EXACT_MODEL_PAGE_BRANCH_CAP {
+        ids.push(identity(&format!("alias-missing-{i}"), None));
+    }
+    filter.model_identities = Some(ids);
+    assert_eq!(read_ids(&filter), [2103, 2102, 2101]);
+    filter.plugin_id = Some("fixture-b".into());
+    assert!(
+        query_ledger_page(&db, &filter, None, 2)
             .unwrap()
             .rows
             .is_empty()
@@ -2181,7 +2293,7 @@ fn timed_totals_match_direct_events_across_dimensions_partial_ranges_and_missing
             assert_eq!(sum_timed, expected_s1, "{dim:?}");
             for g in &groups {
                 match &g.key {
-                    UsageGroupKey::Model(m) if m == "model-usd-t1" => {
+                    UsageGroupKey::Model(m) if m.model == "model-usd-t1" => {
                         assert_eq!((g.timed_output, g.timed_duration_ms), (0, 0));
                     }
                     UsageGroupKey::Session(Some(s)) if s == "s2" => {

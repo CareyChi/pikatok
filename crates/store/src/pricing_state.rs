@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::{Connection, Transaction, params};
+use model::{RepriceGroup, RepricePlan};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::StoreError;
 
@@ -16,16 +17,17 @@ pub struct PricingCombo {
     pub requests: u64,
 }
 
+pub(crate) const PRICING_COMBOS_SQL: &str =
+    "SELECT provider, model, price_model, plugin_id, COUNT(*)
+     FROM usage_events
+     GROUP BY provider, model, price_model, plugin_id
+     ORDER BY provider, model, price_model, plugin_id";
+
 /// 列出当前库内去重的 `(provider, model, price_model, plugin_id)` 组合及其请求数。
 ///
 /// 走 `usage_events_provider_model_price` 覆盖索引，不扫描数据行。
 pub fn query_pricing_combos(connection: &Connection) -> Result<Vec<PricingCombo>, StoreError> {
-    let mut statement = connection.prepare_cached(
-        "SELECT provider, model, price_model, plugin_id, COUNT(*)
-         FROM usage_events
-         GROUP BY provider, model, price_model, plugin_id
-         ORDER BY provider, model, price_model, plugin_id",
-    )?;
+    let mut statement = connection.prepare_cached(PRICING_COMBOS_SQL)?;
     let mut rows = statement.query([])?;
     let mut combos = Vec::new();
     while let Some(row) = rows.next()? {
@@ -82,6 +84,95 @@ pub(crate) fn replace_pricing_state(
         tx.prepare_cached("INSERT INTO pricing_state (model_id, digest) VALUES (?1, ?2)")?;
     for (model_id, digest) in digests {
         insert.execute(params![model_id, digest])?;
+    }
+    Ok(())
+}
+
+/// 目标指纹与逐组进度；None 表示列入过计划但尚未被任何中间策略改写。
+#[derive(Default)]
+pub struct RepriceJournal {
+    pub target: Option<String>,
+    pub stale_ingest: bool,
+    pub applied: BTreeMap<RepriceGroup, Option<String>>,
+}
+
+pub fn query_reprice_journal(
+    connection: &Connection,
+    active_target: &str,
+) -> Result<RepriceJournal, StoreError> {
+    let target = connection
+        .query_row("SELECT target FROM reprice_run WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let mut stmt = connection.prepare_cached(
+        "SELECT plugin_id, CASE WHEN has_provider THEN provider END, model, applied FROM reprice_work",
+    )?;
+    let applied = stmt
+        .query_map([], |r| {
+            Ok((
+                RepriceGroup {
+                    plugin_id: r.get(0)?,
+                    provider: r.get(1)?,
+                    model: r.get(2)?,
+                },
+                r.get(3)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    let stale_ingest = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM reprice_ingest WHERE target <> ?1)",
+        [active_target],
+        |r| r.get(0),
+    )?;
+    Ok(RepriceJournal {
+        target,
+        applied,
+        stale_ingest,
+    })
+}
+
+/// 中间批记下目标及已应用的组；只抛弃从未动过的旧候选，保留历次中断的实际写入。
+pub(crate) fn checkpoint(
+    tx: &Transaction<'_>,
+    plan: Option<&RepricePlan>,
+    groups: &[RepriceGroup],
+    complete: bool,
+) -> Result<(), StoreError> {
+    if complete {
+        tx.execute("DELETE FROM reprice_work", [])?;
+        tx.execute("DELETE FROM reprice_run", [])?;
+        return Ok(());
+    }
+    if let Some(plan) = plan {
+        tx.execute(
+            "INSERT INTO reprice_run(id,target) VALUES(1,?1)
+                    ON CONFLICT(id) DO UPDATE SET target=excluded.target",
+            [&plan.target],
+        )?;
+        tx.execute("DELETE FROM reprice_work WHERE applied IS NULL", [])?;
+        let mut insert = tx.prepare_cached(
+            "INSERT OR IGNORE INTO reprice_work(plugin_id,provider,has_provider,model)
+                                            VALUES (?1,?2,?3,?4)",
+        )?;
+        for g in &plan.pending {
+            insert.execute(params![
+                g.plugin_id,
+                g.provider.as_deref().unwrap_or(""),
+                g.provider.is_some(),
+                g.model
+            ])?;
+        }
+    }
+    let mut done = tx.prepare_cached("UPDATE reprice_work SET applied=(SELECT target FROM reprice_run WHERE id=1)
+                                      WHERE plugin_id=?1 AND provider=?2 AND has_provider=?3 AND model=?4")?;
+    for g in groups {
+        done.execute(params![
+            g.plugin_id,
+            g.provider.as_deref().unwrap_or(""),
+            g.provider.is_some(),
+            g.model
+        ])?;
     }
     Ok(())
 }

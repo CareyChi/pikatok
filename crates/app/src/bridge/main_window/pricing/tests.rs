@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
 use jiff::civil::date;
@@ -560,11 +561,19 @@ fn scoped_rows_never_open_the_override_editor_and_unquoted_siblings_are_offline(
 thread_local! {
     static TEST_WINDOW: Rc<MinimalSoftwareWindow> =
         MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    static TEST_CLOCK: Cell<Option<Duration>> = const { Cell::new(None) };
 }
 
 struct TestPlatform;
 
 impl Platform for TestPlatform {
+    fn duration_since_start(&self) -> Duration {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        TEST_CLOCK
+            .with(Cell::get)
+            .unwrap_or_else(|| START.get_or_init(std::time::Instant::now).elapsed())
+    }
+
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
         Ok(TEST_WINDOW.with(Rc::clone))
     }
@@ -615,6 +624,78 @@ fn render_offscreen(width: f32, height: f32, scale: f32) -> (u32, u32, Vec<u8>) 
         }
         (size.width, size.height, out)
     })
+}
+
+#[test]
+fn peak_pricing_label_and_switch_animate_through_the_same_activation() {
+    use slint::{
+        LogicalPosition,
+        platform::{PointerEventButton, WindowEvent},
+    };
+
+    install_test_platform();
+    TEST_CLOCK.with(|clock| clock.set(Some(Duration::ZERO)));
+    slint::platform::update_timers_and_animations();
+    let window = MainWindow::new().unwrap();
+    window.set_compositor_frame(true);
+    window.set_peak_pricing(false);
+    let events = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&events);
+    window.on_peak_pricing_toggled(move |checked| recorded.borrow_mut().push(checked));
+
+    let width = 1280.0;
+    let theme = window.global::<Theme>();
+    theme.set_mode(ThemeMode::Light);
+    let row_y = theme.get_titlebar_height() + theme.get_client_bar_height();
+    let y = row_y + theme.get_range_row_height() / 2.0;
+    let switch_right = width - theme.get_space_16();
+    let switch_center = switch_right - 18.0;
+    let label_x = switch_right - 36.0 - theme.get_space_8() / 2.0;
+    let frame = |at| {
+        TEST_CLOCK.with(|clock| clock.set(Some(Duration::from_millis(at))));
+        slint::platform::update_timers_and_animations();
+        let (w, _, rgb) = render_offscreen(width, 732.0, 1.0);
+        let x = (switch_right - 36.0) as usize;
+        ((y as usize - 10)..(y as usize + 10))
+            .flat_map(|row| {
+                let start = (row * w as usize + x) * 3;
+                rgb[start..start + 36 * 3].iter().copied()
+            })
+            .collect::<Vec<_>>()
+    };
+    let click = |x| {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        window.window().dispatch_event(WindowEvent::PointerExited);
+    };
+
+    let off = frame(1_000);
+    click(label_x);
+    assert!(window.get_peak_pricing());
+    frame(1_000);
+    let label_mid = frame(1_080);
+    let on = frame(1_400);
+    assert!(
+        label_mid != off && label_mid != on,
+        "首次点文字应滑过中间态"
+    );
+    click(switch_center);
+    assert!(!window.get_peak_pricing());
+    frame(1_400);
+    let switch_mid = frame(1_480);
+    assert!(
+        switch_mid != off && switch_mid != on,
+        "点开关本体也应滑过中间态"
+    );
+    assert!(frame(1_800) == off);
+    assert_eq!(events.borrow().as_slice(), &[true, false]);
+    TEST_CLOCK.with(|clock| clock.set(None));
 }
 
 fn crc32(data: &[u8]) -> u32 {
@@ -906,6 +987,125 @@ fn pricing_editor_preserves_schedule_and_off_peak_prices_on_round_trip() {
     assert_eq!(load_overrides(&path).unwrap(), Some(expected));
     draft.groups[0].tiers[0].cache_read = "1".into();
     assert!(validate_draft(&draft, &table).1.has_any());
+}
+
+#[test]
+fn pricing_editor_reads_and_saves_new_scheduled_tier_prices() {
+    use slint::Model;
+
+    let table = pricing::parse_price_table(
+        r#"{
+        "schedules":[{"id":"office","utc_offset_minutes":0,"peak":[
+          {"days":[1,3,5],"start":"09:00","end":"12:00"}
+        ],"source_url":"https://example.com/hours","checked":"2026-12-20"}],
+        "models":[{"id":"example","name":"Example","match":["example"],"provider":"example",
+          "currency":"USD","basis":"prompt_total","source_url":"https://example.com/prices",
+          "checked":"2026-12-20","prices":[
+          {"from":"2026-12-19","input":"5","output":"6"},
+          {"from":"2026-12-20","input":"2","output":"3",
+           "off_peak":{"input":"1","output":"1.5"},"schedule":"office"}]}]
+    }"#,
+    )
+    .unwrap();
+    let mut draft = EditDraft::from_price_model(&table.models[0]);
+    let mut added = EditTierDraft {
+        off_peak: Some(Default::default()),
+        ..Default::default()
+    };
+    for (index, text) in [
+        (0, "32000"),
+        (2, "4.25"),
+        (3, "6"),
+        (4, "0.5"),
+        (5, "1"),
+        (6, "2"),
+    ] {
+        added.set_field(index, text.into());
+    }
+    draft.groups[1].tiers.push(added);
+    let (saved, errors) = validate_draft(&draft, &table);
+    assert!(saved.is_none() && !errors.tier_errors[1][1].is_empty());
+
+    // 空闲分项留空、负数和超过六位小数均不应被当作 0 或被悄悄忽略。
+    for (index, text) in [
+        (7, "3.125"),
+        (8, "4"),
+        (9, "0.125"),
+        (10, "0"),
+        (11, "0.1234567"),
+    ] {
+        draft.groups[1].tiers[1].set_field(index, text.into());
+    }
+    assert!(validate_draft(&draft, &table).1.has_any());
+    draft.groups[1].tiers[1].set_field(11, "-1".into());
+    assert!(validate_draft(&draft, &table).1.has_any());
+    draft.groups[1].tiers[1].set_field(11, "0.123456".into());
+
+    let (saved, errors) = validate_draft(&draft, &table);
+    assert!(!errors.has_any(), "{errors:?}");
+    let saved = saved.unwrap();
+    assert_eq!(saved.groups[0], table.models[0].groups[0]);
+    assert_eq!(saved.groups[1].schedule, table.models[0].groups[1].schedule);
+    let new_tier = saved.groups[1]
+        .tiers
+        .iter()
+        .find(|t| t.prompt_max == Some(32_000))
+        .unwrap();
+    assert_eq!(new_tier.input, Some(4_250_000));
+    assert_eq!(
+        new_tier.off_peak,
+        Some(pricing::UnitPrices {
+            input: Some(3_125_000),
+            output: Some(4_000_000),
+            cache_read: Some(125_000),
+            cache_write_5m: Some(0),
+            cache_write_1h: Some(123_456),
+        })
+    );
+
+    let dir = crate::logging::tests::TempDir::new();
+    let path = dir.path().join("custom.json");
+    let expected = PriceTable {
+        models: vec![saved],
+    };
+    save_overrides(&path, &expected).unwrap();
+    let reloaded = load_overrides(&path).unwrap().unwrap();
+    assert_eq!(reloaded, expected);
+    let reopened = EditDraft::from_price_model(&reloaded.models[0]);
+    assert_eq!(
+        validate_draft(&reopened, &table).0,
+        Some(expected.models[0].clone())
+    );
+
+    install_test_platform();
+    let window = MainWindow::new().unwrap();
+    let state = PricingState {
+        editor: Some(reopened),
+        ..Default::default()
+    };
+    sync_ui(&window, &state, true);
+    let groups = window.global::<PricingData>().get_edit_groups();
+    let history = groups.row_data(0).unwrap();
+    let scheduled = groups.row_data(1).unwrap();
+    assert!(!history.has_schedule);
+    assert_eq!(
+        history
+            .tiers
+            .row_data(0)
+            .unwrap()
+            .off_peak_prices
+            .row_count(),
+        0
+    );
+    assert!(scheduled.has_schedule);
+    let visible = scheduled.tiers.row_data(0).unwrap().off_peak_prices;
+    assert_eq!(
+        visible
+            .iter()
+            .map(|price| price.to_string())
+            .collect::<Vec<_>>(),
+        ["3.125", "4", "0.125", "0", "0.123456"]
+    );
 }
 
 #[test]

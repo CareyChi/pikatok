@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, HashMap};
 use jiff::{Timestamp, tz::TimeZone};
 use model::{Currency, Money, Priced, PricingStatus, ServiceTier, TokenCounts, UsageRecord};
 use pricing::{Basis, PriceGroup, PriceMatcher, PriceModel, PriceTable};
-use store::{CurrencyTotals, LedgerRow, ModelEffort, UsageGroup, UsageGroupKey, UsageTotals};
+use store::{
+    CurrencyTotals, LedgerRow, ModelEffort, ModelIdentity, UsageGroup, UsageGroupKey, UsageTotals,
+};
 
 use crate::{
     bridge::main_window::{converted_nano, format_currency_totals, format_single_money},
@@ -58,14 +60,31 @@ pub fn format_first_token_ms(first_token_ms: Option<u64>) -> String {
     }
 }
 
+/// 强度表按来源身份建一次索引；渲染时只访问本展示组的各档。
+pub type EffortIndex = BTreeMap<ModelIdentity, Vec<ModelEffort>>;
+
+pub fn index_model_efforts(efforts: Vec<ModelEffort>) -> EffortIndex {
+    let mut by_identity = EffortIndex::new();
+    for effort in efforts {
+        by_identity
+            .entry(effort.identity.clone())
+            .or_default()
+            .push(effort);
+    }
+    by_identity
+}
+
 /// 汇总同一展示名称下所有模型原名的思考等级，返回 `(显示文本, 悬停提示)`。
 ///
 /// 按 token 总量降序、最近使用时间降序、强度名称升序排列。
 /// 没有记录时返回 `("—", "")`；只有一档时只返回该档名；多档时返回 `"<主档> +N"` 与全部档位提示。
-pub fn summarize_model_efforts(models: &[String], efforts: &[ModelEffort]) -> (String, String) {
+pub fn summarize_model_efforts(
+    models: &[ModelIdentity],
+    efforts: &EffortIndex,
+) -> (String, String) {
     let mut totals: HashMap<&str, (u64, Timestamp)> = HashMap::new();
-    for entry in efforts {
-        if entry.effort.is_empty() || !models.iter().any(|model| model == &entry.model) {
+    for entry in models.iter().filter_map(|id| efforts.get(id)).flatten() {
+        if entry.effort.is_empty() {
             continue;
         }
         totals
@@ -129,8 +148,8 @@ pub(super) fn session_name(id: Option<&str>, title: Option<&str>, child: bool) -
 /// 展开汇总行时对应的明细筛选目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupExpandTarget {
-    /// 一个展示名称对应的全部日志模型原名。
-    Models(Vec<String>),
+    /// 一个展示名称对应的全部插件、服务商和日志原名组合。
+    Models(Vec<ModelIdentity>),
     /// `None` 表示未知项目（未关联工作目录）。
     Project(Option<i64>),
     /// `None` 表示无会话标识。
@@ -394,6 +413,17 @@ pub fn format_timestamp(ts: Timestamp, now: Timestamp, tz: &TimeZone) -> (String
     (short, absolute)
 }
 
+/// 模型展示名根据完整原始身份解析，匹配器由价格快照持有。
+pub trait ModelNames {
+    fn display<'a>(&'a self, id: &'a ModelIdentity) -> &'a str;
+}
+
+impl ModelNames for PriceMatcher {
+    fn display<'a>(&'a self, id: &'a ModelIdentity) -> &'a str {
+        self.display_name(id.provider.as_deref(), &id.model)
+    }
+}
+
 /// 按维度把库内汇总分组转换为展示行并按实际消耗降序排列（ui.md §4.3、pricing.md §8.2）。
 ///
 /// - 模型维度：按 `PriceMatcher::display_name` 合并同一展示名下的多个日志原名。
@@ -402,7 +432,7 @@ pub fn format_timestamp(ts: Timestamp, now: Timestamp, tz: &TimeZone) -> (String
 pub fn merge_and_sort_groups(
     dimension: LedgerDimension,
     groups: Vec<UsageGroup>,
-    matcher: &PriceMatcher,
+    names: &impl ModelNames,
     display_currency: SettingsCurrency,
     rates: Option<ExchangeRates>,
 ) -> Vec<MergedUsageGroup> {
@@ -413,7 +443,7 @@ pub fn merge_and_sort_groups(
                 let UsageGroupKey::Model(raw_model) = group.key else {
                     continue;
                 };
-                let display_name = matcher.display_name(None, &raw_model).to_owned();
+                let display_name = names.display(&raw_model).to_owned();
                 if let Some(existing) = by_name.get_mut(&display_name) {
                     accumulate_totals(&mut existing.totals, &group.totals);
                     for (plugin, tokens) in group.plugin_tokens {
@@ -1050,6 +1080,18 @@ mod tests {
 
     use super::*;
 
+    fn identity(raw: &str) -> ModelIdentity {
+        ModelIdentity {
+            plugin_id: "fixture".into(),
+            provider: None,
+            model: raw.into(),
+        }
+    }
+
+    fn summarize_model_efforts(ids: &[ModelIdentity], rows: &[ModelEffort]) -> (String, String) {
+        super::summarize_model_efforts(ids, &index_model_efforts(rows.to_vec()))
+    }
+
     fn zero_tokens() -> TokenCounts {
         TokenCounts {
             input: 0,
@@ -1235,7 +1277,7 @@ mod tests {
             // 同属 Example Sonnet 的两个原名：合计 $1.50 + ¥7.00 = $2.50（按汇率 7.0）
             UsageGroup {
                 plugin_tokens: BTreeMap::new(),
-                key: UsageGroupKey::Model("example-sonnet".into()),
+                key: UsageGroupKey::Model(identity("example-sonnet")),
                 session_plugin: None,
                 session_is_child: false,
                 session_title: None,
@@ -1261,7 +1303,7 @@ mod tests {
             },
             UsageGroup {
                 plugin_tokens: BTreeMap::new(),
-                key: UsageGroupKey::Model("example-sonnet-20250929".into()),
+                key: UsageGroupKey::Model(identity("example-sonnet-20250929")),
                 session_plugin: None,
                 session_is_child: false,
                 session_title: None,
@@ -1288,7 +1330,7 @@ mod tests {
             // 较高消耗的独立模型：$3.00
             UsageGroup {
                 plugin_tokens: BTreeMap::new(),
-                key: UsageGroupKey::Model("example-opus".into()),
+                key: UsageGroupKey::Model(identity("example-opus")),
                 session_plugin: None,
                 session_is_child: false,
                 session_title: None,
@@ -1308,7 +1350,7 @@ mod tests {
             // 全未计价模型：排在最后，即便时间最新
             UsageGroup {
                 plugin_tokens: BTreeMap::new(),
-                key: UsageGroupKey::Model("example-unpriced".into()),
+                key: UsageGroupKey::Model(identity("example-unpriced")),
                 session_plugin: None,
                 session_is_child: false,
                 session_title: None,
@@ -1351,8 +1393,8 @@ mod tests {
         assert_eq!(
             sonnet.target,
             GroupExpandTarget::Models(vec![
-                "example-sonnet".into(),
-                "example-sonnet-20250929".into(),
+                identity("example-sonnet"),
+                identity("example-sonnet-20250929"),
             ])
         );
 
@@ -1498,7 +1540,7 @@ mod tests {
         const LARGE: i64 = 1 << 53;
         let group = |model: &str, usd_nano: i64, last_ts: &str| UsageGroup {
             plugin_tokens: BTreeMap::new(),
-            key: UsageGroupKey::Model(model.into()),
+            key: UsageGroupKey::Model(identity(model)),
             session_plugin: None,
             session_is_child: false,
             session_title: None,
@@ -1541,7 +1583,7 @@ mod tests {
             plugin_tokens: BTreeMap::new(),
             key: key.to_owned(),
             display_name: key.to_owned(),
-            target: GroupExpandTarget::Models(vec![key.to_owned()]),
+            target: GroupExpandTarget::Models(vec![identity(key)]),
             totals: UsageTotals {
                 requests: 1,
                 tokens: zero_tokens(),
@@ -1584,7 +1626,7 @@ mod tests {
             plugin_tokens: BTreeMap::new(),
             key: key.to_owned(),
             display_name: key.to_owned(),
-            target: GroupExpandTarget::Models(vec![key.to_owned()]),
+            target: GroupExpandTarget::Models(vec![identity(key)]),
             totals: UsageTotals {
                 requests: 1,
                 tokens: zero_tokens(),
@@ -1729,12 +1771,12 @@ mod tests {
     fn summarize_model_efforts_merges_ranks_and_breaks_ties() {
         let ts = |s: &str| s.parse::<Timestamp>().unwrap();
         let entry = |model: &str, effort: &str, tokens: u64, t: &str| ModelEffort {
-            model: model.into(),
+            identity: identity(model),
             effort: effort.into(),
             tokens,
             last_ts: ts(t),
         };
-        let models = vec!["m-a".to_owned(), "m-b".to_owned()];
+        let models = vec![identity("m-a"), identity("m-b")];
 
         assert_eq!(
             summarize_model_efforts(&models, &[]),

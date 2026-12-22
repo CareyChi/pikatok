@@ -312,6 +312,8 @@ struct PanelPopup {
     opacity: f32,
     fade: slint::Timer,
     hover: PanelHover,
+    #[cfg(windows)]
+    reveal: PanelReveal,
 }
 
 /// 打开请求在启动扫描期间也立即处理；读数、额度区与窗口定位使用同一次托盘事件。
@@ -678,13 +680,44 @@ fn hide_panel(panel: &PanelWindow, popup: &Rc<RefCell<PanelPopup>>, duration: Du
         popup.visible || popup.fade.running()
     };
     if on_screen {
+        #[cfg(windows)]
+        popup.borrow_mut().reveal.cancel();
         fade_panel(panel, popup, false, duration);
     }
 }
 
+// 回调可能跨过关闭与重开。渐隐时保留尚未解除的遮蔽，重开由新一轮绘制接管。
 #[cfg(windows)]
-thread_local! {
-    static PANEL_REVEAL_PENDING: Cell<bool> = const { Cell::new(false) };
+#[derive(Default)]
+struct PanelReveal {
+    generation: u64,
+    cloaked: bool,
+    awaiting_paint: bool,
+}
+
+#[cfg(windows)]
+impl PanelReveal {
+    fn open(&mut self, newly_cloaked: bool) {
+        self.cloaked |= newly_cloaked;
+        self.awaiting_paint = self.cloaked;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn cancel(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.awaiting_paint = false;
+    }
+
+    fn painted(&mut self) -> Option<u64> {
+        std::mem::take(&mut self.awaiting_paint).then_some(self.generation)
+    }
+
+    fn complete(&mut self, generation: u64, visible: bool) -> bool {
+        if visible && self.generation == generation {
+            return std::mem::take(&mut self.cloaked);
+        }
+        false
+    }
 }
 
 #[cfg(windows)]
@@ -694,26 +727,22 @@ fn set_panel_cloaked(panel: &PanelWindow, cloaked: bool) {
     }
 }
 
-/// 面板从隐藏到显示前遮蔽，避免系统底色与上次画面露出；下一次重绘后解除。
+/// RedrawRequested 返回后 Slint 才绘制；只允许当前显示代号的回调揭幕。
 #[cfg(windows)]
-fn cloak_panel_until_painted(panel: &PanelWindow) {
-    if panel.window().is_visible() || !panel.window().has_winit_window() {
+fn reveal_panel_after_paint(panel: &PanelWindow, popup: &Rc<RefCell<PanelPopup>>) {
+    let Some(generation) = popup.borrow_mut().reveal.painted() else {
         return;
-    }
-    set_panel_cloaked(panel, true);
-    PANEL_REVEAL_PENDING.set(true);
-}
-
-#[cfg(windows)]
-fn reveal_panel_after_paint(panel: &PanelWindow) {
-    if !PANEL_REVEAL_PENDING.replace(false) {
-        return;
-    }
-    // 本事件返回后 Slint 才绘制，解除遮蔽排到下一轮。
+    };
     let panel = panel.as_weak();
+    let popup = Rc::downgrade(popup);
     slint::Timer::single_shot(Duration::ZERO, move || {
-        if let Some(panel) = panel.upgrade() {
-            set_panel_cloaked(&panel, false);
+        if let (Some(panel), Some(popup)) = (panel.upgrade(), popup.upgrade()) {
+            let mut state = popup.borrow_mut();
+            let visible = state.visible && panel.window().is_visible();
+            if state.reveal.complete(generation, visible) {
+                drop(state);
+                set_panel_cloaked(&panel, false);
+            }
         }
     });
 }
@@ -740,7 +769,13 @@ fn show_panel(
         .global::<Theme>()
         .set_reduce_motion(reduce_motion);
     #[cfg(windows)]
-    cloak_panel_until_painted(panel);
+    if !popup.borrow().visible {
+        let newly_cloaked = !panel.window().is_visible() && panel.window().has_winit_window();
+        if newly_cloaked {
+            set_panel_cloaked(panel, true);
+        }
+        popup.borrow_mut().reveal.open(newly_cloaked);
+    }
     if let Err(error) = panel.show() {
         eprintln!("显示面板失败：{error}");
         return;
@@ -792,7 +827,9 @@ fn check_panel_pointer(
 fn prime_hidden_panel(panel: &PanelWindow) {
     if !panel.window().is_visible() {
         let first_native = !panel.window().has_winit_window();
-        cloak_panel_until_painted(panel);
+        if !first_native {
+            set_panel_cloaked(panel, true);
+        }
         match panel.show() {
             Ok(()) => {
                 configure_native_window(panel, None);
@@ -1963,8 +2000,6 @@ fn register_window_callbacks<R>(
     }
 
     {
-        // Windows 上面板按指针位置收起，不看焦点。
-        #[cfg(not(target_os = "windows"))]
         let popup = Rc::downgrade(popup);
         let panel_weak = panel.as_weak();
         let main_weak = main_window.as_weak();
@@ -1986,8 +2021,8 @@ fn register_window_callbacks<R>(
                 }
                 #[cfg(windows)]
                 winit::event::WindowEvent::RedrawRequested => {
-                    if let Some(p) = panel_weak.upgrade() {
-                        reveal_panel_after_paint(&p);
+                    if let (Some(p), Some(popup)) = (panel_weak.upgrade(), popup.upgrade()) {
+                        reveal_panel_after_paint(&p, &popup);
                     }
                 }
                 _ => {}
@@ -3672,6 +3707,28 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_panel_reveal_cannot_uncloak_reopened_panel() {
+        let mut panel = PanelReveal::default();
+        panel.open(true);
+        let old = panel.painted().unwrap();
+        panel.cancel();
+        assert!(!panel.complete(old, false), "隐藏后不得揭幕");
+        // 渐隐尚未撤下原生窗口就重开：旧窗仍带遮蔽，新一轮也需要等重绘。
+        panel.open(false);
+        assert!(!panel.complete(old, true), "旧回调不得揭开新代号");
+        let new = panel.painted().unwrap();
+        assert!(panel.painted().is_none(), "重复重绘不能多排一次回调");
+        assert!(panel.complete(new, true), "本次首帧允许揭幕");
+
+        panel.cancel();
+        panel.open(true);
+        let next = panel.painted().unwrap();
+        assert!(!panel.complete(new, true), "完整隐藏后重开也不得使用旧代号");
+        assert!(panel.complete(next, true));
+    }
 
     #[test]
     fn usage_events_are_forwarded_until_the_thread_exits() {

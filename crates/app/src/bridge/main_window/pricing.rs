@@ -18,8 +18,9 @@ use store::{ChangeSignal, open_read_only, query_unpriced_models};
 use self::model::{
     ALL_SERVICE_TIERS, EditGroupDraft, EditTierDraft, LoadState, LoadedPricingData, ModelOrigin,
     PendingNavigation, PricingState, RepriceStatus, STEP_CHART_HEIGHT, STEP_CHART_WIDTH, Selection,
-    basis_label, build_step_chart, currency_code, format_micro_price, format_schedule_summary,
-    format_thousands, service_tier_from_index, service_tier_index, service_tier_label,
+    basis_label, build_step_chart, currency_code, edit_price_fields, format_micro_price,
+    format_schedule_summary, format_thousands, service_tier_from_index, service_tier_index,
+    service_tier_label,
 };
 use super::{
     ui::{
@@ -235,7 +236,7 @@ impl Pricing {
         &mut self,
         index: usize,
         tier: usize,
-        prices: pricing::UnitPrices,
+        prices: &pricing::UnitPrices,
     ) -> Result<(), &'static str> {
         if [
             prices.input,
@@ -263,7 +264,7 @@ impl Pricing {
             .tiers
             .get_mut(tier)
             .ok_or("未找到编辑中的档位")?
-            .off_peak = Some(prices);
+            .off_peak = Some(edit_price_fields(prices));
         Ok(())
     }
 
@@ -979,10 +980,7 @@ fn bind_callbacks(window: &MainWindow, weak: Weak<RefCell<Pricing>>) {
                     .and_then(|e| e.groups.get_mut(gidx as usize))
                 {
                     group.tiers.push(EditTierDraft {
-                        off_peak: group
-                            .schedule
-                            .as_ref()
-                            .map(|_| pricing::UnitPrices::default()),
+                        off_peak: group.schedule.as_ref().map(|_| Default::default()),
                         ..EditTierDraft::default()
                     });
                 }
@@ -1030,17 +1028,7 @@ fn bind_callbacks(window: &MainWindow, weak: Weak<RefCell<Pricing>>) {
                     .and_then(|e| e.groups.get_mut(gidx as usize))
                     .and_then(|g| g.tiers.get_mut(tidx as usize))
                 {
-                    let text = val.to_string();
-                    match field_idx {
-                        0 => tier.prompt_max = text,
-                        1 => tier.output_max = text,
-                        2 => tier.input = text,
-                        3 => tier.output = text,
-                        4 => tier.cache_read = text,
-                        5 => tier.cache_write_5m = text,
-                        6 => tier.cache_write_1h = text,
-                        _ => {}
-                    }
+                    tier.set_field(field_idx, val.to_string());
                 }
             }
         });
@@ -1265,6 +1253,13 @@ pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor:
                             cache_read_price: tier.cache_read.as_str().into(),
                             cache_write_5m_price: tier.cache_write_5m.as_str().into(),
                             cache_write_1h_price: tier.cache_write_1h.as_str().into(),
+                            off_peak_prices: ModelRc::new(VecModel::from(
+                                tier.off_peak
+                                    .iter()
+                                    .flatten()
+                                    .map(|value| SharedString::from(value.as_str()))
+                                    .collect::<Vec<_>>(),
+                            )),
                             error_text: tier_err.into(),
                         }
                     })
@@ -1273,6 +1268,7 @@ pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor:
                     from_date: group.from.as_str().into(),
                     service_tier_index: service_tier_index(group.service_tier),
                     service_tier_text: service_tier_label(group.service_tier).into(),
+                    has_schedule: group.schedule.is_some(),
                     error_text: group_err.into(),
                     tiers: ModelRc::new(VecModel::from(tiers)),
                 }

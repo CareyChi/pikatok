@@ -1242,3 +1242,156 @@ fn pricing_sync_switch_and_restart_keep_scheduled_cost_consistent() {
     assert_eq!(cost(), 2_000_000_000);
     writer.join().unwrap();
 }
+
+#[test]
+fn interrupted_scoped_reprice_resumes_or_reverses_only_necessary_groups() {
+    let table = parse_price_table(r#"{
+      "schedules":[{"id":"office","utc_offset_minutes":0,"peak":[{"days":[1],"start":"09:00","end":"10:00"}],"source_url":"https://example.com/hours","checked":"2026-01-01"}],
+      "models":[{"id":"meter","name":"Meter","provider":"vendor","match":["meter-*"],"currency":"USD","basis":"prompt_total",
+      "source_url":"https://example.com/price","checked":"2026-01-01","prices":[{"from":"2026-01-01","input":"2","output":"4","off_peak":{"input":"1","output":"2"},"schedule":"office"}]},
+      {"id":"flat","name":"Flat","provider":"vendor","match":["flat"],"currency":"USD","basis":"prompt_total","source_url":"https://example.com/price","checked":"2026-01-01","prices":[{"from":"2026-01-01","input":"7","output":"9"}]}]
+    }"#).unwrap();
+    let size = app::pricing_sync::DEFAULT_REPRICE_BATCH_SIZE;
+    let n = size + 2;
+    for (restore_old, interrupt_after) in [(true, 0), (true, 1), (false, 1)] {
+        let dir = TestDir::new();
+        let path = dir.db_path();
+        let start = || {
+            spawn_writer(
+                open(&path).unwrap(),
+                make_pricer(Arc::new(table.clone())),
+                TimeZone::UTC,
+            )
+            .unwrap()
+        };
+        let set = |on: bool| {
+            fs::write(
+                dir.0.join("settings.toml"),
+                format!("[pricing]\npeak_pricing = {on}\n"),
+            )
+            .unwrap();
+        };
+        let totals = || {
+            let r = open_read_only(&path).unwrap();
+            let sum = |table: &str| {
+                r.query_row(&format!("SELECT SUM(cost) FROM {table}"), [], |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+            };
+            (sum("usage_events"), sum("daily_rollup"))
+        };
+        let name = |i| format!("meter-{i:03}");
+        let one = 1_000_000_000_i64;
+        let base = (n as i64 + 7) * one;
+        let writer = start();
+        let mut records = (0..n)
+            .map(|i| {
+                (
+                    synthetic_record(i as u64, Some("vendor"), &name(i), 1_000_000, 0),
+                    DuplicatePolicy::Ignore,
+                )
+            })
+            .collect::<Vec<_>>();
+        records.push((
+            synthetic_record(n as u64, Some("vendor"), "flat", 1_000_000, 0),
+            DuplicatePolicy::Ignore,
+        ));
+        writer
+            .sender
+            .send(WriteRequest::Usage {
+                records,
+                file: synthetic_file(),
+            })
+            .unwrap();
+        set(true);
+        let sync = |w: &store::WriterHandle| {
+            sync_pricing_with_builtin(&dir.0, &path, &table, &w.sender, &w.signals, size).unwrap()
+        };
+        sync(&writer);
+        assert_eq!(totals(), (base, base));
+        set(false);
+        // 第一批前或第一批提交后均可并发导入。含待重算组、新组及普通无关组。
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sync_pricing_with_builtin_and_progress(
+                &dir.0,
+                &path,
+                &table,
+                &writer.sender,
+                &writer.signals,
+                size,
+                |done, total| {
+                    assert_eq!(total, 2);
+                    if done == interrupt_after {
+                        let records = [name(size), name(n), "flat".into()]
+                            .iter()
+                            .enumerate()
+                            .map(|(i, model)| {
+                                (
+                                    synthetic_record(
+                                        100 + i as u64,
+                                        Some("vendor"),
+                                        model,
+                                        1_000_000,
+                                        0,
+                                    ),
+                                    DuplicatePolicy::Ignore,
+                                )
+                            })
+                            .collect();
+                        writer
+                            .sender
+                            .send(WriteRequest::Usage {
+                                records,
+                                file: synthetic_file(),
+                            })
+                            .unwrap();
+                        wait_signals(&writer.signals, 1, |s| {
+                            matches!(s, ChangeSignal::Usage { .. })
+                        });
+                        std::panic::panic_any("synthetic interruption");
+                    }
+                },
+            )
+            .unwrap();
+        }));
+        assert_eq!(
+            interrupted.unwrap_err().downcast_ref::<&str>(),
+            Some(&"synthetic interruption")
+        );
+        writer.join().unwrap();
+        let partial = base + (interrupt_after as i64 * size as i64 + 11) * one;
+        assert_eq!(totals(), (partial, partial));
+        set(restore_old);
+        let writer = start();
+        let resumed = sync(&writer);
+        let actual = resumed
+            .repriced_groups
+            .iter()
+            .map(|g| g.model.clone())
+            .collect::<Vec<_>>();
+        let expected: Vec<_> = if restore_old {
+            (0..interrupt_after as usize * size)
+                .chain(std::iter::once(n))
+                .map(name)
+                .collect()
+        } else {
+            (size..=n).map(name).collect()
+        };
+        assert_eq!(actual, expected);
+        assert!(!actual.contains(&"flat".into()));
+        let full = if restore_old {
+            base + 9 * one
+        } else {
+            base + (n as i64 + 11) * one
+        };
+        assert_eq!(totals(), (full, full));
+        let remaining: i64 = open_read_only(&path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM reprice_ingest", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 0);
+        assert_eq!(sync(&writer).batches, 0);
+        writer.join().unwrap();
+    }
+}

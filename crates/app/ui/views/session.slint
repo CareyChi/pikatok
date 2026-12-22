@@ -1,5 +1,5 @@
 // 会话阅读页：列表项按可视区实例化，正文与写入线程完全分离。
-import { ReleaseTouchArea } from "../widgets/focus_policy.slint";
+import { FocusPolicy, ReleaseTouchArea } from "../widgets/focus_policy.slint";
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { TextField } from "../widgets/text_field.slint";
@@ -89,6 +89,10 @@ export global SessionData {
     in-out property <string> find_text;
     in-out property <string> hits_label;
     callback close_requested();
+    public function dismiss() {
+        FocusPolicy.release();
+        self.close_requested();
+    }
     callback step_session(int);
     public function handle_step(event: KeyEvent) -> bool {
         if !self.opened || event.modifiers.shift || event.modifiers.control || event.modifiers.alt || event.modifiers.meta {
@@ -163,7 +167,26 @@ component SmallButton inherits Rectangle {
         commands: "M 2 3 L 14 3 L 14 13 L 2 13 Z M 10 3 L 10 13 M 3.5 6 L 8 6 M 3.5 9 L 8 9";
     }
     touch := ReleaseTouchArea { mouse-cursor: pointer; clicked => { root.activated(); } }
-    keys := FocusScope { width: Theme.zero; key-pressed(e) => { if e.text == Key.Return || e.text == Key.Space { root.activated(); return accept; } return reject; } }
+    keys := FocusScope {
+        width: Theme.zero;
+        enabled: SessionData.opened && FocusPolicy.tab_enabled;
+        key-pressed(event) => {
+            if event.text == Key.Return || event.text == Key.Space {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    if keys.has-focus && FocusPolicy.ring : Rectangle {
+        x: -Theme.focus_ring_width;
+        y: -Theme.focus_ring_width;
+        width: parent.width + Theme.focus_ring_width * 2;
+        height: parent.height + Theme.focus_ring_width * 2;
+        border-radius: Theme.radius_control + Theme.focus_ring_width;
+        border-width: Theme.focus_ring_width;
+        border-color: Theme.focus_ring;
+    }
 }
 component Avatar inherits Rectangle {
     in property <string> plugin-id: SessionData.plugin_id;
@@ -706,7 +729,7 @@ export component SessionPanel inherits Rectangle {
                 horizontal-stretch: 0;
                 spacing: Theme.space_8;
                 EscTag { cross-axis-self-alignment: center; }
-                close := SmallButton { cross-axis-self-alignment: center; label: "×"; spoken: @tr("关闭"); activated => { SessionData.close_requested(); } }
+                close := SmallButton { cross-axis-self-alignment: center; label: "×"; spoken: @tr("关闭"); activated => { SessionData.dismiss(); } }
             }
         }
         Rectangle { height: Theme.border_width; background: Theme.hairline; }
@@ -728,7 +751,7 @@ export component SessionPanel inherits Rectangle {
                 width: 100%; height: 100%;
                 capture-key-pressed(event) => {
                     if event.text == Key.Escape {
-                        SessionData.close_requested();
+                        SessionData.dismiss();
                         return accept;
                     }
                     return SessionData.handle_step(event) ? accept : reject;

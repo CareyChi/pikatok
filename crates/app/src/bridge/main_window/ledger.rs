@@ -120,7 +120,7 @@ pub struct Ledger {
     // 汇总与当前展开组（同时只展开一组）
     groups: Vec<MergedUsageGroup>,
     // 模型维度思考等级汇总缓存；数据未变且筛选未变时不重复查询
-    model_efforts: Option<(EffortCacheKey, Vec<ModelEffort>)>,
+    model_efforts: Option<(EffortCacheKey, format::EffortIndex)>,
     efforts_dirty: bool,
     session: session::Session,
     unpriced_total: u64,
@@ -790,7 +790,7 @@ impl Ledger {
         self.unpriced_total = loaded.unpriced_total;
         if let Some(efforts) = model_efforts {
             let key = (loaded.range, self.context.plugin(), self.filter_status);
-            self.model_efforts = Some((key, efforts));
+            self.model_efforts = Some((key, format::index_model_efforts(efforts)));
             self.efforts_dirty = false;
         }
 
@@ -798,7 +798,7 @@ impl Ledger {
         self.groups = merge_and_sort_groups(
             self.dimension,
             loaded.groups,
-            &loaded.pricing.global.matcher,
+            &loaded.pricing,
             display_currency,
             rates,
         );
@@ -993,12 +993,10 @@ impl Ledger {
 
         let (effort_text, effort_tip) = match (&group.target, self.dimension) {
             (GroupExpandTarget::Models(models), LedgerDimension::Model) => {
-                let list = self
-                    .model_efforts
-                    .as_ref()
-                    .map(|(_, list)| list.as_slice())
-                    .unwrap_or(&[]);
-                summarize_model_efforts(models, list)
+                self.model_efforts.as_ref().map_or_else(
+                    || (NO_COST_TEXT.to_owned(), String::new()),
+                    |(_, efforts)| summarize_model_efforts(models, efforts),
+                )
             }
             _ => (String::new(), String::new()),
         };

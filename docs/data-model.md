@@ -12,6 +12,7 @@
 - 迁移 12 在 `migration_12.sql` 中登记独立的会话短名回填待办 `prompt_backfill_v12`，并为待办保存失败尝试的文件标识、大小和修改时间。该回填不另设迁移。回填不重放账本；用量行、费用、请求数、日汇总、来源游标和插件摘要（`usage_digest`、`dedup_digest`）均逐项不变。
 
 - 迁移 14 仅建立账户额度组可见性，原有组按声明默认值显示；不对 v13 的快照作回填。
+- 迁移 15 建立分批重算进度表和同步期间的写入日志，并将重算枚举索引补足为四列。迁移可重复执行，不回填请求、不修改既有金额和日汇总。
 
 ## 2. 数据表
 
@@ -93,7 +94,7 @@
 | `currency` | TEXT NULL | — |
 | `cost` | INTEGER NULL | 金额，纳元；仅 `priced` 时非空 |
 
-约束与索引：`UNIQUE(plugin_id, dedup)`；`(ts)`；`(plugin_id, ts)`；`(model, ts)`；`(project_id, ts)`；`(session, ts)`；`(file_id)`；`(provider, model, price_model)`；部分索引 `(status) WHERE status <> 0`、`(ts) WHERE tier >= 1`。
+约束与索引：`UNIQUE(plugin_id, dedup)`；`(ts)`；`(plugin_id, ts)`；`(model, ts)`；`(project_id, ts)`；`(session, ts)`；`(file_id)`；`(provider, model, price_model, plugin_id)`；部分索引 `(status) WHERE status <> 0`、`(ts) WHERE tier >= 1`。
 
 峰谷不另设账本列：详情按请求时间、插件的有效价格表及同一峰谷策略重建，结果给出 `peak` / `off_peak` 和实际分项单价；无时段则不显示时段标签。早于全部生效组时详情给出模型与最早生效边界：UTC 零点仅显示日期，其他时刻按本机时区显示年、月、日、时、分。未计价筛选按 `status <> 0`，包含状态 6。
 
@@ -132,6 +133,14 @@
 ### `pricing_state`
 
 `model_id` TEXT PK、`digest` TEXT：上次完成重算的有效价格摘要，按受影响的（插件、provider、模型）组合跟踪，含有效时段、节假日及适用开关/插件规则，不含来源核对时间（[pricing.md](pricing.md) §9）。
+
+### `reprice_run`、`reprice_work`
+
+仅在分批重算未完成时保留。`reprice_run` 最多一行：`id = 1`，`target` 为本次目标计价策略的摘要指纹。`reprice_work` 以 `(plugin_id, provider, has_provider, model)` 为主键；`has_provider` 区分无服务商与空名称。`applied` 为 NULL 表示该组尚未改写，非空表示最近一次实际应用的目标指纹。每批与请求金额、日汇总同一事务更新进度；最后一批提交完整摘要时清空两表。
+
+### `reprice_ingest`
+
+`(plugin_id, dedup)` 为主键，也是指向 `usage_events` 同名唯一键的外键；请求删除时同步清理该条日志。`target` 记录计价同步期间该请求最近一次实际写入使用的策略指纹。新增、替换或合并确有写入时，日志与请求、日汇总和来源游标同事务落盘；无变化重发不登记。补跑只从日志中取与目标不同的记录，按请求复合键查找，不为该日志额外扫描全表或重算整组。同步完成时清空；离线且价格缓存不可用或来源未经核验时不消费中断日志。已计价请求失去全部匹配时仍按原规则保留其财务快照（见 [pricing.md](pricing.md) §9）。
 
 ### `app_state`
 

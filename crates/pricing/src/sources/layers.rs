@@ -28,11 +28,12 @@ fn compatible_schedules(a: &PriceGroup, b: &PriceGroup) -> bool {
     }
 }
 
-fn supplement(group: &mut PriceGroup, fallback: &PriceGroup) {
+fn supplement(group: &mut PriceGroup, fallback: &PriceGroup) -> bool {
     // 时段语义不同时，保守保留缺字段，不能用较低优先级的高峰价填作全天价。
     if !compatible_schedules(group, fallback) || !boundaries(group).eq(boundaries(fallback)) {
-        return;
+        return false;
     }
+    let mut supplied = false;
     for (tier, lower) in group.tiers.iter_mut().zip(&fallback.tiers) {
         let PriceTier {
             cache_read,
@@ -66,17 +67,26 @@ fn supplement(group: &mut PriceGroup, fallback: &PriceGroup) {
                 ),
             ] {
                 if peak.is_none() && p.is_some() && l.is_some() {
+                    supplied = true;
                     *peak = p;
                     // 凑齐高峰单价不能覆盖高优先层已明确给出的空闲单价。
                     *low = low.or(l);
                 }
             }
         } else {
-            *cache_read = cache_read.or(lower.cache_read);
-            *cache_write_5m = cache_write_5m.or(lower.cache_write_5m);
-            *cache_write_1h = cache_write_1h.or(lower.cache_write_1h);
+            for (target, source) in [
+                (cache_read, lower.cache_read),
+                (cache_write_5m, lower.cache_write_5m),
+                (cache_write_1h, lower.cache_write_1h),
+            ] {
+                if target.is_none() && source.is_some() {
+                    *target = source;
+                    supplied = true;
+                }
+            }
         }
     }
+    supplied
 }
 
 #[derive(Clone, Copy)]
@@ -128,20 +138,18 @@ fn groups(layers: &[&PriceModel], bounds: Boundaries<'_>) -> Vec<PriceGroup> {
             continue;
         };
         let origin = std::ptr::from_ref(winner);
-        match bounds {
-            // 仅实际胜出的无声明报价可以创立观察时刻；随包回退和公告报价不能重新盖时间。
-            Boundaries::Observed {
-                dated_or_bundled, ..
-            } if dated_or_bundled.contains(&origin) => {
-                continue;
-            }
-            // 不让低优先来源的时间戳成为另一来源报价的生效承诺。
-            Boundaries::Declared { sources, .. }
-                if !sources.contains(&origin) || first.from != day =>
-            {
-                continue;
-            }
-            _ => {}
+        // 不让低优先来源的时间戳成为另一来源报价的生效承诺。
+        if let Boundaries::Declared { sources, .. } = bounds
+            && (!sources.contains(&origin) || first.from != day)
+        {
+            continue;
+        }
+        if let Boundaries::Observed {
+            dated_or_bundled, ..
+        } = bounds
+            && dated_or_bundled.contains(&origin)
+        {
+            continue;
         }
         let mut group = first.clone();
         group.from = day;
@@ -169,6 +177,54 @@ fn groups(layers: &[&PriceModel], bounds: Boundaries<'_>) -> Vec<PriceGroup> {
 
 fn same_quote(a: &PriceGroup, b: &PriceGroup) -> bool {
     a.tiers == b.tiers && compatible_schedules(a, b)
+}
+
+// 同一个精确生效时刻的历史报价可能已在该秒补齐缓存。公告没有给出的字段不是
+// 新的单价声明；只在其他实付单价、计档和时段都一致时保留这份已经观察到的补价。
+fn same_or_supplemented(active: &PriceGroup, primary: &PriceGroup) -> bool {
+    let mut augmented = primary.clone();
+    supplement(&mut augmented, active);
+    same_quote(active, &augmented)
+}
+
+// 观察只补缓存字段时，以账内当期报价为底稿，不让旧的随包/公告输入输出价重新生效。
+// 已从无日期来源填入的缓存价可随下一次明确报价变化；公告自身已给的字段始终优先。
+fn refresh_caches(
+    current: &PriceGroup,
+    dated: &PriceGroup,
+    observation: &PriceGroup,
+) -> PriceGroup {
+    let mut next = current.clone();
+    if !compatible_schedules(current, observation)
+        || !boundaries(current).eq(boundaries(observation))
+        || !compatible_schedules(dated, observation)
+        || !boundaries(dated).eq(boundaries(observation))
+    {
+        return next;
+    }
+    let update = |slot: &mut Option<i64>, protected: Option<i64>, quote: Option<i64>| {
+        if protected.is_none()
+            && let Some(value) = quote
+        {
+            *slot = Some(value);
+        }
+    };
+    for ((t, d), o) in next
+        .tiers
+        .iter_mut()
+        .zip(&dated.tiers)
+        .zip(&observation.tiers)
+    {
+        update(&mut t.cache_read, d.cache_read, o.cache_read);
+        update(&mut t.cache_write_5m, d.cache_write_5m, o.cache_write_5m);
+        update(&mut t.cache_write_1h, d.cache_write_1h, o.cache_write_1h);
+        if let (Some(t), Some(d), Some(o)) = (&mut t.off_peak, &d.off_peak, &o.off_peak) {
+            update(&mut t.cache_read, d.cache_read, o.cache_read);
+            update(&mut t.cache_write_5m, d.cache_write_5m, o.cache_write_5m);
+            update(&mut t.cache_write_1h, d.cache_write_1h, o.cache_write_1h);
+        }
+    }
+    next
 }
 
 fn first_party(model: &PriceModel) -> bool {
@@ -440,6 +496,13 @@ pub fn reconcile_declared(
             },
         )?
     };
+    let source_buckets = buckets(ordered);
+    let mut source_index = Index::default();
+    for (i, sources) in source_buckets.iter().enumerate() {
+        for source in sources {
+            source_index.insert(source, i);
+        }
+    }
     let [existing, bundled, live, explicit] = [previous, baseline, &current, &dated].map(|table| {
         table
             .models
@@ -497,9 +560,12 @@ pub fn reconcile_declared(
             model.checked = dated.checked;
             model.source_url.clone_from(&dated.source_url);
             for group in &dated.groups {
-                if effective(&model, group.service_tier, group.from)
-                    .is_none_or(|g| !same_quote(g, group))
-                {
+                let unchanged =
+                    effective(&model, group.service_tier, group.from).is_some_and(|g| {
+                        same_quote(g, group)
+                            || (g.from == group.from && same_or_supplemented(g, group))
+                    });
+                if !unchanged {
                     insert_quote(&mut model, group.clone());
                 }
             }
@@ -524,12 +590,83 @@ pub fn reconcile_declared(
                 insert_quote(&mut model, group);
             }
         }
+        if let Some(i) = source_index.locate(&model) {
+            supplement_history(
+                &mut model,
+                &source_buckets[i],
+                base,
+                dated,
+                &historic,
+                as_of,
+            );
+        }
         model
             .groups
             .sort_by_key(|g| (g.from, g.service_tier.as_str()));
         output.push(model);
     }
     unique_models(output)
+}
+
+fn supplement_history(
+    model: &mut PriceModel,
+    layers: &[&PriceModel],
+    bundled: Option<&PriceModel>,
+    declared: Option<&PriceModel>,
+    historic: &HashSet<*const PriceModel>,
+    as_of: PriceFrom,
+) {
+    if layers[0].currency != model.currency || layers[0].basis != model.basis {
+        return;
+    }
+    let services: BTreeSet<_> = model
+        .groups
+        .iter()
+        .map(|g| g.service_tier.as_str())
+        .collect();
+    for name in services {
+        let service = name.parse().expect("已验证服务层级");
+        let Some(active) = effective(model, service, as_of) else {
+            continue;
+        };
+        let mut candidates = layers
+            .iter()
+            .copied()
+            .filter(|m| m.currency == model.currency && m.basis == model.basis)
+            .filter_map(|m| effective(m, service, as_of).map(|g| (m, g)));
+        let Some((winner, _)) = candidates.next() else {
+            continue;
+        };
+        if !historic.contains(&std::ptr::from_ref(winner)) {
+            // 无日期来源胜出的整组已由普通观察路径处理。
+            continue;
+        }
+
+        // 先解析账内实际生效的整组，再判断低优先层的档位与时段兼容性。较旧公告
+        // 仍可能在来源排序上领先，但它的旧档位不能阻挡新随包报价获得补价。
+        let authority = bundled
+            .into_iter()
+            .chain(declared)
+            .filter(|m| m.currency == model.currency && m.basis == model.basis)
+            .filter_map(|m| effective(m, service, as_of))
+            .max_by_key(|g| g.from)
+            .filter(|g| same_or_supplemented(active, g))
+            .unwrap_or(active);
+        let mut proposal = authority.clone();
+        let mut supplied = false;
+        for (source, quote) in candidates {
+            if !historic.contains(&std::ptr::from_ref(source)) {
+                supplied |= supplement(&mut proposal, quote);
+            }
+        }
+        if supplied {
+            let mut next = refresh_caches(active, authority, &proposal);
+            if !same_quote(active, &next) {
+                next.from = as_of;
+                insert_quote(model, next);
+            }
+        }
+    }
 }
 
 fn insert_quote(model: &mut PriceModel, group: PriceGroup) {
