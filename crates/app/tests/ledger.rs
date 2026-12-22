@@ -2634,6 +2634,22 @@ fn verify_reload_keeps_position(sw: &Rc<MinimalSoftwareWindow>) {
         data.invoke_status_filter_changed(LedgerStatusFilter::All);
     });
 
+    // 冻结时钟，在旧行淡出前核对视口末行，底部露出一部分的行也要保留。
+    let session = window.global::<app::bridge::main_window::ui::SessionData>();
+    for (progress, height) in [(1.0, 70.0), (0.0, 34.0)] {
+        session.set_progress(progress);
+        let visible = (data.get_list_height() / height).ceil() as usize;
+        assert!(visible > 1 && data.get_requests().row_count() > visible);
+        data.invoke_status_filter_changed(LedgerStatusFilter::Unpriced);
+        pump_until(|| !data.get_loading(), Duration::from_secs(5));
+        assert!(data.get_revealing());
+        assert_eq!(data.get_requests().row_count(), visible);
+        loaded(&mut now);
+        assert_eq!(data.get_requests().row_count(), 1);
+        data.invoke_status_filter_changed(LedgerStatusFilter::All);
+        loaded(&mut now);
+    }
+
     // 表内有偏移且新列表足够长时偏移也保持
     let deep = wheel(&mut now, -200.0);
     assert!(deep.0 > 200.0 && deep.1 > 0.0, "{deep:?}");
@@ -2717,6 +2733,28 @@ fn verify_reload_keeps_position(sw: &Rc<MinimalSoftwareWindow>) {
     );
     settle(sw);
     assert_eq!(position(), (collapsed_before, offset_before + 34.0));
+
+    // 表格模式下超过第一页后重读：视口末行只露出一部分，重读后的条数须覆盖到该行。
+    let height = theme.get_row_height_table();
+    advance(&mut now, 200);
+    wheel(&mut now, -100_000.0);
+    wait_rows(&data, 216);
+    wheel(&mut now, -100_000.0);
+    wheel(&mut now, 7.0);
+    let offset = data.get_list_offset();
+    let end = (offset + data.get_list_height()) / height;
+    assert!(offset / height > 200.0, "offset={offset}, height={height}");
+    assert!(end.fract() > 0.0, "end={end}");
+    let expected = position();
+    reload(
+        &mut now,
+        "超过一页的可见末行",
+        expected,
+        &mut || {
+            ruler.select(same_data_range);
+        },
+    );
+    assert!(data.get_requests().row_count() >= end.ceil() as usize);
 
     unfreeze_render_clock();
     views.window_hidden();

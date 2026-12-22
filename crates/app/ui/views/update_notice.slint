@@ -1,0 +1,155 @@
+// 自动升级提示气泡（ui.md §4.9）：标题栏下方 12px 水平居中，浮在主内容与设置之上，
+// 不拦截鼠标；进场/停留/离场由一个阶段属性驱动，倒计时细条宽度随停留线性缩短。
+import { Theme } from "../theme.slint";
+import { Easing } from "../widgets/easing.slint";
+
+export global UpdateNoticeData { in-out property <string> version; in-out property <int> show_serial; in-out property <int> dismiss_serial; }
+
+export component UpdateNotice inherits Rectangle {
+    // 窗口可用宽度减 48px，由 main.slint 按窗口宽度写入
+    in property <length> notice_max_width: 100000px;
+
+    // 阶段：0 隐藏，1 进场，2 停留，3 离场（ui.md §4.9）
+    private property <int> phase: 0;
+    private property <duration> phase_started: Theme.motion_instant;
+    // 停留倒计时固定 5 秒，不受“减少动画”影响
+    private property <duration> hold_duration: 5000ms;
+
+    // 初始值不触发显示：以首次绑定的序号为基线，只响应之后的序号变化
+    private property <bool> armed: false;
+    private property <int> watch_show: UpdateNoticeData.show_serial;
+    private property <int> watch_dismiss: UpdateNoticeData.dismiss_serial;
+    private property <int> seen_show: 0;
+    private property <int> seen_dismiss: 0;
+
+    function show_notice() {
+        let now = animation-tick();
+        if root.phase == 0 && Theme.motion_popup > Theme.motion_instant {
+            root.phase = 1;
+        } else {
+            // 正在显示（或减少动画）时不重播进场，直接从停留阶段重新计时
+            root.phase = 2;
+        }
+        root.phase_started = now;
+    }
+
+    function hide_notice_now() {
+        root.phase = 0;
+        root.phase_started = Theme.motion_instant;
+    }
+
+    init => {
+        root.seen_show = root.watch_show;
+        root.seen_dismiss = root.watch_dismiss;
+        root.armed = true;
+    }
+
+    changed watch_show => {
+        if root.armed && root.watch_show != root.seen_show {
+            root.seen_show = root.watch_show;
+            root.show_notice();
+        }
+    }
+
+    changed watch_dismiss => {
+        if root.armed && root.watch_dismiss != root.seen_dismiss {
+            root.seen_dismiss = root.watch_dismiss;
+            root.hide_notice_now();
+        }
+    }
+
+    // 阶段切换用 Timer；隐藏时停止。停留中再次 show 可直接更新 phase_started 重新计时。
+    Timer {
+        interval: Theme.motion_next_tick;
+        running: root.phase != 0;
+        triggered => {
+            let now = animation-tick();
+            let elapsed = now - root.phase_started;
+            if root.phase == 1 {
+                if Theme.motion_popup == Theme.motion_instant || elapsed >= Theme.motion_popup {
+                    root.phase = 2;
+                    root.phase_started = now;
+                }
+            } else if root.phase == 2 {
+                if elapsed >= root.hold_duration {
+                    if Theme.motion_popup == Theme.motion_instant {
+                        root.phase = 0;
+                        root.phase_started = Theme.motion_instant;
+                    } else {
+                        root.phase = 3;
+                        root.phase_started = now;
+                    }
+                }
+            } else if root.phase == 3 {
+                if Theme.motion_popup == Theme.motion_instant || elapsed >= Theme.motion_popup {
+                    root.phase = 0;
+                    root.phase_started = Theme.motion_instant;
+                }
+            }
+        }
+    }
+
+    // 进场与离场进度（ease-out）；静止时短路，不保留 animation-tick() 绑定
+    private property <float> enter_progress: root.phase != 1 || Theme.motion_popup == Theme.motion_instant ? 1.0
+        : Easing.curve_out(clamp((animation-tick() - root.phase_started) / Theme.motion_popup, 0.0, 1.0));
+    private property <float> leave_progress: root.phase != 3 ? 0.0
+        : Theme.motion_popup == Theme.motion_instant ? 1.0
+        : Easing.curve_out(clamp((animation-tick() - root.phase_started) / Theme.motion_popup, 0.0, 1.0));
+
+    // 停留阶段细条由满宽线性缩到 0；倒计时不受减少动画影响
+    private property <float> hold_progress: root.phase != 2 ? 0.0
+        : clamp((animation-tick() - root.phase_started) / root.hold_duration, 0.0, 1.0);
+    private property <float> bar_ratio: root.phase == 1 ? 1.0
+        : root.phase == 2 ? 1.0 - root.hold_progress
+        : 0.0;
+
+    private property <length> motion_offset: root.phase == 1 ? Theme.space_8 * (root.enter_progress - 1.0)
+        : root.phase == 3 ? Theme.space_8 * (0.0 - root.leave_progress)
+        : Theme.zero;
+
+    visible: root.phase != 0;
+    y: Theme.titlebar_height + Theme.space_12 + root.motion_offset;
+    width: min(i-label.preferred-width + Theme.space_16 * 2, max(root.notice_max_width, Theme.zero));
+    height: i-label.preferred-height + Theme.space_12 * 2;
+    opacity: root.phase == 0 ? 0.0
+        : root.phase == 1 ? root.enter_progress
+        : root.phase == 3 ? 1.0 - root.leave_progress
+        : 1.0;
+
+    background: Theme.surface;
+    border-width: Theme.border_width;
+    border-color: Theme.hairline;
+    border-radius: Theme.radius_panel;
+    drop-shadow-color: Theme.shadow_color;
+    drop-shadow-offset-x: Theme.shadow_offset_x;
+    drop-shadow-offset-y: Theme.shadow_offset_y;
+    drop-shadow-blur: Theme.shadow_blur;
+    drop-shadow-spread: Theme.shadow_spread;
+    clip: true;
+
+    accessible-role: text;
+    accessible-label: @tr("已自动升级至 {} 版本", UpdateNoticeData.version);
+
+    // 顶部内缘倒计时细条：左端固定，随气泡圆角裁切
+    i-bar := Rectangle {
+        x: Theme.zero;
+        y: Theme.zero;
+        width: root.width * root.bar_ratio;
+        height: 2px;
+        background: Theme.charge;
+    }
+
+    i-label := Text {
+        x: Theme.space_16;
+        y: Theme.space_12;
+        width: min(self.preferred-width, max(Theme.zero, root.notice_max_width - Theme.space_16 * 2));
+        height: self.preferred-height;
+        text: @tr("已自动升级至 {} 版本", UpdateNoticeData.version);
+        color: Theme.text;
+        font-size: Theme.font_size_md;
+        font-family: Theme.font_ui;
+        wrap: no-wrap;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+}

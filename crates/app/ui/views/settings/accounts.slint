@@ -10,6 +10,7 @@ import { Tag, TagTone } from "../../widgets/tag.slint";
 import { TextField } from "../../widgets/text_field.slint";
 import { Toggle } from "../../widgets/toggle.slint";
 import { SectionHeading, FieldRow, FieldText, ErrorText } from "currency.slint";
+import { PluginsData, PluginList, SubHeading } from "plugins.slint";
 
 export enum AccountsLoadState {
     loading,
@@ -896,6 +897,33 @@ export component AccountsSection inherits VerticalLayout {
                     }
                 }
             }
+        }
+    }
+
+    // 只有额度能力、没有用量能力的插件（ui.md §4.6）
+    if PluginsData.quota_rows.length > 0 : VerticalLayout {
+        spacing: Theme.space_8;
+
+        VerticalLayout {
+            padding-top: Theme.space_8;
+            padding-bottom: Theme.space_4;
+
+            SubHeading {
+                text: @tr("订阅额度插件");
+            }
+        }
+
+        // 在账户分段内操作插件失败时，在当前位置显示同一条提示
+        if PluginsData.save_failed : ErrorText {
+            text: @tr("保存失败");
+        }
+
+        PluginList {
+            rows: PluginsData.quota_rows;
+            show_tags: false;
+            list_id: 1;
+            visible_top: root.visible_top;
+            visible_bottom: root.visible_bottom;
         }
     }
 }

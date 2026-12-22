@@ -375,7 +375,7 @@ impl Ledger {
             return DETAIL_PAGE_SIZE;
         };
         let data = win.global::<LedgerData>();
-        let row_height = win.global::<Theme>().get_row_height_table();
+        let row_height = Self::list_row_height(&win);
         let end = ((data.get_list_offset() + data.get_list_height()) / row_height).ceil() as usize;
         // 加载行进入可视区下方三行内即取下一页，多读几行使重读后不立刻触发。
         DETAIL_PAGE_SIZE.max(end + 4)
@@ -1221,7 +1221,7 @@ impl Ledger {
         let step = theme.get_row_update_step() as u64;
         let cap = theme.get_row_update_cap() as u64;
         let hold = (theme.get_motion_hover() + theme.get_hold_row_update()) as u64;
-        let row_height = theme.get_row_height_table();
+        let row_height = Self::list_row_height(win);
         let first = self.first_visible_row();
         let end = ((data.get_list_offset().max(0.) + data.get_list_height()) / row_height).ceil()
             as usize;
@@ -1338,17 +1338,20 @@ impl Ledger {
         });
     }
 
+    fn list_row_height(win: &MainWindow) -> f32 {
+        let theme = win.global::<Theme>();
+        let progress = win.global::<super::ui::SessionData>().get_progress();
+        theme.get_row_height_table()
+            + (theme.get_session_row() - theme.get_row_height_table()) * progress
+    }
+
     /// 刷新前视口首行在列表中的序号（滚动位置不在顶部时用于补偿）。
     fn first_visible_row(&self) -> usize {
         let Some(win) = self.context.window.upgrade() else {
             return 0;
         };
         let offset = win.global::<LedgerData>().get_list_offset();
-        let theme = win.global::<Theme>();
-        let progress = win.global::<super::ui::SessionData>().get_progress();
-        let row_height = theme.get_row_height_table()
-            + (theme.get_session_row() - theme.get_row_height_table()) * progress;
-        (offset / row_height).floor().max(0.0) as usize
+        (offset / Self::list_row_height(&win)).floor().max(0.0) as usize
     }
 
     fn request_selected(&mut self, row_id: i64) {

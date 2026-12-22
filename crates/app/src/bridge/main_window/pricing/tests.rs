@@ -526,11 +526,12 @@ fn scoped_rows_never_open_the_override_editor_and_unquoted_siblings_are_offline(
     };
     state.cached_sources.insert(
         row.source_url.clone(),
-        (
-            "fixture live".into(),
-            "2026-12-22T00:10:00Z".into(),
-            std::collections::BTreeSet::from([row.id.clone()]),
-        ),
+        super::model::VerifiedSource {
+            id: "fixture".into(),
+            label: "fixture live".into(),
+            checked_at: "2026-12-22T00:10:00Z".into(),
+            ids: std::collections::BTreeSet::from([row.id.clone()]),
+        },
     );
     assert_eq!(
         super::source_label(&row, &state, ModelOrigin::Builtin),
@@ -1224,4 +1225,35 @@ fn schedule_summary_and_off_peak_detail_mapping() {
     let t2 = g_flat.tiers.row_data(0).unwrap();
     assert!(!t2.has_off_peak);
     assert_eq!(t2.off_peak_prices.row_count(), 0);
+}
+
+#[test]
+fn fetch_time_uses_local_minutes_and_preserves_dates() {
+    let zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(8));
+    assert_eq!(
+        super::fetch_time("2026-12-07T18:03:59.123Z", &zone),
+        "2026-12-08 02:03"
+    );
+    assert_eq!(super::fetch_time("2026-12-07", &zone), "2026-12-07");
+    assert_eq!(super::fetch_time("", &zone), "");
+    assert_eq!(super::fetch_time("invalid", &zone), "invalid");
+}
+
+#[test]
+fn fetch_log_keeps_url_separate_for_report_and_cache() {
+    let url = "https://example.com/prices";
+    let row = super::source_row("sample", url, "失败，保留上次结果");
+    assert_eq!(row.title.as_str(), "sample · 失败，保留上次结果");
+    assert_eq!(row.url.as_str(), url);
+
+    let source = super::model::VerifiedSource {
+        id: "sample".into(),
+        label: "官方实时价 · sample".into(),
+        checked_at: "2026-12-07T18:03:59Z".into(),
+        ids: Default::default(),
+    };
+    let zone = jiff::tz::TimeZone::fixed(jiff::tz::offset(8));
+    let cached = super::cached_source_row(url, &source, &zone);
+    assert_eq!(cached.title.as_str(), "sample · 2026-12-08 02:03");
+    assert_eq!(cached.url, row.url);
 }

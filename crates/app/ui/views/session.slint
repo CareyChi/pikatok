@@ -7,6 +7,7 @@ import { PluginIcons } from "../widgets/plugin_icons.slint";
 import { EscTag } from "../widgets/esc_tag.slint";
 import { HoverTip, HoverTipText } from "../widgets/hover_tip.slint";
 import { NumText } from "../widgets/num_text.slint";
+import { ScrollBar } from "../widgets/scroll_bar.slint";
 
 export struct SessionRow {
     kind: int, turn: int, item: int, text: string, meta: string, extra: string,
@@ -759,7 +760,7 @@ export component SessionPanel inherits Rectangle {
             if root.exit-running && SessionData.previous.length > 0 : previous-stream := ListView {
                 x: Theme.zero; y: Theme.zero;
                 width: messages.width; height: messages.height; content-y: -SessionData.previous_offset;
-                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                 for row[idx] in SessionData.previous : TranscriptRow {
                     width: previous-stream.visible-width; entry: row; tracking: false;
                     plugin-id: SessionData.previous_plugin_id;
@@ -775,7 +776,7 @@ export component SessionPanel inherits Rectangle {
                 x: Theme.zero; y: Theme.zero;
                 width: max(Theme.zero, parent.width - root.dir-width);
                 height: parent.height; opacity: root.gate ? 1 : 0;
-                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
+                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                 scrolled => {
                     root.stop-entry();
                     SessionData.follow_tail = -self.content-y + self.visible-height >= self.content-height - Theme.space_4;
@@ -798,6 +799,20 @@ export component SessionPanel inherits Rectangle {
                     motion-y: root.motion-travel * (1 - self.motion-opacity);
                 }
             }
+            ScrollBar {
+                x: messages.x + messages.width - self.width;
+                y: messages.y;
+                height: messages.height;
+                content_height: messages.content-height;
+                visible_height: messages.visible-height;
+                offset: max(Theme.zero, -messages.content-y);
+                hold: !root.gate || (SessionData.loading && SessionData.rows.length == 0);
+                scroll_to(offset) => {
+                    root.stop-entry();
+                    messages.content-y = -offset;
+                    SessionData.follow_tail = offset + messages.visible-height >= messages.content-height - Theme.space_4;
+                }
+            }
             if !root.gate : ReleaseTouchArea { x: 0px; y: 0px; width: messages.width; height: messages.height; scroll-event(e) => { return accept; } }
             if root.gate && SessionData.status != "" && SessionData.rows.length == 0 : Ink { x: Theme.zero; y: Theme.zero; width: messages.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; color: Theme.text_dim; text: SessionData.status; }
             SmallButton {
@@ -814,6 +829,7 @@ export component SessionPanel inherits Rectangle {
                 Rectangle { x: Theme.zero; y: Theme.zero; width: Theme.border_width; height: parent.height; background: Theme.hairline; }
                 if root.exit-running && SessionData.previous_directory.length > 0 : old-directory := ListView {
                     x: toc.x; y: toc.y; width: toc.width; height: toc.height; content-y: -SessionData.previous_directory_offset;
+                    vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                     for t[idx] in SessionData.previous_directory : DirectoryCard {
                         entry: t; interactive: false; active-turn: SessionData.previous_turn;
                         plugin-id: SessionData.previous_plugin_id; plugin-badge: SessionData.previous_plugin_badge;
@@ -828,6 +844,7 @@ export component SessionPanel inherits Rectangle {
                     toc := ListView {
                         vertical-stretch: 1;
                         opacity: root.gate ? 1 : 0;
+                        vertical-scrollbar-policy: ScrollBarPolicy.always-off;
                         scrolled => { root.stop-entry(); }
                         for t[idx] in SessionData.directory : DirectoryCard {
                             entry: t;
@@ -842,6 +859,19 @@ export component SessionPanel inherits Rectangle {
                             changed at-head => { if self.at-head { SessionData.top_directory = idx; } }
                             changed at-end => { if self.at-end { SessionData.bottom_directory = idx; } }
                         }
+                    }
+                }
+                ScrollBar {
+                    x: parent.width - self.width;
+                    y: toc.y;
+                    height: toc.height;
+                    content_height: toc.content-height;
+                    visible_height: toc.visible-height;
+                    offset: max(Theme.zero, -toc.content-y);
+                    hold: !root.gate || (SessionData.loading && SessionData.directory.length == 0);
+                    scroll_to(offset) => {
+                        root.stop-entry();
+                        toc.content-y = -offset;
                     }
                 }
                 if !root.gate : ReleaseTouchArea { x: toc.x; y: toc.y; width: toc.width; height: toc.height; scroll-event(e) => { return accept; } }

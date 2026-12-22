@@ -187,7 +187,13 @@
 - token（输入含缓存，据数值分布推断）：`input` = `/message/usage/input_tokens` − `cache_read_input_tokens` − `cache_creation_input_tokens`；`cache_read` = `cache_read_input_tokens`；`output` = `output_tokens`。非零行中 `input_tokens` 均不小于 `cache_read_input_tokens`，据此推断输入含缓存，未经客户端统计或官方文档直接核实。`cache_creation_input_tokens` 及其 `cache_creation/ephemeral_*` 子字段在全部数据中为 0，缓存写入的映射与扣减口径未经实测。
 - 去重：`message/id`（全部用量行存在；顶层没有 `requestId` 字段，不设回退键），`max`。同一 id 重复出现的行用量全为 0，非零行中未见重复。
 - 积分：`usage/credits` 不映射为费用，不映射为 `reported_cost`。积分不是 token；多数积分消耗对应的请求没有 token 记录，积分不能替代 token 统计。
-- 模型：非零行的模型为客户端内部标识（如 `dfmodel`、`qmodel_latest`、`mmodel_latest`、`qfmodel`），均未在价格表中，计为未定价。另有一个用户自定义模型标识，不入库。
+- 模型：非零行的模型为客户端内部标识，按原样入库，由清单 `prices_json` 对应到真实模型计价（2026-12-23 核对）。依据为本机 `.auth/dynamic-texts.json` 的 `modelSelector.item.*`、2026-12-05 会话日志中的显示名，第三方映射表（[qoder-model-map](https://github.com/Alzeros/qoder-model-map)、[tokens-qoder-model-rename](https://github.com/yulimfish/tokens-qoder-model-rename)）仅作旁证；Qoder 官方文档没有公布内部标识。
+  - `dfmodel`：DeepSeek-Flash，描述为 DeepSeek-V4.1-Flash；自 DeepSeek V4.1 Flash 上线（2026-09-10）起计价，按其峰谷时段。
+  - `mmodel_latest`：MiniMax-M4；该标识随版本换指模型，自本机日志确认的 2026-12-05（北京时间零点）起计价，更早的不推定。
+  - `qmodel_latest`：Qwen4-Max；自正式发布日 2026-11-16 起计价。2026-12-05 的日志没有与显示名成对的记录，当日对应关系由缓存与第三方时间线推断。缓存读 0.075 取自[阿里云国际站公告](https://www.alibabacloud.com/blog/603783)（2026-11-16）的隐式缓存命中价，公告未写明地域；显式缓存写入价官方只给出约数，不录。
+  - `qfmodel`：Qwen3.8-Flash；自发布日 2026-08-27 起计价。缓存读写取自[模型页](https://www.alibabacloud.com/help/en/model-studio/qwen3-8-flash)新加坡 International 表（2026-12-08 更新）。
+  - 早于上述日期的记录为无生效价格；标识换指新模型时追加价格段，不改旧段。其他内部标识（如 `dmodel`、`gmodel_latest`、`kmodel_latest`）在带 token 的记录中未出现，不录价。
+  - `qoder-custom-<标识>/<模型名>` 为用户自行接入的模型，按原样入库，计为未定价。
 - 版本：`version` 字段，实测取值 1.1.69 至 1.1.106（含预发布后缀）。
 - 核实记录（2026-12-07）：token 非零的用量行全部在主会话文件中。`plugin run --usage` 只读运行，解析失败 0 条，预览与独立复算一致。本机未发现客户端自身的 token 统计，无法比对。
 - 待核实：使用自定义 OpenAI 协议服务商时，`input_tokens` 是否包含缓存，本次未核实。
@@ -522,7 +528,7 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | `grok-build` | 原厂，[xAI](https://docs.x.ai/developers/models.md) | 重定向只允许到 `docs.grok.com`；文本标准价和严格小于 200,000 的整单档，其他层级走快照 |
 | `kimi-code` | 原厂，[Moonshot](https://platform.kimi.ai/docs/pricing/chat) | 匿名页面内嵌静态行，分别取不同型号及缓存时长，不运行页面脚本 |
 | `mcode`、`minimax-coding` | 原厂，[MiniMax](https://platform.minimax.io/docs/pricing/overview.md) | 国际自营实时推理；不把 US Hosting (by partners) 或同表第三方当原厂；另取 MiniMax 转售 DeepSeek-V4.1-Flash-1214 两档，限 `minimax/` 命名空间，时窗及节假日同 DeepSeek，已核对的历史 M3 标准/优先价留在快照 |
-| `qoder-cn` | 母公司的原厂来源，[阿里云国际百炼](https://www.alibabacloud.com/help/en/model-studio/model-pricing.md) | 只取新加坡表明确标为 International 的通义千问等价价，不是 Qoder Credits 或自有账单；不套给其他原厂模型 |
+| `qoder-cn` | 母公司的原厂来源，[阿里云国际百炼](https://www.alibabacloud.com/help/en/model-studio/model-pricing.md) | 只取新加坡表明确标为 International 的通义千问等价价，不是 Qoder Credits 或自有账单；不套给其他原厂模型。内部标识的价格另由 `prices_json` 按各自原厂国际价给出（§2.11） |
 | `codebuddy`、`codebuddy-ide`、`workbuddy` | 母公司的原厂来源，[腾讯混元](https://www.tencentcloud.com/document/product/1300/78937) | 仅自有 Hy 文本模型国际目录价，包含缓存读；其他厂商和套餐折扣不从此表带入 |
 | `raccoon-work` | 原厂，[SenseTime](https://www.sensetime.com/en/news/sensenova-6-9-flash-20261216-1725) | 6.9 Flash 英文官方每百万 USD 报价；自营模型不与转售模型或账户积分混为一谈 |
 | `stepfun` | 原厂，[阶跃星辰](https://platform.stepfun.ai/docs/en/guides/pricing/details) | 英文页明示按百万 token 的推理模型；TTS/分钟/字符价不录 |

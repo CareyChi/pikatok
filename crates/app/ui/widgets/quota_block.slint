@@ -10,6 +10,7 @@ import { Button } from "button.slint";
 import { HoverTip, HoverTipText } from "hover_tip.slint";
 import { LetterMark } from "letter_mark.slint";
 import { QuotaBar, QuotaBarMetrics, QuotaBlockTier } from "quota_bar.slint";
+import { ScrollBar } from "scroll_bar.slint";
 
 export { QuotaBlockTier }
 
@@ -264,8 +265,9 @@ component QuotaScroller inherits Rectangle {
 
     private property <length> max_scroll: max(Theme.zero, i-content.min-height - self.height);
     private property <length> scroll_target: Theme.zero;
+    private property <duration> scroll_dur: Theme.motion_scroll;
     private property <length> scroll_offset: clamp(root.scroll_target, Theme.zero, root.max_scroll);
-    animate scroll_offset { duration: Theme.motion_scroll; easing: ease-out; }
+    animate scroll_offset { duration: root.scroll_dur; easing: ease-out; }
 
     changed max_scroll => {
         if root.scroll_target > root.max_scroll {
@@ -300,6 +302,7 @@ component QuotaScroller inherits Rectangle {
             let now = animation-tick();
             if root.wheel-locked && (now - root.last-wheel-at) <= 200ms {
                 root.last-wheel-at = now;
+                root.scroll_dur = Theme.motion_scroll;
                 root.scroll_target = clamp(root.scroll_target - event.delta-y, Theme.zero, root.max_scroll);
                 return EventResult.accept;
             }
@@ -308,6 +311,7 @@ component QuotaScroller inherits Rectangle {
             if can_scroll {
                 root.wheel-locked = true;
                 root.last-wheel-at = now;
+                root.scroll_dur = Theme.motion_scroll;
                 root.scroll_target = clamp(root.scroll_target - event.delta-y, Theme.zero, root.max_scroll);
                 return EventResult.accept;
             }
@@ -356,20 +360,17 @@ component QuotaScroller inherits Rectangle {
     // 右缘滚动条：内容放不下时显示，浮在内容上方（声明在可视区之后，故绘制在其上）。
     // 轨道画在块右侧的留白里：留白宽 16 px（概览上半区 padding-right），
     // 轨道右缘距窗口内容区右缘 4 px，故轨道 x = 块右缘 + 16 − 4 − 轨道宽。
-    if root.max_scroll > Theme.zero : i-track := Rectangle {
+    ScrollBar {
         x: parent.width + Theme.space_16 - Theme.space_4 - self.width;
         y: Theme.zero;
-        width: Theme.space_4;
         height: parent.height;
-        background: Theme.charge_off;
-
-        i-thumb := Rectangle {
-            y: max(Theme.zero, min(i-track.height - self.height,
-                root.scroll_offset / root.max_scroll * (i-track.height - self.height)));
-            width: i-track.width;
-            height: max(Theme.space_24, i-track.height * i-track.height / (i-track.height + root.max_scroll));
-            border-radius: Theme.radius_small;
-            background: Theme.text_dim;
+        bar_width: Theme.space_4;
+        content_height: i-content.min-height;
+        visible_height: i-viewport.height;
+        offset: root.scroll_offset;
+        scroll_to(offset) => {
+            root.scroll_dur = Theme.motion_instant;
+            root.scroll_target = clamp(offset, Theme.zero, root.max_scroll);
         }
     }
 
@@ -381,10 +382,12 @@ component QuotaScroller inherits Rectangle {
 
         key-pressed(event) => {
             if event.text == Key.DownArrow {
+                root.scroll_dur = Theme.motion_scroll;
                 root.scroll_target = clamp(root.scroll_target + Theme.row_height_list, Theme.zero, root.max_scroll);
                 return accept;
             }
             if event.text == Key.UpArrow {
+                root.scroll_dur = Theme.motion_scroll;
                 root.scroll_target = clamp(root.scroll_target - Theme.row_height_list, Theme.zero, root.max_scroll);
                 return accept;
             }

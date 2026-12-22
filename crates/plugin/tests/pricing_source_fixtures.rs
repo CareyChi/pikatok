@@ -940,3 +940,73 @@ $18.00, prompts &gt; 128k&lt;/td&gt;&lt;/tr&gt;
         );
     }
 }
+
+#[test]
+fn qoder_embedded_prices_match_named_models_and_cutovers() {
+    let manifest = parse_manifest(include_str!("../../../plugins/qoder-cn/plugin.toml")).unwrap();
+    let raw = manifest.plugin.prices_json.unwrap();
+    let table = pricing::parse_price_table(&raw).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    for (id, name, from, input, output, read, write) in [
+        (
+            "dfmodel",
+            "DeepSeek V4.1 Flash",
+            "2026-09-10T04:00:00Z",
+            300_000,
+            1_200_000,
+            6_000,
+            None,
+        ),
+        (
+            "mmodel_latest",
+            "MiniMax-M4",
+            "2026-12-04T16:00:00Z",
+            800_000,
+            3_100_000,
+            50_000,
+            None,
+        ),
+        (
+            "qmodel_latest",
+            "Qwen4-Max",
+            "2026-11-16T00:00:00Z",
+            1_500_000,
+            4_500_000,
+            75_000,
+            None,
+        ),
+        (
+            "qfmodel",
+            "Qwen3.8-Flash",
+            "2026-08-27T00:00:00Z",
+            150_000,
+            470_000,
+            16_000,
+            Some(200_000),
+        ),
+    ] {
+        let model = quote(&table.models, id);
+        assert_eq!(model.name, name);
+        assert_eq!(
+            model.groups[0].from.timestamp(),
+            from.parse::<jiff::Timestamp>().unwrap()
+        );
+        assert_quote(&table.models, id, input, output, Some(read));
+        assert_eq!(model.groups[0].tiers[0].cache_write_5m, write);
+        let row = json["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap();
+        assert_eq!(row["match"], serde_json::json!([id]));
+    }
+    assert_off_quote(
+        &table.models,
+        "dfmodel",
+        [150_000, 600_000, 3_000],
+        480,
+        Some("cn"),
+        &[("09:00", "12:00"), ("14:00", "18:00")],
+    );
+}

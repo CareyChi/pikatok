@@ -791,6 +791,124 @@ fn plugin_section_and_consent_dialog() {
         assert_eq!(harness.data().get_rows().row_count(), 0);
         harness.shot("empty");
     }
+    {
+        let mixed = expanded_manifest("接口地址", r#""quota.example.com""#);
+        write_user_plugin(&empty_dir, "sample-user", &mixed);
+        let quota = mixed.split_once("[quota]").unwrap().1;
+        for id in ["quota-a", "quota-b", "quota-c"] {
+            write_user_plugin(
+                &empty_dir,
+                id,
+                &format!(
+                    r#"
+[plugin]
+api_version = 1
+id = "{id}"
+name = "Example"
+version = "1.0.0"
+kind = "service"
+[quota]{quota}"#
+                ),
+            );
+        }
+        write_user_plugin(
+            &empty_dir,
+            "sample-language",
+            r#"
+[plugin]
+api_version = 1
+id = "sample-language"
+name = "Example"
+version = "1.0.0"
+kind = "language"
+[language]
+code = "fr"
+[language.messages]
+"示例" = "Exemple"
+"#,
+        );
+        let mut initial = Settings::default();
+        initial.plugins.order = ["quota-c", "sample-user", "quota-b", "sample-language"]
+            .map(String::from)
+            .to_vec();
+        let split = SharedSettings::new(initial, bridge.settings_saver());
+        let view = module(
+            &harness,
+            &empty_dir,
+            &empty_dir.join("data.db"),
+            empty_writer.sender.clone(),
+            BUILTINS,
+            Rc::clone(&split),
+        );
+        view.borrow_mut().activate();
+        let data = harness.data();
+        harness.pump_until(|| !data.get_loading());
+        let mixed = harness.row("sample-user").unwrap();
+        assert!(mixed.usage && mixed.quota);
+        let usage = harness.row("example-agent").unwrap();
+        assert!(usage.usage && !usage.quota);
+        let language = harness.row("sample-language").unwrap();
+        assert!(!language.usage && !language.quota && language.group != PluginGroup::Failed);
+        let ids = || {
+            data.get_quota_rows()
+                .iter()
+                .map(|row| row.id.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(), ["quota-c", "quota-b", "quota-a"]);
+        assert!(data.get_quota_rows().iter().all(|row| !row.group_head
+            && row.group == PluginGroup::Found
+            && harness.row(&row.id).is_none()));
+        let before = split.get().plugins.order;
+        data.invoke_reorder_requested("quota-c".into(), "example-agent".into());
+        assert_eq!(split.get().plugins.order, before);
+        data.invoke_reorder_requested("quota-a".into(), "quota-c".into());
+        assert_eq!(ids(), ["quota-a", "quota-c", "quota-b"]);
+        assert_eq!(
+            split.get().plugins.order,
+            [
+                "quota-a",
+                "sample-user",
+                "quota-c",
+                "sample-language",
+                "absent-agent",
+                "example-agent",
+                "quota-b"
+            ]
+        );
+        data.invoke_reorder_requested("absent-agent".into(), "sample-user".into());
+        assert_eq!(
+            split.get().plugins.order,
+            [
+                "quota-a",
+                "absent-agent",
+                "quota-c",
+                "sample-user",
+                "sample-language",
+                "example-agent",
+                "quota-b"
+            ]
+        );
+        assert_eq!(ids(), ["quota-a", "quota-c", "quota-b"]);
+        // 加载失败的插件留在列表中，不进入额度分段。放在顺序断言之后，避免改写上面的顺序。
+        write_user_plugin(
+            &empty_dir,
+            "broken-syntax",
+            "[plugin]\napi_version = 1\nid = \n",
+        );
+        data.invoke_reload_requested();
+        harness.pump_until(|| harness.row("broken-syntax").is_some());
+        assert_eq!(ids(), ["quota-a", "quota-c", "quota-b"]);
+        data.invoke_enable_toggled("quota-a".into(), true);
+        assert!(data.get_consent_open());
+        assert_eq!(data.get_consent().id, "quota-a");
+        data.invoke_consent_accepted();
+        committed(&harness, &empty_writer, &view, "quota-a");
+        assert!(data.get_quota_rows().row_data(0).unwrap().enabled);
+        data.invoke_enable_toggled("quota-a".into(), false);
+        committed(&harness, &empty_writer, &view, "quota-a");
+        assert!(!data.get_quota_rows().row_data(0).unwrap().enabled);
+    }
     empty_writer.join().unwrap();
 
     let data_dir = root.join("data");

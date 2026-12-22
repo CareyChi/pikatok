@@ -9,6 +9,7 @@ import { LetterMark } from "../widgets/letter_mark.slint";
 import { Button } from "../widgets/button.slint";
 import { HoverTip, HoverTipText } from "../widgets/hover_tip.slint";
 import { NumText } from "../widgets/num_text.slint";
+import { ScrollBar } from "../widgets/scroll_bar.slint";
 
 export enum LedgerDimension {
     request,
@@ -321,67 +322,6 @@ component SegmentButton {
         border-radius: Theme.radius_control;
         border-width: Theme.focus_ring_width;
         border-color: Theme.focus_ring;
-    }
-}
-
-// 自绘滚动条（ui.md §4.3）：宽 8，滑块 text_dim、圆角 4，轨道 charge_off，
-// 指针悬停时滑块用 text 色；由调用方放在表格或抽屉的右缘内侧。
-export component LedgerScrollBar inherits Rectangle {
-    // 内容总高度与可视高度
-    in property <length> content_height: 0px;
-    in property <length> visible_height: 0px;
-    // 已滚动的距离（0 到 content_height - visible_height）
-    in property <length> offset: 0px;
-    // 请求把滚动位置设为新的偏移量
-    callback scroll_to(length);
-
-    // 宽 8；高度由调用方给出（与滚动区等高）
-    width: 8px;
-    border-radius: Theme.radius_control;
-    background: root.has_scroll ? Theme.charge_off : transparent;
-
-    private property <length> scrollable: max(0px, root.content_height - root.visible_height);
-    private property <bool> has_scroll: root.scrollable >= 1phx;
-    // 滑块高度按可视比例计算，最小 24 px。
-    private property <length> thumb_height: !root.has_scroll ? 0px
-        : max(24px, root.height * root.visible_height / root.content_height);
-    private property <length> thumb_y: !root.has_scroll ? 0px
-        : (root.height - root.thumb_height) * root.offset / root.scrollable;
-
-    if root.has_scroll : Rectangle {
-        private property <float> hover_t: i-thumb.has-hover ? 1.0 : 0.0;
-        animate hover_t { duration: i-thumb.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
-        x: Theme.zero;
-        y: root.thumb_y;
-        width: parent.width;
-        height: root.thumb_height;
-        border-radius: Theme.radius_control;
-        background: Theme.text.mix(Theme.text_dim, self.hover_t);
-
-        i-thumb := TouchArea {
-            mouse-cursor: pointer;
-
-            // 拖动滑块：按下时记下起点，按位移换算成滚动偏移
-            private property <length> drag_offset: 0px;
-            private property <length> drag_mouse_y: 0px;
-
-            pointer-event(event) => {
-                if event.kind == PointerEventKind.down { FocusPolicy.release(); }
-                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
-                    self.drag_offset = root.offset;
-                    self.drag_mouse_y = self.mouse-y;
-                }
-            }
-
-            moved => {
-                if (self.pressed) {
-                    let travel = root.height - root.thumb_height;
-                    let delta = travel <= 0px ? 0px
-                        : (self.mouse-y - self.drag_mouse_y) * root.scrollable / travel;
-                    root.scroll_to(max(0px, min(root.scrollable, self.drag_offset + delta)));
-                }
-            }
-        }
     }
 }
 
@@ -2260,15 +2200,17 @@ export component LedgerView inherits Rectangle {
                         background: Theme.charge;
                     }
                     // 自绘滚动条：旧表阶段在右缘淡出，详情阶段在侧栏右缘淡入，避免横穿正文区。
-                    LedgerScrollBar {
+                    // 内容高度按当前行数与行高计算，并在加载或行切换过渡期保持原形态，避免闪烁。
+                    ScrollBar {
                         x: (root.old-fade > 0 ? parent.width : root.side) - self.width;
                         y: Theme.zero;
                         height: parent.height;
                         opacity: root.old-fade > 0 ? root.old-fade : root.new-fade;
                         visible: self.opacity > 0;
-                        content_height: i-list.content-height;
+                        content_height: LedgerData.error_text != "" ? 0px : LedgerData.requests.length * root.row-size;
                         visible_height: i-list.visible-height;
                         offset: max(0px, -i-list.content-y);
+                        hold: LedgerData.loading || LedgerData.revealing;
                         scroll_to(offset) => {
                             root.release_restore();
                             if root.reading || root.reveal > 0 || root.collapse_range <= 0px {

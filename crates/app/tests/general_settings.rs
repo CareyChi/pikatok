@@ -22,7 +22,7 @@ use app::bridge::main_window::general::{
 };
 use app::bridge::main_window::ui::{
     AboutData, AppearanceData, CurrencyData, DeveloperData, MainWindow, RangePreset, RefreshData,
-    StartupData, StorageData, StoragePurgeState, Theme, ThemeMode,
+    StartupData, StorageData, StoragePurgeState, Theme, ThemeMode, UpdateNoticeData,
 };
 use app::bridge::main_window::views::{MainViews, SharedSettings, ViewEnv};
 use app::bridge::main_window::{RangeRulerState, range_model::RangeSelection};
@@ -618,6 +618,24 @@ fn general_settings_sections() {
     assert!(price_refresh_select_area(&window, &adapter, &tasks).is_some());
     assert!(update_check_select_area(&window, &adapter, &tasks).is_some());
     assert!(tab_focus_toggle_area(&window, &adapter, &tasks).is_some());
+    // “显示”按钮位于 Tab 键切换焦点开关的下一行，左缘与开关对齐：按开关的像素位置点击
+    let (tab_left, tab_top, _, _) =
+        tab_focus_toggle_area(&window, &adapter, &tasks).expect("解锁后应有 Tab 键切换焦点开关");
+    let theme = window.global::<Theme>();
+    let notice = window.global::<UpdateNoticeData>();
+    let shown_before = notice.get_show_serial();
+    click(
+        &window,
+        tab_left as f32 + theme.get_space_12(),
+        tab_top as f32
+            + theme.get_control_height()
+            + theme.get_space_8()
+            + theme.get_control_height() / 2.0,
+    );
+    assert_eq!(notice.get_show_serial(), shown_before + 1);
+    assert_eq!(notice.get_version(), about.get_version());
+    // 气泡停留 5 秒后会自行收起；这里立即收起，免得它的倒计时细条干扰后续的像素比对
+    notice.set_dismiss_serial(notice.get_dismiss_serial() + 1);
     let (left, top, right, bottom) =
         usage_select_area(&window, &adapter, &tasks).expect("解锁后应有手动刷新间隔");
     let theme = window.global::<Theme>();

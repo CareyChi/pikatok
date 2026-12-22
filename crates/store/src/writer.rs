@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, unbounded};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
 use jiff::{civil::Date, tz::TimeZone};
 use model::{DuplicatePolicy, FileState, PluginPatch, Pricer, UsageRecord, WriteRequest};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -118,6 +118,8 @@ pub enum ChangeSignal {
 /// 写线程的请求入口、变更信号及退出句柄。
 pub struct WriterHandle {
     pub sender: Sender<WriteRequest>,
+    /// 静默更新待提示版本，None 表示删除。
+    pub update_notice: Sender<Option<String>>,
     pub signals: Receiver<ChangeSignal>,
     thread: thread::JoinHandle<Result<(), StoreError>>,
 }
@@ -141,6 +143,9 @@ pub fn spawn_writer(
         .ok_or(StoreError::UnnamedTimeZone)?
         .to_owned();
     let (sender, requests) = unbounded();
+    let (update_notice, notices) = unbounded::<Option<String>>();
+    // 写线程生命周期仍由普通请求通道决定。
+    let notice_guard = update_notice.clone();
     let (notifications, signals) = unbounded();
     let thread = thread::Builder::new()
         .name("pikatok-writer".into())
@@ -158,6 +163,7 @@ pub fn spawn_writer(
                 let _ = notifications.send(ChangeSignal::RollupRebuilt);
             }
 
+            let _notice_guard = notice_guard;
             let mut original_pragmas = None;
             let mut streaming_pragmas: Option<BulkPragmas> = None;
             let mut next_request: Option<WriteRequest> = None;
@@ -166,19 +172,24 @@ pub fn spawn_writer(
                 let first = match next_request.take() {
                     Some(req) => req,
                     None => {
-                        if streaming_pragmas.is_some() {
-                            match requests.recv_timeout(IDLE_CHECKPOINT_DELAY) {
-                                Ok(req) => req,
-                                Err(RecvTimeoutError::Timeout) => {
-                                    finish_streaming_pragmas(&connection, &mut streaming_pragmas)?;
-                                    continue;
-                                }
-                                Err(RecvTimeoutError::Disconnected) => break,
-                            }
+                        let checkpoint = if streaming_pragmas.is_some() {
+                            crossbeam_channel::after(IDLE_CHECKPOINT_DELAY)
                         } else {
-                            match requests.recv() {
+                            crossbeam_channel::never()
+                        };
+                        crossbeam_channel::select_biased! {
+                            recv(notices) -> version => {
+                                let version = version.expect("写线程持有发送端");
+                                crate::write::set_update_notice(&connection, version.as_deref())?;
+                                continue;
+                            }
+                            recv(requests) -> request => match request {
                                 Ok(req) => req,
                                 Err(_) => break,
+                            },
+                            recv(checkpoint) -> _ => {
+                                finish_streaming_pragmas(&connection, &mut streaming_pragmas)?;
+                                continue;
                             }
                         }
                     }
@@ -288,6 +299,7 @@ pub fn spawn_writer(
         })
         .map_err(StoreError::WriterSpawn)?;
     Ok(WriterHandle {
+        update_notice,
         sender,
         signals,
         thread,

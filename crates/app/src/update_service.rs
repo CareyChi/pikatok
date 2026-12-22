@@ -51,6 +51,40 @@ pub fn current_version() -> String {
     )
 }
 
+/// 交接未成功时不生成新标记，手动交接成功后清除旧标记。
+pub fn handoff_notice(restore: Option<RestartPresentation>, succeeded: bool) -> Option<String> {
+    (succeeded && restore.is_some()).then(current_version)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum NoticeAction {
+    Wait,
+    Delete,
+    Show(String),
+}
+
+#[derive(Default)]
+pub struct NoticeWindow {
+    pub visible: bool,
+    pub minimized: bool,
+    pub focused: bool,
+    pub painted: bool,
+    pub card_mode: bool,
+}
+
+impl NoticeWindow {
+    pub fn consume(&self, pending: &mut Option<String>) -> NoticeAction {
+        if !self.visible || self.minimized || !self.focused || !self.painted || self.card_mode {
+            return NoticeAction::Wait;
+        }
+        match pending.take() {
+            Some(version) if version == current_version() => NoticeAction::Show(version),
+            Some(_) => NoticeAction::Delete,
+            None => NoticeAction::Wait,
+        }
+    }
+}
+
 fn resolve_current_version(build_version: Option<&str>, pkg_version: &str) -> String {
     match build_version.map(str::trim) {
         Some(value) if is_valid_build_version(value) => value.to_owned(),
@@ -1359,6 +1393,46 @@ mod tests {
         logging::tests::TempDir,
         update_check::{UpdateAsset, UpdateAvailable},
     };
+
+    #[test]
+    fn only_successful_automatic_handoff_sets_notice() {
+        let automatic = Some(RestartPresentation::Hidden);
+        assert_eq!(handoff_notice(automatic, true), Some(current_version()));
+        assert_eq!(handoff_notice(None, true), None);
+        assert_eq!(handoff_notice(automatic, false), None);
+    }
+
+    #[test]
+    fn restored_notice_waits_for_foreground_and_is_consumed_once() {
+        let mut pending = Some(current_version());
+        let mut window = NoticeWindow {
+            focused: true,
+            painted: true,
+            ..Default::default()
+        };
+        assert_eq!(window.consume(&mut pending), NoticeAction::Wait);
+        window.visible = true;
+        window.minimized = true;
+        assert_eq!(window.consume(&mut pending), NoticeAction::Wait);
+        window.minimized = false;
+        window.focused = false;
+        assert_eq!(window.consume(&mut pending), NoticeAction::Wait);
+        window.focused = true;
+        window.painted = false;
+        assert_eq!(window.consume(&mut pending), NoticeAction::Wait);
+        window.painted = true;
+        window.card_mode = true;
+        assert_eq!(window.consume(&mut pending), NoticeAction::Wait);
+        window.card_mode = false;
+        assert_eq!(
+            window.consume(&mut pending),
+            NoticeAction::Show(current_version())
+        );
+        assert_eq!(window.consume(&mut pending), NoticeAction::Wait);
+        pending = Some("obsolete".into());
+        assert_eq!(window.consume(&mut pending), NoticeAction::Delete);
+        assert_eq!(pending, None);
+    }
 
     fn sample_available(version: &str) -> UpdateAvailable {
         UpdateAvailable {

@@ -1,0 +1,418 @@
+// 通用竖向滚动条组件（ui.md §2.3、§4.3、§4.4）：
+// 表格、请求抽屉、会话阅读器与对话目录、额度块、定价日志共用。
+// - 仅在内容超出可视区至少 1 个物理像素时显示；不占布局宽度。
+// - 长度/可视高度变化时，滑块上沿与长度用 160ms ease-out 过渡；仅 offset 变化时直接跟随。
+// - 消失：滑块上沿固定、底部向上收缩至 0；进行到一半（80ms）时底条从左向右收缩（右缘固定），总长 240ms。
+// - 出现：底条先从右向左展开（右缘固定）；进行到一半（80ms）时滑块从上沿向下延伸至目标长度，总长 240ms。
+// - 消失期间滑块形状锁定在开始消失那一刻显示的值，不随输入再变，且不拦截指针事件。
+// - hold 为真时保持当前形态，不跟随输入变化；Theme.reduce_motion 为真时直接到终态。
+import { FocusPolicy } from "focus_policy.slint";
+import { Theme } from "../theme.slint";
+
+export component ScrollBar inherits Rectangle {
+    // 内容总高度与可视高度
+    in property <length> content_height: 0px;
+    in property <length> visible_height: 0px;
+    // 已滚动的距离（0 到 content_height - visible_height）
+    in property <length> offset: 0px;
+    // 滚动条宽度：默认 8px，额度块 4px
+    in property <length> bar_width: 8px;
+    // 为真时保持当前形态，不跟随输入变化
+    in property <bool> hold: false;
+    // 请求把滚动位置设为新的偏移量
+    callback scroll_to(length);
+
+    width: root.bar_width;
+    background: Theme.transparent_color;
+
+    pure function ease_out_value(t: float) -> float {
+        let u = 1.0 - clamp(t, 0.0, 1.0);
+        return 1.0 - u * u * u;
+    }
+
+    private property <length> raw_scrollable: max(0px, root.content_height - root.visible_height);
+    private property <bool> raw_needed: root.raw_scrollable >= 1phx
+        && root.content_height > 0px
+        && root.visible_height > 0px
+        && root.height > 0px;
+    private property <length> raw_offset: !root.raw_needed ? 0px : clamp(root.offset, 0px, root.raw_scrollable);
+    private property <length> raw_thumb_h: !root.raw_needed ? 0px
+        : min(root.height, max(24px, root.height * root.visible_height / root.content_height));
+    private property <length> raw_thumb_y: !root.raw_needed ? 0px
+        : (root.height - root.raw_thumb_h) * root.raw_offset / root.raw_scrollable;
+
+    private property <bool> initialized: false;
+    private property <bool> vis_target: false;
+
+    // 底条水平展开进度（0 收至右缘，1 铺满 bar_width），右缘始终固定在 root.width
+    private property <bool> track_moving: false;
+    private property <duration> track_started;
+    private property <duration> track_delay: 0ms;
+    private property <duration> track_dur: 0ms;
+    private property <float> track_from: 0.0;
+    private property <float> track_to: 0.0;
+
+    // 滑块上沿与渲染高度（高度为 0 表示完全收起）
+    private property <bool> thumb_moving: false;
+    private property <duration> thumb_started;
+    private property <duration> thumb_delay: 0ms;
+    private property <duration> thumb_dur: 0ms;
+    private property <length> thumb_h_from: 0px;
+    private property <length> thumb_h_to: 0px;
+    private property <length> thumb_y_from: 0px;
+    private property <length> thumb_y_to: 0px;
+    // 仅由 offset 引起的位移直接跟随，不启动时长过渡
+    private property <bool> y_tracks_offset: true;
+
+    private property <length> last_content_h: 0px;
+    private property <length> last_visible_h: 0px;
+    private property <length> last_height: 0px;
+    private property <length> last_offset: 0px;
+
+    private property <duration> track_elapsed: root.track_moving
+        ? max(0ms, animation-tick() - root.track_started) : 0ms;
+    private property <float> track_u: !root.track_moving || root.track_dur == 0ms ? 1.0
+        : clamp((root.track_elapsed - root.track_delay) / root.track_dur, 0.0, 1.0);
+    private property <float> track_p: !root.track_moving ? root.track_to
+        : root.track_from + (root.track_to - root.track_from) * root.ease_out_value(root.track_u);
+
+    private property <duration> thumb_elapsed: root.thumb_moving
+        ? max(0ms, animation-tick() - root.thumb_started) : 0ms;
+    private property <float> thumb_u: !root.thumb_moving || root.thumb_dur == 0ms ? 1.0
+        : clamp((root.thumb_elapsed - root.thumb_delay) / root.thumb_dur, 0.0, 1.0);
+    private property <length> thumb_h: !root.thumb_moving ? root.thumb_h_to
+        : root.thumb_h_from + (root.thumb_h_to - root.thumb_h_from) * root.ease_out_value(root.thumb_u);
+    private property <length> raw_offset_y: !root.raw_needed || root.raw_scrollable <= 0px ? 0px
+        : max(0px, root.height - root.thumb_h) * root.raw_offset / root.raw_scrollable;
+    // 用上一次已记录的输入计算隐藏前/变化前的滑块位置，避免在 changed 回调里误读新输入或陈旧 thumb_y_to
+    private property <length> prev_scrollable: max(0px, root.last_content_h - root.last_visible_h);
+    private property <bool> prev_needed: root.prev_scrollable >= 1phx
+        && root.last_content_h > 0px
+        && root.last_visible_h > 0px
+        && root.last_height > 0px;
+    private property <length> prev_offset_y: !root.prev_needed || root.prev_scrollable <= 0px ? 0px
+        : max(0px, root.last_height - root.thumb_h) * clamp(root.last_offset, 0px, root.prev_scrollable) / root.prev_scrollable;
+    private property <length> thumb_y: root.y_tracks_offset && root.vis_target && root.raw_needed
+        ? root.raw_offset_y
+        : (!root.thumb_moving ? root.thumb_y_to
+            : root.thumb_y_from + (root.thumb_y_to - root.thumb_y_from) * root.ease_out_value(root.thumb_u));
+
+    pure function current_thumb_y() -> length {
+        return root.y_tracks_offset && root.vis_target && root.prev_needed
+            ? root.prev_offset_y
+            : (!root.thumb_moving ? root.thumb_y_to
+                : root.thumb_y_from + (root.thumb_y_to - root.thumb_y_from) * root.ease_out_value(root.thumb_u));
+    }
+
+    // 消失中、隐藏中或 hold 时不拦截指针事件
+    private property <bool> interactive: root.vis_target && !root.hold && root.thumb_h > 0px;
+
+    changed track_elapsed => {
+        if root.track_moving && root.track_elapsed >= root.track_delay + root.track_dur {
+            root.track_from = root.track_to;
+            root.track_moving = false;
+        }
+    }
+
+    changed thumb_elapsed => {
+        if root.thumb_moving && root.thumb_elapsed >= root.thumb_delay + root.thumb_dur {
+            root.thumb_h_from = root.thumb_h_to;
+            root.thumb_y_from = root.thumb_y_to;
+            root.thumb_moving = false;
+            if root.vis_target {
+                root.y_tracks_offset = true;
+            }
+        }
+    }
+
+    function record_inputs() {
+        root.last_content_h = root.content_height;
+        root.last_visible_h = root.visible_height;
+        root.last_height = root.height;
+        root.last_offset = root.offset;
+    }
+
+    function snap_to_target() {
+        let needed = root.raw_needed;
+        root.vis_target = needed;
+        root.track_moving = false;
+        root.track_delay = 0ms;
+        root.track_dur = 0ms;
+        root.track_from = needed ? 1.0 : 0.0;
+        root.track_to = needed ? 1.0 : 0.0;
+
+        root.thumb_moving = false;
+        root.thumb_delay = 0ms;
+        root.thumb_dur = 0ms;
+        root.thumb_h_from = needed ? root.raw_thumb_h : 0px;
+        root.thumb_h_to = needed ? root.raw_thumb_h : 0px;
+        root.thumb_y_from = needed ? root.raw_thumb_y : 0px;
+        root.thumb_y_to = needed ? root.raw_thumb_y : 0px;
+        root.y_tracks_offset = true;
+        root.record_inputs();
+    }
+
+    function freeze() {
+        let cp = root.track_p;
+        let cy = root.current_thumb_y();
+        let ch = root.thumb_h;
+        root.track_moving = false;
+        root.track_delay = 0ms;
+        root.track_dur = 0ms;
+        root.track_from = cp;
+        root.track_to = cp;
+
+        root.thumb_moving = false;
+        root.thumb_delay = 0ms;
+        root.thumb_dur = 0ms;
+        root.thumb_h_from = ch;
+        root.thumb_h_to = ch;
+        root.thumb_y_from = cy;
+        root.thumb_y_to = cy;
+        root.y_tracks_offset = false;
+    }
+
+    function apply_target(allow_size_anim: bool) {
+        let needed = root.raw_needed;
+        let dur = Theme.motion_scrollbar;
+        let delay = Theme.motion_scrollbar_delay;
+        let now = animation-tick();
+
+        if dur == 0ms {
+            root.snap_to_target();
+            return;
+        }
+
+        if !needed {
+            if !root.vis_target {
+                // 已在消失或已隐藏：保持开始消失那一刻的滑块形状，不随输入再变
+                root.record_inputs();
+                return;
+            }
+            // 开始消失：先锁定滑块当前显示的上沿与高度，底部向上收缩至 0；
+            // 进行到一半（80ms）时底条开始从左向右收缩（右缘固定）。
+            let cp = root.track_p;
+            let cy = root.current_thumb_y();
+            let ch = root.thumb_h;
+            root.vis_target = false;
+            root.y_tracks_offset = false;
+
+            root.thumb_y_from = cy;
+            root.thumb_y_to = cy;
+            if ch > 0px {
+                root.thumb_started = now;
+                root.thumb_delay = 0ms;
+                root.thumb_dur = dur;
+                root.thumb_h_from = ch;
+                root.thumb_h_to = 0px;
+                root.thumb_moving = true;
+            } else {
+                root.thumb_h_from = 0px;
+                root.thumb_h_to = 0px;
+                root.thumb_moving = false;
+            }
+
+            if cp > 0.0 {
+                root.track_started = now;
+                root.track_delay = ch > 0px ? delay : 0ms;
+                root.track_dur = dur;
+                root.track_from = cp;
+                root.track_to = 0.0;
+                root.track_moving = true;
+            } else {
+                root.track_from = 0.0;
+                root.track_to = 0.0;
+                root.track_moving = false;
+            }
+            root.record_inputs();
+            return;
+        }
+
+        if !root.vis_target {
+            // 出现（或从消失中途反向恢复）：底条从右向左展开（右缘固定），
+            // 从完全隐藏出现时进行到一半（80ms）滑块从上沿向下延伸至目标长度。
+            let cp = root.track_p;
+            let cy = root.current_thumb_y();
+            let ch = root.thumb_h;
+            let target_h = root.raw_thumb_h;
+            let target_y = root.raw_thumb_y;
+            let wait_thumb = cp < 0.875 && ch <= 0.001px;
+            root.vis_target = true;
+
+            if cp < 1.0 {
+                root.track_started = now;
+                root.track_delay = 0ms;
+                root.track_dur = dur;
+                root.track_from = cp;
+                root.track_to = 1.0;
+                root.track_moving = true;
+            } else {
+                root.track_from = 1.0;
+                root.track_to = 1.0;
+                root.track_moving = false;
+            }
+
+            root.thumb_started = now;
+            root.thumb_delay = wait_thumb ? delay : 0ms;
+            root.thumb_dur = dur;
+            root.thumb_h_from = ch;
+            root.thumb_h_to = target_h;
+            if ch <= 0.001px {
+                // 从 0 延伸出现期间锁定上沿在目标位置，避免随 thumb_h 增长而上移
+                root.thumb_y_from = target_y;
+                root.thumb_y_to = target_y;
+                root.y_tracks_offset = false;
+            } else {
+                root.thumb_y_from = cy;
+                root.thumb_y_to = target_y;
+                root.y_tracks_offset = false;
+            }
+            root.thumb_moving = true;
+            root.record_inputs();
+            return;
+        }
+
+        // 已处于显示目标态：区分“仅 offset 变化”与“尺寸变化”
+        let size_changed = root.content_height != root.last_content_h
+            || root.visible_height != root.last_visible_h
+            || root.height != root.last_height;
+        if size_changed && allow_size_anim {
+            let cy = root.current_thumb_y();
+            let ch = root.thumb_h;
+            let target_h = root.raw_thumb_h;
+            let target_y = root.raw_thumb_y;
+            let rem_delay = root.thumb_moving ? max(0ms, root.thumb_delay - (now - root.thumb_started)) : 0ms;
+            root.record_inputs();
+            if !root.thumb_moving && abs(target_h - ch) <= 0.01px && abs(target_y - cy) <= 0.01px {
+                root.thumb_h_from = target_h;
+                root.thumb_h_to = target_h;
+                root.thumb_y_from = target_y;
+                root.thumb_y_to = target_y;
+                root.y_tracks_offset = true;
+                return;
+            }
+            root.thumb_started = now;
+            root.thumb_delay = rem_delay;
+            root.thumb_dur = dur;
+            root.thumb_h_from = ch;
+            root.thumb_h_to = target_h;
+            if rem_delay > 0ms {
+                root.thumb_y_from = target_y;
+                root.thumb_y_to = target_y;
+                root.y_tracks_offset = false;
+            } else {
+                root.thumb_y_from = cy;
+                root.thumb_y_to = target_y;
+                root.y_tracks_offset = false;
+            }
+            root.thumb_moving = true;
+        } else {
+            root.last_offset = root.offset;
+            if root.thumb_moving && root.thumb_h_from <= 0.001px {
+                let target_y = root.raw_thumb_y;
+                root.thumb_y_from = target_y;
+                root.thumb_y_to = target_y;
+                root.y_tracks_offset = false;
+            } else {
+                root.y_tracks_offset = true;
+            }
+        }
+    }
+
+    function on_input_changed() {
+        if !root.initialized || root.hold {
+            return;
+        }
+        // 首次由 0 变为正高度（挂载后首帧布局完成）时直接到位，不播放出现动画
+        if !root.vis_target && root.last_height <= 0px && root.height > 0px && !root.track_moving && !root.thumb_moving {
+            root.snap_to_target();
+            return;
+        }
+        root.apply_target(true);
+    }
+
+    init => {
+        root.snap_to_target();
+        root.initialized = true;
+    }
+
+    private property <length> watch_content: root.content_height;
+    private property <length> watch_visible: root.visible_height;
+    private property <length> watch_offset: root.offset;
+    private property <length> watch_height: root.height;
+    private property <bool> watch_hold: root.hold;
+    private property <bool> watch_reduce: Theme.reduce_motion;
+
+    changed watch_content => { root.on_input_changed(); }
+    changed watch_visible => { root.on_input_changed(); }
+    changed watch_offset => { root.on_input_changed(); }
+    changed watch_height => { root.on_input_changed(); }
+    changed watch_hold => {
+        if !root.initialized {
+            return;
+        }
+        if root.hold {
+            root.freeze();
+        } else {
+            root.apply_target(true);
+        }
+    }
+    changed watch_reduce => {
+        if root.initialized && Theme.reduce_motion && !root.hold {
+            root.snap_to_target();
+        }
+    }
+
+    i-track := Rectangle {
+        x: root.width * (1.0 - root.track_p);
+        y: Theme.zero;
+        width: root.width * root.track_p;
+        height: root.height;
+        visible: self.width > 0px;
+        clip: true;
+        border-radius: Theme.radius_control;
+        background: Theme.charge_off;
+
+        i-thumb-rect := Rectangle {
+            private property <float> hover_t: i-thumb.has-hover ? 1.0 : 0.0;
+            animate hover_t { duration: i-thumb.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+            // 保持滑块右缘与轨道右缘对齐，轨道收缩/展开时由左缘裁切，不发生横向漂移
+            x: i-track.width - root.width;
+            y: root.thumb_y;
+            width: root.width;
+            height: root.thumb_h;
+            visible: self.height > 0px;
+            border-radius: Theme.radius_control;
+            background: Theme.text.mix(Theme.text_dim, self.hover_t);
+
+            i-thumb := TouchArea {
+                enabled: root.interactive;
+                visible: root.interactive;
+                mouse-cursor: pointer;
+
+                // 拖动滑块：按下时记下起点（换算到 root 坐标系，避免滑块移动引起抖动）
+                private property <length> drag_offset: 0px;
+                private property <length> drag_mouse_y: 0px;
+
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down {
+                        FocusPolicy.release();
+                    }
+                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                        self.drag_offset = root.offset;
+                        self.drag_mouse_y = i-thumb-rect.y + self.mouse-y;
+                    }
+                }
+
+                moved => {
+                    if self.pressed {
+                        let travel = root.height - root.raw_thumb_h;
+                        let delta = travel <= 0px ? 0px
+                            : (i-thumb-rect.y + self.mouse-y - self.drag_mouse_y) * root.raw_scrollable / travel;
+                        root.scroll_to(max(0px, min(root.raw_scrollable, self.drag_offset + delta)));
+                    }
+                }
+            }
+        }
+    }
+}

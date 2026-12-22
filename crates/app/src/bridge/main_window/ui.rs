@@ -33,6 +33,7 @@ slint::slint! {
         StorageData,
         Theme,
         ThemeMode,
+        UpdateNoticeData,
     } from "../../../ui/main.slint";
     import { RefreshData } from "../../../ui/views/settings/refresh.slint";
     import { PluginIcons } from "../../../ui/widgets/plugin_icons.slint";
@@ -69,5 +70,6 @@ slint::slint! {
         StorageData,
         Theme,
         ThemeMode,
+        UpdateNoticeData,
     }
 }

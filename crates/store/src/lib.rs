@@ -35,7 +35,8 @@ pub use query::{
     local_date_range_bounds, query_daily_series, query_first_usage_day, query_hourly_series,
     query_ledger_page, query_overview, query_overview_range_report, query_panel_summary,
     query_rollup_plugin_ids, query_sessions_page, query_stream_stats, query_unpriced_models,
-    query_unpriced_summary, query_usage_groups, query_usage_plugin_ids, query_usage_totals,
+    query_unpriced_summary, query_update_notice, query_usage_groups, query_usage_plugin_ids,
+    query_usage_totals,
 };
 pub use quota::{
     QuotaSnapshot, QuotaState, query_alert_sent, query_quota_snapshots, query_quota_state,

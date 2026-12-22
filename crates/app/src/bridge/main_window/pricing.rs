@@ -10,7 +10,7 @@ use std::{
 };
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use jiff::Zoned;
+use jiff::{Timestamp, Zoned, tz::TimeZone};
 use pricing::{PriceTable, load_overrides, merge_overrides, save_overrides};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use store::{ChangeSignal, open_read_only, query_unpriced_models};
@@ -24,8 +24,8 @@ use self::model::{
 };
 use super::{
     ui::{
-        MainWindow, PricingAxisLabel, PricingData, PricingEditGroup, PricingEditTier,
-        PricingGroupCard, PricingLoadState, PricingModelDetail, PricingModelItem,
+        MainWindow, PriceSourceRow, PricingAxisLabel, PricingData, PricingEditGroup,
+        PricingEditTier, PricingGroupCard, PricingLoadState, PricingModelDetail, PricingModelItem,
         PricingModelSource, PricingRepriceState, PricingTierRow, PricingUnpricedItem,
     },
     views::{Navigation, ViewContext, ViewModule},
@@ -286,13 +286,15 @@ impl Pricing {
         if let Some(window) = self.context.window.upgrade() {
             let data = window.global::<PricingData>();
             data.set_fetching(false);
-            data.set_last_fetch(self.state.source_report.checked_at.as_str().into());
-            let rows: Vec<SharedString> = self
+            data.set_last_fetch(
+                fetch_time(&self.state.source_report.checked_at, &TimeZone::system()).into(),
+            );
+            let rows: Vec<PriceSourceRow> = self
                 .state
                 .source_report
                 .rows
                 .iter()
-                .map(|(id, url, status)| format!("{id} · {status}\n{url}").into())
+                .map(|(id, url, status)| source_row(id, url, status))
                 .collect();
             data.set_source_rows(ModelRc::new(VecModel::from(rows)));
             data.set_fetch_error(
@@ -538,13 +540,14 @@ fn load_pricing_snapshot(data_dir: &Path, db_path: &Path) -> Result<LoadedPricin
             .chain(third.iter().map(|s| (s, crate::tr!("第三方参考价"))))
         {
             if let Some((check, ids)) = layer.checked.get(&source.key()) {
-                cached_sources.entry(source.url.clone()).or_insert_with(|| {
-                    (
-                        format!("{category} · {}", source.id),
-                        check.clone(),
-                        ids.clone(),
-                    )
-                });
+                cached_sources
+                    .entry(source.url.clone())
+                    .or_insert_with(|| model::VerifiedSource {
+                        id: source.id.clone(),
+                        label: format!("{category} · {}", source.id),
+                        checked_at: check.clone(),
+                        ids: ids.clone(),
+                    });
             }
         }
         for p in plugins.into_iter().filter(|p| p.authorized()) {
@@ -589,8 +592,8 @@ fn load_pricing_snapshot(data_dir: &Path, db_path: &Path) -> Result<LoadedPricin
                     .any(|m| m.source_url == row.source_url && m.id == model.id)
                 {
                     crate::tr!("用户定价")
-                } else if let Some((name, _, _)) = cached_sources.get(&row.source_url) {
-                    name.clone()
+                } else if let Some(source) = cached_sources.get(&row.source_url) {
+                    source.label.clone()
                 } else {
                     crate::tr!("官方离线快照")
                 };
@@ -1085,13 +1088,19 @@ fn sync_options(window: &MainWindow) {
 pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor: bool) {
     let data = window.global::<PricingData>();
     if state.source_report.checked_at.is_empty() && !state.cached_sources.is_empty() {
-        if let Some(last) = state.cached_sources.values().map(|(_, at, _)| at).max() {
-            data.set_last_fetch(last.as_str().into());
+        let zone = TimeZone::system();
+        if let Some(last) = state
+            .cached_sources
+            .values()
+            .map(|source| &source.checked_at)
+            .max()
+        {
+            data.set_last_fetch(fetch_time(last, &zone).into());
         }
-        let rows: Vec<SharedString> = state
+        let rows: Vec<_> = state
             .cached_sources
             .iter()
-            .map(|(url, (label, at, _))| format!("{label} · {at}\n{url}").into())
+            .map(|(url, source)| cached_source_row(url, source, &zone))
             .collect();
         data.set_source_rows(ModelRc::new(VecModel::from(rows)));
     }
@@ -1322,11 +1331,32 @@ fn to_slint_source(origin: ModelOrigin) -> PricingModelSource {
     }
 }
 
+fn fetch_time(value: &str, zone: &TimeZone) -> String {
+    match value.parse::<Timestamp>() {
+        Ok(at) => at
+            .to_zoned(zone.clone())
+            .strftime("%Y-%m-%d %H:%M")
+            .to_string(),
+        Err(_) => value.to_owned(),
+    }
+}
+
+fn source_row(id: &str, url: &str, status: &str) -> PriceSourceRow {
+    PriceSourceRow {
+        title: format!("{id} · {status}").into(),
+        url: url.into(),
+    }
+}
+
+fn cached_source_row(url: &str, source: &model::VerifiedSource, zone: &TimeZone) -> PriceSourceRow {
+    source_row(&source.id, url, &fetch_time(&source.checked_at, zone))
+}
+
 fn checked_text(state: &PricingState, model: &pricing::PriceModel, origin: ModelOrigin) -> String {
     if origin == ModelOrigin::Builtin
-        && let Some((_, at, _)) = cached_label(state, model)
+        && let Some(source) = cached_label(state, model)
     {
-        return at.clone();
+        return fetch_time(&source.checked_at, &TimeZone::system());
     }
     model.checked.to_string()
 }
@@ -1338,8 +1368,9 @@ fn cached_label<'a>(
     state
         .cached_sources
         .get(&model.source_url)
-        .filter(|(_, _, ids)| {
-            ids.contains(&model.id) || model.matches.iter().any(|alias| ids.contains(alias))
+        .filter(|source| {
+            source.ids.contains(&model.id)
+                || model.matches.iter().any(|alias| source.ids.contains(alias))
         })
 }
 fn source_label(model: &pricing::PriceModel, state: &PricingState, origin: ModelOrigin) -> String {
@@ -1351,7 +1382,7 @@ fn source_label(model: &pricing::PriceModel, state: &PricingState, origin: Model
             .map(|(name, _)| name.clone())
             .unwrap_or_default(),
         ModelOrigin::Builtin => cached_label(state, model)
-            .map(|(s, _, _)| s.clone())
+            .map(|source| source.label.clone())
             .unwrap_or_else(|| {
                 let host = url::Url::parse(&model.source_url)
                     .ok()

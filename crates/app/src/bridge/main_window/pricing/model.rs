@@ -169,7 +169,13 @@ impl EditValidationErrors {
     }
 }
 
-pub type VerifiedSource = (String, String, std::collections::BTreeSet<String>);
+#[derive(Clone, Debug)]
+pub struct VerifiedSource {
+    pub id: String,
+    pub label: String,
+    pub checked_at: String,
+    pub ids: std::collections::BTreeSet<String>,
+}
 pub type SourceLabels = std::collections::BTreeMap<String, VerifiedSource>;
 
 /// 后台加载一次价格视图所需数据的结果。

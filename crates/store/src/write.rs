@@ -960,3 +960,22 @@ fn read_for_reprice(row: &Row<'_>) -> Result<(i64, Contribution, UsageRecord), S
     };
     Ok((row.get(15)?, item, record))
 }
+
+pub(crate) fn set_update_notice(
+    connection: &Connection,
+    version: Option<&str>,
+) -> Result<(), StoreError> {
+    if let Some(version) = version {
+        connection.execute(
+            "INSERT INTO app_state (key, value) VALUES ('update_notice_version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [version],
+        )?;
+    } else {
+        connection.execute(
+            "DELETE FROM app_state WHERE key = 'update_notice_version'",
+            [],
+        )?;
+    }
+    Ok(())
+}

@@ -114,6 +114,7 @@ pub struct PluginSettings {
     unconfirmed: VecDeque<Option<String>>,
 
     rows: Rc<VecModel<PluginRow>>,
+    quota_rows: Rc<VecModel<PluginRow>>,
     roots: Rc<VecModel<PluginRootRow>>,
     root_ids: Rc<VecModel<SharedString>>,
     streams: Rc<VecModel<PluginStreamRow>>,
@@ -190,6 +191,7 @@ impl PluginSettings {
             queue: VecDeque::new(),
             unconfirmed: VecDeque::new(),
             rows: Rc::default(),
+            quota_rows: Rc::default(),
             roots: Rc::default(),
             root_ids: Rc::default(),
             streams: Rc::default(),
@@ -352,33 +354,43 @@ impl PluginSettings {
     /// 就地更新列表：未换组的行保留其界面实例与键盘焦点。
     fn publish_rows(&self, data: &PluginsData) {
         let order = self.settings.get().plugins.order;
-        let mut next: Vec<PluginRow> = self
-            .entries
-            .iter()
-            .map(|entry| row(entry, self.usage_ids.binary_search(&entry.id).is_ok()))
-            .collect();
-        next.sort_by(|left, right| {
-            group_order(left.group)
-                .cmp(&group_order(right.group))
-                .then_with(|| {
-                    match (
-                        position(&order, left.id.as_str()),
-                        position(&order, right.id.as_str()),
-                    ) {
-                        (Some(left), Some(right)) => left.cmp(&right),
-                        (Some(_), None) => Ordering::Less,
-                        (None, Some(_)) => Ordering::Greater,
-                        (None, None) => left.id.cmp(&right.id),
-                    }
-                })
-        });
+        let (quota, others): (Vec<_>, Vec<_>) =
+            self.entries.iter().partition(|entry| quota_only(entry));
+        let sorted = |entries: Vec<&Entry>| {
+            let mut next: Vec<_> = entries
+                .into_iter()
+                .map(|entry| row(entry, self.usage_ids.binary_search(&entry.id).is_ok()))
+                .collect();
+            next.sort_by(|left, right| {
+                group_order(left.group)
+                    .cmp(&group_order(right.group))
+                    .then_with(|| {
+                        match (
+                            position(&order, left.id.as_str()),
+                            position(&order, right.id.as_str()),
+                        ) {
+                            (Some(left), Some(right)) => left.cmp(&right),
+                            (Some(_), None) => Ordering::Less,
+                            (None, Some(_)) => Ordering::Greater,
+                            (None, None) => left.id.cmp(&right.id),
+                        }
+                    })
+            });
+            next
+        };
+        let mut next = sorted(others);
+        let quota = sorted(quota);
         let mut previous = None;
         for row in &mut next {
             row.group_head = previous != Some(row.group);
             previous = Some(row.group);
         }
 
-        let model = &self.rows;
+        Self::sync_rows(data, &self.rows, next);
+        Self::sync_rows(data, &self.quota_rows, quota);
+    }
+
+    fn sync_rows(data: &PluginsData, model: &VecModel<PluginRow>, next: Vec<PluginRow>) {
         // 行顺序或分组变化会使按下时捕获的索引失效；只刷新文字不打断拖动。
         if (data.get_row_pressed() || !data.get_dragging_id().is_empty())
             && (model.row_count() != next.len()
@@ -663,17 +675,36 @@ impl PluginSettings {
         let (Some(from_entry), Some(to_entry)) = (self.entry(from), self.entry(to)) else {
             return;
         };
-        if from == to || group(from_entry) != group(to_entry) {
+        let quota = quota_only(from_entry);
+        if from == to || quota != quota_only(to_entry) || group(from_entry) != group(to_entry) {
             return;
         }
-        let Some(order) = insert_plugin(
-            self.settings.get().plugins.order,
-            self.entries.iter().map(|e| e.id.as_str()),
-            from,
-            to,
-        ) else {
+        // 补齐全局顺序，只在当前列表原有的位置之间移动。
+        let mut order = self.settings.get().plugins.order;
+        let mut missing: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| !order.contains(&entry.id))
+            .map(|entry| entry.id.clone())
+            .collect();
+        missing.sort_unstable();
+        order.extend(missing);
+        let slots: Vec<_> = order
+            .iter()
+            .enumerate()
+            .filter_map(|(index, id)| {
+                self.entry(id)
+                    .filter(|entry| quota_only(entry) == quota)
+                    .map(|_| index)
+            })
+            .collect();
+        let members = slots.iter().map(|&i| order[i].clone()).collect();
+        let Some(moved) = insert_plugin(members, std::iter::empty(), from, to) else {
             return;
         };
+        for (index, id) in slots.into_iter().zip(moved) {
+            order[index] = id;
+        }
         let sent = self
             .settings
             .update(|settings| settings.plugins.order = order);
@@ -948,6 +979,7 @@ fn register(window: &MainWindow, module: &Rc<RefCell<PluginSettings>>) {
     {
         let module = module.borrow();
         data.set_rows(ModelRc::from(module.rows.clone()));
+        data.set_quota_rows(ModelRc::from(module.quota_rows.clone()));
         data.set_roots(ModelRc::from(module.roots.clone()));
         data.set_root_ids(ModelRc::from(module.root_ids.clone()));
         data.set_streams(ModelRc::from(module.streams.clone()));
@@ -1116,10 +1148,18 @@ fn open_in_file_manager(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// 只有额度能力、没有用量能力且未加载失败的插件归入“账户”分段。
+fn quota_only(entry: &Entry) -> bool {
+    entry.quota && !entry.usage && entry.status != PluginStatus::LoadFailed
+}
+
 /// 分组只由是否发现该客户端的数据决定，与是否启用无关（ui.md §4.6）。
 fn group(entry: &Entry) -> PluginGroup {
     if entry.status == PluginStatus::LoadFailed {
         return PluginGroup::Failed;
+    }
+    if quota_only(entry) {
+        return PluginGroup::Found;
     }
     let found = entry.installed.unwrap_or_else(|| {
         !entry.auto_roots.is_empty() || entry.manual_roots.iter().any(|manual| manual.exists)

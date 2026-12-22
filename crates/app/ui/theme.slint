@@ -380,6 +380,9 @@ export global Theme {
     out property <duration> motion_popup: reduce_motion ? 0ms : 160ms;
     out property <duration> motion_date_popup: reduce_motion ? 0ms : 220ms;
     out property <duration> motion_scroll: reduce_motion ? 0ms : 120ms;
+    // 竖向滚动条：滑块与底条各 160ms，出现/消失错开一半（80ms），总长 240ms（ui.md §2.3）
+    out property <duration> motion_scrollbar: reduce_motion ? 0ms : 160ms;
+    out property <duration> motion_scrollbar_delay: reduce_motion ? 0ms : 80ms;
     out property <duration> motion_back_top_collapse: reduce_motion ? 0ms : 160ms;
     out property <duration> motion_back_top: reduce_motion ? 0ms : 320ms;
     out property <duration> motion_drawer: reduce_motion ? 0ms : 240ms;

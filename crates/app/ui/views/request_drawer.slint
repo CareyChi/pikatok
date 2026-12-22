@@ -8,7 +8,8 @@ import { EscTag } from "../widgets/esc_tag.slint";
 import { LetterMark } from "../widgets/letter_mark.slint";
 import { Tag, TagTone } from "../widgets/tag.slint";
 import { NumText } from "../widgets/num_text.slint";
-import { LedgerData, LedgerScrollBar, RightClose } from "ledger.slint";
+import { ScrollBar } from "../widgets/scroll_bar.slint";
+import { LedgerData, RightClose } from "ledger.slint";
 
 component DetailRow {
     in property <string> label: "";
@@ -534,7 +535,7 @@ export component DetailDrawer inherits Rectangle {
     }
 
     // 自绘滚动条：抽屉右缘内侧（ui.md §4.3）
-    LedgerScrollBar {
+    ScrollBar {
         x: parent.width - self.width;
         y: i-drawer-top.height;
         height: parent.height - i-drawer-top.height;

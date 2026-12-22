@@ -22,7 +22,7 @@ use app::bridge::Bridge;
 use app::bridge::main_window::accounts::{AccountSettings, AccountsConfig, AccountsTarget};
 use app::bridge::main_window::ui::{
     AccountFieldError, AccountsData, AccountsListError, AccountsLoadState, AccountsStep,
-    AccountsTrialState, AlertsData, MainWindow, OverviewData, Theme, ThemeMode,
+    AccountsTrialState, AlertsData, MainWindow, OverviewData, PluginsData, Theme, ThemeMode,
 };
 use app::bridge::main_window::views::{
     MainViews, Navigation, Page, SharedSettings, ViewEnv, ViewModule,
@@ -1169,6 +1169,27 @@ fn views_flows(
     accounts.invoke_cancel_requested();
     screen.anchor(1);
     screen.click(LogicalPosition::new(1095.0, 95.0));
+    assert_eq!(accounts.get_step(), AccountsStep::Choose);
+
+    // 保持选择页打开，写库通知应立即更新可添加的额度插件。
+    let plugins = screen.window.global::<PluginsData>();
+    screen.pump_until("读取额度插件", || !plugins.get_loading());
+    let available = |id: &str| {
+        accounts
+            .get_plugins()
+            .iter()
+            .any(|choice| choice.plugin_id == id)
+    };
+    let id = plugins
+        .get_quota_rows()
+        .iter()
+        .find(|row| row.enabled && available(&row.id))
+        .unwrap()
+        .id;
+    plugins.invoke_enable_toggled(id.clone(), false);
+    screen.pump_until("停用后移除选项", || !available(&id));
+    plugins.invoke_enable_toggled(id.clone(), true);
+    screen.pump_until("启用后恢复选项", || available(&id));
     assert_eq!(accounts.get_step(), AccountsStep::Choose);
 
     // —— 打开指定账户的编辑 ——

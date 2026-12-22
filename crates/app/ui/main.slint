@@ -14,6 +14,7 @@ import { CustomRangeButton, DateRangeData, CalendarDayCell } from "widgets/date_
 import { Toggle } from "widgets/toggle.slint";
 import { ClientBar, ClientBarData, ClientItem, ClientTip, ClientDragOverlay } from "client_bar.slint";
 import { OverviewData, OverviewView } from "views/overview.slint";
+import { UpdateNotice, UpdateNoticeData } from "views/update_notice.slint";
 import { SessionData } from "views/session.slint";
 import { LedgerData } from "views/ledger.slint";
 import { PricingData, PricingView, RepriceIndicator } from "views/pricing.slint";
@@ -31,7 +32,7 @@ import { AlertsData } from "views/settings/alerts.slint";
 import { ProfilesData, ProfileSwitchDialog, ProfileSwitchPhase } from "views/settings/profiles.slint";
 import { UpdateCard } from "views/update_card.slint";
 
-export { FocusPolicy, Theme, ThemeMode, ClientItem, RangeBar, CustomRangeButton, DateRangeData, CalendarDayCell }
+export { UpdateNoticeData, FocusPolicy, Theme, ThemeMode, ClientItem, RangeBar, CustomRangeButton, DateRangeData, CalendarDayCell }
 
 // 各视图的数据全局对象：Rust 侧只能访问在此导出的全局对象
 export {
@@ -1404,6 +1405,12 @@ export component MainWindow inherits Window {
                         }
                     }
                 }
+            }
+
+            // —— 自动升级提示：主内容（含设置覆盖层）之上，拖动层与更新卡片之下（ui.md §4.9）——
+            UpdateNotice {
+                x: (parent.width - self.width) / 2;
+                notice_max_width: max(Theme.zero, parent.width - Theme.space_24 * 2);
             }
 
             // 绘制层独立于主体裁剪；没有触摸区域，手势仍由原客户端栏处理。

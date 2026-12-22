@@ -210,7 +210,86 @@ const MAIN_WINDOW_FADE_FRAME: Duration = Duration::from_millis(8);
 #[cfg(target_os = "windows")]
 const MAIN_WINDOW_FIRST_PAINT_TIMEOUT: Duration = Duration::from_millis(300);
 
+struct UpdateNotice {
+    pending: Option<String>,
+    writer: Sender<Option<String>>,
+    generation: u64,
+    showing: bool,
+}
+
+impl UpdateNotice {
+    fn save(&self) {
+        if let Err(error) = self.writer.send(self.pending.clone()) {
+            eprintln!("提交自动升级提示标记失败：{error}");
+        }
+    }
+}
+
+fn request_notice_frame(main: &MainWindow) {
+    if UPDATE_NOTICE.with_borrow(|state| state.as_ref().is_some_and(|s| s.pending.is_some())) {
+        main.window().request_redraw();
+    }
+}
+
+fn dismiss_notice(main: &MainWindow) {
+    UPDATE_NOTICE.with_borrow_mut(|state| {
+        let Some(state) = state else { return };
+        state.generation = state.generation.wrapping_add(1);
+        if std::mem::take(&mut state.showing) {
+            let data = main.global::<app::bridge::main_window::ui::UpdateNoticeData>();
+            data.set_dismiss_serial(data.get_dismiss_serial().wrapping_add(1));
+        }
+    });
+}
+
+// 与面板揭幕一致，等 RedrawRequested 返回、Slint 绘制后再检查前台状态。
+fn notice_after_paint(main: &slint::Weak<MainWindow>) {
+    use app::update_service::{NoticeAction, NoticeWindow};
+    #[cfg(windows)]
+    if UPDATE_HANDOFF_BUSY.get() {
+        return;
+    }
+    let Some(generation) = UPDATE_NOTICE.with_borrow(|state| {
+        let state = state.as_ref()?;
+        state.pending.as_ref().map(|_| state.generation)
+    }) else {
+        return;
+    };
+    let main = main.clone();
+    slint::Timer::single_shot(Duration::ZERO, move || {
+        let Some(main) = main.upgrade() else { return };
+        let Some((minimized, focused)) = main
+            .window()
+            .with_winit_window(|w| (w.is_minimized() == Some(true), w.has_focus()))
+        else {
+            return;
+        };
+        UPDATE_NOTICE.with_borrow_mut(|state| {
+            let Some(state) = state else { return };
+            let window = NoticeWindow {
+                visible: main.window().is_visible(),
+                minimized,
+                focused,
+                painted: generation == state.generation,
+                card_mode: main.get_update_card_mode(),
+            };
+            match window.consume(&mut state.pending) {
+                NoticeAction::Wait => return,
+                NoticeAction::Delete => {}
+                NoticeAction::Show(version) => {
+                    let data = main.global::<app::bridge::main_window::ui::UpdateNoticeData>();
+                    data.set_version(version.into());
+                    data.set_show_serial(data.get_show_serial().wrapping_add(1));
+                    state.showing = true;
+                }
+            }
+            state.save();
+        });
+    });
+}
+
 thread_local! {
+    static UPDATE_NOTICE: RefCell<Option<UpdateNotice>> = const { RefCell::new(None) };
     /// 界面线程的事件处理：各事件源把数据放进通道后唤醒它。
     static UI_PUMP: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
     /// 界面线程持有的共享设置弱引用，供跨线程事件投递回事件循环时读取。
@@ -1682,6 +1761,7 @@ where
             main_window.set_is_maximized(self.geometry.maximized);
         }
         self.visible = true;
+        request_notice_frame(main_window);
         self.shown_before = true;
 
         #[cfg(target_os = "windows")]
@@ -1767,6 +1847,7 @@ where
         let _ = self.cancel_show_fade(main_window, CancelFade::Discard);
         self.flush_geometry();
         self.visible = false;
+        dismiss_notice(main_window);
         let _ = main_window.hide();
     }
 }
@@ -2086,6 +2167,7 @@ fn register_window_callbacks<R>(
                     }
                     views.window_minimized();
                 }
+                dismiss_notice(&m);
                 m.window().with_winit_window(|w| w.set_minimized(true));
             }
         });
@@ -2162,6 +2244,12 @@ fn register_window_callbacks<R>(
                     }
                 }
                 match event {
+                    winit::event::WindowEvent::RedrawRequested => notice_after_paint(&main_weak),
+                    winit::event::WindowEvent::Focused(true) => {
+                        if let Some(m) = main_weak.upgrade() {
+                            request_notice_frame(&m);
+                        }
+                    }
                     winit::event::WindowEvent::ThemeChanged(theme) => {
                         if let (Some(p), Some(m)) = (panel_weak.upgrade(), main_weak.upgrade()) {
                             apply_winit_theme(&p, Some(&m), Some(*theme));
@@ -2179,8 +2267,14 @@ fn register_window_callbacks<R>(
                                     (w.is_maximized(), w.is_minimized().unwrap_or(false))
                                 })
                                 .unwrap_or((false, false));
+                            let collapsed = minimized || size.width == 0 || size.height == 0;
+                            if collapsed {
+                                dismiss_notice(&m);
+                            } else {
+                                request_notice_frame(&m);
+                            }
                             if let Some(views) = views.upgrade() {
-                                if minimized || size.width == 0 || size.height == 0 {
+                                if collapsed {
                                     let run_shown =
                                         ctrl.borrow_mut().cancel_show_fade(&m, CancelFade::Flush);
                                     if run_shown {
@@ -2983,6 +3077,7 @@ fn run_ui<C: 'static>(
             install_dir,
         } => {
             let restore = handoff.restore;
+            let notice_main = main_window.as_weak();
             let handoff_backup = handoff.clone();
             let backup_install_dir = install_dir.clone();
             let cleanup_logger = Arc::clone(&logger);
@@ -3006,6 +3101,9 @@ fn run_ui<C: 'static>(
                             if restore.is_some() {
                                 let _ = slint::invoke_from_event_loop(move || {
                                     UPDATE_HANDOFF_BUSY.set(false);
+                                    if let Some(main) = notice_main.upgrade() {
+                                        request_notice_frame(&main);
+                                    }
                                     if let Err(error) = logged {
                                         eprintln!("记录自动更新清理错误失败：{error}");
                                     }
@@ -3033,9 +3131,18 @@ fn run_ui<C: 'static>(
                         })?;
                     Ok(())
                 })();
+                // 旧进程退出且平台初始化成功后才提交标记。
+                let version = app::update_service::handoff_notice(restore, result.is_ok());
                 if let Err(error) = result {
                     fail_handoff_startup(error);
+                    return;
                 }
+                UPDATE_NOTICE.with_borrow_mut(|state| {
+                    if let Some(state) = state {
+                        state.pending = version;
+                        state.save();
+                    }
+                });
             })));
 
             if let Some(presentation) = restore {
@@ -3608,6 +3715,24 @@ fn assemble(
         usage
             .control
             .set_refresh_interval(Duration::from_secs(settings.general.usage_refresh_secs))?;
+        let pending = match &startup {
+            UiStartup::Normal(_) => {
+                let path = db_path.clone();
+                thread::Builder::new()
+                    .name("pikatok-update-notice".into())
+                    .spawn(move || store::query_update_notice(&store::open_read_only(path)?))?
+                    .join()
+                    .map_err(|_| io::Error::other("读取自动升级提示标记的线程异常退出"))??
+            }
+            #[cfg(windows)]
+            UiStartup::Handoff { .. } => None,
+        };
+        UPDATE_NOTICE.set(Some(UpdateNotice {
+            pending,
+            writer: writer.update_notice.clone(),
+            generation: 0,
+            showing: false,
+        }));
         run_ui(
             UiContext {
                 data_dir,

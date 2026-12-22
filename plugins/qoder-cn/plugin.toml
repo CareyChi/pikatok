@@ -12,6 +12,139 @@ kind = "agent"
 notes = "适配客户端 1.1.69–1.1.106：会话 projects/**/*.jsonl（含子代理记录）；input_tokens 含缓存读取；无 token 的记录不产出"
 notice = "Qoder CLI官方默认不对外暴露用量信息，如果您此前未曾手动修改相关环境变量，则只能记录在本软件中开启开关后的用量数据"
 
+prices_json = '''
+{
+  "schedules": [
+    {
+      "id": "deepseek-cn",
+      "utc_offset_minutes": 480,
+      "peak": [
+        {
+          "days": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "start": "09:00",
+          "end": "12:00"
+        },
+        {
+          "days": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "start": "14:00",
+          "end": "18:00"
+        }
+      ],
+      "holidays": "cn",
+      "source_url": "https://api-docs.deepseek.com/quick_start/pricing",
+      "checked": "2026-12-22"
+    }
+  ],
+  "models": [
+    {
+      "id": "dfmodel",
+      "name": "DeepSeek V4.1 Flash",
+      "match": [
+        "dfmodel"
+      ],
+      "provider": "deepseek",
+      "currency": "USD",
+      "basis": "prompt_total",
+      "source_url": "https://api-docs.deepseek.com/quick_start/pricing",
+      "checked": "2026-12-23",
+      "prices": [
+        {
+          "from": "2026-09-10T04:00:00Z",
+          "service_tier": "standard",
+          "input": "0.30",
+          "cache_read": "0.006",
+          "output": "1.20",
+          "schedule": "deepseek-cn",
+          "off_peak": {
+            "input": "0.15",
+            "cache_read": "0.003",
+            "output": "0.60"
+          }
+        }
+      ]
+    },
+    {
+      "id": "mmodel_latest",
+      "name": "MiniMax-M4",
+      "match": [
+        "mmodel_latest"
+      ],
+      "provider": "minimax",
+      "currency": "USD",
+      "basis": "prompt_total",
+      "source_url": "https://platform.minimax.io/docs/guides/pricing-paygo",
+      "checked": "2026-12-23",
+      "prices": [
+        {
+          "from": "2026-12-05T00:00:00+08:00",
+          "service_tier": "standard",
+          "input": "0.80",
+          "output": "3.10",
+          "cache_read": "0.05"
+        }
+      ]
+    },
+    {
+      "id": "qmodel_latest",
+      "name": "Qwen4-Max",
+      "match": [
+        "qmodel_latest"
+      ],
+      "provider": "qwen",
+      "currency": "USD",
+      "basis": "prompt_total",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/qwen4-max",
+      "checked": "2026-12-23",
+      "prices": [
+        {
+          "from": "2026-11-16",
+          "service_tier": "standard",
+          "prompt_max": 1000000,
+          "input": "1.5",
+          "output": "4.5",
+          "cache_read": "0.075"
+        }
+      ]
+    },
+    {
+      "id": "qfmodel",
+      "name": "Qwen3.8-Flash",
+      "match": [
+        "qfmodel"
+      ],
+      "provider": "qwen",
+      "currency": "USD",
+      "basis": "prompt_total",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/qwen3-8-flash",
+      "checked": "2026-12-23",
+      "prices": [
+        {
+          "from": "2026-08-27",
+          "service_tier": "standard",
+          "prompt_max": 1000000,
+          "input": "0.15",
+          "output": "0.47",
+          "cache_read": "0.016",
+          "cache_write_5m": "0.2"
+        }
+      ]
+    }
+  ]
+}
+'''
+
 [detect]
 commands = ["qoder-cn"]
 paths = ["{home}/.local/bin/qoder-cn", "{home}/.local/bin/qoder-cn.exe", "{env:APPDATA}/npm/qoder-cn.cmd"]

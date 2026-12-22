@@ -1463,3 +1463,23 @@ fn coalesced_usage_batches_commit_records_rollup_and_files_atomically() {
         .unwrap();
     assert_eq!(files_count, 2);
 }
+
+#[test]
+fn update_notice_survives_restart_until_removed() {
+    let dir = TestDir::new();
+    let read = || crate::query_update_notice(&open_read_only(dir.db()).unwrap()).unwrap();
+    let start = || spawn_writer(open(dir.db()).unwrap(), fixed_price(1), TimeZone::UTC).unwrap();
+    let writer = start();
+    assert_eq!(read(), None);
+    writer.update_notice.send(Some("1.0".into())).unwrap();
+    writer.join().unwrap();
+    assert_eq!(read().as_deref(), Some("1.0"));
+    let writer = start();
+    writer.update_notice.send(Some("1.1".into())).unwrap();
+    writer.join().unwrap();
+    assert_eq!(read().as_deref(), Some("1.1"));
+    let writer = start();
+    writer.update_notice.send(None).unwrap();
+    writer.join().unwrap();
+    assert_eq!(read(), None);
+}

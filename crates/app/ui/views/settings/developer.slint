@@ -5,6 +5,9 @@ import { Select } from "../../widgets/select.slint";
 import { RefreshData } from "refresh.slint";
 import { StorageData, WrappedText } from "data.slint";
 import { SectionHeading, FieldRow, FieldText, ErrorText } from "currency.slint";
+import { Button } from "../../widgets/button.slint";
+import { UpdateNoticeData } from "../update_notice.slint";
+import { AboutData } from "about.slint";
 
 export global DeveloperData {
     in-out property <bool> unlocked;
@@ -112,6 +115,19 @@ export component DeveloperSection inherits VerticalLayout {
 
     if DeveloperData.save_failed : ErrorText {
         text: @tr("保存失败");
+    }
+
+    FieldRow {
+        label: @tr("自动升级提示");
+
+        Button {
+            text: @tr("显示");
+            accessible-label: @tr("自动升级提示");
+            clicked => {
+                UpdateNoticeData.version = AboutData.version;
+                UpdateNoticeData.show_serial += 1;
+            }
+        }
     }
 
     FieldRow {

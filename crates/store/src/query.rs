@@ -1785,6 +1785,16 @@ pub(crate) fn read_optional_money(
     }
 }
 
+pub fn query_update_notice(connection: &Connection) -> Result<Option<String>, StoreError> {
+    Ok(connection
+        .query_row(
+            "SELECT value FROM app_state WHERE key = 'update_notice_version'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
 #[cfg(test)]
 #[path = "query_tests.rs"]
 mod tests;

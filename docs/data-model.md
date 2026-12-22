@@ -144,7 +144,7 @@
 
 ### `app_state`
 
-`key` TEXT PK、`value` TEXT。键 `rollup_tz`：`daily_rollup` 所依据的系统时区（IANA 名），由 `RebuildRollup` 在同一事务写入。键 `purge_before`（数据清理时写入）：数据清理的截止日期（本地日期 `YYYY-MM-DD`，与 `daily_rollup.day` 同口径），此后入库的早于该日期的记录直接丢弃，避免整体重读的文件把已清理的记录恢复（K09）。
+`key` TEXT PK、`value` TEXT。键 `rollup_tz`：`daily_rollup` 所依据的系统时区（IANA 名），由 `RebuildRollup` 在同一事务写入。键 `purge_before`（数据清理时写入）：数据清理的截止日期（本地日期 `YYYY-MM-DD`，与 `daily_rollup.day` 同口径），此后入库的早于该日期的记录直接丢弃，避免整体重读的文件把已清理的记录恢复（K09）。键 `update_notice_version`：静默更新成功后待提示的版本号（与标题栏显示的版本字符串相同），开始显示提示时删除；与当前版本不一致时只删除不显示，手动更新交接时清除（[ui.md](ui.md) §4.9）。
 
 ### `quota_accounts`
 

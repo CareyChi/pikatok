@@ -122,6 +122,7 @@ export global PluginsData {
     in property <bool> save_failed;
     in property <bool> open_failed;
     in property <[PluginRow]> rows;
+    in-out property <[PluginRow]> quota_rows;
 
     // 展开行
     in property <string> expanded_id;
@@ -166,6 +167,10 @@ export global PluginsData {
     in-out property <bool> row_pressed;
     in-out property <string> dragging_id;
     in-out property <PluginGroup> dragging_group: PluginGroup.found;
+    // 拖动所在列表：0 为“插件”分段，1 为“订阅额度插件”
+    in-out property <int> drag_list: -1;
+    // 拖动预览是否显示能力标签
+    in-out property <bool> drag_show_tags: true;
     // 指针在窗口中的纵坐标
     in-out property <length> drag_y;
     in-out property <string> drop_target_id;
@@ -201,6 +206,8 @@ export global PluginsData {
         self.source_index = -1;
         self.target_index = -1;
         self.dragging_id = "";
+        self.drag_list = -1;
+        self.drag_show_tags = true;
         self.drop_target_id = "";
     }
 
@@ -242,7 +249,7 @@ component DimText inherits BodyText {
     color: Theme.text_dim;
 }
 
-component SubHeading inherits Text {
+export component SubHeading inherits Text {
     color: Theme.text_dim;
     font-size: Theme.font_size_sm;
     font-family: Theme.font_ui;
@@ -462,6 +469,10 @@ component PluginSummary inherits Rectangle {
     in property <bool> passive;
     in property <PluginRow> info;
     in property <bool> expanded;
+    // 是否显示能力标签；不显示时保留列宽
+    in property <bool> show_tags: true;
+    // 拖动所在列表：0 为“插件”分段，1 为“订阅额度插件”
+    in property <int> list_id: 0;
     callback clicked();
 
     horizontal-stretch: 1;
@@ -629,8 +640,8 @@ component PluginSummary inherits Rectangle {
             }
         }
 
-        // 固定宽度使各行的能力与来源对齐
-        DimText {
+        // 固定宽度使各行的能力与来源对齐；不显示能力标签时保留列宽
+        if root.show_tags: DimText {
             width: 64px;
             text: root.info.usage && root.info.quota ? @tr("用量 · 额度")
                 : root.info.usage ? @tr("用量")
@@ -638,6 +649,9 @@ component PluginSummary inherits Rectangle {
                 : "";
             wrap: no-wrap;
             overflow: elide;
+        }
+        if !root.show_tags: Rectangle {
+            width: 64px;
         }
 
         VerticalLayout {
@@ -672,6 +686,8 @@ component PluginSummary inherits Rectangle {
         PluginsData.drag_x = x;
         PluginsData.drag_y = y;
         PluginsData.notice_tip = "";
+        PluginsData.drag_list = root.list_id;
+        PluginsData.drag_show_tags = root.show_tags;
         PluginsData.dragging_id = root.info.id;
     }
 
@@ -757,6 +773,8 @@ component PluginHeader inherits HorizontalLayout {
     in property <length> slot_height;
     in property <bool> passive;
     in property <PluginRow> info;
+    in property <bool> show_tags: true;
+    in property <int> list_id: 0;
     property <bool> on: root.info.enabled;
 
     // 开关点击时自行改写 checked，之后以数据为准
@@ -788,6 +806,8 @@ component PluginHeader inherits HorizontalLayout {
         passive: root.passive;
         info: root.info;
         expanded: PluginsData.expanded_id == root.info.id;
+        show_tags: root.show_tags;
+        list_id: root.list_id;
         clicked => {
             PluginsData.expand_toggled(root.info.id);
         }
@@ -846,6 +866,7 @@ export component PluginDragPreview inherits Rectangle {
         width: parent.width;
         row_height: parent.height;
         info: PluginsData.drag_row;
+        show_tags: PluginsData.drag_show_tags;
         passive: true;
     }
 }
@@ -1092,6 +1113,121 @@ component PluginDetail inherits VerticalLayout {
     }
 }
 
+// “插件”分段与账户分段共用的插件行列表：逐行渲染、展开详情、拖动让位与落位
+export component PluginList inherits VerticalLayout {
+    in property <[PluginRow]> rows;
+    // 是否显示能力标签；默认显示
+    in property <bool> show_tags: true;
+    in property <length> visible_top;
+    in property <length> visible_bottom;
+    // 拖动所在列表：0 为“插件”分段，1 为“订阅额度插件”
+    in property <int> list_id: 0;
+
+    spacing: Theme.zero;
+
+    // 列表重载更换行数据时收起特别提示，避免已移除行的提示残留
+    private property <[PluginRow]> rows_in: root.rows;
+    changed rows_in => {
+        PluginsData.notice_tip = "";
+    }
+    private property <bool> dragging_here: PluginsData.dragging_id != ""
+        && PluginsData.drag_list == root.list_id;
+    private property <bool> pointer_in_viewport: PluginsData.drag_y >= root.visible_top
+        && PluginsData.drag_y < root.visible_bottom;
+    private property <bool> pointer_x_in_list: PluginsData.drag_x >= root.absolute-position.x
+        && PluginsData.drag_x < root.absolute-position.x + root.width;
+
+    for item[index] in root.rows: VerticalLayout {
+        if item.group_head: VerticalLayout {
+            padding-top: Theme.space_8;
+            padding-bottom: Theme.space_4;
+            SubHeading {
+                text: item.group == PluginGroup.found ? @tr("已安装")
+                    : item.group == PluginGroup.missing ? @tr("未安装")
+                    : @tr("加载失败");
+                color: item.group == PluginGroup.failed ? Theme.low_text : Theme.text_dim;
+            }
+        }
+        slot := Rectangle {
+            height: body.preferred-height;
+            property <bool> source: PluginsData.dragging_id == item.id;
+            property <bool> group_first: index == 0 || root.rows[index - 1].group != item.group;
+            property <bool> group_last: index == root.rows.length - 1 || root.rows[index + 1].group != item.group;
+            // 拖到另一列表上方时按本列表边界处理
+            property <bool> boundary: root.dragging_here
+                && PluginsData.dragging_group == item.group
+                && root.pointer_in_viewport
+                && root.pointer_x_in_list
+                && ((PluginsData.drag_y < root.absolute-position.y && self.group_first)
+                    || (PluginsData.drag_y >= root.absolute-position.y + root.height && self.group_last));
+            property <bool> hit: root.dragging_here
+                && PluginsData.dragging_group == item.group
+                && ((root.pointer_in_viewport
+                    && PluginsData.drag_x >= self.absolute-position.x
+                    && PluginsData.drag_x < self.absolute-position.x + self.width
+                    && PluginsData.drag_y >= self.absolute-position.y
+                    && PluginsData.drag_y < self.absolute-position.y + self.height)
+                    || self.boundary);
+            changed hit => {
+                if !PluginsData.landing {
+                    if self.hit {
+                        let next_y = ReorderRules.landing_top(self.absolute-position.y, self.height, PluginsData.source_height, index > PluginsData.source_index);
+                        if PluginsData.drop_target_id != item.id {
+                            PluginsData.drop_target_id = item.id;
+                        }
+                        if PluginsData.target_index != index {
+                            PluginsData.target_index = index;
+                        }
+                        if PluginsData.target_y != next_y {
+                            PluginsData.target_y = next_y;
+                        }
+                    } else if PluginsData.drop_target_id == item.id {
+                        PluginsData.drop_target_id = "";
+                    }
+                }
+            }
+            property <length> offset: self.source || PluginsData.dragging_id == ""
+                || PluginsData.drop_target_id == "" || (PluginsData.landing && !PluginsData.dropping) ? Theme.zero
+                : ReorderRules.shift(index, PluginsData.source_index, PluginsData.target_index, PluginsData.source_height);
+            animate offset { duration: PluginsData.dragging_id == "" ? Theme.motion_instant : Theme.motion_reorder; easing: ease-out; }
+            body := Rectangle {
+                y: slot.offset;
+                width: slot.width;
+                height: self.preferred-height;
+                opacity: slot.source ? 0 : 1;
+                background: Theme.surface;
+                VerticalLayout {
+                    PluginHeader {
+                        info: item;
+                        slot: index;
+                        slot_x: slot.absolute-position.x;
+                        slot_y: slot.absolute-position.y;
+                        slot_width: slot.width;
+                        slot_height: slot.height;
+                        show_tags: root.show_tags;
+                        list_id: root.list_id;
+                    }
+                    if PluginsData.expanded_id == item.id: PluginDetail { }
+                    Rectangle { height: Theme.border_width; background: Theme.hairline; }
+                }
+            }
+        }
+    }
+
+    Timer {
+        interval: max(Theme.motion_next_tick, Theme.motion_reorder);
+        running: PluginsData.landing && PluginsData.drag_list == root.list_id;
+        triggered => {
+            let from = PluginsData.dragging_id;
+            let to = PluginsData.dropping ? PluginsData.drop_target_id : "";
+            PluginsData.end_drag();
+            if from != "" && to != "" && from != to {
+                PluginsData.reorder_requested(from, to);
+            }
+        }
+    }
+}
+
 export component PluginsSection inherits VerticalLayout {
     in property <length> visible_top;
     in property <length> visible_bottom;
@@ -1137,90 +1273,10 @@ export component PluginsSection inherits VerticalLayout {
         color: Theme.text_dim;
     }
 
-    // 列表重载更换行数据时收起特别提示，避免已移除行的提示残留
-    private property <[PluginRow]> rows_in: PluginsData.rows;
-    changed rows_in => {
-        PluginsData.notice_tip = "";
-    }
-
-    VerticalLayout {
-        for item[index] in PluginsData.rows: VerticalLayout {
-            if item.group_head: VerticalLayout {
-                padding-top: Theme.space_8;
-                padding-bottom: Theme.space_4;
-                SubHeading {
-                    text: item.group == PluginGroup.found ? @tr("已安装")
-                        : item.group == PluginGroup.missing ? @tr("未安装")
-                        : @tr("加载失败");
-                    color: item.group == PluginGroup.failed ? Theme.low_text : Theme.text_dim;
-                }
-            }
-            slot := Rectangle {
-                height: body.preferred-height;
-                property <bool> source: PluginsData.dragging_id == item.id;
-                property <bool> hit: PluginsData.dragging_id != ""
-                    && PluginsData.dragging_group == item.group
-                    && PluginsData.drag_y >= root.visible_top
-                    && PluginsData.drag_y < root.visible_bottom
-                    && PluginsData.drag_x >= self.absolute-position.x
-                    && PluginsData.drag_x < self.absolute-position.x + self.width
-                    && PluginsData.drag_y >= self.absolute-position.y
-                    && PluginsData.drag_y < self.absolute-position.y + self.height;
-                changed hit => {
-                    if !PluginsData.landing {
-                        if self.hit {
-                            let next_y = ReorderRules.landing_top(self.absolute-position.y, self.height, PluginsData.source_height, index > PluginsData.source_index);
-                            if PluginsData.drop_target_id != item.id {
-                                PluginsData.drop_target_id = item.id;
-                            }
-                            if PluginsData.target_index != index {
-                                PluginsData.target_index = index;
-                            }
-                            if PluginsData.target_y != next_y {
-                                PluginsData.target_y = next_y;
-                            }
-                        } else if PluginsData.drop_target_id == item.id {
-                            PluginsData.drop_target_id = "";
-                        }
-                    }
-                }
-                property <length> offset: self.source || PluginsData.dragging_id == ""
-                    || PluginsData.drop_target_id == "" || (PluginsData.landing && !PluginsData.dropping) ? Theme.zero
-                    : ReorderRules.shift(index, PluginsData.source_index, PluginsData.target_index, PluginsData.source_height);
-                animate offset { duration: PluginsData.dragging_id == "" ? Theme.motion_instant : Theme.motion_reorder; easing: ease-out; }
-                body := Rectangle {
-                    y: slot.offset;
-                    width: slot.width;
-                    height: self.preferred-height;
-                    opacity: slot.source ? 0 : 1;
-                    background: Theme.surface;
-                    VerticalLayout {
-                        PluginHeader {
-                            info: item;
-                            slot: index;
-                            slot_x: slot.absolute-position.x;
-                            slot_y: slot.absolute-position.y;
-                            slot_width: slot.width;
-                            slot_height: slot.height;
-                        }
-                        if PluginsData.expanded_id == item.id: PluginDetail { }
-                        Rectangle { height: Theme.border_width; background: Theme.hairline; }
-                    }
-                }
-            }
-        }
-    }
-    Timer {
-        interval: max(Theme.motion_next_tick, Theme.motion_reorder);
-        running: PluginsData.landing;
-        triggered => {
-            let from = PluginsData.dragging_id;
-            let to = PluginsData.dropping ? PluginsData.drop_target_id : "";
-            PluginsData.end_drag();
-            if from != "" && to != "" && from != to {
-                PluginsData.reorder_requested(from, to);
-            }
-        }
+    PluginList {
+        rows: PluginsData.rows;
+        visible_top: root.visible_top;
+        visible_bottom: root.visible_bottom;
     }
 }
 

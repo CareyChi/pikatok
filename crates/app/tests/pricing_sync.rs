@@ -1395,3 +1395,158 @@ fn interrupted_scoped_reprice_resumes_or_reverses_only_necessary_groups() {
         writer.join().unwrap();
     }
 }
+
+#[test]
+fn qoder_embedded_prices_reprice_only_its_own_effective_history() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    app::resources::init(
+        &root.join("plugins"),
+        &root.join("crates/pricing/data/prices.json"),
+    )
+    .unwrap();
+    let dir = TestDir::new();
+    let db = dir.db_path();
+    let empty = parse_price_table(r#"{"models":[]}"#).unwrap();
+    let writer = spawn_writer(
+        open(&db).unwrap(),
+        make_pricer(Arc::new(empty)),
+        TimeZone::UTC,
+    )
+    .unwrap();
+    wait_signals(&writer.signals, 1, |s| {
+        matches!(s, ChangeSignal::RollupRebuilt)
+    });
+    writer
+        .sender
+        .send(WriteRequest::PluginRegistered {
+            id: "qoder-cn".into(),
+            installed: Some(false),
+        })
+        .unwrap();
+    wait_signals(&writer.signals, 1, |s| {
+        matches!(s, ChangeSignal::PluginChanged { .. })
+    });
+    let ids = ["dfmodel", "mmodel_latest", "qmodel_latest", "qfmodel"];
+    for plugin in ["qoder-cn", "example-plugin"] {
+        let mut records = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            let mut row = synthetic_record(i as u64 + 1, None, id, 500_000, 500_000);
+            row.plugin_id = plugin.into();
+            row.ts = "2026-12-21T02:00:00Z".parse().unwrap();
+            if plugin == "qoder-cn" && *id == "mmodel_latest" {
+                row.ts = "2026-12-04T16:00:00Z".parse().unwrap();
+            }
+            row.tokens.cache_read = 100_000;
+            records.push((row, DuplicatePolicy::Ignore));
+        }
+        if plugin == "qoder-cn" {
+            let mut early = synthetic_record(10, None, "mmodel_latest", 500_000, 500_000);
+            early.plugin_id = plugin.into();
+            early.ts = "2026-12-04T15:59:59Z".parse().unwrap();
+            records.push((early, DuplicatePolicy::Ignore));
+            let mut off = synthetic_record(11, None, "dfmodel", 500_000, 500_000);
+            off.plugin_id = plugin.into();
+            off.ts = "2026-12-20T02:00:00Z".parse().unwrap();
+            off.tokens.cache_read = 100_000;
+            records.push((off, DuplicatePolicy::Ignore));
+            for (key, model, write_5m, write_1h) in [
+                (12, "qmodel_latest", 1_000_000, 0),
+                (13, "qfmodel", 1_000_000, 0),
+                (14, "qfmodel", 0, 1_000_000),
+            ] {
+                let mut row = synthetic_record(key, None, model, 0, 0);
+                row.plugin_id = plugin.into();
+                row.ts = "2026-12-21T02:00:00Z".parse().unwrap();
+                row.tokens.cache_write_5m = write_5m;
+                row.tokens.cache_write_1h = write_1h;
+                records.push((row, DuplicatePolicy::Ignore));
+            }
+        }
+        let mut file = synthetic_file();
+        file.plugin_id = plugin.into();
+        writer
+            .sender
+            .send(WriteRequest::Usage { records, file })
+            .unwrap();
+        wait_signals(&writer.signals, 1, |s| {
+            matches!(s, ChangeSignal::Usage { .. })
+        });
+    }
+    let reader = open_read_only(&db).unwrap();
+    let unknown: i64 = reader
+        .query_row(
+            "SELECT count(*) FROM usage_events WHERE cost IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(unknown, 13);
+    let report =
+        app::pricing_sync::sync_pricing(&dir.0, &db, &writer.sender, &writer.signals).unwrap();
+    assert!(report.plugin_price_errors.is_empty());
+    let priced: i64 = reader.query_row("SELECT count(*) FROM usage_events WHERE plugin_id='qoder-cn' AND cost > 0 AND status=?1", [PricingStatus::Priced as i64], |r| r.get(0)).unwrap();
+    assert_eq!(priced, 6);
+    let other: i64 = reader
+        .query_row(
+            "SELECT count(*) FROM usage_events WHERE plugin_id='example-plugin' AND cost IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(other, 4);
+    let cutover = "2026-12-04T16:00:00Z"
+        .parse::<Timestamp>()
+        .unwrap()
+        .as_millisecond();
+    for (sql, expected) in [
+        (
+            "SELECT status FROM usage_events WHERE plugin_id='qoder-cn' AND model='mmodel_latest' AND ts < ?1",
+            PricingStatus::NoEffectivePrice,
+        ),
+        (
+            "SELECT status FROM usage_events WHERE plugin_id='qoder-cn' AND model='mmodel_latest' AND ts >= ?1",
+            PricingStatus::Priced,
+        ),
+    ] {
+        let statuses: Vec<i64> = reader
+            .prepare(sql)
+            .unwrap()
+            .query_map([cutover], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!statuses.is_empty());
+        assert!(statuses.iter().all(|&status| status == expected as i64));
+    }
+    let costs: Vec<i64> = reader.prepare("SELECT cost FROM usage_events WHERE plugin_id='qoder-cn' AND model='dfmodel' ORDER BY ts").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(costs, [375_300_000, 750_600_000]);
+    for (model, column, status, cost) in [
+        (
+            "qmodel_latest",
+            "cache_write_5m",
+            PricingStatus::UnpricedComponent,
+            None,
+        ),
+        (
+            "qfmodel",
+            "cache_write_5m",
+            PricingStatus::Priced,
+            Some(200_000_000),
+        ),
+        (
+            "qfmodel",
+            "cache_write_1h",
+            PricingStatus::UnpricedComponent,
+            None,
+        ),
+    ] {
+        let sql = format!(
+            "SELECT status, cost FROM usage_events WHERE plugin_id='qoder-cn' AND model=?1 AND {column} > 0"
+        );
+        let actual: (i64, Option<i64>) = reader
+            .query_row(&sql, [model], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(actual, (status as i64, cost));
+    }
+    writer.join().unwrap();
+}

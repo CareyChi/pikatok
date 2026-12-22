@@ -12,7 +12,7 @@ import { Badge, BadgeTone } from "../widgets/badge.slint";
 import { NumText } from "../widgets/num_text.slint";
 import { ProgressBar } from "../widgets/progress_bar.slint";
 import { StepChart } from "../widgets/step_chart.slint";
-import { ListView } from "std-widgets.slint";
+import { ScrollBar } from "../widgets/scroll_bar.slint";
 
 export enum PricingLoadState {
     loading,
@@ -118,6 +118,8 @@ export struct PricingEditGroup {
     tiers: [PricingEditTier],
 }
 
+export struct PriceSourceRow { title: string, url: string }
+
 export global PricingData {
     // 加载与错误状态
     in-out property <PricingLoadState> load_state: PricingLoadState.loading;
@@ -180,7 +182,7 @@ export global PricingData {
     in-out property <bool> fetching: false;
     in-out property <string> last_fetch: "";
     in-out property <string> fetch_error: "";
-    in-out property <[string]> source_rows: [];
+    in-out property <[PriceSourceRow]> source_rows: [];
     callback check_update();
     callback search_changed(string);
     callback retry_load();
@@ -434,28 +436,66 @@ component UpdateText inherits Text {
     wrap: word-wrap;
 }
 
-// 左栏底部的在线价格更新区（ui.md §4.5）
-component PriceUpdatePanel inherits Rectangle {
-    background: Theme.surface;
-    vertical-stretch: 0;
-    VerticalLayout {
-        padding: Theme.space_12; spacing: Theme.space_8;
-        UpdateText { text: PricingData.last_fetch == "" ? @tr("尚无获取记录") : @tr("上次获取：{}", PricingData.last_fetch); }
-        if PricingData.fetch_error != "" : UpdateText { text: PricingData.fetch_error; color: Theme.low_text; }
-        if PricingData.source_rows.length > 0 : ListView {
-            height: min(PricingData.source_rows.length, 3) * Theme.row_height_table;
-            for item in PricingData.source_rows : Text {
-                height: Theme.row_height_table;
-                text: item; color: Theme.text_dim; font-family: Theme.font_ui;
-                font-size: Theme.font_size_sm; vertical-alignment: center; overflow: elide;
-                accessible-role: text; accessible-label: item;
+// 左栏底部“展开日志”标签：可按 Tab 到达，悬停、聚焦或展开时文字变亮（ui.md §4.5）
+component LogToggle inherits Rectangle {
+    in property <bool> open: false;
+    callback hovered(bool);
+    callback focused(bool);
+    callback toggled();
+
+    width: i-text.preferred-width + Theme.space_16;
+    height: Theme.space_20;
+    horizontal-stretch: 0;
+    forward-focus: i-focus;
+
+    accessible-role: button;
+    accessible-expanded: root.open;
+    accessible-expandable: true;
+    accessible-label: @tr("展开日志");
+    accessible-action-default => { root.toggled(); }
+
+    private property <bool> lit: root.open || i-touch.has-hover;
+    private property <float> lit_t: self.lit ? 1 : 0;
+    animate lit_t { duration: self.lit ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+
+    i-text := Text {
+        x: (parent.width - self.width) / 2;
+        y: Theme.zero;
+        width: self.preferred-width;
+        height: Theme.space_20;
+        text: @tr("展开日志");
+        color: Theme.text.mix(Theme.text_dim, root.lit_t);
+        font-size: Theme.font_size_sm;
+        font-family: Theme.font_ui;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        wrap: no-wrap;
+    }
+
+    i-touch := TouchArea {
+        changed has-hover => { root.hovered(self.has-hover); }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
             }
         }
-        Button {
-            text: PricingData.fetching ? @tr("正在获取…") : @tr("立即获取");
-            enabled: !PricingData.fetching;
-            clicked => { PricingData.check_update(); }
-        }
+    }
+
+    i-focus := FocusScope {
+        width: Theme.zero;
+        enabled: FocusPolicy.tab_enabled;
+        changed has-focus => { root.focused(self.has-focus); }
+    }
+
+    if i-focus.has-focus && FocusPolicy.ring : Rectangle {
+        x: -Theme.focus_ring_width;
+        y: -Theme.focus_ring_width;
+        width: parent.width + Theme.focus_ring_width * 2;
+        height: parent.height + Theme.focus_ring_width * 2;
+        border-radius: Theme.radius_control + Theme.focus_ring_width;
+        border-width: Theme.focus_ring_width;
+        border-color: Theme.focus_ring;
+        background: Theme.transparent_color;
     }
 }
 
@@ -1422,11 +1462,28 @@ component PricingEditor {
 export component PricingView inherits Rectangle {
     background: Theme.bg;
 
+    // 获取日志浮层状态：高度从 0 过渡到内容高度（最多占左栏 60%），收回相反（ui.md §4.5）
+    // 展开 = 指针悬停（标签或浮层区域）或标签持有键盘焦点；只读推导，不直接赋值
+    private property <bool> log_hover: false;
+    private property <bool> log_focus: false;
+    private property <bool> log_open: root.log_hover || root.log_focus;
+    private property <length> log_label_height: Theme.space_20;
+    private property <length> log_button_top: i-left-column.height - Theme.space_12 - root.log_label_height - Theme.space_8 - Theme.control_height;
+    private property <length> log_content_height: i-log-content.preferred-height;
+    private property <length> log_target_height: min(root.log_content_height, i-left-column.height * 0.6);
+    private property <length> log_height: root.log_open ? root.log_target_height : Theme.zero;
+    animate log_height { duration: Theme.motion_popup; easing: ease-out; }
+    changed log_open => {
+        if root.log_open {
+            i-log-scroll.content-y = Theme.zero;
+        }
+    }
+
     HorizontalLayout {
         spacing: Theme.zero;
 
         // —— 左栏：搜索、未定价分组、已定价模型列表 ——
-        Rectangle {
+        i-left-column := Rectangle {
             width: 260px;
             horizontal-stretch: 0;
             background: Theme.surface;
@@ -1443,7 +1500,6 @@ export component PricingView inherits Rectangle {
                         padding-left: Theme.space_12;
                         padding-right: Theme.space_12;
                         spacing: Theme.space_8;
-                        alignment: space-between;
 
                         VerticalLayout {
                             alignment: center;
@@ -1637,23 +1693,142 @@ export component PricingView inherits Rectangle {
                     }
                 }
 
-                // The selected row exposes its source locally, including keyboard navigation.
-                // Keep rows fixed height and URLs fully readable (long URLs wrap).
-                if PricingData.has_selected_model : VerticalLayout {
-                    padding-left: Theme.space_12; padding-right: Theme.space_12;
-                    spacing: Theme.space_4; vertical-stretch: 0;
-                    Text {
-                        text: PricingData.detail.provenance + " · " + PricingData.detail.checked;
-                        font-family: Theme.font_ui; font-size: Theme.font_size_xs;
-                        color: Theme.text_dim; wrap: word-wrap;
-                    }
-                    Text {
-                        text: PricingData.detail.source_url; wrap: char-wrap;
-                        font-family: Theme.font_ui; font-size: Theme.font_size_xs;
-                        color: Theme.text_dim;
+                // 底部常驻区占位：浮层不参与布局，按钮与标签叠在其上
+                Rectangle {
+                    height: Theme.space_12 + Theme.control_height + Theme.space_8 + root.log_label_height + Theme.space_12;
+                    background: Theme.surface;
+                }
+            }
+
+            // 获取日志浮层与底部按钮、标签共用一个感应区域：指针在任一元素或其间隙内保持展开
+            i-log-area := TouchArea {
+                x: Theme.zero;
+                y: root.log_button_top - root.log_height;
+                width: parent.width;
+                height: root.log_height + Theme.control_height + Theme.space_8 + root.log_label_height;
+
+                changed has-hover => {
+                    if !self.has-hover {
+                        root.log_hover = false;
                     }
                 }
-                PriceUpdatePanel {}
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down {
+                        FocusPolicy.release();
+                    }
+                }
+                scroll-event(event) => {
+                    return accept;
+                }
+
+                // 日志面板：底边贴按钮上沿，向上展开并裁切内容
+                Rectangle {
+                    x: Theme.zero;
+                    y: Theme.zero;
+                    width: parent.width;
+                    height: root.log_height;
+                    clip: true;
+                    background: Theme.surface;
+
+                    i-log-scroll := Flickable {
+                        x: Theme.zero;
+                        y: Theme.zero;
+                        width: parent.width;
+                        height: parent.height;
+                        content-width: self.width;
+                        content-height: i-log-content.preferred-height;
+
+                        i-log-content := VerticalLayout {
+                            width: parent.width;
+                            padding: Theme.space_12;
+                            spacing: Theme.space_8;
+
+                            UpdateText {
+                                text: PricingData.last_fetch == "" ? @tr("尚无获取记录") : @tr("上次获取：{}", PricingData.last_fetch);
+                            }
+                            if PricingData.fetch_error != "" : UpdateText {
+                                text: PricingData.fetch_error;
+                                color: Theme.low_text;
+                            }
+                            for item in PricingData.source_rows : VerticalLayout {
+                                spacing: Theme.space_4;
+                                Text {
+                                    text: item.title;
+                                    color: Theme.text;
+                                    font-size: Theme.font_size_sm;
+                                    font-family: Theme.font_ui;
+                                    wrap: no-wrap;
+                                    overflow: elide;
+                                    horizontal-alignment: left;
+                                }
+                                Text {
+                                    text: item.url;
+                                    color: Theme.text_dim;
+                                    font-size: Theme.font_size_sm;
+                                    font-family: Theme.font_ui;
+                                    wrap: no-wrap;
+                                    overflow: elide;
+                                    horizontal-alignment: left;
+                                }
+                            }
+                        }
+                    }
+
+                    ScrollBar {
+                        x: parent.width - self.width;
+                        y: Theme.zero;
+                        height: parent.height;
+                        content_height: i-log-content.preferred-height;
+                        visible_height: root.log_open ? root.log_target_height : Theme.zero;
+                        offset: max(Theme.zero, -i-log-scroll.content-y);
+                        scroll_to(offset) => {
+                            i-log-scroll.content-y = -offset;
+                        }
+                    }
+
+                    // 顶边分隔线
+                    Rectangle {
+                        x: Theme.zero;
+                        y: Theme.zero;
+                        width: parent.width;
+                        height: Theme.border_width;
+                        background: Theme.hairline;
+                    }
+                }
+
+                Button {
+                    x: Theme.space_12;
+                    y: root.log_height;
+                    width: parent.width - Theme.space_12 * 2;
+                    text: PricingData.fetching ? @tr("正在获取…") : @tr("立即获取");
+                    enabled: !PricingData.fetching;
+                    clicked => {
+                        PricingData.check_update();
+                    }
+                }
+
+                i-log-label := LogToggle {
+                    x: (parent.width - self.width) / 2;
+                    y: root.log_height + Theme.control_height + Theme.space_8;
+                    open: root.log_open;
+                    hovered(hovering) => {
+                        if hovering {
+                            root.log_hover = true;
+                        }
+                    }
+                    focused(has_focus) => {
+                        // 焦点因指针按下而释放、且指针仍在区域内：展开转交给悬停
+                        if !has_focus && i-log-area.has-hover {
+                            root.log_hover = true;
+                        }
+                        root.log_focus = has_focus;
+                    }
+                    toggled => {
+                        if !i-log-area.has-hover {
+                            root.log_hover = !root.log_open;
+                        }
+                    }
+                }
             }
 
             // 右侧分隔线

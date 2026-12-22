@@ -437,6 +437,7 @@ impl PriceBook {
 | R11 | 展示币种与实时汇率 | [ui.md](ui.md) §4.6 币种、[pricing.md](pricing.md) §5、[architecture.md](architecture.md) §6.2：从 `api.frankfurter.dev` 取以 USD 为基准的汇率（`GET /v2/rates?base=USD&quotes=…`，超时 10 s，响应上限 1 MiB），启动时与运行中每 6 小时一次，成功后写 `rates.json`，失败保留旧值；展示币种九种；全体金额（价格表币种与账户余额币种）折算为展示币种，一律不加 `≈`；取代手填的 `usd_cny` 与 `DEFAULT_USD_CNY_NANO`；出站主机列表加入该主机 | 单测：折算（整数运算、四舍六入五成双）、缓存读写与失败保留旧值、响应校验（模拟服务只绑回环地址）；手动：切换币种 | 未开始 |
 | R13 | 内置价格表（混元、阶跃星辰） | 录入 hy3、hy4、hy4-preview、hy4-flash、step-5；限免名称按正式版计价（[price-notes.md](price-notes.md)） | `cargo test -p pricing` | ✔ 完成 |
 | R14 | 声明式获取与价格归并 | [pricing.md](pricing.md) §8–§9；后台条件请求、结构检测、规范化缓存、来源匹配与生效组；单位与科学计数法精确换算 | 裁剪样本、来源故障、真实厂商对照；同价不重算，网关不抢裸名、不同边界不补价 | 进行中 |
+| R15 | Qoder CN 内部标识定价 | `qoder-cn` 清单加 `prices_json`，录入 `dfmodel`、`mmodel_latest`、`qmodel_latest`、`qfmodel`（[sources.md](sources.md) §2.11）；D225 | `cargo test -p plugin`、`cargo test -p app --test pricing_sync`；历史未定价记录重算，其他插件的同名标识不受影响 | ✔ 完成 |
 
 ## 6. 额度引擎（quota crate）
 
@@ -657,3 +658,4 @@ pub enum QuotaOutcome {
 | C10 | 模拟更新 | [ui.md](ui.md) §4.6 开发者：设置 `[developer]`（[data-model.md](data-model.md) §3）；`simulate_update` 开启时版本检查把当前通道的最佳候选视为新版本，下载、校验、安装与交接流程不变 | 单测：开启时同版本与更低版本的发行版判为可更新，关闭时行为不变；手动：开启后走完一次真实更新 | 未开始 |
 | C11 | 周期检查更新 | 启动、按设置的更新检测频率（默认 5 分钟，可选 5、10、30、60 分钟）及切换通道均检查，不受自动安装开关控制 | 开关关闭也检查、忙时跳过不补查、失败保留已有新版状态 | 进行中 |
 | C12 | 闲置自动安装与交接清理 | Windows 记录软件最近活动和前台状态，按通道、闲置阈值及互斥条件调度；成功后清理临时区、失败回滚 | 用独立临时构建检查三个非前台状态、回前台、失败抑制、恢复与损坏备份边界 | 进行中 |
+| C13 | 静默更新后的待提示标记 | `app_state.update_notice_version`（[data-model.md](data-model.md)）：静默交接成功且不再回滚后写入，手动更新清除；主窗口处于前台时取出并删除，与当前版本一致才提示（[ui.md](ui.md) §4.9）；D224 | 单测：静默、手动、回滚、重复更新、版本不一致、重启后再打开 | ✔ 完成 |
