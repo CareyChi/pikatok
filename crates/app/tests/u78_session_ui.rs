@@ -10,7 +10,7 @@ use slint::{
     ComponentHandle, EventLoopError, LogicalPosition, Model, ModelRc, PhysicalSize, Rgb8Pixel,
     SharedPixelBuffer, SharedString, VecModel,
     platform::{
-        EventLoopProxy, Key, Platform, PlatformError, PointerEventButton, WindowAdapter,
+        Clipboard, EventLoopProxy, Key, Platform, PlatformError, PointerEventButton, WindowAdapter,
         WindowEvent,
         software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
     },
@@ -45,6 +45,7 @@ struct Screen {
     adapter: Rc<MinimalSoftwareWindow>,
     clock: Rc<Cell<u64>>,
     events: Events,
+    clipboard: Rc<std::cell::RefCell<String>>,
 }
 impl Platform for Screen {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
@@ -56,21 +57,10 @@ impl Platform for Screen {
     fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
         Some(Box::new(Pump(self.events.clone())))
     }
-}
-thread_local! {
-    static THREAD_SCREEN: std::cell::RefCell<Option<Screen>> = const { std::cell::RefCell::new(None) };
-}
-struct ThreadPlatform;
-impl Platform for ThreadPlatform {
-    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-        Ok(THREAD_SCREEN.with(|s| s.borrow().as_ref().unwrap().adapter.clone()))
-    }
-    fn duration_since_start(&self) -> Duration {
-        THREAD_SCREEN.with(|s| Duration::from_millis(s.borrow().as_ref().unwrap().clock.get()))
-    }
-    fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
-        let events = THREAD_SCREEN.with(|s| s.borrow().as_ref().unwrap().events.clone());
-        Some(Box::new(Pump(events)))
+    fn set_clipboard_text(&self, text: &str, clipboard: Clipboard) {
+        if matches!(clipboard, Clipboard::DefaultClipboard) {
+            self.clipboard.replace(text.to_owned());
+        }
     }
 }
 impl Screen {
@@ -79,9 +69,9 @@ impl Screen {
             adapter: MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer),
             clock: Rc::new(Cell::new(100)),
             events: Default::default(),
+            clipboard: Default::default(),
         };
-        THREAD_SCREEN.with(|s| *s.borrow_mut() = Some(screen.clone()));
-        let _ = slint::platform::set_platform(Box::new(ThreadPlatform));
+        slint::platform::set_platform(Box::new(screen.clone())).unwrap();
         screen
     }
     fn resize(&self, window: &MainWindow, scale: f32, width: u32, height: u32) {
@@ -706,6 +696,48 @@ fn verify(screen: &Screen, scale: f32, mode: ThemeMode, wh: (u32, u32), out: Opt
         visible > (90. * scale) as usize && cut == 0,
         "{tag}: 正文用户气泡须可见并在目录前保留边距，不应让目录压住句尾；正文气泡像素 {visible}，边界违规像素 {cut}"
     );
+    // 从已绘制的气泡定位到真实只读正文；Ctrl+A、Ctrl+C 只使用本测试的内存剪贴板。
+    let px = final_pixels.pixels.as_slice();
+    let stride = final_pixels.size.width as usize;
+    let bubble_color = color_px(bubble);
+    let (bx, by) = ((y0 * scale) as usize..(y1 * scale) as usize)
+        .find_map(|y| {
+            (((opened.side + 24.) * scale) as usize..((toc_left - 24.) * scale) as usize)
+                .find(|&x| px[y * stride + x] == bubble_color)
+                .map(|x| (x as f32 / scale, y as f32 / scale))
+        })
+        .expect("可见用户气泡");
+    screen.clipboard.borrow_mut().clear();
+    click(&w, bx + 25., by + 14.);
+    let ctrl = SharedString::from(Key::Control);
+    w.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: ctrl.clone() });
+    for ch in ["a", "c"] {
+        w.window()
+            .dispatch_event(WindowEvent::KeyPressed { text: ch.into() });
+        w.window()
+            .dispatch_event(WindowEvent::KeyReleased { text: ch.into() });
+    }
+    w.window()
+        .dispatch_event(WindowEvent::KeyReleased { text: ctrl });
+    assert!(
+        d.get_directory()
+            .iter()
+            .any(|turn| turn.question.as_str() == screen.clipboard.borrow().as_str()),
+        "复制的文字应来自正文，而不是搜索框或侧栏"
+    );
+    let body_steps = Rc::new(std::cell::RefCell::new(Vec::new()));
+    d.on_step_session({
+        let body_steps = body_steps.clone();
+        move |v| body_steps.borrow_mut().push(v)
+    });
+    key(&w, Key::DownArrow);
+    key(&w, Key::UpArrow);
+    assert_eq!(
+        *body_steps.borrow(),
+        [1, -1],
+        "可选择复制的正文仍能切换会话"
+    );
     let directory_icon = final_pixels.ink_edges(
         scale,
         [
@@ -1117,6 +1149,7 @@ fn reader_moves_one_live_dimension_group_over_unchanged_overview() {
             break;
         }
     }
+    session_avatar_fills_its_slot_and_only_tints_monochrome_images(&screen);
     verify_session_tooltip_and_widths(&screen);
     verify_session_lifecycle(&screen, false);
 }
@@ -2323,9 +2356,7 @@ fn batch3_session_real_reader_rapid_switch() {
     verify_session_lifecycle(&Screen::new(), true);
 }
 
-#[test]
-fn session_avatar_fills_its_slot_and_only_tints_monochrome_images() {
-    let screen = Screen::new();
+fn session_avatar_fills_its_slot_and_only_tints_monochrome_images(screen: &Screen) {
     let window = MainWindow::new().unwrap();
     window.show().unwrap();
     screen.resize(&window, 1.0, 1200, 850);
@@ -2389,4 +2420,5 @@ fn session_avatar_fills_its_slot_and_only_tints_monochrome_images() {
         [text.red(), text.green(), text.blue()]
     );
     assert_eq!(rgb(tinted.pixels.as_slice()[hole]), bg);
+    window.hide().unwrap();
 }

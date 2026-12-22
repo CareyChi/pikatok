@@ -836,6 +836,13 @@ export component MainWindow inherits Window {
                 }
                 return reject;
             }
+            // 指针释放非输入控件后，本层持有焦点。仅将此时的阅读器切换键交回会话，
+            // 文本、日期弹窗、下拉列表仍在各自的焦点范围内处理键盘。
+            if self.has-focus && root.active_view == MainView.overview && !root.settings_open
+                && !PluginsData.consent_open && !PluginsData.clear_prompt_open
+                && ProfilesData.switch_phase == ProfileSwitchPhase.closed && SessionData.handle_step(event) {
+                return accept;
+            }
             if event.modifiers.control {
                 if event.text == "1" {
                     root.switch_view(MainView.overview);

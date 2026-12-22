@@ -15,6 +15,9 @@ export component Button {
     in property <bool> preview_focus: false;
 
     callback clicked();
+    // 浮层可把指针焦点交还给自己的按键层；普通按钮仍交还给窗口。
+    callback release-pointer-focus();
+    release-pointer-focus => { FocusPolicy.release(); }
 
     out property <bool> hovered: i-touch.has-hover || root.preview_hover;
     out property <bool> pressed: root.enabled && (i-touch.pressed || root.preview_pressed);
@@ -74,7 +77,7 @@ export component Button {
     i-touch := TouchArea {
         pointer-event(event) => {
             if event.kind == PointerEventKind.down {
-                FocusPolicy.release();
+                root.release-pointer-focus();
             }
         }
         enabled: root.enabled;

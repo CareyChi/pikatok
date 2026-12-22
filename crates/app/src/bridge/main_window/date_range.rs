@@ -582,6 +582,7 @@ mod tests {
         slint::slint! {
             #[edition = "1.19"]
             import { Theme } from "../../../ui/theme.slint";
+            import { FocusPolicy } from "../../../ui/widgets/focus_policy.slint";
             import {
                 CalendarDayCell,
                 CustomRangeButton,
@@ -592,14 +593,20 @@ mod tests {
             export component RangeHarness inherits Window {
                 background: Theme.bg;
                 out property <bool> popup-open: button.popup-open;
+                in-out property <bool> tab-focus-enabled <=> FocusPolicy.tab_enabled;
+                out property <int> main-releases: FocusPolicy.release_seq;
                 callback applied <=> button.applied;
 
-                button := CustomRangeButton {
-                    x: 100px;
-                    y: 40px;
-                    width: 64px;
-                    start: "2024-03-01 08:00";
-                    end: "2024-03-05 18:00";
+                // 与应用主窗口一样，收到全局指针回焦时由窗口按键层接管。
+                changed main-releases => { main-keys.focus(); }
+                main-keys := FocusScope {
+                    button := CustomRangeButton {
+                        x: 100px;
+                        y: 40px;
+                        width: 64px;
+                        start: "2024-03-01 08:00";
+                        end: "2024-03-05 18:00";
+                    }
                 }
             }
         }
@@ -825,6 +832,32 @@ mod tests {
         }
 
         #[test]
+        fn pointer_confirmation_and_cancel_keep_focus_in_the_popup() {
+            let screen = Screen::new();
+            let applied = Rc::new(Cell::new(0));
+            let sink = applied.clone();
+            screen
+                .window
+                .on_applied(move |_, _, _| sink.set(sink.get() + 1));
+
+            let initial_releases = screen.window.get_main_releases();
+            for (x, expected_applies) in [(256.0, 1), (185.0, 1)] {
+                screen.pointer(BUTTON);
+                screen.advance(2);
+                screen.advance(240);
+                assert!(screen.open());
+                screen.click((x, 289.0));
+                assert!(!screen.open(), "点按确定或取消都应关闭浮层");
+                assert_eq!(applied.get(), expected_applies);
+                assert_eq!(
+                    screen.window.get_main_releases(),
+                    initial_releases,
+                    "浮层按钮按下后不应要求主窗口抢焦点"
+                );
+            }
+        }
+
+        #[test]
         fn picking_days_and_confirming_reports_the_range() {
             let screen = Screen::new();
             let applied = Rc::new(RefCell::new(Vec::new()));
@@ -849,12 +882,20 @@ mod tests {
             screen.pointer(OUTSIDE);
             assert!(screen.open(), "宽限期内仍能确认");
 
+            // 默认关闭 Tab 遍历，不能用 Tab 加空格提交范围。
+            assert!(!screen.window.get_tab_focus_enabled());
+            screen.key(Key::Tab);
+            screen.key(" ");
+            assert!(screen.open(), "默认 Tab 不离开浮层的按键层");
+            assert!(applied.borrow().is_empty());
+
+            screen.window.set_tab_focus_enabled(true);
             // 开始日期、开始时间、结束日期、结束时间、复选框、取消、确定
             for _ in 0..7 {
                 screen.key(Key::Tab);
             }
             screen.key(" ");
-            assert!(!screen.open());
+            assert!(!screen.open(), "打开 Tab 遍历后可用空格确定并关闭");
             assert_eq!(
                 *applied.borrow(),
                 [(

@@ -20,6 +20,10 @@ export struct CalendarDayCell {
 export global DateRangeData {
     // 浮层内的指针点按：焦点回到浮层根按键层
     in-out property <int> release_seq: 0;
+    public function release-pointer-focus() {
+        FocusPolicy.by_pointer = true;
+        self.release_seq += 1;
+    }
     in-out property <bool> child-pressed: false;
     in property <string> month-title;
     // 6 行 × 7 列，周日起始
@@ -83,7 +87,7 @@ component Pressable inherits Rectangle {
     i-touch := TouchArea {
         pointer-event(event) => {
             if event.kind == PointerEventKind.down {
-                DateRangeData.release_seq += 1;
+                DateRangeData.release-pointer-focus();
             }
         }
         changed pressed => { DateRangeData.child-pressed = self.pressed; }
@@ -169,7 +173,7 @@ component CheckRow {
     i-touch := TouchArea {
         pointer-event(event) => {
             if event.kind == PointerEventKind.down {
-                DateRangeData.release_seq += 1;
+                DateRangeData.release-pointer-focus();
             }
         }
         changed pressed => { DateRangeData.child-pressed = self.pressed; }
@@ -526,7 +530,7 @@ export component CustomRangeButton {
                 i-tab-touch := TouchArea {
                     pointer-event(event) => {
                         if event.kind == PointerEventKind.down {
-                            DateRangeData.release_seq += 1;
+                            DateRangeData.release-pointer-focus();
                         }
                     }
                     mouse-cursor: pointer;
@@ -554,7 +558,7 @@ export component CustomRangeButton {
                 i-panel-touch := TouchArea {
                     pointer-event(event) => {
                         if event.kind == PointerEventKind.down {
-                            DateRangeData.release_seq += 1;
+                            DateRangeData.release-pointer-focus();
                         }
                     }
                     x: 0px;
@@ -624,6 +628,7 @@ export component CustomRangeButton {
                                 alignment: LayoutAlignment.end;
 
                                 Button {
+                                    release-pointer-focus => { DateRangeData.release-pointer-focus(); }
                                     changed pressed => { DateRangeData.child-pressed = self.pressed; }
                                     text: @tr("取消");
                                     clicked => {
@@ -632,6 +637,7 @@ export component CustomRangeButton {
                                 }
 
                                 Button {
+                                    release-pointer-focus => { DateRangeData.release-pointer-focus(); }
                                     changed pressed => { DateRangeData.child-pressed = self.pressed; }
                                     text: @tr("确定");
                                     primary: true;

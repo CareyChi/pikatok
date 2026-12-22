@@ -33,8 +33,8 @@ use app::secrets::{Secret, SecretError, SecretStore};
 use app::settings::{BalanceCurrency, QuotaOrder, Settings};
 use app::usage::{PLUGIN_API_VERSION, UsageConfig, spawn_usage};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use jiff::tz::TimeZone;
-use model::{Account, WriteRequest};
+use jiff::{Timestamp, tz::TimeZone};
+use model::{Account, QuotaReport, QuotaWindow, Unit, WriteRequest};
 use plugin::{BuiltinPlugin, Environment, HostInfo, load_plugins};
 use quota::{HttpClient, HttpRequest, HttpResponse, QuotaError, SystemCredentialReader};
 use slint::platform::software_renderer::{
@@ -1030,7 +1030,7 @@ fn overview_drag_keeps_new_order(
     screen: &Screen,
     db_path: &Path,
     settings: &SharedSettings,
-    added: i64,
+    account_ids: [i32; 2],
 ) {
     let overview = screen.window.global::<OverviewData>();
     let shown = || {
@@ -1045,7 +1045,7 @@ fn overview_drag_keeps_new_order(
     screen.set_settings_open(false);
     screen.pump_until("概览列出两个账户", || {
         let ids = shown();
-        ids.len() >= 2 && ids.contains(&(added as i32))
+        ids.len() == account_ids.len() && account_ids.iter().all(|id| ids.contains(id))
     });
     screen.render();
     let mut expected = shown();
@@ -1119,7 +1119,10 @@ fn views_flows(
         passive: None,
     })
     .unwrap();
-    let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
+    let mut initial = Settings::default();
+    // GeneralSettings 投影配置到窗口；这段场景需要打开默认关闭的 Tab 遍历。
+    initial.developer.tab_focus = true;
+    let settings = SharedSettings::new(initial, bridge.settings_saver());
     let mut ruler = RangeRulerState::new(RangeSelection::Last7Days, &settings.get().money);
     let views = MainViews::attach(
         &screen.window,
@@ -1169,29 +1172,38 @@ fn views_flows(
     assert_eq!(accounts.get_step(), AccountsStep::Choose);
 
     // —— 打开指定账户的编辑 ——
-    let plugin_id = app::resources::builtin_plugins()
+    let manifest = app::resources::builtin_plugins()
         .iter()
         .find_map(|(_, text)| {
             let manifest = plugin::parse_manifest(text).unwrap();
-            matches!(manifest.quota?.account, plugin::AccountMode::Manual)
-                .then_some(manifest.plugin.id)
+            let is_manual = matches!(
+                manifest.quota.as_ref()?.account,
+                plugin::AccountMode::Manual
+            );
+            let [input] = manifest.input.as_slice() else {
+                return None;
+            };
+            (is_manual && matches!(input.r#type, plugin::InputType::Secret)).then_some(manifest)
         })
         .unwrap();
+    let plugin_id = manifest.plugin.id.clone();
     screen.set_settings_open(false);
-    writer
-        .sender
-        .send(WriteRequest::AccountSave(Account {
-            id: 0,
-            plugin_id: plugin_id.clone(),
-            auto: false,
-            label: "示例账户".into(),
-            inputs: Default::default(),
-            secret_refs: Default::default(),
-            refresh_secs: None,
-            enabled: true,
-            sort: 5,
-        }))
-        .unwrap();
+    // 与后续拖动共用账户写入口，避免裸写产生的 AccountChanged 被当成下一次写入的确认。
+    seed(quota, move |accounts| {
+        accounts
+            .save(
+                &manifest,
+                &AccountForm {
+                    id: 0,
+                    label: "示例账户".into(),
+                    values: [(manifest.input[0].id.clone(), Secret::new("fictional-edit"))].into(),
+                    refresh_secs: None,
+                    enabled: true,
+                    sort: 5,
+                },
+            )
+            .unwrap();
+    });
     let mut id = 0;
     screen.pump_until("写入账户", || {
         id = accounts_in(db_path)
@@ -1207,7 +1219,55 @@ fn views_flows(
     screen.shot("navigate-edit");
     accounts.invoke_cancel_requested();
 
-    overview_drag_keeps_new_order(screen, db_path, &settings, id);
+    // 概览只列有标准 5h/7d 窗口的账户（ui.md §4.4）。
+    // 前半段的试查询使用自定义窗口，原先试查后保存的账户也已删除。
+    // 给实际留存的账户各写一份报告，不依赖后台刷新何时调度。
+    let remaining: Vec<_> = accounts_in(db_path)
+        .into_iter()
+        .filter(|account| account.enabled && !account.auto && account.plugin_id == "example-manual")
+        .collect();
+    let [manual] = remaining.as_slice() else {
+        panic!("前半段应只保留一个已启用的手动示例账户");
+    };
+    let windows = [(manual.id, "5h", 300), (id, "7d", 10_080)];
+    for (account_id, label, minutes) in windows {
+        writer
+            .sender
+            .send(WriteRequest::QuotaResult {
+                account_id,
+                result: Ok(QuotaReport {
+                    fetched_at: Timestamp::now(),
+                    plan: None,
+                    windows: vec![QuotaWindow {
+                        id: label.into(),
+                        label: Some(label.into()),
+                        group: None,
+                        used_ppm: 250_000,
+                        used: None,
+                        limit: None,
+                        unit: Unit::Percent,
+                        window_minutes: Some(minutes),
+                        resets_at: None,
+                    }],
+                    balances: Vec::new(),
+                }),
+            })
+            .unwrap();
+    }
+    screen.pump_until("两个标准额度报告已落盘", || {
+        let db = store::open_read_only(db_path).unwrap();
+        windows.iter().all(|&(account_id, label, minutes)| {
+            store::query_quota_snapshots(&db, account_id)
+                .unwrap()
+                .iter()
+                .any(|snapshot| {
+                    snapshot.label.as_deref() == Some(label)
+                        && snapshot.window_minutes == Some(minutes)
+                        && snapshot.used_ppm == Some(250_000)
+                })
+        })
+    });
+    overview_drag_keeps_new_order(screen, db_path, &settings, [manual.id as i32, id as i32]);
     screen.set_settings_open(true);
 
     // —— 提醒阈值 ——
@@ -1223,6 +1283,7 @@ fn views_flows(
     assert_eq!(alerts.get_thresholds_text(), "70");
     assert_eq!(settings.get().alerts.thresholds, [70]);
     // 单击框内左侧留白同样聚焦，Tab 移走焦点时保存
+    assert!(screen.window.get_tab_focus_enabled());
     screen.press(Key::Tab);
     screen.click(LogicalPosition::new(273.0, 122.0));
     screen.replace_text("95, 80");

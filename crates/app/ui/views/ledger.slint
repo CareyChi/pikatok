@@ -337,16 +337,17 @@ export component LedgerScrollBar inherits Rectangle {
     // 宽 8；高度由调用方给出（与滚动区等高）
     width: 8px;
     border-radius: Theme.radius_control;
-    background: Theme.charge_off;
+    background: root.has_scroll ? Theme.charge_off : transparent;
 
     private property <length> scrollable: max(0px, root.content_height - root.visible_height);
-    // 滑块高度按可视比例算，最小 24 px 保证可点；内容放得下时占满轨道
-    private property <length> thumb_height: root.scrollable <= 0px ? root.height
+    private property <bool> has_scroll: root.scrollable >= 1phx;
+    // 滑块高度按可视比例计算，最小 24 px。
+    private property <length> thumb_height: !root.has_scroll ? 0px
         : max(24px, root.height * root.visible_height / root.content_height);
-    private property <length> thumb_y: root.scrollable <= 0px ? 0px
+    private property <length> thumb_y: !root.has_scroll ? 0px
         : (root.height - root.thumb_height) * root.offset / root.scrollable;
 
-    Rectangle {
+    if root.has_scroll : Rectangle {
         private property <float> hover_t: i-thumb.has-hover ? 1.0 : 0.0;
         animate hover_t { duration: i-thumb.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
         x: Theme.zero;

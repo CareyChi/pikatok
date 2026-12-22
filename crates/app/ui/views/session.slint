@@ -90,6 +90,14 @@ export global SessionData {
     in-out property <string> hits_label;
     callback close_requested();
     callback step_session(int);
+    public function handle_step(event: KeyEvent) -> bool {
+        if !self.opened || event.modifiers.shift || event.modifiers.control || event.modifiers.alt || event.modifiers.meta {
+            return false;
+        }
+        if event.text == Key.DownArrow { self.step_session(1); return true; }
+        if event.text == Key.UpArrow { self.step_session(-1); return true; }
+        return false;
+    }
     callback activate_row(int, int, int);
     callback expand_text(int);
     callback copy_text(string);
@@ -723,20 +731,12 @@ export component SessionPanel inherits Rectangle {
                         SessionData.close_requested();
                         return accept;
                     }
-                    if event.text == Key.DownArrow {
-                        SessionData.step_session(1);
-                        return accept;
-                    }
-                    if event.text == Key.UpArrow {
-                        SessionData.step_session(-1);
-                        return accept;
-                    }
-                    return reject;
+                    return SessionData.handle_step(event) ? accept : reject;
                 }
             if root.exit-running && SessionData.previous.length > 0 : previous-stream := ListView {
                 x: Theme.zero; y: Theme.zero;
                 width: messages.width; height: messages.height; content-y: -SessionData.previous_offset;
-                vertical-scrollbar-policy: ScrollBarPolicy.always-on;
+                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
                 for row[idx] in SessionData.previous : TranscriptRow {
                     width: previous-stream.visible-width; entry: row; tracking: false;
                     plugin-id: SessionData.previous_plugin_id;
@@ -752,7 +752,7 @@ export component SessionPanel inherits Rectangle {
                 x: Theme.zero; y: Theme.zero;
                 width: max(Theme.zero, parent.width - root.dir-width);
                 height: parent.height; opacity: root.gate ? 1 : 0;
-                vertical-scrollbar-policy: ScrollBarPolicy.always-on;
+                vertical-scrollbar-policy: ScrollBarPolicy.as-needed;
                 scrolled => {
                     root.stop-entry();
                     SessionData.follow_tail = -self.content-y + self.visible-height >= self.content-height - Theme.space_4;
