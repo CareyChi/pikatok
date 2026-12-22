@@ -174,7 +174,7 @@ fn distinguishes_future_prices_from_missing_service_tier() {
     let mut request = usage(1, 0);
     request.service_tier = ServiceTier::Priority;
     let error = price(&request, MODEL, rows).unwrap_err();
-    assert_eq!(error, CalcError::NoEffectivePrice);
+    assert_eq!(error, CalcError::UnpricedVariant);
     assert_eq!(error.pricing_status(), Some(PricingStatus::UnpricedVariant));
 
     request.service_tier = ServiceTier::Flex;
@@ -312,7 +312,7 @@ fn reports_component_and_total_overflow() {
 fn maps_business_failures_to_pricing_statuses() {
     for (error, status) in [
         (CalcError::UnpricedModel, PricingStatus::UnpricedModel),
-        (CalcError::NoEffectivePrice, PricingStatus::UnpricedVariant),
+        (CalcError::NoEffectivePrice, PricingStatus::NoEffectivePrice),
         (CalcError::UnpricedVariant, PricingStatus::UnpricedVariant),
         (
             CalcError::UnpricedComponent { field: "input" },

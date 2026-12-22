@@ -1,6 +1,7 @@
 // 托盘右键菜单（ui.md §3.1）：Windows 自绘的两项弹出菜单。
 // 宽 160、菜单项高 40、文字 lg 字号；悬停与按下项为 hover-surface 底。
 // 圆角与外边框由宿主交给系统合成器（ui.md §4），合成器不支持时画 1 px window-border 边框。
+import { FocusPolicy, ReleaseTouchArea } from "widgets/focus_policy.slint";
 import { Theme } from "theme.slint";
 
 // 单个菜单项：悬停与按下为 hover-surface 底，键盘可聚焦并用空格或回车激活。
@@ -40,7 +41,7 @@ component TrayMenuItem {
             vertical-alignment: center;
         }
 
-        i-touch := TouchArea {
+        i-touch := ReleaseTouchArea {
             mouse-cursor: pointer;
             clicked => {
                 root.activated(root.index);
@@ -48,7 +49,7 @@ component TrayMenuItem {
         }
 
         // 聚焦环
-        if i-focus.has-focus : Rectangle {
+        if i-focus.has-focus && FocusPolicy.ring : Rectangle {
             width: 100%;
             height: 100%;
             border-width: Theme.focus_ring_width;
@@ -94,11 +95,17 @@ export component TrayMenuWindow inherits Window {
     callback activated(int);
     callback close_requested();
 
+    in-out property <bool> tab_focus_enabled <=> FocusPolicy.tab_enabled;
+    private property <int> release-seq: FocusPolicy.release_seq;
+    changed release-seq => { i-focus.focus(); }
     forward-focus: i-focus;
 
     i-focus := FocusScope {
         width: 100%;
         height: 100%;
+        capture-key-pressed(event) => {
+            return FocusPolicy.blocks_key(event.text) ? accept : reject;
+        }
         key-pressed(event) => {
             if (event.text == Key.Escape) {
                 root.close_requested();

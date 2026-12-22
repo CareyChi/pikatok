@@ -7,7 +7,7 @@ mod tables;
 
 pub use cache::{CachedSource, Observe, SourceCache, SourceValidators, read_bounded};
 pub use extract::{extract, parse_unit_price};
-pub use layers::{merge_price_layers, reconcile_history};
+pub use layers::{merge_price_layers, reconcile_declared, reconcile_history};
 
 use std::collections::BTreeMap;
 
@@ -40,6 +40,16 @@ pub enum SourceUnit {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SourceFields {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_peak_input: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_peak_output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_peak_cache_read: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_peak_cache_write_5m: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_peak_cache_write_1h: Option<String>,
     pub model: Option<String>,
     pub name: Option<String>,
     pub provider: Option<String>,
@@ -79,6 +89,8 @@ pub struct SourceProvider {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SourceSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<crate::Schedule>,
     pub id: String,
     pub url: String,
     pub provider: String,
@@ -86,6 +98,9 @@ pub struct SourceSpec {
     pub format: SourceFormat,
     #[serde(default)]
     pub rows: String,
+    /// 报价行的生效时刻选择器；未声明时才按观察时刻建立变价历史。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_from: Option<String>,
     pub fields: SourceFields,
     #[serde(default)]
     pub unit: SourceUnit,

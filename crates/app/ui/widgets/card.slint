@@ -1,5 +1,6 @@
 // 卡片：面板底色 + 细线边框，无阴影（ui.md §1.2）；标题长文本截断。
 // 内容插槽待 U03/U04 有具体视图时再加，本组件当前只提供面板与标题。
+import { FocusPolicy } from "focus_policy.slint";
 import { Theme } from "../theme.slint";
 
 export component Card inherits Rectangle {
@@ -19,7 +20,7 @@ export component Card inherits Rectangle {
     border-width: Theme.border_width;
     background: root.enabled ? Theme.surface : Theme.disabled_surface;
     border-color: !root.enabled ? Theme.hairline
-        : root.focused ? Theme.focus_ring
+        : (i-focus.has-focus && FocusPolicy.ring) || root.preview_focus ? Theme.focus_ring
         : root.hovered ? Theme.text_dim
         : Theme.hairline;
     vertical-stretch: 0;
@@ -46,6 +47,11 @@ export component Card inherits Rectangle {
     }
 
     i-touch := TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
+            }
+        }
         enabled: root.enabled;
     }
 
@@ -56,7 +62,7 @@ export component Card inherits Rectangle {
     }
 
     // 聚焦环
-    if root.focused && root.enabled : Rectangle {
+    if ((i-focus.has-focus && FocusPolicy.ring) || root.preview_focus) && root.enabled : Rectangle {
         x: -Theme.focus_ring_width;
         y: -Theme.focus_ring_width;
         width: parent.width + Theme.focus_ring_width * 2;

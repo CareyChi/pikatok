@@ -6,6 +6,7 @@
 //
 // 内部用隐藏探针量出文字的自然尺寸，再显式定位：字号依赖单元宽度，若让内部布局反过来决定
 // 单元尺寸会形成绑定环，故不使用内部布局，单元高度由内容算出。
+import { FocusPolicy } from "focus_policy.slint";
 import { Theme } from "../theme.slint";
 
 export component MetricCell inherits Rectangle {
@@ -127,6 +128,11 @@ export component MetricCell inherits Rectangle {
     }
 
     i-touch := TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
+            }
+        }
         enabled: root.interactive;
         mouse-cursor: pointer;
         clicked => {
@@ -147,7 +153,7 @@ export component MetricCell inherits Rectangle {
         }
     }
 
-    if i-focus.has-focus : Rectangle {
+    if i-focus.has-focus && FocusPolicy.ring : Rectangle {
         border-radius: Theme.radius_control;
         border-width: Theme.focus_ring_width;
         border-color: Theme.focus_ring;

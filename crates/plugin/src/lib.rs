@@ -87,10 +87,14 @@ pub struct PluginInfo {
     pub badge: Option<String>,
     /// PNG 文件的 base64，约束见 plugin-spec.md §3.1。
     pub icon: Option<String>,
+    /// 单色图标按主题文字色显示；未声明时保留图标原色。
+    #[serde(default)]
+    pub icon_monochrome: bool,
     pub version: String,
     pub kind: PluginKind,
     pub homepage: Option<String>,
     pub min_app: Option<String>,
+    /// 内嵌价格表 JSON 字符串；价格行 from 接受 YYYY-MM-DD（UTC 零点）或带偏移的 RFC 3339 时刻。
     pub prices_json: Option<String>,
     #[serde(default)]
     pub prices_priority: bool,
@@ -101,7 +105,10 @@ pub struct PluginInfo {
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Pricing {
+    #[serde(default)]
     pub source: Vec<pricing::sources::SourceSpec>,
+    #[serde(default)]
+    pub schedule: Vec<pricing::PluginSchedule>,
 }
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]

@@ -2,7 +2,7 @@
 //!
 //! 控制台程序，不进发行包。
 //! - 汇总：把本机日志导入临时库（或 `--data-dir` 指定的目录），按日、插件、模型、档位、计价状态输出。导入走
-//!   [`app::usage`] 与写线程，计价经 [`pricing::make_pricer_with_plugin_prices`]。
+//!   [`app::usage`] 与写线程，计价经 [`pricing::make_pricer_with_policy`]。
 //! - `plugin check`、`plugin test`、`plugin run --usage`、`plugin run --quota`：只读地校验、运行一个插件目录；不写用户数据库。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use app::platform::file_key;
-use app::pricing_sync::{effective_plugin_price_table, load_price_layers, load_source_layer};
+use app::pricing_sync::{
+    effective_plugin_price_table, load_price_layers, load_source_layer, pricing_policy,
+};
 use app::resources;
 use app::usage::{UsageConfig, WriterSink, read_file_states, read_plugin_rows, spawn_report_usage};
 use ingest::{ScanReport, UsageEngine, UsageSink};
@@ -30,7 +32,7 @@ use plugin::{
     BuiltinPlugin, Environment, HostInfo, InputType, Manifest, PluginKind, PluginSource,
     PluginStatus, UserRoot, compare_digests, load_plugins, parse_manifest, validate,
 };
-use pricing::{PriceTable, make_pricer_with_plugin_prices, parse_price_table};
+use pricing::{PriceTable, PricingPolicy, make_pricer_with_policy, parse_overrides};
 use quota::{FetchCtx, QuotaEngine, SecretError, SecretStore, SystemCredentialReader, UreqClient};
 use serde_json::{Map, Value, json};
 use store::spawn_writer;
@@ -327,7 +329,7 @@ fn plugin_price_table(manifest: &Manifest) -> Result<Option<Arc<PriceTable>>, St
         .prices_json
         .as_deref()
         .map(|text| {
-            parse_price_table(text)
+            parse_overrides(text)
                 .map(Arc::new)
                 .map_err(|error| format!("plugin.prices_json：{error}"))
         })
@@ -366,9 +368,10 @@ fn single_plugin_pricer(
         )?;
         prices.insert(manifest.plugin.id.clone(), Arc::new(table));
     }
-    Ok(make_pricer_with_plugin_prices(
+    Ok(make_pricer_with_policy(
         Arc::clone(&context.prices),
         prices,
+        pricing_policy(true, std::iter::once(manifest)),
     ))
 }
 
@@ -438,11 +441,14 @@ fn summary(
 ) -> Result<bool, Box<dyn Error>> {
     let mut builtin = Vec::new();
     let mut plugin_prices = BTreeMap::new();
+    let mut policy = PricingPolicy::default();
     let mut valid = true;
     for dir in &args.plugins {
         let text = read_manifest_text(dir)?;
         match checked_manifest(&text) {
             Ok((manifest, prices)) => {
+                let rules = pricing_policy(true, std::iter::once(&manifest));
+                policy.plugin_rules.extend(rules.plugin_rules);
                 let id = manifest.plugin.id;
                 match prices {
                     Some(table) => {
@@ -490,7 +496,19 @@ fn summary(
                 manifest,
             })
             .collect();
-        for plugin in load_plugins(&entries, &user_plugin_dir, &host_info(), &rows)? {
+        let plugins = load_plugins(&entries, &user_plugin_dir, &host_info(), &rows)?;
+        let (settings, issue) = app::settings::Settings::load(&data.path.join("settings.toml"))?;
+        if let Some(issue) = issue {
+            writeln!(err, "设置无效，使用默认计价设置：{issue}")?;
+        }
+        policy = pricing_policy(
+            settings.pricing.peak_pricing,
+            plugins
+                .iter()
+                .filter(|p| p.authorized())
+                .filter_map(|p| p.manifest.as_ref()),
+        );
+        for plugin in plugins {
             if plugin.source == PluginSource::User {
                 plugin_prices.remove(&plugin.id);
                 if plugin.authorized() {
@@ -528,7 +546,7 @@ fn summary(
             )?),
         );
     }
-    let pricer = make_pricer_with_plugin_prices(prices, effective);
+    let pricer = make_pricer_with_policy(prices, effective, policy);
     let writer = spawn_writer(connection, pricer, context.tz.clone())?;
     let usage = spawn_report_usage(UsageConfig {
         db_path: db.clone(),
@@ -2296,6 +2314,7 @@ fn status_name(status: PricingStatus) -> &'static str {
         PricingStatus::UnpricedComponent => "unpriced_component",
         PricingStatus::TierUnmatched => "tier_unmatched",
         PricingStatus::TierUnknown => "tier_unknown",
+        PricingStatus::NoEffectivePrice => "no_effective_price",
     }
 }
 

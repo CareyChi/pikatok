@@ -487,6 +487,96 @@
     "required_models": [
       "prime-intellect/intellect-4",
       "meta/muse-glimmer-1.5"
+    ],
+    "schedule": {
+      "id": "openrouter-deepseek-utc",
+      "utc_offset_minutes": 0,
+      "peak": [
+        {
+          "days": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "start": "01:00",
+          "end": "04:00"
+        },
+        {
+          "days": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "start": "06:00",
+          "end": "10:00"
+        }
+      ],
+      "source_url": "https://openrouter.ai/api/v1/models",
+      "checked": "2026-12-22"
+    },
+    "series": [
+      {
+        "fields": {},
+        "exclude": {
+          "/id": "^(?:deepseek/deepseek-v4-pro-0813|~deepseek/deepseek-pro-latest)$"
+        }
+      },
+      {
+        "filters": {
+          "/id": "^(?:deepseek/deepseek-v4-pro-0813|~deepseek/deepseek-pro-latest)$",
+          "/pricing/overrides/2/utc_start": "^100$",
+          "/pricing/overrides/2/utc_end": "^400$",
+          "/pricing/overrides/2/utc_days": "^\\[\\s*\"monday\"\\s*,\\s*\"tuesday\"\\s*,\\s*\"wednesday\"\\s*,\\s*\"thursday\"\\s*,\\s*\"friday\"\\s*\\]$",
+          "/pricing/overrides/4/utc_start": "^600$",
+          "/pricing/overrides/4/utc_end": "^1000$",
+          "/pricing/overrides/4/utc_days": "^\\[\\s*\"monday\"\\s*,\\s*\"tuesday\"\\s*,\\s*\"wednesday\"\\s*,\\s*\"thursday\"\\s*,\\s*\"friday\"\\s*\\]$",
+          "/pricing/overrides/2/prompt": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/pricing/overrides/4/prompt": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/pricing/overrides/2/completion": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/pricing/overrides/4/completion": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/pricing/overrides/2/input_cache_read": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/pricing/overrides/4/input_cache_read": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/pricing/input_cache_read": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+        },
+        "fields": {
+          "input": "/pricing/overrides/2/prompt",
+          "off_peak_input": "/pricing/prompt",
+          "output": "/pricing/overrides/2/completion",
+          "off_peak_output": "/pricing/completion",
+          "cache_read": "/pricing/overrides/2/input_cache_read",
+          "off_peak_cache_read": "/pricing/input_cache_read"
+        }
+      },
+      {
+        "filters": {
+          "/id": "^(?:deepseek/deepseek-v4-pro-0813|~deepseek/deepseek-pro-latest)$",
+          "/pricing/overrides/2/utc_start": "^100$",
+          "/pricing/overrides/2/utc_end": "^400$",
+          "/pricing/overrides/2/utc_days": "^\\[\\s*\"monday\"\\s*,\\s*\"tuesday\"\\s*,\\s*\"wednesday\"\\s*,\\s*\"thursday\"\\s*,\\s*\"friday\"\\s*\\]$",
+          "/pricing/overrides/4/utc_start": "^600$",
+          "/pricing/overrides/4/utc_end": "^1000$",
+          "/pricing/overrides/4/utc_days": "^\\[\\s*\"monday\"\\s*,\\s*\"tuesday\"\\s*,\\s*\"wednesday\"\\s*,\\s*\"thursday\"\\s*,\\s*\"friday\"\\s*\\]$",
+          "/pricing/overrides/2/prompt": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/pricing/overrides/4/prompt": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/pricing/overrides/2/completion": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/pricing/overrides/4/completion": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/pricing/overrides/2/input_cache_read": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/pricing/overrides/4/input_cache_read": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
+          "/pricing/input_cache_read": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
+        },
+        "fields": {
+          "input": "/pricing/overrides/4/prompt",
+          "off_peak_input": "/pricing/prompt",
+          "output": "/pricing/overrides/4/completion",
+          "off_peak_output": "/pricing/completion",
+          "cache_read": "/pricing/overrides/4/input_cache_read",
+          "off_peak_cache_read": "/pricing/input_cache_read"
+        }
+      }
     ]
   }
 ]

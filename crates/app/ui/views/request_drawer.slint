@@ -1,5 +1,6 @@
 // 请求详情抽屉（ui.md §4.3）：由 overview.slint 在概览区最上层实例化，
 // 宽与位置由概览左右分栏几何与滑入滑出进度决定。
+import { ReleaseTouchArea } from "../widgets/focus_policy.slint";
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Button } from "../widgets/button.slint";
@@ -7,7 +8,7 @@ import { EscTag } from "../widgets/esc_tag.slint";
 import { LetterMark } from "../widgets/letter_mark.slint";
 import { Tag, TagTone } from "../widgets/tag.slint";
 import { NumText } from "../widgets/num_text.slint";
-import { LedgerData, LedgerScrollBar } from "ledger.slint";
+import { LedgerData, LedgerScrollBar, RightClose } from "ledger.slint";
 
 component DetailRow {
     in property <string> label: "";
@@ -68,7 +69,7 @@ export component DetailDrawer inherits Rectangle {
     }
 
     // 抽屉区域内的指针与滚轮事件不落到下层
-    TouchArea {
+    ReleaseTouchArea {
         scroll-event(event) => {
             return accept;
         }
@@ -140,7 +141,7 @@ export component DetailDrawer inherits Rectangle {
                             commands: "M 4 4 L 12 12 M 12 4 L 4 12";
                         }
 
-                        i-close-touch := TouchArea {
+                        i-close-touch := ReleaseTouchArea {
                             mouse-cursor: pointer;
                             clicked => {
                                 LedgerData.drawer_open = false;
@@ -524,6 +525,12 @@ export component DetailDrawer inherits Rectangle {
         offset: max(0px, -i-drawer-scroll.content-y);
         scroll_to(offset) => {
             i-drawer-scroll.content-y = -offset;
+        }
+    }
+
+    RightClose {
+        show => {
+            LedgerData.handle_escape();
         }
     }
 }

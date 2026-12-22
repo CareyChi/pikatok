@@ -745,6 +745,15 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
         );
     }
     if let Some(pricing) = &manifest.pricing {
+        for (i, rule) in pricing.schedule.iter().enumerate() {
+            if let Err(error) = rule.validate() {
+                v.error(
+                    Rule::PricingSource,
+                    &format!("pricing.schedule[{i}]"),
+                    error,
+                );
+            }
+        }
         let mut ids = HashSet::new();
         for (i, source) in pricing.source.iter().enumerate() {
             let location = format!("pricing.source[{i}]");

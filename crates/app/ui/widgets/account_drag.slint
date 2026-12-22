@@ -1,4 +1,5 @@
 // 各排序入口共用位移阈值、让位和落点规则。槽位不动，内容移动，命中始终使用原槽位。
+import { FocusPolicy } from "focus_policy.slint";
 import { Theme } from "../theme.slint";
 
 export global ReorderRules {
@@ -158,6 +159,7 @@ export component AccountDragSlot inherits Rectangle {
             } else { root.hide-tip(); }
         }
         pointer-event(e) => {
+            if e.kind == PointerEventKind.down { FocusPolicy.release(); }
             let x = self.absolute-position.x + self.mouse-x;
             let y = self.absolute-position.y + self.mouse-y;
             if e.kind == PointerEventKind.down && e.button == PointerEventButton.left && AccountDragState.scope == 0 {
@@ -197,8 +199,9 @@ export component AccountDragSlot inherits Rectangle {
         triggered => {
             let from = AccountDragState.source;
             let to = AccountDragState.target;
-            root.cancel();
+            // 接收方在本次回调内换好行顺序，之后才清除拖动位移，中间不出现旧顺序。
             if to != 0 && from != to { root.reordered(from, to); }
+            root.cancel();
         }
     }
 }

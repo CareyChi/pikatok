@@ -5,8 +5,8 @@ use std::path::Path;
 use jiff::civil::Date;
 
 use crate::{
-    PriceError, PriceTable, load_overrides,
-    overrides::{check_matches, save_overrides},
+    PriceError, PriceTable,
+    overrides::{check_matches, load_table_optional, save_overrides},
     parse_price_table,
 };
 
@@ -61,7 +61,7 @@ pub struct PendingUpdate {
 pub fn load_builtin_layer(builtin: &PriceTable, update_path: impl AsRef<Path>) -> BuiltinLayer {
     let builtin = builtin.clone();
     let empty = PriceTable { models: Vec::new() };
-    let applied = load_overrides(update_path).and_then(|update| {
+    let applied = load_table_optional(update_path).and_then(|update| {
         let update = update.unwrap_or_else(|| empty.clone());
         let table = merge_newer(&builtin, &update)?;
         Ok((table, update))

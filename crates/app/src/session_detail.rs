@@ -435,6 +435,7 @@ impl Job {
                 (3, ..) => pricing_status_phrase(P::UnpricedComponent),
                 (4, ..) => pricing_status_phrase(P::TierUnmatched),
                 (5, ..) => pricing_status_phrase(P::TierUnknown),
+                (6, ..) => pricing_status_phrase(P::NoEffectivePrice),
                 _ => "—".into(),
             };
             let time = jiff::Timestamp::from_millisecond(ts)

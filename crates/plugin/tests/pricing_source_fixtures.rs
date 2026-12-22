@@ -25,8 +25,57 @@ macro_rules! prices {
     }};
 }
 
+fn quote<'a>(models: &'a [PriceModel], id: &str) -> &'a PriceModel {
+    models.iter().find(|row| row.id == id).expect(id)
+}
+
+#[test]
+fn embedded_flash_aliases_start_at_the_official_cutover() {
+    let cutover: jiff::Timestamp = "2026-09-10T04:00:00Z".parse().unwrap();
+    for text in [
+        include_str!("../../../plugins/box-agent/plugin.toml"),
+        include_str!("../../../plugins/raccoon-work/plugin.toml"),
+    ] {
+        let raw = parse_manifest(text).unwrap().plugin.prices_json.unwrap();
+        let table = pricing::parse_price_table(&raw).unwrap();
+        for id in ["sn-deepseek-v4-1-flash-1017", "sn-deepseek-v4-1-flash-1214"] {
+            let first = quote(&table.models, id)
+                .groups
+                .iter()
+                .map(|g| g.from.timestamp())
+                .min();
+            assert_eq!(first, Some(cutover), "{id}");
+        }
+    }
+}
+
+fn assert_off_quote(
+    models: &[PriceModel],
+    id: &str,
+    prices: [i64; 3],
+    offset: i16,
+    holidays: Option<&str>,
+    windows: &[(&str, &str)],
+) {
+    let group = &quote(models, id).groups[0];
+    let off = group.tiers[0].off_peak.as_ref().unwrap();
+    assert_eq!(
+        [off.input, off.output, off.cache_read],
+        prices.map(Some),
+        "{id}"
+    );
+    let schedule = group.schedule.as_ref().unwrap();
+    assert_eq!(schedule.utc_offset_minutes, offset);
+    assert_eq!(schedule.holidays.as_deref(), holidays);
+    assert_eq!(schedule.peak.len(), windows.len());
+    for (block, window) in schedule.peak.iter().zip(windows) {
+        assert_eq!(&block.days, &[1, 2, 3, 4, 5]);
+        assert_eq!((block.start.as_str(), block.end.as_str()), *window);
+    }
+}
+
 fn assert_quote(models: &[PriceModel], id: &str, input: i64, output: i64, read: Option<i64>) {
-    let model = models.iter().find(|row| row.id == id).expect(id);
+    let model = quote(models, id);
     let row = &model.groups[0].tiers[0];
     assert_eq!(
         (row.input, row.output, row.cache_read),
@@ -140,17 +189,35 @@ fn gateways_are_scoped_and_dont_confuse_units_or_discount_rules() {
             .matches,
         ["novita/tencent/hy4"]
     );
-    let router = r#"{"data":[
-        {"id":"prime-intellect/intellect-4","pricing":{"prompt":"1e-7","completion":"0.0000004","input_cache_read":"0.00000001"}},
-        {"id":"meta/muse-glimmer-1.5","pricing":{"prompt":"0.0000003","completion":"1.2e-6","input_cache_read":"4e-8"}}
-    ]}"#;
+    let router = include_str!("../../../plugins/openrouter/fixtures/pricing/models.json");
+    let models = prices!("openrouter", router);
     assert_quote(
-        &prices!("openrouter", router),
+        &models,
         "openrouter/prime-intellect/intellect-4",
         100_000,
         400_000,
         Some(10_000),
     );
+    assert!(
+        quote(&models, "openrouter/prime-intellect/intellect-4").groups[0]
+            .schedule
+            .is_none()
+    );
+    assert_eq!(models.len(), 4);
+    for id in [
+        "openrouter/deepseek/deepseek-v4-pro-0813",
+        "openrouter/~deepseek/deepseek-pro-latest",
+    ] {
+        assert_quote(&models, id, 1_320_000, 3_960_000, Some(44_000));
+        assert_off_quote(
+            &models,
+            id,
+            [660_000, 1_980_000, 22_000],
+            0,
+            None,
+            &[("01:00", "04:00"), ("06:00", "10:00")],
+        );
+    }
     let zenmux = r#"{"data":[
         {"id":"meituan/longcat-2.6-flash-preview","pricings":{"prompt":[{"unit":"perMTokens","currency":"USD","value":0.75}],"completion":[{"unit":"perMTokens","currency":"USD","value":3}],"input_cache_read":[{"unit":"perMTokens","currency":"USD","value":0.015}]}},
         {"id":"google/gemini-helium","pricings":{"prompt":[{"unit":"perMTokens","currency":"USD","value":1.5}],"completion":[{"unit":"perMTokens","currency":"USD","value":7.5}],"input_cache_read":[{"unit":"perMTokens","currency":"USD","value":0.075}]}},
@@ -173,11 +240,50 @@ fn gateways_are_scoped_and_dont_confuse_units_or_discount_rules() {
             &["gemma4", "$0.14", "$0.05", "$0.40"],
             &["beam (Off-Peak)", "$0.06", "$0.009", "$0.20"],
             &["clef", "$0.24", "-", "-"],
+            &["deepseek-v4.1-flash", "$0.30", "$0.006", "$1.20"],
+            &["deepseek-v4.1-flash (Off-Peak)", "$0.15", "$0.003", "$0.60"],
+            &["deepseek-v4-pro", "$1.32", "$0.044", "$3.96"],
+            &["deepseek-v4-pro (Off-Peak)", "$0.66", "$0.022", "$1.98"],
         ],
     );
     let models = prices!("ollama-cloud", &ollama);
     assert_quote(&models, "ollama/beam", 125_000, 400_000, Some(15_000));
-    assert_eq!(models.len(), 2);
+    assert!(quote(&models, "ollama/beam").groups[0].schedule.is_none());
+    assert_eq!(models.len(), 4);
+    assert_quote(
+        &models,
+        "ollama/deepseek-v4.1-flash",
+        300_000,
+        1_200_000,
+        Some(6_000),
+    );
+    assert_quote(
+        &models,
+        "ollama/deepseek-v4-pro",
+        1_320_000,
+        3_960_000,
+        Some(44_000),
+    );
+    for (id, prices) in [
+        ("ollama/deepseek-v4.1-flash", [150_000, 600_000, 3_000]),
+        ("ollama/deepseek-v4-pro", [660_000, 1_980_000, 22_000]),
+    ] {
+        assert_off_quote(&models, id, prices, 0, None, &[("12:00", "18:00")]);
+    }
+    let mismatched = ollama.replace("deepseek-v4-pro (Off-Peak)", "beam (Off-Peak)");
+    let source = parse_manifest(include_str!("../../../plugins/ollama-cloud/plugin.toml"))
+        .unwrap()
+        .pricing
+        .unwrap();
+    assert!(matches!(
+        extract(
+            &source.source[0],
+            mismatched.as_bytes(),
+            jiff::civil::date(2026, 12, 22)
+        ),
+        Err(SourceError::MissingRequired)
+    ));
+
     let opencode = format!(
         "<h1>Console models</h1><h2>Pricing</h2>{}",
         table(
@@ -234,13 +340,25 @@ fn origin_markdown_and_small_embedded_shapes_keep_exact_amounts() {
         4_000_000,
         Some(190_000),
     );
-    let minimax = "| **MiniMax-M4** | \\$0.80 | \\$3.10 | \\$0.05 |\n| **MiniMax-M3.1-Flash** | \\$0.15 | \\$0.60 | \\$0.015 |\n| **MiniMax-M4** US Hosting (by partners) | \\$1.20 | \\$4.65 | \\$0.075 |";
-    assert_quote(
-        &prices!("minimax-coding", minimax),
-        "minimax-m4",
-        800_000,
-        3_100_000,
-        Some(50_000),
+    let minimax = include_str!("../../../plugins/minimax-coding/fixtures/pricing/resale.md");
+    let models = prices!("minimax-coding", minimax);
+    assert_quote(&models, "minimax-m4", 800_000, 3_100_000, Some(50_000));
+    assert!(quote(&models, "minimax-m4").groups[0].schedule.is_none());
+    let resale = "minimax/deepseek-v4.1-flash-1214";
+    assert_quote(&models, resale, 300_000, 1_200_000, Some(6_000));
+    assert_off_quote(
+        &models,
+        resale,
+        [150_000, 600_000, 3_000],
+        480,
+        Some("cn"),
+        &[("09:00", "12:00"), ("14:00", "18:00")],
+    );
+    assert!(
+        quote(&models, resale)
+            .matches
+            .iter()
+            .all(|name| name.starts_with("minimax/"))
     );
     let zai = r#"### Latest Models
 | Model | Input | Cached Input | Output |
@@ -258,14 +376,71 @@ fn origin_markdown_and_small_embedded_shapes_keep_exact_amounts() {
     let models = prices!("grok-build", xai);
     assert_quote(&models, "grok-4.7", 2_000_000, 6_000_000, Some(500_000));
     assert_eq!(models[0].groups[0].tiers[0].prompt_max, Some(199_999));
-    let ds = "| MODEL | MODEL | MODEL | deepseek-flash(1) | deepseek-v4-pro |\n| PRICING(2) | 1M INPUT TOKENS / (CACHE HIT) | PEAK | $0.006 | $0.044 |\n| PRICING(2) | 1M INPUT TOKENS / (CACHE MISS) | PEAK | $0.3 | $1.32 |\n| PRICING(2) | 1M OUTPUT TOKENS | PEAK | $1.2 | $3.96 |";
+    let ds = include_str!("../../../plugins/deepseek/fixtures/pricing/current.md");
+    let models = prices!("deepseek", ds);
+    assert_eq!(models, prices!("deepseek-harness", ds));
+    for id in ["deepseek-v4.1-flash-1214", "deepseek-v4-flash"] {
+        assert_quote(&models, id, 300_000, 1_200_000, Some(6_000));
+        assert_off_quote(
+            &models,
+            id,
+            [150_000, 600_000, 3_000],
+            480,
+            Some("cn"),
+            &[("09:00", "12:00"), ("14:00", "18:00")],
+        );
+    }
     assert_quote(
-        &prices!("deepseek", ds),
-        "deepseek-v4.1-flash-1214",
+        &models,
+        "deepseek-v4-pro-0813",
+        1_320_000,
+        3_960_000,
+        Some(44_000),
+    );
+    assert_off_quote(
+        &models,
+        "deepseek-v4-pro-0813",
+        [660_000, 1_980_000, 22_000],
+        480,
+        Some("cn"),
+        &[("09:00", "12:00"), ("14:00", "18:00")],
+    );
+}
+
+#[test]
+fn gateway_schedule_drift_does_not_turn_off_peak_into_a_flat_quote() {
+    let router = include_str!("../../../plugins/openrouter/fixtures/pricing/models.json");
+    let mut body: serde_json::Value = serde_json::from_str(router).unwrap();
+    body["data"][2]["pricing"]["overrides"][2]["utc_end"] = 401.into();
+    let models = prices!("openrouter", &body.to_string());
+    assert!(
+        models
+            .iter()
+            .all(|row| row.id != "openrouter/deepseek/deepseek-v4-pro-0813")
+    );
+    assert_eq!(models.len(), 3);
+    // Independent models remain covered, even if the two DeepSeek slots no longer match.
+    assert_quote(
+        &models,
+        "openrouter/meta/muse-glimmer-1.5",
         300_000,
         1_200_000,
-        Some(6_000),
+        Some(40_000),
     );
+    body["data"][2]["pricing"]["overrides"][2]["utc_end"] = 400.into();
+    body["data"][2]["pricing"]["overrides"][4]["prompt"] = "1.51e-6".into();
+    let spec = parse_manifest(include_str!("../../../plugins/openrouter/plugin.toml"))
+        .unwrap()
+        .pricing
+        .unwrap();
+    assert!(matches!(
+        extract(
+            &spec.source[0],
+            body.to_string().as_bytes(),
+            jiff::civil::date(2026, 12, 22)
+        ),
+        Err(SourceError::Structure(_))
+    ));
 }
 
 fn gemini_flat(id: &str, free: &str, input: &str, output: &str, hit: &str) -> String {

@@ -120,7 +120,7 @@ fn priced(model: &str, tier: u8, nano: i64, currency: Currency) -> Priced {
     Priced {
         status: PricingStatus::Priced,
         price_model: Some(model.into()),
-        price_from: Some(date(2025, 9, 29)),
+        price_from: Some(date(2025, 9, 29).try_into().unwrap()),
         tier: Some(tier),
         cost: Some(Money { nano, currency }),
     }
@@ -587,6 +587,7 @@ fn scoped_reprice_does_not_touch_other_plugins_or_unchanged_history() {
     let affected = crate::write::reprice_scoped_with_state(
         &mut db,
         &groups,
+        &[],
         Some(&digests),
         &current,
         &TimeZone::UTC,
@@ -602,5 +603,88 @@ fn scoped_reprice_does_not_touch_other_plugins_or_unchanged_history() {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     assert_eq!(changed, [("scope-a".into(), 2_500)]);
+    assert_rollup_matches_events(&db, &TimeZone::UTC);
+}
+
+#[test]
+fn legacy_status_reclassification_preserves_bills_and_rounds_fractional_cutoff_up() {
+    let mut db = memory_db();
+    let old: Pricer = Arc::new(|record| {
+        if record.tokens.input == 2 {
+            priced("model-price", 0, 987_654, Currency::Usd)
+        } else {
+            unpriced(PricingStatus::UnpricedVariant, Some("model-price"))
+        }
+    });
+    let records = [
+        (
+            record(1, None, "same-model", "1969-12-31T23:59:59.997Z", 2),
+            Ignore,
+        ),
+        (
+            record(2, None, "same-model", "1969-12-31T23:59:59.998Z", 3),
+            Ignore,
+        ),
+        (
+            record(3, None, "same-model", "1969-12-31T23:59:59.999Z", 4),
+            Ignore,
+        ),
+    ];
+    write_usage(
+        &mut db,
+        &records,
+        UsageFile::State(&file()),
+        &old,
+        &TimeZone::UTC,
+    )
+    .unwrap();
+    let new: Pricer = Arc::new(|_| panic!("legacy status correction must not reprice any row"));
+    let group = model::RepriceGroup {
+        plugin_id: "example".into(),
+        provider: None,
+        model: "same-model".into(),
+    };
+    let boundaries = [(group, "1969-12-31T23:59:59.998500Z".parse().unwrap())];
+    let marker = BTreeMap::from([("\0effective-dates-v1".into(), "1".into())]);
+    let run = |conn: &mut Connection| {
+        crate::write::reprice_scoped_with_state(
+            conn,
+            &[],
+            &boundaries,
+            Some(&marker),
+            &new,
+            &TimeZone::UTC,
+        )
+        .unwrap()
+    };
+    assert_eq!(run(&mut db), BTreeSet::from([date(1969, 12, 31)]));
+    assert_eq!(query_pricing_state(&db).unwrap(), marker);
+    assert!(run(&mut db).is_empty());
+
+    let rows = db
+        .prepare("SELECT status,cost,price_from FROM usage_events ORDER BY ts")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (
+                i64::from(PricingStatus::Priced),
+                Some(987_654),
+                Some("2025-09-29".into())
+            ),
+            (i64::from(PricingStatus::NoEffectivePrice), None, None),
+            (i64::from(PricingStatus::UnpricedVariant), None, None),
+        ]
+    );
     assert_rollup_matches_events(&db, &TimeZone::UTC);
 }

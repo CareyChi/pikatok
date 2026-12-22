@@ -8,8 +8,16 @@ export global PluginIcons {
     // 按插件标识取图标；没有图标时返回空图。
     pure callback icon(string) -> image;
 
+    // 按插件标识查询是否为单色图标；没有图标或未知插件返回 false。
+    pure callback monochrome(string) -> bool;
+
     // 取图标；修订号作为参数参与依赖，修订号变化时重新取图。
     pure public function icon-at(revision: int, id: string) -> image {
         return PluginIcons.icon(id);
+    }
+
+    // 查询是否单色；修订号作为参数参与依赖，修订号变化时重新取标志。
+    pure public function monochrome-at(revision: int, id: string) -> bool {
+        return PluginIcons.monochrome(id);
     }
 }

@@ -20,7 +20,10 @@ pub use multiplier::{
     query_ledger_page_with_multiplier, query_sessions_page_with_multiplier,
 };
 pub use overview_query::{OverviewReport, OverviewUnpriced};
-pub use pricing_state::{PricingCombo, query_pricing_combos, query_pricing_state};
+pub use pricing_state::{
+    LegacyVariantMinimum, PricingCombo, legacy_variant_minima, query_pricing_combos,
+    query_pricing_state,
+};
 pub use profiles::{
     ProfileAttribution, query_latest_switch, query_profile_attribution, query_profiles,
 };

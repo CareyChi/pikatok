@@ -254,7 +254,7 @@ mod tests {
                 Priced {
                     status: PricingStatus::Priced,
                     price_model: Some(record.model.clone()),
-                    price_from: Some(date(2025, 1, 1)),
+                    price_from: Some(date(2025, 1, 1).try_into().unwrap()),
                     tier: Some(tier),
                     cost: Some(Money {
                         nano: 1_000,

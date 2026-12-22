@@ -93,6 +93,7 @@ fn menu_is_160_wide_with_two_40px_items() {
 #[test]
 fn keyboard_activates_each_item_and_escape_closes() {
     let (menu, window, _clock) = offscreen_menu();
+    let plain = render(&window);
     let activated = Rc::new(RefCell::new(Vec::<i32>::new()));
     let closed = Rc::new(RefCell::new(0_u32));
     menu.on_activated({
@@ -104,7 +105,24 @@ fn keyboard_activates_each_item_and_escape_closes() {
         move || *closed.borrow_mut() += 1
     });
 
+    // 默认关闭：正向与反向 Tab 均不能把回车送到菜单项。
     press(&window, Key::Tab);
+    press(&window, Key::Return);
+    assert_eq!(render(&window), plain);
+    press(&window, Key::Backtab);
+    press(&window, Key::Return);
+    assert!(activated.borrow().is_empty());
+    menu.set_tab_focus_enabled(true);
+    press(&window, Key::Tab);
+    let focused = render(&window);
+    let ring = pixel(menu.global::<Theme>().get_focus_ring());
+    assert!(
+        plain
+            .iter()
+            .zip(&focused)
+            .any(|(a, b)| a != b && *b == ring),
+        "键盘聚焦应绘制主题焦点边框"
+    );
     press(&window, Key::Return);
     press(&window, Key::Tab);
     press(&window, Key::Return);
@@ -113,6 +131,15 @@ fn keyboard_activates_each_item_and_escape_closes() {
     // 0 为“打开主界面”，1 为“退出”。
     assert_eq!(*activated.borrow(), [0, 1]);
     assert_eq!(*closed.borrow(), 1);
+
+    // 指针激活后焦点回到菜单按键层，回车不会重复选择刚点击的项。
+    let position = slint::LogicalPosition::new(60.0, 20.0);
+    let button = slint::platform::PointerEventButton::Left;
+    window.dispatch_event(WindowEvent::PointerPressed { position, button });
+    window.dispatch_event(WindowEvent::PointerReleased { position, button });
+    slint::platform::update_timers_and_animations();
+    press(&window, Key::Return);
+    assert_eq!(*activated.borrow(), [0, 1, 0]);
 }
 
 fn frame(

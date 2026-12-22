@@ -2,6 +2,7 @@
 // 上半区左 2/3 为读数行（高 72）与同宽柱状图（高 104），右 1/3 为订阅额度块（与左块等高）；
 // 下半区为整宽汇总与明细表（LedgerView），表格向后翻时按滚动量向上延伸覆盖上半区。
 // 数据与回调放在 OverviewData，由 src/bridge/main_window/overview.rs 接入。
+import { FocusPolicy, ReleaseTouchArea } from "../widgets/focus_policy.slint";
 import { Theme } from "../theme.slint";
 import { Easing } from "../widgets/easing.slint";
 import { MetricCell } from "../widgets/metric_cell.slint";
@@ -130,7 +131,7 @@ export component OverviewView inherits Rectangle {
     clip: true;
 
     // 底层滚轮转发：上半区空白与未处理滚轮的控件将滚轮落到这里，统一交由表格滚动
-    TouchArea {
+    ReleaseTouchArea {
         scroll-event(event) => {
             return i-ledger.scroll_by(event.delta-y) ? EventResult.accept : EventResult.reject;
         }
@@ -627,7 +628,7 @@ export component OverviewView inherits Rectangle {
                         commands: root.refresh_icon_path(parent.spin-angle);
                     }
 
-                    i-refresh-touch := TouchArea {
+                    i-refresh-touch := ReleaseTouchArea {
                         enabled: root.underlay-active;
                         mouse-cursor: OverviewData.quota_refreshing ? default : pointer;
                         clicked => {
@@ -652,7 +653,7 @@ export component OverviewView inherits Rectangle {
                         }
                     }
 
-                    if i-refresh-focus.has-focus : Rectangle {
+                    if i-refresh-focus.has-focus && FocusPolicy.ring : Rectangle {
                         x: -Theme.focus_ring_width;
                         y: -Theme.focus_ring_width;
                         width: parent.width + Theme.focus_ring_width * 2;
@@ -675,7 +676,7 @@ export component OverviewView inherits Rectangle {
         anchor := Rectangle { vertical-stretch: 1; }
     }
     // 展开只移动覆盖面；原始读数和图表的布局始终以占位为准。
-    if SessionData.opened || root.reveal > 0 : TouchArea {
+    if SessionData.opened || root.reveal > 0 : ReleaseTouchArea {
         scroll-event(e) => { return accept; }
     }
     i-ledger := LedgerView {

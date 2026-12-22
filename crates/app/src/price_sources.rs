@@ -5,18 +5,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-use jiff::{Timestamp, tz::TimeZone};
+use jiff::Timestamp;
 use plugin::{LoadedPlugin, PluginSource, PluginStatus};
 use pricing::{
     PriceTable,
     sources::{
         CACHE_FILE, SourceCache, SourceSpec, SourceValidators, public_https_host, read_bounded,
-        reconcile_history,
+        reconcile_declared,
     },
     table_digests,
 };
 
-pub const INTERVAL: Duration = Duration::from_secs(300);
+mod scheduler;
+pub use scheduler::{RefreshControl, SourceService};
+
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub fn supplemental() -> Result<Vec<SourceSpec>, String> {
@@ -180,7 +182,7 @@ pub fn run_cycle(
 ) -> Result<(), String> {
     let path = dir.join(CACHE_FILE);
     // 未知版本或损坏的账价历史必须保持原样；仅缺失文件视为首次使用。
-    let mut cache = SourceCache::load(&path).map_err(|e| e.to_string())?;
+    let mut cache = SourceCache::load_with_baseline(&path, baseline).map_err(|e| e.to_string())?;
     let mut active = BTreeSet::new();
     for spec in official.iter().chain(third) {
         if stop() {
@@ -234,89 +236,18 @@ pub fn run_cycle(
                 .filter_map(|s| cache.sources.get(&s.key()).map(|c| &c.table)),
         )
         .collect();
-    let next = reconcile_history(
-        previous,
-        baseline,
-        &layers,
-        now.to_zoned(TimeZone::UTC).date(),
-    )
-    .map_err(|e| e.to_string())?;
+    let declared: Vec<_> = official
+        .iter()
+        .chain(third)
+        .filter(|s| s.effective_from.is_some())
+        .filter_map(|s| cache.sources.get(&s.key()).map(|c| &c.table))
+        .collect();
+    let fetched_at = Timestamp::from_second(now.as_second()).map_err(|e| e.to_string())?;
+    let next = reconcile_declared(previous, baseline, &layers, &declared, fetched_at.into())
+        .map_err(|e| e.to_string())?;
     let changed = table_digests(previous) != table_digests(&next);
     cache.history = next;
     cache.save(path).map_err(|e| e.to_string())?;
     report.changed = changed;
     Ok(())
-}
-
-/// 独立工作线程；窗口隐藏不会停表。多次按钮请求只排队一次。
-#[derive(Clone)]
-pub struct RefreshControl {
-    requests: crossbeam_channel::Sender<()>,
-}
-impl RefreshControl {
-    pub fn fetch_now(&self) {
-        let _ = self.requests.try_send(());
-    }
-}
-pub struct SourceService {
-    pub control: RefreshControl,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-impl SourceService {
-    pub fn spawn(
-        dir: std::path::PathBuf,
-        db: std::path::PathBuf,
-        announce: impl Fn() + Send + 'static,
-        notify: impl Fn(FetchReport) + Send + 'static,
-    ) -> std::io::Result<Self> {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = stop.clone();
-        let (requests, rx) = crossbeam_channel::bounded(1);
-        let thread = std::thread::Builder::new()
-            .name("pikatok-public-prices".into())
-            .spawn(move || {
-                let mut due = Instant::now() + INTERVAL;
-                while !worker_stop.load(Ordering::Acquire) {
-                    let start = Instant::now();
-                    if start >= due {
-                        due = start + INTERVAL;
-                    }
-                    announce();
-                    let result = refresh(&dir, &db, || worker_stop.load(Ordering::Acquire));
-                    if worker_stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    notify(result);
-                    let now = Instant::now();
-                    // Fixed monotonic cadence, with no backlog after a long cycle/suspend.
-                    if now >= due {
-                        due = now + INTERVAL;
-                    }
-                    if rx.recv_timeout(due.saturating_duration_since(now))
-                        == Err(crossbeam_channel::RecvTimeoutError::Disconnected)
-                    {
-                        break;
-                    }
-                }
-            })?;
-        Ok(Self {
-            control: RefreshControl { requests },
-            stop,
-            thread: Some(thread),
-        })
-    }
-}
-impl Drop for SourceService {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
-        self.control.fetch_now();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
 }

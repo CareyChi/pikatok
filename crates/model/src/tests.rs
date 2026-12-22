@@ -23,6 +23,7 @@ fn stored_values_round_trip() {
         PricingStatus::UnpricedComponent,
         PricingStatus::TierUnmatched,
         PricingStatus::TierUnknown,
+        PricingStatus::NoEffectivePrice,
     ];
     for (number, state) in (0_i64..).zip(states) {
         assert_eq!(i64::from(state), number);
@@ -33,8 +34,8 @@ fn stored_values_round_trip() {
         Err(ModelError::InvalidPricingStatus { value: -1 })
     ));
     assert!(matches!(
-        PricingStatus::try_from(6),
-        Err(ModelError::InvalidPricingStatus { value: 6 })
+        PricingStatus::try_from(7),
+        Err(ModelError::InvalidPricingStatus { value: 7 })
     ));
     for (text, tier) in [
         ("standard", ServiceTier::Standard),

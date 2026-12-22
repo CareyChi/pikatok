@@ -1,4 +1,5 @@
 // 会话阅读页：列表项按可视区实例化，正文与写入线程完全分离。
+import { ReleaseTouchArea } from "../widgets/focus_policy.slint";
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { TextField } from "../widgets/text_field.slint";
@@ -153,17 +154,21 @@ component SmallButton inherits Rectangle {
         stroke-width: Theme.icon_stroke; fill: Theme.transparent_color;
         commands: "M 2 3 L 14 3 L 14 13 L 2 13 Z M 10 3 L 10 13 M 3.5 6 L 8 6 M 3.5 9 L 8 9";
     }
-    touch := TouchArea { mouse-cursor: pointer; clicked => { root.activated(); } }
+    touch := ReleaseTouchArea { mouse-cursor: pointer; clicked => { root.activated(); } }
     keys := FocusScope { width: Theme.zero; key-pressed(e) => { if e.text == Key.Return || e.text == Key.Space { root.activated(); return accept; } return reject; } }
 }
 component Avatar inherits Rectangle {
     in property <string> plugin-id: SessionData.plugin_id;
     in property <string> plugin-badge: SessionData.plugin_badge;
     in property <length> side: Theme.client_icon_size;
-    width: side; height: side; horizontal-stretch: 0; border-radius: side / 2;
-    background: root.icon.width > 0 ? Theme.icon_plate : Theme.charge_off; clip: true;
+    width: side; height: side; horizontal-stretch: 0; border-radius: root.icon.width > 0 ? Theme.zero : side / 2;
+    background: root.icon.width > 0 ? Theme.transparent_color : Theme.charge_off; clip: true;
     private property <image> icon: PluginIcons.icon-at(PluginIcons.revision, root.plugin-id);
-    if root.icon.width > 0 : Image { x: Theme.space_4; y: Theme.space_4; width: parent.width - Theme.space_8; height: self.width; image-fit: contain; source: root.icon; }
+    private property <bool> monochrome: PluginIcons.monochrome-at(PluginIcons.revision, root.plugin-id);
+    if root.icon.width > 0 : Image {
+        width: parent.width; height: parent.height; image-fit: contain; source: root.icon;
+        colorize: root.monochrome ? Theme.text : Theme.transparent_color;
+    }
     if root.icon.width == 0 : Ink { text: root.plugin-badge == "" ? @tr("AI") : root.plugin-badge; color: Theme.charge_ink; horizontal-alignment: center; font-weight: Theme.font_weight_strong; }
 }
 
@@ -278,7 +283,7 @@ component TranscriptRow inherits Rectangle {
                     if root.entry.extra != "" : NumText { text: root.entry.extra; color: root.entry.failed ? Theme.low_text : Theme.text_mid; font-size: Theme.font_size_sm; horizontal-stretch: 0; overflow: elide; }
                     Ink { text: "›"; width: Theme.icon_size; transform-rotation: root.entry.expanded ? 90deg : 0deg; animate transform-rotation { duration: Theme.motion_popup; } }
                 }
-                tap := TouchArea { mouse-cursor: pointer; clicked => { SessionData.activate_row(root.k, root.entry.turn, root.entry.item); } }
+                tap := ReleaseTouchArea { mouse-cursor: pointer; clicked => { SessionData.activate_row(root.k, root.entry.turn, root.entry.item); } }
             }
             if root.k == 5 || root.k == 10 || root.k == 11 : HorizontalLayout {
                 spacing: Theme.space_8;
@@ -398,7 +403,7 @@ component DirectoryCard inherits Rectangle {
         }
     }
     // 入场只移动绘制层；点击始终命中目录项的固定行框，避免错峰期间出现空隙。
-    toc-touch := TouchArea {
+    toc-touch := ReleaseTouchArea {
         x: 0px; y: 0px; width: root.width; height: root.height;
         enabled: root.interactive; mouse-cursor: pointer;
         clicked => { SessionData.jump_turn(root.entry.turn); }
@@ -409,7 +414,7 @@ export component SessionPanel inherits Rectangle {
     background: Theme.surface;
     clip: true;
     // 阻止透过空白处触发明细表，滚轮只交给本页的滚动面。
-    TouchArea { scroll-event(e) => { return accept; } }
+    ReleaseTouchArea { scroll-event(e) => { return accept; } }
     private property <bool> wide: root.width >= Theme.session_directory_min;
     // 目录宽度随窗口宽即时跟随，仅展开收起因子走 160ms 动画。
     private property <length> dir-target: max(Theme.session_directory, root.width * 0.336);
@@ -672,7 +677,7 @@ export component SessionPanel inherits Rectangle {
                     horizontal-alignment: left;
                     overflow: elide;
                 }
-                model-hover := TouchArea {}
+                model-hover := ReleaseTouchArea { }
             }
             HorizontalLayout {
                 horizontal-stretch: 0; spacing: Theme.space_8;
@@ -770,7 +775,7 @@ export component SessionPanel inherits Rectangle {
                     motion-y: root.motion-travel * (1 - self.motion-opacity);
                 }
             }
-            if !root.gate : TouchArea { x: 0px; y: 0px; width: messages.width; height: messages.height; scroll-event(e) => { return accept; } }
+            if !root.gate : ReleaseTouchArea { x: 0px; y: 0px; width: messages.width; height: messages.height; scroll-event(e) => { return accept; } }
             if root.gate && SessionData.status != "" && SessionData.rows.length == 0 : Ink { x: Theme.zero; y: Theme.zero; width: messages.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; color: Theme.text_dim; text: SessionData.status; }
             SmallButton {
                 x: messages.width - self.width - Theme.space_24; y: parent.height - self.height - Theme.space_16;
@@ -816,7 +821,7 @@ export component SessionPanel inherits Rectangle {
                         }
                     }
                 }
-                if !root.gate : TouchArea { x: toc.x; y: toc.y; width: toc.width; height: toc.height; scroll-event(e) => { return accept; } }
+                if !root.gate : ReleaseTouchArea { x: toc.x; y: toc.y; width: toc.width; height: toc.height; scroll-event(e) => { return accept; } }
             }
             }
         }

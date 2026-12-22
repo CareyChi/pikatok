@@ -15,7 +15,7 @@ use super::{SourceError, SourceSpec, extract};
 use crate::{PriceTable, overrides::serialize_table, parse_price_table};
 
 const CACHE_MAX_BYTES: usize = 96 * 1024 * 1024;
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -100,7 +100,18 @@ pub fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>, SourceEr
 
 impl SourceCache {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, SourceError> {
-        let path = path.as_ref();
+        Self::load_inner(path.as_ref(), None)
+    }
+
+    /// 在首次离线加载和在线刷新前按随包历史修正 v1 缓存；磁盘只在原子刷新写入时更新。
+    pub fn load_with_baseline(
+        path: impl AsRef<Path>,
+        baseline: &PriceTable,
+    ) -> Result<Self, SourceError> {
+        Self::load_inner(path.as_ref(), Some(baseline))
+    }
+
+    fn load_inner(path: &Path, baseline: Option<&PriceTable>) -> Result<Self, SourceError> {
         let file = match fs::File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -108,7 +119,7 @@ impl SourceCache {
         };
         let buffer = read_bounded(file, CACHE_MAX_BYTES)?;
         let data: WireCache = serde_json::from_slice(&buffer).map_err(|_| SourceError::Cache)?;
-        if data.version != CACHE_VERSION {
+        if data.version != CACHE_VERSION && data.version != 1 {
             return Err(SourceError::Cache);
         }
         let sources = data
@@ -131,10 +142,22 @@ impl SourceCache {
                 ))
             })
             .collect::<Result<_, SourceError>>()?;
-        Ok(Self {
+        let mut cache = Self {
             sources,
             history: parse_price_table(data.history.get())?,
-        })
+        };
+        if data.version == 1
+            && let Some(baseline) = baseline
+        {
+            cache.history = super::layers::upgrade_legacy(&cache.history, baseline)?;
+            for source in cache.sources.values_mut() {
+                if super::layers::remove_obsolete_quotes(&mut source.table, baseline) {
+                    source.validators = SourceValidators::default();
+                    source.hash = "0".repeat(64);
+                }
+            }
+        }
+        Ok(cache)
     }
 
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), SourceError> {

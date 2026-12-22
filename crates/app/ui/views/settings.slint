@@ -1,5 +1,6 @@
 // 设置分段容器：单页滚动，左侧锚点目录（ui.md §4.6）。
 // 分段内容分别在 settings/ 下各自的文件中。
+import { FocusPolicy } from "../widgets/focus_policy.slint";
 import { AccountDragState } from "../widgets/account_drag.slint";
 import { Theme } from "../theme.slint";
 import { HoverTip, HoverTipText } from "../widgets/hover_tip.slint";
@@ -32,7 +33,7 @@ component AnchorItem {
 
     Rectangle {
         border-radius: Theme.radius_control;
-        border-width: i-focus.has-focus ? Theme.focus_ring_width : Theme.zero;
+        border-width: i-focus.has-focus && FocusPolicy.ring ? Theme.focus_ring_width : Theme.zero;
         border-color: Theme.focus_ring;
         private property <float> hover_amount: !root.selected && i-touch.has-hover ? 1 : 0;
         animate hover_amount { duration: !root.selected && i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
@@ -55,6 +56,11 @@ component AnchorItem {
     }
 
     i-touch := TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
+            }
+        }
         mouse-cursor: pointer;
         clicked => {
             root.clicked();
@@ -317,6 +323,17 @@ export component SettingsView inherits Rectangle {
             changed content-y => { AccountDragState.cancel-scope(2); }
             flicked => {
                 root.following_accounts = false;
+            }
+
+            // 垫在分段之下：点按空白处同样交还焦点
+            TouchArea {
+                width: i-page.content-width;
+                height: i-page.content-height;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down {
+                        FocusPolicy.release();
+                    }
+                }
             }
 
             i-sections := VerticalLayout {

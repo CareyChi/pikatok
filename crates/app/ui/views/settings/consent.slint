@@ -1,4 +1,5 @@
 // 插件授权对话框（ui.md §4.7；dev-ui.md U08）。覆盖整个主窗口主体区，未询问时不拦截输入。
+import { FocusPolicy } from "../../widgets/focus_policy.slint";
 import { Theme } from "../../theme.slint";
 import { Button } from "../../widgets/button.slint";
 import { ErrorText } from "currency.slint";
@@ -18,6 +19,11 @@ component ConsentBox inherits FocusScope {
 
     function scroll_by(delta: length) {
         i-scroll.content-y = max(min(Theme.zero, i-scroll.height - i-scroll.content-height), min(Theme.zero, i-scroll.content-y + delta));
+    }
+
+    private property <int> release_seq: FocusPolicy.release_seq;
+    changed release_seq => {
+        self.focus();
     }
 
     // 焦点限制在两个按钮之间；上下键滚动声明列表

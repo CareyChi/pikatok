@@ -133,7 +133,7 @@ fn priced() -> Priced {
     Priced {
         status: PricingStatus::Priced,
         price_model: Some("example-price".into()),
-        price_from: Some(date(2025, 1, 1)),
+        price_from: Some(date(2025, 1, 1).try_into().unwrap()),
         tier: Some(0),
         cost: Some(Money {
             nano: 10,

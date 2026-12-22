@@ -558,8 +558,9 @@ jobs:
           New-Item -ItemType File -Path (Join-Path $stage 'portable.flag') | Out-Null
           $builtin = New-Item -ItemType Directory -Path (Join-Path $stage 'data' 'builtin')
           Copy-Item -LiteralPath 'crates\pricing\data\prices.json' -Destination $builtin
+          Copy-Item -LiteralPath 'crates\pricing\data\holidays.json' -Destination $builtin
           # 期望清单按仓库内容生成；插件目录只带 plugin.toml
-          $expected = @('pikatok.exe', 'portable.flag', 'data/builtin/prices.json')
+          $expected = @('pikatok.exe', 'portable.flag', 'data/builtin/prices.json', 'data/builtin/holidays.json')
           foreach ($manifest in Get-ChildItem -Path 'plugins\*\plugin.toml') {
             $id = $manifest.Directory.Name
             $pluginDir = New-Item -ItemType Directory -Path (Join-Path $builtin 'plugins' $id)
@@ -594,6 +595,7 @@ jobs:
           install -m 644 crates/app/assets/linux/pikatok.desktop "$stage/pikatok.desktop"
           install -m 644 crates/app/assets/linux/pikatok.png "$stage/pikatok.png"
           install -D -m 644 crates/pricing/data/prices.json "$stage/data/builtin/prices.json"
+          install -D -m 644 crates/pricing/data/holidays.json "$stage/data/builtin/holidays.json"
           # 插件目录只带 plugin.toml
           for manifest in plugins/*/plugin.toml; do
             install -D -m 644 "$manifest" "$stage/data/builtin/$manifest"
@@ -601,7 +603,7 @@ jobs:
           tar --owner=0 --group=0 --numeric-owner -C "$stage" -czf "$dist/$ASSET_NAME" pikatok portable.flag pikatok.desktop pikatok.png data
           # 期望清单按仓库内容生成；压缩包清单只比较文件，不含目录条目
           expected=$({
-            printf '%s\n' pikatok portable.flag pikatok.desktop pikatok.png data/builtin/prices.json
+            printf '%s\n' pikatok portable.flag pikatok.desktop pikatok.png data/builtin/prices.json data/builtin/holidays.json
             printf 'data/builtin/%s\n' plugins/*/plugin.toml
           } | LC_ALL=C sort)
           listing=$(tar -tzf "$dist/$ASSET_NAME" | sed '/\/$/d' | LC_ALL=C sort)
@@ -738,25 +740,27 @@ jobs:
           fi
           echo "release_id=$ids" >> "$GITHUB_OUTPUT"
 
-      - name: 上传 prices.json
+      - name: 上传 prices.json 和 holidays.json
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.draft.outputs.tag }}
           RELEASE_ID: ${{ steps.find.outputs.release_id }}
         run: |
           set -euo pipefail
-          out=crates/pricing/data/prices.json
-          sha=$(sha256sum "$out" | cut -d' ' -f1)
-          size=$(stat -c %s "$out")
-          gh release upload "$TAG" "$out"
-          assets=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '.assets[] | [.name, .state, .size, (.digest // "")] | @tsv' | tr -d '\r')
-          line=$(awk -F '\t' '$1 == "prices.json"' <<< "$assets")
-          if [[ -z "$line" ]]; then echo "::error::草稿中没有资产：prices.json" >&2; exit 1; fi
-          IFS=$'\t' read -r _ state got_size digest <<< "$line"
-          if [[ "$state" != uploaded ]]; then echo "::error::资产状态异常：prices.json=$state" >&2; exit 1; fi
-          if [[ "$got_size" != "$size" ]]; then echo "::error::资产大小与构建结果不一致：prices.json" >&2; exit 1; fi
-          if [[ "$digest" != "sha256:$sha" ]]; then echo "::error::资产摘要与构建结果不一致：prices.json" >&2; exit 1; fi
-          echo "已上传 prices.json（sha256:$sha，$size 字节）"
+          for name in prices.json holidays.json; do
+            out=crates/pricing/data/$name
+            sha=$(sha256sum "$out" | cut -d' ' -f1)
+            size=$(stat -c %s "$out")
+            gh release upload "$TAG" "$out"
+            assets=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '.assets[] | [.name, .state, .size, (.digest // "")] | @tsv' | tr -d '\r')
+            line=$(awk -F '\t' -v n="$name" '$1 == n' <<< "$assets")
+            if [[ -z "$line" ]]; then echo "::error::草稿中没有资产：$name" >&2; exit 1; fi
+            IFS=$'\t' read -r _ state got_size digest <<< "$line"
+            if [[ "$state" != uploaded ]]; then echo "::error::资产状态异常：$name=$state" >&2; exit 1; fi
+            if [[ "$got_size" != "$size" ]]; then echo "::error::资产大小与构建结果不一致：$name" >&2; exit 1; fi
+            if [[ "$digest" != "sha256:$sha" ]]; then echo "::error::资产摘要与构建结果不一致：$name" >&2; exit 1; fi
+            echo "已上传 $name（sha256:$sha，$size 字节）"
+          done
 
       - name: 生成期望资产清单
         env:
@@ -764,8 +768,8 @@ jobs:
           RELEASE_ID: ${{ steps.find.outputs.release_id }}
         run: |
           set -euo pipefail
-          # 资产名来自版本检查（四个包）与 prices.json；大小与摘要取自草稿（各构建已逐个与本地结果核对）
-          names=$(jq -r '.[]' <<< "$ASSETS_JSON"; echo prices.json)
+          # 资产名来自版本检查（四个包）与两份计价数据；大小与摘要取自草稿（各构建已逐个与本地结果核对）
+          names=$(jq -r '.[]' <<< "$ASSETS_JSON"; printf '%s\n' prices.json holidays.json)
           assets=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID" --jq '.assets[] | [.name, .size, (.digest // "")] | @tsv')
           : > "$RUNNER_TEMP/expected.tsv"
           while IFS= read -r name; do
@@ -775,7 +779,7 @@ jobs:
             if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then echo "::error::资产摘要缺失或格式异常：$name" >&2; exit 1; fi
             printf '%s\t%s\t%s\n' "$name" "${digest#sha256:}" "$size" >> "$RUNNER_TEMP/expected.tsv"
           done <<< "$names"
-          if [[ $(wc -l < "$RUNNER_TEMP/expected.tsv") -ne 5 ]]; then echo "::error::期望资产数量应为 5" >&2; exit 1; fi
+          if [[ $(wc -l < "$RUNNER_TEMP/expected.tsv") -ne 6 ]]; then echo "::error::期望资产数量应为 6" >&2; exit 1; fi
 
       - name: 校验资产、上传 SHA256SUMS 并复核
         id: verify

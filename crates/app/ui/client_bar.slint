@@ -1,6 +1,7 @@
 // 客户端按钮行（ui.md §4.1）：最左为“全部”，其后各软件插件；每个按钮图标在上、金额在下，
 // 整体是一个按钮。超出一行时横向滚动。
 // 数据与回调放在 ClientBarData，由 src/bridge/main_window/client_bar.rs 接入。
+import { FocusPolicy } from "widgets/focus_policy.slint";
 import { Theme } from "theme.slint";
 import { Easing } from "widgets/easing.slint";
 import { LetterMark } from "widgets/letter_mark.slint";
@@ -244,6 +245,9 @@ component ClientButton {
     i-touch := TouchArea {
         mouse-cursor: pointer;
         pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
+            }
             if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
                 root.release-was-lifted = false;
                 ClientBarData.drag-cancelled = false;
@@ -312,7 +316,7 @@ component ClientButton {
         }
     }
 
-    if i-focus.has-focus : Rectangle {
+    if i-focus.has-focus && FocusPolicy.ring : Rectangle {
         border-width: Theme.focus_ring_width;
         border-color: Theme.focus_ring;
         border-radius: Theme.radius_control;

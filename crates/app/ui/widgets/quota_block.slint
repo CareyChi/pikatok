@@ -3,6 +3,7 @@
 // 每列两行：上行是周期标签（左）与刷新倒计时（右），下行是 4 个分块的额度条。
 // 额度条按剩余比例从左起填充，填充色按剩余比例分四档：ok、tier-mid、ahead、low。
 // 块的高度由调用方给定，账户放不下时在块内滚动；滚动条画在块右侧的留白里。
+import { FocusPolicy } from "focus_policy.slint";
 import { Theme } from "../theme.slint";
 import { AccountDragSlot, AccountDragState } from "account_drag.slint";
 import { Button } from "button.slint";
@@ -280,6 +281,11 @@ component QuotaScroller inherits Rectangle {
 
     // 包裹可视区：QuotaHover 在内层不处理滚轮，事件会冒泡到这里；不会抢走悬停状态。
     i-wheel := TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
+            }
+        }
         x: Theme.zero;
         y: Theme.zero;
         width: parent.width;
@@ -386,7 +392,7 @@ component QuotaScroller inherits Rectangle {
         }
     }
 
-    if i-focus.has-focus : Rectangle {
+    if i-focus.has-focus && FocusPolicy.ring : Rectangle {
         border-radius: Theme.radius_control;
         border-width: Theme.focus_ring_width;
         border-color: Theme.focus_ring;

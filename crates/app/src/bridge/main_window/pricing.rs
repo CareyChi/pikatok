@@ -18,8 +18,8 @@ use store::{ChangeSignal, open_read_only, query_unpriced_models};
 use self::model::{
     ALL_SERVICE_TIERS, EditGroupDraft, EditTierDraft, LoadState, LoadedPricingData, ModelOrigin,
     PendingNavigation, PricingState, RepriceStatus, STEP_CHART_HEIGHT, STEP_CHART_WIDTH, Selection,
-    basis_label, build_step_chart, currency_code, format_micro_price, format_thousands,
-    service_tier_from_index, service_tier_index, service_tier_label,
+    basis_label, build_step_chart, currency_code, format_micro_price, format_schedule_summary,
+    format_thousands, service_tier_from_index, service_tier_index, service_tier_label,
 };
 use super::{
     ui::{
@@ -189,6 +189,82 @@ impl Pricing {
         sync_ui(window, &module.borrow().state, true);
 
         module
+    }
+
+    /// 选中模型的生效分组；每组含固定时区偏移、每周高峰区间与排除节假日表，
+    /// 每档的 off_peak 为与高峰同单位的五项空闲单价。组、档次序与详情相同。
+    pub fn selected_price_groups(&self) -> &[pricing::PriceGroup] {
+        self.state
+            .selected_model()
+            .map_or(&[], |model| model.groups.as_slice())
+    }
+
+    /// 前端编辑器的结构化草稿；仅在编辑期间存在。
+    pub fn edit_groups(&self) -> Option<&[EditGroupDraft]> {
+        self.state.editor.as_ref().map(|e| e.groups.as_slice())
+    }
+
+    /// 显式切换时段；取消时段一并取消空闲价，启用时只建立空字段（不是零价）。
+    pub fn set_edit_schedule(
+        &mut self,
+        index: usize,
+        schedule: Option<pricing::Schedule>,
+    ) -> Result<(), &'static str> {
+        if let Some(schedule) = &schedule {
+            schedule.validate()?;
+        }
+        let group = self
+            .state
+            .editor
+            .as_mut()
+            .and_then(|e| e.groups.get_mut(index))
+            .ok_or("未找到编辑中的价格组")?;
+        group.schedule = schedule.map(std::sync::Arc::new);
+        for tier in &mut group.tiers {
+            if group.schedule.is_some() {
+                tier.off_peak.get_or_insert_with(Default::default);
+            } else {
+                tier.off_peak = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// 单价以百万分之一货币单位表示，None 为空字段。保存时统一核验与高峰字段一致。
+    pub fn set_edit_off_peak(
+        &mut self,
+        index: usize,
+        tier: usize,
+        prices: pricing::UnitPrices,
+    ) -> Result<(), &'static str> {
+        if [
+            prices.input,
+            prices.output,
+            prices.cache_read,
+            prices.cache_write_5m,
+            prices.cache_write_1h,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|v| v < 0)
+        {
+            return Err("空闲单价不能为负");
+        }
+        let group = self
+            .state
+            .editor
+            .as_mut()
+            .and_then(|e| e.groups.get_mut(index))
+            .ok_or("未找到编辑中的价格组")?;
+        if group.schedule.is_none() {
+            return Err("请先设置计价时段");
+        }
+        group
+            .tiers
+            .get_mut(tier)
+            .ok_or("未找到编辑中的档位")?
+            .off_peak = Some(prices);
+        Ok(())
     }
 
     /// 注入“价格已保存，请重算”的触发器。
@@ -477,7 +553,8 @@ fn load_pricing_snapshot(data_dir: &Path, db_path: &Path) -> Result<LoadedPricin
             let Some(raw) = info.prices_json.as_deref() else {
                 continue;
             };
-            let embedded = pricing::parse_price_table(raw).map_err(|e| e.to_string())?;
+            let embedded = crate::pricing_sync::parse_embedded_prices(&p.source, raw)
+                .map_err(|e| e.to_string())?;
             let scoped = crate::pricing_sync::effective_plugin_price_table(
                 &builtin,
                 override_error.is_none().then_some(&overrides),
@@ -820,6 +897,7 @@ fn bind_callbacks(window: &MainWindow, weak: Weak<RefCell<Pricing>>) {
                 let mut m = module.borrow_mut();
                 if let Some(editor) = m.state.editor.as_mut() {
                     editor.groups.push(EditGroupDraft {
+                        schedule: None,
                         from: today_date().to_string(),
                         service_tier: ::model::ServiceTier::Standard,
                         tiers: vec![EditTierDraft::default()],
@@ -900,7 +978,13 @@ fn bind_callbacks(window: &MainWindow, weak: Weak<RefCell<Pricing>>) {
                     .as_mut()
                     .and_then(|e| e.groups.get_mut(gidx as usize))
                 {
-                    group.tiers.push(EditTierDraft::default());
+                    group.tiers.push(EditTierDraft {
+                        off_peak: group
+                            .schedule
+                            .as_ref()
+                            .map(|_| pricing::UnitPrices::default()),
+                        ..EditTierDraft::default()
+                    });
                 }
                 m.state.editor_errors = self::model::EditValidationErrors::default();
                 m.sync_all(true);
@@ -1108,7 +1192,7 @@ pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor:
         data.set_has_selected_unpriced(false);
         data.set_has_selected_model(true);
         let origin = state.model_origin(&model.id);
-        let mut detail = build_detail(model, origin);
+        let mut detail = build_detail(model, origin, &jiff::tz::TimeZone::system());
         detail.provenance = source_label(model, state, origin).into();
         detail.checked = checked_text(state, model, origin).into();
         data.set_detail(detail);
@@ -1281,7 +1365,11 @@ fn source_label(model: &pricing::PriceModel, state: &PricingState, origin: Model
             }),
     }
 }
-fn build_detail(model: &pricing::PriceModel, origin: ModelOrigin) -> PricingModelDetail {
+fn build_detail(
+    model: &pricing::PriceModel,
+    origin: ModelOrigin,
+    zone: &jiff::tz::TimeZone,
+) -> PricingModelDetail {
     let currency = model.currency;
     let unit_label = format!("{} / 1M", currency_code(currency));
 
@@ -1300,55 +1388,64 @@ fn build_detail(model: &pricing::PriceModel, origin: ModelOrigin) -> PricingMode
                 })
                 .collect();
 
+            let schedule_summary = group
+                .schedule
+                .as_deref()
+                .map(format_schedule_summary)
+                .unwrap_or_default();
+            let has_schedule = !schedule_summary.is_empty();
+
             let tiers: Vec<PricingTierRow> = group
                 .tiers
                 .iter()
                 .enumerate()
-                .map(|(idx, tier)| PricingTierRow {
-                    tier_label: format!("T{}", idx + 1).into(),
-                    high_tier: idx >= 1,
-                    prompt_max: tier
-                        .prompt_max
-                        .map(format_thousands)
-                        .unwrap_or_else(|| crate::tr!("无上限"))
-                        .into(),
-                    output_max: tier
-                        .output_max
-                        .map(format_thousands)
-                        .unwrap_or_else(|| "—".to_owned())
-                        .into(),
-                    input_price: tier
-                        .input
-                        .map(|v| format_micro_price(v, currency))
-                        .unwrap_or_else(|| "—".to_owned())
-                        .into(),
-                    output_price: tier
-                        .output
-                        .map(|v| format_micro_price(v, currency))
-                        .unwrap_or_else(|| "—".to_owned())
-                        .into(),
-                    cache_read_price: tier
-                        .cache_read
-                        .map(|v| format_micro_price(v, currency))
-                        .unwrap_or_else(|| "—".to_owned())
-                        .into(),
-                    cache_write_5m_price: tier
-                        .cache_write_5m
-                        .map(|v| format_micro_price(v, currency))
-                        .unwrap_or_else(|| "—".to_owned())
-                        .into(),
-                    cache_write_1h_price: tier
-                        .cache_write_1h
-                        .map(|v| format_micro_price(v, currency))
-                        .unwrap_or_else(|| "—".to_owned())
-                        .into(),
+                .map(|(idx, tier)| {
+                    let format_opt = |price: Option<i64>| -> SharedString {
+                        price
+                            .map(|v| format_micro_price(v, currency))
+                            .unwrap_or_else(|| "—".to_owned())
+                            .into()
+                    };
+                    let has_off_peak = has_schedule && tier.off_peak.is_some();
+                    let off_peak_prices: Vec<SharedString> = match tier.off_peak.as_ref() {
+                        Some(off_peak) if has_schedule => vec![
+                            format_opt(off_peak.input),
+                            format_opt(off_peak.output),
+                            format_opt(off_peak.cache_read),
+                            format_opt(off_peak.cache_write_5m),
+                            format_opt(off_peak.cache_write_1h),
+                        ],
+                        _ => Vec::new(),
+                    };
+                    PricingTierRow {
+                        tier_label: format!("T{}", idx + 1).into(),
+                        high_tier: idx >= 1,
+                        prompt_max: tier
+                            .prompt_max
+                            .map(format_thousands)
+                            .unwrap_or_else(|| crate::tr!("无上限"))
+                            .into(),
+                        output_max: tier
+                            .output_max
+                            .map(format_thousands)
+                            .unwrap_or_else(|| "—".to_owned())
+                            .into(),
+                        input_price: format_opt(tier.input),
+                        output_price: format_opt(tier.output),
+                        cache_read_price: format_opt(tier.cache_read),
+                        cache_write_5m_price: format_opt(tier.cache_write_5m),
+                        cache_write_1h_price: format_opt(tier.cache_write_1h),
+                        has_off_peak,
+                        off_peak_prices: ModelRc::new(VecModel::from(off_peak_prices)),
+                    }
                 })
                 .collect();
 
             PricingGroupCard {
-                from_date: group.from.to_string().into(),
+                from_date: group.from.display_in(zone).into(),
                 service_tier: service_tier_label(group.service_tier).into(),
                 unit_label: unit_label.as_str().into(),
+                schedule_summary: schedule_summary.into(),
                 chart_has_data: chart.has_data,
                 chart_path: chart.path.into(),
                 chart_thresholds: ModelRc::new(VecModel::from(chart.thresholds)),
@@ -1396,12 +1493,15 @@ mod snapshot_race_tests {
                 currency: Currency::Usd,
                 basis: Basis::PromptTotal,
                 matches: vec!["example".into()],
+                normalized_matches: Vec::new(),
                 source_url: "https://example.com/pricing".into(),
                 checked: today,
                 groups: vec![PriceGroup {
-                    from: today,
+                    schedule: None,
+                    from: today.try_into().unwrap(),
                     service_tier: ServiceTier::Standard,
                     tiers: vec![PriceTier {
+                        off_peak: None,
                         prompt_max: None,
                         output_max: None,
                         input: Some(input),

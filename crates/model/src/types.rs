@@ -105,6 +105,7 @@ pub enum PricingStatus {
     UnpricedComponent = 3,
     TierUnmatched = 4,
     TierUnknown = 5,
+    NoEffectivePrice = 6,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Currency {
@@ -120,13 +121,15 @@ pub struct Money {
 pub struct Priced {
     pub status: PricingStatus,
     pub price_model: Option<String>,
-    pub price_from: Option<jiff::civil::Date>,
+    pub price_from: Option<crate::PriceFrom>,
     pub tier: Option<u8>,
     pub cost: Option<Money>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Explanation {
     pub priced: Priced,
+    /// Effective time-of-use band; None for flat pricing or disabled schedules.
+    pub period: Option<&'static str>,
     pub basis_tokens: Option<u64>,
     pub tier_rule: Option<String>,
     pub lines: Vec<ExplainLine>,
@@ -322,6 +325,8 @@ pub enum WriteRequest {
     },
     RepriceScoped {
         groups: Vec<RepriceGroup>,
+        /// 仅纠正早于首次生效时刻的旧未计价状态，不重算已有金额。
+        legacy_before: Vec<(RepriceGroup, crate::PriceFrom)>,
         digests: Option<BTreeMap<String, String>>,
     },
     Purge {
@@ -422,6 +427,7 @@ impl TryFrom<i64> for PricingStatus {
             3 => Ok(Self::UnpricedComponent),
             4 => Ok(Self::TierUnmatched),
             5 => Ok(Self::TierUnknown),
+            6 => Ok(Self::NoEffectivePrice),
             _ => Err(ModelError::InvalidPricingStatus { value }),
         }
     }

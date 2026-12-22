@@ -131,7 +131,6 @@ fn excluded_models_do_not_match_any_builtin_rule() {
     ));
 
     for (provider, name) in [
-        ("qwen", "qwen-plus"),
         ("qwen", "qwen-long"),
         ("qwen", "qwen-mt-plus"),
         ("zhipu", "glm-4.7-flash"),
@@ -143,4 +142,32 @@ fn excluded_models_do_not_match_any_builtin_rule() {
             "{name} 不应录入内置价格表"
         );
     }
+}
+
+#[test]
+fn qwen_plus_uses_newest_dated_snapshot_only_via_normalized_fallback() {
+    let table = builtin_price_table(Path::new(PRICES)).expect("内置价格表应加载成功");
+    let mut explicit = table.clone();
+    for model in &mut explicit.models {
+        model.normalized_matches.clear();
+    }
+    assert!(
+        PriceMatcher::new(Arc::new(explicit))
+            .find(Some("qwen"), "qwen-plus")
+            .is_none(),
+        "浮动名称没有明确录入的单独报价"
+    );
+
+    let matcher = PriceMatcher::new(Arc::new(table));
+    let (snapshot, rule) = matcher.find(Some("qwen"), "qwen-plus").unwrap();
+    assert_eq!(snapshot.id, "qwen-plus-2025-01-25");
+    assert_eq!(rule, "qwen-plus-2025-01-25");
+    assert_eq!(
+        matcher
+            .find(Some("qwen"), "qwen-plus-2025-01-12")
+            .unwrap()
+            .0
+            .id,
+        "qwen-plus-2025-01-12"
+    );
 }

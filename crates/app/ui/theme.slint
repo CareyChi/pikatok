@@ -67,8 +67,6 @@ export global LightTokens {
     out property <color> hover_surface: #F4F2EC;
     // 表格新增行的提示底色（ui.md §2.1）：#C85A66，不透明度 30%
     out property <color> row_new: rgba(200, 90, 102, 0.3);
-    // 图标底板：两种主题都是白色，图标画在它上面
-    out property <color> icon_plate: #FFFFFF;
     // 分类板
     out property <color> cat_1: #3C77B3;
     out property <color> cat_2: #297573;
@@ -119,8 +117,6 @@ export global DarkTokens {
     out property <color> hover_surface: #272829;
     // 表格新增行的提示底色（ui.md §2.1）：#B5505B，不透明度 35%
     out property <color> row_new: rgba(181, 80, 91, 0.35);
-    // 图标底板：两种主题都是白色，图标画在它上面
-    out property <color> icon_plate: #FFFFFF;
     out property <color> cat_1: #7FAAD4;
     out property <color> cat_2: #6FB8B0;
     out property <color> cat_3: #79C093;
@@ -222,8 +218,6 @@ export global Theme {
     out property <color> hover_fill: mix_c(LightTokens.hover_fill, DarkTokens.hover_fill, shade);
     // surface 底控件的悬停底色
     out property <color> hover_surface: mix_c(LightTokens.hover_surface, DarkTokens.hover_surface, shade);
-    // 图标底板（ui.md §2.4）
-    out property <color> icon_plate: mix_c(LightTokens.icon_plate, DarkTokens.icon_plate, shade);
     out property <color> cat_1: mix_c(LightTokens.cat_1, DarkTokens.cat_1, shade);
     out property <color> cat_2: mix_c(LightTokens.cat_2, DarkTokens.cat_2, shade);
     out property <color> cat_3: mix_c(LightTokens.cat_3, DarkTokens.cat_3, shade);

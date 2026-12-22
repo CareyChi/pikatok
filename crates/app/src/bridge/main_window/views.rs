@@ -463,9 +463,7 @@ impl Shell {
             self.begin_refresh(self.range.get().selection);
         }
         if page == Some(Page::Overview) && self.filter_changed_while_away.replace(false) {
-            if let Some(window) = self.window.upgrade() {
-                window.global::<LedgerData>().invoke_clear_resume();
-            }
+            // 按新筛选重载数据；表格恢复保存的位置，只在偏移超出新列表末尾时夹取。
             self.dispatcher.borrow_mut().show_with_filter(page, true);
         } else {
             self.dispatcher.borrow_mut().show(page);

@@ -1,0 +1,33 @@
+// 焦点口径：指针点按非文本输入元素后焦点回到所在窗口的根按键层；
+// Tab 遍历由开关控制（默认关闭），焦点边框只在由键盘取得焦点时显示。
+export global FocusPolicy {
+    in-out property <bool> tab_enabled: false;
+    // 指针点按时递增；窗口根与弹层据此取回焦点
+    in-out property <int> release_seq: 0;
+    // 最近一次移动焦点的是指针（或尚未按过 Tab）：程序设置的焦点此时不画边框
+    in-out property <bool> by_pointer: true;
+    out property <bool> ring: self.tab_enabled && !self.by_pointer;
+
+    public function release() {
+        self.by_pointer = true;
+        self.release_seq += 1;
+    }
+
+    // 窗口根按键层在 capture 阶段调用；返回 true 时吃掉该键，焦点不移动
+    public function blocks_key(text: string) -> bool {
+        if text == Key.Tab || text == Key.Backtab {
+            if !self.tab_enabled {
+                return true;
+            }
+            self.by_pointer = false;
+        }
+        return false;
+    }
+}
+
+// 非文本控件的指针按下交还快捷键焦点；键盘激活不会触发该处理。
+export component ReleaseTouchArea inherits TouchArea {
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.down { FocusPolicy.release(); }
+    }
+}

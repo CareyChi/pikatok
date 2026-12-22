@@ -1,10 +1,9 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use jiff::tz::TimeZone;
-use model::{Explanation, Granularity, Priced, Pricer, PricingStatus, UsageRecord};
+use model::{Explanation, Priced, Pricer, PricingStatus, UsageRecord};
 
-use crate::calc::{calculate_cost, select_group, select_tier};
-use crate::{Basis, CalcError, PriceMatcher, PriceModel, PriceTable, PriceTier, calculate};
+use crate::calc::{calculate_cost, selection};
+use crate::{Basis, CalcError, PriceMatcher, PriceModel, PriceTable, PriceTier, PricingPolicy};
 
 fn basis(record: &UsageRecord, basis: Basis) -> Option<u64> {
     record
@@ -28,14 +27,21 @@ fn tier_text(index: usize, tier: &PriceTier) -> String {
     )
 }
 
-fn reason(error: &CalcError, record: &UsageRecord, basis_tokens: Option<u64>) -> String {
+fn reason(
+    error: &CalcError,
+    record: &UsageRecord,
+    basis_tokens: Option<u64>,
+    matched: Option<&PriceModel>,
+) -> String {
     match error {
         CalcError::UnpricedModel => format!("unpriced_model：模型 {} 无匹配价格", record.model),
         CalcError::NoEffectivePrice => format!(
-            "unpriced_variant：模型 {} 的服务层级 {} 在 {} 无生效价格",
+            "no_effective_price：模型 {} 早于价格生效日期（最早 {}）",
             record.model,
-            record.service_tier.as_str(),
-            record.ts
+            matched
+                .and_then(|m| m.groups.iter().map(|g| g.from).min())
+                .map(|from| from.display_in(&jiff::tz::TimeZone::system()))
+                .unwrap_or_default()
         ),
         CalcError::UnpricedVariant => format!(
             "unpriced_variant：模型 {} 缺少服务层级 {}",
@@ -59,42 +65,41 @@ pub fn price(record: &UsageRecord, matcher: &PriceMatcher) -> Priced {
     let matched = matcher
         .find(record.provider.as_deref(), &record.model)
         .map(|(model, _)| model);
-    price_matched(record, matched)
+    price_matched(record, matched, &PricingPolicy::default())
 }
 
-fn price_matched(record: &UsageRecord, model: Option<&PriceModel>) -> Priced {
-    let mut priced = Priced {
-        status: PricingStatus::UnpricedModel,
-        price_model: None,
-        price_from: None,
-        tier: None,
-        cost: None,
+fn price_matched(
+    record: &UsageRecord,
+    model: Option<&PriceModel>,
+    policy: &PricingPolicy,
+) -> Priced {
+    let selected = selection(record, model, policy);
+    let tier = selected.index.and_then(|i| u8::try_from(i).ok());
+    let cost = selected.prices.and_then(|rates| {
+        calculate_cost(record, model.expect("已选定模型").currency, &rates, None)
+    });
+    let (cost, status) = match cost {
+        Ok(cost) if tier.is_some() => (Some(cost), PricingStatus::Priced),
+        Ok(_) => (None, PricingStatus::UnpricedComponent),
+        Err(error) => (
+            None,
+            error
+                .pricing_status()
+                .unwrap_or(PricingStatus::UnpricedComponent),
+        ),
     };
-    let result = (|| {
-        let model = model.ok_or(CalcError::UnpricedModel)?;
-        priced.price_model = Some(model.id.clone());
-        let group = select_group(record, model)?;
-        priced.price_from = Some(group.from);
-        let (index, tier) = select_tier(record, model.basis, group)?;
-        priced.tier = u8::try_from(index).ok();
-        calculate_cost(record, model.currency, tier, None)
-    })();
-    priced.status = match result {
-        Ok(cost) if priced.tier.is_some() => {
-            priced.cost = Some(cost);
-            PricingStatus::Priced
-        }
-        Ok(_) => PricingStatus::UnpricedComponent,
-        Err(error) => error
-            .pricing_status()
-            .unwrap_or(PricingStatus::UnpricedComponent),
-    };
-    priced
+    Priced {
+        status,
+        price_model: model.map(|m| m.id.clone()),
+        price_from: selected.group.map(|g| g.from),
+        tier,
+        cost,
+    }
 }
 
 /// 返回计价明细及未计价原因。
 pub fn explain(record: &UsageRecord, matcher: &PriceMatcher) -> Explanation {
-    evaluate(record, matcher)
+    explain_with_policy(record, matcher, &PricingPolicy::default())
 }
 
 /// 将价格表注入写线程；更换价格表时重新构造。
@@ -107,6 +112,13 @@ pub fn make_pricer(table: Arc<PriceTable>) -> Pricer {
 pub fn make_pricer_with_plugin_prices(
     table: Arc<PriceTable>,
     plugin_prices: BTreeMap<String, Arc<PriceTable>>,
+) -> Pricer {
+    make_pricer_with_policy(table, plugin_prices, PricingPolicy::default())
+}
+pub fn make_pricer_with_policy(
+    table: Arc<PriceTable>,
+    plugin_prices: BTreeMap<String, Arc<PriceTable>>,
+    policy: PricingPolicy,
 ) -> Pricer {
     let matcher = PriceMatcher::new(table);
     let plugin_matchers: BTreeMap<_, _> = plugin_prices
@@ -121,53 +133,45 @@ pub fn make_pricer_with_plugin_prices(
             .and_then(|matcher| matcher.find(provider, model))
             .or_else(|| matcher.find(provider, model))
             .map(|(model, _)| model);
-        price_matched(record, matched)
+        price_matched(record, matched, &policy)
     })
 }
 
-fn evaluate(record: &UsageRecord, matcher: &PriceMatcher) -> Explanation {
-    let result = calculate(record, matcher);
+pub fn explain_with_policy(
+    record: &UsageRecord,
+    matcher: &PriceMatcher,
+    policy: &PricingPolicy,
+) -> Explanation {
     let matched = matcher.find(record.provider.as_deref(), &record.model);
-    let group = matched.and_then(|(model, _)| {
-        let date = record.ts.to_zoned(TimeZone::UTC).date();
-        model
-            .groups
-            .iter()
-            .filter(|g| g.service_tier == record.service_tier && g.from <= date)
-            .max_by_key(|g| g.from)
-    });
-    let basis_tokens = matched.and_then(|(model, _)| basis(record, model.basis));
-    let selected = group.and_then(|g| match record.granularity {
-        Granularity::Aggregate => match g.tiers.as_slice() {
-            [tier] if tier.prompt_max.is_none() && tier.output_max.is_none() => Some((0, tier)),
-            _ => None,
-        },
-        Granularity::Request => basis_tokens.and_then(|prompt| {
-            g.tiers.iter().enumerate().find(|(_, tier)| {
-                tier.prompt_max.is_none_or(|max| prompt <= max)
-                    && tier
-                        .output_max
-                        .is_none_or(|max| record.tokens.output <= max)
-            })
-        }),
-    });
+    let model = matched.map(|(m, _)| m);
+    let basis_tokens = model.and_then(|m| basis(record, m.basis));
+    let pick = selection(record, model, policy);
+    let group = pick.group;
+    let selected = pick.index.zip(pick.tier);
     let mut priced = Priced {
         status: PricingStatus::UnpricedModel,
-        price_model: matched.map(|(model, _)| model.id.clone()),
+        price_model: model.map(|m| m.id.clone()),
         price_from: group.map(|g| g.from),
-        tier: selected.and_then(|(index, _)| u8::try_from(index).ok()),
+        tier: pick.index.and_then(|i| u8::try_from(i).ok()),
         cost: None,
     };
     let mut lines = Vec::new();
+    let mut computed = Vec::new();
+    let result = pick.prices.and_then(|rates| {
+        calculate_cost(
+            record,
+            model.expect("已选定模型").currency,
+            &rates,
+            Some(&mut computed),
+        )
+    });
     let message = match result {
-        Ok(calculated) if priced.tier.is_some() => {
+        Ok(cost) if priced.tier.is_some() => {
             priced.status = PricingStatus::Priced;
-            priced.cost = Some(calculated.cost);
-            lines = calculated.lines;
-            format!(
-                "priced；逐项四舍六入五成双，合计 {} 纳元",
-                calculated.cost.nano
-            )
+            let nano = cost.nano;
+            priced.cost = Some(cost);
+            lines = computed;
+            format!("priced；逐项四舍六入五成双，合计 {nano} 纳元")
         }
         Ok(_) => {
             priced.status = PricingStatus::UnpricedComponent;
@@ -177,7 +181,7 @@ fn evaluate(record: &UsageRecord, matcher: &PriceMatcher) -> Explanation {
             priced.status = error
                 .pricing_status()
                 .unwrap_or(PricingStatus::UnpricedComponent);
-            reason(&error, record, basis_tokens)
+            reason(&error, record, basis_tokens, model)
         }
     };
     let tier_rule = {
@@ -195,10 +199,17 @@ fn evaluate(record: &UsageRecord, matcher: &PriceMatcher) -> Explanation {
         if let Some((index, tier)) = selected {
             parts.push(tier_text(index, tier));
         }
+        if let Some(period) = pick.period {
+            parts.push(format!(
+                "计价时段 {}",
+                if period == "peak" { "高峰" } else { "空闲" }
+            ));
+        }
         parts.push(message);
         Some(parts.join("；"))
     };
     Explanation {
+        period: pick.period,
         priced,
         basis_tokens,
         tier_rule,
@@ -208,7 +219,7 @@ fn evaluate(record: &UsageRecord, matcher: &PriceMatcher) -> Explanation {
 
 #[cfg(test)]
 mod tests {
-    use model::{ServiceTier, TokenCounts};
+    use model::{Granularity, ServiceTier, TokenCounts};
 
     use super::*;
     use crate::matching::CONSTRUCTIONS;

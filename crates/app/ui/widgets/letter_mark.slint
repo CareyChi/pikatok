@@ -1,6 +1,6 @@
 // 字母标：圆角方块内的两个字母，或插件清单里的图标。
 // 底色由调用方按插件 id 摘要从分类板取，字母颜色取与底色对比度达标的一侧
-// （浅色板用面板色，深色板用底色）。清单里有图标时改画白底圆角板（icon-plate）加图标。
+// （浅色板用面板色，深色板用底色）。清单里有图标时透明底铺满画布，单色图标按 Theme.text 着色。
 import { Theme } from "../theme.slint";
 import { PluginIcons } from "./plugin_icons.slint";
 
@@ -13,6 +13,7 @@ export component LetterMark {
     in property <string> badge-plugin: "";
     in property <color> badge-background: Theme.surface;
     private property <image> badge-icon: PluginIcons.icon-at(PluginIcons.revision, root.badge-plugin);
+    private property <bool> badge-monochrome: PluginIcons.monochrome-at(PluginIcons.revision, root.badge-plugin);
     // 边长；客户端按钮等处可放大到 28 px
     in property <length> size: 20px;
 
@@ -25,26 +26,21 @@ export component LetterMark {
 
     // 插件图标；插件没有图标时是空图（宽高为 0）
     private property <image> icon: PluginIcons.icon-at(PluginIcons.revision, root.plugin-id);
+    private property <bool> icon-monochrome: PluginIcons.monochrome-at(PluginIcons.revision, root.plugin-id);
     private property <bool> has-icon: root.icon.width > 0;
 
-    i-bg := Rectangle {
+    if !root.has-icon : i-bg := Rectangle {
         border-radius: Theme.radius_control;
         background: root.color;
     }
 
-    // 有图标时用白底圆角板托着图标，图标按比例缩放居中
-    if root.has-icon : Rectangle {
-        border-radius: Theme.radius_control;
-        background: Theme.icon_plate;
-
-        Image {
-            x: Theme.space_4;
-            y: Theme.space_4;
-            width: root.size - Theme.space_8;
-            height: root.size - Theme.space_8;
-            source: root.icon;
-            image-fit: contain;
-        }
+    // 有图标时不画白底，图标等比铺满整个画布；单色图标按 Theme.text 着色，彩色图标原色。
+    if root.has-icon : Image {
+        width: root.size;
+        height: root.size;
+        source: root.icon;
+        image-fit: contain;
+        colorize: root.icon-monochrome ? Theme.text : Theme.transparent_color;
     }
 
     if !root.has-icon : Text {
@@ -68,15 +64,15 @@ export component LetterMark {
         border-radius: 2px;
         border-width: 1px;
         border-color: root.badge-background;
-        background: Theme.icon_plate;
 
         Image {
-            x: 1px;
-            y: 1px;
-            width: parent.width - 2px;
-            height: parent.height - 2px;
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
             source: root.badge-icon;
             image-fit: contain;
+            colorize: root.badge-monochrome ? Theme.text : Theme.transparent_color;
         }
     }
 }

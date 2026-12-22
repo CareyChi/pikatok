@@ -180,7 +180,7 @@ fn test_pricer() -> Pricer {
         "model-usd-t0" => Priced {
             status: PricingStatus::Priced,
             price_model: Some("usd-v1".into()),
-            price_from: Some(date(2026, 1, 1)),
+            price_from: Some(date(2026, 1, 1).try_into().unwrap()),
             tier: Some(0),
             cost: Some(Money {
                 nano: 1_000_000,
@@ -190,7 +190,7 @@ fn test_pricer() -> Pricer {
         "model-usd-t1" => Priced {
             status: PricingStatus::Priced,
             price_model: Some("usd-v1".into()),
-            price_from: Some(date(2026, 1, 1)),
+            price_from: Some(date(2026, 1, 1).try_into().unwrap()),
             tier: Some(1),
             cost: Some(Money {
                 nano: 5_000_000,
@@ -200,7 +200,7 @@ fn test_pricer() -> Pricer {
         "model-cny-t2" => Priced {
             status: PricingStatus::Priced,
             price_model: Some("cny-v1".into()),
-            price_from: Some(date(2026, 1, 1)),
+            price_from: Some(date(2026, 1, 1).try_into().unwrap()),
             tier: Some(2),
             cost: Some(Money {
                 nano: 7_000_000,
@@ -217,7 +217,7 @@ fn test_pricer() -> Pricer {
         _ => Priced {
             status: PricingStatus::TierUnknown,
             price_model: Some("partial".into()),
-            price_from: Some(date(2026, 1, 1)),
+            price_from: Some(date(2026, 1, 1).try_into().unwrap()),
             tier: None,
             cost: None,
         },
@@ -1231,6 +1231,42 @@ fn sessions_grouping_and_keyset_pagination() {
             .iter()
             .any(|s| s.plugin_id == "plugin-beta" && s.session == "sess-1")
     );
+}
+
+#[test]
+fn before_effective_price_counts_as_unpriced_not_missing_model() {
+    let tz = TimeZone::UTC;
+    let (dir, _reader) = setup_populated_db(&tz);
+    let conn = open(dir.db()).unwrap();
+    conn.execute("UPDATE usage_events SET status = 6 WHERE status = 5", [])
+        .unwrap();
+    let summary = query_unpriced_summary(&conn, None).unwrap();
+    assert_eq!(summary.total, 2);
+    assert!(
+        summary
+            .by_status
+            .contains(&(PricingStatus::NoEffectivePrice, 1))
+    );
+    let rows = query_ledger_page(
+        &conn,
+        &LedgerFilter {
+            status: LedgerStatusFilter::Unpriced,
+            ..Default::default()
+        },
+        None,
+        10,
+    )
+    .unwrap()
+    .rows;
+    assert!(
+        rows.iter()
+            .any(|r| r.priced.status == PricingStatus::NoEffectivePrice && r.priced.cost.is_none())
+    );
+    assert_eq!(query_unpriced_models(&conn).unwrap().len(), 1);
+    assert!(crate::legacy_variant_minima(&conn).unwrap().is_empty());
+    conn.execute("UPDATE usage_events SET status = 2 WHERE status = 6", [])
+        .unwrap();
+    assert_eq!(crate::legacy_variant_minima(&conn).unwrap().len(), 1);
 }
 
 #[test]

@@ -47,14 +47,17 @@ fn sample_builtin_table() -> PriceTable {
                 currency: Currency::Usd,
                 basis: Basis::PromptTotal,
                 matches: vec!["example-pro".into(), "example-pro-2026*".into()],
+                normalized_matches: Vec::new(),
                 source_url: "https://example.com/pricing".into(),
                 checked: date(2026, 12, 7),
                 groups: vec![
                     PriceGroup {
-                        from: date(2026, 10, 1),
+                        schedule: None,
+                        from: date(2026, 10, 1).try_into().unwrap(),
                         service_tier: ServiceTier::Standard,
                         tiers: vec![
                             PriceTier {
+                                off_peak: None,
                                 prompt_max: Some(32_000),
                                 output_max: Some(200),
                                 input: Some(1_000_000),
@@ -64,6 +67,7 @@ fn sample_builtin_table() -> PriceTable {
                                 cache_write_1h: Some(2_000_000),
                             },
                             PriceTier {
+                                off_peak: None,
                                 prompt_max: Some(32_000),
                                 output_max: None,
                                 input: Some(1_500_000),
@@ -73,6 +77,7 @@ fn sample_builtin_table() -> PriceTable {
                                 cache_write_1h: Some(3_000_000),
                             },
                             PriceTier {
+                                off_peak: None,
                                 prompt_max: Some(200_000),
                                 output_max: None,
                                 input: Some(3_000_000),
@@ -82,6 +87,7 @@ fn sample_builtin_table() -> PriceTable {
                                 cache_write_1h: Some(6_000_000),
                             },
                             PriceTier {
+                                off_peak: None,
                                 prompt_max: None,
                                 output_max: None,
                                 input: Some(6_000_000),
@@ -93,9 +99,11 @@ fn sample_builtin_table() -> PriceTable {
                         ],
                     },
                     PriceGroup {
-                        from: date(2026, 10, 1),
+                        schedule: None,
+                        from: date(2026, 10, 1).try_into().unwrap(),
                         service_tier: ServiceTier::Fast,
                         tiers: vec![PriceTier {
+                            off_peak: None,
                             prompt_max: None,
                             output_max: None,
                             input: Some(12_000_000),
@@ -114,12 +122,15 @@ fn sample_builtin_table() -> PriceTable {
                 currency: Currency::Cny,
                 basis: Basis::InputOnly,
                 matches: vec!["example-mini".into()],
+                normalized_matches: Vec::new(),
                 source_url: "https://example.com/cn-pricing".into(),
                 checked: date(2026, 12, 7),
                 groups: vec![PriceGroup {
-                    from: date(2026, 11, 1),
+                    schedule: None,
+                    from: date(2026, 11, 1).try_into().unwrap(),
                     service_tier: ServiceTier::Standard,
                     tiers: vec![PriceTier {
+                        off_peak: None,
                         prompt_max: None,
                         output_max: None,
                         input: Some(500_000),
@@ -227,6 +238,7 @@ fn step_chart_single_tier_and_multi_tier_with_output_max_filter() {
 
     // 无输入单价时不画图
     let empty_input = vec![PriceTier {
+        off_peak: None,
         prompt_max: None,
         output_max: None,
         input: None,
@@ -264,6 +276,7 @@ fn draft_validation_reports_per_field_errors() {
         source_url: "   ".into(),
         checked: "2026/12/07".into(),
         groups: vec![EditGroupDraft {
+            schedule: None,
             from: "not-a-date".into(),
             service_tier: ServiceTier::Standard,
             tiers: vec![EditTierDraft {
@@ -274,6 +287,7 @@ fn draft_validation_reports_per_field_errors() {
                 cache_read: "abc".into(),
                 cache_write_5m: "".into(),
                 cache_write_1h: "".into(),
+                off_peak: None,
             }],
         }],
     };
@@ -302,6 +316,7 @@ fn draft_validation_reports_per_field_errors() {
         source_url: "https://example.com/custom".into(),
         checked: "2026-12-07".into(),
         groups: vec![EditGroupDraft {
+            schedule: None,
             from: "2026-12-01".into(),
             service_tier: ServiceTier::Standard,
             tiers: vec![EditTierDraft {
@@ -329,6 +344,7 @@ fn draft_validation_reports_per_field_errors() {
         source_url: "https://example.com/other".into(),
         checked: "2026-12-07".into(),
         groups: vec![EditGroupDraft {
+            schedule: None,
             from: "2026-12-01".into(),
             service_tier: ServiceTier::Standard,
             tiers: vec![EditTierDraft {
@@ -354,6 +370,7 @@ fn draft_validation_reports_per_field_errors() {
         source_url: "https://example.com/new".into(),
         checked: "2026-12-07".into(),
         groups: vec![EditGroupDraft {
+            schedule: None,
             from: "2026-12-01".into(),
             service_tier: ServiceTier::Standard,
             tiers: vec![EditTierDraft {
@@ -800,4 +817,211 @@ fn reprice_trigger_trait_accepts_closure() {
     trigger.trigger_reprice();
     assert!(called.get());
     let _ = std::any::type_name::<Pricing>();
+}
+
+#[test]
+fn pricing_group_displays_local_minute_but_editor_preserves_the_absolute_instant() {
+    use slint::Model;
+
+    let model = sample_builtin_table().models.remove(1);
+    let mut draft = EditDraft::from_price_model(&model);
+    let mut timed = draft.groups[0].clone();
+    timed.from = "2026-11-03T00:01:59.456+08:00".into();
+    draft.groups.push(timed);
+    let table = PriceTable {
+        models: vec![model],
+    };
+    let (edited, errors) = validate_draft(&draft, &table);
+    assert!(!errors.has_any(), "{errors:?}");
+    let edited = edited.unwrap();
+    let zone = jiff::tz::TimeZone::get("Asia/Shanghai").unwrap();
+    let detail = super::build_detail(&edited, ModelOrigin::Overridden, &zone);
+    assert_eq!(
+        detail.groups.row_data(0).unwrap().from_date.as_str(),
+        "2026-11-01"
+    );
+    assert_eq!(
+        detail.groups.row_data(1).unwrap().from_date.as_str(),
+        "2026-11-03 00:01"
+    );
+
+    let dir = crate::logging::tests::TempDir::new();
+    let path = dir.path().join("overrides.json");
+    save_overrides(
+        &path,
+        &PriceTable {
+            models: vec![edited],
+        },
+    )
+    .unwrap();
+    let reloaded = load_overrides(&path).unwrap().unwrap();
+    let mut reopened = EditDraft::from_price_model(&reloaded.models[0]);
+    assert_eq!(reopened.groups[0].from, "2026-11-01");
+    assert_eq!(reopened.groups[1].from, "2026-11-02T16:01:59.456Z");
+    let (resaved, errors) = validate_draft(&reopened, &table);
+    assert!(!errors.has_any());
+    assert_eq!(resaved.unwrap().groups, reloaded.models[0].groups);
+
+    let mut duplicate = reopened.groups[1].clone();
+    duplicate.from = "2026-11-03T00:01:59.456+08:00".into();
+    reopened.groups.push(duplicate);
+    let (invalid, errors) = validate_draft(&reopened, &table);
+    assert!(invalid.is_none());
+    assert!(!errors.group_errors[2].is_empty());
+}
+
+#[test]
+fn pricing_editor_preserves_schedule_and_off_peak_prices_on_round_trip() {
+    let table = pricing::parse_price_table(
+        r#"{
+        "schedules":[{"id":"office","utc_offset_minutes":480,"peak":[
+          {"days":[1,3,5],"start":"09:00","end":"12:00"}
+        ],"holidays":"cn","source_url":"https://example.com/hours","checked":"2026-12-20"}],
+        "models":[{"id":"example","name":"Example","match":["example"],"provider":"example",
+          "currency":"USD","basis":"prompt_total","source_url":"https://example.com/prices",
+          "checked":"2026-12-20","prices":[{"from":"2026-12-20","input":"2","output":"3",
+          "off_peak":{"input":"1","output":"1.5"},"schedule":"office"}]}]
+    }"#,
+    )
+    .unwrap();
+    let original = &table.models[0];
+    let mut draft = EditDraft::from_price_model(original);
+    draft.groups[0].tiers[0].input = "4".into();
+    let (modified, errors) = validate_draft(&draft, &table);
+    assert!(!errors.has_any());
+    let modified = modified.unwrap();
+    let group = &modified.groups[0];
+    assert_eq!(group.schedule, original.groups[0].schedule);
+    assert_eq!(
+        group.tiers[0].off_peak,
+        original.groups[0].tiers[0].off_peak
+    );
+    assert_eq!(group.tiers[0].input, Some(4_000_000));
+    let dir = crate::logging::tests::TempDir::new();
+    let path = dir.path().join("custom.json");
+    let expected = PriceTable {
+        models: vec![modified],
+    };
+    save_overrides(&path, &expected).unwrap();
+    assert_eq!(load_overrides(&path).unwrap(), Some(expected));
+    draft.groups[0].tiers[0].cache_read = "1".into();
+    assert!(validate_draft(&draft, &table).1.has_any());
+}
+
+#[test]
+fn schedule_summary_and_off_peak_detail_mapping() {
+    use slint::Model;
+
+    let table = pricing::parse_price_table(
+        r#"{
+        "schedules":[
+          {
+            "id":"cn-workday",
+            "utc_offset_minutes":480,
+            "peak":[
+              {"days":[1,2,3,4,5],"start":"09:00","end":"12:00"},
+              {"days":[1,2,3,4,5],"start":"14:00","end":"18:00"}
+            ],
+            "holidays":"cn",
+            "source_url":"https://example.com/hours",
+            "checked":"2026-12-20"
+          },
+          {
+            "id":"no-holiday",
+            "utc_offset_minutes":-300,
+            "peak":[
+              {"days":[1,3,5],"start":"08:30","end":"17:30"}
+            ],
+            "source_url":"https://example.com/hours-2",
+            "checked":"2026-12-20"
+          }
+        ],
+        "models":[
+          {
+            "id":"scheduled-model",
+            "name":"Scheduled Model",
+            "match":["scheduled-model"],
+            "provider":"example",
+            "currency":"USD",
+            "basis":"prompt_total",
+            "source_url":"https://example.com/prices",
+            "checked":"2026-12-20",
+            "prices":[
+              {
+                "from":"2026-12-01",
+                "service_tier":"standard",
+                "input":"4",
+                "output":"8",
+                "schedule":"cn-workday",
+                "off_peak":{"input":"2","output":"4"}
+              },
+              {
+                "from":"2026-12-10",
+                "service_tier":"standard",
+                "input":"5",
+                "output":"10",
+                "schedule":"no-holiday",
+                "off_peak":{"input":"2.5","output":"5"}
+              },
+              {
+                "from":"2026-12-20",
+                "service_tier":"fast",
+                "input":"6",
+                "output":"12"
+              }
+            ]
+          }
+        ]
+    }"#,
+    )
+    .unwrap();
+
+    let model = &table.models[0];
+    let detail = super::build_detail(model, ModelOrigin::Builtin, &jiff::tz::TimeZone::UTC);
+    assert_eq!(detail.groups.row_count(), 3);
+
+    // 1. 带节假日规则的时段组
+    let g_holiday = detail.groups.row_data(0).unwrap();
+    assert_eq!(
+        g_holiday.schedule_summary.as_str(),
+        "高峰：周一至周五 09:00–12:00、14:00–18:00（UTC+8），法定节假日除外；其余为空闲"
+    );
+    let t0 = g_holiday.tiers.row_data(0).unwrap();
+    assert!(t0.has_off_peak);
+    assert_eq!(t0.input_price.as_str(), "$4.00");
+    assert_eq!(t0.output_price.as_str(), "$8.00");
+    assert_eq!(t0.cache_read_price.as_str(), "—");
+    assert_eq!(
+        t0.off_peak_prices
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+        vec!["$2.00", "$4.00", "—", "—", "—"]
+    );
+    // 台阶图仍使用高峰价（$4.00，而非空闲价 $2.00）
+    assert_eq!(g_holiday.chart_y_max.as_str(), "$4.00");
+
+    // 2. 不带节假日规则的时段组（不出现“法定节假日除外”）
+    let g_no_holiday = detail.groups.row_data(1).unwrap();
+    assert_eq!(
+        g_no_holiday.schedule_summary.as_str(),
+        "高峰：周一、周三、周五 08:30–17:30（UTC-5）；其余为空闲"
+    );
+    assert!(!g_no_holiday.schedule_summary.contains("法定节假日除外"));
+    let t1 = g_no_holiday.tiers.row_data(0).unwrap();
+    assert!(t1.has_off_peak);
+    assert_eq!(
+        t1.off_peak_prices
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+        vec!["$2.50", "$5.00", "—", "—", "—"]
+    );
+
+    // 3. 无时段组保持原状
+    let g_flat = detail.groups.row_data(2).unwrap();
+    assert_eq!(g_flat.schedule_summary.as_str(), "");
+    let t2 = g_flat.tiers.row_data(0).unwrap();
+    assert!(!t2.has_off_peak);
+    assert_eq!(t2.off_peak_prices.row_count(), 0);
 }

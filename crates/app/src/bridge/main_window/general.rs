@@ -51,6 +51,10 @@ const THEMES: [(settings::Theme, ThemeMode); 3] = [
 
 /// “本机用量”刷新间隔的选项顺序，与 refresh.slint 中的选项一致：2、5（缺省）、10、30、60 秒。
 const USAGE_REFRESH_CHOICES: [u64; 5] = [2, 5, 10, 30, 60];
+/// “定价自动获取间隔”的选项顺序，与 developer.slint 中的选项一致：5、10、30（缺省）、60 分钟。
+const PRICE_REFRESH_CHOICES: [u64; 4] = [5, 10, 30, 60];
+/// “更新检测频率”的选项顺序，与 developer.slint 中的选项一致：5（缺省）、10、30、60 分钟。
+const UPDATE_CHECK_CHOICES: [u64; 4] = [5, 10, 30, 60];
 /// “额度查询”间隔的选项顺序，与 refresh.slint 中的选项一致：缺省（按插件建议）、1、5、15、30、60 分钟、仅手动。
 const QUOTA_REFRESH_CHOICES: [Option<u32>; 7] = [
     None,
@@ -323,6 +327,9 @@ impl GeneralSettings {
         let storage = window.global::<StorageData>();
         let data_dir = &context.env.data_dir;
         storage.set_data_dir(data_dir.display().to_string().into());
+        let initial = context.settings.get();
+        window.set_peak_pricing(initial.pricing.peak_pricing);
+        window.set_tab_focus_enabled(initial.developer.tab_focus);
 
         // 主题改动立即作用于主窗口，设置页的选项同步显示
         let weak_window = context.window.clone();
@@ -331,6 +338,8 @@ impl GeneralSettings {
                 apply_theme(&window, settings);
                 show_theme_index(&window, settings.general.theme);
                 project_about_settings(&window, settings);
+                window.set_peak_pricing(settings.pricing.peak_pricing);
+                window.set_tab_focus_enabled(settings.developer.tab_focus);
             }
         });
 
@@ -371,6 +380,40 @@ impl GeneralSettings {
 
         let this = weak.clone();
         window.on_title_right_clicked(move || with(&this, Self::unlock_developer));
+
+        let this = weak.clone();
+        window.on_peak_pricing_toggled(move |enable| {
+            with(&this, |module, window| {
+                module.toggle_peak_pricing(window, enable);
+            });
+        });
+
+        let this = weak.clone();
+        window
+            .global::<DeveloperData>()
+            .on_price_refresh_selected(move |index| {
+                with(&this, |module, window| {
+                    module.select_price_refresh(window, index);
+                });
+            });
+
+        let this = weak.clone();
+        window
+            .global::<DeveloperData>()
+            .on_update_check_selected(move |index| {
+                with(&this, |module, window| {
+                    module.select_update_check(window, index);
+                });
+            });
+
+        let this = weak.clone();
+        window
+            .global::<DeveloperData>()
+            .on_tab_focus_toggled(move |enable| {
+                with(&this, |module, window| {
+                    module.toggle_tab_focus(window, enable);
+                });
+            });
 
         let this = weak.clone();
         window
@@ -468,6 +511,51 @@ impl GeneralSettings {
         let secs = usage_refresh_secs(index);
         let failed = self.save(|settings| settings.general.usage_refresh_secs = secs);
         window.global::<RefreshData>().set_save_failed(failed);
+    }
+
+    /// 切换峰谷计价；保存失败时开关滑回并走现有保存失败提示。
+    fn toggle_peak_pricing(&mut self, window: &MainWindow, enable: bool) {
+        let failed = if self.file_broken {
+            true
+        } else {
+            self.save(|settings| settings.pricing.peak_pricing = enable)
+        };
+        if failed {
+            window.set_peak_pricing(!enable);
+            self.file_save_failed = true;
+            show_file_save(window, true);
+        }
+    }
+
+    /// 写入定价自动获取间隔；设置更新后定价来源调度器按新间隔执行。
+    fn select_price_refresh(&mut self, window: &MainWindow, index: i32) {
+        let minutes = price_refresh_minutes(index);
+        let failed = self.save(|settings| settings.pricing.refresh_minutes = minutes);
+        window.global::<DeveloperData>().set_save_failed(failed);
+    }
+
+    /// 写入更新检测频率；设置更新后更新检查调度按新频率执行。
+    fn select_update_check(&mut self, window: &MainWindow, index: i32) {
+        let minutes = update_check_minutes(index);
+        let failed = self.save(|settings| settings.update.check_minutes = minutes);
+        window.global::<DeveloperData>().set_save_failed(failed);
+    }
+
+    /// 切换 Tab 键切换焦点；保存失败时开关滑回。
+    fn toggle_tab_focus(&mut self, window: &MainWindow, enable: bool) {
+        let failed = if self.file_broken {
+            true
+        } else {
+            self.save(|settings| settings.developer.tab_focus = enable)
+        };
+        if failed {
+            window.global::<DeveloperData>().set_tab_focus(!enable);
+            self.file_save_failed = true;
+            show_file_save(window, true);
+        } else {
+            window.set_tab_focus_enabled(enable);
+            window.global::<DeveloperData>().set_save_failed(false);
+        }
     }
 
     /// 写入额度查询间隔；缺省按插件建议，仅手动为 0。
@@ -747,6 +835,10 @@ impl ViewModule for GeneralSettings {
         let developer = window.global::<DeveloperData>();
         developer.set_unlocked(settings.developer.unlocked);
         developer.set_simulate_update(settings.developer.simulate_update);
+        developer.set_price_refresh_index(price_refresh_index(settings.pricing.refresh_minutes));
+        developer.set_update_check_index(update_check_index(settings.update.check_minutes));
+        developer.set_tab_focus(settings.developer.tab_focus);
+        developer.set_save_failed(self.file_save_failed);
 
         let storage = window.global::<StorageData>();
         storage.set_open_failed(false);
@@ -821,7 +913,7 @@ fn show_theme_index(window: &MainWindow, theme: settings::Theme) {
         .set_theme_index(index as i32);
 }
 
-/// 本机用量刷新间隔的选项序号；缺省为 5 秒。
+/// 手动刷新间隔的选项序号；缺省为 5 秒。
 fn usage_refresh_index(secs: u64) -> i32 {
     USAGE_REFRESH_CHOICES
         .iter()
@@ -829,9 +921,35 @@ fn usage_refresh_index(secs: u64) -> i32 {
         .unwrap_or(1) as i32
 }
 
-/// 选项序号对应的本机用量刷新间隔（秒）。
+/// 选项序号对应的手动刷新间隔（秒）。
 fn usage_refresh_secs(index: i32) -> u64 {
     USAGE_REFRESH_CHOICES[index as usize]
+}
+
+/// 定价自动获取间隔的选项序号；缺省为 30 分钟。
+fn price_refresh_index(minutes: u64) -> i32 {
+    PRICE_REFRESH_CHOICES
+        .iter()
+        .position(|choice| *choice == minutes)
+        .unwrap_or(2) as i32
+}
+
+/// 选项序号对应的定价自动获取间隔（分钟）。
+fn price_refresh_minutes(index: i32) -> u64 {
+    PRICE_REFRESH_CHOICES[index as usize]
+}
+
+/// 更新检测频率的选项序号；缺省为 5 分钟。
+fn update_check_index(minutes: u64) -> i32 {
+    UPDATE_CHECK_CHOICES
+        .iter()
+        .position(|choice| *choice == minutes)
+        .unwrap_or(0) as i32
+}
+
+/// 选项序号对应的更新检测频率（分钟）。
+fn update_check_minutes(index: i32) -> u64 {
+    UPDATE_CHECK_CHOICES[index as usize]
 }
 
 /// 额度查询间隔的选项序号；缺省按插件建议。
@@ -911,6 +1029,7 @@ fn show_file_save(window: &MainWindow, failed: bool) {
     window.global::<AppearanceData>().set_save_failed(failed);
     window.global::<AlertsData>().set_save_failed(failed);
     window.global::<RefreshData>().set_save_failed(failed);
+    window.global::<DeveloperData>().set_save_failed(failed);
     if failed {
         window.global::<StartupData>().set_save_failed(true);
     }
@@ -1320,6 +1439,22 @@ used_percent = { response = "usage", path = "/used" }
         for (index, secs) in [60u32, 300, 900, 1800, 3600].into_iter().enumerate() {
             assert_eq!(quota_refresh_index(Some(secs)), index as i32 + 1);
             assert_eq!(quota_refresh_secs(index as i32 + 1), Some(secs));
+        }
+
+        // 定价自动获取：5、10、30（缺省）、60 分钟
+        assert_eq!(price_refresh_index(30), 2);
+        assert_eq!(price_refresh_minutes(2), 30);
+        for (index, minutes) in [5u64, 10, 30, 60].into_iter().enumerate() {
+            assert_eq!(price_refresh_index(minutes), index as i32);
+            assert_eq!(price_refresh_minutes(index as i32), minutes);
+        }
+
+        // 更新检测频率：5（缺省）、10、30、60 分钟
+        assert_eq!(update_check_index(5), 0);
+        assert_eq!(update_check_minutes(0), 5);
+        for (index, minutes) in [5u64, 10, 30, 60].into_iter().enumerate() {
+            assert_eq!(update_check_index(minutes), index as i32);
+            assert_eq!(update_check_minutes(index as i32), minutes);
         }
     }
 }

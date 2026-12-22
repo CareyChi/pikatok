@@ -43,6 +43,21 @@ pub fn query_pricing_combos(connection: &Connection) -> Result<Vec<PricingCombo>
     Ok(combos)
 }
 
+/// 插件、服务商、原始模型名、旧状态 2 的最早 UTC 毫秒。
+pub type LegacyVariantMinimum = (String, Option<String>, String, i64);
+
+/// 一次性状态迁移候选；不读取已计价请求。status <> 0 显式使用未计价部分索引。
+pub fn legacy_variant_minima(
+    connection: &Connection,
+) -> Result<Vec<LegacyVariantMinimum>, StoreError> {
+    let mut stmt = connection.prepare(
+        "SELECT plugin_id, provider, model, MIN(ts) FROM usage_events
+         WHERE status <> 0 AND status = 2 GROUP BY plugin_id, provider, model",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// 读取 `pricing_state` 中记录的全部价格模型条目摘要（`model_id` → `digest`）。
 pub fn query_pricing_state(
     connection: &Connection,

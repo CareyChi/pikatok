@@ -282,6 +282,7 @@ impl Harness {
         }))
         .unwrap();
         let window = MainWindow::new().unwrap();
+        window.set_tab_focus_enabled(true);
         window.show().unwrap();
         let root = std::env::temp_dir().join(format!("pikatok-u08-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
@@ -1025,6 +1026,10 @@ fn plugin_section_and_consent_dialog() {
     committed(&harness, &writer, &plugins, "example-agent");
     assert_eq!(group("example-agent"), PluginGroup::Found);
     harness.render();
+    // 点按不留焦点：Tab 经标题栏三个按钮、十个目录项、插件分段两个按钮与行首到开关
+    for _ in 0..17 {
+        harness.key(Key::Tab);
+    }
     harness.key(" ");
     committed(&harness, &writer, &plugins, "example-agent");
     assert_eq!(group("example-agent"), PluginGroup::Found);

@@ -281,7 +281,7 @@ fn synthetic_price(record: &UsageRecord) -> Priced {
     Priced {
         status,
         price_model: (status != PricingStatus::UnpricedModel).then(|| record.model.clone()),
-        price_from: matched.then(|| date(2025, 1, 1)),
+        price_from: matched.then(|| date(2025, 1, 1).try_into().unwrap()),
         tier,
         cost: tier
             .filter(|_| status == PricingStatus::Priced)

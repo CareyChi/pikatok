@@ -1,6 +1,7 @@
 // 软件更新卡片：下载进度、安装与重启阶段切换、失败展开与重试（ui.md §4.9）。
 //
 // 颜色与字体令牌全部引用 Theme，不写散落的颜色值。
+import { FocusPolicy } from "../widgets/focus_policy.slint";
 import { Theme } from "../theme.slint";
 import { NumText } from "../widgets/num_text.slint";
 
@@ -44,6 +45,11 @@ component CardButton {
     }
 
     i-touch := TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
+            }
+        }
         mouse-cursor: pointer;
         clicked => {
             root.clicked();
@@ -62,7 +68,7 @@ component CardButton {
         }
     }
 
-    if i-focus.has-focus : Rectangle {
+    if i-focus.has-focus && FocusPolicy.ring : Rectangle {
         border-width: Theme.focus_ring_width;
         border-color: Theme.focus_ring;
         border-radius: Theme.radius_control;

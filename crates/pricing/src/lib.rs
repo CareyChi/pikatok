@@ -5,6 +5,9 @@ mod calc;
 mod matching;
 mod overrides;
 mod pricer;
+mod schedule;
+pub use model::PriceFrom;
+pub use schedule::{PeakWindow, PluginSchedule, PricingPolicy, Schedule, UnitPrices};
 pub mod sources;
 mod update;
 pub use builtin::builtin_price_table;
@@ -14,7 +17,10 @@ pub use overrides::{
     OVERRIDES_FILE, RepricePlan, RequestCombo, billing_table_digests, load_overrides,
     merge_overrides, parse_overrides, plan_reprice, save_overrides, table_digests,
 };
-pub use pricer::{explain, make_pricer, make_pricer_with_plugin_prices, price};
+pub use pricer::{
+    explain, explain_with_policy, make_pricer, make_pricer_with_plugin_prices,
+    make_pricer_with_policy, price,
+};
 pub use update::{
     BuiltinLayer, ModelChange, PendingUpdate, UPDATE_FILE, UPDATE_MAX_BYTES, load_builtin_layer,
     save_update,
@@ -30,6 +36,7 @@ use jiff::civil::Date;
 use model::{Currency, Decimal, ServiceTier};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PriceError {
@@ -97,6 +104,8 @@ pub struct PriceModel {
     pub currency: Currency,
     pub basis: Basis,
     pub matches: Vec<String>,
+    /// Only aliases eligible for first-party or bundled normalized fallback.
+    pub normalized_matches: Vec<String>,
     pub source_url: String,
     pub checked: Date,
     pub groups: Vec<PriceGroup>,
@@ -104,13 +113,15 @@ pub struct PriceModel {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PriceGroup {
-    pub from: Date,
+    pub schedule: Option<Arc<Schedule>>,
+    pub from: PriceFrom,
     pub service_tier: ServiceTier,
     pub tiers: Vec<PriceTier>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PriceTier {
+    pub off_peak: Option<UnitPrices>,
     pub prompt_max: Option<u64>,
     pub output_max: Option<u64>,
     pub input: Option<i64>,
@@ -123,6 +134,8 @@ pub struct PriceTier {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawTable {
+    #[serde(default)]
+    schedules: Vec<Schedule>,
     models: Vec<RawModel>,
 }
 
@@ -144,6 +157,8 @@ struct RawModel {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPrice {
+    schedule: Option<String>,
+    off_peak: Option<RawUnits>,
     from: String,
     #[serde(default = "standard")]
     service_tier: String,
@@ -154,6 +169,27 @@ struct RawPrice {
     cache_read: Option<String>,
     cache_write_5m: Option<String>,
     cache_write_1h: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUnits {
+    input: Option<String>,
+    output: Option<String>,
+    cache_read: Option<String>,
+    cache_write_5m: Option<String>,
+    cache_write_1h: Option<String>,
+}
+impl RawUnits {
+    fn parse(self, id: &str) -> Result<UnitPrices, PriceError> {
+        Ok(UnitPrices {
+            input: unit_price(id, "off_peak.input", self.input)?,
+            output: unit_price(id, "off_peak.output", self.output)?,
+            cache_read: unit_price(id, "off_peak.cache_read", self.cache_read)?,
+            cache_write_5m: unit_price(id, "off_peak.cache_write_5m", self.cache_write_5m)?,
+            cache_write_1h: unit_price(id, "off_peak.cache_write_1h", self.cache_write_1h)?,
+        })
+    }
 }
 
 fn standard() -> String {
@@ -208,16 +244,37 @@ fn unit_price(
         .transpose()
 }
 
-/// 把一个模型的价格行按（生效日期、服务层级）分组并校验档位。
-fn price_groups(id: &str, prices: Vec<RawPrice>) -> Result<Vec<PriceGroup>, PriceError> {
+/// 把一个模型的价格行按（生效时刻、服务层级）分组并校验档位。
+fn price_groups(
+    id: &str,
+    prices: Vec<RawPrice>,
+    schedules: &HashMap<String, Arc<Schedule>>,
+) -> Result<Vec<PriceGroup>, PriceError> {
     let mut groups: Vec<PriceGroup> = Vec::new();
     for raw in prices {
-        let from = date(id, "from", &raw.from)?;
+        let from = raw
+            .from
+            .parse()
+            .map_err(|_| invalid(id, "from", &raw.from))?;
         let service_tier = raw
             .service_tier
             .parse()
             .map_err(|_| invalid(id, "service_tier", &raw.service_tier))?;
+        if raw.schedule.is_some() != raw.off_peak.is_some() {
+            return Err(invalid(id, "schedule", "schedule 与 off_peak 必须同时出现"));
+        }
+        let schedule = raw
+            .schedule
+            .as_deref()
+            .map(|key| {
+                schedules
+                    .get(key)
+                    .cloned()
+                    .ok_or_else(|| invalid(id, "schedule", key))
+            })
+            .transpose()?;
         let tier = PriceTier {
+            off_peak: raw.off_peak.map(|p| p.parse(id)).transpose()?,
             prompt_max: limit(id, "prompt_max", raw.prompt_max)?,
             output_max: limit(id, "output_max", raw.output_max)?,
             input: unit_price(id, "input", raw.input)?,
@@ -226,6 +283,9 @@ fn price_groups(id: &str, prices: Vec<RawPrice>) -> Result<Vec<PriceGroup>, Pric
             cache_write_5m: unit_price(id, "cache_write_5m", raw.cache_write_5m)?,
             cache_write_1h: unit_price(id, "cache_write_1h", raw.cache_write_1h)?,
         };
+        if tier.off_peak.as_ref().is_some_and(|off| !off.covers(&tier)) {
+            return Err(invalid(id, "off_peak", "缺少与高峰对应的空闲单价"));
+        }
         let group_index = match groups
             .iter()
             .position(|group| group.from == from && group.service_tier == service_tier)
@@ -233,6 +293,7 @@ fn price_groups(id: &str, prices: Vec<RawPrice>) -> Result<Vec<PriceGroup>, Pric
             Some(i) => i,
             None => {
                 groups.push(PriceGroup {
+                    schedule: schedule.clone(),
                     from,
                     service_tier,
                     tiers: Vec::new(),
@@ -241,6 +302,9 @@ fn price_groups(id: &str, prices: Vec<RawPrice>) -> Result<Vec<PriceGroup>, Pric
             }
         };
         let group = &mut groups[group_index];
+        if group.schedule != schedule {
+            return Err(invalid(id, "schedule", "同一生效时刻和层级的时段表不一致"));
+        }
         if group.tiers.iter().any(|existing| {
             existing.prompt_max == tier.prompt_max && existing.output_max == tier.output_max
         }) {
@@ -280,6 +344,14 @@ fn price_groups(id: &str, prices: Vec<RawPrice>) -> Result<Vec<PriceGroup>, Pric
 /// 解析并校验完整价格表（pricing.md §8.2、§8.3）。
 pub fn parse_price_table(text: &str) -> Result<PriceTable, PriceError> {
     let raw: RawTable = serde_json::from_str(text).map_err(|source| PriceError::Json { source })?;
+    let mut schedules = HashMap::new();
+    for s in raw.schedules {
+        s.validate().map_err(|e| invalid(&s.id, "schedule", e))?;
+        let id = s.id.clone();
+        if schedules.insert(id.clone(), Arc::new(s)).is_some() {
+            return Err(invalid(&id, "schedule", "时段表 id 重复"));
+        }
+    }
     let mut models = Vec::with_capacity(raw.models.len());
     let mut ids = HashSet::new();
     let mut patterns: HashMap<String, String> = HashMap::new();
@@ -339,7 +411,8 @@ pub fn parse_price_table(text: &str) -> Result<PriceTable, PriceError> {
             return Err(invalid(&raw.id, "source_url", &source_url));
         }
         let checked = date(&raw.id, "checked", &checked)?;
-        let groups = price_groups(&raw.id, raw.prices)?;
+        let groups = price_groups(&raw.id, raw.prices, &schedules)?;
+        let normalized_matches = crate::matching::trusted_normalized_rules(&raw.matches);
         models.push(PriceModel {
             id: raw.id,
             name: raw.name,
@@ -347,6 +420,7 @@ pub fn parse_price_table(text: &str) -> Result<PriceTable, PriceError> {
             currency,
             basis,
             matches: raw.matches,
+            normalized_matches,
             source_url,
             checked,
             groups,
@@ -425,6 +499,10 @@ pub fn billing_model_digest(model: &PriceModel) -> [u8; 32] {
     for group in groups {
         hash_string(&mut hash, &group.from.to_string());
         hash_string(&mut hash, group.service_tier.as_str());
+        if let Some(schedule) = &group.schedule {
+            hash.update(b"schedule-v1");
+            schedule.billing_hash(&mut hash);
+        }
         let mut tiers: Vec<_> = group.tiers.iter().collect();
         tiers.sort_by_key(|tier| {
             (
@@ -444,6 +522,12 @@ pub fn billing_model_digest(model: &PriceModel) -> [u8; 32] {
                 tier.cache_write_1h.map(|v| v as u64),
             ] {
                 hash_optional(&mut hash, value);
+            }
+            if let Some(off) = &tier.off_peak {
+                hash.update(b"off-peak-v1");
+                for value in off.present() {
+                    hash_optional(&mut hash, value.map(|v| v as u64));
+                }
             }
         }
     }

@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use jiff::civil::Date;
 use model::{Currency, ServiceTier};
@@ -7,7 +8,7 @@ use regex::{Regex, RegexBuilder};
 use serde_json::value::RawValue;
 
 use super::{MAX_ROWS, SourceError, SourceFields, SourceFormat, SourceSpec, SourceUnit, tables};
-use crate::{Basis, PriceGroup, PriceModel, PriceTable, PriceTier};
+use crate::{Basis, PriceGroup, PriceModel, PriceTable, PriceTier, UnitPrices};
 
 pub(super) enum Row<'a> {
     /// 仅保留本行被清单引用的字段；价格数字始终借用原始十进制字面量。
@@ -53,7 +54,35 @@ fn json_key_filter(selector: &str) -> Option<&str> {
     }
 }
 
-fn filter_selectors(spec: &SourceSpec) -> impl Iterator<Item = &String> {
+pub(super) fn field_selectors(spec: &SourceSpec) -> impl Iterator<Item = &String> {
+    std::iter::once(&spec.fields)
+        .chain(spec.series.iter().map(|s| &s.fields))
+        .flat_map(|fields| {
+            [
+                &fields.model,
+                &fields.name,
+                &fields.provider,
+                &fields.input,
+                &fields.output,
+                &fields.cache_read,
+                &fields.cache_write_5m,
+                &fields.cache_write_1h,
+                &fields.off_peak_input,
+                &fields.off_peak_output,
+                &fields.off_peak_cache_read,
+                &fields.off_peak_cache_write_5m,
+                &fields.off_peak_cache_write_1h,
+                &fields.service_tier,
+                &fields.prompt_max,
+                &fields.output_max,
+            ]
+            .into_iter()
+            .flatten()
+        })
+        .chain(spec.effective_from.iter())
+}
+
+pub(super) fn filter_selectors(spec: &SourceSpec) -> impl Iterator<Item = &String> {
     spec.filters.keys().chain(spec.exclude.keys()).chain(
         spec.series
             .iter()
@@ -160,25 +189,8 @@ impl<'p> Projection<'p> {
             at.selector = Some(selector);
             Ok(())
         };
-        for fields in std::iter::once(&spec.fields).chain(spec.series.iter().map(|s| &s.fields)) {
-            for selector in [
-                &fields.model,
-                &fields.name,
-                &fields.provider,
-                &fields.input,
-                &fields.output,
-                &fields.cache_read,
-                &fields.cache_write_5m,
-                &fields.cache_write_1h,
-                &fields.service_tier,
-                &fields.prompt_max,
-                &fields.output_max,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                add(selector)?;
-            }
+        for selector in field_selectors(spec) {
+            add(selector)?;
         }
         for selector in filter_selectors(spec) {
             if json_key_filter(selector).is_none() {
@@ -267,6 +279,25 @@ impl SourceSpec {
         {
             return Err(SourceError::Rule("基本字段"));
         }
+        if let Some(schedule) = &self.schedule {
+            schedule.validate().map_err(SourceError::Rule)?;
+        }
+        let has_off = |f: &SourceFields| {
+            [
+                &f.off_peak_input,
+                &f.off_peak_output,
+                &f.off_peak_cache_read,
+                &f.off_peak_cache_write_5m,
+                &f.off_peak_cache_write_1h,
+            ]
+            .iter()
+            .any(|v| v.is_some())
+        };
+        if self.schedule.is_some()
+            != (has_off(&self.fields) || self.series.iter().any(|s| has_off(&s.fields)))
+        {
+            return Err(SourceError::Rule("空闲价与时段表必须同时声明"));
+        }
         for pattern in self
             .filters
             .values()
@@ -324,7 +355,7 @@ fn identifier(value: &str) -> bool {
         && value.len() <= 180
         && value
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-._:+/".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"-._:+/~".contains(&b))
         && value.bytes().any(|b| b.is_ascii_alphanumeric())
 }
 
@@ -507,6 +538,7 @@ fn effective<'a>(
 }
 
 fn quote_models(body: &str, spec: &SourceSpec, checked: Date) -> Result<PriceTable, SourceError> {
+    let schedule = spec.schedule.clone().map(Arc::new);
     let default = SourceFields::default();
     let required = filter_rules(&spec.filters)?;
     let excluded = filter_rules(&spec.exclude)?;
@@ -602,7 +634,36 @@ fn quote_models(body: &str, spec: &SourceSpec, checked: Date) -> Result<PriceTab
                     .parse()
                     .map_err(|_| SourceError::Structure("服务层级无效"))?,
             };
+            let from = match &spec.effective_from {
+                Some(selector) => row
+                    .get(selector)
+                    .ok_or(SourceError::Structure("缺少已声明的生效时刻"))?
+                    .trim()
+                    .parse()
+                    .map_err(|_| SourceError::Structure("生效时刻无效"))?,
+                None => super::layers::first_date(),
+            };
+            let off_specs = [
+                field(|f| &f.off_peak_input),
+                field(|f| &f.off_peak_output),
+                field(|f| &f.off_peak_cache_read),
+                field(|f| &f.off_peak_cache_write_5m),
+                field(|f| &f.off_peak_cache_write_1h),
+            ];
+            let off_peak = if off_specs.iter().any(Option::is_some) {
+                Some(UnitPrices {
+                    input: price(&row, off_specs[0], spec.unit)?,
+                    output: price(&row, off_specs[1], spec.unit)?,
+                    cache_read: price(&row, off_specs[2], spec.unit)?,
+                    cache_write_5m: price(&row, off_specs[3], spec.unit)?,
+                    cache_write_1h: price(&row, off_specs[4], spec.unit)?,
+                })
+            } else {
+                None
+            };
+            let active_schedule = off_peak.is_some().then(|| schedule.clone()).flatten();
             let tier = PriceTier {
+                off_peak,
                 input,
                 output,
                 cache_read: price(&row, field(|f| &f.cache_read), spec.unit)?,
@@ -611,6 +672,9 @@ fn quote_models(body: &str, spec: &SourceSpec, checked: Date) -> Result<PriceTab
                 prompt_max: bound(field(|f| &f.prompt_max).and_then(|v| row.get(v)))?,
                 output_max: bound(field(|f| &f.output_max).and_then(|v| row.get(v)))?,
             };
+            if tier.off_peak.as_ref().is_some_and(|off| !off.covers(&tier)) {
+                return Err(SourceError::Structure("缺少与高峰对应的空闲单价"));
+            }
             if field(|f| &f.prompt_max).is_some_and(|v| row.get(v).is_none())
                 || field(|f| &f.output_max).is_some_and(|v| row.get(v).is_none())
             {
@@ -637,6 +701,7 @@ fn quote_models(body: &str, spec: &SourceSpec, checked: Date) -> Result<PriceTab
                         currency: Currency::Usd,
                         basis,
                         matches: Vec::new(),
+                        normalized_matches: Vec::new(),
                         source_url: spec.url.clone(),
                         checked,
                         groups: Vec::new(),
@@ -651,18 +716,22 @@ fn quote_models(body: &str, spec: &SourceSpec, checked: Date) -> Result<PriceTab
             let index = entry
                 .groups
                 .iter()
-                .position(|g| g.service_tier == service_tier);
+                .position(|g| g.service_tier == service_tier && g.from == from);
             let group = match index {
                 Some(index) => &mut entry.groups[index],
                 None => {
                     entry.groups.push(PriceGroup {
-                        from: jiff::civil::date(2025, 1, 1),
+                        schedule: active_schedule.clone(),
+                        from,
                         service_tier,
                         tiers: Vec::new(),
                     });
                     entry.groups.last_mut().expect("已添加档位组")
                 }
             };
+            if group.schedule != active_schedule {
+                return Err(SourceError::Structure("同一层级的时段表不一致"));
+            }
             if let Some(old) = group
                 .tiers
                 .iter()
@@ -698,6 +767,8 @@ fn quote_models(body: &str, spec: &SourceSpec, checked: Date) -> Result<PriceTab
             .into_values()
             .map(|(mut model, ids)| {
                 model.matches = ids.into_iter().collect();
+                model.normalized_matches =
+                    crate::matching::trusted_normalized_rules(&model.matches);
                 model
             })
             .collect(),
@@ -727,7 +798,9 @@ fn quote_models(body: &str, spec: &SourceSpec, checked: Date) -> Result<PriceTab
                 )
             });
         }
-        model.groups.sort_by_key(|g| g.service_tier.as_str());
+        model
+            .groups
+            .sort_by_key(|g| (g.from, g.service_tier.as_str()));
     }
     Ok(table)
 }

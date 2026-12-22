@@ -11,16 +11,19 @@ use std::{
     cell::RefCell,
     fs,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::Instant,
 };
 
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
-            "pikatok-source-refresh-{}-{}",
+            "pikatok-source-refresh-{}-{}-{}",
             std::process::id(),
-            Timestamp::now().as_nanosecond()
+            Timestamp::now().as_nanosecond(),
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&path).unwrap();
         Self(path)
@@ -111,6 +114,106 @@ fn repeated_checks_are_conditional_isolated_and_do_not_reprice() {
         1
     );
 }
+struct FixtureBody(Vec<u8>);
+impl Transport for FixtureBody {
+    fn fetch(&self, _: &SourceSpec, _: Option<&SourceValidators>) -> Result<Reply, String> {
+        Ok(Reply::Body(self.0.clone(), SourceValidators::default()))
+    }
+}
+
+fn refresh_fixture(
+    dir: &Path,
+    spec: &SourceSpec,
+    at: &str,
+    items: &serde_json::Value,
+) -> FetchReport {
+    let mut report = FetchReport::default();
+    run_cycle(
+        dir,
+        std::slice::from_ref(spec),
+        &[],
+        &PriceTable { models: vec![] },
+        &FixtureBody(serde_json::json!({"items":items}).to_string().into_bytes()),
+        at.parse().unwrap(),
+        || false,
+        &mut report,
+    )
+    .unwrap();
+    report
+}
+
+fn segments(dir: &Path) -> Vec<(String, i64)> {
+    SourceCache::load(dir.join(CACHE_FILE))
+        .unwrap()
+        .history
+        .models[0]
+        .groups
+        .iter()
+        .map(|g| (g.from.to_string(), g.tiers[0].input.unwrap()))
+        .collect()
+}
+
+#[test]
+fn changes_use_fetch_start_seconds_even_on_the_same_day_and_survive_reload() {
+    let dir = Scratch::new();
+    let source = spec("origin");
+    for (at, rate, changed) in [
+        ("2026-12-22T00:00:00Z", 1, true),
+        ("2026-12-22T12:34:56.987Z", 2, true),
+        ("2026-12-22T12:34:57.023Z", 3, true),
+        ("2026-12-22T23:00:00Z", 3, false),
+    ] {
+        assert_eq!(
+            refresh_fixture(
+                &dir.0,
+                &source,
+                at,
+                &serde_json::json!([{"model":"demo","input":rate,"output":4}])
+            )
+            .changed,
+            changed
+        );
+    }
+    assert_eq!(
+        segments(&dir.0),
+        [
+            ("2025-01-01".into(), 1_000_000),
+            ("2026-12-22T12:34:56Z".into(), 2_000_000),
+            ("2026-12-22T12:34:57Z".into(), 3_000_000),
+        ]
+    );
+}
+
+#[test]
+fn declared_dates_and_future_instants_survive_fetch_and_invalid_retry() {
+    let dir = Scratch::new();
+    let mut source = spec("origin");
+    source.effective_from = Some("/start".into());
+    let sample = serde_json::json!([
+        {"model":"demo","input":3,"output":4,"start":"2027-01-02T03:00:00+08:00"},
+        {"model":"demo","input":1,"output":4,"start":"2026-12-01"},
+        {"model":"demo","input":2,"output":4,"start":"2026-12-22T18:00:00+08:00"}
+    ]);
+    assert!(refresh_fixture(&dir.0, &source, "2026-12-22T12:00:00Z", &sample).changed);
+    assert!(!refresh_fixture(&dir.0, &source, "2026-12-23T00:00:00Z", &sample).changed);
+    let invalid = refresh_fixture(
+        &dir.0,
+        &source,
+        "2026-12-23T01:00:00Z",
+        &serde_json::json!([{"model":"demo","input":9,"output":9,"start":"2026-12-21T03:33:00"}]),
+    );
+    assert!(!invalid.changed);
+    assert!(invalid.rows[0].2.contains("保留上次结果"));
+    assert_eq!(
+        segments(&dir.0),
+        [
+            ("2026-12-01".into(), 1_000_000),
+            ("2026-12-22T10:00:00Z".into(), 2_000_000),
+            ("2027-01-01T19:00:00Z".into(), 3_000_000),
+        ]
+    );
+}
+
 #[test]
 fn legacy_release_price_file_is_never_consumed() {
     common::init_resources();

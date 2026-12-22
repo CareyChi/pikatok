@@ -600,9 +600,21 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
     verify_error_state_when_database_missing();
     verify_session_dimension(&sw_win, shots.as_deref());
     verify_scroll_collapse(&sw_win, shots.as_deref());
-    println!("[ledger] start: verify_switch_scroll_to_top");
+    let new_scenarios = Instant::now();
+    println!("[ledger] start: verify_reload_keeps_position");
     reset_offscreen_state(&sw_win);
-    verify_switch_scroll_to_top(&sw_win);
+    verify_reload_keeps_position(&sw_win);
+    println!(
+        "[ledger] reload_keeps_position: {:?}",
+        new_scenarios.elapsed()
+    );
+    println!("[ledger] start: verify_plugin_columns_and_right_close");
+    reset_offscreen_state(&sw_win);
+    verify_plugin_columns_and_right_close(&sw_win);
+    println!(
+        "[ledger] reload/columns/right-close total: {:?}",
+        new_scenarios.elapsed()
+    );
     println!("[ledger] start: verify_resume_overview_position");
     reset_offscreen_state(&sw_win);
     verify_resume_overview_position(&sw_win);
@@ -758,8 +770,7 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
     assert_eq!(data.get_selected_request_id(), first.row_id);
 
     // 4. 数据变更原地刷新：保留展开组与抽屉，表格不复位
-    let reset_seq = data.get_view_reset_seq();
-    let scroll_top_seq = data.get_scroll_top_seq();
+    let position = (data.get_list_collapsed(), data.get_list_offset());
     write_records(
         &db_path,
         dir.path(),
@@ -791,8 +802,10 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
     assert!(data.get_requests().row_data(0).unwrap().expanded);
     assert!(data.get_drawer_open());
     assert_eq!(data.get_selected_request_id(), first.row_id);
-    assert_eq!(data.get_view_reset_seq(), reset_seq);
-    assert_eq!(data.get_scroll_top_seq(), scroll_top_seq);
+    assert_eq!(
+        (data.get_list_collapsed(), data.get_list_offset()),
+        position
+    );
 
     // 5. 键盘移动选中与 Esc
     data.invoke_step_selected_row(1);
@@ -842,7 +855,6 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
     wait_rows(&data, 4);
 
     data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Model);
-    assert_ne!(data.get_scroll_top_seq(), scroll_top_seq);
     assert_loading_before_results(&data, 4);
     wait_rows(&data, 2);
 
@@ -1181,17 +1193,15 @@ fn verify_settings_during_wave(
     assert!(row(1).row_kind == 1 && row(1).highlighted);
     let second = row(1);
     let third = row(2);
-    let reset = data.get_view_reset_seq();
-    let scroll_top_seq = data.get_scroll_top_seq();
+    let position = (data.get_list_collapsed(), data.get_list_offset());
     tick(18);
     settings
         .update(|s| s.money.display = SettingsCurrency::Cny)
         .unwrap();
-    assert_eq!(data.get_view_reset_seq(), reset, "金额重排不重置视口");
     assert_eq!(
-        data.get_scroll_top_seq(),
-        scroll_top_seq,
-        "金额重排不触发回顶"
+        (data.get_list_collapsed(), data.get_list_offset()),
+        position,
+        "金额重排不移动视口"
     );
     assert!(row(0).cost_text.starts_with('¥') && row(0).highlighted);
     assert_eq!(row(1), second, "从当前第二行转向新金额，不能一次替换整表");
@@ -1337,8 +1347,7 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     assert_eq!(data.get_load_more_row(), -1);
 
     // 4. 扫描新增 1 条：新增行带标记，已有行下移 1 行，表格不复位
-    let reset_seq = data.get_view_reset_seq();
-    let scroll_top_seq = data.get_scroll_top_seq();
+    let position = (data.get_list_collapsed(), data.get_list_offset());
     write_records(
         &db_path,
         dir.path(),
@@ -1370,8 +1379,10 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     assert!(!moved.new_row);
     assert_eq!(moved.shift_rows, 1);
     assert_eq!(data.get_insert_new_rows(), 1);
-    assert_eq!(data.get_view_reset_seq(), reset_seq);
-    assert_eq!(data.get_scroll_top_seq(), scroll_top_seq);
+    assert_eq!(
+        (data.get_list_collapsed(), data.get_list_offset()),
+        position
+    );
 
     assert!(
         newest.input_text.ends_with('B')
@@ -1854,16 +1865,31 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
     assert_eq!(wheel(&mut now, -10_000.0), (201.0, 938.0));
     assert!(loads.get() > 0);
 
-    // 内容变少到放得下时延伸距离与滚动偏移归零
+    // 内容变少到放得下时延伸距离保持，表内偏移夹到 0；上限停在当前位置
     set_rows(5);
-    assert_eq!(window.get_collapsed(), 0.0);
-    assert_eq!(window.get_offset(), 0.0);
-
-    // view_reset_seq 直接回到顶部（不经过动画）
+    assert_eq!((window.get_collapsed(), window.get_offset()), (201.0, 0.0));
+    assert_eq!(window.get_view_y(), 0.0);
+    assert_eq!(wheel(&mut now, -60.0), (201.0, 0.0));
+    // 上限随向回滚实时下降，之后不能再滚回
+    assert_eq!(wheel(&mut now, 60.0), (141.0, 0.0));
+    assert_eq!(wheel(&mut now, -60.0), (141.0, 0.0));
+    // 空列表同样保持
+    set_rows(0);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (141.0, 0.0));
+    assert_eq!(wheel(&mut now, -60.0), (141.0, 0.0));
+    assert_eq!(wheel(&mut now, 41.0), (100.0, 0.0));
+    assert_eq!(wheel(&mut now, -60.0), (100.0, 0.0));
+    // 数据重新变长后位置不动，自然上限恢复正常计算
     set_rows(40);
-    assert_eq!(wheel(&mut now, -300.0), (201.0, 99.0));
-    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
-    settle(sw);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (100.0, 0.0));
+    assert_eq!(wheel(&mut now, -200.0), (201.0, 99.0));
+    // 仍可滚动但短到原偏移会露出空白时夹到新的末尾：14*34 - (500 - 44 - 34) = 54
+    set_rows(14);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (201.0, 54.0));
+    // 保持在自然上限以内时列表换长不改变位置
+    set_rows(40);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (201.0, 54.0));
+    scroll_home(&window, sw);
     assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
 
     // 滚动位置不在顶部时插入新行：滚动位置按视口上方插入的行数直接补偿，不播放动画
@@ -1877,8 +1903,7 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
     assert_eq!(window.get_offset(), before + 68.0);
 
     // 滚动位置在顶部时插入新行：滚动位置不动
-    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
-    settle(sw);
+    scroll_home(&window, sw);
     data.set_insert_new_rows(1);
     data.set_insert_compensation_rows(1);
     data.set_insert_seq(data.get_insert_seq() + 1);
@@ -2005,8 +2030,7 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
     );
 
     // 回顶途中拖动滚动条打断：延伸上沿不跳变且平滑追随，终态满足普通规则
-    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
-    settle(sw);
+    scroll_home(&window, sw);
     assert_eq!(wheel(&mut now, -350.0), (201.0, 149.0));
     advance(&mut now, 200);
     click_back_top(&mut now);
@@ -2068,8 +2092,7 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
         (drag_fc - drag_ec).abs() <= 0.5 && (drag_fo - (drag_fp - drag_ec)).abs() <= 0.5,
         "拖动滚动条打断终态应满足普通规则：p={drag_fp}, collapsed={drag_fc}, offset={drag_fo}"
     );
-    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
-    settle(sw);
+    scroll_home(&window, sw);
 
     // 场景 A：向下滚到约 150 后把窗口拉高到内容完全放得下，表格收回原位、“回到顶部”隐藏
     assert_eq!(wheel(&mut now, -150.0), (150.0, 0.0));
@@ -2119,8 +2142,7 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
     // 进行中且目标仍在范围内的滚动与回到顶部动画不被拉高打断
     sw.set_size(LogicalSize::new(960.0, 500.0));
     settle(sw);
-    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
-    settle(sw);
+    scroll_home(&window, sw);
     RENDER_CLOCK.with(|c| c.set(Some((now, None))));
     dispatch_wheel(-120.0);
     settle(sw);
@@ -2170,8 +2192,7 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
         position: LogicalPosition::new(10.0, 10.0),
     });
     settle(sw);
-    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
-    settle(sw);
+    scroll_home(&window, sw);
     advance(&mut now, 200);
     let button_state = |win: &probe::CollapseProbe, sw: &Rc<MinimalSoftwareWindow>| {
         let theme = win.global::<probe::Theme>();
@@ -2211,15 +2232,33 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
     let (shown_exact, _) = button_state(&window, sw);
     assert!(shown_exact, "回到顶部按钮出现完成后应绘出完整文字色");
 
-    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
-    settle(sw);
-    advance(&mut now, 40);
+    // 回顶时按钮在延伸收回（160 ms）后即飞出，不等内容滚到顶（320 ms）
+    assert_eq!(
+        (window.get_collapsed(), window.get_offset()),
+        (201.0, 149.0)
+    );
+    click_back_top(&mut now);
+    advance(&mut now, 120);
+    assert!(window.get_collapsed() > 0.0);
+    assert!(button_state(&window, sw).0, "延伸未收完时按钮仍完整显示");
+    advance(&mut now, 120);
+    assert_eq!(window.get_collapsed(), 0.0);
+    assert!(window.get_offset() > 0.0, "内容此时尚未到顶");
     let (mid_out_exact, mid_out_changed) = button_state(&window, sw);
     assert!(
         !mid_out_exact && mid_out_changed,
-        "回到顶部按钮消失中途应处于半透明过渡态：exact={mid_out_exact}, changed={mid_out_changed}"
+        "延伸收回后按钮应已开始飞出：exact={mid_out_exact}, changed={mid_out_changed}"
     );
+    // 反向滚动打断后按正常规则重新显示
+    RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+    dispatch_wheel(-40.0);
+    settle(sw);
     advance(&mut now, 200);
+    assert!(window.get_collapsed() + window.get_offset() > 0.0);
+    assert!(button_state(&window, sw).0, "打断回顶后按钮应重新显示");
+    click_back_top(&mut now);
+    advance(&mut now, 400);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
     assert_eq!(button_state(&window, sw), (false, false));
     let hidden_pos = LogicalPosition::new(
         sw.size().width as f32 / 2.0,
@@ -2268,8 +2307,7 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
         ("工具行按钮", toolbar_button(201.0)),
         ("表头", header_row(201.0)),
     ] {
-        data.set_view_reset_seq(data.get_view_reset_seq() + 1);
-        settle(sw);
+        scroll_home(&window, sw);
         assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
         let next = wheel_at(&mut now, pos, -40.0);
         assert!(next > 0.0, "未延伸时在{name}滚动应增加总位移：after={next}");
@@ -2293,15 +2331,32 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
     }
 
     verify_effort_tip_and_row_hover_transitions(&window, sw, &mut now);
-    verify_switch_scroll_top_probe(&window, sw, &mut now);
+    verify_held_position_probe(&window, sw, &mut now);
 
     unfreeze_render_clock();
     window.hide().unwrap();
 }
 
-/// 切换操作触发的平滑回顶探针：动画期间滚轮与滚动条拖动不打断、不触发加载下一页、
-/// 中途再次切换从当前位置继续不重来、已在顶部与减少动画立即通知到位。
-fn verify_switch_scroll_top_probe(
+/// 减少动画下用一次大幅向回翻把探针表格直接送回顶部。
+fn scroll_home(window: &probe::CollapseProbe, sw: &Rc<MinimalSoftwareWindow>) {
+    let theme = window.global::<probe::Theme>();
+    let reduced = theme.get_reduce_motion();
+    theme.set_reduce_motion(true);
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(400.0, window.get_view_y() + 200.0),
+            delta_x: 0.0,
+            delta_y: 100_000.0,
+        });
+    settle(sw);
+    theme.set_reduce_motion(reduced);
+    settle(sw);
+}
+
+/// 保持位置超过自然上限时的滚动条与分页：滑块占满轨道且拖动不改变位置，
+/// 加载态不收回延伸；回顶途中列表变短不打断回顶。
+fn verify_held_position_probe(
     window: &probe::CollapseProbe,
     sw: &Rc<MinimalSoftwareWindow>,
     now: &mut Duration,
@@ -2310,22 +2365,15 @@ fn verify_switch_scroll_top_probe(
     let theme = window.global::<probe::Theme>();
     sw.set_size(LogicalSize::new(960.0, 500.0));
     theme.set_reduce_motion(false);
-    data.set_requests(ModelRc::new(VecModel::from(vec![Default::default(); 40])));
-    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
-    settle(sw);
-
-    let finished: Rc<std::cell::RefCell<Vec<i32>>> = Rc::default();
-    let finished_log = Rc::clone(&finished);
-    let loads = Rc::new(Cell::new(0));
-    let load_counter = Rc::clone(&loads);
-    let loads_at_finish = Rc::new(Cell::new(0));
-    let loads_at_finish_cb = Rc::clone(&loads_at_finish);
-    let loads_for_finish = Rc::clone(&loads);
-    data.on_scroll_top_finished(move |seq| {
-        loads_at_finish_cb.set(loads_for_finish.get());
-        finished_log.borrow_mut().push(seq);
-    });
-    data.on_load_more_requested(move || load_counter.set(load_counter.get() + 1));
+    let set_rows = |count: usize| {
+        data.set_requests(ModelRc::new(VecModel::from(vec![
+            Default::default();
+            count
+        ])));
+        settle(sw);
+    };
+    set_rows(40);
+    scroll_home(window, sw);
 
     let advance = |now: &mut Duration, ms: u64| {
         let steps = ms.div_ceil(8).max(1);
@@ -2336,158 +2384,140 @@ fn verify_switch_scroll_top_probe(
         }
         *now += Duration::from_millis(ms);
     };
+    let wheel = |now: &mut Duration, delta_y: f32| {
+        RENDER_CLOCK.with(|c| c.set(Some((*now, None))));
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(400.0, 340.0),
+                delta_x: 0.0,
+                delta_y,
+            });
+        settle(sw);
+        advance(now, 180);
+        (window.get_collapsed(), window.get_offset())
+    };
 
-    // 1. 已在顶部时立即通知到位
-    let seq = data.get_scroll_top_seq() + 1;
-    data.set_scroll_top_seq(seq);
-    settle(sw);
-    assert_eq!(finished.borrow().as_slice(), &[seq]);
-    finished.borrow_mut().clear();
+    assert_eq!(wheel(now, -300.0), (201.0, 99.0));
+    data.set_loading(true);
+    set_rows(5);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (201.0, 0.0));
+    data.set_loading(false);
 
-    // 2. 滚动到 300px 后触发回顶：途中滚轮与拖动滚动条不打断、不触发加载下一页
-    RENDER_CLOCK.with(|c| c.set(Some((*now, None))));
-    window
-        .window()
-        .dispatch_event(WindowEvent::PointerScrolled {
-            position: LogicalPosition::new(400.0, 340.0),
-            delta_x: 0.0,
-            delta_y: -300.0,
-        });
-    settle(sw);
-    advance(now, 150);
-    assert_eq!((window.get_collapsed(), window.get_offset()), (201.0, 99.0));
-
-    data.set_has_more(true);
-    data.set_load_more_row(0);
-    loads.set(0);
-
-    let seq1 = data.get_scroll_top_seq() + 1;
-    RENDER_CLOCK.with(|c| c.set(Some((*now, None))));
-    data.set_scroll_top_seq(seq1);
-    settle(sw);
-    advance(now, 40);
-    let c40 = window.get_collapsed();
-    let table40 = window.get_offset();
-    assert!((c40 - 201.0 * 0.75f32.powi(3)).abs() <= 1.0);
-    assert!(table40 > 0.0 && table40 < 99.0);
-    advance(now, 60);
-    let mid1 = window.get_collapsed() + window.get_offset();
-    assert!(
-        mid1 > 0.0 && mid1 < 300.0,
-        "切换回顶动画中途位置应在 (0, 300) 之间：{mid1}"
-    );
-    assert!((window.get_collapsed() - 201.0 * 0.375f32.powi(3)).abs() <= 1.0);
-    assert!(window.get_offset() > 0.0 && window.get_offset() < table40);
-    assert!(finished.borrow().is_empty());
-    assert_eq!(loads.get(), 0, "回顶动画期间不应触发加载下一页");
-
-    // 滚轮与滚动条拖动均不打断回顶动画
-    window
-        .window()
-        .dispatch_event(WindowEvent::PointerScrolled {
-            position: LogicalPosition::new(400.0, 340.0),
-            delta_x: 0.0,
-            delta_y: -240.0,
-        });
-    let view_top = window.get_view_y();
-    let list_top =
-        view_top + theme.get_control_height() + theme.get_space_16() + theme.get_row_height_table();
-    let visible_h = 500.0 - list_top;
-    let content_h = 40.0 * theme.get_row_height_table();
-    let scrollable = content_h - visible_h;
-    let thumb_h = (visible_h * visible_h / content_h).max(24.0);
-    let thumb_y = list_top + (visible_h - thumb_h) * window.get_offset() / scrollable;
-    let drag_start = LogicalPosition::new(956.0, thumb_y + 10.0);
-    let drag_end = LogicalPosition::new(956.0, thumb_y + 160.0);
+    // 拖动占满轨道的滑块不改变位置
     let button = PointerEventButton::Left;
-    window.window().dispatch_event(WindowEvent::PointerMoved {
-        position: drag_start,
-    });
+    let start = LogicalPosition::new(956.0, 200.0);
+    let end = LogicalPosition::new(956.0, 120.0);
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: start });
     window.window().dispatch_event(WindowEvent::PointerPressed {
-        position: drag_start,
+        position: start,
         button,
     });
     window
         .window()
-        .dispatch_event(WindowEvent::PointerMoved { position: drag_end });
+        .dispatch_event(WindowEvent::PointerMoved { position: end });
     window
         .window()
         .dispatch_event(WindowEvent::PointerReleased {
-            position: drag_end,
+            position: end,
             button,
         });
     settle(sw);
-    advance(now, 20);
-    let after_input = window.get_collapsed() + window.get_offset();
-    assert!(
-        after_input <= mid1,
-        "滚轮与滚动条拖动不应打断回顶动画：before={mid1}, after={after_input}"
-    );
-    assert!(finished.borrow().is_empty());
+    advance(now, 180);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (201.0, 0.0));
 
-    // 动画中再次触发切换：从当前位置继续到顶部，不重来（总计 320 ms 内到位），只通知最新 seq
-    let seq2 = data.get_scroll_top_seq() + 1;
-    data.set_scroll_top_seq(seq2);
-    settle(sw);
-    advance(now, 160);
-    let mid2 = window.get_collapsed() + window.get_offset();
-    assert!(
-        mid2 > 0.0 && mid2 < after_input,
-        "第二次切换回顶动画中途位置应在 (0, {after_input}) 之间：{mid2}"
-    );
-    assert_eq!(window.get_collapsed(), 0.0);
-    assert!(window.get_offset() > 0.0);
-    assert!(finished.borrow().is_empty());
-    assert_eq!(loads.get(), 0, "回顶动画期间不应触发加载下一页");
-
-    // 到位后只通知最新 seq；探针未模拟 reload 置 loading/has_more=false，故回到顶部后按正常规则触发加载
-    advance(now, 60);
-    assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
-    assert_eq!(finished.borrow().as_slice(), &[seq2]);
-    assert_eq!(
-        loads_at_finish.get(),
-        0,
-        "回顶完成回调时不应已触发加载下一页"
-    );
-    assert_eq!(
-        loads.get(),
-        1,
-        "回到顶部且允许加载时应按正常规则触发加载下一页"
-    );
-    finished.borrow_mut().clear();
-
-    // 3. 减少动画时立即复位并通知到位
+    // 减少动画下上限同样随向回滚下降
     theme.set_reduce_motion(true);
+    assert_eq!(wheel(now, 51.0), (150.0, 0.0));
+    assert_eq!(wheel(now, -100.0), (150.0, 0.0));
+    theme.set_reduce_motion(false);
+
+    // 回顶途中列表变短不打断回顶
+    set_rows(40);
+    assert_eq!(wheel(now, -300.0), (201.0, 249.0));
+    advance(now, 200);
+    let top = LogicalPosition::new(
+        480.0,
+        window.get_view_y() + (theme.get_control_height() + theme.get_space_16()) / 2.0,
+    );
+    RENDER_CLOCK.with(|c| c.set(Some((*now, None))));
     window
         .window()
-        .dispatch_event(WindowEvent::PointerScrolled {
-            position: LogicalPosition::new(400.0, 340.0),
-            delta_x: 0.0,
-            delta_y: -300.0,
+        .dispatch_event(WindowEvent::PointerMoved { position: top });
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: top,
+        button,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: top,
+            button,
         });
     settle(sw);
-    assert_eq!((window.get_collapsed(), window.get_offset()), (201.0, 99.0));
-    let seq3 = data.get_scroll_top_seq() + 1;
-    data.set_scroll_top_seq(seq3);
-    settle(sw);
+    advance(now, 40);
+    let mid = window.get_collapsed();
+    set_rows(5);
+    assert!(mid > 0.0 && window.get_collapsed() == mid);
+    advance(now, 400);
     assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
-    assert_eq!(finished.borrow().as_slice(), &[seq3]);
-
-    data.set_has_more(false);
-    data.set_load_more_row(-1);
-    theme.set_reduce_motion(false);
 }
 
-/// 真实主窗口下切换维度的平滑回顶：
-/// 结果先到/后到两种次序、动画中途再次切换只显示最后结果、在顶部无等待、
-/// 减少动画立即复位、定期刷新不改变滚动位置。
-fn verify_switch_scroll_to_top(sw: &Rc<MinimalSoftwareWindow>) {
-    use app::bridge::main_window::ui::LedgerDimension as UiDimension;
+/// 安装并授权虚构 Agent 插件：概览按钮组只保留已启用插件的选中。
+fn install_agent_plugins(db_path: &Path, data_dir: &Path, ids: &[&str]) {
+    let plugins = data_dir.join("plugins");
+    for id in ids {
+        fs::create_dir_all(plugins.join(id)).unwrap();
+        fs::write(
+            plugins.join(id).join("plugin.toml"),
+            format!(
+                "[plugin]\napi_version=1\nid='{id}'\nname='{id}'\nversion='1.0.0'\nkind='agent'\nhomepage='https://example.com'\n"
+            ),
+        )
+        .unwrap();
+    }
+    let (loaded, _) = app::usage::load_plugin_registry(db_path, &[], &plugins).unwrap();
+    let conn = store::open(db_path).unwrap();
+    for id in ids {
+        let entry = loaded.iter().find(|p| p.id == *id).unwrap();
+        let digest = &entry
+            .digests
+            .as_ref()
+            .unwrap_or_else(|| panic!("虚构清单须通过校验：{:?}", entry.errors))
+            .access;
+        conn.execute("INSERT INTO plugins(id,enabled,approved_digest,extra_roots)VALUES(?1,1,?2,'[]') ON CONFLICT(id) DO UPDATE SET enabled=1,approved_digest=excluded.approved_digest",(*id, digest)).unwrap();
+    }
+}
 
-    let dir = TempDir::new("u-reset-ledger");
+/// 保留逐拍的定时器、异步回调与动画时钟，但不为无人读取的中间时刻反复光栅化整窗。
+/// 首拍建立布局，末拍同步观测值；墨迹断言另取真实软件渲染帧。
+fn advance_ledger_probe(sw: &Rc<MinimalSoftwareWindow>, now: &mut Duration, ms: u64) {
+    let steps = ms.div_ceil(8).max(1);
+    for i in 1..=steps {
+        let dt = (ms * i + steps / 2) / steps;
+        RENDER_CLOCK.with(|c| c.set(Some((*now + Duration::from_millis(dt), None))));
+        drain_offscreen_events();
+        if i == 1 || i == steps {
+            settle(sw);
+        } else {
+            slint::platform::update_timers_and_animations();
+        }
+    }
+    *now += Duration::from_millis(ms);
+}
+
+/// 真实主窗口下的列表重读（ui.md §4.3）：插件、时间范围、维度、状态四个入口都保持
+/// 延伸与滚动位置；列表变短或为空时延伸保持、上限随向回滚下降；超过一页的偏移与定期刷新同样保持。
+fn verify_reload_keeps_position(sw: &Rc<MinimalSoftwareWindow>) {
+    use app::bridge::main_window::ui::{LedgerDimension as UiDimension, LedgerStatusFilter};
+
+    let dir = TempDir::new("u-keep-ledger");
     let db_path = dir.path().join("pikatok.db");
     write_test_price_override(dir.path());
     seed_ledger_db(&db_path, dir.path());
+    install_agent_plugins(&db_path, dir.path(), &["example-alpha"]);
 
     let window = MainWindow::new().unwrap();
     let (signals_tx, signals) = unbounded();
@@ -2496,7 +2526,8 @@ fn verify_switch_scroll_to_top(sw: &Rc<MinimalSoftwareWindow>) {
     let usage = spawn_usage(UsageConfig {
         db_path: db_path.clone(),
         builtin: Vec::new(),
-        user_plugin_dir: dir.path().join("plugins"),
+        // 只测界面读取，不启动用量扫描。
+        user_plugin_dir: dir.path().join("no-usage-plugins"),
         env: plugin::Environment::current().unwrap(),
         sender: writer.clone(),
         passive: None,
@@ -2523,23 +2554,16 @@ fn verify_switch_scroll_to_top(sw: &Rc<MinimalSoftwareWindow>) {
 
     let data = window.global::<LedgerData>();
     let theme = window.global::<Theme>();
+    let client_bar = window.global::<ClientBarData>();
+    theme.set_reduce_motion(false);
     wait_rows(&data, 2);
 
     let mut now = render_time();
     RENDER_CLOCK.with(|c| c.set(Some((now, None))));
-    let advance = |now: &mut Duration, ms: u64, drain: bool| {
-        let steps = ms.div_ceil(8).max(1);
-        for i in 1..=steps {
-            let dt = (ms as f64 * i as f64 / steps as f64).round() as u64;
-            RENDER_CLOCK.with(|c| c.set(Some((*now + Duration::from_millis(dt), None))));
-            if drain {
-                drain_offscreen_events();
-            }
-            settle(sw);
-        }
-        *now += Duration::from_millis(ms);
+    let advance = |now: &mut Duration, ms: u64| {
+        advance_ledger_probe(sw, now, ms);
     };
-    let scroll_down = |now: &mut Duration, delta_y: f32| {
+    let wheel = |now: &mut Duration, delta_y: f32| {
         RENDER_CLOCK.with(|c| c.set(Some((*now, None))));
         window
             .window()
@@ -2549,136 +2573,126 @@ fn verify_switch_scroll_to_top(sw: &Rc<MinimalSoftwareWindow>) {
                 delta_y,
             });
         settle(sw);
-        advance(now, 180, true);
+        advance(now, 200);
+        (data.get_list_collapsed(), data.get_list_offset())
     };
-    let wait_bg = || {
-        let until = Instant::now() + Duration::from_millis(120);
-        while Instant::now() < until {
-            drain_offscreen_events();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        drain_offscreen_events();
+    let position = || (data.get_list_collapsed(), data.get_list_offset());
+    let loaded = |now: &mut Duration| {
+        pump_until(|| !data.get_loading(), Duration::from_secs(5));
+        advance(now, 800);
+        pump_until(|| !data.get_revealing(), Duration::from_secs(5));
+        advance(now, 100);
+    };
+    // 发起重读：加载中与结果落地后位置都是 expected
+    let reload =
+        |now: &mut Duration, name: &str, expected: (f32, f32), change: &mut dyn FnMut()| {
+            change();
+            // 软件切换经零时长定时器派发；不绘制，避免查询结果在断言前落地
+            slint::platform::update_timers_and_animations();
+            assert!(data.get_loading(), "{name}：应发起重读");
+            let before = (data.get_list_collapsed(), data.get_list_offset());
+            loaded(now);
+            assert_eq!(
+                position(),
+                expected,
+                "{name}：重读后（加载中为 {before:?}）"
+            );
+        };
+    let same_data_range = RangeSelection::Custom {
+        start: date(2026, 12, 1).at(0, 0, 0, 0),
+        end: Some(date(2026, 12, 9).at(0, 0, 0, 0)),
+    };
+    let empty_range = RangeSelection::Custom {
+        start: date(2026, 12, 1).at(0, 0, 0, 0),
+        end: Some(date(2026, 12, 1).at(1, 0, 0, 0)),
     };
 
-    // 1. 列表在顶部时切换：时钟冻结仍无额外等待
     data.invoke_dimension_changed(UiDimension::Request);
-    pump_until(|| !data.get_loading(), Duration::from_secs(5));
-    advance(&mut now, 500, true);
-    assert!(!data.get_revealing());
-    assert_eq!(data.get_requests().row_count(), 201);
-    assert_eq!(data.get_list_collapsed(), 0.0);
-    assert_eq!(data.get_list_offset(), 0.0);
-
-    // 2. 结果先到：动画中间帧位置介于原位置与 0 之间且显示旧内容，到位后显示新内容
-    scroll_down(&mut now, -300.0);
-    let scrolled_total = data.get_list_collapsed() + data.get_list_offset();
-    assert!(scrolled_total > 0.0);
-    data.invoke_dimension_changed(UiDimension::Project);
-    settle(sw);
-    wait_bg();
-    advance(&mut now, 120, true);
-    let mid_total = data.get_list_collapsed() + data.get_list_offset();
-    assert!(
-        mid_total > 0.0 && mid_total < scrolled_total,
-        "切换动画中间帧应在 (0, {scrolled_total}) 之间：{mid_total}"
-    );
-    assert!(data.get_loading());
-    assert_eq!(data.get_requests().row_count(), 201);
-    assert_eq!(data.get_requests().row_data(0).unwrap().row_kind, 1);
-
-    advance(&mut now, 220, true);
-    assert_eq!(data.get_list_collapsed(), 0.0);
-    assert_eq!(data.get_list_offset(), 0.0);
-    pump_until(|| !data.get_loading(), Duration::from_secs(5));
-    advance(&mut now, 500, true);
-    assert_eq!(data.get_requests().row_count(), 4);
-    assert_eq!(
-        names(&data),
-        [
-            "team-b/service-core",
-            "team-a/service-core",
-            "super-long-project-repository-name-for-truncation",
-            "未知项目",
-        ]
-    );
-
-    // 3. 结果后到：动画先到达顶部，之后结果到来直接应用
-    data.invoke_dimension_changed(UiDimension::Request);
-    pump_until(|| !data.get_loading(), Duration::from_secs(5));
-    advance(&mut now, 500, true);
+    loaded(&mut now);
     assert_eq!(data.get_requests().row_count(), 201);
 
-    scroll_down(&mut now, -300.0);
-    assert!(data.get_list_collapsed() + data.get_list_offset() > 0.0);
-    data.invoke_dimension_changed(UiDimension::Project);
-    settle(sw);
-    advance(&mut now, 340, false);
-    assert_eq!(data.get_list_collapsed(), 0.0);
-    assert_eq!(data.get_list_offset(), 0.0);
-    assert!(data.get_loading());
-    pump_until(|| !data.get_loading(), Duration::from_secs(5));
-    advance(&mut now, 500, true);
-    assert_eq!(data.get_list_collapsed(), 0.0);
-    assert_eq!(data.get_list_offset(), 0.0);
-    assert_eq!(data.get_requests().row_count(), 4);
+    // 只延伸一部分时四个入口都原样保持
+    let partial = wheel(&mut now, -100.0);
+    assert_eq!(partial, (100.0, 0.0));
+    reload(&mut now, "插件", partial, &mut || {
+        client_bar.invoke_plugin_selected("example-alpha".into());
+    });
+    reload(&mut now, "时间范围", partial, &mut || {
+        ruler.select(same_data_range);
+    });
+    reload(&mut now, "维度", partial, &mut || {
+        data.invoke_dimension_changed(UiDimension::Model);
+    });
+    reload(&mut now, "维度切回", partial, &mut || {
+        data.invoke_dimension_changed(UiDimension::Request);
+    });
+    reload(&mut now, "未计价", partial, &mut || {
+        data.invoke_status_filter_changed(LedgerStatusFilter::Unpriced);
+    });
+    assert_eq!(data.get_requests().row_count(), 1);
+    reload(&mut now, "全部", partial, &mut || {
+        data.invoke_status_filter_changed(LedgerStatusFilter::All);
+    });
 
-    // 4. 动画中再次切换：从当前位置继续不重来，只显示最后一次结果
-    data.invoke_dimension_changed(UiDimension::Request);
-    pump_until(|| !data.get_loading(), Duration::from_secs(5));
-    advance(&mut now, 500, true);
-    scroll_down(&mut now, -300.0);
-    let total_before = data.get_list_collapsed() + data.get_list_offset();
-    assert!(total_before > 0.0);
-    data.invoke_dimension_changed(UiDimension::Project);
-    settle(sw);
-    wait_bg();
-    advance(&mut now, 120, true);
-    let mid_double = data.get_list_collapsed() + data.get_list_offset();
-    assert!(mid_double > 0.0 && mid_double < total_before);
-    assert_eq!(data.get_requests().row_count(), 201);
-
-    data.invoke_dimension_changed(UiDimension::Model);
-    wait_bg();
-    advance(&mut now, 220, true);
-    assert_eq!(data.get_list_collapsed(), 0.0);
-    assert_eq!(data.get_list_offset(), 0.0);
-    pump_until(|| !data.get_loading(), Duration::from_secs(5));
-    advance(&mut now, 500, true);
-    assert_eq!(
-        names(&data),
-        ["Example Sonnet 4", "example-unknown-preview-202612"]
-    );
-
-    // 5. 减少动画时立即复位且无等待
-    data.invoke_dimension_changed(UiDimension::Request);
-    pump_until(|| !data.get_loading(), Duration::from_secs(5));
-    advance(&mut now, 500, true);
+    // 表内有偏移且新列表足够长时偏移也保持
+    let deep = wheel(&mut now, -200.0);
+    assert!(deep.0 > 200.0 && deep.1 > 0.0, "{deep:?}");
+    reload(&mut now, "插件（长列表）", deep, &mut || {
+        client_bar.invoke_plugin_selected("".into());
+    });
+    reload(&mut now, "时间范围（长列表）", deep, &mut || {
+        ruler.select(seed_range());
+    });
     theme.set_reduce_motion(true);
-    scroll_down(&mut now, -300.0);
-    assert!(data.get_list_collapsed() + data.get_list_offset() > 0.0);
-    data.invoke_dimension_changed(UiDimension::Model);
-    settle(sw);
-    assert_eq!(data.get_list_collapsed(), 0.0);
-    assert_eq!(data.get_list_offset(), 0.0);
-    pump_until(
-        || !data.get_loading() && !data.get_revealing(),
-        Duration::from_secs(5),
-    );
-    assert_eq!(
-        names(&data),
-        ["Example Sonnet 4", "example-unknown-preview-202612"]
-    );
-
-    // 6. 定期刷新不改变滚动位置（仅做上方新增行补偿）
+    reload(&mut now, "减少动画", deep, &mut || {
+        client_bar.invoke_plugin_selected("example-alpha".into());
+    });
     theme.set_reduce_motion(false);
-    data.invoke_dimension_changed(UiDimension::Request);
-    pump_until(|| !data.get_loading(), Duration::from_secs(5));
-    advance(&mut now, 500, true);
-    scroll_down(&mut now, -300.0);
-    let collapsed_before = data.get_list_collapsed();
-    let offset_before = data.get_list_offset();
-    assert!(collapsed_before > 0.0 && offset_before > 0.0);
-    let scroll_top_seq = data.get_scroll_top_seq();
+
+    // 切到短列表：延伸保持、偏移归零，上限随向回滚下降
+    let extended = deep.0;
+    reload(&mut now, "短列表", (extended, 0.0), &mut || {
+        data.invoke_status_filter_changed(LedgerStatusFilter::Unpriced);
+    });
+    assert_eq!(wheel(&mut now, -100.0), (extended, 0.0));
+    let lowered = wheel(&mut now, 60.0);
+    assert_eq!(lowered, (extended - 60.0, 0.0));
+    assert_eq!(wheel(&mut now, -100.0), lowered);
+    reload(&mut now, "空列表", lowered, &mut || {
+        ruler.select(empty_range);
+    });
+    assert_eq!(data.get_requests().row_count(), 0);
+    let lowest = wheel(&mut now, 40.0);
+    assert_eq!(lowest, (lowered.0 - 40.0, 0.0));
+    assert_eq!(wheel(&mut now, -100.0), lowest);
+    reload(&mut now, "空列表换状态", lowest, &mut || {
+        data.invoke_status_filter_changed(LedgerStatusFilter::All);
+    });
+    reload(&mut now, "恢复长列表", lowest, &mut || {
+        ruler.select(seed_range());
+    });
+    assert_eq!(wheel(&mut now, -200.0).0, extended);
+
+    // 偏移超过一页时重读足够的条数
+    wheel(&mut now, -100_000.0);
+    wait_rows(&data, 215);
+    let bottom = wheel(&mut now, -100_000.0);
+    assert!(
+        bottom.1 > 200.0 * theme.get_row_height_table(),
+        "{bottom:?}"
+    );
+    reload(&mut now, "超过一页", bottom, &mut || {
+        ruler.select(same_data_range);
+    });
+    assert_eq!(data.get_requests().row_count(), 215);
+
+    // 定期刷新只做上方新增行补偿
+    reload(&mut now, "刷新前", bottom, &mut || {
+        ruler.select(seed_range());
+    });
+    wheel(&mut now, 100_000.0);
+    let (collapsed_before, offset_before) = wheel(&mut now, -400.0);
+    assert!(offset_before > 0.0);
     let insert_seq = data.get_insert_seq();
     write_records(
         &db_path,
@@ -2702,51 +2716,279 @@ fn verify_switch_scroll_to_top(sw: &Rc<MinimalSoftwareWindow>) {
         Duration::from_secs(5),
     );
     settle(sw);
-    assert_eq!(data.get_scroll_top_seq(), scroll_top_seq);
-    assert_eq!(data.get_list_collapsed(), collapsed_before);
-    assert_eq!(data.get_list_offset(), offset_before + 34.0);
-
-    // 7. 在设置页改变筛选后切回概览：LedgerView 在 begin_scroll_reset 之后才创建，
-    //    新建的 LedgerView.init 应通知滚动复位完成，使新结果能显示。
-    window.set_settings_open(true);
-    window.invoke_settings_toggled(true);
-    settle(sw);
-    assert_eq!(views.page(), Some(Page::Settings));
-    assert!(data.get_list_collapsed() > 0.0 && data.get_list_offset() > 0.0);
-
-    // 在设置页改变时间范围筛选后切回概览：LedgerView 在 begin_scroll_reset 之后才创建，
-    // 新建的 LedgerView.init 应通知滚动复位完成，使新结果能显示。
-    ruler.select(RangeSelection::Custom {
-        start: date(2026, 12, 1).at(0, 0, 0, 0),
-        end: Some(date(2026, 12, 1).at(1, 0, 0, 0)),
-    });
-    assert_eq!(views.page(), Some(Page::Settings));
-
-    window.set_settings_open(false);
-    window.invoke_settings_toggled(false);
-    assert_eq!(views.page(), Some(Page::Overview));
-    assert!(data.get_loading());
-    wait_bg();
-    assert!(
-        data.get_loading(),
-        "LedgerView 尚未创建时应等待 scroll_top_finished（row_count={}, error={:?}）",
-        data.get_requests().row_count(),
-        data.get_error_text(),
-    );
-    settle(sw);
-    pump_until(|| !data.get_loading(), Duration::from_secs(5));
-    advance(&mut now, 500, true);
-    assert_eq!(data.get_list_collapsed(), 0.0);
-    assert_eq!(data.get_list_offset(), 0.0);
-    assert_eq!(data.get_requests().row_count(), 0);
-
-    ruler.select(seed_range());
-    pump_until(|| !data.get_loading(), Duration::from_secs(5));
-    advance(&mut now, 500, true);
-    assert!(!data.get_revealing());
-    assert!(data.get_requests().row_count() > 200);
+    assert_eq!(position(), (collapsed_before, offset_before + 34.0));
 
     unfreeze_render_clock();
+    views.window_hidden();
+    drop(views);
+    drop(settings);
+    usage.stop().unwrap();
+    drop((signals_tx, writes));
+    bridge.join().unwrap();
+}
+
+/// 第二个虚构软件：写入缓存为主、几乎没有新增输入，单独选中时收起“新增输入”列。
+fn seed_beta_records(db_path: &Path, data_dir: &Path) {
+    let mut conn = store::open(db_path).unwrap();
+    let overrides = pricing::load_overrides(data_dir.join(pricing::OVERRIDES_FILE))
+        .unwrap()
+        .unwrap();
+    let merged = pricing::merge_overrides(app::resources::builtin_prices(), &overrides).unwrap();
+    let records: Vec<_> = (0u32..3)
+        .map(|i| {
+            let mut beta = record(
+                2_000 + i,
+                -30 - i64::from(i),
+                "example-sonnet-4",
+                Some("/workspace/team-a/service-core"),
+                [10, 5_000, 90_000, 500],
+            );
+            beta.plugin_id = "example-beta".into();
+            (beta, DuplicatePolicy::Ignore)
+        })
+        .collect();
+    let file = FileState {
+        plugin_id: "example-beta".into(),
+        stream_id: "main".into(),
+        path: data_dir.join("beta.jsonl"),
+        file_key: "beta-1".into(),
+        size: 1024,
+        mtime: base_ts(),
+        offset: 1024,
+        cursor: None,
+        context: Default::default(),
+        bad_records: 0,
+        last_error: None,
+        inapplicable: false,
+        read_at: base_ts(),
+    };
+    store::write_usage(
+        &mut conn,
+        &records,
+        store::UsageFile::State(&file),
+        &pricing::make_pricer(Arc::new(merged)),
+        &TimeZone::system(),
+    )
+    .unwrap();
+}
+
+/// 一行画面里各段文字的右缘（横向间隔超过 10px 视为另一列）。
+fn ink_right_edges(
+    pixels: &[PremultipliedRgbaColor],
+    width: usize,
+    y0: usize,
+    y1: usize,
+) -> Vec<usize> {
+    let background = pixels[y0 * width + 1];
+    let mut edges = Vec::new();
+    let mut last: Option<usize> = None;
+    for x in 0..width {
+        let inked = (y0..y1).any(|y| {
+            let px = pixels[y * width + x];
+            u32::from(px.red.abs_diff(background.red))
+                + u32::from(px.green.abs_diff(background.green))
+                + u32::from(px.blue.abs_diff(background.blue))
+                >= 24
+        });
+        if !inked {
+            continue;
+        }
+        if let Some(previous) = last
+            && x - previous > 10
+        {
+            edges.push(previous);
+        }
+        last = Some(x);
+    }
+    edges.extend(last);
+    edges
+}
+
+/// 切换软件引起列数变化后表头与各行逐列对齐；详情打开时在列表区右键关闭详情。
+fn verify_plugin_columns_and_right_close(sw: &Rc<MinimalSoftwareWindow>) {
+    use app::bridge::main_window::ui::LedgerDimension as UiDimension;
+
+    // 墨迹检查依赖字形，用英文界面。
+    let english = plugin::parse_manifest(include_str!("../../../plugins/lang-en/plugin.toml"))
+        .unwrap()
+        .language
+        .unwrap();
+    app::i18n::apply(Some(english.messages));
+    let dir = TempDir::new("u-columns-ledger");
+    let db_path = dir.path().join("pikatok.db");
+    write_test_price_override(dir.path());
+    seed_ledger_db(&db_path, dir.path());
+    seed_beta_records(&db_path, dir.path());
+    install_agent_plugins(&db_path, dir.path(), &["example-alpha", "example-beta"]);
+
+    let window = MainWindow::new().unwrap();
+    let (signals_tx, signals) = unbounded();
+    let bridge = Bridge::new((), dir.path().join("settings.toml"), None, signals).unwrap();
+    let (writer, writes) = unbounded();
+    let usage = spawn_usage(UsageConfig {
+        db_path: db_path.clone(),
+        builtin: Vec::new(),
+        // 只测界面读取，不启动用量扫描。
+        user_plugin_dir: dir.path().join("no-usage-plugins"),
+        env: plugin::Environment::current().unwrap(),
+        sender: writer.clone(),
+        passive: None,
+    })
+    .unwrap();
+    let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
+    let mut ruler = RangeRulerState::new(seed_range(), &settings.get().money);
+    let views = MainViews::attach(
+        &window,
+        &bridge,
+        ViewEnv {
+            data_dir: dir.path().to_path_buf(),
+            db_path: db_path.clone(),
+            writer,
+            usage: usage.control.clone(),
+        },
+        Rc::clone(&settings),
+        &mut ruler,
+    );
+
+    let (width, height) = (960.0, 640.0);
+    sw.set_size(LogicalSize::new(width, height));
+    window.show().unwrap();
+    views.window_shown();
+
+    let data = window.global::<LedgerData>();
+    let theme = window.global::<Theme>();
+    let client_bar = window.global::<ClientBarData>();
+    theme.set_mode(ThemeMode::Light);
+    theme.set_reduce_motion(false);
+    wait_rows(&data, 2);
+
+    let mut now = render_time();
+    RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+    let advance = |now: &mut Duration, ms: u64| {
+        advance_ledger_probe(sw, now, ms);
+    };
+    let loaded = |now: &mut Duration| {
+        pump_until(|| !data.get_loading(), Duration::from_secs(5));
+        advance(now, 800);
+        pump_until(|| !data.get_revealing(), Duration::from_secs(5));
+        advance(now, 400);
+    };
+    data.invoke_dimension_changed(UiDimension::Request);
+    loaded(&mut now);
+
+    let row_h = theme.get_row_height_table();
+    let list_top = || height - data.get_list_height();
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(1.0, 1.0),
+    });
+    let assert_aligned = |tag: &str, hidden: (bool, bool)| {
+        assert_eq!(
+            (data.get_hide_input(), data.get_hide_cache_write()),
+            hidden,
+            "{tag}"
+        );
+        let (pw, _, pixels) = render_frame(sw);
+        let line = |top: f32| {
+            ink_right_edges(
+                &pixels,
+                pw,
+                (top + 4.0).round() as usize,
+                (top + row_h - 4.0).round() as usize,
+            )
+        };
+        let header = line(list_top() - row_h);
+        assert!(header.len() >= 6, "{tag}：表头列 {header:?}");
+        for index in 0..3 {
+            let row = line(list_top() + row_h * index as f32);
+            // 右侧四列都是右对齐数字列，逐列比较右缘
+            for back in 1..=4 {
+                let (h, r) = (header[header.len() - back], row[row.len() - back]);
+                assert!(
+                    h.abs_diff(r) <= 2,
+                    "{tag} 第 {index} 行倒数第 {back} 列：表头 {header:?}，行 {row:?}"
+                );
+            }
+        }
+    };
+    let select = |plugin: &str| client_bar.invoke_plugin_selected(plugin.into());
+
+    assert_aligned("全部", (false, false));
+    for (plugin, hidden) in [
+        ("example-alpha", (false, true)),
+        ("example-beta", (true, false)),
+        ("example-alpha", (false, true)),
+        ("", (false, false)),
+        ("example-beta", (true, false)),
+    ] {
+        select(plugin);
+        loaded(&mut now);
+        assert_aligned(plugin, hidden);
+    }
+    // 不等结果连续切换，只有最后一次生效
+    for plugin in ["", "example-beta", "example-alpha"] {
+        select(plugin);
+        settle(sw);
+    }
+    loaded(&mut now);
+    assert_aligned("连续切换", (false, true));
+
+    // —— 右键关闭详情 ——
+    let click = |now: &mut Duration, x: f32, y: f32, button: PointerEventButton| {
+        let position = LogicalPosition::new(x, y);
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerPressed { position, button });
+        window
+            .window()
+            .dispatch_event(WindowEvent::PointerReleased { position, button });
+        settle(sw);
+        advance(now, 600);
+    };
+    let row_y = |index: usize| list_top() + row_h * (index as f32 + 0.5);
+    let closed = |tag: &str| {
+        assert!(!data.get_drawer_open(), "{tag}：应关闭详情");
+        assert_eq!(data.get_selected_request_id(), -1, "{tag}：不应选中行");
+    };
+    let toolbar_y = list_top() - row_h - (theme.get_control_height() + theme.get_space_16()) / 2.0;
+    let targets = [
+        ("行", 120.0, row_y(1)),
+        ("表头", 120.0, list_top() - row_h / 2.0),
+        ("工具行", 480.0, toolbar_y),
+        ("抽屉标题", width - 120.0, toolbar_y + row_h),
+        ("抽屉内容", width - 120.0, row_y(3)),
+        ("抽屉空白", width - 20.0, height - 20.0),
+    ];
+    for (tag, x, y) in targets {
+        click(&mut now, 120.0, row_y(0), PointerEventButton::Left);
+        assert!(data.get_drawer_open(), "{tag}：左键应打开详情");
+        click(&mut now, x, y, PointerEventButton::Right);
+        closed(tag);
+    }
+    // 详情未打开时右键无动作
+    click(&mut now, 120.0, row_y(1), PointerEventButton::Right);
+    closed("未打开");
+    // 详情打开时左键与滚轮照常落到下层
+    click(&mut now, 120.0, row_y(0), PointerEventButton::Left);
+    let selected = data.get_selected_request_id();
+    click(&mut now, 120.0, row_y(1), PointerEventButton::Left);
+    assert!(data.get_drawer_open());
+    assert_ne!(data.get_selected_request_id(), selected);
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(120.0, row_y(1)),
+            delta_x: 0.0,
+            delta_y: -60.0,
+        });
+    settle(sw);
+    advance(&mut now, 200);
+    assert_eq!(data.get_list_collapsed(), 60.0);
+
+    unfreeze_render_clock();
+    app::i18n::apply(None);
     views.window_hidden();
     drop(views);
     drop(settings);
@@ -2789,8 +3031,8 @@ fn verify_effort_tip_and_row_hover_transitions(
         .collect::<Vec<_>>(),
     );
     data.set_requests(ModelRc::new(rows));
-    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
     settle(sw);
+    scroll_home(window, sw);
 
     let advance = |now: &mut Duration, ms: u64| {
         let steps = ms.div_ceil(8).max(1);
@@ -3312,9 +3554,9 @@ fn effort_column_content_dimensions_and_screenshots(sw: &Rc<MinimalSoftwareWindo
 /// 返回概览时恢复表格位置（ui.md §4.3）：
 /// a. 概览滚到延伸+表内偏移后进入设置再返回，位置一致；
 /// b. 同样状态进入设置、隐藏窗口再显示后返回概览，位置一致；
-/// c. 回顶动画中途进入设置再返回，列表在顶部且显示新维度；
+/// c. 切换维度、结果返回前进入设置再返回，延伸保持且显示新维度；
 /// d. 返回概览后尚未布局就再次离开，再返回仍为最初位置；
-/// e. 返回概览时列表为空，之后新增数据仍停在顶部；
+/// e. 返回概览时列表为空，之后新增数据，延伸保持且不跳滚；
 /// g. 回到顶部按钮动画中途或点击后立即进入设置再返回，停在顶部。
 fn verify_resume_overview_position(sw: &Rc<MinimalSoftwareWindow>) {
     use app::bridge::main_window::ui::LedgerDimension as UiDimension;
@@ -3465,24 +3707,19 @@ fn verify_resume_overview_position(sw: &Rc<MinimalSoftwareWindow>) {
         data.get_list_offset()
     );
 
-    // c. 概览滚动后切换维度，回顶动画中途进入设置再返回：列表在顶部，显示新维度的行
-    let scrolled_total = data.get_list_collapsed() + data.get_list_offset();
-    assert!(scrolled_total > 0.0);
+    // c. 概览滚动后切换维度，结果返回前进入设置再返回：延伸保持，短列表偏移归零
     data.invoke_dimension_changed(UiDimension::Project);
     settle(sw);
-    wait_bg();
-    advance(&mut now, 120, true);
-    let mid_total = data.get_list_collapsed() + data.get_list_offset();
-    assert!(
-        mid_total > 0.0 && mid_total < scrolled_total,
-        "c. 回顶动画中途位置应在 (0, {scrolled_total}) 之间：{mid_total}"
-    );
     open_settings();
     close_settings();
     pump_until(|| !data.get_loading(), Duration::from_secs(5));
     advance(&mut now, 500, true);
     assert!(!data.get_revealing(), "c. 返回后波浪刷新应已结束");
-    assert_eq!(data.get_list_collapsed(), 0.0, "c. 返回后收起量应为 0");
+    assert!(
+        (data.get_list_collapsed() - collapsed).abs() <= 0.5,
+        "c. 返回后收起量应保持：expected={collapsed}, actual={}",
+        data.get_list_collapsed()
+    );
     assert_eq!(data.get_list_offset(), 0.0, "c. 返回后表内偏移应为 0");
     assert_eq!(
         names(&data),
@@ -3561,7 +3798,7 @@ fn verify_resume_overview_position(sw: &Rc<MinimalSoftwareWindow>) {
         data.get_list_offset()
     );
 
-    // e. 返回概览时列表为空，之后加入数据：停在顶部
+    // e. 返回概览时列表为空，之后加入数据：延伸保持且不跳滚
     open_settings();
     {
         let mut conn = store::open(&db_path).unwrap();
@@ -3581,7 +3818,7 @@ fn verify_resume_overview_position(sw: &Rc<MinimalSoftwareWindow>) {
     );
     advance(&mut now, 500, true);
     assert!(!data.get_revealing());
-    assert_eq!(data.get_list_collapsed(), 0.0);
+    assert!((data.get_list_collapsed() - collapsed_d).abs() <= 0.5);
     assert_eq!(data.get_list_offset(), 0.0);
 
     seed_ledger_db(&db_path, dir.path());
@@ -3597,7 +3834,10 @@ fn verify_resume_overview_position(sw: &Rc<MinimalSoftwareWindow>) {
     );
     advance(&mut now, 500, true);
     assert!(!data.get_revealing());
-    assert_eq!(data.get_list_collapsed(), 0.0, "e. 新增数据后不应跳滚延伸");
+    assert!(
+        (data.get_list_collapsed() - collapsed_d).abs() <= 0.5,
+        "e. 新增数据后延伸应保持"
+    );
     assert_eq!(data.get_list_offset(), 0.0, "e. 新增数据后不应跳滚偏移");
 
     // f. 会话阅读器打开状态下进入设置再返回：首次恢复后收起量、普通表偏移与侧栏偏移分别正确
@@ -3789,6 +4029,39 @@ fn verify_resume_overview_position(sw: &Rc<MinimalSoftwareWindow>) {
     advance(&mut now, 500, true);
     assert_eq!(data.get_list_collapsed(), 0.0, "g2. 返回后收起量应为 0");
     assert_eq!(data.get_list_offset(), 0.0, "g2. 返回后表内偏移应为 0");
+
+    // h. 离开概览后改筛选：保留可容纳的位置，缩短到一行时只夹取表内偏移。
+    theme.set_reduce_motion(true);
+    scroll_down(&mut now, -300.0);
+    let extension = data.get_list_collapsed();
+    let offset = data.get_list_offset();
+    assert!(extension > 0.0 && offset > 0.0);
+    for (start, end, rows, expected_offset) in [
+        (
+            date(2026, 12, 1).at(0, 0, 0, 0),
+            date(2026, 12, 9).at(0, 0, 0, 0),
+            201,
+            offset,
+        ),
+        (
+            date(2026, 12, 7).at(14, 30, 0, 0),
+            date(2026, 12, 7).at(14, 31, 0, 0),
+            1,
+            0.0,
+        ),
+    ] {
+        open_settings();
+        assert!(ruler.select(RangeSelection::Custom {
+            start,
+            end: Some(end),
+        }));
+        assert_eq!(views.page(), Some(Page::Settings));
+        close_settings();
+        wait_rows(&data, rows);
+        advance_ledger_probe(sw, &mut now, 100);
+        assert_eq!(data.get_list_collapsed(), extension);
+        assert_eq!(data.get_list_offset(), expected_offset);
+    }
 
     unfreeze_render_clock();
     views.window_hidden();
@@ -4006,7 +4279,6 @@ fn verify_columns_alignment_transitions_and_sidebar(sw: &Rc<MinimalSoftwareWindo
         make_row(1, "—", "Unpriced"),
     ]));
     data.set_requests(ModelRc::from(req_model.clone()));
-    data.set_view_reset_seq(data.get_view_reset_seq() + 1);
 
     let mut now = render_time();
     RENDER_CLOCK.with(|c| c.set(Some((now, None))));

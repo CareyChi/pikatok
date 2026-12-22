@@ -1169,10 +1169,11 @@ fn verify_overview_request_drawer(adapter: &Rc<MinimalSoftwareWindow>) {
     settle();
     set_clock(4000);
     settle();
-    assert!(probe.get_collapsed() > 0.0);
+    let reader_collapsed = probe.get_collapsed();
+    assert!(reader_collapsed > 0.0);
     assert!(ledger.get_list_offset() > 0.0);
 
-    // 打开会话阅读器，期间把列表缩短到完全放得下，再关闭
+    // 打开会话阅读器，期间把列表缩短到完全放得下：只夹取表内偏移，不收回延伸。
     session.set_opened(true);
     settle();
     set_clock(4700);
@@ -1186,7 +1187,7 @@ fn verify_overview_request_drawer(adapter: &Rc<MinimalSoftwareWindow>) {
     settle();
     set_clock(5400);
     settle();
-    assert_eq!(probe.get_collapsed(), 0.0);
+    assert_eq!(probe.get_collapsed(), reader_collapsed);
     assert_eq!(ledger.get_list_offset(), 0.0);
 
     // 再次打开：滚到底部、打开后不缩短列表，关闭后仍在底部附近不被误夹取
@@ -1309,6 +1310,7 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     verify_overview_refresh_button(&adapter);
     verify_quota_hover_tip_fade(&adapter);
     verify_account_group_drag(&adapter);
+    verify_drag_release_frames(&adapter);
     let screen = Screen {
         adapter,
         directory: std::env::var_os("PIKATOK_OVERVIEW_SHOTS")
@@ -1333,7 +1335,9 @@ fn overview_follows_range_and_data_and_embeds_ledger(
         passive: None,
     })
     .unwrap();
-    let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
+    let mut initial = Settings::default();
+    initial.developer.tab_focus = true;
+    let settings = SharedSettings::new(initial, bridge.settings_saver());
     // 范围用固定的自定义起止，结果不随运行日期变化
     let days = |first: Date, end: Date| RangeSelection::Custom {
         start: first.at(0, 0, 0, 0),
@@ -1557,13 +1561,25 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     assert!(hovered);
     window.window().dispatch_event(WindowEvent::PointerExited);
 
-    // 键盘：先经过标题栏三个按钮（概览、定价、设置）、客户端按钮与七个时间范围按钮，
-    // 其后是五个读数，逐个切换柱状图指标。
+    // 键盘：标题栏三个按钮、客户端按钮、七个时间范围与峰谷计价开关，其后是五个读数。
+    assert!(window.get_tab_focus_enabled());
+    window.invoke_focus_shortcuts();
+    pump(events);
     let client_bar = window.global::<ClientBarData>();
     let header_stops = 3 + client_bar.get_items().row_count() + 7;
     for _ in 0..header_stops {
         press(&window, Key::Tab);
     }
+    press(&window, Key::Tab);
+    let peak_pricing = window.get_peak_pricing();
+    press(&window, Key::Return);
+    assert_ne!(
+        window.get_peak_pricing(),
+        peak_pricing,
+        "应聚焦峰谷计价开关"
+    );
+    press(&window, Key::Space);
+    assert_eq!(window.get_peak_pricing(), peak_pricing, "恢复原计价设置");
     for metric in 0..5 {
         press(&window, Key::Tab);
         press(&window, Key::Return);
@@ -2498,6 +2514,84 @@ fn verify_account_group_drag(adapter: &Rc<MinimalSoftwareWindow>) {
     release_drag(4000, valid_drop);
     settle(4600);
     assert_eq!(placed.take(), Some((71, 53)), "返回额度页仍能开始新拖动");
+    probe.hide().unwrap();
+}
+
+/// 松手后逐帧验证：回调内换好行顺序时，落地结束那一帧起画面就是新顺序的静止画面。
+fn verify_drag_release_frames(adapter: &Rc<MinimalSoftwareWindow>) {
+    let size = PhysicalSize::new(700, 120);
+    adapter.set_size(size);
+    let probe = quota_countdown_probe::QuotaCountdownProbe::new().unwrap();
+    probe
+        .window()
+        .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
+    let row =
+        |account_id, group_offset, group_count, badge: &str| quota_countdown_probe::QuotaRowView {
+            account_id,
+            group_offset,
+            group_count,
+            badge: badge.into(),
+            ..Default::default()
+        };
+    let rows = Rc::new(slint::VecModel::from(vec![
+        row(71, 0, 2, "A"),
+        row(71, 1, 2, "B"),
+        row(53, 0, 1, "C"),
+    ]));
+    probe.set_rows(slint::ModelRc::from(rows.clone()));
+    let placed = Rc::new(Cell::new(false));
+    let (done, model) = (Rc::clone(&placed), Rc::clone(&rows));
+    probe.on_reordered(move |_, _| {
+        let moved: Vec<_> = [2, 0, 1]
+            .into_iter()
+            .map(|index| model.row_data(index).unwrap())
+            .collect();
+        for (index, row) in moved.into_iter().enumerate() {
+            model.set_row_data(index, row);
+        }
+        done.set(true);
+    });
+    probe.show().unwrap();
+    let clock = FrozenClockGuard::new();
+    clock.set_ms(0);
+    let _ = render_rgb(adapter, size, true);
+    let _ = render_rgb(adapter, size, true);
+
+    let start = LogicalPosition::new(40.0, 51.0);
+    let end = LogicalPosition::new(40.0, 91.0);
+    let button = PointerEventButton::Left;
+    clock.set_ms(1000);
+    probe
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: start });
+    probe.window().dispatch_event(WindowEvent::PointerPressed {
+        position: start,
+        button,
+    });
+    clock.set_ms(1200);
+    let _ = render_rgb(adapter, size, true);
+    probe
+        .window()
+        .dispatch_event(WindowEvent::PointerMoved { position: end });
+    let _ = render_rgb(adapter, size, true);
+    probe.window().dispatch_event(WindowEvent::PointerReleased {
+        position: end,
+        button,
+    });
+
+    let mut after = Vec::new();
+    for frame in 0..40 {
+        clock.set_ms(1200 + frame * 16);
+        let (_, rgb) = render_rgb(adapter, size, true);
+        if placed.get() {
+            after.push(rgb);
+        }
+    }
+    assert!(after.len() > 1, "落地动画应在验证时长内结束");
+    let settled = after.last().unwrap();
+    for (frame, rgb) in after.iter().enumerate() {
+        assert!(rgb == settled, "回调后第 {frame} 帧与新顺序静止画面不同");
+    }
     probe.hide().unwrap();
 }
 

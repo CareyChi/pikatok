@@ -24,6 +24,13 @@ use store::{
     query_pricing_state, query_usage_totals, spawn_writer,
 };
 
+// 全部模型摘要之外，大版本状态迁移还会在末批记下已核对旧的 status=2 行。
+fn expected_state(table: &pricing::PriceTable) -> BTreeMap<String, String> {
+    let mut state = billing_table_digests(table);
+    state.insert("\0effective-dates-v1".into(), "1".into());
+    state
+}
+
 struct TestDir(PathBuf);
 
 impl TestDir {
@@ -258,7 +265,7 @@ fn override_prices_unpriced_model_and_skips_unchanged_combos() {
     let reader = open_read_only(&db_path).unwrap();
     assert_eq!(
         query_pricing_state(&reader).unwrap(),
-        billing_table_digests(&builtin)
+        expected_state(&builtin)
     );
     drop(reader);
 
@@ -363,7 +370,7 @@ fn override_prices_unpriced_model_and_skips_unchanged_combos() {
     assert_eq!(totals.cost.usd_nano, 5_700_000_000);
     assert_eq!(
         query_pricing_state(&reader).unwrap(),
-        billing_table_digests(&updated.table)
+        expected_state(&updated.table)
     );
 }
 
@@ -450,7 +457,7 @@ fn invalid_override_falls_back_to_builtin_and_builtin_upgrade_reprices() {
     );
     assert_eq!(
         query_pricing_state(&reader).unwrap(),
-        billing_table_digests(&builtin_v2)
+        expected_state(&builtin_v2)
     );
 }
 
@@ -958,4 +965,280 @@ fn unreadable_price_history_never_runs_reprice_or_replaces_last_good_runtime_pri
     assert_eq!(costs[1], costs[0]);
     assert_eq!(costs[2], None);
     assert_eq!(query_pricing_state(&reader).unwrap(), old);
+}
+
+#[test]
+fn pricing_sync_corrects_only_legacy_records_before_first_date_once() {
+    let dir = TestDir::new();
+    let path = dir.db_path();
+    let conn = open(&path).unwrap();
+    let table =
+        parse_price_table(&BUILTIN_V1.replace("2026-01-01", "2026-06-15T20:00:00+08:00")).unwrap();
+    for (key, value) in billing_table_digests(&table) {
+        conn.execute(
+            "INSERT INTO pricing_state(model_id,digest) VALUES(?1,?2)",
+            [&key, &value],
+        )
+        .unwrap();
+    }
+    const SNAPSHOT_COST: i64 = 987_654_321;
+    let historical = model::Priced {
+        status: PricingStatus::Priced,
+        price_model: Some("example-alpha".into()),
+        price_from: Some("2026-01-01".parse().unwrap()),
+        tier: Some(0),
+        cost: Some(Money {
+            nano: SNAPSHOT_COST,
+            currency: Currency::Usd,
+        }),
+    };
+    let snapshot = historical.clone();
+    let old: model::Pricer = Arc::new(move |record| {
+        if record.dedup_parts == [json!(3)] {
+            return snapshot.clone();
+        }
+        model::Priced {
+            status: PricingStatus::UnpricedVariant,
+            price_model: Some("example-alpha".into()),
+            price_from: None,
+            tier: None,
+            cost: None,
+        }
+    });
+    let writer = spawn_writer(conn, old, TimeZone::UTC).unwrap();
+    let mut early = synthetic_record(1, Some("example-cloud"), "example-alpha", 5, 4);
+    early.ts = "2026-06-15T11:59:59.999Z".parse().unwrap();
+    let mut missing_variant = synthetic_record(2, Some("example-cloud"), "example-alpha", 5, 4);
+    missing_variant.service_tier = ServiceTier::Priority;
+    let mut matched = synthetic_record(3, Some("example-cloud"), "example-alpha", 5, 4);
+    matched.ts = "2026-06-15T12:00:00.001Z".parse().unwrap();
+    writer
+        .sender
+        .send(WriteRequest::Usage {
+            records: vec![
+                (early, DuplicatePolicy::Ignore),
+                (missing_variant, DuplicatePolicy::Ignore),
+                (matched, DuplicatePolicy::Ignore),
+            ],
+            file: synthetic_file(),
+        })
+        .unwrap();
+    wait_signals(&writer.signals, 1, |s| {
+        matches!(s, ChangeSignal::Usage { .. })
+    });
+    let sync = || {
+        sync_pricing_with_builtin(&dir.0, &path, &table, &writer.sender, &writer.signals, 32)
+            .unwrap()
+    };
+    let result = sync();
+    assert_eq!(result.repriced_groups.len(), 1);
+    assert_eq!(result.batches, 1);
+    let mut new = synthetic_record(4, Some("example-cloud"), "example-alpha", 5, 4);
+    new.ts = "2026-06-15T12:00:00.002Z".parse().unwrap();
+    let new_at = new.ts;
+    writer
+        .sender
+        .send(WriteRequest::Usage {
+            records: vec![(new, DuplicatePolicy::Ignore)],
+            file: synthetic_file(),
+        })
+        .unwrap();
+    wait_signals(&writer.signals, 1, |s| {
+        matches!(s, ChangeSignal::Usage { .. })
+    });
+    let reader = open_read_only(&path).unwrap();
+    let statuses: Vec<i64> = reader
+        .prepare("SELECT status FROM usage_events ORDER BY ts")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        statuses,
+        [
+            PricingStatus::NoEffectivePrice as i64,
+            PricingStatus::UnpricedVariant as i64,
+            PricingStatus::Priced as i64,
+            PricingStatus::Priced as i64,
+        ]
+    );
+    let page = query_ledger_page(&reader, &LedgerFilter::default(), None, 10).unwrap();
+    let rows = &page.rows;
+    let stale = rows
+        .iter()
+        .find(|r| r.ts == "2026-06-15T12:00:00.001Z".parse::<Timestamp>().unwrap())
+        .unwrap();
+    assert_eq!(stale.priced, historical);
+    let from = rows
+        .iter()
+        .find(|r| r.ts == new_at)
+        .unwrap()
+        .priced
+        .price_from
+        .unwrap();
+    assert_eq!(
+        from.timestamp(),
+        "2026-06-15T12:00:00Z".parse::<Timestamp>().unwrap()
+    );
+    let stored: String = reader
+        .query_row(
+            "SELECT price_from FROM usage_events ORDER BY ts DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, "2026-06-15T12:00:00Z");
+    let totals = query_usage_totals(
+        &reader,
+        DateRange {
+            start: date(2026, 6, 15),
+            end: date(2026, 6, 15),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(totals.requests, 4);
+    assert_eq!(totals.cost.usd_nano, SNAPSHOT_COST + 50_000);
+    assert_eq!(
+        query_pricing_state(&reader).unwrap()["\0effective-dates-v1"],
+        "1"
+    );
+    assert_eq!(sync().batches, 0);
+    writer.join().unwrap();
+}
+
+#[test]
+fn date_only_history_survives_restart_without_reprice_for_equivalent_offset() {
+    let dir = TestDir::new();
+    let path = dir.db_path();
+    let conn = open(&path).unwrap();
+    // 旧版序列化产生的账单摘要，不能用被测实现重新生成测试基线。
+    const OLD_DIGEST: &str = "0876e1791bcf3e3b88747a2b4d9dd3d73cffcd405f86df778a2ef2301aad6a02";
+    for (id, digest) in [("example-alpha", OLD_DIGEST), ("\0effective-dates-v1", "1")] {
+        conn.execute(
+            "INSERT INTO pricing_state(model_id,digest) VALUES(?1,?2)",
+            [id, digest],
+        )
+        .unwrap();
+    }
+    let old_table = parse_price_table(BUILTIN_V1).unwrap();
+    let writer = spawn_writer(conn, make_pricer(Arc::new(old_table)), TimeZone::UTC).unwrap();
+    writer
+        .sender
+        .send(WriteRequest::Usage {
+            records: vec![(
+                synthetic_record(1, Some("example-cloud"), "example-alpha", 1_000_000, 0),
+                DuplicatePolicy::Ignore,
+            )],
+            file: synthetic_file(),
+        })
+        .unwrap();
+    wait_signals(&writer.signals, 1, |s| {
+        matches!(s, ChangeSignal::Usage { .. })
+    });
+    writer.join().unwrap();
+
+    let conn = open(&path).unwrap();
+    // 已有历史行和金额是快照；本次升级既不应重新计价，也不能只重写日期文本。
+    conn.execute_batch("CREATE TRIGGER protect_historical_usage BEFORE UPDATE ON usage_events BEGIN SELECT RAISE(ABORT, 'unexpected history rewrite'); END;").unwrap();
+    let new_table =
+        parse_price_table(&BUILTIN_V1.replace("2026-01-01", "2026-01-01T08:00:00+08:00")).unwrap();
+    let writer = spawn_writer(
+        conn,
+        make_pricer(Arc::new(new_table.clone())),
+        TimeZone::UTC,
+    )
+    .unwrap();
+    let output = sync_pricing_with_builtin(
+        &dir.0,
+        &path,
+        &new_table,
+        &writer.sender,
+        &writer.signals,
+        32,
+    )
+    .unwrap();
+    assert!(output.repriced_groups.is_empty());
+    assert_eq!(output.batches, 0);
+    writer.join().unwrap();
+    let reader = open_read_only(&path).unwrap();
+    let (from, cost): (String, i64) = reader
+        .query_row("SELECT price_from,cost FROM usage_events", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(from, "2026-01-01");
+    assert_eq!(cost, 2_000_000_000);
+    assert_eq!(
+        query_pricing_state(&reader).unwrap()["example-alpha"],
+        OLD_DIGEST
+    );
+    let page = query_ledger_page(&reader, &LedgerFilter::default(), None, 10).unwrap();
+    assert_eq!(
+        page.rows[0].priced.price_from.unwrap().timestamp(),
+        "2026-01-01T00:00:00Z".parse::<Timestamp>().unwrap()
+    );
+}
+
+#[test]
+fn pricing_sync_switch_and_restart_keep_scheduled_cost_consistent() {
+    let dir = TestDir::new();
+    let path = dir.db_path();
+    let table = parse_price_table(r#"{
+      "schedules":[{"id":"office","utc_offset_minutes":0,"peak":[{"days":[1],"start":"09:00","end":"10:00"}],"source_url":"https://example.com/hours","checked":"2026-01-01"}],
+      "models":[{"id":"m","name":"Model","provider":"vendor","match":["m"],"currency":"USD","basis":"prompt_total",
+      "source_url":"https://example.com/price","checked":"2026-01-01","prices":[{"from":"2026-01-01","input":"2","output":"4","off_peak":{"input":"1","output":"2"},"schedule":"office"}]}]
+    }"#).unwrap();
+    let start = || {
+        spawn_writer(
+            open(&path).unwrap(),
+            make_pricer(Arc::new(table.clone())),
+            TimeZone::UTC,
+        )
+        .unwrap()
+    };
+    let writer = start();
+    // 周一 12:00 UTC，位于空闲时段。
+    writer
+        .sender
+        .send(WriteRequest::Usage {
+            records: vec![(
+                synthetic_record(1, Some("vendor"), "m", 1_000_000, 0),
+                DuplicatePolicy::Ignore,
+            )],
+            file: synthetic_file(),
+        })
+        .unwrap();
+    wait_signals(&writer.signals, 1, |s| {
+        matches!(s, ChangeSignal::Usage { .. })
+    });
+    let cost = || {
+        open_read_only(&path)
+            .unwrap()
+            .query_row("SELECT cost FROM usage_events", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    for (value, expected) in [(true, 1_000_000_000), (false, 2_000_000_000)] {
+        fs::write(
+            dir.0.join("settings.toml"),
+            format!("[pricing]\npeak_pricing = {value}\n"),
+        )
+        .unwrap();
+        let result =
+            sync_pricing_with_builtin(&dir.0, &path, &table, &writer.sender, &writer.signals, 32)
+                .unwrap();
+        assert_eq!(result.repriced_groups.len(), 1);
+        assert_eq!(cost(), expected);
+    }
+    writer.join().unwrap();
+    let writer = start();
+    assert_eq!(
+        sync_pricing_with_builtin(&dir.0, &path, &table, &writer.sender, &writer.signals, 32)
+            .unwrap()
+            .batches,
+        0
+    );
+    assert_eq!(cost(), 2_000_000_000);
+    writer.join().unwrap();
 }

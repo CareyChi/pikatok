@@ -470,6 +470,7 @@ mod range_chart_probe {
         export component RangeChartProbe inherits Window {
             in property <[RangeBar]> bars: [];
             in property <length> chart_width: 600px;
+            out property <string> hovered-date: chart.hovered-date;
             width: root.chart_width;
             height: 200px;
             chart := RangeChart {
@@ -481,7 +482,8 @@ mod range_chart_probe {
     }
 }
 
-/// 在三种宽度下渲染热力图：列数与首末月份相同，列距随宽度递增，首末列贴边，首列画满整周。
+/// 在三种宽度下渲染热力图：列数与首末月份相同，间距恒定、格宽随宽度递增，首末列贴边，首列画满整周，
+/// 指针在每列中心时命中该列的日期。
 fn verify_three_widths_rendering(
     cells: Vec<(i32, i32, bool, i32, String, String)>,
     months: Vec<(i32, i32, String)>,
@@ -527,7 +529,7 @@ fn verify_three_widths_rendering(
         theme.set_reduce_motion(true);
         probe.show().unwrap();
 
-        let mut pitches = Vec::new();
+        let mut cell_widths = Vec::new();
         for width in [600u32, 900, 1200] {
             let size = PhysicalSize::new(width, 200);
             adapter.set_size(size);
@@ -552,7 +554,7 @@ fn verify_three_widths_rendering(
             ] {
                 theme.set_mode(mode);
                 let pixels = render_pixels(&adapter, size);
-                let col_pitch = assert_fixed_columns_layout(
+                let grid = assert_fixed_columns_layout(
                     &pixels,
                     size,
                     color_rgb(theme.get_charge_off()),
@@ -566,7 +568,24 @@ fn verify_three_widths_rendering(
                     expected_weeks,
                 );
                 if mode == range_chart_probe::ThemeMode::Light {
-                    pitches.push(col_pitch);
+                    let total: usize = grid.columns.iter().map(|(x0, x1)| x1 - x0 + 1).sum();
+                    cell_widths.push(total as f32 / expected_weeks as f32);
+                    // 周一一行在范围内，逐列命中其中心。
+                    for (week, (x0, x1)) in grid.columns.iter().enumerate() {
+                        probe.window().dispatch_event(WindowEvent::PointerMoved {
+                            position: LogicalPosition::new(
+                                (x0 + x1 + 1) as f32 / 2.0,
+                                grid.monday_y as f32,
+                            ),
+                        });
+                        let expected = heatmap.get_cells().row_data(week * 7 + 1).unwrap();
+                        assert_eq!(
+                            probe.get_hovered_date(),
+                            expected.tooltip_date,
+                            "宽度 {width} 下第 {week} 列命中错误"
+                        );
+                    }
+                    probe.window().dispatch_event(WindowEvent::PointerExited);
                 }
                 if width == 1200
                     && let Some(dir) = &shots
@@ -580,12 +599,38 @@ fn verify_three_widths_rendering(
             }
         }
         assert!(
-            pitches.windows(2).all(|pair| pair[0] < pair[1]),
-            "窗口变宽时横向列距应严格增大: {pitches:?}"
+            cell_widths.windows(2).all(|pair| pair[0] < pair[1]),
+            "窗口变宽时格宽应严格增大: {cell_widths:?}"
         );
     })
     .join()
     .unwrap();
+}
+
+struct HeatGrid {
+    /// 各列格子左右两缘的像素坐标（含端点）。
+    columns: Vec<(usize, usize)>,
+    /// 周一一行的纵向中点。
+    monday_y: usize,
+}
+
+/// 一条扫描线上格子色的连续段；不足 3 px 的零星同色像素（文字抗锯齿）不计。
+fn runs(filled: impl Iterator<Item = bool>) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut start = None;
+    for (at, filled) in filled.chain([false]).enumerate() {
+        match (filled, start) {
+            (true, None) => start = Some(at),
+            (false, Some(first)) => {
+                if at - first >= 3 {
+                    runs.push((first, at - 1));
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    runs
 }
 
 fn assert_fixed_columns_layout(
@@ -595,7 +640,7 @@ fn assert_fixed_columns_layout(
     heat_colors: [[u8; 3]; 4],
     space_4: f32,
     weeks: usize,
-) -> f32 {
+) -> HeatGrid {
     let width = size.width as usize;
     let height = size.height as usize;
     let palette = [
@@ -605,51 +650,46 @@ fn assert_fixed_columns_layout(
         heat_colors[2],
         heat_colors[3],
     ];
-    let heat_4 = heat_colors[3];
-    let mut grid_x = usize::MAX;
-    let mut heat_4_bounds = (usize::MAX, usize::MAX, 0, 0);
-    for (index, pixel) in pixels.iter().enumerate() {
-        let rgb = [pixel.red, pixel.green, pixel.blue];
-        let x = index % width;
-        let y = index / width;
-        if palette.contains(&rgb) {
-            grid_x = grid_x.min(x);
-        }
-        if rgb == heat_4 {
-            heat_4_bounds.0 = heat_4_bounds.0.min(x);
-            heat_4_bounds.1 = heat_4_bounds.1.min(y);
-            heat_4_bounds.2 = heat_4_bounds.2.max(x);
-            heat_4_bounds.3 = heat_4_bounds.3.max(y);
-        }
-    }
-    assert_ne!(grid_x, usize::MAX, "热力图格子应有可识别的颜色");
-    assert_ne!(heat_4_bounds.0, usize::MAX, "最新一天应绘出 heat_4 格子");
+    let color = |x: usize, y: usize| {
+        let pixel = pixels[y * width + x];
+        [pixel.red, pixel.green, pixel.blue]
+    };
+    // 最新一天是末列周一的 heat_4 格子，取它的纵向中点作横向扫描线。
+    let newest: Vec<_> = (0..height)
+        .filter(|&y| (0..width).any(|x| color(x, y) == heat_colors[3]))
+        .collect();
+    assert!(!newest.is_empty(), "最新一天应绘出 heat_4 格子");
+    let monday_y = (newest[0] + newest[newest.len() - 1]) / 2;
+    let columns = runs((0..width).map(|x| palette.contains(&color(x, monday_y))));
+    assert_eq!(columns.len(), weeks, "宽度 {width} 下应画出全部列");
 
-    let cell_size = heat_4_bounds.2 - heat_4_bounds.0 + 1;
-    let row_gap = (space_4 / 2.0).round() as usize;
-    let row_pitch = cell_size + row_gap;
-    let grid_y = heat_4_bounds.1.saturating_sub(row_pitch);
-
-    // 首列画满整周：每一行中心都是 charge_off。
-    let first_cell_x = grid_x + cell_size / 2;
-    for weekday in 0..7 {
-        let y = (grid_y + weekday * row_pitch + cell_size / 2).min(height - 1);
-        let pixel = pixels[y * width + first_cell_x];
+    let gap = (space_4 / 2.0).round() as usize;
+    for pair in columns.windows(2) {
         assert_eq!(
-            [pixel.red, pixel.green, pixel.blue],
-            charge_off,
-            "宽度 {width} 下首列第 {weekday} 行应画满为 charge_off 色"
+            pair[1].0 - pair[0].1 - 1,
+            gap,
+            "宽度 {width} 下列间距应恒定"
+        );
+    }
+    let widths: Vec<_> = columns.iter().map(|(x0, x1)| x1 - x0 + 1).collect();
+    let spread = widths.iter().max().unwrap() - widths.iter().min().unwrap();
+    assert!(spread <= 1, "宽度 {width} 下各列应同宽：{widths:?}");
+    let right = columns[columns.len() - 1].1 + 1;
+    assert!(width - right <= 1, "宽度 {width} 下末列应贴右缘");
+
+    // 首列画满整周，行间距与列间距相等。
+    let first_x = (columns[0].0 + columns[0].1) / 2;
+    let rows = runs((0..height).map(|y| color(first_x, y) == charge_off));
+    assert_eq!(rows.len(), 7, "宽度 {width} 下首列应画满 7 行");
+    for pair in rows.windows(2) {
+        assert_eq!(
+            pair[1].0 - pair[0].1 - 1,
+            gap,
+            "宽度 {width} 下行间距应恒定"
         );
     }
 
-    // 最后一列贴右缘（允许圆角与像素取整带来的 2 px 以内误差）。
-    assert!(
-        width - (heat_4_bounds.2 + 1) <= 2,
-        "宽度 {width} 下最后一列应贴近右缘，实际右距 {}",
-        width - (heat_4_bounds.2 + 1)
-    );
-    assert!(heat_4_bounds.3 < height);
-    (heat_4_bounds.0 - grid_x) as f32 / (weeks - 1) as f32
+    HeatGrid { columns, monday_y }
 }
 
 fn render_pixels(

@@ -3,6 +3,7 @@
 // 自绘标题栏（视图分段切换、设置入口、应用名、深浅色切换、系统按钮、拖动与双击最大化）、
 // 客户端按钮行、时间范围行与范围柱状图、设置覆盖层与键盘快捷键。
 // 颜色与尺寸全部引用 Theme，不写字面量。
+import { FocusPolicy } from "widgets/focus_policy.slint";
 import { Palette } from "std-widgets.slint";
 import { AccountDragState } from "widgets/account_drag.slint";
 import { Theme, ThemeMode } from "theme.slint";
@@ -10,6 +11,7 @@ import { NumMetricsProbe } from "widgets/num_text.slint";
 import { SelectionGeometry, SelectionSlice } from "widgets/selection_slice.slint";
 import { RangeBar } from "widgets/range_chart.slint";
 import { CustomRangeButton, DateRangeData, CalendarDayCell } from "widgets/date_range_popup.slint";
+import { Toggle } from "widgets/toggle.slint";
 import { ClientBar, ClientBarData, ClientItem, ClientTip, ClientDragOverlay } from "client_bar.slint";
 import { OverviewData, OverviewView } from "views/overview.slint";
 import { SessionData } from "views/session.slint";
@@ -26,10 +28,10 @@ import { AboutData } from "views/settings/about.slint";
 import { DeveloperData } from "views/settings/developer.slint";
 import { AccountsData, AccountsLoadState } from "views/settings/accounts.slint";
 import { AlertsData } from "views/settings/alerts.slint";
-import { ProfilesData, ProfileSwitchDialog } from "views/settings/profiles.slint";
+import { ProfilesData, ProfileSwitchDialog, ProfileSwitchPhase } from "views/settings/profiles.slint";
 import { UpdateCard } from "views/update_card.slint";
 
-export { Theme, ThemeMode, ClientItem, RangeBar, CustomRangeButton, DateRangeData, CalendarDayCell }
+export { FocusPolicy, Theme, ThemeMode, ClientItem, RangeBar, CustomRangeButton, DateRangeData, CalendarDayCell }
 
 // 各视图的数据全局对象：Rust 侧只能访问在此导出的全局对象
 export {
@@ -143,6 +145,11 @@ component TitleNavButton {
 
     i-touch := TouchArea {
         mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
+            }
+        }
         clicked => {
             root.clicked();
         }
@@ -160,7 +167,7 @@ component TitleNavButton {
         }
     }
 
-    if i-focus.has-focus : Rectangle {
+    if i-focus.has-focus && FocusPolicy.ring : Rectangle {
         border-width: Theme.focus_ring_width;
         border-color: Theme.focus_ring;
     }
@@ -204,6 +211,11 @@ component UpdateActionButton {
 
     i-touch := TouchArea {
         mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
+            }
+        }
         clicked => {
             root.clicked();
         }
@@ -221,7 +233,7 @@ component UpdateActionButton {
         }
     }
 
-    if i-focus.has-focus : Rectangle {
+    if i-focus.has-focus && FocusPolicy.ring : Rectangle {
         border-width: Theme.focus_ring_width;
         border-color: Theme.focus_ring;
         border-radius: Theme.radius_control;
@@ -279,6 +291,11 @@ component PresetChip {
 
     i-touch := TouchArea {
         mouse-cursor: pointer;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
+            }
+        }
         clicked => {
             root.clicked();
         }
@@ -296,7 +313,7 @@ component PresetChip {
         }
     }
 
-    if i-focus.has-focus : Rectangle {
+    if i-focus.has-focus && FocusPolicy.ring : Rectangle {
         border-width: Theme.focus_ring_width;
         border-color: Theme.focus_ring;
         border-radius: Theme.radius_control;
@@ -332,6 +349,11 @@ component TitleIconButton {
     @children
 
     i-touch := TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
+            }
+        }
         clicked => {
             root.clicked();
         }
@@ -346,9 +368,11 @@ component FilterHeader {
     in property <bool> custom_end_now: false;
     in property <bool> loading: false;
     in property <string> error_text: "";
+    in-out property <bool> peak_pricing: true;
 
     callback preset_selected(RangePreset);
     callback custom_range_applied(string, string, bool);
+    callback peak_pricing_toggled(bool);
 
     height: Theme.client_bar_height + Theme.range_row_height;
 
@@ -497,8 +521,60 @@ component FilterHeader {
         background: Theme.transparent_color;
     }
 
-    Text {
+    private property <length> peak-full-w: i-peak-label.preferred-width + Theme.space_8 + i-peak-toggle.width;
+    private property <length> peak-available-w: root.width - Theme.space_16 - (r-custom.x + r-custom.width) - Theme.space_12;
+    private property <bool> peak-show-label: self.peak-available-w >= self.peak-full-w;
+
+    i-peak-area := Rectangle {
         x: root.width - self.width - Theme.space_16;
+        y: Theme.client_bar_height;
+        width: (root.peak-show-label ? i-peak-label.preferred-width + Theme.space_8 : Theme.zero) + i-peak-toggle.width;
+        height: Theme.range_row_height;
+
+        i-peak-label := Text {
+            x: Theme.zero;
+            y: Theme.zero;
+            width: root.peak-show-label ? self.preferred-width : Theme.zero;
+            height: parent.height;
+            visible: root.peak-show-label;
+            text: @tr("峰谷计价");
+            color: Theme.text_dim;
+            font-size: Theme.font_size_lg;
+            font-family: Theme.font_ui;
+            wrap: no-wrap;
+            vertical-alignment: center;
+        }
+
+        if root.peak-show-label : TouchArea {
+            x: Theme.zero;
+            y: Theme.zero;
+            width: i-peak-label.width + Theme.space_8;
+            height: parent.height;
+            mouse-cursor: pointer;
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down {
+                    FocusPolicy.release();
+                }
+            }
+            clicked => {
+                root.peak_pricing = !root.peak_pricing;
+                root.peak_pricing_toggled(root.peak_pricing);
+            }
+        }
+
+        i-peak-toggle := Toggle {
+            x: parent.width - self.width;
+            y: (parent.height - self.height) / 2;
+            checked <=> root.peak_pricing;
+            accessible-label: @tr("峰谷计价");
+            toggled => {
+                root.peak_pricing_toggled(self.checked);
+            }
+        }
+    }
+
+    Text {
+        x: i-peak-area.x - self.width - Theme.space_12;
         y: Theme.client_bar_height;
         height: Theme.range_row_height;
         text: @tr("正在导入 {}%", OverviewData.import_percent);
@@ -594,6 +670,7 @@ export component MainWindow inherits Window {
     in property <bool> custom_end_now: false;
     in property <bool> ruler_loading: false;
     in property <string> ruler_error: "";
+    in-out property <bool> peak_pricing: true;
 
     callback drag_window();
     callback drag_resize(ResizeEdge);
@@ -605,6 +682,7 @@ export component MainWindow inherits Window {
     callback settings_toggled(bool);
     callback preset_selected(RangePreset);
     callback custom_range_applied(string, string, bool);
+    callback peak_pricing_toggled(bool);
     // 概览读数被点击后切换柱状图指标（ui.md §4.2 第 1 条）
     callback chart-metric-selected(int);
     callback refresh_requested();
@@ -708,11 +786,27 @@ export component MainWindow inherits Window {
 
     forward-focus: i-keys;
 
+    // Tab 切换焦点开关（默认关闭）
+    in-out property <bool> tab_focus_enabled <=> FocusPolicy.tab_enabled;
+
+    // 指针点按后焦点回到快捷键层；对话框打开时由对话框自己取回
+    private property <int> release_seq: FocusPolicy.release_seq;
+    changed release_seq => {
+        if !PluginsData.consent_open && !PluginsData.clear_prompt_open
+            && ProfilesData.switch_phase == ProfileSwitchPhase.closed {
+            root.focus_shortcuts();
+        }
+    }
+
     NumMetricsProbe { }
 
     i-keys := FocusScope {
         width: 100%;
         height: 100%;
+
+        capture-key-pressed(event) => {
+            return FocusPolicy.blocks_key(event.text) ? accept : reject;
+        }
 
         key-pressed(event) => {
             if root.update_card_mode {
@@ -727,6 +821,10 @@ export component MainWindow inherits Window {
                     return accept;
                 }
                 if root.settings_open {
+                    // 焦点已离开表单或确认行时，Esc 仍先放弃它们
+                    if AccountsData.handle_escape() || ProfilesData.handle_form_escape() || StorageData.handle_escape() {
+                        return accept;
+                    }
                     root.set_settings(false);
                     return accept;
                 }
@@ -802,6 +900,9 @@ export component MainWindow inherits Window {
                         height: 100%;
 
                         pointer-event(event) => {
+                            if event.kind == PointerEventKind.down {
+                                FocusPolicy.release();
+                            }
                             if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
                                 root.drag_window();
                             }
@@ -1162,12 +1263,16 @@ export component MainWindow inherits Window {
                                     custom_end_now: root.custom_end_now;
                                     loading: root.ruler_loading;
                                     error_text: root.ruler_error;
+                                    peak_pricing <=> root.peak_pricing;
 
                                     preset_selected(preset) => {
                                         root.preset_selected(preset);
                                     }
                                     custom_range_applied(start, end, end-now) => {
                                         root.custom_range_applied(start, end, end-now);
+                                    }
+                                    peak_pricing_toggled(enabled) => {
+                                        root.peak_pricing_toggled(enabled);
                                     }
                                 }
                             }

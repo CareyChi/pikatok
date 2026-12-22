@@ -69,6 +69,31 @@ fn valid_groups_and_precise_prices() {
 }
 
 #[test]
+fn equal_instants_share_duplicate_detection_and_legacy_digest() {
+    let digest = |row: &str| {
+        pricing::billing_model_digest(&parse_price_table(&table(MODEL, row)).unwrap().models[0])
+    };
+    // Date-only v1 digest before instant support, independently derived from its wire format.
+    assert_eq!(
+        digest(PRICE),
+        [
+            12, 0, 46, 242, 227, 52, 23, 132, 18, 182, 169, 35, 24, 23, 17, 138, 18, 118, 192, 161,
+            243, 125, 115, 251, 44, 27, 15, 245, 169, 29, 36, 229
+        ]
+    );
+    let alias = PRICE.replace("2026-01-01", "2026-01-01T08:00:00+08:00");
+    assert_eq!(digest(PRICE), digest(&alias));
+    assert_ne!(
+        digest(PRICE),
+        digest(&PRICE.replace("2026-01-01", "2026-01-01T00:00:01Z"))
+    );
+    assert!(matches!(
+        parse_price_table(&table(MODEL, &format!("{alias},{PRICE}"))),
+        Err(PriceError::DuplicateTier { .. })
+    ));
+}
+
+#[test]
 fn rejects_unknown_fields_with_line_and_column() {
     let model = MODEL.replace(
         "\"provider\"",

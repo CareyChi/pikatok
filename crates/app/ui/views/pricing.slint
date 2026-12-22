@@ -2,6 +2,7 @@
 // 数据与回调放在 PricingData，由 src/bridge/main_window/pricing.rs 接入。
 // 颜色、字号、间距与圆角全部引用 Theme，不写字面颜色值。
 
+import { FocusPolicy } from "../widgets/focus_policy.slint";
 import { Theme } from "../theme.slint";
 import { Button } from "../widgets/button.slint";
 import { TextField } from "../widgets/text_field.slint";
@@ -63,12 +64,15 @@ export struct PricingTierRow {
     cache_read_price: string,
     cache_write_5m_price: string,
     cache_write_1h_price: string,
+    has_off_peak: bool,
+    off_peak_prices: [string],
 }
 
 export struct PricingGroupCard {
     from_date: string,
     service_tier: string,
     unit_label: string,
+    schedule_summary: string,
     chart_has_data: bool,
     chart_path: string,
     chart_thresholds: [float],
@@ -321,13 +325,18 @@ component ModelRow {
         }
     }
 
-    if i-focus.has-focus : Rectangle {
+    if i-focus.has-focus && FocusPolicy.ring : Rectangle {
         border-width: Theme.focus_ring_width;
         border-color: Theme.focus_ring;
         background: Theme.transparent_color;
     }
 
     i-touch := TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
+            }
+        }
         mouse-cursor: pointer;
         clicked => {
             root.clicked();
@@ -495,6 +504,15 @@ component PriceGroupSection {
                 }
             }
 
+            if root.group.schedule_summary != "" : Text {
+                width: 100%;
+                text: root.group.schedule_summary;
+                color: Theme.text_dim;
+                font-size: Theme.font_size_sm;
+                font-family: Theme.font_ui;
+                wrap: word-wrap;
+            }
+
             // 台阶图：横轴计档量、纵轴输入单价，台阶处标阈值（ui.md §4.5）
             if root.group.chart_has_data : VerticalLayout {
                 spacing: Theme.space_4;
@@ -600,6 +618,16 @@ component PriceGroupSection {
                             vertical-alignment: center;
                             wrap: no-wrap;
                         }
+                        if root.group.schedule_summary != "" : Text {
+                            width: 64px;
+                            horizontal-stretch: 0;
+                            text: "";
+                            color: Theme.text_dim;
+                            font-size: Theme.font_size_xs;
+                            font-family: Theme.font_ui;
+                            vertical-alignment: center;
+                            wrap: no-wrap;
+                        }
                         Text {
                             horizontal-stretch: 1;
                             text: @tr("计档量上限");
@@ -688,94 +716,184 @@ component PriceGroupSection {
                 }
 
                 // 档位行
-                for tier in root.group.tiers : Rectangle {
-                    height: Theme.row_height_table;
-                    background: Theme.transparent_color;
+                for tier in root.group.tiers : VerticalLayout {
+                    spacing: Theme.zero;
 
-                    HorizontalLayout {
-                        spacing: Theme.space_8;
+                    Rectangle {
+                        height: Theme.row_height_table;
+                        background: Theme.transparent_color;
 
                         HorizontalLayout {
-                            width: 44px;
-                            horizontal-stretch: 0;
-                            alignment: start;
+                            spacing: Theme.space_8;
 
-                            if tier.high_tier : VerticalLayout {
-                                alignment: center;
-                                Tag {
+                            HorizontalLayout {
+                                width: 44px;
+                                horizontal-stretch: 0;
+                                alignment: start;
+
+                                if tier.high_tier : VerticalLayout {
+                                    alignment: center;
+                                    Tag {
+                                        text: tier.tier_label;
+                                        tone: TagTone.charge;
+                                        outline: true;
+                                    }
+                                }
+                                if !tier.high_tier : NumText {
                                     text: tier.tier_label;
-                                    tone: TagTone.charge;
-                                    outline: true;
+                                    color: Theme.text_dim;
+                                    font-size: Theme.font_size_sm;
                                 }
                             }
-                            if !tier.high_tier : NumText {
-                                text: tier.tier_label;
+
+                            if root.group.schedule_summary != "" : Text {
+                                width: 64px;
+                                horizontal-stretch: 0;
+                                text: @tr("高峰");
                                 color: Theme.text_dim;
                                 font-size: Theme.font_size_sm;
+                                font-family: Theme.font_ui;
+                                vertical-alignment: center;
+                                wrap: no-wrap;
+                                overflow: elide;
+                            }
+
+                            NumText {
+                                horizontal-stretch: 1;
+                                text: tier.prompt_max;
+                                color: Theme.text;
+                                font-size: Theme.font_size_sm;
+                                horizontal-alignment: right;
+                                overflow: elide;
+                            }
+                            NumText {
+                                horizontal-stretch: 1;
+                                text: tier.output_max;
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_sm;
+                                horizontal-alignment: right;
+                                overflow: elide;
+                            }
+                            NumText {
+                                horizontal-stretch: 1;
+                                text: tier.input_price;
+                                color: Theme.text;
+                                font-size: Theme.font_size_sm;
+                                horizontal-alignment: right;
+                                overflow: elide;
+                            }
+                            NumText {
+                                horizontal-stretch: 1;
+                                text: tier.output_price;
+                                color: Theme.text;
+                                font-size: Theme.font_size_sm;
+                                horizontal-alignment: right;
+                                overflow: elide;
+                            }
+                            NumText {
+                                horizontal-stretch: 1;
+                                text: tier.cache_read_price;
+                                color: Theme.text;
+                                font-size: Theme.font_size_sm;
+                                horizontal-alignment: right;
+                                overflow: elide;
+                            }
+                            NumText {
+                                horizontal-stretch: 1;
+                                text: tier.cache_write_5m_price;
+                                color: Theme.text;
+                                font-size: Theme.font_size_sm;
+                                horizontal-alignment: right;
+                                overflow: elide;
+                            }
+                            NumText {
+                                horizontal-stretch: 1;
+                                text: tier.cache_write_1h_price;
+                                color: Theme.text;
+                                font-size: Theme.font_size_sm;
+                                horizontal-alignment: right;
+                                overflow: elide;
                             }
                         }
+                    }
 
-                        NumText {
-                            horizontal-stretch: 1;
-                            text: tier.prompt_max;
-                            color: Theme.text;
-                            font-size: Theme.font_size_sm;
-                            horizontal-alignment: right;
-                            overflow: elide;
-                        }
-                        NumText {
-                            horizontal-stretch: 1;
-                            text: tier.output_max;
-                            color: Theme.text_dim;
-                            font-size: Theme.font_size_sm;
-                            horizontal-alignment: right;
-                            overflow: elide;
-                        }
-                        NumText {
-                            horizontal-stretch: 1;
-                            text: tier.input_price;
-                            color: Theme.text;
-                            font-size: Theme.font_size_sm;
-                            horizontal-alignment: right;
-                            overflow: elide;
-                        }
-                        NumText {
-                            horizontal-stretch: 1;
-                            text: tier.output_price;
-                            color: Theme.text;
-                            font-size: Theme.font_size_sm;
-                            horizontal-alignment: right;
-                            overflow: elide;
-                        }
-                        NumText {
-                            horizontal-stretch: 1;
-                            text: tier.cache_read_price;
-                            color: Theme.text;
-                            font-size: Theme.font_size_sm;
-                            horizontal-alignment: right;
-                            overflow: elide;
-                        }
-                        NumText {
-                            horizontal-stretch: 1;
-                            text: tier.cache_write_5m_price;
-                            color: Theme.text;
-                            font-size: Theme.font_size_sm;
-                            horizontal-alignment: right;
-                            overflow: elide;
-                        }
-                        NumText {
-                            horizontal-stretch: 1;
-                            text: tier.cache_write_1h_price;
-                            color: Theme.text;
-                            font-size: Theme.font_size_sm;
-                            horizontal-alignment: right;
-                            overflow: elide;
+                    if root.group.schedule_summary != "" && tier.has_off_peak : Rectangle {
+                        height: Theme.row_height_table;
+                        background: Theme.transparent_color;
+
+                        HorizontalLayout {
+                            spacing: Theme.space_8;
+
+                            Rectangle {
+                                width: 44px;
+                                horizontal-stretch: 0;
+                                background: Theme.transparent_color;
+                            }
+
+                            Text {
+                                width: 64px;
+                                horizontal-stretch: 0;
+                                text: @tr("空闲");
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_sm;
+                                font-family: Theme.font_ui;
+                                vertical-alignment: center;
+                                wrap: no-wrap;
+                                overflow: elide;
+                            }
+
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                background: Theme.transparent_color;
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                background: Theme.transparent_color;
+                            }
+                            NumText {
+                                horizontal-stretch: 1;
+                                text: tier.off_peak_prices[0];
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_sm;
+                                horizontal-alignment: right;
+                                overflow: elide;
+                            }
+                            NumText {
+                                horizontal-stretch: 1;
+                                text: tier.off_peak_prices[1];
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_sm;
+                                horizontal-alignment: right;
+                                overflow: elide;
+                            }
+                            NumText {
+                                horizontal-stretch: 1;
+                                text: tier.off_peak_prices[2];
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_sm;
+                                horizontal-alignment: right;
+                                overflow: elide;
+                            }
+                            NumText {
+                                horizontal-stretch: 1;
+                                text: tier.off_peak_prices[3];
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_sm;
+                                horizontal-alignment: right;
+                                overflow: elide;
+                            }
+                            NumText {
+                                horizontal-stretch: 1;
+                                text: tier.off_peak_prices[4];
+                                color: Theme.text_dim;
+                                font-size: Theme.font_size_sm;
+                                horizontal-alignment: right;
+                                overflow: elide;
+                            }
                         }
                     }
 
                     Rectangle {
-                        y: parent.height - Theme.border_width;
-                        width: parent.width;
                         height: Theme.border_width;
                         background: Theme.hairline;
                     }
@@ -875,10 +993,21 @@ component PricingEditor {
         }
 
         // 表单滚动主体
-        Flickable {
+        i-form-scroll := Flickable {
             vertical-stretch: 1;
             content-width: self.width;
             content-height: i-form-body.preferred-height;
+
+            // 垫在内容之下：点按空白处交还焦点
+            TouchArea {
+                width: i-form-scroll.content-width;
+                height: max(i-form-scroll.height, i-form-scroll.content-height);
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down {
+                        FocusPolicy.release();
+                    }
+                }
+            }
 
             i-form-body := VerticalLayout {
                 width: parent.width;
@@ -1368,10 +1497,21 @@ export component PricingView inherits Rectangle {
                     }
                 }
 
-                if PricingData.load_state == PricingLoadState.ready : Flickable {
+                if PricingData.load_state == PricingLoadState.ready : i-list-scroll := Flickable {
                     vertical-stretch: 1;
                     content-width: self.width;
                     content-height: i-list-col.preferred-height;
+
+                    // 垫在内容之下：点按空白处交还焦点
+                    TouchArea {
+                        width: i-list-scroll.content-width;
+                        height: max(i-list-scroll.height, i-list-scroll.content-height);
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down {
+                                FocusPolicy.release();
+                            }
+                        }
+                    }
 
                     i-list-col := VerticalLayout {
                         width: parent.width;
@@ -1786,10 +1926,21 @@ export component PricingView inherits Rectangle {
                     }
 
                     // 详情滚动主体
-                    Flickable {
+                    i-detail-scroll := Flickable {
                         vertical-stretch: 1;
                         content-width: self.width;
                         content-height: i-detail-body.preferred-height;
+
+                        // 垫在内容之下：点按空白处交还焦点
+                        TouchArea {
+                            width: i-detail-scroll.content-width;
+                            height: max(i-detail-scroll.height, i-detail-scroll.content-height);
+                            pointer-event(event) => {
+                                if event.kind == PointerEventKind.down {
+                                    FocusPolicy.release();
+                                }
+                            }
+                        }
 
                         i-detail-body := VerticalLayout {
                             width: parent.width;

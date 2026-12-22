@@ -22,7 +22,7 @@ use app::bridge::Bridge;
 use app::bridge::main_window::accounts::{AccountSettings, AccountsConfig, AccountsTarget};
 use app::bridge::main_window::ui::{
     AccountFieldError, AccountsData, AccountsListError, AccountsLoadState, AccountsStep,
-    AccountsTrialState, AlertsData, MainWindow, Theme, ThemeMode,
+    AccountsTrialState, AlertsData, MainWindow, OverviewData, Theme, ThemeMode,
 };
 use app::bridge::main_window::views::{
     MainViews, Navigation, Page, SharedSettings, ViewEnv, ViewModule,
@@ -496,6 +496,7 @@ fn accounts_and_alerts_sections() {
     }))
     .unwrap();
     let window = MainWindow::new().unwrap();
+    window.set_tab_focus_enabled(true);
     window.show().unwrap();
     adapter.set_size(LogicalSize::new(1160.0, 640.0));
     window
@@ -906,11 +907,20 @@ fn order_and_interval(
         assert_ne!(at, target);
         expected.remove(at);
         expected.insert(target, from);
+        let before = order();
         screen.drag_account(row_pos(at), row_pos(target));
         let persisted = expected_disk_order(&expected);
-        // Reordering projects optimistically, while the writer commits asynchronously.
+        // 落地前仍是旧顺序；一旦换成新顺序，写库前后的任何一帧都不得再回到旧顺序。
+        let mut switched = false;
         screen.pump_until("长按拖动后界面与账本顺序一致", || {
-            order() == expected && disk_order() == persisted
+            screen.render();
+            let shown = order();
+            if shown == expected {
+                switched = true;
+            } else {
+                assert!(!switched && shown == before, "拖动后闪回旧顺序：{shown:?}");
+            }
+            switched && disk_order() == persisted
         });
     };
 
@@ -984,6 +994,7 @@ fn order_and_interval(
     assert_eq!(stored(second), None);
 
     // 下拉展开时行向下增高：Tab 到首个手动账户的间隔下拉后按回车
+    screen.press(Key::Tab);
     data.invoke_cancel_requested();
     for _ in 0..4 {
         screen.press(Key::Tab);
@@ -1012,6 +1023,78 @@ fn order_and_interval(
     data.invoke_order_selected(0);
     assert_eq!(data.get_order_index(), 0);
     assert_eq!(settings.get().quota.order, QuotaOrder::Remaining);
+}
+
+/// 概览额度块拖动结束后：同一次回调内换成新顺序，保存前后、倒计时重绘与额度刷新都不写回旧顺序。
+fn overview_drag_keeps_new_order(
+    screen: &Screen,
+    db_path: &Path,
+    settings: &SharedSettings,
+    added: i64,
+) {
+    let overview = screen.window.global::<OverviewData>();
+    let shown = || {
+        let mut ids: Vec<i32> = overview
+            .get_quota_rows()
+            .iter()
+            .map(|row| row.account_id)
+            .collect();
+        ids.dedup();
+        ids
+    };
+    screen.set_settings_open(false);
+    screen.pump_until("概览列出两个账户", || {
+        let ids = shown();
+        ids.len() >= 2 && ids.contains(&(added as i32))
+    });
+    screen.render();
+    let mut expected = shown();
+    let (from, to) = (expected[0], expected[1]);
+    expected.swap(0, 1);
+
+    overview.invoke_reorder_quota(from, to);
+    assert_eq!(shown(), expected, "回调返回时额度行应已是新顺序");
+    assert_eq!(settings.get().quota.order, QuotaOrder::Manual);
+    let accounts = screen.window.global::<AccountsData>();
+    let listed: Vec<_> = accounts
+        .get_rows()
+        .iter()
+        .map(|row| row.id)
+        .filter(|id| expected.contains(id))
+        .collect();
+    assert_eq!(listed, expected, "设置账户列表应同时换序");
+
+    overview.invoke_quota_redraw();
+    overview.invoke_refresh_quota();
+    assert_eq!(shown(), expected);
+
+    let saved = || {
+        let stored = accounts_in(db_path);
+        let sort = |id: i32| {
+            stored
+                .iter()
+                .find(|account| account.id == i64::from(id))
+                .unwrap()
+                .sort
+        };
+        expected
+            .windows(2)
+            .all(|pair| sort(pair[0]) < sort(pair[1]))
+    };
+    screen.pump_until("概览排序落盘", || {
+        screen.render();
+        assert_eq!(shown(), expected, "写库完成前不得回到旧顺序");
+        saved()
+    });
+    // 写库完成后的重读、定时刷新与倒计时重绘也保持新顺序。
+    for frame in 0..50 {
+        if frame == 25 {
+            overview.invoke_quota_redraw();
+        }
+        screen.pump_until("写库后的一帧", || true);
+        screen.render();
+        assert_eq!(shown(), expected, "写库完成后第 {frame} 帧回到旧顺序");
+    }
 }
 
 fn views_flows(
@@ -1123,6 +1206,9 @@ fn views_flows(
     assert_eq!(accounts.get_label_text(), "示例账户");
     screen.shot("navigate-edit");
     accounts.invoke_cancel_requested();
+
+    overview_drag_keeps_new_order(screen, db_path, &settings, id);
+    screen.set_settings_open(true);
 
     // —— 提醒阈值 ——
     let alerts = screen.window.global::<AlertsData>();

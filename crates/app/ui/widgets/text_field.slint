@@ -1,4 +1,5 @@
 // 输入框：默认 / 悬停 / 按下（聚焦）/ 禁用 / 聚焦五种状态；宽度固定，长文本在框内滚动。
+import { FocusPolicy } from "focus_policy.slint";
 import { Theme } from "../theme.slint";
 
 export component TextField {
@@ -32,7 +33,7 @@ export component TextField {
 
     private property <float> hover_t: root.enabled && root.hovered ? 1 : 0;
     animate hover_t { duration: root.enabled && root.hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
-    private property <float> active_t: root.enabled && (root.focused || root.pressed) ? 1 : 0;
+    private property <float> active_t: root.enabled && ((i-input.has-focus && FocusPolicy.ring) || root.preview_focus) ? 1 : 0;
     animate active_t { duration: Theme.motion_hover; easing: ease-out; }
     private property <color> border: !root.enabled ? Theme.hairline
         : Theme.focus_ring.mix(Theme.text_dim.mix(Theme.hairline, root.hover_t), root.active_t);
@@ -85,6 +86,12 @@ export component TextField {
             input-type: root.secret ? InputType.password : InputType.text;
             read-only: !root.enabled;
             wrap: no-wrap;
+            // 指针点入文本框只显示光标
+            changed has-focus => {
+                if self.has-focus && i-touch.has-hover {
+                    FocusPolicy.by_pointer = true;
+                }
+            }
             edited => {
                 root.edited(self.text);
             }

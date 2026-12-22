@@ -868,6 +868,7 @@ fn settings_nav_button_keeps_settings_open_when_clicked_again() {
     win.show().unwrap();
     win.window()
         .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    win.set_tab_focus_enabled(true);
     let toggles = Rc::new(Cell::new(0_u32));
     let counter = Rc::clone(&toggles);
     win.on_settings_toggled(move |_| counter.set(counter.get() + 1));

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use jiff::civil::Date;
-use model::{Currency, ServiceTier};
+use model::{Currency, PriceFrom, ServiceTier};
 use pricing::{Basis, PriceGroup, PriceModel, PriceTable, PriceTier, merge_overrides};
 use store::UnpricedModelCount;
 
@@ -74,6 +74,7 @@ pub struct StepChartData {
 /// 编辑表单中的单个档位草稿。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EditTierDraft {
+    pub off_peak: Option<pricing::UnitPrices>,
     pub prompt_max: String,
     pub output_max: String,
     pub input: String,
@@ -86,6 +87,7 @@ pub struct EditTierDraft {
 /// 编辑表单中的单个价格组草稿。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditGroupDraft {
+    pub schedule: Option<std::sync::Arc<pricing::Schedule>>,
     pub from: String,
     pub service_tier: ServiceTier,
     pub tiers: Vec<EditTierDraft>,
@@ -551,6 +553,7 @@ impl EditDraft {
             source_url: String::new(),
             checked: today_str.clone(),
             groups: vec![EditGroupDraft {
+                schedule: None,
                 from: today_str,
                 service_tier: ServiceTier::Standard,
                 tiers: vec![EditTierDraft::default()],
@@ -563,12 +566,14 @@ impl EditDraft {
             .groups
             .iter()
             .map(|group| EditGroupDraft {
+                schedule: group.schedule.clone(),
                 from: group.from.to_string(),
                 service_tier: group.service_tier,
                 tiers: group
                     .tiers
                     .iter()
                     .map(|tier| EditTierDraft {
+                        off_peak: tier.off_peak.clone(),
                         prompt_max: tier.prompt_max.map(|v| v.to_string()).unwrap_or_default(),
                         output_max: tier.output_max.map(|v| v.to_string()).unwrap_or_default(),
                         input: tier.input.map(format_micro_price_plain).unwrap_or_default(),
@@ -705,20 +710,22 @@ pub fn validate_draft(
         errors.groups_error = crate::tr!("至少添加一个价格组");
     }
 
-    let mut seen_group_keys: HashSet<(Date, &'static str)> = HashSet::new();
+    let mut seen_group_keys: HashSet<(PriceFrom, &'static str)> = HashSet::new();
     let mut parsed_groups: Vec<PriceGroup> = Vec::with_capacity(draft.groups.len());
 
     for (gidx, group) in draft.groups.iter().enumerate() {
         let mut group_errs: Vec<String> = Vec::new();
-        let from_date = match group.from.trim().parse::<Date>() {
-            Ok(date) => {
-                if !seen_group_keys.insert((date, group.service_tier.as_str())) {
-                    group_errs.push(crate::tr!("生效日期与服务层级组合重复"));
+        let effective_from = match group.from.trim().parse::<PriceFrom>() {
+            Ok(from) => {
+                if !seen_group_keys.insert((from, group.service_tier.as_str())) {
+                    group_errs.push(crate::tr!("生效时刻与服务层级组合重复"));
                 }
-                Some(date)
+                Some(from)
             }
             Err(_) => {
-                group_errs.push(crate::tr!("生效日期须为 YYYY-MM-DD"));
+                group_errs.push(crate::tr!(
+                    "生效时间须为 YYYY-MM-DD 或带偏移的 RFC 3339 时刻"
+                ));
                 None
             }
         };
@@ -808,8 +815,27 @@ pub fn validate_draft(
                 field_errs.push(crate::tr!("档位上限重复"));
             }
 
+            if tier.off_peak.is_some() != group.schedule.is_some() {
+                field_errs.push(crate::tr!("分时档位须同时提供空闲价与时段"));
+            }
+            if let Some(off_peak) = &tier.off_peak {
+                let pairs = [
+                    (input, off_peak.input),
+                    (output, off_peak.output),
+                    (cache_read, off_peak.cache_read),
+                    (cache_write_5m, off_peak.cache_write_5m),
+                    (cache_write_1h, off_peak.cache_write_1h),
+                ];
+                if pairs
+                    .iter()
+                    .any(|(base, off)| base.is_some_and(|p| p.is_some()) && off.is_none())
+                {
+                    field_errs.push(crate::tr!("已填写高峰价的字段须保留对应空闲价"));
+                }
+            }
             if field_errs.is_empty() {
                 parsed_tiers.push(PriceTier {
+                    off_peak: tier.off_peak.clone(),
                     prompt_max: prompt_max.unwrap(),
                     output_max: output_max.unwrap(),
                     input: input.unwrap(),
@@ -838,7 +864,7 @@ pub fn validate_draft(
 
         if !group_errs.is_empty() {
             errors.group_errors[gidx] = group_errs.join("；");
-        } else if let Some(from) = from_date {
+        } else if let Some(from) = effective_from {
             parsed_tiers.sort_by_key(|tier| {
                 (
                     tier.prompt_max.unwrap_or(u64::MAX),
@@ -846,6 +872,7 @@ pub fn validate_draft(
                 )
             });
             parsed_groups.push(PriceGroup {
+                schedule: group.schedule.clone(),
                 from,
                 service_tier: group.service_tier,
                 tiers: parsed_tiers,
@@ -871,6 +898,7 @@ pub fn validate_draft(
         currency: draft.currency,
         basis: draft.basis,
         matches,
+        normalized_matches: Vec::new(),
         source_url,
         checked: checked.expect("已校验日期合法"),
         groups: parsed_groups,
@@ -1034,6 +1062,117 @@ pub fn service_tier_from_index(index: i32) -> ServiceTier {
         .get(index.max(0) as usize)
         .copied()
         .unwrap_or(ServiceTier::Standard)
+}
+
+fn weekday_label(day: u8) -> &'static str {
+    match day {
+        1 => "周一",
+        2 => "周二",
+        3 => "周三",
+        4 => "周四",
+        5 => "周五",
+        6 => "周六",
+        7 => "周日",
+        _ => "",
+    }
+}
+
+fn format_weekdays(days: &[u8]) -> String {
+    let mut sorted: Vec<u8> = days
+        .iter()
+        .copied()
+        .filter(|d| (1..=7).contains(d))
+        .collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.is_empty() {
+        return String::new();
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut start = sorted[0];
+    let mut end = sorted[0];
+    for &day in &sorted[1..] {
+        if day == end + 1 {
+            end = day;
+            continue;
+        }
+        push_weekday_run(&mut parts, start, end);
+        start = day;
+        end = day;
+    }
+    push_weekday_run(&mut parts, start, end);
+    parts.join(&crate::tr!("、"))
+}
+
+fn push_weekday_run(parts: &mut Vec<String>, start: u8, end: u8) {
+    if start == end {
+        parts.push(crate::tr!(weekday_label(start)));
+    } else if end == start + 1 {
+        parts.push(crate::tr!(weekday_label(start)));
+        parts.push(crate::tr!(weekday_label(end)));
+    } else {
+        parts.push(crate::tr!(
+            "{}至{}",
+            crate::tr!(weekday_label(start)),
+            crate::tr!(weekday_label(end))
+        ));
+    }
+}
+
+fn format_utc_offset(offset_minutes: i16) -> String {
+    if offset_minutes == 0 {
+        return "UTC".to_owned();
+    }
+    let sign = if offset_minutes > 0 { '+' } else { '-' };
+    let abs = offset_minutes.unsigned_abs();
+    let hours = abs / 60;
+    let mins = abs % 60;
+    if mins == 0 {
+        format!("UTC{sign}{hours}")
+    } else {
+        format!("UTC{sign}{hours}:{mins:02}")
+    }
+}
+
+/// 将价格组的时段规则格式化为界面说明行（pricing.md §8.2）。
+pub fn format_schedule_summary(schedule: &pricing::Schedule) -> String {
+    let mut grouped: Vec<(Vec<u8>, Vec<String>)> = Vec::new();
+    for window in &schedule.peak {
+        let mut days: Vec<u8> = window
+            .days
+            .iter()
+            .copied()
+            .filter(|d| (1..=7).contains(d))
+            .collect();
+        days.sort_unstable();
+        days.dedup();
+        if days.is_empty() {
+            continue;
+        }
+        let range = format!("{}–{}", window.start, window.end);
+        if let Some((_, ranges)) = grouped.iter_mut().find(|(k, _)| *k == days) {
+            ranges.push(range);
+        } else {
+            grouped.push((days, vec![range]));
+        }
+    }
+    let sep = crate::tr!("、");
+    let windows_text = grouped
+        .into_iter()
+        .map(|(days, ranges)| format!("{} {}", format_weekdays(&days), ranges.join(&sep)))
+        .collect::<Vec<_>>()
+        .join(&sep);
+    let tz_text = format_utc_offset(schedule.utc_offset_minutes);
+    if schedule.holidays.is_some() {
+        crate::tr!(
+            "高峰：{}（{}），法定节假日除外；其余为空闲",
+            windows_text,
+            tz_text
+        )
+    } else {
+        crate::tr!("高峰：{}（{}）；其余为空闲", windows_text, tz_text)
+    }
 }
 
 /// 计算单组价格的台阶图几何（横轴计档量、纵轴输入单价；同一 `prompt_max` 只画无 `output_max` 的一档）。

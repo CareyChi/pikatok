@@ -859,7 +859,12 @@ fn spawn_with_ops<O: UpdateOps>(
     config: UpdateServiceConfig,
     ops: O,
 ) -> Result<UpdateHandle, UpdateServiceError> {
-    spawn_with_interval(config, ops, Duration::from_secs(5 * 60))
+    let interval = Duration::from_secs(config.settings.check_minutes * 60);
+    spawn_with_interval(config, ops, interval)
+}
+
+fn rescheduled_deadline(last_check_started: Instant, interval: Duration) -> Instant {
+    last_check_started + interval
 }
 
 /// 跳过同步下载、安装或重启占用的全部周期，不补发，保留既有检查节拍。
@@ -902,7 +907,11 @@ fn spawn_with_interval<O: UpdateOps>(
             let mut simulate_update = config.simulate_update;
             let mut pending = VecDeque::new();
             // 首次检查由界面发起，周期检查不受自动安装偏好影响。
-            let mut deadline = Some(Instant::now() + interval);
+            let interval_per_minute = interval / settings.check_minutes as u32;
+            let mut interval = interval;
+            let mut last_check_started = Instant::now();
+            let mut rescheduled_during_flight = false;
+            let mut deadline = Some(last_check_started + interval);
             let mut auto_failures = HashSet::new();
             loop {
                 let command = if let Some(command) = pending.pop_front() {
@@ -928,6 +937,11 @@ fn spawn_with_interval<O: UpdateOps>(
                         let channel_changed = next.channel_for(&config.current_version)
                             != settings.channel_for(&config.current_version);
                         let simulation_disabled = simulate_update && !simulate;
+                        if next.check_minutes != settings.check_minutes {
+                            interval = interval_per_minute * next.check_minutes as u32;
+                            deadline = Some(rescheduled_deadline(last_check_started, interval));
+                            rescheduled_during_flight = flight.is_some();
+                        }
                         if channel_changed
                             && let Some((_, owner)) = &mut flight
                             && matches!(owner.take(), Some(CheckKind::Manual(_)))
@@ -950,7 +964,11 @@ fn spawn_with_interval<O: UpdateOps>(
                         if let Some((_, Some(owner))) = flight.take() {
                             let simulate = simulate_update && matches!(owner, CheckKind::Manual(_));
                             apply_check_result(&worker_shared, &ops, owner, result.resolve(simulate));
-                            deadline = Some(Instant::now() + interval);
+                            if rescheduled_during_flight {
+                                rescheduled_during_flight = false;
+                            } else {
+                                deadline = Some(Instant::now() + interval);
+                            }
                         } else if let Some(due) = deadline {
                             deadline = Some(skip_busy_deadlines(due, Instant::now(), interval));
                         }
@@ -979,6 +997,8 @@ fn spawn_with_interval<O: UpdateOps>(
                                 deadline = Some(skip_busy_deadlines(due, Instant::now(), interval));
                             }
                         } else if matches!(kind, CheckKind::Periodic) {
+                            last_check_started = Instant::now();
+                            rescheduled_during_flight = false;
                             flight = Some((channel, Some(kind)));
                             let (ops, config, finished) = (&ops, &config, finished.clone());
                             scope.spawn(move || {
@@ -987,6 +1007,7 @@ fn spawn_with_interval<O: UpdateOps>(
                             });
                         } else {
                             worker_shared.set_state(UpdateState::Checking);
+                            last_check_started = Instant::now();
                             let result = ops.check(channel, &config.current_version, &config.os, &config.arch, simulate_update);
                             apply_check_result(&worker_shared, &ops, kind, result);
                             deadline = Some(Instant::now() + interval);
@@ -1507,6 +1528,7 @@ mod tests {
             settings: UpdateSettings {
                 automatic: false,
                 channel: Some(UpdateChannel::Release),
+                ..UpdateSettings::default()
             },
             simulate_update: false,
             allow_self_update: true,
@@ -1536,6 +1558,52 @@ mod tests {
                 return states;
             }
         }
+    }
+
+    #[test]
+    fn changing_interval_reschedules_periodic_checks() {
+        for (initial, changed, wait_before_change, no_check_after_change) in
+            [(10, 5, 250, 0), (5, 10, 30, 220)]
+        {
+            let temp = TempDir::new();
+            let mut config = test_config(&temp);
+            config.settings.check_minutes = initial;
+            let mut next = config.settings.clone();
+            next.check_minutes = changed;
+            let (tx, checks) = unbounded();
+            let mut ops = FakeOps::new();
+            ops.check_fn = Box::new(move |_, _, _, _, _| {
+                tx.send(()).unwrap();
+                Ok(UpdateCheckOutcome::UpToDate)
+            });
+            let handle =
+                spawn_with_interval(config, ops, Duration::from_millis(initial * 40)).unwrap();
+            handle.trigger_auto_check().unwrap();
+            checks.recv_timeout(Duration::from_secs(1)).unwrap();
+            thread::sleep(Duration::from_millis(wait_before_change));
+            handle.apply_settings(next, false).unwrap();
+            if no_check_after_change > 0 {
+                assert!(
+                    checks
+                        .recv_timeout(Duration::from_millis(no_check_after_change))
+                        .is_err()
+                );
+            }
+            checks.recv_timeout(Duration::from_millis(500)).unwrap();
+            handle.stop().unwrap();
+        }
+    }
+
+    #[test]
+    fn changed_interval_uses_last_check_start() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(600);
+        assert!(rescheduled_deadline(start, Duration::from_secs(300)) <= now);
+        assert_eq!(
+            rescheduled_deadline(start, Duration::from_secs(1800)),
+            start + Duration::from_secs(1800)
+        );
+        assert!(rescheduled_deadline(start, Duration::from_secs(1800)) > now);
     }
 
     #[test]
@@ -1777,6 +1845,7 @@ mod tests {
                 UpdateSettings {
                     automatic: false,
                     channel: Some(UpdateChannel::Release),
+                    ..UpdateSettings::default()
                 },
                 false,
             )
@@ -2029,6 +2098,7 @@ mod tests {
                 UpdateSettings {
                     automatic: false,
                     channel: Some(UpdateChannel::Release),
+                    ..UpdateSettings::default()
                 },
                 false,
             )
@@ -2388,6 +2458,7 @@ mod tests {
                 UpdateSettings {
                     automatic: true,
                     channel: Some(UpdateChannel::Release),
+                    ..UpdateSettings::default()
                 },
                 false,
             )
@@ -2823,6 +2894,7 @@ mod tests {
                 UpdateSettings {
                     automatic: false,
                     channel: Some(UpdateChannel::Nightly),
+                    ..UpdateSettings::default()
                 },
                 false,
             )

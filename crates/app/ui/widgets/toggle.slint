@@ -1,4 +1,5 @@
 // 开关：默认 / 悬停 / 按下 / 禁用 / 聚焦五种状态。
+import { FocusPolicy } from "focus_policy.slint";
 import { Theme } from "../theme.slint";
 
 export component Toggle {
@@ -27,16 +28,23 @@ export component Toggle {
     accessible-checkable: true;
     accessible-checked: root.checked;
 
-    private property <float> checked_t: root.enabled && root.checked ? 1 : 0;
-    animate checked_t { duration: Theme.motion_hover; easing: ease-out; }
+    // 只有点击过的开关才过渡：首次显示与数据读入直接处于终态
+    private property <bool> armed: false;
+    // 圆点位置、圆点颜色与轨道底色同由 checked_t 驱动
+    private property <float> checked_t: root.checked ? 1 : 0;
+    animate checked_t { duration: root.armed ? Theme.motion_popup : 0ms; easing: ease-in-out; }
     private property <float> hover_t: root.enabled && root.hovered ? 1 : 0;
     animate hover_t { duration: root.enabled && root.hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+
+    // 元素换到别的数据行时由使用方调用，避免把换行当作开关切换播放过渡
+    public function settle() {
+        root.armed = false;
+    }
 
     private property <color> track: !root.enabled ? Theme.disabled_surface
         : Theme.charge.mix(Theme.charge_off, root.checked_t);
     private property <color> knob: !root.enabled ? Theme.disabled_text
-        : root.checked ? Theme.on_charge
-        : Theme.text_dim;
+        : Theme.on_charge.mix(Theme.text_dim, root.checked_t);
 
     i-track := Rectangle {
         border-radius: Theme.radius_control * 2;
@@ -50,14 +58,20 @@ export component Toggle {
         width: 14px;
         height: 14px;
         border-radius: Theme.radius_toggle;
-        x: root.checked ? root.width - self.width - Theme.border_width : Theme.border_width;
+        x: Theme.border_width + root.checked_t * (root.width - self.width - Theme.border_width * 2);
         y: (root.height - self.height) / 2;
         background: root.knob;
     }
 
     i-touch := TouchArea {
         enabled: root.enabled;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
+            }
+        }
         clicked => {
+            root.armed = true;
             root.checked = !root.checked;
             root.toggled();
         }
@@ -76,7 +90,7 @@ export component Toggle {
         }
     }
 
-    if root.focused && root.enabled : Rectangle {
+    if ((i-focus.has-focus && FocusPolicy.ring) || root.preview_focus) && root.enabled : Rectangle {
         x: -Theme.focus_ring_width;
         y: -Theme.focus_ring_width;
         width: parent.width + Theme.focus_ring_width * 2;

@@ -700,12 +700,13 @@ pub fn reprice_with_state(
     let groups = groups
         .iter()
         .map(|(provider, model)| (None, provider.as_deref(), model.as_str()));
-    reprice_transaction(connection, groups, digests, pricer, tz)
+    reprice_transaction(connection, groups, &[], digests, pricer, tz)
 }
 
 pub(crate) fn reprice_scoped_with_state(
     connection: &mut Connection,
     groups: &[model::RepriceGroup],
+    legacy_before: &[(model::RepriceGroup, model::PriceFrom)],
     digests: Option<&BTreeMap<String, String>>,
     pricer: &Pricer,
     tz: &TimeZone,
@@ -717,12 +718,13 @@ pub(crate) fn reprice_scoped_with_state(
             group.model.as_str(),
         )
     });
-    reprice_transaction(connection, groups, digests, pricer, tz)
+    reprice_transaction(connection, groups, legacy_before, digests, pricer, tz)
 }
 
 fn reprice_transaction<'a>(
     connection: &mut Connection,
     groups: impl IntoIterator<Item = (Option<&'a str>, Option<&'a str>, &'a str)>,
+    legacy_before: &[(model::RepriceGroup, model::PriceFrom)],
     digests: Option<&BTreeMap<String, String>>,
     pricer: &Pricer,
     tz: &TimeZone,
@@ -732,6 +734,40 @@ fn reprice_transaction<'a>(
     let mut affected = BTreeSet::new();
     for (plugin_id, provider, model) in groups {
         reprice_group(&tx, plugin_id, provider, model, pricer, tz, &mut affected)?;
+    }
+    for (group, first) in legacy_before {
+        let at = first.timestamp();
+        // 按库存整数毫秒上取整，使亚毫秒生效时刻也保留严格的 < 比较。
+        let ms = at.as_millisecond();
+        let cutoff = if Timestamp::from_millisecond(ms)? < at {
+            ms + 1
+        } else {
+            ms
+        };
+        let mut stmt = tx.prepare_cached(
+            "UPDATE usage_events SET status = ?1
+             WHERE provider IS ?2 AND model = ?3 AND plugin_id = ?4
+               AND status <> 0 AND status = ?5 AND ts < ?6
+             RETURNING ts",
+        )?;
+        let timestamps = stmt.query_map(
+            params![
+                i64::from(PricingStatus::NoEffectivePrice),
+                group.provider.as_deref(),
+                group.model,
+                group.plugin_id,
+                i64::from(PricingStatus::UnpricedVariant),
+                cutoff,
+            ],
+            |row| row.get::<_, i64>(0),
+        )?;
+        for timestamp in timestamps {
+            affected.insert(
+                Timestamp::from_millisecond(timestamp?)?
+                    .to_zoned(tz.clone())
+                    .date(),
+            );
+        }
     }
     rebuild_days(&tx, &affected, tz)?;
     if let Some(digests) = digests {

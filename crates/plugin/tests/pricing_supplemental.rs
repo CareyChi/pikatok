@@ -65,14 +65,13 @@ fn third_party_shapes_keep_provider_namespaces_and_exact_scientific_notation() {
     assert_input(&models, "deepseek-flash", 300_000);
     assert_input(&models, "minimax-m4", 800_000);
     assert_input(&models, "openrouter/anthropic/claude-sonnet-5-5", 3_000_000);
-    let router = r#"{"data":[
-        {"id":"prime-intellect/intellect-4","pricing":{"prompt":"1e-7","completion":"4e-7","input_cache_read":"1e-8"}},
-        {"id":"meta/muse-glimmer-1.5","pricing":{"prompt":"3e-7","completion":"1.2e-6","input_cache_read":"4e-8"}}
-    ]}"#;
+    let router = include_str!("../../../plugins/openrouter/fixtures/pricing/models.json");
+    let models = extract_sample("openrouter", router);
+    assert_input(&models, "openrouter/meta/muse-glimmer-1.5", 300_000);
     assert_input(
-        &extract_sample("openrouter", router),
-        "openrouter/meta/muse-glimmer-1.5",
-        300_000,
+        &models,
+        "openrouter/~deepseek/deepseek-pro-latest",
+        1_320_000,
     );
 }
 

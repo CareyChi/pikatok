@@ -21,8 +21,8 @@ use app::bridge::main_window::general::{
     UpdateCommands, attach_update_settings, refresh_rate_text,
 };
 use app::bridge::main_window::ui::{
-    AboutData, AppearanceData, CurrencyData, MainWindow, RefreshData, StartupData, StorageData,
-    StoragePurgeState, Theme, ThemeMode,
+    AboutData, AppearanceData, CurrencyData, DeveloperData, MainWindow, RangePreset, RefreshData,
+    StartupData, StorageData, StoragePurgeState, Theme, ThemeMode,
 };
 use app::bridge::main_window::views::{MainViews, SharedSettings, ViewEnv};
 use app::bridge::main_window::{RangeRulerState, range_model::RangeSelection};
@@ -201,6 +201,108 @@ fn scroll_to(window: &MainWindow, adapter: &MinimalSoftwareWindow, anchor: u8) {
     window.window().dispatch_event(WindowEvent::PointerExited);
 }
 
+fn click(window: &MainWindow, x: f32, y: f32) {
+    let position = LogicalPosition::new(x, y);
+    let button = PointerEventButton::Left;
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    window.window().dispatch_event(WindowEvent::PointerExited);
+}
+
+/// 动画结束后的画面。
+fn settled(tasks: &Receiver<Task>, adapter: &MinimalSoftwareWindow) -> (u32, u32, Vec<Rgb>) {
+    render(adapter);
+    pump_for(tasks, Duration::from_millis(400));
+    render(adapter)
+}
+
+/// 两帧之间不同像素的外接矩形：左、上、右、下（均含）。
+fn changed_box(
+    before: &(u32, u32, Vec<Rgb>),
+    after: &(u32, u32, Vec<Rgb>),
+) -> Option<(u32, u32, u32, u32)> {
+    let width = before.0;
+    before
+        .2
+        .iter()
+        .zip(&after.2)
+        .enumerate()
+        .filter(|(_, (a, b))| a.0 != b.0)
+        .map(|(index, _)| (index as u32 % width, index as u32 / width))
+        .fold(None, |found, (x, y)| {
+            Some(match found {
+                None => (x, y, x, y),
+                Some((left, top, right, bottom)) => {
+                    (left.min(x), top.min(y), right.max(x), bottom.max(y))
+                }
+            })
+        })
+}
+
+/// 切换手动刷新间隔的取值，返回画面中随之变化的区域；控件不存在时为 `None`。
+fn usage_select_area(
+    window: &MainWindow,
+    adapter: &MinimalSoftwareWindow,
+    tasks: &Receiver<Task>,
+) -> Option<(u32, u32, u32, u32)> {
+    let refresh = window.global::<RefreshData>();
+    let index = refresh.get_usage_index();
+    let before = settled(tasks, adapter);
+    refresh.set_usage_index((index + 2) % 5);
+    let after = settled(tasks, adapter);
+    refresh.set_usage_index(index);
+    changed_box(&before, &after)
+}
+
+/// 切换定价自动获取间隔的取值，返回画面中随之变化的区域；控件不存在时为 `None`。
+fn price_refresh_select_area(
+    window: &MainWindow,
+    adapter: &MinimalSoftwareWindow,
+    tasks: &Receiver<Task>,
+) -> Option<(u32, u32, u32, u32)> {
+    let developer = window.global::<DeveloperData>();
+    let index = developer.get_price_refresh_index();
+    let before = settled(tasks, adapter);
+    developer.set_price_refresh_index((index + 1) % 4);
+    let after = settled(tasks, adapter);
+    developer.set_price_refresh_index(index);
+    changed_box(&before, &after)
+}
+
+/// 切换更新检测频率的取值，返回画面中随之变化的区域；控件不存在时为 `None`。
+fn update_check_select_area(
+    window: &MainWindow,
+    adapter: &MinimalSoftwareWindow,
+    tasks: &Receiver<Task>,
+) -> Option<(u32, u32, u32, u32)> {
+    let developer = window.global::<DeveloperData>();
+    let index = developer.get_update_check_index();
+    let before = settled(tasks, adapter);
+    developer.set_update_check_index((index + 1) % 4);
+    let after = settled(tasks, adapter);
+    developer.set_update_check_index(index);
+    changed_box(&before, &after)
+}
+
+/// 切换 Tab 键切换焦点开关，返回画面中随之变化的区域；控件不存在时为 `None`。
+fn tab_focus_toggle_area(
+    window: &MainWindow,
+    adapter: &MinimalSoftwareWindow,
+    tasks: &Receiver<Task>,
+) -> Option<(u32, u32, u32, u32)> {
+    let developer = window.global::<DeveloperData>();
+    let enabled = developer.get_tab_focus();
+    let before = settled(tasks, adapter);
+    developer.set_tab_focus(!enabled);
+    let after = settled(tasks, adapter);
+    developer.set_tab_focus(enabled);
+    changed_box(&before, &after)
+}
+
 fn set_settings_open(window: &MainWindow, open: bool) {
     window.set_settings_open(open);
     window.invoke_settings_toggled(open);
@@ -298,6 +400,7 @@ fn general_settings_sections() {
     }))
     .unwrap();
     let window = MainWindow::new().unwrap();
+    window.set_tab_focus_enabled(true);
     window.show().unwrap();
     adapter.set_size(LogicalSize::new(1160.0, 640.0));
     window
@@ -339,6 +442,18 @@ fn general_settings_sections() {
     let appearance = window.global::<AppearanceData>();
     let startup = window.global::<StartupData>();
     let storage = window.global::<StorageData>();
+    let developer = window.global::<DeveloperData>();
+
+    // —— 三个新增设置的默认值 ——
+    assert!(window.get_peak_pricing());
+    assert!(settings.get().pricing.peak_pricing);
+    assert_eq!(developer.get_price_refresh_index(), 2);
+    assert_eq!(settings.get().pricing.refresh_minutes, 30);
+    assert_eq!(developer.get_update_check_index(), 0);
+    assert_eq!(settings.get().update.check_minutes, 5);
+    assert!(!developer.get_tab_focus());
+    assert!(!settings.get().developer.tab_focus);
+    assert!(!window.get_tab_focus_enabled());
 
     // —— 打开设置：整体读取 ——
     window.set_settings_open(true);
@@ -489,21 +604,107 @@ fn general_settings_sections() {
     let refresh = window.global::<RefreshData>();
     assert_eq!(refresh.get_usage_index(), 1);
     assert_eq!(refresh.get_quota_index(), 0);
-    refresh.invoke_usage_selected(2);
+    // 手动刷新间隔、定价自动获取间隔与 Tab 键切换焦点在开发者分段：未解锁时整页都没有这些控件
+    assert!(!developer.get_unlocked());
+    adapter.set_size(LogicalSize::new(1160.0, 4000.0));
+    assert_eq!(usage_select_area(&window, &adapter, &tasks), None);
+    assert_eq!(price_refresh_select_area(&window, &adapter, &tasks), None);
+    assert_eq!(update_check_select_area(&window, &adapter, &tasks), None);
+    assert_eq!(tab_focus_toggle_area(&window, &adapter, &tasks), None);
+    adapter.set_size(LogicalSize::new(1160.0, 640.0));
+    developer.set_unlocked(true);
+    // 开发者锚点排在关于之后
+    scroll_to(&window, &adapter, 6);
+    assert!(price_refresh_select_area(&window, &adapter, &tasks).is_some());
+    assert!(update_check_select_area(&window, &adapter, &tasks).is_some());
+    assert!(tab_focus_toggle_area(&window, &adapter, &tasks).is_some());
+    let (left, top, right, bottom) =
+        usage_select_area(&window, &adapter, &tasks).expect("解锁后应有手动刷新间隔");
+    let theme = window.global::<Theme>();
+    let x = (left + right) as f32 / 2.0;
+    let y = (top + bottom) as f32 / 2.0;
+    click(&window, x, y);
+    render(&adapter);
+    // 展开后点第三项（10 秒）
+    click(
+        &window,
+        x,
+        y + theme.get_control_height() / 2.0 + theme.get_row_height_list() * 2.5,
+    );
     assert_eq!(settings.get().general.usage_refresh_secs, 10);
+    window.set_peak_pricing(false);
+    window.invoke_peak_pricing_toggled(false);
+    assert!(!settings.get().pricing.peak_pricing);
+    developer.set_price_refresh_index(0);
+    developer.invoke_price_refresh_selected(0);
+    assert_eq!(settings.get().pricing.refresh_minutes, 5);
+    developer.set_update_check_index(2);
+    developer.invoke_update_check_selected(2);
+    assert_eq!(settings.get().update.check_minutes, 30);
+    developer.set_tab_focus(true);
+    developer.invoke_tab_focus_toggled(true);
+    assert!(settings.get().developer.tab_focus);
+    assert!(window.get_tab_focus_enabled());
     refresh.invoke_quota_selected(6);
     assert_eq!(settings.get().quota.quota_refresh_secs, Some(0));
     pump_until(&tasks, "刷新间隔落盘", || {
         fs::read_to_string(&settings_path).is_ok_and(|text| {
-            text.contains("usage_refresh_secs = 10") && text.contains("quota_refresh_secs = 0")
+            text.contains("usage_refresh_secs = 10")
+                && text.contains("quota_refresh_secs = 0")
+                && text.contains("peak_pricing = false")
+                && text.contains("refresh_minutes = 5")
+                && text.contains("check_minutes = 30")
+                && text.contains("tab_focus = true")
         })
     });
+    let (reloaded, issue) = Settings::load(&settings_path).unwrap();
+    assert!(issue.is_none());
+    assert!(!reloaded.pricing.peak_pricing);
+    assert_eq!(reloaded.pricing.refresh_minutes, 5);
+    assert_eq!(reloaded.update.check_minutes, 30);
+    assert!(reloaded.developer.tab_focus);
     // 选回缺省：按插件建议，不再写该键
     refresh.invoke_quota_selected(0);
     assert_eq!(settings.get().quota.quota_refresh_secs, None);
     pump_until(&tasks, "清除额度查询间隔", || {
         fs::read_to_string(&settings_path).is_ok_and(|text| !text.contains("quota_refresh_secs"))
     });
+
+    developer.set_unlocked(false);
+
+    // —— 概览页峰谷开关：最小宽度与常用宽度下不与“自定义”重叠且右对齐 ——
+    set_settings_open(&window, false);
+    for width in [window.get_window_min_width(), 1280.0] {
+        adapter.set_size(LogicalSize::new(width, 732.0));
+        window.set_active_preset(RangePreset::Today);
+        let preset_before = settled(&tasks, &adapter);
+        window.set_active_preset(RangePreset::Custom);
+        let preset_after = settled(&tasks, &adapter);
+        let custom_box =
+            changed_box(&preset_before, &preset_after).expect("切换自定义范围应有像素变化");
+
+        window.set_peak_pricing(true);
+        let peak_before = settled(&tasks, &adapter);
+        window.set_peak_pricing(false);
+        let peak_after = settled(&tasks, &adapter);
+        let peak_box = changed_box(&peak_before, &peak_after).expect("切换峰谷计价应有像素变化");
+
+        assert!(
+            peak_box.0 > custom_box.2,
+            "宽度 {width} 下峰谷开关左缘 {} 不得与自定义按钮右缘 {} 重叠",
+            peak_box.0,
+            custom_box.2
+        );
+        let right_margin = width - peak_box.2 as f32;
+        let expected_margin = window.global::<Theme>().get_space_16();
+        assert!(
+            (right_margin - expected_margin).abs() <= 2.0,
+            "宽度 {width} 下峰谷开关右边距 {right_margin} 应与 {expected_margin} 对齐"
+        );
+    }
+    window.set_active_preset(RangePreset::Last7d);
+    adapter.set_size(LogicalSize::new(1160.0, 640.0));
+    set_settings_open(&window, true);
 
     // —— 更新设置：自动检查开关与更新通道 ——
     about.set_update_automatic(true);
@@ -573,6 +774,31 @@ fn general_settings_sections() {
         });
         about.invoke_automatic_toggled(false);
         assert!(!settings.get().update.automatic);
+        // 说明文字只在每日构建时出现在开关右侧
+        scroll_to(&window, &adapter, 5);
+        let forced = settled(&tasks, &adapter);
+        about.set_update_automatic_locked(false);
+        let unlocked = settled(&tasks, &adapter);
+        about.set_update_automatic_locked(true);
+        let (left, top, right, bottom) =
+            changed_box(&unlocked, &forced).expect("锁定前后画面应不同");
+        let theme = window.global::<Theme>();
+        assert!((bottom - top) as f32 <= theme.get_control_height());
+        // 开关宽 36：其右侧在正式版时只有底色，每日构建时有文字
+        let beside = |frame: &(u32, u32, Vec<Rgb>)| {
+            let mut colors = Vec::new();
+            for y in top..=bottom {
+                for x in left + 37..=right {
+                    colors.push(frame.2[(y * frame.0 + x) as usize].0);
+                }
+            }
+            colors.sort_unstable();
+            colors.dedup();
+            colors.len()
+        };
+        assert!(right > left + 100, "开关右侧应有说明文字");
+        assert_eq!(beside(&unlocked), 1);
+        assert!(beside(&forced) > 1);
         about.invoke_channel_selected(0);
         pump_until(
             &tasks,
@@ -669,6 +895,10 @@ fn general_settings_sections() {
     currency.set_display_index(0);
     currency.invoke_display_selected(0);
     assert!(currency.get_save_failed());
+    window.set_peak_pricing(true);
+    window.invoke_peak_pricing_toggled(true);
+    assert!(!window.get_peak_pricing());
+    assert!(developer.get_save_failed());
     pump_for(&tasks, Duration::from_millis(300));
     assert_eq!(fs::read_to_string(&settings_path).unwrap(), broken);
 

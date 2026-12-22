@@ -399,6 +399,7 @@ fn profiles_section_and_switch_dialog() {
     }))
     .unwrap();
     let window = MainWindow::new().unwrap();
+    window.set_tab_focus_enabled(true);
     window.show().unwrap();
     adapter.set_size(LogicalSize::new(1160.0, 640.0));
     window

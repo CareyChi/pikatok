@@ -2,10 +2,10 @@
 //!
 //! 所有数据库打开、只读查询、插件清单与价格表读取都在后台线程完成，不阻塞界面线程。
 
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use jiff::tz::TimeZone;
-use pricing::{PriceMatcher, PriceTable};
+use pricing::{PriceMatcher, PriceTable, PricingPolicy};
 use store::{
     LedgerCursor, LedgerFilter, LedgerPage, LedgerStatusFilter, StoreError, UsageDimension,
     UsageGroup, UsageRange, open_read_only, query_first_usage_day, query_ledger_page,
@@ -13,28 +13,125 @@ use store::{
 };
 
 use super::format::GroupExpandTarget;
-use crate::bridge::main_window::{
-    plugin_meta::{PluginMetas, read_plugin_metas},
-    range_model::RangeSnapshot,
+use crate::bridge::main_window::{plugin_meta::PluginMetas, range_model::RangeSnapshot};
+use crate::{
+    pricing_sync::{
+        effective_plugin_price_table, load_builtin, load_price_layers, parse_embedded_prices,
+        pricing_policy,
+    },
+    resources::builtin_plugins,
+    usage::{UsageError, load_plugin_registry},
 };
-use crate::pricing_sync::load_effective_table;
 
 /// 展开组的明细每页条数：键集分页按需加载，避免整表载入。
 pub const DETAIL_PAGE_SIZE: usize = 200;
 
-/// 生效价格表及其匹配器（内置层与用户覆盖合并）。
-#[derive(Clone)]
-pub struct EffectivePricing {
+/// 表与索引共用同一份定价数据，每份快照中各构建一次。
+pub struct IndexedPrices {
     pub table: Arc<PriceTable>,
-    pub matcher: Arc<PriceMatcher>,
+    pub matcher: PriceMatcher,
+}
+
+impl IndexedPrices {
+    fn new(table: Arc<PriceTable>) -> Self {
+        Self {
+            matcher: PriceMatcher::new(Arc::clone(&table)),
+            table,
+        }
+    }
+}
+
+pub struct EffectivePricing {
+    pub global: IndexedPrices,
+    scoped: BTreeMap<String, IndexedPrices>,
+    pub policy: PricingPolicy,
 }
 
 impl EffectivePricing {
-    /// 读取内置层并合并 `data_dir/pricing-overrides.json`（若存在且有效）。
-    pub fn load(data_dir: &Path) -> Self {
-        let table = load_effective_table(data_dir).table;
-        let matcher = Arc::new(PriceMatcher::new(Arc::clone(&table)));
-        Self { table, matcher }
+    /// 与写账计价器相同：先查请求所属插件的表，未命中时再查全局表。
+    pub fn for_row(&self, row: &store::LedgerRow) -> &IndexedPrices {
+        self.scoped
+            .get(&row.plugin_id)
+            .filter(|prices| {
+                prices
+                    .matcher
+                    .find(row.provider.as_deref(), &row.model)
+                    .is_some()
+            })
+            .unwrap_or(&self.global)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct LedgerSource<'a> {
+    pub db_path: &'a Path,
+    pub data_dir: &'a Path,
+    pub peak_pricing: bool,
+}
+
+impl LedgerSource<'_> {
+    fn metadata(&self) -> Result<(EffectivePricing, PluginMetas), UsageError> {
+        let source = load_builtin(self.data_dir);
+        let (plugins, _) = load_plugin_registry(
+            self.db_path,
+            builtin_plugins(),
+            &self.data_dir.join("plugins"),
+        )?;
+        let (table, overrides, _) = load_price_layers(self.data_dir, &source.table);
+        Ok(EffectivePricing::with_plugins(
+            &source.table,
+            table,
+            overrides.as_ref(),
+            &plugins,
+            self.peak_pricing,
+        ))
+    }
+}
+
+impl EffectivePricing {
+    fn with_plugins(
+        source: &PriceTable,
+        table: Arc<PriceTable>,
+        overrides: Option<&PriceTable>,
+        plugins: &[plugin::LoadedPlugin],
+        peak_pricing: bool,
+    ) -> (Self, PluginMetas) {
+        let mut metas = PluginMetas::default();
+        let mut scoped = BTreeMap::new();
+        for plugin in plugins {
+            let Some(manifest) = &plugin.manifest else {
+                continue;
+            };
+            metas.insert_manifest(&plugin.id, manifest);
+            if plugin.authorized()
+                && let Some(raw) = &manifest.plugin.prices_json
+                && let Ok(table) = parse_embedded_prices(&plugin.source, raw).and_then(|embedded| {
+                    effective_plugin_price_table(
+                        source,
+                        overrides,
+                        &embedded,
+                        manifest.plugin.prices_priority,
+                    )
+                })
+            {
+                scoped.insert(plugin.id.clone(), IndexedPrices::new(Arc::new(table)));
+            }
+        }
+        let policy = pricing_policy(
+            peak_pricing,
+            plugins
+                .iter()
+                .filter(|p| p.authorized())
+                .filter_map(|p| p.manifest.as_ref()),
+        );
+        (
+            Self {
+                global: IndexedPrices::new(table),
+                scoped,
+                policy,
+            },
+            metas,
+        )
     }
 }
 
@@ -112,23 +209,21 @@ pub fn build_detail_filter(
 
 /// 后台执行汇总查询：读取当前维度汇总、插件元信息与生效价格表。
 pub fn load_groups(
-    db_path: &Path,
-    data_dir: &Path,
+    source: LedgerSource<'_>,
     dimension: UsageDimension,
     selection: RangeSnapshot,
     tz: &TimeZone,
     plugin_id: Option<&str>,
     status: LedgerStatusFilter,
-) -> Result<GroupsLoadResult, StoreError> {
-    let conn = open_read_only(db_path)?;
-    let tx = conn.unchecked_transaction()?;
+) -> Result<GroupsLoadResult, UsageError> {
+    let conn = open_read_only(source.db_path)?;
+    let tx = conn.unchecked_transaction().map_err(StoreError::from)?;
     let range = selection.resolve(|| query_first_usage_day(&tx))?.range;
     let groups = query_usage_groups(&tx, dimension, range, tz, plugin_id, status)?;
     let hidden_columns = load_hidden_columns(&tx, range, plugin_id)?;
-    tx.commit()?;
+    tx.commit().map_err(StoreError::from)?;
     let unpriced_total = groups.iter().map(|group| group.unpriced_requests).sum();
-    let pricing = EffectivePricing::load(data_dir);
-    let plugin_metas = read_plugin_metas(data_dir).unwrap_or_default();
+    let (pricing, plugin_metas) = source.metadata()?;
     Ok(GroupsLoadResult {
         range,
         groups,
@@ -180,16 +275,15 @@ pub fn build_request_filter(
 
 /// 后台读取“请求”维度的范围、元信息与前 `limit` 条请求（按时间从新到旧）。
 pub fn load_requests(
-    db_path: &Path,
-    data_dir: &Path,
+    source: LedgerSource<'_>,
     selection: RangeSnapshot,
     tz: &TimeZone,
     plugin_id: Option<&str>,
     status: LedgerStatusFilter,
     limit: usize,
-) -> Result<RequestsLoadResult, StoreError> {
-    let conn = open_read_only(db_path)?;
-    let tx = conn.unchecked_transaction()?;
+) -> Result<RequestsLoadResult, UsageError> {
+    let conn = open_read_only(source.db_path)?;
+    let tx = conn.unchecked_transaction().map_err(StoreError::from)?;
     let range = selection.resolve(|| query_first_usage_day(&tx))?.range;
     let filter = build_request_filter(range, tz, plugin_id.map(str::to_owned), status)?;
     let page = query_ledger_page(&tx, &filter, None, limit)?;
@@ -198,9 +292,8 @@ pub fn load_requests(
     let t = summary.totals.tokens;
     let hidden_columns = hidden_columns(plugin_id, t.input, t.cache_write_5m, t.cache_write_1h);
     let unpriced_total = summary.unpriced_requests;
-    tx.commit()?;
-    let pricing = EffectivePricing::load(data_dir);
-    let plugin_metas = read_plugin_metas(data_dir).unwrap_or_default();
+    tx.commit().map_err(StoreError::from)?;
+    let (pricing, plugin_metas) = source.metadata()?;
     Ok(RequestsLoadResult {
         range,
         page,
@@ -230,3 +323,7 @@ mod column_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "query_price_tests.rs"]
+mod price_tests;

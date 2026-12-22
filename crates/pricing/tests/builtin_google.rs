@@ -6,10 +6,10 @@ use common::vendor_table;
 use model::{Granularity, ServiceTier, TokenCounts, UsageRecord};
 use pricing::{CalcError, PriceMatcher, calculate};
 
-/// 原文页面未列出的 gemini-4-argon 保持 2026-12-08，其余已对照条目为 2026-12-19。
+/// Argon 的官方介绍价与当前价另于 12-22 核对。
 fn expected_checked(id: &str) -> &'static str {
     match id {
-        "gemini-4-argon" => "2026-12-08",
+        "gemini-4-argon" => "2026-12-22",
         _ => "2026-12-19",
     }
 }
@@ -142,7 +142,13 @@ fn gemini_4_carbon_and_argon_effective_dates() {
         .iter()
         .map(|g| (g.service_tier, g.from.to_string()))
         .collect();
-    assert_eq!(argon_groups.len(), 2);
+    assert_eq!(argon_groups.len(), 3);
+    assert!(argon_groups.contains(&(ServiceTier::Standard, "2026-09-30".to_string())));
+    let intro = &argon.groups[0].tiers[0];
+    assert_eq!(
+        (intro.input, intro.output, intro.cache_read),
+        (Some(2_000_000), Some(10_000_000), Some(100_000))
+    );
     assert!(argon_groups.contains(&(ServiceTier::Standard, "2026-12-01".to_string())));
     assert!(argon_groups.contains(&(ServiceTier::Priority, "2026-12-01".to_string())));
 }

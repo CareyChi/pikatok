@@ -26,6 +26,8 @@ fn copy_builtin_data() {
     let prices = manifest_dir.join("../pricing/data/prices.json");
     println!("cargo:rerun-if-changed={}", plugins.display());
     println!("cargo:rerun-if-changed={}", prices.display());
+    let holidays = manifest_dir.join("../pricing/data/holidays.json");
+    println!("cargo:rerun-if-changed={}", holidays.display());
 
     // OUT_DIR 位于 <输出目录>/build/ 之下，层数随 cargo 版本不同。
     let out_dir = env::var_os("OUT_DIR").expect("缺少 OUT_DIR");
@@ -44,7 +46,11 @@ fn copy_builtin_data() {
     }
     fs::create_dir_all(builtin.join("plugins")).expect("创建内置数据目录失败");
     fs::copy(&prices, builtin.join("prices.json")).expect("复制内置价格表失败");
-    let mut inventory = vec![("prices.json".to_owned(), prices)];
+    fs::copy(&holidays, builtin.join("holidays.json")).expect("复制内置节假日表失败");
+    let mut inventory = vec![
+        ("prices.json".to_owned(), prices),
+        ("holidays.json".to_owned(), holidays),
+    ];
     for entry in fs::read_dir(&plugins).expect("读取内置插件目录失败") {
         let entry = entry.expect("读取内置插件目录项失败");
         let manifest = entry.path().join("plugin.toml");
@@ -61,7 +67,7 @@ fn copy_builtin_data() {
     }
     // 内置清单应与 CI 发布的文件逐字匹配；表由已编译的这个版本持有，
     // 不依赖可能因崩溃而被截断或因替换而不再可信的磁盘清单。
-    assert!(inventory.len() > 1, "缺少内置插件清单");
+    assert!(inventory.len() > 2, "缺少内置插件清单");
     inventory.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let mut generated = String::from("const UPDATE_INVENTORY: &[(&str, &[u8])] = &[\n");
     for (relative, source) in inventory {

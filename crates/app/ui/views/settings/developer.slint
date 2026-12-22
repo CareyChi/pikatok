@@ -1,17 +1,38 @@
 // 设置：开发者分段（ui.md §4.6；dev-ui.md U40A）。
 import { Theme } from "../../theme.slint";
 import { Toggle } from "../../widgets/toggle.slint";
+import { Select } from "../../widgets/select.slint";
+import { RefreshData } from "refresh.slint";
 import { StorageData, WrappedText } from "data.slint";
 import { SectionHeading, FieldRow, FieldText, ErrorText } from "currency.slint";
 
 export global DeveloperData {
     in-out property <bool> unlocked;
     in-out property <bool> simulate_update;
+    // 定价自动获取间隔的选项序号：0 为 5 分钟，1 为 10 分钟，2 为 30 分钟（缺省），3 为 60 分钟
+    in-out property <int> price_refresh_index: 2;
+    // 更新检测频率的选项序号：0 为 5 分钟（缺省），1 为 10 分钟，2 为 30 分钟，3 为 60 分钟
+    in-out property <int> update_check_index: 0;
+    in-out property <bool> tab_focus;
+    in property <bool> save_failed;
+
     callback simulate_toggled(bool);
+    callback price_refresh_selected(int);
+    callback update_check_selected(int);
+    callback tab_focus_toggled(bool);
 }
 
 export component DeveloperSection inherits VerticalLayout {
     spacing: Theme.space_8;
+
+    // 选项顺序与 general.rs 中的取值表一致
+    private property <[string]> usage_intervals: [
+        @tr("2 秒"), @tr("5 秒"), @tr("10 秒"), @tr("30 秒"), @tr("60 秒"),
+    ];
+    // 选项顺序与 general.rs 中的取值表一致
+    private property <[string]> price_intervals: [
+        @tr("5 分钟"), @tr("10 分钟"), @tr("30 分钟"), @tr("60 分钟"),
+    ];
 
     SectionHeading {
         text: @tr("开发者");
@@ -26,6 +47,71 @@ export component DeveloperSection inherits VerticalLayout {
                 DeveloperData.simulate_toggled(self.checked);
             }
         }
+    }
+
+    FieldRow {
+        label: @tr("手动刷新间隔");
+
+        Select {
+            width: 160px;
+            options: root.usage_intervals;
+            selected_index <=> RefreshData.usage_index;
+            text: self.options[self.selected_index];
+            accessible-label: @tr("手动刷新间隔");
+            activated(index) => {
+                RefreshData.usage_selected(index);
+            }
+        }
+    }
+
+    if RefreshData.save_failed : ErrorText {
+        text: @tr("保存失败");
+    }
+
+    FieldRow {
+        label: @tr("定价自动获取间隔");
+
+        Select {
+            width: 160px;
+            options: root.price_intervals;
+            selected_index <=> DeveloperData.price_refresh_index;
+            text: self.options[self.selected_index];
+            accessible-label: @tr("定价自动获取间隔");
+            activated(index) => {
+                DeveloperData.price_refresh_selected(index);
+            }
+        }
+    }
+
+    FieldRow {
+        label: @tr("更新检测频率");
+
+        Select {
+            width: 160px;
+            options: root.price_intervals;
+            selected_index <=> DeveloperData.update_check_index;
+            text: self.options[self.selected_index];
+            accessible-label: @tr("更新检测频率");
+            activated(index) => {
+                DeveloperData.update_check_selected(index);
+            }
+        }
+    }
+
+    FieldRow {
+        label: @tr("Tab 键切换焦点");
+
+        Toggle {
+            checked <=> DeveloperData.tab_focus;
+            accessible-label: @tr("Tab 键切换焦点");
+            toggled => {
+                DeveloperData.tab_focus_toggled(self.checked);
+            }
+        }
+    }
+
+    if DeveloperData.save_failed : ErrorText {
+        text: @tr("保存失败");
     }
 
     FieldRow {

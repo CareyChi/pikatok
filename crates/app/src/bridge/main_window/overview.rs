@@ -313,6 +313,33 @@ impl<T> LoadSlot<T> {
     }
 }
 
+thread_local! {
+    /// 本线程装配的概览视图；账户拖动排序时按窗口找到它。
+    static ATTACHED: RefCell<Vec<Weak<RefCell<Overview>>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_attached(window: &MainWindow, mut action: impl FnMut(&mut Overview)) {
+    let modules: Vec<_> =
+        ATTACHED.with(|list| list.borrow().iter().filter_map(Weak::upgrade).collect());
+    for module in modules {
+        let mut module = module.borrow_mut();
+        let own = module.context.window.upgrade();
+        if own.is_some_and(|own| std::ptr::eq(own.window(), window.window())) {
+            action(&mut module);
+        }
+    }
+}
+
+/// 账户顺序开始保存：缓存的账户快照与额度行立即换成新顺序。
+pub(super) fn begin_account_order(window: &MainWindow, order: &[i64]) {
+    with_attached(window, |module| module.begin_account_order(order));
+}
+
+/// 一次账户顺序保存结束（成功或失败），按库中顺序重读。
+pub(super) fn finish_account_order(window: &MainWindow) {
+    with_attached(window, Overview::finish_account_order);
+}
+
 pub struct Overview {
     pub context: ViewContext,
     load_slot: LoadSlot<Result<OverviewReport, LoadError>>,
@@ -321,6 +348,10 @@ pub struct Overview {
     accounts: Option<Vec<AccountData>>,
     quota_pending: Option<Receiver<Result<Vec<AccountData>, LoadError>>>,
     quota_queued: bool,
+    /// 尚未保存完成的账户排序数。
+    reorders: u32,
+    /// 在途的额度读取发起于排序保存完成之前，结果丢弃。
+    quota_outdated: bool,
     clock: slint::Timer,
     /// 倒计时重排间隔（秒），取设置里的“本机用量”刷新间隔（ui.md §4.6）。
     clock_secs: u64,
@@ -367,11 +398,18 @@ impl Overview {
             accounts: None,
             quota_pending: None,
             quota_queued: false,
+            reorders: 0,
+            quota_outdated: false,
             clock: slint::Timer::default(),
             clock_secs: 0,
             active: false,
             bg_threads: Vec::new(),
         }));
+        ATTACHED.with(|list| {
+            let mut list = list.borrow_mut();
+            list.retain(|module| module.strong_count() > 0);
+            list.push(Rc::downgrade(&module));
+        });
         let data = window.global::<OverviewData>();
         {
             let this = module.borrow();
@@ -512,7 +550,10 @@ impl Overview {
             Err(TryRecvError::Disconnected) => None,
         };
         self.quota_pending = None;
+        // 排序保存完成前读出的账户可能仍是旧顺序。
+        let outdated = std::mem::take(&mut self.quota_outdated) || self.reorders > 0;
         match result {
+            _ if outdated => {}
             Some(Ok(accounts)) => {
                 self.accounts = Some(accounts);
                 self.set_quota_failed(false);
@@ -525,6 +566,30 @@ impl Overview {
             None => self.set_quota_failed(true),
         }
         if std::mem::take(&mut self.quota_queued) {
+            self.reload_quota();
+        }
+    }
+
+    fn begin_account_order(&mut self, order: &[i64]) {
+        self.reorders += 1;
+        if let Some(accounts) = &mut self.accounts {
+            for data in accounts.iter_mut() {
+                let rank = order.iter().position(|&id| id == data.account.id);
+                data.account.sort = rank.unwrap_or(order.len()) as i32;
+            }
+            self.render_quota();
+        }
+    }
+
+    fn finish_account_order(&mut self) {
+        self.reorders -= 1;
+        if self.reorders > 0 {
+            return;
+        }
+        if self.quota_pending.is_some() {
+            self.quota_outdated = true;
+            self.quota_queued = true;
+        } else {
             self.reload_quota();
         }
     }

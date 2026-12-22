@@ -415,8 +415,19 @@ fn apply_request(
             reprice_with_state(connection, &groups, digests.as_ref(), pricer, tz)?;
             Ok(ChangeSignal::Repriced)
         }
-        WriteRequest::RepriceScoped { groups, digests } => {
-            reprice_scoped_with_state(connection, &groups, digests.as_ref(), pricer, tz)?;
+        WriteRequest::RepriceScoped {
+            groups,
+            legacy_before,
+            digests,
+        } => {
+            reprice_scoped_with_state(
+                connection,
+                &groups,
+                &legacy_before,
+                digests.as_ref(),
+                pricer,
+                tz,
+            )?;
             Ok(ChangeSignal::Repriced)
         }
         WriteRequest::Purge { before } => {

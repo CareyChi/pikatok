@@ -174,6 +174,7 @@ pub fn pricing_status_phrase(status: PricingStatus) -> String {
     match status {
         PricingStatus::Priced => crate::tr!("已计价"),
         PricingStatus::UnpricedModel => crate::tr!("未定价"),
+        PricingStatus::NoEffectivePrice => crate::tr!("早于价格生效日期"),
         PricingStatus::UnpricedVariant => crate::tr!("无该层级价格"),
         PricingStatus::UnpricedComponent => crate::tr!("缺字段单价"),
         PricingStatus::TierUnmatched => crate::tr!("无匹配档位"),
@@ -754,7 +755,7 @@ fn find_price_group_for_row<'a>(
     Some((model, group))
 }
 
-fn ledger_row_to_usage_record(row: &LedgerRow) -> UsageRecord {
+pub(super) fn ledger_row_to_usage_record(row: &LedgerRow) -> UsageRecord {
     UsageRecord {
         plugin_id: row.plugin_id.clone(),
         stream_id: row.stream_id.clone(),
@@ -788,14 +789,15 @@ fn field_display_label(field: &str) -> String {
     }
 }
 
-/// 构造详情抽屉的费用算式或未计价说明（ui.md §4.3）。
-pub fn build_formula(
+/// 使用该插件与当前设置实际采用的计价策略构造明细。
+pub fn build_formula_with_policy(
     row: &LedgerRow,
     table: &PriceTable,
     matcher: &PriceMatcher,
+    policy: &pricing::PricingPolicy,
 ) -> FormulaDisplay {
     let record = ledger_row_to_usage_record(row);
-    let explanation = pricing::explain(&record, matcher);
+    let explanation = pricing::explain_with_policy(&record, matcher, policy);
 
     let matched_model = row
         .priced
@@ -812,18 +814,20 @@ pub fn build_formula(
         .map(|(_, g)| g)
         .or_else(|| {
             matched_model.and_then(|model| {
-                let date = row.ts.to_zoned(TimeZone::UTC).date();
+                let at = row.ts;
                 model
                     .groups
                     .iter()
-                    .filter(|g| g.service_tier == row.service_tier && g.from <= date)
+                    .filter(|g| g.service_tier == row.service_tier && g.from.timestamp() <= at)
                     .max_by_key(|g| g.from)
             })
         });
 
     if row.priced.status != PricingStatus::Priced {
         let name = matched_model.map_or(row.model.as_str(), |model| model.name.as_str());
-        let unpriced_reason = build_unpriced_reason(row, name, explanation.tier_rule.as_deref());
+        let earliest = matched_model.and_then(|m| m.groups.iter().map(|g| g.from).min());
+        let unpriced_reason =
+            build_unpriced_reason(row, name, earliest, explanation.tier_rule.as_deref());
         return FormulaDisplay {
             tier_line: String::new(),
             lines: Vec::new(),
@@ -832,6 +836,25 @@ pub fn build_formula(
         };
     }
 
+    let total_text = row
+        .priced
+        .cost
+        .map(|money| format_nano_money_six(money.nano, money.currency))
+        .unwrap_or_default();
+
+    // 旧账可能保留已撤销报价的快照，或刚换价、该组尚未重算。
+    // 单价与时段没有随行存储，不能用当前表的分项解释不同的历史金额。
+    if explanation.priced != row.priced {
+        return FormulaDisplay {
+            tier_line: row
+                .priced
+                .tier
+                .map(|i| crate::tr!("第 {} 档", usize::from(i) + 1))
+                .unwrap_or_default(),
+            total_text,
+            ..Default::default()
+        };
+    }
     let currency = row
         .priced
         .cost
@@ -839,7 +862,7 @@ pub fn build_formula(
         .or_else(|| matched_model.map(|m| m.currency))
         .unwrap_or(Currency::Usd);
 
-    let tier_line = match (row.priced.tier, matched_model, matched_group) {
+    let mut tier_line = match (row.priced.tier, matched_model, matched_group) {
         (Some(tier_idx), Some(model), Some(group)) => {
             format_tier_decision_line(usize::from(tier_idx), model.basis, group, &row.tokens)
         }
@@ -847,6 +870,17 @@ pub fn build_formula(
         _ => String::new(),
     };
 
+    let period = match explanation.period {
+        Some("peak") => Some(crate::tr!("高峰")),
+        Some("off_peak") => Some(crate::tr!("空闲")),
+        _ => None,
+    };
+    if let Some(period) = period {
+        if !tier_line.is_empty() {
+            tier_line.push_str(" · ");
+        }
+        tier_line.push_str(&period);
+    }
     let lines = explanation
         .lines
         .iter()
@@ -864,12 +898,6 @@ pub fn build_formula(
                 .unwrap_or_else(|| NO_COST_TEXT.to_owned()),
         })
         .collect();
-
-    let total_text = row
-        .priced
-        .cost
-        .map(|money| format_nano_money_six(money.nano, money.currency))
-        .unwrap_or_default();
 
     FormulaDisplay {
         tier_line,
@@ -981,9 +1009,24 @@ fn format_tier_decision_line(
 }
 
 /// `name` 是命中价格条目的展示名称。
-fn build_unpriced_reason(row: &LedgerRow, name: &str, explain_rule: Option<&str>) -> String {
+fn build_unpriced_reason(
+    row: &LedgerRow,
+    name: &str,
+    earliest: Option<model::PriceFrom>,
+    explain_rule: Option<&str>,
+) -> String {
     match row.priced.status {
         PricingStatus::UnpricedModel => crate::tr!("价格表中未找到模型「{}」", row.model),
+        PricingStatus::NoEffectivePrice => earliest.map_or_else(
+            || crate::tr!("早于价格生效日期"),
+            |from| {
+                crate::tr!(
+                    "模型「{}」的最早价格生效日期为 {}",
+                    name,
+                    from.display_in(&TimeZone::system())
+                )
+            },
+        ),
         PricingStatus::UnpricedVariant => crate::tr!(
             "模型「{}」在当前生效期缺少 {} 层级价格",
             name,
@@ -1102,6 +1145,7 @@ mod tests {
             PricingStatus::UnpricedComponent,
             PricingStatus::TierUnmatched,
             PricingStatus::TierUnknown,
+            PricingStatus::NoEffectivePrice,
         ] {
             let priced = Priced {
                 status,
@@ -1575,7 +1619,7 @@ mod tests {
         let priced = Priced {
             status: PricingStatus::Priced,
             price_model: Some("example-sonnet".into()),
-            price_from: Some(date(2025, 9, 29)),
+            price_from: Some(date(2025, 9, 29).try_into().unwrap()),
             tier: Some(1),
             cost: Some(Money {
                 nano: 244_290_000,
@@ -1662,7 +1706,7 @@ mod tests {
             priced: Priced {
                 status: PricingStatus::Priced,
                 price_model: Some("example-sonnet".into()),
-                price_from: Some(date(2025, 9, 29)),
+                price_from: Some(date(2025, 9, 29).try_into().unwrap()),
                 tier: Some(1),
                 cost: Some(Money {
                     nano: 244_290_000,
@@ -1673,7 +1717,8 @@ mod tests {
             first_token_ms: None,
         };
 
-        let formula = build_formula(&row, &table, &matcher);
+        let formula =
+            build_formula_with_policy(&row, &table, &matcher, &pricing::PricingPolicy::default());
         assert_eq!(formula.tier_line, "238,412 > 200,000 → 第 2 档");
         assert_eq!(formula.lines.len(), 4);
         assert_eq!(formula.total_text, "$0.244290");

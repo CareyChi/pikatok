@@ -166,6 +166,8 @@ pub struct AccountSettings {
     pending: Option<AccountsTarget>,
     /// 尚未完成的移动数；一次移动要写多个账户，期间读到的中间顺序不显示。
     moving: u32,
+    /// 拖动排序前的排序方式；有一次保存成功即清除，全部失败时据此还原。
+    order_before_drag: Option<QuotaOrder>,
     /// 序号早于它的读取可能含移动的中间顺序。
     settled: u64,
     /// 最近移动的账户，重排时保留它的行。
@@ -230,6 +232,7 @@ impl AccountSettings {
             active: false,
             pending: None,
             moving: 0,
+            order_before_drag: None,
             settled: 0,
             moved: 0,
             choices: Vec::new(),
@@ -763,15 +766,51 @@ impl AccountSettings {
             return;
         };
         self.moved = from;
+        let saved = order.clone();
+        // 结果经事件循环送回，一定晚于下面的界面更新。
         if let Err(error) = self.write(move |accounts| {
             Reply::Reordered(
                 accounts
-                    .reorder_accounts(order)
+                    .reorder_accounts(saved)
                     .map_err(|error| error.to_string()),
             )
         }) {
             self.update_failed(window, &error.to_string());
+            return;
         }
+        self.moving += 1;
+        self.show_new_order(window, &order);
+    }
+
+    /// 保存完成前就把内存中的账户与各界面的行换成新顺序。
+    fn show_new_order(&mut self, window: &MainWindow, order: &[i64]) {
+        let rank = |id: i64| {
+            order
+                .iter()
+                .position(|&other| other == id)
+                .unwrap_or(order.len())
+        };
+        if let Some(loaded) = &mut self.loaded {
+            loaded.accounts.sort_by_key(|account| rank(account.id));
+            for (sort, account) in (0..).zip(&mut loaded.accounts) {
+                account.sort = sort;
+            }
+        }
+        // 原地改写行，不销毁正在执行拖动回调的行元素。
+        let mut rows: Vec<_> = self.rows.iter().collect();
+        rows.sort_by_key(|row| rank(row.id.into()));
+        for (index, row) in rows.into_iter().enumerate() {
+            if self.rows.row_data(index).as_ref() != Some(&row) {
+                self.rows.set_row_data(index, row);
+            }
+        }
+        if let Some(settings) = &self.settings {
+            let previous = settings.get().quota.order;
+            self.order_before_drag.get_or_insert(previous);
+        }
+        self.select_order(window, order_choice(QuotaOrder::Manual));
+        self.show_accounts();
+        super::overview::begin_account_order(window, order);
     }
 
     fn update_failed(&mut self, window: &MainWindow, error: &str) {
@@ -861,11 +900,24 @@ impl AccountSettings {
                 self.settled = self.requested;
             }
             Reply::Reordered(result) => {
+                self.moving -= 1;
                 match result {
-                    Ok(()) => self.select_order(window, 1),
-                    Err(error) => self.update_failed(window, &error),
+                    Ok(()) => self.order_before_drag = None,
+                    Err(error) => {
+                        if self.moving == 0
+                            && let Some(previous) = self.order_before_drag.take()
+                        {
+                            self.select_order(window, order_choice(previous));
+                        }
+                        self.update_failed(window, &error);
+                    }
+                }
+                if self.moving == 0 {
+                    self.order_before_drag = None;
                 }
                 self.reload();
+                self.settled = self.requested;
+                super::overview::finish_account_order(window);
             }
             Reply::Deleted { id, result } => {
                 match result {
@@ -1047,6 +1099,14 @@ impl ViewModule for AccountSettings {
             self.apply_target(&window);
         }
     }
+}
+
+/// 排序方式在下拉中的序号。
+fn order_choice(order: QuotaOrder) -> i32 {
+    ORDERS
+        .iter()
+        .position(|&choice| choice == order)
+        .map_or(-1, |index| index as i32)
 }
 
 /// 在模块与窗口仍存在时执行界面回调。

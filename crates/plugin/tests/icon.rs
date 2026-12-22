@@ -67,6 +67,20 @@ fn rejected(icon: &str) -> IconError {
 }
 
 #[test]
+fn monochrome_flag_is_optional_and_strictly_boolean() {
+    let manifest =
+        "[plugin]\napi_version=1\nid='example'\nname='Example'\nversion='1.0.0'\nkind='agent'\n";
+    assert!(!parse_manifest(manifest).unwrap().plugin.icon_monochrome);
+    for value in [true, false] {
+        let text = format!("{manifest}icon_monochrome = {value}\n");
+        assert_eq!(parse_manifest(&text).unwrap().plugin.icon_monochrome, value);
+    }
+    for value in ["'true'", "1"] {
+        assert!(parse_manifest(&format!("{manifest}icon_monochrome = {value}\n")).is_err());
+    }
+}
+
+#[test]
 fn valid_icons_at_both_size_limits() {
     for side in [16, 128] {
         let icon = rgba_icon(side, side);

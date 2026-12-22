@@ -4,10 +4,15 @@ api_version = 1
 min_app = "0.1.0"
 id = "box-agent"
 name = "Box-Agent"
+icon = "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"
+icon_monochrome = true
 version = "1.0.0"
 kind = "agent"
 prices_json = '''
 {
+  "schedules": [
+    {"id": "deepseek-cn", "utc_offset_minutes": 480, "peak": [{"days": [1, 2, 3, 4, 5], "start": "09:00", "end": "12:00"}, {"days": [1, 2, 3, 4, 5], "start": "14:00", "end": "18:00"}], "holidays": "cn", "source_url": "https://api-docs.deepseek.com/quick_start/pricing", "checked": "2026-12-22"}
+  ],
   "models": [
     {
       "id": "sn-qwen4-max",
@@ -20,7 +25,7 @@ prices_json = '''
       "checked": "2026-12-10",
       "prices": [
         {
-          "from": "2026-12-10",
+          "from": "2025-01-01",
           "input": "1.50",
           "cache_read": "0.075",
           "output": "4.50"
@@ -38,7 +43,7 @@ prices_json = '''
       "checked": "2026-12-10",
       "prices": [
         {
-          "from": "2026-12-10",
+          "from": "2025-01-01",
           "input": "0.80",
           "cache_read": "0.05",
           "output": "3.10"
@@ -56,7 +61,7 @@ prices_json = '''
       "checked": "2026-12-10",
       "prices": [
         {
-          "from": "2026-12-10",
+          "from": "2025-01-01",
           "input": "1.40",
           "cache_read": "0.26",
           "output": "4.40"
@@ -74,7 +79,7 @@ prices_json = '''
       "checked": "2026-12-10",
       "prices": [
         {
-          "from": "2026-12-10",
+          "from": "2025-01-01",
           "input": "2.00",
           "cache_read": "0.20",
           "output": "10.00"
@@ -92,7 +97,7 @@ prices_json = '''
       "checked": "2026-12-10",
       "prices": [
         {
-          "from": "2026-12-10",
+          "from": "2025-01-01",
           "input": "0.15",
           "cache_read": "0.03",
           "output": "0.50"
@@ -107,13 +112,15 @@ prices_json = '''
       "currency": "USD",
       "basis": "prompt_total",
       "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
-      "checked": "2026-12-10",
+      "checked": "2026-12-22",
       "prices": [
         {
-          "from": "2026-12-10",
-          "input": "0.15",
-          "cache_read": "0.003",
-          "output": "0.60"
+          "from": "2026-09-10T04:00:00Z",
+          "input": "0.30",
+          "cache_read": "0.006",
+          "output": "1.20",
+          "schedule": "deepseek-cn",
+          "off_peak": {"input": "0.15", "cache_read": "0.003", "output": "0.60"}
         }
       ]
     },
@@ -125,13 +132,15 @@ prices_json = '''
       "currency": "USD",
       "basis": "prompt_total",
       "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
-      "checked": "2026-12-19",
+      "checked": "2026-12-22",
       "prices": [
         {
-          "from": "2026-12-14",
-          "input": "0.15",
-          "cache_read": "0.003",
-          "output": "0.60"
+          "from": "2026-09-10T04:00:00Z",
+          "input": "0.30",
+          "cache_read": "0.006",
+          "output": "1.20",
+          "schedule": "deepseek-cn",
+          "off_peak": {"input": "0.15", "cache_read": "0.003", "output": "0.60"}
         }
       ]
     },

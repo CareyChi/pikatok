@@ -1,4 +1,5 @@
 // 按钮：默认 / 悬停 / 按下 / 禁用 / 聚焦五种状态；长文本截断。
+import { FocusPolicy } from "focus_policy.slint";
 import { Theme } from "../theme.slint";
 
 export component Button {
@@ -71,6 +72,11 @@ export component Button {
     }
 
     i-touch := TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
+            }
+        }
         enabled: root.enabled;
         clicked => {
             root.clicked();
@@ -91,7 +97,7 @@ export component Button {
     }
 
     // 聚焦环
-    if root.focused && root.enabled : Rectangle {
+    if ((i-focus.has-focus && FocusPolicy.ring) || root.preview_focus) && root.enabled : Rectangle {
         x: -Theme.focus_ring_width;
         y: -Theme.focus_ring_width;
         width: parent.width + Theme.focus_ring_width * 2;

@@ -4,10 +4,15 @@ api_version = 1
 min_app = "0.1.0"
 id = "raccoon-work"
 name = "商汤小浣熊"
+icon = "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"
+icon_monochrome = true
 version = "1.0.0"
 kind = "agent"
 prices_json = '''
 {
+  "schedules": [
+    {"id": "deepseek-cn", "utc_offset_minutes": 480, "peak": [{"days": [1, 2, 3, 4, 5], "start": "09:00", "end": "12:00"}, {"days": [1, 2, 3, 4, 5], "start": "14:00", "end": "18:00"}], "holidays": "cn", "source_url": "https://api-docs.deepseek.com/quick_start/pricing", "checked": "2026-12-22"}
+  ],
   "models": [
     {
       "id": "sn-qwen4-max",
@@ -20,7 +25,7 @@ prices_json = '''
       "checked": "2026-12-10",
       "prices": [
         {
-          "from": "2026-12-10",
+          "from": "2025-01-01",
           "input": "1.50",
           "cache_read": "0.075",
           "output": "4.50"
@@ -38,7 +43,7 @@ prices_json = '''
       "checked": "2026-12-10",
       "prices": [
         {
-          "from": "2026-12-10",
+          "from": "2025-01-01",
           "input": "0.80",
           "cache_read": "0.05",
           "output": "3.10"
@@ -56,7 +61,7 @@ prices_json = '''
       "checked": "2026-12-10",
       "prices": [
         {
-          "from": "2026-12-10",
+          "from": "2025-01-01",
           "input": "1.40",
           "cache_read": "0.26",
           "output": "4.40"
@@ -74,7 +79,7 @@ prices_json = '''
       "checked": "2026-12-10",
       "prices": [
         {
-          "from": "2026-12-10",
+          "from": "2025-01-01",
           "input": "2.00",
           "cache_read": "0.20",
           "output": "10.00"
@@ -92,7 +97,7 @@ prices_json = '''
       "checked": "2026-12-10",
       "prices": [
         {
-          "from": "2026-12-10",
+          "from": "2025-01-01",
           "input": "0.15",
           "cache_read": "0.03",
           "output": "0.50"
@@ -107,13 +112,15 @@ prices_json = '''
       "currency": "USD",
       "basis": "prompt_total",
       "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
-      "checked": "2026-12-10",
+      "checked": "2026-12-22",
       "prices": [
         {
-          "from": "2026-12-10",
-          "input": "0.15",
-          "cache_read": "0.003",
-          "output": "0.60"
+          "from": "2026-09-10T04:00:00Z",
+          "input": "0.30",
+          "cache_read": "0.006",
+          "output": "1.20",
+          "schedule": "deepseek-cn",
+          "off_peak": {"input": "0.15", "cache_read": "0.003", "output": "0.60"}
         }
       ]
     },
@@ -125,13 +132,15 @@ prices_json = '''
       "currency": "USD",
       "basis": "prompt_total",
       "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
-      "checked": "2026-12-19",
+      "checked": "2026-12-22",
       "prices": [
         {
-          "from": "2026-12-14",
-          "input": "0.15",
-          "cache_read": "0.003",
-          "output": "0.60"
+          "from": "2026-09-10T04:00:00Z",
+          "input": "0.30",
+          "cache_read": "0.006",
+          "output": "1.20",
+          "schedule": "deepseek-cn",
+          "off_peak": {"input": "0.15", "cache_read": "0.003", "output": "0.60"}
         }
       ]
     },

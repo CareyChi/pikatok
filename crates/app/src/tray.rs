@@ -212,6 +212,10 @@ mod imp {
             super::menu::set_theme(theme);
         }
 
+        pub fn set_tab_focus_enabled(&self, enabled: bool) {
+            super::menu::set_tab_focus_enabled(enabled);
+        }
+
         /// 更换图标。Windows 上指针悬停弹出电量面板，不显示系统悬停提示（ui.md §3.1）。
         pub fn set_status(&self, art: TrayIconArt, _tooltip: &str) -> Result<(), TrayError> {
             let size = icon_size();
@@ -319,8 +323,8 @@ mod menu {
 
     use super::TrayAction;
     use crate::platform::{
-        PhysicalRect, PhysicalSize, apply_window_frame, raise_window, reduce_motion_enabled,
-        resolve_panel_position, set_window_alpha,
+        PhysicalRect, PhysicalSize, apply_window_frame, disable_window_transitions, raise_window,
+        reduce_motion_enabled, resolve_panel_position, set_popup_cloaked,
     };
 
     slint::slint! {
@@ -349,6 +353,7 @@ mod menu {
         pending_reveal: Cell<bool>,
         reveal_generation: Cell<u64>,
         theme: Cell<crate::settings::Theme>,
+        tab_focus_enabled: Cell<bool>,
         frame_timer: Option<slint::Timer>,
     }
 
@@ -360,56 +365,29 @@ mod menu {
                 pending_reveal: Cell::new(false),
                 reveal_generation: Cell::new(0),
                 theme: Cell::new(crate::settings::Theme::System),
+                tab_focus_enabled: Cell::new(false),
                 frame_timer: None,
             })
         };
     }
 
-    /// 预建菜单原生窗口，使其在首次右键前就绪且保持隐藏、未打开状态。
     pub(super) fn is_open() -> bool {
         MENU.with_borrow(|state| state.open.get())
     }
 
+    /// 预建菜单窗口，使原生窗口在首次右键前就绪并保持隐藏。须在事件循环启动前调用：
+    /// 创建组件即登记原生窗口，事件循环一启动就建出，早于任何托盘事件。
     pub(super) fn prime(on_action: &OnAction) {
-        if MENU.with_borrow(|state| state.open.get()) {
-            return;
-        }
-        let Some(menu) = window(on_action) else {
-            return;
-        };
-        if menu.window().has_winit_window() {
-            return;
-        }
-        let theme = MENU.with_borrow(|state| state.theme.get());
-        menu.global::<Theme>().set_mode(to_theme_mode(theme));
-        if let Err(error) = menu.show() {
-            eprintln!("预建托盘菜单窗口失败：{error}");
-            return;
-        }
-        // 首次 show 才创建原生窗口；立即设为全透明再隐藏，避免启动时闪现。
-        set_alpha(&menu, 0);
-        menu.window().with_winit_window(|window| {
-            use winit::platform::windows::WindowExtWindows;
-            window.set_skip_taskbar(true);
-            menu.global::<Theme>()
-                .set_system_dark(matches!(window.theme(), Some(winit::window::Theme::Dark)));
-        });
-        menu.global::<Theme>().invoke_enable_theme_motion();
-        if let Err(error) = menu.hide() {
-            eprintln!("隐藏预建托盘菜单窗口失败：{error}");
-        }
-        MENU.with_borrow(|state| {
-            state.open.set(false);
-            state.pending_reveal.set(false);
-        });
+        window(on_action);
     }
 
-    fn set_alpha(menu: &TrayMenuWindow, alpha: u8) {
+    /// DWM 遮蔽不受 winit 显示窗口时重写扩展样式的影响。
+    fn set_cloaked(menu: &TrayMenuWindow, cloaked: bool) {
         if !menu.window().has_winit_window() {
             return;
         }
-        if let Err(error) = set_window_alpha(menu.window(), alpha) {
-            eprintln!("设置托盘菜单不透明度失败：{error}");
+        if let Err(error) = set_popup_cloaked(menu.window(), cloaked) {
+            eprintln!("设置托盘菜单遮蔽失败：{error}");
         }
     }
 
@@ -425,6 +403,13 @@ mod menu {
     /// 当前菜单窗口的强引用；菜单尚未创建时为 `None`。
     fn current() -> Option<TrayMenuWindow> {
         MENU.with_borrow(|menu| menu.window.as_ref().map(TrayMenuWindow::clone_strong))
+    }
+
+    pub(super) fn set_tab_focus_enabled(enabled: bool) {
+        MENU.with_borrow(|state| state.tab_focus_enabled.set(enabled));
+        if let Some(menu) = current() {
+            menu.set_tab_focus_enabled(enabled);
+        }
     }
 
     /// 右键点击托盘图标：菜单已打开则关闭（点击菜单外），否则贴图标弹出。
@@ -471,7 +456,7 @@ mod menu {
                 let visible = MENU
                     .with_borrow(|state| state.open.get() && state.reveal_generation.get() == seq);
                 if visible && let Some(menu) = current() {
-                    set_alpha(&menu, u8::MAX);
+                    set_cloaked(&menu, false);
                 }
             });
         }
@@ -488,7 +473,7 @@ mod menu {
                     apply_frame(&menu);
                 }
             }
-            // 本次显示后的首帧绘制完成后再取消透明，避免白底闪烁。
+            // 本事件返回后 Slint 才绘制，解除遮蔽排到下一轮，避免露出白底或上次画面。
             winit::event::WindowEvent::RedrawRequested => schedule_reveal(),
             _ => {}
         }
@@ -506,6 +491,7 @@ mod menu {
                 return None;
             }
         };
+        menu.set_tab_focus_enabled(MENU.with_borrow(|state| state.tab_focus_enabled.get()));
         let activated = Arc::clone(on_action);
         menu.on_activated(move |index| {
             // 选中一项后关闭，再把动作交给装配层。
@@ -553,11 +539,20 @@ mod menu {
             return;
         };
         position_menu(menu, anchor, scale);
-        let theme = MENU.with_borrow(|state| state.theme.get());
-        menu.global::<Theme>().set_mode(to_theme_mode(theme));
-        menu.global::<Theme>()
-            .set_reduce_motion(reduce_motion_enabled());
-        // 在 show 之前置 open 与待显示标记，避免随后的失焦事件漏掉关闭，且首帧前保持透明。
+        let theme = menu.global::<Theme>();
+        theme.set_mode(to_theme_mode(MENU.with_borrow(|state| state.theme.get())));
+        theme.set_reduce_motion(reduce_motion_enabled());
+        // 系统主题须在显示前写入；窗口隐藏期间 winit 仍跟随系统主题变化。
+        if let Some(system) = menu
+            .window()
+            .with_winit_window(|window| window.theme())
+            .flatten()
+        {
+            theme.set_system_dark(matches!(system, winit::window::Theme::Dark));
+        }
+        // 弹出时直接取目标主题；打开期间切换主题仍按渐变过渡。
+        theme.invoke_enable_theme_motion();
+        // 在 show 之前置 open 与待显示标记，避免随后的失焦事件漏掉关闭。
         MENU.with_borrow(|state| {
             state.open.set(true);
             state.pending_reveal.set(true);
@@ -565,7 +560,13 @@ mod menu {
                 .reveal_generation
                 .set(state.reveal_generation.get().wrapping_add(1));
         });
-        set_alpha(menu, 0);
+        set_cloaked(menu, true);
+        // 不播放系统的显示与隐藏动画。
+        if menu.window().has_winit_window()
+            && let Err(error) = disable_window_transitions(menu.window(), true)
+        {
+            eprintln!("关闭托盘菜单窗口动画失败：{error}");
+        }
         if let Err(error) = menu.show() {
             MENU.with_borrow(|state| {
                 state.open.set(false);
@@ -577,15 +578,13 @@ mod menu {
             eprintln!("显示托盘菜单失败：{error}");
             return;
         }
-        // 显示窗口时扩展样式可能被重写，再次保持全透明直到首帧绘制完成。
-        set_alpha(menu, 0);
         menu.window().with_winit_window(|window| {
             use winit::platform::windows::WindowExtWindows;
             window.set_skip_taskbar(true);
-            menu.global::<Theme>()
-                .set_system_dark(matches!(window.theme(), Some(winit::window::Theme::Dark)));
             // 菜单靠焦点接收 Esc 与失焦事件。
             window.focus_window();
+            // 已画过的窗口再次显示时不保证有重绘事件，解除遮蔽靠它触发。
+            window.request_redraw();
         });
         if let Err(error) = raise_window(menu.window()) {
             eprintln!("置顶托盘菜单失败：{error}");
@@ -724,6 +723,20 @@ mod menu {
             toggle(ICON, &on_action);
             assert!(is_open());
             assert!(is_pending_reveal());
+            slint::platform::update_timers_and_animations();
+            assert!(is_pending_reveal(), "空闲本身不代表首帧已画好");
+            handle_window_event(&winit::event::WindowEvent::RedrawRequested);
+            assert!(!is_pending_reveal());
+            assert!(is_open());
+        }
+
+        #[test]
+        fn tab_preference_applies_before_creation_and_live() {
+            set_tab_focus_enabled(true);
+            let (menu, _receive) = right_click();
+            assert!(menu.get_tab_focus_enabled());
+            set_tab_focus_enabled(false);
+            assert!(!menu.get_tab_focus_enabled());
         }
 
         #[test]
@@ -783,6 +796,43 @@ mod menu {
         }
 
         #[test]
+        fn every_popup_has_the_target_shade_before_it_is_visible() {
+            let (menu, _receive) = right_click();
+            let on_action: OnAction = Arc::new(|_| {});
+            let shade = || menu.global::<Theme>().get_shade();
+            assert_eq!(shade(), 0.0);
+
+            // 关闭期间切换主题并让渐变起步，再次弹出仍须直接到位。
+            for (theme, target) in [
+                (crate::settings::Theme::Dark, 1.0),
+                (crate::settings::Theme::Light, 0.0),
+                (crate::settings::Theme::Dark, 1.0),
+            ] {
+                close();
+                set_theme(theme);
+                slint::platform::update_timers_and_animations();
+                toggle(ICON, &on_action);
+                assert_eq!(shade(), target);
+                slint::platform::update_timers_and_animations();
+                assert_eq!(shade(), target);
+            }
+
+            // 跟随系统时，系统主题在关闭期间改变。
+            close();
+            set_theme(crate::settings::Theme::System);
+            slint::platform::update_timers_and_animations();
+            toggle(ICON, &on_action);
+            assert_eq!(shade(), 0.0);
+            close();
+            handle_window_event(&winit::event::WindowEvent::ThemeChanged(
+                winit::window::Theme::Dark,
+            ));
+            slint::platform::update_timers_and_animations();
+            toggle(ICON, &on_action);
+            assert_eq!(shade(), 1.0);
+        }
+
+        #[test]
         fn set_theme_updates_menu_theme_mode() {
             let (menu, _receive) = right_click();
             set_theme(crate::settings::Theme::Dark);
@@ -818,6 +868,9 @@ mod imp {
 
         /// Linux 托盘菜单由系统绘制，主题由系统决定。
         pub fn set_theme(&self, _theme: crate::settings::Theme) {}
+
+        /// 系统托盘菜单的键盘导航由桌面环境管理。
+        pub fn set_tab_focus_enabled(&self, _enabled: bool) {}
 
         /// 更换图标与悬停提示。
         pub fn set_status(&self, art: TrayIconArt, tooltip: &str) -> Result<(), TrayError> {

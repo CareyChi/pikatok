@@ -45,7 +45,7 @@ fn price(record: &UsageRecord) -> Priced {
         Some(nano) => Priced {
             status: PricingStatus::Priced,
             price_model: Some("example-model".into()),
-            price_from: Some(date(2026, 1, 1)),
+            price_from: Some(date(2026, 1, 1).try_into().unwrap()),
             tier: Some(0),
             cost: Some(Money {
                 nano: nano.parse().unwrap(),

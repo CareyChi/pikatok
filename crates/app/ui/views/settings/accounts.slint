@@ -1,5 +1,6 @@
 // 设置：账户分段（ui.md §4.6；dev-ui.md U12）。
 // 数据与回调放在 AccountsData，由 src/bridge/main_window/accounts.rs 接入。
+import { FocusPolicy } from "../../widgets/focus_policy.slint";
 import { AccountDragSlot } from "../../widgets/account_drag.slint";
 import { Theme } from "../../theme.slint";
 import { Button } from "../../widgets/button.slint";
@@ -96,6 +97,21 @@ export struct AccountPreviewRow {
 }
 
 export global AccountsData {
+    // 放弃删除确认或表单；没有可放弃的返回 false
+    public function handle_escape() -> bool {
+        if self.confirm_id != 0 {
+            self.delete_cancelled();
+            return true;
+        }
+        if self.step != AccountsStep.closed {
+            if !self.saving {
+                self.cancel_requested();
+            }
+            return true;
+        }
+        return false;
+    }
+
     in property <AccountsLoadState> load_state;
     in property <[AccountRow]> auto_rows;
     in property <[AccountRow]> manual_rows;
@@ -336,7 +352,11 @@ component ManualAccount inherits VerticalLayout {
         key-pressed(event) => {
             if event.text == Key.Escape {
                 AccountsData.delete_cancelled();
-                i-delete.focus();
+                if FocusPolicy.ring {
+                    i-delete.focus();
+                } else {
+                    FocusPolicy.release();
+                }
                 return accept;
             }
             return reject;
@@ -363,7 +383,11 @@ component ManualAccount inherits VerticalLayout {
                 text: @tr("取消");
                 clicked => {
                     AccountsData.delete_cancelled();
-                    i-delete.focus();
+                    if FocusPolicy.ring {
+                        i-delete.focus();
+                    } else {
+                        FocusPolicy.release();
+                    }
                 }
                 init => {
                     self.focus();
@@ -391,8 +415,8 @@ component PluginChoice {
 
     Rectangle {
         border-radius: Theme.radius_control;
-        border-width: i-focus.has-focus ? Theme.focus_ring_width : Theme.border_width;
-        border-color: i-focus.has-focus ? Theme.focus_ring : Theme.hairline;
+        border-width: i-focus.has-focus && FocusPolicy.ring ? Theme.focus_ring_width : Theme.border_width;
+        border-color: i-focus.has-focus && FocusPolicy.ring ? Theme.focus_ring : Theme.hairline;
         private property <float> hover_amount: i-touch.has-hover ? 1 : 0;
         animate hover_amount { duration: i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
         background: Theme.hover_surface.mix(Theme.surface, self.hover_amount);
@@ -417,6 +441,11 @@ component PluginChoice {
     }
 
     i-touch := TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
+            }
+        }
         mouse-cursor: pointer;
         clicked => {
             root.clicked();
@@ -735,7 +764,11 @@ export component AccountsSection inherits VerticalLayout {
 
     private property <int> focus_add_seq: AccountsData.focus_add_seq;
     changed focus_add_seq => {
-        i-add.focus();
+        if FocusPolicy.ring {
+            i-add.focus();
+        } else {
+            FocusPolicy.release();
+        }
     }
 
     HorizontalLayout {
@@ -835,7 +868,9 @@ export component AccountsSection inherits VerticalLayout {
                 info: row;
             }
 
-            for group in row.group_toggles : HorizontalLayout {
+            // 按行数重复：行模型换新时保留开关元素，过渡不被打断
+            for gi in row.group_toggles.length : HorizontalLayout {
+                property <AccountGroupToggle> group: row.group_toggles[gi];
                 spacing: Theme.space_8;
                 padding-left: 28px;
 

@@ -1,4 +1,5 @@
 // 下拉：字段本体 + 内联展开的选项列表。选项行有悬停与选中态。
+import { FocusPolicy } from "focus_policy.slint";
 import { Theme } from "../theme.slint";
 
 export component Select {
@@ -30,7 +31,7 @@ export component Select {
 
     private property <float> hover_t: root.enabled && root.hovered ? 1 : 0;
     animate hover_t { duration: root.enabled && root.hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
-    private property <float> active_t: root.enabled && (root.focused || root.pressed || root.open) ? 1 : 0;
+    private property <float> active_t: root.enabled && ((i-focus.has-focus && FocusPolicy.ring) || root.preview_focus) ? 1 : 0;
     animate active_t { duration: Theme.motion_hover; easing: ease-out; }
     private property <color> border: !root.enabled ? Theme.hairline
         : Theme.focus_ring.mix(Theme.text_dim.mix(Theme.hairline, root.hover_t), root.active_t);
@@ -88,6 +89,11 @@ export component Select {
             );
 
             i-row-touch := TouchArea {
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down {
+                        FocusPolicy.release();
+                    }
+                }
                 enabled: root.enabled;
                 clicked => {
                     root.selected_index = index;
@@ -116,6 +122,11 @@ export component Select {
 
     // 只盖字段本体；展开的选项列表在其下方，由各行接收点击。
     i-touch := TouchArea {
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
+            }
+        }
         x: 0px;
         y: 0px;
         width: root.width;

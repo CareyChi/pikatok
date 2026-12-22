@@ -1,6 +1,7 @@
 // 设置：插件分段（ui.md §4.6；dev-ui.md U08）。
 // 数据与回调放在 PluginsData，由 src/bridge/main_window/plugins.rs 接入。
 // 本文件同时定义访问声明列表，授权对话框（consent.slint）共用。
+import { FocusPolicy } from "../../widgets/focus_policy.slint";
 import { ReorderRules } from "../../widgets/account_drag.slint";
 import { Theme } from "../../theme.slint";
 import { Button } from "../../widgets/button.slint";
@@ -421,6 +422,9 @@ component NoticeTag inherits Rectangle {
             }
         }
         pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
+            }
             if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
                 root.tip_down(
                     self.absolute-position.x + self.mouse-x,
@@ -481,7 +485,7 @@ component PluginSummary inherits Rectangle {
     private property <bool> row_hovered: i-touch.has-hover || (root.info.notice != "" && root.notice_hovered);
 
     border-radius: Theme.radius_control;
-    border-width: i-focus.has-focus ? Theme.focus_ring_width : Theme.zero;
+    border-width: i-focus.has-focus && FocusPolicy.ring ? Theme.focus_ring_width : Theme.zero;
     border-color: Theme.focus_ring;
     private property <float> hover_amount: root.row_hovered ? 1 : 0;
     animate hover_amount { duration: root.row_hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
@@ -492,6 +496,9 @@ component PluginSummary inherits Rectangle {
         enabled: !root.passive;
         mouse-cursor: pointer;
         pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
+            }
             if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
                 root.handle_down(
                     self.absolute-position.x + self.mouse-x,
@@ -756,6 +763,15 @@ component PluginHeader inherits HorizontalLayout {
     changed on => {
         i-toggle.checked = self.on;
     }
+    // 点击后核对一次：变更未被接受时开关滑回数据值
+    property <int> resync;
+    changed resync => {
+        i-toggle.checked = root.info.enabled;
+    }
+    property <string> plugin_id: root.info.id;
+    changed plugin_id => {
+        i-toggle.settle();
+    }
 
     in property <length> row_height: Theme.row_height_list;
     height: root.row_height;
@@ -784,11 +800,8 @@ component PluginHeader inherits HorizontalLayout {
             enabled: !root.passive && root.info.group != PluginGroup.failed;
             accessible-label: root.info.name;
             toggled => {
-                let wanted = self.checked;
-                self.checked = root.info.enabled;
-                // 点击开关后焦点留在开关上，随后可直接用键盘操作
-                self.focus();
-                PluginsData.enable_toggled(root.info.id, wanted);
+                PluginsData.enable_toggled(root.info.id, self.checked);
+                root.resync += 1;
             }
         }
     }
@@ -1215,6 +1228,11 @@ export component PluginsSection inherits VerticalLayout {
 component ClearPromptBox inherits FocusScope {
     init => {
         i-keep.focus();
+    }
+
+    private property <int> release_seq: FocusPolicy.release_seq;
+    changed release_seq => {
+        self.focus();
     }
 
     // 焦点限制在两个按钮之间

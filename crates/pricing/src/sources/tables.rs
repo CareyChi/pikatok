@@ -286,7 +286,21 @@ fn collect_plain(
 ) -> Result<(), SourceError> {
     let mut prior = HashMap::<String, String>::new();
     let fill: Vec<_> = spec.fill.iter().map(|name| normalize(name)).collect();
-    for cells in table.lines {
+    // 只投影清单实际引用的下一行字段；不跨表，也不将填充列向前或向后传播。
+    let next_headers: BTreeSet<_> = super::extract::field_selectors(spec)
+        .chain(super::extract::filter_selectors(spec))
+        .filter_map(|s| s.strip_prefix("@next:"))
+        .map(normalize)
+        .collect();
+    let next_cols: Vec<_> = table
+        .headers
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| next_headers.contains(*h))
+        .map(|(i, h)| (i, format!("@next:{h}")))
+        .collect();
+    let mut lines = table.lines.into_iter().peekable();
+    while let Some(cells) = lines.next() {
         if rows.len() == MAX_ROWS {
             return Err(SourceError::Structure("表格行超过上限"));
         }
@@ -297,6 +311,14 @@ fn collect_plain(
         )?;
         data.insert("@section".to_owned(), section.to_owned());
         data.insert("@row".to_owned(), cells.join(" | "));
+        if let Some(next) = lines.peek() {
+            for (i, key) in &next_cols {
+                if let Some(value) = next.get(*i) {
+                    budget.take(1, key.len() + value.len())?;
+                    data.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
+        }
         for (i, (header, mut cell)) in table.headers.iter().zip(cells).enumerate() {
             if fill.contains(header) {
                 if cell.is_empty() {
@@ -310,7 +332,10 @@ fn collect_plain(
             }
             budget.take(2, header.len() + 2 * cell.len() + 4)?;
             data.insert(format!("@{}", i + 1), cell.clone());
-            data.entry(header.clone()).or_insert(cell);
+            // 网页不能用伪造的保留列名伪装为下一行。
+            if !header.starts_with("@next:") {
+                data.entry(header.clone()).or_insert(cell);
+            }
         }
         rows.push(Row::Map(data));
     }

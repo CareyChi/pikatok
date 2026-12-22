@@ -180,7 +180,7 @@ fn historical_append_compares_effective_date_and_never_replaces_future() {
     );
     let empty = PriceTable { models: vec![] };
     let same = raw(&spec(serde_json::json!({})), "2.1");
-    let checked = date(2026, 12, 22);
+    let checked: model::PriceFrom = "2026-12-22".parse().unwrap();
     let first = reconcile_history(&empty, &base, &[&same, &base], checked).unwrap();
     assert_eq!(first.models[0].groups, base.models[0].groups);
     let adjusted = raw(&spec(serde_json::json!({})), "2.2");
@@ -190,10 +190,19 @@ fn historical_append_compares_effective_date_and_never_replaces_future() {
     assert_eq!(groups[1].from, checked);
     assert_eq!(groups[1].tiers[0].input, Some(2_200_000));
     assert_eq!(groups[2], base.models[0].groups[1]);
-    let again = reconcile_history(&second, &base, &[&adjusted, &base], date(2026, 12, 23)).unwrap();
+    let again = reconcile_history(
+        &second,
+        &base,
+        &[&adjusted, &base],
+        "2026-12-23".parse().unwrap(),
+    )
+    .unwrap();
     assert_eq!(second.models[0].groups, again.models[0].groups);
     let first_quote = reconcile_history(&empty, &empty, &[&same], checked).unwrap();
-    assert_eq!(first_quote.models[0].groups[0].from, date(2025, 1, 1));
+    assert_eq!(
+        first_quote.models[0].groups[0].from.to_string(),
+        "2025-01-01"
+    );
 }
 
 #[test]
@@ -403,7 +412,7 @@ fn row_limit_applies_before_filtering_and_propagates_through_nested_visitors() {
 
 #[test]
 fn new_tier_of_a_known_model_does_not_charge_requests_before_discovery() {
-    let checked = date(2026, 12, 22);
+    let checked: model::PriceFrom = "2026-12-22".parse().unwrap();
     let baseline = history(r#"{"from":"2025-01-01","input":"2.1","output":"3.7"}"#);
     let new =
         history(r#"{"from":"2025-01-01","service_tier":"priority","input":"10","output":"20"}"#);
@@ -416,7 +425,10 @@ fn new_tier_of_a_known_model_does_not_charge_requests_before_discovery() {
     assert_eq!(priority.from, checked);
     let empty = PriceTable { models: Vec::new() };
     let initially_seen = reconcile_history(&empty, &empty, &[&new], checked).unwrap();
-    assert_eq!(initially_seen.models[0].groups[0].from, date(2025, 1, 1));
+    assert_eq!(
+        initially_seen.models[0].groups[0].from.to_string(),
+        "2025-01-01"
+    );
 }
 
 #[test]

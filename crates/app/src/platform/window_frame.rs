@@ -243,6 +243,16 @@ pub fn set_window_cloaked(window: &slint::Window, cloaked: bool) -> io::Result<(
     result
 }
 
+/// 遮蔽或解除遮蔽弹出窗口（托盘菜单、电量面板），内容画完前不在屏幕上出现。
+/// 与 `set_window_cloaked` 不同，不记录遮蔽状态，不影响主窗口与更新卡片的首帧等待。
+#[cfg(target_os = "windows")]
+pub fn set_popup_cloaked(window: &slint::Window, cloaked: bool) -> io::Result<()> {
+    use windows::Win32::{Foundation::HWND, Graphics::Dwm::DWMWA_CLOAK};
+
+    let hwnd = HWND(win32_handle(window)?);
+    set_attribute(hwnd, DWMWA_CLOAK, &windows::core::BOOL::from(cloaked)).map_err(io::Error::other)
+}
+
 /// 在已有 HWND 上以不激活方式恢复最小化。
 #[cfg(windows)]
 pub fn show_minimized_without_activation(window: &slint::Window) -> io::Result<()> {

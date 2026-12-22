@@ -1,5 +1,149 @@
 {
+  "schedules": [
+    {
+      "id": "deepseek-cn",
+      "utc_offset_minutes": 480,
+      "peak": [
+        {
+          "days": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "start": "09:00",
+          "end": "12:00"
+        },
+        {
+          "days": [
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "start": "14:00",
+          "end": "18:00"
+        }
+      ],
+      "holidays": "cn",
+      "source_url": "https://api-docs.deepseek.com/quick_start/pricing",
+      "checked": "2026-12-22"
+    }
+  ],
   "models": [
+    {
+      "id": "deepseek-v4-pro-0813",
+      "name": "DeepSeek V4 Pro",
+      "match": [
+        "deepseek-v4-pro",
+        "deepseek-v4-pro-0813"
+      ],
+      "provider": "deepseek",
+      "currency": "USD",
+      "basis": "prompt_total",
+      "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "checked": "2026-12-22",
+      "prices": [
+        {
+          "from": "2026-04-24",
+          "service_tier": "standard",
+          "input": "1.74",
+          "cache_read": "0.145",
+          "output": "3.48"
+        },
+        {
+          "from": "2026-08-17T00:00:00+08:00",
+          "service_tier": "standard",
+          "input": "1.32",
+          "cache_read": "0.044",
+          "output": "3.96",
+          "schedule": "deepseek-cn",
+          "off_peak": {
+            "input": "0.66",
+            "cache_read": "0.022",
+            "output": "1.98"
+          }
+        }
+      ]
+    },
+    {
+      "id": "deepseek-v4-flash",
+      "name": "DeepSeek V4 Flash",
+      "match": [
+        "deepseek-v4-flash"
+      ],
+      "provider": "deepseek",
+      "currency": "USD",
+      "basis": "prompt_total",
+      "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "checked": "2026-12-22",
+      "prices": [
+        {
+          "from": "2026-04-24",
+          "service_tier": "standard",
+          "input": "0.14",
+          "cache_read": "0.028",
+          "output": "0.28"
+        },
+        {
+          "from": "2026-08-17T00:00:00+08:00",
+          "service_tier": "standard",
+          "input": "0.44",
+          "cache_read": "0.014",
+          "output": "1.32",
+          "schedule": "deepseek-cn",
+          "off_peak": {
+            "input": "0.22",
+            "cache_read": "0.007",
+            "output": "0.66"
+          }
+        },
+        {
+          "from": "2026-09-10T04:00:00Z",
+          "service_tier": "standard",
+          "input": "0.30",
+          "cache_read": "0.006",
+          "output": "1.20",
+          "schedule": "deepseek-cn",
+          "off_peak": {
+            "input": "0.15",
+            "cache_read": "0.003",
+            "output": "0.60"
+          }
+        }
+      ]
+    },
+    {
+      "id": "deepseek-v4.1-flash-1214",
+      "name": "DeepSeek V4.1 Flash",
+      "match": [
+        "deepseek-flash",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-1214"
+      ],
+      "provider": "deepseek",
+      "currency": "USD",
+      "basis": "prompt_total",
+      "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "checked": "2026-12-22",
+      "prices": [
+        {
+          "from": "2026-09-10T04:00:00Z",
+          "service_tier": "standard",
+          "input": "0.30",
+          "cache_read": "0.006",
+          "output": "1.20",
+          "schedule": "deepseek-cn",
+          "off_peak": {
+            "input": "0.15",
+            "cache_read": "0.003",
+            "output": "0.60"
+          }
+        }
+      ]
+    },
     {
       "id": "claude-fable-5-2",
       "name": "Claude Fable 5.2",
@@ -965,8 +1109,15 @@
       "currency": "USD",
       "basis": "prompt_total",
       "source_url": "https://aistudio.google.com/docs/pricing",
-      "checked": "2026-12-08",
+      "checked": "2026-12-22",
       "prices": [
+        {
+          "from": "2026-09-30",
+          "service_tier": "standard",
+          "input": "2.00",
+          "cache_read": "0.10",
+          "output": "10.00"
+        },
         {
           "from": "2026-12-01",
           "service_tier": "standard",

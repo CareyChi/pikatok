@@ -1,13 +1,14 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use jiff::civil::Date;
-use model::ServiceTier;
+use model::{PriceFrom, ServiceTier};
 
 use crate::{PriceError, PriceGroup, PriceModel, PriceTable, PriceTier, overrides::check_matches};
 
-const FIRST_DATE: Date = jiff::civil::date(2025, 1, 1);
+pub(super) fn first_date() -> PriceFrom {
+    PriceFrom::from_date(jiff::civil::date(2025, 1, 1)).expect("固定 UTC 起点")
+}
 
-fn effective(model: &PriceModel, service: ServiceTier, day: Date) -> Option<&PriceGroup> {
+fn effective(model: &PriceModel, service: ServiceTier, day: PriceFrom) -> Option<&PriceGroup> {
     model
         .groups
         .iter()
@@ -19,8 +20,17 @@ fn boundaries(group: &PriceGroup) -> impl Iterator<Item = (Option<u64>, Option<u
     group.tiers.iter().map(|t| (t.prompt_max, t.output_max))
 }
 
+fn compatible_schedules(a: &PriceGroup, b: &PriceGroup) -> bool {
+    match (a.schedule.as_deref(), b.schedule.as_deref()) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.same_billing_windows(b),
+        _ => false,
+    }
+}
+
 fn supplement(group: &mut PriceGroup, fallback: &PriceGroup) {
-    if !boundaries(group).eq(boundaries(fallback)) {
+    // 时段语义不同时，保守保留缺字段，不能用较低优先级的高峰价填作全天价。
+    if !compatible_schedules(group, fallback) || !boundaries(group).eq(boundaries(fallback)) {
         return;
     }
     for (tier, lower) in group.tiers.iter_mut().zip(&fallback.tiers) {
@@ -30,13 +40,59 @@ fn supplement(group: &mut PriceGroup, fallback: &PriceGroup) {
             cache_write_1h,
             ..
         } = tier;
-        *cache_read = cache_read.or(lower.cache_read);
-        *cache_write_5m = cache_write_5m.or(lower.cache_write_5m);
-        *cache_write_1h = cache_write_1h.or(lower.cache_write_1h);
+        // 分时价格只能从同一时段口径同时补齐两套单价；不得推断空闲价。
+        if let Some(off) = &mut tier.off_peak {
+            let Some(other) = &lower.off_peak else {
+                continue;
+            };
+            for (peak, low, p, l) in [
+                (
+                    cache_read,
+                    &mut off.cache_read,
+                    lower.cache_read,
+                    other.cache_read,
+                ),
+                (
+                    cache_write_5m,
+                    &mut off.cache_write_5m,
+                    lower.cache_write_5m,
+                    other.cache_write_5m,
+                ),
+                (
+                    cache_write_1h,
+                    &mut off.cache_write_1h,
+                    lower.cache_write_1h,
+                    other.cache_write_1h,
+                ),
+            ] {
+                if peak.is_none() && p.is_some() && l.is_some() {
+                    *peak = p;
+                    // 凑齐高峰单价不能覆盖高优先层已明确给出的空闲单价。
+                    *low = low.or(l);
+                }
+            }
+        } else {
+            *cache_read = cache_read.or(lower.cache_read);
+            *cache_write_5m = cache_write_5m.or(lower.cache_write_5m);
+            *cache_write_1h = cache_write_1h.or(lower.cache_write_1h);
+        }
     }
 }
 
-fn groups(layers: &[&PriceModel], only: Option<Date>) -> Vec<PriceGroup> {
+#[derive(Clone, Copy)]
+enum Boundaries<'a> {
+    All,
+    Observed {
+        at: PriceFrom,
+        dated_or_bundled: &'a HashSet<*const PriceModel>,
+    },
+    Declared {
+        sources: &'a HashSet<*const PriceModel>,
+        dated_or_bundled: &'a HashSet<*const PriceModel>,
+    },
+}
+
+fn groups(layers: &[&PriceModel], bounds: Boundaries<'_>) -> Vec<PriceGroup> {
     let currency = layers[0].currency;
     let basis = layers[0].basis;
     let eligible: Vec<_> = layers
@@ -46,33 +102,73 @@ fn groups(layers: &[&PriceModel], only: Option<Date>) -> Vec<PriceGroup> {
         .collect();
     let keys: BTreeSet<_> = eligible
         .iter()
+        .copied()
+        .filter(|m| {
+            !matches!(bounds, Boundaries::Declared { sources, .. }
+                if !sources.contains(&std::ptr::from_ref(*m)))
+        })
         .flat_map(|m| {
-            m.groups
-                .iter()
-                .map(|g| (g.service_tier.as_str(), only.unwrap_or(g.from)))
+            m.groups.iter().map(|g| {
+                let at = match bounds {
+                    Boundaries::Observed { at, .. } => at,
+                    _ => g.from,
+                };
+                (g.service_tier.as_str(), at)
+            })
         })
         .collect();
     let mut result: Vec<PriceGroup> = Vec::new();
     for (name, day) in keys {
         let service: ServiceTier = name.parse().expect("已验证服务层级");
-        let mut candidates = eligible.iter().filter_map(|m| effective(m, service, day));
-        let Some(first) = candidates.next() else {
+        let mut candidates = eligible
+            .iter()
+            .copied()
+            .filter_map(|m| effective(m, service, day).map(|g| (m, g)));
+        let Some((winner, first)) = candidates.next() else {
             continue;
         };
+        let origin = std::ptr::from_ref(winner);
+        match bounds {
+            // 仅实际胜出的无声明报价可以创立观察时刻；随包回退和公告报价不能重新盖时间。
+            Boundaries::Observed {
+                dated_or_bundled, ..
+            } if dated_or_bundled.contains(&origin) => {
+                continue;
+            }
+            // 不让低优先来源的时间戳成为另一来源报价的生效承诺。
+            Boundaries::Declared { sources, .. }
+                if !sources.contains(&origin) || first.from != day =>
+            {
+                continue;
+            }
+            _ => {}
+        }
         let mut group = first.clone();
         group.from = day;
-        for next in candidates {
+        for (lower, next) in candidates {
+            // 无生效时间的补充价只在“现在”的快照使用，不能回填到来源公告的历史时刻。
+            if let Boundaries::Declared {
+                dated_or_bundled, ..
+            } = bounds
+                && !dated_or_bundled.contains(&std::ptr::from_ref(lower))
+            {
+                continue;
+            }
             supplement(&mut group, next);
         }
         if result
             .last()
-            .is_none_or(|old| old.service_tier != group.service_tier || old.tiers != group.tiers)
+            .is_none_or(|old| old.service_tier != group.service_tier || !same_quote(old, &group))
         {
             result.push(group);
         }
     }
     result.sort_by_key(|g| (g.from, g.service_tier.as_str()));
     result
+}
+
+fn same_quote(a: &PriceGroup, b: &PriceGroup) -> bool {
+    a.tiers == b.tiers && compatible_schedules(a, b)
 }
 
 fn first_party(model: &PriceModel) -> bool {
@@ -127,6 +223,14 @@ fn unique_models(models: Vec<PriceModel>) -> Result<PriceTable, PriceError> {
     let mut result = Vec::new();
     for mut model in models {
         model.matches.retain(|m| claimed.insert(m.to_lowercase()));
+        // 只有最终获胜者原本具备的裸名，且显式规则仍然有效，才能做归一匹配。
+        let present: HashSet<_> = model.matches.iter().map(String::as_str).collect();
+        model
+            .normalized_matches
+            .retain(|rule| present.contains(rule.as_str()));
+        if !first_party(&model) {
+            model.normalized_matches.clear();
+        }
         if model.matches.is_empty() {
             continue;
         }
@@ -159,6 +263,21 @@ fn buckets<'a>(layers: &[&'a PriceTable]) -> Vec<Vec<&'a PriceModel>> {
 }
 
 fn with_matches(model: &mut PriceModel, other: &PriceModel) {
+    // 租户覆盖／私有插件优先命中时保持显式匹配。可信来源可以继承另一可信来源的规则。
+    if !model.normalized_matches.is_empty() {
+        let mut eligible: BTreeSet<_> = model
+            .normalized_matches
+            .iter()
+            .map(|v| v.to_lowercase())
+            .collect();
+        model.normalized_matches.extend(
+            other
+                .normalized_matches
+                .iter()
+                .filter(|v| eligible.insert(v.to_lowercase()))
+                .cloned(),
+        );
+    }
     let mut seen: BTreeSet<_> = model.matches.iter().map(|v| v.to_lowercase()).collect();
     model.matches.extend(
         other
@@ -171,10 +290,10 @@ fn with_matches(model: &mut PriceModel, other: &PriceModel) {
 
 /// 将高至低各层叠加，保持每层自身的日期边界。插件嵌入层只应传给该插件的计价器。
 pub fn merge_price_layers(layers: &[&PriceTable]) -> Result<PriceTable, PriceError> {
-    merged(layers, None)
+    merged(layers, Boundaries::All)
 }
 
-fn merged(layers: &[&PriceTable], only: Option<Date>) -> Result<PriceTable, PriceError> {
+fn merged(layers: &[&PriceTable], bounds: Boundaries<'_>) -> Result<PriceTable, PriceError> {
     unique_models(
         buckets(layers)
             .into_iter()
@@ -183,7 +302,7 @@ fn merged(layers: &[&PriceTable], only: Option<Date>) -> Result<PriceTable, Pric
                 for lower in &bucket[1..] {
                     with_matches(&mut picked, lower);
                 }
-                picked.groups = groups(&bucket, only);
+                picked.groups = groups(&bucket, bounds);
                 picked
             })
             .filter(|m| !m.groups.is_empty())
@@ -191,16 +310,137 @@ fn merged(layers: &[&PriceTable], only: Option<Date>) -> Result<PriceTable, Pric
     )
 }
 
+/// 旧缓存没有分时价，且可能把首次观察的现价误设在占位起点。
+/// 确有随包历史证据才修正；不接触用户覆盖或没有对应随包模型的记录。
+pub(super) fn upgrade_legacy(
+    history: &PriceTable,
+    baseline: &PriceTable,
+) -> Result<PriceTable, PriceError> {
+    let bundled: HashSet<_> = baseline.models.iter().map(std::ptr::from_ref).collect();
+    let mut models = Vec::new();
+    for bucket in buckets(&[history, baseline]) {
+        let Some(old) = bucket
+            .iter()
+            .copied()
+            .find(|m| !bundled.contains(&std::ptr::from_ref(*m)))
+        else {
+            continue;
+        };
+        let Some(base) = bucket
+            .iter()
+            .copied()
+            .find(|m| bundled.contains(&std::ptr::from_ref(*m)))
+            .filter(|b| old.currency == b.currency && old.basis == b.basis)
+        else {
+            models.push(old.clone());
+            continue;
+        };
+        let mut next = old.clone();
+        with_matches(&mut next, base);
+        next.groups.retain(|g| {
+            let earliest = base
+                .groups
+                .iter()
+                .filter(|b| b.service_tier == g.service_tier)
+                .map(|b| b.from)
+                .min();
+            // 只有原来以固定未知日起算的段才视为推测，不删除有明确日期的旧报价。
+            if g.from == first_date() && earliest.is_some_and(|d| d > first_date()) {
+                return false;
+            }
+            // 原已发布格式只存一种价，不能用它压过同一生效期的已核实时段价。
+            !(g.schedule.is_none()
+                && effective(base, g.service_tier, g.from).is_some_and(|b| b.schedule.is_some()))
+        });
+        for g in &base.groups {
+            if !next
+                .groups
+                .iter()
+                .any(|x| x.from == g.from && x.service_tier == g.service_tier)
+            {
+                next.groups.push(g.clone());
+            }
+        }
+        next.groups
+            .sort_by_key(|g| (g.from, g.service_tier.as_str()));
+        models.push(next);
+    }
+    unique_models(models)
+}
+
+/// v1 来源中无峰谷信息的当前报价不能覆盖随包分时价。只移去受影响层级；
+/// 其余成功结果仍可离线使用，下次 200 时重新解析而不按旧 hash 跳过。
+pub(super) fn remove_obsolete_quotes(table: &mut PriceTable, baseline: &PriceTable) -> bool {
+    let mut index = Index::default();
+    for (i, m) in baseline.models.iter().enumerate() {
+        index.insert(m, i);
+    }
+    let mut changed = false;
+    for m in &mut table.models {
+        if let Some(i) = index.locate(m) {
+            let base = &baseline.models[i];
+            let before = m.groups.len();
+            m.groups.retain(|g| {
+                g.schedule.is_some()
+                    || !base
+                        .groups
+                        .iter()
+                        .any(|b| b.service_tier == g.service_tier && b.schedule.is_some())
+            });
+            changed |= before != m.groups.len();
+        }
+    }
+    table.models.retain(|m| !m.groups.is_empty());
+    changed
+}
+
 /// 当前有效来源优先级顺序为高至低。旧有效表、随包未来计划各自保留。只有
-/// 完全没有已知价格历史的模型才从首日起算；新增层级或改价从 UTC 观察日起算。
+/// 完全没有已知价格历史的模型才从首日起算；新增层级或改价从观察时刻起算。
 pub fn reconcile_history(
     previous: &PriceTable,
     baseline: &PriceTable,
     ordered: &[&PriceTable],
-    as_of: Date,
+    as_of: PriceFrom,
 ) -> Result<PriceTable, PriceError> {
-    let current = merged(ordered, Some(as_of))?;
-    let [existing, bundled, live] = [previous, baseline, &current].map(|table| {
+    reconcile_declared(previous, baseline, ordered, &[], as_of)
+}
+
+/// 带生效时刻的来源既可声明已有历史，也可预告未来价格；两者均不使用抓取时刻。
+pub fn reconcile_declared(
+    previous: &PriceTable,
+    baseline: &PriceTable,
+    ordered: &[&PriceTable],
+    declared: &[&PriceTable],
+    as_of: PriceFrom,
+) -> Result<PriceTable, PriceError> {
+    let ids: HashSet<_> = declared
+        .iter()
+        .flat_map(|t| t.models.iter().map(std::ptr::from_ref))
+        .collect();
+    let historic = ids
+        .iter()
+        .copied()
+        .chain(baseline.models.iter().map(std::ptr::from_ref))
+        .collect();
+    let current = merged(
+        ordered,
+        Boundaries::Observed {
+            at: as_of,
+            dated_or_bundled: &historic,
+        },
+    )?;
+    let dated = if declared.is_empty() {
+        PriceTable { models: Vec::new() }
+    } else {
+        merged(
+            ordered,
+            Boundaries::Declared {
+                sources: &ids,
+                dated_or_bundled: &historic,
+            },
+        )?
+    };
+    let [existing, bundled, live, explicit] = [previous, baseline, &current, &dated].map(|table| {
         table
             .models
             .iter()
@@ -208,7 +448,7 @@ pub fn reconcile_history(
             .collect::<HashSet<_>>()
     });
     let mut output = Vec::new();
-    for bucket in buckets(&[previous, baseline, &current]) {
+    for bucket in buckets(&[previous, baseline, &current, &dated]) {
         let identify = |set: &HashSet<*const PriceModel>| {
             bucket
                 .iter()
@@ -218,10 +458,23 @@ pub fn reconcile_history(
         let old = identify(&existing);
         let base = identify(&bundled);
         let observed = identify(&live);
-        let known_history = old.into_iter().chain(base).any(|m| !m.groups.is_empty());
-        let mut model = old.or(base).or(observed).expect("价格分组非空").clone();
+        let dated = identify(&explicit);
+        let known_history = old
+            .into_iter()
+            .chain(base)
+            .chain(dated)
+            .any(|m| !m.groups.is_empty());
+        let mut model = old
+            .or(base)
+            .or(observed)
+            .or(dated)
+            .expect("价格分组非空")
+            .clone();
         if old.is_none() && base.is_none() {
             model.groups.clear();
+        }
+        if let Some(base) = base {
+            with_matches(&mut model, base);
         }
         if let Some(base) = base
             && base.currency == model.currency
@@ -237,6 +490,20 @@ pub fn reconcile_history(
                 }
             }
         }
+        if let Some(dated) =
+            dated.filter(|d| d.currency == model.currency && d.basis == model.basis)
+        {
+            with_matches(&mut model, dated);
+            model.checked = dated.checked;
+            model.source_url.clone_from(&dated.source_url);
+            for group in &dated.groups {
+                if effective(&model, group.service_tier, group.from)
+                    .is_none_or(|g| !same_quote(g, group))
+                {
+                    insert_quote(&mut model, group.clone());
+                }
+            }
+        }
         if let Some(observed) = observed {
             // 组无法携带币种或计档口径。不可把不同口径的历史单价改名后沿用。
             if model.currency != observed.currency || model.basis != observed.basis {
@@ -248,21 +515,13 @@ pub fn reconcile_history(
             model.source_url.clone_from(&observed.source_url);
             for observed in &observed.groups {
                 let service = observed.service_tier;
-                if effective(&model, service, as_of).is_some_and(|g| g.tiers == observed.tiers) {
+                if effective(&model, service, as_of).is_some_and(|g| same_quote(g, observed)) {
                     continue;
                 }
-                let from = if known_history { as_of } else { FIRST_DATE };
+                let from = if known_history { as_of } else { first_date() };
                 let mut group = observed.clone();
                 group.from = from;
-                if let Some(same_day) = model
-                    .groups
-                    .iter_mut()
-                    .find(|g| g.from == from && g.service_tier == service)
-                {
-                    *same_day = group;
-                } else {
-                    model.groups.push(group);
-                }
+                insert_quote(&mut model, group);
             }
         }
         model
@@ -271,4 +530,16 @@ pub fn reconcile_history(
         output.push(model);
     }
     unique_models(output)
+}
+
+fn insert_quote(model: &mut PriceModel, group: PriceGroup) {
+    if let Some(existing) = model
+        .groups
+        .iter_mut()
+        .find(|g| g.from == group.from && g.service_tier == group.service_tier)
+    {
+        *existing = group;
+    } else {
+        model.groups.push(group);
+    }
 }

@@ -1,5 +1,6 @@
 // 设置：配置分段与切换对话框（dev-ui.md U13、dev-core.md §8.1）。
 // 数据与回调放在 ProfilesData，由 src/bridge/main_window/profiles.rs 接入。
+import { FocusPolicy } from "../../widgets/focus_policy.slint";
 import { Theme } from "../../theme.slint";
 import { Button } from "../../widgets/button.slint";
 import { LetterMark } from "../../widgets/letter_mark.slint";
@@ -153,6 +154,20 @@ export global ProfilesData {
             self.switch_cancelled();
         }
         return true;
+    }
+    // 放弃删除确认或表单；没有可放弃的返回 false
+    public function handle_form_escape() -> bool {
+        if self.confirm_id != 0 {
+            self.delete_cancelled();
+            return true;
+        }
+        if self.form_open {
+            if !self.saving {
+                self.cancel_requested();
+            }
+            return true;
+        }
+        return false;
     }
 }
 
@@ -335,7 +350,11 @@ component ProfileItem inherits VerticalLayout {
         key-pressed(event) => {
             if event.text == Key.Escape {
                 ProfilesData.delete_cancelled();
-                i-delete.focus();
+                if FocusPolicy.ring {
+                    i-delete.focus();
+                } else {
+                    FocusPolicy.release();
+                }
                 return accept;
             }
             return reject;
@@ -362,7 +381,11 @@ component ProfileItem inherits VerticalLayout {
                 text: @tr("取消");
                 clicked => {
                     ProfilesData.delete_cancelled();
-                    i-delete.focus();
+                    if FocusPolicy.ring {
+                        i-delete.focus();
+                    } else {
+                        FocusPolicy.release();
+                    }
                 }
                 init => {
                     self.focus();
@@ -661,7 +684,11 @@ export component ProfilesSection inherits VerticalLayout {
 
     private property <int> focus_add_seq: ProfilesData.focus_add_seq;
     changed focus_add_seq => {
-        i-add.focus();
+        if FocusPolicy.ring {
+            i-add.focus();
+        } else {
+            FocusPolicy.release();
+        }
     }
 
     HorizontalLayout {
@@ -759,6 +786,11 @@ component SwitchBox inherits FocusScope {
     }
     init => {
         root.focus_default();
+    }
+
+    private property <int> release_seq: FocusPolicy.release_seq;
+    changed release_seq => {
+        self.focus();
     }
 
     // 焦点限制在对话框的按钮之间

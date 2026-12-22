@@ -80,6 +80,19 @@ impl Drop for TempDir {
     }
 }
 
+#[test]
+fn override_roundtrip_preserves_subminute_time_and_legacy_dates() {
+    let dir = TempDir::new();
+    let path = dir.overrides_path();
+    let table =
+        parse_overrides(&BUILTIN.replace("2025-06-01", "2025-06-01T12:12:01.999+08:00")).unwrap();
+    save_overrides(&path, &table).unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("2025-06-01T04:12:01.999Z"));
+    assert!(saved.contains("\"2025-01-01\""));
+    assert_eq!(load_overrides(&path).unwrap(), Some(table));
+}
+
 fn record(provider: Option<&str>, model: &str, input: u64, output: u64) -> UsageRecord {
     UsageRecord {
         plugin_id: "example".into(),

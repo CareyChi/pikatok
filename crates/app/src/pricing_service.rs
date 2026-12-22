@@ -10,7 +10,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use model::WriteRequest;
 use store::ChangeSignal;
 
-use crate::pricing_sync::sync_pricing_with_progress;
+use crate::{bridge::main_window::views::SharedSettings, pricing_sync::sync_price_sources};
 
 /// 复制价格确认信号，并把全部原信号继续转发；可与账户信号分流串联。
 /// 应在启动同步完成后接入，且重算服务须是运行期间唯一的价格同步调用方。
@@ -61,6 +61,7 @@ pub struct PricingServiceConfig {
 
 enum Message {
     Reprice,
+    SetPeakPricing(bool),
     Stop,
 }
 
@@ -83,6 +84,25 @@ pub struct PricingService {
 }
 
 impl PricingService {
+    /// 接至主窗口的共享设置。按实际变化触发；采用已提交的内存值，
+    /// 不依赖后台设置保存线程何时写到磁盘。
+    pub fn bind_settings(&self, shared: &SharedSettings) {
+        let previous = std::cell::Cell::new(shared.get().pricing.peak_pricing);
+        let control = self.control.clone();
+        let source = self.sources.as_ref().map(|service| service.control.clone());
+        shared.on_change(move |settings| {
+            if let Some(source) = &source {
+                source.set_refresh_minutes(settings.pricing.refresh_minutes);
+            }
+            let enabled = settings.pricing.peak_pricing;
+            if previous.replace(enabled) != enabled
+                && control.0.send(Message::SetPeakPricing(enabled)).is_err()
+            {
+                eprintln!("更新峰谷计价失败：价格重算服务已关闭");
+            }
+        });
+    }
+
     /// 完成已提交的重算后退出，释放写请求发送端；须在写线程 join 前调用。
     pub fn stop(self) -> Result<(), PricingServiceError> {
         drop(self.sources);
@@ -100,23 +120,32 @@ pub fn spawn_pricing_service(
     let thread = thread::Builder::new()
         .name("pikatok-pricing-service".into())
         .spawn(move || {
+            let mut peak_pricing = None;
             while let Ok(message) = messages.recv() {
-                if matches!(message, Message::Stop) {
-                    break;
+                match message {
+                    Message::Stop => break,
+                    Message::SetPeakPricing(value) => peak_pricing = Some(value),
+                    Message::Reprice => {}
                 }
                 // 已排队的多个请求合并；停止消息之前的请求仍执行。
                 let mut stop = false;
                 while let Ok(message) = messages.try_recv() {
-                    if matches!(message, Message::Stop) {
-                        stop = true;
-                        break;
+                    match message {
+                        Message::Stop => {
+                            stop = true;
+                            break;
+                        }
+                        Message::SetPeakPricing(value) => peak_pricing = Some(value),
+                        Message::Reprice => {}
                     }
                 }
-                let result = sync_pricing_with_progress(
+                let result = sync_price_sources(
                     &config.data_dir,
                     &config.db_path,
                     &config.writer,
                     &config.confirmations,
+                    false,
+                    peak_pricing,
                     &mut config.on_progress,
                 )
                 .map_err(|error| error.to_string())

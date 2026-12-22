@@ -89,7 +89,7 @@ fn priced(model: &str, tier: u8, cost: i64) -> Priced {
     Priced {
         status: PricingStatus::Priced,
         price_model: Some(model.into()),
-        price_from: Some(date(2025, 1, 1)),
+        price_from: Some(date(2025, 1, 1).try_into().unwrap()),
         tier: Some(tier),
         cost: Some(Money {
             nano: cost,
@@ -1121,7 +1121,7 @@ fn replace_max_and_reprice_move_requests_between_status_and_currency_dimensions(
     let unmatched: Pricer = Arc::new(|_| Priced {
         status: PricingStatus::TierUnmatched,
         price_model: Some("example-price".into()),
-        price_from: Some(date(2026, 1, 1)),
+        price_from: Some(date(2026, 1, 1).try_into().unwrap()),
         tier: None,
         cost: None,
     });

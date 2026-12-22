@@ -1,5 +1,6 @@
 // 设置：数据分段（ui.md §4.6；dev-ui.md U09、dev-core.md K09）。
 // 数据与回调放在 StorageData，由 src/bridge/main_window/general.rs 接入。
+import { FocusPolicy } from "../../widgets/focus_policy.slint";
 import { Theme } from "../../theme.slint";
 import { Button } from "../../widgets/button.slint";
 import { TextField } from "../../widgets/text_field.slint";
@@ -13,6 +14,15 @@ export enum StoragePurgeState {
 }
 
 export global StorageData {
+    // 放弃清理确认；没有可放弃的返回 false
+    public function handle_escape() -> bool {
+        if self.purge_state == StoragePurgeState.confirm {
+            self.purge_cancelled();
+            return true;
+        }
+        return false;
+    }
+
     in property <string> data_dir;
     in property <bool> open_failed;
 
@@ -125,7 +135,11 @@ export component StorageSection inherits VerticalLayout {
         key-pressed(event) => {
             if event.text == Key.Escape {
                 StorageData.purge_cancelled();
-                i-purge.focus();
+                if FocusPolicy.ring {
+                    i-purge.focus();
+                } else {
+                    FocusPolicy.release();
+                }
                 return accept;
             }
             return reject;
@@ -142,7 +156,12 @@ export component StorageSection inherits VerticalLayout {
                 text: @tr("确认清理");
                 danger: true;
                 clicked => {
-                    i-date.focus();
+                    // 确认行随即销毁，键盘操作时先把焦点交到日期框
+                    if FocusPolicy.ring {
+                        i-date.focus();
+                    } else {
+                        FocusPolicy.release();
+                    }
                     StorageData.purge_confirmed();
                 }
             }
@@ -151,7 +170,11 @@ export component StorageSection inherits VerticalLayout {
                 text: @tr("取消");
                 clicked => {
                     StorageData.purge_cancelled();
-                    i-purge.focus();
+                    if FocusPolicy.ring {
+                        i-purge.focus();
+                    } else {
+                        FocusPolicy.release();
+                    }
                 }
                 init => {
                     self.focus();

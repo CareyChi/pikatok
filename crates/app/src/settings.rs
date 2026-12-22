@@ -9,6 +9,7 @@ use toml_edit::{DocumentMut, Item, de::Error as DecodeError, ser};
 pub struct Settings {
     pub general: General,
     pub money: Money,
+    pub pricing: PricingSettings,
     #[serde(deserialize_with = "overview")]
     pub overview: Overview,
     pub quota: Quota,
@@ -126,6 +127,35 @@ impl Default for General {
             usage_refresh_secs: 5,
         }
     }
+}
+
+pub const DEFAULT_PRICE_REFRESH_MINUTES: u64 = 30;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct PricingSettings {
+    pub peak_pricing: bool,
+    #[serde(deserialize_with = "price_refresh_minutes")]
+    pub refresh_minutes: u64,
+}
+
+impl Default for PricingSettings {
+    fn default() -> Self {
+        Self {
+            peak_pricing: true,
+            refresh_minutes: DEFAULT_PRICE_REFRESH_MINUTES,
+        }
+    }
+}
+
+fn price_refresh_minutes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let minutes = u64::deserialize(deserializer)?;
+    if ![5, 10, 30, 60].contains(&minutes) {
+        return Err(de::Error::custom(
+            "定价自动获取间隔只能是 5、10、30、60 分钟",
+        ));
+    }
+    Ok(minutes)
 }
 
 /// 界面语言：内置简体中文 `zh-CN` 或某个语言插件的 id（plugin-spec.md §13、data-model.md §3）。
@@ -355,12 +385,32 @@ pub struct Plugins {
 }
 
 /// 软件更新设置（data-model.md §3）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct UpdateSettings {
+    #[serde(deserialize_with = "update_check_minutes")]
+    pub check_minutes: u64,
     pub automatic: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub channel: Option<UpdateChannel>,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            check_minutes: 5,
+            automatic: false,
+            channel: None,
+        }
+    }
+}
+
+fn update_check_minutes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    let minutes = u64::deserialize(deserializer)?;
+    if ![5, 10, 30, 60].contains(&minutes) {
+        return Err(de::Error::custom("更新检测频率只能是 5、10、30、60 分钟"));
+    }
+    Ok(minutes)
 }
 
 impl UpdateSettings {
@@ -385,6 +435,7 @@ impl UpdateSettings {
 pub struct DeveloperSettings {
     pub unlocked: bool,
     pub simulate_update: bool,
+    pub tab_focus: bool,
 }
 
 /// 软件更新通道。
@@ -452,9 +503,7 @@ fn quota_refresh_secs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Opti
 fn usage_refresh_secs<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
     let secs = u64::deserialize(deserializer)?;
     if ![2, 5, 10, 30, 60].contains(&secs) {
-        return Err(de::Error::custom(
-            "本机用量刷新间隔只能是 2、5、10、30、60 秒",
-        ));
+        return Err(de::Error::custom("手动刷新间隔只能是 2、5、10、30、60 秒"));
     }
     Ok(secs)
 }
@@ -758,6 +807,63 @@ mod tests {
     }
 
     #[test]
+    fn batch4_settings_default_round_trip_and_reject_invalid_values() {
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.toml");
+        fs::write(&path, "[developer]\ncustom = 9 # keep\n").unwrap();
+        let (mut settings, issue) = Settings::load(&path).unwrap();
+        assert!(issue.is_none());
+        assert!(settings.pricing.peak_pricing);
+        assert_eq!(settings.pricing.refresh_minutes, 30);
+        assert!(!settings.developer.tab_focus);
+        settings.developer.tab_focus = true;
+        settings.pricing.peak_pricing = false;
+        for minutes in [5, 10, 30, 60] {
+            settings.pricing.refresh_minutes = minutes;
+            settings.save(&path).unwrap();
+            assert_eq!(Settings::load(&path).unwrap().0, settings);
+            assert!(
+                fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("custom = 9 # keep")
+            );
+        }
+        for invalid in ["0", "6", "-1", "5.5", "\"10\""] {
+            let input = format!("[pricing]\nrefresh_minutes = {invalid}\n");
+            fs::write(&path, &input).unwrap();
+            assert_eq!(Settings::load(&path).unwrap().1.unwrap().line, 2);
+            assert!(settings.save(&path).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), input);
+        }
+    }
+
+    #[test]
+    fn update_check_interval_round_trips_and_rejects_invalid_values() {
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.toml");
+        let (mut settings, issue) = Settings::load(&path).unwrap();
+        assert!(issue.is_none());
+        assert_eq!(settings.update.check_minutes, 5);
+        for minutes in [5, 10, 30, 60] {
+            settings.update.check_minutes = minutes;
+            settings.save(&path).unwrap();
+            assert_eq!(
+                Settings::load(&path).unwrap().0.update.check_minutes,
+                minutes
+            );
+        }
+        for invalid in ["0", "6", "-1", "5.5", "\"10\""] {
+            let input = format!("[update]\ncheck_minutes = {invalid}\n");
+            fs::write(&path, &input).unwrap();
+            let (fallback, issue) = Settings::load(&path).unwrap();
+            assert_eq!(issue.unwrap().line, 2);
+            assert_eq!(fallback, Settings::default());
+            assert!(settings.save(&path).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), input);
+        }
+    }
+
+    #[test]
     fn clearing_the_quota_interval_removes_its_key() {
         let dir = TempDir::new();
         let path = dir.path().join("settings.toml");
@@ -898,6 +1004,7 @@ mod tests {
         let mut explicit = UpdateSettings {
             automatic: false,
             channel: Some(UpdateChannel::Nightly),
+            ..UpdateSettings::default()
         };
         assert!(explicit.automatic_for("0.1.0"));
         assert!(!explicit.automatic);

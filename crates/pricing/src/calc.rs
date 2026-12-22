@@ -1,13 +1,14 @@
-use jiff::{civil::Date, tz::TimeZone};
-use model::{Currency, ExplainLine, Granularity, ModelError, Money, PricingStatus, UsageRecord};
+use model::{
+    Currency, ExplainLine, Granularity, ModelError, Money, PriceFrom, PricingStatus, UsageRecord,
+};
 
-use crate::{Basis, PriceGroup, PriceMatcher, PriceModel, PriceTier};
+use crate::{Basis, PriceGroup, PriceMatcher, PriceModel, PriceTier, PricingPolicy, UnitPrices};
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CalcError {
     #[error("未匹配到价格模型")]
     UnpricedModel,
-    /// 请求早于该服务层级的全部价格生效日期。
+    /// 请求早于该模型的所有价格生效日期。
     #[error("请求时刻无该服务层级的生效价格")]
     NoEffectivePrice,
     #[error("价格模型缺少请求的服务层级")]
@@ -29,7 +30,8 @@ impl CalcError {
     pub fn pricing_status(&self) -> Option<PricingStatus> {
         Some(match self {
             Self::UnpricedModel => PricingStatus::UnpricedModel,
-            Self::NoEffectivePrice | Self::UnpricedVariant => PricingStatus::UnpricedVariant,
+            Self::NoEffectivePrice => PricingStatus::NoEffectivePrice,
+            Self::UnpricedVariant => PricingStatus::UnpricedVariant,
             Self::UnpricedComponent { .. } => PricingStatus::UnpricedComponent,
             Self::TierUnmatched => PricingStatus::TierUnmatched,
             Self::TierUnknown => PricingStatus::TierUnknown,
@@ -42,7 +44,7 @@ impl CalcError {
 pub struct CalculatedPrice {
     pub cost: Money,
     pub price_model: String,
-    pub price_from: Date,
+    pub price_from: PriceFrom,
     pub tier: usize,
     pub lines: Vec<ExplainLine>,
 }
@@ -55,36 +57,75 @@ pub fn calculate(
     let (model, _) = matcher
         .find(usage.provider.as_deref(), &usage.model)
         .ok_or(CalcError::UnpricedModel)?;
-    let group = select_group(usage, model)?;
-    let (tier, prices) = select_tier(usage, model.basis, group)?;
+    let policy = PricingPolicy::default();
+    let s = selection(usage, Some(model), &policy);
+    let (tier, group) = (s.index, s.group);
+    let prices = s.prices?;
+    let group = group.expect("价格已选定生效期");
     let mut lines = Vec::with_capacity(5);
-    let cost = calculate_cost(usage, model.currency, prices, Some(&mut lines))?;
+    let cost = calculate_cost(usage, model.currency, &prices, Some(&mut lines))?;
     Ok(CalculatedPrice {
         cost,
         price_model: model.id.clone(),
         price_from: group.from,
-        tier,
+        tier: tier.expect("价格已经成功选档"),
         lines,
     })
+}
+
+pub(crate) struct Selection<'a> {
+    pub group: Option<&'a PriceGroup>,
+    pub index: Option<usize>,
+    pub tier: Option<&'a PriceTier>,
+    pub period: Option<&'static str>,
+    pub prices: Result<UnitPrices, CalcError>,
+}
+pub(crate) fn selection<'a>(
+    usage: &UsageRecord,
+    model: Option<&'a PriceModel>,
+    policy: &PricingPolicy,
+) -> Selection<'a> {
+    let mut result = Selection {
+        group: None,
+        index: None,
+        tier: None,
+        period: None,
+        prices: Err(CalcError::UnpricedModel),
+    };
+    result.prices = (|| {
+        let model = model.ok_or(CalcError::UnpricedModel)?;
+        let group = select_group(usage, model)?;
+        result.group = Some(group);
+        let (idx, tier) = select_tier(usage, model.basis, group)?;
+        result.index = Some(idx);
+        result.tier = Some(tier);
+        let (prices, period) = policy.effective(usage, model, group, tier);
+        result.period = period;
+        Ok(prices)
+    })();
+    result
 }
 
 pub(crate) fn select_group<'a>(
     usage: &UsageRecord,
     model: &'a PriceModel,
 ) -> Result<&'a PriceGroup, CalcError> {
-    let utc_date = usage.ts.to_zoned(TimeZone::UTC).date();
-    let mut service_groups = model
+    let at = PriceFrom::from_timestamp(usage.ts);
+    if model
         .groups
         .iter()
-        .filter(|group| group.service_tier == usage.service_tier)
-        .peekable();
-    if service_groups.peek().is_none() {
-        return Err(CalcError::UnpricedVariant);
+        .map(|g| g.from)
+        .min()
+        .is_some_and(|earliest| at < earliest)
+    {
+        return Err(CalcError::NoEffectivePrice);
     }
-    service_groups
-        .filter(|group| group.from <= utc_date)
+    model
+        .groups
+        .iter()
+        .filter(|group| group.service_tier == usage.service_tier && group.from <= at)
         .max_by_key(|group| group.from)
-        .ok_or(CalcError::NoEffectivePrice)
+        .ok_or(CalcError::UnpricedVariant)
 }
 
 pub(crate) fn select_tier<'a>(
@@ -119,7 +160,7 @@ pub(crate) fn select_tier<'a>(
 pub(crate) fn calculate_cost(
     usage: &UsageRecord,
     currency: Currency,
-    prices: &PriceTier,
+    prices: &UnitPrices,
     mut lines: Option<&mut Vec<ExplainLine>>,
 ) -> Result<Money, CalcError> {
     let tokens = &usage.tokens;

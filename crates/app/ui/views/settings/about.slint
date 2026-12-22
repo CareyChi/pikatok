@@ -1,5 +1,6 @@
 // 设置：关于分段（ui.md §4.6；dev-ui.md U09）。
 // 数据与回调放在 AboutData，由 src/bridge/main_window/general.rs 接入。
+import { FocusPolicy } from "../../widgets/focus_policy.slint";
 import { AboutSlint } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { Button } from "../../widgets/button.slint";
@@ -84,6 +85,11 @@ component ChannelPicker inherits Rectangle {
             }
         }
         i-touch := TouchArea {
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down {
+                    FocusPolicy.release();
+                }
+            }
             clicked => {
                 root.selected_index = index;
                 root.selected(index);
@@ -92,6 +98,7 @@ component ChannelPicker inherits Rectangle {
     }
 
     i-focus := FocusScope {
+        focus-on-click: false;
         x: 0px;
         y: 0px;
         width: root.width;
@@ -164,12 +171,19 @@ export component AboutSection inherits VerticalLayout {
     if AboutData.update_automatic_supported : FieldRow {
         label: @tr("自动更新");
 
-        Toggle {
+        i-automatic := Toggle {
             checked <=> AboutData.update_automatic;
             enabled: !AboutData.update_automatic_locked;
             toggled => {
                 AboutData.automatic_toggled(self.checked);
             }
+        }
+
+        if AboutData.update_automatic_locked : FieldText {
+            height: i-automatic.height;
+            text: @tr("每日构建通道强制自动更新");
+            color: Theme.text_dim;
+            font-size: Theme.font_size_sm;
         }
     }
 

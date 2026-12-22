@@ -485,6 +485,7 @@ fn offscreen_panel() -> (PanelWindow, Rc<MinimalSoftwareWindow>) {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
     let panel = PanelWindow::new().unwrap();
+    panel.set_tab_focus_enabled(true);
     panel.set_today_value("$12.48".into());
     panel.set_hourly_ratios(ModelRc::new(VecModel::from(vec![0.5_f32; 24])));
     panel.show().unwrap();
@@ -556,6 +557,7 @@ fn first_tray_hover_anchors_using_the_laid_out_panel_height() {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
     let panel = PanelWindow::new().unwrap();
+    panel.set_tab_focus_enabled(true);
     window.set_size(slint::PhysicalSize::new(360, 560));
     let accounts: Vec<_> = (1..=8)
         .map(|id| {

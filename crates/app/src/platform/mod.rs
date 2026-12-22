@@ -278,7 +278,9 @@ mod autostart;
 mod folder_picker;
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-pub use autostart::{autostart_enabled, disable_autostart, enable_autostart};
+pub use autostart::{
+    AUTOSTART_ARG, autostart_enabled, disable_autostart, enable_autostart, refresh_autostart,
+};
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use folder_picker::pick_folder;
 
@@ -303,8 +305,8 @@ pub use window_frame::{
 };
 #[cfg(target_os = "windows")]
 pub use window_frame::{
-    clear_window_alpha, raise_window, set_window_alpha, set_window_cloaked, set_window_topmost,
-    show_minimized_without_activation,
+    clear_window_alpha, raise_window, set_popup_cloaked, set_window_alpha, set_window_cloaked,
+    set_window_topmost, show_minimized_without_activation,
 };
 
 pub mod user_env;

@@ -682,6 +682,42 @@ fn hide_panel(panel: &PanelWindow, popup: &Rc<RefCell<PanelPopup>>, duration: Du
     }
 }
 
+#[cfg(windows)]
+thread_local! {
+    static PANEL_REVEAL_PENDING: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(windows)]
+fn set_panel_cloaked(panel: &PanelWindow, cloaked: bool) {
+    if let Err(error) = app::platform::set_popup_cloaked(panel.window(), cloaked) {
+        eprintln!("设置面板遮蔽失败：{error}");
+    }
+}
+
+/// 面板从隐藏到显示前遮蔽，避免系统底色与上次画面露出；下一次重绘后解除。
+#[cfg(windows)]
+fn cloak_panel_until_painted(panel: &PanelWindow) {
+    if panel.window().is_visible() || !panel.window().has_winit_window() {
+        return;
+    }
+    set_panel_cloaked(panel, true);
+    PANEL_REVEAL_PENDING.set(true);
+}
+
+#[cfg(windows)]
+fn reveal_panel_after_paint(panel: &PanelWindow) {
+    if !PANEL_REVEAL_PENDING.replace(false) {
+        return;
+    }
+    // 本事件返回后 Slint 才绘制，解除遮蔽排到下一轮。
+    let panel = panel.as_weak();
+    slint::Timer::single_shot(Duration::ZERO, move || {
+        if let Some(panel) = panel.upgrade() {
+            set_panel_cloaked(&panel, false);
+        }
+    });
+}
+
 fn show_panel(
     panel: &PanelWindow,
     main_window: &MainWindow,
@@ -703,15 +739,15 @@ fn show_panel(
     main_window
         .global::<Theme>()
         .set_reduce_motion(reduce_motion);
-    let first_native = !panel.window().has_winit_window();
+    #[cfg(windows)]
+    cloak_panel_until_painted(panel);
     if let Err(error) = panel.show() {
         eprintln!("显示面板失败：{error}");
         return;
     }
     configure_native_window(panel, Some(main_window));
-    if first_native {
-        panel.global::<Theme>().invoke_enable_theme_motion();
-    }
+    // 弹出时直接取目标主题，不做渐变；显示期间切换主题仍按渐变过渡。
+    panel.global::<Theme>().invoke_enable_theme_motion();
     fade_panel(panel, popup, true, panel_fade_duration());
     refresh_window_frames(panel, main_window);
     // Windows 上指针停留弹出，不抢焦点；其他系统从菜单打开，靠失焦隐藏。
@@ -721,6 +757,9 @@ fn show_panel(
     }
     #[cfg(not(target_os = "windows"))]
     panel.window().with_winit_window(|w| w.focus_window());
+    // 已画过的窗口再次显示时不保证有重绘事件，解除遮蔽靠它触发。
+    #[cfg(windows)]
+    panel.window().with_winit_window(|w| w.request_redraw());
 }
 
 /// 面板窗口的屏幕物理矩形。
@@ -753,6 +792,7 @@ fn check_panel_pointer(
 fn prime_hidden_panel(panel: &PanelWindow) {
     if !panel.window().is_visible() {
         let first_native = !panel.window().has_winit_window();
+        cloak_panel_until_painted(panel);
         match panel.show() {
             Ok(()) => {
                 configure_native_window(panel, None);
@@ -766,6 +806,75 @@ fn prime_hidden_panel(panel: &PanelWindow) {
             Err(error) => eprintln!("创建面板窗口失败：{error}"),
         }
     }
+}
+
+/// 本次启动的来由，决定是否显示主窗口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchKind {
+    /// 用户自己启动（含首次运行）。
+    Manual,
+    /// 由开机启动项启动。
+    Autostart,
+    /// 更新交接启动，窗口状态由交接流程恢复。
+    Handoff,
+}
+
+fn launch_kind(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+    from_handoff: bool,
+) -> LaunchKind {
+    if from_handoff {
+        LaunchKind::Handoff
+    } else if args
+        .into_iter()
+        .skip(1)
+        .any(|arg| arg.as_os_str() == app::platform::AUTOSTART_ARG)
+    {
+        LaunchKind::Autostart
+    } else {
+        LaunchKind::Manual
+    }
+}
+
+fn should_show_main_window(launch: LaunchKind, tray_available: bool) -> bool {
+    match launch {
+        LaunchKind::Manual => true,
+        LaunchKind::Autostart => !tray_available,
+        LaunchKind::Handoff => false,
+    }
+}
+
+/// 把系统主题写入主窗口并直接取目标值，不做渐变。
+fn settle_main_theme(main_window: &MainWindow) {
+    let system = main_window
+        .window()
+        .with_winit_window(|w| w.theme())
+        .flatten();
+    apply_winit_theme_to_main(main_window, system);
+    main_window.global::<Theme>().invoke_enable_theme_motion();
+}
+
+/// 启动时显示主窗口。排进事件循环执行：此时原生窗口已建出，可在显示前取得系统主题。
+fn show_main_window_at_startup(
+    main_window: slint::Weak<MainWindow>,
+    open_main: impl FnOnce() + 'static,
+) -> Result<(), slint::EventLoopError> {
+    slint::spawn_local(async move {
+        let Some(main_window) = main_window.upgrade() else {
+            return;
+        };
+        // Wayland 上隐藏的窗口没有原生窗口，系统主题只能在显示后取得。
+        let had_native = main_window.window().has_winit_window();
+        settle_main_theme(&main_window);
+        open_main();
+        if !had_native {
+            match main_window.window().winit_window().await {
+                Ok(_) => settle_main_theme(&main_window),
+                Err(error) => eprintln!("读取主窗口系统主题失败：{error}"),
+            }
+        }
+    })?;
+    Ok(())
 }
 
 type AsyncSeriesResult = (u64, Result<RangeSeries, StoreError>);
@@ -855,6 +964,8 @@ struct MainWindowFade {
     awaiting_paint: Cell<bool>,
     cloaked: Cell<bool>,
     layered: Cell<bool>,
+    /// “减少动画”下的首次显示：仍等首帧画完，之后不渐变、直接到位。
+    instant: Cell<bool>,
     pending_shown: Cell<PendingWindowShown>,
     /// 仅在 `show()`、淡入结束与取消时读写，不在 `WM_PAINT` 回调内访问。
     deferred: RefCell<Option<DeferredPostFade>>,
@@ -1057,6 +1168,7 @@ fn begin_main_window_fade(fade: &Rc<MainWindowFade>, ops: &Rc<dyn FadeOps>, gene
     let fade_weak = Rc::downgrade(fade);
     let step_ops = Rc::clone(ops);
     let started = ops.now();
+    let instant = fade.instant.get();
     fade.fade_timer.start(
         slint::TimerMode::Repeated,
         MAIN_WINDOW_FADE_FRAME,
@@ -1066,7 +1178,8 @@ fn begin_main_window_fade(fade: &Rc<MainWindowFade>, ops: &Rc<dyn FadeOps>, gene
             {
                 let progress =
                     step_ops.now().saturating_sub(started).as_secs_f32() / PANEL_FADE.as_secs_f32();
-                let (opacity, finished) = main_fade_step_value(progress);
+                let (opacity, finished) =
+                    main_fade_step_value(if instant { 1.0 } else { progress });
                 main_fade_step(&fade, &step_ops, generation, opacity, finished);
             }
         },
@@ -1103,6 +1216,8 @@ struct MainWindowController<R> {
     geometry_dirty: bool,
     geometry_applied: bool,
     visible: bool,
+    /// 本进程是否经 `show` 显示过主窗口；首次显示须遮蔽到首帧画完。
+    shown_before: bool,
     #[cfg(target_os = "windows")]
     show_fade: Rc<MainWindowFade>,
     async_tx: Sender<AsyncSeriesResult>,
@@ -1206,6 +1321,7 @@ where
             geometry_dirty: false,
             geometry_applied: false,
             visible: false,
+            shown_before: false,
             #[cfg(target_os = "windows")]
             show_fade: Rc::new(MainWindowFade::default()),
             async_tx,
@@ -1396,6 +1512,7 @@ where
         panel: &PanelWindow,
         #[cfg_attr(not(target_os = "windows"), allow(unused))] views: &Rc<MainViews>,
     ) -> bool {
+        let first_show = !self.shown_before;
         self.apply_initial_geometry(main_window);
 
         let reduce_motion = reduce_motion_enabled();
@@ -1421,7 +1538,8 @@ where
         let should_fade = should_fade_main_window_show(MainShowFadeInput {
             is_windows: cfg!(target_os = "windows"),
             has_native_window,
-            reduce_motion,
+            // 首次显示即使“减少动画”也要遮蔽到首帧画完，避免露出系统底色。
+            reduce_motion: reduce_motion && !first_show,
             already_visible: self.visible || main_window.window().is_visible(),
             minimized,
             update_card_mode: card_mode,
@@ -1527,6 +1645,7 @@ where
             main_window.set_is_maximized(self.geometry.maximized);
         }
         self.visible = true;
+        self.shown_before = true;
 
         #[cfg(target_os = "windows")]
         {
@@ -1540,6 +1659,7 @@ where
                 self.show_fade.awaiting_paint.set(true);
                 self.show_fade.cloaked.set(cloaked);
                 self.show_fade.layered.set(layered);
+                self.show_fade.instant.set(reduce_motion);
                 *self.show_fade.deferred.borrow_mut() = Some(DeferredPostFade {
                     panel: panel.as_weak(),
                     views: Rc::downgrade(views),
@@ -1862,6 +1982,12 @@ fn register_window_callbacks<R>(
                     if let (Some(p), Some(m)) = (panel_weak.upgrade(), main_weak.upgrade()) {
                         apply_winit_theme(&p, Some(&m), Some(*theme));
                         refresh_window_frames(&p, &m);
+                    }
+                }
+                #[cfg(windows)]
+                winit::event::WindowEvent::RedrawRequested => {
+                    if let Some(p) = panel_weak.upgrade() {
+                        reveal_panel_after_paint(&p);
                     }
                 }
                 _ => {}
@@ -2359,6 +2485,8 @@ fn run_ui<C: 'static>(
 
     let popup = Rc::new(RefCell::new(PanelPopup::default()));
     let shared_settings = SharedSettings::new(settings.clone(), bridge.settings_saver());
+    main_window.set_tab_focus_enabled(settings.developer.tab_focus);
+    panel.set_tab_focus_enabled(settings.developer.tab_focus);
     let main_ctrl = Rc::new(RefCell::new(MainWindowController::new(
         db_path.to_path_buf(),
         range_series_reader_at(db_path)?,
@@ -2449,6 +2577,7 @@ fn run_ui<C: 'static>(
     {
         let control = pricing.control.clone();
         let events = pricing_events_tx;
+        pricing.bind_settings(&shared_settings);
         if let Some(sources) = &pricing.sources {
             views
                 .pricing()
@@ -2495,6 +2624,7 @@ fn run_ui<C: 'static>(
             let mode = to_theme_mode(settings.general.theme);
             if let Some(main) = main_weak.upgrade() {
                 main.global::<Theme>().set_mode(mode);
+                main.set_tab_focus_enabled(settings.developer.tab_focus);
                 if let Some(ctrl) = main_ctrl.upgrade() {
                     let mut ctrl = ctrl.borrow_mut();
                     ctrl.ruler.update_money_settings(&settings.money);
@@ -2503,6 +2633,7 @@ fn run_ui<C: 'static>(
             }
             if let Some(panel) = panel_weak.upgrade() {
                 panel.global::<Theme>().set_mode(mode);
+                panel.set_tab_focus_enabled(settings.developer.tab_focus);
                 if let Some(ctrl) = panel_ctrl.upgrade() {
                     ctrl.borrow_mut()
                         .state
@@ -2715,12 +2846,14 @@ fn run_ui<C: 'static>(
         let update = update.control();
         let settings = settings.clone();
         let logger = Arc::clone(&logger);
+        let open_main = open_main_tx.clone();
         let config = QuotaUiConfig {
             data_dir: data_dir.to_path_buf(),
             db_path: db_path.to_path_buf(),
             money: settings.money.clone(),
         };
         move |instance, from_handoff| -> Result<(), Box<dyn Error>> {
+            let autostart_logger = Arc::clone(&logger);
             #[cfg(windows)]
             if from_handoff {
                 app::platform::finish_handoff_initialization();
@@ -2736,6 +2869,7 @@ fn run_ui<C: 'static>(
             })? {
                 TrayStartup::Available(handle) => {
                     handle.set_theme(settings.general.theme);
+                    handle.set_tab_focus_enabled(settings.developer.tab_focus);
                     Some(Rc::new(handle))
                 }
                 TrayStartup::Unavailable => {
@@ -2745,16 +2879,27 @@ fn run_ui<C: 'static>(
                     None
                 }
             };
-            if from_handoff {
+            let launch = launch_kind(std::env::args_os(), from_handoff);
+            if launch == LaunchKind::Handoff {
                 if main_ctrl.borrow().visible {
                     views.window_shown();
                 }
-            } else if tray.is_none() {
-                let run_shown_now = main_ctrl.borrow_mut().show(&main_window, &panel, &views);
-                if run_shown_now {
-                    views.window_shown();
-                }
+            } else if should_show_main_window(launch, tray.is_some()) {
+                show_main_window_at_startup(main_window.as_weak(), open_main)?;
             }
+            // 旧版本为本程序写入的启动项缺少参数时补写；指向其他位置的不动，写入不占界面线程。
+            thread::Builder::new()
+                .name("pikatok-autostart".into())
+                .spawn(move || {
+                    if let Err(error) = app::platform::refresh_autostart()
+                        && let Err(log_error) = autostart_logger.write_line(&format!(
+                            "更新启动项失败：{}",
+                            error.to_string().replace(['\r', '\n'], " ")
+                        ))
+                    {
+                        eprintln!("写入应用日志失败：{log_error}");
+                    }
+                })?;
 
             let quota_panel = panel_quota::attach(&panel, tray.clone(), bridge.as_ref(), config)?;
             quota_panel.update_order(settings.quota.order);
@@ -2766,6 +2911,7 @@ fn run_ui<C: 'static>(
                     quota_panel.update_order(settings.quota.order);
                     if let Some(tray) = &tray_theme {
                         tray.set_theme(settings.general.theme);
+                        tray.set_tab_focus_enabled(settings.developer.tab_focus);
                     }
                 });
             }
@@ -3138,21 +3284,22 @@ fn run_ui<C: 'static>(
         }
     };
     UI_PUMP.set(Some(Box::new(pump)));
-    // 面板与托盘菜单的原生窗口随事件循环启动提前建好，避免首次弹出闪烁与焦点异常。
+    // 面板与托盘菜单的原生窗口提前建好，避免首次弹出闪烁与焦点异常。
     #[cfg(target_os = "windows")]
     {
+        // 菜单须在事件循环启动前创建组件，原生窗口才会早于任何托盘事件建出。
+        let prev = CREATING_PANEL.replace(true);
+        app::tray::prime_menu(move |action| {
+            // 界面退出后接收端随之释放。
+            let _ = menu_actions_tx.send(action);
+            wake_ui();
+        });
+        CREATING_PANEL.set(prev);
         let panel_weak = panel.as_weak();
         slint::invoke_from_event_loop(move || {
             if let Some(panel) = panel_weak.upgrade() {
                 prime_hidden_panel(&panel);
             }
-            let prev = CREATING_PANEL.replace(true);
-            app::tray::prime_menu(move |action| {
-                // 界面退出后接收端随之释放。
-                let _ = menu_actions_tx.send(action);
-                wake_ui();
-            });
-            CREATING_PANEL.set(prev);
         })?;
     }
     let result = slint::run_event_loop_until_quit();
@@ -3741,6 +3888,35 @@ mod tests {
         ));
         assert_eq!(geo.width, MIN_WINDOW_WIDTH);
         assert_eq!(geo.height, MIN_WINDOW_HEIGHT);
+    }
+
+    #[test]
+    fn main_window_is_shown_for_manual_start_and_when_tray_is_unavailable() {
+        let kind = |args: &[&str], from_handoff: bool| {
+            launch_kind(args.iter().map(std::ffi::OsString::from), from_handoff)
+        };
+        assert_eq!(kind(&["pikatok"], false), LaunchKind::Manual);
+        assert_eq!(
+            kind(&["pikatok", "--autostart"], false),
+            LaunchKind::Autostart
+        );
+        // 第一个参数是程序路径，不参与判定
+        assert_eq!(kind(&["--autostart"], false), LaunchKind::Manual);
+        assert_eq!(
+            kind(&["pikatok", "--update-handoff", "handoff.json"], true),
+            LaunchKind::Handoff
+        );
+
+        // 手动启动
+        assert!(should_show_main_window(LaunchKind::Manual, true));
+        // 开机启动
+        assert!(!should_show_main_window(LaunchKind::Autostart, true));
+        // 更新交接
+        assert!(!should_show_main_window(LaunchKind::Handoff, true));
+        assert!(!should_show_main_window(LaunchKind::Handoff, false));
+        // 托盘不可用
+        assert!(should_show_main_window(LaunchKind::Manual, false));
+        assert!(should_show_main_window(LaunchKind::Autostart, false));
     }
 
     #[test]

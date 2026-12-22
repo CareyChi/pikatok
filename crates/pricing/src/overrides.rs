@@ -73,11 +73,24 @@ impl RepricePlan {
 
 /// 解析用户覆盖 JSON 文本，校验规则与内置价格表一致。
 pub fn parse_overrides(text: &str) -> Result<PriceTable, PriceError> {
-    parse_price_table(text)
+    parse_price_table(text).map(exact_only)
 }
 
 /// 读取用户覆盖文件；文件不存在时返回 `Ok(None)`，解析失败保留错误位置。
 pub fn load_overrides(path: impl AsRef<Path>) -> Result<Option<PriceTable>, PriceError> {
+    load_table_optional(path).map(|table| table.map(exact_only))
+}
+
+fn exact_only(mut table: PriceTable) -> PriceTable {
+    for model in &mut table.models {
+        model.normalized_matches.clear();
+    }
+    table
+}
+
+pub(crate) fn load_table_optional(
+    path: impl AsRef<Path>,
+) -> Result<Option<PriceTable>, PriceError> {
     let path = path.as_ref();
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -89,11 +102,13 @@ pub fn load_overrides(path: impl AsRef<Path>) -> Result<Option<PriceTable>, Pric
             });
         }
     };
-    parse_overrides(&text).map(Some)
+    parse_price_table(&text).map(Some)
 }
 
 #[derive(Serialize)]
 struct SerializedTable<'a> {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    schedules: Vec<crate::Schedule>,
     models: Vec<SerializedModel<'a>>,
 }
 
@@ -113,6 +128,10 @@ struct SerializedModel<'a> {
 
 #[derive(Serialize)]
 struct SerializedPrice {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schedule: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    off_peak: Option<BTreeMap<&'static str, String>>,
     from: String,
     service_tier: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -159,12 +178,59 @@ fn format_unit_price(
 }
 
 pub(crate) fn serialize_table(table: &PriceTable) -> Result<String, PriceError> {
+    let mut schedules: BTreeMap<String, crate::Schedule> = BTreeMap::new();
     let mut models = Vec::with_capacity(table.models.len());
     for model in &table.models {
         let mut prices = Vec::new();
         for group in &model.groups {
             for tier in &group.tiers {
+                let schedule = group.schedule.as_ref().map(|s| {
+                    // 独立来源可能复用 id；合并后的导出必须仍引用各自的时段定义。
+                    let mut id = s.id.clone();
+                    let mut n = 2;
+                    loop {
+                        if let Some(old) = schedules.get(&id) {
+                            let mut candidate = (**s).clone();
+                            candidate.id.clone_from(&id);
+                            if *old == candidate {
+                                break;
+                            }
+                            id = format!("{}-{n}", s.id);
+                            n += 1;
+                            continue;
+                        }
+                        let mut candidate = (**s).clone();
+                        candidate.id.clone_from(&id);
+                        schedules.insert(id.clone(), candidate);
+                        break;
+                    }
+                    id
+                });
+                let off_peak = tier
+                    .off_peak
+                    .as_ref()
+                    .map(|off| {
+                        let mut row = BTreeMap::new();
+                        for (k, v) in [
+                            "input",
+                            "output",
+                            "cache_read",
+                            "cache_write_5m",
+                            "cache_write_1h",
+                        ]
+                        .into_iter()
+                        .zip(off.present())
+                        {
+                            if let Some(v) = format_unit_price(&model.id, k, v)? {
+                                row.insert(k, v);
+                            }
+                        }
+                        Ok::<_, PriceError>(row)
+                    })
+                    .transpose()?;
                 prices.push(SerializedPrice {
+                    schedule,
+                    off_peak,
                     from: group.from.to_string(),
                     service_tier: group.service_tier.as_str(),
                     prompt_max: tier.prompt_max,
@@ -203,8 +269,11 @@ pub(crate) fn serialize_table(table: &PriceTable) -> Result<String, PriceError> 
             prices,
         });
     }
-    let mut text = serde_json::to_string_pretty(&SerializedTable { models })
-        .map_err(|source| PriceError::Serialize { source })?;
+    let mut text = serde_json::to_string_pretty(&SerializedTable {
+        models,
+        schedules: schedules.into_values().collect(),
+    })
+    .map_err(|source| PriceError::Serialize { source })?;
     text.push('\n');
     parse_overrides(&text)?;
     Ok(text)
@@ -275,7 +344,25 @@ pub fn merge_overrides(
         }
         if let Some(&replacement) = override_map.get(model.id.as_str()) {
             used_overrides.insert(model.id.as_str());
-            merged.push(replacement.clone());
+            let mut replacement = replacement.clone();
+            // 价格可覆盖，来源不能覆盖。只有同一提供方的原有可信规则保留
+            // 规范化资格；新别名仍只按用户填写的精确/前缀规则生效。
+            replacement.normalized_matches.clear();
+            if model.provider.eq_ignore_ascii_case(&replacement.provider) {
+                let remaining: HashSet<_> = replacement
+                    .matches
+                    .iter()
+                    .map(|rule| rule.to_lowercase())
+                    .collect();
+                replacement.normalized_matches.extend(
+                    model
+                        .normalized_matches
+                        .iter()
+                        .filter(|rule| remaining.contains(&rule.to_lowercase()))
+                        .cloned(),
+                );
+            }
+            merged.push(replacement);
         } else {
             merged.push(model.clone());
         }
@@ -284,7 +371,9 @@ pub fn merge_overrides(
     for model in &overrides.models {
         if !used_overrides.contains(model.id.as_str()) {
             seen_ids.insert(model.id.as_str());
-            merged.push(model.clone());
+            let mut model = model.clone();
+            model.normalized_matches.clear();
+            merged.push(model);
         }
     }
 
@@ -389,5 +478,40 @@ pub fn plan_reprice(
         groups: groups.into_iter().collect(),
         digests,
         state_changed,
+    }
+}
+
+#[cfg(test)]
+mod scheduled_roundtrip {
+    use super::*;
+
+    #[test]
+    fn colliding_schedule_ids_remain_distinct_when_exported() {
+        fn input(id: &str, start: &str) -> PriceModel {
+            let value = serde_json::json!({
+                "schedules":[{"id":"weekly","utc_offset_minutes":60,
+                    "peak":[{"days":[2],"start":start,"end":"12:00"}],
+                    "source_url":"https://example.com","checked":"2026-01-01"}],
+                "models":[{"id":id,"name":id,"provider":"example","currency":"USD",
+                    "match":[id],"basis":"prompt_total","source_url":"https://example.com",
+                    "checked":"2026-01-01","prices":[{"from":"2026-01-01","schedule":"weekly",
+                        "input":"2","output":"4","off_peak":{"input":"1","output":"2"}}]}]
+            });
+            parse_price_table(&value.to_string())
+                .unwrap()
+                .models
+                .remove(0)
+        }
+        let table = PriceTable {
+            models: vec![input("alpha", "01:00"), input("beta", "06:00")],
+        };
+        let result = parse_price_table(&serialize_table(&table).unwrap()).unwrap();
+        for (old, new) in table.models.iter().zip(result.models) {
+            assert_eq!(
+                crate::billing_model_digest(old),
+                crate::billing_model_digest(&new)
+            );
+            assert_eq!(old.groups[0].tiers, new.groups[0].tiers);
+        }
     }
 }

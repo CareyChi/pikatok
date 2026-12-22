@@ -18,10 +18,15 @@ pub struct PluginIconCache {
 
 #[derive(Default)]
 struct Cache {
-    /// 各插件清单里的图标 base64；`None` 表示还没读过清单。
-    sources: Option<HashMap<String, String>>,
+    /// 图片和着色标志来自同一份清单；`None` 表示还没读过清单。
+    sources: Option<HashMap<String, IconSource>>,
     /// 解码后的图像。
     images: HashMap<String, Image>,
+}
+
+struct IconSource {
+    base64: String,
+    monochrome: bool,
 }
 
 impl PluginIconCache {
@@ -40,12 +45,7 @@ impl PluginIconCache {
         cache.images.clear();
     }
 
-    /// 按插件标识取图标；插件没有图标时返回空图。
-    pub fn image(&self, id: &str) -> Image {
-        let mut cache = self.cache.lock().expect("插件图标缓存锁已损坏");
-        if let Some(image) = cache.images.get(id) {
-            return image.clone();
-        }
+    fn source<'a>(&self, cache: &'a mut Cache, id: &str) -> Option<&'a IconSource> {
         if cache.sources.is_none() {
             // 清单读失败时不记入缓存，下次取图时重读。
             match read_plugin_manifests(&self.data_dir) {
@@ -53,7 +53,15 @@ impl PluginIconCache {
                     cache.sources = Some(
                         manifests
                             .into_iter()
-                            .filter_map(|(id, manifest)| Some((id, manifest.plugin.icon?)))
+                            .filter_map(|(id, manifest)| {
+                                Some((
+                                    id,
+                                    IconSource {
+                                        base64: manifest.plugin.icon?,
+                                        monochrome: manifest.plugin.icon_monochrome,
+                                    },
+                                ))
+                            })
                             .collect(),
                     );
                 }
@@ -62,15 +70,25 @@ impl PluginIconCache {
                 }
             }
         }
-        let Some(source) = cache
-            .sources
-            .as_ref()
-            .and_then(|sources| sources.get(id))
-            .cloned()
-        else {
+        cache.sources.as_ref()?.get(id)
+    }
+
+    /// 按插件标识查询是否跟随主题文字色；未知插件和无图标的插件返回 false。
+    pub fn is_monochrome(&self, id: &str) -> bool {
+        let mut cache = self.cache.lock().expect("插件图标缓存锁已损坏");
+        self.source(&mut cache, id).is_some_and(|s| s.monochrome)
+    }
+
+    /// 按插件标识取图标；插件没有图标时返回空图。
+    pub fn image(&self, id: &str) -> Image {
+        let mut cache = self.cache.lock().expect("插件图标缓存锁已损坏");
+        if let Some(image) = cache.images.get(id) {
+            return image.clone();
+        }
+        let Some(source) = self.source(&mut cache, id) else {
             return Image::default();
         };
-        match decode_icon(&source) {
+        match decode_icon(&source.base64) {
             Ok(decoded) => {
                 let image = to_image(&decoded);
                 cache.images.insert(id.to_owned(), image.clone());
@@ -99,5 +117,7 @@ pub fn invalidate(icons: &PluginIcons<'_>, cache: &PluginIconCache) {
 
 /// 把取图回调接到全局单例上；重复调用会重装回调，界面据此重新取图。
 pub fn attach(icons: &PluginIcons<'_>, cache: Rc<PluginIconCache>) {
-    icons.on_icon(move |id| cache.image(id.as_str()));
+    let icon_cache = Rc::clone(&cache);
+    icons.on_icon(move |id| icon_cache.image(id.as_str()));
+    icons.on_monochrome(move |id| cache.is_monochrome(id.as_str()));
 }

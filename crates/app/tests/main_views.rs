@@ -399,8 +399,6 @@ fn refresh_boundaries(
             }
             assert!(ledger.get_drawer_open());
             frame(adapter, &mut pixels);
-            let reset = ledger.get_view_reset_seq();
-            let scroll = ledger.get_scroll_top_seq();
             match entry {
                 Entry::Restored => views.window_minimized(),
                 Entry::Settings => {
@@ -448,8 +446,6 @@ fn refresh_boundaries(
                 1,
                 "{entry:?} 柱图不能重复加载"
             );
-            assert_eq!(ledger.get_view_reset_seq(), reset, "{entry:?}");
-            assert_eq!(ledger.get_scroll_top_seq(), scroll, "{entry:?}");
             frame(adapter, &mut pixels);
             frame(adapter, &mut pixels);
             let actual = (ledger.get_list_offset(), ledger.get_list_collapsed());

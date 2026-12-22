@@ -386,6 +386,7 @@ fn offscreen_panel() -> (PanelWindow, Rc<MinimalSoftwareWindow>) {
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
     let panel = PanelWindow::new().unwrap();
+    panel.set_tab_focus_enabled(true);
     panel.set_today_value("$12.48".into());
     panel.set_hourly_ratios(ModelRc::new(VecModel::from(vec![0.5_f32; 24])));
     panel.show().unwrap();

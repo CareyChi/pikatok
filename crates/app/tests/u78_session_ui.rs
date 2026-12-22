@@ -523,6 +523,16 @@ fn click(w: &MainWindow, x: f32, y: f32) {
         button: PointerEventButton::Left,
     });
 }
+fn right_click(w: &MainWindow, x: f32, y: f32) {
+    let position = LogicalPosition::new(x, y);
+    let button = PointerEventButton::Right;
+    w.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    w.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    w.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+}
 fn key(w: &MainWindow, k: Key) {
     let text = SharedString::from(k);
     w.window()
@@ -966,6 +976,23 @@ fn verify(screen: &Screen, scale: f32, mode: ThemeMode, wh: (u32, u32), out: Opt
     );
     key(&w, Key::Escape);
     assert_eq!(close_count.get(), 3, "点击正文文本框后 Esc 仍应关闭详情");
+    // 右键在正文文本框、侧栏按钮组、目录栏与关闭按钮上都与 Esc 同效，且不触发切换。
+    steps.borrow_mut().clear();
+    choice.set(None);
+    for (index, (x, y)) in [
+        (opened.side + 260., opened.overlay + 140.),
+        (opened.group_x + 16., opened.group_y + 13.),
+        (opened.group_x + 60., opened.overlay + 80.),
+        (wh.0 as f32 - 40., wh.1 as f32 - 40.),
+        (d.get_close_x(), d.get_close_y()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        right_click(&w, x, y);
+        assert_eq!(close_count.get(), 4 + index, "右键 ({x}, {y}) 应关闭详情");
+    }
+    assert!(steps.borrow().is_empty() && choice.get().is_none());
     d.set_opened(false);
     screen.draw();
     screen.advance(360);
@@ -978,6 +1005,9 @@ fn verify(screen: &Screen, scale: f32, mode: ThemeMode, wh: (u32, u32), out: Opt
     );
     click(&w, closed.group_x + 65., closed.section + 38.);
     assert_eq!(metric.get(), 1, "收起后原读数应重新命中");
+    let count = close_count.get();
+    right_click(&w, closed.group_x + 80., wh.1 as f32 - 75.);
+    assert_eq!(close_count.get(), count, "详情未打开时右键无动作");
     // 实际滚动单行表，使关闭后的“恢复”不是在零位置重复断言零。
     let wheel = WindowEvent::PointerScrolled {
         position: LogicalPosition::new(closed.group_x + 80., wh.1 as f32 - 75.),
@@ -2291,4 +2321,72 @@ fn batch3_session_transition_frames() {
 #[ignore = "explicit isolated reader race acceptance"]
 fn batch3_session_real_reader_rapid_switch() {
     verify_session_lifecycle(&Screen::new(), true);
+}
+
+#[test]
+fn session_avatar_fills_its_slot_and_only_tints_monochrome_images() {
+    let screen = Screen::new();
+    let window = MainWindow::new().unwrap();
+    window.show().unwrap();
+    screen.resize(&window, 1.0, 1200, 850);
+    scene(&window);
+    let theme = window.global::<Theme>();
+    theme.set_mode(ThemeMode::Dark);
+    theme.set_reduce_motion(true);
+    let side = theme.get_client_icon_size().round() as usize;
+    let source = [221, 31, 141];
+    // 正方形画布左半不透明、右半透明；使用真实尺寸避免采样边缘混色。
+    let mut bitmap = SharedPixelBuffer::<slint::Rgba8Pixel>::new(side as u32, side as u32);
+    for (index, pixel) in bitmap.make_mut_slice().iter_mut().enumerate() {
+        if index % side < side / 2 {
+            *pixel = slint::Rgba8Pixel::new(source[0], source[1], source[2], 255);
+        }
+    }
+    let image = slint::Image::from_rgba8(bitmap);
+    let icons = window.global::<app::bridge::main_window::ui::PluginIcons>();
+    icons.on_icon(move |id| {
+        if id == "fictional-reader" {
+            image.clone()
+        } else {
+            slint::Image::default()
+        }
+    });
+    let mono = Rc::new(Cell::new(false));
+    icons.on_monochrome({
+        let mono = mono.clone();
+        move |_| mono.get()
+    });
+    window.global::<SessionData>().set_opened(true);
+    screen.draw();
+    screen.advance(650);
+    let frame = screen.draw();
+    let raw = frame.pixels.as_slice();
+    let stride = frame.size.width as usize;
+    let rgb = |p: Rgb8Pixel| [p.r, p.g, p.b];
+    let origin = raw
+        .iter()
+        .enumerate()
+        .find(|(i, p)| {
+            rgb(**p) == source
+                && i % stride + side <= stride
+                && i / stride + side <= frame.size.height as usize
+                && rgb(raw[*i + side / 2 - 1]) == source
+                && rgb(raw[*i + (side - 1) * stride]) == source
+        })
+        .map(|(i, _)| i)
+        .expect("彩色头像应以原色铺满整格高度");
+    let ink = origin + (side / 2) * stride + side / 4;
+    let hole = origin + (side / 2) * stride + 3 * side / 4;
+    let bg = rgb(raw[hole]);
+    assert_ne!(bg, source);
+    assert_ne!(bg, [255, 255, 255], "透明像素不能出现白底");
+    mono.set(true);
+    icons.set_revision(icons.get_revision() + 1);
+    let tinted = screen.draw();
+    let text = theme.get_text();
+    assert_eq!(
+        rgb(tinted.pixels.as_slice()[ink]),
+        [text.red(), text.green(), text.blue()]
+    );
+    assert_eq!(rgb(tinted.pixels.as_slice()[hole]), bg);
 }
