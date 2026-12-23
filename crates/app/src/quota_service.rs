@@ -933,7 +933,10 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
 
     impl Drop for TestDir {
         fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).unwrap();
+            let cleanup = fs::remove_dir_all(&self.0);
+            if !std::thread::panicking() {
+                cleanup.unwrap();
+            }
         }
     }
 
@@ -1128,15 +1131,17 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
     #[test]
     fn stopping_clears_queued_manual_refresh() {
         let dir = TestDir::new();
-        let mut settings = Settings::default();
-        settings.quota.set_last_refresh_at(Some(Timestamp::now()));
-        let fixture = Fixture::with_settings(
+        let fixture = Fixture::new(
             &dir,
             load("example-manual", MANUAL),
             &MemorySecrets::default(),
-            settings,
         );
-        fixture.save_account(Some(0));
+        let id = fixture.save_account(Some(0));
+        // 等首次刷新完成再排队，避免建库和保存账户耗尽手动刷新间隔。
+        fixture.service.control.refresh(id).unwrap();
+        assert!(fixture.refreshing.recv_timeout(WAIT).unwrap());
+        assert_eq!(fixture.started.recv_timeout(WAIT).unwrap(), id);
+        assert!(!fixture.refreshing.recv_timeout(WAIT).unwrap());
         fixture.service.control.refresh_all().unwrap();
         let refreshing = fixture.refreshing.clone();
         assert!(refreshing.recv_timeout(WAIT).unwrap());

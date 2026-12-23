@@ -128,7 +128,10 @@ mod tests {
 
     impl Drop for TempDir {
         fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).unwrap();
+            let cleanup = fs::remove_dir_all(&self.0);
+            if !std::thread::panicking() {
+                cleanup.unwrap();
+            }
         }
     }
 

@@ -562,17 +562,14 @@ fn scoped_rows_never_open_the_override_editor_and_unquoted_siblings_are_offline(
 thread_local! {
     static TEST_WINDOW: Rc<MinimalSoftwareWindow> =
         MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-    static TEST_CLOCK: Cell<Option<Duration>> = const { Cell::new(None) };
+    static TEST_CLOCK: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
 struct TestPlatform;
 
 impl Platform for TestPlatform {
     fn duration_since_start(&self) -> Duration {
-        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        TEST_CLOCK
-            .with(Cell::get)
-            .unwrap_or_else(|| START.get_or_init(std::time::Instant::now).elapsed())
+        TEST_CLOCK.with(Cell::get)
     }
 
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
@@ -634,8 +631,8 @@ fn peak_pricing_label_and_switch_animate_through_the_same_activation() {
         platform::{PointerEventButton, WindowEvent},
     };
 
+    TEST_CLOCK.with(|clock| clock.set(Duration::ZERO));
     install_test_platform();
-    TEST_CLOCK.with(|clock| clock.set(Some(Duration::ZERO)));
     slint::platform::update_timers_and_animations();
     let window = MainWindow::new().unwrap();
     window.set_compositor_frame(true);
@@ -653,7 +650,7 @@ fn peak_pricing_label_and_switch_animate_through_the_same_activation() {
     let switch_center = switch_right - 18.0;
     let label_x = switch_right - 36.0 - theme.get_space_8() / 2.0;
     let frame = |at| {
-        TEST_CLOCK.with(|clock| clock.set(Some(Duration::from_millis(at))));
+        TEST_CLOCK.with(|clock| clock.set(Duration::from_millis(at)));
         slint::platform::update_timers_and_animations();
         let (w, _, rgb) = render_offscreen(width, 732.0, 1.0);
         let x = (switch_right - 36.0) as usize;
@@ -696,7 +693,7 @@ fn peak_pricing_label_and_switch_animate_through_the_same_activation() {
     );
     assert!(frame(1_800) == off);
     assert_eq!(events.borrow().as_slice(), &[true, false]);
-    TEST_CLOCK.with(|clock| clock.set(None));
+    TEST_CLOCK.with(|clock| clock.set(Duration::ZERO));
 }
 
 fn crc32(data: &[u8]) -> u32 {

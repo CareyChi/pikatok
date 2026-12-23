@@ -700,7 +700,10 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
 
     impl Drop for TestDir {
         fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).unwrap();
+            let cleanup = fs::remove_dir_all(&self.0);
+            if !std::thread::panicking() {
+                cleanup.unwrap();
+            }
         }
     }
 
