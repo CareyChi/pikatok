@@ -3538,7 +3538,7 @@ fn assemble(
     logger: &Arc<Logger>,
 ) -> Result<(), Box<dyn Error>> {
     let db_path = data_dir.join("pikatok.db");
-    let env = plugin::Environment::current()?;
+    let env = app::platform::root_environment()?;
     let db = store::open(&db_path)?;
     let installation_baseline = app::usage::initialize_installations(
         &db,

@@ -145,7 +145,7 @@ impl Context {
         Ok(Self {
             prices: Arc::new(resources::builtin_prices().clone()),
             tz: TimeZone::system(),
-            env: Environment::current()?,
+            env: app::platform::root_environment()?,
         })
     }
 }

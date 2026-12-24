@@ -31,6 +31,7 @@ impl Fixture {
             data: None,
             local_data: None,
             cache: None,
+            persisted: None,
             variables: BTreeMap::new(),
             platform,
         }
@@ -117,6 +118,73 @@ fn candidate_order_platform_and_root_order() {
     fs::remove_file(fixture.0.join("first/login.txt")).unwrap();
     fs::remove_file(fixture.0.join("second/login.txt")).unwrap();
     assert_eq!(read().unwrap().get("token"), Some("fake-path"));
+}
+
+#[test]
+fn excluded_root_role_cannot_supply_credentials_but_a_shared_primary_can() {
+    let fixture = Fixture::new();
+    let env = fixture.env(OperatingSystem::Linux);
+    let primary = fixture.root("primary");
+    let storage = fixture.root("storage");
+    let manifest = parse_manifest(
+        r#"
+[plugin]
+api_version = 1
+id = "example"
+name = "Example"
+version = "1.0.0"
+kind = "agent"
+
+[[root]]
+path = "{home}/primary"
+
+[[root]]
+id = "storage"
+path = "{home}/storage"
+
+[[credential]]
+id = "login"
+from = [{ root_file = "login.txt", exclude_roots = ["storage"] }]
+format = "text"
+fields = { token = "" }
+"#,
+    )
+    .unwrap();
+    let read = |manual: &[plugin::UserRoot]| {
+        let resolved = plugin::resolve_roots(&manifest.root, manual, &env).unwrap();
+        assert!(resolved.errors.is_empty());
+        read_credential(
+            &manifest.credential[0],
+            &resolved.roots,
+            &env,
+            &SystemCredentialReader,
+            Timestamp::UNIX_EPOCH,
+        )
+    };
+    fixture.write("storage/login.txt", "fake-secondary");
+    assert_eq!(read(&[]).unwrap_err(), CredentialError::Missing);
+
+    fixture.write("primary/login.txt", "fake-primary");
+    let named = |path| plugin::UserRoot {
+        id: Some("storage".into()),
+        path,
+    };
+    assert_eq!(
+        read(&[named(storage.path.clone())]).unwrap().get("token"),
+        Some("fake-primary")
+    );
+    assert_eq!(
+        read(&[named(primary.path)]).unwrap().get("token"),
+        Some("fake-primary")
+    );
+    let ungrouped = plugin::UserRoot {
+        id: None,
+        path: storage.path,
+    };
+    assert_eq!(
+        read(&[ungrouped]).unwrap().get("token"),
+        Some("fake-secondary")
+    );
 }
 
 #[test]

@@ -605,9 +605,11 @@ fn run(
                     }
                     paused = false;
                     if pending_rereads.is_empty() {
-                        scan_now(&mut engine, &mut sink, errors);
+                        scan_now(&mut engine, watcher.as_ref(), &mut sink, errors);
                     } else {
-                        let result = import(&mut engine, &mut sink, &pending_rereads, cancel);
+                        let result = refresh_for_scan(engine.discovery(), watcher.as_ref())
+                            .map_err(UsageError::from)
+                            .and_then(|()| import(&mut engine, &mut sink, &pending_rereads, cancel));
                         drain_discovery_errors(engine.discovery(), errors);
                         match result {
                             Ok(report) => {
@@ -624,7 +626,7 @@ fn run(
                     last_scan = Instant::now();
                 }
                 Ok(Command::ScanNow) => {
-                    scan_now(&mut engine, &mut sink, errors);
+                    scan_now(&mut engine, watcher.as_ref(), &mut sink, errors);
                     title_backfill_pending = title_targets.as_ref().is_none_or(|jobs| !jobs.is_empty());
                     last_scan = Instant::now();
                 }
@@ -698,7 +700,7 @@ fn run(
             },
             // 排在文件事件之前，持续的事件不会推迟到期的重扫。
             recv(timer) -> _ => {
-                scan_now(&mut engine, &mut sink, errors);
+                scan_now(&mut engine, watcher.as_ref(), &mut sink, errors);
                 title_backfill_pending = title_targets.as_ref().is_none_or(|jobs| !jobs.is_empty());
                 last_scan = Instant::now();
             }
@@ -946,11 +948,24 @@ fn backfill_title_file(
     }
 }
 
-fn scan_now(engine: &mut UsageEngine, sink: &mut WriterSink, errors: &Sender<IngestError>) {
-    let report = engine
-        .discovery()
-        .refresh()
-        .and_then(|()| engine.scan_all(sink));
+fn refresh_for_scan(
+    discovery: &ingest::Discovery,
+    watcher: Option<&Watcher>,
+) -> Result<(), IngestError> {
+    discovery.refresh()?;
+    if let Some(watcher) = watcher {
+        watcher.sync_roots()?;
+    }
+    Ok(())
+}
+
+fn scan_now(
+    engine: &mut UsageEngine,
+    watcher: Option<&Watcher>,
+    sink: &mut WriterSink,
+    errors: &Sender<IngestError>,
+) {
+    let report = refresh_for_scan(engine.discovery(), watcher).and_then(|()| engine.scan_all(sink));
     drain_discovery_errors(engine.discovery(), errors);
     match report {
         Ok(report) => {
@@ -1028,7 +1043,7 @@ fn import(
     let active = Active(engine.progress());
     active.0.importing.store(true, Ordering::Release);
     let mut reread_failures = Vec::new();
-    let mut files = engine.discover_files()?;
+    let (mut files, roots) = engine.discover_reread_snapshot()?;
     // 清理前取集合，不能把刚清除的普通 usage-only 重读误判为全新空库。
     let mut ranked_plugins = engine.new_source_ids(&files);
     let mut new_ranked: Vec<(String, String)> = ranked_plugins
@@ -1051,7 +1066,12 @@ fn import(
         }
         let a = &plan.action;
         if !plan.resume {
-            if let Err(error) = engine.prepare_reread(&a.id, a.drop_vanished, sink) {
+            if let Err(error) = engine.prepare_reread_with_roots(
+                &a.id,
+                a.drop_vanished,
+                roots.get(&a.id).map_or(&[], Vec::as_slice),
+                sink,
+            ) {
                 if matches!(error, IngestError::Cancelled) {
                     return Err(error.into());
                 }

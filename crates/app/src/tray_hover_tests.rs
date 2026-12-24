@@ -163,6 +163,7 @@ fn tray_hover_opens_empty_panel_during_import_and_survives_late_startup_warmup()
         account_changes: crossbeam_channel::never(),
         plugins: Vec::new(),
         env: plugin::Environment {
+            persisted: None,
             home: dir.clone(),
             data: None,
             local_data: None,

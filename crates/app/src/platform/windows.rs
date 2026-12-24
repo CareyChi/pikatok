@@ -21,6 +21,177 @@ use super::{PANEL_GAP_LOGICAL, PhysicalPoint, PhysicalRect, PhysicalSize, clamp_
 #[cfg(target_os = "windows")]
 pub(super) fn initialize() {}
 
+/// 读取当前保存的机器和用户环境；不更新进程环境，也不启动外部程序。
+#[cfg(windows)]
+pub(super) fn persisted_environment() -> io::Result<std::collections::BTreeMap<String, String>> {
+    use std::collections::BTreeMap;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    let mut values = BTreeMap::new();
+    for (hive, key) in [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+        (HKEY_CURRENT_USER, "Environment"),
+    ] {
+        read_environment_key(hive, key, &mut values)?;
+    }
+
+    // REG_EXPAND_SZ 以刚读到的值展开，而不是只使用启动时的旧进程环境。
+    let mut expanded = BTreeMap::new();
+    for key in values.keys() {
+        expand_saved(
+            key,
+            &values,
+            &mut expanded,
+            &mut std::collections::BTreeSet::new(),
+        )?;
+    }
+    Ok(expanded)
+}
+
+#[cfg(windows)]
+fn expand_saved<'a>(
+    key: &'a str,
+    values: &'a std::collections::BTreeMap<String, (String, bool)>,
+    expanded: &mut std::collections::BTreeMap<String, String>,
+    active: &mut std::collections::BTreeSet<&'a str>,
+) -> io::Result<()> {
+    if expanded.contains_key(key) {
+        return Ok(());
+    }
+    let (value, expandable) = &values[key];
+    if !expandable {
+        expanded.insert(key.into(), value.clone());
+        return Ok(());
+    }
+    active.insert(key);
+    let mut out = String::new();
+    let mut rest = value.as_str();
+    while let Some((prefix, tail)) = rest.split_once('%') {
+        let Some((name, suffix)) = tail.split_once('%') else {
+            break;
+        };
+        out.push_str(prefix);
+        if let Some((saved, _)) = values.get_key_value(&name.to_uppercase())
+            && !active.contains(saved.as_str())
+        {
+            expand_saved(saved, values, expanded, active)?;
+            out.push_str(&expanded[saved]);
+        } else if let Ok(process_value) = std::env::var(name) {
+            out.push_str(&process_value);
+        } else {
+            out.push('%');
+            out.push_str(name);
+            out.push('%');
+        }
+        if out.len() > 32767 * 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "展开后的环境变量过长",
+            ));
+        }
+        rest = suffix;
+    }
+    out.push_str(rest);
+    active.remove(key);
+    expanded.insert(key.into(), out);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_environment_key(
+    hive: windows_sys::Win32::System::Registry::HKEY,
+    path: &str,
+    values: &mut std::collections::BTreeMap<String, (String, bool)>,
+) -> io::Result<()> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{
+        Foundation::{
+            ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS,
+        },
+        System::Registry::{
+            HKEY, KEY_QUERY_VALUE, REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegEnumValueW,
+            RegOpenKeyExW, RegQueryInfoKeyW,
+        },
+    };
+    struct Key(HKEY);
+    impl Drop for Key {
+        fn drop(&mut self) {
+            // SAFETY: 仅持有本次调用成功打开的句柄。
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
+    let path: Vec<_> = path.encode_utf16().chain([0]).collect();
+    let mut handle = null_mut();
+    // SAFETY: 路径以 NUL 结束，handle 是有效输出地址，只申请读取值的权限。
+    match unsafe { RegOpenKeyExW(hive, path.as_ptr(), 0, KEY_QUERY_VALUE, &mut handle) } {
+        ERROR_SUCCESS => {}
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => return Ok(()),
+        code => return Err(io::Error::from_raw_os_error(code as i32)),
+    }
+    let key = Key(handle);
+    let (mut max_name, mut max_bytes) = (0, 0);
+    // SAFETY: 只取最长名称字符数和最长数据字节数。
+    let code = unsafe {
+        RegQueryInfoKeyW(
+            key.0,
+            null_mut(),
+            null_mut(),
+            null(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut max_name,
+            &mut max_bytes,
+            null_mut(),
+            null_mut(),
+        )
+    };
+    if code != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(code as i32));
+    }
+    let mut name = vec![0u16; max_name as usize + 1];
+    let mut data = vec![0u16; (max_bytes as usize).div_ceil(2)];
+    for i in 0.. {
+        let (mut chars, mut bytes, mut ty) = (name.len() as u32, max_bytes, 0);
+        // SAFETY: name、data 的容量分别覆盖传入的字符数、字节数；只读取成功返回的前缀。
+        match unsafe {
+            RegEnumValueW(
+                key.0,
+                i,
+                name.as_mut_ptr(),
+                &mut chars,
+                null(),
+                &mut ty,
+                data.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        } {
+            ERROR_NO_MORE_ITEMS => break,
+            ERROR_SUCCESS => {}
+            code => return Err(io::Error::from_raw_os_error(code as i32)),
+        }
+        if chars == 0 || !matches!(ty, REG_SZ | REG_EXPAND_SZ) {
+            continue;
+        }
+        if !bytes.is_multiple_of(2) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let name = String::from_utf16(&name[..chars as usize]).map_err(io::Error::other)?;
+        let data = &data[..(bytes / 2) as usize];
+        let end = data
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(data.len());
+        let data = String::from_utf16(&data[..end]).map_err(io::Error::other)?;
+        values.insert(name.to_uppercase(), (data, ty == REG_EXPAND_SZ));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "windows")]
 pub(super) fn file_key(path: &Path) -> io::Result<String> {
     let file = File::open(path)?;

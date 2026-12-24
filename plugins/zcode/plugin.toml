@@ -1,6 +1,7 @@
 #:schema ../plugin.schema.json
 [plugin]
 api_version = 1
+min_app = "0.1.0"
 id = "zcode"
 name = "ZCode"
 icon = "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"
@@ -10,7 +11,7 @@ kind = "agent"
 homepage = "https://github.com/zai-org/ZCode"
 notes = "适配 ZCode 的 model_usage 表（核实 2026-12-08，官方仓库）：按完成时间作游标；运行中的行不计，完成后被读到；工作目录来自 session 表"
 
-# 数据库是单个文件：环境变量指定的文件独占；否则用默认路径。
+# 数据库是单个文件：环境变量指定的文件独占；设置文件指定的路径可与默认路径并存。
 [detect]
 commands = ["zcode"]
 paths = ["{home}/.local/bin/zcode", "{home}/.local/bin/zcode.exe"]
@@ -21,6 +22,16 @@ linux_desktop = ["zcode.desktop"]
 env = "ZCODE_SESSION_DB_PATH"
 file = true
 exclusive = true
+
+[[root]]
+env = "ZCODE_SESSION_DB"
+file = true
+exclusive = true
+
+[[root]]
+json_file = "{home}/.zcode/cli/config.json"
+pointer = "/storage/sessionDbPath"
+file = true
 
 [[root]]
 path = "{home}/.zcode/cli/db/db.sqlite"

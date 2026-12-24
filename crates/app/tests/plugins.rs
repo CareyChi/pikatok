@@ -430,6 +430,7 @@ fn module(
             settings,
             builtins,
             environment: Ok(Environment {
+                persisted: None,
                 home,
                 config: None,
                 data: None,

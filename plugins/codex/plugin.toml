@@ -24,6 +24,24 @@ exclusive = true
 [[root]]
 path = "{home}/.codex"
 
+[[root]]
+id = "state"
+toml_file = "{env:CODEX_HOME}/config.toml"
+pointer = "/sqlite_home"
+relative_to = "{env:CODEX_HOME}"
+exclusive = true
+
+[[root]]
+id = "state"
+toml_file = "{home}/.codex/config.toml"
+pointer = "/sqlite_home"
+relative_to = "{home}/.codex"
+exclusive = true
+
+[[root]]
+id = "state"
+env = "CODEX_SQLITE_HOME"
+
 [[stream]]
 id = "plain"
 globs = ["sessions/**/rollout-*.jsonl", "archived_sessions/rollout-*.jsonl"]
@@ -313,7 +331,7 @@ time = { path = "/timestamp", time = "rfc3339" }
 
 [[credential]]
 id = "session"
-from = [{ root_file = "auth.json" }]
+from = [{ root_file = "auth.json", exclude_roots = ["state"] }]
 format = "json"
 fields = { token = "/tokens/access_token", account = "/tokens/account_id" }
 

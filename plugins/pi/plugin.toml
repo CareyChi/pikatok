@@ -20,12 +20,17 @@ env = "PI_CODING_AGENT_SESSION_DIR"
 exclusive = true
 
 [[root]]
-json_file = "{home}/.pi/agent/settings.json"
+json_file = "{env:PI_CODING_AGENT_DIR}/settings.json"
 pointer = "/sessionDir"
 exclusive = true
 
 [[root]]
 path = "{env:PI_CODING_AGENT_DIR}/sessions"
+exclusive = true
+
+[[root]]
+json_file = "{home}/.pi/agent/settings.json"
+pointer = "/sessionDir"
 exclusive = true
 
 [[root]]

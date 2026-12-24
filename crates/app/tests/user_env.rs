@@ -187,6 +187,7 @@ fn start_and_reload(
         builtin,
         user_plugin_dir: dir.0.join("plugins"),
         env: Environment {
+            persisted: None,
             home: dir.0.join("home"),
             config: None,
             data: None,

@@ -28,7 +28,7 @@
 | `copilot-cli` | GitHub Copilot CLI | jsonl | — | 暂缓（[pending.md](pending.md) P11） |
 | `workbuddy` | WorkBuddy | jsonl | — | 已核实（2026-12-07，客户端版本未核实） |
 | `codebuddy` | CodeBuddy CLI | jsonl | — | 已核实（2026-12-07，CodeBuddy CLI 2.189.0） |
-| `codebuddy-ide` | CodeBuddy IDE 插件 | json | — | 已核实（2026-12-07，Windows；Linux 路径未核实） |
+| `codebuddy-ide` | CodeBuddy IDE 插件 | json | — | Windows 已实测；Linux 路径已按源码核实（2026-12-24），未实测 |
 | `deepseek-harness` | DeepSeek Harness | jsonl（含 zstd） | — | 已核实（2026-12-07，客户端版本未核实） |
 | `raccoon-work` | 商汤小浣熊 | jsonl | — | 已核实（2026-12-10，Windows 客户端 1.3.0） |
 | `box-agent` | Box-Agent | jsonl | — | 已核实（2026-12-10，Windows CLI，版本未核实） |
@@ -51,7 +51,7 @@
 
 ### 2.1 `claude-code`
 
-- 根目录：`CLAUDE_CONFIG_DIR`（独占）；否则 `{home}/.claude`、`{home}/.config/claude`。
+- 根目录：`CLAUDE_CONFIG_DIR` 与 `{home}/.claude/settings.json` 的 `/env/CLAUDE_CONFIG_DIR` 按顺序选取第一个存在的目录（均独占）；均未命中时使用 `{home}/.claude`、`{home}/.config/claude`。已选配置目录没有凭据时不回退到旧默认目录；仅因目录重定向而移出当前根的用量历史保留。依据（2026-12-24）：Claude Code 官方设置文档的用户级 `env` 配置；改目录未实机验证。
 - 文件：`projects/**/*.jsonl`（含 `<会话>/subagents/` 与其下 `workflows/` 中的子代理记录）。
 - 记录：`/type` = `assistant`，`/message/id` 与 `/message/usage` 存在，`/message/model` ≠ `<synthetic>`。`<synthetic>` 记录没有 `/requestId` 且 token 全 0，必须由 `ne` 条件过滤，否则因去重键缺失计为解析失败。
 - 映射：时间 `/timestamp`（rfc3339，毫秒，UTC）；模型 `/message/model`；会话 `/sessionId`；工作目录 `/cwd`；子代理 `/isSidechain`（子代理文件均为 `true`）；服务层级先看 `/message/usage/speed`（`fast` 映射为 `fast`），否则取 `/message/usage/service_tier`（实测只见 `standard`）。
@@ -63,7 +63,7 @@
 
 ### 2.2 `codex`
 
-- 根目录：`CODEX_HOME`（独占）；否则 `{home}/.codex`。
+- 根目录：会话日志、`session_index.jsonl` 和 `auth.json` 仍在 `CODEX_HOME`（独占）或 `{home}/.codex`。可单独移动的是 `state_*.sqlite`：`state` 组依次取 `{env:CODEX_HOME}/config.toml`、`{home}/.codex/config.toml` 中的 `/sqlite_home`（均独占，相对路径以相应配置目录为基准），最后取 `CODEX_SQLITE_HOME`。数据流在全部根下匹配，同一规范路径只枚举一次。`auth.json` 的 `root_file` 候选排除 `state` 组，不从独立状态库目录取账号；若主根与状态根是同一物理目录，仍从主根取凭据。依据（2026-12-24）：`openai/codex` `c38deaa`，`core/src/config/mod.rs:4775–4780`；源码核实，迁移未实机验证。
 - 文件：明文流 `sessions/**/rollout-*.jsonl`，压缩流 `sessions/**/rollout-*.jsonl.zst` 与 `archived_sessions/*.zst`（两个数据流，两流规则相同；按压缩分流，便于显式声明 `compression`）。
 - 记录结构：每行 `{timestamp, type, payload}`（另有 `ordinal`、`metadata`，不使用）。时间戳为 rfc3339，毫秒，UTC。
   - `type = session_meta`：只取文件内第一条（`ctx exists = false` 条件）。`set` 会话 `/payload/id`、工作目录 `/payload/cwd`、服务商 `/payload/model_provider`；子代理文件的 `/payload/source` 是含 `subagent` 的对象（普通会话为字符串），`/payload/parent_thread_id` 存在，据此 `set` 子代理标志，规则必须排在会话规则之前。分叉型子代理文件（实测 100 个）含第二条重放的父线程 `session_meta`，若取第二条，子代理用量会记到父会话名下且子代理标志变 `false`。子代理文件的 `id` 是子线程，`session_id` 是根会话。
@@ -91,7 +91,7 @@
 
 ### 2.4 `opencode`
 
-- 根目录：`OPENCODE_DB`（独占，`file = true`）；否则 `{env:XDG_DATA_HOME}/opencode/opencode.db`（独占，`file = true`），再否则 `{home}/.local/share/opencode/opencode.db`（全平台）。
+- 根目录：`OPENCODE_DB` 指向数据库文件（独占），相对值先按 `{env:XDG_DATA_HOME}/opencode`、再按 `{home}/.local/share/opencode` 解析。默认文件为这两个目录下的 `opencode.db`，前者独占。依据（2026-12-24）：`anomalyco/opencode` `c75f361`，`packages/cli/src/database-path.ts:4–12`；源码核实，相对覆盖未实测。
 - 数据流：只接入新版表 `session_message`（列 `id`、`session_id`、`type`、`seq`、`time_created`、`time_updated`、`data`，`data` 为 JSON）；用 `session_id` 关联 `session_v2` 取工作目录列 `directory`。旧版表 `message` 本机不存在、字段未核实，本批不接入，取得样本后另行添加。
   - 记录：`type` = `assistant`，且 `/data/time/completed` 与 `/data/tokens` 同时存在（有完成时间但无 `tokens` 的中止记录不产出）；`type` = `compaction` 的记录，`tokens` 位于 `data` 根下；运行中的记录没有 `tokens`，失败的记录没有 `model`，二者都不产出（状态在 `data.status`，由有无 `tokens` 与 `model` 自然区分，规则不加状态条件）。查询在 SQL 层只取 `type IN ('assistant', 'compaction')`（`user` 行可能含附件数据），并 `LEFT JOIN session_v2`，会话行缺失时记录无工作目录。其余 `type`（`user`、`idle`、`synthetic`、`system`、`model-switched`）没有 `tokens`，不产出。
   - 游标：`session_message.time_updated`（unix 毫秒，行被更新时变大），条件 `>= :cursor`；该列没有索引，每次变化对 `session_message` 做一次全表扫描。库为 WAL 模式，读取方式见 decisions.md D36。
@@ -113,8 +113,8 @@
 ### 2.6 `pi`
 
 - 状态：已核实（2026-12-07，本机会话数据，客户端版本未记录）。
-- 根目录：`PI_CODING_AGENT_SESSION_DIR`（独占）；否则 `{home}/.pi/agent/settings.json` 的 `/sessionDir`（独占，`json_file`）；否则 `{env:PI_CODING_AGENT_DIR}/sessions`（独占）；否则 `{home}/.pi/agent/sessions`。本机仅最后一条存在（`settings.json` 无 `sessionDir` 键），两个环境变量未设置，前两级的覆盖行为未验证。
-- 文件：`sessions/**/*.jsonl`。`sessions/` 下按工作目录编码命名的子目录；无扩展名的维护文件不匹配。
+- 根目录依次为 `PI_CODING_AGENT_SESSION_DIR`、`{env:PI_CODING_AGENT_DIR}/settings.json` 的 `/sessionDir`、`{env:PI_CODING_AGENT_DIR}/sessions`、`{home}/.pi/agent/settings.json` 的 `/sessionDir`、`{home}/.pi/agent/sessions`，前四项独占。客户端以启动时的工作目录解释相对 `sessionDir`，pikatok 无法得知该目录；请在设置页手动添加实际目录。依据（2026-12-24）：`pi-mono` `a6f957f`，`settings-manager.ts:195,729–732`、`main.ts:746–750`；源码核实，改目录未实机验证。
+- 文件：相对会话根目录的 `**/*.jsonl`；其子目录按工作目录编码命名，无扩展名的维护文件不匹配。
 - 记录：`/type` = `message` 且 `/message/role` = `assistant`；或 `/type` = `compaction` 且带 `usage`。`toolResult` 的 `usage` 是子代理汇总，与子会话文件中的助手消息重复，不计入。`branch_summary` 本机无样本，未经实测。
 - 会话：首行 `type` = `session` 的 `/id` 与 `/cwd`。分叉会话文件的首行含 `parentSession`（路径字符串）。子代理标志在本机数据中没有对应字段，未映射。
 - 时间：顶层 `timestamp`（rfc3339，毫秒，UTC）。`message.timestamp` 为毫秒数字，不使用。
@@ -128,7 +128,7 @@
 ### 2.7 `mcode`
 
 - 状态：已核实（2026-12-07，本机数据，客户端版本未记录）。
-- 根目录：`MINIMAX_DATA_DIR`、`MAVIS_DATA_DIR`（独占）；否则 `{home}/.minimax`。两个环境变量在本机未设置，覆盖行为未验证。
+- 根目录：`MINIMAX_DATA_DIR`、`MAVIS_DATA_DIR`（各自独占）；否则依次为 `{home}/.minimax-{env:MINIMAX_PROFILE}`、`{home}/.minimax`。依据（2026-12-24）：`MiniMax-AI/minimax-code` `83d6ef8`，`packages/tui/src/runtime/data-dir.ts`、`packages/config/src/data-dir.ts:8,35–49`；源码核实，覆盖路径未实测。
 - 文件：`v2/sqlite/runtime-state.sqlite`（WAL 模式，同目录有 `-wal`、`-shm`）。
 - 查询：表 `local_runtime_token_usage`，游标 `id`（自增主键）。列：`id`、`session_id`、`agent_name`、`framework_type`（本机全为 `pi-agent`，不映射）、`turn_id`、`model`、`ts`、`input_tokens`、`output_tokens`、`reasoning_tokens`、`cache_read_tokens`、`cache_write_tokens`、`cost_usd`、`raw`。其他含用量列的表（`local_runtime_v2_*`、`local_runtime_thread_goals`）本机为空，未接入。
 - token（输入不含缓存）：`input_tokens`；`output` = `output_tokens + reasoning_tokens`；`cache_read_tokens`；`cache_write_tokens`；`reported_cost` = `cost_usd`。`raw.totalTokens` = `input + output + cacheRead + cacheWrite` 对全部行成立，据此输入不含缓存。
@@ -141,7 +141,7 @@
 ### 2.8 `antigravity`
 
 - 用量核实：2026-12-07，agy 1.5.25，仅 `antigravity-cli` 目录。额度的独立来源与版本见 §3.1，不从用量日志推算订阅余量。
-- 用量日志目录：`{home}/.gemini/antigravity-cli/brain`。单独的会话摘要数据库见 §2.19。`antigravity/brain` 与 `antigravity-ide/brain` 本机只有 `task.md` 等产物与 `overview.txt`，无 transcript；`antigravity-acp/brain` 本机不存在。三者未接入，待取得样本后核实。
+- 用量日志目录：`{home}/.gemini/antigravity-cli/brain`。单独的会话摘要数据库见 §2.19。截至 2026-12-24 未发现用户可修改该位置的客户端设置。`antigravity/brain` 与 `antigravity-ide/brain` 本机只有 `task.md` 等产物与 `overview.txt`，无 transcript；`antigravity-acp/brain` 本机不存在。三者未接入，待取得样本后核实。
 - 文件：`*/.system_generated/logs/transcript_full.jsonl`，会话 id 取 brain 下的目录名。`transcript.jsonl` 与 `chunks/transcript_full/` 不接入：分块中的 token 行是 `transcript_full.jsonl` 的子集，`transcript.jsonl` 未逐行比对。
 - 记录：`/type` = `PLANNER_RESPONSE` 且 `/status` 为 `DONE` 或 `ERROR`；或 `/type` = `CHECKPOINT` 且 `/status` = `DONE`。`ERROR` 与 `CHECKPOINT` 行的 token 与其他行均不重复，计为实际消耗。
 - 字段：时间 `/created_at`（rfc3339，秒精度）；模型 `/model`。`CHECKPOINT` 没有模型字段，模型记 `unknown`（未定价）；`PLANNER_RESPONSE` 的模型缺失时记为解析失败。
@@ -168,7 +168,7 @@
 ### 2.10 `zcode`
 
 - 状态：已核实（2026-12-08，官方仓库 zai-org/ZCode，无本机数据，仅样本验证；样本库表结构按官方列名构造）。
-- 根目录：`ZCODE_SESSION_DB_PATH`（文件，独占）；否则 `{home}/.zcode/cli/db/db.sqlite`。
+- 数据库文件候选：`ZCODE_SESSION_DB_PATH`、`ZCODE_SESSION_DB`（均独占），其次是 `{home}/.zcode/cli/config.json` 的 `/storage/sessionDbPath` 与默认 `{home}/.zcode/cli/db/db.sqlite`。依据（2026-12-24）：`zai-org/ZCode` `82a618d`，`env-config.adapter.ts:9,26–31`、`file-config.adapter.ts:62–63`；源码核实，覆盖路径未实测。
 - 查询：表 `model_usage` 左连接 `session`，条件 `status <> 'running' AND completed_at >= :cursor`，游标为 `completed_at`（unix_ms）。运行中的行完成后会以新的 `completed_at` 再次被读到，并 `replace`。
 - token：`input` = `input_tokens − cache_read_input_tokens − cache_creation_input_tokens`；`cache_read` = `cache_read_input_tokens`；`cache_write_5m` = `cache_creation_input_tokens`；`output` = `output_tokens`；`reasoning` = `reasoning_tokens`。
 - 其他：模型 `model_id`，服务商 `provider_id`，会话 `session_id`，工作目录 `session.directory`。去重：`id`，`replace`。
@@ -177,7 +177,7 @@
 ### 2.11 `qoder-cn`
 
 - 状态：已核实（2026-12-07，客户端 1.1.69–1.1.106）。
-- 根目录：`QODERCN_CONFIG_DIR`（独占）或 `{home}/.qoder-cn`。环境变量覆盖行为未核实。
+- 根目录：`QODERCN_CONFIG_DIR`（独占）；其次依次为 `{env:QODERCN_CLI_HOME}/{env:QODERCN_CONFIG_DIR_NAME}`、`{env:QODERCN_CLI_HOME}/.qoder-cn`、`{home}/{env:QODERCN_CONFIG_DIR_NAME}`、`{home}/.qoder-cn`。依据（2026-12-24）：本机 1.1.106 内嵌 JS；实现核实，变量组合未实机验证。
 - 用量开关：用户级环境变量 `QODERCN_EXPOSE_TOKEN_USAGE` = `1` 时客户端才记录 token 用量，由清单的 `[[user_env]]` 声明。依据为用户在本机的使用结论（2026-12-09），客户端可执行文件中含 `EXPOSE_TOKEN_USAGE` 字样；开关前后的日志差异未单独对照。
 - 特别提示（清单 `notice`）：“Qoder CLI官方默认不对外暴露用量信息，如果您此前未曾手动修改相关环境变量，则只能记录在本软件中开启开关后的用量数据”。关闭询问语（`clear_prompt`）：“是否同时关闭 Qoder-CN CLI 对外暴露用量信息的能力？”。文案由用户提供（2026-12-10）；显示名“Qoder-CN CLI”同样由用户指定。
 - 文件：`projects/**/*.jsonl`，子代理文件位于 `projects/*/<会话>/subagents/`。同目录的 `.json` 文件（会话状态、子代理元数据）不含用量，不接入。
@@ -212,7 +212,7 @@
 #### `workbuddy`
 
 - 状态：已核实（2026-12-07，客户端版本未核实：本机未找到安装版本信息）。
-- 根目录：`WORKBUDDY_CONFIG_DIR`（独占）；否则 `{home}/.workbuddy`。
+- 根目录：`WORKBUDDY_CONFIG_DIR`（独占）；否则 `{home}/.workbuddy`。客户端在未设置 `WORKBUDDY_CONFIG_DIR` 时还会读取 `CODEBUDDY_CONFIG_DIR`；该目录由 `codebuddy` 插件接入，此处不重复统计（2026-12-24 核对，双客户端组合未实测）。
 - 文件：`projects/*/*.jsonl` 与 `projects/*/*/subagents/*.jsonl`。
 - 记录：带 `providerData/rawUsage` 的事件，实测类型为 `function_call`、`message`、`model-usage`。`providerData/usage` 与之逐条一致；`message/usage` 与之同时出现，不使用。
 - token（`prompt_tokens` 含缓存）：缓存读取 `prompt_cache_hit_tokens`、`cache_read_input_tokens`、`cached_tokens`、`prompt_tokens_details/cached_tokens` 中的最大值（`max`）；缓存写 `prompt_cache_write_tokens` 或 `cache_creation_input_tokens`；`input` = `prompt − 缓存读 − 缓存写`；`output` = `completion_tokens`（已含思考）；`reasoning` = `completion_thinking_tokens` 或 `completion_tokens_details/reasoning_tokens`。`prompt_tokens` = `prompt_cache_hit_tokens` + `prompt_cache_miss_tokens` 对全部记录成立；`prompt_tokens_details/cached_tokens` 与 hit 一致；缓存写入相关字段本机全为 0。
@@ -242,8 +242,8 @@
 
 ### 2.14 `codebuddy-ide`
 
-- 状态：已核实（2026-12-07，Windows；Linux 路径未核实）。
-- 根目录：Windows `{local_data}` 下的 `CodeBuddyExtension`（实测存在，下含 `Cache`、`Data`、`Logs`）；Linux `{data}`（未核实）下的 `CodeBuddyExtension`。
+- 状态：Windows 用量已实测（2026-12-07）；Linux 路径按源码核实，未实测。
+- 根目录：Windows `{local_data}/CodeBuddyExtension`（实测存在，下含 `Cache`、`Data`、`Logs`）；Linux 固定为 `{home}/.local/share/CodeBuddyExtension`，不随 `XDG_DATA_HOME` 改变。依据（2026-12-24）：npm `@tencent-ai/codebuddy-code` 2.191.6 的 `FilePathServiceImpl.getBasePath()`；未发现用户可改的位置设置，Linux 未实测。
 - 用量文件：`Data/**/history/*/*/index.json`（`json`，`records = "/requests"`）。会话列表 `history/*/index.json` 只提供 §2.19 的名称，不产出用量；`.index_bak.json` 和 `history` 下的消息文件不用于用量统计。
 - 记录：`/state` = `complete` 且 `/usage` 为对象。`usage` 只出现在 `complete` 请求上，`running`、`canceled` 请求没有。请求 `type` 实测为 `craft`、`system-inject`，不按此字段过滤。
 - token：`input` = `inputTokens − cacheTokens − cachedWriteTokens`；`cache_read` = `cacheTokens`；`cache_write_5m` = `cachedWriteTokens`（本机全为 0）；`output` = `outputTokens`。`totalTokens` = `inputTokens + outputTokens` 对全部 `complete` 请求成立，即 `inputTokens` 含缓存；`cachedMissTokens` = `inputTokens − cacheTokens − cachedWriteTokens` 同样成立。`credit`、`lastTokens` 不映射。
@@ -270,8 +270,8 @@
 ### 2.16 `oh-my-pi`
 
 - 状态：已核实（2026-12-08，官方仓库 can1357/oh-my-pi，无本机数据，仅样本验证）。
-- 根目录：`PI_CONFIG_DIR` 非空时为 `{home}/<PI_CONFIG_DIR>/agent`（独占）；否则 `{home}/.omp/agent`。`PI_CODING_AGENT_DIR` 未接入，与 `pi` 的根目录重叠。
-- 文件：`sessions/*/*.jsonl`，不接入命名 profile（`{home}/.omp/profiles/<name>/agent`）与 `.jsonl.gz` 归档。
+- 根目录：`PI_CONFIG_DIR` 非空时为 `{home}/<PI_CONFIG_DIR>/agent`（独占）；否则依次取 `{home}/.omp/agent`、`{home}/.omp/profiles` 及 Linux `{env:XDG_DATA_HOME}/omp`。为避免与 `pi` 插件重复计数，不接入 `PI_CODING_AGENT_DIR` 和 `PI_CODING_AGENT_SESSION_DIR`。依据（2026-12-24）：`can1357/oh-my-pi` `b5d5c07`，`packages/utils/src/dirs.ts`；源码核实，未实机验证。
+- 文件：`sessions/*/*.jsonl`、命名 profile 的 `*/agent/sessions/*/*.jsonl`；不接入 `.jsonl.gz` 归档。
 - 会话：首行 `type` = `session` 的 `id`、`cwd`。
 - 记录：`type` = `message` 且 `message/role` = `assistant`；`type` = `model_usage` 且 `purpose` 不以 `compaction:`、`branch-summary` 开头；`type` = `compaction`、`branch_summary` 条目的 `usage`。`toolResult` 不接入；`totalTokens` 为 0 的不产出。
 - token：`input`、`output`、`cacheRead`（→ `cache_read`）、`cacheWrite`（→ `cache_write_5m`）直接映射；`cost` 为 omp 自算值，不映射 `reported_cost`。
@@ -282,7 +282,7 @@
 ### 2.17 `raccoon-work`
 
 - 状态：已核实（2026-12-10，Windows 客户端 1.3.0 本机会话数据）。[商汤小浣熊官方介绍](https://www.sensetime.com/cn/products/raccoon-work)与[客户端下载](https://www.xiaohuanxiong.com/download)确认桌面版产品及平台。日志路径在 Windows 核实。
-- 根目录与文件：`{home}/.office-raccoon/agent/log/sessions` 下的 `*.jsonl`，格式版本为 `box-agent-session-trace/v1`。
+- 根目录与文件：`{home}/.office-raccoon/agent/log/sessions` 下的 `*.jsonl`，格式版本为 `box-agent-session-trace/v1`。截至 2026-12-24 未发现用户可改的位置设置。
 - 记录：`/event` 为 `llm.response`，从 `/data/model` 和 `/data/provider` 取模型与服务商。时间取 `/timestamp`（rfc3339），按 `/llm_call_id` 去重。
 - token：`/data/usage/prompt_tokens` 包含 `cached_tokens`，输入扣除缓存命中，缓存命中与 `/data/usage/completion_tokens` 单独记录。缺省缓存命中字段的响应按 0 记录缓存命中。
 - 模型：本机 `~/.office-raccoon/agent/config/model-profiles.json` 的 `profiles[*].raccoonThinkingModels` 列出 11 个模型 ID。8 个配置档的模型 ID 集合相同；模型项提供思考等级配置。Box-Agent 实测的 `sn-deepseek-v4-1-flash-1017`、`sn-minimax-m4` 均在此表中。
@@ -293,7 +293,7 @@
 ### 2.18 `box-agent`
 
 - 状态：已核实（2026-12-10，Windows CLI 本机会话数据）。[官方项目的 trace 说明](https://github.com/Raccoon-Office/Box-Agent#agent-trace-diagnostics)记录了会话 trace 的格式、目录与文件名。
-- 根目录与文件：`{home}/.box-agent/log/sessions` 下的 `*.jsonl`，格式版本为 `box-agent-session-trace/v1`。本机核实 CLI 的 `cli-*.jsonl`，ACP 的同格式 trace 由官方说明记录。
+- 根目录依次为 `BOX_AGENT_SESSION_TRACE_DIR`、`{env:BOX_AGENT_HOME}/log/sessions`、`{home}/.box-agent/log/sessions`，匹配 `*.jsonl`。依据（2026-12-24）：本机 Box-Agent 1.0.7 的 `session_trace.py`、`user_paths.py`；实现核实，变量覆盖未实测。格式为 `box-agent-session-trace/v1`；本机核实 CLI 的 `cli-*.jsonl`，ACP 的同格式 trace 由官方说明记录。
 - 记录：`/event` 为 `llm.response`，从 `/data/model` 和 `/data/provider` 取模型与服务商。时间取 `/timestamp`（rfc3339），按 `/llm_call_id` 去重。
 - token：`/data/usage/prompt_tokens` 包含 `cached_tokens`，输入扣除缓存命中，缓存命中与 `/data/usage/completion_tokens` 单独记录。缺省缓存命中字段的响应按 0 记录缓存命中。Box-Agent 可连接不同模型服务，等价费按实际模型与服务商匹配。
 - 计价：清单内嵌 §2.17 的同一组 USD/CNY 等价价，含 1214、6.9 Flash 及八组 -p 精确别名。

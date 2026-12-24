@@ -31,7 +31,7 @@
 | `approved_digest` | TEXT NULL | 用户批准时的访问声明摘要；内置插件为空 |
 | `approved_access` | TEXT NULL | 用户批准时的访问声明内容（JSON：读取路径、访问主机、`url` 输入及缺省值），只用于授权对话框标出新增项；内置插件为空 |
 | `extra_roots` | TEXT | 用户手动添加的根目录，JSON 数组 `[{ "id": 根目录 id 或 null, "path": 路径 }]` |
-| `usage_digest` | TEXT NULL | 插件用量部分（`[[root]]`、`[[stream]]`）的摘要；为空或与当前插件不同时按 I06 重读，重读完成后写入 |
+| `usage_digest` | TEXT NULL | 插件用量部分（`[[root]]`、`[[stream]]`）的摘要；为空或与当前插件不同时按 I06 重读，重读完成后写入；仅重置仍存在且位于当前根目录内的来源。旧目录中的文件与已消失文件一样保留历史，去重摘要变化时除外 |
 | `dedup_digest` | TEXT NULL | 决定去重键取值的部分的摘要：各数据流的 `dedup`、`on_duplicate`、`document_context` 与规则的 `set`（不含仅用于推理强度、计时或独立会话信息的上下文；纯会话信息流也不改变用量去重摘要，规则见 [plugin-spec.md](plugin-spec.md) §11）；与当前插件不同时，重读同时删除该插件来自已消失文件的记录（这些记录的去重键无法按新组成重算，保留会与重读产生的记录重复计数） |
 
 插件版本、来源（内置或用户）、加载错误只在内存中，不入库。

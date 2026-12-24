@@ -106,6 +106,7 @@ fn config(dir: &TestDir, manifest: &str, sender: Sender<WriteRequest>) -> UsageC
         builtin: vec![("fictional".into(), manifest.into())],
         user_plugin_dir: dir.0.join("plugins"),
         env: Environment {
+            persisted: None,
             home: dir.0.clone(),
             config: None,
             data: None,
@@ -784,6 +785,7 @@ fn serial_import(dir: &TestDir, builtins: &[(String, String)], rereads: &[(&str,
         builtin: builtins.to_vec(),
         user_plugin_dir: dir.0.join("plugins"),
         env: Environment {
+            persisted: None,
             home: dir.0.clone(),
             config: None,
             data: None,

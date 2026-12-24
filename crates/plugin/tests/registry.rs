@@ -787,3 +787,54 @@ fn adding_a_command_to_an_approved_user_plugin_requires_new_approval() {
         PluginStatus::NeedsReapproval
     );
 }
+
+#[test]
+fn root_extensions_preserve_old_hashes_and_require_new_approval() {
+    let dir = Temp::new();
+    let old = format!("{BASE}[[root]]\njson_file='loc.json'\npointer='/dir'\n");
+    dir.write("example", &old);
+    let prev = dir.load(&[], &[]);
+    let approved = row(&prev[0], true);
+    assert_eq!(
+        approved.approved_digest.as_deref(),
+        Some("90409bf3d590706d6f79419680a0b0277b3d56687a6cc64600292ceba75ed191")
+    );
+    assert_eq!(
+        approved.usage_digest.as_deref(),
+        Some("71a669c56c2136fb7c15cbaee1853a233ee9ef80372dea25e1cf94da77945f6f")
+    );
+    for text in [
+        old.replace("json_file", "toml_file"),
+        format!("{old}relative_to='base'\n"),
+    ] {
+        dir.write("example", &text);
+        let loaded = dir.load(&[], std::slice::from_ref(&approved));
+        assert_eq!(loaded[0].status, PluginStatus::NeedsReapproval);
+        assert_ne!(
+            loaded[0].digests.as_ref().unwrap().usage,
+            approved.usage_digest.as_deref().unwrap()
+        );
+    }
+}
+
+#[test]
+fn credential_root_exclusions_change_approval_without_usage_reread() {
+    let dir = Temp::new();
+    let excluded = format!(
+        "{BASE}[[root]]\nid='archive'\npath='old'\n[[credential]]\nid='c'\nfrom=[{{root_file='token',exclude_roots=['archive']}}]\nformat='text'\nfields={{value=''}}\n"
+    );
+    let old = excluded.replace(",exclude_roots=['archive']", "");
+    dir.write("example", &old);
+    let approved = row(&dir.load(&[], &[])[0], true);
+    dir.write("example", &excluded);
+    let changed = dir.load(&[], std::slice::from_ref(&approved)).remove(0);
+    assert_eq!(changed.status, PluginStatus::NeedsReapproval);
+    let digests = changed.digests.as_ref().unwrap();
+    assert_eq!(Some(&digests.usage), approved.usage_digest.as_ref());
+    let approved = row(&changed, true);
+    dir.write("example", &old);
+    assert_eq!(
+        dir.load(&[], &[approved])[0].status,
+        PluginStatus::NeedsReapproval
+    );
+}

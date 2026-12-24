@@ -90,9 +90,13 @@ output = { const = 1 }
 "#;
 
 fn plugins(streams: &str) -> Vec<LoadedPlugin> {
+    plugins_with_root(streams, "env = \"FICTIONAL_LOG_DIR\"")
+}
+
+fn plugins_with_root(streams: &str, root: &str) -> Vec<LoadedPlugin> {
     let manifest = format!(
         "[plugin]\napi_version = 1\nid = \"fictional\"\nname = \"Fictional\"\nversion = \"1.0.0\"\n\
-         kind = \"agent\"\nhomepage = \"https://example.com\"\n\n[[root]]\nenv = \"FICTIONAL_LOG_DIR\"\n{streams}"
+         kind = \"agent\"\nhomepage = \"https://example.com\"\n\n[[root]]\n{root}\n{streams}"
     );
     let plugins = load_plugins(
         &[BuiltinPlugin {
@@ -124,6 +128,7 @@ fn env(dir: &TestDir) -> Environment {
         data: None,
         local_data: None,
         cache: None,
+        persisted: None,
         variables: BTreeMap::from([("FICTIONAL_LOG_DIR".into(), dir.0.to_str().unwrap().into())]),
         platform: OperatingSystem::Linux,
     }
@@ -836,6 +841,163 @@ fn reread_clears_everything_first_then_reads_from_the_start() {
         &mut ScanReport::default(),
     );
     assert!(missing.is_err());
+}
+
+#[test]
+fn reread_after_root_change_keeps_usage_from_files_left_at_the_old_location() {
+    let old = TestDir::new();
+    let new = TestDir::new();
+    let old_file = old.path("old.jsonl");
+    append(&old_file, &line(1, 10));
+    let mut first = Recorder::default();
+    engine(&old, JSONL, vec![]).scan_all(&mut first).unwrap();
+    assert_eq!(ids(first.batches()[0].0), ["r1"]);
+
+    append(&new.path("new.jsonl"), &line(2, 20));
+    let mut second = Recorder::default();
+    engine(&new, JSONL, first.states())
+        .reread_plugin("fictional", false, &mut second, &mut ScanReport::default())
+        .unwrap();
+    assert!(old_file.is_file());
+    assert!(
+        !second
+            .0
+            .iter()
+            .any(|e| matches!(e, Event::Reset(p) if p == &old_file))
+    );
+    assert_eq!(ids(second.batches()[0].0), ["r2"]);
+}
+
+#[test]
+fn reread_through_a_new_spelling_resets_the_original_key_only_inside_the_current_root() {
+    let dir = TestDir::new();
+    let active = dir.path("Active");
+    let retired = dir.path("retired");
+    fs::create_dir(&active).unwrap();
+    fs::create_dir(&retired).unwrap();
+    append(&active.join("entry.jsonl"), &line(1, 10));
+    append(&retired.join("old.jsonl"), &line(2, 20));
+    #[cfg(windows)]
+    let alias = fs::canonicalize(&active).unwrap();
+    #[cfg(unix)]
+    let alias = {
+        let alias = dir.path("alias");
+        std::os::unix::fs::symlink(&active, &alias).unwrap();
+        alias
+    };
+    assert_ne!(active, alias);
+    let old_key = alias.join("entry.jsonl");
+    let mut old_env = env(&dir);
+    old_env.variables.insert(
+        "FICTIONAL_LOG_DIR".into(),
+        alias.to_str().unwrap().to_owned(),
+    );
+    let mut initial = Recorder::default();
+    UsageEngine::new(
+        &plugins_with_root(
+            JSONL,
+            "env = 'FICTIONAL_LOG_DIR'\n[[root]]\npath = '{home}/retired'",
+        ),
+        &old_env,
+        &Default::default(),
+        vec![],
+        file_key,
+    )
+    .unwrap()
+    .scan_all(&mut initial)
+    .unwrap();
+    assert_eq!(initial.states().len(), 2);
+    assert!(initial.states().iter().any(|s| s.path == old_key));
+
+    for (root, streams) in [
+        ("path = '{home}/Active'", JSONL.to_owned()),
+        (
+            "path = '{home}/Active/entry.jsonl'\nfile = true",
+            JSONL.replace("[\"*.jsonl\", \"*.jsonl.zst\"]", "[\".\"]"),
+        ),
+    ] {
+        let mut sink = Recorder::default();
+        let mut report = ScanReport::default();
+        UsageEngine::new(
+            &plugins_with_root(&streams, root),
+            &env(&dir),
+            &Default::default(),
+            initial.states(),
+            file_key,
+        )
+        .unwrap()
+        .reread_plugin("fictional", false, &mut sink, &mut report)
+        .unwrap();
+        let reset: Vec<_> = sink
+            .0
+            .iter()
+            .filter_map(|event| match event {
+                Event::Reset(path) => Some(path),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reset, [&old_key]);
+        assert_eq!(report.files_read, 1);
+        assert_eq!(ids(sink.batches()[0].0), ["r1"]);
+    }
+}
+
+#[test]
+fn reread_snapshot_retains_history_of_root_selected_after_discovery() {
+    let dir = TestDir::new();
+    for name in ["first", "second"] {
+        fs::create_dir(dir.path(name)).unwrap();
+    }
+    let first = dir.path("first/entry.jsonl");
+    let second = dir.path("second/entry.jsonl");
+    append(&first, &line(1, 10));
+    append(&second, &line(2, 20));
+    let config = dir.path("location.json");
+    fs::write(&config, r#"{"dir":"first"}"#).unwrap();
+    let plugins = plugins_with_root(
+        JSONL,
+        "json_file = '{home}/location.json'\npointer = '/dir'",
+    );
+    let mut engine =
+        UsageEngine::new(&plugins, &env(&dir), &Default::default(), vec![], file_key).unwrap();
+    let mut initial = Recorder::default();
+    engine.scan_all(&mut initial).unwrap();
+    fs::write(&config, r#"{"dir":"second"}"#).unwrap();
+    engine.discovery().refresh().unwrap();
+    engine.scan_all(&mut initial).unwrap();
+    assert_eq!(initial.states().len(), 2);
+
+    // 模拟监听器在发现文件之后、清理记录之前切换根目录。
+    fs::write(&config, r#"{"dir":"first"}"#).unwrap();
+    engine.discovery().refresh().unwrap();
+    let (files, roots) = engine.discover_reread_snapshot().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, first);
+    fs::write(&config, r#"{"dir":"second"}"#).unwrap();
+    engine.discovery().refresh().unwrap();
+    assert_eq!(engine.discover_files().unwrap()[0].path, second);
+
+    let mut reread = Recorder::default();
+    engine
+        .prepare_reread_with_roots("fictional", false, &roots["fictional"], &mut reread)
+        .unwrap();
+    let reset: Vec<_> = reread
+        .0
+        .iter()
+        .filter_map(|event| match event {
+            Event::Reset(path) => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reset, [first]);
+    assert_eq!(
+        engine
+            .scan_snapshot(&files, &mut reread)
+            .unwrap()
+            .files_read,
+        1
+    );
+    assert_eq!(ids(reread.batches()[0].0), ["r1"]);
 }
 
 /// 与 `file_key` 相同，但 `denied.jsonl` 取不到文件标识，模拟读取失败。

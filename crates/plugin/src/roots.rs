@@ -3,9 +3,12 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::{OperatingSystem, Root};
 
+pub type PersistedVariables = fn() -> std::io::Result<BTreeMap<String, String>>;
+
 /// 路径模板解析所需的环境，可在测试中注入。
 #[derive(Debug, Clone)]
 pub struct Environment {
+    pub persisted: Option<PersistedVariables>,
     pub home: PathBuf,
     pub config: Option<PathBuf>,
     pub data: Option<PathBuf>,
@@ -66,6 +69,7 @@ impl Environment {
             }
         };
         Ok(Self {
+            persisted: None,
             home,
             config,
             data,
@@ -85,7 +89,13 @@ pub enum RootError {
     InvalidTemplate(String),
     #[error("根目录候选配置无效")]
     InvalidRoot,
-    #[error("JSON 指针指向的值不是字符串：{0}")]
+    #[error("配置文件指针不存在：{0}")]
+    MissingPointer(PathBuf),
+    #[error("解析 TOML 配置失败：{0}")]
+    Toml(PathBuf),
+    #[error("读取已保存的环境变量失败：{0}")]
+    Persisted(std::io::ErrorKind),
+    #[error("配置文件指针指向的值不是字符串：{0}")]
     JsonPathNotString(PathBuf),
     #[error("解析 JSON 文件失败：{path}：{source}")]
     Json {
@@ -132,6 +142,39 @@ fn io_error(path: &Path, source: std::io::Error) -> RootError {
 
 /// 展开路径模板，未提供的变量使候选不生效。
 pub fn expand_template(template: &str, env: &Environment) -> Result<Option<PathBuf>, RootError> {
+    expand_with(template, env, None)
+}
+
+fn variable<'a>(
+    name: &str,
+    env: &'a Environment,
+    saved: Option<&'a BTreeMap<String, String>>,
+) -> Option<&'a str> {
+    let get = |map: &'a BTreeMap<String, String>| {
+        map.get(name)
+            .or_else(|| {
+                if matches!(env.platform, OperatingSystem::Windows) {
+                    let upper = name.to_uppercase();
+                    map.get(&upper).or_else(|| {
+                        map.iter()
+                            .find(|(k, _)| k.to_uppercase() == upper)
+                            .map(|(_, v)| v)
+                    })
+                } else {
+                    None
+                }
+            })
+            .filter(|v| !v.is_empty())
+            .map(String::as_str)
+    };
+    saved.and_then(get).or_else(|| get(&env.variables))
+}
+
+fn expand_with(
+    template: &str,
+    env: &Environment,
+    saved: Option<&BTreeMap<String, String>>,
+) -> Result<Option<PathBuf>, RootError> {
     let mut output = String::new();
     let mut remaining = template;
     while let Some(start) = remaining.find('{') {
@@ -147,11 +190,9 @@ pub fn expand_template(template: &str, env: &Environment) -> Result<Option<PathB
             "data" => env.data.as_deref(),
             "local_data" => env.local_data.as_deref(),
             "cache" => env.cache.as_deref(),
-            _ if name.starts_with("env:") && name.len() > 4 => env
-                .variables
-                .get(&name[4..])
-                .filter(|v| !v.is_empty())
-                .map(Path::new),
+            _ if name.starts_with("env:") && name.len() > 4 => {
+                variable(&name[4..], env, saved).map(Path::new)
+            }
             _ => return Err(RootError::InvalidTemplate(template.into())),
         };
         let Some(value) = value else { return Ok(None) };
@@ -213,55 +254,117 @@ fn inspect(id: Option<String>, path: PathBuf, file: bool) -> Result<ResolvedRoot
     })
 }
 
-fn candidate(root: &Root, env: &Environment) -> Result<Option<ResolvedRoot>, RootError> {
+// 错误只报告声明，不泄露展开后的环境变量或配置值。
+fn inspect_labeled(
+    id: Option<String>,
+    path: PathBuf,
+    file: bool,
+    label: &Path,
+) -> Result<ResolvedRoot, RootError> {
+    inspect(id, path, file).map_err(|error| match error {
+        RootError::Io { source, .. } => io_error(label, source),
+        other => other,
+    })
+}
+
+impl Root {
+    pub(crate) fn valid_source(&self) -> bool {
+        let config = self.json_file.is_some() || self.toml_file.is_some();
+        [
+            self.env.is_some(),
+            self.path.is_some(),
+            self.windows.is_some() || self.macos.is_some() || self.linux.is_some(),
+            self.json_file.is_some(),
+            self.toml_file.is_some(),
+        ]
+        .into_iter()
+        .filter(|set| *set)
+        .count()
+            == 1
+            && config == self.pointer.is_some()
+            && (self.relative_to.is_none() || config || self.env.is_some())
+    }
+}
+
+fn candidate(
+    root: &Root,
+    env: &Environment,
+    saved: Option<&BTreeMap<String, String>>,
+) -> Result<Option<ResolvedRoot>, RootError> {
     let platform_path = match env.platform {
         OperatingSystem::Windows => &root.windows,
         OperatingSystem::Macos => &root.macos,
         OperatingSystem::Linux => &root.linux,
     };
-    let sources = usize::from(root.env.is_some())
-        + usize::from(root.path.is_some())
-        + usize::from(root.windows.is_some() || root.macos.is_some() || root.linux.is_some())
-        + usize::from(root.json_file.is_some());
-    if sources != 1 {
+    if !root.valid_source() {
         return Err(RootError::InvalidRoot);
     }
-    let path = if let Some(name) = &root.env {
-        env.variables
-            .get(name)
-            .filter(|v| !v.is_empty())
-            .map(|v| absolute(Path::new(v), &env.home))
+    let expand = |s: &str| expand_with(s, env, saved);
+    let base = match root.relative_to.as_deref() {
+        Some(template) => match expand(template)? {
+            Some(base) => base,
+            None => return Ok(None),
+        },
+        None => env.home.clone(),
+    };
+    let from_value = |value: &str| {
+        if value == "~" {
+            env.home.clone()
+        } else if let Some(rest) = value.strip_prefix("~/").or_else(|| {
+            matches!(env.platform, OperatingSystem::Windows)
+                .then(|| value.strip_prefix("~\\"))
+                .flatten()
+        }) {
+            env.home.join(rest.trim_start_matches(|c| {
+                c == '/' || (matches!(env.platform, OperatingSystem::Windows) && c == '\\')
+            }))
+        } else {
+            absolute(Path::new(value), &base)
+        }
+    };
+    let (path, label) = if let Some(name) = &root.env {
+        (variable(name, env, saved).map(from_value), name)
     } else if let Some(template) = root.path.as_ref().or(platform_path.as_ref()) {
-        expand_template(template, env)?
-    } else if let Some(template) = &root.json_file {
-        let Some(json_path) = expand_template(template, env)? else {
+        (expand(template)?, template)
+    } else if let Some(template) = root.json_file.as_ref().or(root.toml_file.as_ref()) {
+        let Some(path) = expand(template)? else {
             return Ok(None);
         };
-        let content = match std::fs::read(&json_path) {
+        let label = Path::new(template);
+        let content = match std::fs::read_to_string(&path) {
             Ok(content) => content,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Some(inspect(root.id.clone(), json_path, true)?));
+                return Ok(Some(inspect_labeled(root.id.clone(), path, true, label)?));
             }
-            Err(error) => return Err(io_error(&json_path, error)),
+            Err(error) => return Err(io_error(label, error)),
         };
-        let json: serde_json::Value =
-            serde_json::from_slice(&content).map_err(|source| RootError::Json {
-                path: json_path.clone(),
+        let json: serde_json::Value = if root.toml_file.is_some() {
+            toml::from_str(&content).map_err(|_| RootError::Toml(label.into()))?
+        } else {
+            serde_json::from_str(&content).map_err(|source| RootError::Json {
+                path: label.into(),
                 source,
-            })?;
-        let pointer = root.pointer.as_ref().ok_or(RootError::InvalidRoot)?;
-        let Some(value) = json.pointer(pointer) else {
-            return Ok(None);
+            })?
         };
-        let value = value
+        let pointer = root.pointer.as_deref().ok_or(RootError::InvalidRoot)?;
+        let value = json
+            .pointer(pointer)
+            .ok_or_else(|| RootError::MissingPointer(label.into()))?
             .as_str()
-            .ok_or(RootError::JsonPathNotString(json_path))?;
-        Some(absolute(Path::new(value), &env.home))
+            .ok_or_else(|| RootError::JsonPathNotString(label.into()))?;
+        (Some(from_value(value)), template)
     } else {
-        None
+        return Ok(None);
     };
-    path.map(|path| inspect(root.id.clone(), path, root.file.unwrap_or(false)))
-        .transpose()
+    path.map(|p| {
+        inspect_labeled(
+            root.id.clone(),
+            p,
+            root.file.unwrap_or(false),
+            Path::new(label),
+        )
+    })
+    .transpose()
 }
 
 /// 按声明顺序解析根目录和需要监听的缺失路径。单个根目录访问或 JSON 解析失败记入 `errors`，不影响其余根目录。
@@ -271,6 +374,13 @@ pub fn resolve_roots(
     env: &Environment,
 ) -> Result<RootResolution, RootError> {
     let mut result = RootResolution::default();
+    let saved = env.persisted.and_then(|read| match read() {
+        Ok(vars) => Some(vars),
+        Err(error) => {
+            result.errors.push(RootError::Persisted(error.kind()));
+            None
+        }
+    });
     for root in user_roots {
         match inspect(root.id.clone(), absolute(&root.path, &env.home), false) {
             Ok(entry) => {
@@ -286,7 +396,7 @@ pub fn resolve_roots(
     let mut candidates = Vec::new();
     let mut exclusive_ids = HashSet::new();
     for root in roots {
-        match candidate(root, env) {
+        match candidate(root, env, saved.as_ref()) {
             Ok(Some(entry)) => {
                 if entry.exists && root.exclusive.unwrap_or(false) {
                     exclusive_ids.insert(entry.id.clone());

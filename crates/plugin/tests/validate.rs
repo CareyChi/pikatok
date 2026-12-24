@@ -100,6 +100,18 @@ fn plugin_and_root_rules() {
         ("badge='abc'\n", R::Badge, "plugin.badge"),
         ("\n[[root]]\nenv='X'\npath='x'\n", R::Root, "root[0]"),
         ("\n[[root]]\njson_file='x'\n", R::Root, "root[0]"),
+        ("\n[[root]]\ntoml_file='x'\n", R::Root, "root[0]"),
+        (
+            "\n[[root]]\ntoml_file='x'\njson_file='y'\npointer='/dir'\n",
+            R::Root,
+            "root[0]",
+        ),
+        (
+            "\n[[root]]\npath='x'\nrelative_to='y'\n",
+            R::Root,
+            "root[0]",
+        ),
+        ("\n[[root]]\nenv='X'\npointer='/dir'\n", R::Root, "root[0]"),
     ] {
         check(&format!("{BASE}{suffix}"), rule, location);
     }
@@ -165,6 +177,16 @@ fn inputs_and_credentials() {
             "\n[[credential]]\nid='c'\nfrom=[{path='a',root_file='b'}]\nformat='json'\nfields={token='/x'}\n",
             R::CredentialSource,
             "credential[0].from[0]",
+        ),
+        (
+            "\n[[credential]]\nid='c'\nfrom=[{path='a',exclude_roots=[]}]\nformat='text'\nfields={}\n",
+            R::CredentialSource,
+            "credential[0].from[0].exclude_roots",
+        ),
+        (
+            "\n[[credential]]\nid='c'\nfrom=[{root_file='a',exclude_roots=['absent']}]\nformat='text'\nfields={}\n",
+            R::Reference,
+            "credential[0].from[0].exclude_roots[0]",
         ),
         (
             "\n[[credential]]\nid='c'\nfrom=[]\nformat='json'\nfields={token='/RefreshToken'}\n",

@@ -36,6 +36,7 @@ fn environment(home: &Path, platform: OperatingSystem) -> Environment {
         local_data: Some(home.join("local")),
         cache: Some(home.join("cache")),
         variables: BTreeMap::new(),
+        persisted: None,
         platform,
     }
 }
@@ -48,6 +49,8 @@ fn root(path: &str) -> Root {
         macos: None,
         linux: None,
         json_file: None,
+        toml_file: None,
+        relative_to: None,
         pointer: None,
         file: None,
         exclusive: None,
@@ -306,4 +309,87 @@ fn failing_root_does_not_block_other_roots() {
     assert!(matches!(result.errors[0], RootError::Io { .. }));
     assert!(matches!(result.errors[1], RootError::Json { .. }));
     assert!(matches!(result.errors[2], RootError::JsonPathNotString(_)));
+}
+
+#[test]
+fn config_roots_expand_tilde_and_resolve_relative_to_declared_base() {
+    let tmp = Temp::new();
+    let mut env = environment(tmp.path(), OperatingSystem::Windows);
+    std::fs::create_dir_all(tmp.path().join("base/logs")).unwrap();
+    let root: Root = toml::from_str(
+        r#"toml_file = "{home}/settings.toml"
+pointer = "/storage/session~1dir"
+relative_to = "{env:BASE}""#,
+    )
+    .unwrap();
+    let resolve = |env: &Environment| resolve_roots(std::slice::from_ref(&root), &[], env).unwrap();
+    assert!(resolve(&env).missing.is_empty());
+    env.variables.insert("BASE".into(), "base".into());
+    let file = tmp.path().join("settings.toml");
+    assert_eq!(resolve(&env).missing[0].path, file);
+    for (value, expected) in [
+        ("logs", "base/logs"),
+        ("~/base/logs", "base/logs"),
+        (r"~\base/logs", "base/logs"),
+        ("~", ""),
+    ] {
+        std::fs::write(&file, format!("[storage]\n'session/dir' = '{value}'")).unwrap();
+        assert_eq!(resolve(&env).roots[0].path, tmp.path().join(expected));
+    }
+    for bad in ["[storage", "[storage]", "[storage]\n'session/dir' = 9"] {
+        std::fs::write(&file, bad).unwrap();
+        let result = resolve_roots(
+            &[root.clone(), toml::from_str("path = '{home}'").unwrap()],
+            &[],
+            &env,
+        )
+        .unwrap();
+        assert_eq!(result.roots.len(), 1);
+        assert_eq!(result.errors.len(), 1);
+    }
+}
+
+#[test]
+fn persisted_variables_are_read_once_per_resolution_without_changing_process_or_builtins() {
+    use std::sync::atomic::AtomicUsize;
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let tmp = Temp::new();
+    let mut env = environment(tmp.path(), OperatingSystem::Windows);
+    std::fs::create_dir_all(tmp.path().join("saved/logs")).unwrap();
+    std::fs::create_dir(tmp.path().join("data")).unwrap();
+    env.variables.extend([
+        ("Prüfung".into(), "old".into()),
+        ("natural".into(), "logs".into()),
+    ]);
+    env.persisted = Some(|| {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        Ok(BTreeMap::from([
+            ("PRÜFUNG".into(), "~/saved".into()),
+            ("NATURAL".into(), String::new()),
+            ("APPDATA".into(), "not-builtin".into()),
+        ]))
+    });
+    let roots = [
+        toml::from_str("env='prüfung'").unwrap(),
+        toml::from_str("env='NATURAL'\nrelative_to='{home}/saved'").unwrap(),
+        root("{data}"),
+    ];
+    let result = resolve_roots(&roots, &[], &env).unwrap();
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+    assert!(result.errors.is_empty());
+    assert_eq!(
+        result
+            .roots
+            .iter()
+            .map(|r| r.path.clone())
+            .collect::<Vec<_>>(),
+        ["saved", "saved/logs", "data"].map(|p| tmp.path().join(p))
+    );
+    assert_eq!(env.variables["Prüfung"], "old");
+    env.persisted = Some(|| Err(std::io::Error::other("secret fake registry value")));
+    let result = resolve_roots(&roots, &[], &env).unwrap();
+    assert_eq!(result.roots.len(), 2);
+    assert_eq!(result.missing[0].path, tmp.path().join("old"));
+    assert_eq!(result.errors.len(), 1);
+    assert!(!result.errors[0].to_string().contains("secret"));
 }

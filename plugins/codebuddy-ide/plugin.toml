@@ -17,7 +17,7 @@ linux_desktop = ["codebuddy.desktop"]
 windows = "{local_data}/CodeBuddyExtension"
 
 [[root]]
-linux = "{data}/CodeBuddyExtension"
+linux = "{home}/.local/share/CodeBuddyExtension"
 
 # 每个会话的 index.json 整体重写；运行中的请求完成后同一 id 的用量才出现，由 replace 更新。
 [[stream]]

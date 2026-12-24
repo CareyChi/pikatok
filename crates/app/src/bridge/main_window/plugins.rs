@@ -135,7 +135,7 @@ impl PluginSettings {
                 writer: env.writer.clone(),
                 settings: Rc::clone(&context.settings),
                 builtins: builtin_plugins(),
-                environment: Environment::current(),
+                environment: platform::root_environment(),
                 pick_folder: platform::pick_folder,
                 open_folder: open_in_file_manager,
             },

@@ -1302,6 +1302,7 @@ fn measure_paint(mib: usize) {
         builtin: Vec::new(),
         user_plugin_dir: temp.0.join("no-usage-plugins"),
         env: plugin::Environment {
+            persisted: None,
             home: temp.0.clone(),
             config: None,
             data: None,
@@ -1937,6 +1938,7 @@ fn verify_session_lifecycle(s: &Screen, rapid: bool) {
         builtin: Vec::new(),
         user_plugin_dir: temp.0.join("no-usage-plugins"),
         env: plugin::Environment {
+            persisted: None,
             home: temp.0.clone(),
             config: None,
             data: None,

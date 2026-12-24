@@ -3,7 +3,7 @@ mod fold;
 use crossbeam_channel::{Receiver, SendTimeoutError, Sender, bounded};
 pub use fold::{Step, Turn, turns};
 use ingest::transcript::{self, Error, Message, PreviewCache, Source};
-use plugin::{Environment, MessageKind, PluginStatus, UserRoot};
+use plugin::{MessageKind, PluginStatus, UserRoot};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -220,7 +220,7 @@ impl Job {
             &self.data_dir.join("plugins"),
         )
         .map_err(|_| Error::Invalid)?;
-        let env = Environment::current().map_err(|_| Error::Invalid)?;
+        let env = crate::platform::root_environment().map_err(|_| Error::Invalid)?;
         let mut sources = Vec::new();
         let mut fallback = BTreeSet::new();
         let mut missing = false;

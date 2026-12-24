@@ -19,6 +19,13 @@ paths = ["{home}/.opencode/bin/opencode", "{home}/.local/bin/opencode", "{home}/
 
 [[root]]
 env = "OPENCODE_DB"
+relative_to = "{env:XDG_DATA_HOME}/opencode"
+file = true
+exclusive = true
+
+[[root]]
+env = "OPENCODE_DB"
+relative_to = "{home}/.local/share/opencode"
 file = true
 exclusive = true
 

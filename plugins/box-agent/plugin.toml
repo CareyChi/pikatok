@@ -171,6 +171,12 @@ commands = ["box-agent"]
 paths = ["{home}/.local/bin/box-agent", "{home}/.local/bin/box-agent.exe"]
 
 [[root]]
+env = "BOX_AGENT_SESSION_TRACE_DIR"
+
+[[root]]
+path = "{env:BOX_AGENT_HOME}/log/sessions"
+
+[[root]]
 path = "{home}/.box-agent/log/sessions"
 
 [[stream]]

@@ -179,6 +179,11 @@ fn read_source(
     match (&source.root_file, &source.path, &source.keychain_service) {
         (Some(relative), None, None) => {
             for root in roots {
+                if let (Some(id), Some(excluded)) = (&root.id, &source.exclude_roots)
+                    && excluded.contains(id)
+                {
+                    continue;
+                }
                 if let Some(content) = read_under(&root.path, Path::new(relative), reader)? {
                     return Ok(Some(content));
                 }

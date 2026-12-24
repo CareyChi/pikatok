@@ -50,6 +50,7 @@ fn discovery(home: &Path, roots: Vec<UserRoot>, streams: &str) -> Discovery {
         data: None,
         local_data: None,
         cache: None,
+        persisted: None,
         variables: BTreeMap::new(),
         platform: OperatingSystem::Windows,
     };
@@ -105,6 +106,31 @@ fn matches_globs_exclusions_and_selected_roots() {
         ]
     );
     assert!(d.match_path(&b.join("one.json")).is_empty());
+}
+
+#[test]
+fn refresh_uses_current_config_without_rebuilding_discovery() {
+    let dir = TestDir::new();
+    let config = dir.0.join("location.json");
+    for name in ["first", "second"] {
+        fs::create_dir(dir.0.join(name)).unwrap();
+        fs::write(dir.0.join(name).join("entry.jsonl"), b"{}").unwrap();
+    }
+    fs::write(&config, r#"{"dir":"first"}"#).unwrap();
+    let d = discovery(
+        &dir.0,
+        vec![],
+        "[[root]]\njson_file='{home}/location.json'\npointer='/dir'\n[[stream]]\nid='events'\nglobs=['*.jsonl']\nformat='jsonl'\nrule=[]",
+    );
+    assert_eq!(
+        d.list_files().unwrap()[0].path,
+        dir.0.join("first/entry.jsonl")
+    );
+    fs::write(config, r#"{"dir":"second"}"#).unwrap();
+    d.refresh().unwrap();
+    let files = d.list_files().unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, dir.0.join("second/entry.jsonl"));
 }
 
 #[test]
@@ -178,6 +204,7 @@ fn invalid_glob_is_reported_and_disabled_plugins_are_skipped() {
         data: None,
         local_data: None,
         cache: None,
+        persisted: None,
         variables: BTreeMap::new(),
         platform: OperatingSystem::Windows,
     };
@@ -219,6 +246,7 @@ fn broken_root_in_one_plugin_does_not_block_other_plugins() {
         data: None,
         local_data: None,
         cache: None,
+        persisted: None,
         variables: BTreeMap::new(),
         platform: OperatingSystem::Windows,
     };

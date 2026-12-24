@@ -15,10 +15,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use jiff::Timestamp;
 use model::{DuplicatePolicy, FileState, QuotaWindow, SessionInfo, UsageRecord};
 use plugin::{
-    Compression, Environment, FileInfo, LoadedPlugin, PluginStatus, Stream, StreamFormat, UserRoot,
+    Compression, Environment, FileInfo, LoadedPlugin, PluginStatus, ResolvedRoot, Stream,
+    StreamFormat, UserRoot,
 };
 use serde_json::Map;
 
+use crate::discovery::RereadSnapshot;
 use crate::jsonl::{JsonlEvent, read_jsonl_inner};
 use crate::{
     DiscoveredFile, Discovery, FileContext, FileStamp, IngestError, Item, Output, Prefilter,
@@ -312,13 +314,14 @@ impl UsageEngine {
         sink: &mut dyn UsageSink,
         report: &mut ScanReport,
     ) -> Result<(), IngestError> {
-        self.prepare_reread(plugin_id, drop_vanished, sink)?;
-        let files: Vec<_> = self
-            .discovery
-            .list_files_until(&self.cancel)?
-            .into_iter()
-            .filter(|file| file.plugin_id == plugin_id)
-            .collect();
+        let (mut files, roots) = self.discover_reread_snapshot()?;
+        self.prepare_reread_with_roots(
+            plugin_id,
+            drop_vanished,
+            roots.get(plugin_id).map_or(&[], Vec::as_slice),
+            sink,
+        )?;
+        files.retain(|file| file.plugin_id == plugin_id);
         let scan = self.read_files(&files, sink, true)?;
         report.files_read += scan.files_read;
         if let Some(failure) = scan.failures.into_iter().next() {
@@ -334,22 +337,37 @@ impl UsageEngine {
         drop_vanished: bool,
         sink: &mut dyn UsageSink,
     ) -> Result<(), IngestError> {
+        let roots = self.discovery.plugin_roots(plugin_id);
+        self.prepare_reread_with_roots(plugin_id, drop_vanished, &roots, sink)
+    }
+
+    /// 已取得文件快照时，使用当时的根目录而不是监听器可能刚刷新后的根目录。
+    pub fn prepare_reread_with_roots(
+        &mut self,
+        plugin_id: &str,
+        drop_vanished: bool,
+        roots: &[ResolvedRoot],
+        sink: &mut dyn UsageSink,
+    ) -> Result<(), IngestError> {
         if !self.digests.contains_key(plugin_id) {
             return Err(IngestError::Manifest(format!("插件 {plugin_id} 未启用")));
         }
         // 阶段一：先发出全部清除，再读取；同一记录出现在多个文件时，旧值不会参与新读取的合并。
         let mut owned: Vec<&StateKey> = self.states.keys().filter(|k| k.0 == plugin_id).collect();
         owned.sort();
+        let mut physical_roots = Vec::new();
+        if !drop_vanished && !owned.is_empty() {
+            for root in roots {
+                if let Some(actual) = existing_target(&root.path)? {
+                    physical_roots.push((actual, root.file));
+                }
+            }
+        }
         for (plugin, stream, path) in owned {
             if self.is_cancelled() {
                 return Err(IngestError::Cancelled);
             }
-            let exists = match fs::metadata(path) {
-                Ok(_) => true,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                Err(error) => return Err(with_path(path, error.into())),
-            };
-            if exists || drop_vanished {
+            if drop_vanished || is_current_file(path, &physical_roots)? {
                 sink.reset_file(plugin, stream, path);
             }
         }
@@ -386,6 +404,11 @@ impl UsageEngine {
 
     pub fn discover_files(&self) -> Result<Vec<DiscoveredFile>, IngestError> {
         self.discovery.list_files_until(&self.cancel)
+    }
+
+    /// 在同一发现快照中取得文件和每个插件的根目录，供重读清理使用。
+    pub fn discover_reread_snapshot(&self) -> Result<RereadSnapshot, IngestError> {
+        self.discovery.list_reread_files_until(&self.cancel)
     }
 
     /// 使用已发现的文件快照；同一导入的进度、重读与并行/串行对照共用此清单。
@@ -890,6 +913,38 @@ impl Reader<'_> {
         } else {
             ReadOutcome::Read
         })
+    }
+}
+
+fn existing_target(path: &Path) -> Result<Option<PathBuf>, IngestError> {
+    match fs::canonicalize(path) {
+        Ok(actual) => Ok(Some(actual)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(with_path(path, e.into())),
+    }
+}
+
+/// 根与文件都按真实路径比较；即使原数据流已移除，清除时仍须使用账本中的原始路径。
+fn is_current_file(path: &Path, roots: &[(PathBuf, bool)]) -> Result<bool, IngestError> {
+    if roots.is_empty() {
+        return Ok(false);
+    }
+    let Some(actual) = existing_target(path)? else {
+        return Ok(false);
+    };
+    if !roots.iter().any(|(root, file)| {
+        if *file {
+            actual == *root
+        } else {
+            actual.starts_with(root)
+        }
+    }) {
+        return Ok(false);
+    }
+    match fs::metadata(&actual) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(with_path(path, e.into())),
     }
 }
 

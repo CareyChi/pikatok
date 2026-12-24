@@ -12,6 +12,17 @@ pub(crate) mod instance;
 #[path = "windows_instance.rs"]
 pub(crate) mod instance;
 
+/// 插件生产入口使用的平台环境。测试自行构造环境，不安装注册表读取函数。
+pub fn root_environment() -> Result<plugin::Environment, plugin::RootError> {
+    let env = plugin::Environment::current()?;
+    #[cfg(windows)]
+    let env = plugin::Environment {
+        persisted: Some(windows::persisted_environment),
+        ..env
+    };
+    Ok(env)
+}
+
 /// 电量面板逻辑宽度（ui.md §3.2）。
 pub const PANEL_LOGICAL_WIDTH: f32 = 360.0;
 /// 面板定位单测使用的示例逻辑高度；实际高度由面板内容决定。

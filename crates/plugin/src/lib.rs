@@ -140,6 +140,8 @@ pub struct Root {
     pub macos: Option<String>,
     pub linux: Option<String>,
     pub json_file: Option<String>,
+    pub toml_file: Option<String>,
+    pub relative_to: Option<String>,
     pub pointer: Option<String>,
     pub file: Option<bool>,
     pub exclusive: Option<bool>,
@@ -185,6 +187,7 @@ pub struct Credential {
 #[serde(deny_unknown_fields)]
 pub struct CredentialSource {
     pub root_file: Option<String>,
+    pub exclude_roots: Option<Vec<String>>,
     pub path: Option<String>,
     pub keychain_service: Option<String>,
     pub keychain_account: Option<String>,

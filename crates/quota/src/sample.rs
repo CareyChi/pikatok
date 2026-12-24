@@ -258,6 +258,7 @@ pub fn check_sample(
         data: Some(vars.join("data")),
         local_data: Some(vars.join("local_data")),
         cache: Some(vars.join("cache")),
+        persisted: None,
         variables,
         platform: if cfg!(windows) {
             plugin::OperatingSystem::Windows

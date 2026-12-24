@@ -19,6 +19,11 @@ env = "CLAUDE_CONFIG_DIR"
 exclusive = true
 
 [[root]]
+json_file = "{home}/.claude/settings.json"
+pointer = "/env/CLAUDE_CONFIG_DIR"
+exclusive = true
+
+[[root]]
 path = "{home}/.claude"
 
 [[root]]

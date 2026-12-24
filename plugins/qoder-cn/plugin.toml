@@ -154,6 +154,15 @@ env = "QODERCN_CONFIG_DIR"
 exclusive = true
 
 [[root]]
+path = "{env:QODERCN_CLI_HOME}/{env:QODERCN_CONFIG_DIR_NAME}"
+
+[[root]]
+path = "{env:QODERCN_CLI_HOME}/.qoder-cn"
+
+[[root]]
+path = "{home}/{env:QODERCN_CONFIG_DIR_NAME}"
+
+[[root]]
 path = "{home}/.qoder-cn"
 
 # 设置该变量后客户端才记录 token 用量（sources.md）。

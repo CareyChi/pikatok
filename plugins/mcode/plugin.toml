@@ -9,7 +9,7 @@ version = "1.0.0"
 kind = "agent"
 notes = "适配本机 runtime-state.sqlite 的 local_runtime_token_usage 表（核实 2026-12-07，2103 行，framework_type 均为 pi-agent）；reasoning_tokens 与 cost_usd 本机全为 0；其他用量表本机为空，未接入"
 
-# 数据目录：环境变量指定的目录独占；否则用 {home}/.minimax。
+# 数据目录：显式数据目录独占；命名 profile 与默认目录可并存。
 [detect]
 commands = ["mcode"]
 paths = ["{home}/.local/bin/mcode", "{home}/.local/bin/mcode.exe", "{env:APPDATA}/npm/mcode.cmd"]
@@ -21,6 +21,9 @@ exclusive = true
 [[root]]
 env = "MAVIS_DATA_DIR"
 exclusive = true
+
+[[root]]
+path = "{home}/.minimax-{env:MINIMAX_PROFILE}"
 
 [[root]]
 path = "{home}/.minimax"

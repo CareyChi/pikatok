@@ -681,3 +681,87 @@ fn built_in_turn_effort_comes_from_the_actual_assistant_request() {
         &[("fictional-model", "high"), ("fictional-model", "low")],
     );
 }
+
+#[test]
+fn builtin_discovery_follows_relocated_client_storage() {
+    let tmp = Temp::new();
+    let home = &tmp.0;
+    let fixture = |name: &str, bytes: &[u8]| {
+        let path = home.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        fs::canonicalize(path).unwrap()
+    };
+    fixture(
+        ".claude/settings.json",
+        br#"{"env":{"CLAUDE_CONFIG_DIR":"~/archive"}}"#,
+    );
+    fixture("agent/config.toml", b"sqlite_home = 'db'\n");
+    fixture("pi-profile/settings.json", br#"{"sessionDir":"~/pi-log"}"#);
+    fixture(".claude/projects/p/old.jsonl", b"");
+    let expected = [
+        ("claude-code", fixture("archive/projects/p/new.jsonl", b"")),
+        ("codex", fixture("agent/db/state_9.sqlite", b"")),
+        ("codex", fixture("agent/sessions/p/rollout-demo.jsonl", b"")),
+        ("pi", fixture("pi-log/p/new.jsonl", b"")),
+    ];
+    // pi 的设置优先于该配置目录自己的 sessions。
+    fixture("pi-profile/sessions/p/skipped.jsonl", b"");
+
+    let manifests = [
+        (
+            "claude-code",
+            include_str!("../../../plugins/claude-code/plugin.toml"),
+        ),
+        ("codex", include_str!("../../../plugins/codex/plugin.toml")),
+        ("pi", include_str!("../../../plugins/pi/plugin.toml")),
+    ];
+    let builtins = manifests.map(|(directory, manifest)| plugin::BuiltinPlugin {
+        directory,
+        manifest,
+    });
+    let mut plugins = plugin::load_plugins(
+        &builtins,
+        &home.join("plugins"),
+        &plugin::HostInfo {
+            api_version: 1,
+            version: "0.1.0".parse().unwrap(),
+            other_ids: vec![],
+        },
+        &[],
+    )
+    .unwrap();
+    plugin::enable_explicit_builtins(&mut plugins, &[]);
+    let env = plugin::Environment {
+        home: home.clone(),
+        config: None,
+        data: None,
+        local_data: None,
+        cache: None,
+        platform: plugin::OperatingSystem::Windows,
+        variables: [
+            (
+                "CODEX_HOME".into(),
+                home.join("agent").to_str().unwrap().into(),
+            ),
+            (
+                "PI_CODING_AGENT_DIR".into(),
+                home.join("pi-profile").to_str().unwrap().into(),
+            ),
+        ]
+        .into(),
+        persisted: None,
+    };
+    let discovery = ingest::Discovery::new(&plugins, &env, &Default::default()).unwrap();
+    let mut observed: Vec<_> = discovery
+        .list_files()
+        .unwrap()
+        .into_iter()
+        .map(|f| (f.plugin_id, fs::canonicalize(f.path).unwrap()))
+        .collect();
+    assert!(discovery.take_errors().is_empty());
+    observed.sort();
+    let mut expected = expected.map(|(id, path)| (id.to_string(), path));
+    expected.sort();
+    assert_eq!(observed, expected);
+}

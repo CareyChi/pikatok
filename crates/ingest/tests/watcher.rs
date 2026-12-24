@@ -53,6 +53,7 @@ fn discovery_with_manifest(home: &Path, root: &Path, text: &str) -> Discovery {
         data: None,
         local_data: None,
         cache: None,
+        persisted: None,
         variables: BTreeMap::new(),
         platform: OperatingSystem::Windows,
     };
@@ -135,4 +136,24 @@ fn missing_directory_is_discovered_when_created() {
     fs::write(&file, b"1\n").unwrap();
     receive_path(&rx, &file);
     assert_eq!(d.match_path(&file).len(), 1);
+}
+
+#[test]
+fn scan_refresh_installs_watches_on_relocated_root() {
+    let dir = TestDir::new();
+    let config = dir.0.join("location.json");
+    for name in ["manual", "first", "second"] {
+        fs::create_dir(dir.0.join(name)).unwrap();
+    }
+    fs::write(&config, r#"{"dir":"first"}"#).unwrap();
+    let text = "[plugin]\napi_version=1\nid='fictional'\nname='Fictional'\nversion='1.0.0'\nkind='agent'\n[[root]]\njson_file='{home}/location.json'\npointer='/dir'\n[[stream]]\nid='logs'\nglobs=['*.jsonl']\nformat='jsonl'\nrule=[]";
+    let d = discovery_with_manifest(&dir.0, &dir.0.join("manual"), text);
+    let (tx, rx) = unbounded();
+    let watcher = Watcher::start(&d, tx).unwrap();
+    fs::write(config, r#"{"dir":"second"}"#).unwrap();
+    d.refresh().unwrap();
+    watcher.sync_roots().unwrap();
+    let file = dir.0.join("second/after.jsonl");
+    fs::write(&file, b"{}\n").unwrap();
+    assert_eq!(receive_path(&rx, &file), [file]);
 }

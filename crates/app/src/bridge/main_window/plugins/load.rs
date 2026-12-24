@@ -371,24 +371,27 @@ fn access(manifest: &Manifest) -> Access {
             .id
             .as_ref()
             .map_or_else(String::new, |id| format!("{id}: "));
-        let json_file = root.json_file.as_ref().map(|file| {
-            let pointer = root.pointer.as_deref().unwrap_or_default();
-            format!("{file}#{pointer}")
-        });
+        let pointer = root.pointer.as_deref().unwrap_or_default();
         let candidates = [
             root.env.as_ref().map(|name| format!("{{env:{name}}}")),
             root.path.clone(),
             root.windows.as_ref().map(|path| format!("Windows: {path}")),
             root.macos.as_ref().map(|path| format!("macOS: {path}")),
             root.linux.as_ref().map(|path| format!("Linux: {path}")),
-            json_file,
+            root.json_file
+                .as_ref()
+                .map(|file| format!("{file}#{pointer}")),
+            root.toml_file
+                .as_ref()
+                .map(|file| format!("TOML: {file}#{pointer}")),
         ];
-        paths.extend(
-            candidates
-                .into_iter()
-                .flatten()
-                .map(|value| path(PathKind::Root, format!("{prefix}{value}"))),
-        );
+        paths.extend(candidates.into_iter().flatten().map(|value| {
+            let value = match &root.relative_to {
+                Some(base) => format!("{prefix}{value} (relative_to: {base})"),
+                None => format!("{prefix}{value}"),
+            };
+            path(PathKind::Root, value)
+        }));
     }
     for stream in &manifest.stream {
         // 与摘要一致：根目录 id 的书写顺序不算声明变化。

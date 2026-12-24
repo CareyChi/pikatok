@@ -89,6 +89,7 @@ impl Fixture {
             data: None,
             local_data: None,
             cache: None,
+            persisted: None,
             variables: BTreeMap::new(),
             platform: OperatingSystem::Linux,
         }

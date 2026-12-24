@@ -717,6 +717,7 @@ fn inside_data_root(marker: &str, roots: &[Root]) -> bool {
             .path
             .as_ref()
             .or(root.json_file.as_ref())
+            .or(root.toml_file.as_ref())
             .or(env.as_ref());
         common
             .into_iter()
@@ -842,18 +843,12 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
     }
     for (i, root) in manifest.root.iter().enumerate() {
         let p = format!("root[{i}]");
-        let platforms = root.windows.is_some() || root.macos.is_some() || root.linux.is_some();
-        let count = [
-            root.env.is_some(),
-            root.path.is_some(),
-            platforms,
-            root.json_file.is_some(),
-        ]
-        .into_iter()
-        .filter(|x| *x)
-        .count();
-        if count != 1 || root.json_file.is_some() != root.pointer.is_some() {
-            v.error(Rule::Root, &p, "根目录候选须有一种来源，JSON 文件须配指针");
+        if !root.valid_source() {
+            v.error(
+                Rule::Root,
+                &p,
+                "根目录须有唯一来源；配置文件必须有指针；仅变量或配置文件可指定相对路径基准",
+            );
         }
     }
     let mut input_ids = HashSet::new();
@@ -916,6 +911,29 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
                     &format!("{p}.from[{j}]"),
                     "凭据来源须选择一种写法",
                 );
+            }
+            if let Some(ids) = &source.exclude_roots {
+                let field = format!("{p}.from[{j}].exclude_roots");
+                if source.root_file.is_none() {
+                    v.error(
+                        Rule::CredentialSource,
+                        &field,
+                        "exclude_roots 仅用于 root_file",
+                    );
+                }
+                for (k, id) in ids.iter().enumerate() {
+                    if !manifest
+                        .root
+                        .iter()
+                        .any(|root| root.id.as_ref() == Some(id))
+                    {
+                        v.error(
+                            Rule::Reference,
+                            &format!("{field}[{k}]"),
+                            "根目录标识不存在",
+                        );
+                    }
+                }
             }
         }
         for (field, pointer) in &credential.fields {

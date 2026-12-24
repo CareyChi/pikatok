@@ -21,6 +21,8 @@ pub struct DiscoveredFile {
     pub mtime: jiff::Timestamp,
 }
 
+pub(crate) type RereadSnapshot = (Vec<DiscoveredFile>, HashMap<String, Vec<ResolvedRoot>>);
+
 impl DiscoveredFile {
     /// 原始扫描的同插件次序：清单根顺序、按组件排序的 DFS、清单流顺序。
     pub(crate) fn serial_key(&self) -> (&str, usize, &Path, usize) {
@@ -169,24 +171,43 @@ impl Discovery {
     }
 
     pub fn list_files(&self) -> Result<Vec<DiscoveredFile>, IngestError> {
-        self.list_files_inner(None)
+        self.list_files_inner(None, None)
     }
 
     pub(crate) fn list_files_until(
         &self,
         cancel: &AtomicBool,
     ) -> Result<Vec<DiscoveredFile>, IngestError> {
-        self.list_files_inner(Some(cancel))
+        self.list_files_inner(Some(cancel), None)
+    }
+
+    /// 枚举与清理使用同一组已解析根目录；刷新不能在二者之间更换清理范围。
+    pub(crate) fn list_reread_files_until(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<RereadSnapshot, IngestError> {
+        let mut roots = HashMap::new();
+        let files = self.list_files_inner(Some(cancel), Some(&mut roots))?;
+        Ok((files, roots))
     }
 
     fn list_files_inner(
         &self,
         cancel: Option<&AtomicBool>,
+        root_snapshot: Option<&mut HashMap<String, Vec<ResolvedRoot>>>,
     ) -> Result<Vec<DiscoveredFile>, IngestError> {
         let mut files = Vec::new();
         let mut list_errors = Vec::new();
         {
             let inner = self.inner.read().expect("根目录锁被破坏");
+            if let Some(snapshot) = root_snapshot {
+                snapshot.extend(
+                    inner
+                        .sources
+                        .iter()
+                        .map(|s| (s.id.clone(), s.roots.clone())),
+                );
+            }
             let mut roots = BTreeMap::<PathBuf, Vec<(&Source, &ResolvedRoot)>>::new();
             for source in &inner.sources {
                 for root in &source.roots {
@@ -428,13 +449,28 @@ impl Discovery {
         Ok(())
     }
 
-    pub(crate) fn watch_roots(&self) -> Vec<ResolvedRoot> {
+    /// 和 list_files 一样保留候选的原始路径形式；规范路径仅用于检查越界。
+    pub(crate) fn plugin_roots(&self, id: &str) -> Vec<ResolvedRoot> {
         let inner = self.inner.read().expect("根目录锁被破坏");
         inner
             .sources
             .iter()
-            .flat_map(|s| s.roots.iter().chain(&s.missing))
-            .cloned()
+            .find(|source| source.id == id)
+            .map(|source| source.roots.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn watch_roots(&self) -> Vec<(String, ResolvedRoot)> {
+        let inner = self.inner.read().expect("根目录锁被破坏");
+        inner
+            .sources
+            .iter()
+            .flat_map(|s| {
+                s.roots
+                    .iter()
+                    .chain(&s.missing)
+                    .map(|root| (s.id.clone(), root.clone()))
+            })
             .collect()
     }
 }

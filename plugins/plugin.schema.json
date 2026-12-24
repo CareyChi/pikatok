@@ -331,6 +331,15 @@
     "CredentialSource": {
       "type": "object",
       "properties": {
+        "exclude_roots": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
         "keychain_account": {
           "type": [
             "string",
@@ -1702,6 +1711,18 @@
           ]
         },
         "pointer": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "relative_to": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "toml_file": {
           "type": [
             "string",
             "null"
