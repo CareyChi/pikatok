@@ -1,5 +1,6 @@
 // ESC 键盘提示标签：不可点击、不可聚焦，无悬停变化（ui.md §4.3）。
 import { Theme } from "../theme.slint";
+import { CenterText } from "center_text.slint";
 
 export component EscTag {
     height: 20px;
@@ -20,13 +21,11 @@ export component EscTag {
         padding-right: 6px;
         alignment: center;
 
-        Text {
+        CenterText {
             text: "ESC";
             color: Theme.on_charge;
             font-size: Theme.font_size_xs;
             font-family: Theme.font_ui;
-            wrap: no-wrap;
-            vertical-alignment: center;
         }
     }
 }

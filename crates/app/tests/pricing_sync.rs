@@ -781,7 +781,7 @@ fn disabled_authorized_price_upgrades_history_and_revocation_retains_only_the_sn
 }
 
 #[test]
-fn effective_price_priority_and_change_are_scoped_to_the_plugin_that_won() {
+fn embedded_priority_is_ignored_and_user_override_is_global() {
     let dir = TestDir::new();
     let path = dir.db_path();
     let conn = open(&path).unwrap();
@@ -862,7 +862,7 @@ fn effective_price_priority_and_change_are_scoped_to_the_plugin_that_won() {
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
     };
-    assert_eq!(costs(), [6_000_000_000, 3_000_000_000]);
+    assert_eq!(costs(), [3_000_000_000, 3_000_000_000]);
 
     let metadata = BUILTIN_V2
         .replace("2026-06-15", "2026-12-22")
@@ -871,15 +871,7 @@ fn effective_price_priority_and_change_are_scoped_to_the_plugin_that_won() {
     assert_eq!(sync().batches, 0, "核对日期、网址变化不重算");
 
     write_manifest(&metadata, false);
-    let scoped = sync();
-    assert_eq!(
-        scoped.repriced_groups,
-        [RepriceGroup {
-            plugin_id: "example-plugin".into(),
-            provider: Some("example-cloud".into()),
-            model: "example-alpha".into(),
-        }]
-    );
+    assert!(sync().repriced_groups.is_empty());
     assert_eq!(costs(), [3_000_000_000, 3_000_000_000]);
 
     write_manifest(&metadata, true);
@@ -1397,7 +1389,7 @@ fn interrupted_scoped_reprice_resumes_or_reverses_only_necessary_groups() {
 }
 
 #[test]
-fn qoder_embedded_prices_reprice_only_its_own_effective_history() {
+fn qoder_model_maps_reprice_only_its_own_history_at_global_rates() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     app::resources::init(
         &root.join("plugins"),
@@ -1420,7 +1412,7 @@ fn qoder_embedded_prices_reprice_only_its_own_effective_history() {
         .sender
         .send(WriteRequest::PluginRegistered {
             id: "qoder-cn".into(),
-            installed: Some(false),
+            installed: Some(true),
         })
         .unwrap();
     wait_signals(&writer.signals, 1, |s| {
@@ -1488,7 +1480,7 @@ fn qoder_embedded_prices_reprice_only_its_own_effective_history() {
     assert_eq!(priced, 6);
     let other: i64 = reader
         .query_row(
-            "SELECT count(*) FROM usage_events WHERE plugin_id='example-plugin' AND cost IS NULL",
+            "SELECT count(*) FROM usage_events WHERE plugin_id='example-plugin' AND cost IS NULL AND price_model IS NULL",
             [],
             |r| r.get(0),
         )
@@ -1501,7 +1493,7 @@ fn qoder_embedded_prices_reprice_only_its_own_effective_history() {
     for (sql, expected) in [
         (
             "SELECT status FROM usage_events WHERE plugin_id='qoder-cn' AND model='mmodel_latest' AND ts < ?1",
-            PricingStatus::NoEffectivePrice,
+            PricingStatus::UnpricedModel,
         ),
         (
             "SELECT status FROM usage_events WHERE plugin_id='qoder-cn' AND model='mmodel_latest' AND ts >= ?1",
@@ -1518,8 +1510,35 @@ fn qoder_embedded_prices_reprice_only_its_own_effective_history() {
         assert!(!statuses.is_empty());
         assert!(statuses.iter().all(|&status| status == expected as i64));
     }
-    let costs: Vec<i64> = reader.prepare("SELECT cost FROM usage_events WHERE plugin_id='qoder-cn' AND model='dfmodel' ORDER BY ts").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
-    assert_eq!(costs, [375_300_000, 750_600_000]);
+    for (alias, target, expected) in [
+        (
+            "dfmodel",
+            "deepseek-v4.1-flash-1214",
+            vec![375_300_000, 750_600_000],
+        ),
+        ("mmodel_latest", "MiniMax-M4", vec![1_955_000_000]),
+        ("qmodel_latest", "qwen4-max", vec![3_007_500_000]),
+        ("qfmodel", "qwen3.8-flash", vec![311_600_000]),
+    ] {
+        let rows: Vec<(String, i64)> = reader
+            .prepare(
+                "SELECT price_model, cost FROM usage_events
+                 WHERE plugin_id='qoder-cn' AND model=?1 AND cache_read > 0 ORDER BY ts",
+            )
+            .unwrap()
+            .query_map([alias], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            expected
+                .into_iter()
+                .map(|cost| (target.to_owned(), cost))
+                .collect::<Vec<_>>(),
+            "{alias}"
+        );
+    }
     for (model, column, status, cost) in [
         (
             "qmodel_latest",
@@ -1548,5 +1567,71 @@ fn qoder_embedded_prices_reprice_only_its_own_effective_history() {
             .unwrap();
         assert_eq!(actual, (status as i64, cost));
     }
+    writer.join().unwrap();
+}
+
+#[test]
+fn linked_history_tracks_target_changes_and_restores_automatic_matching() {
+    let dir = TestDir::new();
+    let db = dir.db_path();
+    let mut table = parse_price_table(BUILTIN_V1).unwrap();
+    let mut target = table.models[0].clone();
+    target.id = "example-target".into();
+    target.matches = vec![target.id.clone()];
+    target.groups[0].tiers[0].input = Some(5_000_000);
+    table.models.push(target);
+    let writer = spawn_writer(
+        open(&db).unwrap(),
+        make_pricer(Arc::new(table.clone())),
+        TimeZone::UTC,
+    )
+    .unwrap();
+    writer
+        .sender
+        .send(WriteRequest::Usage {
+            records: vec![(
+                synthetic_record(
+                    1,
+                    Some("example-cloud"),
+                    "example-alpha",
+                    1_000_000,
+                    100_000,
+                ),
+                DuplicatePolicy::Ignore,
+            )],
+            file: synthetic_file(),
+        })
+        .unwrap();
+    wait_signals(&writer.signals, 1, |s| {
+        matches!(s, ChangeSignal::Usage { .. })
+    });
+    let sync = |table: &pricing::PriceTable, nano| {
+        let report =
+            sync_pricing_with_builtin(&dir.0, &db, table, &writer.sender, &writer.signals, 32)
+                .unwrap();
+        let reader = open_read_only(&db).unwrap();
+        let page = query_ledger_page(&reader, &LedgerFilter::default(), None, 10).unwrap();
+        assert_eq!(
+            page.rows[0].priced.cost,
+            Some(Money {
+                nano,
+                currency: Currency::Usd
+            })
+        );
+        report.repriced_groups
+    };
+    sync(&table, 3_000_000_000);
+    let path = overrides_path(&dir.0);
+    fs::write(
+        &path,
+        r#"{"models":[],"links":[{"model":"example-alpha","target":"example-target"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(sync(&table, 6_000_000_000).len(), 1);
+    table.models[1].groups[0].tiers[0].input = Some(7_000_000);
+    assert_eq!(sync(&table, 8_000_000_000).len(), 1);
+    assert!(sync(&table, 8_000_000_000).is_empty());
+    fs::remove_file(path).unwrap();
+    assert_eq!(sync(&table, 3_000_000_000).len(), 1);
     writer.join().unwrap();
 }

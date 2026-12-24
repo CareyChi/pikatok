@@ -2,6 +2,7 @@
 // 文案、比例与颜色档位由 Rust 算好，这里只排版。
 import { Theme } from "theme.slint";
 import { Button } from "widgets/button.slint";
+import { CenterText } from "widgets/center_text.slint";
 import { LetterMark } from "widgets/letter_mark.slint";
 import { NumText } from "widgets/num_text.slint";
 import { QuotaBar, QuotaBlockTier } from "widgets/quota_bar.slint";
@@ -52,13 +53,11 @@ export struct QuotaGroup {
     balances: [QuotaBalanceRow],
 }
 
-component Cell inherits Text {
+component Cell inherits CenterText {
     color: Theme.text;
     font-size: Theme.font_size_sm;
     font-family: Theme.font_ui;
-    wrap: no-wrap;
     overflow: elide;
-    vertical-alignment: center;
 }
 
 component WindowRow {

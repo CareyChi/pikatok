@@ -126,8 +126,13 @@ pub struct SourceSpec {
     pub model_rewrites: Vec<SourceRewrite>,
     #[serde(default)]
     pub aliases: BTreeMap<String, String>,
-    #[serde(default)]
-    pub provider_map: BTreeMap<String, SourceProvider>,
+    #[serde(
+        default,
+        deserialize_with = "read_providers",
+        serialize_with = "write_providers"
+    )]
+    #[schemars(with = "BTreeMap<String, SourceProvider>")]
+    pub provider_map: Vec<(String, SourceProvider)>,
     #[serde(default)]
     pub max_bytes: Option<usize>,
     #[serde(default)]
@@ -249,4 +254,61 @@ pub enum SourceError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Price(#[from] crate::PriceError),
+}
+
+fn read_providers<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<(String, SourceProvider)>, D::Error> {
+    struct Providers;
+    impl<'de> serde::de::Visitor<'de> for Providers {
+        type Value = Vec<(String, SourceProvider)>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("按优先级排列的提供方映射")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut entries = Vec::new();
+            while let Some(pair) = map.next_entry()? {
+                entries.push(pair);
+            }
+            Ok(entries)
+        }
+    }
+    d.deserialize_map(Providers)
+}
+
+fn write_providers<S: serde::Serializer>(
+    entries: &[(String, SourceProvider)],
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    s.collect_map(entries.iter().map(|(k, v)| (k, v)))
+}
+
+pub fn has_price(m: &crate::PriceModel) -> bool {
+    m.groups.iter().flat_map(|g| &g.tiers).any(|t| {
+        [
+            t.input,
+            t.output,
+            t.cache_read,
+            t.cache_write_5m,
+            t.cache_write_1h,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|v| v != 0)
+            || t.off_peak.as_ref().is_some_and(|o| {
+                [
+                    o.input,
+                    o.output,
+                    o.cache_read,
+                    o.cache_write_5m,
+                    o.cache_write_1h,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|v| v != 0)
+            })
+    })
 }

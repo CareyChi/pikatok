@@ -1,6 +1,7 @@
 // 电量面板：读数区与额度区（ui.md §3.2、§3.3；dev-ui.md U03、U10）。
 // 无边框、圆角；弹出、收起与渐显渐隐由宿主控制；额度区见 panel_quota.slint。
 import { FocusPolicy } from "widgets/focus_policy.slint";
+import { CenterText } from "widgets/center_text.slint";
 import { Palette } from "std-widgets.slint";
 import { Theme, ThemeMode } from "theme.slint";
 import { NumMetricsProbe } from "widgets/num_text.slint";
@@ -148,13 +149,11 @@ export component PanelWindow inherits Window {
                             spacing: Theme.space_8;
                             alignment: start;
 
-                            Text {
+                            CenterText {
                                 text: i-today-measure.text;
                                 color: Theme.text_dim;
                                 font-size: Theme.font_size_md;
                                 font-family: Theme.font_ui;
-                                wrap: no-wrap;
-                                vertical-alignment: center;
                             }
 
                             // Readout 比行高更高时布局居中会贴顶，这里用绝对定位让数字相对行中线上下对称溢出
@@ -173,12 +172,11 @@ export component PanelWindow inherits Window {
                         }
 
                         // 读取失败时的短语；导入历史时的进度条与已导入请求数
-                        if root.error_text != "" : Text {
+                        if root.error_text != "" : CenterText {
                             text: root.error_text;
                             color: Theme.low_text;
                             font-size: Theme.font_size_sm;
                             font-family: Theme.font_ui;
-                            wrap: no-wrap;
                             overflow: elide;
                         }
 
@@ -194,13 +192,11 @@ export component PanelWindow inherits Window {
                                 }
                             }
 
-                            Text {
+                            CenterText {
                                 text: @tr("已导入 {} 个请求", root.imported_requests);
                                 color: Theme.text_dim;
                                 font-size: Theme.font_size_sm;
                                 font-family: Theme.font_ui;
-                                wrap: no-wrap;
-                                vertical-alignment: center;
                             }
                         }
                     }

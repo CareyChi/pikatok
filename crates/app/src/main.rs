@@ -46,7 +46,7 @@ use app::platform::{
 use app::pricing_service::{
     PricingService, PricingServiceConfig, spawn_pricing_service, split_pricing_signals,
 };
-use app::pricing_sync::{load_builtin, sync_pricing};
+use app::pricing_sync::{initial_pricer, sync_pricing};
 use app::profiles::split_profile_signals;
 #[cfg(all(test, windows))]
 use app::quota_service::spawn_quota_service;
@@ -201,8 +201,11 @@ const GEOMETRY_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// 面板可见时读取扫描进度、更新倒计时与判定指针离开的间隔。
 const PANEL_TICK: Duration = Duration::from_millis(100);
 /// 电量面板渐显渐隐的时长与帧间隔（ui.md §2.3）。
-const PANEL_FADE: Duration = Duration::from_millis(160);
+const PANEL_FADE_IN: Duration = Duration::from_millis(80);
+const PANEL_FADE_OUT: Duration = Duration::from_millis(160);
 const PANEL_FADE_FRAME: Duration = Duration::from_millis(16);
+#[cfg(target_os = "windows")]
+const MAIN_WINDOW_FADE: Duration = Duration::from_millis(160);
 /// 主窗口淡入定时器间隔；托盘面板仍使用 `PANEL_FADE_FRAME`。
 #[cfg(target_os = "windows")]
 const MAIN_WINDOW_FADE_FRAME: Duration = Duration::from_millis(8);
@@ -653,11 +656,13 @@ fn apply_panel_opacity(panel: &PanelWindow, opacity: f32) {
     panel.set_fade(opacity);
 }
 
-fn panel_fade_duration() -> Duration {
-    if reduce_motion_enabled() {
+fn panel_fade_duration(visible: bool, reduce_motion: bool) -> Duration {
+    if reduce_motion {
         Duration::ZERO
+    } else if visible {
+        PANEL_FADE_IN
     } else {
-        PANEL_FADE
+        PANEL_FADE_OUT
     }
 }
 
@@ -862,7 +867,12 @@ fn show_panel(
     configure_native_window(panel, Some(main_window));
     // 弹出时直接取目标主题，不做渐变；显示期间切换主题仍按渐变过渡。
     panel.global::<Theme>().invoke_enable_theme_motion();
-    fade_panel(panel, popup, true, panel_fade_duration());
+    fade_panel(
+        panel,
+        popup,
+        true,
+        panel_fade_duration(true, reduce_motion_enabled()),
+    );
     refresh_window_frames(panel, main_window);
     // Windows 上指针停留弹出，不抢焦点；其他系统从菜单打开，靠失焦隐藏。
     #[cfg(target_os = "windows")]
@@ -897,7 +907,11 @@ fn check_panel_pointer(
 ) {
     let rect = popup.borrow().visible.then(|| panel_rect(panel));
     if popup.borrow_mut().hover.tick(rect, cursor) {
-        hide_panel(panel, popup, panel_fade_duration());
+        hide_panel(
+            panel,
+            popup,
+            panel_fade_duration(false, reduce_motion_enabled()),
+        );
     }
 }
 
@@ -1292,8 +1306,8 @@ fn begin_main_window_fade(fade: &Rc<MainWindowFade>, ops: &Rc<dyn FadeOps>, gene
             if step_ops.is_alive()
                 && let Some(fade) = fade_weak.upgrade()
             {
-                let progress =
-                    step_ops.now().saturating_sub(started).as_secs_f32() / PANEL_FADE.as_secs_f32();
+                let progress = step_ops.now().saturating_sub(started).as_secs_f32()
+                    / MAIN_WINDOW_FADE.as_secs_f32();
                 let (opacity, finished) =
                     main_fade_step_value(if instant { 1.0 } else { progress });
                 main_fade_step(&fade, &step_ops, generation, opacity, finished);
@@ -2065,7 +2079,11 @@ fn register_window_callbacks<R>(
             {
                 open_main();
                 views.navigate(Navigation::Accounts(AccountsTarget::Add));
-                hide_panel(&panel, &popup, panel_fade_duration());
+                hide_panel(
+                    &panel,
+                    &popup,
+                    panel_fade_duration(false, reduce_motion_enabled()),
+                );
             }
         });
     }
@@ -2075,7 +2093,11 @@ fn register_window_callbacks<R>(
         let panel_weak = panel.as_weak();
         panel.on_close_requested(move || {
             if let (Some(p), Some(popup)) = (panel_weak.upgrade(), popup.upgrade()) {
-                hide_panel(&p, &popup, panel_fade_duration());
+                hide_panel(
+                    &p,
+                    &popup,
+                    panel_fade_duration(false, reduce_motion_enabled()),
+                );
             }
         });
     }
@@ -2091,7 +2113,11 @@ fn register_window_callbacks<R>(
                 #[cfg(not(target_os = "windows"))]
                 winit::event::WindowEvent::Focused(false) => {
                     if let (Some(p), Some(popup)) = (panel_weak.upgrade(), popup.upgrade()) {
-                        hide_panel(&p, &popup, panel_fade_duration());
+                        hide_panel(
+                            &p,
+                            &popup,
+                            panel_fade_duration(false, reduce_motion_enabled()),
+                        );
                     }
                 }
                 winit::event::WindowEvent::ThemeChanged(theme) => {
@@ -3374,7 +3400,11 @@ fn run_ui<C: 'static>(
                     if let (Some(panel), Some(main_win)) =
                         (panel_weak.upgrade(), main_weak.upgrade())
                     {
-                        hide_panel(&panel, &popup, panel_fade_duration());
+                        hide_panel(
+                            &panel,
+                            &popup,
+                            panel_fade_duration(false, reduce_motion_enabled()),
+                        );
                         // 主窗口可见且未最小化时隐藏，否则显示到前台。
                         let minimized = main_win
                             .window()
@@ -3574,7 +3604,7 @@ fn assemble(
     };
     let writer = store::spawn_writer(
         db,
-        pricing::make_pricer(Arc::new(load_builtin(data_dir).table)),
+        initial_pricer(data_dir, &db_path)?,
         jiff::tz::TimeZone::system(),
     )?;
     let mut bridge = None;
@@ -4149,6 +4179,21 @@ mod tests {
             fade_in_progress: true,
             ..base
         }));
+    }
+
+    #[test]
+    fn panel_fade_durations_and_reversal() {
+        assert_eq!(panel_fade_duration(true, false), Duration::from_millis(80));
+        assert_eq!(
+            panel_fade_duration(false, false),
+            Duration::from_millis(160)
+        );
+        assert_eq!(panel_fade_duration(true, true), Duration::ZERO);
+        assert_eq!(panel_fade_duration(false, true), Duration::ZERO);
+        let appearing = fade_step_value(0.0, 1.0, 0.5).0;
+        assert_eq!(fade_step_value(appearing, 0.0, 0.0).0, appearing);
+        let disappearing = fade_step_value(1.0, 0.0, 0.25).0;
+        assert_eq!(fade_step_value(disappearing, 1.0, 0.0).0, disappearing);
     }
 
     #[test]

@@ -8,6 +8,7 @@ import { Palette } from "std-widgets.slint";
 import { AccountDragState } from "widgets/account_drag.slint";
 import { Theme, ThemeMode } from "theme.slint";
 import { NumMetricsProbe } from "widgets/num_text.slint";
+import { CenterText } from "widgets/center_text.slint";
 import { SelectionGeometry, SelectionSlice } from "widgets/selection_slice.slint";
 import { RangeBar } from "widgets/range_chart.slint";
 import { CustomRangeButton, DateRangeData, CalendarDayCell } from "widgets/date_range_popup.slint";
@@ -99,6 +100,7 @@ component TitleNavButton {
         root.clicked();
     }
 
+    private property <length> content-h: root.height - Theme.border_width;
     private property <float> hover-level: !root.active && i-touch.has-hover ? 1 : 0;
     animate hover-level { duration: !root.active && i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
 
@@ -112,17 +114,16 @@ component TitleNavButton {
     HorizontalLayout {
         padding-left: Theme.space_20;
         padding-right: Theme.space_20;
+        height: root.content-h;
         alignment: center;
 
-        Text {
+        CenterText {
             text: root.label;
             color: Theme.text;
             font-size: Theme.font_size_title;
             font-family: Theme.font_ui;
             font-weight: Theme.font_weight_strong;
-            wrap: no-wrap;
             overflow: elide;
-            vertical-alignment: center;
         }
     }
 
@@ -130,17 +131,17 @@ component TitleNavButton {
         clip: true;
         x: clamp(root.selection-left, Theme.zero, root.width);
         width: SelectionGeometry.visible_width(root.selection-left, root.selection-width, root.width);
-        Text {
+        height: root.content-h;
+        CenterText {
             x: -parent.x;
             width: root.width;
-            height: root.height;
+            height: parent.height;
             text: root.label;
             color: Theme.on_charge;
             font-family: Theme.font_ui;
             font-size: Theme.font_size_title;
             font-weight: Theme.font_weight_strong;
             horizontal-alignment: center;
-            vertical-alignment: center;
         }
     }
 
@@ -174,7 +175,7 @@ component TitleNavButton {
     }
 }
 
-// 更新浮窗里的“更新”按钮：高 32（ui.md §4.1）。
+// 更新浮窗里的“更新”按钮：高与普通按钮一致（ui.md §2.2、§4.1）。
 component UpdateActionButton {
     in property <string> text: "";
     callback clicked();
@@ -182,7 +183,7 @@ component UpdateActionButton {
     out property <bool> hovered: i-touch.has-hover;
 
     width: i-label.preferred-width + Theme.space_12 * 2;
-    height: 32px;
+    height: Theme.control_height;
     horizontal-stretch: 0;
     forward-focus: i-focus;
     accessible-role: button;
@@ -200,7 +201,7 @@ component UpdateActionButton {
 
     i-label := Text {
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
+        y: (parent.height - self.height) / 2 + Theme.text-shift(self.font-size);
         width: self.preferred-width;
         height: self.preferred-height;
         text: root.text;
@@ -265,18 +266,21 @@ component PresetChip {
     private property <float> active-level: root.active ? 1 : 0;
     animate active-level { duration: Theme.motion_slide; easing: ease-in-out; }
 
+    private property <color> rest-bg: Theme.transparent_color.mix(Theme.surface, Theme.shade);
+    private property <color> hover-bg: Theme.hover_fill.mix(Theme.hover_surface, Theme.shade);
+
     Rectangle {
         border-radius: Theme.radius_control;
         border-width: Theme.border_width;
         border-color: Theme.text_dim.mix(Theme.hairline, root.hover-level);
-        background: Theme.hover_fill.mix(
-            Theme.surface.mix(Theme.transparent_color, root.surface-level),
+        background: root.hover-bg.mix(
+            Theme.surface.mix(root.rest-bg, root.surface-level),
             root.hover-level
         );
 
         i-label := Text {
             x: Theme.space_8;
-            y: Theme.zero;
+            y: Theme.text-shift(self.font-size);
             width: max(Theme.zero, parent.width - Theme.space_8 * 2);
             height: parent.height;
             text: root.label;
@@ -325,6 +329,7 @@ component TitleIconButton {
     in property <string> label: "";
     in property <bool> active: false;
     in property <bool> danger: false;
+    in property <length> bottom-inset: Theme.zero;
     callback clicked();
 
     width: Theme.window_btn_width;
@@ -347,7 +352,11 @@ component TitleIconButton {
             : Theme.hover_surface.mix(Theme.transparent_color, root.fill-level);
     }
 
-    @children
+    Rectangle {
+        width: 100%;
+        height: root.height - root.bottom-inset;
+        @children
+    }
 
     i-touch := TouchArea {
         pointer-event(event) => {
@@ -370,6 +379,8 @@ component FilterHeader {
     in property <bool> loading: false;
     in property <string> error_text: "";
     in-out property <bool> peak_pricing: true;
+    in property <length> window-width: root.width;
+    in property <length> window-height: root.height;
 
     callback preset_selected(RangePreset);
     callback custom_range_applied(string, string, bool);
@@ -381,6 +392,16 @@ component FilterHeader {
         external-drag-overlay: true;
         y: Theme.zero;
         width: parent.width;
+        window-width: root.window-width;
+        window-height: root.window-height;
+    }
+
+    // 时间范围行底色（ui.md §2.1 分层）：与客户端按钮行 surface 分离。
+    Rectangle {
+        y: Theme.client_bar_height;
+        width: parent.width;
+        height: Theme.range_row_height;
+        background: Theme.bg;
     }
 
     // 时间范围行
@@ -480,24 +501,20 @@ component FilterHeader {
             }
         }
 
-        if root.loading && !LedgerData.has_snapshot && !OverviewData.loaded : Text {
+        if root.loading && !LedgerData.has_snapshot && !OverviewData.loaded : CenterText {
             text: @tr("加载中");
             color: Theme.text_dim;
             font-size: Theme.font_size_sm;
             font-family: Theme.font_ui;
-            wrap: no-wrap;
             overflow: elide;
-            vertical-alignment: center;
         }
 
-        if root.error_text != "" : Text {
+        if root.error_text != "" : CenterText {
             text: root.error_text;
             color: Theme.low_text;
             font-size: Theme.font_size_sm;
             font-family: Theme.font_ui;
-            wrap: no-wrap;
             overflow: elide;
-            vertical-alignment: center;
         }
     }
 
@@ -534,7 +551,7 @@ component FilterHeader {
 
         i-peak-label := Text {
             x: Theme.zero;
-            y: Theme.zero;
+            y: Theme.text-shift(self.font-size);
             width: root.peak-show-label ? self.preferred-width : Theme.zero;
             height: parent.height;
             visible: root.peak-show-label;
@@ -575,7 +592,7 @@ component FilterHeader {
 
     Text {
         x: i-peak-area.x - self.width - Theme.space_12;
-        y: Theme.client_bar_height;
+        y: Theme.client_bar_height + Theme.text-shift(self.font-size);
         height: Theme.range_row_height;
         text: @tr("正在导入 {}%", OverviewData.import_percent);
         color: Theme.text_dim;
@@ -901,6 +918,37 @@ export component MainWindow inherits Window {
                     height: Theme.titlebar_height;
                     background: Theme.surface;
 
+                    private property <length> titlebar-content-h: Theme.titlebar_height - Theme.border_width;
+                    private property <length> title-min-x: i-nav.x + i-nav.width + Theme.space_8;
+                    private property <length> title-max-right: i-right.x - Theme.space_8;
+                    private property <length> title-max-w: max(Theme.zero, self.title-max-right - self.title-min-x);
+                    // New 标签内部尺寸（按箭头墨迹定位，ui.md §4.1）：
+                    // 箭头路径 "M 8 13 L 8 3 M 3.5 7.5 L 8 3 L 12.5 7.5" 的 viewbox 为 16×16，
+                    // 水平墨迹中心线为 3.5–12.5（宽 9），两侧各含半个描边宽 Theme.icon_stroke / 2。
+                    private property <length> badge-pad-x: 5px;
+                    private property <length> badge-arrow-gap: 3px;
+                    private property <length> badge-arrow-ink-left: Theme.icon_size * (3.5 / 16) - Theme.icon_stroke / 2;
+                    private property <length> badge-arrow-ink-w: Theme.icon_size * (9 / 16) + Theme.icon_stroke;
+                    private property <length> badge-full-w: self.badge-pad-x
+                        + self.badge-arrow-ink-w
+                        + self.badge-arrow-gap
+                        + i-badge-text.preferred-width
+                        + self.badge-pad-x;
+                    private property <length> title-tail-target: root.update_has_new_version
+                        ? Theme.space_8 + self.badge-full-w
+                        : (root.update_current_version != "" ? Theme.space_8 + i-version.preferred-width : Theme.zero);
+                    private property <length> title-tail-w: self.title-tail-target;
+                    animate title-tail-w {
+                        duration: Theme.reduce_motion ? Theme.motion_instant : 140ms;
+                        easing: linear;
+                    }
+                    private property <length> title-group-w: min(i-name.preferred-width + self.title-tail-w, self.title-max-w);
+                    private property <length> title-group-x: clamp(
+                        (self.width - self.title-group-w) / 2,
+                        self.title-min-x,
+                        max(self.title-min-x, self.title-max-right - self.title-group-w)
+                    );
+
                     // 标题栏拖动与双击最大化区域（置于控件下层）
                     TouchArea {
                         width: 100%;
@@ -977,27 +1025,29 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    // 应用名：相对整窗居中，位置不随版本号与标签变化
+                    // 应用名与版本号/New 标签作为一个整体相对整窗水平居中（ui.md §4.1）
                     i-name := Text {
-                        x: (parent.width - self.width) / 2;
-                        width: self.preferred-width;
-                        height: parent.height;
+                        x: i-titlebar.title-group-x;
+                        y: Theme.text-shift(self.font-size);
+                        width: min(self.preferred-width, i-titlebar.title-max-w);
+                        height: i-titlebar.titlebar-content-h;
                         text: "Pikatok";
                         color: Theme.text;
                         font-size: Theme.font_size_title;
                         font-family: Theme.font_ui;
                         font-weight: Theme.font_weight_strong;
                         wrap: no-wrap;
+                        overflow: elide;
                         vertical-alignment: center;
                     }
 
                     // 版本号：名称右侧 8；检测到新版本时渐隐（ui.md §4.1、§2.3）
                     i-version := Text {
                         x: i-name.x + i-name.width + Theme.space_8;
-                        y: i-name.y;
+                        y: Theme.text-shift(self.font-size);
                         // 放不下时截断，不压到右侧按钮组
-                        width: min(self.preferred-width, max(Theme.zero, i-right.x - self.x - Theme.space_8));
-                        height: i-name.height;
+                        width: min(self.preferred-width, max(Theme.zero, i-titlebar.title-max-right - self.x));
+                        height: i-titlebar.titlebar-content-h;
                         text: root.update_current_version;
                         color: Theme.text_dim;
                         font-size: Theme.font_size_sm;
@@ -1014,10 +1064,11 @@ export component MainWindow inherits Window {
 
                     // New 标签：与版本号同一位置渐显（ui.md §4.1）
                     i-badge := Rectangle {
-                        x: i-version.x;
-                        y: i-name.y + (i-name.height - self.height) / 2;
-                        width: i-badge-text.preferred-width + Theme.icon_size + Theme.space_4 + 5px * 2;
+                        x: i-name.x + i-name.width + Theme.space_8;
+                        y: (i-titlebar.titlebar-content-h - self.height) / 2;
+                        width: min(i-titlebar.badge-full-w, max(Theme.zero, i-titlebar.title-max-right - self.x));
                         height: max(Theme.icon_size, i-badge-text.preferred-height) + 1px * 2;
+                        clip: true;
                         background: Theme.badge_new;
                         border-radius: Theme.radius_control;
                         opacity: root.update_has_new_version ? 1 : 0;
@@ -1026,9 +1077,9 @@ export component MainWindow inherits Window {
                             easing: linear;
                         }
 
-                        // 上箭头图标：16 px 网格、1.5 px 描边，在文字左侧
+                        // 上箭头图标：16 px 网格、1.5 px 描边，按墨迹定位在文字左侧
                         Path {
-                            x: 5px;
+                            x: i-titlebar.badge-pad-x - i-titlebar.badge-arrow-ink-left;
                             y: (parent.height - self.height) / 2;
                             width: Theme.icon_size;
                             height: Theme.icon_size;
@@ -1043,10 +1094,10 @@ export component MainWindow inherits Window {
                         }
 
                         i-badge-text := Text {
-                            x: 5px + Theme.icon_size + Theme.space_4;
-                            y: (parent.height - self.height) / 2;
+                            x: i-titlebar.badge-pad-x + i-titlebar.badge-arrow-ink-w + i-titlebar.badge-arrow-gap;
+                            y: Theme.text-shift(self.font-size);
                             width: self.preferred-width;
-                            height: self.preferred-height;
+                            height: parent.height;
                             vertical-alignment: center;
                             text: @tr("New");
                             color: Theme.badge_new_text;
@@ -1081,7 +1132,7 @@ export component MainWindow inherits Window {
                     // 悬停区：标题名称与版本号（或 New 标签）；只有存在新版本且不在更新中时才有反应（ui.md §4.1）
                     i-zone := TouchArea {
                         x: i-name.x;
-                        width: i-name.width + Theme.space_8 + max(i-version.width, i-badge.width);
+                        width: i-titlebar.title-group-w;
                         height: parent.height;
                         enabled: root.update_has_new_version && !root.update_in_progress && !root.update_card_mode;
 
@@ -1121,6 +1172,7 @@ export component MainWindow inherits Window {
                         // 深浅色切换：位于最小化按钮左侧（ui.md §4.1）
                         TitleIconButton {
                             label: @tr("切换深浅色");
+                            bottom-inset: Theme.border_width;
                             clicked => {
                                 root.theme_toggle_requested();
                             }
@@ -1163,6 +1215,7 @@ export component MainWindow inherits Window {
 
                         TitleIconButton {
                             label: @tr("最小化");
+                            bottom-inset: Theme.border_width;
                             clicked => {
                                 root.minimize_requested();
                             }
@@ -1179,12 +1232,13 @@ export component MainWindow inherits Window {
                                 stroke: Theme.text;
                                 stroke-width: Theme.icon_stroke;
                                 fill: Theme.transparent_color;
-                                commands: "M 3.5 8.5 L 12.5 8.5";
+                                commands: "M 3.5 8 L 12.5 8";
                             }
                         }
 
                         TitleIconButton {
                             label: root.is_maximized ? @tr("还原") : @tr("最大化");
+                            bottom-inset: Theme.border_width;
                             clicked => {
                                 root.toggle_maximize_requested();
                             }
@@ -1210,6 +1264,7 @@ export component MainWindow inherits Window {
                         i-close-btn := TitleIconButton {
                             label: @tr("关闭");
                             danger: true;
+                            bottom-inset: Theme.border_width;
                             clicked => {
                                 root.close_requested();
                             }
@@ -1264,6 +1319,8 @@ export component MainWindow inherits Window {
 
                                 i-filter := FilterHeader {
                                     width: parent.width;
+                                    window-width: root.width;
+                                    window-height: root.height;
                                     active_preset: root.active_preset;
                                     custom_start: root.custom_start;
                                     custom_end: root.custom_end;
@@ -1328,20 +1385,20 @@ export component MainWindow inherits Window {
 
                                     HorizontalLayout {
                                         padding-left: Theme.space_16;
-                                        padding-right: Theme.space_8;
+                                        padding-right: Theme.space_16;
+                                        height: parent.height - Theme.border_width;
                                         alignment: space-between;
 
-                                        Text {
+                                        CenterText {
                                             text: @tr("设置");
                                             color: Theme.text;
                                             font-size: Theme.font_size_lg;
                                             font-family: Theme.font_ui;
-                                            wrap: no-wrap;
                                             overflow: elide;
-                                            vertical-alignment: center;
                                         }
 
                                         TitleIconButton {
+                                            height: parent.height;
                                             label: @tr("关闭设置");
                                             clicked => {
                                                 root.set_settings(false);
@@ -1395,8 +1452,10 @@ export component MainWindow inherits Window {
                     fading: root.update_content_fading;
                     stagger: 56ms;
                     HorizontalLayout {
-                        padding: Theme.space_8;
+                        padding-top: Theme.space_8;
+                        padding-bottom: Theme.space_8;
                         padding-left: Theme.space_16;
+                        padding-right: Theme.space_16;
                         Text {
                             text: root.update_error_message;
                             color: Theme.low_text;
@@ -1502,13 +1561,11 @@ export component MainWindow inherits Window {
                     spacing: Theme.space_16;
                     alignment: center;
 
-                    Text {
+                    CenterText {
                         text: @tr("新版本：{}", root.update_new_version);
                         color: Theme.text;
                         font-size: Theme.font_size_md;
                         font-family: Theme.font_ui;
-                        wrap: no-wrap;
-                        vertical-alignment: center;
                     }
 
                     i-update-btn := UpdateActionButton {

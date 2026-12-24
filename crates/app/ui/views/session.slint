@@ -2,6 +2,7 @@
 import { FocusPolicy, ReleaseTouchArea } from "../widgets/focus_policy.slint";
 import { ListView, ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
+import { CenterText } from "../widgets/center_text.slint";
 import { TextField } from "../widgets/text_field.slint";
 import { PluginIcons } from "../widgets/plugin_icons.slint";
 import { EscTag } from "../widgets/esc_tag.slint";
@@ -125,11 +126,11 @@ export global SessionData {
     callback fold_done(int);
 }
 
-component Ink inherits Text {
+component Ink inherits CenterText {
     color: Theme.text;
     font-family: Theme.font_ui;
     font-size: Theme.font_size_sm;
-    wrap: no-wrap; overflow: elide; vertical-alignment: center;
+    overflow: elide;
 }
 component SmallButton inherits Rectangle {
     in property <string> label;
@@ -289,13 +290,19 @@ component TranscriptRow inherits Rectangle {
                 NumText { text: root.entry.meta; color: Theme.text_dim; font-size: Theme.font_size_sm; horizontal-stretch: 0; horizontal-alignment: left; overflow: elide; }
             }
             if root.k == 2 || root.k == 3 || root.k == 4 : Rectangle {
+                private property <float> hover_t: tap.has-hover ? 1 : 0;
+                animate hover_t {
+                    duration: tap.has-hover ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
+                    easing: ease-out;
+                }
                 height: Theme.session_tool;
                 accessible-role: button; accessible-label: root.entry.text;
                 accessible-action-default => { SessionData.activate_row(root.k, root.entry.turn, root.entry.item); }
-                background: tap.has-hover ? Theme.bg : Theme.transparent_color;
+                background: Theme.hover_surface.mix(Theme.transparent_color, self.hover_t);
                 if root.k == 2 : HorizontalLayout {
                     spacing: Theme.space_4;
                     padding-left: Theme.space_4;
+                    padding-right: Theme.space_4;
                     alignment: start;
                     Ink { text: "›"; width: Theme.icon_size; transform-rotation: root.entry.expanded ? 90deg : 0deg; animate transform-rotation { duration: Theme.motion_popup; } }
                     Ink { text: root.entry.text; horizontal-stretch: 0; }
@@ -305,6 +312,7 @@ component TranscriptRow inherits Rectangle {
                 if root.k == 3 || root.k == 4 : HorizontalLayout {
                     spacing: Theme.space_8;
                     padding-left: Theme.space_4;
+                    padding-right: Theme.space_4;
                     if root.k == 3 : Rectangle {
                         width: Theme.space_8; height: Theme.space_8; border-radius: self.width/2; cross-axis-self-alignment: center;
                         background: root.entry.failed ? Theme.low_text : root.entry.state == 1 ? Theme.text_dim : root.entry.state == 2 ? Theme.charge : Theme.ok;
@@ -713,17 +721,17 @@ export component SessionPanel inherits Rectangle {
             }
             HorizontalLayout {
                 horizontal-stretch: 0; spacing: Theme.space_8;
-                Ink { text: @tr("实际消耗"); color: Theme.text_dim; horizontal-stretch: 0; vertical-alignment: center; }
+                Ink { text: @tr("实际消耗"); color: Theme.text_dim; horizontal-stretch: 0; }
                 NumText { text: SessionData.cost; color: Theme.text; font-size: Theme.font_size_sm; font-weight: Theme.font_weight_strong; horizontal-stretch: 0; }
             }
             HorizontalLayout {
                 horizontal-stretch: 0; spacing: Theme.space_8;
-                Ink { text: @tr("Token"); color: Theme.text_dim; horizontal-stretch: 0; vertical-alignment: center; }
+                Ink { text: @tr("Token"); color: Theme.text_dim; horizontal-stretch: 0; }
                 NumText { text: SessionData.tokens; color: Theme.text; font-size: Theme.font_size_sm; font-weight: Theme.font_weight_strong; horizontal-stretch: 0; }
             }
             HorizontalLayout {
                 horizontal-stretch: 0; spacing: Theme.space_8;
-                Ink { text: @tr("命中率"); color: Theme.text_dim; horizontal-stretch: 0; vertical-alignment: center; }
+                Ink { text: @tr("命中率"); color: Theme.text_dim; horizontal-stretch: 0; }
                 NumText { text: SessionData.hit_rate; color: Theme.text; font-size: Theme.font_size_sm; font-weight: Theme.font_weight_strong; horizontal-stretch: 0; }
             }
             HorizontalLayout {
@@ -735,13 +743,13 @@ export component SessionPanel inherits Rectangle {
         }
         Rectangle { height: Theme.border_width; background: Theme.hairline; }
         HorizontalLayout {
-            height: Theme.control_height + Theme.space_8; padding-left: Theme.space_16; padding-right: Theme.space_12; spacing: Theme.space_4;
+            height: Theme.control_height + Theme.space_8; padding-left: Theme.space_16; padding-right: Theme.space_16; spacing: Theme.space_4;
             if root.wide : SmallButton { cross-axis-self-alignment: center; directory-glyph: true; label: ""; spoken: @tr("对话目录"); active: SessionData.directory_open; activated => { SessionData.directory_open = !SessionData.directory_open; } }
             for label[i] in [@tr("全部"), @tr("对话"), @tr("改动")] : SmallButton { cross-axis-self-alignment: center; label: label; active: SessionData.filter == i; activated => { SessionData.set_filter(i); } }
             SmallButton { cross-axis-self-alignment: center; label: SessionData.all_expanded ? @tr("收起全部过程") : @tr("展开全部过程"); activated => { SessionData.expand_processes(); } }
             Rectangle { horizontal-stretch: 1; }
             TextField { cross-axis-self-alignment: center; min-width: Theme.control_height; preferred-width: Theme.settings_nav_width; horizontal-stretch: 1; placeholder: @tr("查找"); text: SessionData.find_text; edited(value) => { SessionData.find(value); } accepted => { SessionData.next_hit(1); } }
-            if SessionData.hits_label != "" : Ink { text: SessionData.hits_label; horizontal-stretch: 0; vertical-alignment: center; }
+            if SessionData.hits_label != "" : Ink { text: SessionData.hits_label; horizontal-stretch: 0; }
             SmallButton { cross-axis-self-alignment: center; label: "‹"; spoken: @tr("上一个"); activated => { SessionData.next_hit(-1); } }
             SmallButton { cross-axis-self-alignment: center; label: "›"; spoken: @tr("下一个"); activated => { SessionData.next_hit(1); } }
         }
@@ -814,7 +822,7 @@ export component SessionPanel inherits Rectangle {
                 }
             }
             if !root.gate : ReleaseTouchArea { x: 0px; y: 0px; width: messages.width; height: messages.height; scroll-event(e) => { return accept; } }
-            if root.gate && SessionData.status != "" && SessionData.rows.length == 0 : Ink { x: Theme.zero; y: Theme.zero; width: messages.width; height: parent.height; horizontal-alignment: center; vertical-alignment: center; color: Theme.text_dim; text: SessionData.status; }
+            if root.gate && SessionData.status != "" && SessionData.rows.length == 0 : Ink { x: Theme.zero; y: Theme.zero; width: messages.width; height: parent.height; horizontal-alignment: center; color: Theme.text_dim; text: SessionData.status; }
             SmallButton {
                 x: messages.width - self.width - Theme.space_24; y: parent.height - self.height - Theme.space_16;
                 width: self.preferred-width;

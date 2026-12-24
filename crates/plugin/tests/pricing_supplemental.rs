@@ -44,7 +44,7 @@ fn byteplus_reads_byte_dance_only_and_preserves_the_upper_bound() {
 }
 
 #[test]
-fn third_party_shapes_keep_provider_namespaces_and_exact_scientific_notation() {
+fn third_party_shapes_choose_origin_and_keep_exact_scientific_notation() {
     let litellm = r#"{
         "claude-sonnet-5-5":{"mode":"chat","litellm_provider":"anthropic","input_cost_per_token":2e-6,"output_cost_per_token":1e-5,"cache_read_input_token_cost":1e-7},
         "gemini/gemini-helium":{"mode":"chat","litellm_provider":"gemini","input_cost_per_token":1.5e-6,"output_cost_per_token":7.5e-6},
@@ -58,13 +58,20 @@ fn third_party_shapes_keep_provider_namespaces_and_exact_scientific_notation() {
         "google":{"models":{"gemini-helium":{"cost":{"input":1.5,"output":7.5}}}},
         "deepseek":{"models":{"deepseek-flash":{"cost":{"input":0.3,"output":1.2}}}},
         "minimax":{"models":{"MiniMax-M4":{"cost":{"input":0.8,"output":3.1}},"DeepSeek-Flash":{"cost":{"input":0.15,"output":0.6}}}},
-        "openrouter":{"models":{"anthropic/claude-sonnet-5-5":{"cost":{"input":3,"output":12}}}}
+        "tencent-tokenhub":{"models":{"hy4.2":{"cost":{"input":1,"output":2}}}},
+        "openrouter":{"models":{"tencent/hy4.1-flash":{"cost":{"input":0.07,"output":0.28}},"anthropic/claude-sonnet-5-5":{"cost":{"input":3,"output":12}}}}
     }"#;
     let models = extract_sample("models.dev", models_dev);
     assert_input(&models, "claude-sonnet-5-5", 2_000_000);
     assert_input(&models, "deepseek-flash", 300_000);
     assert_input(&models, "minimax-m4", 800_000);
-    assert_input(&models, "openrouter/anthropic/claude-sonnet-5-5", 3_000_000);
+    assert_eq!(models.len(), 6);
+    assert_input(&models, "hy4.2", 1_000_000);
+    let matcher = pricing::PriceMatcher::new(pricing::PriceTable { models }.into());
+    assert_eq!(
+        matcher.find(None, "hy4.1-flash").unwrap().0.groups[0].tiers[0].input,
+        Some(70_000)
+    );
     let router = include_str!("../../../plugins/openrouter/fixtures/pricing/models.json");
     let models = extract_sample("openrouter", router);
     assert_input(&models, "openrouter/meta/muse-glimmer-1.5", 300_000);

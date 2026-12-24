@@ -7,6 +7,7 @@ import { FocusPolicy } from "focus_policy.slint";
 import { Theme } from "../theme.slint";
 import { AccountDragSlot, AccountDragState } from "account_drag.slint";
 import { Button } from "button.slint";
+import { CenterText } from "center_text.slint";
 import { HoverTip, HoverTipText } from "hover_tip.slint";
 import { LetterMark } from "letter_mark.slint";
 import { QuotaBar, QuotaBarMetrics, QuotaBlockTier } from "quota_bar.slint";
@@ -110,29 +111,25 @@ component QuotaColumn inherits Rectangle {
         height: Theme.space_16;
         spacing: Theme.space_4;
 
-        i-label := Text {
+        i-label := CenterText {
             text: root.view.label;
             color: root.dimmed ? Theme.text_dim : Theme.text;
             font-size: Theme.font_size_sm;
             font-family: Theme.font_ui;
             font-weight: Theme.font_weight_regular;
-            wrap: no-wrap;
             overflow: elide;
-            vertical-alignment: center;
             horizontal-stretch: 0;
             min-width: Theme.zero;
         }
 
-        i-countdown := Text {
+        i-countdown := CenterText {
             text: root.countdown-text;
             color: root.dimmed ? Theme.text_dim : Theme.text;
             font-size: Theme.font_size_sm;
             font-family: Theme.font_ui;
             font-weight: Theme.font_weight_regular;
-            wrap: no-wrap;
             overflow: elide;
             horizontal-alignment: right;
-            vertical-alignment: center;
             horizontal-stretch: 1;
             min-width: Theme.zero;
         }
@@ -437,7 +434,7 @@ export component QuotaBlock inherits Rectangle {
     }
 
     // 有账户但没有可显示的窗口
-    if root.has-accounts && root.rows.length == 0 : Text {
+    if root.has-accounts && root.rows.length == 0 : CenterText {
         width: root.width;
         height: root.height;
         text: "—";
@@ -445,7 +442,6 @@ export component QuotaBlock inherits Rectangle {
         font-size: Theme.font_size_md;
         font-family: Theme.font_ui;
         horizontal-alignment: center;
-        vertical-alignment: center;
     }
 
     // 有账户且有窗口：块内滚动，右缘显示滚动条

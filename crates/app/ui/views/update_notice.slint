@@ -141,7 +141,7 @@ export component UpdateNotice inherits Rectangle {
 
     i-label := Text {
         x: Theme.space_16;
-        y: Theme.space_12;
+        y: Theme.space_12 + Theme.text-shift(self.font-size);
         width: min(self.preferred-width, max(Theme.zero, root.notice_max_width - Theme.space_16 * 2));
         height: self.preferred-height;
         text: @tr("已自动升级至 {} 版本", UpdateNoticeData.version);

@@ -2536,15 +2536,16 @@
       "provider": "qwen",
       "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
-      "checked": "2026-12-22",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/qwen4-max",
+      "checked": "2026-12-23",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
           "input": "1.5",
-          "output": "4.5"
+          "output": "4.5",
+          "cache_read": "0.075"
         }
       ]
     },
@@ -2926,15 +2927,17 @@
       "provider": "qwen",
       "currency": "USD",
       "basis": "prompt_total",
-      "source_url": "https://www.alibabacloud.com/help/en/model-studio/model-pricing.md",
-      "checked": "2026-12-22",
+      "source_url": "https://www.alibabacloud.com/help/en/model-studio/qwen3-8-flash",
+      "checked": "2026-12-23",
       "prices": [
         {
           "from": "2025-01-01",
           "service_tier": "standard",
           "prompt_max": 1000000,
           "input": "0.15",
-          "output": "0.47"
+          "output": "0.47",
+          "cache_read": "0.016",
+          "cache_write_5m": "0.2"
         }
       ]
     },
@@ -4175,6 +4178,52 @@
           "input": "1",
           "output": "2.7",
           "cache_read": "0.1"
+        }
+      ]
+    },
+    {
+      "id": "deepseek-v4.1-flash-1017",
+      "name": "DeepSeek V4.1 Flash 1017",
+      "match": [
+        "deepseek-v4.1-flash-1017"
+      ],
+      "provider": "deepseek",
+      "currency": "USD",
+      "basis": "prompt_total",
+      "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "checked": "2026-12-22",
+      "prices": [
+        {
+          "from": "2026-09-10T04:00:00Z",
+          "input": "0.30",
+          "cache_read": "0.006",
+          "output": "1.20",
+          "schedule": "deepseek-cn",
+          "off_peak": {
+            "input": "0.15",
+            "cache_read": "0.003",
+            "output": "0.60"
+          }
+        }
+      ]
+    },
+    {
+      "id": "sensenova-6.9-flash",
+      "name": "SenseNova 6.9 Flash",
+      "match": [
+        "sensenova-6.9-flash"
+      ],
+      "provider": "sensenova",
+      "currency": "USD",
+      "basis": "prompt_total",
+      "source_url": "https://www.sensetime.com/en/news/sensenova-6-9-flash-20261216-1725",
+      "checked": "2026-12-22",
+      "prices": [
+        {
+          "from": "2025-01-01",
+          "input": "0.15",
+          "cache_read": "0.015",
+          "output": "0.60"
         }
       ]
     }

@@ -1166,6 +1166,36 @@
         "event"
       ]
     },
+    "ModelMap": {
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": "string"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pattern": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "model"
+      ]
+    },
     "OperatingSystem": {
       "type": "string",
       "enum": [
@@ -1353,6 +1383,13 @@
     "Pricing": {
       "type": "object",
       "properties": {
+        "model_map": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ModelMap"
+          }
+        },
         "schedule": {
           "type": "array",
           "default": [],

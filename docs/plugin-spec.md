@@ -72,11 +72,11 @@ pikatok 本体与数据来源解耦：本体不包含任何针对具体 Agent �
 | `kind` | 是 | `agent`（Agent 客户端）、`service`（服务平台、中转站）或 `language`（界面语言，§13） |
 | `homepage` | 否 | 主页 |
 | `min_app` | 否 | 用到较新本体才有的能力时，声明所需最低本体版本；本体低于该版本时插件不启用，设置页提示所需版本 |
-| `prices_json` | 否 | 内嵌的 JSON 价格表字符串。价格行 `from` 可写 UTC 零点日期（`YYYY-MM-DD`）或带偏移的 RFC 3339 时刻；格式（含闰秒限制）与内置价格表相同（[pricing.md](pricing.md) §8.2）。只匹配该插件产出的用量记录 |
+| `prices_json` | 否 | 内嵌的 JSON 价格表字符串。价格行 `from` 可写 UTC 零点日期（`YYYY-MM-DD`）或带偏移的 RFC 3339 时刻；格式（含闰秒限制）与内置价格表相同（[pricing.md](pricing.md) §8.2）。作为末级来源参与全局合并（[pricing.md](pricing.md) §8.1），不限于该插件的记录 |
 | `notes` | 否 | 给维护者的一行说明（如适配的客户端版本范围），不在界面显示 |
 | `notice` | 否 | 特别提示：给用户的一段话，非空。设置的插件列表在名称右侧显示“特别提示”标签，悬停时弹出全文（[ui.md](ui.md) §4.6）。可经语言插件翻译（§13） |
 
-`[plugin].prices_priority` 为可选布尔值，缺省 false；控制本插件内嵌价相对于官方/第三方的优先级，不改变其插件作用域，也不高于用户覆盖。
+`[plugin].prices_priority` 为旧字段，仍可写，不再起作用：内嵌价一律按 [pricing.md](pricing.md) §8.1 的末级来源参与全局合并。
 
 ### 3.1.1 `[detect]`：安装标志（可选）
 
@@ -333,7 +333,7 @@ time = { path = "/timestamp" }
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
 | `timestamp` | 时间 | 是 | 请求完成时间；表达式须带 `time` |
-| `model` | 字符串 | 是 | 模型名，保持日志原样，计价时由价格表匹配 |
+| `model` | 字符串 | 是 | 日志中的真实模型 id，保持原样，不改名、不去前缀；计价时由价格表匹配。唯一例外：客户端固定在模型名末尾附加推理强度时，清单把最后一个强度词拆到 `effort`，`model` 取其余部分（`qwen-max-high` 为 `qwen-max` 与 `high`）；不固定附加的客户端不得拆分 |
 | `effort` | 字符串 | 否 | 客户端记录的推理强度，保留原值；缺失、空白时视为未提供。不推断默认档，不影响 token、去重或计价 |
 | `dedup` | 表达式数组 | 是 | 去重键的组成部分（§4.5）；必须能区分不同请求、合并同一请求的重复写出 |
 | `input` | 整数 ≥ 0 | 是 | 未命中缓存、也未写入缓存的输入 token |
@@ -765,7 +765,7 @@ resets_at = { item = "/reset_at", time = "rfc3339" }
 
 | 字段 | 语义 |
 | --- | --- |
-| `id`、`url`、`provider`、`first_party` | 本清单内唯一来源标识、固定 HTTPS 地址、厂商命名空间、是否厂商自营。转售源只匹配该命名空间 |
+| `id`、`url`、`provider`、`first_party` | 本清单内唯一来源标识、固定 HTTPS 地址、报价方标识、是否原厂。是否原厂只影响来源先后（[pricing.md](pricing.md) §8.1），不限制可匹配的请求 |
 | `format`、`rows` | `json` 用 JSON Pointer 找行；`table` 将 Markdown 或 HTML 表统一为表头、行与小节；`regex` 以命名捕获组取内嵌数据。只解释字段，不执行页面脚本 |
 | `fields`、`unit` | 字段映射：模型、输入输出、缓存、层级和输入/输出边界。JSON 行内使用指针，表格用列名或小节，正则用捕获组名；`per_token` 或 `per_million`，按十进制文本精确归一为 USD/百万 token |
 | `effective_from` | 可选。用 JSON Pointer、表头、正则命名捕获或 `=字面量` 指定各报价行的生效日期或时刻，格式与价格行 `from` 相同，可声明过去或将来生效。已配置却缺值或格式无效时，本次来源获取失败，保留上次成功结果；不退回观察时间。未配置时按 [pricing.md](pricing.md) §8.1 的首次起点或获取开始时刻处理 |
@@ -773,7 +773,7 @@ resets_at = { item = "/reset_at", time = "rfc3339" }
 | `required_headers`、`required_models` | 可选的预期表头、模型集合。声明的条件全部满足才接受整批；无有效报价、结构变化或输入超限均报该来源失败，保留上次结果 |
 | `series` | 在一个来源内声明多套 `{fields, filters, exclude}`，共用请求与来源级过滤；每组字段覆盖同名字段，其余继承来源定义 |
 | `basis`、`provider_map` | 默认计档量为 `prompt_total`，也可声明 `input_only`；按 `fields.provider` 得到的上游原值映射为 `{provider, first_party}`，未列出的上游不采用 |
-| `model_rewrites`、`aliases` | 先依声明顺序对小写模型名应用 `{pattern, replacement}`，再用 `aliases` 将该命名空间内的裸源名称映射为本地模型名，不改变自营/转售边界 |
+| `model_rewrites`、`aliases` | 先依声明顺序对小写模型名应用 `{pattern, replacement}`，再用 `aliases` 将来源中的名称映射为标准模型 id |
 | `transpose`、`fill`、`payload` | 转置表可按列读取型号；普通表的 `fill` 只在指定列向后填补空格。`payload` 以正则的命名捕获 `payload` 取内嵌文本，再按所选格式解析 |
 | `max_bytes`、`redirect_hosts` | 可缩小单来源的解压后字节上限；跳转到不同主机前须在此列出允许的目标主机 |
 | `schedule` | 内联时段表 `{id, utc_offset_minutes, peak, holidays?, source_url, checked}`，字段约束与 [pricing.md](pricing.md) §4.3、§8 一致 |
@@ -799,6 +799,25 @@ off_peak_percent = 50  # 空闲分项价 = 原峰价 × 50%
 ```
 
 若全天一价，保留 `models` 和可选 `provider`，仅写 `flat = true`，不能与时窗、节假日或折扣比例混用。软件专属规则不把转售报价格式提升为原厂报价，也不会使未知模型凭空产生单价。
+
+### 10.6 内部名称映射
+
+客户端在日志中使用自创的内部名称、从名称看不出模型时，用 `[[pricing.model_map]]` 对应到标准模型。可选，只作用于本插件的记录：
+
+```toml
+[[pricing.model_map]]
+name = "internal-fast"        # 日志中的名称，不区分大小写
+model = "example-flash-2"     # 标准模型 id
+from = "2026-12-01T00:00:00+08:00"   # 可选，格式同价格行 from；缺省为不限
+
+[[pricing.model_map]]
+pattern = "^custom:(.+)$"     # 与 name 二选一；model 可引用捕获组
+model = "$1"
+```
+
+- 同一 `name` 可写多项，按请求时刻取 `from` 最近的一项，用于名称换指新模型；最早一项之前的请求不套用映射。
+- 映射结果按 [pricing.md](pricing.md) §8.2 第 2 步及以后的步骤查找价格，不再次套用映射。
+- 映射不改变界面显示的模型名，也不需要单价；名称能按 §8.2 自动匹配时不写映射。
 
 ## 11. 版本与兼容
 

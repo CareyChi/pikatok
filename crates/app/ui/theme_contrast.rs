@@ -105,6 +105,10 @@ fn read_tokens(theme: &Theme) -> Tokens {
         ("charge_border", rgb(theme.get_charge_border())),
         ("charge_ink", rgb(theme.get_charge_ink())),
         ("charge_off", rgb(theme.get_charge_off())),
+        ("select_soft", rgb(theme.get_select_soft())),
+        ("quota_track", rgb(theme.get_quota_track())),
+        ("toggle_knob", rgb(theme.get_toggle_knob())),
+        ("toggle_knob_border", rgb(theme.get_toggle_knob_border())),
         ("window_border", rgb(theme.get_window_border())),
         ("chart_bar", rgb(theme.get_chart_bar())),
         ("ahead", rgb(theme.get_ahead())),
@@ -196,6 +200,21 @@ fn 对比度_深色令牌全部达标() {
             report.passed,
             "{} 未通过：{:.2}:1 < {:.1}:1",
             report.label, report.ratio, report.minimum
+        );
+    }
+}
+
+#[test]
+fn 额度条四档_浅色对面板背景不低于三比一() {
+    let binding = probe();
+    let theme = Theme::get(&binding);
+    theme.set_mode(ThemeMode::Light);
+    let tokens = read_tokens(&theme);
+    for name in ["ok", "tier_mid", "ahead", "low"] {
+        let ratio = contrast::contrast_ratio(token(&tokens, name), token(&tokens, "surface"));
+        assert!(
+            ratio >= contrast::GRAPHIC_MINIMUM,
+            "浅色 {name} / surface 只有 {ratio:.2}:1"
         );
     }
 }
@@ -321,6 +340,38 @@ fn 主题令牌_与设计文档一致() {
         theme.get_charge_border(),
         slint::Color::from_argb_u8(0xFF, 0xE5, 0xB3, 0x1A)
     );
+    assert_eq!(
+        theme.get_select_soft(),
+        slint::Color::from_argb_u8(0xFF, 0xFF, 0xF5, 0xD6)
+    );
+    assert_eq!(
+        theme.get_quota_track(),
+        slint::Color::from_argb_u8(0xFF, 0xDA, 0xD4, 0xC7)
+    );
+    assert_eq!(
+        theme.get_toggle_knob(),
+        slint::Color::from_argb_u8(0xFF, 0xFF, 0xFF, 0xFF)
+    );
+    assert_eq!(
+        theme.get_toggle_knob_border(),
+        slint::Color::from_argb_u8(0xFF, 0xB8, 0xB1, 0xA3)
+    );
+    assert_eq!(
+        theme.get_ok(),
+        slint::Color::from_argb_u8(0xFF, 0x1F, 0x8A, 0x55)
+    );
+    assert_eq!(
+        theme.get_tier_mid(),
+        slint::Color::from_argb_u8(0xFF, 0x6F, 0x9A, 0x12)
+    );
+    assert_eq!(
+        theme.get_ahead(),
+        slint::Color::from_argb_u8(0xFF, 0xCC, 0x6E, 0x0E)
+    );
+    assert_eq!(
+        theme.get_low(),
+        slint::Color::from_argb_u8(0xFF, 0xCC, 0x2F, 0x2F)
+    );
     // ui.md §2.1：深色列
     theme.set_mode(ThemeMode::Dark);
     assert_eq!(
@@ -380,6 +431,38 @@ fn 主题令牌_与设计文档一致() {
         slint::Color::from_argb_u8(0xFF, 0x2B, 0x2C, 0x2F)
     );
     assert_eq!(
+        theme.get_select_soft(),
+        slint::Color::from_argb_u8(0xFF, 0x2B, 0x2C, 0x2F)
+    );
+    assert_eq!(
+        theme.get_quota_track(),
+        slint::Color::from_argb_u8(0xFF, 0x2B, 0x2C, 0x2F)
+    );
+    assert_eq!(
+        theme.get_toggle_knob(),
+        slint::Color::from_argb_u8(0xFF, 0x13, 0x14, 0x17)
+    );
+    assert_eq!(
+        theme.get_toggle_knob_border(),
+        slint::Color::from_argb_u8(0x00, 0x00, 0x00, 0x00)
+    );
+    assert_eq!(
+        theme.get_ok(),
+        slint::Color::from_argb_u8(0xFF, 0x45, 0xB9, 0x82)
+    );
+    assert_eq!(
+        theme.get_tier_mid(),
+        slint::Color::from_argb_u8(0xFF, 0x9C, 0xC7, 0x42)
+    );
+    assert_eq!(
+        theme.get_ahead(),
+        slint::Color::from_argb_u8(0xFF, 0xF0, 0x94, 0x33)
+    );
+    assert_eq!(
+        theme.get_low(),
+        slint::Color::from_argb_u8(0xFF, 0xEE, 0x57, 0x57)
+    );
+    assert_eq!(
         theme.get_charge_hover(),
         slint::Color::from_argb_u8(0xFF, 0xFF, 0xDE, 0x6E)
     );
@@ -425,7 +508,7 @@ fn 主题令牌_与设计文档一致() {
     assert_eq!(theme.get_popup_leave(), 80);
     assert_eq!(theme.get_motion_date_popup(), 220);
     assert_eq!(theme.get_motion_scroll(), 120);
-    assert_eq!(theme.get_motion_back_top(), 320);
+    assert_eq!(theme.get_motion_back_top_collapse(), 160);
     assert_eq!(theme.get_motion_drawer(), 240);
     assert_eq!(theme.get_motion_theme(), 240);
     theme.set_reduce_motion(true);
@@ -436,7 +519,7 @@ fn 主题令牌_与设计文档一致() {
     assert_eq!(theme.get_popup_leave(), 80);
     assert_eq!(theme.get_motion_date_popup(), 0);
     assert_eq!(theme.get_motion_scroll(), 0);
-    assert_eq!(theme.get_motion_back_top(), 0);
+    assert_eq!(theme.get_motion_back_top_collapse(), 0);
     assert_eq!(theme.get_motion_drawer(), 0);
     assert_eq!(theme.get_motion_theme(), 0);
 }
@@ -453,7 +536,7 @@ fn 主题令牌_新增颜色与设计文档一致() {
     );
     assert_eq!(
         theme.get_tier_mid(),
-        slint::Color::from_argb_u8(0xFF, 0x8D, 0xB4, 0x3B)
+        slint::Color::from_argb_u8(0xFF, 0x6F, 0x9A, 0x12)
     );
     assert_eq!(
         theme.get_heat_1(),
@@ -475,7 +558,7 @@ fn 主题令牌_新增颜色与设计文档一致() {
     theme.set_mode(ThemeMode::Dark);
     assert_eq!(
         theme.get_tier_mid(),
-        slint::Color::from_argb_u8(0xFF, 0xA8, 0xCC, 0x5A)
+        slint::Color::from_argb_u8(0xFF, 0x9C, 0xC7, 0x42)
     );
     assert_eq!(
         theme.get_heat_1(),

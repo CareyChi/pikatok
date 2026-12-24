@@ -2424,3 +2424,117 @@ fn session_avatar_fills_its_slot_and_only_tints_monochrome_images(screen: &Scree
     assert_eq!(rgb(tinted.pixels.as_slice()[hole]), bg);
     window.hide().unwrap();
 }
+
+#[test]
+fn session_tool_row_hover_transitions_smoothly_and_crossfades() {
+    let screen = Screen::new();
+    let w = MainWindow::new().unwrap();
+    w.show().unwrap();
+    screen.resize(&w, 1.0, 1200, 850);
+    scene(&w);
+    let theme = w.global::<Theme>();
+    theme.set_reduce_motion(false);
+
+    let d = w.global::<SessionData>();
+    d.set_rows(rows(vec![
+        SessionRow {
+            kind: 3,
+            turn: 0,
+            item: 0,
+            text: "tool-a".into(),
+            rich: slint::StyledText::from_plain_text("tool-a"),
+            ..Default::default()
+        },
+        SessionRow {
+            kind: 3,
+            turn: 0,
+            item: 1,
+            text: "tool-b".into(),
+            rich: slint::StyledText::from_plain_text("tool-b"),
+            ..Default::default()
+        },
+    ]));
+    d.set_directory_open(false);
+    d.set_opened(true);
+    screen.draw();
+    screen.advance(500);
+    let g = Geometry::of(&w);
+
+    // 工具行位于标题栏(44)+分隔线(1)+工具栏(36)+分隔线(1)=82px 之下，每行高 32px，行间留 4px。
+    let row0_y = g.overlay + 82.0 + 16.0;
+    let row1_y = g.overlay + 82.0 + 36.0 + 16.0;
+    // 取消息区右侧空白处，避开行内图标、文字与滚动条。
+    let sample_x = 1200.0 - 80.0;
+    let move_to = |x: f32, y: f32| {
+        w.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(x, y),
+        });
+    };
+    let pixel_at = |frame: &Frame, x: f32, y: f32| -> Rgb8Pixel {
+        let stride = frame.size.width as usize;
+        frame.pixels.as_slice()[y.round() as usize * stride + x.round() as usize]
+    };
+
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        theme.set_mode(mode);
+        let surface = color_px(theme.get_surface());
+        let hover = color_px(theme.get_hover_surface());
+
+        w.window().dispatch_event(WindowEvent::PointerExited);
+        screen.advance(250);
+        let idle = screen.draw();
+        assert_eq!(pixel_at(&idle, sample_x, row0_y), surface, "{mode:?}");
+        assert_eq!(pixel_at(&idle, sample_x, row1_y), surface, "{mode:?}");
+
+        // 进入动画（100ms ease-out）的起点与中间帧。
+        move_to(sample_x, row0_y);
+        let start = screen.draw();
+        assert_eq!(pixel_at(&start, sample_x, row0_y), surface, "{mode:?}");
+        screen.advance(50);
+        let mid_in = screen.draw();
+        let p0 = pixel_at(&mid_in, sample_x, row0_y);
+        assert_ne!(p0, surface, "{mode:?}: 进入 50ms 应已离开底色");
+        assert_ne!(p0, hover, "{mode:?}: 进入 50ms 不应直接跳到悬停色");
+        screen.advance(60);
+        let settled = screen.draw();
+        assert_eq!(pixel_at(&settled, sample_x, row0_y), hover, "{mode:?}");
+        assert_eq!(pixel_at(&settled, sample_x, row1_y), surface, "{mode:?}");
+
+        // 相邻工具行之间交叉渐变：新行进入 100ms，旧行离开 200ms。
+        move_to(sample_x, row1_y);
+        screen.advance(50);
+        let cross = screen.draw();
+        for (idx, y) in [row0_y, row1_y].into_iter().enumerate() {
+            let p = pixel_at(&cross, sample_x, y);
+            assert_ne!(p, surface, "{mode:?}: 交叉帧行 {idx} 不应等于底色");
+            assert_ne!(p, hover, "{mode:?}: 交叉帧行 {idx} 不应等于悬停色");
+        }
+        screen.advance(60);
+        let after_enter = screen.draw();
+        let leave_mid = pixel_at(&after_enter, sample_x, row0_y);
+        assert_ne!(leave_mid, surface, "{mode:?}: 离开 110ms 尚未结束");
+        assert_ne!(leave_mid, hover, "{mode:?}: 离开 110ms 应已开始淡出");
+        assert_eq!(pixel_at(&after_enter, sample_x, row1_y), hover, "{mode:?}");
+
+        // 离开途中改向回到原行：从当前程度接续，不跳回底色。
+        w.window().dispatch_event(WindowEvent::PointerExited);
+        screen.advance(60);
+        let leaving = screen.draw();
+        let mid_leave = pixel_at(&leaving, sample_x, row1_y);
+        assert_ne!(mid_leave, surface, "{mode:?}: 离开 60ms 应在中间态");
+        assert_ne!(mid_leave, hover, "{mode:?}: 离开 60ms 应已开始淡出");
+        move_to(sample_x, row1_y);
+        let reversed = screen.draw();
+        assert_eq!(
+            pixel_at(&reversed, sample_x, row1_y),
+            mid_leave,
+            "{mode:?}: 中途改向应从当前程度接续"
+        );
+        screen.advance(120);
+        let reset = screen.draw();
+        assert_eq!(pixel_at(&reset, sample_x, row1_y), hover, "{mode:?}");
+        assert_eq!(pixel_at(&reset, sample_x, row0_y), surface, "{mode:?}");
+    }
+
+    w.hide().unwrap();
+}

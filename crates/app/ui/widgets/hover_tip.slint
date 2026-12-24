@@ -2,11 +2,39 @@
 // 调用方在消失期间须保留原内容与位置，避免淡出时变空或跳动。
 import { Theme } from "../theme.slint";
 
-export component HoverTipText inherits Text {
-    color: Theme.text;
-    font-size: Theme.font_size_sm;
-    font-family: Theme.font_ui;
-    wrap: char-wrap;
+export component HoverTipText {
+    in property <string> text: "";
+    in property <color> color: Theme.text;
+    in property <length> font-size: Theme.font_size_sm;
+    in property <int> font-weight: Theme.font_weight_regular;
+    in property <string> font-family: Theme.font_ui;
+    in property <TextHorizontalAlignment> horizontal-alignment: left;
+    in property <TextVerticalAlignment> vertical-alignment: top;
+    in property <TextOverflow> overflow: clip;
+    in property <TextWrap> wrap: char-wrap;
+
+    preferred-width: i-text.preferred-width;
+    preferred-height: i-text.preferred-height;
+    min-width: i-text.min-width;
+    min-height: i-text.min-height;
+
+    i-text := Text {
+        x: 0px;
+        y: root.font-family == Theme.font_mono
+            ? Theme.mono-shift(root.font-size)
+            : Theme.text-shift(root.font-size);
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: root.color;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        font-family: root.font-family;
+        horizontal-alignment: root.horizontal-alignment;
+        vertical-alignment: root.vertical-alignment;
+        overflow: root.overflow;
+        wrap: root.wrap;
+    }
 }
 
 export component HoverTip inherits Rectangle {

@@ -1,0 +1,36 @@
+// 单行垂直居中文字：按 Theme 中的字体实际度量修正 y 偏移，使可见中心对齐容器中心。
+import { Theme } from "../theme.slint";
+
+export component CenterText {
+    in property <string> text: "";
+    in property <color> color: Theme.text;
+    in property <length> font-size: Theme.font_size_md;
+    in property <int> font-weight: Theme.font_weight_regular;
+    in property <string> font-family: Theme.font_ui;
+    in property <TextHorizontalAlignment> horizontal-alignment: left;
+    in property <TextOverflow> overflow: clip;
+    out property <length> text-width: i-text.preferred-width;
+
+    preferred-width: i-text.preferred-width;
+    preferred-height: i-text.preferred-height;
+    min-width: i-text.min-width;
+    min-height: i-text.min-height;
+
+    i-text := Text {
+        x: 0px;
+        y: root.font-family == Theme.font_mono
+            ? Theme.mono-shift(root.font-size)
+            : Theme.text-shift(root.font-size);
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: root.color;
+        font-family: root.font-family;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        horizontal-alignment: root.horizontal-alignment;
+        vertical-alignment: center;
+        wrap: no-wrap;
+        overflow: root.overflow;
+    }
+}

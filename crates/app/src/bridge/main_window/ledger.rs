@@ -3,7 +3,7 @@
 //! 页面可见时收到 `activate` 后在后台线程执行只读汇总查询并回填；
 //! 点击汇总行展开该组逐条请求（同时只展开一组），明细使用键集分页按需加载。
 //! “请求”维度不分组：每次请求一行，按时间从新到旧，键集分页按需加载。
-//! 范围、软件、维度或状态变化时整表重读，滚动与延伸位置保持；数据变更时原地刷新，保留展开组、抽屉与滚动位置。
+//! 范围、软件、维度或状态变化时整表重读，表格回到顶部且延伸量保持；数据变更时原地刷新，保留展开组、抽屉与滚动位置。
 
 pub mod format;
 mod metadata_cache;
@@ -1069,7 +1069,7 @@ impl Ledger {
             name_text: group.display_name.clone().into(),
             effort_text: effort_text.into(),
             effort_tip: effort_tip.into(),
-            cost_text: cost_text.into(),
+            cost_text: format::marked_cost(cost_text, group.estimated).into(),
             input_text: format_token_count(group.totals.tokens.input).into(),
             cache_read_text: format_token_count(group.totals.tokens.cache_read).into(),
             cache_write_text: format_token_count(cache_write).into(),
@@ -1117,17 +1117,22 @@ impl Ledger {
             row_id: row.id as i32,
             expanded: false,
             date_text: format_date(row.ts, &self.tz).into(),
-            name_text: self
-                .pricing
-                .as_ref()
-                .expect("明细行属于已载入的价格快照")
-                .for_row(row)
-                .matcher
-                .display_name(row.provider.as_deref(), &row.model)
-                .into(),
+            name_text: row.model.clone().into(),
             effort_text: effort_text.into(),
             effort_tip: SharedString::new(),
-            cost_text: cost_text.into(),
+            cost_text: format::marked_cost(
+                cost_text,
+                format::estimated_request(
+                    row,
+                    &self
+                        .pricing
+                        .as_ref()
+                        .expect("明细行属于已载入的价格快照")
+                        .for_row(row)
+                        .matcher,
+                ),
+            )
+            .into(),
             input_text: format_token_count(row.tokens.input).into(),
             cache_read_text: format_token_count(row.tokens.cache_read).into(),
             cache_write_text: format_token_count(cache_write).into(),
@@ -1425,15 +1430,6 @@ impl Ledger {
             build_formula_with_policy(&row, &prices.table, &prices.matcher, &pricing.policy);
         // 折合展示币种的金额与所用汇率；币种相同或没有汇率时为空串，不显示该行
         let converted_line = build_converted_line(&row.priced, display_currency, rates, &self.tz);
-        let price_model_name = row.priced.price_model.as_deref().map(|id| {
-            prices
-                .table
-                .models
-                .iter()
-                .find(|model| model.id == id)
-                .map_or(id, |model| model.name.as_str())
-        });
-
         let (has_reported_cost, reported_cost_text) = match row.reported_cost {
             Some(money) => (true, format_reported_cost(money)),
             None => (false, String::new()),
@@ -1466,7 +1462,7 @@ impl Ledger {
                 .unwrap_or_else(|| "—".to_owned())
                 .into(),
             model_text: row.model.clone().into(),
-            price_model_text: price_model_name.unwrap_or_default().into(),
+            price_model_text: format::price_model_text(&row, &prices.matcher).into(),
             provider_text: row
                 .provider
                 .clone()
@@ -1571,9 +1567,22 @@ impl Ledger {
             return;
         };
         self.context.navigate(Navigation::Pricing {
-            provider: row.provider.clone(),
+            plugin_id: row.plugin_id.clone(),
+            at: row.ts,
+            price_model: if row.priced.status == PricingStatus::Priced {
+                row.priced.price_model.clone()
+            } else {
+                None
+            },
             model: row.model.clone(),
         });
+    }
+
+    fn request_scroll_top(&self) {
+        if let Some(win) = self.context.window.upgrade() {
+            let data = win.global::<LedgerData>();
+            data.set_reset_scroll_seq(data.get_reset_scroll_seq().wrapping_add(1));
+        }
     }
 
     fn on_dimension_changed(&mut self, dim: UiDimension) {
@@ -1586,6 +1595,7 @@ impl Ledger {
             }
             if self.active {
                 self.reload();
+                self.request_scroll_top();
             }
         }
     }
@@ -1599,6 +1609,7 @@ impl Ledger {
             }
             if self.active {
                 self.reload();
+                self.request_scroll_top();
             }
         }
     }
@@ -1696,12 +1707,14 @@ impl ViewModule for Ledger {
     fn range_changed(&mut self, _range: RangeSelection) {
         if self.active {
             self.reload();
+            self.request_scroll_top();
         }
     }
 
     fn plugin_changed(&mut self, _plugin: Option<&str>) {
         if self.active {
             self.reload();
+            self.request_scroll_top();
         }
     }
 

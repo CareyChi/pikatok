@@ -17,6 +17,21 @@ slint::slint! {
     import { Theme } from "../ui/theme.slint";
     import { TrayMenuWindow } from "../ui/tray_menu.slint";
     export { Theme, TrayMenuWindow }
+
+    // 独立读取同字体的度量基准，核对 TrayMenuWindow 根部的 NumMetricsProbe 是否写入 shift。
+    export component FontMetricsRef inherits Window {
+        width: 1px;
+        height: 1px;
+        private property <length> sample-size: 100px;
+        i-ui := Text {
+            font-family: Theme.font_ui;
+            font-size: root.sample-size;
+            font-weight: Theme.font_weight_regular;
+        }
+        private property <float> ui-em: (i-ui.font-metrics.ascent - abs(i-ui.font-metrics.descent)) / 2 / root.sample-size;
+        private property <float> ui-cap-em: i-ui.font-metrics.cap-height / root.sample-size;
+        out property <float> expected-ui-shift-em: root.ui-cap-em > 0 ? root.ui-cap-em / 2 - root.ui-em : 0;
+    }
 }
 
 /// 菜单逻辑尺寸：宽 160，两项各高 40（ui.md §3.1）。
@@ -203,4 +218,69 @@ fn hovered_item_blends_to_hover_surface_in_light_and_dark() {
     }
 
     assert_ne!(hover_surface[0], hover_surface[1]);
+}
+
+/// 在给定行内避开 1 px 外框，找出与底色不同的墨迹上下边（物理像素，含两端）。
+fn row_ink_y_bounds(
+    buffer: &[slint::Rgb8Pixel],
+    row_index: usize,
+    bg: slint::Rgb8Pixel,
+    threshold: u8,
+) -> Option<(usize, usize)> {
+    let y_start = row_index * (HEIGHT / 2) + 2;
+    let y_end = (row_index + 1) * (HEIGHT / 2) - 2;
+    let (mut min_y, mut max_y) = (usize::MAX, 0usize);
+    for y in y_start..y_end {
+        for x in 2..(WIDTH - 2) {
+            let p = buffer[y * WIDTH + x];
+            let diff =
+                p.r.abs_diff(bg.r)
+                    .max(p.g.abs_diff(bg.g))
+                    .max(p.b.abs_diff(bg.b));
+            if diff >= threshold {
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    (min_y <= max_y).then_some((min_y, max_y))
+}
+
+#[test]
+fn standalone_menu_initializes_font_shift_and_centers_text() {
+    let (menu, window, _clock) = offscreen_menu();
+    let frame = render(&window);
+    let theme = menu.global::<Theme>();
+    let shift = theme.get_shift_ui_em();
+    let surface = pixel(theme.get_surface());
+
+    let rows = [(0, "打开主界面", 20.0_f32), (1, "退出", 60.0_f32)];
+    for (index, name, expected_center) in rows {
+        let (y0, y1) = row_ink_y_bounds(&frame, index, surface, 45)
+            .unwrap_or_else(|| panic!("托盘菜单项「{name}」未检测到文字墨迹"));
+        // 物理像素外缘为 [y0, y1 + 1]，中心取外缘中点。
+        let ink_center = (y0 + y1 + 1) as f32 / 2.0;
+        let err = ink_center - expected_center;
+        assert!(
+            err.abs() <= 0.5,
+            "托盘菜单项「{name}」垂直中心偏差 {err:+.2}px 超出 ±0.5px \
+             (y={y0}..{y1}, ink_center={ink_center:.2}, expected={expected_center:.2}, shift_ui_em={shift:.5})"
+        );
+    }
+
+    drop(menu);
+    let metrics = FontMetricsRef::new().unwrap();
+    metrics.show().unwrap();
+    let _ = render(&window);
+    let expected_shift = metrics.get_expected_ui_shift_em();
+    if expected_shift.abs() > 1e-4 {
+        assert!(
+            shift != 0.0,
+            "独立 TrayMenuWindow 的 Theme.shift_ui_em 应已初始化为非零（基准={expected_shift:.5}）"
+        );
+        assert!(
+            (shift - expected_shift).abs() <= 1e-4,
+            "独立 TrayMenuWindow 的 shift_ui_em={shift:.5} 与同字体基准={expected_shift:.5} 不一致"
+        );
+    }
 }

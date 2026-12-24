@@ -83,11 +83,11 @@ export component MetricCell inherits Rectangle {
         wrap: no-wrap;
     }
 
-    // 未选中时悬停为 hover_fill 底（ui.md §4.2）；选中底由调用方绘制
+    // 未选中时悬停为 hover_fill 底（ui.md §4.2）；浅色面板底用 hover_surface，深色保持 hover_fill
     Rectangle {
         private property <float> hover: !root.selected && i-touch.has-hover ? 1 : 0;
         animate hover { duration: !root.selected && i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
-        background: Theme.hover_fill.mix(Theme.transparent_color, self.hover);
+        background: Theme.hover_fill.mix(Theme.hover_surface, Theme.shade).mix(Theme.transparent_color, self.hover);
     }
 
     // 左侧 2px charge 竖条（对齐与收短/长出方向同 98c1b7a）：底边对齐，不随选中底滑动
@@ -102,7 +102,7 @@ export component MetricCell inherits Rectangle {
 
     Text {
         x: root.lead;
-        y: root.label-y;
+        y: root.label-y + Theme.text-shift(root.label-size);
         width: max(Theme.zero, root.width - root.lead - Theme.space_8);
         height: i-label-probe.preferred-height;
         text: root.label;
@@ -117,7 +117,7 @@ export component MetricCell inherits Rectangle {
 
     Text {
         x: root.lead;
-        y: root.value-y;
+        y: root.value-y + Theme.mono-shift(root.value_size);
         width: root.value_space;
         height: i-value-fit.preferred-height;
         text: root.value;
@@ -125,6 +125,7 @@ export component MetricCell inherits Rectangle {
         font-size: root.value_size;
         font-family: Theme.font_mono;
         wrap: no-wrap;
+        vertical-alignment: center;
     }
 
     i-touch := TouchArea {

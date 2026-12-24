@@ -1,6 +1,7 @@
 // 输入框：默认 / 悬停 / 按下（聚焦）/ 禁用 / 聚焦五种状态；宽度固定，长文本在框内滚动。
 import { FocusPolicy } from "focus_policy.slint";
 import { Theme } from "../theme.slint";
+import { CenterText } from "center_text.slint";
 
 export component TextField {
     in-out property <string> text: "";
@@ -46,7 +47,7 @@ export component TextField {
     }
 
     // 占位文字在输入框之下，输入内容为空时可见
-    if root.text == "" : Text {
+    if root.text == "" : CenterText {
         x: Theme.space_12;
         width: root.width - Theme.space_12 * 2;
         height: Theme.control_height;
@@ -54,10 +55,8 @@ export component TextField {
         color: Theme.text_dim;
         font-size: Theme.font_size_md;
         font-family: Theme.font_ui;
-        wrap: no-wrap;
         overflow: elide;
         max-width: root.width - Theme.space_12 * 2;
-        vertical-alignment: center;
     }
 
     // 输入框是 TouchArea 的子元素：文字区的指针事件先到输入框（聚焦、定位光标、选择），
@@ -74,6 +73,7 @@ export component TextField {
             // 与组件的 text 双向绑定
             text <=> root.text;
             x: Theme.space_12;
+            y: Theme.text-shift(Theme.font_size_md);
             width: root.width - Theme.space_12 * 2;
             height: Theme.control_height;
             font-size: Theme.font_size_md;

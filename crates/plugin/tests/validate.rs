@@ -844,3 +844,22 @@ used_percent={{sub=[{{const=100}},{{response='q',path='/ratio',as='fraction_ppm'
         "quota.report.window[0].window_minutes.as",
     );
 }
+
+#[test]
+fn invalid_model_maps_are_rejected() {
+    for fields in [
+        "name='a'\npattern='a'\nmodel='b'",
+        "model='b'",
+        "name='a'\nmodel=' '",
+        "pattern='('\nmodel='b'",
+        "pattern='(a)'\nmodel='$2'",
+        "name='a'\nmodel='b'\nfrom='2026-02-30'",
+        "name='A'\nmodel='b'\n[[pricing.model_map]]\nname='a'\nmodel='c'",
+    ] {
+        check(
+            &format!("{BASE}[[pricing.model_map]]\n{fields}"),
+            R::PricingSource,
+            "pricing.model_map",
+        );
+    }
+}

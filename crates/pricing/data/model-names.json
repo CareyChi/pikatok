@@ -1,0 +1,6 @@
+{
+  "aliases": {"ds": "deepseek", "hunyuan": "hy"},
+  "tiers": ["flash", "mini", "lite", "pro", "max", "opus", "sonnet", "haiku", "nano", "plus", "turbo", "ultra", "fast", "coder", "chat", "reasoner", "vision", "long", "mt", "small", "large", "image", "audio", "tts", "asr", "speech", "embedding", "rerank", "realtime", "live", "video", "omni", "vl", "codex", "code", "instant", "distill", "highspeed", "air", "heavy", "search", "research", "oss", "guard", "math", "base"],
+  "labels": ["free", "tiered", "latest", "preview"],
+  "effort": ["low", "medium", "high", "xhigh", "max", "thinking"]
+}

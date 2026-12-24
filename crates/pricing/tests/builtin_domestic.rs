@@ -25,7 +25,11 @@ fn domestic_snapshots_are_usd_with_source_and_checked_date() {
         for model in &table.models {
             assert_eq!(model.currency, Currency::Usd, "{}", model.id);
             assert!(!model.source_url.is_empty(), "{} 缺少来源链接", model.id);
-            assert_eq!(model.checked.to_string(), "2026-12-22", "{}", model.id);
+            assert!(
+                model.checked >= jiff::civil::date(2026, 12, 22),
+                "{}",
+                model.id
+            );
         }
     }
 }
@@ -130,11 +134,15 @@ fn excluded_models_do_not_match_any_builtin_rule() {
         builtin_price_table(Path::new(PRICES)).expect("内置价格表应加载成功"),
     ));
 
+    for tier in ["flash", "flashx"] {
+        let name = format!("glm-4.7-{tier}");
+        let hit = matcher.resolve("", &name, jiff::Timestamp::MIN).unwrap();
+        assert!(hit.is_estimated());
+        assert_eq!(hit.model.id, format!("glm-5.3-{tier}"));
+    }
     for (provider, name) in [
         ("qwen", "qwen-long"),
         ("qwen", "qwen-mt-plus"),
-        ("zhipu", "glm-4.7-flash"),
-        ("zhipu", "glm-4.7-flashx"),
         ("zhipu", "glm-4-plus"),
     ] {
         assert!(

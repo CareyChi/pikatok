@@ -11,9 +11,9 @@ use std::{
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use jiff::{Timestamp, Zoned, tz::TimeZone};
-use pricing::{PriceTable, load_overrides, merge_overrides, save_overrides};
-use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
-use store::{ChangeSignal, open_read_only, query_unpriced_models};
+use pricing::{OverrideData, PriceTable, merge_overrides};
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use store::{ChangeSignal, open_read_only};
 
 use self::model::{
     ALL_SERVICE_TIERS, EditGroupDraft, EditTierDraft, LoadState, LoadedPricingData, ModelOrigin,
@@ -25,8 +25,9 @@ use self::model::{
 use super::{
     ui::{
         MainWindow, PriceSourceRow, PricingAxisLabel, PricingData, PricingEditGroup,
-        PricingEditTier, PricingGroupCard, PricingLoadState, PricingModelDetail, PricingModelItem,
-        PricingModelSource, PricingRepriceState, PricingTierRow, PricingUnpricedItem,
+        PricingEditTier, PricingFollowOption, PricingGroupCard, PricingLoadState,
+        PricingMappedItem, PricingModelDetail, PricingModelItem, PricingModelSource,
+        PricingRepriceState, PricingTierRow, PricingUnpricedItem,
     },
     views::{Navigation, ViewContext, ViewModule},
 };
@@ -49,10 +50,12 @@ impl<F: Fn()> RepriceTrigger for F {
 enum BackgroundEvent {
     Loaded {
         seq: u64,
-        result: Result<LoadedPricingData, String>,
+        result: Result<Box<LoadedPricingData>, String>,
+        errors: Vec<String>,
     },
     Saved {
-        result: Result<(PriceTable, PriceTable, Option<String>), String>,
+        edit_seq: u64,
+        result: Result<Option<String>, String>,
     },
 }
 
@@ -61,6 +64,10 @@ enum BackgroundEvent {
 struct SnapshotReload {
     seq: u64,
     pending: bool,
+    running: Option<u64>,
+    errors: Vec<String>,
+    select_after_load: Option<(u64, Selection, Selection)>,
+    awaiting_saved_snapshot: bool,
 }
 
 #[derive(Default)]
@@ -71,13 +78,13 @@ struct BackgroundEffects {
 
 impl SnapshotReload {
     fn begin_load(&mut self, state: &mut PricingState) -> Option<u64> {
-        if state.editor.is_some() || state.saving {
+        if self.running.is_some() || state.saving {
             self.pending = true;
             return None;
         }
         self.pending = false;
         self.seq = self.seq.wrapping_add(1);
-        state.load_state = LoadState::Loading;
+        self.running = Some(self.seq);
         Some(self.seq)
     }
 
@@ -86,23 +93,16 @@ impl SnapshotReload {
             return false;
         }
 
-        // A load may have read the old override file already. Invalidate its
-        // event even when it arrives after Saved and the editor is gone.
+        // 保存前读出的覆盖文件已过期，等该查询退出后再读。
         self.seq = self.seq.wrapping_add(1);
-        if state.load_state == LoadState::Loading {
-            state.load_state = LoadState::Ready;
-            self.pending = true;
-        }
+        self.pending |= self.running.is_some();
         state.saving = true;
         state.save_error = None;
         true
     }
 
     fn can_flush(&self, state: &PricingState) -> bool {
-        self.pending
-            && state.editor.is_none()
-            && !state.saving
-            && state.load_state == LoadState::Ready
+        self.pending && self.running.is_none() && !state.saving
     }
 
     fn apply_event(
@@ -113,34 +113,85 @@ impl SnapshotReload {
     ) -> Option<BackgroundEffects> {
         let mut effects = BackgroundEffects::default();
         match event {
-            BackgroundEvent::Loaded { seq, result } => {
+            BackgroundEvent::Loaded {
+                seq,
+                result,
+                errors,
+            } => {
+                if self.running != Some(seq) {
+                    return None;
+                }
+                self.running = None;
                 if seq != self.seq {
                     return None;
                 }
-                if state.saving {
-                    self.pending = true;
-                    return None;
-                }
-                if state.editor.is_some() {
-                    state.load_state = LoadState::Ready;
-                    self.pending = true;
-                    return Some(effects);
-                }
                 match result {
                     Ok(data) => {
-                        state.apply_loaded(data, today);
-                        effects.rebuild_editor = state.editor.is_some();
+                        if self.awaiting_saved_snapshot
+                            && (!errors.is_empty()
+                                || data.override_error.is_some()
+                                || data.update_error.is_some())
+                        {
+                            // 保存成功但完整价表未读出，保留旧表与选区；下一次正常刷新再接管。
+                            self.errors = errors;
+                            state.local_error = data
+                                .override_error
+                                .into_iter()
+                                .chain(data.update_error)
+                                .reduce(|a, b| format!("{a}\n{b}"));
+                            return Some(effects);
+                        }
+                        self.awaiting_saved_snapshot = false;
+                        self.errors = errors;
+                        let editing = state.editor.is_some();
+                        let select = self.select_after_load.take().filter(|(seq, old, _)| {
+                            *seq == state.edit_seq
+                                && *old == state.selection
+                                && state.editor.is_none()
+                                && state.picker.is_none()
+                                && state.pending_nav.is_none()
+                        });
+                        if let Some((_, _, target)) = select {
+                            state.selection = target;
+                        }
+                        state.apply_loaded(*data, today);
+                        effects.rebuild_editor = !editing && state.editor.is_some();
                     }
                     Err(error) => state.apply_load_error(error),
                 }
             }
-            BackgroundEvent::Saved { result } => {
-                if !state.saving {
+            BackgroundEvent::Saved { edit_seq, result } => {
+                if !state.saving || state.edit_seq != edit_seq {
                     return None;
                 }
                 match result {
-                    Ok((overrides, effective, select_id)) => {
-                        state.commit_saved(overrides, effective, select_id);
+                    Ok(select_id) => {
+                        let preferred = if let Some(id) = select_id {
+                            Some(Selection::Model(id))
+                        } else if let Some(picker) = &state.picker {
+                            picker.target.as_ref().map(|id| {
+                                Selection::Mapped(model::MappedKey {
+                                    model: picker.source.clone(),
+                                    target: id.clone(),
+                                    following: true,
+                                })
+                            })
+                        } else {
+                            state
+                                .selected_name()
+                                .map(|name| Selection::Unpriced(name.to_owned()))
+                        };
+                        state.saving = false;
+                        state.picker = None;
+                        state.editor = None;
+                        state.editor_errors = Default::default();
+                        state.baseline = None;
+                        state.save_error = None;
+                        // 等同一条完整加载路径返回，不先发布缺少插件层的价格表。
+                        self.select_after_load =
+                            preferred.map(|target| (edit_seq, state.selection.clone(), target));
+                        self.awaiting_saved_snapshot = true;
+                        self.pending = true;
                         effects.reprice = true;
                     }
                     Err(error) => state.fail_save(error),
@@ -158,6 +209,7 @@ pub struct Pricing {
     public_sources: Option<RefreshControl>,
     bg_tx: Sender<BackgroundEvent>,
     bg_rx: Receiver<BackgroundEvent>,
+    active: bool,
     snapshot_reload: SnapshotReload,
     workers: Vec<thread::JoinHandle<()>>,
 }
@@ -181,6 +233,7 @@ impl Pricing {
             public_sources: None,
             bg_tx,
             bg_rx,
+            active: false,
             snapshot_reload: SnapshotReload::default(),
             workers: Vec::new(),
         }));
@@ -282,7 +335,7 @@ impl Pricing {
         }
     }
     pub fn report_sources(&mut self, report: FetchReport) {
-        self.state.source_report = report;
+        self.state.apply_source_report(report);
         if let Some(window) = self.context.window.upgrade() {
             let data = window.global::<PricingData>();
             data.set_fetching(false);
@@ -296,16 +349,8 @@ impl Pricing {
                 .iter()
                 .map(|(id, url, status)| source_row(id, url, status))
                 .collect();
-            data.set_source_rows(ModelRc::new(VecModel::from(rows)));
-            data.set_fetch_error(
-                self.state
-                    .source_report
-                    .error
-                    .as_deref()
-                    .unwrap_or_default()
-                    .into(),
-            );
-            // Reload only if this view already has data (a hidden unopened view stays inert).
+            sync_sources(&data, rows);
+            self.sync_fetch_error(&data);
             self.snapshot_reload.pending = true;
             self.flush_source_reload();
         }
@@ -363,17 +408,19 @@ impl Pricing {
     }
 
     fn flush_source_reload(&mut self) {
-        if self.snapshot_reload.can_flush(&self.state) {
+        if self.active && self.snapshot_reload.can_flush(&self.state) {
             self.start_load();
         }
     }
 
     fn start_load(&mut self) {
+        if !self.active {
+            return;
+        }
         let Some(seq) = self.snapshot_reload.begin_load(&mut self.state) else {
             return;
         };
         self.reap_finished_workers();
-        self.sync_all(false);
 
         let data_dir = self.context.env.data_dir.clone();
         let db_path = self.context.env.db_path.clone();
@@ -383,8 +430,13 @@ impl Pricing {
         let spawn_result = thread::Builder::new()
             .name("pikatok-pricing-load".into())
             .spawn(move || {
-                let result = load_pricing_snapshot(&data_dir, &db_path);
-                let _ = tx.send(BackgroundEvent::Loaded { seq, result });
+                let mut errors = Vec::new();
+                let result = load_pricing_snapshot(&data_dir, &db_path, &mut errors).map(Box::new);
+                let _ = tx.send(BackgroundEvent::Loaded {
+                    seq,
+                    result,
+                    errors,
+                });
                 let _ = window.upgrade_in_event_loop(|win| {
                     win.global::<PricingData>().invoke_poll_background();
                 });
@@ -393,6 +445,7 @@ impl Pricing {
         match spawn_result {
             Ok(handle) => self.workers.push(handle),
             Err(error) => {
+                self.snapshot_reload.running = None;
                 self.state
                     .apply_load_error(crate::tr!("读取价格数据失败：{}", error));
                 self.sync_all(false);
@@ -400,34 +453,74 @@ impl Pricing {
         }
     }
 
-    fn spawn_save(
-        &mut self,
-        overrides: PriceTable,
-        effective: PriceTable,
-        select_model_id: Option<String>,
-    ) {
+    fn spawn_save(&mut self, overrides: PriceTable, source: String, select_id: Option<String>) {
+        let mut next = OverrideData {
+            prices: overrides,
+            links: self.state.mapping.links.clone(),
+        };
+        if next.prices.models.iter().any(|m| m.id == source) {
+            next.unlink(&source);
+        }
+        self.save_data(next, source, select_id);
+    }
+
+    fn save_follow(&mut self, remove: bool) {
+        if self.state.saving {
+            return;
+        }
+        let (source, target) = if remove {
+            let Some(name) = self.state.selected_name() else {
+                return;
+            };
+            if self.state.mapping.link(name).is_none() {
+                return;
+            }
+            (name.to_owned(), None)
+        } else {
+            if !self.state.can_follow() {
+                return;
+            }
+            let picker = self.state.picker.as_ref().unwrap();
+            (picker.source.clone(), picker.target.clone())
+        };
+        match self.state.prepare_link(&source, target) {
+            Ok(next) => self.save_data(next, source, None),
+            Err(error) => {
+                self.state.fail_save(error);
+                self.sync_all(false);
+            }
+        }
+    }
+
+    fn save_data(&mut self, next: OverrideData, source: String, select_model_id: Option<String>) {
+        if self.state.saving {
+            return;
+        }
+        let expected = if self.state.editor.is_some() || self.state.picker.is_some() {
+            self.state.baseline.clone()
+        } else {
+            self.state.edit_seq = self.state.edit_seq.wrapping_add(1);
+            self.state.mapping.original.clone()
+        };
         if !self.snapshot_reload.begin_save(&mut self.state) {
             return;
         }
+        let edit_seq = self.state.edit_seq;
         self.reap_finished_workers();
         self.sync_all(false);
-
         let path = overrides_path(&self.context.env.data_dir);
         let tx = self.bg_tx.clone();
         let window = self.context.window.clone();
-
         let spawn_result = thread::Builder::new()
             .name("pikatok-pricing-save".into())
             .spawn(move || {
-                let result = save_overrides(&path, &overrides)
-                    .map(|()| (overrides, effective, select_model_id))
-                    .map_err(|error| crate::tr!("保存价格覆盖失败：{}", error));
-                let _ = tx.send(BackgroundEvent::Saved { result });
+                let result = save_model_change(&path, expected.as_deref(), &next, &source)
+                    .map(|_| select_model_id);
+                let _ = tx.send(BackgroundEvent::Saved { edit_seq, result });
                 let _ = window.upgrade_in_event_loop(|win| {
                     win.global::<PricingData>().invoke_poll_background();
                 });
             });
-
         match spawn_result {
             Ok(handle) => self.workers.push(handle),
             Err(error) => {
@@ -449,10 +542,71 @@ impl Pricing {
         }
     }
 
+    fn select_follow_option(&mut self, value: i32, relative: bool) {
+        let Some(picker) = &mut self.state.picker else {
+            return;
+        };
+        let Some(window) = self.context.window.upgrade() else {
+            return;
+        };
+        let data = window.global::<PricingData>();
+        let options = data.get_follow_options();
+        let old = data.get_follow_selected_index();
+        let len = options.row_count() as i32;
+        if len == 0 {
+            return;
+        }
+        let idx = if relative {
+            if old < 0 {
+                0
+            } else {
+                old.saturating_add(value).clamp(0, len - 1)
+            }
+        } else {
+            value
+        };
+        if !(0..len).contains(&idx) {
+            return;
+        }
+        let Some(mut row) = options.row_data(idx as usize) else {
+            return;
+        };
+        if old >= 0
+            && old != idx
+            && let Some(mut previous) = options.row_data(old as usize)
+        {
+            previous.selected = false;
+            options.set_row_data(old as usize, previous);
+        }
+        picker.target = Some(row.id.to_string());
+        self.state.save_error = None;
+        if !row.selected {
+            row.selected = true;
+            options.set_row_data(idx as usize, row);
+        }
+        data.set_follow_selected_index(idx);
+        data.set_follow_can_save(true);
+        data.set_follow_error(SharedString::new());
+    }
+
     fn sync_all(&self, rebuild_editor: bool) {
         if let Some(window) = self.context.window.upgrade() {
             sync_ui(&window, &self.state, rebuild_editor);
+            self.sync_fetch_error(&window.global::<PricingData>());
         }
+    }
+
+    fn sync_fetch_error(&self, data: &PricingData<'_>) {
+        let errors = self
+            .state
+            .source_report
+            .error
+            .iter()
+            .chain(self.state.local_error.iter())
+            .chain(&self.snapshot_reload.errors)
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        data.set_fetch_error(errors.join("\n").into());
     }
 
     fn sync_reprice_only(&self) {
@@ -463,7 +617,12 @@ impl Pricing {
 }
 
 impl ViewModule for Pricing {
+    fn deactivate(&mut self) {
+        self.active = false;
+    }
+
     fn activate(&mut self) {
+        self.active = true;
         self.start_load();
     }
 
@@ -480,10 +639,18 @@ impl ViewModule for Pricing {
     }
 
     fn navigate(&mut self, target: &Navigation) {
-        if let Navigation::Pricing { provider, model } = target {
+        if let Navigation::Pricing {
+            plugin_id,
+            at,
+            price_model,
+            model,
+        } = target
+        {
             self.state.handle_navigation(
                 PendingNavigation {
-                    provider: provider.clone(),
+                    plugin_id: plugin_id.clone(),
+                    at: *at,
+                    price_model: price_model.clone(),
                     model: model.clone(),
                 },
                 today_date(),
@@ -493,47 +660,157 @@ impl ViewModule for Pricing {
     }
 }
 
+fn override_slot<'a>(
+    data: &'a OverrideData,
+    source: &str,
+) -> (
+    Option<&'a pricing::PriceModel>,
+    Option<&'a pricing::ModelLink>,
+) {
+    let key = source.to_lowercase();
+    (
+        data.prices
+            .models
+            .iter()
+            .find(|m| m.id.to_lowercase() == key),
+        data.links.iter().find(|l| l.model.to_lowercase() == key),
+    )
+}
+
+fn parse_snapshot(raw: Option<&str>) -> Result<OverrideData, pricing::PriceError> {
+    match raw {
+        Some(text) => OverrideData::parse(text),
+        None => Ok(OverrideData {
+            prices: PriceTable { models: vec![] },
+            links: vec![],
+        }),
+    }
+}
+
+fn check_edit_conflict(
+    baseline: Option<&str>,
+    current: &OverrideData,
+    source: &str,
+    target: Option<&str>,
+) -> Result<(), String> {
+    let before = parse_snapshot(baseline).map_err(|e| crate::tr!("保存价格覆盖失败：{}", e))?;
+    if override_slot(&before, source) != override_slot(current, source)
+        || target.is_some_and(|id| override_slot(&before, id) != override_slot(current, id))
+    {
+        return Err(crate::tr!("价格文件已被修改"));
+    }
+    Ok(())
+}
+
+/// 只合并本次操作所属模型的价格和跟随关系，保留磁盘上其他来源的修改。
+fn save_model_change(
+    path: &Path,
+    baseline: Option<&str>,
+    proposed: &OverrideData,
+    source: &str,
+) -> Result<String, String> {
+    let error = |e| match e {
+        pricing::PriceError::OverrideChanged => crate::tr!("价格文件已被修改"),
+        other => crate::tr!("保存价格覆盖失败：{}", other),
+    };
+    let current = OverrideData::read_snapshot(path).map_err(error)?;
+    let mut merged = parse_snapshot(current.as_deref()).map_err(error)?;
+    let (price, link) = override_slot(proposed, source);
+    let changed = current.as_deref() != baseline;
+    if changed {
+        check_edit_conflict(baseline, &merged, source, link.map(|l| l.target.as_str()))?;
+    }
+    let apply = |data: &mut OverrideData| -> Result<(), pricing::PriceError> {
+        if let Some(price) = price {
+            data.set_price(price.clone());
+            merge_overrides(&PriceTable { models: vec![] }, &data.prices)?;
+        } else if let Some(link) = link {
+            data.set_link(link.clone())?;
+        } else {
+            data.unlink(source);
+            let key = source.to_lowercase();
+            data.prices.models.retain(|m| m.id.to_lowercase() != key);
+        }
+        Ok(())
+    };
+    if let Err(cause) = apply(&mut merged) {
+        // 只有同一项改动在原基线上合法、在新磁盘内容上冲突，才归因于外部修改。
+        if changed && apply(&mut parse_snapshot(baseline).map_err(error)?).is_ok() {
+            return Err(error(pricing::PriceError::OverrideChanged));
+        }
+        return Err(error(cause));
+    }
+    merged.save_checked(path, current.as_deref()).map_err(error)
+}
+
 /// 在后台线程加载内置层、用户覆盖文件与未定价模型列表。
-fn load_pricing_snapshot(data_dir: &Path, db_path: &Path) -> Result<LoadedPricingData, String> {
+fn load_pricing_snapshot(
+    data_dir: &Path,
+    db_path: &Path,
+    snapshot_errors: &mut Vec<String>,
+) -> Result<LoadedPricingData, String> {
     let layer = load_builtin(data_dir);
     let update_error = layer.update_error.map(|error| error.to_string());
     let builtin = layer.table;
     let path: PathBuf = overrides_path(data_dir);
-    let (overrides, effective, override_error) = match load_overrides(&path) {
-        Ok(Some(table)) => match merge_overrides(&builtin, &table) {
-            Ok(merged) => (table, merged, None),
-            Err(error) => (
-                PriceTable { models: Vec::new() },
-                builtin.clone(),
-                Some(crate::tr!("覆盖文件无效，已回退内置价格：{}", error)),
-            ),
-        },
-        Ok(None) => (PriceTable { models: Vec::new() }, builtin.clone(), None),
+    let mut mapping = model::MappingData::default();
+    let loaded = OverrideData::read_snapshot(&path).and_then(|raw| {
+        let parsed = raw.as_deref().map(OverrideData::parse).transpose()?;
+        mapping.original = raw;
+        Ok(parsed)
+    });
+    let (overrides, mut effective, override_error) = match loaded.and_then(|data| {
+        data.map(|d| merge_overrides(&builtin, &d.prices).map(|table| (d, table)))
+            .transpose()
+    }) {
+        Ok(Some((data, table))) => {
+            mapping.links = data.links;
+            (data.prices, table, None)
+        }
+        Ok(None) => (PriceTable { models: vec![] }, builtin.clone(), None),
         Err(error) => (
-            PriceTable { models: Vec::new() },
+            PriceTable { models: vec![] },
             builtin.clone(),
             Some(crate::tr!("覆盖文件无效，已回退内置价格：{}", error)),
         ),
     };
 
-    let unpriced = if db_path.exists() {
-        let conn =
-            open_read_only(db_path).map_err(|error| crate::tr!("读取价格数据失败：{}", error))?;
-        query_unpriced_models(&conn).map_err(|error| crate::tr!("读取价格数据失败：{}", error))?
-    } else {
-        Vec::new()
-    };
+    let mut counts = Vec::new();
+    if db_path.exists() {
+        let conn = open_read_only(db_path).map_err(|e| e.to_string())?;
+        // 两组共用每日汇总，按插件解析映射后再合并同名请求。
+        let mut stmt = conn
+            .prepare(
+                "SELECT plugin_id, model, SUM(requests)
+             FROM daily_rollup GROUP BY plugin_id, model ORDER BY plugin_id, model",
+            )
+            .map_err(|e| e.to_string())?;
+        counts = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+    }
 
-    let mut private_rows = std::collections::BTreeMap::new();
+    let private_rows = std::collections::BTreeMap::new();
     let mut cached_sources = std::collections::BTreeMap::new();
     if db_path.exists() {
-        let (plugins, _) = crate::usage::load_plugin_registry(
+        let plugins = crate::usage::load_plugin_registry(
             db_path,
             crate::resources::builtin_plugins(),
             &data_dir.join("plugins"),
         )
-        .map_err(|_| crate::tr!("读取插件定价失败"))?;
-        let (official, third) = crate::price_sources::declared_sources(&plugins)?;
+        .map(|(plugins, _)| plugins)
+        .unwrap_or_else(|_| {
+            snapshot_errors.push(crate::tr!("读取插件定价失败"));
+            Vec::new()
+        });
+        mapping.maps = crate::price_sources::model_maps(&plugins);
+        let (official, third) =
+            crate::price_sources::declared_sources(&plugins).unwrap_or_else(|error| {
+                snapshot_errors.push(error);
+                Default::default()
+            });
         for (source, category) in official
             .iter()
             .map(|s| (s, crate::tr!("官方实时价")))
@@ -550,6 +827,14 @@ fn load_pricing_snapshot(data_dir: &Path, db_path: &Path) -> Result<LoadedPricin
                     });
             }
         }
+        let owners = crate::pricing_sync::plugin_price_owners(
+            plugins
+                .iter()
+                .filter(|p| p.authorized())
+                .filter_map(|p| p.manifest.as_ref()),
+        );
+        let mut plugins = plugins;
+        plugins.sort_by(|a, b| a.id.cmp(&b.id));
         for p in plugins.into_iter().filter(|p| p.authorized()) {
             let Some(info) = p.manifest.as_ref().map(|m| &m.plugin) else {
                 continue;
@@ -557,51 +842,24 @@ fn load_pricing_snapshot(data_dir: &Path, db_path: &Path) -> Result<LoadedPricin
             let Some(raw) = info.prices_json.as_deref() else {
                 continue;
             };
-            let embedded = crate::pricing_sync::parse_embedded_prices(&p.source, raw)
-                .map_err(|e| e.to_string())?;
-            let scoped = crate::pricing_sync::effective_plugin_price_table(
-                &builtin,
-                override_error.is_none().then_some(&overrides),
-                &embedded,
-                info.prices_priority,
-            )
-            .map_err(|e| e.to_string())?;
-            let matcher = pricing::PriceMatcher::new(std::sync::Arc::new(scoped));
-            for sub in &embedded.models {
-                let model = matcher
-                    .find(Some(&sub.provider), &sub.id)
-                    .or_else(|| {
-                        sub.matches
-                            .iter()
-                            .find_map(|alias| matcher.find(Some(&sub.provider), alias))
-                    })
-                    .map(|(m, _)| m)
-                    .unwrap_or(sub);
-                let mut row = model.clone();
-                // Virtual IDs cannot alias any serializable pricing ID (NUL is not a valid match name).
-                row.id = format!("\0plugin:{}:{}", p.id, sub.id);
-                let tier = if row.source_url == sub.source_url {
-                    if info.prices_priority {
-                        crate::tr!("优先内置价")
-                    } else {
-                        crate::tr!("补充内置价")
-                    }
-                } else if overrides
-                    .models
-                    .iter()
-                    .any(|m| m.source_url == row.source_url && m.id == model.id)
-                {
-                    crate::tr!("用户定价")
-                } else if let Some(source) = cached_sources.get(&row.source_url) {
-                    source.label.clone()
-                } else {
-                    crate::tr!("官方离线快照")
-                };
-                private_rows.insert(row.id.clone(), (format!("{} · {tier}", p.id), row));
-            }
+            let result =
+                crate::pricing_sync::parse_embedded_prices(&p.source, raw).and_then(|embedded| {
+                    crate::pricing_sync::append_plugin_prices(
+                        &effective,
+                        override_error.is_none().then_some(&overrides),
+                        &embedded,
+                        &p.id,
+                        &owners,
+                    )
+                });
+            apply_plugin_result(&mut effective, snapshot_errors, &p.id, result);
         }
     }
+    let matcher = mapping.matcher(&effective, &overrides)?;
+    let unpriced = mapping.classify(&matcher, counts);
+    mapping.index = Some(model::MatcherIndex(std::sync::Arc::new(matcher)));
     Ok(LoadedPricingData {
+        mapping,
         cached_sources,
         private_rows,
         builtin,
@@ -613,6 +871,18 @@ fn load_pricing_snapshot(data_dir: &Path, db_path: &Path) -> Result<LoadedPricin
     })
 }
 
+fn apply_plugin_result(
+    effective: &mut PriceTable,
+    errors: &mut Vec<String>,
+    id: &str,
+    result: Result<PriceTable, pricing::PriceError>,
+) {
+    match result {
+        Ok(table) => *effective = table,
+        Err(error) => errors.push(format!("{id}：{error}")),
+    }
+}
+
 fn today_date() -> jiff::civil::Date {
     Zoned::now().date()
 }
@@ -620,6 +890,107 @@ fn today_date() -> jiff::civil::Date {
 fn bind_callbacks(window: &MainWindow, weak: Weak<RefCell<Pricing>>) {
     let data = window.global::<PricingData>();
 
+    {
+        let weak = weak.clone();
+        data.on_follow_remove(move || {
+            if let Some(module) = weak.upgrade() {
+                let mut m = module.borrow_mut();
+                m.save_follow(true);
+            }
+        });
+    }
+    {
+        let weak = weak.clone();
+        data.on_follow_confirm(move || {
+            if let Some(module) = weak.upgrade() {
+                let mut m = module.borrow_mut();
+                m.save_follow(false);
+            }
+        });
+    }
+    {
+        let weak = weak.clone();
+        data.on_follow_cancel(move || {
+            if let Some(module) = weak.upgrade() {
+                let mut m = module.borrow_mut();
+                if m.state.saving {
+                    return;
+                }
+                m.state.close_picker();
+                m.sync_all(false);
+            }
+        });
+    }
+    {
+        let weak = weak.clone();
+        data.on_follow_move(move |delta| {
+            if let Some(module) = weak.upgrade() {
+                let mut m = module.borrow_mut();
+                if m.state.saving {
+                    return;
+                }
+                m.select_follow_option(delta, true);
+            }
+        });
+    }
+    {
+        let weak = weak.clone();
+        data.on_follow_select(move |idx| {
+            if let Some(module) = weak.upgrade() {
+                let mut m = module.borrow_mut();
+                if m.state.saving {
+                    return;
+                }
+                m.select_follow_option(idx, false);
+            }
+        });
+    }
+    {
+        let weak = weak.clone();
+        data.on_follow_search_changed(move |q| {
+            if let Some(module) = weak.upgrade() {
+                let mut m = module.borrow_mut();
+                if m.state.saving {
+                    return;
+                }
+                if let Some(p) = &mut m.state.picker {
+                    p.query = q.to_string();
+                }
+                if let Some(window) = m.context.window.upgrade() {
+                    sync_follow(&window.global::<PricingData>(), &m.state);
+                }
+            }
+        });
+    }
+    {
+        let weak = weak.clone();
+        data.on_follow_start(move || {
+            if let Some(module) = weak.upgrade() {
+                let mut m = module.borrow_mut();
+                if m.state.saving {
+                    return;
+                }
+                m.state.start_follow();
+                m.sync_all(false);
+            }
+        });
+    }
+    {
+        let weak = weak.clone();
+        data.on_select_mapped(move |idx| {
+            if let Some(module) = weak.upgrade() {
+                let mut m = module.borrow_mut();
+                if m.state.saving {
+                    return;
+                }
+                if let Some(name) = m.state.filtered_mapped().get(idx as usize).map(|r| r.key()) {
+                    m.state.selection = Selection::Mapped(name);
+                    m.state.cancel_edit();
+                }
+                m.sync_all(false);
+            }
+        });
+    }
     {
         let weak = weak.clone();
         data.on_poll_background(move || {
@@ -733,12 +1104,15 @@ fn bind_callbacks(window: &MainWindow, weak: Weak<RefCell<Pricing>>) {
         data.on_restore_builtin(move || {
             if let Some(module) = weak.upgrade() {
                 let mut m = module.borrow_mut();
+                if m.state.saving {
+                    return;
+                }
                 let Some(id) = m.state.selected_model().map(|model| model.id.clone()) else {
                     return;
                 };
                 match m.state.prepare_remove_override(&id) {
-                    Ok((overrides, effective)) => {
-                        m.spawn_save(overrides, effective, Some(id));
+                    Ok((overrides, _)) => {
+                        m.spawn_save(overrides, id.clone(), Some(id));
                     }
                     Err(error) => {
                         m.state.fail_save(error);
@@ -754,12 +1128,15 @@ fn bind_callbacks(window: &MainWindow, weak: Weak<RefCell<Pricing>>) {
         data.on_delete_custom(move || {
             if let Some(module) = weak.upgrade() {
                 let mut m = module.borrow_mut();
+                if m.state.saving {
+                    return;
+                }
                 let Some(id) = m.state.selected_model().map(|model| model.id.clone()) else {
                     return;
                 };
                 match m.state.prepare_remove_override(&id) {
-                    Ok((overrides, effective)) => {
-                        m.spawn_save(overrides, effective, None);
+                    Ok((overrides, _)) => {
+                        m.spawn_save(overrides, id, None);
                     }
                     Err(error) => {
                         m.state.fail_save(error);
@@ -1042,9 +1419,12 @@ fn bind_callbacks(window: &MainWindow, weak: Weak<RefCell<Pricing>>) {
         data.on_save_edit(move || {
             if let Some(module) = weak.upgrade() {
                 let mut m = module.borrow_mut();
+                if m.state.saving {
+                    return;
+                }
                 match m.state.prepare_save() {
-                    Some((overrides, effective, model_id)) => {
-                        m.spawn_save(overrides, effective, Some(model_id));
+                    Some((overrides, _, model_id)) => {
+                        m.spawn_save(overrides, model_id.clone(), Some(model_id));
                     }
                     None => {
                         m.sync_all(true);
@@ -1084,10 +1464,159 @@ fn sync_options(window: &MainWindow) {
     data.set_service_tier_options(ModelRc::new(VecModel::from(tier_opts)));
 }
 
+// 先移除消失的键，避免删除一行时把后续所有行当作移动。重复键按出现次序配对。
+fn sync_rows<T, K>(
+    current: ModelRc<T>,
+    rows: Vec<T>,
+    key: impl Fn(&T) -> K,
+    merge: impl Fn(&T, &mut T),
+) -> ModelRc<T>
+where
+    T: Clone + PartialEq + 'static,
+    K: Eq + std::hash::Hash,
+{
+    let Some(model) = current.as_any().downcast_ref::<VecModel<T>>() else {
+        return ModelRc::new(VecModel::from(rows));
+    };
+    // 以键索引旧项；相同键按出现顺序配对，内嵌模型沿用对应旧行。
+    let mut old_by_key = std::collections::HashMap::<K, std::collections::VecDeque<T>>::new();
+    for row in model.iter() {
+        old_by_key.entry(key(&row)).or_default().push_back(row);
+    }
+    let mut rows = rows;
+    for row in &mut rows {
+        if let Some(old) = old_by_key.get_mut(&key(row)).and_then(|q| q.pop_front()) {
+            merge(&old, row);
+        }
+    }
+    // 两端未变化的行不搬动。单次增删保留虚拟列表位置，大批重排直接逐槽更新。
+    let mut start = 0;
+    let old_len = model.row_count();
+    while start < old_len.min(rows.len()) && model.row_data(start).as_ref() == rows.get(start) {
+        start += 1;
+    }
+    let mut suffix = 0;
+    while suffix < old_len.min(rows.len()) - start
+        && model.row_data(old_len - suffix - 1).as_ref() == rows.get(rows.len() - suffix - 1)
+    {
+        suffix += 1;
+    }
+    let end = rows.len() - suffix;
+    let old_end = old_len - suffix;
+    if end == start && old_end == start + 1 {
+        model.remove(start);
+    } else if old_end == start && end == start + 1 {
+        model.insert(start, rows[start].clone());
+    } else {
+        // 数量相同时按位置替换；数量变化时只在尾部增删，不反复移动中间大片数据。
+        for (i, row) in rows
+            .iter()
+            .enumerate()
+            .take(if rows.len() == old_len {
+                end
+            } else {
+                rows.len().min(old_len)
+            })
+            .skip(start)
+        {
+            if model.row_data(i).as_ref() != Some(row) {
+                model.set_row_data(i, row.clone());
+            }
+        }
+        if rows.len() > old_len {
+            model.extend(rows.into_iter().skip(old_len));
+        } else {
+            for i in (rows.len()..old_len).rev() {
+                model.remove(i);
+            }
+        }
+    }
+    current
+}
+
+fn sync_values<T: Clone + PartialEq + 'static>(old: &ModelRc<T>, new: &mut ModelRc<T>) {
+    *new = sync_rows(old.clone(), new.iter().collect(), |_| (), |_, _| {});
+}
+
+fn merge_group(old: &PricingGroupCard, new: &mut PricingGroupCard) {
+    sync_values(&old.chart_thresholds, &mut new.chart_thresholds);
+    sync_values(&old.chart_x_labels, &mut new.chart_x_labels);
+    new.tiers = sync_rows(
+        old.tiers.clone(),
+        new.tiers.iter().collect(),
+        |tier| tier.tier_label.clone(),
+        |a, b| sync_values(&a.off_peak_prices, &mut b.off_peak_prices),
+    );
+}
+
+fn sync_sources(data: &PricingData<'_>, rows: Vec<PriceSourceRow>) {
+    let old = data.get_source_rows();
+    let next = sync_rows(old.clone(), rows, |r| r.url.clone(), |_, _| {});
+    if next != old {
+        data.set_source_rows(next);
+    }
+}
+
+fn follow_price(model: &pricing::PriceModel, now: Timestamp) -> String {
+    let tier = model
+        .groups
+        .iter()
+        .filter(|g| g.service_tier == ::model::ServiceTier::Standard && g.from.timestamp() <= now)
+        .max_by_key(|g| g.from.timestamp())
+        .and_then(|g| g.tiers.first());
+    let price = |v: Option<i64>| {
+        v.map(|n| format_micro_price(n, model.currency))
+            .unwrap_or_else(|| "—".into())
+    };
+    format!(
+        "{} / {}",
+        price(tier.and_then(|t| t.input)),
+        price(tier.and_then(|t| t.output))
+    )
+}
+
+fn sync_follow(data: &PricingData<'_>, state: &PricingState) {
+    let picker = state.picker.as_ref();
+    let query = picker.map_or("", |p| p.query.as_str());
+    if data.get_follow_query().as_str() != query {
+        data.set_follow_query(query.into());
+    }
+    data.set_follow_saving(picker.is_some() && state.saving);
+    data.set_follow_error(if picker.is_some() {
+        state.save_error.as_deref().unwrap_or_default().into()
+    } else {
+        SharedString::new()
+    });
+    let now = Timestamp::now();
+    let options: Vec<_> = state
+        .options()
+        .into_iter()
+        .map(|m| PricingFollowOption {
+            id: m.id.as_str().into(),
+            provider: m.provider.as_str().into(),
+            price_text: follow_price(m, now).into(),
+            selected: picker.and_then(|p| p.target.as_ref()) == Some(&m.id),
+        })
+        .collect();
+    let index = options
+        .iter()
+        .position(|o| o.selected)
+        .map_or(-1, |i| i as i32);
+    data.set_follow_source(picker.map_or("", |p| p.source.as_str()).into());
+    data.set_follow_selected_index(index);
+    data.set_follow_can_save(!state.saving && index >= 0);
+    let old = data.get_follow_options();
+    let next = sync_rows(old.clone(), options, |o| o.id.clone(), |_, _| {});
+    if old != next {
+        data.set_follow_options(next);
+    }
+    data.set_follow_open(picker.is_some());
+}
+
 /// 将 `PricingState` 同步到 `PricingData`（供运行时与离屏渲染测试共用）。
 pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor: bool) {
     let data = window.global::<PricingData>();
-    if state.source_report.checked_at.is_empty() && !state.cached_sources.is_empty() {
+    if state.source_report.checked_at.is_empty() && state.source_report.rows.is_empty() {
         let zone = TimeZone::system();
         if let Some(last) = state
             .cached_sources
@@ -1096,13 +1625,15 @@ pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor:
             .max()
         {
             data.set_last_fetch(fetch_time(last, &zone).into());
+        } else {
+            data.set_last_fetch(SharedString::new());
         }
         let rows: Vec<_> = state
             .cached_sources
             .iter()
             .map(|(url, source)| cached_source_row(url, source, &zone))
             .collect();
-        data.set_source_rows(ModelRc::new(VecModel::from(rows)));
+        sync_sources(&data, rows);
     }
 
     match &state.load_state {
@@ -1139,6 +1670,54 @@ pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor:
         })
         .collect();
 
+    let mapped: Vec<_> = state
+        .filtered_mapped()
+        .into_iter()
+        .map(|r| PricingMappedItem {
+            model: r.model.as_str().into(),
+            requests_text: format_thousands(r.requests).into(),
+            target: r.target.as_str().into(),
+            following: r.following,
+            missing: r.missing,
+            selected: matches!(&state.selection,Selection::Mapped(key) if r.matches(key)),
+        })
+        .collect();
+    let selected = mapped.iter().find(|r| r.selected);
+    data.set_has_selected_mapped(selected.is_some());
+    data.set_selected_mapped(selected.cloned().unwrap_or_default());
+    let mapped_empty = mapped.is_empty();
+    let old = data.get_mapped_models();
+    let next = sync_rows(
+        old.clone(),
+        mapped,
+        |r| (r.model.clone(), r.target.clone(), r.following),
+        |_, _| {},
+    );
+    if old != next {
+        data.set_mapped_models(next);
+    }
+    let ids: std::collections::HashSet<_> = state
+        .effective
+        .models
+        .iter()
+        .map(|m| m.id.to_lowercase())
+        .collect();
+    let follow = |name: &str| -> (SharedString, bool) {
+        state
+            .mapping
+            .link(name)
+            .map(|l| {
+                (
+                    l.target.as_str().into(),
+                    !ids.contains(&l.target.to_lowercase()),
+                )
+            })
+            .unwrap_or_default()
+    };
+    let (target, missing) = state.selected_name().map(follow).unwrap_or_default();
+    data.set_selected_follow_target(target);
+    data.set_selected_follow_missing(missing);
+    sync_follow(&data, state);
     let models = state.filtered_models();
     let overrides: std::collections::HashSet<&str> = state
         .overrides
@@ -1163,7 +1742,10 @@ pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor:
             };
             let label = source_label(model, state, origin);
             let checked = checked_text(state, model, origin);
+            let (follow_target, follow_missing) = follow(id);
             PricingModelItem {
+                follow_target,
+                follow_missing,
                 metadata: format!("{label} · {} · {checked}", model.source_url).into(),
                 provenance: label.into(),
                 id: id.into(),
@@ -1175,9 +1757,17 @@ pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor:
         })
         .collect();
 
-    data.set_list_empty(unpriced_items.is_empty() && model_items.is_empty());
-    data.set_unpriced_models(ModelRc::new(VecModel::from(unpriced_items)));
-    data.set_models(ModelRc::new(VecModel::from(model_items)));
+    data.set_list_empty(mapped_empty && unpriced_items.is_empty() && model_items.is_empty());
+    let old = data.get_unpriced_models();
+    let next = sync_rows(old.clone(), unpriced_items, |r| r.model.clone(), |_, _| {});
+    if next != old {
+        data.set_unpriced_models(next);
+    }
+    let old = data.get_models();
+    let next = sync_rows(old.clone(), model_items, |r| r.id.clone(), |_, _| {});
+    if next != old {
+        data.set_models(next);
+    }
 
     // 右栏：未定价预览或模型详情
     if let Some(unpriced_item) = state.selected_unpriced() {
@@ -1192,7 +1782,16 @@ pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor:
         let mut detail = build_detail(model, origin, &jiff::tz::TimeZone::system());
         detail.provenance = source_label(model, state, origin).into();
         detail.checked = checked_text(state, model, origin).into();
-        data.set_detail(detail);
+        let old = data.get_detail();
+        detail.groups = sync_rows(
+            old.groups.clone(),
+            detail.groups.iter().collect(),
+            |g| (g.from_date.clone(), g.service_tier.clone()),
+            merge_group,
+        );
+        if detail != old {
+            data.set_detail(detail);
+        }
     } else {
         data.set_has_selected_unpriced(false);
         data.set_has_selected_model(false);
@@ -1200,7 +1799,11 @@ pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor:
 
     // 编辑状态
     data.set_saving(state.saving);
-    data.set_save_error(state.save_error.as_deref().unwrap_or_default().into());
+    data.set_save_error(if state.picker.is_none() {
+        state.save_error.as_deref().unwrap_or_default().into()
+    } else {
+        SharedString::new()
+    });
     data.set_editing(state.editor.is_some());
 
     if rebuild_editor && let Some(editor) = state.editor.as_ref() {
@@ -1542,9 +2145,10 @@ mod snapshot_race_tests {
         }
     }
 
-    fn snapshot(input: i64, today: Date) -> LoadedPricingData {
+    pub(super) fn snapshot(input: i64, today: Date) -> LoadedPricingData {
         let table = prices(input, today);
         LoadedPricingData {
+            mapping: Default::default(),
             builtin: table.clone(),
             overrides: table.clone(),
             effective: table,
@@ -1573,6 +2177,7 @@ mod snapshot_race_tests {
         assert_eq!(state.load_state, LoadState::Ready);
 
         let late_error = BackgroundEvent::Loaded {
+            errors: Vec::new(),
             seq: stale,
             result: Err("stale load error".into()),
         };
@@ -1587,11 +2192,8 @@ mod snapshot_race_tests {
             .apply_event(
                 &mut state,
                 BackgroundEvent::Saved {
-                    result: Ok((
-                        prices(900, today),
-                        prices(900, today),
-                        Some("example".into()),
-                    )),
+                    edit_seq: 1,
+                    result: Ok(Some("example".into())),
                 },
                 today,
             )
@@ -1602,8 +2204,9 @@ mod snapshot_race_tests {
 
         // The stale snapshot can even arrive in the same dispatch loop after Saved.
         let late_snapshot = BackgroundEvent::Loaded {
+            errors: Vec::new(),
             seq: stale,
-            result: Ok(snapshot(100, today)),
+            result: Ok(Box::new(snapshot(100, today))),
         };
         assert!(
             reload
@@ -1612,26 +2215,26 @@ mod snapshot_race_tests {
         );
         assert_eq!(
             state.overrides.models[0].groups[0].tiers[0].input,
-            Some(900)
+            Some(100)
         );
         assert_eq!(
             state.effective.models[0].groups[0].tiers[0].input,
-            Some(900)
+            Some(100)
         );
         assert!(reload.can_flush(&state));
 
         let fresh = reload.begin_load(&mut state).unwrap();
         assert_ne!(fresh, stale);
         assert!(!reload.pending);
-        let mut refreshed = snapshot(900, today);
-        refreshed.update_error = Some("fresh source status".into());
+        let refreshed = snapshot(900, today);
         assert!(
             reload
                 .apply_event(
                     &mut state,
                     BackgroundEvent::Loaded {
+                        errors: Vec::new(),
                         seq: fresh,
-                        result: Ok(refreshed),
+                        result: Ok(Box::new(refreshed)),
                     },
                     today,
                 )
@@ -1642,11 +2245,15 @@ mod snapshot_race_tests {
             Some(900)
         );
         assert_eq!(state.source_report.checked_at, "latest source check");
-        assert_eq!(state.update_error.as_deref(), Some("fresh source status"));
+        assert_eq!(
+            state.effective.models[0].groups[0].tiers[0].input,
+            Some(900)
+        );
+        assert!(state.update_error.is_none());
     }
 
     #[test]
-    fn failed_save_keeps_pending_source_reload_until_editor_closes() {
+    fn failed_save_allows_pending_reload_without_closing_editor() {
         let today = date(2026, 12, 22);
         let mut state = PricingState::default();
         let mut reload = SnapshotReload::default();
@@ -1659,6 +2266,7 @@ mod snapshot_race_tests {
                 .apply_event(
                     &mut state,
                     BackgroundEvent::Saved {
+                        edit_seq: 1,
                         result: Err("disk write failed".into()),
                     },
                     today,
@@ -1669,7 +2277,7 @@ mod snapshot_race_tests {
         assert_eq!(state.save_error.as_deref(), Some("disk write failed"));
         assert!(state.editor.is_some());
         assert!(reload.pending);
-        assert!(!reload.can_flush(&state));
+        assert!(reload.can_flush(&state));
         state.cancel_edit();
         assert!(reload.can_flush(&state));
     }

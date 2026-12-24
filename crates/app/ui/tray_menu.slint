@@ -2,6 +2,8 @@
 // 宽 160、菜单项高 40、文字 lg 字号；悬停与按下项为 hover-surface 底。
 // 圆角与外边框由宿主交给系统合成器（ui.md §4），合成器不支持时画 1 px window-border 边框。
 import { FocusPolicy, ReleaseTouchArea } from "widgets/focus_policy.slint";
+import { CenterText } from "widgets/center_text.slint";
+import { NumMetricsProbe } from "widgets/num_text.slint";
 import { Theme } from "theme.slint";
 
 // 单个菜单项：悬停与按下为 hover-surface 底，键盘可聚焦并用空格或回车激活。
@@ -28,7 +30,7 @@ component TrayMenuItem {
         height: 100%;
         background: Theme.hover_surface.mix(Theme.transparent_color, root.hover_t);
 
-        Text {
+        CenterText {
             x: Theme.space_16;
             width: parent.width - Theme.space_16 * 2;
             height: parent.height;
@@ -36,9 +38,7 @@ component TrayMenuItem {
             color: Theme.text;
             font-size: Theme.font_size_lg;
             font-family: Theme.font_ui;
-            wrap: no-wrap;
             overflow: elide;
-            vertical-alignment: center;
         }
 
         i-touch := ReleaseTouchArea {
@@ -99,6 +99,8 @@ export component TrayMenuWindow inherits Window {
     private property <int> release-seq: FocusPolicy.release_seq;
     changed release-seq => { i-focus.focus(); }
     forward-focus: i-focus;
+
+    NumMetricsProbe { }
 
     i-focus := FocusScope {
         width: 100%;

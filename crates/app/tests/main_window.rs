@@ -893,3 +893,247 @@ fn settings_nav_button_keeps_settings_open_when_clicked_again() {
     assert_eq!(toggles.get(), 1);
     win.hide().unwrap();
 }
+
+fn measure_title_ink_x_bounds(
+    pixels: &[[u8; 3]],
+    width: u32,
+    x_range: std::ops::Range<usize>,
+    y_range: std::ops::Range<usize>,
+    surface: [u8; 3],
+) -> Option<(usize, usize)> {
+    let mut left = None;
+    let mut right = None;
+    for y in y_range {
+        for x in x_range.clone() {
+            if rgb_dist(pixels[y * width as usize + x], surface) > 16 {
+                left = Some(left.map_or(x, |m: usize| m.min(x)));
+                right = Some(right.map_or(x, |m: usize| m.max(x)));
+            }
+        }
+    }
+    left.zip(right)
+}
+
+#[test]
+fn title_group_is_horizontally_centered_in_normal_and_new_states() {
+    common::init_resources();
+    let rig = ClockRig::new(1085, 732);
+    let win = MainWindow::new().unwrap();
+    let theme = win.global::<Theme>();
+    theme.set_mode(ThemeMode::Light);
+    theme.set_reduce_motion(true);
+    win.set_update_current_version("0.1.1".into());
+    win.set_update_has_new_version(false);
+    win.show().unwrap();
+
+    let surface = color_rgb(theme.get_surface());
+    let title_h = theme.get_titlebar_height().round() as usize;
+    let center = 1085.0 / 2.0;
+
+    // 普通态：Pikatok + 版本号整体水平居中
+    let (w, _, normal_pixels) = rig.draw();
+    let (normal_l, normal_r) =
+        measure_title_ink_x_bounds(&normal_pixels, w, 280..860, 1..title_h - 1, surface)
+            .expect("普通态标题栏应有可见墨迹");
+    let normal_center = (normal_l + normal_r + 1) as f64 / 2.0;
+    assert!(
+        (normal_center - center).abs() <= 0.5,
+        "普通态标题整体水平中心偏差过大：bounds=({normal_l}, {normal_r}), center={normal_center}, expected={center}"
+    );
+
+    // 带 New 态：Pikatok + New 标签整体水平居中
+    win.set_update_has_new_version(true);
+    win.set_update_new_version("0.1.2".into());
+    let (w, _, new_pixels) = rig.draw();
+    let (new_l, new_r) =
+        measure_title_ink_x_bounds(&new_pixels, w, 280..860, 1..title_h - 1, surface)
+            .expect("带 New 态标题栏应有可见墨迹");
+    let new_center = (new_l + new_r + 1) as f64 / 2.0;
+    assert!(
+        (new_center - center).abs() <= 0.5,
+        "带 New 态标题整体水平中心偏差过大：bounds=({new_l}, {new_r}), center={new_center}, expected={center}"
+    );
+
+    win.hide().unwrap();
+}
+
+fn measure_ink_y_bounds(
+    pixels: &[[u8; 3]],
+    width: u32,
+    x_range: std::ops::Range<usize>,
+    y_range: std::ops::Range<usize>,
+    bg: [u8; 3],
+    threshold: u32,
+) -> Option<(usize, usize)> {
+    let mut top = None;
+    let mut bottom = None;
+    for y in y_range {
+        for x in x_range.clone() {
+            if rgb_dist(pixels[y * width as usize + x], bg) > threshold {
+                top = Some(top.map_or(y, |m: usize| m.min(y)));
+                bottom = Some(bottom.map_or(y, |m: usize| m.max(y)));
+            }
+        }
+    }
+    top.zip(bottom)
+}
+
+#[test]
+fn new_badge_spacing_and_vertical_alignment_across_scales() {
+    common::init_resources();
+    let rig = ClockRig::new(1085, 732);
+    let win = MainWindow::new().unwrap();
+    let theme = win.global::<Theme>();
+    theme.set_mode(ThemeMode::Light);
+    theme.set_reduce_motion(true);
+    win.set_update_current_version("0.1.1".into());
+    win.set_update_has_new_version(true);
+    win.set_update_new_version("0.1.2".into());
+    win.show().unwrap();
+
+    let surface = color_rgb(theme.get_surface());
+    let badge_bg = color_rgb(theme.get_badge_new());
+    let title_h_logical = theme.get_titlebar_height();
+    let logical_w = 1085.0_f32;
+    let logical_h = 732.0_f32;
+
+    for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+        win.window()
+            .dispatch_event(WindowEvent::ScaleFactorChanged {
+                scale_factor: scale,
+            });
+        rig.win.set_size(PhysicalSize::new(
+            (logical_w * scale).round() as u32,
+            (logical_h * scale).round() as u32,
+        ));
+        let (w, _, pixels) = rig.draw();
+        let px = |x: usize, y: usize| pixels[y * w as usize + x];
+        let title_h = (title_h_logical * scale).round() as usize;
+        let scan_x_start = (logical_w * 0.3 * scale).round() as usize;
+        let scan_x_end = (logical_w * 0.8 * scale).round() as usize;
+
+        // 定位 New 标签矩形的粗略范围
+        let mut bl_raw = None;
+        let mut br_raw = None;
+        let mut bt_raw = None;
+        let mut bb_raw = None;
+        for y in 1..title_h - 1 {
+            for x in scan_x_start..scan_x_end {
+                if rgb_dist(px(x, y), badge_bg) <= 24 {
+                    bl_raw = Some(bl_raw.map_or(x, |m: usize| m.min(x)));
+                    br_raw = Some(br_raw.map_or(x, |m: usize| m.max(x)));
+                    bt_raw = Some(bt_raw.map_or(y, |m: usize| m.min(y)));
+                    bb_raw = Some(bb_raw.map_or(y, |m: usize| m.max(y)));
+                }
+            }
+        }
+        let (bl_raw, br_raw, bt_raw, bb_raw) = (
+            bl_raw.expect("应找到 New 标签左边界"),
+            br_raw.expect("应找到 New 标签右边界"),
+            bt_raw.expect("应找到 New 标签上边界"),
+            bb_raw.expect("应找到 New 标签下边界"),
+        );
+
+        // 在直边处按与底色/标签色的距离确定抗锯齿后的精确边界
+        let is_badge = |c: [u8; 3]| rgb_dist(c, badge_bg) <= rgb_dist(c, surface);
+        let y_mid = (bt_raw + bb_raw) / 2;
+        let x_mid = (bl_raw + br_raw) / 2;
+        let badge_l = (bl_raw.saturating_sub(3)..=bl_raw + 3)
+            .find(|&x| is_badge(px(x, y_mid)))
+            .expect("应测到 New 标签精确左缘");
+        let badge_r = (br_raw.saturating_sub(3)..=br_raw + 3)
+            .rfind(|&x| is_badge(px(x, y_mid)))
+            .expect("应测到 New 标签精确右缘");
+        let badge_t = (bt_raw.saturating_sub(3)..=bt_raw + 3)
+            .find(|&y| is_badge(px(x_mid, y)))
+            .expect("应测到 New 标签精确上缘");
+        let badge_b = (bb_raw.saturating_sub(3)..=bb_raw + 3)
+            .rfind(|&y| is_badge(px(x_mid, y)))
+            .expect("应测到 New 标签精确下缘");
+
+        // 在标签内部按列收集可见墨迹，最左连续段为箭头，其余为 "New"
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut x = badge_l + 1;
+        while x < badge_r {
+            let has_ink = (badge_t + 1..badge_b).any(|y| rgb_dist(px(x, y), badge_bg) > 32);
+            if has_ink {
+                let start = x;
+                while x + 1 < badge_r
+                    && (badge_t + 1..badge_b).any(|y| rgb_dist(px(x + 1, y), badge_bg) > 32)
+                {
+                    x += 1;
+                }
+                runs.push((start, x));
+            }
+            x += 1;
+        }
+        assert!(
+            runs.len() >= 2,
+            "缩放 {scale} 下 New 标签内应分别测到箭头与文字：{runs:?}"
+        );
+        let (arrow_l, arrow_r) = runs[0];
+        let text_l = runs[1].0;
+        let text_r = runs.last().unwrap().1;
+
+        let s = f64::from(scale);
+        let gap = (text_l - arrow_r - 1) as f64 / s;
+        let left_pad = (arrow_l - badge_l) as f64 / s;
+        let right_pad = (badge_r - text_r) as f64 / s;
+        assert!(
+            (gap - 3.0).abs() <= 0.75,
+            "缩放 {scale} 下箭头与文字可见间距应为 3 ± 0.75 逻辑 px：实测 {gap:.2} (arrow_r={arrow_r}, text_l={text_l})"
+        );
+        assert!(
+            (left_pad - right_pad).abs() <= 0.75,
+            "缩放 {scale} 下 New 标签左右可见留白差应 ≤ 0.75 逻辑 px：left={left_pad:.2}, right={right_pad:.2}"
+        );
+
+        let badge_cy = (badge_t + badge_b + 1) as f64 / 2.0 / s;
+        let (arrow_t, arrow_b) = measure_ink_y_bounds(
+            &pixels,
+            w,
+            arrow_l..arrow_r + 1,
+            badge_t + 1..badge_b,
+            badge_bg,
+            32,
+        )
+        .expect("应测到箭头垂直墨迹");
+        let arrow_cy = (arrow_t + arrow_b + 1) as f64 / 2.0 / s;
+        let (text_t, text_b) = measure_ink_y_bounds(
+            &pixels,
+            w,
+            text_l..text_r + 1,
+            badge_t + 1..badge_b,
+            badge_bg,
+            32,
+        )
+        .expect("应测到 New 文字垂直墨迹");
+        let text_cy = (text_t + text_b + 1) as f64 / 2.0 / s;
+        let name_x_start = badge_l.saturating_sub((120.0 * scale).round() as usize);
+        let (name_t, name_b) = measure_ink_y_bounds(
+            &pixels,
+            w,
+            name_x_start..badge_l,
+            1..title_h - 1,
+            surface,
+            16,
+        )
+        .expect("应测到 Pikatok 文字垂直墨迹");
+        let name_cy = (name_t + name_b + 1) as f64 / 2.0 / s;
+
+        assert!(
+            (badge_cy - name_cy).abs() <= 0.5,
+            "缩放 {scale} 下 New 标签与 Pikatok 垂直中心差应 ≤ 0.5 逻辑 px：badge={badge_cy:.2}, name={name_cy:.2}"
+        );
+        assert!(
+            (text_cy - badge_cy).abs() <= 0.5,
+            "缩放 {scale} 下 New 文字与标签垂直中心差应 ≤ 0.5 逻辑 px：text={text_cy:.2}, badge={badge_cy:.2}"
+        );
+        assert!(
+            (arrow_cy - badge_cy).abs() <= 0.5,
+            "缩放 {scale} 下箭头与标签垂直中心差应 ≤ 0.5 逻辑 px：arrow={arrow_cy:.2}, badge={badge_cy:.2}"
+        );
+    }
+
+    win.hide().unwrap();
+}

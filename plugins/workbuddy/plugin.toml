@@ -37,7 +37,6 @@ set = { session_title = { path = "/aiTitle" } }
 when = [{ path = "/sessionId", exists = true }]
 set = { session = { path = "/sessionId" } }
 
-# 去掉 custom-local: 前缀后再计价。
 [[stream.rule]]
 when = [{ path = "/providerData/rawUsage/prompt_tokens", exists = true }]
 on_duplicate = "ignore"
@@ -46,7 +45,7 @@ on_duplicate = "ignore"
 duration_ms = { path = "/providerData/rawUsage/model_calls/0/duration_ms" }
 first_token_ms = { path = "/providerData/rawUsage/model_calls/0/time_to_first_token_ms" }
 timestamp = { path = "/timestamp", time = "unix_ms" }
-model = { regex = { path = "/providerData/model" }, pattern = "^(?:custom-local:)?(.+)$", group = 1 }
+model = { path = "/providerData/model" }
 dedup = [{ ctx = "session" }, { path = "/id" }]
 input = { sub = [
   { path = "/providerData/rawUsage/prompt_tokens" },
@@ -124,7 +123,7 @@ on_duplicate = "ignore"
 duration_ms = { path = "/providerData/rawUsage/model_calls/0/duration_ms" }
 first_token_ms = { path = "/providerData/rawUsage/model_calls/0/time_to_first_token_ms" }
 timestamp = { path = "/timestamp", time = "unix_ms" }
-model = { regex = { path = "/providerData/model" }, pattern = "^(?:custom-local:)?(.+)$", group = 1 }
+model = { path = "/providerData/model" }
 dedup = [{ ctx = "session" }, { path = "/id" }]
 input = { sub = [
   { path = "/providerData/rawUsage/prompt_tokens" },
@@ -331,10 +330,15 @@ provider = "tencent"
 first_party = true
 format = "table"
 required_headers = ["Model (API Parameter)", "Input Tokens (USD / million tokens)", "Output Tokens (USD / million tokens)", "Cache (USD / million tokens)"]
-filters = {"Model (API Parameter)" = "^hy(?:3|4(?:-flash|-preview)?)(?: \\(To Be Discontinued\\))?$"}
+filters = {"Model (API Parameter)" = "(?i)^hy[a-z0-9._-]+(?: \\(To Be Discontinued\\))?$"}
 fields = {"model" = "Model (API Parameter)", "input" = "Input Tokens (USD / million tokens)", "output" = "Output Tokens (USD / million tokens)", "cache_read" = "Cache (USD / million tokens)"}
+exclude = {"Model (API Parameter)" = "(?i)(?:^|[-_./])(?:image|audio|speech|voice|tts|asr|embed(?:ding)?s?|video|rerank(?:er)?|realtime)(?:[-_./0-9]|$)"}
 required_models = ["hy4", "hy4-flash"]
 
 [[pricing.source.model_rewrites]]
 pattern = " \\(to be discontinued\\)$"
 replacement = ""
+
+[[pricing.model_map]]
+pattern = "^custom-local:(.+)$"
+model = "$1"

@@ -22,6 +22,7 @@ slint::slint! {
     } from "../ui/views/pricing.slint";
     import { Theme, ThemeMode } from "../ui/theme.slint";
     import { FocusPolicy } from "../ui/widgets/focus_policy.slint";
+    import { NumMetricsProbe } from "../ui/widgets/num_text.slint";
     export {
         FocusPolicy,
         PriceSourceRow,
@@ -38,6 +39,7 @@ slint::slint! {
         // 与主窗口根按键层一致：指针按下释放焦点后，根层接管焦点
         private property <int> seq: FocusPolicy.release_seq;
         changed seq => { keys.focus(); }
+        NumMetricsProbe { }
         keys := FocusScope {
             width: 100%;
             height: 100%;

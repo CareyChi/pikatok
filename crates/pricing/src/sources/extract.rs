@@ -569,7 +569,9 @@ fn quote_models(body: &str, spec: &SourceSpec, checked: Date) -> Result<PriceTab
     } else {
         Basis::PromptTotal
     };
-    let mut models: BTreeMap<String, (PriceModel, BTreeSet<String>)> = BTreeMap::new();
+    // 聚合平台可以同时代售其他系列。映射值中 @ 后列出原厂系列前缀。
+    let mut models: BTreeMap<(bool, usize, String), (PriceModel, BTreeSet<String>)> =
+        BTreeMap::new();
     let mut seen = BTreeSet::new();
     for_each_row(body, spec, |row| {
         if !included(&row, &required, &excluded) {
@@ -590,31 +592,54 @@ fn quote_models(body: &str, spec: &SourceSpec, checked: Date) -> Result<PriceTab
             if !identifier(&model) {
                 continue;
             }
-            let (provider, first_party) = if let Some(selector) = field(|f| &f.provider) {
+            let (provider, first_party, rank) = if let Some(selector) = field(|f| &f.provider) {
                 let Some(raw) = row.get(selector) else {
                     continue;
                 };
-                let Some(mapped) = spec.provider_map.get(&raw.to_ascii_lowercase()) else {
+                let Some((rank, (_, mapped))) = spec
+                    .provider_map
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (key, _))| key.eq_ignore_ascii_case(&raw))
+                else {
                     continue;
                 };
-                (mapped.provider.as_str(), mapped.first_party)
+                let (provider, own) = mapped.provider.split_once('@').map_or(
+                    (mapped.provider.as_str(), true),
+                    |(provider, prefixes)| {
+                        (
+                            provider,
+                            prefixes.split('|').any(|p| {
+                                model
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap()
+                                    .strip_prefix(p)
+                                    .is_some_and(|rest| {
+                                        rest.is_empty()
+                                            || rest.starts_with(['-', '_', '.', ' '])
+                                            || rest.as_bytes()[0].is_ascii_digit()
+                                    })
+                            }),
+                        )
+                    },
+                );
+                (provider, mapped.first_party && own, rank)
             } else {
-                (spec.provider.as_str(), spec.first_party)
+                (spec.provider.as_str(), spec.first_party, 0)
             };
             if !identifier(provider) || provider.contains('/') {
                 return Err(SourceError::Rule("提供方命名空间"));
             }
-            let namespaced = format!("{provider}/");
-            let bare = model.strip_prefix(&namespaced).unwrap_or(&model);
-            if first_party && bare.contains('/') {
-                continue;
-            }
+            let bare = model.rsplit('/').next().unwrap();
             let alias = spec.aliases.get(bare).map_or(bare, String::as_str);
-            if !identifier(alias) || first_party && alias.contains('/') {
+            if !identifier(alias) {
                 return Err(SourceError::Rule("模型别名"));
             }
             let id = if first_party {
-                alias.to_owned()
+                alias.to_lowercase()
+            } else if let Some((namespace, _)) = model.rsplit_once('/') {
+                format!("{provider}/{namespace}/{alias}")
             } else {
                 format!("{provider}/{alias}")
             };
@@ -680,10 +705,16 @@ fn quote_models(body: &str, spec: &SourceSpec, checked: Date) -> Result<PriceTab
             {
                 return Err(SourceError::Structure("缺少已声明的档位边界"));
             }
-            let mut matches = vec![format!("{provider}/{bare}"), format!("{provider}/{alias}")];
-            if first_party {
-                matches.extend([bare.to_owned(), alias.to_owned()]);
-            }
+            let mut matches = if first_party {
+                vec![
+                    format!("{provider}/{bare}"),
+                    format!("{provider}/{alias}"),
+                    bare.to_owned(),
+                    alias.to_owned(),
+                ]
+            } else {
+                vec![format!("{provider}/{model}"), id.clone()]
+            };
             matches.sort_unstable();
             matches.dedup();
             let name = field(|f| &f.name)
@@ -692,23 +723,25 @@ fn quote_models(body: &str, spec: &SourceSpec, checked: Date) -> Result<PriceTab
                     !s.trim().is_empty() && s.len() <= 180 && !s.chars().any(char::is_control)
                 })
                 .map_or_else(|| alias.to_owned(), Cow::into_owned);
-            let (entry, match_ids) = models.entry(id.clone()).or_insert_with(|| {
-                (
-                    PriceModel {
-                        id,
-                        name,
-                        provider: provider.to_owned(),
-                        currency: Currency::Usd,
-                        basis,
-                        matches: Vec::new(),
-                        normalized_matches: Vec::new(),
-                        source_url: spec.url.clone(),
-                        checked,
-                        groups: Vec::new(),
-                    },
-                    BTreeSet::new(),
-                )
-            });
+            let (entry, match_ids) = models
+                .entry((!first_party, rank, model.clone()))
+                .or_insert_with(|| {
+                    (
+                        PriceModel {
+                            id,
+                            name,
+                            provider: provider.to_owned(),
+                            currency: Currency::Usd,
+                            basis,
+                            matches: Vec::new(),
+                            normalized_matches: Vec::new(),
+                            source_url: spec.url.clone(),
+                            checked,
+                            groups: Vec::new(),
+                        },
+                        BTreeSet::new(),
+                    )
+                });
             if entry.provider != provider {
                 return Err(SourceError::Structure("同一模型存在多个自营提供方"));
             }
@@ -748,7 +781,7 @@ fn quote_models(body: &str, spec: &SourceSpec, checked: Date) -> Result<PriceTab
             }
             seen.insert(bare.to_owned());
             seen.insert(alias.to_owned());
-            seen.insert(model);
+            seen.insert(model.clone());
         }
         Ok(())
     })?;
@@ -762,9 +795,15 @@ fn quote_models(body: &str, spec: &SourceSpec, checked: Date) -> Result<PriceTab
     if models.is_empty() {
         return Err(SourceError::Empty);
     }
+    let mut chosen = BTreeSet::new();
     let mut table = PriceTable {
         models: models
-            .into_values()
+            .into_iter()
+            .filter(|((resale, _, _), (m, _))| {
+                (!*resale || super::has_price(m))
+                    && chosen.insert(crate::matching::global_key(&m.id))
+            })
+            .map(|(_, entry)| entry)
             .map(|(mut model, ids)| {
                 model.matches = ids.into_iter().collect();
                 model.normalized_matches =
@@ -773,6 +812,9 @@ fn quote_models(body: &str, spec: &SourceSpec, checked: Date) -> Result<PriceTab
             })
             .collect(),
     };
+    if table.models.is_empty() {
+        return Err(SourceError::Empty);
+    }
     let mut aliases = BTreeSet::new();
     for model in &mut table.models {
         for alias in &model.matches {

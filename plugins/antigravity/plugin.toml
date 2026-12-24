@@ -20,7 +20,7 @@ path = "{home}/.gemini/antigravity-cli/brain"
 
 # 每个会话一个目录，目录名即会话 id。同一会话内 step_index 在全部带 token 的行中唯一，作为去重键。
 # 全部带 token 的行的 token 与其他行均不重复（本机核实），因此 ERROR 与 CHECKPOINT 行都是实际消耗，计入。
-# 模型名去掉表示思考强度的末尾后缀（low、medium、high、xhigh、max、thinking），与价格表的模型名对齐；
+# 模型名去掉最后一个表示思考强度的末尾后缀（minimal、low、medium、high、xhigh、max、thinking），与价格表的模型名对齐；
 # 后缀不在末尾或不属于强度时保持原名。
 # 同目录的 transcript.jsonl 与 chunks/ 下的分块不接入（分块的 token 行是 transcript_full 的子集）。
 [[root]]
@@ -45,10 +45,10 @@ when = [
 [stream.rule.emit]
 timestamp = { path = "/created_at", time = "rfc3339" }
 model = { first = [
-  { regex = { path = "/model" }, pattern = "^(.+)-(low|medium|high|xhigh|max|thinking)$", group = 1 },
+  { regex = { path = "/model" }, pattern = "(?i)^(.+)-(minimal|low|medium|high|xhigh|max|thinking)$", group = 1 },
   { path = "/model" },
 ] }
-effort = { regex = { path = "/model" }, pattern = "-(low|medium|high|xhigh)$", group = 1 }
+effort = { regex = { path = "/model" }, pattern = "(?i)^(.+)-(minimal|low|medium|high|xhigh|max|thinking)$", group = 2 }
 dedup = [{ ctx = "session" }, { path = "/step_index" }]
 input = { path = "/input_tokens" }
 output = { path = "/output_tokens" }
@@ -99,8 +99,8 @@ kind = "assistant"
 when = [{ path = "/type", eq = "PLANNER_RESPONSE" }]
 text = { path = "/content" }
 time = { path = "/created_at" }
-model = { first = [{ regex = { path = "/model" }, pattern = "^(.+)-(low|medium|high|xhigh|max|thinking)$", group = 1 }, { path = "/model" }] }
-effort = { regex = { path = "/model" }, pattern = "-(low|medium|high|xhigh)$", group = 1 }
+model = { first = [{ regex = { path = "/model" }, pattern = "(?i)^(.+)-(minimal|low|medium|high|xhigh|max|thinking)$", group = 1 }, { path = "/model" }] }
+effort = { regex = { path = "/model" }, pattern = "(?i)^(.+)-(minimal|low|medium|high|xhigh|max|thinking)$", group = 2 }
 
 [[transcript]]
 stream = "transcript"

@@ -5,6 +5,7 @@ import { FocusPolicy } from "../../widgets/focus_policy.slint";
 import { ReorderRules } from "../../widgets/account_drag.slint";
 import { Theme } from "../../theme.slint";
 import { Button } from "../../widgets/button.slint";
+import { CenterText } from "../../widgets/center_text.slint";
 import { LetterMark } from "../../widgets/letter_mark.slint";
 import { NumText } from "../../widgets/num_text.slint";
 import { Select } from "../../widgets/select.slint";
@@ -249,12 +250,11 @@ component DimText inherits BodyText {
     color: Theme.text_dim;
 }
 
-export component SubHeading inherits Text {
+export component SubHeading inherits CenterText {
     color: Theme.text_dim;
     font-size: Theme.font_size_sm;
     font-family: Theme.font_ui;
     font-weight: Theme.font_weight_strong;
-    wrap: no-wrap;
     overflow: elide;
 }
 
@@ -272,27 +272,41 @@ component AddedTag inherits Tag {
     outline: true;
 }
 
-component AccessLine inherits HorizontalLayout {
+component AccessLine inherits Rectangle {
     in property <string> label;
     in property <string> value;
     in property <bool> added;
-    spacing: Theme.space_8;
 
-    DimText {
-        width: 72px;
-        text: root.label;
-        wrap: no-wrap;
-        overflow: elide;
-        vertical-alignment: top;
+    height: i-line.preferred-height;
+    border-radius: Theme.radius_control;
+    private property <float> hover_t: i-touch.has-hover ? 1 : 0;
+    animate hover_t {
+        duration: i-touch.has-hover ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
+        easing: ease-out;
     }
+    background: Theme.charge_off.mix(Theme.surface, self.hover_t);
 
-    BodyText {
-        horizontal-stretch: 1;
-        text: root.value;
-        vertical-alignment: top;
+    i-touch := TouchArea { }
+
+    i-line := HorizontalLayout {
+        spacing: Theme.space_8;
+
+        DimText {
+            width: 72px;
+            text: root.label;
+            wrap: no-wrap;
+            overflow: elide;
+            vertical-alignment: top;
+        }
+
+        BodyText {
+            horizontal-stretch: 1;
+            text: root.value;
+            vertical-alignment: top;
+        }
+
+        if root.added: AddedTag { }
     }
-
-    if root.added: AddedTag { }
 }
 
 // 将读取的路径、将访问的主机、url 类型输入及其缺省值、将运行的本机程序（plugin-spec.md §2.2）
@@ -323,15 +337,28 @@ export component PluginAccessList inherits VerticalLayout {
     if root.access.hosts.length == 0: DimText {
         text: "—";
     }
-    for host in root.access.hosts: HorizontalLayout {
-        spacing: Theme.space_8;
-
-        BodyText {
-            horizontal-stretch: 1;
-            text: host.value;
-            vertical-alignment: top;
+    for host in root.access.hosts: Rectangle {
+        height: i-hrow.preferred-height;
+        border-radius: Theme.radius_control;
+        private property <float> hover_t: i-htouch.has-hover ? 1 : 0;
+        animate hover_t {
+            duration: i-htouch.has-hover ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
+            easing: ease-out;
         }
-        if host.added: AddedTag { }
+        background: Theme.charge_off.mix(Theme.surface, self.hover_t);
+
+        i-htouch := TouchArea { }
+
+        i-hrow := HorizontalLayout {
+            spacing: Theme.space_8;
+
+            BodyText {
+                horizontal-stretch: 1;
+                text: host.value;
+                vertical-alignment: top;
+            }
+            if host.added: AddedTag { }
+        }
     }
 
     if root.access.inputs.length > 0: SubHeading {
@@ -346,15 +373,28 @@ export component PluginAccessList inherits VerticalLayout {
     if root.access.commands.length > 0: SubHeading {
         text: @tr("运行程序");
     }
-    for command in root.access.commands: HorizontalLayout {
-        spacing: Theme.space_8;
-
-        BodyText {
-            horizontal-stretch: 1;
-            text: command.value;
-            vertical-alignment: top;
+    for command in root.access.commands: Rectangle {
+        height: i-crow.preferred-height;
+        border-radius: Theme.radius_control;
+        private property <float> hover_t: i-ctouch.has-hover ? 1 : 0;
+        animate hover_t {
+            duration: i-ctouch.has-hover ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
+            easing: ease-out;
         }
-        if command.added: AddedTag { }
+        background: Theme.charge_off.mix(Theme.surface, self.hover_t);
+
+        i-ctouch := TouchArea { }
+
+        i-crow := HorizontalLayout {
+            spacing: Theme.space_8;
+
+            BodyText {
+                horizontal-stretch: 1;
+                text: command.value;
+                vertical-alignment: top;
+            }
+            if command.added: AddedTag { }
+        }
     }
 }
 
@@ -400,13 +440,11 @@ component NoticeTag inherits Rectangle {
             }
         }
 
-        Text {
+        CenterText {
             text: @tr("特别提示");
             color: Theme.low_text;
             font-size: Theme.font_size_xs;
             font-family: Theme.font_ui;
-            wrap: no-wrap;
-            vertical-alignment: center;
         }
     }
 
@@ -494,13 +532,12 @@ component PluginSummary inherits Rectangle {
     private property <length> press_abs_x;
     private property <length> press_abs_y;
     private property <bool> row_hovered: i-touch.has-hover || (root.info.notice != "" && root.notice_hovered);
+    out property <bool> hovered: root.row_hovered;
 
     border-radius: Theme.radius_control;
     border-width: i-focus.has-focus && FocusPolicy.ring ? Theme.focus_ring_width : Theme.zero;
     border-color: Theme.focus_ring;
-    private property <float> hover_amount: root.row_hovered ? 1 : 0;
-    animate hover_amount { duration: root.row_hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
-    background: Theme.charge_off.with-alpha(self.hover_amount);
+    background: Theme.transparent_color;
 
     // 放在内容布局之前，使 NoticeTag 内的悬停区域位于整行感应区域之上。
     i-touch := TouchArea {
@@ -571,16 +608,14 @@ component PluginSummary inherits Rectangle {
             }
         }
 
-        Text {
+        CenterText {
             horizontal-stretch: 1;
             min-width: 64px;
             text: root.info.name;
             color: Theme.text;
             font-size: Theme.font_size_md;
             font-family: Theme.font_ui;
-            wrap: no-wrap;
             overflow: elide;
-            vertical-alignment: center;
         }
 
         VerticalLayout {
@@ -768,6 +803,7 @@ component PluginSummary inherits Rectangle {
 component PluginSwitch inherits Toggle {
     in property <PluginRow> info;
     in property <bool> passive;
+    callback hover_changed(bool);
     checked: root.info.enabled;
     enabled: !root.passive && root.info.group != PluginGroup.failed;
     accessible-label: root.info.name;
@@ -778,13 +814,14 @@ component PluginSwitch inherits Toggle {
     // 授权/关闭询问可暂不接受切换，下一次绑定更新时回到真实状态。
     property <int> resync;
     changed resync => { root.checked = root.info.enabled; }
+    changed hovered => { root.hover_changed(self.hovered); }
     toggled => {
         PluginsData.enable_toggled(root.info.id, self.checked);
         root.resync += 1;
     }
 }
 
-component PluginHeader inherits HorizontalLayout {
+component PluginHeader inherits Rectangle {
     in property <int> slot;
     in property <length> slot_x;
     in property <length> slot_y;
@@ -795,43 +832,88 @@ component PluginHeader inherits HorizontalLayout {
     in property <bool> show_tags: true;
     in property <int> list_id: 0;
     in property <length> row_height: Theme.row_height_list;
+    in property <length> visible_top: 0px;
+    in property <length> visible_bottom: 0px;
+
     height: root.row_height;
-    padding-left: Theme.space_4;
-    padding-right: Theme.space_12;
-    spacing: Theme.space_8;
+    border-radius: Theme.radius_control;
 
-    PluginSummary {
-        slot: root.slot;
-        slot_x: root.slot_x;
-        slot_y: root.slot_y;
-        slot_width: root.slot_width;
-        slot_height: root.slot_height;
-        passive: root.passive;
-        info: root.info;
-        expanded: PluginsData.expanded_id == root.info.id;
-        show_tags: root.show_tags;
-        list_id: root.list_id;
-        clicked => {
-            PluginsData.expand_toggled(root.info.id);
+    private property <bool> switch_hovered: false;
+    private property <bool> auth_hovered: false;
+    private property <bool> has_switch: root.list_id == 0;
+    private property <bool> has_auth: root.list_id == 1 && root.info.pending;
+    changed has_switch => {
+        if !self.has_switch { root.switch_hovered = false; }
+    }
+    changed has_auth => {
+        if !self.has_auth { root.auth_hovered = false; }
+    }
+    changed passive => {
+        if self.passive {
+            root.switch_hovered = false;
+            root.auth_hovered = false;
         }
     }
+    // 滚动出视口外时清除悬停，避免列表外缘残留
+    private property <bool> in_view: root.visible_bottom <= root.visible_top
+        || (root.absolute-position.y + root.height > root.visible_top
+            && root.absolute-position.y < root.visible_bottom);
+    private property <bool> row_hovered: !root.passive
+        && PluginsData.dragging_id == ""
+        && root.in_view
+        && (i-row-touch.has-hover || i-summary.hovered || root.switch_hovered || root.auth_hovered);
+    private property <float> hover_t: self.row_hovered ? 1 : 0;
+    animate hover_t {
+        duration: self.row_hovered ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
+        easing: ease-out;
+    }
+    background: Theme.charge_off.mix(Theme.surface, self.hover_t);
 
-    if root.list_id == 0: VerticalLayout {
-        alignment: center;
-        PluginSwitch {
-            info: root.info;
+    i-row-touch := TouchArea {
+        enabled: !root.passive;
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space_8;
+        padding-right: Theme.space_8;
+        spacing: Theme.space_8;
+
+        i-summary := PluginSummary {
+            slot: root.slot;
+            slot_x: root.slot_x;
+            slot_y: root.slot_y;
+            slot_width: root.slot_width;
+            slot_height: root.slot_height;
             passive: root.passive;
+            info: root.info;
+            expanded: PluginsData.expanded_id == root.info.id;
+            show_tags: root.show_tags;
+            list_id: root.list_id;
+            clicked => {
+                PluginsData.expand_toggled(root.info.id);
+            }
         }
-    }
 
-    if root.list_id == 1: VerticalLayout {
-        width: max(96px, self.preferred-width);
-        alignment: center;
-        if root.info.pending: Button {
-            text: @tr("授权");
-            accessible-label: self.text + " " + root.info.name;
-            enabled: !root.passive;
-            clicked => { PluginsData.enable_toggled(root.info.id, true); }
+        if root.list_id == 0: VerticalLayout {
+            alignment: center;
+            PluginSwitch {
+                info: root.info;
+                passive: root.passive;
+                hover_changed(h) => { root.switch_hovered = h; }
+            }
+        }
+
+        if root.list_id == 1: VerticalLayout {
+            width: max(96px, self.preferred-width);
+            alignment: center;
+            if root.info.pending: Button {
+                text: @tr("授权");
+                accessible-label: self.text + " " + root.info.name;
+                enabled: !root.passive;
+                property <bool> h: self.hovered;
+                changed h => { root.auth_hovered = self.h; }
+                clicked => { PluginsData.enable_toggled(root.info.id, true); }
+            }
         }
     }
 }
@@ -897,41 +979,62 @@ component RootList inherits VerticalLayout {
         text: "—";
     }
 
-    for item in PluginsData.roots: HorizontalLayout {
-        spacing: Theme.space_8;
+    for item in PluginsData.roots: Rectangle {
+        height: i-rrow.preferred-height;
+        border-radius: Theme.radius_control;
+        private property <bool> remove_hovered: false;
+        private property <bool> has_remove: item.manual;
+        changed has_remove => {
+            if !self.has_remove { self.remove_hovered = false; }
+        }
+        private property <bool> row_hovered: i-rtouch.has-hover || self.remove_hovered;
+        private property <float> hover_t: self.row_hovered ? 1 : 0;
+        animate hover_t {
+            duration: self.row_hovered ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
+            easing: ease-out;
+        }
+        background: Theme.charge_off.mix(Theme.surface, self.hover_t);
 
-        VerticalLayout {
-            alignment: center;
-            Tag {
-                text: item.manual ? @tr("手动") : @tr("自动");
-                outline: true;
+        i-rtouch := TouchArea { }
+
+        i-rrow := HorizontalLayout {
+            spacing: Theme.space_8;
+
+            VerticalLayout {
+                alignment: center;
+                Tag {
+                    text: item.manual ? @tr("手动") : @tr("自动");
+                    outline: true;
+                }
             }
-        }
-        if item.root_id != "": VerticalLayout {
-            alignment: center;
-            Tag {
-                text: item.root_id;
+            if item.root_id != "": VerticalLayout {
+                alignment: center;
+                Tag {
+                    text: item.root_id;
+                }
             }
-        }
-        BodyText {
-            horizontal-stretch: 1;
-            min-height: Theme.control_height;
-            text: item.path;
-        }
-        if item.missing: VerticalLayout {
-            alignment: center;
-            Tag {
-                text: @tr("不存在");
-                tone: TagTone.low;
-                outline: true;
+            BodyText {
+                horizontal-stretch: 1;
+                min-height: Theme.control_height;
+                text: item.path;
             }
-        }
-        if item.manual: VerticalLayout {
-            alignment: center;
-            Button {
-                text: @tr("移除");
-                clicked => {
-                    PluginsData.remove_root_requested(item.index);
+            if item.missing: VerticalLayout {
+                alignment: center;
+                Tag {
+                    text: @tr("不存在");
+                    tone: TagTone.low;
+                    outline: true;
+                }
+            }
+            if item.manual: VerticalLayout {
+                alignment: center;
+                Button {
+                    text: @tr("移除");
+                    property <bool> h: self.hovered;
+                    changed h => { remove_hovered = self.h; }
+                    clicked => {
+                        PluginsData.remove_root_requested(item.index);
+                    }
                 }
             }
         }
@@ -1035,57 +1138,73 @@ component StreamList inherits VerticalLayout {
         }
     }
 
-    for stream in PluginsData.streams: VerticalLayout {
-        HorizontalLayout {
-            spacing: Theme.space_8;
+    for stream in PluginsData.streams: Rectangle {
+        height: i-sblock.preferred-height;
+        border-radius: Theme.radius_control;
+        private property <bool> row_hovered: i-stouch.has-hover || i-time.has-hover;
+        private property <float> hover_t: self.row_hovered ? 1 : 0;
+        animate hover_t {
+            duration: self.row_hovered ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
+            easing: ease-out;
+        }
+        background: Theme.charge_off.mix(Theme.surface, self.hover_t);
 
-            BodyText {
-                horizontal-stretch: 1;
-                min-width: 64px;
-                text: stream.id;
-                wrap: no-wrap;
-                overflow: elide;
-            }
-            NumberText {
-                width: 64px;
-                text: stream.files;
-            }
-            NumberText {
-                width: 88px;
-                text: stream.requests;
-            }
-            NumberText {
-                width: 64px;
-                text: stream.bad_records;
-            }
-            // 悬停显示绝对时间（ui.md §5）
-            Rectangle {
-                width: 136px;
+        i-stouch := TouchArea { }
 
-                i-time := TouchArea { }
+        i-sblock := VerticalLayout {
+            HorizontalLayout {
+                spacing: Theme.space_8;
 
+                CenterText {
+                    horizontal-stretch: 1;
+                    min-width: 64px;
+                    text: stream.id;
+                    color: Theme.text;
+                    font-size: Theme.font_size_sm;
+                    font-family: Theme.font_ui;
+                    overflow: elide;
+                }
                 NumberText {
-                    width: parent.width;
-                    height: parent.height;
-                    text: i-time.has-hover ? stream.read_at_exact : stream.read_at;
-                    accessible-role: text;
-                    accessible-description: stream.read_at_exact;
+                    width: 64px;
+                    text: stream.files;
+                }
+                NumberText {
+                    width: 88px;
+                    text: stream.requests;
+                }
+                NumberText {
+                    width: 64px;
+                    text: stream.bad_records;
+                }
+                // 悬停显示绝对时间（ui.md §5）
+                Rectangle {
+                    width: 136px;
+
+                    i-time := TouchArea { }
+
+                    NumberText {
+                        width: parent.width;
+                        height: parent.height;
+                        text: i-time.has-hover ? stream.read_at_exact : stream.read_at;
+                        accessible-role: text;
+                        accessible-description: stream.read_at_exact;
+                    }
                 }
             }
-        }
-        if stream.inapplicable: DimText {
-            text: @tr("不适用");
-        }
-        if stream.last_error != "": BodyText {
-            text: stream.last_error;
-            color: Theme.low_text;
+            if stream.inapplicable: DimText {
+                text: @tr("不适用");
+            }
+            if stream.last_error != "": BodyText {
+                text: stream.last_error;
+                color: Theme.low_text;
+            }
         }
     }
 }
 
 component PluginDetail inherits VerticalLayout {
     padding-left: Theme.space_24;
-    padding-right: Theme.space_12;
+    padding-right: Theme.space_24;
     padding-top: Theme.space_4;
     padding-bottom: Theme.space_12;
     spacing: Theme.space_12;
@@ -1097,9 +1216,23 @@ component PluginDetail inherits VerticalLayout {
         BodyText {
             text: PluginsData.manifest_path;
         }
-        for error in PluginsData.errors: BodyText {
-            text: error.line > 0 ? @tr("第 {} 行 · {}", error.line, error.reason) : error.reason;
-            color: Theme.low_text;
+        for error in PluginsData.errors: Rectangle {
+            height: i-err.preferred-height;
+            border-radius: Theme.radius_control;
+            private property <float> hover_t: i-etouch.has-hover ? 1 : 0;
+            animate hover_t {
+                duration: i-etouch.has-hover ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
+                easing: ease-out;
+            }
+            background: Theme.charge_off.mix(Theme.surface, self.hover_t);
+
+            i-etouch := TouchArea { }
+
+            i-err := BodyText {
+                width: parent.width;
+                text: error.line > 0 ? @tr("第 {} 行 · {}", error.line, error.reason) : error.reason;
+                color: Theme.low_text;
+            }
         }
     }
 
@@ -1110,7 +1243,7 @@ component PluginDetail inherits VerticalLayout {
     if PluginsData.errors.length == 0: VerticalLayout {
         spacing: Theme.space_4;
 
-        Text {
+        CenterText {
             text: @tr("访问声明");
             color: Theme.text;
             font-size: Theme.font_size_md;
@@ -1150,7 +1283,7 @@ export component PluginList inherits VerticalLayout {
     for item[index] in root.rows: VerticalLayout {
         if item.group_head: VerticalLayout {
             padding-top: Theme.space_8;
-            padding-bottom: Theme.space_4;
+            padding-bottom: Theme.space_8;
             SubHeading {
                 text: item.group == PluginGroup.found ? @tr("已安装")
                     : item.group == PluginGroup.missing ? @tr("未安装")
@@ -1216,6 +1349,8 @@ export component PluginList inherits VerticalLayout {
                         slot_height: slot.height;
                         show_tags: root.show_tags;
                         list_id: root.list_id;
+                        visible_top: root.visible_top;
+                        visible_bottom: root.visible_bottom;
                     }
                     if PluginsData.expanded_id == item.id: PluginDetail { }
                     Rectangle { height: Theme.border_width; background: Theme.hairline; }
@@ -1249,7 +1384,6 @@ export component PluginsSection inherits VerticalLayout {
         SectionHeading {
             text: @tr("插件");
             horizontal-stretch: 1;
-            vertical-alignment: center;
         }
         Button {
             text: @tr("重新加载插件");

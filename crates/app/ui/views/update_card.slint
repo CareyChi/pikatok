@@ -2,6 +2,7 @@
 //
 // 颜色与字体令牌全部引用 Theme，不写散落的颜色值。
 import { FocusPolicy } from "../widgets/focus_policy.slint";
+import { CenterText } from "../widgets/center_text.slint";
 import { Theme } from "../theme.slint";
 import { NumText } from "../widgets/num_text.slint";
 
@@ -12,7 +13,7 @@ component CardButton {
     callback clicked();
 
     width: max(root.compact ? 56px : 72px, i-label.preferred-width + Theme.space_16 * 2);
-    height: root.compact ? 26px : 32px;
+    height: Theme.control_height;
     horizontal-stretch: 0;
     forward-focus: i-focus;
     accessible-role: button;
@@ -33,7 +34,7 @@ component CardButton {
 
     i-label := Text {
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
+        y: (parent.height - self.height) / 2 + Theme.text-shift(self.font-size);
         width: self.preferred-width;
         height: self.preferred-height;
         text: root.text;
@@ -194,14 +195,13 @@ export component UpdateCard inherits Rectangle {
         spacing: Theme.space_16;
         alignment: center;
 
-        Text {
+        CenterText {
             text: root.display_title;
             color: Theme.text;
             font-size: Theme.font_size_title;
             font-family: Theme.font_ui;
             font-weight: Theme.font_weight_strong;
             horizontal-alignment: center;
-            wrap: no-wrap;
             overflow: elide;
             opacity: root.title_visible ? 1 : 0;
             animate opacity {
@@ -268,15 +268,13 @@ export component UpdateCard inherits Rectangle {
                 overflow: elide;
             }
 
-            if !root.is_downloading : Text {
+            if !root.is_downloading : CenterText {
                 text: root.is_installing ? @tr("安装中")
                     : root.is_restarting ? @tr("重启中")
                     : "";
                 color: Theme.text_dim;
                 font-size: Theme.font_size_sm;
                 font-family: Theme.font_ui;
-                vertical-alignment: center;
-                wrap: no-wrap;
                 overflow: elide;
             }
 
@@ -295,13 +293,12 @@ export component UpdateCard inherits Rectangle {
         padding: Theme.space_24;
         spacing: Theme.space_12;
 
-        Text {
+        CenterText {
             text: root.display_title;
             color: Theme.low_text;
             font-size: Theme.font_size_title;
             font-family: Theme.font_ui;
             font-weight: Theme.font_weight_strong;
-            wrap: no-wrap;
             overflow: elide;
         }
 

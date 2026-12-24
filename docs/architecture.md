@@ -149,7 +149,7 @@ pikatok/
 | Windows | `%APPDATA%\pikatok\` |
 | Linux | `$XDG_DATA_HOME/pikatok/`（缺省 `~/.local/share/pikatok/`） |
 
-可执行文件同目录存在 `portable.flag` 时为便携模式，数据目录为可执行文件旁的 `data/`。程序目录的 `data/builtin/` 是随版本发布的只读数据（§4），升级时整个替换，不属于用户数据；便携模式下它与用户数据同在 `data/` 下。
+数据目录缺省为可执行文件旁的 `data/`。只有该处没有 `pikatok.db`、而上表的系统目录中已有 `pikatok.db` 时，沿用系统目录；不迁移、不合并两处数据。不使用标志文件，已有的 `portable.flag` 不再读取。程序目录的 `data/builtin/` 是随版本发布的只读数据（§4），升级时整个替换，不属于用户数据；它与用户数据可同在 `data/` 下。
 
 目录内容：`pikatok.db`、`settings.toml`、`pricing-overrides.json`、`pricing-sources.json`（原子替换的公开报价规范化缓存与生效历史，不存网页原文）、`rates.json`（汇率缓存）、`plugins/`（用户插件）、`backups/`（数据库迁移前备份与配置切换前备份）、`logs/`。格式见 [data-model.md](data-model.md)。
 
@@ -205,4 +205,4 @@ pikatok/
 | 开机启动 | `$XDG_CONFIG_HOME/autostart/pikatok.desktop` |
 | 文件监听 | inotify；监听数达到系统上限时在设置页显示该根目录“监听受限”，并提示上限参数名，不改用轮询 |
 | 运行依赖 | 以 C01 的依赖检查白名单为准，写入 README 的安装说明 |
-| 分发 | `tar.gz`：可执行文件、`data/builtin/`、`portable.flag`、`.desktop` 与图标；不做发行版软件包 |
+| 分发 | `tar.gz`：可执行文件、`data/builtin/`、`.desktop` 与图标；不做发行版软件包 |

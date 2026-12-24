@@ -4,6 +4,7 @@
 import { FocusPolicy } from "focus_policy.slint";
 import { Theme } from "../theme.slint";
 import { Button } from "button.slint";
+import { CenterText } from "center_text.slint";
 import { NumText } from "num_text.slint";
 
 export struct CalendarDayCell {
@@ -160,13 +161,12 @@ component CheckRow {
             }
         }
 
-        Text {
+        CenterText {
             text: root.label;
             color: Theme.text;
             font-size: Theme.font_size_sm;
             font-family: Theme.font_ui;
             overflow: elide;
-            vertical-alignment: center;
         }
     }
 
@@ -217,7 +217,7 @@ component DateTimeGroup {
     VerticalLayout {
         spacing: Theme.space_4;
 
-        Text {
+        CenterText {
             text: root.title;
             color: Theme.text_dim;
             font-size: Theme.font_size_xs;
@@ -303,7 +303,7 @@ component DateTimeGroup {
 
                         i-input := TextInput {
                             x: Theme.zero;
-                            y: Theme.base_ui_em * Theme.font_size_sm - Theme.base_mono_em * Theme.font_size_sm;
+                            y: Theme.mono-shift(Theme.font_size_sm);
                             width: 100%;
                             height: 100%;
                             text <=> root.time-text;
@@ -352,6 +352,8 @@ component RangeChip inherits Rectangle {
     animate open-level { duration: Theme.motion_hover; easing: ease-out; }
     private property <float> active-level: root.active ? 1 : 0;
     animate active-level { duration: Theme.motion_slide; easing: ease-in-out; }
+    private property <color> rest-bg: Theme.transparent_color.mix(Theme.surface, Theme.shade);
+    private property <color> hover-bg: Theme.hover_fill.mix(Theme.hover_surface, Theme.shade);
 
     border-top-left-radius: Theme.radius_control;
     border-top-right-radius: Theme.radius_control;
@@ -360,13 +362,16 @@ component RangeChip inherits Rectangle {
     border-width: Theme.border_width;
     border-color: Theme.text_dim.mix(Theme.hairline, max(self.open-level, self.hover-level));
     background: Theme.surface.mix(
-        Theme.hover_fill.mix(Theme.transparent_color, self.hover-level),
-        max(self.open-level, self.surface-level)
+        self.hover-bg.mix(
+            Theme.surface.mix(self.rest-bg, self.surface-level),
+            self.hover-level
+        ),
+        self.open-level
     );
 
     i-label := Text {
         x: Theme.space_8;
-        y: Theme.zero;
+        y: Theme.text-shift(self.font-size);
         width: max(Theme.zero, parent.width - Theme.space_8 * 2);
         height: parent.height;
         text: @tr("自定义");
@@ -683,12 +688,14 @@ export component CustomRangeButton {
                                     }
 
                                     LineIcon {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
                                         stroke: Theme.text;
                                         commands: "M 10 3.5 L 5.5 8 L 10 12.5";
                                     }
                                 }
 
-                                Text {
+                                CenterText {
                                     text: DateRangeData.month-title;
                                     horizontal-stretch: 1;
                                     color: Theme.text;
@@ -696,7 +703,6 @@ export component CustomRangeButton {
                                     font-family: Theme.font_ui;
                                     font-weight: Theme.font_weight_strong;
                                     horizontal-alignment: center;
-                                    vertical-alignment: center;
                                 }
 
                                 Pressable {
@@ -712,6 +718,8 @@ export component CustomRangeButton {
                                     }
 
                                     LineIcon {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
                                         stroke: Theme.text;
                                         commands: "M 6 3.5 L 10.5 8 L 6 12.5";
                                     }
@@ -721,14 +729,14 @@ export component CustomRangeButton {
                             HorizontalLayout {
                                 height: Theme.space_24;
 
-                                for weekday in [@tr("日"), @tr("一"), @tr("二"), @tr("三"), @tr("四"), @tr("五"), @tr("六")] : Text {
+                                for weekday in [@tr("日"), @tr("一"), @tr("二"), @tr("三"), @tr("四"), @tr("五"), @tr("六")] : CenterText {
                                     width: Theme.control_height;
+                                    height: parent.height;
                                     text: weekday;
                                     color: Theme.text_dim;
                                     font-size: Theme.font_size_xs;
                                     font-family: Theme.font_ui;
                                     horizontal-alignment: center;
-                                    vertical-alignment: center;
                                 }
                             }
 

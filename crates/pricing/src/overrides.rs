@@ -73,12 +73,12 @@ impl RepricePlan {
 
 /// 解析用户覆盖 JSON 文本，校验规则与内置价格表一致。
 pub fn parse_overrides(text: &str) -> Result<PriceTable, PriceError> {
-    parse_price_table(text).map(exact_only)
+    OverrideData::parse(text).map(|data| data.prices)
 }
 
 /// 读取用户覆盖文件；文件不存在时返回 `Ok(None)`，解析失败保留错误位置。
 pub fn load_overrides(path: impl AsRef<Path>) -> Result<Option<PriceTable>, PriceError> {
-    load_table_optional(path).map(|table| table.map(exact_only))
+    OverrideData::load(path).map(|data| data.map(|d| d.prices))
 }
 
 fn exact_only(mut table: PriceTable) -> PriceTable {
@@ -91,7 +91,12 @@ fn exact_only(mut table: PriceTable) -> PriceTable {
 pub(crate) fn load_table_optional(
     path: impl AsRef<Path>,
 ) -> Result<Option<PriceTable>, PriceError> {
-    let path = path.as_ref();
+    read_optional(path.as_ref())?
+        .map(|s| parse_price_table(&s))
+        .transpose()
+}
+
+fn read_optional(path: &Path) -> Result<Option<String>, PriceError> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -102,7 +107,7 @@ pub(crate) fn load_table_optional(
             });
         }
     };
-    parse_price_table(&text).map(Some)
+    Ok(Some(text))
 }
 
 #[derive(Serialize)]
@@ -281,10 +286,23 @@ pub(crate) fn serialize_table(table: &PriceTable) -> Result<String, PriceError> 
 
 /// 校验并将覆盖表原子写入目标路径。
 pub fn save_overrides(path: impl AsRef<Path>, table: &PriceTable) -> Result<(), PriceError> {
-    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
-
     let path = path.as_ref();
-    let text = serialize_table(table)?;
+    let text = if path.file_name().is_some_and(|n| n == OVERRIDES_FILE)
+        && let Some(mut data) = OverrideData::load(path)?
+    {
+        data.prices = table.clone();
+        for model in &table.models {
+            data.unlink(&model.id);
+        }
+        data.serialize()?
+    } else {
+        serialize_table(table)?
+    };
+    write_atomic(path, &text, None)
+}
+
+fn write_atomic(path: &Path, text: &str, expected: Option<Option<&str>>) -> Result<(), PriceError> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     let io_err = |source| PriceError::Io {
         path: path.display().to_string(),
         source,
@@ -301,18 +319,22 @@ pub fn save_overrides(path: impl AsRef<Path>, table: &PriceTable) -> Result<(), 
         .unwrap_or(OVERRIDES_FILE);
     let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
-    let write_result = (|| -> io::Result<()> {
-        let mut file = fs::File::create(&tmp)?;
-        io::Write::write_all(&mut file, text.as_bytes())?;
-        file.sync_all()?;
+    let write_result = (|| {
+        let mut file = fs::File::create(&tmp).map_err(io_err)?;
+        io::Write::write_all(&mut file, text.as_bytes()).map_err(io_err)?;
+        file.sync_all().map_err(io_err)?;
         drop(file);
-        fs::rename(&tmp, path)
+        if let Some(previous) = expected
+            && read_optional(path)?.as_deref() != previous
+        {
+            return Err(PriceError::OverrideChanged);
+        }
+        fs::rename(&tmp, path).map_err(io_err)
     })();
-    if let Err(source) = write_result {
+    if write_result.is_err() {
         let _ = fs::remove_file(&tmp);
-        return Err(io_err(source));
     }
-    Ok(())
+    write_result
 }
 
 /// 按模型 `id` 将用户覆盖合并到内置价格表：同 `id` 整体替换，新 `id` 追加。
@@ -322,10 +344,13 @@ pub fn merge_overrides(
     builtin: &PriceTable,
     overrides: &PriceTable,
 ) -> Result<PriceTable, PriceError> {
-    let mut override_map: HashMap<&str, &PriceModel> =
+    let mut override_map: HashMap<String, &PriceModel> =
         HashMap::with_capacity(overrides.models.len());
     for model in &overrides.models {
-        if override_map.insert(model.id.as_str(), model).is_some() {
+        if override_map
+            .insert(crate::matching::global_key(&model.id), model)
+            .is_some()
+        {
             return Err(PriceError::DuplicateId {
                 id: model.id.clone(),
             });
@@ -342,13 +367,14 @@ pub fn merge_overrides(
                 id: model.id.clone(),
             });
         }
-        if let Some(&replacement) = override_map.get(model.id.as_str()) {
-            used_overrides.insert(model.id.as_str());
+        if let Some(&replacement) = override_map.get(&crate::matching::global_key(&model.id)) {
+            used_overrides.insert(replacement.id.as_str());
             let mut replacement = replacement.clone();
-            // 价格可覆盖，来源不能覆盖。只有同一提供方的原有可信规则保留
+            replacement.id.clone_from(&model.id);
+            // 只有原有可信规则保留
             // 规范化资格；新别名仍只按用户填写的精确/前缀规则生效。
             replacement.normalized_matches.clear();
-            if model.provider.eq_ignore_ascii_case(&replacement.provider) {
+            {
                 let remaining: HashSet<_> = replacement
                     .matches
                     .iter()
@@ -513,5 +539,115 @@ mod scheduled_roundtrip {
             );
             assert_eq!(old.groups[0].tiers, new.groups[0].tiers);
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelLink {
+    pub model: String,
+    pub target: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OverrideData {
+    pub prices: PriceTable,
+    pub links: Vec<ModelLink>,
+}
+
+impl OverrideData {
+    /// 提交临时文件前核对磁盘版本。
+    pub fn save_checked(&self, path: &Path, expected: Option<&str>) -> Result<String, PriceError> {
+        let text = self.serialize()?;
+        if read_optional(path)?.as_deref() != expected {
+            return Err(PriceError::OverrideChanged);
+        }
+        write_atomic(path, &text, Some(expected))?;
+        Ok(text)
+    }
+
+    pub fn read_snapshot(path: &Path) -> Result<Option<String>, PriceError> {
+        read_optional(path)
+    }
+
+    pub fn load(path: impl AsRef<Path>) -> Result<Option<Self>, PriceError> {
+        read_optional(path.as_ref())?
+            .map(|s| Self::parse(&s))
+            .transpose()
+    }
+
+    pub fn parse(text: &str) -> Result<Self, PriceError> {
+        let mut fields: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+            serde_json::from_str(text).map_err(|source| PriceError::Json { source })?;
+        let links = fields
+            .remove("links")
+            .map(|v| serde_json::from_str(v.get()))
+            .transpose()
+            .map_err(|source| PriceError::Json { source })?
+            .unwrap_or_default();
+        let prices = exact_only(parse_price_table(
+            &serde_json::to_string(&fields).map_err(|source| PriceError::Serialize { source })?,
+        )?);
+        let data = Self { prices, links };
+        data.validate()?;
+        Ok(data)
+    }
+
+    pub fn serialize(&self) -> Result<String, PriceError> {
+        self.validate()?;
+        let mut text = serialize_table(&self.prices)?;
+        if !self.links.is_empty() {
+            let links = serde_json::to_string_pretty(&self.links)
+                .map_err(|source| PriceError::Serialize { source })?;
+            text.insert_str(1, &format!("\n  \"links\": {links},"));
+        }
+        Ok(text)
+    }
+
+    pub fn validate(&self) -> Result<(), PriceError> {
+        let mut names = HashSet::new();
+        for link in &self.links {
+            let key = link.model.to_lowercase();
+            if key.trim().is_empty()
+                || link.target.trim().is_empty()
+                || !names.insert(key.clone())
+                || self
+                    .prices
+                    .models
+                    .iter()
+                    .any(|m| m.id.to_lowercase() == key)
+                || self.links.iter().any(|l| l.target.to_lowercase() == key)
+            {
+                return Err(PriceError::InvalidValue {
+                    id: link.model.clone(),
+                    field: "links",
+                    value: link.target.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn unlink(&mut self, name: &str) {
+        let key = name.to_lowercase();
+        self.links.retain(|l| l.model.to_lowercase() != key);
+    }
+
+    pub fn set_link(&mut self, link: ModelLink) -> Result<(), PriceError> {
+        let mut next = self.clone();
+        next.unlink(&link.model);
+        let key = link.model.to_lowercase();
+        next.prices.models.retain(|m| m.id.to_lowercase() != key);
+        next.links.push(link);
+        next.validate()?;
+        *self = next;
+        Ok(())
+    }
+
+    pub fn set_price(&mut self, price: PriceModel) {
+        self.unlink(&price.id);
+        let key = price.id.to_lowercase();
+        self.prices.models.retain(|m| m.id.to_lowercase() != key);
+        self.prices.models.push(price);
     }
 }

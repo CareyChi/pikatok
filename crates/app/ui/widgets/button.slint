@@ -1,6 +1,7 @@
 // 按钮：默认 / 悬停 / 按下 / 禁用 / 聚焦五种状态；长文本截断。
 import { FocusPolicy } from "focus_policy.slint";
 import { Theme } from "../theme.slint";
+import { CenterText } from "center_text.slint";
 
 export component Button {
     in property <string> text: "";
@@ -62,15 +63,13 @@ export component Button {
         padding-left: Theme.space_12;
         padding-right: Theme.space_12;
         alignment: center;
-        Text {
+        CenterText {
             text: root.text;
             color: root.fg;
             font-size: Theme.font_size_lg;
             font-family: Theme.font_ui;
-            wrap: no-wrap;
             overflow: elide;
             max-width: 320px;
-            vertical-alignment: center;
         }
     }
 

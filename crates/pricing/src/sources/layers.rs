@@ -227,71 +227,34 @@ fn refresh_caches(
     next
 }
 
-fn first_party(model: &PriceModel) -> bool {
-    model.matches.iter().any(|s| !s.contains('/'))
-}
-
 #[derive(Default)]
-struct Index {
-    ids: HashMap<(String, String, bool), usize>,
-    forms: HashMap<(String, String, bool), usize>,
-}
+struct Index(HashMap<String, usize>);
 
 impl Index {
     fn locate(&self, m: &PriceModel) -> Option<usize> {
-        let provider = m.provider.to_ascii_lowercase();
-        let origin = first_party(m);
-        self.ids
-            .get(&(provider.clone(), m.id.to_lowercase(), origin))
-            .copied()
-            .or_else(|| {
-                m.matches
-                    .iter()
-                    .filter(|rule| !rule.ends_with('*'))
-                    .find_map(|rule| {
-                        self.forms
-                            .get(&(provider.clone(), rule.to_lowercase(), origin))
-                            .copied()
-                    })
-            })
+        self.0.get(&crate::matching::global_key(&m.id)).copied()
     }
 
     fn insert(&mut self, m: &PriceModel, i: usize) {
-        let provider = m.provider.to_ascii_lowercase();
-        let origin = first_party(m);
-        self.ids
-            .entry((provider.clone(), m.id.to_lowercase(), origin))
+        self.0
+            .entry(crate::matching::global_key(&m.id))
             .or_insert(i);
-        for rule in &m.matches {
-            if !rule.ends_with('*') {
-                self.forms
-                    .entry((provider.clone(), rule.to_lowercase(), origin))
-                    .or_insert(i);
-            }
-        }
     }
 }
 
-/// 插入新来源时不夺取先出现模型的精确匹配；网关保留自己的限定名。
 fn unique_models(models: Vec<PriceModel>) -> Result<PriceTable, PriceError> {
     let mut ids = BTreeSet::new();
     let mut claimed = BTreeSet::new();
     let mut result = Vec::new();
     for mut model in models {
         model.matches.retain(|m| claimed.insert(m.to_lowercase()));
-        // 只有最终获胜者原本具备的裸名，且显式规则仍然有效，才能做归一匹配。
+        // 只保留最终仍有效的归一规则。
         let present: HashSet<_> = model.matches.iter().map(String::as_str).collect();
         model
             .normalized_matches
             .retain(|rule| present.contains(rule.as_str()));
-        if !first_party(&model) {
-            model.normalized_matches.clear();
-        }
         if model.matches.is_empty() {
             continue;
-        }
-        if ids.contains(&model.id) {
-            model.id = format!("{}/{}", model.provider, model.id);
         }
         if !ids.insert(model.id.clone()) {
             return Err(PriceError::DuplicateId { id: model.id });
@@ -307,6 +270,12 @@ fn buckets<'a>(layers: &[&'a PriceTable]) -> Vec<Vec<&'a PriceModel>> {
     let mut out: Vec<Vec<&PriceModel>> = Vec::new();
     for layer in layers {
         for m in &layer.models {
+            if m.id.contains('/')
+                && m.matches.iter().all(|r| r.contains('/'))
+                && !super::has_price(m)
+            {
+                continue;
+            }
             let i = index.locate(m).unwrap_or_else(|| {
                 out.push(Vec::new());
                 out.len() - 1
@@ -344,7 +313,7 @@ fn with_matches(model: &mut PriceModel, other: &PriceModel) {
     );
 }
 
-/// 将高至低各层叠加，保持每层自身的日期边界。插件嵌入层只应传给该插件的计价器。
+/// 将高至低各层叠加，保持每层自身的日期边界。
 pub fn merge_price_layers(layers: &[&PriceTable]) -> Result<PriceTable, PriceError> {
     merged(layers, Boundaries::All)
 }
@@ -355,6 +324,9 @@ fn merged(layers: &[&PriceTable], bounds: Boundaries<'_>) -> Result<PriceTable, 
             .into_iter()
             .map(|bucket| {
                 let mut picked = bucket[0].clone();
+                if let Some((_, bare)) = picked.id.rsplit_once('/') {
+                    picked.id = bare.to_lowercase();
+                }
                 for lower in &bucket[1..] {
                     with_matches(&mut picked, lower);
                 }
@@ -536,6 +508,10 @@ pub fn reconcile_declared(
         if old.is_none() && base.is_none() {
             model.groups.clear();
         }
+        model.id = base.map_or_else(
+            || model.id.rsplit('/').next().unwrap().to_lowercase(),
+            |b| b.id.clone(),
+        );
         if let Some(base) = base {
             with_matches(&mut model, base);
         }

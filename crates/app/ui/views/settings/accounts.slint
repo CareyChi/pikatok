@@ -1,7 +1,7 @@
 // 设置：账户分段（ui.md §4.6；dev-ui.md U12）。
 // 数据与回调放在 AccountsData，由 src/bridge/main_window/accounts.rs 接入。
 import { FocusPolicy } from "../../widgets/focus_policy.slint";
-import { AccountDragSlot } from "../../widgets/account_drag.slint";
+import { AccountDragSlot, AccountDragState } from "../../widgets/account_drag.slint";
 import { Theme } from "../../theme.slint";
 import { Button } from "../../widgets/button.slint";
 import { LetterMark } from "../../widgets/letter_mark.slint";
@@ -54,6 +54,7 @@ export struct AccountGroupToggle {
 export struct AccountRow {
     id: int,
     auto: bool,
+    can_delete: bool,
     group_toggles: [AccountGroupToggle],
     badge: string,
     // 插件标识：清单里有图标时字母标改画图标
@@ -245,6 +246,7 @@ component RowCell inherits VerticalLayout {
 
 component RowControls inherits HorizontalLayout {
     in property <AccountRow> info;
+    out property <bool> hovered: i-interval.hovered;
     private property <[string]> intervals: [
         @tr("默认"), @tr("1 分钟"), @tr("5 分钟"), @tr("15 分钟"), @tr("30 分钟"), @tr("60 分钟"), @tr("仅手动"),
     ];
@@ -252,7 +254,7 @@ component RowControls inherits HorizontalLayout {
     spacing: Theme.space_8;
 
     RowCell {
-        Select {
+        i-interval := Select {
             width: 96px;
             options: root.intervals;
             selected_index: root.info.interval;
@@ -263,41 +265,134 @@ component RowControls inherits HorizontalLayout {
             }
         }
     }
-
-
 }
 
-component AutoAccount inherits HorizontalLayout {
+component AutoAccount inherits VerticalLayout {
     in property <AccountRow> info;
-
-    spacing: Theme.space_8;
-
-    VerticalLayout {
-        horizontal-stretch: 1;
-        alignment: start;
-
-        RowName {
-            height: Theme.row_height_list;
-            info: root.info;
+    in property <bool> handle_hovered;
+    private property <bool> confirming: root.info.can_delete && AccountsData.confirm_id == root.info.id;
+    private property <bool> delete_hovered: false;
+    private property <int> delete_focus_seq: 0;
+    private property <bool> has_delete: root.info.can_delete;
+    changed has_delete => {
+        if !self.has_delete {
+            root.delete_hovered = false;
         }
     }
 
-    RowControls {
-        info: root.info;
+    Rectangle {
+        height: i-row.preferred-height;
+        border-radius: Theme.radius_control;
+        private property <bool> row_hovered: AccountDragState.scope == 0
+            && (root.handle_hovered || i-row-touch.has-hover || i-controls.hovered || i-toggle.hovered || root.delete_hovered);
+        private property <float> hover_t: self.row_hovered ? 1 : 0;
+        animate hover_t {
+            duration: self.row_hovered ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
+            easing: ease-out;
+        }
+        background: Theme.charge_off.mix(Theme.surface, self.hover_t);
+
+        i-row-touch := TouchArea { }
+
+        i-row := HorizontalLayout {
+            spacing: Theme.space_8;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: start;
+
+                RowName {
+                    height: Theme.row_height_list;
+                    info: root.info;
+                }
+            }
+
+            i-controls := RowControls {
+                info: root.info;
+            }
+
+            // 可删除的遗留自动账户：删除按钮在最右列，与手动账户对齐；不可删除时不留空位
+            Rectangle {
+                width: root.info.can_delete ? 64px : i-toggle.width;
+
+                i-toggle := Toggle {
+                    x: parent.width - self.width;
+                    y: (Theme.row_height_list - self.height) / 2;
+                    checked: root.info.enabled;
+                    enabled: root.info.usable;
+                    accessible-label: @tr("启用 {}", root.info.name);
+                    toggled => {
+                        AccountsData.toggle_requested(root.info.id, self.checked);
+                    }
+                }
+            }
+
+            if root.info.can_delete : RowCell {
+                Button {
+                    width: 64px;
+                    text: @tr("删除");
+                    accessible-label: @tr("删除 {}", root.info.name);
+                    property <bool> h: self.hovered;
+                    changed h => {
+                        root.delete_hovered = self.h;
+                    }
+                    property <int> focus_seq: root.delete_focus_seq;
+                    changed focus_seq => {
+                        self.focus();
+                    }
+                    clicked => {
+                        AccountsData.delete_requested(root.info.id);
+                    }
+                }
+            }
+        }
     }
 
-    // 与手动账户的两个按钮同宽，列对齐
-    Rectangle {
-        width: 64px * 2 + Theme.space_8;
+    // 确认行：焦点落在“取消”上，Esc 取消确认而不关闭设置
+    if root.confirming : FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                AccountsData.delete_cancelled();
+                if FocusPolicy.ring {
+                    root.delete_focus_seq += 1;
+                } else {
+                    FocusPolicy.release();
+                }
+                return accept;
+            }
+            return reject;
+        }
 
-        Toggle {
-            x: parent.width - self.width;
-            y: (Theme.row_height_list - self.height) / 2;
-            checked: root.info.enabled;
-            enabled: root.info.usable;
-            accessible-label: @tr("启用 {}", root.info.name);
-            toggled => {
-                AccountsData.toggle_requested(root.info.id, self.checked);
+        HorizontalLayout {
+            alignment: end;
+            spacing: Theme.space_8;
+            padding-bottom: Theme.space_4;
+
+            FieldText {
+                text: @tr("删除此账户");
+            }
+
+            Button {
+                text: @tr("确认删除");
+                danger: true;
+                clicked => {
+                    AccountsData.delete_confirmed();
+                }
+            }
+
+            Button {
+                text: @tr("取消");
+                clicked => {
+                    AccountsData.delete_cancelled();
+                    if FocusPolicy.ring {
+                        root.delete_focus_seq += 1;
+                    } else {
+                        FocusPolicy.release();
+                    }
+                }
+                init => {
+                    self.focus();
+                }
             }
         }
     }
@@ -305,44 +400,60 @@ component AutoAccount inherits HorizontalLayout {
 
 component ManualAccount inherits VerticalLayout {
     in property <AccountRow> info;
+    in property <bool> handle_hovered;
     private property <bool> confirming: AccountsData.confirm_id == root.info.id;
 
-    HorizontalLayout {
-        spacing: Theme.space_8;
-
-        VerticalLayout {
-            horizontal-stretch: 1;
-            alignment: start;
-
-            RowName {
-                height: Theme.row_height_list;
-                info: root.info;
-            }
+    Rectangle {
+        height: i-row.preferred-height;
+        border-radius: Theme.radius_control;
+        private property <bool> row_hovered: AccountDragState.scope == 0
+            && (root.handle_hovered || i-row-touch.has-hover || i-controls.hovered || i-edit.hovered || i-delete.hovered);
+        private property <float> hover_t: self.row_hovered ? 1 : 0;
+        animate hover_t {
+            duration: self.row_hovered ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
+            easing: ease-out;
         }
+        background: Theme.charge_off.mix(Theme.surface, self.hover_t);
 
-        RowControls {
-            info: root.info;
-        }
+        i-row-touch := TouchArea { }
 
-        RowCell {
-            Button {
-                width: 64px;
-                text: @tr("编辑");
-                accessible-label: @tr("编辑 {}", root.info.name);
-                enabled: root.info.usable;
-                clicked => {
-                    AccountsData.edit_requested(root.info.id);
+        i-row := HorizontalLayout {
+            spacing: Theme.space_8;
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: start;
+
+                RowName {
+                    height: Theme.row_height_list;
+                    info: root.info;
                 }
             }
-        }
 
-        RowCell {
-            i-delete := Button {
-                width: 64px;
-                text: @tr("删除");
-                accessible-label: @tr("删除 {}", root.info.name);
-                clicked => {
-                    AccountsData.delete_requested(root.info.id);
+            i-controls := RowControls {
+                info: root.info;
+            }
+
+            RowCell {
+                i-edit := Button {
+                    width: 64px;
+                    text: @tr("编辑");
+                    accessible-label: @tr("编辑 {}", root.info.name);
+                    enabled: root.info.usable;
+                    clicked => {
+                        AccountsData.edit_requested(root.info.id);
+                    }
+                }
+            }
+
+            RowCell {
+                i-delete := Button {
+                    width: 64px;
+                    text: @tr("删除");
+                    accessible-label: @tr("删除 {}", root.info.name);
+                    clicked => {
+                        AccountsData.delete_requested(root.info.id);
+                    }
                 }
             }
         }
@@ -419,8 +530,8 @@ component PluginChoice {
         border-width: i-focus.has-focus && FocusPolicy.ring ? Theme.focus_ring_width : Theme.border_width;
         border-color: i-focus.has-focus && FocusPolicy.ring ? Theme.focus_ring : Theme.hairline;
         private property <float> hover_amount: i-touch.has-hover ? 1 : 0;
-        animate hover_amount { duration: i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
-        background: Theme.hover_surface.mix(Theme.surface, self.hover_amount);
+        animate hover_amount { duration: i-touch.has-hover ? Theme.motion_row_hover_in : Theme.motion_row_hover_out; easing: ease-out; }
+        background: Theme.charge_off.mix(Theme.surface, self.hover_amount);
     }
 
     HorizontalLayout {
@@ -778,7 +889,6 @@ export component AccountsSection inherits VerticalLayout {
         SectionHeading {
             horizontal-stretch: 1;
             text: @tr("账户");
-            vertical-alignment: center;
         }
 
         i-add := Button {
@@ -852,6 +962,7 @@ export component AccountsSection inherits VerticalLayout {
 
     if AccountsData.load_state == AccountsLoadState.ready : i-account-list := VerticalLayout {
         for row[ri] in AccountsData.rows : AccountDragSlot {
+            property <bool> handle_hovered: false;
             scope: 2;
             account-id: row.id;
             index: ri;
@@ -861,38 +972,57 @@ export component AccountsSection inherits VerticalLayout {
             handle-height: Theme.row_height_list;
             interactive: AccountsData.step == AccountsStep.closed;
             reordered(from,to) => { AccountsData.reorder_requested(from,to); }
+            hover-at(_, _, _) => { self.handle_hovered = true; }
+            hide-tip => { self.handle_hovered = false; }
             if row.auto : AutoAccount {
                 info: row;
+                handle_hovered: parent.handle_hovered;
             }
 
             if !row.auto : ManualAccount {
                 info: row;
+                handle_hovered: parent.handle_hovered;
             }
 
             // 按行数重复：行模型换新时保留开关元素，过渡不被打断
-            for gi in row.group_toggles.length : HorizontalLayout {
+            for gi in row.group_toggles.length : Rectangle {
                 property <AccountGroupToggle> group: row.group_toggles[gi];
-                spacing: Theme.space_8;
-                padding-left: 28px;
-
-                FieldText {
-                    horizontal-stretch: 1;
-                    height: Theme.row_height_list;
-                    text: group.label;
+                height: Theme.row_height_list;
+                border-radius: Theme.radius_control;
+                private property <bool> row_hovered: AccountDragState.scope == 0
+                    && (i-gtouch.has-hover || i-toggle.hovered);
+                private property <float> hover_t: self.row_hovered ? 1 : 0;
+                animate hover_t {
+                    duration: self.row_hovered ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
+                    easing: ease-out;
                 }
+                background: Theme.charge_off.mix(Theme.surface, self.hover_t);
 
-                // 与启用开关同式：在行高内垂直居中，右缘与启用开关对齐
-                Rectangle {
-                    width: i-toggle.width;
-                    horizontal-stretch: 0;
+                i-gtouch := TouchArea { }
 
-                    i-toggle := Toggle {
-                        y: (Theme.row_height_list - self.height) / 2;
-                        checked: group.visible;
-                        enabled: row.usable;
-                        accessible-label: group.label;
-                        toggled => {
-                            AccountsData.group_visibility_requested(row.id, group.name, self.checked);
+                HorizontalLayout {
+                    spacing: Theme.space_8;
+                    padding-left: 28px;
+
+                    FieldText {
+                        horizontal-stretch: 1;
+                        height: Theme.row_height_list;
+                        text: group.label;
+                    }
+
+                    // 与启用开关同式：在行高内垂直居中，右缘与启用开关对齐
+                    Rectangle {
+                        width: i-toggle.width;
+                        horizontal-stretch: 0;
+
+                        i-toggle := Toggle {
+                            y: (Theme.row_height_list - self.height) / 2;
+                            checked: group.visible;
+                            enabled: row.usable;
+                            accessible-label: group.label;
+                            toggled => {
+                                AccountsData.group_visibility_requested(row.id, group.name, self.checked);
+                            }
                         }
                     }
                 }
@@ -906,7 +1036,7 @@ export component AccountsSection inherits VerticalLayout {
 
         VerticalLayout {
             padding-top: Theme.space_8;
-            padding-bottom: Theme.space_4;
+            padding-bottom: Theme.space_8;
 
             SubHeading {
                 text: @tr("订阅额度插件");

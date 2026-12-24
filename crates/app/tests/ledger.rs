@@ -595,6 +595,7 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
         .or_else(|| std::env::var_os("PIKATOK_SHOT_DIR").map(PathBuf::from));
     println!("[ledger] start: ledger_view_end_to_end_and_offscreen_screenshots");
     verify_summary_and_details(&sw_win, shots.as_deref());
+    verify_request_price_navigation();
     verify_request_dimension(&sw_win, shots.as_deref());
     verify_load_more_failure_preserves_rows();
     verify_error_state_when_database_missing();
@@ -667,18 +668,22 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
     views.window_shown();
     assert_eq!(views.page(), Some(Page::Overview));
 
-    // 1. 模型维度汇总：日志原名按展示名合并，按实际消耗降序，全未计价组显示 —
+    // 1. 模型维度汇总：不同日志 id 分开，按实际消耗降序，全未计价组显示 —
     let data = window.global::<LedgerData>();
-    wait_rows(&data, 2);
+    wait_rows(&data, 3);
     assert_eq!(
         names(&data),
-        ["Example Sonnet 4", "example-unknown-preview-202612"]
+        [
+            "example-sonnet-4-very-long-model-identifier-for-elide-test",
+            "example-sonnet-4",
+            "example-unknown-preview-202612"
+        ]
     );
-    let sonnet = data.get_requests().row_data(0).unwrap();
+    let sonnet = data.get_requests().row_data(1).unwrap();
     assert_eq!(sonnet.date_text.as_str(), "12-07 14:30");
-    assert_eq!(sonnet.cost_text.as_str(), "$150.97");
-    assert_eq!(sonnet.input_text.as_str(), "12.59M");
-    let unknown = data.get_requests().row_data(1).unwrap();
+    assert_eq!(sonnet.cost_text.as_str(), "$2.91");
+    assert_eq!(sonnet.input_text.as_str(), "242.55K");
+    let unknown = data.get_requests().row_data(2).unwrap();
     assert_eq!(unknown.cost_text.as_str(), "—");
     assert_eq!(data.get_unpriced_count().as_str(), "1");
     shoot(&window, sw_win, shots, "ledger-groups-model");
@@ -693,14 +698,14 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
     )
     .unwrap();
     views.invalidate_ledger_metadata();
-    assert_eq!(names(&data)[0], "Example Sonnet 4");
+    assert_eq!(names(&data)[1], "example-sonnet-4");
     views.window_shown();
     pump_until(
-        || names(&data).first().is_some_and(|s| s == "Example Revised"),
+        || !data.get_loading() && names(&data).get(1).is_some_and(|s| s == "example-sonnet-4"),
         Duration::from_secs(5),
     );
-    wait_rows(&data, 2);
-    assert_eq!(names(&data)[0], "Example Revised");
+    wait_rows(&data, 3);
+    assert_eq!(names(&data)[1], "example-sonnet-4");
 
     // 设置页读完语言插件也应标脏，不依赖用户切换语言。
     fs::write(file, original).unwrap();
@@ -714,25 +719,21 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
     window.set_settings_open(false);
     window.invoke_settings_toggled(false);
     pump_until(
-        || {
-            names(&data)
-                .first()
-                .is_some_and(|s| s == "Example Sonnet 4")
-        },
+        || !data.get_loading() && names(&data).get(1).is_some_and(|s| s == "example-sonnet-4"),
         Duration::from_secs(5),
     );
-    wait_rows(&data, 2);
-    assert_eq!(names(&data)[0], "Example Sonnet 4");
+    wait_rows(&data, 3);
+    assert_eq!(names(&data)[1], "example-sonnet-4");
 
     // 2. 展开：汇总行、200 条明细、加载行、下一个汇总行
     data.invoke_group_toggled(sonnet.group_key.clone());
-    wait_rows(&data, 203);
+    wait_rows(&data, 204);
     assert!(data.get_has_more());
-    assert_eq!(data.get_load_more_row(), 201);
-    let first = data.get_requests().row_data(1).unwrap();
+    assert_eq!(data.get_load_more_row(), 202);
+    let first = data.get_requests().row_data(2).unwrap();
     assert_eq!(first.row_kind, 1);
     assert_eq!(first.date_text.as_str(), "12-07 14:30");
-    assert_eq!(first.name_text.as_str(), "Example Sonnet 4");
+    assert_eq!(first.name_text.as_str(), "example-sonnet-4");
     assert_eq!(first.cost_text.as_str(), "$0.24");
     assert_eq!(first.cache_write_text.as_str(), "7,212");
     shoot(&window, sw_win, shots, "ledger-expanded");
@@ -744,7 +745,7 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
     assert_eq!(detail.date_text.as_str(), "12-07 14:30");
     assert_eq!(detail.tier_text.as_str(), "第 2 档");
     assert_eq!(detail.model_text.as_str(), "example-sonnet-4");
-    assert_eq!(detail.price_model_text.as_str(), "Example Sonnet 4");
+    assert_eq!(detail.price_model_text.as_str(), "");
     assert!(detail.has_reported_cost);
     assert_eq!(detail.reported_cost_text.as_str(), "$0.240000");
     assert_eq!(detail.total_text.as_str(), "$0.244290");
@@ -834,13 +835,13 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
             !data.get_loading_more()
                 && data
                     .get_requests()
-                    .row_data(1)
+                    .row_data(2)
                     .is_some_and(|row| row.date_text.as_str() == "12-07 14:31")
         },
         Duration::from_secs(5),
     );
-    assert_eq!(data.get_requests().row_count(), 203);
-    assert!(data.get_requests().row_data(0).unwrap().expanded);
+    assert_eq!(data.get_requests().row_count(), 204);
+    assert!(data.get_requests().row_data(1).unwrap().expanded);
     assert!(data.get_drawer_open());
     assert_eq!(data.get_selected_request_id(), first.row_id);
     assert_eq!(
@@ -864,9 +865,9 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
 
     // 7. 同时只展开一组；未计价明细显示状态短语
     data.invoke_group_toggled(unknown.group_key.clone());
-    wait_rows(&data, 3);
-    assert!(!data.get_requests().row_data(0).unwrap().expanded);
-    let unpriced = data.get_requests().row_data(2).unwrap();
+    wait_rows(&data, 4);
+    assert!(!data.get_requests().row_data(1).unwrap().expanded);
+    let unpriced = data.get_requests().row_data(3).unwrap();
     assert_eq!(unpriced.cost_text.as_str(), "未定价");
     assert!(unpriced.unpriced);
     data.invoke_request_selected(unpriced.row_id);
@@ -876,12 +877,12 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
 
     // 再点收起
     data.invoke_group_toggled(unknown.group_key);
-    assert_eq!(data.get_requests().row_count(), 2);
+    assert_eq!(data.get_requests().row_count(), 3);
     assert!(!data.get_drawer_open());
 
     // 8. 项目维度：展开并滚动收起后切维度，切换瞬间进入加载态，结果返回前不显示“无记录”
     data.invoke_group_toggled(sonnet.group_key.clone());
-    wait_rows(&data, 203);
+    wait_rows(&data, 204);
     window
         .window()
         .dispatch_event(WindowEvent::PointerScrolled {
@@ -891,16 +892,16 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
         });
     settle(sw_win);
     data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Project);
-    assert_loading_before_results(&data, 203);
+    assert_loading_before_results(&data, 204);
     shoot(&window, sw_win, shots, "ledger-project-loading-scrolled");
     wait_rows(&data, 4);
 
     data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Model);
     assert_loading_before_results(&data, 4);
-    wait_rows(&data, 2);
+    wait_rows(&data, 3);
 
     data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Project);
-    assert_loading_before_results(&data, 2);
+    assert_loading_before_results(&data, 3);
     shoot(&window, sw_win, shots, "ledger-project-loading");
     wait_rows(&data, 4);
     assert_eq!(
@@ -948,6 +949,158 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
         Duration::from_secs(5),
     );
 
+    // 从账本到达未定价行后，切换模型再提交旧选择器，不应产生落盘任务。
+    let prices = window.global::<app::bridge::main_window::ui::PricingData>();
+    pump_until(|| prices.get_editing(), Duration::from_secs(5));
+    prices.invoke_cancel_edit();
+    prices.invoke_select_unpriced(0);
+    prices.invoke_follow_start();
+    assert_eq!(
+        prices.get_follow_source().as_str(),
+        "example-unknown-preview-202612"
+    );
+    prices.invoke_follow_select(0);
+    assert!(prices.get_follow_can_save());
+    assert_eq!(prices.get_follow_selected_index(), 0);
+    let path = dir.path().join(pricing::OVERRIDES_FILE);
+    let before = fs::read(&path).unwrap();
+    prices.invoke_select_model(0);
+    assert!(!prices.get_follow_open());
+    assert!(prices.get_follow_source().is_empty());
+    assert_eq!(prices.get_follow_selected_index(), -1);
+    prices.invoke_follow_confirm();
+    assert!(!prices.get_saving());
+
+    views.window_hidden();
+    drop(views);
+    assert_eq!(fs::read(path).unwrap(), before);
+    drop(settings);
+    usage.stop().unwrap();
+    drop((signals_tx, writes));
+    bridge.join().unwrap();
+}
+
+/// 用同一原名的两条真实入账记录区分历史入账与按请求时刻映射；未知原名才新建。
+fn verify_request_price_navigation() {
+    use app::bridge::main_window::ui::{LedgerDimension, MainView, PricingData};
+
+    let dir = TempDir::new("ledger-price-navigation");
+    let db_path = dir.path().join("pikatok.db");
+    let path = dir.path().join(pricing::OVERRIDES_FILE);
+    write_test_price_override(dir.path());
+    let base = pricing::load_overrides(&path).unwrap().unwrap();
+    let mut old = base.clone();
+    old.models[0].matches.push("nav-internal".into());
+    pricing::save_overrides(&path, &old).unwrap();
+    let mut no_tier = record(2, 60, "nav-internal", None, [100, 0, 0, 10]);
+    no_tier.service_tier = ServiceTier::Priority;
+    write_records(
+        &db_path,
+        dir.path(),
+        vec![
+            record(1, 120, "nav-internal", None, [100, 0, 0, 10]),
+            no_tier,
+            record(3, 0, "navigation-unknown", None, [100, 0, 0, 10]),
+        ],
+    );
+    // 打开时旧入账项仍在，但原名现在只能通过对应插件在请求时刻的映射解析。
+    let mut current = base;
+    let mut actual = current.models[0].clone();
+    actual.id = "nav-actual".into();
+    actual.matches = vec![actual.id.clone()];
+    actual.name = "Navigation Actual".into();
+    current.models.push(actual);
+    pricing::save_overrides(&path, &current).unwrap();
+    install_agent_plugins_with_rules(
+        &db_path,
+        dir.path(),
+        &["example-alpha"],
+        r#"
+[[pricing.model_map]]
+name = "nav-internal"
+model = "nav-actual"
+[[pricing.model_map]]
+name = "nav-internal"
+model = "example-sonnet-4"
+from = "2026-12-09"
+"#,
+    );
+
+    let window = MainWindow::new().unwrap();
+    let (signals_tx, signals) = unbounded();
+    let bridge = Bridge::new((), dir.path().join("settings.toml"), None, signals).unwrap();
+    let (writer, writes) = unbounded();
+    let usage = spawn_usage(UsageConfig {
+        db_path: db_path.clone(),
+        builtin: Vec::new(),
+        user_plugin_dir: dir.path().join("plugins"),
+        env: plugin::Environment::current().unwrap(),
+        sender: writer.clone(),
+        passive: None,
+    })
+    .unwrap();
+    let settings = SharedSettings::new(Settings::default(), bridge.settings_saver());
+    let mut ruler = RangeRulerState::new(seed_range(), &settings.get().money);
+    let views = MainViews::attach(
+        &window,
+        &bridge,
+        ViewEnv {
+            data_dir: dir.path().to_path_buf(),
+            db_path: db_path.clone(),
+            writer,
+            usage: usage.control.clone(),
+        },
+        Rc::clone(&settings),
+        &mut ruler,
+    );
+
+    window.show().unwrap();
+    views.window_shown();
+    let ledger = window.global::<LedgerData>();
+    let prices = window.global::<PricingData>();
+    ledger.invoke_dimension_changed(LedgerDimension::Request);
+    for (idx, target) in [Some("example-sonnet-4"), Some("nav-actual"), None]
+        .into_iter()
+        .enumerate()
+    {
+        wait_rows(&ledger, 3);
+        let row = ledger.get_requests().row_data(idx).unwrap();
+        ledger.invoke_request_selected(row.row_id);
+        assert_eq!(ledger.get_detail().is_priced, idx == 0);
+        assert_eq!(
+            ledger.get_detail().model_text.as_str(),
+            if idx == 2 {
+                "navigation-unknown"
+            } else {
+                "nav-internal"
+            }
+        );
+        ledger.invoke_add_price_for_selected();
+        pump_until(
+            || {
+                views.page() == Some(Page::Pricing)
+                    && match target {
+                        Some(id) => {
+                            prices.get_has_selected_model()
+                                && prices
+                                    .get_models()
+                                    .iter()
+                                    .any(|m| m.selected && m.id.as_str() == id)
+                        }
+                        None => {
+                            prices.get_editing()
+                                && prices.get_edit_is_new()
+                                && prices.get_edit_id() == "navigation-unknown"
+                        }
+                    }
+            },
+            Duration::from_secs(5),
+        );
+        if target.is_some() {
+            assert!(!prices.get_editing());
+            window.invoke_switch_view(MainView::Overview);
+        }
+    }
     views.window_hidden();
     drop(views);
     drop(settings);
@@ -1064,13 +1217,13 @@ fn verify_load_more_failure_preserves_rows() {
     views.window_shown();
 
     let data = window.global::<LedgerData>();
-    wait_rows(&data, 2);
-    let sonnet = data.get_requests().row_data(0).unwrap();
+    wait_rows(&data, 3);
+    let sonnet = data.get_requests().row_data(1).unwrap();
     data.invoke_group_toggled(sonnet.group_key);
-    wait_rows(&data, 203);
+    wait_rows(&data, 204);
     assert!(data.get_has_more());
     assert!(!data.get_load_more_failed());
-    assert_eq!(data.get_load_more_row(), 201);
+    assert_eq!(data.get_load_more_row(), 202);
 
     // 移走数据库，触发下一页加载失败；先等其他视图的只读连接关闭
     wait_view_reads_settled(&window);
@@ -1081,10 +1234,10 @@ fn verify_load_more_failure_preserves_rows() {
         Duration::from_secs(5),
     );
     assert!(data.get_error_text().is_empty());
-    assert_eq!(data.get_requests().row_count(), 203);
-    assert!(data.get_requests().row_data(0).unwrap().expanded);
+    assert_eq!(data.get_requests().row_count(), 204);
+    assert!(data.get_requests().row_data(1).unwrap().expanded);
     assert!(data.get_has_more());
-    assert_eq!(data.get_load_more_row(), 201);
+    assert_eq!(data.get_load_more_row(), 202);
 
     // 放回数据库，重试加载下一页成功
     fs::rename(&moved_db, &db_path).unwrap();
@@ -1184,7 +1337,7 @@ fn capture_switch_frames(win: &MainWindow, sw: &Rc<MinimalSoftwareWindow>) {
         data.invoke_dimension_changed(LedgerDimension::Model);
         let resume = render_time();
         RENDER_CLOCK.with(|v| v.set(Some((resume, Some(Instant::now())))));
-        wait_rows(&data, 2);
+        wait_rows(&data, 3);
         assert_eq!(names(&data), before);
     }
     win.window()
@@ -1299,7 +1452,7 @@ fn verify_settings_during_wave(
         .unwrap();
     data.invoke_dimension_changed(LedgerDimension::Model);
     RENDER_CLOCK.with(|v| v.set(Some((render_time(), Some(Instant::now())))));
-    wait_rows(&data, 2);
+    wait_rows(&data, 3);
 }
 
 fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) {
@@ -1340,21 +1493,21 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     views.window_shown();
 
     let data = window.global::<LedgerData>();
-    wait_rows(&data, 2);
+    wait_rows(&data, 3);
 
     capture_switch_frames(&window, sw_win);
     verify_settings_during_wave(&window, sw_win, &settings);
     // 切换维度：进入加载态；首次载入不标记新增行
     let insert_seq = data.get_insert_seq();
     data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Request);
-    assert_loading_before_results(&data, 2);
+    assert_loading_before_results(&data, 3);
 
     // 1. 第一页 200 条加加载行；按时间从新到旧，名称列为模型名
     wait_rows(&data, 201);
     let first = data.get_requests().row_data(0).unwrap();
     assert_eq!(first.row_kind, 1);
     assert_eq!(first.date_text.as_str(), "12-07 14:30");
-    assert_eq!(first.name_text.as_str(), "Example Sonnet 4");
+    assert_eq!(first.name_text.as_str(), "example-sonnet-4");
     assert_eq!(first.cost_text.as_str(), "$0.24");
     assert!(!first.new_row);
     assert_eq!(first.shift_rows, 0);
@@ -1476,7 +1629,7 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     // 7. 切回汇总维度：整表重读，不标记新增行
     data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Model);
     assert_loading_before_results(&data, old_count);
-    wait_rows(&data, 2);
+    wait_rows(&data, 3);
     assert_eq!(data.get_insert_seq(), insert_seq + 2);
 
     views.window_hidden();
@@ -1624,9 +1777,9 @@ fn verify_session_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     window.show().unwrap();
     views.window_shown();
     let data = window.global::<LedgerData>();
-    wait_rows(&data, 2);
+    wait_rows(&data, 3);
     data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Session);
-    assert_loading_before_results(&data, 2);
+    assert_loading_before_results(&data, 3);
     wait_rows(&data, 2);
 
     let session_names = names(&data);
@@ -1981,38 +2134,75 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
             .dispatch_event(WindowEvent::PointerReleased { position, button });
         settle(sw);
     };
+    // ui.md §4.3 / D238：按钮回顶时延伸收回与列表滚动共用同一进度与 cubic ease-out，均在 160 ms 同时结束
     click_back_top(&mut now);
-    let mut elapsed_back = 0u64;
-    let mut last_offset = 149.0;
-    for dt in [40u64, 60, 60, 60, 60] {
-        advance(&mut now, dt);
-        elapsed_back += dt;
-        let c = window.get_collapsed();
-        let o = window.get_offset();
-        let collapse_remaining = (1.0 - elapsed_back as f32 / 160.0).max(0.0).powi(3);
-        assert!(
-            (c - 201.0 * collapse_remaining).abs() <= 1.0,
-            "160ms collapse: t={elapsed_back}, c={c}"
-        );
-        assert!(
-            o > 0.0 && o < last_offset,
-            "320ms table: t={elapsed_back}, offset={o}, previous={last_offset}"
-        );
-        last_offset = o;
-        assert_eq!(window.get_upper_height(), 201.0);
-        assert_eq!(window.get_view_y(), 201.0 - c);
-    }
-    advance(&mut now, 60);
+    // t = 0 ms：双方进度均为 0
+    assert_eq!(
+        (window.get_collapsed(), window.get_offset()),
+        (201.0, 149.0),
+        "回顶 0ms：位置应未变"
+    );
+    // t = 80 ms：双方剩余比例均应为 (1 - 0.5)^3 = 0.125，进度均为 0.875
+    advance(&mut now, 80);
+    let c80 = window.get_collapsed();
+    let o80 = window.get_offset();
+    let c_prog = (201.0 - c80) / 201.0;
+    let o_prog = (149.0 - o80) / 149.0;
+    assert!(
+        (c80 - 201.0 * 0.125).abs() <= 1.5 && (o80 - 149.0 * 0.125).abs() <= 1.5,
+        "回顶 80ms 应同为 160ms cubic ease-out：c={c80}, o={o80}"
+    );
+    assert!(
+        (c_prog - o_prog).abs() <= 0.01,
+        "回顶 80ms 延伸与列表进度应一致：c_prog={c_prog:.4}, o_prog={o_prog:.4}"
+    );
+    assert_eq!(window.get_upper_height(), 201.0);
+    assert_eq!(window.get_view_y(), 201.0 - c80);
+    // t = 160 ms：双方同时到顶
+    advance(&mut now, 80);
     assert_eq!((window.get_offset(), window.get_collapsed()), (0.0, 0.0));
     assert_eq!(window.get_view_y(), 201.0);
 
-    // Partial extension starts with the table at zero. The independent collapse must
-    // never create a transient table offset, even though the return clock is 320 ms.
+    // 减少动画时点击回顶直接到位
+    assert_eq!(wheel(&mut now, -350.0), (201.0, 149.0));
+    advance(&mut now, 200);
+    theme.set_reduce_motion(true);
+    click_back_top(&mut now);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
+    theme.set_reduce_motion(false);
+
+    // 回顶途中再次点击：从当前位置接续不跳变，再经 160 ms 同时到顶
+    assert_eq!(wheel(&mut now, -350.0), (201.0, 149.0));
+    advance(&mut now, 200);
+    click_back_top(&mut now);
+    advance(&mut now, 80);
+    let re_c0 = window.get_collapsed();
+    let re_o0 = window.get_offset();
+    assert!(re_c0 > 0.0 && re_c0 < 201.0 && re_o0 > 0.0 && re_o0 < 149.0);
+    click_back_top(&mut now);
+    assert!(
+        (window.get_collapsed() - re_c0).abs() <= 0.5 && (window.get_offset() - re_o0).abs() <= 0.5,
+        "再次点击回顶首帧不得跳变：before=({re_c0}, {re_o0}), after=({}, {})",
+        window.get_collapsed(),
+        window.get_offset()
+    );
+    advance(&mut now, 80);
+    let re_c80 = window.get_collapsed();
+    let re_o80 = window.get_offset();
+    assert!(
+        (re_c80 - re_c0 * 0.125).abs() <= 1.0 && (re_o80 - re_o0 * 0.125).abs() <= 1.0,
+        "再次点击回顶后 80ms 应同进度接续：c={re_c80}, o={re_o80}"
+    );
+    advance(&mut now, 80);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
+
+    // Partial extension starts with the table at zero; 160 ms collapse must never
+    // create a transient table offset.
     assert_eq!(wheel(&mut now, -100.0), (100.0, 0.0));
     advance(&mut now, 200);
     click_back_top(&mut now);
     let mut last_collapse = 100.0;
-    for _ in 0..20 {
+    for _ in 0..12 {
         advance(&mut now, 16);
         let collapse = window.get_collapsed();
         assert!(collapse <= last_collapse + 0.01);
@@ -2029,7 +2219,7 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
     assert_eq!(wheel(&mut now, -350.0), (201.0, 149.0));
     advance(&mut now, 200);
     click_back_top(&mut now);
-    advance(&mut now, 100);
+    advance(&mut now, 80);
     let int_c0 = window.get_collapsed();
     let int_o0 = window.get_offset();
     let int_vy0 = window.get_view_y();
@@ -2080,7 +2270,7 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
     assert_eq!(wheel(&mut now, -350.0), (201.0, 149.0));
     advance(&mut now, 200);
     click_back_top(&mut now);
-    advance(&mut now, 100);
+    advance(&mut now, 80);
     let drag_c0 = window.get_collapsed();
     let drag_vy0 = window.get_view_y();
     let list_top =
@@ -2222,12 +2412,12 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
             button,
         });
     settle(sw);
-    advance(&mut now, 80);
+    advance(&mut now, 40);
     let mid_top = window.get_collapsed() + window.get_offset();
     assert!(mid_top > 0.0 && mid_top < 300.0);
     sw.set_size(LogicalSize::new(960.0, 550.0));
     settle(sw);
-    advance(&mut now, 300);
+    advance(&mut now, 200);
     assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
 
     // 回到顶部按钮出现与消失的中间时刻透明度在 (0, 1) 之间，完全消失后不可见且点击无效
@@ -2278,22 +2468,22 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
     let (shown_exact, _) = button_state(&window, sw);
     assert!(shown_exact, "回到顶部按钮出现完成后应绘出完整文字色");
 
-    // 回顶时按钮在延伸收回（160 ms）后即飞出，不等内容滚到顶（320 ms）
+    // ui.md §4.3 / D238：回顶时延伸与列表同时在 160 ms 到顶，到达顶部后按钮开始 160 ms 飞出
     assert_eq!(
         (window.get_collapsed(), window.get_offset()),
         (201.0, 149.0)
     );
     click_back_top(&mut now);
-    advance(&mut now, 120);
-    assert!(window.get_collapsed() > 0.0);
-    assert!(button_state(&window, sw).0, "延伸未收完时按钮仍完整显示");
-    advance(&mut now, 120);
-    assert_eq!(window.get_collapsed(), 0.0);
-    assert!(window.get_offset() > 0.0, "内容此时尚未到顶");
+    advance(&mut now, 80);
+    assert!(window.get_collapsed() > 0.0 && window.get_offset() > 0.0);
+    assert!(button_state(&window, sw).0, "未到顶前按钮仍完整显示");
+    advance(&mut now, 80);
+    assert_eq!((window.get_collapsed(), window.get_offset()), (0.0, 0.0));
+    advance(&mut now, 40);
     let (mid_out_exact, mid_out_changed) = button_state(&window, sw);
     assert!(
         !mid_out_exact && mid_out_changed,
-        "延伸收回后按钮应已开始飞出：exact={mid_out_exact}, changed={mid_out_changed}"
+        "回到顶部后按钮应已开始飞出：exact={mid_out_exact}, changed={mid_out_changed}"
     );
     // 反向滚动打断后按正常规则重新显示
     RENDER_CLOCK.with(|c| c.set(Some((now, None))));
@@ -2513,13 +2703,17 @@ fn verify_held_position_probe(
 
 /// 安装并授权虚构 Agent 插件：概览按钮组只保留已启用插件的选中。
 fn install_agent_plugins(db_path: &Path, data_dir: &Path, ids: &[&str]) {
+    install_agent_plugins_with_rules(db_path, data_dir, ids, "");
+}
+
+fn install_agent_plugins_with_rules(db_path: &Path, data_dir: &Path, ids: &[&str], rules: &str) {
     let plugins = data_dir.join("plugins");
     for id in ids {
         fs::create_dir_all(plugins.join(id)).unwrap();
         fs::write(
             plugins.join(id).join("plugin.toml"),
             format!(
-                "[plugin]\napi_version=1\nid='{id}'\nname='{id}'\nversion='1.0.0'\nkind='agent'\nhomepage='https://example.com'\n"
+                "[plugin]\napi_version=1\nid='{id}'\nname='{id}'\nversion='1.0.0'\nkind='agent'\nhomepage='https://example.com'\n{rules}"
             ),
         )
         .unwrap();
@@ -2554,8 +2748,10 @@ fn advance_ledger_probe(sw: &Rc<MinimalSoftwareWindow>, now: &mut Duration, ms: 
     *now += Duration::from_millis(ms);
 }
 
-/// 真实主窗口下的列表重读（ui.md §4.3）：插件、时间范围、维度、状态四个入口都保持
-/// 延伸与滚动位置；列表变短或为空时延伸保持、上限随向回滚下降；超过一页的偏移与定期刷新同样保持。
+/// 真实主窗口下的条件切换与刷新（ui.md §4.3 / D238）：
+/// 插件、时间范围（含自定义日期）、维度、状态四个入口均直接回到顶部（offset = 0）且延伸量保持；
+/// 结果到达前后都不得跳回旧位置；连续切换以最后一次为准；回顶动画途中切换条件立即停止；
+/// 重复点击同一条件、后台入库刷新与更换展示币种都不回顶。
 fn verify_reload_keeps_position(sw: &Rc<MinimalSoftwareWindow>) {
     use app::bridge::main_window::ui::{LedgerDimension as UiDimension, LedgerStatusFilter};
 
@@ -2602,7 +2798,7 @@ fn verify_reload_keeps_position(sw: &Rc<MinimalSoftwareWindow>) {
     let theme = window.global::<Theme>();
     let client_bar = window.global::<ClientBarData>();
     theme.set_reduce_motion(false);
-    wait_rows(&data, 2);
+    wait_rows(&data, 3);
 
     let mut now = render_time();
     RENDER_CLOCK.with(|c| c.set(Some((now, None))));
@@ -2629,7 +2825,7 @@ fn verify_reload_keeps_position(sw: &Rc<MinimalSoftwareWindow>) {
         pump_until(|| !data.get_revealing(), Duration::from_secs(5));
         advance(now, 100);
     };
-    // 发起重读：加载中与结果落地后位置都是 expected
+    // 发起条件切换：加载中与结果落地后均在顶部且延伸量为 expected_collapsed
     let reload =
         |now: &mut Duration, name: &str, expected: (f32, f32), change: &mut dyn FnMut()| {
             change();
@@ -2637,6 +2833,7 @@ fn verify_reload_keeps_position(sw: &Rc<MinimalSoftwareWindow>) {
             slint::platform::update_timers_and_animations();
             assert!(data.get_loading(), "{name}：应发起重读");
             let before = (data.get_list_collapsed(), data.get_list_offset());
+            assert_eq!(before, expected, "{name}：结果到达前应已回到顶部且延伸不变");
             loaded(now);
             assert_eq!(
                 position(),
@@ -2657,7 +2854,7 @@ fn verify_reload_keeps_position(sw: &Rc<MinimalSoftwareWindow>) {
     loaded(&mut now);
     assert_eq!(data.get_requests().row_count(), 201);
 
-    // 只延伸一部分时四个入口都原样保持
+    // 只延伸一部分时四个入口都保持延伸量且表内偏移为 0
     let partial = wheel(&mut now, -100.0);
     assert_eq!(partial, (100.0, 0.0));
     reload(&mut now, "插件", partial, &mut || {
@@ -2696,23 +2893,152 @@ fn verify_reload_keeps_position(sw: &Rc<MinimalSoftwareWindow>) {
         loaded(&mut now);
     }
 
-    // 表内有偏移且新列表足够长时偏移也保持
+    // D238：表内有偏移时，四个切换入口均直接回到顶部（offset = 0）且延伸量保持不变
     let deep = wheel(&mut now, -200.0);
     assert!(deep.0 > 200.0 && deep.1 > 0.0, "{deep:?}");
-    reload(&mut now, "插件（长列表）", deep, &mut || {
-        client_bar.invoke_plugin_selected("".into());
-    });
-    reload(&mut now, "时间范围（长列表）", deep, &mut || {
-        ruler.select(seed_range());
-    });
+    let extended = deep.0;
+    reload(
+        &mut now,
+        "插件（有偏移回顶）",
+        (extended, 0.0),
+        &mut || {
+            client_bar.invoke_plugin_selected("".into());
+        },
+    );
+    let deep = wheel(&mut now, -200.0);
+    assert!(deep.1 > 0.0, "{deep:?}");
+    reload(
+        &mut now,
+        "时间范围（有偏移回顶）",
+        (extended, 0.0),
+        &mut || {
+            ruler.select(seed_range());
+        },
+    );
+    let deep = wheel(&mut now, -200.0);
+    assert!(deep.1 > 0.0, "{deep:?}");
+    reload(
+        &mut now,
+        "维度（有偏移回顶）",
+        (extended, 0.0),
+        &mut || {
+            data.invoke_dimension_changed(UiDimension::Model);
+        },
+    );
+    reload(
+        &mut now,
+        "维度切回（保持延伸）",
+        (extended, 0.0),
+        &mut || {
+            data.invoke_dimension_changed(UiDimension::Request);
+        },
+    );
+    let deep = wheel(&mut now, -200.0);
+    assert!(deep.1 > 0.0, "{deep:?}");
+    reload(
+        &mut now,
+        "状态筛选（有偏移回顶）",
+        (extended, 0.0),
+        &mut || {
+            data.invoke_status_filter_changed(LedgerStatusFilter::Unpriced);
+        },
+    );
+    assert_eq!(data.get_requests().row_count(), 1);
+    reload(
+        &mut now,
+        "状态切回（保持延伸）",
+        (extended, 0.0),
+        &mut || {
+            data.invoke_status_filter_changed(LedgerStatusFilter::All);
+        },
+    );
+
+    // 减少动画下切换客户端同样直接回顶且延伸不变
+    let deep = wheel(&mut now, -200.0);
+    assert!(deep.1 > 0.0, "{deep:?}");
     theme.set_reduce_motion(true);
-    reload(&mut now, "减少动画", deep, &mut || {
-        client_bar.invoke_plugin_selected("example-alpha".into());
-    });
+    reload(
+        &mut now,
+        "减少动画（回顶）",
+        (extended, 0.0),
+        &mut || {
+            client_bar.invoke_plugin_selected("example-alpha".into());
+        },
+    );
     theme.set_reduce_motion(false);
 
+    // 同一条件重复点击不回顶、保持位置
+    let held = wheel(&mut now, -200.0);
+    assert!(held.1 > 0.0, "{held:?}");
+    client_bar.invoke_plugin_selected("example-alpha".into());
+    ruler.select(seed_range());
+    data.invoke_dimension_changed(UiDimension::Request);
+    data.invoke_status_filter_changed(LedgerStatusFilter::All);
+    advance(&mut now, 100);
+    assert_eq!(position(), held, "同一条件重复点击不应回顶");
+
+    // 更换展示币种不回顶、保持位置
+    settings
+        .update(|s| s.money.display = SettingsCurrency::Cny)
+        .unwrap();
+    advance(&mut now, 100);
+    assert_eq!(position(), held, "更换展示币种不应回顶");
+    settings
+        .update(|s| s.money.display = SettingsCurrency::Usd)
+        .unwrap();
+    advance(&mut now, 100);
+    assert_eq!(position(), held, "换回美元不应回顶");
+
+    // 连续切换以最后一次为准，且回顶保持延伸
+    client_bar.invoke_plugin_selected("".into());
+    ruler.select(same_data_range);
+    data.invoke_status_filter_changed(LedgerStatusFilter::Unpriced);
+    loaded(&mut now);
+    assert_eq!(position(), (extended, 0.0));
+    assert_eq!(data.get_requests().row_count(), 1);
+    data.invoke_status_filter_changed(LedgerStatusFilter::All);
+    loaded(&mut now);
+
+    // 回顶动画进行中切换条件：动画立即停止，保持当时延伸量且表内偏移为 0
+    let _ = wheel(&mut now, -200.0);
+    assert!(data.get_list_offset() > 0.0);
+    let back_top_pos = LogicalPosition::new(
+        sw.size().width as f32 / 2.0,
+        theme.get_titlebar_height()
+            + theme.get_client_bar_height()
+            + theme.get_range_row_height()
+            + (theme.get_control_height() + theme.get_space_16()) / 2.0,
+    );
+    RENDER_CLOCK.with(|c| c.set(Some((now, None))));
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: back_top_pos,
+    });
+    window.window().dispatch_event(WindowEvent::PointerPressed {
+        position: back_top_pos,
+        button: PointerEventButton::Left,
+    });
+    window
+        .window()
+        .dispatch_event(WindowEvent::PointerReleased {
+            position: back_top_pos,
+            button: PointerEventButton::Left,
+        });
+    settle(sw);
+    advance(&mut now, 80);
+    let mid_c = data.get_list_collapsed();
+    assert!(mid_c > 0.0 && mid_c < extended && data.get_back_topping());
+    ruler.select(seed_range());
+    settle(sw);
+    assert!(!data.get_back_topping(), "切换条件应立即停止回顶动画");
+    assert!((data.get_list_collapsed() - mid_c).abs() <= 0.5);
+    assert_eq!(data.get_list_offset(), 0.0);
+    loaded(&mut now);
+    assert!((data.get_list_collapsed() - mid_c).abs() <= 0.5);
+    assert_eq!(data.get_list_offset(), 0.0);
+
     // 切到短列表：延伸保持、偏移归零，上限随向回滚下降
-    let extended = deep.0;
+    let _ = wheel(&mut now, -300.0);
+    let extended = data.get_list_collapsed();
     reload(&mut now, "短列表", (extended, 0.0), &mut || {
         data.invoke_status_filter_changed(LedgerStatusFilter::Unpriced);
     });
@@ -2720,38 +3046,22 @@ fn verify_reload_keeps_position(sw: &Rc<MinimalSoftwareWindow>) {
     let lowered = wheel(&mut now, 60.0);
     assert_eq!(lowered, (extended - 60.0, 0.0));
     assert_eq!(wheel(&mut now, -100.0), lowered);
-    reload(&mut now, "空列表", lowered, &mut || {
+    reload(&mut now, "空列表", (lowered.0, 0.0), &mut || {
         ruler.select(empty_range);
     });
     assert_eq!(data.get_requests().row_count(), 0);
     let lowest = wheel(&mut now, 40.0);
     assert_eq!(lowest, (lowered.0 - 40.0, 0.0));
     assert_eq!(wheel(&mut now, -100.0), lowest);
-    reload(&mut now, "空列表换状态", lowest, &mut || {
+    reload(&mut now, "空列表换状态", (lowest.0, 0.0), &mut || {
         data.invoke_status_filter_changed(LedgerStatusFilter::All);
     });
-    reload(&mut now, "恢复长列表", lowest, &mut || {
+    reload(&mut now, "恢复长列表", (lowest.0, 0.0), &mut || {
         ruler.select(seed_range());
     });
     assert_eq!(wheel(&mut now, -200.0).0, extended);
 
-    // 偏移超过一页时重读足够的条数
-    wheel(&mut now, -100_000.0);
-    wait_rows(&data, 215);
-    let bottom = wheel(&mut now, -100_000.0);
-    assert!(
-        bottom.1 > 200.0 * theme.get_row_height_table(),
-        "{bottom:?}"
-    );
-    reload(&mut now, "超过一页", bottom, &mut || {
-        ruler.select(same_data_range);
-    });
-    assert_eq!(data.get_requests().row_count(), 215);
-
-    // 定期刷新只做上方新增行补偿
-    reload(&mut now, "刷新前", bottom, &mut || {
-        ruler.select(seed_range());
-    });
+    // 定期刷新只做上方新增行补偿，不回顶
     wheel(&mut now, 100_000.0);
     let (collapsed_before, offset_before) = wheel(&mut now, -400.0);
     assert!(offset_before > 0.0);
@@ -2779,28 +3089,6 @@ fn verify_reload_keeps_position(sw: &Rc<MinimalSoftwareWindow>) {
     );
     settle(sw);
     assert_eq!(position(), (collapsed_before, offset_before + 34.0));
-
-    // 表格模式下超过第一页后重读：视口末行只露出一部分，重读后的条数须覆盖到该行。
-    let height = theme.get_row_height_table();
-    advance(&mut now, 200);
-    wheel(&mut now, -100_000.0);
-    wait_rows(&data, 216);
-    wheel(&mut now, -100_000.0);
-    wheel(&mut now, 7.0);
-    let offset = data.get_list_offset();
-    let end = (offset + data.get_list_height()) / height;
-    assert!(offset / height > 200.0, "offset={offset}, height={height}");
-    assert!(end.fract() > 0.0, "end={end}");
-    let expected = position();
-    reload(
-        &mut now,
-        "超过一页的可见末行",
-        expected,
-        &mut || {
-            ruler.select(same_data_range);
-        },
-    );
-    assert!(data.get_requests().row_count() >= end.ceil() as usize);
 
     unfreeze_render_clock();
     views.window_hidden();
@@ -2944,7 +3232,7 @@ fn verify_plugin_columns_and_right_close(sw: &Rc<MinimalSoftwareWindow>) {
     let client_bar = window.global::<ClientBarData>();
     theme.set_mode(ThemeMode::Light);
     theme.set_reduce_motion(false);
-    wait_rows(&data, 2);
+    wait_rows(&data, 3);
 
     let mut now = render_time();
     RENDER_CLOCK.with(|c| c.set(Some((now, None))));
@@ -3419,9 +3707,9 @@ fn effort_column_content_dimensions_and_screenshots(sw: &Rc<MinimalSoftwareWindo
     };
 
     let proj_a = Some("/workspace/team-a/effort-proj");
-    let alt_model = "example-sonnet-4-very-long-model-identifier-for-elide-test";
+    let alt_model = "EXAMPLE-SONNET-4";
     let records = vec![
-        // 两个原名合并到 "Example Sonnet 4"：
+        // 大小写变体按同一 id 合并。
         // high: 6000 (example-sonnet-4) + 5000 (alt_model) = 11000
         // medium: 8000 (alt_model)
         // xhigh: 2000 (example-sonnet-4)
@@ -3526,7 +3814,7 @@ fn effort_column_content_dimensions_and_screenshots(sw: &Rc<MinimalSoftwareWindo
     let model_rows: Vec<_> = ledger_data.get_requests().iter().collect();
     let merged_row = model_rows
         .iter()
-        .find(|r| r.row_kind == 0 && r.name_text == "Example Sonnet 4")
+        .find(|r| r.row_kind == 0 && r.name_text == "example-sonnet-4")
         .expect("应有合并后的模型汇总行");
     assert_eq!(merged_row.effort_text.as_str(), "high +2");
     assert_eq!(
@@ -3685,7 +3973,7 @@ fn verify_resume_overview_position(sw: &Rc<MinimalSoftwareWindow>) {
     let data = window.global::<LedgerData>();
     let theme = window.global::<Theme>();
     theme.set_reduce_motion(false);
-    wait_rows(&data, 2);
+    wait_rows(&data, 3);
 
     let mut now = render_time();
     RENDER_CLOCK.with(|c| c.set(Some((now, None))));
@@ -4065,14 +4353,14 @@ fn verify_resume_overview_position(sw: &Rc<MinimalSoftwareWindow>) {
             });
     };
 
-    // g1. 动画进行到约一半时进入设置再返回
+    // g1. 动画进行到约一半（80 ms / 160 ms）时进入设置再返回
     scroll_down(&mut now, -300.0);
     advance(&mut now, 200, true);
     let before_g1 = data.get_list_collapsed() + data.get_list_offset();
     assert!(before_g1 > 0.0, "g1. 点击前应已滚动：{before_g1}");
     click_back_top(&mut now);
     settle(sw);
-    advance(&mut now, 160, true);
+    advance(&mut now, 80, true);
     let mid_g1 = data.get_list_collapsed() + data.get_list_offset();
     assert!(
         data.get_back_topping(),
@@ -4254,8 +4542,8 @@ fn speed_and_first_token_column_and_drawer(sw: &Rc<MinimalSoftwareWindow>, shots
     let model_rows: Vec<_> = ledger_data.get_requests().iter().collect();
     let sonnet_row = model_rows
         .iter()
-        .find(|r| r.row_kind == 0 && r.name_text == "Example Sonnet 4")
-        .expect("应有 Example Sonnet 4 汇总行");
+        .find(|r| r.row_kind == 0 && r.name_text == "example-sonnet-4")
+        .expect("应有 example-sonnet-4 汇总行");
     assert_eq!(sonnet_row.speed_text.as_str(), "101");
     assert_eq!(sonnet_row.speed_unit.as_str(), "tok/s");
 
@@ -4347,7 +4635,7 @@ fn verify_columns_alignment_transitions_and_sidebar(sw: &Rc<MinimalSoftwareWindo
         effort_tip: "high · 10\nlow · 5".into(),
         cost_text: cost.into(),
         hit_rate_text: "92.5%".into(),
-        input_text: "12.59M".into(),
+        input_text: "242.55K".into(),
         cache_read_text: "98.77M".into(),
         cache_write_text: "7,212".into(),
         output_text: "654.3K".into(),
@@ -4358,7 +4646,7 @@ fn verify_columns_alignment_transitions_and_sidebar(sw: &Rc<MinimalSoftwareWindo
         ..Default::default()
     };
     let req_model = Rc::new(VecModel::from(vec![
-        make_row(0, "high", "$150.97"),
+        make_row(0, "high", "$2.91"),
         make_row(1, "high", "$0.24"),
         make_row(1, "—", "Unpriced"),
     ]));
@@ -4675,7 +4963,7 @@ fn verify_columns_alignment_transitions_and_sidebar(sw: &Rc<MinimalSoftwareWindo
     data.set_dimension(probe::LedgerDimension::Session);
     settle(sw);
     // 切换后立刻把行数据换成会话维度空 effort_text，验证淡出期间仍保留原文字
-    req_model.set_row_data(0, make_row(0, "", "$150.97"));
+    req_model.set_row_data(0, make_row(0, "", "$2.91"));
     req_model.set_row_data(1, make_row(1, "", "$0.24"));
     advance(&mut now, 120);
     let c_mid = window.get_columns();
@@ -4731,7 +5019,7 @@ fn verify_columns_alignment_transitions_and_sidebar(sw: &Rc<MinimalSoftwareWindo
     }
 
     // B4：淡出期间若虚拟列表行被复用（行标识变化）且新行无等级，不得沿用上一行的等级文字
-    let mut reused = make_row(0, "", "$150.97");
+    let mut reused = make_row(0, "", "$2.91");
     reused.row_id = 99;
     reused.group_key = "g-reused".into();
     req_model.set_row_data(0, reused);
@@ -4753,7 +5041,7 @@ fn verify_columns_alignment_transitions_and_sidebar(sw: &Rc<MinimalSoftwareWindo
     }
 
     // 途中切回模型：从当前值接续，不跳回起点
-    req_model.set_row_data(0, make_row(0, "high", "$150.97"));
+    req_model.set_row_data(0, make_row(0, "high", "$2.91"));
     data.set_dimension(probe::LedgerDimension::Model);
     settle(sw);
     let c_cont = window.get_columns();

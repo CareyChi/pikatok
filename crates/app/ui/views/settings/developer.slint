@@ -44,10 +44,15 @@ export component DeveloperSection inherits VerticalLayout {
     FieldRow {
         label: @tr("模拟更新");
 
-        Toggle {
-            checked <=> DeveloperData.simulate_update;
-            toggled => {
-                DeveloperData.simulate_toggled(self.checked);
+        VerticalLayout {
+            height: Theme.control_height;
+            alignment: center;
+
+            Toggle {
+                checked <=> DeveloperData.simulate_update;
+                toggled => {
+                    DeveloperData.simulate_toggled(self.checked);
+                }
             }
         }
     }
@@ -104,11 +109,16 @@ export component DeveloperSection inherits VerticalLayout {
     FieldRow {
         label: @tr("Tab 键切换焦点");
 
-        Toggle {
-            checked <=> DeveloperData.tab_focus;
-            accessible-label: @tr("Tab 键切换焦点");
-            toggled => {
-                DeveloperData.tab_focus_toggled(self.checked);
+        VerticalLayout {
+            height: Theme.control_height;
+            alignment: center;
+
+            Toggle {
+                checked <=> DeveloperData.tab_focus;
+                accessible-label: @tr("Tab 键切换焦点");
+                toggled => {
+                    DeveloperData.tab_focus_toggled(self.checked);
+                }
             }
         }
     }

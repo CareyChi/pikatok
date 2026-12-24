@@ -543,7 +543,7 @@ fn client_bar_lists_plugins_and_filters_overview_and_ledger() {
     let button_image = || {
         let frame = render_pixels(&offscreen_adapter(), 1160, 720);
         (42..109)
-            .flat_map(|y| frame[y * 1160 + 109..y * 1160 + 249].iter().copied())
+            .flat_map(|y| frame[y * 1160 + 135..y * 1160 + 293].iter().copied())
             .collect::<Vec<_>>()
     };
     // 切回概览后冻结时钟并推进至全部动画（页面过渡 160ms、选中切换 470ms、轨迹 200ms）结束，避免快机在动画中途截到基准图。
@@ -652,8 +652,8 @@ fn client_bar_lists_plugins_and_filters_overview_and_ledger() {
 }
 
 /// 客户端按钮行的离屏夹具：窗口里只放按钮行，按钮位置固定（ui.md §4.1）。
-/// 夹具最多 4 个按钮（“全部”加 3 个软件），行宽 108 + 72*3 = 324 正好等于窗口宽度；
-/// 按钮更多时窗口要按 108 + 72*(n-1) 加宽。
+/// 夹具最多 4 个按钮（“全部”加 3 个软件），行宽 135 + 79*3 = 372 正好等于窗口宽度；
+/// 按钮更多时窗口要按 135 + 79*(n-1) 加宽。
 mod harness {
     slint::slint! {
         #[edition = "1.19"]
@@ -664,21 +664,37 @@ mod harness {
         export { ClientBarData, ClientItem, Easing, SelectionGeometry, Theme, ThemeMode }
 
         export component ClientBarHarness inherits Window {
-            width: 324px;
+            in property <length> sim-window-width: root.width;
+            in property <length> sim-window-height: 732px;
+            width: 372px;
             height: 72px;
             background: Theme.surface;
 
             // 生产 FilterHeader 同样显式约束按钮行宽度，不让长列表撑宽测试夹具。
-            bar := ClientBar { x: 0px; y: 0px; width: root.width; }
+            bar := ClientBar {
+                x: 0px;
+                y: 0px;
+                width: root.width;
+                window-width: root.sim-window-width;
+                window-height: root.sim-window-height;
+            }
             out property <length> viewport-width: bar.width;
         }
 
         export component ClientTipHarness inherits Window {
-            width: 324px;
+            in property <length> sim-window-width: root.width;
+            in property <length> sim-window-height: 732px;
+            width: 372px;
             height: 120px;
             background: Theme.surface;
 
-            bar := ClientBar { x: 0px; y: 0px; width: root.width; }
+            bar := ClientBar {
+                x: 0px;
+                y: 0px;
+                width: root.width;
+                window-width: root.sim-window-width;
+                window-height: root.sim-window-height;
+            }
             tip := ClientTip {
                 text: bar.tip-text;
                 x: clamp(bar.tip-center - self.width / 2, Theme.zero, max(Theme.zero, root.width - self.width));
@@ -696,13 +712,13 @@ mod harness {
     }
 }
 
-/// 按钮行里第 index 个按钮的中心：行内左边距 0、按钮间距 0；首项“全部”宽 108，
-/// 其余按钮宽 72，第 i（i≥1）项占 [108 + 72*(i-1), 108 + 72*i)。
+/// 按钮行里第 index 个按钮的中心：行内左边距 0、按钮间距 0；首项“全部”宽 135，
+/// 其余按钮宽 79，第 i（i≥1）项占 [135 + 79*(i-1), 135 + 79*i)。
 fn button_center(index: f32) -> LogicalPosition {
     let x = if index <= 0.0 {
-        54.0
+        67.5
     } else {
-        108.0 + 72.0 * (index - 1.0) + 36.0
+        135.0 + 79.0 * (index - 1.0) + 39.5
     };
     LogicalPosition::new(x, 36.0)
 }
@@ -731,7 +747,7 @@ fn client_items(ids: &[&str]) -> Vec<harness::ClientItem> {
 /// 设置按钮行内容并重新渲染：布局随模型变化，指针命中测试才准。
 fn set_items(client_bar: &harness::ClientBarData, model: &Rc<VecModel<harness::ClientItem>>) {
     client_bar.set_items(ModelRc::from(Rc::clone(model)));
-    render(&offscreen_adapter(), 324, 72);
+    render(&offscreen_adapter(), 372, 72);
 }
 
 /// 打开客户端按钮行的离屏窗口。
@@ -739,8 +755,8 @@ fn client_bar_window() -> harness::ClientBarHarness {
     install_platform();
     let window = harness::ClientBarHarness::new().unwrap();
     window.show().unwrap();
-    window.window().set_size(LogicalSize::new(324.0, 72.0));
-    render(&offscreen_adapter(), 324, 72);
+    window.window().set_size(LogicalSize::new(372.0, 72.0));
+    render(&offscreen_adapter(), 372, 72);
     window
 }
 
@@ -837,7 +853,7 @@ fn small_pointer_movement_is_still_a_click() {
     assert_eq!(selected.borrow().len(), 1, "拖拽不再触发选中");
     assert!(swapped.borrow().is_empty(), "落在同一个按钮上不交换");
 
-    // 落点按按钮行坐标计算：指针停在目标按钮中心右侧 30 px（仍在 72 宽的按钮内）时，
+    // 落点按按钮行坐标计算：指针停在目标按钮中心右侧 30 px（仍在 79 宽的按钮内）时，
     // 落点与拖到该按钮中心相同，交换的是同一对按钮
     press(&window, button_center(1.0));
     move_pointer(
@@ -887,7 +903,7 @@ fn drag_is_cancelled_when_the_row_shrinks_before_release() {
 
     // 拖动期间一次扫描让按钮行变少（client_bar.rs 的 sync_rows：同一个模型里删掉一行）
     model.remove(2);
-    render(&offscreen_adapter(), 324, 72);
+    render(&offscreen_adapter(), 372, 72);
     assert_eq!(client_bar.get_drag_index(), 1, "拖动仍在进行");
 
     // 松手时落点下标已越界：取消这次拖拽，不触发换位回调
@@ -897,11 +913,11 @@ fn drag_is_cancelled_when_the_row_shrinks_before_release() {
     assert!(swapped.borrow().is_empty(), "越界时不触发换位回调");
     let replacement = client_items(&["example-replaced", "example-beta"]);
     model.set_vec(client_items(&["example-alpha", "example-beta"]));
-    render(&offscreen_adapter(), 324, 72);
+    render(&offscreen_adapter(), 372, 72);
     press(&window, button_center(1.0));
     move_pointer(&window, button_center(2.0));
     model.set_row_data(1, replacement[1].clone());
-    render(&offscreen_adapter(), 324, 72);
+    render(&offscreen_adapter(), 372, 72);
     release(&window, button_center(2.0));
     assert!(swapped.borrow().is_empty(), "未换位的新 ID 不可代替被拖项");
 }
@@ -924,34 +940,34 @@ fn drop_outside_visible_viewport_never_writes_order() {
                 let writes = Rc::new(std::cell::Cell::new(0));
                 let seen = writes.clone();
                 data.on_order_swapped(move |_, _| seen.set(seen.get() + 1));
-                assert_eq!(win.get_viewport_width(), 324.);
+                assert_eq!(win.get_viewport_width(), 372.);
                 win.window().dispatch_event(WindowEvent::PointerScrolled {
                     position: LogicalPosition::new(150., 36.),
                     delta_x: 0.,
                     delta_y: 1000.,
                 });
-                render(&offscreen_adapter(), 324, 72);
+                render(&offscreen_adapter(), 372, 72);
                 if scrolled {
                     win.window().dispatch_event(WindowEvent::PointerScrolled {
                         position: LogicalPosition::new(150., 36.),
                         delta_x: 0.,
                         delta_y: -180.,
                     });
-                    render(&offscreen_adapter(), 324, 72);
+                    render(&offscreen_adapter(), 372, 72);
                 }
                 let at = |x| LogicalPosition::new(x, 36.);
-                press(&win, at(146.));
+                press(&win, at(195.));
                 assert_eq!(
                     data.get_drag_index(),
                     if scrolled { 4 } else { 1 },
                     "视口偏移未生效：scrolled={scrolled}, right={right}, tick={tick}, content-x={}",
                     data.get_drag_x()
                 );
-                move_pointer(&win, at(if right { 319. } else { 4. }));
+                move_pointer(&win, at(if right { 367. } else { 4. }));
                 if tick {
                     advance(48);
                 }
-                let outside = at(if right { 350. } else { -12. });
+                let outside = at(if right { 400. } else { -12. });
                 move_pointer(&win, outside);
                 assert!(!data.get_drag_inside(), "x 出界不是有效落点");
                 let last_x = data.get_drag_x();
@@ -964,6 +980,174 @@ fn drop_outside_visible_viewport_never_writes_order() {
             }
         }
     }
+}
+
+/// 纵向 40% 有效范围边界（含标题栏）、离范围回位、返回继续拖动、窗口高度变化与 Esc 后不恢复。
+fn drag_valid_range_40_percent_and_resume() {
+    with_frozen_clock(|advance| {
+        let win = client_bar_window();
+        let theme = win.global::<harness::Theme>();
+        theme.set_mode(harness::ThemeMode::Light);
+        let alpha_color = to_rgb(theme.get_cat_2());
+        let data = win.global::<harness::ClientBarData>();
+        // 按钮宽 135 / 79
+        assert_eq!(data.get_all_button_width(), 135.0);
+        assert_eq!(data.get_button_width(), 79.0);
+        let model = Rc::new(VecModel::from(client_items(&[
+            "example-alpha",
+            "example-beta",
+            "example-gamma",
+        ])));
+        set_items(&data, &model);
+        data.set_selected_plugin_id("".into());
+        win.set_sim_window_height(732.0);
+        render(&offscreen_adapter(), 372, 72);
+
+        let selected = Rc::new(RefCell::new(Vec::<String>::new()));
+        let swapped = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+        {
+            let selected = Rc::clone(&selected);
+            data.on_plugin_selected(move |id| selected.borrow_mut().push(id.to_string()));
+        }
+        {
+            let swapped = Rc::clone(&swapped);
+            data.on_order_swapped(move |first, second| {
+                swapped
+                    .borrow_mut()
+                    .push((first.to_string(), second.to_string()));
+            });
+        }
+
+        // 1a. y = 292（≤ 732 * 0.4 = 292.8）仍在有效范围内，松手保存顺序
+        press(&win, button_center(1.0));
+        move_pointer(&win, LogicalPosition::new(button_center(2.0).x, 292.0));
+        assert!(data.get_drag_inside(), "y=292 应在 40% 有效范围内");
+        assert_eq!(data.get_drop_index(), 2);
+        release(&win, LogicalPosition::new(button_center(2.0).x, 292.0));
+        assert_eq!(
+            *swapped.borrow(),
+            [("example-alpha".to_owned(), "example-beta".to_owned())]
+        );
+        swapped.borrow_mut().clear();
+        selected.borrow_mut().clear();
+
+        // 1b. y = 293（> 732 * 0.4 = 292.8）离开范围，松手不排序也不触发点击
+        press(&win, button_center(1.0));
+        move_pointer(&win, LogicalPosition::new(button_center(2.0).x, 293.0));
+        assert!(!data.get_drag_inside(), "y=293 应超出 40% 有效范围");
+        assert_eq!(data.get_drop_index(), -1);
+        release(&win, LogicalPosition::new(button_center(2.0).x, 293.0));
+        assert!(swapped.borrow().is_empty(), "范围外松手不得保存顺序");
+        assert!(selected.borrow().is_empty(), "范围外松手不得触发点击");
+
+        // 1c. y = 0 在范围内，y = -1 在范围外
+        press(&win, button_center(1.0));
+        move_pointer(&win, LogicalPosition::new(button_center(2.0).x, 0.0));
+        assert!(data.get_drag_inside(), "y=0 应在有效范围内");
+        move_pointer(&win, LogicalPosition::new(button_center(2.0).x, -1.0));
+        assert!(!data.get_drag_inside(), "y=-1 应在有效范围外");
+        release(&win, LogicalPosition::new(button_center(2.0).x, -1.0));
+        assert!(swapped.borrow().is_empty());
+        assert!(selected.borrow().is_empty());
+
+        // 2. 离开范围平滑归位，未松手再返回范围内从当前位置平滑接回并成功保存
+        advance(250);
+        press(&win, button_center(1.0));
+        move_pointer(&win, button_center(2.0));
+        advance(200);
+        let dragged_frame = render_pixels(&offscreen_adapter(), 372, 72);
+        let dragged_x = icon_center_x(&dragged_frame, 372, 135..300, alpha_color)
+            .expect("拖动到位时应找到 example-alpha");
+        assert!((dragged_x - button_center(2.0).x).abs() <= 2.0);
+
+        move_pointer(&win, LogicalPosition::new(button_center(2.0).x, 350.0));
+        assert!(!data.get_drag_inside());
+        assert_eq!(data.get_drop_index(), -1);
+        advance(40);
+        let away_frame = render_pixels(&offscreen_adapter(), 372, 72);
+        let away_x = icon_center_x(&away_frame, 372, 135..300, alpha_color)
+            .expect("离开范围回滑中途应找到 example-alpha");
+        assert!(
+            away_x > button_center(1.0).x + 6.0 && away_x < button_center(2.0).x - 6.0,
+            "离开范围 40 ms 时应处于回原位途中：away_x={away_x}"
+        );
+
+        // 未松手回到范围内：接续当下位置不跳变，并能最终完成排序
+        move_pointer(&win, button_center(2.0));
+        assert!(data.get_drag_inside());
+        assert_eq!(data.get_drop_index(), 2);
+        let resume_frame = render_pixels(&offscreen_adapter(), 372, 72);
+        let resume_x = icon_center_x(&resume_frame, 372, 135..300, alpha_color)
+            .expect("返回范围当帧应找到 example-alpha");
+        assert!(
+            (resume_x - away_x).abs() <= 4.0,
+            "返回范围瞬间不得跳变：away={away_x}, resume={resume_x}"
+        );
+        advance(200);
+        let settled_frame = render_pixels(&offscreen_adapter(), 372, 72);
+        let settled_x = icon_center_x(&settled_frame, 372, 135..300, alpha_color)
+            .expect("接回动画结束后应回到指针下方");
+        assert!((settled_x - button_center(2.0).x).abs() <= 2.0);
+        release(&win, button_center(2.0));
+        assert_eq!(
+            *swapped.borrow(),
+            [("example-alpha".to_owned(), "example-beta".to_owned())]
+        );
+        swapped.borrow_mut().clear();
+
+        // 3. 拖动中窗口高度缩小导致当前指针落到 40% 之外，按新高度判定
+        advance(250);
+        press(&win, button_center(1.0));
+        move_pointer(&win, LogicalPosition::new(button_center(2.0).x, 250.0));
+        assert!(data.get_drag_inside());
+        win.set_sim_window_height(500.0);
+        render(&offscreen_adapter(), 372, 72);
+        assert!(
+            !data.get_drag_inside(),
+            "窗口高度变为 500 后 y=250（> 200）应判定为离开范围"
+        );
+        assert_eq!(data.get_drop_index(), -1);
+        release(&win, LogicalPosition::new(button_center(2.0).x, 250.0));
+        assert!(swapped.borrow().is_empty());
+        win.set_sim_window_height(732.0);
+
+        // 4. Esc 取消后回到范围内不恢复，松手也不触发点击或排序
+        advance(250);
+        press(&win, button_center(1.0));
+        move_pointer(&win, button_center(2.0));
+        assert!(data.get_drag_moved());
+        data.invoke_cancel_drag();
+        move_pointer(&win, LogicalPosition::new(button_center(2.0).x, 350.0));
+        move_pointer(&win, button_center(2.0));
+        assert_eq!(data.get_drag_index(), -1, "Esc 取消后回到范围不得恢复拖动");
+        assert!(!data.get_drag_moved());
+        assert_eq!(data.get_drop_index(), -1);
+        release(&win, button_center(2.0));
+        assert!(swapped.borrow().is_empty());
+        assert!(selected.borrow().is_empty());
+
+        // 5. 纵向离开 40% 范围时边缘自动滚动立即停止
+        let many = Rc::new(VecModel::from(client_items(&[
+            "aa", "bb", "cc", "dd", "ee", "ff", "gg", "hh",
+        ])));
+        set_items(&data, &many);
+        press(&win, button_center(1.0));
+        move_pointer(&win, LogicalPosition::new(367.0, 36.0));
+        assert!(data.get_drag_inside());
+        advance(48);
+        let scrolled_x = data.get_drag_x();
+        move_pointer(&win, LogicalPosition::new(367.0, 350.0));
+        assert!(!data.get_drag_inside());
+        let stopped_x = data.get_drag_x();
+        advance(64);
+        assert_eq!(
+            data.get_drag_x(),
+            stopped_x,
+            "纵向离开 40% 范围后自动滚动必须停止：scrolled={scrolled_x}, stopped={stopped_x}"
+        );
+        release(&win, LogicalPosition::new(367.0, 350.0));
+        assert!(swapped.borrow().is_empty());
+    });
 }
 
 fn to_rgb(color: slint::Color) -> Rgb8Pixel {
@@ -1028,12 +1212,12 @@ fn bar_and_fill_state(
     charge: Rgb8Pixel,
     fill: Rgb8Pixel,
 ) -> ((usize, usize), Option<(usize, usize)>, usize) {
-    let bar_span = color_span_in_row(frame, 324, 71, charge).expect("底部应始终绘制强调条");
-    let fill_span = color_span_in_row(frame, 324, 68, fill);
-    let probe_left = bar_span.0.saturating_add(1).min(323);
+    let bar_span = color_span_in_row(frame, 372, 71, charge).expect("底部应始终绘制强调条");
+    let fill_span = color_span_in_row(frame, 372, 68, fill);
+    let probe_left = bar_span.0.saturating_add(1).min(371);
     let probe_right = bar_span.1.saturating_sub(1);
     let height = (0..70)
-        .filter(|&y| frame[y * 324 + probe_left] == fill || frame[y * 324 + probe_right] == fill)
+        .filter(|&y| frame[y * 372 + probe_left] == fill || frame[y * 372 + probe_right] == fill)
         .count();
     (bar_span, fill_span, height)
 }
@@ -1043,7 +1227,7 @@ fn direct_selection_frame(selected_id: &str) -> (Vec<Rgb8Pixel>, (usize, usize),
     let theme = window.global::<harness::Theme>();
     theme.set_mode(harness::ThemeMode::Light);
     let charge = to_rgb(theme.get_charge());
-    let fill = to_rgb(theme.get_charge_off());
+    let fill = to_rgb(theme.get_select_soft());
     let client_bar = window.global::<harness::ClientBarData>();
     client_bar.set_selected_plugin_id(selected_id.into());
     let model = Rc::new(VecModel::from(client_items(&[
@@ -1051,7 +1235,7 @@ fn direct_selection_frame(selected_id: &str) -> (Vec<Rgb8Pixel>, (usize, usize),
         "example-beta",
     ])));
     set_items(&client_bar, &model);
-    let frame = render_pixels(&offscreen_adapter(), 324, 72);
+    let frame = render_pixels(&offscreen_adapter(), 372, 72);
     let (bar_span, _, height) = bar_and_fill_state(&frame, charge, fill);
     (frame, bar_span, height)
 }
@@ -1160,11 +1344,11 @@ fn selection_transition_keeps_bar_and_fill_aligned_and_dips_height() {
         direct_selection_frame("example-beta");
     assert!(direct_beta_height >= 68, "直接选中时选中底应为满高");
 
-    // 全部(x=0,w=108) -> beta(x=180,w=72) 在给定时刻的期望底边范围与填充高度（不含底边 2px 强调条）。
+    // 全部(x=0,w=135) -> beta(x=214,w=79) 在给定时刻的期望底边范围与填充高度（不含底边 2px 强调条）。
     let expected_bar_span = |elapsed_ms: f64| -> (isize, isize) {
         let eased = expected_curve_io((elapsed_ms / 330.0).clamp(0.0, 1.0));
-        let x = 180.0 * eased;
-        let w = 108.0 + (72.0 - 108.0) * eased;
+        let x = 214.0 * eased;
+        let w = 135.0 + (79.0 - 135.0) * eased;
         (x.round() as isize, (x + w).round() as isize - 1)
     };
     let expected_fill_height = |elapsed_ms: f64| -> isize {
@@ -1186,7 +1370,7 @@ fn selection_transition_keeps_bar_and_fill_aligned_and_dips_height() {
         let theme = window.global::<harness::Theme>();
         theme.set_mode(harness::ThemeMode::Light);
         let charge = to_rgb(theme.get_charge());
-        let fill = to_rgb(theme.get_charge_off());
+        let fill = to_rgb(theme.get_select_soft());
         let client_bar = window.global::<harness::ClientBarData>();
         let model = Rc::new(VecModel::from(client_items(&[
             "example-alpha",
@@ -1194,20 +1378,20 @@ fn selection_transition_keeps_bar_and_fill_aligned_and_dips_height() {
         ])));
         set_items(&client_bar, &model);
         client_bar.set_selected_plugin_id("".into());
-        let initial_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let initial_frame = render_pixels(&offscreen_adapter(), 372, 72);
         let (initial_bar, _, initial_height) = bar_and_fill_state(&initial_frame, charge, fill);
         assert_eq!(initial_bar, direct_all_bar);
         assert!(initial_height >= 68);
 
         client_bar.set_selected_plugin_id("example-beta".into());
-        let start_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let start_frame = render_pixels(&offscreen_adapter(), 372, 72);
         let (bar_0, _, h_0) = bar_and_fill_state(&start_frame, charge, fill);
         assert_eq!(bar_0, initial_bar, "点击当帧底边尚未跳变");
         assert!(h_0 >= 68, "点击当帧选中底仍为满高");
 
         // 45 ms：底边已开始滑动，选中底与底边横向范围一致且符合标准曲线。
         advance(45);
-        let frame_45 = render_pixels(&offscreen_adapter(), 324, 72);
+        let frame_45 = render_pixels(&offscreen_adapter(), 372, 72);
         let (bar_45, fill_45, h_45) = bar_and_fill_state(&frame_45, charge, fill);
         let fill_45 = fill_45.expect("45 ms 时选中底仍应可见");
         assert!(
@@ -1237,7 +1421,7 @@ fn selection_transition_keeps_bar_and_fill_aligned_and_dips_height() {
 
         // 90 ms：收缩阶段结束，底边继续滑动，选中底已收到底边。
         advance(45);
-        let frame_90 = render_pixels(&offscreen_adapter(), 324, 72);
+        let frame_90 = render_pixels(&offscreen_adapter(), 372, 72);
         let (bar_90, _, h_90) = bar_and_fill_state(&frame_90, charge, fill);
         let exp_bar_90 = expected_bar_span(90.0);
         assert!(
@@ -1253,7 +1437,7 @@ fn selection_transition_keeps_bar_and_fill_aligned_and_dips_height() {
 
         // 165 ms：底边按 curve_io 滑动到中点，选中底保持收到底边。
         advance(75);
-        let frame_165 = render_pixels(&offscreen_adapter(), 324, 72);
+        let frame_165 = render_pixels(&offscreen_adapter(), 372, 72);
         let (bar_165, _, h_165) = bar_and_fill_state(&frame_165, charge, fill);
         let exp_bar_165 = expected_bar_span(165.0);
         assert!(
@@ -1265,7 +1449,7 @@ fn selection_transition_keeps_bar_and_fill_aligned_and_dips_height() {
 
         // 330 ms：底边到位，选中底尚未展开。
         advance(165);
-        let frame_330 = render_pixels(&offscreen_adapter(), 324, 72);
+        let frame_330 = render_pixels(&offscreen_adapter(), 372, 72);
         let (bar_330, _, h_330) = bar_and_fill_state(&frame_330, charge, fill);
         assert_eq!(
             bar_330, direct_beta_bar,
@@ -1275,7 +1459,7 @@ fn selection_transition_keeps_bar_and_fill_aligned_and_dips_height() {
 
         // 400 ms：底边保持到位，选中底按 curve_out 处于展开途中。
         advance(70);
-        let frame_400 = render_pixels(&offscreen_adapter(), 324, 72);
+        let frame_400 = render_pixels(&offscreen_adapter(), 372, 72);
         let (bar_400, _, h_400) = bar_and_fill_state(&frame_400, charge, fill);
         let exp_h_400 = expected_fill_height(400.0);
         assert_eq!(bar_400, direct_beta_bar);
@@ -1290,23 +1474,23 @@ fn selection_transition_keeps_bar_and_fill_aligned_and_dips_height() {
 
         // 470 ms：与直接选中的静止画面逐像素相同，且不再请求重绘。
         advance(70);
-        let frame_470 = render_pixels(&offscreen_adapter(), 324, 72);
+        let frame_470 = render_pixels(&offscreen_adapter(), 372, 72);
         assert!(
             frame_470 == direct_beta_frame,
             "470 ms 后应与直接选中的静止画面逐像素相同"
         );
         advance(50);
-        let mut scratch = vec![Rgb8Pixel::default(); 324 * 72];
+        let mut scratch = vec![Rgb8Pixel::default(); 372 * 72];
         let redrew = offscreen_adapter().draw_if_needed(|renderer| {
-            renderer.render(&mut scratch, 324);
+            renderer.render(&mut scratch, 372);
         });
         assert!(!redrew, "选中动画结束后不应再请求重绘");
 
         // 途中改选（收缩阶段）：从当前位置与当前高度连续接续，重新收缩到底后再展开。
         client_bar.set_selected_plugin_id("".into());
-        let _ = render_pixels(&offscreen_adapter(), 324, 72);
+        let _ = render_pixels(&offscreen_adapter(), 372, 72);
         advance(45);
-        let before_switch_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let before_switch_frame = render_pixels(&offscreen_adapter(), 372, 72);
         let (before_bar, _, before_h) = bar_and_fill_state(&before_switch_frame, charge, fill);
         assert!(
             before_h > 0 && before_h < h_0,
@@ -1318,7 +1502,7 @@ fn selection_transition_keeps_bar_and_fill_aligned_and_dips_height() {
         );
 
         client_bar.set_selected_plugin_id("example-alpha".into());
-        let after_switch_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let after_switch_frame = render_pixels(&offscreen_adapter(), 372, 72);
         let (after_bar, _, after_h) = bar_and_fill_state(&after_switch_frame, charge, fill);
         assert!(
             (after_bar.0 as isize - before_bar.0 as isize).abs() <= 1
@@ -1330,23 +1514,23 @@ fn selection_transition_keeps_bar_and_fill_aligned_and_dips_height() {
             "途中改选选中底高度应连续：before={before_h}, after={after_h}"
         );
         advance(45);
-        let mid_retarget = render_pixels(&offscreen_adapter(), 324, 72);
+        let mid_retarget = render_pixels(&offscreen_adapter(), 372, 72);
         let (_, _, mid_retarget_h) = bar_and_fill_state(&mid_retarget, charge, fill);
         assert!(
             mid_retarget_h > 0 && mid_retarget_h < after_h,
             "改选后 45 ms 应继续收缩：after={after_h}, mid={mid_retarget_h}"
         );
         advance(45);
-        let flat_retarget = render_pixels(&offscreen_adapter(), 324, 72);
+        let flat_retarget = render_pixels(&offscreen_adapter(), 372, 72);
         let (_, _, flat_retarget_h) = bar_and_fill_state(&flat_retarget, charge, fill);
         assert_eq!(flat_retarget_h, 0, "改选后 90 ms 应收缩到底");
         advance(240);
-        let arrived_retarget = render_pixels(&offscreen_adapter(), 324, 72);
+        let arrived_retarget = render_pixels(&offscreen_adapter(), 372, 72);
         let (arrived_bar, _, arrived_h) = bar_and_fill_state(&arrived_retarget, charge, fill);
         assert_eq!(arrived_bar, direct_alpha_bar, "改选后 330 ms 底边应到位");
         assert_eq!(arrived_h, 0, "改选后 330 ms 选中底尚未展开");
         advance(140);
-        let done_retarget = render_pixels(&offscreen_adapter(), 324, 72);
+        let done_retarget = render_pixels(&offscreen_adapter(), 372, 72);
         assert!(
             done_retarget == direct_alpha_frame,
             "改选后 470 ms 应与直接选中 example-alpha 的静止画面逐像素相同"
@@ -1354,9 +1538,9 @@ fn selection_transition_keeps_bar_and_fill_aligned_and_dips_height() {
 
         // 途中改选（滑动阶段，选中底已收到底）：位置连续，保持底部直到新位置到位再展开。
         client_bar.set_selected_plugin_id("example-beta".into());
-        let _ = render_pixels(&offscreen_adapter(), 324, 72);
+        let _ = render_pixels(&offscreen_adapter(), 372, 72);
         advance(165);
-        let mid_slide_before = render_pixels(&offscreen_adapter(), 324, 72);
+        let mid_slide_before = render_pixels(&offscreen_adapter(), 372, 72);
         let (slide_before_bar, _, slide_before_h) =
             bar_and_fill_state(&mid_slide_before, charge, fill);
         assert_eq!(slide_before_h, 0);
@@ -1365,7 +1549,7 @@ fn selection_transition_keeps_bar_and_fill_aligned_and_dips_height() {
             "165 ms 时应处于滑动途中：{slide_before_bar:?}"
         );
         client_bar.set_selected_plugin_id("".into());
-        let mid_slide_after = render_pixels(&offscreen_adapter(), 324, 72);
+        let mid_slide_after = render_pixels(&offscreen_adapter(), 372, 72);
         let (slide_after_bar, _, slide_after_h) =
             bar_and_fill_state(&mid_slide_after, charge, fill);
         assert!(
@@ -1375,12 +1559,12 @@ fn selection_transition_keeps_bar_and_fill_aligned_and_dips_height() {
         );
         assert_eq!(slide_after_h, 0);
         advance(330);
-        let back_arrived = render_pixels(&offscreen_adapter(), 324, 72);
+        let back_arrived = render_pixels(&offscreen_adapter(), 372, 72);
         let (back_bar, _, back_h) = bar_and_fill_state(&back_arrived, charge, fill);
         assert_eq!(back_bar, direct_all_bar);
         assert_eq!(back_h, 0);
         advance(140);
-        let back_done = render_pixels(&offscreen_adapter(), 324, 72);
+        let back_done = render_pixels(&offscreen_adapter(), 372, 72);
         assert!(
             back_done == direct_all_frame,
             "滑动途中改选回到全部后 470 ms 应与直接选中逐像素相同"
@@ -1394,26 +1578,26 @@ fn selection_transition_keeps_bar_and_fill_aligned_and_dips_height() {
                 .set_selected_plugin_id(id);
         });
         client_bar.set_selected_plugin_id("example-beta".into());
-        let _ = render_pixels(&offscreen_adapter(), 324, 72);
+        let _ = render_pixels(&offscreen_adapter(), 372, 72);
         advance(165);
         press(&window, button_center(2.0));
         release(&window, button_center(2.0));
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         advance(165);
-        let same_target_330 = render_pixels(&offscreen_adapter(), 324, 72);
+        let same_target_330 = render_pixels(&offscreen_adapter(), 372, 72);
         let (same_bar, _, same_h) = bar_and_fill_state(&same_target_330, charge, fill);
         assert_eq!(same_bar, direct_beta_bar, "点同一项不应重播滑动");
         assert_eq!(same_h, 0);
         advance(140);
-        let same_done = render_pixels(&offscreen_adapter(), 324, 72);
+        let same_done = render_pixels(&offscreen_adapter(), 372, 72);
         assert!(same_done == direct_beta_frame);
 
         // 减少动画时直接到位（先将指针移开按钮 2，避免取消选中后出现悬停底色影响逐像素比较）。
         theme.set_reduce_motion(true);
         move_pointer(&window, LogicalPosition::new(0.0, 0.0));
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         client_bar.set_selected_plugin_id("".into());
-        let reduced_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let reduced_frame = render_pixels(&offscreen_adapter(), 372, 72);
         assert!(
             reduced_frame == direct_all_frame,
             "减少动画时切换应直接到位"
@@ -1432,7 +1616,7 @@ fn main_window_drag_border_crosses_titlebar(window: &MainWindow) {
         frame();
         advance(500);
         let rest = frame();
-        let pos = LogicalPosition::new(144., 76.);
+        let pos = LogicalPosition::new(174.5, 76.);
         press(window, pos);
         frame();
         assert_eq!(bar.get_drag_index(), 1);
@@ -1448,7 +1632,7 @@ fn main_window_drag_border_crosses_titlebar(window: &MainWindow) {
         // The long horizontal top and bottom strokes must both be painted OUTSIDE the row.
         // Avoid the rounded edges, other titlebar controls and the overlay tooltip.
         let changed_stroke = |y: usize| {
-            (116..172)
+            (135..214)
                 .filter(|x| {
                     let i = y * width + x;
                     let p = lifted[i];
@@ -1523,30 +1707,30 @@ fn long_press_lifts_without_moving_and_release_does_not_click() {
         }
 
         press(&window, button_center(1.0));
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert_eq!(client_bar.get_drag_index(), 1);
         assert!(!client_bar.get_drag_moved());
 
         advance(179);
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert!(!client_bar.get_drag_moved(), "179 ms 时尚未浮起");
 
         advance(1);
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert!(client_bar.get_drag_moved(), "180 ms 时应已浮起");
 
         advance(120);
-        let frame = render_pixels(&offscreen_adapter(), 324, 72);
-        let border = color_span_in_row(&frame, 324, 36, charge)
+        let frame = render_pixels(&offscreen_adapter(), 372, 72);
+        let border = color_span_in_row(&frame, 372, 36, charge)
             .expect("浮起完成后应显示不透明的 Theme.charge 边框");
         let border_width = border.1 - border.0 + 1;
         assert!(
-            (border_width as isize - 82).abs() <= 2,
-            "浮起层宽度应放大到约 72*1.14=82 px，实际 {border_width}"
+            (border_width as isize - 90).abs() <= 2,
+            "浮起层宽度应放大到约 79*1.14=90 px，实际 {border_width}"
         );
 
         release(&window, button_center(1.0));
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert!(selected.borrow().is_empty(), "浮起后未移动松手不应触发点击");
         assert!(swapped.borrow().is_empty(), "浮起后未移动松手不应改变顺序");
         assert_eq!(client_bar.get_drag_index(), -1);
@@ -1554,20 +1738,20 @@ fn long_press_lifts_without_moving_and_release_does_not_click() {
         assert_eq!(client_bar.get_return_index(), 1, "松手后应回落到原位");
 
         advance(200);
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert_eq!(client_bar.get_return_index(), -1, "回落结束后应移除浮起层");
         assert!(selected.borrow().is_empty());
         assert!(swapped.borrow().is_empty());
 
         // “全部”按钮不能浮起，长按松手仍是点击。
         press(&window, button_center(0.0));
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert_eq!(client_bar.get_drag_index(), -1);
         advance(250);
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert!(!client_bar.get_drag_moved(), "全部按钮不能浮起");
         release(&window, button_center(0.0));
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert_eq!(*selected.borrow(), [""], "全部按钮长按松手仍按点击处理");
     });
 }
@@ -1600,12 +1784,12 @@ fn quick_click_does_not_lift() {
         }
 
         press(&window, button_center(1.0));
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         advance(100);
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert!(!client_bar.get_drag_moved(), "未满 180 ms 不应浮起");
         release(&window, button_center(1.0));
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert!(!client_bar.get_drag_moved());
         assert_eq!(client_bar.get_drag_index(), -1);
         assert_eq!(client_bar.get_return_index(), -1);
@@ -1629,24 +1813,24 @@ fn lifted_overlay_border_and_content_stay_centered_together() {
         ])));
         set_items(&client_bar, &model);
         client_bar.set_selected_plugin_id("".into());
-        let rest_frame = render_pixels(&offscreen_adapter(), 324, 72);
-        let rest_icon = color_x_bounds_in_rect(&rest_frame, 324, 108..180, 0..72, icon_color)
+        let rest_frame = render_pixels(&offscreen_adapter(), 372, 72);
+        let rest_icon = color_x_bounds_in_rect(&rest_frame, 372, 135..214, 0..72, icon_color)
             .expect("静止时应能找到第一个软件按钮的图标");
         let rest_center = (rest_icon.0 + rest_icon.1) as f32 / 2.0;
 
         // 偏离按钮中心 20 px 按下，浮起过程中中心仍保持在原位。
-        let grab_pos = LogicalPosition::new(124.0, 36.0);
+        let grab_pos = LogicalPosition::new(154.5, 36.0);
         press(&window, grab_pos);
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         advance(180);
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert!(client_bar.get_drag_moved());
 
         advance(120);
-        let lifted_frame = render_pixels(&offscreen_adapter(), 324, 72);
-        let lifted_border = color_span_in_row(&lifted_frame, 324, 36, charge)
+        let lifted_frame = render_pixels(&offscreen_adapter(), 372, 72);
+        let lifted_border = color_span_in_row(&lifted_frame, 372, 36, charge)
             .expect("浮起后应绘制 Theme.charge 边框");
-        let lifted_icon = color_x_bounds_in_rect(&lifted_frame, 324, 90..200, 0..72, icon_color)
+        let lifted_icon = color_x_bounds_in_rect(&lifted_frame, 372, 120..235, 0..72, icon_color)
             .expect("浮起层内应包含软件图标");
         let border_center = (lifted_border.0 + lifted_border.1) as f32 / 2.0;
         let icon_center = (lifted_icon.0 + lifted_icon.1) as f32 / 2.0;
@@ -1660,11 +1844,11 @@ fn lifted_overlay_border_and_content_stay_centered_together() {
         );
 
         // 拖动 36 px 后立即渲染（不推进时钟），边框与内容应直接同步跟手。
-        move_pointer(&window, LogicalPosition::new(160.0, 36.0));
-        let moved_frame = render_pixels(&offscreen_adapter(), 324, 72);
-        let moved_border = color_span_in_row(&moved_frame, 324, 36, charge)
+        move_pointer(&window, LogicalPosition::new(190.5, 36.0));
+        let moved_frame = render_pixels(&offscreen_adapter(), 372, 72);
+        let moved_border = color_span_in_row(&moved_frame, 372, 36, charge)
             .expect("拖动中应绘制 Theme.charge 边框");
-        let moved_icon = color_x_bounds_in_rect(&moved_frame, 324, 126..236, 0..72, icon_color)
+        let moved_icon = color_x_bounds_in_rect(&moved_frame, 372, 156..271, 0..72, icon_color)
             .expect("拖动中应能找到浮起层图标");
         let moved_border_center = (moved_border.0 + moved_border.1) as f32 / 2.0;
         let moved_icon_center = (moved_icon.0 + moved_icon.1) as f32 / 2.0;
@@ -1677,7 +1861,7 @@ fn lifted_overlay_border_and_content_stay_centered_together() {
             "拖动 36 px 后中心应立即跟手：expected={}, actual={moved_border_center}",
             rest_center + 36.0
         );
-        release(&window, LogicalPosition::new(160.0, 36.0));
+        release(&window, LogicalPosition::new(190.5, 36.0));
     });
 }
 
@@ -1707,36 +1891,36 @@ fn cancel_drag_slides_shifted_button_back_and_swap_snaps() {
         ])));
         set_items(&client_bar, &model);
         client_bar.set_selected_plugin_id("".into());
-        let rest_frame = render_pixels(&offscreen_adapter(), 324, 72);
-        let rest_beta = icon_center_x(&rest_frame, 324, 180..252, beta_color)
+        let rest_frame = render_pixels(&offscreen_adapter(), 372, 72);
+        let rest_beta = icon_center_x(&rest_frame, 372, 214..293, beta_color)
             .expect("静止时应找到 example-beta 图标");
-        let shifted_expected = rest_beta - 72.0;
+        let shifted_expected = rest_beta - 79.0;
 
         // 1a. 调用 cancel-drag（Esc 路径）：相邻按钮应平滑滑回原位
         press(&window, button_center(1.0));
         move_pointer(&window, button_center(2.0));
         advance(200);
-        let shifted_frame = render_pixels(&offscreen_adapter(), 324, 72);
-        let shifted_beta = icon_center_x(&shifted_frame, 324, 108..252, beta_color)
+        let shifted_frame = render_pixels(&offscreen_adapter(), 372, 72);
+        let shifted_beta = icon_center_x(&shifted_frame, 372, 135..293, beta_color)
             .expect("拖动中应找到让位后的 example-beta");
         assert!(
             (shifted_beta - shifted_expected).abs() <= 1.5,
             "让位完成后应在槽位 1：expected={shifted_expected}, actual={shifted_beta}"
         );
         client_bar.invoke_cancel_drag();
-        let _ = render_pixels(&offscreen_adapter(), 324, 72);
+        let _ = render_pixels(&offscreen_adapter(), 372, 72);
         advance(80);
-        let mid_frame = render_pixels(&offscreen_adapter(), 324, 72);
-        let mid_beta = icon_center_x(&mid_frame, 324, 108..252, beta_color)
+        let mid_frame = render_pixels(&offscreen_adapter(), 372, 72);
+        let mid_beta = icon_center_x(&mid_frame, 372, 135..293, beta_color)
             .expect("回滑中途应找到 example-beta");
         assert!(
             mid_beta > shifted_expected + 8.0 && mid_beta < rest_beta - 4.0,
             "cancel-drag 后 80 ms 时相邻按钮应处于回滑途中：shifted={shifted_expected}, mid={mid_beta}, rest={rest_beta}"
         );
         advance(120);
-        let end_frame = render_pixels(&offscreen_adapter(), 324, 72);
+        let end_frame = render_pixels(&offscreen_adapter(), 372, 72);
         let end_beta =
-            icon_center_x(&end_frame, 324, 180..252, beta_color).expect("回滑结束后应回到原槽位");
+            icon_center_x(&end_frame, 372, 214..293, beta_color).expect("回滑结束后应回到原槽位");
         assert!(
             (end_beta - rest_beta).abs() <= 1.5,
             "cancel-drag 后 200 ms 应回到原位：rest={rest_beta}, end={end_beta}"
@@ -1747,22 +1931,22 @@ fn cancel_drag_slides_shifted_button_back_and_swap_snaps() {
         press(&window, button_center(1.0));
         move_pointer(&window, button_center(2.0));
         advance(200);
-        render(&offscreen_adapter(), 324, 72);
-        move_pointer(&window, LogicalPosition::new(350.0, 36.0));
-        release(&window, LogicalPosition::new(350.0, 36.0));
-        let _ = render_pixels(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
+        move_pointer(&window, LogicalPosition::new(400.0, 36.0));
+        release(&window, LogicalPosition::new(400.0, 36.0));
+        let _ = render_pixels(&offscreen_adapter(), 372, 72);
         // 40 ms 时回落的浮起层仍在右侧，尚未越过滑回中的 example-beta（60-80 ms 会从其上方掠过）。
         advance(40);
-        let mid_frame = render_pixels(&offscreen_adapter(), 324, 72);
-        let mid_beta = icon_center_x(&mid_frame, 324, 108..252, beta_color)
+        let mid_frame = render_pixels(&offscreen_adapter(), 372, 72);
+        let mid_beta = icon_center_x(&mid_frame, 372, 135..293, beta_color)
             .expect("拖出松手回滑中途应找到 example-beta");
         assert!(
             mid_beta > shifted_expected + 8.0 && mid_beta < rest_beta - 4.0,
             "拖出可视行松手后 40 ms 时相邻按钮应在回滑途中：shifted={shifted_expected}, mid={mid_beta}, rest={rest_beta}"
         );
         advance(160);
-        let end_frame = render_pixels(&offscreen_adapter(), 324, 72);
-        let end_beta = icon_center_x(&end_frame, 324, 180..252, beta_color)
+        let end_frame = render_pixels(&offscreen_adapter(), 372, 72);
+        let end_beta = icon_center_x(&end_frame, 372, 214..293, beta_color)
             .expect("拖出松手回滑结束后应回到原位");
         assert!(
             (end_beta - rest_beta).abs() <= 1.5,
@@ -1773,23 +1957,23 @@ fn cancel_drag_slides_shifted_button_back_and_swap_snaps() {
         press(&window, button_center(1.0));
         move_pointer(&window, button_center(3.0));
         advance(200);
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         model.remove(3);
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         release(&window, button_center(3.0));
-        let _ = render_pixels(&offscreen_adapter(), 324, 72);
+        let _ = render_pixels(&offscreen_adapter(), 372, 72);
         // 40 ms 时回落的浮起层仍在右侧，尚未越过滑回中的 example-beta（60-80 ms 会从其上方掠过）。
         advance(40);
-        let mid_frame = render_pixels(&offscreen_adapter(), 324, 72);
-        let mid_beta = icon_center_x(&mid_frame, 324, 108..252, beta_color)
+        let mid_frame = render_pixels(&offscreen_adapter(), 372, 72);
+        let mid_beta = icon_center_x(&mid_frame, 372, 135..293, beta_color)
             .expect("行缩短取消回滑中途应找到 example-beta");
         assert!(
             mid_beta > shifted_expected + 8.0 && mid_beta < rest_beta - 4.0,
             "行变少取消后 40 ms 时相邻按钮应在回滑途中：shifted={shifted_expected}, mid={mid_beta}, rest={rest_beta}"
         );
         advance(160);
-        let end_frame = render_pixels(&offscreen_adapter(), 324, 72);
-        let end_beta = icon_center_x(&end_frame, 324, 180..252, beta_color)
+        let end_frame = render_pixels(&offscreen_adapter(), 372, 72);
+        let end_beta = icon_center_x(&end_frame, 372, 214..293, beta_color)
             .expect("行缩短取消回滑结束后应回到原位");
         assert!(
             (end_beta - rest_beta).abs() <= 1.5,
@@ -1811,18 +1995,18 @@ fn cancel_drag_slides_shifted_button_back_and_swap_snaps() {
         press(&window, button_center(1.0));
         move_pointer(&window, button_center(2.0));
         advance(200);
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         release(&window, button_center(2.0));
-        let swapped_now = render_pixels(&offscreen_adapter(), 324, 72);
-        let beta_now = icon_center_x(&swapped_now, 324, 108..252, beta_color)
+        let swapped_now = render_pixels(&offscreen_adapter(), 372, 72);
+        let beta_now = icon_center_x(&swapped_now, 372, 135..293, beta_color)
             .expect("正常换位后应立即在槽位 1 找到 example-beta");
         assert!(
             (beta_now - shifted_expected).abs() <= 1.5,
             "正常换位后应瞬时留在槽位 1：expected={shifted_expected}, actual={beta_now}"
         );
         advance(80);
-        let swapped_mid = render_pixels(&offscreen_adapter(), 324, 72);
-        let beta_mid = icon_center_x(&swapped_mid, 324, 108..252, beta_color)
+        let swapped_mid = render_pixels(&offscreen_adapter(), 372, 72);
+        let beta_mid = icon_center_x(&swapped_mid, 372, 135..293, beta_color)
             .expect("正常换位 80 ms 后仍应在槽位 1 找到 example-beta");
         assert!(
             (beta_mid - shifted_expected).abs() <= 1.5,
@@ -1890,7 +2074,7 @@ fn cancelled_press_never_clicks_or_reorders_until_next_press() {
     let replaced = client_items(&["example-replaced", "example-beta"]);
     press(&window, button_center(1.0));
     model.set_row_data(1, replaced[1].clone());
-    render(&offscreen_adapter(), 324, 72);
+    render(&offscreen_adapter(), 372, 72);
     release(&window, button_center(1.0));
     assert_eq!(
         *selected.borrow(),
@@ -1921,10 +2105,10 @@ fn removing_tail_button_during_press_cancels_drag_and_stops_timers() {
 
         // 3a. 未浮起时移除行尾按钮：拖动取消且长按计时器不再触发浮起
         press(&window, button_center(2.0));
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert_eq!(client_bar.get_drag_index(), 2);
         model.remove(2);
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert_eq!(
             client_bar.get_drag_index(),
             -1,
@@ -1932,7 +2116,7 @@ fn removing_tail_button_during_press_cancels_drag_and_stops_timers() {
         );
         assert!(!client_bar.get_drag_moved());
         advance(250);
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert!(!client_bar.get_drag_moved(), "长按计时器应已停止");
         release(&window, button_center(2.0));
 
@@ -1948,17 +2132,17 @@ fn removing_tail_button_during_press_cancels_drag_and_stops_timers() {
                 delta_x: 0.0,
                 delta_y: -1000.0,
             });
-        render(&offscreen_adapter(), 324, 72);
-        // 5 个软件宽 108 + 72*5 + 16 = 484，视口宽 324，滚到底后 content-x = -160，
-        // 末项 ee 在视口 [236, 308)，中心在 272。
-        press(&window, LogicalPosition::new(272.0, 36.0));
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
+        // 5 个软件宽 135 + 79*5 = 530，视口宽 372，滚到底后 content-x = -158，
+        // 末项 ee 在视口 [293, 372)，中心在 332.5。
+        press(&window, LogicalPosition::new(332.5, 36.0));
+        render(&offscreen_adapter(), 372, 72);
         assert_eq!(client_bar.get_drag_index(), 5, "应按住末项 ee");
         move_pointer(&window, LogicalPosition::new(4.0, 36.0));
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert!(client_bar.get_drag_moved());
         many.remove(5);
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert_eq!(
             client_bar.get_drag_index(),
             -1,
@@ -1967,7 +2151,7 @@ fn removing_tail_button_during_press_cancels_drag_and_stops_timers() {
         assert!(!client_bar.get_drag_moved());
         let drag_x_after_cancel = client_bar.get_drag_x();
         advance(64);
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert_eq!(
             client_bar.get_drag_x(),
             drag_x_after_cancel,
@@ -2005,7 +2189,7 @@ fn non_left_mouse_button_press_does_not_start_drag() {
 
         for button in [PointerEventButton::Right, PointerEventButton::Middle] {
             press_button(&window, button_center(1.0), button);
-            render(&offscreen_adapter(), 324, 72);
+            render(&offscreen_adapter(), 372, 72);
             assert_eq!(
                 client_bar.get_drag_index(),
                 -1,
@@ -2013,20 +2197,20 @@ fn non_left_mouse_button_press_does_not_start_drag() {
             );
             assert!(!client_bar.get_drag_moved());
             advance(250);
-            render(&offscreen_adapter(), 324, 72);
+            render(&offscreen_adapter(), 372, 72);
             assert!(
                 !client_bar.get_drag_moved(),
                 "非左键长按不得浮起：{button:?}"
             );
             move_pointer(&window, button_center(2.0));
-            render(&offscreen_adapter(), 324, 72);
+            render(&offscreen_adapter(), 372, 72);
             assert!(
                 !client_bar.get_drag_moved(),
                 "非左键拖动不得浮起：{button:?}"
             );
             assert_eq!(client_bar.get_drag_index(), -1);
             release_button(&window, button_center(2.0), button);
-            render(&offscreen_adapter(), 324, 72);
+            render(&offscreen_adapter(), 372, 72);
             assert_eq!(client_bar.get_drag_index(), -1);
             assert_eq!(client_bar.get_return_index(), -1);
             assert!(selected.borrow().is_empty());
@@ -2056,70 +2240,70 @@ fn press_during_return_animation_preserves_and_resumes_overlay() {
         }
 
         // 5a. 回落期间按下另一个按钮：回落动画照常播完，浮起层不消失
-        // 落点须留在槽位 1 内（槽位 1/2 中点为 180），松手才会取消回落到槽位 1 而非触发换位。
+        // 落点须留在槽位 1 内（槽位 1/2 边界为 214），松手才会取消回落到槽位 1 而非触发换位。
         press(&window, button_center(1.0));
-        move_pointer(&window, LogicalPosition::new(176.0, 36.0));
-        render(&offscreen_adapter(), 324, 72);
-        release(&window, LogicalPosition::new(176.0, 36.0));
-        let _ = render_pixels(&offscreen_adapter(), 324, 72);
+        move_pointer(&window, LogicalPosition::new(210.0, 36.0));
+        render(&offscreen_adapter(), 372, 72);
+        release(&window, LogicalPosition::new(210.0, 36.0));
+        let _ = render_pixels(&offscreen_adapter(), 372, 72);
         assert_eq!(client_bar.get_return_index(), 1);
         advance(40);
-        let returning_frame = render_pixels(&offscreen_adapter(), 324, 72);
-        let before_other = icon_center_x(&returning_frame, 324, 100..260, alpha_color)
+        let returning_frame = render_pixels(&offscreen_adapter(), 372, 72);
+        let before_other = icon_center_x(&returning_frame, 372, 130..290, alpha_color)
             .expect("回落动画 40 ms 时浮起层图标应可见");
         assert!(
-            before_other > 152.0,
+            before_other > 182.0,
             "回落 40 ms 时浮起层图标应仍在原槽位右侧：{before_other}"
         );
         press(&window, button_center(2.0));
-        let pressed_other = render_pixels(&offscreen_adapter(), 324, 72);
+        let pressed_other = render_pixels(&offscreen_adapter(), 372, 72);
         assert_eq!(
             client_bar.get_return_index(),
             1,
             "按下其他按钮不应清空回落状态"
         );
-        let after_other = icon_center_x(&pressed_other, 324, 100..260, alpha_color)
+        let after_other = icon_center_x(&pressed_other, 372, 130..290, alpha_color)
             .expect("按下其他按钮后浮起层图标应仍可见");
         assert!(
-            after_other > 152.0,
+            after_other > 182.0,
             "按下其他按钮后浮起层不得瞬间跳回槽位：{after_other}"
         );
         advance(160);
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert_eq!(client_bar.get_return_index(), -1, "回落动画应照常播完");
         release(&window, button_center(2.0));
         assert_eq!(*selected.borrow(), ["example-beta"]);
 
         // 5b. 回落期间按下回落中的按钮并继续拖动：从当前位置接续，不跳回原槽位
         press(&window, button_center(1.0));
-        move_pointer(&window, LogicalPosition::new(178.0, 36.0));
-        render(&offscreen_adapter(), 324, 72);
-        release(&window, LogicalPosition::new(178.0, 36.0));
-        let _ = render_pixels(&offscreen_adapter(), 324, 72);
+        move_pointer(&window, LogicalPosition::new(210.0, 36.0));
+        render(&offscreen_adapter(), 372, 72);
+        release(&window, LogicalPosition::new(210.0, 36.0));
+        let _ = render_pixels(&offscreen_adapter(), 372, 72);
         advance(40);
-        let before_resume = render_pixels(&offscreen_adapter(), 324, 72);
-        let before_center = icon_center_x(&before_resume, 324, 100..260, alpha_color)
+        let before_resume = render_pixels(&offscreen_adapter(), 372, 72);
+        let before_center = icon_center_x(&before_resume, 372, 130..290, alpha_color)
             .expect("回落 40 ms 时应找到浮起中的 example-alpha 图标");
         assert!(
-            before_center > 152.0,
+            before_center > 182.0,
             "回落 40 ms 时图标应仍在原槽位右侧：{before_center}"
         );
         press(&window, button_center(1.0));
-        render(&offscreen_adapter(), 324, 72);
+        render(&offscreen_adapter(), 372, 72);
         assert_eq!(
             client_bar.get_return_index(),
             1,
             "按下回落中的按钮本身也应保留当前回落位置"
         );
-        move_pointer(&window, LogicalPosition::new(154.0, 36.0));
-        let resumed = render_pixels(&offscreen_adapter(), 324, 72);
-        let resumed_center = icon_center_x(&resumed, 324, 100..260, alpha_color)
+        move_pointer(&window, LogicalPosition::new(188.0, 36.0));
+        let resumed = render_pixels(&offscreen_adapter(), 372, 72);
+        let resumed_center = icon_center_x(&resumed, 372, 130..290, alpha_color)
             .expect("接续拖动后应找到 example-alpha 图标");
         assert!(
             (resumed_center - before_center).abs() <= 4.0,
             "从回落中接续拖动不应跳变：before={before_center}, resumed={resumed_center}"
         );
-        release(&window, LogicalPosition::new(154.0, 36.0));
+        release(&window, LogicalPosition::new(188.0, 36.0));
     });
 }
 
@@ -2128,8 +2312,8 @@ fn client_tip_window() -> harness::ClientTipHarness {
     install_platform();
     let window = harness::ClientTipHarness::new().unwrap();
     window.show().unwrap();
-    window.window().set_size(LogicalSize::new(324.0, 120.0));
-    render(&offscreen_adapter(), 324, 120);
+    window.window().set_size(LogicalSize::new(372.0, 120.0));
+    render(&offscreen_adapter(), 372, 120);
     window
 }
 
@@ -2149,32 +2333,32 @@ fn client_tip_follows_drag_transitions_and_clears_on_remove() {
             "example-gamma",
         ])));
         client_bar.set_items(ModelRc::from(Rc::clone(&model)));
-        render(&offscreen_adapter(), 324, 120);
+        render(&offscreen_adapter(), 372, 120);
 
         // 1. 悬停淡入完成后，拖动中标签中心与浮起图层中心逐帧一致、文字不变且位于边框下缘之下。
         move_pointer(&window, button_center(1.0));
-        render(&offscreen_adapter(), 324, 120);
+        render(&offscreen_adapter(), 372, 120);
         advance(120);
-        render(&offscreen_adapter(), 324, 120);
+        render(&offscreen_adapter(), 372, 120);
         assert!(window.get_tip_visible());
         assert_eq!(window.get_tip_opacity(), 1.0);
         assert_eq!(window.get_tip_text(), "example-alpha");
         assert!((window.get_tip_center() - button_center(1.0).x).abs() <= 0.5);
 
         press(&window, button_center(1.0));
-        move_pointer(&window, LogicalPosition::new(170.0, 36.0));
-        render(&offscreen_adapter(), 324, 120);
+        move_pointer(&window, LogicalPosition::new(210.0, 36.0));
+        render(&offscreen_adapter(), 372, 120);
         assert!(client_bar.get_drag_moved());
         advance(120);
-        for x in [170.0_f32, 216.0, 250.0] {
+        for x in [210.0_f32, 253.5, 290.0] {
             move_pointer(&window, LogicalPosition::new(x, 36.0));
-            let frame = render_pixels(&offscreen_adapter(), 324, 120);
+            let frame = render_pixels(&offscreen_adapter(), 372, 120);
             let border =
-                color_span_in_row(&frame, 324, 36, charge).expect("拖动中应绘制 Theme.charge 边框");
+                color_span_in_row(&frame, 372, 36, charge).expect("拖动中应绘制 Theme.charge 边框");
             let overlay_center = (border.0 + border.1) as f32 / 2.0;
-            let overlay_bottom = (72..90)
+            let overlay_bottom = (72..92)
                 .rev()
-                .find(|&y| color_span_in_row(&frame, 324, y, charge).is_some())
+                .find(|&y| color_span_in_row(&frame, 372, y, charge).is_some())
                 .expect("应能找到浮起图层下缘边框");
             assert_eq!(
                 window.get_tip_text(),
@@ -2195,10 +2379,10 @@ fn client_tip_follows_drag_transitions_and_clears_on_remove() {
 
         // 取消回落期间标签仍跟随浮起图层且保持原文字。
         client_bar.invoke_cancel_drag();
-        render(&offscreen_adapter(), 324, 120);
+        render(&offscreen_adapter(), 372, 120);
         advance(60);
-        let returning_frame = render_pixels(&offscreen_adapter(), 324, 120);
-        let returning_icon = icon_center_x(&returning_frame, 324, 100..290, alpha_color)
+        let returning_frame = render_pixels(&offscreen_adapter(), 372, 120);
+        let returning_icon = icon_center_x(&returning_frame, 372, 135..340, alpha_color)
             .expect("回落 60 ms 时应能找到浮起图层图标");
         assert_eq!(window.get_tip_text(), "example-alpha");
         assert!(
@@ -2207,23 +2391,23 @@ fn client_tip_follows_drag_transitions_and_clears_on_remove() {
             window.get_tip_center()
         );
         advance(140);
-        render(&offscreen_adapter(), 324, 120);
-        release(&window, LogicalPosition::new(250.0, 36.0));
+        render(&offscreen_adapter(), 372, 120);
+        release(&window, LogicalPosition::new(290.0, 36.0));
 
         // 2. 相邻按钮移动时立即换名、不透明度不降到 0、中间帧位置介于两按钮中心之间。
         move_pointer(&window, button_center(1.0));
-        render(&offscreen_adapter(), 324, 120);
+        render(&offscreen_adapter(), 372, 120);
         advance(120);
-        render(&offscreen_adapter(), 324, 120);
+        render(&offscreen_adapter(), 372, 120);
         assert_eq!(window.get_tip_opacity(), 1.0);
         assert_eq!(window.get_tip_text(), "example-alpha");
 
         move_pointer(&window, button_center(2.0));
-        render(&offscreen_adapter(), 324, 120);
+        render(&offscreen_adapter(), 372, 120);
         assert_eq!(window.get_tip_text(), "example-beta");
         assert!(window.get_tip_opacity() > 0.0, "相邻按钮切换时不得消失");
         advance(60);
-        render(&offscreen_adapter(), 324, 120);
+        render(&offscreen_adapter(), 372, 120);
         assert_eq!(window.get_tip_text(), "example-beta");
         assert!(window.get_tip_opacity() > 0.0, "滑动途中不透明度不得降到 0");
         assert!(
@@ -2233,17 +2417,17 @@ fn client_tip_follows_drag_transitions_and_clears_on_remove() {
             window.get_tip_center()
         );
         advance(60);
-        render(&offscreen_adapter(), 324, 120);
+        render(&offscreen_adapter(), 372, 120);
         assert!((window.get_tip_center() - button_center(2.0).x).abs() <= 0.5);
         assert_eq!(window.get_tip_opacity(), 1.0);
 
         // 3. 离开后 60 ms 仍可见并保留原文字与位置，120 ms 后不可见。
         move_pointer(&window, LogicalPosition::new(10.0, 100.0));
-        render(&offscreen_adapter(), 324, 120);
+        render(&offscreen_adapter(), 372, 120);
         assert!(window.get_tip_visible());
         assert_eq!(window.get_tip_text(), "example-beta");
         advance(60);
-        render(&offscreen_adapter(), 324, 120);
+        render(&offscreen_adapter(), 372, 120);
         assert!(window.get_tip_visible(), "离开 60 ms 时标签应仍可见");
         assert!(
             window.get_tip_opacity() > 0.0 && window.get_tip_opacity() < 1.0,
@@ -2253,13 +2437,13 @@ fn client_tip_follows_drag_transitions_and_clears_on_remove() {
         assert_eq!(window.get_tip_text(), "example-beta");
         assert!((window.get_tip_center() - button_center(2.0).x).abs() <= 0.5);
         advance(60);
-        render(&offscreen_adapter(), 324, 120);
+        render(&offscreen_adapter(), 372, 120);
         assert_eq!(window.get_tip_opacity(), 0.0);
         assert!(!window.get_tip_visible(), "离开 120 ms 后标签应不可见");
 
         // 从隐藏状态出现时直接在目标位置淡入，不从旧位置滑来。
         move_pointer(&window, button_center(1.0));
-        render(&offscreen_adapter(), 324, 120);
+        render(&offscreen_adapter(), 372, 120);
         assert!(window.get_tip_visible());
         assert_eq!(window.get_tip_text(), "example-alpha");
         assert!(
@@ -2268,19 +2452,19 @@ fn client_tip_follows_drag_transitions_and_clears_on_remove() {
             window.get_tip_center()
         );
         advance(120);
-        render(&offscreen_adapter(), 324, 120);
+        render(&offscreen_adapter(), 372, 120);
 
         // 4. 列表刷新移除当前悬停按钮后标签消失。
         move_pointer(&window, button_center(3.0));
-        render(&offscreen_adapter(), 324, 120);
+        render(&offscreen_adapter(), 372, 120);
         advance(120);
-        render(&offscreen_adapter(), 324, 120);
+        render(&offscreen_adapter(), 372, 120);
         assert!(window.get_tip_visible());
         assert_eq!(window.get_tip_text(), "example-gamma");
         model.remove(3);
-        render(&offscreen_adapter(), 324, 120);
+        render(&offscreen_adapter(), 372, 120);
         advance(120);
-        render(&offscreen_adapter(), 324, 120);
+        render(&offscreen_adapter(), 372, 120);
         assert_eq!(window.get_tip_opacity(), 0.0);
         assert!(!window.get_tip_visible(), "移除悬停按钮后标签应消失");
     });
@@ -2306,6 +2490,7 @@ fn client_bar_row_behaviour() {
     small_pointer_movement_is_still_a_click();
     drag_is_cancelled_when_the_row_shrinks_before_release();
     drop_outside_visible_viewport_never_writes_order();
+    drag_valid_range_40_percent_and_resume();
     cancel_drag_slides_shifted_button_back_and_swap_snaps();
     cancelled_press_never_clicks_or_reorders_until_next_press();
     removing_tail_button_during_press_cancels_drag_and_stops_timers();

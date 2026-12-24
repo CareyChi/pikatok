@@ -605,12 +605,23 @@ fn packaged_snapshot_bills_each_historical_boundary_and_preserves_distinct_versi
     r = usage("gemini-4-argon", "2026-11-24T02:00:00Z");
     r.service_tier = ServiceTier::Priority;
     assert_eq!(price(&r, &m).status, PricingStatus::UnpricedVariant);
+    let request = usage("deepseek-v4.1-flash-eco", "2026-12-18T02:00:00Z");
+    let hit = m
+        .resolve(&request.plugin_id, &request.model, request.ts)
+        .unwrap();
+    assert!(hit.is_estimated());
+    assert_eq!(hit.model.id, "deepseek-v4.1-flash-1214");
+    let priced = price(&request, &m);
+    assert_eq!(priced.status, PricingStatus::Priced);
     assert_eq!(
-        price(
-            &usage("deepseek-v4.1-flash-eco", "2026-12-18T02:00:00Z"),
-            &m
-        )
-        .status,
-        PricingStatus::UnpricedModel
+        priced.price_model.as_deref(),
+        Some("deepseek-v4.1-flash-1214")
+    );
+    assert_eq!(
+        priced.cost.unwrap().nano,
+        price(&usage("deepseek-v4.1-flash", "2026-12-18T02:00:00Z"), &m)
+            .cost
+            .unwrap()
+            .nano
     );
 }

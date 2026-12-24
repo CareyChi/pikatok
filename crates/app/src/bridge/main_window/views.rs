@@ -52,7 +52,9 @@ pub enum Page {
 pub enum Navigation {
     /// 为汇总与明细表中的模型添加价格（ui.md §4.3）。
     Pricing {
-        provider: Option<String>,
+        plugin_id: String,
+        at: jiff::Timestamp,
+        price_model: Option<String>,
         model: String,
     },
     /// 打开设置的账户分段（面板与概览的“添加账户”）。
@@ -939,7 +941,9 @@ mod tests {
         );
 
         dispatcher.navigate(&Navigation::Pricing {
-            provider: None,
+            plugin_id: "plugin".into(),
+            at: jiff::Timestamp::UNIX_EPOCH,
+            price_model: None,
             model: "example".into(),
         });
         dispatcher.show(Some(Page::Settings));

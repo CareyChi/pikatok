@@ -18,7 +18,7 @@ $memGb = [math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemor
 
 测量脚本在启动 `pikatok.exe` 时采用两层隔离，确保不触碰本机真实数据、CLI 日志与凭据：
 
-1. **数据目录隔离（便携模式）**：将 `target\release\` 下的 `pikatok.exe` 与 `data\builtin\` 复制到系统临时目录下的独立目录（程序从可执行文件旁的 `data\builtin\` 读取内置插件与价格表，`data\` 下的运行数据不复制），同级放置空文件 `portable.flag`。按 `crates/app/src/data_dir.rs` 的解析顺序，应用将数据目录固定为 `<临时目录>\isolated-app\data`，不读写 `%APPDATA%\pikatok`。
+1. **数据目录隔离**：只将 `target\release\` 下的 `pikatok.exe` 与 `data\builtin\` 复制到临时目录中的 `isolated-app`。子进程的 `APPDATA` 指向同一临时目录下的空目录 `empty-appdata`，因此即使没有生成模拟数据库，应用也会使用 `isolated-app\data`。
 2. **插件根目录与环境变量隔离**：按 `crates/plugin/src/roots.rs` 的 `Environment::current()`，Windows 下 `{home}`、`{data}`/`{config}`、`{local_data}`/`{cache}` 分别取 `USERPROFILE`、`APPDATA`、`LOCALAPPDATA`。脚本启动子进程时将这三个环境变量指向临时空目录，并移除全部内置插件可能读取的自定义环境变量（`CLAUDE_CONFIG_DIR`、`CODEX_HOME`、`GEMINI_CLI_HOME`、`OPENCODE_DB`、`XDG_*` 等）。临时数据库中不含手动账户，因此不会访问 Windows 凭据管理器。
 
 所有临时目录在脚本结束（含异常退出）时自动删除。

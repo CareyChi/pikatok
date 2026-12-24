@@ -403,13 +403,16 @@ fn state_machine_covers_navigation_override_restore_and_reprice() {
     // 跨视图跳转在加载完成前先排队
     state.handle_navigation(
         PendingNavigation {
-            provider: Some("example-lab".into()),
+            plugin_id: "sample".into(),
+            at: jiff::Timestamp::UNIX_EPOCH,
+            price_model: None,
             model: "example-unpriced-x".into(),
         },
         date(2026, 12, 7),
     );
     state.apply_loaded(
         LoadedPricingData {
+            mapping: Default::default(),
             cached_sources: Default::default(),
             private_rows: Default::default(),
             builtin: builtin.clone(),
@@ -427,7 +430,7 @@ fn state_machine_covers_navigation_override_restore_and_reprice() {
     assert_eq!(state.load_state, LoadState::Ready);
     let editor = state.editor.as_mut().expect("未定价跳转应自动打开新建表单");
     assert_eq!(editor.id, "example-unpriced-x");
-    assert_eq!(editor.provider, "example-lab");
+    assert!(editor.provider.is_empty());
     editor.source_url = "https://example.com/unpriced-x".into();
     editor.groups[0].tiers[0].input = "2.50".into();
     editor.groups[0].tiers[0].output = "10.00".into();
@@ -798,6 +801,7 @@ fn offscreen_render_pricing_views_and_escape_handling() {
     let mut state = PricingState::default();
     state.apply_loaded(
         LoadedPricingData {
+            mapping: Default::default(),
             cached_sources: Default::default(),
             private_rows: Default::default(),
             builtin,
@@ -1253,4 +1257,856 @@ fn fetch_log_keeps_url_separate_for_report_and_cache() {
     let cached = super::cached_source_row(url, &source, &zone);
     assert_eq!(cached.title.as_str(), "sample · 2026-12-08 02:03");
     assert_eq!(cached.url, row.url);
+}
+
+#[test]
+fn refresh_preserves_models_draft_selection_and_nested_prices() {
+    use super::{BackgroundEvent, SnapshotReload, snapshot_race_tests::snapshot};
+    use slint::Model;
+
+    install_test_platform();
+    let window = MainWindow::new().unwrap();
+    let data = window.global::<PricingData>();
+    let today = date(2026, 12, 22);
+    let mut state = PricingState::default();
+    state.apply_loaded(snapshot(100, today), today);
+    state.set_search_query("exam".into());
+    state.start_edit_selected();
+    state.editor.as_mut().unwrap().provider = "draft".into();
+    state.editor_errors.provider = "invalid".into();
+    sync_ui(&window, &state, true);
+    let list = data.get_models();
+    let groups = data.get_detail().groups;
+    let tiers = groups.row_data(0).unwrap().tiers;
+    let mut reload = SnapshotReload::default();
+    for input in [100, 200, 300] {
+        let seq = reload.begin_load(&mut state).unwrap();
+        assert_eq!(state.load_state, LoadState::Ready);
+        let event = BackgroundEvent::Loaded {
+            errors: Vec::new(),
+            seq,
+            result: Ok(Box::new(snapshot(input, today))),
+        };
+        let effects = reload.apply_event(&mut state, event, today).unwrap();
+        assert!(!effects.rebuild_editor);
+        sync_ui(&window, &state, effects.rebuild_editor);
+        assert!(data.get_load_state() == super::PricingLoadState::Ready);
+        assert!(list == data.get_models());
+        assert!(groups == data.get_detail().groups);
+        assert!(tiers == groups.row_data(0).unwrap().tiers);
+        assert_eq!(
+            tiers.row_data(0).unwrap().input_price.as_str(),
+            format_micro_price(input, Currency::Usd)
+        );
+        assert!(list.row_data(0).unwrap().selected);
+        assert_eq!(data.get_search_query().as_str(), "exam");
+        assert_eq!(data.get_edit_provider().as_str(), "draft");
+        assert_eq!(data.get_edit_provider_error().as_str(), "invalid");
+    }
+}
+
+#[test]
+fn keyed_rows_notify_only_changes_and_handle_moves_and_duplicates() {
+    use slint::{Model, ModelExt, ModelRc, VecModel};
+
+    let rows = ModelRc::new(VecModel::from(vec![(1, 10), (2, 20), (3, 30)]));
+    let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let log = seen.clone();
+    let observer = rows.clone().filter(move |row| {
+        log.borrow_mut().push(*row);
+        true
+    });
+    assert_eq!(observer.row_count(), 3);
+    seen.borrow_mut().clear();
+    let sync = |next| super::sync_rows(rows.clone(), next, |r| r.0, |_, _| {});
+    sync(vec![(1, 10), (2, 20), (3, 30)]);
+    assert!(seen.borrow().is_empty());
+    sync(vec![(1, 10), (2, 21), (3, 30)]);
+    assert_eq!(&*seen.borrow(), &[(2, 21)]);
+    let next = vec![(3, 30), (4, 40), (1, 10), (1, 11)];
+    sync(next.clone());
+    assert_eq!(rows.iter().collect::<Vec<_>>(), next);
+    assert_eq!(observer.row_count(), 4);
+    seen.borrow_mut().clear();
+    sync(next);
+    assert!(seen.borrow().is_empty());
+}
+
+#[test]
+fn burst_queues_one_read_and_late_completion_cannot_replace_new_data() {
+    use super::{BackgroundEvent, SnapshotReload, snapshot_race_tests::snapshot};
+
+    let today = date(2026, 12, 22);
+    let mut state = PricingState::default();
+    let mut reload = SnapshotReload::default();
+    let first = reload.begin_load(&mut state).unwrap();
+    for _ in 0..3 {
+        assert!(reload.begin_load(&mut state).is_none());
+        assert!(!reload.can_flush(&state));
+    }
+    let loaded = |seq, input| BackgroundEvent::Loaded {
+        errors: Vec::new(),
+        seq,
+        result: Ok(Box::new(snapshot(input, today))),
+    };
+    reload
+        .apply_event(&mut state, loaded(first, 100), today)
+        .unwrap();
+    assert!(reload.can_flush(&state));
+    let next = reload.begin_load(&mut state).unwrap();
+    reload
+        .apply_event(&mut state, loaded(next, 200), today)
+        .unwrap();
+    assert!(
+        reload
+            .apply_event(&mut state, loaded(first, 100), today)
+            .is_none()
+    );
+    assert!(!reload.can_flush(&state));
+    assert_eq!(
+        state.effective.models[0].groups[0].tiers[0].input,
+        Some(200)
+    );
+    state.apply_load_error("read failed");
+    assert_eq!(state.load_state, LoadState::Ready);
+    assert_eq!(state.local_error.as_deref(), Some("read failed"));
+    assert!(state.source_report.error.is_none());
+    assert!(state.selected_model().is_some());
+    state.apply_source_report(crate::price_sources::FetchReport {
+        error: Some("remote failed".into()),
+        ..Default::default()
+    });
+    state.apply_loaded(snapshot(300, today), today);
+    assert!(state.local_error.is_none());
+    assert_eq!(state.source_report.error.as_deref(), Some("remote failed"));
+    state.apply_load_error("local failed");
+    state.apply_source_report(Default::default());
+    assert_eq!(state.local_error.as_deref(), Some("local failed"));
+    assert!(state.source_report.error.is_none());
+}
+
+#[test]
+fn invalid_plugin_reports_its_id_and_keeps_other_prices_visible() {
+    let today = date(2026, 12, 22);
+    let mut data = super::snapshot_race_tests::snapshot(100, today);
+    let invalid = crate::pricing_sync::parse_embedded_prices(&plugin::PluginSource::User, "{");
+    let mut errors = Vec::new();
+    super::apply_plugin_result(&mut data.effective, &mut errors, "broken", invalid);
+    let mut state = PricingState::default();
+    let mut reload = super::SnapshotReload::default();
+    let event = super::BackgroundEvent::Loaded {
+        seq: reload.begin_load(&mut state).unwrap(),
+        result: Ok(Box::new(data)),
+        errors,
+    };
+    reload.apply_event(&mut state, event, today).unwrap();
+    assert_eq!(state.load_state, LoadState::Ready);
+    assert_eq!(state.filtered_models()[0].id, "example");
+    assert!(reload.errors[0].contains("broken"));
+}
+
+#[test]
+fn mapped_sorting_keyboard_and_exact_price_refresh() {
+    let today = date(2026, 12, 7);
+    let mut loaded = super::snapshot_race_tests::snapshot(100, today);
+    loaded.overrides.models.clear();
+    let mut family = loaded.effective.models[0].clone();
+    family.id = "family-4-mini".into();
+    family.matches = vec![family.id.clone()];
+    family.normalized_matches = family.matches.clone();
+    loaded.effective.models.push(family.clone());
+    for name in ["second", "first", "popular"] {
+        loaded.mapping.links.push(pricing::ModelLink {
+            model: name.into(),
+            target: "example".into(),
+        });
+    }
+    let counts = || {
+        vec![
+            ("first", 2),
+            ("second", 2),
+            ("popular", 3),
+            ("family-4.1-mini", 9),
+            ("unknown-vendor", 1),
+        ]
+        .into_iter()
+        .map(|(name, count)| ("plugin".to_string(), name.to_string(), count))
+        .collect()
+    };
+    let matcher = loaded
+        .mapping
+        .matcher(&loaded.effective, &loaded.overrides)
+        .unwrap();
+    loaded.unpriced = loaded.mapping.classify(&matcher, counts());
+    assert_eq!(
+        loaded
+            .mapping
+            .rows
+            .iter()
+            .map(|r| r.model.as_str())
+            .collect::<Vec<_>>(),
+        ["popular", "first", "second", "family-4.1-mini"]
+    );
+    assert_eq!(loaded.unpriced.len(), 1);
+    let mut state = PricingState::default();
+    state.apply_loaded(loaded.clone(), today);
+    state.select_unpriced_index(0);
+    state.move_selection(1);
+    assert_eq!(
+        state.selection,
+        Selection::Mapped(state.mapping.rows[0].key())
+    );
+    assert_eq!(state.selected_name(), Some("popular"));
+    state.move_selection(4);
+    assert_eq!(state.selection, Selection::Model("example".into()));
+    state.move_selection(-1);
+    assert_eq!(
+        state.selection,
+        Selection::Mapped(state.mapping.rows[3].key())
+    );
+    assert_eq!(state.selected_name(), Some("family-4.1-mini"));
+    family.id = "family-4.1-mini".into();
+    family.matches = vec![family.id.clone()];
+    family.normalized_matches = family.matches.clone();
+    loaded.effective.models.push(family);
+    let matcher = loaded
+        .mapping
+        .matcher(&loaded.effective, &loaded.overrides)
+        .unwrap();
+    loaded.unpriced = loaded.mapping.classify(&matcher, counts());
+    assert_eq!(loaded.mapping.rows.len(), 3);
+    assert!(loaded.mapping.rows.iter().all(|r| r.following));
+}
+
+#[test]
+fn picker_survives_refresh_and_save_failure_but_drops_a_missing_target() {
+    use super::{BackgroundEvent, SnapshotReload, snapshot_race_tests::snapshot};
+    let today = date(2026, 12, 7);
+    let mut loaded = snapshot(100, today);
+    loaded.unpriced.push(UnpricedModelCount {
+        model: "other".into(),
+        requests: 1,
+    });
+    let mut state = PricingState::default();
+    state.apply_loaded(loaded.clone(), today);
+    state.select_unpriced_index(0);
+    state.start_follow();
+    state.picker.as_mut().unwrap().query = "EXam".into();
+    state.choose_follow(0, false);
+    install_test_platform();
+    let window = MainWindow::new().unwrap();
+    let data = window.global::<PricingData>();
+    sync_ui(&window, &state, false);
+    let options = data.get_follow_options();
+    let mut reload = SnapshotReload::default();
+    let seq = reload.begin_load(&mut state).unwrap();
+    reload
+        .apply_event(
+            &mut state,
+            BackgroundEvent::Loaded {
+                seq,
+                result: Ok(Box::new(loaded.clone())),
+                errors: vec![],
+            },
+            today,
+        )
+        .unwrap();
+    sync_ui(&window, &state, false);
+    assert!(options == data.get_follow_options());
+    assert!(data.get_follow_open() && data.get_follow_can_save());
+    assert_eq!(data.get_follow_query().as_str(), "EXam");
+    assert!(state.can_follow());
+    assert_eq!(state.picker.as_ref().unwrap().query, "EXam");
+    assert!(reload.begin_save(&mut state));
+    assert!(!reload.begin_save(&mut state));
+    assert!(reload.begin_load(&mut state).is_none());
+    let edit_seq = state.edit_seq;
+    let effects = reload
+        .apply_event(
+            &mut state,
+            BackgroundEvent::Saved {
+                edit_seq,
+                result: Err("conflict".into()),
+            },
+            today,
+        )
+        .unwrap();
+    assert!(!effects.reprice);
+    sync_ui(&window, &state, false);
+    assert_eq!(data.get_follow_error().as_str(), "conflict");
+    assert!(data.get_follow_open() && data.get_follow_can_save());
+    assert_eq!(state.save_error.as_deref(), Some("conflict"));
+    assert!(state.can_follow());
+    assert!(state.mapping.links.is_empty());
+    assert_eq!(state.effective, loaded.effective);
+    loaded.effective.models.clear();
+    state.apply_loaded(loaded, today);
+    sync_ui(&window, &state, false);
+    assert!(data.get_follow_open() && !data.get_follow_can_save());
+    assert!(options == data.get_follow_options());
+    assert!(!state.can_follow());
+    assert!(state.picker.unwrap().target.is_none());
+}
+
+#[test]
+fn follow_excludes_private_rows_self_and_link_sources() {
+    let mut state = PricingState {
+        effective: sample_builtin_table(),
+        ..Default::default()
+    };
+    let mut private = state.effective.models[0].clone();
+    private.id = "private".into();
+    state
+        .private_rows
+        .insert("private".into(), ("plugin".into(), private));
+    state.select_model_index(0);
+    state.start_follow();
+    let source = state.selected_name().unwrap().to_owned();
+    let other = state.effective.models[1].id.clone();
+    state.mapping.links.push(pricing::ModelLink {
+        model: other.clone(),
+        target: source.clone(),
+    });
+    assert!(
+        state
+            .options()
+            .iter()
+            .all(|m| m.id != source && m.id != other && m.id != "private")
+    );
+    assert!(state.prepare_link(&source, Some("another".into())).is_err());
+    assert!(state.prepare_link("another", Some(other)).is_err());
+}
+
+#[test]
+fn missing_target_falls_back_to_plugin_map_or_unpriced() {
+    let mut loaded = super::snapshot_race_tests::snapshot(100, date(2026, 12, 7));
+    loaded.mapping.maps.insert(
+        "enabled".into(),
+        vec![pricing::ModelMap {
+            name: Some("other".into()),
+            pattern: None,
+            model: "example".into(),
+            from: None,
+        }],
+    );
+    loaded.mapping.links.push(pricing::ModelLink {
+        model: "other".into(),
+        target: "absent".into(),
+    });
+    let matcher = loaded
+        .mapping
+        .matcher(&loaded.effective, &loaded.overrides)
+        .unwrap();
+    assert!(matcher.missing_target("other"));
+    let unpriced = loaded.mapping.classify(
+        &matcher,
+        vec![
+            ("enabled".into(), "other".into(), 8),
+            ("disabled".into(), "other".into(), 2),
+        ],
+    );
+    assert_eq!(unpriced.len(), 1);
+    assert_eq!(unpriced[0].requests, 2);
+    assert!(loaded.mapping.rows.is_empty());
+}
+
+#[test]
+fn save_distinguishes_invalid_changes_from_disk_conflicts() {
+    use super::save_model_change;
+    use pricing::{ModelLink, OverrideData, PriceError};
+
+    let dir = crate::logging::tests::TempDir::new();
+    let path = dir.path().join(pricing::OVERRIDES_FILE);
+    let original = OverrideData {
+        prices: sample_builtin_table(),
+        links: vec![],
+    };
+    let raw = original.save_checked(&path, None).unwrap();
+    let mut bad_link = original.clone();
+    bad_link.links.push(ModelLink {
+        model: "loop".into(),
+        target: "loop".into(),
+    });
+    let reason = bad_link.validate().unwrap_err();
+    assert_eq!(
+        save_model_change(&path, Some(&raw), &bad_link, "loop").unwrap_err(),
+        crate::tr!("保存价格覆盖失败：{}", reason),
+    );
+    let mut bad_price = original.clone();
+    bad_price.prices.models[0].matches = vec!["*".into()];
+    let source = &bad_price.prices.models[0].id;
+    let cause =
+        pricing::merge_overrides(&PriceTable { models: vec![] }, &bad_price.prices).unwrap_err();
+    assert_eq!(
+        save_model_change(&path, Some(&raw), &bad_price, source).unwrap_err(),
+        crate::tr!("保存价格覆盖失败：{}", cause),
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+    assert!(matches!(
+        original.save_checked(&path, None),
+        Err(PriceError::OverrideChanged)
+    ));
+}
+
+#[test]
+fn refreshed_draft_conflicts_only_with_its_own_disk_entry() {
+    use super::{save_model_change, snapshot_race_tests::snapshot};
+    use pricing::{ModelLink, OverrideData};
+
+    let today = date(2026, 12, 22);
+    for same_model in [true, false] {
+        let dir = crate::logging::tests::TempDir::new();
+        let path = dir.path().join(pricing::OVERRIDES_FILE);
+        let mut data = snapshot(2_000_000, today);
+        let original = OverrideData {
+            prices: data.overrides.clone(),
+            links: vec![],
+        };
+        let initial = original.save_checked(&path, None).unwrap();
+        data.mapping.original = Some(initial.clone());
+        let mut state = PricingState::default();
+        state.apply_loaded(data.clone(), today);
+        state.start_edit_selected();
+        state.editor.as_mut().unwrap().groups[0].tiers[0].input = "3".into();
+
+        let mut external = original.clone();
+        if same_model {
+            external.prices.models[0].groups[0].tiers[0].output = Some(20_000_000);
+        } else {
+            external
+                .prices
+                .models
+                .push(sample_builtin_table().models.remove(1));
+            external
+                .set_link(ModelLink {
+                    model: "some-alias".into(),
+                    target: "example-mini".into(),
+                })
+                .unwrap();
+        }
+        let latest = external.save_checked(&path, Some(&initial)).unwrap();
+        if same_model {
+            // 后台还未刷新时，写线程仍须从真实文件发现冲突。
+            let (prices, _, id) = state.prepare_save().unwrap();
+            let proposed = OverrideData {
+                prices,
+                links: vec![],
+            };
+            let error =
+                save_model_change(&path, state.baseline.as_deref(), &proposed, &id).unwrap_err();
+            assert_eq!(error, "价格文件已被修改");
+            assert_eq!(fs::read_to_string(&path).unwrap(), latest);
+        }
+        data.mapping.original = Some(latest.clone());
+        data.mapping.links.clone_from(&external.links);
+        data.overrides.clone_from(&external.prices);
+        data.effective = pricing::merge_overrides(&data.builtin, &data.overrides).unwrap();
+        state.apply_loaded(data, today);
+        assert_eq!(state.baseline.as_deref(), Some(initial.as_str()));
+        if same_model {
+            assert!(state.prepare_save().is_none());
+            assert_eq!(state.save_error.as_deref(), Some("价格文件已被修改"));
+            assert_eq!(state.editor.as_ref().unwrap().groups[0].tiers[0].input, "3");
+            assert_eq!(fs::read_to_string(&path).unwrap(), latest);
+            continue;
+        }
+        let (prices, _, id) = state.prepare_save().unwrap();
+        let proposed = OverrideData {
+            prices,
+            links: state.mapping.links.clone(),
+        };
+        // 刷新后再发生一次无关写入，保存不能用刷新所得整表覆盖磁盘。
+        external
+            .set_link(ModelLink {
+                model: "later-alias".into(),
+                target: "example-mini".into(),
+            })
+            .unwrap();
+        external.save_checked(&path, Some(&latest)).unwrap();
+        save_model_change(&path, state.baseline.as_deref(), &proposed, &id).unwrap();
+        let saved = OverrideData::load(path).unwrap().unwrap();
+        assert_eq!(saved.links, external.links);
+        assert_eq!(
+            saved.prices.models.iter().find(|m| m.id == "example-mini"),
+            external
+                .prices
+                .models
+                .iter()
+                .find(|m| m.id == "example-mini")
+        );
+        assert_eq!(
+            saved
+                .prices
+                .models
+                .iter()
+                .find(|m| m.id == id)
+                .unwrap()
+                .groups[0]
+                .tiers[0]
+                .input,
+            Some(3_000_000)
+        );
+    }
+}
+
+#[test]
+fn save_reply_preserves_plugin_layer_and_cannot_close_a_later_editor() {
+    use super::{BackgroundEvent, SnapshotReload, snapshot_race_tests::snapshot};
+    let today = date(2026, 12, 22);
+    let mut loaded = snapshot(100, today);
+    let extra = sample_builtin_table().models.remove(1);
+    loaded.effective.models.push(extra.clone());
+    let mut state = PricingState::default();
+    state.apply_loaded(loaded.clone(), today);
+    state.select_model_index(1);
+    let selected = Selection::Model(extra.id.clone());
+    let mut reload = SnapshotReload::default();
+    state.start_edit_selected();
+    let old_seq = state.edit_seq;
+    assert!(reload.begin_save(&mut state));
+    let saved = || BackgroundEvent::Saved {
+        edit_seq: old_seq,
+        result: Ok(Some(extra.id.clone())),
+    };
+    assert!(
+        reload
+            .apply_event(&mut state, saved(), today)
+            .unwrap()
+            .reprice
+    );
+    assert_eq!(state.effective, loaded.effective);
+    assert_eq!(state.selection, selected);
+
+    let seq = reload.begin_load(&mut state).unwrap();
+    reload
+        .apply_event(
+            &mut state,
+            BackgroundEvent::Loaded {
+                seq,
+                result: Err("local".into()),
+                errors: vec![],
+            },
+            today,
+        )
+        .unwrap();
+    assert_eq!(state.selected_model().unwrap(), &extra);
+    state.start_new_model(today);
+    state.editor.as_mut().unwrap().id = "second-editor".into();
+    assert_ne!(old_seq, state.edit_seq);
+    assert!(reload.begin_save(&mut state));
+    assert!(reload.apply_event(&mut state, saved(), today).is_none());
+    assert!(state.saving);
+    assert_eq!(state.editor.as_ref().unwrap().id, "second-editor");
+}
+
+#[test]
+fn mapping_separates_plugin_targets_and_navigation_uses_request_time() {
+    use super::model::MatcherIndex;
+    let today = date(2026, 12, 22);
+    let mut data = super::snapshot_race_tests::snapshot(100, today);
+    data.overrides.models.clear();
+    let template = data.effective.models[0].clone();
+    for id in ["family-4-mini", "other-4-mini"] {
+        let mut model = template.clone();
+        model.id = id.into();
+        model.matches = vec![model.id.clone()];
+        model.normalized_matches = model.matches.clone();
+        data.effective.models.push(model);
+    }
+    let map = |id: &str, from: Option<&str>| pricing::ModelMap {
+        name: Some("raw-key".into()),
+        pattern: None,
+        model: id.into(),
+        from: from.map(str::to_owned),
+    };
+    data.mapping.maps.insert(
+        "p".into(),
+        vec![
+            map("example", None),
+            map("family-4.1-mini", Some("2025-01-01")),
+        ],
+    );
+    data.mapping
+        .maps
+        .insert("q".into(), vec![map("other-4.1-mini", None)]);
+    let matcher = data
+        .mapping
+        .matcher(&data.effective, &data.overrides)
+        .unwrap();
+    data.unpriced = data.mapping.classify(
+        &matcher,
+        vec![
+            ("p".into(), "raw-key".into(), 3),
+            ("q".into(), "raw-key".into(), 7),
+        ],
+    );
+    assert!(data.unpriced.is_empty());
+    assert_eq!(
+        data.mapping
+            .rows
+            .iter()
+            .map(|r| (r.model.as_str(), r.target.as_str(), r.requests))
+            .collect::<Vec<_>>(),
+        [
+            ("raw-key", "other-4-mini", 7),
+            ("raw-key", "family-4-mini", 3)
+        ]
+    );
+    let first = data.mapping.rows[0].key();
+    let second = data.mapping.rows[1].key();
+    assert_ne!(first, second);
+    data.mapping.index = Some(MatcherIndex(std::sync::Arc::new(matcher)));
+    let mut state = PricingState::default();
+    state.apply_loaded(data, today);
+    for (at, stored, expected) in [
+        (
+            "2024-12-31T23:59:59Z",
+            None,
+            Selection::Model("example".into()),
+        ),
+        ("2025-01-01T00:00:00Z", None, Selection::Mapped(second)),
+        (
+            "2025-01-01T00:00:00Z",
+            Some("other-4-mini"),
+            Selection::Model("other-4-mini".into()),
+        ),
+    ] {
+        state.handle_navigation(
+            PendingNavigation {
+                plugin_id: "p".into(),
+                at: at.parse().unwrap(),
+                price_model: stored.map(str::to_owned),
+                model: "raw-key".into(),
+            },
+            today,
+        );
+        assert_eq!(state.selection, expected);
+        assert!(state.editor.is_none());
+        if matches!(expected, Selection::Mapped(_)) {
+            state.move_selection(-1);
+            assert_eq!(state.selection, Selection::Mapped(first.clone()));
+        }
+    }
+}
+
+/// 构造同一原始名从指定价格切换到其他目标或回退至估算的真实分类输入。
+fn follow_refresh_fixture(today: jiff::civil::Date) -> (LoadedPricingData, pricing::OverrideData) {
+    use pricing::{ModelLink, OverrideData};
+
+    let mut data = super::snapshot_race_tests::snapshot(100, today);
+    data.overrides.models.clear();
+    let template = data.effective.models[0].clone();
+    for id in ["family-4-mini", "other-4-mini"] {
+        let mut model = template.clone();
+        model.id = id.into();
+        model.matches = vec![model.id.clone()];
+        model.normalized_matches = model.matches.clone();
+        data.effective.models.push(model);
+    }
+    data.builtin = data.effective.clone();
+    let overrides = OverrideData {
+        prices: data.overrides.clone(),
+        links: vec![
+            ModelLink {
+                model: "raw-key".into(),
+                target: "family-4-mini".into(),
+            },
+            ModelLink {
+                model: "unrelated-key".into(),
+                target: "example".into(),
+            },
+        ],
+    };
+    data.mapping.maps.insert(
+        "p".into(),
+        vec![pricing::ModelMap {
+            name: Some("raw-key".into()),
+            pattern: None,
+            model: "family-4.1-mini".into(),
+            from: None,
+        }],
+    );
+    (data, overrides)
+}
+
+fn classify_follow_refresh(
+    data: &mut LoadedPricingData,
+    overrides: &pricing::OverrideData,
+    raw: String,
+) {
+    data.mapping.original = Some(raw);
+    data.mapping.links.clone_from(&overrides.links);
+    data.overrides.clone_from(&overrides.prices);
+    let matcher = data
+        .mapping
+        .matcher(&data.effective, &data.overrides)
+        .unwrap();
+    data.unpriced = data.mapping.classify(
+        &matcher,
+        vec![
+            ("p".into(), "raw-key".into(), 3),
+            ("p".into(), "unrelated-key".into(), 20),
+        ],
+    );
+    data.mapping.index = Some(super::model::MatcherIndex(std::sync::Arc::new(matcher)));
+}
+
+#[test]
+fn saved_follow_target_change_reselects_same_source_when_new_snapshot_arrives() {
+    use super::{BackgroundEvent, SnapshotReload, save_model_change};
+    let today = date(2026, 12, 22);
+    let (mut loaded, overrides) = follow_refresh_fixture(today);
+    let dir = crate::logging::tests::TempDir::new();
+    let path = dir.path().join(pricing::OVERRIDES_FILE);
+    let initial = overrides.save_checked(&path, None).unwrap();
+    classify_follow_refresh(&mut loaded, &overrides, initial);
+    let mut state = PricingState::default();
+    state.apply_loaded(loaded.clone(), today);
+    let old_key = state
+        .mapping
+        .rows
+        .iter()
+        .find(|row| row.model == "raw-key")
+        .unwrap()
+        .key();
+    state.selection = Selection::Mapped(old_key);
+    state.start_follow();
+    let index = state
+        .options()
+        .iter()
+        .position(|m| m.id == "other-4-mini")
+        .unwrap();
+    state.choose_follow(index as i32, false);
+    assert!(state.can_follow());
+    let proposal = state
+        .prepare_link("raw-key", Some("other-4-mini".into()))
+        .unwrap();
+    let mut reload = SnapshotReload::default();
+    assert!(reload.begin_save(&mut state));
+    let raw = save_model_change(&path, state.baseline.as_deref(), &proposal, "raw-key").unwrap();
+    let edit_seq = state.edit_seq;
+    reload
+        .apply_event(
+            &mut state,
+            BackgroundEvent::Saved {
+                edit_seq,
+                result: Ok(None),
+            },
+            today,
+        )
+        .unwrap();
+    assert_eq!(state.selected_name(), Some("raw-key"));
+
+    let saved = pricing::OverrideData::load(path).unwrap().unwrap();
+    classify_follow_refresh(&mut loaded, &saved, raw);
+    let new_key = loaded
+        .mapping
+        .rows
+        .iter()
+        .find(|row| row.model == "raw-key" && row.target == "other-4-mini" && row.following)
+        .unwrap()
+        .key();
+    let seq = reload.begin_load(&mut state).unwrap();
+    reload
+        .apply_event(
+            &mut state,
+            BackgroundEvent::Loaded {
+                seq,
+                result: Ok(Box::new(loaded)),
+                errors: vec![],
+            },
+            today,
+        )
+        .unwrap();
+    assert_eq!(state.selection, Selection::Mapped(new_key));
+    assert_eq!(state.selected_name(), Some("raw-key"));
+    assert!(state.picker.is_none());
+}
+
+#[test]
+fn external_follow_change_preserves_picker_and_conflicts_with_frozen_source() {
+    let today = date(2026, 12, 22);
+    for changed_type in [false, true] {
+        let (mut loaded, mut overrides) = follow_refresh_fixture(today);
+        let dir = crate::logging::tests::TempDir::new();
+        let path = dir.path().join(pricing::OVERRIDES_FILE);
+        let initial = overrides.save_checked(&path, None).unwrap();
+        classify_follow_refresh(&mut loaded, &overrides, initial.clone());
+        let mut state = PricingState::default();
+        state.apply_loaded(loaded.clone(), today);
+        state.selection = Selection::Mapped(
+            state
+                .mapping
+                .rows
+                .iter()
+                .find(|row| row.model == "raw-key")
+                .unwrap()
+                .key(),
+        );
+        state.start_follow();
+        let index = state
+            .options()
+            .iter()
+            .position(|m| m.id == "example")
+            .unwrap();
+        state.choose_follow(index as i32, false);
+        state.picker.as_mut().unwrap().query = "exam".into();
+        assert!(state.can_follow());
+
+        if changed_type {
+            overrides.unlink("raw-key");
+        } else {
+            overrides
+                .set_link(pricing::ModelLink {
+                    model: "raw-key".into(),
+                    target: "other-4-mini".into(),
+                })
+                .unwrap();
+        }
+        let latest = overrides.save_checked(&path, Some(&initial)).unwrap();
+        classify_follow_refresh(&mut loaded, &overrides, latest.clone());
+        let expected_key = loaded
+            .mapping
+            .rows
+            .iter()
+            .find(|row| row.model == "raw-key" && row.following != changed_type)
+            .unwrap()
+            .key();
+        state.apply_loaded(loaded.clone(), today);
+        assert_eq!(state.selection, Selection::Mapped(expected_key));
+        assert_eq!(state.baseline.as_deref(), Some(initial.as_str()));
+        assert_eq!(state.picker.as_ref().unwrap().query, "exam");
+        assert_eq!(
+            state.picker.as_ref().unwrap().target.as_deref(),
+            Some("example")
+        );
+        assert!(state.can_follow());
+        let error = state
+            .prepare_link("raw-key", Some("example".into()))
+            .unwrap_err();
+        assert_eq!(error, "价格文件已被修改");
+        state.fail_save(error);
+        assert!(state.picker.is_some());
+        assert_eq!(state.baseline.as_deref(), Some(initial.as_str()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), latest);
+        if changed_type {
+            // 再一次后台快照中，来源已不在当前列表，也不能销毁正在编辑的选择器。
+            loaded.mapping.rows.retain(|row| row.model != "raw-key");
+            state.apply_loaded(loaded, today);
+            assert_eq!(state.selected_name(), Some("raw-key"));
+            assert_eq!(
+                state.picker.as_ref().unwrap().target.as_deref(),
+                Some("example")
+            );
+            assert_eq!(state.baseline.as_deref(), Some(initial.as_str()));
+            assert!(state.can_follow());
+            assert_eq!(
+                state
+                    .prepare_link("raw-key", Some("example".into()))
+                    .unwrap_err(),
+                "价格文件已被修改"
+            );
+            assert_eq!(fs::read_to_string(&path).unwrap(), latest);
+        }
+    }
 }

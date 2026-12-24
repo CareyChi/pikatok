@@ -54,8 +54,9 @@ pub fn calculate(
     usage: &UsageRecord,
     matcher: &PriceMatcher,
 ) -> Result<CalculatedPrice, CalcError> {
-    let (model, _) = matcher
-        .find(usage.provider.as_deref(), &usage.model)
+    let model = matcher
+        .resolve(&usage.plugin_id, &usage.model, usage.ts)
+        .map(|m| m.model)
         .ok_or(CalcError::UnpricedModel)?;
     let policy = PricingPolicy::default();
     let s = selection(usage, Some(model), &policy);

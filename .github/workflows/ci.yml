@@ -168,6 +168,16 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends "${packages[@]}"
 
+      # 界面位置测试含中文样本，字体与 docs/ui.md §2.2 的 Linux 中文回退一致
+      - name: 安装中文字体
+        if: ${{ runner.os == 'Linux' && env.PART != 'lint' }}
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends fontconfig fonts-noto-cjk
+          fc-cache -f
+          families=$(fc-list ':lang=zh-cn' family)
+          grep -q 'Noto Sans CJK SC' <<< "$families"
+
       - name: 安装 Rust 工具链
         id: rust
         run: |
@@ -546,7 +556,7 @@ jobs:
             exit 1
           fi
 
-      - name: 打包（pikatok.exe、data/builtin 与空文件 portable.flag）
+      - name: 打包（pikatok.exe 与 data/builtin）
         if: ${{ runner.os == 'Windows' }}
         shell: pwsh
         run: |
@@ -555,12 +565,11 @@ jobs:
           $stage = Join-Path $env:RUNNER_TEMP 'stage'
           New-Item -ItemType Directory -Path $dist, $stage | Out-Null
           Copy-Item -LiteralPath 'target\release\pikatok.exe' -Destination $stage
-          New-Item -ItemType File -Path (Join-Path $stage 'portable.flag') | Out-Null
           $builtin = New-Item -ItemType Directory -Path (Join-Path $stage 'data' 'builtin')
           Copy-Item -LiteralPath 'crates\pricing\data\prices.json' -Destination $builtin
           Copy-Item -LiteralPath 'crates\pricing\data\holidays.json' -Destination $builtin
           # 期望清单按仓库内容生成；插件目录只带 plugin.toml
-          $expected = @('pikatok.exe', 'portable.flag', 'data/builtin/prices.json', 'data/builtin/holidays.json')
+          $expected = @('pikatok.exe', 'data/builtin/prices.json', 'data/builtin/holidays.json')
           foreach ($manifest in Get-ChildItem -Path 'plugins\*\plugin.toml') {
             $id = $manifest.Directory.Name
             $pluginDir = New-Item -ItemType Directory -Path (Join-Path $builtin 'plugins' $id)
@@ -572,18 +581,17 @@ jobs:
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
           try {
-            $entries = @($archive.Entries | ForEach-Object { [pscustomobject]@{ Name = $_.FullName; Length = $_.Length } })
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName })
           } finally {
             $archive.Dispose()
           }
           # 压缩包清单只比较文件：Compress-Archive 会为只含子目录的目录写入以 / 结尾的条目
-          $names = @($entries | ForEach-Object { $_.Name } | Where-Object { -not $_.EndsWith('/') } | Sort-Object) -join ','
+          $names = @($entries | Where-Object { -not $_.EndsWith('/') } | Sort-Object) -join ','
           $want = @($expected | Sort-Object) -join ','
           if ($names -cne $want) { throw "发行包内容不符：$names；应为：$want" }
-          if (($entries | Where-Object { $_.Name -eq 'portable.flag' }).Length -ne 0) { throw 'portable.flag 必须为空文件' }
           Write-Output "发行包内容核对通过：$names"
 
-      - name: 打包（pikatok、data/builtin、portable.flag、pikatok.desktop、pikatok.png）
+      - name: 打包（pikatok、data/builtin、pikatok.desktop、pikatok.png）
         if: ${{ runner.os == 'Linux' }}
         run: |
           set -euo pipefail
@@ -591,7 +599,6 @@ jobs:
           stage="$RUNNER_TEMP/stage"
           mkdir -p "$dist" "$stage"
           install -m 755 target/release/pikatok "$stage/pikatok"
-          : > "$stage/portable.flag"
           install -m 644 crates/app/assets/linux/pikatok.desktop "$stage/pikatok.desktop"
           install -m 644 crates/app/assets/linux/pikatok.png "$stage/pikatok.png"
           install -D -m 644 crates/pricing/data/prices.json "$stage/data/builtin/prices.json"
@@ -600,20 +607,15 @@ jobs:
           for manifest in plugins/*/plugin.toml; do
             install -D -m 644 "$manifest" "$stage/data/builtin/$manifest"
           done
-          tar --owner=0 --group=0 --numeric-owner -C "$stage" -czf "$dist/$ASSET_NAME" pikatok portable.flag pikatok.desktop pikatok.png data
+          tar --owner=0 --group=0 --numeric-owner -C "$stage" -czf "$dist/$ASSET_NAME" pikatok pikatok.desktop pikatok.png data
           # 期望清单按仓库内容生成；压缩包清单只比较文件，不含目录条目
           expected=$({
-            printf '%s\n' pikatok portable.flag pikatok.desktop pikatok.png data/builtin/prices.json data/builtin/holidays.json
+            printf '%s\n' pikatok pikatok.desktop pikatok.png data/builtin/prices.json data/builtin/holidays.json
             printf 'data/builtin/%s\n' plugins/*/plugin.toml
           } | LC_ALL=C sort)
           listing=$(tar -tzf "$dist/$ASSET_NAME" | sed '/\/$/d' | LC_ALL=C sort)
           if [[ "$listing" != "$expected" ]]; then
             echo "::error::发行包内容不符：$(paste -sd, <<< "$listing")；应为：$(paste -sd, <<< "$expected")" >&2
-            exit 1
-          fi
-          flag_size=$(tar -xzOf "$dist/$ASSET_NAME" portable.flag | wc -c)
-          if (( flag_size != 0 )); then
-            echo "::error::portable.flag 必须为空文件" >&2
             exit 1
           fi
           echo "发行包内容核对通过：$(paste -sd, <<< "$listing")"

@@ -63,8 +63,8 @@ fn reason(
 /// 对记录计价，未计价时保留已确定的模型、价格生效期和档位。
 pub fn price(record: &UsageRecord, matcher: &PriceMatcher) -> Priced {
     let matched = matcher
-        .find(record.provider.as_deref(), &record.model)
-        .map(|(model, _)| model);
+        .resolve(&record.plugin_id, &record.model, record.ts)
+        .map(|m| m.model);
     price_matched(record, matched, &PricingPolicy::default())
 }
 
@@ -108,7 +108,7 @@ pub fn make_pricer(table: Arc<PriceTable>) -> Pricer {
     Arc::new(move |record| price(record, &matcher))
 }
 
-/// 优先匹配请求所属插件的价格表，仅在没有匹配模型时查询全局价格表。
+/// 各插件按 ID 顺序向全局表补价。
 pub fn make_pricer_with_plugin_prices(
     table: Arc<PriceTable>,
     plugin_prices: BTreeMap<String, Arc<PriceTable>>,
@@ -120,19 +120,27 @@ pub fn make_pricer_with_policy(
     plugin_prices: BTreeMap<String, Arc<PriceTable>>,
     policy: PricingPolicy,
 ) -> Pricer {
-    let matcher = PriceMatcher::new(table);
-    let plugin_matchers: BTreeMap<_, _> = plugin_prices
-        .into_iter()
-        .map(|(id, table)| (id, PriceMatcher::new(table)))
-        .collect();
+    let table = if plugin_prices.is_empty() {
+        table
+    } else {
+        let mut embedded: Vec<_> = plugin_prices
+            .into_values()
+            .map(Arc::unwrap_or_clone)
+            .collect();
+        for prices in &mut embedded {
+            prices.models.retain(crate::sources::has_price);
+        }
+        let mut layers = vec![table.as_ref()];
+        layers.extend(&embedded);
+        Arc::new(crate::sources::merge_price_layers(&layers).expect("已校验的价格表"))
+    };
+    make_pricer_with_matcher(Arc::new(PriceMatcher::new(table)), policy)
+}
+pub fn make_pricer_with_matcher(matcher: Arc<PriceMatcher>, policy: PricingPolicy) -> Pricer {
     Arc::new(move |record| {
-        let provider = record.provider.as_deref();
-        let model = &record.model;
-        let matched = plugin_matchers
-            .get(&record.plugin_id)
-            .and_then(|matcher| matcher.find(provider, model))
-            .or_else(|| matcher.find(provider, model))
-            .map(|(model, _)| model);
+        let matched = matcher
+            .resolve(&record.plugin_id, &record.model, record.ts)
+            .map(|m| m.model);
         price_matched(record, matched, &policy)
     })
 }
@@ -142,7 +150,9 @@ pub fn explain_with_policy(
     matcher: &PriceMatcher,
     policy: &PricingPolicy,
 ) -> Explanation {
-    let matched = matcher.find(record.provider.as_deref(), &record.model);
+    let matched = matcher
+        .resolve(&record.plugin_id, &record.model, record.ts)
+        .map(|m| (m.model, m.rule));
     let model = matched.map(|(m, _)| m);
     let basis_tokens = model.and_then(|m| basis(record, m.basis));
     let pick = selection(record, model, policy);

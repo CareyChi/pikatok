@@ -4,6 +4,7 @@ import { FocusPolicy } from "../../widgets/focus_policy.slint";
 import { AboutSlint } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { Button } from "../../widgets/button.slint";
+import { CenterText } from "../../widgets/center_text.slint";
 import { Toggle } from "../../widgets/toggle.slint";
 import { SectionHeading, FieldRow, FieldText, ErrorText } from "currency.slint";
 
@@ -61,7 +62,7 @@ component ChannelPicker inherits Rectangle {
         accessible-checkable: true;
         accessible-checked: index == root.selected_index;
 
-        Text {
+        CenterText {
             x: 0px;
             y: 0px;
             width: parent.width;
@@ -71,17 +72,16 @@ component ChannelPicker inherits Rectangle {
             font-size: Theme.font_size_sm;
             font-family: Theme.font_ui;
             horizontal-alignment: center;
-            vertical-alignment: center;
         }
 
         Rectangle {
             x: clamp(i-slider.x - i-segment.x, Theme.zero, i-segment.width);
             width: max(Theme.zero, min(i-segment.width, i-slider.x + i-slider.width - i-segment.x) - self.x);
             clip: true;
-            Text {
+            CenterText {
                 x: -parent.x; width: i-segment.width; height: i-segment.height;
                 text: label; color: Theme.on_charge; font-size: Theme.font_size_sm;
-                font-family: Theme.font_ui; horizontal-alignment: center; vertical-alignment: center;
+                font-family: Theme.font_ui; horizontal-alignment: center;
             }
         }
         i-touch := TouchArea {
@@ -171,16 +171,20 @@ export component AboutSection inherits VerticalLayout {
     if AboutData.update_automatic_supported : FieldRow {
         label: @tr("自动更新");
 
-        i-automatic := Toggle {
-            checked <=> AboutData.update_automatic;
-            enabled: !AboutData.update_automatic_locked;
-            toggled => {
-                AboutData.automatic_toggled(self.checked);
+        VerticalLayout {
+            height: Theme.control_height;
+            alignment: center;
+
+            i-automatic := Toggle {
+                checked <=> AboutData.update_automatic;
+                enabled: !AboutData.update_automatic_locked;
+                toggled => {
+                    AboutData.automatic_toggled(self.checked);
+                }
             }
         }
 
         if AboutData.update_automatic_locked : FieldText {
-            height: i-automatic.height;
             text: @tr("每日构建通道强制自动更新");
             color: Theme.text_dim;
             font-size: Theme.font_size_sm;

@@ -8,163 +8,6 @@ icon = "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAATMUlEQVR42u2de5xV1XXHvzMw
 icon_monochrome = true
 version = "1.0.0"
 kind = "agent"
-prices_json = '''
-{
-  "schedules": [
-    {"id": "deepseek-cn", "utc_offset_minutes": 480, "peak": [{"days": [1, 2, 3, 4, 5], "start": "09:00", "end": "12:00"}, {"days": [1, 2, 3, 4, 5], "start": "14:00", "end": "18:00"}], "holidays": "cn", "source_url": "https://api-docs.deepseek.com/quick_start/pricing", "checked": "2026-12-22"}
-  ],
-  "models": [
-    {
-      "id": "sn-qwen4-max",
-      "name": "Qwen4-Max",
-      "match": ["sn-qwen4-max", "sn-qwen4-max-p"],
-      "provider": "openrouter",
-      "currency": "USD",
-      "basis": "prompt_total",
-      "source_url": "https://openrouter.ai/qwen/qwen4-max/",
-      "checked": "2026-12-10",
-      "prices": [
-        {
-          "from": "2025-01-01",
-          "input": "1.50",
-          "cache_read": "0.075",
-          "output": "4.50"
-        }
-      ]
-    },
-    {
-      "id": "sn-minimax-m4",
-      "name": "MiniMax-M4",
-      "match": ["sn-minimax-m4", "sn-minimax-m4-p"],
-      "provider": "minimax",
-      "currency": "USD",
-      "basis": "prompt_total",
-      "source_url": "https://www.minimax.io/blog/m4",
-      "checked": "2026-12-10",
-      "prices": [
-        {
-          "from": "2025-01-01",
-          "input": "0.80",
-          "cache_read": "0.05",
-          "output": "3.10"
-        }
-      ]
-    },
-    {
-      "id": "sn-glm-5-3",
-      "name": "GLM-5.3",
-      "match": ["sn-glm-5-3", "sn-glm-5-3-p"],
-      "provider": "zai",
-      "currency": "USD",
-      "basis": "prompt_total",
-      "source_url": "https://docs.z.ai/guides/overview/pricing",
-      "checked": "2026-12-10",
-      "prices": [
-        {
-          "from": "2025-01-01",
-          "input": "1.40",
-          "cache_read": "0.26",
-          "output": "4.40"
-        }
-      ]
-    },
-    {
-      "id": "sn-kimi-k3-1-pro",
-      "name": "Kimi K3.1 Pro",
-      "match": ["sn-kimi-k3-1-pro", "sn-kimi-k3-1-pro-p"],
-      "provider": "moonshot",
-      "currency": "USD",
-      "basis": "prompt_total",
-      "source_url": "https://platform.kimi.ai/",
-      "checked": "2026-12-10",
-      "prices": [
-        {
-          "from": "2025-01-01",
-          "input": "2.00",
-          "cache_read": "0.20",
-          "output": "10.00"
-        }
-      ]
-    },
-    {
-      "id": "sn-glm-5-3-flash",
-      "name": "GLM-5.3-Flash",
-      "match": ["sn-glm-5-3-flash", "sn-glm-5-3-flash-p"],
-      "provider": "zai",
-      "currency": "USD",
-      "basis": "prompt_total",
-      "source_url": "https://docs.z.ai/guides/overview/pricing",
-      "checked": "2026-12-10",
-      "prices": [
-        {
-          "from": "2025-01-01",
-          "input": "0.15",
-          "cache_read": "0.03",
-          "output": "0.50"
-        }
-      ]
-    },
-    {
-      "id": "sn-deepseek-v4-1-flash-1017",
-      "name": "DeepSeek V4.1 Flash 1017",
-      "match": ["sn-deepseek-v4-1-flash-1017", "sn-deepseek-v4-1-flash-1017-p"],
-      "provider": "deepseek",
-      "currency": "USD",
-      "basis": "prompt_total",
-      "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
-      "checked": "2026-12-22",
-      "prices": [
-        {
-          "from": "2026-09-10T04:00:00Z",
-          "input": "0.30",
-          "cache_read": "0.006",
-          "output": "1.20",
-          "schedule": "deepseek-cn",
-          "off_peak": {"input": "0.15", "cache_read": "0.003", "output": "0.60"}
-        }
-      ]
-    },
-    {
-      "id": "sn-deepseek-v4-1-flash-1214",
-      "name": "DeepSeek V4.1 Flash 1214",
-      "match": ["sn-deepseek-v4-1-flash-1214", "sn-deepseek-v4-1-flash-1214-p"],
-      "provider": "deepseek",
-      "currency": "USD",
-      "basis": "prompt_total",
-      "source_url": "https://api-docs.deepseek.com/quick_start/pricing/",
-      "checked": "2026-12-22",
-      "prices": [
-        {
-          "from": "2026-09-10T04:00:00Z",
-          "input": "0.30",
-          "cache_read": "0.006",
-          "output": "1.20",
-          "schedule": "deepseek-cn",
-          "off_peak": {"input": "0.15", "cache_read": "0.003", "output": "0.60"}
-        }
-      ]
-    },
-    {
-      "id": "sn-sensenova-6-9-flash",
-      "name": "SenseNova 6.9 Flash",
-      "match": ["sn-sensenova-6-9-flash", "sn-sensenova-6-9-flash-p"],
-      "provider": "sensenova",
-      "currency": "USD",
-      "basis": "prompt_total",
-      "source_url": "https://www.sensetime.com/en/news/sensenova-6-9-flash-20261216-1725",
-      "checked": "2026-12-22",
-      "prices": [
-        {
-          "from": "2025-01-01",
-          "input": "0.15",
-          "cache_read": "0.015",
-          "output": "0.60"
-        }
-      ]
-    }
-  ]
-}
-'''
 
 [detect]
 commands = ["box-agent"]
@@ -281,3 +124,67 @@ text = { path = "/event" }
 time = { path = "/timestamp" }
 turn = { path = "/turn_id" }
 model = { path = "/data/model" }
+
+[[pricing.model_map]]
+name = "sn-minimax-m4"
+model = "MiniMax-M4"
+
+[[pricing.model_map]]
+name = "sn-minimax-m4-p"
+model = "MiniMax-M4"
+
+[[pricing.model_map]]
+name = "sn-glm-5-3"
+model = "glm-5.3"
+
+[[pricing.model_map]]
+name = "sn-glm-5-3-p"
+model = "glm-5.3"
+
+[[pricing.model_map]]
+name = "sn-glm-5-3-flash"
+model = "glm-5.3-flash"
+
+[[pricing.model_map]]
+name = "sn-glm-5-3-flash-p"
+model = "glm-5.3-flash"
+
+[[pricing.model_map]]
+name = "sn-deepseek-v4-1-flash-1017"
+model = "deepseek-v4.1-flash-1017"
+
+[[pricing.model_map]]
+name = "sn-deepseek-v4-1-flash-1017-p"
+model = "deepseek-v4.1-flash-1017"
+
+[[pricing.model_map]]
+name = "sn-deepseek-v4-1-flash-1214"
+model = "deepseek-v4.1-flash-1214"
+
+[[pricing.model_map]]
+name = "sn-deepseek-v4-1-flash-1214-p"
+model = "deepseek-v4.1-flash-1214"
+
+[[pricing.model_map]]
+name = "sn-sensenova-6-9-flash"
+model = "sensenova-6.9-flash"
+
+[[pricing.model_map]]
+name = "sn-sensenova-6-9-flash-p"
+model = "sensenova-6.9-flash"
+
+[[pricing.model_map]]
+name = "sn-qwen4-max"
+model = "qwen4-max"
+
+[[pricing.model_map]]
+name = "sn-qwen4-max-p"
+model = "qwen4-max"
+
+[[pricing.model_map]]
+name = "sn-kimi-k3-1-pro"
+model = "kimi-k3.1-pro"
+
+[[pricing.model_map]]
+name = "sn-kimi-k3-1-pro-p"
+model = "kimi-k3.1-pro"

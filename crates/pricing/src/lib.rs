@@ -12,14 +12,16 @@ pub mod sources;
 mod update;
 pub use builtin::builtin_price_table;
 pub use calc::{CalcError, CalculatedPrice, calculate};
-pub use matching::PriceMatcher;
+mod model_name;
+pub use matching::{MatchKind, ModelMap, ModelMatch, PriceMatcher};
+pub use overrides::{ModelLink, OverrideData};
 pub use overrides::{
     OVERRIDES_FILE, RepricePlan, RequestCombo, billing_table_digests, load_overrides,
     merge_overrides, parse_overrides, plan_reprice, save_overrides, table_digests,
 };
 pub use pricer::{
-    explain, explain_with_policy, make_pricer, make_pricer_with_plugin_prices,
-    make_pricer_with_policy, price,
+    explain, explain_with_policy, make_pricer, make_pricer_with_matcher,
+    make_pricer_with_plugin_prices, make_pricer_with_policy, price,
 };
 pub use update::{
     BuiltinLayer, ModelChange, PendingUpdate, UPDATE_FILE, UPDATE_MAX_BYTES, load_builtin_layer,
@@ -40,6 +42,8 @@ use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
 pub enum PriceError {
+    #[error("pricing override file changed externally")]
+    OverrideChanged,
     #[error("读取价格表 {path} 失败：{source}")]
     Io {
         path: String,
@@ -104,7 +108,7 @@ pub struct PriceModel {
     pub currency: Currency,
     pub basis: Basis,
     pub matches: Vec<String>,
-    /// Only aliases eligible for first-party or bundled normalized fallback.
+    /// 允许归一匹配的非通配规则。
     pub normalized_matches: Vec<String>,
     pub source_url: String,
     pub checked: Date,

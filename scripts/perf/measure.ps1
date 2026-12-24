@@ -161,8 +161,6 @@ function Measure-Runtime {
     Copy-Item -LiteralPath $srcExe -Destination $isolatedExe
     # 程序从可执行文件旁的 data\builtin\ 读取内置插件与价格表；不复制 data\ 下的运行数据
     Copy-Item -LiteralPath (Join-Path $repoRoot "target\release\data\builtin") -Destination $dataDir -Recurse
-    # 启用便携模式，使数据目录固定为 isolated-app\data
-    New-Item -ItemType File -Path (Join-Path $appDir "portable.flag") -Force | Out-Null
 
     if ($RuntimeDbRows -gt 0) {
         $genExe = Join-Path $repoRoot "target\release\examples\synthetic_db.exe"

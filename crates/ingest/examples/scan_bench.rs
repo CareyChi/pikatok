@@ -407,7 +407,18 @@ fn run() -> Result<()> {
             private.insert(p.id.clone(), Arc::new(pricing::parse_price_table(price)?));
         }
     }
-    let price = pricing::make_pricer_with_plugin_prices(table, private);
+    let mut layers = vec![table.as_ref()];
+    layers.extend(private.values().map(Arc::as_ref));
+    let mut matcher =
+        pricing::PriceMatcher::new(Arc::new(pricing::sources::merge_price_layers(&layers)?));
+    for p in &plugins {
+        if p.status == plugin::PluginStatus::Enabled
+            && let Some(rules) = p.manifest.as_ref().and_then(|m| m.pricing.as_ref())
+        {
+            matcher.add_maps(&p.id, &rules.model_map)?;
+        }
+    }
+    let price = pricing::make_pricer_with_matcher(Arc::new(matcher), Default::default());
     println!(
         "fixture_setup manifests={} manifest_ms={load_ms:.2} env_and_pricing_ms={:.2} enabled_rereads_on_empty_db={}",
         plugins.len(),

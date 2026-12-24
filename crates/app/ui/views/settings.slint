@@ -3,6 +3,7 @@
 import { FocusPolicy } from "../widgets/focus_policy.slint";
 import { AccountDragState } from "../widgets/account_drag.slint";
 import { Theme } from "../theme.slint";
+import { CenterText } from "../widgets/center_text.slint";
 import { HoverTip, HoverTipText } from "../widgets/hover_tip.slint";
 import { PluginsData, PluginsSection, PluginClearPromptDialog, PluginDragPreview } from "settings/plugins.slint";
 import { AccountsData, AccountsSection } from "settings/accounts.slint";
@@ -44,14 +45,12 @@ component AnchorItem {
         padding-left: Theme.space_8;
         padding-right: Theme.space_8;
 
-        Text {
+        CenterText {
             text: root.label;
             color: Theme.text;
             font-size: Theme.font_size_md;
             font-family: Theme.font_ui;
-            wrap: no-wrap;
             overflow: elide;
-            vertical-alignment: center;
         }
     }
 
@@ -313,54 +312,61 @@ export component SettingsView inherits Rectangle {
             background: Theme.hairline;
         }
 
-        i-page := Flickable {
+        Rectangle {
             horizontal-stretch: 1;
-            content-width: self.width;
-            content-height: max(self.height, i-sections.preferred-height);
-            // 鼠标滚轮和触屏仍可滚动；鼠标左键从按下开始始终归列表控件。
-            mouse-drag-pan-enabled: false;
-            // 设置列表滚轮由 Flickable 拥有；内容坐标变化时使未提交的账户拖动失效。
-            changed content-y => { AccountDragState.cancel-scope(2); }
-            flicked => {
-                root.following_accounts = false;
-            }
+            // 浅色分层：内容面板用 surface；深色沿用 bg 不变（ui.md §2.1）
+            background: Theme.bg.mix(Theme.surface, Theme.shade);
 
-            // 垫在分段之下：点按空白处同样交还焦点
-            TouchArea {
-                width: i-page.content-width;
-                height: i-page.content-height;
-                pointer-event(event) => {
-                    if event.kind == PointerEventKind.down {
-                        FocusPolicy.release();
+            i-page := Flickable {
+                width: 100%;
+                height: 100%;
+                content-width: self.width;
+                content-height: max(self.height, i-sections.preferred-height);
+                // 鼠标滚轮和触屏仍可滚动；鼠标左键从按下开始始终归列表控件。
+                mouse-drag-pan-enabled: false;
+                // 设置列表滚轮由 Flickable 拥有；内容坐标变化时使未提交的账户拖动失效。
+                changed content-y => { AccountDragState.cancel-scope(2); }
+                flicked => {
+                    root.following_accounts = false;
+                }
+
+                // 垫在分段之下：点按空白处同样交还焦点
+                TouchArea {
+                    width: i-page.content-width;
+                    height: i-page.content-height;
+                    pointer-event(event) => {
+                        if event.kind == PointerEventKind.down {
+                            FocusPolicy.release();
+                        }
                     }
                 }
-            }
 
-            i-sections := VerticalLayout {
-                width: i-page.width;
-                padding: Theme.space_16;
-                spacing: Theme.space_24;
-                alignment: start;
+                i-sections := VerticalLayout {
+                    width: i-page.width;
+                    padding: Theme.space_16;
+                    spacing: Theme.space_24;
+                    alignment: start;
 
-                i-plugins := PluginsSection {
-                    visible_top: i-page.absolute-position.y;
-                    visible_bottom: i-page.absolute-position.y + i-page.height;
-                }
-                i-accounts := AccountsSection {
-                    visible_top: i-page.absolute-position.y;
-                    visible_bottom: i-page.absolute-position.y + i-page.height;
-                }
-                i-alerts := AlertsSection { }
-                i-refresh := RefreshSection { }
-                i-profiles := ProfilesSection { }
-                i-currency := CurrencySection { }
-                i-appearance := AppearanceSection { }
-                i-startup := StartupSection { }
-                i-storage := StorageSection { }
-                i-about := AboutSection { }
-                i-developer := VerticalLayout {
-                    visible: DeveloperData.unlocked;
-                    if DeveloperData.unlocked : DeveloperSection { }
+                    i-plugins := PluginsSection {
+                        visible_top: i-page.absolute-position.y;
+                        visible_bottom: i-page.absolute-position.y + i-page.height;
+                    }
+                    i-accounts := AccountsSection {
+                        visible_top: i-page.absolute-position.y;
+                        visible_bottom: i-page.absolute-position.y + i-page.height;
+                    }
+                    i-alerts := AlertsSection { }
+                    i-refresh := RefreshSection { }
+                    i-profiles := ProfilesSection { }
+                    i-currency := CurrencySection { }
+                    i-appearance := AppearanceSection { }
+                    i-startup := StartupSection { }
+                    i-storage := StorageSection { }
+                    i-about := AboutSection { }
+                    i-developer := VerticalLayout {
+                        visible: DeveloperData.unlocked;
+                        if DeveloperData.unlocked : DeveloperSection { }
+                    }
                 }
             }
         }

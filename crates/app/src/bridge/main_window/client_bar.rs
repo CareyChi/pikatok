@@ -17,7 +17,7 @@ use store::{ChangeSignal, CurrencyTotals, OverviewReport, StoreError};
 use thiserror::Error;
 
 use super::{
-    converted_nano,
+    converted_nano, group_money,
     ledger::format::plugin_color_index,
     money_conversion,
     overview::{LoadSlot, PollOutcome, sync_rows},
@@ -99,25 +99,43 @@ fn cost_text(
     requests: u64,
     unpriced: u64,
 ) -> String {
+    cost_text_for(display, rates, cost, requests, unpriced, false)
+}
+
+fn cost_text_for(
+    display: SettingsCurrency,
+    rates: Option<ExchangeRates>,
+    cost: CurrencyTotals,
+    requests: u64,
+    unpriced: u64,
+    all: bool,
+) -> String {
     if unpriced >= requests {
         return PANEL_EMPTY_VALUE.to_owned();
     }
+    let format = |nano, currency| {
+        if all {
+            format_all_money(nano, currency)
+        } else {
+            format_button_money(nano, currency)
+        }
+    };
     let Some(nano) = converted_nano(cost, display, rates) else {
         // 从未取得汇率时保持原币种显示（ui.md §4.6）；每段用按钮的紧凑写法（ui.md §4.1）。
         if cost.usd_nano != 0 && cost.cny_nano != 0 {
             return format!(
                 "{} + {}",
-                format_button_money(i128::from(cost.usd_nano), SettingsCurrency::Usd),
-                format_button_money(i128::from(cost.cny_nano), SettingsCurrency::Cny),
+                format(i128::from(cost.usd_nano), SettingsCurrency::Usd),
+                format(i128::from(cost.cny_nano), SettingsCurrency::Cny),
             );
         }
         // 只有一种币种时按原币种显示，同样用按钮的紧凑写法。
         if cost.usd_nano != 0 {
-            return format_button_money(i128::from(cost.usd_nano), SettingsCurrency::Usd);
+            return format(i128::from(cost.usd_nano), SettingsCurrency::Usd);
         }
-        return format_button_money(i128::from(cost.cny_nano), SettingsCurrency::Cny);
+        return format(i128::from(cost.cny_nano), SettingsCurrency::Cny);
     };
-    format_button_money(nano, display)
+    format(nano, display)
 }
 
 /// 按钮上的金额写法（ui.md §4.1）：四舍五入最多 1 位小数，不小于 10,000 用 K、M、B，
@@ -152,6 +170,21 @@ fn format_button_money(nano: i128, currency: SettingsCurrency) -> String {
     format!("{sign}{symbol}{}{suffix}", decimal(value))
 }
 
+fn format_all_money(nano: i128, currency: SettingsCurrency) -> String {
+    let magnitude = nano.unsigned_abs();
+    let tenths = (magnitude + 50_000_000) / 100_000_000;
+    if magnitude < 50_000_000 || tenths >= 10_000_000 {
+        return format_button_money(nano, currency);
+    }
+    let sign = if nano < 0 { "-" } else { "" };
+    let value = if tenths >= 100_000 {
+        format!("{}.{:01}", tenths / 10, tenths % 10)
+    } else {
+        decimal(tenths)
+    };
+    group_money(&format!("{sign}{}{value}", currency.symbol()))
+}
+
 /// 一位小数写成文本：末尾的 0 省略。
 fn decimal(tenths: u128) -> String {
     if tenths.is_multiple_of(10) {
@@ -175,12 +208,13 @@ fn build_items(
         name: crate::tr!("全部").into(),
         badge: String::new().into(),
         color_idx: 0,
-        cost: cost_text(
+        cost: cost_text_for(
             display,
             rates,
             summary.totals.cost,
             summary.totals.requests,
             summary.unpriced_requests,
+            true,
         )
         .into(),
     }];
@@ -650,6 +684,32 @@ mod tests {
         // 全部未计价与范围内没有数据都是未知
         assert_eq!(cost("example-unpriced"), "—");
         assert_eq!(cost("example-empty"), "—");
+    }
+
+    #[test]
+    fn all_button_formats_amounts_and_currency_segments() {
+        for (nano, expected) in [
+            (10_000_000_000_000, "$10,000.0"),
+            (12_345_670_000_000, "$12,345.7"),
+            (999_999_900_000_000, "$999,999.9"),
+            (1_234_567_890_000_000, "$1.2M"),
+            (999_999_960_000_000, "$1M"),
+            (-999_999_960_000_000, "-$1M"),
+            (1_234_500_000_000, "$1,234.5"),
+            (40_000_000, "<$0.1"),
+        ] {
+            assert_eq!(format_all_money(nano, USD), expected);
+        }
+        let cost = CurrencyTotals {
+            usd_nano: 12_345_670_000_000,
+            cny_nano: 1_234_500_000_000,
+        };
+        assert_eq!(
+            cost_text_for(USD, None, cost, 2, 0, true),
+            "$12,345.7 + ¥1,234.5"
+        );
+        assert_eq!(cost_text_for(USD, None, cost, 2, 2, true), "—");
+        assert_eq!(cost_text(USD, None, cost, 2, 0), "$12.3K + ¥1234.5");
     }
 
     #[test]

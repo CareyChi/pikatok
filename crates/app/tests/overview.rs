@@ -536,8 +536,16 @@ mod overview_collapse_probe {
             out property <length> drawer-scroll-offset: view.drawer-scroll-offset;
             out property <length> quota-divider-x: view.quota-divider-x;
             out property <length> quota-title-line-height: title-measure.preferred-height;
+            out property <length> quota-title-slot-height: slot-measure.preferred-height;
 
             title-measure := Text {
+                visible: false;
+                text: "订阅额度";
+                font-size: Theme.font_size_lg;
+                font-family: Theme.font_ui;
+            }
+
+            slot-measure := Text {
                 visible: false;
                 text: "订阅额度";
                 font-size: Theme.font_size_sm;
@@ -1935,7 +1943,8 @@ fn verify_overview_metric_motion(adapter: &Rc<MinimalSoftwareWindow>) {
     let _ = render_rgb(adapter, size, true);
     let _ = render_rgb(adapter, size, true);
 
-    const BG_SEL: [u8; 3] = [0xEC, 0xE8, 0xDF];
+    // ui.md §2.1 / D239：浅色读数选中底为 Theme.select_soft（#FFF5D6）
+    const BG_SEL: [u8; 3] = [0xFF, 0xF5, 0xD6];
     const HAIRLINE: [u8; 3] = [0xE6, 0xE3, 0xDC];
     const YELLOW: [u8; 3] = [0xFF, 0xC9, 0x1F];
     const READOUT_X0: u32 = 16;
@@ -2198,7 +2207,7 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>) {
     let mut max_x = 0_u32;
     let mut min_y = u32::MAX;
     let mut max_y = 0_u32;
-    for y in 0..32_u32 {
+    for y in 0..36_u32 {
         for x in 632..940_u32 {
             if dist(pixel_at(&base_rgb, size.width, x, y), TEXT_MID) <= 24 {
                 min_x = min_x.min(x);
@@ -2212,23 +2221,35 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>) {
     let btn_cx = (min_x + max_x) / 2;
     let btn_cy = (min_y + max_y) / 2;
     let crop = |rgb: &[u8]| -> Vec<u8> {
-        // 裁取图标内部 18×18 区域，避开按钮外缘焦点环
-        let x0 = btn_cx.saturating_sub(9);
-        let y0 = btn_cy.saturating_sub(9);
-        let mut out = Vec::with_capacity(18 * 18 * 3);
-        for y in y0..(y0 + 18) {
-            for x in x0..(x0 + 18) {
+        // 裁取图标内部 20×20 区域，覆盖 18×18 旋转图标并避开 28×28 按钮外缘焦点环
+        let x0 = btn_cx.saturating_sub(10);
+        let y0 = btn_cy.saturating_sub(10);
+        let mut out = Vec::with_capacity(20 * 20 * 3);
+        for y in y0..(y0 + 20) {
+            for x in x0..(x0 + 20) {
                 out.extend(pixel_at(rgb, size.width, x, y));
             }
         }
         out
     };
 
-    // 标题行 1.0 与 1.5 缩放渲染；仅在设置截图目录环境变量时把标题行写成 PNG，不写仓库内文件。
+    let slot_h = probe.get_quota_title_slot_height();
+    let title_h = probe.get_quota_title_line_height();
+    assert!(
+        title_h > slot_h,
+        "标题字号应放大至 PresetChip 同级 (lg > sm): title_h={title_h}, slot_h={slot_h}"
+    );
+
+    // 标题行 1.0、1.25、1.5 与 2.0 缩放渲染；仅在设置截图目录环境变量时把标题行写成 PNG，不写仓库内文件。
     let shot_dir = std::env::var_os("PIKATOK_OVERVIEW_SHOTS")
         .or_else(|| std::env::var_os("PIKATOK_SCREENSHOT_DIR"))
         .map(PathBuf::from);
-    for (scale, label) in [(1.0_f32, "1.0"), (1.5_f32, "1.5")] {
+    for (scale, label) in [
+        (1.0_f32, "1.0"),
+        (1.25_f32, "1.25"),
+        (1.5_f32, "1.5"),
+        (2.0_f32, "2.0"),
+    ] {
         let ps = PhysicalSize::new(
             (size.width as f32 * scale) as u32,
             (size.height as f32 * scale) as u32,
@@ -2241,11 +2262,11 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>) {
         adapter.set_size(ps);
         let _ = render_rgb(adapter, ps, true);
         let (_, full) = render_rgb(adapter, ps, true);
-        // Locate the static icon and adjacent text by ink, not the 24 px button hit box.
+        // Locate the static icon and adjacent text by ink, not the 28 px button hit box.
         let s = |x: u32| (x as f32 * scale).round() as u32;
         let mut icon_x = u32::MAX;
         for x in s(632)..s(940) {
-            if (0..s(32)).any(|y| dist(pixel_at(&full, ps.width, x, y), TEXT_MID) <= 24) {
+            if (0..s(36)).any(|y| dist(pixel_at(&full, ps.width, x, y), TEXT_MID) <= 24) {
                 icon_x = x;
                 break;
             }
@@ -2254,7 +2275,7 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>) {
         let ink_y = |xs: std::ops::Range<u32>, ink: [u8; 3]| {
             let mut bounds = (u32::MAX, 0);
             for x in xs {
-                for y in 0..s(32) {
+                for y in 0..s(36) {
                     if dist(pixel_at(&full, ps.width, x, y), ink) <= 48 {
                         bounds = (bounds.0.min(y), bounds.1.max(y));
                     }
@@ -2265,10 +2286,11 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>) {
         const TITLE_INK: [u8; 3] = [0x6B, 0x67, 0x5F];
         let title_limit = icon_x.saturating_sub(s(3));
         let text_y = ink_y(s(632)..title_limit, TITLE_INK);
-        let icon_y = ink_y(icon_x.saturating_sub(s(2))..icon_x + s(18), TEXT_MID)
+        let icon_y = ink_y(icon_x.saturating_sub(s(2))..icon_x + s(20), TEXT_MID)
             .expect("未找到刷新图标墨迹");
-        // 标题行框中心由父块内边距、标题偏移和字体行高决定。
-        let line_y = 12.0 - 4.0 + probe.get_quota_title_line_height() / 2.0;
+        // 标题行框中心由父块内边距、标题偏移（含 28px 按钮焦点环安全下限）和 lg 行高决定。
+        let title_y = (14.0 + 2.0 - 12.0 - title_h / 2.0).max(slot_h - 4.0 - title_h);
+        let line_y = 12.0 + title_y + title_h / 2.0;
         eprintln!(
             "quota-title {label}: ink center title={text_y:?} icon={icon_y:.3} line={line_y:.3}"
         );
@@ -2431,6 +2453,51 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>) {
     let (_, rm_later_rgb) = render_rgb(adapter, size, true);
     assert_eq!(crop(&rm_later_rgb), rm_icon, "减少动画刷新期间不应旋转");
     overview.set_quota_refreshing(false);
+
+    // 放大标题后，首个账户行的位置应保持与原 sm 占位一致（不随标题变大下移）。
+    overview.set_quota_loaded(true);
+    overview.set_has_accounts(true);
+    overview.set_quota_rows(slint::ModelRc::new(slint::VecModel::from(vec![
+        overview_collapse_probe::QuotaRowView {
+            account_id: 1,
+            group_offset: 0,
+            group_count: 1,
+            badge_plugin: Default::default(),
+            badge: "EX".into(),
+            plugin_id: "".into(),
+            color_index: 0,
+            hover_text: "示例账户".into(),
+            error: "".into(),
+            five_hour: overview_collapse_probe::QuotaWindowView {
+                present: true,
+                label: "5小时".into(),
+                percent: "100%".into(),
+                countdown: "2h 后刷新".into(),
+                countdown_short: "2h".into(),
+                fills: slint::ModelRc::new(slint::VecModel::from(vec![1.0_f32, 1.0, 1.0, 1.0])),
+                tier: overview_collapse_probe::QuotaBlockTier::Ok,
+                tone: overview_collapse_probe::QuotaBlockTone::Charge,
+                tick: 0.5,
+            },
+            weekly: overview_collapse_probe::QuotaWindowView::default(),
+        },
+    ])));
+    let _ = render_rgb(adapter, size, true);
+    let (_, row_rgb) = render_rgb(adapter, size, true);
+    const OK_COLOR: [u8; 3] = [0x1F, 0x8A, 0x55];
+    let mut bar_top = None;
+    for y in 30..100_u32 {
+        if (660..920_u32).any(|x| dist(pixel_at(&row_rgb, size.width, x, y), OK_COLOR) <= 12) {
+            bar_top = Some(y);
+            break;
+        }
+    }
+    let bar_top = bar_top.expect("应渲染出首个账户行的额度条");
+    let expected_bar_top = 12.0 + slot_h + 4.0 + 20.0;
+    assert!(
+        (bar_top as f32 - expected_bar_top).abs() <= 1.0,
+        "首个账户行额度条顶部应保持在原 sm 占位位置: expected={expected_bar_top:.2}, actual={bar_top}"
+    );
 
     probe.hide().unwrap();
 }

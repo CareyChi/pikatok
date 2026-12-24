@@ -26,7 +26,7 @@ const BUILTIN: &str = r#"
    "provider": "example",
    "currency": "USD",
    "basis": "prompt_total",
-   "match": ["alpha", "example/alpha-*"],
+   "match": ["alpha", "alpha-*"],
    "source_url": "https://example.com/pricing",
    "checked": "2026-01-01",
    "prices": [
@@ -300,7 +300,7 @@ fn plan_reprice_selects_changed_and_newly_matched_and_skips_unchanged() {
    "provider": "example",
    "currency": "USD",
    "basis": "prompt_total",
-   "match": ["alpha", "example/alpha-*"],
+   "match": ["alpha", "alpha-*"],
    "source_url": "https://example.com/pricing",
    "checked": "2026-02-01",
    "prices": [
@@ -471,4 +471,76 @@ fn plan_reprice_detects_builtin_upgrade_and_removed_model() {
         WriteRequest::Reprice { groups, digests: Some(digests) }
             if groups.is_empty() && digests == &stored
     ));
+}
+
+#[test]
+fn checked_follow_changes_are_atomic_and_reject_chains_and_stale_writes() {
+    use pricing::{ModelLink, OverrideData};
+    let dir = TempDir::new();
+    let path = dir.overrides_path();
+    let builtin = parse_price_table(BUILTIN).unwrap();
+    let legacy = r#"{"models":[]}"#;
+    fs::write(&path, legacy).unwrap();
+    let mut data = OverrideData::load(&path).unwrap().unwrap();
+    assert!(data.links.is_empty());
+    let link = |model: &str, target: &str| ModelLink {
+        model: model.into(),
+        target: target.into(),
+    };
+    let effective = || {
+        let disk = OverrideData::load(&path).unwrap().unwrap();
+        let matcher = PriceMatcher::new(Arc::new(merge_overrides(&builtin, &disk.prices).unwrap()))
+            .with_links(&disk)
+            .unwrap();
+        matcher
+            .find(None, "alias")
+            .map(|(m, _)| (m.id.clone(), m.groups[0].tiers[0].input))
+    };
+    data.set_link(link("alias", "alpha")).unwrap();
+    let first = data.save_checked(&path, Some(legacy)).unwrap();
+    assert_eq!(effective(), Some(("alpha".into(), Some(3_000_000))));
+    assert!(data.set_link(link("alpha", "beta")).is_err());
+    assert!(data.set_link(link("beta", "ALIAS")).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), first);
+    data.set_link(link("alias", "beta")).unwrap();
+    let second = data.save_checked(&path, Some(&first)).unwrap();
+    assert_eq!(effective(), Some(("beta".into(), Some(1_500_000))));
+    data.unlink("ALIAS");
+    assert!(data.save_checked(&path, Some(&first)).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), second);
+    let third = data.save_checked(&path, Some(&second)).unwrap();
+    assert_eq!(effective(), None);
+    let mut price = builtin.models[1].clone();
+    price.id = "alias".into();
+    price.matches = vec!["alias".into()];
+    data.set_link(link("alias", "alpha")).unwrap();
+    data.set_price(price);
+    let fourth = data.save_checked(&path, Some(&third)).unwrap();
+    assert!(OverrideData::load(&path).unwrap().unwrap().links.is_empty());
+    assert_eq!(effective(), Some(("alias".into(), Some(1_500_000))));
+    data.set_link(link("alias", "alpha")).unwrap();
+    data.save_checked(&path, Some(&fourth)).unwrap();
+    assert!(
+        OverrideData::load(&path)
+            .unwrap()
+            .unwrap()
+            .prices
+            .models
+            .is_empty()
+    );
+    assert_eq!(effective(), Some(("alpha".into(), Some(3_000_000))));
+}
+
+#[test]
+fn stale_write_keeps_the_previous_override() {
+    let dir = TempDir::new();
+    let path = dir.overrides_path();
+    let old = r#"{"models":[]}"#;
+    fs::write(&path, old).unwrap();
+    let next = pricing::OverrideData::parse(
+        r#"{"models":[],"links":[{"model":"alias","target":"beta"}]}"#,
+    )
+    .unwrap();
+    assert!(next.save_checked(&path, None).is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), old);
 }

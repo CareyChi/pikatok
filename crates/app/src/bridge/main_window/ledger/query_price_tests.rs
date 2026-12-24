@@ -33,7 +33,7 @@ fn fixture_plugin(id: &str, metadata: &str, status: PluginStatus) -> LoadedPlugi
 }
 
 #[test]
-fn request_formula_matches_writer_for_periods_flat_and_scoped_prices() {
+fn request_formula_matches_writer_for_periods_flat_and_global_prices() {
     let global = Arc::new(pricing::parse_price_table(&price_json("2")).unwrap());
     let quoted = price_json("7");
     let hours = "[[pricing.schedule]]\nmodels=['fixture-model']\nutc_offset_minutes=0\npeak=[{days=[1],start='09:00',end='12:00'}]\noff_peak_percent=25";
@@ -90,10 +90,10 @@ fn request_formula_matches_writer_for_periods_flat_and_scoped_prices() {
             (
                 "own-table",
                 at_noon,
-                "$7.00/M",
+                "$2.00/M",
                 "",
-                "$7.000000",
-                7_000_000_000,
+                "$2.000000",
+                2_000_000_000,
             ),
             (
                 "unapproved",
@@ -152,7 +152,8 @@ fn request_formula_matches_writer_for_periods_flat_and_scoped_prices() {
             assert_eq!(formula.tier_line.contains("高峰"), label == "高峰");
             assert_eq!(formula.tier_line.contains("空闲"), label == "空闲");
             if id == "own-table" {
-                // 插件报价被撤销，但数据库仍保留原结算快照；当前全局价不能冒充原单价。
+                // 当前报价与数据库中的旧快照不一致时只显示原结算总额。
+                row.priced.cost.as_mut().unwrap().nano = 7_000_000_000;
                 let old = build_formula_with_policy(
                     &row,
                     &snapshot.global.table,

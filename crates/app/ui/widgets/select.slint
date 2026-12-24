@@ -1,6 +1,7 @@
 // 下拉：字段本体 + 内联展开的选项列表。选项行有悬停与选中态。
 import { FocusPolicy } from "focus_policy.slint";
 import { Theme } from "../theme.slint";
+import { CenterText } from "center_text.slint";
 
 export component Select {
     in-out property <string> text: "";
@@ -49,7 +50,7 @@ export component Select {
         border-color: root.border;
     }
 
-    i-text := Text {
+    i-text := CenterText {
         x: Theme.space_12;
         y: 0px;
         width: root.width - Theme.space_12 * 2;
@@ -58,10 +59,8 @@ export component Select {
         color: root.enabled ? Theme.text : Theme.disabled_text;
         font-size: Theme.font_size_md;
         font-family: Theme.font_ui;
-        wrap: no-wrap;
         overflow: elide;
         max-width: root.width - Theme.space_12 * 2;
-        vertical-alignment: center;
     }
 
     // 展开的选项列表
@@ -103,7 +102,7 @@ export component Select {
                 }
             }
 
-            Text {
+            CenterText {
                 x: Theme.space_12;
                 y: 0px;
                 width: parent.width - Theme.space_12 * 2;
@@ -112,10 +111,8 @@ export component Select {
                 color: index == root.selected_index ? Theme.on_charge : Theme.text;
                 font-size: Theme.font_size_md;
                 font-family: Theme.font_ui;
-                wrap: no-wrap;
                 overflow: elide;
                 max-width: parent.width - Theme.space_12 * 2;
-                vertical-alignment: center;
             }
         }
     }

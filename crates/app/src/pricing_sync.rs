@@ -10,8 +10,7 @@ use crossbeam_channel::{Receiver, Sender};
 use model::{RepriceGroup, RepricePlan, WriteRequest};
 use pricing::{
     OVERRIDES_FILE, PriceError, PriceMatcher, PriceTable, PricingPolicy, billing_table_digests,
-    load_overrides, make_pricer_with_policy, merge_overrides, parse_price_table,
-    sources::merge_price_layers,
+    make_pricer_with_matcher, merge_overrides, parse_price_table, sources::merge_price_layers,
 };
 use sha2::{Digest, Sha256};
 use store::{
@@ -87,30 +86,99 @@ pub fn load_price_layers(
     data_dir: &Path,
     source: &PriceTable,
 ) -> (Arc<PriceTable>, Option<PriceTable>, Option<PriceError>) {
-    let overrides = match load_overrides(overrides_path(data_dir)) {
+    let (table, data, error) = load_layers_with_links(data_dir, source);
+    (table, data.map(|d| d.prices), error)
+}
+
+pub fn load_layers_with_links(
+    data_dir: &Path,
+    source: &PriceTable,
+) -> (
+    Arc<PriceTable>,
+    Option<pricing::OverrideData>,
+    Option<PriceError>,
+) {
+    let overrides = match pricing::OverrideData::load(overrides_path(data_dir)) {
         Ok(Some(table)) => table,
         Ok(None) => return (Arc::new(source.clone()), None, None),
         Err(error) => return (Arc::new(source.clone()), None, Some(error)),
     };
-    match merge_overrides(source, &overrides) {
+    match merge_overrides(source, &overrides.prices) {
         Ok(merged) => (Arc::new(merged), Some(overrides), None),
         Err(error) => (Arc::new(source.clone()), None, Some(error)),
     }
 }
 
-/// 在全局官方、快照和第三方价格之上或之下加入本插件专用表，最后应用用户覆盖。
+/// 固定来源已在历史表中优先结算。其余报价按插件 ID 与内嵌表交错合并。
+pub fn plugin_price_owners<'a>(
+    manifests: impl IntoIterator<Item = &'a plugin::Manifest>,
+) -> BTreeMap<String, String> {
+    let mut owners = BTreeMap::new();
+    for manifest in manifests {
+        if let Some(pricing) = &manifest.pricing {
+            for spec in &pricing.source {
+                if !spec.first_party {
+                    let id = &manifest.plugin.id;
+                    owners
+                        .entry(spec.url.clone())
+                        .and_modify(|old: &mut String| {
+                            if id < old {
+                                old.clone_from(id);
+                            }
+                        })
+                        .or_insert_with(|| id.clone());
+                }
+            }
+        }
+    }
+    if !owners.is_empty() {
+        for spec in crate::price_sources::supplemental().expect("内置定价来源") {
+            owners.remove(&spec.url);
+        }
+    }
+    owners
+}
+
+pub fn append_plugin_prices(
+    source: &PriceTable,
+    overrides: Option<&PriceTable>,
+    embedded: &PriceTable,
+    id: &str,
+    owners: &BTreeMap<String, String>,
+) -> Result<PriceTable, PriceError> {
+    let (higher, lower) = source.models.iter().cloned().partition(|m| {
+        owners
+            .get(&m.source_url)
+            .is_none_or(|owner| owner.as_str() <= id)
+    });
+    let mut embedded = embedded.clone();
+    embedded.models.retain(pricing::sources::has_price);
+    for model in &mut embedded.models {
+        model.id = model.id.rsplit('/').next().unwrap().to_lowercase();
+    }
+    let mut merged = merge_price_layers(&[
+        &PriceTable { models: higher },
+        &embedded,
+        &PriceTable { models: lower },
+    ])?;
+    apply_overrides(&mut merged, overrides)?;
+    Ok(merged)
+}
+
+/// 插件价格只补缺，用户覆盖最后整条替换。
 pub fn effective_plugin_price_table(
     source: &PriceTable,
     overrides: Option<&PriceTable>,
     embedded: &PriceTable,
-    priority: bool,
+    _priority: bool,
 ) -> Result<PriceTable, PriceError> {
-    let layers = if priority {
-        [embedded, source]
-    } else {
-        [source, embedded]
-    };
-    let mut merged = merge_price_layers(&layers)?;
+    append_plugin_prices(source, overrides, embedded, "", &BTreeMap::new())
+}
+
+fn apply_overrides(
+    merged: &mut PriceTable,
+    overrides: Option<&PriceTable>,
+) -> Result<(), PriceError> {
     match overrides {
         Some(overrides) => {
             // 与已校验的全局重叠规则只能来自当前插件；用户价格继续优先。
@@ -128,9 +196,10 @@ pub fn effective_plugin_price_table(
                     .retain(|rule| !user_rules.contains(&rule.to_lowercase()));
                 !m.matches.is_empty()
             });
-            merge_overrides(&merged, overrides)
+            *merged = merge_overrides(merged, overrides)?;
+            Ok(())
         }
-        None => Ok(merged),
+        None => Ok(()),
     }
 }
 
@@ -373,16 +442,46 @@ fn reprice_target_models(table: &PriceTable) -> Vec<RepriceTargetModel<'_>> {
         .collect()
 }
 
-fn sync_pricing_with_manifests(
+struct PreparedPricing {
+    table: Arc<PriceTable>,
+    data: Option<pricing::OverrideData>,
+    override_error: Option<PriceError>,
+    plugin_price_errors: Vec<(String, PriceError)>,
+    registry: Result<(), UsageError>,
+    policy: PricingPolicy,
+    maps: BTreeMap<String, Vec<pricing::ModelMap>>,
+    global: Arc<PriceMatcher>,
+}
+
+/// 写线程初始计价与后续切换使用同一套覆盖、插件和映射规则。
+pub fn initial_pricer(data_dir: &Path, db_path: &Path) -> Result<model::Pricer, PricingSyncError> {
+    let layer = load_builtin(data_dir);
+    let empty = PriceTable { models: vec![] };
+    let prepared = prepare_pricing(
+        data_dir,
+        db_path,
+        &PricingSources {
+            builtin: if layer.update_error.is_some() {
+                &empty
+            } else {
+                &layer.table
+            },
+            manifests: builtin_plugins(),
+            peak_pricing: None,
+            reprice_history: false,
+        },
+    )?;
+    prepared.registry?;
+    Ok(make_pricer_with_matcher(prepared.global, prepared.policy))
+}
+
+fn prepare_pricing(
     data_dir: &Path,
     db_path: &Path,
-    sources: PricingSources<'_>,
-    writer_tx: &Sender<WriteRequest>,
-    signals: &Receiver<ChangeSignal>,
-    batch_size: usize,
-    mut progress: impl FnMut(u64, u64),
-) -> Result<PricingSyncReport, PricingSyncError> {
-    let (table, overrides, override_error) = load_price_layers(data_dir, sources.builtin);
+    sources: &PricingSources<'_>,
+) -> Result<PreparedPricing, PricingSyncError> {
+    let (mut table, data, override_error) = load_layers_with_links(data_dir, sources.builtin);
+    let overrides = data.as_ref().map(|d| &d.prices);
     let registry = load_plugin_registry(db_path, sources.manifests, &data_dir.join("plugins"));
     let peak_pricing = match sources.peak_pricing {
         Some(value) => value,
@@ -403,45 +502,71 @@ fn sync_pricing_with_manifests(
             .filter(|plugin| plugin.authorized())
             .filter_map(|plugin| plugin.manifest.as_ref()),
     );
-    let mut plugin_prices = BTreeMap::new();
     let mut plugin_price_errors = Vec::new();
     if let Ok((plugins, _)) = &registry {
-        for plugin in plugins {
-            if !plugin.authorized() {
-                continue;
-            }
-            let Some(manifest) = &plugin.manifest else {
-                continue;
-            };
-            let info = &manifest.plugin;
-            if !sources.reprice_history && !info.prices_priority {
-                continue;
-            }
-            let Some(json) = info.prices_json.as_deref() else {
+        let mut ordered: Vec<_> = plugins.iter().filter(|p| p.authorized()).collect();
+        ordered.sort_by_key(|p| &p.id);
+        let owners = plugin_price_owners(ordered.iter().filter_map(|p| p.manifest.as_ref()));
+        for plugin in ordered {
+            let Some(json) = plugin
+                .manifest
+                .as_ref()
+                .and_then(|m| m.plugin.prices_json.as_deref())
+            else {
                 continue;
             };
-            let prices = parse_embedded_prices(&plugin.source, json).and_then(|embedded| {
-                effective_plugin_price_table(
-                    sources.builtin,
-                    overrides.as_ref(),
-                    &embedded,
-                    info.prices_priority,
-                )
-            });
-            match prices {
-                Ok(prices) => {
-                    plugin_prices.insert(plugin.id.clone(), Arc::new(prices));
-                }
+            match parse_embedded_prices(&plugin.source, json).and_then(|embedded| {
+                append_plugin_prices(&table, overrides, &embedded, &plugin.id, &owners)
+            }) {
+                Ok(prices) => table = Arc::new(prices),
                 Err(error) => plugin_price_errors.push((plugin.id.clone(), error)),
             }
         }
     }
-    let global = PriceMatcher::new(Arc::clone(&table));
-    let matchers: BTreeMap<_, _> = plugin_prices
-        .iter()
-        .map(|(id, prices)| (id.clone(), PriceMatcher::new(Arc::clone(prices))))
-        .collect();
-    let mut digests = PriceDigests::new(&table, &plugin_prices);
+    let mut global = PriceMatcher::new(Arc::clone(&table));
+    if let Some(d) = &data {
+        global = global.with_links(d).expect("validated links");
+    }
+    let maps = registry
+        .as_ref()
+        .map(|(plugins, _)| crate::price_sources::model_maps(plugins))
+        .unwrap_or_default();
+    for (plugin, rules) in &maps {
+        global.add_maps(plugin, rules).expect("validated model_map");
+    }
+    let global = Arc::new(global);
+    Ok(PreparedPricing {
+        table,
+        data,
+        override_error,
+        plugin_price_errors,
+        registry: registry.map(|_| ()),
+        policy,
+        maps,
+        global,
+    })
+}
+
+fn sync_pricing_with_manifests(
+    data_dir: &Path,
+    db_path: &Path,
+    sources: PricingSources<'_>,
+    writer_tx: &Sender<WriteRequest>,
+    signals: &Receiver<ChangeSignal>,
+    batch_size: usize,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<PricingSyncReport, PricingSyncError> {
+    let PreparedPricing {
+        table,
+        data,
+        override_error,
+        plugin_price_errors,
+        registry,
+        policy,
+        maps,
+        global,
+    } = prepare_pricing(data_dir, db_path, &sources)?;
+    let mut digests = PriceDigests::new(&table);
     let mut other_signals = Vec::new();
     let managed = sources.reprice_history && registry.is_ok();
     // 指纹源于配置而不是当前账本：期间新发现的日志组合不改变目标。
@@ -449,18 +574,16 @@ fn sync_pricing_with_manifests(
         let mut digest = Sha256::new();
         digest.update(serde_json::to_vec(&(
             reprice_target_models(&table),
-            plugin_prices
-                .iter()
-                .map(|(id, table)| (id, reprice_target_models(table)))
-                .collect::<Vec<_>>(),
             policy.peak_pricing,
             &policy.plugin_rules,
+            &maps,
+            data.as_ref().map(|d| &d.links),
         ))?);
         format!("{:x}", digest.finalize())
     } else {
         String::new()
     };
-    let pricer = make_pricer_with_policy(Arc::clone(&table), plugin_prices, policy.clone());
+    let pricer = make_pricer_with_matcher(Arc::clone(&global), policy.clone());
     let request = if managed {
         WriteRequest::SetSyncPricer {
             pricer,
@@ -511,7 +634,7 @@ fn sync_pricing_with_manifests(
         )
     };
     let before = PriceDigests::load(stored)?;
-    let normal = plan_scoped_reprice(&global, &matchers, &before, &mut digests, &combos, &policy);
+    let normal = plan_scoped_reprice(&global, &before, &mut digests, &combos, &policy);
     let finish = before != digests || journal.target.is_some() || journal.stale_ingest;
     let next = if finish || !normal.is_empty() {
         Some(digests.store()?)
@@ -530,12 +653,10 @@ fn sync_pricing_with_manifests(
     let normal: Vec<_> = normal.into_iter().collect();
     let mut legacy_before = Vec::new();
     for (plugin_id, provider, model, timestamp) in legacy_minima {
-        let matched = matchers
-            .get(&plugin_id)
-            .and_then(|m| m.find(provider.as_deref(), &model))
-            .or_else(|| global.find(provider.as_deref(), &model));
         let at = jiff::Timestamp::from_millisecond(timestamp).map_err(StoreError::Time)?;
-        let earliest = matched.and_then(|(m, _)| m.groups.iter().map(|g| g.from).min());
+        let earliest = global
+            .resolve(&plugin_id, &model, at)
+            .and_then(|hit| hit.model.groups.iter().map(|g| g.from).min());
         if let Some(first) = earliest.filter(|first| at < first.timestamp()) {
             let group = RepriceGroup {
                 plugin_id,
@@ -617,24 +738,15 @@ struct PriceDigests {
     checked_effective_dates: bool,
     policy: BTreeMap<ComboId, String>,
     global: BTreeMap<String, String>,
-    /// 只存与全局计价语义不同的条目，避免把大表为每个插件重复落盘。
+    /// 只在读取旧摘要时使用，供首次全局计价比对。
     scoped: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl PriceDigests {
-    fn new(global: &PriceTable, tables: &BTreeMap<String, Arc<PriceTable>>) -> Self {
-        let global = billing_table_digests(global);
-        let scoped = tables
-            .iter()
-            .filter_map(|(id, table)| {
-                let mut changed = billing_table_digests(table);
-                changed.retain(|model, digest| global.get(model) != Some(digest));
-                (!changed.is_empty()).then(|| (id.clone(), changed))
-            })
-            .collect();
+    fn new(global: &PriceTable) -> Self {
         Self {
-            global,
-            scoped,
+            global: billing_table_digests(global),
+            scoped: BTreeMap::new(),
             policy: BTreeMap::new(),
             checked_effective_dates: true,
         }
@@ -689,7 +801,6 @@ impl PriceDigests {
 
 fn plan_scoped_reprice(
     global: &PriceMatcher,
-    matchers: &BTreeMap<String, PriceMatcher>,
     before: &PriceDigests,
     after: &mut PriceDigests,
     combos: &[PricingCombo],
@@ -698,10 +809,40 @@ fn plan_scoped_reprice(
     let mut affected = BTreeSet::new();
     for combo in combos {
         let provider = combo.provider.as_deref();
-        let matched = matchers
-            .get(&combo.plugin_id)
-            .and_then(|m| m.find(provider, &combo.model))
-            .or_else(|| global.find(provider, &combo.model));
+        let times = global.boundaries(&combo.plugin_id, &combo.model);
+        if times.len() > 1 {
+            let key = (
+                combo.plugin_id.clone(),
+                combo.provider.clone(),
+                combo.model.clone(),
+            );
+            let mut digest = Sha256::new();
+            for time in times {
+                digest.update(time.to_string());
+                if let Some(hit) = global.resolve(&combo.plugin_id, &combo.model, time) {
+                    digest.update(hit.model.id.as_bytes());
+                    digest.update(pricing::billing_model_digest(hit.model));
+                    if let Some(context) =
+                        policy.context_digest(&combo.plugin_id, provider, &combo.model, hit.model)
+                    {
+                        digest.update(context);
+                    }
+                }
+            }
+            let value = format!("{:x}", digest.finalize());
+            if before.policy.get(&key) != Some(&value) {
+                affected.insert(RepriceGroup {
+                    plugin_id: combo.plugin_id.clone(),
+                    provider: combo.provider.clone(),
+                    model: combo.model.clone(),
+                });
+            }
+            after.policy.insert(key, value);
+            continue;
+        }
+        let matched = global
+            .resolve(&combo.plugin_id, &combo.model, jiff::Timestamp::MIN)
+            .map(|hit| (hit.model, ()));
         let old = combo.price_model.as_deref();
         let changed = match matched {
             Some((model, _)) => {
@@ -766,7 +907,6 @@ mod policy_tests {
         )
         .unwrap();
         let matcher = PriceMatcher::new(Arc::new(table.clone()));
-        let matches = BTreeMap::new();
         let combos: Vec<_> = [("p", "vendor"), ("other", "vendor"), ("p", "other")]
             .into_iter()
             .map(|(p, v)| PricingCombo {
@@ -791,12 +931,12 @@ mod policy_tests {
             holidays: None,
             off_peak_percent: Some(50),
         };
-        let base = || PriceDigests::new(&table, &BTreeMap::new());
+        let base = || PriceDigests::new(&table);
         let mut before = base();
         policy.plugin_rules.insert("p".into(), vec![rule]);
         let fixture = |p: &PricingPolicy, before: &mut PriceDigests| {
             let mut after = base();
-            let changes = plan_scoped_reprice(&matcher, &matches, before, &mut after, &combos, p);
+            let changes = plan_scoped_reprice(&matcher, before, &mut after, &combos, p);
             *before = PriceDigests::load(after.store().unwrap()).unwrap();
             changes
         };

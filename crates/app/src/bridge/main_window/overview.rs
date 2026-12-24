@@ -23,7 +23,7 @@ use thiserror::Error;
 
 use super::{
     accounts::AccountsTarget,
-    format_currency_totals_plain, money_conversion,
+    converted_nano, format_nano_money, group_money, money_conversion,
     overview_quota::{QuotaBlockRow, QuotaTier, QuotaWindow, quota_block},
     plugin_meta::read_plugin_metas,
     range_model::{RangeSelection, RangeSnapshot},
@@ -135,12 +135,33 @@ impl Exchange {
         if unpriced >= requests {
             return PANEL_EMPTY_VALUE.to_string();
         }
-        format_currency_totals_plain(
-            i128::from(cost.usd_nano),
-            i128::from(cost.cny_nano),
-            self.display,
-            self.rates,
-        )
+        let format = |nano: i128, currency: SettingsCurrency| {
+            let abs = nano.unsigned_abs();
+            if abs > 10_000_000_000_000 {
+                let tenths = (abs + 50_000_000) / 100_000_000;
+                let sign = if nano < 0 { "-" } else { "" };
+                group_money(&format!(
+                    "{sign}{}{}.{:01}",
+                    currency.symbol(),
+                    tenths / 10,
+                    tenths % 10
+                ))
+            } else {
+                group_money(&format_nano_money(nano, currency))
+            }
+        };
+        if let Some(nano) = converted_nano(cost, self.display, self.rates) {
+            return format(nano, self.display);
+        }
+        match (cost.usd_nano != 0, cost.cny_nano != 0) {
+            (true, true) => format!(
+                "{} + {}",
+                format(i128::from(cost.usd_nano), SettingsCurrency::Usd),
+                format(i128::from(cost.cny_nano), SettingsCurrency::Cny)
+            ),
+            (true, false) => format(i128::from(cost.usd_nano), SettingsCurrency::Usd),
+            _ => format(i128::from(cost.cny_nano), SettingsCurrency::Cny),
+        }
     }
 }
 
@@ -721,6 +742,45 @@ mod tests {
     use store::{OverviewSummary, OverviewUnpriced, UsageTotals};
 
     use super::*;
+
+    #[test]
+    fn readout_amounts_use_grouping_and_original_threshold() {
+        let exchange = Exchange {
+            display: SettingsCurrency::Usd,
+            rates: None,
+        };
+        for (nano, expected) in [
+            (12_345_670_000_000, "$12,345.7"),
+            (1_234_567_890_000_000, "$1,234,567.9"),
+            (9_999_990_000_000, "$9,999.99"),
+            (10_000_000_000_000, "$10,000.00"),
+            (4_200_000, "$0.0042"),
+            (-10_000_050_000_000, "-$10,000.1"),
+        ] {
+            assert_eq!(
+                exchange.readout_cost(
+                    CurrencyTotals {
+                        usd_nano: nano,
+                        cny_nano: 0
+                    },
+                    1,
+                    0
+                ),
+                expected
+            );
+        }
+        assert_eq!(
+            exchange.readout_cost(
+                CurrencyTotals {
+                    usd_nano: 0,
+                    cny_nano: 0
+                },
+                1,
+                1
+            ),
+            "—"
+        );
+    }
 
     fn usd_exchange() -> Exchange {
         Exchange {

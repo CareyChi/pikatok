@@ -23,7 +23,7 @@ fn models_have_usd_prices_and_provenance() {
 }
 
 #[test]
-fn free_aliases_match_case_insensitively_without_matching_other_suffixes() {
+fn free_aliases_are_exact_and_unknown_suffixes_are_estimated() {
     let table = parse_price_table(include_str!("../data/prices.json")).unwrap();
     let matcher = PriceMatcher::new(Arc::new(table));
     for (name, id) in [
@@ -36,7 +36,11 @@ fn free_aliases_match_case_insensitively_without_matching_other_suffixes() {
     ] {
         assert_eq!(matcher.find(None, name).expect(name).0.id, id);
     }
-    assert!(matcher.find(None, "hy4-other").is_none());
+    let estimated = matcher
+        .resolve("", "hy4-other", jiff::Timestamp::MIN)
+        .unwrap();
+    assert_eq!(estimated.model.id, "hy4");
+    assert!(estimated.is_estimated());
 }
 
 #[test]

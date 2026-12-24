@@ -1,6 +1,6 @@
 // 四段式额度条（ui.md §3.2、§4.4）。
 // 4 个等宽分块，每块代表 25%，高 6，段间距 3，整条两端圆角 3。
-// 熄灭部分用 charge-off，点亮部分按剩余比例着色，由外框裁掉不需要圆角的一端。
+// 未填充部分用 quota_track，点亮部分按剩余比例着色，由外框裁掉不需要圆角的一端。
 import { Theme } from "../theme.slint";
 
 // 额度条填充色的四档：按剩余比例分档，由 Rust 给出（ui.md §4.4）
@@ -28,7 +28,7 @@ export global QuotaBarMetrics {
     }
 }
 
-// 额度条的一段：熄灭部分用 charge-off，点亮部分按剩余比例着色。
+// 额度条的一段：未填充部分用 quota_track，点亮部分按剩余比例着色。
 // 整条两端圆角 3，由外框裁掉其余各段不需要圆角的一端。
 component QuotaSegment inherits Rectangle {
     // 0..1 的点亮比例
@@ -55,7 +55,7 @@ component QuotaSegment inherits Rectangle {
         Rectangle {
             width: parent.width;
             height: parent.height;
-            background: Theme.charge_off;
+            background: Theme.quota_track;
         }
 
         Rectangle {

@@ -51,8 +51,11 @@ export component Toggle {
 
     private property <color> track: !root.enabled ? Theme.disabled_surface
         : Theme.charge.mix(Theme.charge_off, root.checked_t);
-    private property <color> knob: !root.enabled ? Theme.disabled_text
-        : Theme.on_charge.mix(Theme.text_dim, root.checked_t);
+    // 浅色下圆点统一用 toggle_knob（白色），深色下沿用原外观：开启用 toggle_knob，关闭与禁用用 text_dim。
+    private property <color> knob_checked: Theme.toggle_knob;
+    private property <color> knob_other: Theme.toggle_knob.mix(Theme.text_dim, 1 - Theme.shade);
+    private property <color> knob: !root.enabled ? self.knob_other
+        : self.knob_checked.mix(self.knob_other, root.checked_t);
 
     i-track := Rectangle {
         border-radius: Theme.radius_control * 2;
@@ -69,6 +72,8 @@ export component Toggle {
         x: Theme.border_width + root.checked_t * (root.width - self.width - Theme.border_width * 2);
         y: (root.height - self.height) / 2;
         background: root.knob;
+        border-width: Theme.border_width;
+        border-color: Theme.toggle_knob_border;
     }
 
     i-touch := TouchArea {

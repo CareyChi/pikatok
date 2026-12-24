@@ -209,7 +209,7 @@ fn injected_pricer_keeps_its_table() {
 }
 
 #[test]
-fn injected_plugin_prices_are_scoped_and_fall_back_on_model_miss() {
+fn injected_plugin_prices_are_global_and_supplement_only() {
     let global = Arc::new(table(ROW));
     let mut qualified = table(&ROW.replace(r#""input": "1""#, r#""input": "3""#));
     qualified.models[0].matches = vec!["vendor/fictional-one".into()];
@@ -227,13 +227,13 @@ fn injected_plugin_prices_are_scoped_and_fall_back_on_model_miss() {
     );
 
     let mut usage = record();
-    usage.provider = Some("vendor".into());
     for (plugin, currency, nano) in [
-        ("qualified", Currency::Cny, 21_000),
-        ("unqualified", Currency::Usd, 26_000),
+        ("qualified", Currency::Usd, 11_000),
+        ("unqualified", Currency::Usd, 11_000),
         ("unrelated", Currency::Usd, 11_000),
         ("without-table", Currency::Usd, 11_000),
     ] {
+        usage.provider = Some(plugin.into());
         usage.plugin_id = plugin.into();
         let priced = pricer(&usage);
         assert_eq!(priced.status, PricingStatus::Priced);
@@ -248,7 +248,7 @@ fn matched_plugin_model_keeps_its_unpriced_status() {
     let mut plugin = table(&bounded_row(4).replace("2026-01-01", "2026-03-01"));
     plugin.models[0].id = "plugin-fictional".into();
     let pricer = make_pricer_with_plugin_prices(
-        Arc::new(table(ROW)),
+        Arc::new(PriceTable { models: vec![] }),
         BTreeMap::from([("fixture".into(), Arc::new(plugin))]),
     );
     let mut usage = record();

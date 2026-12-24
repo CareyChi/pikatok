@@ -1,0 +1,906 @@
+//! 定价页对齐、居中、分层与左栏行悬停离屏测试（ui.md §2.1–§2.3、§4.5；U141-A）。
+//!
+//! 在 1.0、1.25、1.5、2.0 四种缩放下验证：
+//! 1. 信息卡同一行各值（含 ui 与 mono 混排）及第二行标签基线/纵向位置差 ≤ 0.5 逻辑 px；
+//! 2. 价格表各列表头与数据行（多档位、有无排期、有无缓存价、窄窗口）对齐边差 ≤ 0.5 逻辑 px；
+//! 3. 左栏相邻模型行悬停切换 50 ms 处均为中间值、指针在行内文字上保持悬停、选中底不受悬停影响；
+//! 4. 浅色分层（工具行与表头 Theme.bg、内容面板 Theme.surface、Theme.bg 上非主按钮 Theme.surface）及深色外观不变。
+
+use std::{cell::Cell, collections::BTreeMap, rc::Rc, sync::Mutex, time::Duration};
+
+use slint::{
+    ComponentHandle, LogicalPosition, Model, ModelRc, PhysicalSize, Rgb8Pixel, SharedPixelBuffer,
+    VecModel,
+    platform::{
+        Platform, PlatformError, WindowAdapter, WindowEvent,
+        software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
+    },
+};
+
+slint::slint! {
+    #[edition = "1.19"]
+    import {
+        PricingData,
+        PricingGroupCard,
+        PricingLoadState,
+        PricingModelDetail,
+        PricingModelItem,
+        PricingModelSource,
+        PricingTierRow,
+        PricingView,
+    } from "../ui/views/pricing.slint";
+    import { Theme, ThemeMode } from "../ui/theme.slint";
+    import { NumMetricsProbe } from "../ui/widgets/num_text.slint";
+    export {
+        PricingData,
+        PricingGroupCard,
+        PricingLoadState,
+        PricingModelDetail,
+        PricingModelItem,
+        PricingModelSource,
+        PricingTierRow,
+        Theme,
+        ThemeMode,
+    }
+    export component AlignmentProbe inherits Window {
+        width: 1085px;
+        height: 732px;
+        background: Theme.bg;
+
+        NumMetricsProbe { }
+        PricingView { width: 100%; height: 100%; }
+    }
+}
+
+const SCALES: &[f32] = &[1.0, 1.25, 1.5, 2.0];
+const MAX_ERR_LOGICAL: f32 = 0.5;
+const INK_THRESHOLD: u8 = 90;
+const BLANK: &str = " ";
+
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    static WINDOW: Rc<MinimalSoftwareWindow> =
+        MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    static TIME_MS: Cell<u64> = const { Cell::new(100) };
+}
+
+struct TestPlatform;
+
+impl Platform for TestPlatform {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(WINDOW.with(Rc::clone))
+    }
+
+    fn duration_since_start(&self) -> Duration {
+        Duration::from_millis(TIME_MS.with(Cell::get))
+    }
+}
+
+struct ResetI18n;
+
+impl Drop for ResetI18n {
+    fn drop(&mut self) {
+        app::i18n::apply(None);
+    }
+}
+
+struct Frame {
+    size: PhysicalSize,
+    pixels: SharedPixelBuffer<Rgb8Pixel>,
+}
+
+impl Frame {
+    fn at(&self, x: usize, y: usize) -> Rgb8Pixel {
+        self.pixels.as_slice()[y * self.size.width as usize + x]
+    }
+
+    fn at_logical(&self, scale: f32, lx: f32, ly: f32) -> Rgb8Pixel {
+        let x = ((lx * scale).round() as usize).min(self.size.width as usize - 1);
+        let y = ((ly * scale).round() as usize).min(self.size.height as usize - 1);
+        self.at(x, y)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InkBox {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+fn install_platform() {
+    let _ = slint::platform::set_platform(Box::new(TestPlatform));
+    TIME_MS.with(|t| t.set(100));
+}
+
+fn set_size(window: &slint::Window, scale: f32, width: u32, height: u32) {
+    window.dispatch_event(WindowEvent::ScaleFactorChanged {
+        scale_factor: scale,
+    });
+    WINDOW.with(|adapter| {
+        adapter.set_size(PhysicalSize::new(
+            (width as f32 * scale).round() as u32,
+            (height as f32 * scale).round() as u32,
+        ));
+    });
+}
+
+fn advance(ms: u64) {
+    let end = TIME_MS.with(Cell::get) + ms;
+    while TIME_MS.with(Cell::get) < end {
+        let next = (TIME_MS.with(Cell::get) + 8).min(end);
+        TIME_MS.with(|t| t.set(next));
+        slint::platform::update_timers_and_animations();
+    }
+    slint::platform::update_timers_and_animations();
+}
+
+fn draw() -> Frame {
+    slint::platform::update_timers_and_animations();
+    let (size, pixels) = WINDOW.with(|adapter| {
+        let size = adapter.size();
+        let mut pixels = SharedPixelBuffer::<Rgb8Pixel>::new(size.width, size.height);
+        adapter.request_redraw();
+        adapter.draw_if_needed(|renderer| {
+            renderer.render(pixels.make_mut_slice(), size.width as usize);
+        });
+        (size, pixels)
+    });
+    Frame { size, pixels }
+}
+
+fn move_to(probe: &AlignmentProbe, x: f32, y: f32) {
+    probe.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(x, y),
+    });
+    slint::platform::update_timers_and_animations();
+}
+
+fn px_diff(a: Rgb8Pixel, b: Rgb8Pixel) -> u8 {
+    a.r.abs_diff(b.r)
+        .max(a.g.abs_diff(b.g))
+        .max(a.b.abs_diff(b.b))
+}
+
+fn color_dist(a: Rgb8Pixel, b: Rgb8Pixel) -> u32 {
+    u32::from(a.r.abs_diff(b.r)) + u32::from(a.g.abs_diff(b.g)) + u32::from(a.b.abs_diff(b.b))
+}
+
+fn rgb_of(c: slint::Color) -> Rgb8Pixel {
+    Rgb8Pixel {
+        r: c.red(),
+        g: c.green(),
+        b: c.blue(),
+    }
+}
+
+fn diff_box_in_range(
+    a: &Frame,
+    b: &Frame,
+    scale: f32,
+    (x_min_logical, y_min_logical): (f32, f32),
+    (x_max_logical, y_max_logical): (f32, f32),
+    threshold: u8,
+) -> Option<InkBox> {
+    assert_eq!(a.size, b.size, "两帧尺寸应相同");
+    let w = a.size.width as usize;
+    let h = a.size.height as usize;
+    let x_lo = (x_min_logical * scale).floor().max(0.0) as usize;
+    let y_lo = (y_min_logical * scale).floor().max(0.0) as usize;
+    let x_hi = (x_max_logical * scale).ceil().min(w as f32) as usize;
+    let y_hi = (y_max_logical * scale).ceil().min(h as f32) as usize;
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (usize::MAX, usize::MAX, 0, 0);
+    for y in y_lo..y_hi {
+        for x in x_lo..x_hi {
+            if px_diff(a.at(x, y), b.at(x, y)) >= threshold {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    (min_x <= max_x && min_y <= max_y).then_some(InkBox {
+        x0: min_x,
+        y0: min_y,
+        x1: max_x,
+        y1: max_y,
+    })
+}
+
+fn apply_ascii_labels(overrides: &[(&str, &str)]) {
+    let mut map = BTreeMap::from([
+        ("服务商".to_owned(), "PROV".to_owned()),
+        ("计档量口径".to_owned(), "BASIS".to_owned()),
+        ("币种".to_owned(), "CURR".to_owned()),
+        ("核对日期".to_owned(), "DATE".to_owned()),
+        ("匹配规则".to_owned(), "RULE".to_owned()),
+        ("来源".to_owned(), "SRC".to_owned()),
+        ("档位".to_owned(), "TIER".to_owned()),
+        ("高峰".to_owned(), "PEAK".to_owned()),
+        ("空闲".to_owned(), "IDLE".to_owned()),
+        ("计档量上限".to_owned(), "PMAX".to_owned()),
+        ("输出上限".to_owned(), "OMAX".to_owned()),
+        ("输入".to_owned(), "IN".to_owned()),
+        ("输出".to_owned(), "OUT".to_owned()),
+        ("缓存读".to_owned(), "CR".to_owned()),
+        ("缓存写 5m".to_owned(), "C5".to_owned()),
+        ("缓存写 1h".to_owned(), "C1".to_owned()),
+        ("价格表".to_owned(), "LIST".to_owned()),
+        ("未定价".to_owned(), "UNPRICED".to_owned()),
+        ("新建".to_owned(), "New".to_owned()),
+        ("编辑".to_owned(), "Edit".to_owned()),
+        ("搜索模型".to_owned(), "Search".to_owned()),
+        ("立即获取".to_owned(), "Fetch".to_owned()),
+        ("展开日志".to_owned(), "Log".to_owned()),
+    ]);
+    for &(k, v) in overrides {
+        map.insert(k.to_owned(), v.to_owned());
+    }
+    app::i18n::apply(Some(map));
+}
+
+fn base_detail() -> PricingModelDetail {
+    PricingModelDetail {
+        provenance: BLANK.into(),
+        name: "Example Pro".into(),
+        provider: BLANK.into(),
+        source: PricingModelSource::Builtin,
+        currency: BLANK.into(),
+        basis_label: BLANK.into(),
+        matches_text: BLANK.into(),
+        source_url: BLANK.into(),
+        checked: BLANK.into(),
+        can_restore_builtin: false,
+        can_delete_custom: false,
+        groups: ModelRc::default(),
+    }
+}
+
+fn make_tier(
+    label: &str,
+    high_tier: bool,
+    cols: [&str; 7],
+    has_off_peak: bool,
+    off_peak: [&str; 5],
+) -> PricingTierRow {
+    PricingTierRow {
+        tier_label: label.into(),
+        high_tier,
+        prompt_max: cols[0].into(),
+        output_max: cols[1].into(),
+        input_price: cols[2].into(),
+        output_price: cols[3].into(),
+        cache_read_price: cols[4].into(),
+        cache_write_5m_price: cols[5].into(),
+        cache_write_1h_price: cols[6].into(),
+        has_off_peak,
+        off_peak_prices: ModelRc::new(VecModel::from(
+            off_peak
+                .into_iter()
+                .map(slint::SharedString::from)
+                .collect::<Vec<_>>(),
+        )),
+    }
+}
+
+fn logical_diff(a: usize, b: usize, scale: f32) -> f32 {
+    (a as f32 - b as f32).abs() / scale
+}
+
+#[test]
+fn meta_card_row_baseline_alignment() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i18n = ResetI18n;
+    install_platform();
+
+    let probe = AlignmentProbe::new().expect("创建 AlignmentProbe 失败");
+    let theme = probe.global::<Theme>();
+    theme.set_mode(ThemeMode::Light);
+    theme.set_reduce_motion(true);
+    let data = probe.global::<PricingData>();
+    data.set_load_state(PricingLoadState::Ready);
+    data.set_has_selected_model(true);
+    data.set_detail(base_detail());
+    probe.show().expect("显示窗口失败");
+
+    for &scale in SCALES {
+        apply_ascii_labels(&[]);
+        set_size(probe.window(), scale, 1085, 732);
+        data.set_detail(base_detail());
+        let base = draw();
+
+        // 第一行：provider(ui)、basis_label(ui)、currency(mono)、checked(mono) 基线一致
+        type DetailCase = (&'static str, fn(&mut PricingModelDetail));
+        let row1_cases: [DetailCase; 4] = [
+            ("provider", |d| d.provider = "HHH".into()),
+            ("basis_label", |d| d.basis_label = "HHH".into()),
+            ("currency", |d| d.currency = "USD".into()),
+            ("checked", |d| d.checked = "2026".into()),
+        ];
+        let mut row1_boxes = Vec::with_capacity(row1_cases.len());
+        for (label, mutate) in row1_cases {
+            let mut detail = base_detail();
+            mutate(&mut detail);
+            data.set_detail(detail);
+            let frame = draw();
+            let ink = diff_box_in_range(
+                &frame,
+                &base,
+                scale,
+                (260.0, 52.0),
+                (1085.0, 260.0),
+                INK_THRESHOLD,
+            )
+            .unwrap_or_else(|| panic!("信息卡第一行 {label} scale={scale} 未检测到墨迹"));
+            row1_boxes.push((label, ink));
+        }
+        let ref_y1 = row1_boxes[0].1.y1;
+        for (label, ink) in &row1_boxes {
+            let err = logical_diff(ink.y1, ref_y1, scale);
+            assert!(
+                err <= MAX_ERR_LOGICAL,
+                "信息卡第一行 {label} scale={scale:.2} 基线差 {err:.2}px (y1={}, ref={ref_y1}) 超出 ±{MAX_ERR_LOGICAL}px",
+                ink.y1
+            );
+        }
+
+        // 第二行：matches_text(mono) 与 source(ui) 基线一致
+        let mut d_match = base_detail();
+        d_match.matches_text = "RULE".into();
+        data.set_detail(d_match);
+        let match_box = diff_box_in_range(
+            &draw(),
+            &base,
+            scale,
+            (260.0, 52.0),
+            (1085.0, 260.0),
+            INK_THRESHOLD,
+        )
+        .unwrap_or_else(|| panic!("信息卡第二行 matches_text scale={scale} 未检测到墨迹"));
+
+        let mut d_source = base_detail();
+        d_source.source_url = "HHH".into();
+        data.set_detail(d_source);
+        let source_box = diff_box_in_range(
+            &draw(),
+            &base,
+            scale,
+            (260.0, 52.0),
+            (1085.0, 260.0),
+            INK_THRESHOLD,
+        )
+        .unwrap_or_else(|| panic!("信息卡第二行 source_url scale={scale} 未检测到墨迹"));
+
+        let row2_err = logical_diff(match_box.y1, source_box.y1, scale);
+        assert!(
+            row2_err <= MAX_ERR_LOGICAL,
+            "信息卡第二行值 scale={scale:.2} 基线差 {row2_err:.2}px (matches={}, source={}) 超出 ±{MAX_ERR_LOGICAL}px",
+            match_box.y1,
+            source_box.y1
+        );
+
+        // 第二行：长匹配规则截断但不挤压/重叠右侧来源，且基线仍一致
+        let mut d_long = base_detail();
+        d_long.matches_text =
+            "LONG-RULE-PATTERN-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789".into();
+        data.set_detail(d_long);
+        let long_box = diff_box_in_range(
+            &draw(),
+            &base,
+            scale,
+            (260.0, 52.0),
+            (1085.0, 260.0),
+            INK_THRESHOLD,
+        )
+        .unwrap_or_else(|| panic!("信息卡长匹配规则 scale={scale} 未检测到墨迹"));
+        let long_err = logical_diff(long_box.y1, source_box.y1, scale);
+        assert!(
+            long_err <= MAX_ERR_LOGICAL,
+            "信息卡长匹配规则 scale={scale:.2} 基线差 {long_err:.2}px 超出 ±{MAX_ERR_LOGICAL}px"
+        );
+        assert!(
+            long_box.x1 < source_box.x0,
+            "长匹配规则不应与来源重叠: long.x1={}, source.x0={}",
+            long_box.x1,
+            source_box.x0
+        );
+
+        // 第二行标签：“匹配规则”与“来源”纵向位置一致
+        data.set_detail(base_detail());
+        apply_ascii_labels(&[("匹配规则", BLANK), ("来源", BLANK)]);
+        let lbl_base = draw();
+
+        apply_ascii_labels(&[("匹配规则", "HHH"), ("来源", BLANK)]);
+        let lbl_match = diff_box_in_range(
+            &draw(),
+            &lbl_base,
+            scale,
+            (260.0, 52.0),
+            (1085.0, 260.0),
+            INK_THRESHOLD,
+        )
+        .unwrap_or_else(|| panic!("信息卡“匹配规则”标签 scale={scale} 未检测到墨迹"));
+
+        apply_ascii_labels(&[("匹配规则", BLANK), ("来源", "HHH")]);
+        let lbl_source = diff_box_in_range(
+            &draw(),
+            &lbl_base,
+            scale,
+            (260.0, 52.0),
+            (1085.0, 260.0),
+            INK_THRESHOLD,
+        )
+        .unwrap_or_else(|| panic!("信息卡“来源”标签 scale={scale} 未检测到墨迹"));
+
+        let lbl_top_err = logical_diff(lbl_match.y0, lbl_source.y0, scale);
+        let lbl_bot_err = logical_diff(lbl_match.y1, lbl_source.y1, scale);
+        assert!(
+            lbl_top_err <= MAX_ERR_LOGICAL && lbl_bot_err <= MAX_ERR_LOGICAL,
+            "信息卡第二行标签 scale={scale:.2} 纵向未对齐: top_err={lbl_top_err:.2}px, bot_err={lbl_bot_err:.2}px"
+        );
+    }
+}
+
+#[test]
+fn price_table_column_alignment() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i18n = ResetI18n;
+    install_platform();
+
+    let probe = AlignmentProbe::new().expect("创建 AlignmentProbe 失败");
+    let theme = probe.global::<Theme>();
+    theme.set_mode(ThemeMode::Light);
+    theme.set_reduce_motion(true);
+    let data = probe.global::<PricingData>();
+    data.set_load_state(PricingLoadState::Ready);
+    data.set_has_selected_model(true);
+    probe.show().expect("显示窗口失败");
+
+    let header_keys = [
+        "计档量上限",
+        "输出上限",
+        "输入",
+        "输出",
+        "缓存读",
+        "缓存写 5m",
+        "缓存写 1h",
+    ];
+    let configs: [(&str, u32, bool, bool); 4] = [
+        ("无排期-有缓存", 1085, false, true),
+        ("无排期-缺缓存", 1085, false, false),
+        ("有排期-有缓存", 1085, true, true),
+        ("窄窗-无排期-有缓存", 820, false, true),
+    ];
+
+    let set_group = |data: &PricingData<'_>,
+                     has_sched: bool,
+                     tier0_label: &str,
+                     t0: [&str; 7],
+                     t1: [&str; 7],
+                     off: [&str; 5]| {
+        let mut detail = base_detail();
+        detail.groups = ModelRc::new(VecModel::from(vec![PricingGroupCard {
+            from_date: "2026-12-01".into(),
+            service_tier: "STD".into(),
+            unit_label: "USD/1M".into(),
+            schedule_summary: if has_sched { "PEAK" } else { "" }.into(),
+            chart_has_data: false,
+            tiers: ModelRc::new(VecModel::from(vec![
+                make_tier(tier0_label, false, t0, has_sched, off),
+                make_tier("T2", true, t1, false, [BLANK; 5]),
+            ])),
+            ..Default::default()
+        }]));
+        data.set_detail(detail);
+    };
+
+    for &scale in SCALES {
+        for &(name, width, has_sched, has_cache) in &configs {
+            set_size(probe.window(), scale, width, 732);
+
+            let blank_overrides: Vec<(&str, &str)> = header_keys
+                .iter()
+                .map(|&k| (k, BLANK))
+                .chain(std::iter::once(("档位", BLANK)))
+                .collect();
+            apply_ascii_labels(&blank_overrides);
+
+            let bg_t0 = if has_cache {
+                [BLANK; 7]
+            } else {
+                [BLANK, BLANK, BLANK, BLANK, "-", "-", "-"]
+            };
+            let bg_t1 = if has_cache {
+                [BLANK; 7]
+            } else {
+                [BLANK, BLANK, BLANK, BLANK, "-", "-", "-"]
+            };
+            let bg_off = [BLANK; 5];
+            set_group(&data, has_sched, BLANK, bg_t0, bg_t1, bg_off);
+            let base = draw();
+
+            // 列 0（“档位”，左对齐）：表头左缘与普通档位行左缘差 ≤ 0.5 逻辑 px
+            let mut tier_hdr_overrides = blank_overrides.clone();
+            tier_hdr_overrides.push(("档位", "HHH"));
+            apply_ascii_labels(&tier_hdr_overrides);
+            let h0 = diff_box_in_range(
+                &draw(),
+                &base,
+                scale,
+                (260.0, 52.0),
+                (width as f32, 732.0),
+                INK_THRESHOLD,
+            )
+            .unwrap_or_else(|| panic!("{name} scale={scale} 档位表头未检测到墨迹"));
+
+            apply_ascii_labels(&blank_overrides);
+            set_group(&data, has_sched, "888", bg_t0, bg_t1, bg_off);
+            let d0 = diff_box_in_range(
+                &draw(),
+                &base,
+                scale,
+                (260.0, 52.0),
+                (width as f32, 732.0),
+                INK_THRESHOLD,
+            )
+            .unwrap_or_else(|| panic!("{name} scale={scale} 档位数据未检测到墨迹"));
+
+            let left_err = logical_diff(h0.x0, d0.x0, scale);
+            assert!(
+                left_err <= MAX_ERR_LOGICAL,
+                "{name} scale={scale:.2} 档位列左缘差 {left_err:.2}px (header={}, data={}) 超出 ±{MAX_ERR_LOGICAL}px",
+                h0.x0,
+                d0.x0
+            );
+
+            // 7 个右对齐数值列：表头右缘与档位 1、档位 2 及空闲行右缘差 ≤ 0.5 逻辑 px
+            for (col, &key) in header_keys.iter().enumerate() {
+                let mut hdr_overrides = blank_overrides.clone();
+                hdr_overrides.push((key, "HHH"));
+                apply_ascii_labels(&hdr_overrides);
+                set_group(&data, has_sched, BLANK, bg_t0, bg_t1, bg_off);
+                let h = diff_box_in_range(
+                    &draw(),
+                    &base,
+                    scale,
+                    (260.0, 52.0),
+                    (width as f32, 732.0),
+                    INK_THRESHOLD,
+                )
+                .unwrap_or_else(|| panic!("{name} scale={scale} 表头列 {col}({key}) 未检测到墨迹"));
+
+                apply_ascii_labels(&blank_overrides);
+                let mut t0 = bg_t0;
+                t0[col] = "888";
+                set_group(&data, has_sched, BLANK, t0, bg_t1, bg_off);
+                let d1 = diff_box_in_range(
+                    &draw(),
+                    &base,
+                    scale,
+                    (260.0, 52.0),
+                    (width as f32, 732.0),
+                    INK_THRESHOLD,
+                )
+                .unwrap_or_else(|| {
+                    panic!("{name} scale={scale} 档位1 列 {col}({key}) 未检测到墨迹")
+                });
+                let err1 = logical_diff(h.x1, d1.x1, scale);
+                assert!(
+                    err1 <= MAX_ERR_LOGICAL,
+                    "{name} scale={scale:.2} 列 {col}({key}) 档位1右缘差 {err1:.2}px (header={}, data={}) 超出 ±{MAX_ERR_LOGICAL}px",
+                    h.x1,
+                    d1.x1
+                );
+
+                let mut t1 = bg_t1;
+                t1[col] = "888";
+                set_group(&data, has_sched, BLANK, bg_t0, t1, bg_off);
+                let d2 = diff_box_in_range(
+                    &draw(),
+                    &base,
+                    scale,
+                    (260.0, 52.0),
+                    (width as f32, 732.0),
+                    INK_THRESHOLD,
+                )
+                .unwrap_or_else(|| {
+                    panic!("{name} scale={scale} 档位2 列 {col}({key}) 未检测到墨迹")
+                });
+                let err2 = logical_diff(h.x1, d2.x1, scale);
+                assert!(
+                    err2 <= MAX_ERR_LOGICAL,
+                    "{name} scale={scale:.2} 列 {col}({key}) 档位2右缘差 {err2:.2}px (header={}, data={}) 超出 ±{MAX_ERR_LOGICAL}px",
+                    h.x1,
+                    d2.x1
+                );
+
+                if has_sched && col >= 2 {
+                    let mut off = bg_off;
+                    off[col - 2] = "888";
+                    set_group(&data, has_sched, BLANK, bg_t0, bg_t1, off);
+                    let doff = diff_box_in_range(
+                        &draw(),
+                        &base,
+                        scale,
+                        (260.0, 52.0),
+                        (width as f32, 732.0),
+                        INK_THRESHOLD,
+                    )
+                    .unwrap_or_else(|| {
+                        panic!("{name} scale={scale} 空闲行 列 {col}({key}) 未检测到墨迹")
+                    });
+                    let err_off = logical_diff(h.x1, doff.x1, scale);
+                    assert!(
+                        err_off <= MAX_ERR_LOGICAL,
+                        "{name} scale={scale:.2} 列 {col}({key}) 空闲行右缘差 {err_off:.2}px (header={}, data={}) 超出 ±{MAX_ERR_LOGICAL}px",
+                        h.x1,
+                        doff.x1
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn model_row_adjacent_hover_crossfade() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i18n = ResetI18n;
+    install_platform();
+    apply_ascii_labels(&[]);
+
+    let probe = AlignmentProbe::new().expect("创建 AlignmentProbe 失败");
+    let theme = probe.global::<Theme>();
+    theme.set_mode(ThemeMode::Light);
+    theme.set_reduce_motion(false);
+    let data = probe.global::<PricingData>();
+    data.set_load_state(PricingLoadState::Ready);
+    let models = Rc::new(VecModel::from(vec![
+        PricingModelItem {
+            id: "m0".into(),
+            name: "model-0".into(),
+            provider: "example".into(),
+            provenance: "official".into(),
+            ..Default::default()
+        },
+        PricingModelItem {
+            id: "m1".into(),
+            name: "model-1".into(),
+            provider: "example".into(),
+            provenance: "official".into(),
+            ..Default::default()
+        },
+        PricingModelItem {
+            id: "m2".into(),
+            name: "model-2".into(),
+            provider: "example".into(),
+            provenance: "official".into(),
+            ..Default::default()
+        },
+    ]));
+    data.set_models(ModelRc::from(models.clone()));
+    probe.show().expect("显示窗口失败");
+
+    let surface = rgb_of(theme.get_surface());
+    let hover_surface = rgb_of(theme.get_hover_surface());
+    let charge_off = rgb_of(theme.get_charge_off());
+
+    let mut row_centers_1x = None;
+    for &scale in SCALES {
+        set_size(probe.window(), scale, 1085, 732);
+        move_to(&probe, 600.0, 200.0);
+        advance(300);
+
+        // 动态定位第一行上沿（避开分组标题高度差异）
+        let mut first_row_y = None;
+        for y in (60..140).step_by(2) {
+            move_to(&probe, 130.0, y as f32);
+            advance(250);
+            let frame = draw();
+            if color_dist(frame.at_logical(scale, 245.0, y as f32), hover_surface) <= 6 {
+                first_row_y = Some(y as f32);
+                break;
+            }
+        }
+        let first_y = first_row_y.unwrap_or_else(|| panic!("scale={scale} 未找到左栏第一行"));
+        let row0_cy = first_y + 21.0;
+        let row1_cy = row0_cy + 42.0;
+        if (scale - 1.0).abs() < f32::EPSILON {
+            row_centers_1x = Some((row0_cy, row1_cy));
+        }
+
+        // 悬停到第 0 行并稳定
+        move_to(&probe, 130.0, row0_cy);
+        advance(250);
+        let settled0 = draw();
+        assert!(
+            color_dist(settled0.at_logical(scale, 245.0, row0_cy), hover_surface) <= 4,
+            "scale={scale} 第 0 行应稳定在 hover_surface"
+        );
+        assert!(
+            color_dist(settled0.at_logical(scale, 245.0, row1_cy), surface) <= 4,
+            "scale={scale} 第 1 行应保持 surface"
+        );
+
+        // 移向相邻第 1 行，50 ms 处两行均应处于中间值（离开 200 ms、进入 100 ms）
+        move_to(&probe, 130.0, row1_cy);
+        advance(50);
+        let mid = draw();
+        let r0_mid = mid.at_logical(scale, 245.0, row0_cy);
+        let r1_mid = mid.at_logical(scale, 245.0, row1_cy);
+        assert!(
+            color_dist(r0_mid, surface) >= 2 && color_dist(r0_mid, hover_surface) >= 2,
+            "scale={scale:.2} 第 0 行 50 ms 应为中间值: {r0_mid:?} (surface={surface:?}, hover={hover_surface:?})"
+        );
+        assert!(
+            color_dist(r1_mid, surface) >= 2 && color_dist(r1_mid, hover_surface) >= 2,
+            "scale={scale:.2} 第 1 行 50 ms 应为中间值: {r1_mid:?} (surface={surface:?}, hover={hover_surface:?})"
+        );
+
+        // 中途反向回到第 0 行：立即绘制不应跳回端点，随后稳定在目标色
+        move_to(&probe, 130.0, row0_cy);
+        let resumed = draw();
+        let r0_res = resumed.at_logical(scale, 245.0, row0_cy);
+        let r1_res = resumed.at_logical(scale, 245.0, row1_cy);
+        assert!(
+            color_dist(r0_res, r0_mid) <= 4 && color_dist(r1_res, r1_mid) <= 4,
+            "scale={scale:.2} 中途反向应从当前色接续: r0={r0_mid:?}->{r0_res:?}, r1={r1_mid:?}->{r1_res:?}"
+        );
+        advance(300);
+        let back0 = draw();
+        assert!(
+            color_dist(back0.at_logical(scale, 245.0, row0_cy), hover_surface) <= 4
+                && color_dist(back0.at_logical(scale, 245.0, row1_cy), surface) <= 4,
+            "scale={scale:.2} 反向结束后应稳定到第 0 行悬停"
+        );
+
+        // 指针停在行内文字区域仍保持整行悬停
+        move_to(&probe, 30.0, row0_cy);
+        advance(200);
+        let on_text = draw();
+        assert!(
+            color_dist(on_text.at_logical(scale, 245.0, row0_cy), hover_surface) <= 4,
+            "scale={scale:.2} 指针在行内文字上应保持悬停"
+        );
+    }
+
+    let (row0_cy, row1_cy) = row_centers_1x.expect("应已记录 1.0 缩放下的行中心");
+
+    // 选中态底色不因悬停改变
+    let mut item0 = models.row_data(0).unwrap();
+    item0.selected = true;
+    models.set_row_data(0, item0);
+    theme.set_reduce_motion(true);
+    set_size(probe.window(), 1.0, 1085, 732);
+    move_to(&probe, 130.0, row0_cy);
+    let sel_frame = draw();
+    assert!(
+        color_dist(sel_frame.at_logical(1.0, 245.0, row0_cy), charge_off) <= 4,
+        "选中行悬停时底色应保持 charge_off"
+    );
+
+    // 减少动画时立即到位
+    let mut item0 = models.row_data(0).unwrap();
+    item0.selected = false;
+    models.set_row_data(0, item0);
+    move_to(&probe, 130.0, row1_cy);
+    let instant = draw();
+    assert!(
+        color_dist(instant.at_logical(1.0, 245.0, row0_cy), surface) <= 4
+            && color_dist(instant.at_logical(1.0, 245.0, row1_cy), hover_surface) <= 4,
+        "减少动画时悬停应直接到位"
+    );
+
+    // 深色模式悬停使用 DarkTokens.hover_surface
+    theme.set_mode(ThemeMode::Dark);
+    let dark_hover = rgb_of(theme.get_hover_surface());
+    move_to(&probe, 130.0, row1_cy);
+    let dark_frame = draw();
+    assert!(
+        color_dist(dark_frame.at_logical(1.0, 245.0, row1_cy), dark_hover) <= 4,
+        "深色模式悬停底色应为 hover_surface"
+    );
+}
+
+#[test]
+fn light_layering_and_dark_unchanged() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i18n = ResetI18n;
+    install_platform();
+    apply_ascii_labels(&[("缓存写 1h", BLANK)]);
+
+    let probe = AlignmentProbe::new().expect("创建 AlignmentProbe 失败");
+    let theme = probe.global::<Theme>();
+    theme.set_mode(ThemeMode::Light);
+    theme.set_reduce_motion(true);
+    let data = probe.global::<PricingData>();
+    data.set_load_state(PricingLoadState::Ready);
+    data.set_has_selected_model(true);
+    let mut detail = base_detail();
+    detail.groups = ModelRc::new(VecModel::from(vec![PricingGroupCard {
+        from_date: "2026-12-01".into(),
+        service_tier: "STD".into(),
+        unit_label: "USD/1M".into(),
+        chart_has_data: false,
+        tiers: ModelRc::new(VecModel::from(vec![make_tier(
+            "T1",
+            false,
+            ["128K", "-", "1.50", "8.00", "-", "-", BLANK],
+            false,
+            [BLANK; 5],
+        )])),
+        ..Default::default()
+    }]));
+    data.set_detail(detail);
+    probe.show().expect("显示窗口失败");
+    set_size(probe.window(), 1.0, 1085, 732);
+
+    let light_bg = rgb_of(theme.get_bg());
+    let light_surface = rgb_of(theme.get_surface());
+    let light_hairline = rgb_of(theme.get_hairline());
+    let light = draw();
+
+    // 工具行与内容面板分层
+    assert!(
+        color_dist(light.at_logical(1.0, 252.0, 26.0), light_bg) <= 2,
+        "浅色左栏搜索工具行应为 Theme.bg"
+    );
+    assert!(
+        color_dist(light.at_logical(1.0, 245.0, 200.0), light_surface) <= 2,
+        "浅色左栏模型列表面板应为 Theme.surface"
+    );
+    assert!(
+        color_dist(light.at_logical(1.0, 600.0, 26.0), light_bg) <= 2,
+        "浅色右栏详情工具行应为 Theme.bg"
+    );
+    assert!(
+        color_dist(light.at_logical(1.0, 600.0, 500.0), light_bg) <= 2,
+        "浅色右栏底色应为 Theme.bg"
+    );
+    assert!(
+        color_dist(light.at_logical(1.0, 1048.0, 100.0), light_surface) <= 2,
+        "浅色信息卡内容面板应为 Theme.surface"
+    );
+    // Theme.bg 工具行上的非主按钮（新建）以 Theme.surface 为底
+    assert!(
+        color_dist(light.at_logical(1.0, 242.0, 16.0), light_surface) <= 2,
+        "浅色 Theme.bg 上的“新建”按钮底色应为 Theme.surface"
+    );
+
+    // 价格表表头：在卡片右边框（x=1068 为 hairline）内侧（x=1048）定位表头 Theme.bg 色带
+    let header_y = (200..650usize)
+        .find(|&y| {
+            (0..20).all(|dy| {
+                color_dist(light.at(1068, y + dy), light_hairline) <= 2
+                    && color_dist(light.at(1048, y + dy), light_bg) <= 2
+            })
+        })
+        .expect("浅色价格表表头应为 Theme.bg")
+        + 10;
+
+    // 深色模式：工具行与表头保持 Theme.surface，右栏底保持 Theme.bg
+    theme.set_mode(ThemeMode::Dark);
+    let dark_bg = rgb_of(theme.get_bg());
+    let dark_surface = rgb_of(theme.get_surface());
+    let dark = draw();
+
+    assert!(
+        color_dist(dark.at_logical(1.0, 252.0, 26.0), dark_surface) <= 2,
+        "深色左栏搜索工具行应保持 Theme.surface"
+    );
+    assert!(
+        color_dist(dark.at_logical(1.0, 600.0, 26.0), dark_surface) <= 2,
+        "深色右栏详情工具行应保持 Theme.surface"
+    );
+    assert!(
+        color_dist(dark.at(1048, header_y), dark_surface) <= 2,
+        "深色价格表表头应保持 Theme.surface"
+    );
+    assert!(
+        color_dist(dark.at_logical(1.0, 600.0, 500.0), dark_bg) <= 2,
+        "深色右栏底色应保持 Theme.bg"
+    );
+}

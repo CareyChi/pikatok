@@ -77,7 +77,7 @@
       "/mode": "^chat$",
       "/input_cost_per_token": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
       "/output_cost_per_token": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$",
-      "@key": "^(?:claude-[a-z0-9.-]+|gpt-[a-z0-9.-]+|o[1-9][a-z0-9.-]*|(?:gemini/gemini|deepseek/deepseek|moonshot/kimi|minimax/minimax|zai/glm|xai/grok)[a-z0-9._:-]*)$"
+      "@key": "^(?:[a-zA-Z0-9][a-zA-Z0-9._:-]*/){0,2}[a-zA-Z0-9][a-zA-Z0-9._:+-]*$"
     },
     "provider_map": {
       "anthropic": {
@@ -110,6 +110,26 @@
       },
       "xai": {
         "provider": "xai",
+        "first_party": true
+      },
+      "tencent": {
+        "provider": "tencent@hy",
+        "first_party": true
+      },
+      "dashscope": {
+        "provider": "alibaba@qwen|qwq|qvq|wanx",
+        "first_party": true
+      },
+      "qwen_ai_platform": {
+        "provider": "alibaba@qwen|qwq|qvq|wanx",
+        "first_party": true
+      },
+      "qwencloud": {
+        "provider": "alibaba@qwen|qwq|qvq|wanx",
+        "first_party": true
+      },
+      "xiaomi_mimo": {
+        "provider": "xiaomi@mimo",
         "first_party": true
       }
     },
@@ -321,7 +341,10 @@
           "@keys_except:cache_creation_input_token_cost_above_1hr,cache_creation_input_token_cost_above_12hr,input_cost_per_token_above_512k_tokens,output_cost_per_token_above_512k_tokens,cache_read_input_token_cost_above_512k_tokens": "(?i)^(?:[a-z0-9_]+_)?(?:cost|price)(?:_[a-z0-9]+)*_above_"
         }
       }
-    ]
+    ],
+    "exclude": {
+      "@key": "(?i)(?:^|[-_./])(?:image|audio|speech|voice|tts|asr|embed(?:ding)?s?|video|rerank(?:er)?|realtime)(?:[-_./0-9]|$)"
+    }
   },
   {
     "id": "models.dev",
@@ -399,6 +422,30 @@
       "openrouter": {
         "provider": "openrouter",
         "first_party": false
+      },
+      "tencent-tokenhub": {
+        "provider": "tencent@hy",
+        "first_party": true
+      },
+      "alibaba": {
+        "provider": "alibaba@qwen|qwq|qvq|wanx",
+        "first_party": true
+      },
+      "alibaba-cn": {
+        "provider": "alibaba@qwen|qwq|qvq|wanx",
+        "first_party": true
+      },
+      "stepfun": {
+        "provider": "stepfun@step",
+        "first_party": true
+      },
+      "stepfun-ai": {
+        "provider": "stepfun@step",
+        "first_party": true
+      },
+      "xiaomi": {
+        "provider": "xiaomi@mimo",
+        "first_party": true
       }
     },
     "series": [
@@ -461,7 +508,11 @@
           "/cost/tiers/1": "."
         }
       }
-    ]
+    ],
+    "exclude": {
+      "@key": "(?i)(?:^|[-_./])(?:image|audio|speech|voice|tts|asr|embed(?:ding)?s?|video|rerank(?:er)?|realtime)(?:[-_./0-9]|$)",
+      "/cost/cache_read": "^[0-9]+\\.[0-9]{6}[0-9]*[1-9][0-9]*$"
+    }
   },
   {
     "id": "openrouter",
@@ -476,7 +527,8 @@
       "/pricing/completion": "^[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$"
     },
     "exclude": {
-      "/pricing/input_cache_read": "^-"
+      "/pricing/input_cache_read": "^-",
+      "/id": "(?i)(?:^|[-_./])(?:image|audio|speech|voice|tts|asr|embed(?:ding)?s?|video|rerank(?:er)?|realtime)(?:[-_./0-9]|$)"
     },
     "fields": {
       "model": "/id",

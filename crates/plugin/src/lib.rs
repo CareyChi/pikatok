@@ -106,6 +106,8 @@ pub struct PluginInfo {
 #[serde(deny_unknown_fields)]
 pub struct Pricing {
     #[serde(default)]
+    pub model_map: Vec<pricing::ModelMap>,
+    #[serde(default)]
     pub source: Vec<pricing::sources::SourceSpec>,
     #[serde(default)]
     pub schedule: Vec<pricing::PluginSchedule>,
@@ -742,3 +744,5 @@ impl<'de> Deserialize<'de> for InputDefault {
         deserializer.deserialize_any(InputDefaultVisitor)
     }
 }
+
+pub use pricing::ModelMap;

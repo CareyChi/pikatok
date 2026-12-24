@@ -22,7 +22,7 @@ slint::slint! {
     import { HoverTip, HoverTipText } from "../ui/widgets/hover_tip.slint";
     import { SettingsView } from "../ui/views/settings.slint";
     import {
-        PluginsData, PluginRow, PluginGroup, PluginOrigin, PluginDragPreview
+        PluginsData, PluginRow, PluginGroup, PluginOrigin, PluginDragPreview, PluginList
     } from "../ui/views/settings/plugins.slint";
 
     export { Theme, ThemeMode, PluginsData, PluginRow, PluginGroup, PluginOrigin }
@@ -84,6 +84,23 @@ slint::slint! {
             viewport_x: 0px;
             viewport_y: 0px;
             viewport_width: root.width;
+        }
+    }
+
+    export component PluginHoverHarness inherits Window {
+        width: 800px;
+        height: 200px;
+        background: Theme.surface;
+
+        PluginList {
+            x: 0px;
+            y: 0px;
+            width: root.width;
+            height: self.preferred-height;
+            rows: PluginsData.rows;
+            visible_top: 0px;
+            visible_bottom: root.height;
+            list_id: 0;
         }
     }
 }
@@ -1044,11 +1061,89 @@ fn check_notice_tip_cleared_on_reload_and_reenter() {
     });
 }
 
+fn check_plugin_row_hover_crossfade() {
+    install_platform();
+    with_frozen_clock(|advance| {
+        let window = PluginHoverHarness::new().unwrap();
+        use_english();
+        let theme = window.global::<Theme>();
+        theme.set_mode(ThemeMode::Light);
+        theme.set_reduce_motion(false);
+        let surface = rgb(theme.get_surface());
+        let charge_off = rgb(theme.get_charge_off());
+
+        let r0 = sample_row("hover-a", "Alpha", PluginGroup::Found, false);
+        let r1 = sample_row("hover-b", "Beta", PluginGroup::Found, false);
+        let data = window.global::<PluginsData>();
+        data.set_rows(ModelRc::from(Rc::new(VecModel::from(vec![r0, r1]))));
+
+        window.show().unwrap();
+        let (lw, lh) = (800.0f32, 200.0f32);
+        window.window().set_size(LogicalSize::new(lw, lh));
+        adapter().set_size(PhysicalSize::new(lw as u32, lh as u32));
+        let base = render_pixels(lw as usize, lh as usize);
+        let px_at = |buf: &[Rgb8Pixel], x: usize, y: usize| buf[y * lw as usize + x];
+        let sx = 240usize;
+        let y0 = 21usize;
+        let y1 = 64usize;
+        assert!(near(px_at(&base, sx, y0), surface, 2));
+        assert!(near(px_at(&base, sx, y1), surface, 2));
+
+        // 悬停第 1 行并等待渐显到位（100 ms）
+        move_to(&window, LogicalPosition::new(sx as f32, y0 as f32));
+        render_pixels(lw as usize, lh as usize);
+        advance(120);
+        let settled0 = render_pixels(lw as usize, lh as usize);
+        assert!(near(px_at(&settled0, sx, y0), charge_off, 2));
+        assert!(near(px_at(&settled0, sx, y1), surface, 2));
+
+        // 移到第 2 行：50 ms 处两行均处于中间值
+        move_to(&window, LogicalPosition::new(sx as f32, y1 as f32));
+        render_pixels(lw as usize, lh as usize);
+        advance(50);
+        let mid = render_pixels(lw as usize, lh as usize);
+        let p0_mid = px_at(&mid, sx, y0);
+        let p1_mid = px_at(&mid, sx, y1);
+        assert!(
+            dist(p0_mid, surface) > 2 && dist(p0_mid, charge_off) > 2,
+            "50ms 处第 1 行应为中间值：{p0_mid:?}"
+        );
+        assert!(
+            dist(p1_mid, surface) > 2 && dist(p1_mid, charge_off) > 2,
+            "50ms 处第 2 行应为中间值：{p1_mid:?}"
+        );
+
+        // 再过 60 ms（共 110 ms）：第 2 行到位，第 1 行仍在渐隐
+        advance(60);
+        let after_in = render_pixels(lw as usize, lh as usize);
+        assert!(near(px_at(&after_in, sx, y1), charge_off, 2));
+        assert!(dist(px_at(&after_in, sx, y0), surface) > 2);
+
+        // 再过 110 ms（共 220 ms）：第 1 行渐隐到位
+        advance(110);
+        let after_out = render_pixels(lw as usize, lh as usize);
+        assert!(near(px_at(&after_out, sx, y0), surface, 2));
+        assert!(near(px_at(&after_out, sx, y1), charge_off, 2));
+
+        // 移到第 2 行右侧开关上：行悬停程度不下降
+        move_to(&window, LogicalPosition::new(lw - 26.0, y1 as f32));
+        render_pixels(lw as usize, lh as usize);
+        advance(120);
+        let on_switch = render_pixels(lw as usize, lh as usize);
+        assert!(
+            near(px_at(&on_switch, sx, y1), charge_off, 2),
+            "指针移到行内开关上时该行应保持悬停：{:?}",
+            px_at(&on_switch, sx, y1)
+        );
+    });
+}
+
 #[test]
 fn settings_notice_tip_all() {
     // Slint 软件渲染后端为进程级单例，按顺序在同一线程中执行。
     check_hover_tip_component_wraps_and_animates();
     check_settings_notice_tip_interaction_alignment_and_has_usage();
     check_notice_tip_cleared_on_reload_and_reenter();
+    check_plugin_row_hover_crossfade();
     app::i18n::apply(None);
 }

@@ -36,15 +36,39 @@ fn embedded_flash_aliases_start_at_the_official_cutover() {
         include_str!("../../../plugins/box-agent/plugin.toml"),
         include_str!("../../../plugins/raccoon-work/plugin.toml"),
     ] {
-        let raw = parse_manifest(text).unwrap().plugin.prices_json.unwrap();
-        let table = pricing::parse_price_table(&raw).unwrap();
-        for id in ["sn-deepseek-v4-1-flash-1017", "sn-deepseek-v4-1-flash-1214"] {
-            let first = quote(&table.models, id)
-                .groups
-                .iter()
-                .map(|g| g.from.timestamp())
-                .min();
-            assert_eq!(first, Some(cutover), "{id}");
+        let manifest = parse_manifest(text).unwrap();
+        let table =
+            pricing::parse_price_table(include_str!("../../pricing/data/prices.json")).unwrap();
+        let mut matcher = pricing::PriceMatcher::new(std::sync::Arc::new(table.clone()));
+        matcher
+            .add_maps(&manifest.plugin.id, &manifest.pricing.unwrap().model_map)
+            .unwrap();
+        for (name, input, output, read) in [
+            ("sn-deepseek-v4-1-flash-1017", 300000, 1200000, 6000),
+            ("sn-deepseek-v4-1-flash-1214", 300000, 1200000, 6000),
+            ("sn-sensenova-6-9-flash", 150000, 600000, 15000),
+            ("sn-minimax-m4", 800000, 3100000, 50000),
+            ("sn-glm-5-3", 1400000, 4400000, 260000),
+            ("sn-glm-5-3-flash", 150000, 500000, 30000),
+        ] {
+            for alias in [name.to_owned(), format!("{name}-p")] {
+                let hit = matcher
+                    .resolve(&manifest.plugin.id, &alias, cutover)
+                    .unwrap();
+                assert_eq!(hit.kind, pricing::MatchKind::Mapped);
+                assert_quote(&table.models, &hit.model.id, input, output, Some(read));
+                if name.contains("deepseek") {
+                    assert_eq!(hit.model.groups[0].from.timestamp(), cutover);
+                    assert_off_quote(
+                        &table.models,
+                        &hit.model.id,
+                        [150000, 600000, 3000],
+                        480,
+                        Some("cn"),
+                        &[("09:00", "12:00"), ("14:00", "18:00")],
+                    );
+                }
+            }
         }
     }
 }
@@ -128,12 +152,15 @@ fn stepfun_tencent_and_mimo_select_the_text_realtime_tariffs() {
         Some(100_000),
     );
     let body = "<table><tr><td>Model (API Parameter)</td><td>Input Tokens (USD / million tokens)</td><td>Output Tokens (USD / million tokens)</td><td>Cache (USD / million tokens)</td></tr>\
+        <tr><td>hy4.1-new</td><td>1</td><td>2</td><td>0.1</td></tr>\
+        <tr><td>hy4-image</td><td>1</td><td>2</td><td>0.1</td></tr>\
         <tr><td>hy4</td><td>0.834</td><td>2.501</td><td>0.042</td></tr>\
         <tr><td>hy4-flash</td><td>0.07</td><td>0.281</td><td>0.003</td></tr>\
         <tr><td>deepseek/deepseek-v4-pro</td><td>0.66</td><td>1.98</td><td>0.022</td></tr></table>";
     let models = prices!("codebuddy", &body);
     assert_quote(&models, "hy4", 834_000, 2_501_000, Some(42_000));
-    assert_eq!(models.len(), 2);
+    assert_quote(&models, "hy4.1-new", 1_000_000, 2_000_000, Some(100_000));
+    assert_eq!(models.len(), 3);
     let headers = [
         "Inference Type",
         "Model Name",
@@ -168,7 +195,7 @@ fn stepfun_tencent_and_mimo_select_the_text_realtime_tariffs() {
 }
 
 #[test]
-fn gateways_are_scoped_and_dont_confuse_units_or_discount_rules() {
+fn gateway_quotes_preserve_units_and_discount_rules() {
     let novita = r#"{"data":[
         {"id":"tencent/hy4","pricing":{"prompt":{"price_per_m":4170,"price_per_m_decimal":"0.417"},"completion":{"price_per_m_decimal":"1.2505"},"input_cache_read":{"price_per_m_decimal":"0.021"}}},
         {"id":"deepseek/deepseek-v4.1-flash-1214","pricing":{"prompt":{"price_per_m_decimal":"0.30"},"completion":{"price_per_m_decimal":"1.20"}}}
@@ -942,34 +969,39 @@ $18.00, prompts &gt; 128k&lt;/td&gt;&lt;/tr&gt;
 }
 
 #[test]
-fn qoder_embedded_prices_match_named_models_and_cutovers() {
+fn qoder_global_prices_match_named_models_and_cutovers() {
     let manifest = parse_manifest(include_str!("../../../plugins/qoder-cn/plugin.toml")).unwrap();
-    let raw = manifest.plugin.prices_json.unwrap();
-    let table = pricing::parse_price_table(&raw).unwrap();
-    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    for (id, name, from, input, output, read, write) in [
-        (
-            "dfmodel",
-            "DeepSeek V4.1 Flash",
-            "2026-09-10T04:00:00Z",
-            300_000,
-            1_200_000,
-            6_000,
-            None,
-        ),
+    let global =
+        pricing::parse_price_table(include_str!("../../pricing/data/prices.json")).unwrap();
+    let mut matcher = pricing::PriceMatcher::new(std::sync::Arc::new(global.clone()));
+    matcher
+        .add_maps(&manifest.plugin.id, &manifest.pricing.unwrap().model_map)
+        .unwrap();
+    for (alias, from, input, output, read) in [
+        ("dfmodel", "2026-09-10T04:00:00Z", 300000, 1200000, 6000),
         (
             "mmodel_latest",
-            "MiniMax-M4",
             "2026-12-04T16:00:00Z",
-            800_000,
-            3_100_000,
-            50_000,
-            None,
+            800000,
+            3100000,
+            50000,
         ),
+    ] {
+        assert!(
+            matcher
+                .resolve(&manifest.plugin.id, alias, jiff::Timestamp::MIN)
+                .is_none()
+        );
+        let hit = matcher
+            .resolve(&manifest.plugin.id, alias, from.parse().unwrap())
+            .unwrap();
+        assert_quote(&global.models, &hit.model.id, input, output, Some(read));
+    }
+    assert!(manifest.plugin.prices_json.is_none());
+    for (alias, id, input, output, read, write) in [
         (
             "qmodel_latest",
-            "Qwen4-Max",
-            "2026-11-16T00:00:00Z",
+            "qwen4-max",
             1_500_000,
             4_500_000,
             75_000,
@@ -977,33 +1009,24 @@ fn qoder_embedded_prices_match_named_models_and_cutovers() {
         ),
         (
             "qfmodel",
-            "Qwen3.8-Flash",
-            "2026-08-27T00:00:00Z",
+            "qwen3.8-flash",
             150_000,
             470_000,
             16_000,
             Some(200_000),
         ),
     ] {
-        let model = quote(&table.models, id);
-        assert_eq!(model.name, name);
-        assert_eq!(
-            model.groups[0].from.timestamp(),
-            from.parse::<jiff::Timestamp>().unwrap()
-        );
-        assert_quote(&table.models, id, input, output, Some(read));
-        assert_eq!(model.groups[0].tiers[0].cache_write_5m, write);
-        let row = json["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|m| m["id"] == id)
+        let hit = matcher
+            .resolve(&manifest.plugin.id, alias, jiff::Timestamp::MIN)
             .unwrap();
-        assert_eq!(row["match"], serde_json::json!([id]));
+        assert_eq!(hit.model.id, id);
+        assert!(!hit.is_estimated());
+        assert_quote(&global.models, id, input, output, Some(read));
+        assert_eq!(hit.model.groups[0].tiers[0].cache_write_5m, write);
     }
     assert_off_quote(
-        &table.models,
-        "dfmodel",
+        &global.models,
+        "deepseek-v4.1-flash-1214",
         [150_000, 600_000, 3_000],
         480,
         Some("cn"),

@@ -2,26 +2,24 @@
 // 数据与回调放在 CurrencyData，由 src/bridge/main_window/general.rs 接入。
 // 本文件同时定义 U09 各分段共用的标题、字段行与错误短语组件。
 import { Theme } from "../../theme.slint";
+import { CenterText } from "../../widgets/center_text.slint";
 import { Select } from "../../widgets/select.slint";
 
-export component SectionHeading inherits Text {
+export component SectionHeading inherits CenterText {
     color: Theme.text;
     font-size: Theme.font_size_lg;
     font-family: Theme.font_ui;
     font-weight: Theme.font_weight_strong;
-    wrap: no-wrap;
     overflow: elide;
 }
 
 // 单行文字，与控件同高以便对齐
-export component FieldText inherits Text {
+export component FieldText inherits CenterText {
     height: Theme.control_height;
     color: Theme.text;
     font-size: Theme.font_size_md;
     font-family: Theme.font_ui;
-    wrap: no-wrap;
     overflow: elide;
-    vertical-alignment: center;
 }
 
 export component ErrorText inherits FieldText {

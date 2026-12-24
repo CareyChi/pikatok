@@ -5,6 +5,7 @@
 // bars 由调用方排好序：第 0 项是最近的日期，画在最右。
 import { FocusPolicy } from "focus_policy.slint";
 import { Theme } from "../theme.slint";
+import { CenterText } from "center_text.slint";
 import { HeatmapData } from "heatmap.slint";
 import { NumText } from "num_text.slint";
 
@@ -46,7 +47,7 @@ component ChartTip inherits Rectangle {
         easing: linear;
     }
 
-    i-date := Text {
+    i-date := CenterText {
         x: Theme.space_8;
         y: (parent.height - self.height) / 2;
         width: self.preferred-width;
@@ -55,8 +56,6 @@ component ChartTip inherits Rectangle {
         color: Theme.text_dim;
         font-size: Theme.font_size_xs;
         font-family: Theme.font_ui;
-        vertical-alignment: center;
-        wrap: no-wrap;
     }
 
     i-value := NumText {
@@ -465,7 +464,7 @@ export component RangeChart inherits Rectangle {
 
     // 上方月份：含某月 1 日的周列标 M月，放不下时从最近月份向前隔月抽样
     if root.swap > 1.0 / 3.0 : Rectangle {
-        for month in HeatmapData.months : Text {
+        for month in HeatmapData.months : CenterText {
             opacity: root.heat-label-p(clamp(month.week / max(1, root.weeks - 1), 0, 1));
             visible: self.opacity > 0 && Math.mod(month.index, root.month-every) == 0;
             x: min(root.grid-x + month.week * root.col-pitch, max(Theme.zero, root.width - self.width)) + (1 - self.opacity) * Theme.space_12;
@@ -476,13 +475,11 @@ export component RangeChart inherits Rectangle {
             color: Theme.text_mid;
             font-size: Theme.font_size_xs;
             font-family: Theme.font_ui;
-            vertical-alignment: center;
-            wrap: no-wrap;
         }
     }
 
     // 左侧星期名：周一、周三、周五
-    if root.swap > 1.0 / 3.0 : Text {
+    if root.swap > 1.0 / 3.0 : CenterText {
         visible: self.opacity > 0;
         opacity: root.heat-label-p(0.17);
         x: (1 - self.opacity) * Theme.space_12;
@@ -494,10 +491,9 @@ export component RangeChart inherits Rectangle {
         font-size: Theme.font_size_xs;
         font-family: Theme.font_ui;
         horizontal-alignment: right;
-        wrap: no-wrap;
     }
 
-    if root.swap > 1.0 / 3.0 : Text {
+    if root.swap > 1.0 / 3.0 : CenterText {
         visible: self.opacity > 0;
         opacity: root.heat-label-p(0.5);
         x: (1 - self.opacity) * Theme.space_12;
@@ -509,10 +505,9 @@ export component RangeChart inherits Rectangle {
         font-size: Theme.font_size_xs;
         font-family: Theme.font_ui;
         horizontal-alignment: right;
-        wrap: no-wrap;
     }
 
-    if root.swap > 1.0 / 3.0 : Text {
+    if root.swap > 1.0 / 3.0 : CenterText {
         visible: self.opacity > 0;
         opacity: root.heat-label-p(0.83);
         x: (1 - self.opacity) * Theme.space_12;
@@ -524,7 +519,6 @@ export component RangeChart inherits Rectangle {
         font-size: Theme.font_size_xs;
         font-family: Theme.font_ui;
         horizontal-alignment: right;
-        wrap: no-wrap;
     }
 
     // —— 悬停：按柱所在的槽位判定，移开即淡出 ——

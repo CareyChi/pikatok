@@ -5,6 +5,7 @@
 //
 // ui.md 用连字符命名，Slint 标识符只能含下划线，对照如下：
 //   text-dim → text_dim   charge-ink → charge_ink   charge-off → charge_off
+//   select-soft → select_soft   quota-track → quota_track   toggle-knob → toggle_knob
 //   cat-1…cat-6 → cat_1…cat_6
 //   window-border → window_border   chart-bar → chart_bar
 //   row-bg → row_bg   row-bg-sub → row_bg_sub
@@ -38,11 +39,15 @@ export global LightTokens {
     out property <color> charge_border: #E5B31A;
     out property <color> charge_ink: #7A5E00;
     out property <color> charge_off: #ECE8DF;
-    out property <color> ahead: #D9822B;
-    out property <color> low: #D64545;
-    out property <color> ok: #3E9B6E;
+    out property <color> select_soft: #FFF5D6;
+    out property <color> quota_track: #DAD4C7;
+    out property <color> toggle_knob: #FFFFFF;
+    out property <color> toggle_knob_border: #B8B1A3;
+    out property <color> ahead: #CC6E0E;
+    out property <color> low: #CC2F2F;
+    out property <color> ok: #1F8A55;
     // 订阅额度条剩余 50%–75%（黄绿）
-    out property <color> tier_mid: #8DB43B;
+    out property <color> tier_mid: #6F9A12;
     // 热力图四档：由浅到深
     out property <color> heat_1: #CDE7D6;
     out property <color> heat_2: #93CFAA;
@@ -91,11 +96,16 @@ export global DarkTokens {
     out property <color> charge_border: #FFE38C;
     out property <color> charge_ink: #FFD23F;
     out property <color> charge_off: #2B2C2F;
-    out property <color> ahead: #F0A04B;
-    out property <color> low: #F06A6A;
-    out property <color> ok: #5CC08F;
+    out property <color> select_soft: #2B2C2F;
+    out property <color> quota_track: #2B2C2F;
+    // 深色下沿用原开关开启态圆点颜色（DarkTokens.bg / on_charge）
+    out property <color> toggle_knob: #131417;
+    out property <color> toggle_knob_border: transparent;
+    out property <color> ahead: #F09433;
+    out property <color> low: #EE5757;
+    out property <color> ok: #45B982;
     // 订阅额度条剩余 50%–75%（黄绿）
-    out property <color> tier_mid: #A8CC5A;
+    out property <color> tier_mid: #9CC742;
     // 热力图四档：由浅到深
     out property <color> heat_1: #23402F;
     out property <color> heat_2: #2F6B4A;
@@ -195,6 +205,10 @@ export global Theme {
     out property <color> charge_border: mix_c(LightTokens.charge_border, DarkTokens.charge_border, shade);
     out property <color> charge_ink: mix_c(LightTokens.charge_ink, DarkTokens.charge_ink, shade);
     out property <color> charge_off: mix_c(LightTokens.charge_off, DarkTokens.charge_off, shade);
+    out property <color> select_soft: mix_c(LightTokens.select_soft, DarkTokens.select_soft, shade);
+    out property <color> quota_track: mix_c(LightTokens.quota_track, DarkTokens.quota_track, shade);
+    out property <color> toggle_knob: mix_c(LightTokens.toggle_knob, DarkTokens.toggle_knob, shade);
+    out property <color> toggle_knob_border: mix_c(LightTokens.toggle_knob_border, DarkTokens.toggle_knob_border, shade);
     out property <color> ahead: mix_c(LightTokens.ahead, DarkTokens.ahead, shade);
     out property <color> low: mix_c(LightTokens.low, DarkTokens.low, shade);
     out property <color> ok: mix_c(LightTokens.ok, DarkTokens.ok, shade);
@@ -256,6 +270,16 @@ export global Theme {
     // 字体基线相对行框中心的归一化偏移：(ascent - |descent|) / 2 / 字号，由 NumMetricsProbe 写入。
     in-out property <float> base_ui_em: 0;
     in-out property <float> base_mono_em: 0;
+    // 字体可见中心对齐容器中心的归一化修正偏移（负值为上移），由 NumMetricsProbe 写入。
+    in-out property <float> shift_ui_em: 0;
+    in-out property <float> shift_mono_em: 0;
+
+    public pure function text-shift(size: length) -> length {
+        return shift_ui_em * size;
+    }
+    public pure function mono-shift(size: length) -> length {
+        return shift_mono_em * size;
+    }
 
     out property <length> font_size_xs: 12px;
     out property <length> font_size_sm: 13px;
@@ -384,7 +408,6 @@ export global Theme {
     out property <duration> motion_scrollbar: reduce_motion ? 0ms : 160ms;
     out property <duration> motion_scrollbar_delay: reduce_motion ? 0ms : 80ms;
     out property <duration> motion_back_top_collapse: reduce_motion ? 0ms : 160ms;
-    out property <duration> motion_back_top: reduce_motion ? 0ms : 320ms;
     out property <duration> motion_drawer: reduce_motion ? 0ms : 240ms;
     out property <duration> motion_theme: reduce_motion ? 0ms : 240ms;
     out property <duration> motion_tip: reduce_motion ? 0ms : 120ms;

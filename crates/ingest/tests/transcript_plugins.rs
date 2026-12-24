@@ -218,26 +218,6 @@ fn fictional_document_and_separate_message_files() {
         &parse("gemini-cli", "sessions-legacy", &dir.0, &p),
         "gemini-legacy",
     );
-    let dir = Temp::new();
-    let p = dir
-        .0
-        .join("Data/extension/history/sample/fictional/index.json");
-    let parent = p.parent().unwrap();
-    fs::create_dir_all(parent.join("messages")).unwrap();
-    fs::write(&p, r#"{"requests":[]}"#).unwrap();
-    for (name, role, text, when) in [
-        ("z", "user", "question", "01"),
-        ("a", "assistant", "answer", "02"),
-    ] {
-        fs::write(
-            parent.join(format!("messages/{name}.json")),
-            json!({"message":text,"role":role,"createdAt":when}).to_string(),
-        )
-        .unwrap();
-    }
-    let o = parse("codebuddy-ide", "history", &dir.0, &p);
-    check(&o, "ide");
-    assert_eq!(o.msgs[0].0, K::User);
 }
 #[test]
 fn sqlite_plugins_use_session_binding_no_crosstalk() {
@@ -607,11 +587,19 @@ fn built_in_turn_effort_comes_from_the_actual_assistant_request() {
             json!({"type":"PLANNER_RESPONSE","content":"one","model":"gemini-helium-medium"}),
             json!({"type":"PLANNER_RESPONSE","content":"two","model":"fictional-model"}),
             json!({"type":"PLANNER_RESPONSE","content":"three","model":"gemini-helium-high"}),
+            json!({"type":"PLANNER_RESPONSE","content":"four","model":"qwen-max-high"}),
+            json!({"type":"PLANNER_RESPONSE","content":"five","model":"claude-x-thinking"}),
+            json!({"type":"PLANNER_RESPONSE","content":"six","model":"Vendor/Model-MiNiMaL"}),
+            json!({"type":"PLANNER_RESPONSE","content":"seven","model":"high"}),
         ],
         &[
             ("gemini-helium", "medium"),
             ("fictional-model", ""),
             ("gemini-helium", "high"),
+            ("qwen-max", "high"),
+            ("claude-x", "thinking"),
+            ("Vendor/Model", "MiNiMaL"),
+            ("high", ""),
         ],
     );
 

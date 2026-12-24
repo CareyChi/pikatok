@@ -74,7 +74,7 @@ pub fn index_model_efforts(efforts: Vec<ModelEffort>) -> EffortIndex {
     by_identity
 }
 
-/// 汇总同一展示名称下所有模型原名的思考等级，返回 `(显示文本, 悬停提示)`。
+/// 汇总同一模型 id 下所有来源的思考等级，返回 `(显示文本, 悬停提示)`。
 ///
 /// 按 token 总量降序、最近使用时间降序、强度名称升序排列。
 /// 没有记录时返回 `("—", "")`；只有一档时只返回该档名；多档时返回 `"<主档> +N"` 与全部档位提示。
@@ -159,6 +159,7 @@ pub enum GroupExpandTarget {
 /// 合并展示名称并排序后的汇总行数据。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergedUsageGroup {
+    pub estimated: bool,
     pub plugin_tokens: BTreeMap<String, u128>,
     pub key: String,
     pub display_name: String,
@@ -413,38 +414,72 @@ pub fn format_timestamp(ts: Timestamp, now: Timestamp, tz: &TimeZone) -> (String
     (short, absolute)
 }
 
-/// 模型展示名根据完整原始身份解析，匹配器由价格快照持有。
-pub trait ModelNames {
-    fn display<'a>(&'a self, id: &'a ModelIdentity) -> &'a str;
+pub fn estimated_request(row: &LedgerRow, matcher: &PriceMatcher) -> bool {
+    row.priced.status == PricingStatus::Priced
+        && row.priced.cost.is_some()
+        && matcher
+            .resolve(&row.plugin_id, &row.model, row.ts)
+            .is_some_and(|hit| {
+                hit.is_estimated()
+                    && row.priced.price_model.as_deref() == Some(hit.model.id.as_str())
+            })
 }
 
-impl ModelNames for PriceMatcher {
-    fn display<'a>(&'a self, id: &'a ModelIdentity) -> &'a str {
-        self.display_name(id.provider.as_deref(), &id.model)
+pub fn price_model_text(row: &LedgerRow, matcher: &PriceMatcher) -> String {
+    match row.priced.price_model.as_deref() {
+        Some(id) if estimated_request(row, matcher) => format!("{id} · {}", crate::tr!("估算")),
+        Some(id) if id != row.model => id.to_owned(),
+        _ => String::new(),
+    }
+}
+
+pub fn marked_cost(cost: String, estimated: bool) -> String {
+    if estimated {
+        format!("≈{cost}")
+    } else {
+        cost
+    }
+}
+
+pub trait GroupPricing {
+    fn matcher_for(&self, id: &ModelIdentity) -> &PriceMatcher;
+}
+
+impl GroupPricing for PriceMatcher {
+    fn matcher_for(&self, _: &ModelIdentity) -> &PriceMatcher {
+        self
     }
 }
 
 /// 按维度把库内汇总分组转换为展示行并按实际消耗降序排列（ui.md §4.3、pricing.md §8.2）。
 ///
-/// - 模型维度：按 `PriceMatcher::display_name` 合并同一展示名下的多个日志原名。
+/// - 模型维度：按忽略大小写的日志 id 合并，保留全部原始身份供下钻。
 /// - 项目维度：按路径最后一级显示，同名附上级目录；无项目归为“未知项目”。
 /// - 会话维度：优先显示最新的非空标题，否则显示会话标识；无标识归为“未知会话”。
 pub fn merge_and_sort_groups(
     dimension: LedgerDimension,
     groups: Vec<UsageGroup>,
-    names: &impl ModelNames,
+    prices: &impl GroupPricing,
     display_currency: SettingsCurrency,
     rates: Option<ExchangeRates>,
 ) -> Vec<MergedUsageGroup> {
     let mut merged: Vec<MergedUsageGroup> = match dimension {
         LedgerDimension::Model => {
             let mut by_name: BTreeMap<String, MergedUsageGroup> = BTreeMap::new();
+            let mut counts = BTreeMap::<String, u64>::new();
             for group in groups {
                 let UsageGroupKey::Model(raw_model) = group.key else {
                     continue;
                 };
-                let display_name = names.display(&raw_model).to_owned();
+                let display_name = raw_model.model.to_lowercase();
+                *counts.entry(raw_model.model.clone()).or_default() += group.totals.requests;
+                let estimated = group.unpriced_requests < group.totals.requests
+                    && prices
+                        .matcher_for(&raw_model)
+                        .resolve(&raw_model.plugin_id, &raw_model.model, group.last_ts)
+                        .is_some_and(|hit| hit.is_estimated());
                 if let Some(existing) = by_name.get_mut(&display_name) {
+                    existing.estimated |= estimated;
                     accumulate_totals(&mut existing.totals, &group.totals);
                     for (plugin, tokens) in group.plugin_tokens {
                         *existing.plugin_tokens.entry(plugin).or_default() += tokens;
@@ -468,6 +503,7 @@ pub fn merge_and_sort_groups(
                     by_name.insert(
                         display_name.clone(),
                         MergedUsageGroup {
+                            estimated,
                             plugin_tokens: group.plugin_tokens,
                             key,
                             display_name,
@@ -479,6 +515,16 @@ pub fn merge_and_sort_groups(
                             timed_duration_ms: group.timed_duration_ms,
                         },
                     );
+                }
+            }
+            for group in by_name.values_mut() {
+                if let GroupExpandTarget::Models(ids) = &group.target {
+                    group.display_name = ids
+                        .iter()
+                        .map(|id| &id.model)
+                        .min_by_key(|id| (std::cmp::Reverse(counts[*id]), *id))
+                        .expect("模型组包含原始身份")
+                        .clone();
                 }
             }
             by_name.into_values().collect()
@@ -512,6 +558,7 @@ pub fn merge_and_sort_groups(
                         }
                     };
                     Some(MergedUsageGroup {
+                        estimated: false,
                         plugin_tokens: BTreeMap::new(),
                         key,
                         display_name,
@@ -570,6 +617,7 @@ pub fn merge_and_sort_groups(
                     identity,
                     (
                         MergedUsageGroup {
+                            estimated: false,
                             plugin_tokens: BTreeMap::new(),
                             key,
                             display_name,
@@ -1266,7 +1314,7 @@ mod tests {
     }
 
     #[test]
-    fn model_groups_merge_by_display_name_and_sort_by_cost_desc() {
+    fn model_groups_merge_by_case_insensitive_id_and_sort_by_cost_desc() {
         let table = sample_table();
         let matcher = PriceMatcher::new(Arc::new(table));
         let ts1: Timestamp = "2026-12-07T10:00:00Z".parse().unwrap();
@@ -1274,7 +1322,7 @@ mod tests {
         let ts3: Timestamp = "2026-12-07T13:00:00Z".parse().unwrap();
 
         let groups = vec![
-            // 同属 Example Sonnet 的两个原名：合计 $1.50 + ¥7.00 = $2.50（按汇率 7.0）
+            // 同一 id 的两种大小写：合计 $1.50 + ¥7.00 = $2.50（按汇率 7.0）
             UsageGroup {
                 plugin_tokens: BTreeMap::new(),
                 key: UsageGroupKey::Model(identity("example-sonnet")),
@@ -1303,7 +1351,7 @@ mod tests {
             },
             UsageGroup {
                 plugin_tokens: BTreeMap::new(),
-                key: UsageGroupKey::Model(identity("example-sonnet-20250929")),
+                key: UsageGroupKey::Model(identity("EXAMPLE-SONNET")),
                 session_plugin: None,
                 session_is_child: false,
                 session_title: None,
@@ -1376,7 +1424,7 @@ mod tests {
 
         assert_eq!(merged.len(), 3);
         assert_eq!(merged[0].display_name, "example-opus");
-        assert_eq!(merged[1].display_name, "Example Sonnet");
+        assert_eq!(merged[1].display_name, "example-sonnet");
         assert_eq!(merged[2].display_name, "example-unpriced");
 
         // 验证合并后的计数、时间与原名列表
@@ -1392,10 +1440,9 @@ mod tests {
         assert_eq!(sonnet.last_ts, ts2);
         assert_eq!(
             sonnet.target,
-            GroupExpandTarget::Models(vec![
-                identity("example-sonnet"),
-                identity("example-sonnet-20250929"),
-            ])
+            GroupExpandTarget::Models(
+                vec![identity("example-sonnet"), identity("EXAMPLE-SONNET"),]
+            )
         );
 
         // 全未计价组实际消耗显示 —
@@ -1564,22 +1611,36 @@ mod tests {
             vec![
                 group("example-newer", LARGE, "2026-12-07T12:00:00Z"),
                 group("example-sonnet", LARGE, "2026-12-07T10:00:00Z"),
-                group("example-sonnet-20250929", 1, "2026-12-07T10:00:00Z"),
+                group("EXAMPLE-SONNET", 1, "2026-12-07T10:00:00Z"),
             ],
             &matcher,
             SettingsCurrency::Usd,
             rates_cny_7(),
         );
 
-        assert_eq!(merged[0].display_name, "Example Sonnet");
+        assert_eq!(merged[0].display_name, "EXAMPLE-SONNET");
         assert_eq!(merged[0].totals.cost.usd_nano, LARGE + 1);
         assert_eq!(merged[1].display_name, "example-newer");
+
+        let rows = vec![group("family-4.1-mini", 1, "2026-12-07T10:00:00Z")];
+        let merge = |matcher: &PriceMatcher| {
+            merge_and_sort_groups(
+                LedgerDimension::Model,
+                rows.clone(),
+                matcher,
+                SettingsCurrency::Usd,
+                None,
+            )
+        };
+        assert!(merge(&variant_prices("alias-4-mini"))[0].estimated);
+        assert!(!merge(&variant_prices("family-4.1-mini"))[0].estimated);
     }
 
     #[test]
     fn summary_rows_sort_by_original_amount_when_no_rate_is_known() {
         // 展示币种 CNY、从未取得汇率：USD 分组不能折算，比较键取各币种原值的最大值
         let group = |key: &str, usd_nano: i64, cny_nano: i64, last_ts: &str| MergedUsageGroup {
+            estimated: false,
             plugin_tokens: BTreeMap::new(),
             key: key.to_owned(),
             display_name: key.to_owned(),
@@ -1623,6 +1684,7 @@ mod tests {
     #[test]
     fn summary_rows_sort_by_converted_amount_when_rate_is_known() {
         let group = |key: &str, usd_nano: i64, cny_nano: i64| MergedUsageGroup {
+            estimated: false,
             plugin_tokens: BTreeMap::new(),
             key: key.to_owned(),
             display_name: key.to_owned(),
@@ -1713,11 +1775,19 @@ mod tests {
         );
     }
 
-    #[test]
-    fn formula_matches_pricing_example() {
-        let table = sample_table();
-        let matcher = PriceMatcher::new(Arc::new(table.clone()));
-        let row = LedgerRow {
+    fn variant_prices(alias: &str) -> PriceMatcher {
+        let json = serde_json::json!({"models":[{
+            "id":"family-4-mini","name":"Family","provider":"fictional","match":[alias],
+            "basis":"input_only","currency":"USD","source_url":"https://example.com/prices",
+            "checked":"2026-01-01","prices":[{"from":"2025-01-01","input":"1","output":"2"}]
+        }]});
+        PriceMatcher::new(Arc::new(
+            pricing::parse_price_table(&json.to_string()).unwrap(),
+        ))
+    }
+
+    fn priced_example() -> LedgerRow {
+        LedgerRow {
             id: 1,
             plugin_id: "example-cli".into(),
             stream_id: "main".into(),
@@ -1757,8 +1827,44 @@ mod tests {
             },
             duration_ms: None,
             first_token_ms: None,
-        };
+        }
+    }
 
+    #[test]
+    fn estimate_tracks_current_match_and_stored_price() {
+        let mut row = priced_example();
+        let matcher = PriceMatcher::new(Arc::new(sample_table()));
+        assert_eq!(price_model_text(&row, &matcher), "");
+        assert_eq!(
+            marked_cost("$1".into(), estimated_request(&row, &matcher)),
+            "$1"
+        );
+        row.model = "example-sonnet-20250929".into();
+        assert_eq!(price_model_text(&row, &matcher), "example-sonnet");
+
+        let approximate = variant_prices("alias-4-mini");
+        row.model = "family-4.1-mini".into();
+        assert_eq!(price_model_text(&row, &approximate), "example-sonnet");
+        assert!(!estimated_request(&row, &approximate));
+        row.priced.price_model = Some("family-4-mini".into());
+        assert_eq!(price_model_text(&row, &approximate), "family-4-mini · 估算");
+        assert_eq!(
+            marked_cost("$1".into(), estimated_request(&row, &approximate)),
+            "≈$1"
+        );
+        let exact = variant_prices(&row.model);
+        assert_eq!(price_model_text(&row, &exact), "family-4-mini");
+        assert!(!estimated_request(&row, &exact));
+        row.priced.status = PricingStatus::UnpricedComponent;
+        row.priced.cost = None;
+        assert!(!estimated_request(&row, &approximate));
+    }
+
+    #[test]
+    fn formula_matches_pricing_example() {
+        let table = sample_table();
+        let matcher = PriceMatcher::new(Arc::new(table.clone()));
+        let row = priced_example();
         let formula =
             build_formula_with_policy(&row, &table, &matcher, &pricing::PricingPolicy::default());
         assert_eq!(formula.tier_line, "238,412 > 200,000 → 第 2 档");

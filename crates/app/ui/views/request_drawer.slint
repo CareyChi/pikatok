@@ -4,6 +4,7 @@ import { FocusPolicy, ReleaseTouchArea } from "../widgets/focus_policy.slint";
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Button } from "../widgets/button.slint";
+import { CenterText } from "../widgets/center_text.slint";
 import { EscTag } from "../widgets/esc_tag.slint";
 import { LetterMark } from "../widgets/letter_mark.slint";
 import { Tag, TagTone } from "../widgets/tag.slint";
@@ -21,15 +22,13 @@ component DetailRow {
         spacing: Theme.space_8;
         alignment: space-between;
 
-        Text {
+        CenterText {
             width: 80px;
             horizontal-stretch: 0;
             text: root.label;
             color: Theme.text_dim;
             font-size: Theme.font_size_sm;
             font-family: Theme.font_ui;
-            wrap: no-wrap;
-            vertical-alignment: center;
         }
 
         if root.mono : NumText {
@@ -41,16 +40,14 @@ component DetailRow {
             overflow: elide;
         }
 
-        if !root.mono : Text {
+        if !root.mono : CenterText {
             horizontal-stretch: 1;
             text: root.value;
             color: root.dim ? Theme.text_dim : Theme.text;
             font-size: Theme.font_size_sm;
             font-family: Theme.font_ui;
             horizontal-alignment: right;
-            wrap: no-wrap;
             overflow: elide;
-            vertical-alignment: center;
         }
     }
 }
@@ -97,15 +94,15 @@ export component DetailDrawer inherits Rectangle {
             HorizontalLayout {
                 padding-left: Theme.space_16;
                 padding-right: Theme.space_8;
+                padding-bottom: Theme.border_width;
                 alignment: space-between;
 
-                Text {
+                CenterText {
                     text: @tr("请求详情");
                     color: Theme.text;
                     font-size: Theme.font_size_md;
                     font-family: Theme.font_ui;
                     font-weight: Theme.font_weight_strong;
-                    vertical-alignment: center;
                 }
 
                 HorizontalLayout {
@@ -211,7 +208,7 @@ export component DetailDrawer inherits Rectangle {
                             spacing: Theme.space_8;
                             alignment: start;
 
-                            Text {
+                            CenterText {
                                 horizontal-stretch: 0;
                                 min-width: 0px;
                                 text: LedgerData.detail.plugin_name;
@@ -219,9 +216,7 @@ export component DetailDrawer inherits Rectangle {
                                 font-size: Theme.font_size_md;
                                 font-family: Theme.font_ui;
                                 font-weight: Theme.font_weight_strong;
-                                wrap: no-wrap;
                                 overflow: elide;
-                                vertical-alignment: center;
                             }
 
                             if LedgerData.detail.tier_badge != "" : Rectangle {
@@ -238,12 +233,11 @@ export component DetailDrawer inherits Rectangle {
                             }
                         }
 
-                        Text {
+                        NumText {
                             text: LedgerData.detail.date_text;
                             color: Theme.text_dim;
                             font-size: Theme.font_size_xs;
-                            font-family: Theme.font_mono;
-                            wrap: no-wrap;
+                            overflow: elide;
                         }
                     }
                 }
@@ -279,15 +273,13 @@ export component DetailDrawer inherits Rectangle {
                         spacing: Theme.space_8;
                         alignment: space-between;
 
-                        Text {
+                        CenterText {
                             width: 80px;
                             horizontal-stretch: 0;
                             text: @tr("速率");
                             color: Theme.text_dim;
                             font-size: Theme.font_size_sm;
                             font-family: Theme.font_ui;
-                            wrap: no-wrap;
-                            vertical-alignment: center;
                         }
 
                         HorizontalLayout {
@@ -328,7 +320,7 @@ export component DetailDrawer inherits Rectangle {
                         background: Theme.hairline;
                     }
 
-                    Text {
+                    CenterText {
                         text: @tr("费用对照");
                         color: Theme.text_dim;
                         font-size: Theme.font_size_xs;
@@ -342,20 +334,27 @@ export component DetailDrawer inherits Rectangle {
                             horizontal-stretch: 1;
                             spacing: Theme.space_4;
 
-                            Text {
+                            CenterText {
                                 text: @tr("算式结果");
                                 color: Theme.text_dim;
                                 font-size: Theme.font_size_xs;
                                 font-family: Theme.font_ui;
                             }
 
-                            Text {
-                                text: LedgerData.detail.is_priced ? LedgerData.detail.total_text : LedgerData.detail.status_phrase;
-                                color: LedgerData.detail.is_priced ? Theme.text : Theme.low_text;
+                            if LedgerData.detail.is_priced : NumText {
+                                text: LedgerData.detail.total_text;
+                                color: Theme.text;
                                 font-size: Theme.font_size_md;
-                                font-family: Theme.font_mono;
                                 font-weight: Theme.font_weight_strong;
-                                wrap: no-wrap;
+                                overflow: elide;
+                            }
+
+                            if !LedgerData.detail.is_priced : CenterText {
+                                text: LedgerData.detail.status_phrase;
+                                color: Theme.low_text;
+                                font-size: Theme.font_size_md;
+                                font-family: Theme.font_ui;
+                                font-weight: Theme.font_weight_strong;
                                 overflow: elide;
                             }
                         }
@@ -369,20 +368,18 @@ export component DetailDrawer inherits Rectangle {
                             horizontal-stretch: 1;
                             spacing: Theme.space_4;
 
-                            Text {
+                            CenterText {
                                 text: @tr("客户端自报");
                                 color: Theme.text_dim;
                                 font-size: Theme.font_size_xs;
                                 font-family: Theme.font_ui;
                             }
 
-                            Text {
+                            NumText {
                                 text: LedgerData.detail.reported_cost_text;
                                 color: Theme.text;
                                 font-size: Theme.font_size_md;
-                                font-family: Theme.font_mono;
                                 font-weight: Theme.font_weight_strong;
-                                wrap: no-wrap;
                                 overflow: elide;
                             }
                         }
@@ -398,7 +395,7 @@ export component DetailDrawer inherits Rectangle {
                 if LedgerData.detail.is_priced : VerticalLayout {
                     spacing: Theme.space_4;
 
-                    Text {
+                    CenterText {
                         text: @tr("费用算式");
                         color: Theme.text_dim;
                         font-size: Theme.font_size_xs;
@@ -419,15 +416,13 @@ export component DetailDrawer inherits Rectangle {
                         for line in LedgerData.formula_lines : HorizontalLayout {
                             spacing: Theme.space_4;
 
-                            Text {
+                            CenterText {
                                 width: 80px;
                                 horizontal-stretch: 0;
                                 text: line.label;
                                 color: Theme.text_dim;
                                 font-size: Theme.font_size_xs;
                                 font-family: Theme.font_ui;
-                                vertical-alignment: center;
-                                wrap: no-wrap;
                             }
 
                             NumText {
@@ -458,13 +453,12 @@ export component DetailDrawer inherits Rectangle {
                     HorizontalLayout {
                         alignment: space-between;
 
-                        Text {
+                        CenterText {
                             text: @tr("合计");
                             color: Theme.text;
                             font-size: Theme.font_size_sm;
                             font-family: Theme.font_ui;
                             font-weight: Theme.font_weight_strong;
-                            vertical-alignment: center;
                         }
 
                         NumText {

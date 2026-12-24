@@ -234,12 +234,13 @@ fn new_model_is_added_and_matched_after_save() {
     let reloaded = load_layer(&dir);
     assert_eq!(reloaded.table.models.len(), builtin.models.len() + 1);
     let matcher = PriceMatcher::new(Arc::new(reloaded.table.clone()));
-    assert_eq!(
-        matcher
-            .find(Some("example"), "new-1")
-            .map(|(model, _)| model.id.as_str()),
-        Some("example-new")
-    );
+    for name in ["example-new", "example/new-1"] {
+        assert_eq!(
+            matcher.find(None, name).map(|(model, _)| model.id.as_str()),
+            Some("example-new")
+        );
+    }
+    assert!(matcher.find(Some("example"), "new-1").is_none());
 }
 
 #[test]

@@ -223,7 +223,7 @@ pub enum WriteRequest {                // 写线程的输入，覆盖全部写�
 | K03 | 数据库连接与迁移 | [data-model.md](data-model.md) §1 的迁移机制与基础表（含 `app_state`）；写连接与只读连接；迁移前以 `VACUUM INTO` 备份 | 单测：空库迁移、重复打开、高版本拒绝 | ✔ 完成 |
 | K04 | 请求写入与日汇总 | 批量写入请求，并在同一事务维护 `daily_rollup` 与文件读取状态；写入时调用计价函数计价；去重：`ignore` 丢弃，`replace` 替换，`max` 逐字段取大合并，替换与合并后的记录重新计价（[pricing.md](pricing.md) §9）；按（provider, model）组合重算；按文件删除请求（插件重读）；按日期重建汇总；项目归属（`cwd` → `projects`）；批量导入模式（[data-model.md](data-model.md) §2：导入中保留索引，打开库时补齐索引）；单批写入吞吐 100 万条 ≤ 30 s（release、含二级索引已删的批量模式） | 单测：重复不重复计数；替换与合并后汇总一致；跨档合并（两行计档量各自 ≤ 200000、合并后 238412）按高档计价；重算后汇总一致；文件状态与记录同事务 | ✔ 完成 |
 | K05 | 写线程与变更信号 | 写线程持有唯一写连接与计价函数（由 app 注入，`SetPricer` 更换）；`WriteRequest` 通道、批处理、变更信号（插件、受影响日期；`SetPricer` 已生效；信号类型由 K05 在 store crate 定义并公开，不增加 `WriteRequest` 变体）；全部发送端关闭后写线程处理完已入队请求再退出，另提供等待退出的句柄；写线程启动时比对 `app_state.rollup_tz` 与当前系统时区，不同（含未记录）则先执行 `RebuildRollup` | 单测：提交顺序、信号内容、更换计价函数后新写入按新价、时区变化后重建汇总 | ✔ 完成 |
-| K06 | 设置文件与数据目录 | `settings.toml` 读取、写回（保留未知键）、解析失败处理（[data-model.md](data-model.md) §3）；数据目录解析与便携模式（[architecture.md](architecture.md) §5）；程序日志写入 `logs/`，按系统本地日期轮转、保留含当天在内的最近 7 个日历日，不含令牌、密钥与请求内容；解析数据目录所需的环境变量缺失（Windows 无 `APPDATA`；Linux 同时无 `XDG_DATA_HOME` 与 `HOME`）时返回错误，不猜测路径 | 单测 | ✔ 完成 |
+| K06 | 设置文件与数据目录 | `settings.toml` 读取、写回（保留未知键）、解析失败处理（[data-model.md](data-model.md) §3）；数据目录解析（[architecture.md](architecture.md) §5）；程序日志写入 `logs/`，按系统本地日期轮转、保留含当天在内的最近 7 个日历日，不含令牌、密钥与请求内容；解析数据目录所需的环境变量缺失（Windows 无 `APPDATA`；Linux 同时无 `XDG_DATA_HOME` 与 `HOME`）时返回错误，不猜测路径 | 单测 | ✔ 完成 |
 | K07 | 界面查询 | 范围尺日序列、概览读数与分布（客户端、模型、项目）、高档位统计（档位序号 ≥ 1）、账本键集分页与筛选、会话分组、未计价计数；电量面板读数：今日按小时费用、今日与前 7 个完整日日均的比较；插件设置页的各数据流请求数 | C07 填充的百万条数据下每个查询 ≤ 100 ms（发布构建） | ✔ 完成 |
 | K08 | 单实例 | [architecture.md](architecture.md) §6.2，Windows 与 Linux 两种实现 | 手动：Windows 上二次启动唤起已运行实例；Linux 实现单测（套接字收发） | ✔ 完成 |
 | K09 | 数据清理 | 按日期删除请求并重建受影响汇总；写入 `app_state.purge_before`，此后入库的早于该日期的记录丢弃（[data-model.md](data-model.md) §2） | 单测：清理后整体重读 `json` 文件不恢复已清理记录 | ✔ 完成 |
@@ -239,6 +239,7 @@ pub enum WriteRequest {                // 写线程的输入，覆盖全部写�
 | K19 | 会话短名与迁移 12 | [data-model.md](data-model.md) §1、§2；首条提示词折叠空白，以 60 个 Unicode 标量为界，超长另加省略号；升级只登记独立的回填待办。按文件回填，启动先处理已排队的暂停命令，文件之间处理已排队的命令；暂停时不开始下一个文件，恢复后续作，不改变正常扫描的顺序或结果 | 核对 60 字边界、迁移登记；跳过坏记录与末尾半行，读到末尾且文件身份一致即消费待办，候选按前缀和长度决定补长与否；失败后同大小、同修改时间零读取，文件变化才重试；待办为空时不打开数据库，插件重载后重新读取待办；核对暂停与恢复，以及用量行、费用、请求数、日汇总、来源游标和插件摘要逐项不变。零读取用读取次数或等价指标断言，不以耗时判断 | ✔ 完成 |
 | K20 | 按账户保存额度组选择 | [data-model.md](data-model.md) §2；迁移 14 的新表及复合主键、级联；沿用账户排序列 | v13 升级不动旧快照和账本；双账户互不影响，关闭并重开可恢复 | 进行中 |
 | K21 | 模型小时汇总与范围查询 | [data-model.md](data-model.md) §2：迁移 16 回填并由明细触发器维护，完整小时查汇总，边缘和其他下钻条件查明细 | 合成库对照、查询计划及 13 万条 release 中位数 ≤50 ms；测量元数据读取后决定是否缓存 | ✔ 完成 |
+| K22 | 数据目录不用标志文件 | [architecture.md](architecture.md) §5：缺省为程序旁 `data/`，仅该处无库而系统目录有库时沿用系统目录；打包与产物核对去掉 `portable.flag`；D236 | 单测：两处各自有无数据库的四种组合、无环境变量 | 进行中 |
 
 ## 3. 插件框架（plugin crate）
 
@@ -285,6 +286,7 @@ pub fn eval(expr: &Expr, scope: &Scope) -> Result<Value, EvalError>;
 | E15 | 可选声明：报价与额度组 | [plugin-spec.md](plugin-spec.md) §6.1.1、§8、§10.4；扩展声明、校验、Schema、受影响内置样本；API 仍为 1 | 成对验证受限和未声明的来源、原始值精确等于 1 的条件取值 | 进行中 |
 | E16 | 按客户端配置定位日志 | 根候选读取 JSON/TOML、展开用户主目录、按声明基准处理相对值；Windows 读取已保存变量，每次扫描刷新根与监听 | 合成数据验证改目录后发现与监听新文件、保留根外历史，旧清单摘要不变 | ✔ 完成 |
 | E17 | 仅额度插件免启停 | [plugin-spec.md](plugin-spec.md) §2：只按 quota 与 stream 能力分类，保留原启停值，授权摘要仍是用户插件可用的条件 | 注册状态矩阵、账户查询计划及未授权不发请求 | ✔ 完成 |
+| E18 | 内部名称映射 | [plugin-spec.md](plugin-spec.md) §10.6 `[[pricing.model_map]]` 的类型、校验、结构描述；`qoder-cn`、`box-agent`、`raccoon-work` 的内嵌价格改为映射，去掉 WorkBuddy、CodeBuddy 对 `model` 的改写；D233 | 单测：校验失败用例、按时刻换指、捕获组；内置插件样本 | 进行中 |
 
 ## 4. 用量引擎（ingest crate）
 
@@ -441,6 +443,9 @@ impl PriceBook {
 | R13 | 内置价格表（混元、阶跃星辰） | 录入 hy3、hy4、hy4-preview、hy4-flash、step-5；限免名称按正式版计价（[price-notes.md](price-notes.md)） | `cargo test -p pricing` | ✔ 完成 |
 | R14 | 声明式获取与价格归并 | [pricing.md](pricing.md) §8–§9；后台条件请求、结构检测、规范化缓存、来源匹配与生效组；单位与科学计数法精确换算 | 裁剪样本、来源故障、真实厂商对照；同价不重算，网关不抢裸名、不同边界不补价 | 进行中 |
 | R15 | Qoder CN 内部标识定价 | `qoder-cn` 清单加 `prices_json`，录入 `dfmodel`、`mmodel_latest`、`qmodel_latest`、`qfmodel`（[sources.md](sources.md) §2.11）；D225 | `cargo test -p plugin`、`cargo test -p app --test pricing_sync`；历史未定价记录重算，其他插件的同名标识不受影响 | ✔ 完成 |
+| R16 | 全局唯一价格与来源范围 | [pricing.md](pricing.md) §8.1：按归一名称去重，不绑厂商与插件；去掉来源的型号名单，收录腾讯、阿里等原厂与聚合来源条目；D232 | 单测：多来源去重与先后、限免零价不采用、新增型号自动可用；同价不重算 | 进行中 |
+| R17 | 模型模糊匹配 | [pricing.md](pricing.md) §8.2「模型匹配」六步、档位约束、推理强度后缀与估算标记；词表放数据文件；依赖 R16、E18；D233 | 单测：规范所列全部示例及不得命中的反例；全部内置条目两两不误配 | 进行中 |
+| R18 | 指定跟随价格 | [pricing.md](pricing.md) §8.2 `links` 的读写、校验、与用户价格互斥、重算；依赖 R17；D234 | 单测：跟随变价、取消、循环与缺失目标、互斥保存 | 进行中 |
 
 ## 6. 额度引擎（quota crate）
 
@@ -559,7 +564,6 @@ pub enum QuotaOutcome {
 | G26 | `copilot-cli` | 用量；额度（先调研令牌来源） | 未开始 |
 | G27 | `workbuddy` | 用量 | ✔ 完成 |
 | G28 | `codebuddy` | 用量；额度（先调研凭据来源） | ✔ 完成 |
-| G29 | `codebuddy-ide` | 用量 | ✔ 完成 |
 | G30 | `deepseek-harness` | 用量；额度（先调研凭据来源） | ✔ 完成 |
 | G31 | `stepfun` | 余额 | ✔ 完成 |
 | G32 | `novita` | 余额 | ✔ 完成 |
@@ -635,12 +639,12 @@ pub enum QuotaOutcome {
 | 改动判定 | `crates/**`、`plugins/**`、`Cargo.toml`、`Cargo.lock`、`rust-toolchain.toml` 变化：检查、构建并发布开发版；只改 `.github/**`：检查与构建，不发布；`Cargo.toml` 不存在时不运行 Rust 步骤；`Cargo.toml` 已存在而 `Cargo.lock` 或 `rust-toolchain.toml` 缺失时版本检查失败 |
 | 作业顺序 | 检测 → 版本检查；之后“检查”与“草稿 → 构建（四个目标）”并行；两者全部成功才发布 → 清理旧开发版；检查、构建或发布失败时删除本次草稿 |
 | 缓存 | 缓存 Cargo 下载与 `target`；检查作业中只有界面测试读写缓存，另两份只恢复同一缓存，不保存。工作流设 `CARGO_INCREMENTAL=0`，检查作业另设 `CARGO_PROFILE_DEV_DEBUG=0`；改动影响编译产物的环境变量时同时更换缓存键前缀 |
-| 检查 | 四个原生 runner（`windows-2025`、`windows-11-arm`、`ubuntu-22.04`、`ubuntu-22.04-arm`）各分三份并发。静态检查：`cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings` 与 app 以外各 crate 的测试（`--workspace --exclude app`），Linux x64 还运行 `cargo fmt --all --check`；账本测试：app 的单元测试、文档测试与 `ledger`（`-p app --lib --bins --test ledger`、`-p app --doc`）；界面测试：app 其余集成测试（`-p app --test '*'`，用 `--skip` 排除账本用例）。新增测试按所在位置自动归入其中一份。检查与构建的各作业独立声明、用 YAML 锚点共用步骤，不用 matrix，使 GitHub 的运行图直接列出每一项。Linux 先安装工作流中列出的开发包 |
+| 检查 | 四个原生 runner（`windows-2025`、`windows-11-arm`、`ubuntu-22.04`、`ubuntu-22.04-arm`）各分三份并发。静态检查：`cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings` 与 app 以外各 crate 的测试（`--workspace --exclude app`），Linux x64 还运行 `cargo fmt --all --check`；账本测试：app 的单元测试、文档测试与 `ledger`（`-p app --lib --bins --test ledger`、`-p app --doc`）；界面测试：app 其余集成测试（`-p app --test '*'`，用 `--skip` 排除账本用例）。新增测试按所在位置自动归入其中一份。检查与构建的各作业独立声明、用 YAML 锚点共用步骤，不用 matrix，使 GitHub 的运行图直接列出每一项。Linux 先安装工作流中列出的开发包，账本与界面测试另装 `fonts-noto-cjk`，供含中文样本的界面测试使用 |
 | 构建 | 四个目标原生构建 `cargo build --release --locked -p app --bin pikatok`，不打包 `pikatok-report`。开发版构建步骤设置环境变量 `PIKATOK_BUILD_VERSION`（与开发版标签去掉 `v` 后完全一致，即 `X.Y.Z+<提交前 8 位>`，其中 `X.Y.Z` 是发版计划确定的基准版本，可能高于 Cargo 版本），应用据此得到当前版本号，更新检查才能判断每日构建是否已是最新；正式版构建不设，版本号取 Cargo 版本。Windows：静态 C 运行时，dumpbin 检查不依赖 VC++ 运行库。Linux：`readelf` 检查动态依赖只在工作流定义的白名单内（Ubuntu 22.04 构建，glibc ≥ 2.35） |
 | 版本来源 | 根 `Cargo.toml` 的 `[workspace.package] version`（X.Y.Z），全部成员版本一致；app 的包名 `app`、bin `pikatok`；`rust-toolchain.toml` 与工作流中的工具链版本一致 |
 | 正式版 | 标签 `vX.Y.Z`，标题 `Pikatok X.Y.Z`，设为最新版；版本须高于已发布的最高正式版 |
 | 开发版 | 标签 `v<版本>+<提交前 8 位>`，预发布；版本取最高正式版的下一个补丁号（Cargo 版本更高时取 Cargo 版本） |
-| 产物 | `pikatok-<版本>-windows-<x64\|arm64>.zip`（`pikatok.exe`、`data/builtin/`、空文件 `portable.flag`）；`pikatok-<版本>-linux-<x64\|arm64>.tar.gz`（`pikatok`、`data/builtin/`、`portable.flag`、`pikatok.desktop`、`pikatok.png`）；`SHA256SUMS`。开发版文件名中 `+` 写作 `-` |
+| 产物 | `pikatok-<版本>-windows-<x64\|arm64>.zip`（`pikatok.exe`、`data/builtin/`）；`pikatok-<版本>-linux-<x64\|arm64>.tar.gz`（`pikatok`、`data/builtin/`、`pikatok.desktop`、`pikatok.png`）；`SHA256SUMS`。开发版文件名中 `+` 写作 `-` |
 | 清理 | 无正式版时保留最新 5 个开发版；有正式版时保留 1 个回退版与正式版之后最新 4 个 |
 | 权限 | 只用内置 `github.token`，无额外机密 |
 

@@ -50,13 +50,16 @@ pub enum RepriceStatus {
 pub enum Selection {
     None,
     Unpriced(String),
+    Mapped(MappedKey),
     Model(String),
 }
 
 /// 跨视图跳转来的待处理目标（`Navigation::Pricing`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingNavigation {
-    pub provider: Option<String>,
+    pub plugin_id: String,
+    pub at: jiff::Timestamp,
+    pub price_model: Option<String>,
     pub model: String,
 }
 
@@ -178,9 +181,136 @@ pub struct VerifiedSource {
 }
 pub type SourceLabels = std::collections::BTreeMap<String, VerifiedSource>;
 
+#[derive(Clone, Debug, Default)]
+pub struct MappingData {
+    pub(super) index: Option<MatcherIndex>,
+    pub original: Option<String>,
+    pub links: Vec<pricing::ModelLink>,
+    pub maps: std::collections::BTreeMap<String, Vec<pricing::ModelMap>>,
+    pub rows: Vec<MappedRow>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MappedRow {
+    pub model: String,
+    pub requests: u64,
+    pub target: String,
+    pub following: bool,
+    pub missing: bool,
+}
+
+#[derive(Default)]
+pub struct FollowPicker {
+    pub source: String,
+    pub query: String,
+    pub target: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct MatcherIndex(pub std::sync::Arc<pricing::PriceMatcher>);
+
+impl std::fmt::Debug for MatcherIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PriceMatcher")
+    }
+}
+
+/// 映射行即使已被下一份快照替换，也能从原选择中取得所属模型。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappedKey {
+    pub(super) model: String,
+    pub(super) target: String,
+    pub(super) following: bool,
+}
+
+impl MappedRow {
+    pub(super) fn key(&self) -> MappedKey {
+        MappedKey {
+            model: self.model.clone(),
+            target: self.target.clone(),
+            following: self.following,
+        }
+    }
+    pub(super) fn matches(&self, key: &MappedKey) -> bool {
+        self.model == key.model && self.target == key.target && self.following == key.following
+    }
+}
+
+impl MappingData {
+    pub fn link(&self, name: &str) -> Option<&pricing::ModelLink> {
+        let key = name.to_lowercase();
+        self.links.iter().find(|l| l.model.to_lowercase() == key)
+    }
+
+    pub fn matcher(
+        &self,
+        table: &PriceTable,
+        prices: &PriceTable,
+    ) -> Result<pricing::PriceMatcher, String> {
+        let mut matcher = pricing::PriceMatcher::new(std::sync::Arc::new(table.clone()))
+            .with_links(&pricing::OverrideData {
+                prices: prices.clone(),
+                links: self.links.clone(),
+            })
+            .map_err(|e| e.to_string())?;
+        for (plugin, maps) in &self.maps {
+            matcher.add_maps(plugin, maps)?;
+        }
+        Ok(matcher)
+    }
+
+    pub fn classify(
+        &mut self,
+        matcher: &pricing::PriceMatcher,
+        counts: Vec<(String, String, u64)>,
+    ) -> Vec<UnpricedModelCount> {
+        let mut unknown = HashMap::<String, u64>::new();
+        let mut mapped = HashMap::<_, MappedRow>::new();
+        let now = jiff::Timestamp::now();
+        for (plugin, name, count) in counts {
+            let hit = matcher.resolve(&plugin, &name, now);
+            if hit.is_none() {
+                *unknown.entry(name.clone()).or_default() += count;
+            }
+            let missing = matcher.missing_target(&name);
+            let (target, following) = match hit {
+                Some(hit) if hit.kind == pricing::MatchKind::Linked || hit.is_estimated() => {
+                    (hit.model.id.clone(), hit.kind == pricing::MatchKind::Linked)
+                }
+                _ => continue,
+            };
+            let row = mapped
+                .entry((name.clone(), target.clone(), following))
+                .or_insert(MappedRow {
+                    model: name,
+                    requests: 0,
+                    target,
+                    following,
+                    missing,
+                });
+            row.requests += count;
+        }
+        self.rows = mapped.into_values().collect();
+        self.rows.sort_by(|a, b| {
+            b.following
+                .cmp(&a.following)
+                .then(b.requests.cmp(&a.requests))
+                .then(a.model.cmp(&b.model))
+                .then(a.target.cmp(&b.target))
+        });
+        let mut rows: Vec<_> = unknown
+            .into_iter()
+            .map(|(model, requests)| UnpricedModelCount { model, requests })
+            .collect();
+        rows.sort_by(|a, b| b.requests.cmp(&a.requests).then(a.model.cmp(&b.model)));
+        rows
+    }
+}
+
 /// 后台加载一次价格视图所需数据的结果。
 #[derive(Debug, Clone)]
 pub struct LoadedPricingData {
+    pub mapping: MappingData,
     pub builtin: PriceTable,
     pub overrides: PriceTable,
     pub effective: PriceTable,
@@ -194,7 +324,11 @@ pub struct LoadedPricingData {
 
 /// 价格视图核心状态机。
 pub struct PricingState {
+    pub(super) baseline: Option<String>,
+    pub(super) edit_seq: u64,
+    pub(super) local_error: Option<String>,
     pub load_state: LoadState,
+    pub mapping: MappingData,
     pub builtin: PriceTable,
     pub overrides: PriceTable,
     pub effective: PriceTable,
@@ -205,6 +339,7 @@ pub struct PricingState {
     pub update_error: Option<String>,
     pub source_report: crate::price_sources::FetchReport,
     pub unpriced: Vec<UnpricedModelCount>,
+    pub picker: Option<FollowPicker>,
     pub search_query: String,
     pub selection: Selection,
     pub editor: Option<EditDraft>,
@@ -218,7 +353,12 @@ pub struct PricingState {
 impl Default for PricingState {
     fn default() -> Self {
         Self {
+            baseline: None,
+            edit_seq: 0,
+            local_error: None,
             load_state: LoadState::Loading,
+            mapping: MappingData::default(),
+            picker: None,
             builtin: PriceTable { models: Vec::new() },
             overrides: PriceTable { models: Vec::new() },
             effective: PriceTable { models: Vec::new() },
@@ -243,6 +383,8 @@ impl Default for PricingState {
 impl PricingState {
     /// 应用后台加载成功的数据，并处理可能存在的跨视图跳转。
     pub fn apply_loaded(&mut self, data: LoadedPricingData, today: Date) {
+        self.local_error = None;
+        self.mapping = data.mapping;
         self.builtin = data.builtin;
         self.overrides = data.overrides;
         self.effective = data.effective;
@@ -252,21 +394,42 @@ impl PricingState {
         self.update_error = data.update_error;
         self.unpriced = data.unpriced;
         self.load_state = LoadState::Ready;
+        if let Some(picker) = &mut self.picker
+            && let Some(id) = picker.target.as_ref()
+            && (!self.effective.models.iter().any(|m| &m.id == id)
+                || self.mapping.link(id).is_some())
+        {
+            picker.target = None;
+        }
 
         if let Some(nav) = self.pending_nav.take() {
             self.apply_navigation(&nav, today);
             return;
         }
-        self.ensure_valid_selection();
+        // 外部变化只更新列表，不把仍在编辑的草稿换到一个无关的首行。
+        self.reconcile_selection(self.editor.is_some() || self.picker.is_some());
+    }
+
+    /// 只替换外部来源的抓取结果，不清除本地读取错误。
+    pub(super) fn apply_source_report(&mut self, report: crate::price_sources::FetchReport) {
+        self.source_report = report;
     }
 
     /// 应用后台加载失败状态。
     pub fn apply_load_error(&mut self, message: impl Into<String>) {
-        self.load_state = LoadState::Error(message.into());
+        if self.load_state == LoadState::Ready {
+            self.local_error = Some(message.into());
+        } else {
+            self.load_state = LoadState::Error(message.into());
+        }
     }
 
     /// 处理跨视图跳转（`Navigation::Pricing`）。
     pub fn handle_navigation(&mut self, nav: PendingNavigation, today: Date) {
+        if self.saving {
+            return;
+        }
+        self.close_picker();
         if self.load_state != LoadState::Ready {
             self.pending_nav = Some(nav);
             return;
@@ -277,31 +440,50 @@ impl PricingState {
     fn apply_navigation(&mut self, nav: &PendingNavigation, today: Date) {
         self.search_query.clear();
         self.save_error = None;
-        if let Some(existing) = self
-            .effective
-            .models
-            .iter()
-            .find(|m| m.id.eq_ignore_ascii_case(&nav.model))
+        self.cancel_edit();
+        if let Some(id) = nav.price_model.as_ref()
+            && self.effective.models.iter().any(|m| &m.id == id)
         {
-            self.selection = Selection::Model(existing.id.clone());
-            self.editor = None;
-            self.editor_errors = EditValidationErrors::default();
+            self.selection = Selection::Model(id.clone());
             return;
         }
+        if let Some(hit) = self
+            .mapping
+            .index
+            .as_ref()
+            .and_then(|index| index.0.resolve(&nav.plugin_id, &nav.model, nav.at))
+        {
+            let following = hit.kind == pricing::MatchKind::Linked;
+            self.selection = if (following || hit.is_estimated())
+                && let Some(row) = self.mapping.rows.iter().find(|row| {
+                    row.model == nav.model
+                        && row.target == hit.model.id
+                        && row.following == following
+                }) {
+                Selection::Mapped(row.key())
+            } else {
+                Selection::Model(hit.model.id.clone())
+            };
+            return;
+        }
+        self.begin_edit();
         // 未定价模型：直接进入预填的新建表单
         self.selection = Selection::Unpriced(nav.model.clone());
-        self.editor = Some(EditDraft::new_for_model(
-            &nav.model,
-            nav.provider.as_deref().unwrap_or(""),
-            today,
-        ));
+        self.editor = Some(EditDraft::new_for_model(&nav.model, "", today));
         self.editor_errors = EditValidationErrors::default();
     }
 
     /// 更新搜索关键词，若当前选中项不在过滤结果中则自动调整选中项。
     pub fn set_search_query(&mut self, query: String) {
+        if self.saving {
+            return;
+        }
+        let old = self.selection.clone();
         self.search_query = query;
         self.ensure_valid_selection();
+        if self.selection != old {
+            self.cancel_edit();
+        }
     }
 
     /// 过滤后的未定价模型列表。
@@ -311,6 +493,142 @@ impl PricingState {
             .iter()
             .filter(|item| q.is_empty() || item.model.to_lowercase().contains(&q))
             .collect()
+    }
+
+    pub fn filtered_mapped(&self) -> Vec<&MappedRow> {
+        let q = self.search_query.trim().to_lowercase();
+        self.mapping
+            .rows
+            .iter()
+            .filter(|r| r.model.to_lowercase().contains(&q) || r.target.to_lowercase().contains(&q))
+            .collect()
+    }
+
+    pub fn selected_name(&self) -> Option<&str> {
+        match &self.selection {
+            Selection::None => None,
+            Selection::Unpriced(s) | Selection::Model(s) => Some(s),
+            Selection::Mapped(key) => Some(&key.model),
+        }
+    }
+
+    pub(super) fn close_picker(&mut self) {
+        if self.picker.take().is_some() {
+            self.baseline = None;
+            self.save_error = None;
+        }
+    }
+
+    fn begin_edit(&mut self) {
+        self.close_picker();
+        self.edit_seq = self.edit_seq.wrapping_add(1);
+        self.baseline = self.mapping.original.clone();
+    }
+
+    pub fn start_follow(&mut self) {
+        if self.saving
+            || self.editor.is_some()
+            || self
+                .selected_name()
+                .is_none_or(|n| self.private_rows.contains_key(n))
+        {
+            return;
+        }
+        self.begin_edit();
+        if let Some(name) = self.selected_name() {
+            self.picker = Some(FollowPicker {
+                source: name.to_owned(),
+                target: self.mapping.link(name).map(|l| l.target.clone()),
+                query: String::new(),
+            });
+            self.save_error = None;
+        }
+    }
+
+    pub fn options(&self) -> Vec<&PriceModel> {
+        let Some(picker) = &self.picker else {
+            return vec![];
+        };
+        let q = picker.query.trim().to_lowercase();
+        let source = picker.source.to_lowercase();
+        self.effective
+            .models
+            .iter()
+            .filter(|m| {
+                m.id.to_lowercase() != source
+                    && self.mapping.link(&m.id).is_none()
+                    && [&m.id, &m.name, &m.provider]
+                        .iter()
+                        .any(|s| s.to_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
+    pub fn can_follow(&self) -> bool {
+        self.picker
+            .as_ref()
+            .filter(|p| self.selected_name() == Some(p.source.as_str()))
+            .and_then(|p| p.target.as_ref())
+            .is_some_and(|id| self.options().iter().any(|m| &m.id == id))
+    }
+
+    pub fn choose_follow(&mut self, index: i32, relative: bool) {
+        if self.saving {
+            return;
+        }
+        let options = self.options();
+        let current = self
+            .picker
+            .as_ref()
+            .and_then(|p| p.target.as_ref())
+            .and_then(|id| options.iter().position(|m| &m.id == id));
+        let idx = if relative {
+            current.map_or(0, |i| (i as i32 + index).clamp(0, options.len() as i32 - 1))
+        } else {
+            index
+        };
+        if let Some(id) = options.get(idx as usize).map(|m| m.id.clone()) {
+            self.picker.as_mut().unwrap().target = Some(id);
+            self.save_error = None;
+        }
+    }
+
+    fn check_refreshed_edit(&self, source: &str, target: Option<&str>) -> Result<(), String> {
+        if (self.editor.is_some() || self.picker.is_some())
+            && self.mapping.original != self.baseline
+        {
+            let current = super::parse_snapshot(self.mapping.original.as_deref())
+                .map_err(|e| crate::tr!("保存价格覆盖失败：{}", e))?;
+            super::check_edit_conflict(self.baseline.as_deref(), &current, source, target)?;
+        }
+        Ok(())
+    }
+
+    pub fn prepare_link(
+        &self,
+        name: &str,
+        target: Option<String>,
+    ) -> Result<pricing::OverrideData, String> {
+        if self.override_error.is_some() {
+            return Err(crate::tr!("保存价格覆盖失败：请先修复损坏的覆盖文件"));
+        }
+        self.check_refreshed_edit(name, target.as_deref())?;
+        let mut next = pricing::OverrideData {
+            prices: self.overrides.clone(),
+            links: self.mapping.links.clone(),
+        };
+        if let Some(target) = target {
+            next.set_link(pricing::ModelLink {
+                model: name.into(),
+                target,
+            })
+            .map_err(|_| {
+                crate::tr!("不能链式跟随：目标已跟随其他模型，或当前模型正被其他模型跟随")
+            })?;
+        } else {
+            next.unlink(name);
+        }
+        Ok(next)
     }
 
     /// 过滤后的已定价模型列表。
@@ -348,11 +666,15 @@ impl PricingState {
 
     /// 选中过滤后列表中的未定价项。
     pub fn select_unpriced_index(&mut self, index: usize) {
+        if self.saving {
+            return;
+        }
         if let Some(model) = self
             .filtered_unpriced()
             .get(index)
             .map(|item| item.model.clone())
         {
+            self.close_picker();
             self.selection = Selection::Unpriced(model);
             self.editor = None;
             self.editor_errors = EditValidationErrors::default();
@@ -362,7 +684,11 @@ impl PricingState {
 
     /// 选中过滤后列表中的已定价模型。
     pub fn select_model_index(&mut self, index: usize) {
+        if self.saving {
+            return;
+        }
         if let Some(id) = self.filtered_models().get(index).map(|m| m.id.clone()) {
+            self.close_picker();
             self.selection = Selection::Model(id);
             self.editor = None;
             self.editor_errors = EditValidationErrors::default();
@@ -370,11 +696,15 @@ impl PricingState {
         }
     }
 
-    /// 键盘上下方向键移动左栏选中项（跨越未定价与已定价两个分组）。
+    /// 键盘上下方向键移动左栏选中项（依次跨越未定价、估算与指定、已定价）。
     pub fn move_selection(&mut self, delta: i32) {
+        if self.saving {
+            return;
+        }
         if self.editor.is_some() || delta == 0 {
             return;
         }
+        self.close_picker();
         let unpriced: Vec<Selection> = self
             .filtered_unpriced()
             .into_iter()
@@ -385,7 +715,15 @@ impl PricingState {
             .into_iter()
             .map(|m| Selection::Model(m.id.clone()))
             .collect();
-        let all: Vec<Selection> = unpriced.into_iter().chain(models).collect();
+        let all: Vec<Selection> = unpriced
+            .into_iter()
+            .chain(
+                self.filtered_mapped()
+                    .into_iter()
+                    .map(|r| Selection::Mapped(r.key())),
+            )
+            .chain(models)
+            .collect();
         if all.is_empty() {
             self.selection = Selection::None;
             return;
@@ -424,6 +762,10 @@ impl PricingState {
 
     /// 打开新建模型表单。
     pub fn start_new_model(&mut self, today: Date) {
+        if self.saving {
+            return;
+        }
+        self.begin_edit();
         self.editor = Some(EditDraft::new_for_model("", "", today));
         self.editor_errors = EditValidationErrors::default();
         self.save_error = None;
@@ -431,8 +773,12 @@ impl PricingState {
 
     /// 为当前选中的未定价模型打开添加价格表单。
     pub fn start_add_selected_unpriced(&mut self, today: Date) {
-        if let Selection::Unpriced(model) = &self.selection {
-            self.editor = Some(EditDraft::new_for_model(model, "", today));
+        if self.saving {
+            return;
+        }
+        if let Selection::Unpriced(model) = self.selection.clone() {
+            self.begin_edit();
+            self.editor = Some(EditDraft::new_for_model(&model, "", today));
             self.editor_errors = EditValidationErrors::default();
             self.save_error = None;
         }
@@ -440,10 +786,14 @@ impl PricingState {
 
     /// 编辑当前选中的已定价模型。
     pub fn start_edit_selected(&mut self) {
+        if self.saving {
+            return;
+        }
         if matches!(&self.selection,Selection::Model(id) if self.private_rows.contains_key(id)) {
             return;
         }
         if let Some(model) = self.selected_model().cloned() {
+            self.begin_edit();
             self.editor = Some(EditDraft::from_price_model(&model));
             self.editor_errors = EditValidationErrors::default();
             self.save_error = None;
@@ -455,6 +805,8 @@ impl PricingState {
         if self.saving {
             return;
         }
+        self.close_picker();
+        self.baseline = None;
         self.editor = None;
         self.editor_errors = EditValidationErrors::default();
         self.save_error = None;
@@ -468,6 +820,10 @@ impl PricingState {
             return None;
         }
         let draft = self.editor.as_ref()?;
+        if let Err(error) = self.check_refreshed_edit(draft.id.trim(), None) {
+            self.save_error = Some(error);
+            return None;
+        }
         let (model, errors) = validate_draft(draft, &self.effective);
         self.editor_errors = errors;
         let Some(model) = model else {
@@ -504,7 +860,8 @@ impl PricingState {
         Ok((next_overrides, merged))
     }
 
-    /// 保存覆盖表成功后的状态提交。
+    /// 模拟完整快照到达后的表单提交；运行时只发布后台装载的完整快照。
+    #[cfg(test)]
     pub fn commit_saved(
         &mut self,
         overrides: PriceTable,
@@ -555,8 +912,13 @@ impl PricingState {
     }
 
     fn ensure_valid_selection(&mut self) {
+        self.reconcile_selection(false);
+    }
+
+    fn reconcile_selection(&mut self, hold_owner: bool) {
         let valid = match &self.selection {
             Selection::None => false,
+            Selection::Mapped(key) => self.filtered_mapped().iter().any(|r| r.matches(key)),
             Selection::Unpriced(name) => self
                 .filtered_unpriced()
                 .iter()
@@ -566,10 +928,40 @@ impl PricingState {
         if valid {
             return;
         }
-        if let Some(first_model) = self.filtered_models().first() {
+        if let Some(name) = self.selected_name()
+            && let Some(row) = self
+                .filtered_mapped()
+                .into_iter()
+                .filter(|r| r.model == name)
+                .max_by_key(|r| {
+                    (
+                        r.following
+                            && self
+                                .mapping
+                                .link(name)
+                                .is_some_and(|l| l.target.eq_ignore_ascii_case(&r.target)),
+                        matches!(&self.selection, Selection::Mapped(k) if k.target == r.target),
+                        r.requests,
+                    )
+                })
+        {
+            self.selection = Selection::Mapped(row.key());
+        } else if let Some(name) = self.selected_name()
+            && self.filtered_unpriced().iter().any(|r| r.model == name)
+        {
+            self.selection = Selection::Unpriced(name.into());
+        } else if let Some(name) = self.selected_name()
+            && self.filtered_models().iter().any(|r| r.id == name)
+        {
+            self.selection = Selection::Model(name.into());
+        } else if hold_owner {
+            // 仍允许用户看到原草稿或冲突错误；主动取消后再回到可见的项目。
+        } else if let Some(first_model) = self.filtered_models().first() {
             self.selection = Selection::Model(first_model.id.clone());
         } else if let Some(first_unpriced) = self.filtered_unpriced().first() {
             self.selection = Selection::Unpriced(first_unpriced.model.clone());
+        } else if let Some(row) = self.filtered_mapped().first() {
+            self.selection = Selection::Mapped(row.key());
         } else {
             self.selection = Selection::None;
         }
@@ -651,13 +1043,12 @@ impl EditDraft {
 
 /// 在覆盖表中新增或替换指定 `id` 的模型条目。
 pub fn upsert_override(overrides: &PriceTable, model: PriceModel) -> PriceTable {
-    let mut models = overrides.models.clone();
-    if let Some(existing) = models.iter_mut().find(|item| item.id == model.id) {
-        *existing = model;
-    } else {
-        models.push(model);
-    }
-    PriceTable { models }
+    let mut data = pricing::OverrideData {
+        prices: overrides.clone(),
+        links: Vec::new(),
+    };
+    data.set_price(model);
+    data.prices
 }
 
 /// 从覆盖表中移除指定 `id` 的模型条目。

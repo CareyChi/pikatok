@@ -1,5 +1,6 @@
 // 标签 / 徽标：中性、强调、错误、正常四种色调；描边样式用于档位徽标；长文本截断。
 import { Theme } from "../theme.slint";
+import { CenterText } from "center_text.slint";
 
 export enum TagTone {
     neutral,
@@ -57,15 +58,13 @@ export component Tag {
         padding-left: Theme.space_8;
         padding-right: Theme.space_8;
         alignment: center;
-        Text {
+        CenterText {
             text: root.text;
             color: root.fg;
             font-size: Theme.font_size_xs;
             font-family: Theme.font_ui;
-            wrap: no-wrap;
             overflow: elide;
             max-width: 200px;
-            vertical-alignment: center;
         }
     }
 }

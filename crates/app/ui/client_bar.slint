@@ -3,6 +3,7 @@
 // 数据与回调放在 ClientBarData，由 src/bridge/main_window/client_bar.rs 接入。
 import { FocusPolicy } from "widgets/focus_policy.slint";
 import { Theme } from "theme.slint";
+import { CenterText } from "widgets/center_text.slint";
 import { Easing } from "widgets/easing.slint";
 import { LetterMark } from "widgets/letter_mark.slint";
 
@@ -30,9 +31,9 @@ export global ClientBarData {
     // 选中的插件标识；空串为“全部”。
     in-out property <string> selected_plugin_id: "";
 
-    // 按钮固定宽度与按钮间距（ui.md §4.1）：普通按钮宽 72，“全部”按钮宽 108，按钮之间不留空隙
-    out property <length> button_width: 72px;
-    out property <length> all_button_width: 108px;
+    // 按钮固定宽度与按钮间距（ui.md §4.1）：普通按钮宽 79，“全部”按钮宽 135，按钮之间不留空隙
+    out property <length> button_width: 79px;
+    out property <length> all_button_width: 135px;
     out property <length> button_spacing: Theme.zero;
 
     // 拖拽交换：拖动中的按钮序号与落点序号，-1 表示没有；drag_moved 表示已浮起（长按或超过阈值）。
@@ -42,6 +43,9 @@ export global ClientBarData {
 
     in-out property <length> drag-x;
     in-out property <length> grab-x;
+    in-out property <length> pointer-win-x;
+    in-out property <length> pointer-win-y;
+    in-out property <length> live-x;
     in-out property <string> drag-id;
     in-out property <int> return-index: -1;
     in-out property <length> return-x;
@@ -56,7 +60,7 @@ export global ClientBarData {
             && self.drag_index < self.items.length && self.items[self.drag_index].plugin_id == self.drag-id {
             self.return-index = self.drag_index;
             self.return-id = self.drag-id;
-            self.return-x = max(self.all_button_width, self.drag-x - self.grab-x);
+            self.return-x = max(self.all_button_width, self.live-x);
         }
         if self.drag_index > 0 {
             self.drag-cancelled = true;
@@ -65,6 +69,7 @@ export global ClientBarData {
         self.drop_index = -1;
         self.drag-id = "";
         self.drag_moved = false;
+        self.drag-inside = true;
     }
     // Rendered above the main shell clip; coordinates are absolute within the window.
     in-out property <length> lift-x;
@@ -89,15 +94,15 @@ export global ClientBarData {
     }
 
     // 指针落在按钮行内的 x 处时，对应的落点按钮序号（就近取按钮中心）。
-    // x 是按钮行坐标，按钮行不留左边距；第 0 项宽 108，其余按钮宽 72。
+    // x 是按钮行坐标，按钮行不留左边距；第 0 项宽 135，其余按钮宽 79。
     pure public function drop_at(x: length) -> int {
-        // 第 0 项中心 54，第 1 项中心 144；两个中心的中点是 99，越过它就近第 1 项。
+        // 第 0 项中心 67.5，第 1 项中心 174.5；两个中心的中点是 121，越过它就近第 1 项。
         let first_center: length = ClientBarData.all_button_width * 0.5;
         let second_center: length = ClientBarData.all_button_width + ClientBarData.button_width * 0.5;
         if (x < (first_center + second_center) * 0.5) {
             return 0;
         }
-        // 其余按钮等宽，中心间距与步长相同：第 i 项中心 108 + 72*(i-1) + 36。
+        // 其余按钮等宽，中心间距与步长相同：第 i 项中心 135 + 79*(i-1) + 39.5。
         let step: length = ClientBarData.button_width + ClientBarData.button_spacing;
         return 1 + max(0, Math.floor((x - second_center + step * 0.5) / step));
     }
@@ -109,6 +114,8 @@ component ClientFace {
     i-column := VerticalLayout {
         padding: Theme.zero;
         padding-top: Theme.client_bar_pad_top * root.magnification;
+        padding-left: Theme.space_4 * root.magnification;
+        padding-right: Theme.space_4 * root.magnification;
         spacing: Theme.space_8 * root.magnification;
         alignment: center;
 
@@ -123,25 +130,23 @@ component ClientFace {
                 size: Theme.client_icon_size * root.magnification;
             }
 
-            if root.item.plugin_id == "" : Text {
+            if root.item.plugin_id == "" : CenterText {
                 text: root.item.name;
                 color: Theme.text;
                 font-size: Theme.font_size_lg * root.magnification;
                 font-family: Theme.font_ui;
                 font-weight: Theme.font_weight_strong;
-                wrap: no-wrap;
-                vertical-alignment: center;
+                horizontal-alignment: center;
             }
         }
 
-        Text {
+        CenterText {
             text: root.item.cost;
             color: Theme.text;
             font-size: Theme.font_size_md * root.magnification;
             font-family: Theme.font_mono;
             font-weight: Theme.font_weight_strong;
             horizontal-alignment: center;
-            wrap: no-wrap;
             // 多币种拼接后放不下时省略，不改变按钮宽度。
             overflow: elide;
         }
@@ -158,7 +163,10 @@ component ClientButton {
     in property <bool> draggable: true;
 
     in property <length> scroll-x;
-    in property <length> viewport-width;
+    in property <length> window-width;
+    in property <length> window-height;
+    in property <length> row-abs-x;
+    in property <length> row-abs-y;
     out property <bool> hovered: i-touch.has-hover;
 
     // 键盘焦点落到本按钮上
@@ -181,13 +189,16 @@ component ClientButton {
         ClientBarData.plugin_selected(root.item.plugin_id);
     }
 
-    // 命中先看可视区，而不是可滚动的内容范围；松手也独立使用事件当下的坐标。
+    // 拖动有效范围：横坐标在窗口内、纵坐标在 0 到窗口内高度 40%（含标题栏）；松手也独立使用事件当下的坐标。
     function locate-drop(mx: length, my: length) {
         let content-x = root.x + mx;
-        let visible-x = root.scroll-x + content-x;
+        let win-x = root.row-abs-x + root.scroll-x + content-x;
+        let win-y = root.row-abs-y + my;
+        ClientBarData.pointer-win-x = win-x;
+        ClientBarData.pointer-win-y = win-y;
         ClientBarData.drag-x = content-x;
-        let inside = visible-x >= Theme.zero && visible-x < root.viewport-width
-            && my >= Theme.zero && my < root.height;
+        let inside = win-x >= Theme.zero && win-x < root.window-width
+            && win-y >= Theme.zero && win-y <= root.window-height * 0.4;
         if ClientBarData.drag-inside != inside {
             ClientBarData.drag-inside = inside;
         }
@@ -212,7 +223,7 @@ component ClientButton {
         let source-id = ClientBarData.items[source].plugin_id;
         let target-id = ClientBarData.items[target].plugin_id;
         if !Theme.reduce_motion {
-            ClientBarData.return-x = max(ClientBarData.all_button_width, ClientBarData.drag-x - ClientBarData.grab-x);
+            ClientBarData.return-x = max(ClientBarData.all_button_width, ClientBarData.live-x);
             ClientBarData.return-id = source-id;
             ClientBarData.return-index = target;
         }
@@ -222,6 +233,7 @@ component ClientButton {
         ClientBarData.drop_index = -1;
         ClientBarData.drag-id = "";
         ClientBarData.drag_moved = false;
+        ClientBarData.drag-inside = true;
     }
 
     private property <bool> release-was-lifted: false;
@@ -238,7 +250,7 @@ component ClientButton {
         x: root.shift;
         width: root.width;
         opacity: root.lifted || (ClientBarData.return-index == root.index && root.item.plugin_id == ClientBarData.return-id) || (root.index > 0 && ClientBarData.motion-items.length > 0) ? 0 : 1;
-        background: Theme.hover_fill.mix(Theme.transparent_color, root.hover-level);
+        background: Theme.hover_surface.mix(Theme.transparent_color, root.hover-level);
         ClientFace { item: root.item; }
     }
 
@@ -253,9 +265,14 @@ component ClientButton {
                 ClientBarData.drag-cancelled = false;
                 ClientBarData.drag-id = root.draggable ? root.item.plugin_id : "";
                 ClientBarData.drag_index = root.draggable ? root.index : -1;
+                ClientBarData.pointer-win-x = root.row-abs-x + root.scroll-x + root.x + self.mouse-x;
+                ClientBarData.pointer-win-y = root.row-abs-y + self.mouse-y;
                 ClientBarData.drag-inside = true;
                 ClientBarData.grab-x = self.mouse-x;
                 ClientBarData.drag-x = root.x + self.mouse-x;
+                if !(ClientBarData.return-index == root.index && ClientBarData.return-id == root.item.plugin_id) {
+                    ClientBarData.live-x = root.x;
+                }
                 ClientBarData.drop_index = -1;
                 ClientBarData.drag_moved = false;
             } else if event.kind == PointerEventKind.cancel && ClientBarData.drag_index == root.index {
@@ -264,7 +281,11 @@ component ClientButton {
                 root.release-was-lifted = ClientBarData.drag_moved;
                 if ClientBarData.drag_moved {
                     root.locate-drop(self.mouse-x, self.mouse-y);
-                    root.commit-drag();
+                    if ClientBarData.drag-inside {
+                        root.commit-drag();
+                    } else {
+                        ClientBarData.cancel-drag();
+                    }
                 } else {
                     ClientBarData.drag_index = -1;
                     ClientBarData.drop_index = -1;
@@ -336,7 +357,7 @@ export component ClientTip inherits Rectangle {
 
     i-text := Text {
         x: Theme.space_8;
-        y: Theme.space_4;
+        y: Theme.space_4 + Theme.text-shift(self.font-size);
         width: self.preferred-width;
         height: self.preferred-height;
         text: root.text;
@@ -353,7 +374,7 @@ export component ClientDragOverlay inherits Rectangle {
     visible: ClientBarData.lift-active && root.slot > 0 && root.slot < ClientBarData.items.length;
     width: ClientBarData.button_width * root.scale;
     height: Theme.client_bar_height * root.scale;
-    background: Theme.surface;
+    background: Theme.surface.mix(Theme.transparent_color, ClientBarData.lift-alpha);
     border-color: Theme.charge.with-alpha(ClientBarData.lift-alpha);
     border-width: Theme.border_width;
     ClientFace {
@@ -364,7 +385,15 @@ export component ClientDragOverlay inherits Rectangle {
 
 export component ClientBar {
     in property <bool> external-drag-overlay;
+    in property <length> window-width: root.width;
+    in property <length> window-height: root.height;
     height: Theme.client_bar_height;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: Theme.surface;
+    }
 
     // 悬停提示的软件名、位置与显隐状态，由调用方用 ClientTip 画出
     out property <string> tip-text: root.tip-last-text;
@@ -516,8 +545,34 @@ export component ClientBar {
         }
     }
 
+    // 拖动中窗口尺寸变化时，按最新窗口宽高重新判定指针是否在有效范围内（0..40% 高、窗口宽内）。
+    private property <bool> pointer-in-range:
+        ClientBarData.pointer-win-x >= Theme.zero
+        && ClientBarData.pointer-win-x < root.window-width
+        && ClientBarData.pointer-win-y >= Theme.zero
+        && ClientBarData.pointer-win-y <= root.window-height * 0.4;
+    changed pointer-in-range => {
+        if root.drag-lifted {
+            let inside = root.pointer-in-range;
+            if ClientBarData.drag-inside != inside {
+                ClientBarData.drag-inside = inside;
+            }
+            if inside {
+                let target = ClientBarData.drop_at(ClientBarData.drag-x);
+                let next-drop = target > 0 && target < ClientBarData.items.length ? target : -1;
+                if ClientBarData.drop_index != next-drop {
+                    ClientBarData.drop_index = next-drop;
+                }
+            } else if ClientBarData.drop_index != -1 {
+                ClientBarData.drop_index = -1;
+            }
+        }
+    }
+
     // 浮起与回落共用同一个元素与 lift 程度量；静止时不读取 animation-tick。
     private property <bool> drag-lifted: root.drag-valid && ClientBarData.drag_moved;
+    private property <bool> drag-inside: ClientBarData.drag-inside;
+    private property <bool> in-away-mode: root.drag-lifted && !root.drag-inside;
     private property <bool> drag-returning: ClientBarData.return-index > 0
         && ClientBarData.return-index < ClientBarData.items.length
         && ClientBarData.items[ClientBarData.return-index].plugin_id == ClientBarData.return-id;
@@ -527,21 +582,47 @@ export component ClientBar {
     private property <float> lift-u: !root.lifting || Theme.motion_lift == 0ms ? 1
         : clamp((animation-tick() - root.lift-started) / Theme.motion_lift, 0, 1);
     private property <float> lift-eased: 1 - (1 - root.lift-u) * (1 - root.lift-u) * (1 - root.lift-u);
-    private property <float> last-lift: 1;
+    private property <bool> drag-away: false;
+    private property <duration> away-started;
+    private property <length> away-from-x: Theme.zero;
+    private property <float> away-from-lift: 0;
+    private property <float> away-u: !root.drag-away || Theme.motion_reorder == 0ms ? 1
+        : clamp((animation-tick() - root.away-started) / Theme.motion_reorder, 0, 1);
+    private property <float> away-eased: 1 - (1 - root.away-u) * (1 - root.away-u) * (1 - root.away-u);
+    private property <bool> catching: false;
+    private property <duration> catch-started;
+    private property <length> catch-offset: Theme.zero;
+    private property <float> catch-u: !root.catching || Theme.motion_reorder == 0ms ? 1
+        : clamp((animation-tick() - root.catch-started) / Theme.motion_reorder, 0, 1);
+    private property <float> catch-eased: 1 - (1 - root.catch-u) * (1 - root.catch-u) * (1 - root.catch-u);
     private property <bool> returning: false;
     private property <duration> return-started;
     private property <float> return-from-lift: 0;
     private property <float> return-u: !root.returning || Theme.motion_reorder == 0ms ? 1
         : clamp((animation-tick() - root.return-started) / Theme.motion_reorder, 0, 1);
     private property <float> return-eased: 1 - (1 - root.return-u) * (1 - root.return-u) * (1 - root.return-u);
+    private property <float> live-lift: 0;
     private property <float> lift: root.drag-returning
         ? root.return-from-lift * (1 - root.return-eased)
-        : root.drag-lifted
-            ? (root.lifting ? root.lift-from + (1 - root.lift-from) * root.lift-eased : 1)
-            : 0;
+        : root.in-away-mode
+            ? (root.drag-away ? root.away-from-lift * (1 - root.away-eased) : 0)
+            : root.drag-lifted
+                ? (root.lifting ? root.lift-from + (1 - root.lift-from) * root.lift-eased : 1)
+                : 0;
     changed lift-u => {
         if root.lifting && root.lift-u >= 1 {
             root.lifting = false;
+        }
+    }
+    changed away-u => {
+        if root.drag-away && root.away-u >= 1 {
+            root.drag-away = false;
+        }
+    }
+    changed catch-u => {
+        if root.catching && root.catch-u >= 1 {
+            root.catching = false;
+            root.catch-offset = Theme.zero;
         }
     }
     changed return-u => {
@@ -555,11 +636,58 @@ export component ClientBar {
             ClientBarData.return-id = "";
         }
     }
+    changed drag-inside => {
+        if root.drag-lifted {
+            if !root.drag-inside {
+                let prev-x = root.catching
+                    ? root.clamped-drag-x + root.catch-offset * (1 - root.catch-eased)
+                    : root.clamped-drag-x;
+                let prev-lift = root.lifting
+                    ? root.lift-from + (1 - root.lift-from) * root.lift-eased
+                    : 1;
+                root.catching = false;
+                root.catch-offset = Theme.zero;
+                root.lifting = false;
+                root.away-from-x = prev-x;
+                root.away-from-lift = prev-lift;
+                if Theme.motion_reorder > 0ms {
+                    root.away-started = animation-tick();
+                    root.drag-away = true;
+                } else {
+                    root.drag-away = false;
+                }
+            } else {
+                let home-x = root.slot-x(ClientBarData.drag_index);
+                let prev-x = root.drag-away
+                    ? root.away-from-x + (home-x - root.away-from-x) * root.away-eased
+                    : home-x;
+                let prev-lift = root.drag-away
+                    ? root.away-from-lift * (1 - root.away-eased)
+                    : 0;
+                root.drag-away = false;
+                root.catch-offset = prev-x - root.clamped-drag-x;
+                if Theme.motion_reorder > 0ms && root.catch-offset != Theme.zero {
+                    root.catch-started = animation-tick();
+                    root.catching = true;
+                } else {
+                    root.catching = false;
+                    root.catch-offset = Theme.zero;
+                }
+                root.lift-from = prev-lift;
+                if Theme.motion_lift > 0ms && prev-lift < 1 {
+                    root.lift-started = animation-tick();
+                    root.lifting = true;
+                } else {
+                    root.lifting = false;
+                }
+            }
+        }
+    }
     changed drag-lifted => {
         if root.drag-lifted {
             if root.drag-returning && ClientBarData.return-id == ClientBarData.drag-id {
-                let resume-x = root.overlay-base-x;
-                let resume-lift = root.lift;
+                let resume-x = ClientBarData.live-x;
+                let resume-lift = root.live-lift;
                 ClientBarData.grab-x = ClientBarData.drag-x - resume-x;
                 root.lift-from = resume-lift;
             } else {
@@ -570,28 +698,39 @@ export component ClientBar {
                 ClientBarData.return-index = -1;
                 ClientBarData.return-id = "";
             }
-            root.last-lift = 1;
+            root.drag-away = false;
+            root.catching = false;
+            root.catch-offset = Theme.zero;
             if Theme.motion_lift > 0ms {
                 root.lift-started = animation-tick();
                 root.lifting = true;
             } else {
                 root.lifting = false;
             }
+            root.live-lift = root.lift;
+            ClientBarData.live-x = root.overlay-base-x;
         } else if !root.drag-returning {
-            root.last-lift = root.lifting ? root.lift-from + (1 - root.lift-from) * root.lift-eased : 1;
             root.lifting = false;
             root.lift-from = 0;
+            root.drag-away = false;
+            root.catching = false;
+            root.catch-offset = Theme.zero;
         }
     }
     changed drag-returning => {
         if root.drag-returning {
-            root.return-from-lift = root.lifting
-                ? root.lift-from + (1 - root.lift-from) * root.lift-eased
-                : root.last-lift;
+            let from-lift = root.live-lift;
+            root.drag-away = false;
+            root.catching = false;
+            root.catch-offset = Theme.zero;
             root.lifting = false;
             root.lift-from = 0;
-            root.last-lift = 1;
-            if Theme.motion_reorder > 0ms {
+            if from-lift <= 0 && root.clamped-return-x == root.slot-x(ClientBarData.return-index) {
+                root.returning = false;
+                ClientBarData.return-index = -1;
+                ClientBarData.return-id = "";
+            } else if Theme.motion_reorder > 0ms {
+                root.return-from-lift = from-lift;
                 root.return-started = animation-tick();
                 root.returning = true;
             } else {
@@ -603,19 +742,40 @@ export component ClientBar {
             root.returning = false;
         }
     }
+    private property <length> max-slot-x: max(
+        ClientBarData.all_button_width,
+        root.slot-x(max(1, ClientBarData.items.length - 1))
+    );
     private property <length> clamped-drag-x: clamp(
         ClientBarData.drag-x - ClientBarData.grab-x,
         ClientBarData.all_button_width,
-        max(ClientBarData.all_button_width, i-flick.content-width - ClientBarData.button_width)
+        root.max-slot-x
     );
     private property <length> clamped-return-x: clamp(
         ClientBarData.return-x,
         ClientBarData.all_button_width,
-        max(ClientBarData.all_button_width, i-flick.content-width - ClientBarData.button_width)
+        root.max-slot-x
     );
     private property <length> overlay-base-x: root.drag-returning
         ? root.clamped-return-x + (root.slot-x(ClientBarData.return-index) - root.clamped-return-x) * root.return-eased
-        : root.clamped-drag-x;
+        : root.in-away-mode
+            ? (root.drag-away
+                ? root.away-from-x + (root.slot-x(ClientBarData.drag_index) - root.away-from-x) * root.away-eased
+                : root.slot-x(ClientBarData.drag_index))
+            : (root.catching
+                ? root.clamped-drag-x + root.catch-offset * (1 - root.catch-eased)
+                : root.clamped-drag-x);
+    changed overlay-base-x => {
+        if root.drag-overlay-active {
+            ClientBarData.live-x = root.overlay-base-x;
+        }
+    }
+    changed lift => {
+        if root.drag-overlay-active {
+            root.live-lift = root.lift;
+        }
+        ClientBarData.lift-alpha = root.lift;
+    }
     private property <float> target-scale: Theme.reduce_motion ? 1 : Theme.drag_scale;
     private property <float> overlay-scale: 1 + (root.target-scale - 1) * root.lift;
 
@@ -697,11 +857,13 @@ export component ClientBar {
         if root.drag-overlay-active {
             // A stationary long-press may not change either coordinate binding.
             // Establish the world-space geometry before exposing the root overlay.
-            ClientBarData.lift-x = root.absolute-position.x + i-flick.content-x + root.overlay-base-x;
-            ClientBarData.lift-y = root.absolute-position.y;
+            ClientBarData.lift-x = root.lift-x;
+            ClientBarData.lift-y = root.lift-y;
             ClientBarData.lift-index = root.overlay-index;
             ClientBarData.lift-scale = root.overlay-scale;
             ClientBarData.lift-alpha = root.lift;
+            root.live-lift = root.lift;
+            ClientBarData.live-x = root.overlay-base-x;
             root.tip-last-text = root.overlay-name;
             root.tip-last-x = root.overlay-content-x;
             root.tip-sliding = false;
@@ -791,11 +953,11 @@ export component ClientBar {
                 width: root.line-width;
                 height: round(Theme.client_bar_height * root.sel-fill / 1phx) * 1phx;
                 y: Theme.client_bar_height - self.height;
-                background: Theme.charge_off;
+                background: Theme.select_soft;
             }
             i-row := HorizontalLayout {
                 padding-left: Theme.zero;
-                padding-right: Theme.space_16;
+                padding-right: Theme.zero;
                 spacing: Theme.zero;
                 alignment: start;
 
@@ -806,7 +968,10 @@ export component ClientBar {
                     // “全部”固定在最左，不可拖动
                     draggable: index > 0;
                     scroll-x: i-flick.content-x;
-                    viewport-width: i-flick.width;
+                    window-width: root.window-width;
+                    window-height: root.window-height;
+                    row-abs-x: root.absolute-position.x;
+                    row-abs-y: root.absolute-position.y;
                     init => { if self.selected { root.pick(index); } }
                     changed selected => { if self.selected { root.pick(index); } }
                     private property <string> tip-item-id: item.plugin_id;
@@ -860,7 +1025,6 @@ export component ClientBar {
     changed lift-x => { ClientBarData.lift-x = root.lift-x; }
     changed lift-y => { ClientBarData.lift-y = root.lift-y; }
     changed overlay-scale => { ClientBarData.lift-scale = root.overlay-scale; }
-    changed lift => { ClientBarData.lift-alpha = root.lift; }
     changed overlay-index => { ClientBarData.lift-index = root.overlay-index; }
     if !root.external-drag-overlay : ClientDragOverlay {
         x: i-flick.content-x + root.overlay-base-x - (self.width - ClientBarData.button_width) / 2;

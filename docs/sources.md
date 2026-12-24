@@ -28,7 +28,6 @@
 | `copilot-cli` | GitHub Copilot CLI | jsonl | — | 暂缓（[pending.md](pending.md) P11） |
 | `workbuddy` | WorkBuddy | jsonl | — | 已核实（2026-12-07，客户端版本未核实） |
 | `codebuddy` | CodeBuddy CLI | jsonl | — | 已核实（2026-12-07，CodeBuddy CLI 2.189.0） |
-| `codebuddy-ide` | CodeBuddy IDE 插件 | json | — | Windows 已实测；Linux 路径已按源码核实（2026-12-24），未实测 |
 | `deepseek-harness` | DeepSeek Harness | jsonl（含 zstd） | — | 已核实（2026-12-07，客户端版本未核实） |
 | `raccoon-work` | 商汤小浣熊 | jsonl | — | 已核实（2026-12-10，Windows 客户端 1.3.0） |
 | `box-agent` | Box-Agent | jsonl | — | 已核实（2026-12-10，Windows CLI，版本未核实） |
@@ -47,7 +46,7 @@
 | `codex` | `token_usage_record` 与触发它的任务开始、用户消息或工具输出的时间差 | 无：只有整轮任务的数据 | `token_count` 写在对应的 `token_usage_record` 之后（抽样 112/112），其自身时间不用于计时；没有 `token_usage_record` 的旧日志不提供 |
 | `zcode` | `completed_at` 与 `started_at` 的时间差 | 无 | 本机没有该客户端的数据，仅用样本核对 |
 
-`opencode` 的消息起止时间包含工具执行，`mcode` 只有整轮时间，`antigravity`、`qoder-cn`、`codebuddy-ide` 等没有可用数据，都不提供。
+`opencode` 的消息起止时间包含工具执行，`mcode` 只有整轮时间，`antigravity`、`qoder-cn` 等没有可用数据，都不提供。
 
 ### 2.1 `claude-code`
 
@@ -187,7 +186,7 @@
 - token（输入含缓存，据数值分布推断）：`input` = `/message/usage/input_tokens` − `cache_read_input_tokens` − `cache_creation_input_tokens`；`cache_read` = `cache_read_input_tokens`；`output` = `output_tokens`。非零行中 `input_tokens` 均不小于 `cache_read_input_tokens`，据此推断输入含缓存，未经客户端统计或官方文档直接核实。`cache_creation_input_tokens` 及其 `cache_creation/ephemeral_*` 子字段在全部数据中为 0，缓存写入的映射与扣减口径未经实测。
 - 去重：`message/id`（全部用量行存在；顶层没有 `requestId` 字段，不设回退键），`max`。同一 id 重复出现的行用量全为 0，非零行中未见重复。
 - 积分：`usage/credits` 不映射为费用，不映射为 `reported_cost`。积分不是 token；多数积分消耗对应的请求没有 token 记录，积分不能替代 token 统计。
-- 模型：非零行的模型为客户端内部标识，按原样入库，由清单 `prices_json` 对应到真实模型计价（2026-12-23 核对）。依据为本机 `.auth/dynamic-texts.json` 的 `modelSelector.item.*`、2026-12-05 会话日志中的显示名，第三方映射表（[qoder-model-map](https://github.com/Alzeros/qoder-model-map)、[tokens-qoder-model-rename](https://github.com/yulimfish/tokens-qoder-model-rename)）仅作旁证；Qoder 官方文档没有公布内部标识。
+- 模型：非零行的模型为客户端内部标识，按原样入库，由清单 `model_map` 对应到真实模型计价（2026-12-23 核对）。依据为本机 `.auth/dynamic-texts.json` 的 `modelSelector.item.*`、2026-12-05 会话日志中的显示名，第三方映射表（[qoder-model-map](https://github.com/Alzeros/qoder-model-map)、[tokens-qoder-model-rename](https://github.com/yulimfish/tokens-qoder-model-rename)）仅作旁证；Qoder 官方文档没有公布内部标识。
   - `dfmodel`：DeepSeek-Flash，描述为 DeepSeek-V4.1-Flash；自 DeepSeek V4.1 Flash 上线（2026-09-10）起计价，按其峰谷时段。
   - `mmodel_latest`：MiniMax-M4；该标识随版本换指模型，自本机日志确认的 2026-12-05（北京时间零点）起计价，更早的不推定。
   - `qmodel_latest`：Qwen4-Max；自正式发布日 2026-11-16 起计价。2026-12-05 的日志没有与显示名成对的记录，当日对应关系由缓存与第三方时间线推断。缓存读 0.075 取自[阿里云国际站公告](https://www.alibabacloud.com/blog/603783)（2026-11-16）的隐式缓存命中价，公告未写明地域；显式缓存写入价官方只给出约数，不录。
@@ -216,7 +215,7 @@
 - 文件：`projects/*/*.jsonl` 与 `projects/*/*/subagents/*.jsonl`。
 - 记录：带 `providerData/rawUsage` 的事件，实测类型为 `function_call`、`message`、`model-usage`。`providerData/usage` 与之逐条一致；`message/usage` 与之同时出现，不使用。
 - token（`prompt_tokens` 含缓存）：缓存读取 `prompt_cache_hit_tokens`、`cache_read_input_tokens`、`cached_tokens`、`prompt_tokens_details/cached_tokens` 中的最大值（`max`）；缓存写 `prompt_cache_write_tokens` 或 `cache_creation_input_tokens`；`input` = `prompt − 缓存读 − 缓存写`；`output` = `completion_tokens`（已含思考）；`reasoning` = `completion_thinking_tokens` 或 `completion_tokens_details/reasoning_tokens`。`prompt_tokens` = `prompt_cache_hit_tokens` + `prompt_cache_miss_tokens` 对全部记录成立；`prompt_tokens_details/cached_tokens` 与 hit 一致；缓存写入相关字段本机全为 0。
-- 模型：`providerData/model`，即计价模型名。`requestModelId` 与之常有差异，不使用。去掉 `custom-local:` 前缀（`regex`），本机未见该前缀。
+- 模型：`providerData/model`，即计价模型名。`requestModelId` 与之常有差异，不使用。`custom-local:` 前缀按原样入库，计价时由 `model_map` 去掉；本机未见该前缀。
 - 子代理：按文件位置区分（子代理文件与主会话文件为两个数据流）。`providerData/isSubAgent` 只在部分子代理记录中为 `true`，不完整，不用于判定。
 - 会话：`type` = `model-usage` 的记录没有 `sessionId`，取同文件内此前记录的会话（本机每个文件只含一个会话）。
 - 去重：会话 + 事件 `id`，本机用量记录中唯一，无重复。
@@ -233,25 +232,12 @@
 - 记录：带 `providerData/rawUsage` 的事件。`type` = `message` 中有一条形状不同（只含 `inputTokens`、`outputTokens`、`totalTokens` 等，全为 0，无 `prompt_tokens`），插件跳过。
 - 用量来源：以 `rawUsage` 为准，不回退 `providerData/usage`。本机所有用量记录均有 `rawUsage`；`providerData/usage` 有 13 条与之不一致，这些记录的 `model_calls` 输出之和与 `rawUsage` 的 `completion_tokens` 一致。
 - token（`prompt_tokens` 含缓存）：缓存读取 `prompt_cache_hit_tokens`、`cache_read_input_tokens`、`cached_tokens`、`prompt_tokens_details/cached_tokens` 中的最大值（`max`，本机等于 `prompt_cache_hit_tokens`）；缓存写 `prompt_cache_write_tokens` 或 `cache_creation_input_tokens`（本机全为 0）；`input` = `prompt − 缓存读 − 缓存写`；`output` = `completion_tokens`（已含思考）；`reasoning` = `completion_thinking_tokens` 或 `completion_tokens_details/reasoning_tokens`。`prompt_tokens` = hit + miss 对全部记录成立。
-- 模型：`providerData/model`，即计价模型名。`requestModelId` 与之有差异，不使用。本机未见 `custom-local:` 前缀，插件按规则去掉。
+- 模型：`providerData/model`，即计价模型名。`requestModelId` 与之有差异，不使用。本机未见 `custom-local:` 前缀，处理同上。
 - 去重：会话 + `providerData/messageId` + `providerData/stepSeq`，`ignore`。`type` = `model-usage` 的记录没有会话，取同文件上文的会话。重复键的记录用量与模型完全相同（本机 3 组）。
 - 时间：顶层 `timestamp`（unix 毫秒）。
 - 额度相关（未接入）：`providerData/rawUsage/quota`（含 `model`、`percent`、`reset_at`）。
 - 积分：`rawUsage/credit` 为积分，不映射为费用。
 - 核实记录（2026-12-07）：`plugin run` 解析失败 0 条，逐行比对与期望一致；插件合计等于 `rawUsage.total_tokens` 之和。客户端 `providerData/usage` 汇总与之的差额，由 3 条无 `providerData/usage` 的记录与上述 13 条不一致记录完全解释。混元 hy3、hy4 系列与 step-5 等按内置价格表计价（2026-12-19）；DeepSeek 中有原厂报价的型号按 [pricing.md](pricing.md) 的时段与生效历史计算，未公布的型号不计价。
-
-### 2.14 `codebuddy-ide`
-
-- 状态：Windows 用量已实测（2026-12-07）；Linux 路径按源码核实，未实测。
-- 根目录：Windows `{local_data}/CodeBuddyExtension`（实测存在，下含 `Cache`、`Data`、`Logs`）；Linux 固定为 `{home}/.local/share/CodeBuddyExtension`，不随 `XDG_DATA_HOME` 改变。依据（2026-12-24）：npm `@tencent-ai/codebuddy-code` 2.191.6 的 `FilePathServiceImpl.getBasePath()`；未发现用户可改的位置设置，Linux 未实测。
-- 用量文件：`Data/**/history/*/*/index.json`（`json`，`records = "/requests"`）。会话列表 `history/*/index.json` 只提供 §2.19 的名称，不产出用量；`.index_bak.json` 和 `history` 下的消息文件不用于用量统计。
-- 记录：`/state` = `complete` 且 `/usage` 为对象。`usage` 只出现在 `complete` 请求上，`running`、`canceled` 请求没有。请求 `type` 实测为 `craft`、`system-inject`，不按此字段过滤。
-- token：`input` = `inputTokens − cacheTokens − cachedWriteTokens`；`cache_read` = `cacheTokens`；`cache_write_5m` = `cachedWriteTokens`（本机全为 0）；`output` = `outputTokens`。`totalTokens` = `inputTokens + outputTokens` 对全部 `complete` 请求成立，即 `inputTokens` 含缓存；`cachedMissTokens` = `inputTokens − cacheTokens − cachedWriteTokens` 同样成立。`credit`、`lastTokens` 不映射。
-- 时间：请求的 `startedAt`（unix 毫秒，`complete` 请求全部存在）。请求对象没有完成时间。
-- 模型：请求对象与 `index.json` 均无模型字段。模型在同一会话目录的消息文件中：`extra` 为字符串化的 JSON，含 `modelId`、`modelName`、`requestId`（对应索引中的请求 id）与 `statsSnapshot`。用量规则不跨文件拼接这些请求字段，模型记为 `unknown`（未定价）；§2.19 的跨文件关联只用于会话命名。
-- 去重：请求 `id`，`replace`。本机请求 id 唯一，文件之间无重复。
-- 与客户端统计对照：消息中的 `statsSnapshot`（客户端写入）与索引 `usage` 对照，52 条有快照的 `complete` 请求的 `inputTokens`、`cachedInputTokens`、`outputTokens` 逐条一致；另 2 条 `complete` 请求没有快照。`statsSnapshot.thinkingTokens` 与 `outputTokens` 的包含关系未核实，不映射推理字段。
-- 核实记录（2026-12-07）：`plugin run --usage` 只读运行，解析失败 0 条；预览与独立复算一致。
 
 ### 2.15 `deepseek-harness`
 
@@ -314,7 +300,6 @@
 | `antigravity` | `antigravity-cli/conversation_summaries.db` 的 `conversation_summaries.title`，按 `conversation_id` 关联 | brain 日志的 `USER_INPUT.content`：包装格式只取 `<USER_REQUEST>` 内文本，普通用户文本也可用；父会话为摘要表 `parent_conversation_id`。 |
 | `codebuddy`、`workbuddy` | `type = "ai-title"` 的 `aiTitle`，与首条用量的位置无关 | 用户 `message.content` 中类型为 `input_text` 的块，兼容 `text`；子代理文件在 `projects/<项目>/<父会话>/subagents/` 时，父标识取中间的会话目录，不取项目目录。该父路径以 WorkBuddy 本机结构核实；CodeBuddy 本机无子代理文件，不把同格式样本算作实机证据。 |
 | `qoder-cn` | `ai-title.aiTitle`；仅在实际有该记录时使用 | 首条 `user.message.content`，排除系统注入、工具返回。 |
-| `codebuddy-ide` | `history/<项目>/index.json` 的 `conversations[].name`，按该项 `id` 匹配请求索引所在的会话目录 | 独立的 `messages/*.json` 没有可靠的首条提示词来源，不从文件扫描顺序猜测。原生名称缺失时按会话标识显示；列表文件本身不产生请求。 |
 | `kimi-code` | 会话目录 `state.json` 中 `isCustomTitle = true` 的 `title` | 同字段在 `isCustomTitle = false` 时只作为短名；wire 的 `agent.message.appended` 中真实用户内容也可提供短名。 |
 | `deepseek-harness` | `type = "session/title"` 的 `data.title`，不取 `session/title-llm-request` | `user/message` 的 `data.content`；父标识取会话头的 `parentSession`。明文、zstd 使用相同记录结构。 |
 | `raccoon-work` | 不用 `session.start` 的固定 `data.title` | 只取 `turn.input` 的 `data.content`、`data.prompt` 或 `data.title` 作为提示词短名。 |
@@ -341,7 +326,6 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | CodeBuddy、WorkBuddy | message、reasoning、function_call、function_call_result；主文件优先于 subagents |
 | Kimi Code、DeepSeek Harness | 前者 agent.message.appended 中的完整消息；后者 user/message、assistant/message、tool/call、tool/result，不从上下文重放或请求快照重复取消息 |
 | MCode、OpenCode | 分别从 local_runtime_message_rows 与 session_message 按 session_id 绑定参数，按记录序号稳定读取；只读，不把相邻会话放进结果 |
-| CodeBuddy IDE | 索引旁 messages/*.json，已核对 role、message、createdAt；不把字符串化的 extra 或选区上下文当作聊天正文 |
 | Gemini CLI | 本机**未实机核实**。参考[官方 ChatRecordingTypes](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/services/chatRecordingTypes.ts)；按 user/gemini、content、thoughts 与 toolCalls 映射，JSONL 与旧版 messages 数组都有虚构样本。按[官方记录读取器](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/services/chatRecordingService.ts)的语义处理同标识替换、内容/工具结果补丁、批量删除、重排和撤回，并支持初始与新版消息数组快照，其他元数据不展示 |
 
 ### 推理强度与会话标识
@@ -356,9 +340,9 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | `pi` | 助手的 `/message/thinkingLevel` 优先，缺失时取文件内最近 `thinking_level_change` 的 `/thinkingLevel` |
 | `deepseek-harness` | `model/selection` 的 `/data/reasoningEffort` 优先，缺失时取 `request/header` 的 `/data/header/config/reasoningEffort` |
 | `qoder-cn` | 文件内 `runtime-config` 的 `/reasoningEffort` |
-| `antigravity` | 仅取原始模型名末尾的 `-low`、`-medium`、`-high`、`-xhigh`；未验证的其他后缀不作为强度 |
+| `antigravity` | 取原始模型名末尾的最后一个强度词（`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`thinking`），该客户端固定附加，只拆一个；`minimal`、`max`、`thinking` 未在本机日志中见到。没有强度词时不拆 |
 
-其他插件不填强度。`box-agent`、`raccoon-work` 的会话标识取顶层 `/session_id`。记录内没有会话标识的 `antigravity`、`kimi-code`、`codebuddy-ide` 从声明路径中的会话目录名取得标识（后者为 `index.json` 所在目录），不取项目目录或请求 ID。
+其他插件不填强度。`box-agent`、`raccoon-work` 的会话标识取顶层 `/session_id`。记录内没有会话标识的 `antigravity`、`kimi-code` 从声明路径中的会话目录名取得标识，不取项目目录或请求 ID。
 
 ## 3. 额度插件
 
@@ -482,7 +466,6 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | `box-agent` | [直链](https://avatars.githubusercontent.com/u/5978574?s=512) | 128 px、透明底 | 单色 | 浅灰底按亮度抠除，黑色线稿转为纯黑加 alpha | 2026-12-22 |
 | `claude-code` | [来源页](https://code.claude.com/docs/en/overview)（`site-logo-dark.svg` 字标中的星芒路径） | 128 px、透明底 | 彩色 | 取官方 SVG 星芒矢量渲染，`#d97757`，去深色底板 | 2026-12-22 |
 | `codebuddy` | [直链](https://download.codebuddy.cn/web/website/d14c01b13d4f1e11154cda61d6d103b1ffa0c01e/assets/logo.svg) | 128 px、透明底 | 彩色 | 官方圆形标志原样渲染，四角透明，满幅 | 2026-12-22 |
-| `codebuddy-ide` | [直链](https://download.codebuddy.cn/web/website/d14c01b13d4f1e11154cda61d6d103b1ffa0c01e/assets/logo.svg) | 128 px、透明底 | 彩色 | 官方圆形标志原样渲染，四角透明，满幅 | 2026-12-22 |
 | `codex` | [直链](https://openai.com/favicon.svg) | 128 px、透明底 | 单色 | 只保留花结路径，去圆底，纯黑 | 2026-12-22 |
 | `deepseek` | [直链](https://www.deepseek.com/favicon.ico) | 128 px、透明底 | 彩色 | 裁掉透明留白，保留品牌蓝 | 2026-12-22 |
 | `deepseek-harness` | [直链](https://raw.githubusercontent.com/deepseek-ai/deepseek-harness/master/apps/web/public/favicon.svg) | 128 px、透明底 | 单色 | 官方黑色鲸矢量渲染 | 2026-12-22 |
@@ -528,8 +511,8 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | `grok-build` | 原厂，[xAI](https://docs.x.ai/developers/models.md) | 重定向只允许到 `docs.grok.com`；文本标准价和严格小于 200,000 的整单档，其他层级走快照 |
 | `kimi-code` | 原厂，[Moonshot](https://platform.kimi.ai/docs/pricing/chat) | 匿名页面内嵌静态行，分别取不同型号及缓存时长，不运行页面脚本 |
 | `mcode`、`minimax-coding` | 原厂，[MiniMax](https://platform.minimax.io/docs/pricing/overview.md) | 国际自营实时推理；不把 US Hosting (by partners) 或同表第三方当原厂；另取 MiniMax 转售 DeepSeek-V4.1-Flash-1214 两档，限 `minimax/` 命名空间，时窗及节假日同 DeepSeek，已核对的历史 M3 标准/优先价留在快照 |
-| `qoder-cn` | 母公司的原厂来源，[阿里云国际百炼](https://www.alibabacloud.com/help/en/model-studio/model-pricing.md) | 只取新加坡表明确标为 International 的通义千问等价价，不是 Qoder Credits 或自有账单；不套给其他原厂模型。内部标识的价格另由 `prices_json` 按各自原厂国际价给出（§2.11） |
-| `codebuddy`、`codebuddy-ide`、`workbuddy` | 母公司的原厂来源，[腾讯混元](https://www.tencentcloud.com/document/product/1300/78937) | 仅自有 Hy 文本模型国际目录价，包含缓存读；其他厂商和套餐折扣不从此表带入 |
+| `qoder-cn` | 母公司的原厂来源，[阿里云国际百炼](https://www.alibabacloud.com/help/en/model-studio/model-pricing.md) | 只取新加坡表明确标为 International 的通义千问等价价，不是 Qoder Credits 或自有账单；不套给其他原厂模型。内部标识由 `model_map` 对应到标准模型（§2.11） |
+| `codebuddy`、`workbuddy` | 母公司的原厂来源，[腾讯混元](https://www.tencentcloud.com/document/product/1300/78937) | 仅自有 Hy 文本模型国际目录价，包含缓存读；其他厂商和套餐折扣不从此表带入 |
 | `raccoon-work` | 原厂，[SenseTime](https://www.sensetime.com/en/news/sensenova-6-9-flash-20261216-1725) | 6.9 Flash 英文官方每百万 USD 报价；自营模型不与转售模型或账户积分混为一谈 |
 | `stepfun` | 原厂，[阶跃星辰](https://platform.stepfun.ai/docs/en/guides/pricing/details) | 英文页明示按百万 token 的推理模型；TTS/分钟/字符价不录 |
 | `xiaomi-mimo`、`xiaomi-mimo-token-plan` | 原厂，[小米 MiMo](https://mimo.mi.com/docs/en-US/price/pay-as-you-go) | Overseas → Real-time API，不匹配 Batch、中国区、音频或套餐配额 |

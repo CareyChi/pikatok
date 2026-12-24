@@ -18,7 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use app::platform::file_key;
 use app::pricing_sync::{
-    effective_plugin_price_table, load_price_layers, load_source_layer, pricing_policy,
+    effective_plugin_price_table, load_layers_with_links, load_source_layer, pricing_policy,
 };
 use app::resources;
 use app::usage::{UsageConfig, WriterSink, read_file_states, read_plugin_rows, spawn_report_usage};
@@ -32,7 +32,7 @@ use plugin::{
     BuiltinPlugin, Environment, HostInfo, InputType, Manifest, PluginKind, PluginSource,
     PluginStatus, UserRoot, compare_digests, load_plugins, parse_manifest, validate,
 };
-use pricing::{PriceTable, PricingPolicy, make_pricer_with_policy, parse_overrides};
+use pricing::{PriceTable, PricingPolicy, make_pricer_with_matcher, parse_overrides};
 use quota::{FetchCtx, QuotaEngine, SecretError, SecretStore, SystemCredentialReader, UreqClient};
 use serde_json::{Map, Value, json};
 use store::spawn_writer;
@@ -358,19 +358,24 @@ fn single_plugin_pricer(
     manifest: &Manifest,
     plugin_prices: Option<Arc<PriceTable>>,
 ) -> Result<Pricer, pricing::PriceError> {
-    let mut prices = BTreeMap::new();
-    if let Some(embedded) = plugin_prices {
-        let table = effective_plugin_price_table(
+    let table = if let Some(embedded) = plugin_prices {
+        Arc::new(effective_plugin_price_table(
             &context.prices,
             None,
             &embedded,
             manifest.plugin.prices_priority,
-        )?;
-        prices.insert(manifest.plugin.id.clone(), Arc::new(table));
+        )?)
+    } else {
+        context.prices.clone()
+    };
+    let mut matcher = pricing::PriceMatcher::new(table);
+    if let Some(rules) = &manifest.pricing {
+        matcher
+            .add_maps(&manifest.plugin.id, &rules.model_map)
+            .expect("validated model_map");
     }
-    Ok(make_pricer_with_policy(
-        Arc::clone(&context.prices),
-        prices,
+    Ok(make_pricer_with_matcher(
+        Arc::new(matcher),
         pricing_policy(true, std::iter::once(manifest)),
     ))
 }
@@ -440,7 +445,9 @@ fn summary(
     err: &mut dyn Write,
 ) -> Result<bool, Box<dyn Error>> {
     let mut builtin = Vec::new();
+    let mut maps = BTreeMap::new();
     let mut plugin_prices = BTreeMap::new();
+    let mut owners = BTreeMap::new();
     let mut policy = PricingPolicy::default();
     let mut valid = true;
     for dir in &args.plugins {
@@ -449,10 +456,14 @@ fn summary(
             Ok((manifest, prices)) => {
                 let rules = pricing_policy(true, std::iter::once(&manifest));
                 policy.plugin_rules.extend(rules.plugin_rules);
+                owners.extend(app::pricing_sync::plugin_price_owners([&manifest]));
                 let id = manifest.plugin.id;
+                if let Some(pricing) = manifest.pricing {
+                    maps.insert(id.clone(), pricing.model_map);
+                }
                 match prices {
                     Some(table) => {
-                        plugin_prices.insert(id.clone(), (table, manifest.plugin.prices_priority));
+                        plugin_prices.insert(id.clone(), table);
                     }
                     None => {
                         plugin_prices.remove(&id);
@@ -481,7 +492,7 @@ fn summary(
     }
     let empty = PriceTable { models: Vec::new() };
     let source = if trusted { &layer.table } else { &empty };
-    let (prices, overrides, override_error) = load_price_layers(&data.path, source);
+    let (prices, overrides, override_error) = load_layers_with_links(&data.path, source);
     if let Some(error) = override_error {
         writeln!(err, "用户覆盖价格无效：{error}")?;
     }
@@ -508,6 +519,13 @@ fn summary(
                 .filter(|p| p.authorized())
                 .filter_map(|p| p.manifest.as_ref()),
         );
+        owners = app::pricing_sync::plugin_price_owners(
+            plugins
+                .iter()
+                .filter(|p| p.authorized())
+                .filter_map(|p| p.manifest.as_ref()),
+        );
+        maps = app::price_sources::model_maps(&plugins);
         for plugin in plugins {
             if plugin.source == PluginSource::User {
                 plugin_prices.remove(&plugin.id);
@@ -515,8 +533,7 @@ fn summary(
                     let manifest = plugin.manifest.as_ref().expect("已授权插件有清单");
                     match plugin_price_table(manifest) {
                         Ok(Some(table)) => {
-                            plugin_prices
-                                .insert(plugin.id, (table, manifest.plugin.prices_priority));
+                            plugin_prices.insert(plugin.id, table);
                         }
                         Ok(None) => {}
                         Err(problem) => {
@@ -531,22 +548,24 @@ fn summary(
             return Ok(false);
         }
     }
-    let mut effective = BTreeMap::new();
-    for (id, (plugin_prices, priority)) in plugin_prices {
-        if !trusted && !priority {
-            continue;
-        }
-        effective.insert(
-            id,
-            Arc::new(effective_plugin_price_table(
-                source,
-                overrides.as_ref(),
-                &plugin_prices,
-                priority,
-            )?),
-        );
+    let mut prices = prices;
+    for (id, plugin_prices) in plugin_prices {
+        prices = Arc::new(app::pricing_sync::append_plugin_prices(
+            &prices,
+            overrides.as_ref().map(|d| &d.prices),
+            &plugin_prices,
+            &id,
+            &owners,
+        )?);
     }
-    let pricer = make_pricer_with_policy(prices, effective, policy);
+    let mut matcher = pricing::PriceMatcher::new(prices);
+    if let Some(data) = overrides {
+        matcher = matcher.with_links(&data)?;
+    }
+    for (id, rules) in maps {
+        matcher.add_maps(&id, &rules)?;
+    }
+    let pricer = make_pricer_with_matcher(Arc::new(matcher), policy);
     let writer = spawn_writer(connection, pricer, context.tz.clone())?;
     let usage = spawn_report_usage(UsageConfig {
         db_path: db.clone(),
@@ -2810,7 +2829,7 @@ quota = [
     }
 
     #[test]
-    fn run_usage_prefers_manifest_prices_only_when_flagged() {
+    fn run_usage_keeps_global_prices_even_when_flagged() {
         let work = TempDir::new("pikatok-report-test-plugin-prices").expect("临时目录");
         let manifest_path = work.path().join(MANIFEST_FILE);
         copy_manifest(work.path());
@@ -2837,7 +2856,7 @@ quota = [
             context(None),
         );
         assert_eq!(code, 0, "{out}{err}");
-        assert!(out.contains("金额：USD 0.034400000"), "{out}");
+        assert!(out.contains("金额：USD 0.029400000"), "{out}");
     }
 
     #[test]

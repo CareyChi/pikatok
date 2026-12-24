@@ -4,6 +4,7 @@
 // 数据与回调放在 OverviewData，由 src/bridge/main_window/overview.rs 接入。
 import { FocusPolicy, ReleaseTouchArea } from "../widgets/focus_policy.slint";
 import { Theme } from "../theme.slint";
+import { CenterText } from "../widgets/center_text.slint";
 import { Easing } from "../widgets/easing.slint";
 import { MetricCell } from "../widgets/metric_cell.slint";
 import { RangeChart, RangeBar } from "../widgets/range_chart.slint";
@@ -41,13 +42,11 @@ export global OverviewData {
     callback quota_redraw();
 }
 
-component OverviewLabel inherits Text {
+component OverviewLabel inherits CenterText {
     color: Theme.text_dim;
     font-size: Theme.font_size_sm;
     font-family: Theme.font_ui;
-    wrap: no-wrap;
     overflow: elide;
-    vertical-alignment: center;
 }
 
 export component OverviewView inherits Rectangle {
@@ -127,7 +126,8 @@ export component OverviewView inherits Rectangle {
         SessionData.section_y = root.section-top; SessionData.section_height = root.section-size;
         SessionData.progress = root.reveal; SessionData.phase = root.clock-phase;
     } }
-    background: Theme.bg;
+    // 浅色分层：读数、图表与订阅额度用 surface；深色保持原 bg 外观。
+    background: Theme.bg.mix(Theme.surface, Theme.shade);
     clip: true;
 
     // 底层滚轮转发：上半区空白与未处理滚轮的控件将滚轮落到这里，统一交由表格滚动
@@ -322,9 +322,9 @@ export component OverviewView inherits Rectangle {
                             y: Theme.zero;
                             width: i-readouts.sel-w;
                             height: parent.height;
-                            background: Theme.charge_off;
+                            background: Theme.select_soft;
                         }
-                        if !OverviewData.loaded : Text {
+                        if !OverviewData.loaded : CenterText {
                             width: 100%;
                             height: 100%;
                             text: OverviewData.failed ? @tr("读取失败") : @tr("加载中");
@@ -332,7 +332,6 @@ export component OverviewView inherits Rectangle {
                             font-size: Theme.font_size_md;
                             font-family: Theme.font_ui;
                             horizontal-alignment: center;
-                            vertical-alignment: center;
                         }
 
                         metric0 := MetricCell {
@@ -492,9 +491,9 @@ export component OverviewView inherits Rectangle {
                     VerticalLayout {
                         spacing: Theme.space_4;
 
-                        // 标题画在块外（见 i-title），此处留位，额度块的位置不变
+                        // 标题画在块外（见 i-title），此处按原 sm 字号留位，额度块的位置不变
                         Rectangle {
-                            height: i-title.preferred-height;
+                            height: i-title-slot.preferred-height;
                         }
 
                         if OverviewData.quota_failed : Text {
@@ -524,21 +523,34 @@ export component OverviewView inherits Rectangle {
                     }
                 }
 
-                // 块标题：比改版前上移 4（ui.md §4.4）。
-                // 画在块的裁剪区之外，块与额度块的位置不变。
-                i-title := OverviewLabel {
-                    x: i-top.right_x;
-                    y: -Theme.space_4;
-                    width: min(self.preferred-width, max(Theme.zero, parent.width - self.x - Theme.space_8 - Theme.space_24));
+                // 按原 sm 字号测量占位高度，使额度块与下方账户位置不随标题放大变化
+                i-title-slot := OverviewLabel {
+                    x: Theme.zero;
+                    y: Theme.zero;
+                    visible: false;
                     text: @tr("订阅额度");
                 }
 
-                // 刷新额度图标按钮：放在标题文字右侧 5 px 处，垂直居中；不改变标题行高度。
+                // 块标题：字号与时间范围按钮相同（ui.md §4.4）；增高部分向上占用留白，
+                // 下沿沿用原位，但为上方 28px 刷新按钮及其焦点环留足空间。
+                i-title := OverviewLabel {
+                    x: i-top.right_x;
+                    y: max(
+                        Theme.control_height / 2 + Theme.focus_ring_width - Theme.space_12 - self.height / 2,
+                        i-title-slot.preferred-height - Theme.space_4 - self.height
+                    );
+                    width: min(self.preferred-width, max(Theme.zero, parent.width - self.x - Theme.space_8 - Theme.control_height));
+                    height: self.preferred-height;
+                    font-size: Theme.font_size_lg;
+                    text: @tr("订阅额度");
+                }
+
+                // 刷新额度图标按钮：放在标题文字右侧（抵消按钮内边距增大后与原可见间距一致），垂直居中；不改变标题行高度。
                 i-refresh-btn := Rectangle {
-                    x: i-title.x + i-title.width + 5px;
+                    x: i-title.x + i-title.width + Theme.space_4;
                     y: i-title.y + (i-title.height - self.height) / 2;
-                    width: Theme.space_24;
-                    height: Theme.space_24;
+                    width: Theme.control_height;
+                    height: Theme.control_height;
                     border-radius: Theme.radius_control;
                     forward-focus: i-refresh-focus;
                     accessible-role: button;
@@ -554,7 +566,7 @@ export component OverviewView inherits Rectangle {
                         duration: i-refresh-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover;
                         easing: ease-out;
                     }
-                    background: Theme.hover_fill.mix(Theme.transparent_color, self.hover_t);
+                    background: Theme.hover_fill.mix(Theme.hover_surface, Theme.shade).mix(Theme.transparent_color, self.hover_t);
 
                     private property <bool> refreshing: OverviewData.quota_refreshing;
                     private property <bool> reduced: Theme.reduce_motion;
@@ -610,10 +622,10 @@ export component OverviewView inherits Rectangle {
 
                     Path {
                         x: (parent.width - self.width) / 2;
-                        // 补偿箭头墨迹高于圆弧及文字基线差，使两者墨迹中心对齐。
-                        y: (parent.height - self.height) / 2 + 2px;
-                        width: Theme.icon_size;
-                        height: Theme.icon_size;
+                        // 箭头墨迹高于圆弧（viewbox 中心 8，墨迹中心约 7.05），按图标尺寸比例下移使可见中心与已居中的标题对齐。
+                        y: (parent.height - self.height) / 2 + 1px * (self.height / Theme.icon_size);
+                        width: Theme.icon_size + 2px;
+                        height: Theme.icon_size + 2px;
                         viewbox-x: 0;
                         viewbox-y: 0;
                         viewbox-width: 16;
@@ -622,7 +634,7 @@ export component OverviewView inherits Rectangle {
                         stroke: parent.reduced && parent.refreshing
                             ? Theme.charge
                             : Theme.text.mix(Theme.text_mid, parent.hover_t);
-                        stroke-width: Theme.icon_stroke;
+                        stroke-width: Theme.icon_stroke * (self.width / Theme.icon_size);
                         stroke-line-cap: LineCap.round;
                         stroke-line-join: LineJoin.round;
                         commands: root.refresh_icon_path(parent.spin-angle);

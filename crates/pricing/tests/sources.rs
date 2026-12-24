@@ -71,19 +71,48 @@ fn json_wildcards_map_providers_without_floating_or_reseller_leaks() {
         "provider_map":{"origin":{"provider":"example","first_party":true},"retail":{"provider":"retailer","first_party":false}}
     }));
     let body = br#"{"origin":{"models":{"sample":{"cost":{"input":1e-6,"output":"0.000003"}}}},
-        "retail":{"models":{"sample":{"cost":{"input":9e-6,"output":1e-5}}}},
+        "retail":{"models":{"only":{"cost":{"input":2e-6,"output":3e-6}},"zero":{"cost":{"input":0,"output":0}},"sample":{"cost":{"input":9e-6,"output":1e-5}}}},
         "unknown":{"models":{"sample":{"cost":{"input":8e-6,"output":9e-6}}}}}"#;
     let table = extract(&source, body, date(2026, 12, 22)).unwrap();
     let matcher = PriceMatcher::new(table.into());
+    assert_eq!(
+        matcher.find(None, "only").unwrap().0.groups[0].tiers[0].input,
+        Some(2_000_000)
+    );
+    assert!(matcher.find(None, "zero").is_none());
     let first = matcher.find(None, "sample").unwrap().0;
     let reseller = matcher.find(Some("retailer"), "sample").unwrap().0;
     assert_eq!(first.groups[0].tiers[0].input, Some(1_000_000));
-    assert_eq!(reseller.groups[0].tiers[0].input, Some(9_000_000));
+    assert_eq!(reseller, first);
     assert_eq!(matcher.find(Some("example"), "sample").unwrap().0, first);
     assert!(
         matcher
             .find(Some("retail"), "sample")
             .is_some_and(|(m, _)| m.id == first.id)
+    );
+}
+
+#[test]
+fn resale_alias_replaces_only_the_last_segment() {
+    let source = spec(serde_json::json!({
+        "first_party": false, "aliases": {"branded": "canonical-v1"}
+    }));
+    let body = br#"{"items":[
+        {"model":"upstream/catalog/branded","input":1,"output":2},
+        {"model":"upstream/catalog/unmapped","input":3,"output":4}
+    ]}"#;
+    let table = extract(&source, body, date(2026, 12, 22)).unwrap();
+    let matches = |id| &table.models.iter().find(|m| m.id == id).unwrap().matches;
+    assert_eq!(
+        matches("example/upstream/catalog/canonical-v1").as_slice(),
+        [
+            "example/upstream/catalog/branded",
+            "example/upstream/catalog/canonical-v1"
+        ]
+    );
+    assert_eq!(
+        matches("example/upstream/catalog/unmapped").as_slice(),
+        ["example/upstream/catalog/unmapped"]
     );
 }
 
@@ -211,7 +240,7 @@ fn only_the_same_full_boundary_can_fill_cache_and_fallback_fills_other_service()
         r#"{"from":"2025-01-01","input":"1","output":"2"},
         {"from":"2026-06-01","service_tier":"priority","input":"9","output":"10"}"#,
     );
-    let mismatched = history(
+    let mut mismatched = history(
         r#"{"from":"2025-01-01","prompt_max":5,"input":"3","output":"5","cache_read":"1"},
         {"from":"2025-01-01","input":"9","output":"10","cache_read":"3"},
         {"from":"2025-01-01","service_tier":"batch","input":"4","output":"10"}"#,
@@ -220,7 +249,11 @@ fn only_the_same_full_boundary_can_fill_cache_and_fallback_fills_other_service()
         r#"{"from":"2025-01-01","input":"6","output":"7","cache_read":"0.6"},
         {"from":"2025-01-01","service_tier":"batch","input":"8","output":"10"}"#,
     );
+    mismatched.models[0].id = "outer/reseller/SAMPLE".into();
+    mismatched.models[0].provider = "reseller".into();
     let merged = merge_price_layers(&[&primary, &mismatched, &matching]).unwrap();
+    assert_eq!(merged.models.len(), 1);
+    assert_eq!(merged.models[0].id, "sample");
     let find = |service| {
         merged.models[0]
             .groups
@@ -457,4 +490,89 @@ fn small_source_cannot_amplify_span_text_or_cell_count_past_the_table_budget() {
             ))
         ));
     }
+}
+
+#[test]
+fn provider_order_beats_alphabetical_order_and_free_resale() {
+    let source: SourceSpec = serde_json::from_str(
+        r#"{
+        "id":"catalog","provider":"catalog","first_party":false,"format":"json",
+        "url":"https://example.com/catalog","rows":"/items",
+        "fields":{"model":"/model","provider":"/vendor","input":"/i","output":"/o"},
+        "provider_map":{
+            "z":{"provider":"z","first_party":false},
+            "a":{"provider":"a","first_party":false}
+        }
+    }"#,
+    )
+    .unwrap();
+    let body = br#"{"items":[
+        {"vendor":"a","model":"one/demo_v1","i":2,"o":3},
+        {"vendor":"z","model":"two/Demo.V1","i":1,"o":3},
+        {"vendor":"z","model":"other","i":0,"o":0},
+        {"vendor":"a","model":"other","i":4,"o":5}
+    ]}"#;
+    let table = extract(&source, body, date(2026, 12, 22)).unwrap();
+    let merged = merge_price_layers(&[&table]).unwrap();
+    assert_eq!(merged.models.len(), 2);
+    let matcher = PriceMatcher::new(merged.into());
+    let demo = matcher.find(None, "demo-v1").unwrap().0;
+    assert_eq!(demo.id, "demo.v1");
+    assert_eq!(demo.provider, "z");
+    assert_eq!(matcher.find(Some("z"), "other").unwrap().0.provider, "a");
+}
+
+#[test]
+fn merge_preserves_every_builtin_id() {
+    let table = parse_price_table(include_str!("../data/prices.json")).unwrap();
+    let merged = merge_price_layers(&[&table]).unwrap();
+    let ids = |t: &PriceTable| {
+        let mut ids: Vec<_> = t.models.iter().map(|m| m.id.clone()).collect();
+        ids.sort();
+        ids
+    };
+    assert_eq!(ids(&merged), ids(&table));
+}
+
+#[test]
+fn family_boundaries_and_labeled_history_are_independent() {
+    let source = spec(serde_json::json!({
+        "fields":{"model":"/model","provider":"/vendor","input":"/i","output":"/o"},
+        "provider_map":{"origin":{"provider":"example@hy","first_party":true}}
+    }));
+    let body = r#"{"items":[
+        {"vendor":"origin","model":"hy4-preview","i":2,"o":3},
+        {"vendor":"origin","model":"hy4","i":1,"o":3},
+        {"vendor":"origin","model":"hy-new","i":0,"o":0},
+        {"vendor":"origin","model":"hyper-free","i":0,"o":0}
+    ]}"#;
+    let load = |s: &str| extract(&source, s.as_bytes(), date(2026, 12, 22)).unwrap();
+    let base = load(body);
+    assert_eq!(base.models.len(), 3);
+    assert!(base.models.iter().any(|m| m.id == "hy-new"));
+    let changed = load(&body.replace(r#""i":2"#, r#""i":4"#));
+    let at = "2026-12-23".parse().unwrap();
+    let next = reconcile_history(&base, &base, &[&changed, &base], at).unwrap();
+    let again = reconcile_history(&next, &base, &[&changed, &base], at).unwrap();
+    let matcher = PriceMatcher::new(again.into());
+    for name in [
+        "platform/hy4_preview",
+        "hy4-preview-latest",
+        "hy4-preview-20261223",
+    ] {
+        assert_eq!(
+            matcher.find(None, name).unwrap().0.id,
+            "hy4-preview",
+            "{name}"
+        );
+    }
+    let groups = &matcher.find(None, "hy4-preview").unwrap().0.groups;
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0].tiers[0].input, Some(2_000_000));
+    assert_eq!(groups[1].from, at);
+    assert_eq!(groups[1].tiers[0].input, Some(4_000_000));
+    let base = matcher.find(None, "platform/hy4-latest").unwrap().0;
+    assert_eq!(base.id, "hy4");
+    assert_eq!(base.groups.len(), 1);
+    assert_eq!(base.groups[0].tiers[0].input, Some(1_000_000));
 }

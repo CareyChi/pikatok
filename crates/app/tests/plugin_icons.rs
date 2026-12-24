@@ -210,7 +210,6 @@ fn builtin_plugin_icons_are_128_transparent_and_match_monochrome_flags() {
         "antigravity",
         "claude-code",
         "codebuddy",
-        "codebuddy-ide",
         "deepseek",
         "gemini-cli",
         "mcode",

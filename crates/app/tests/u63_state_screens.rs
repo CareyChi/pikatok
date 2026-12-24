@@ -245,8 +245,12 @@ fn pricing_and_updates(out: &Path, scale: f32, name: &'static str, dark: bool) {
         selected: false,
     }]));
     d.set_has_selected_model(true);
-    let tiers = [("≤ 128K", "$1.50", "$8.00"), ("≤ 256K", "$3.00", "$12.00")];
+    let tiers = [
+        ("≤ 128K", "$1.50", "$8.00", "$0.15", "$1.88", "—"),
+        ("≤ 256K", "$3.00", "$12.00", "—", "—", "—"),
+    ];
     d.set_detail(PricingModelDetail {
+        provenance: text("官方"),
         name: text("Example Pro"),
         provider: text("Example"),
         currency: text("USD"),
@@ -267,14 +271,21 @@ fn pricing_and_updates(out: &Path, scale: f32, name: &'static str, dark: bool) {
                 tiers
                     .iter()
                     .enumerate()
-                    .map(|(i, (limit, input, output))| PricingTierRow {
-                        tier_label: format!("档位 {}", i + 1).into(),
-                        high_tier: i > 0,
-                        prompt_max: text(limit),
-                        input_price: text(input),
-                        output_price: text(output),
-                        ..Default::default()
-                    })
+                    .map(
+                        |(i, (limit, input, output, cache_read, cache_w5m, cache_w1h))| {
+                            PricingTierRow {
+                                tier_label: format!("T{}", i + 1).into(),
+                                high_tier: i > 0,
+                                prompt_max: text(limit),
+                                input_price: text(input),
+                                output_price: text(output),
+                                cache_read_price: text(cache_read),
+                                cache_write_5m_price: text(cache_w5m),
+                                cache_write_1h_price: text(cache_w1h),
+                                ..Default::default()
+                            }
+                        },
+                    )
                     .collect(),
             ),
             ..Default::default()

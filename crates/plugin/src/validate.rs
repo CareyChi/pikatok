@@ -738,14 +738,10 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
         violations: Vec::new(),
     };
     let info = &manifest.plugin;
-    if info.prices_priority && info.prices_json.is_none() {
-        v.error(
-            Rule::PricingSource,
-            "plugin.prices_priority",
-            "优先内置价需要 prices_json",
-        );
-    }
     if let Some(pricing) = &manifest.pricing {
+        if let Err(error) = pricing::ModelMap::validate(&pricing.model_map) {
+            v.error(Rule::PricingSource, "pricing.model_map", &error);
+        }
         for (i, rule) in pricing.schedule.iter().enumerate() {
             if let Err(error) = rule.validate() {
                 v.error(

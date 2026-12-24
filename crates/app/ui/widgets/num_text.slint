@@ -23,10 +23,16 @@ export component NumMetricsProbe inherits Rectangle {
 
     private property <float> ui-em: (i-ui.font-metrics.ascent - abs(i-ui.font-metrics.descent)) / 2 / root.sample-size;
     private property <float> mono-em: (i-mono.font-metrics.ascent - abs(i-mono.font-metrics.descent)) / 2 / root.sample-size;
+    private property <float> ui-cap-em: i-ui.font-metrics.cap-height / root.sample-size;
+    private property <float> mono-cap-em: i-mono.font-metrics.cap-height / root.sample-size;
+    private property <float> ui-shift-em: root.ui-cap-em > 0 ? root.ui-cap-em / 2 - root.ui-em : 0;
+    private property <float> mono-shift-em: root.mono-cap-em > 0 ? root.mono-cap-em / 2 - root.mono-em : 0;
 
     function sync() {
         Theme.base_ui_em = root.ui-em;
         Theme.base_mono_em = root.mono-em;
+        Theme.shift_ui_em = root.ui-shift-em;
+        Theme.shift_mono_em = root.mono-shift-em;
     }
 
     init => {
@@ -36,6 +42,12 @@ export component NumMetricsProbe inherits Rectangle {
         root.sync();
     }
     changed mono-em => {
+        root.sync();
+    }
+    changed ui-shift-em => {
+        root.sync();
+    }
+    changed mono-shift-em => {
         root.sync();
     }
 }
@@ -72,7 +84,7 @@ export component NumText {
 
     i-text := Text {
         x: 0px;
-        y: Theme.base_ui_em * root.ref-size - Theme.base_mono_em * root.font-size;
+        y: Theme.base_ui_em * root.ref-size - Theme.base_mono_em * root.font-size + Theme.text-shift(root.ref-size);
         width: 100%;
         height: 100%;
         text: root.text;

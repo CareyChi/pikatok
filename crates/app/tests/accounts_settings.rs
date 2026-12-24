@@ -739,7 +739,19 @@ fn account_flows(
     screen.shot("accounts-list-min");
     screen.adapter.set_size(LogicalSize::new(1160.0, 640.0));
 
+    assert!(data.get_manual_rows().row_data(0).unwrap().can_delete);
+    assert!(!data.get_auto_rows().row_data(0).unwrap().can_delete);
     let auto_id = data.get_auto_rows().row_data(0).unwrap().id;
+    data.invoke_delete_requested(auto_id);
+    assert_eq!(data.get_confirm_id(), 0);
+    data.set_confirm_id(auto_id);
+    data.invoke_delete_confirmed();
+    assert_eq!(data.get_confirm_id(), 0);
+    assert!(
+        accounts_in(db_path)
+            .iter()
+            .any(|account| account.id == i64::from(auto_id))
+    );
     data.invoke_toggle_requested(auto_id, false);
     screen.pump_until("停用自动账户", || {
         !data.get_auto_rows().row_data(0).unwrap().enabled

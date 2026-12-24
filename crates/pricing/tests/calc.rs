@@ -185,7 +185,7 @@ fn distinguishes_future_prices_from_missing_service_tier() {
 }
 
 #[test]
-fn matches_provider_before_falling_back_to_model_name() {
+fn matches_the_model_as_written_regardless_of_provider() {
     let qualified = MODEL
         .replace("\"id\": \"example\"", "\"id\": \"qualified\"")
         .replace("example-model", "example-vendor/example-*")
@@ -196,7 +196,19 @@ fn matches_provider_before_falling_back_to_model_name() {
         model_json(&qualified, r#"{"from": "2026-01-01", "input": "2"}"#)
     );
     let mut request = usage(1, 0);
-    request.provider = Some("Example-Vendor".into());
+    for provider in ["Example-Vendor", "other-vendor"] {
+        request.provider = Some(provider.into());
+        let result = price_models(&request, &models).unwrap();
+        assert_eq!(result.price_model, "example");
+        assert_eq!(
+            result.cost,
+            Money {
+                nano: 1_000,
+                currency: Currency::Usd
+            }
+        );
+    }
+    request.model = "example-vendor/example-model".into();
     let result = price_models(&request, &models).unwrap();
     assert_eq!(result.price_model, "qualified");
     assert_eq!(
@@ -204,16 +216,6 @@ fn matches_provider_before_falling_back_to_model_name() {
         Money {
             nano: 2_000,
             currency: Currency::Cny
-        }
-    );
-    request.provider = Some("other-vendor".into());
-    let result = price_models(&request, &models).unwrap();
-    assert_eq!(result.price_model, "example");
-    assert_eq!(
-        result.cost,
-        Money {
-            nano: 1_000,
-            currency: Currency::Usd
         }
     );
     request.model = "unknown-model".into();

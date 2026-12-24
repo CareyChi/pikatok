@@ -1103,8 +1103,8 @@ mod tests {
                 b"old-plugin",
             )
             .unwrap();
-            // 其余内容：便携标记、设置、数据库、用户插件。
-            fs::write(install_dir.join("portable.flag"), b"").unwrap();
+            // 其余内容：笔记文件、设置、数据库、用户插件。
+            fs::write(install_dir.join("notes.txt"), b"").unwrap();
             fs::write(install_dir.join("data/settings.toml"), b"user-settings").unwrap();
             fs::write(install_dir.join("data/pikatok.db"), b"user-db").unwrap();
             fs::write(
@@ -1154,7 +1154,7 @@ mod tests {
         );
 
         // 其余内容一律不动。
-        assert!(f.install_dir.join("portable.flag").is_file());
+        assert!(f.install_dir.join("notes.txt").is_file());
         assert_eq!(
             fs::read(f.install_dir.join("data/settings.toml")).unwrap(),
             b"user-settings"

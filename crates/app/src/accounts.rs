@@ -1017,6 +1017,18 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
         assert_eq!(rows[0].label, "Example Auto");
         assert!(rows[0].inputs.is_empty() && rows[0].secret_refs.is_empty());
 
+        // 停用后删除不会被同步重建；重新启用后凭据仍存在则重建。
+        let mut disabled = load("example-auto", AUTO);
+        disabled[0].status = PluginStatus::Disabled;
+        fixture.accounts.delete(rows[0].id).unwrap();
+        fixture
+            .accounts
+            .sync_auto(&disabled, &env, &SystemCredentialReader, Timestamp::now())
+            .unwrap();
+        assert!(fixture.rows().is_empty());
+        assert!(sync(&mut fixture.accounts).is_empty());
+        assert_eq!(fixture.rows().len(), 1);
+
         // 内容无法解析不等于凭据消失。
         fs::write(&login, "{").unwrap();
         let failures = sync(&mut fixture.accounts);

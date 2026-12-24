@@ -258,88 +258,103 @@ component ProfileItem inherits VerticalLayout {
         }
     }
 
-    HorizontalLayout {
-        spacing: Theme.space_8;
+    Rectangle {
         height: Theme.row_height_list;
-
-        FieldText {
-            height: Theme.row_height_list;
-            horizontal-stretch: 1;
-            min-width: 64px;
-            text: root.info.name;
+        border-radius: Theme.radius_control;
+        private property <bool> row_hovered: i-row-touch.has-hover
+            || i-up.hovered || i-down.hovered || i-switch.hovered || i-edit.hovered || i-delete.hovered;
+        private property <float> hover_t: self.row_hovered ? 1 : 0;
+        animate hover_t {
+            duration: self.row_hovered ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
+            easing: ease-out;
         }
+        background: Theme.charge_off.mix(Theme.surface, self.hover_t);
 
-        DimText {
-            height: Theme.row_height_list;
-            width: 144px;
-            text: root.info.address == "" ? @tr("官方登录") : root.info.address;
-        }
-
-        // 固定宽度使各行的按钮对齐
-        Rectangle {
-            width: 48px;
-
-            if root.info.current : Tag {
-                y: (parent.height - self.height) / 2;
-                text: @tr("当前");
-                tone: TagTone.charge;
-                outline: true;
-            }
-        }
+        i-row-touch := TouchArea { }
 
         HorizontalLayout {
-            spacing: Theme.space_4;
+            spacing: Theme.space_8;
+            height: Theme.row_height_list;
 
-            RowCell {
-                i-up := MoveButton {
-                    text: "↑";
-                    accessible-label: @tr("上移 {}", root.info.name);
-                    enabled: root.can_up;
-                    clicked => {
-                        ProfilesData.move_requested(root.info.id, true);
+            FieldText {
+                height: Theme.row_height_list;
+                horizontal-stretch: 1;
+                min-width: 64px;
+                text: root.info.name;
+            }
+
+            DimText {
+                height: Theme.row_height_list;
+                width: 144px;
+                text: root.info.address == "" ? @tr("官方登录") : root.info.address;
+            }
+
+            // 固定宽度使各行的按钮对齐
+            Rectangle {
+                width: 48px;
+
+                if root.info.current : Tag {
+                    y: (parent.height - self.height) / 2;
+                    text: @tr("当前");
+                    tone: TagTone.charge;
+                    outline: true;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: Theme.space_4;
+
+                RowCell {
+                    i-up := MoveButton {
+                        text: "↑";
+                        accessible-label: @tr("上移 {}", root.info.name);
+                        enabled: root.can_up;
+                        clicked => {
+                            ProfilesData.move_requested(root.info.id, true);
+                        }
+                    }
+                }
+
+                RowCell {
+                    i-down := MoveButton {
+                        text: "↓";
+                        accessible-label: @tr("下移 {}", root.info.name);
+                        enabled: root.can_down;
+                        clicked => {
+                            ProfilesData.move_requested(root.info.id, false);
+                        }
                     }
                 }
             }
 
             RowCell {
-                i-down := MoveButton {
-                    text: "↓";
-                    accessible-label: @tr("下移 {}", root.info.name);
-                    enabled: root.can_down;
+                i-switch := RowButton {
+                    text: @tr("切换");
+                    accessible-label: @tr("切换到 {}", root.info.name);
+                    enabled: !ProfilesData.switching;
                     clicked => {
-                        ProfilesData.move_requested(root.info.id, false);
+                        ProfilesData.switch_requested(root.info.id);
                     }
                 }
             }
-        }
 
-        RowCell {
-            RowButton {
-                text: @tr("切换");
-                accessible-label: @tr("切换到 {}", root.info.name);
-                enabled: !ProfilesData.switching;
-                clicked => {
-                    ProfilesData.switch_requested(root.info.id);
+            RowCell {
+                i-edit := RowButton {
+                    text: @tr("编辑");
+                    accessible-label: @tr("编辑 {}", root.info.name);
+                    clicked => {
+                        ProfilesData.edit_requested(root.info.id);
+                    }
                 }
             }
-        }
 
-        RowCell {
-            RowButton {
-                text: @tr("编辑");
-                accessible-label: @tr("编辑 {}", root.info.name);
-                clicked => {
-                    ProfilesData.edit_requested(root.info.id);
-                }
-            }
-        }
-
-        RowCell {
-            i-delete := RowButton {
-                text: @tr("删除");
-                accessible-label: @tr("删除 {}", root.info.name);
-                clicked => {
-                    ProfilesData.delete_requested(root.info.id);
+            RowCell {
+                i-delete := RowButton {
+                    text: @tr("删除");
+                    accessible-label: @tr("删除 {}", root.info.name);
+                    clicked => {
+                        ProfilesData.delete_requested(root.info.id);
+                    }
                 }
             }
         }
@@ -697,7 +712,6 @@ export component ProfilesSection inherits VerticalLayout {
         SectionHeading {
             horizontal-stretch: 1;
             text: @tr("配置");
-            vertical-alignment: center;
         }
 
         i-add := Button {

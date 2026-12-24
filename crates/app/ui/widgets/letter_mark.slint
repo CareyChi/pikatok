@@ -2,6 +2,7 @@
 // 底色由调用方按插件 id 摘要从分类板取，字母颜色取与底色对比度达标的一侧
 // （浅色板用面板色，深色板用底色）。清单里有图标时透明底铺满画布，单色图标按 Theme.text 着色。
 import { Theme } from "../theme.slint";
+import { CenterText } from "center_text.slint";
 import { PluginIcons } from "./plugin_icons.slint";
 
 export component LetterMark {
@@ -43,15 +44,13 @@ export component LetterMark {
         colorize: root.icon-monochrome ? Theme.text : Theme.transparent_color;
     }
 
-    if !root.has-icon : Text {
+    if !root.has-icon : CenterText {
         text: root.text;
         color: Theme.on_status;
         font-size: Theme.font_size_xs;
         font-family: Theme.font_ui;
         font-weight: Theme.font_weight_strong;
         horizontal-alignment: center;
-        vertical-alignment: center;
-        wrap: no-wrap;
         overflow: elide;
         max-width: parent.width;
     }

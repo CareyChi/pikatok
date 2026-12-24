@@ -22,12 +22,12 @@ slint::slint! {
         PluginsData, PluginRow, PluginGroup, PluginOrigin, PluginRootRow, PluginList, PluginsSection
     } from "../ui/views/settings/plugins.slint";
     import {
-        AccountsData, AccountsSection, AccountsLoadState, AccountsStep, AccountPluginChoice
+        AccountsData, AccountsSection, AccountsLoadState, AccountsStep, AccountPluginChoice, AccountRow
     } from "../ui/views/settings/accounts.slint";
 
     export {
         Theme, ThemeMode, PluginsData, PluginRow, PluginGroup, PluginOrigin, PluginRootRow,
-        AccountsData, AccountsLoadState, AccountsStep, AccountPluginChoice
+        AccountsData, AccountsLoadState, AccountsStep, AccountPluginChoice, AccountRow
     }
 
     // 两份 PluginList 位于固定位置，直接验证行模型绑定、展开、开关、特别提示与拖动。
@@ -682,8 +682,140 @@ fn settings_quota_plugins_ui() {
     accounts.set_step(AccountsStep::Closed);
     draw(&accounts_adapter);
 
+    // —— 账户列表悬停交叉渐变与遗留自动账户 can_delete ——
+    check_account_hover_and_legacy_delete(&accounts_window, &accounts_adapter);
+
     app::i18n::apply(None);
     lists.hide().unwrap();
     plugins_window.hide().unwrap();
     accounts_window.hide().unwrap();
+}
+
+fn sample_account_row(id: i32, name: &str, auto: bool, can_delete: bool) -> AccountRow {
+    AccountRow {
+        id,
+        auto,
+        can_delete,
+        group_toggles: ModelRc::default(),
+        badge: "AC".into(),
+        plugin_id: "example-auto".into(),
+        color_index: 0,
+        name: name.into(),
+        plugin: "Example".into(),
+        enabled: true,
+        unencrypted: false,
+        usable: !can_delete,
+        interval: 0,
+        can_move_up: false,
+        can_move_down: false,
+    }
+}
+
+fn check_account_hover_and_legacy_delete(window: &AccountsProbe, sw: &Rc<MinimalSoftwareWindow>) {
+    let theme = window.global::<Theme>();
+    theme.set_mode(ThemeMode::Light);
+    theme.set_reduce_motion(false);
+    let surface = rgb(theme.get_surface());
+    let charge_off = rgb(theme.get_charge_off());
+
+    let accounts = window.global::<AccountsData>();
+    accounts.set_load_state(AccountsLoadState::Ready);
+    accounts.set_step(AccountsStep::Closed);
+    accounts.set_confirm_id(0);
+    accounts.set_rows(rows(vec![
+        sample_account_row(1, "Legacy Auto", true, true),
+        sample_account_row(2, "Active Auto", true, false),
+    ]));
+
+    let delete_calls = Rc::new(RefCell::new(Vec::<i32>::new()));
+    let seen = Rc::clone(&delete_calls);
+    accounts.on_delete_requested(move |id| seen.borrow_mut().push(id));
+    let confirm_calls = Rc::new(Cell::new(0u32));
+    let seen = Rc::clone(&confirm_calls);
+    accounts.on_delete_confirmed(move || seen.set(seen.get() + 1));
+
+    let base = draw(sw);
+    let section_h = window.get_section_height();
+    // 账户列表位于 section 底部，两行高各 42px
+    let row0_y = (section_h - 63.0).round();
+    let row1_y = (section_h - 21.0).round();
+    let sx = 240usize;
+    assert!(dist(pixel(&base, sx, row0_y as usize), surface) <= 2);
+    assert!(dist(pixel(&base, sx, row1_y as usize), surface) <= 2);
+
+    // 悬停第 1 行并等到 100 ms 渐变到位
+    sw.dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(sx as f32, row0_y),
+    });
+    draw(sw);
+    advance_time(120);
+    let settled0 = draw(sw);
+    assert!(dist(pixel(&settled0, sx, row0_y as usize), charge_off) <= 2);
+    assert!(dist(pixel(&settled0, sx, row1_y as usize), surface) <= 2);
+
+    // 移到第 2 行：50 ms 处两行均为中间值
+    sw.dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(sx as f32, row1_y),
+    });
+    draw(sw);
+    advance_time(50);
+    let mid = draw(sw);
+    let p0_mid = pixel(&mid, sx, row0_y as usize);
+    let p1_mid = pixel(&mid, sx, row1_y as usize);
+    assert!(
+        dist(p0_mid, surface) > 2 && dist(p0_mid, charge_off) > 2,
+        "50ms 处第 1 行应为中间值：{p0_mid:?}"
+    );
+    assert!(
+        dist(p1_mid, surface) > 2 && dist(p1_mid, charge_off) > 2,
+        "50ms 处第 2 行应为中间值：{p1_mid:?}"
+    );
+
+    // 再过 170 ms（共 220 ms）：第 1 行渐隐到位，第 2 行保持悬停
+    advance_time(170);
+    let settled1 = draw(sw);
+    assert!(dist(pixel(&settled1, sx, row0_y as usize), surface) <= 2);
+    assert!(dist(pixel(&settled1, sx, row1_y as usize), charge_off) <= 2);
+
+    // 移到第 2 行右侧开关上（can_delete 为假时开关靠最右）：行悬停程度不下降
+    sw.dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(882.0, row1_y),
+    });
+    draw(sw);
+    advance_time(120);
+    let on_switch = draw(sw);
+    assert!(
+        dist(pixel(&on_switch, sx, row1_y as usize), charge_off) <= 2,
+        "指针移到账户行内开关上时该行应保持悬停"
+    );
+    sw.dispatch_event(WindowEvent::PointerExited);
+    advance_time(220);
+    draw(sw);
+
+    // can_delete 为真时最右侧显示“删除”按钮，点击触发 delete_requested 与确认流程
+    click(sw, 868.0, row0_y);
+    assert_eq!(delete_calls.borrow().as_slice(), [1]);
+    delete_calls.borrow_mut().clear();
+    accounts.set_confirm_id(1);
+    draw(sw);
+    assert!(
+        window.get_section_height() > section_h + 10.0,
+        "遗留自动账户确认删除时应展开确认行"
+    );
+    accounts.set_confirm_id(0);
+    draw(sw);
+    assert!((window.get_section_height() - section_h).abs() <= 1.0);
+
+    // can_delete 为假时不显示“删除”按钮，也不展开确认行
+    click(sw, 868.0, row1_y);
+    assert!(delete_calls.borrow().is_empty());
+    accounts.set_confirm_id(2);
+    draw(sw);
+    assert!(
+        (window.get_section_height() - section_h).abs() <= 1.0,
+        "can_delete 为假的自动账户不应展开确认行"
+    );
+    accounts.set_confirm_id(0);
+    theme.set_reduce_motion(true);
+    draw(sw);
 }

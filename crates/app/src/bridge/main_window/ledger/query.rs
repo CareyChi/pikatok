@@ -16,7 +16,7 @@ use super::{format::GroupExpandTarget, metadata_cache::MetadataSlot};
 use crate::bridge::main_window::{plugin_meta::PluginMetas, range_model::RangeSnapshot};
 use crate::{
     pricing_sync::{
-        effective_plugin_price_table, load_builtin, load_price_layers, parse_embedded_prices,
+        append_plugin_prices, load_builtin, load_layers_with_links, parse_embedded_prices,
         pricing_policy,
     },
     resources::builtin_plugins,
@@ -61,12 +61,11 @@ impl EffectivePricing {
     }
 }
 
-impl super::format::ModelNames for EffectivePricing {
-    fn display<'a>(&'a self, id: &'a store::ModelIdentity) -> &'a str {
-        let provider = id.provider.as_deref();
-        self.for_identity(&id.plugin_id, provider, &id.model)
+impl super::format::GroupPricing for EffectivePricing {
+    fn matcher_for(&self, id: &store::ModelIdentity) -> &PriceMatcher {
+        &self
+            .for_identity(&id.plugin_id, id.provider.as_deref(), &id.model)
             .matcher
-            .display_name(provider, &id.model)
     }
 }
 
@@ -95,44 +94,57 @@ impl LedgerSource<'_> {
             builtin_plugins(),
             &self.data_dir.join("plugins"),
         )?;
-        let (table, overrides, _) = load_price_layers(self.data_dir, &source.table);
-        Ok(EffectivePricing::with_plugins(
+        let (table, overrides, _) = load_layers_with_links(self.data_dir, &source.table);
+        let (mut prices, metas) = EffectivePricing::with_plugins(
             &source.table,
             table,
-            overrides.as_ref(),
+            overrides.as_ref().map(|d| &d.prices),
             &plugins,
             self.peak_pricing,
-        ))
+        );
+        if let Some(data) = overrides {
+            prices.global.matcher = prices
+                .global
+                .matcher
+                .with_links(&data)
+                .expect("validated links");
+        }
+        Ok((prices, metas))
     }
 }
 
 impl EffectivePricing {
     fn with_plugins(
-        source: &PriceTable,
+        _source: &PriceTable,
         table: Arc<PriceTable>,
         overrides: Option<&PriceTable>,
         plugins: &[plugin::LoadedPlugin],
         peak_pricing: bool,
     ) -> (Self, PluginMetas) {
         let mut metas = PluginMetas::default();
-        let mut scoped = BTreeMap::new();
-        for plugin in plugins {
+        let scoped = BTreeMap::new();
+        let mut table = table;
+        let mut ordered: Vec<_> = plugins.iter().collect();
+        ordered.sort_by_key(|p| &p.id);
+        let owners = crate::pricing_sync::plugin_price_owners(
+            ordered
+                .iter()
+                .filter(|p| p.authorized())
+                .filter_map(|p| p.manifest.as_ref()),
+        );
+        for plugin in ordered {
             let Some(manifest) = &plugin.manifest else {
                 continue;
             };
             metas.insert_manifest(&plugin.id, manifest);
             if plugin.authorized()
                 && let Some(raw) = &manifest.plugin.prices_json
-                && let Ok(table) = parse_embedded_prices(&plugin.source, raw).and_then(|embedded| {
-                    effective_plugin_price_table(
-                        source,
-                        overrides,
-                        &embedded,
-                        manifest.plugin.prices_priority,
-                    )
-                })
+                && let Ok(merged) =
+                    parse_embedded_prices(&plugin.source, raw).and_then(|embedded| {
+                        append_plugin_prices(&table, overrides, &embedded, &plugin.id, &owners)
+                    })
             {
-                scoped.insert(plugin.id.clone(), IndexedPrices::new(Arc::new(table)));
+                table = Arc::new(merged);
             }
         }
         let policy = pricing_policy(
@@ -142,9 +154,16 @@ impl EffectivePricing {
                 .filter(|p| p.authorized())
                 .filter_map(|p| p.manifest.as_ref()),
         );
+        let mut global = IndexedPrices::new(table);
+        for (id, rules) in crate::price_sources::model_maps(plugins) {
+            global
+                .matcher
+                .add_maps(&id, &rules)
+                .expect("validated model_map");
+        }
         (
             Self {
-                global: IndexedPrices::new(table),
+                global,
                 scoped,
                 policy,
             },

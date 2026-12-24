@@ -82,6 +82,10 @@ struct PluginEntry {
     badge: String,
 }
 
+fn account_can_delete(auto: bool, entry: Option<&PluginEntry>) -> bool {
+    !auto || !entry.is_some_and(|entry| entry.enabled && entry.manifest.is_some())
+}
+
 struct Loaded {
     accounts: Vec<Account>,
     plugins: BTreeMap<String, PluginEntry>,
@@ -330,7 +334,10 @@ impl AccountSettings {
         });
         let this = weak.clone();
         data.on_delete_requested(move |id| {
-            with(&this, |_, window| {
+            with(&this, |module, window| {
+                if !module.can_delete(id) {
+                    return;
+                }
                 let data = window.global::<AccountsData>();
                 data.set_list_error(AccountsListError::None);
                 data.set_confirm_id(id);
@@ -825,10 +832,15 @@ impl AccountSettings {
         self.show_accounts();
     }
 
+    fn can_delete(&self, id: i32) -> bool {
+        self.rows.iter().any(|row| row.id == id && row.can_delete)
+    }
+
     fn delete(&mut self, window: &MainWindow) {
         let data = window.global::<AccountsData>();
         let id = i64::from(data.get_confirm_id());
-        if id == 0 {
+        if !self.can_delete(id as i32) {
+            data.set_confirm_id(0);
             return;
         }
         data.set_confirm_id(0);
@@ -970,6 +982,7 @@ impl AccountSettings {
                 let row = AccountRow {
                     id: account.id as i32,
                     auto: account.auto,
+                    can_delete: account_can_delete(account.auto, entry),
                     group_toggles: ModelRc::from(Rc::new(VecModel::from(
                         entry
                             .and_then(|entry| entry.manifest.as_ref())
@@ -1360,7 +1373,7 @@ mod tests {
     use jiff::tz::TimeZone;
     use plugin::parse_manifest;
 
-    use super::toggle_form;
+    use super::{PluginEntry, account_can_delete, toggle_form};
     use crate::{
         accounts::{AccountForm, Accounts, split_account_signals},
         secrets::{Secret, SecretError, SecretStore},
@@ -1454,6 +1467,24 @@ amount = { response = "balance", path = "/remaining" }
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn deletion_availability_follows_plugin_status() {
+        let mut entry = PluginEntry {
+            manifest: Some(parse_manifest(MANUAL_WITH_REQUIRED_INPUT).unwrap()),
+            enabled: true,
+            name: String::new(),
+            badge: String::new(),
+        };
+        assert!(account_can_delete(false, Some(&entry)));
+        assert!(!account_can_delete(true, Some(&entry)));
+        entry.enabled = false;
+        assert!(account_can_delete(true, Some(&entry)));
+        entry.enabled = true;
+        entry.manifest = None;
+        assert!(account_can_delete(true, Some(&entry)));
+        assert!(account_can_delete(true, None));
     }
 
     #[test]

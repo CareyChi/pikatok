@@ -32,7 +32,18 @@ pub fn declared_sources(
     let mut official = Vec::new();
     let mut third = Vec::new();
     let mut seen = BTreeSet::new();
-    for p in plugins {
+    for source in supplemental()? {
+        if seen.insert(source.key()) {
+            if source.first_party {
+                official.push(source);
+            } else {
+                third.push(source);
+            }
+        }
+    }
+    let mut ordered: Vec<_> = plugins.iter().collect();
+    ordered.sort_by_key(|p| &p.id);
+    for p in ordered {
         if !p.authorized()
             || (p.source != PluginSource::Builtin && p.status != PluginStatus::Enabled)
         {
@@ -41,17 +52,12 @@ pub fn declared_sources(
         if let Some(pricing) = p.manifest.as_ref().and_then(|m| m.pricing.as_ref()) {
             for source in &pricing.source {
                 if seen.insert(source.key()) {
-                    official.push(source.clone());
+                    if source.first_party {
+                        official.push(source.clone());
+                    } else {
+                        third.push(source.clone());
+                    }
                 }
-            }
-        }
-    }
-    for source in supplemental()? {
-        if seen.insert(source.key()) {
-            if source.first_party {
-                official.push(source);
-            } else {
-                third.push(source);
             }
         }
     }
@@ -250,4 +256,17 @@ pub fn run_cycle(
     cache.save(path).map_err(|e| e.to_string())?;
     report.changed = changed;
     Ok(())
+}
+
+pub fn model_maps(
+    plugins: &[LoadedPlugin],
+) -> std::collections::BTreeMap<String, Vec<pricing::ModelMap>> {
+    plugins
+        .iter()
+        .filter(|p| p.status == PluginStatus::Enabled)
+        .filter_map(|p| {
+            let maps = &p.manifest.as_ref()?.pricing.as_ref()?.model_map;
+            (!maps.is_empty()).then(|| (p.id.clone(), maps.clone()))
+        })
+        .collect()
 }
