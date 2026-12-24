@@ -282,12 +282,13 @@ fn settings_quota_plugins_ui() {
             PluginGroup::Found,
         ),
     ];
-    let mut quota_a = sample_row("quota-a", "Quota A", false, true, false, PluginGroup::Found);
+    let mut quota_a = sample_row("quota-a", "Quota A", false, true, true, PluginGroup::Found);
     quota_a.notice = "Quota notice".into();
-    let mut quota_b = sample_row("quota-b", "Quota B", false, true, true, PluginGroup::Found);
+    let mut quota_b = sample_row("quota-b", "Quota B", false, true, false, PluginGroup::Found);
+    quota_b.origin = PluginOrigin::User;
     quota_b.pending = true;
     quota_b.has_usage = true;
-    let quota_c = sample_row("quota-c", "Quota C", false, true, false, PluginGroup::Found);
+    let quota_c = sample_row("quota-c", "Quota C", false, true, true, PluginGroup::Found);
     let quota_rows = vec![quota_a.clone(), quota_b.clone(), quota_c.clone()];
 
     let data = lists.global::<PluginsData>();
@@ -314,9 +315,16 @@ fn settings_quota_plugins_ui() {
 
     // 额度行不显示能力标签：关闭 show_tags 后能力列保持空白，打开后出现文字。
     let surface = rgb(theme.get_surface());
+    let capability_column = 640..700;
     let blank = draw(&lists_adapter);
+    // 可用行的操作列应当真正留空，不是禁用后仍绘制一个开关。
+    for y in 310..332 {
+        for x in 800..884 {
+            assert!(dist(pixel(&blank, x, y), surface) <= 2);
+        }
+    }
     for y in (302..340).step_by(4) {
-        for x in (700..760).step_by(4) {
+        for x in capability_column.clone().step_by(4) {
             assert!(
                 dist(pixel(&blank, x, y), surface) <= 2,
                 "关闭能力标签后 ({x},{y}) 应保持背景：{:?}",
@@ -328,7 +336,7 @@ fn settings_quota_plugins_ui() {
     let tagged = draw(&lists_adapter);
     let mut tagged_ink = 0;
     for y in 302..340 {
-        for x in 700..760 {
+        for x in capability_column.clone() {
             if dist(pixel(&tagged, x, y), surface) > 12 {
                 tagged_ink += 1;
             }
@@ -338,7 +346,7 @@ fn settings_quota_plugins_ui() {
     lists.set_quota_tags(false);
     let untagged = draw(&lists_adapter);
     for y in (302..340).step_by(4) {
-        for x in (700..760).step_by(4) {
+        for x in capability_column.clone().step_by(4) {
             assert!(dist(pixel(&untagged, x, y), surface) <= 2);
         }
     }
@@ -351,14 +359,37 @@ fn settings_quota_plugins_ui() {
     assert_eq!(expand_calls.borrow().as_slice(), ["quota-a"]);
     expand_calls.borrow_mut().clear();
 
-    // 点击额度行开关：id 正确，不误触展开。
+    // 已可用额度行的末列为空，待授权行只打开授权；采集行仍可切换。
     click(&lists_adapter, 870.0, 321.0);
+    assert!(enable_calls.borrow().is_empty());
+    assert!(expand_calls.borrow().is_empty());
+    click(&lists_adapter, 870.0, 364.0);
     assert_eq!(
         enable_calls.borrow().as_slice(),
-        [("quota-a".to_string(), true)]
+        [("quota-b".to_string(), true)]
     );
     assert!(expand_calls.borrow().is_empty());
     enable_calls.borrow_mut().clear();
+    click(&lists_adapter, 870.0, 21.0);
+    assert_eq!(
+        enable_calls.borrow().as_slice(),
+        [("plugin-a".to_string(), false)]
+    );
+    enable_calls.borrow_mut().clear();
+
+    // 较长译文让按钮向左伸出原来的 96px 操作列。
+    app::i18n::apply(Some(
+        [("授权".into(), "Authorize this plugin".into())].into(),
+    ));
+    draw(&lists_adapter);
+    click(&lists_adapter, 760.0, 364.0);
+    assert_eq!(
+        enable_calls.borrow().as_slice(),
+        [("quota-b".to_string(), true)]
+    );
+    enable_calls.borrow_mut().clear();
+    use_english();
+    draw(&lists_adapter);
 
     // 展开额度行并显示详情（根目录/访问声明），列表高度增加且另一列表不受影响。
     click(&lists_adapter, 100.0, 321.0);
@@ -394,7 +425,7 @@ fn settings_quota_plugins_ui() {
     assert!((lists.get_quota_list_height() - 129.0).abs() <= 1.0);
 
     // 特别提示悬停框坐标位于额度行所在位置。
-    let tag_pos = LogicalPosition::new(383.0, 321.0);
+    let tag_pos = LogicalPosition::new(323.0, 321.0);
     lists_adapter.dispatch_event(WindowEvent::PointerMoved { position: tag_pos });
     draw(&lists_adapter);
     assert_eq!(data.get_notice_tip().as_str(), "Quota notice");
@@ -627,7 +658,7 @@ fn settings_quota_plugins_ui() {
     let choose_one = accounts_window.get_section_height();
     assert!(
         choose_one > choose_empty + 5.0,
-        "启用后添加账户的插件选择列表应立即包含该插件：empty={choose_empty}, one={choose_one}"
+        "授权后添加账户的插件选择列表应立即包含该插件：empty={choose_empty}, one={choose_one}"
     );
     accounts.set_plugins(ModelRc::from(Rc::new(VecModel::from(vec![
         AccountPluginChoice {

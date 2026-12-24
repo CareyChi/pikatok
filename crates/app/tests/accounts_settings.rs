@@ -511,8 +511,23 @@ fn accounts_and_alerts_sections() {
     };
 
     let pricer = pricing::make_pricer(Arc::new(app::resources::builtin_prices().clone()));
-    let writer =
-        store::spawn_writer(store::open(&db_path).unwrap(), pricer, TimeZone::UTC).unwrap();
+    let connection = store::open(&db_path).unwrap();
+    connection
+        .execute(
+            "INSERT INTO plugins (id,enabled,extra_roots) VALUES ('example-manual',0,'[]')",
+            [],
+        )
+        .unwrap();
+    let writer = store::spawn_writer(connection, pricer, TimeZone::UTC).unwrap();
+    // 添加账户只看实际可用的清单：内置旧开关为关仍可用，同样的用户清单未经授权不可用。
+    let account_dir = dir.join("account-fixtures");
+    let pending = account_dir.join("plugins/unapproved");
+    fs::create_dir_all(&pending).unwrap();
+    fs::write(
+        pending.join("plugin.toml"),
+        MANUAL.replace("example-manual", "unapproved"),
+    )
+    .unwrap();
     let (signals, account_changes) = split_account_signals(writer.signals.clone()).unwrap();
     let secrets = MemorySecrets::default();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -528,7 +543,8 @@ fn accounts_and_alerts_sections() {
         version: "0.1.0".parse().unwrap(),
         other_ids: Vec::new(),
     };
-    let plugins = load_plugins(&builtin, &dir.join("plugins"), &host, &[]).unwrap();
+    let states = app::usage::read_plugin_rows(&db_path).unwrap();
+    let plugins = load_plugins(&builtin, &account_dir.join("plugins"), &host, &states).unwrap();
     for plugin in &plugins {
         assert!(plugin.errors.is_empty(), "{:?}", plugin.errors);
     }
@@ -560,7 +576,7 @@ fn accounts_and_alerts_sections() {
 
     account_flows(
         &screen,
-        &dir,
+        &account_dir,
         &db_path,
         &service.control,
         &secrets,
@@ -615,6 +631,10 @@ fn account_flows(
     data.invoke_add_requested();
     assert_eq!(data.get_step(), AccountsStep::Choose);
     assert_eq!(data.get_plugins().row_count(), 1);
+    assert_eq!(
+        data.get_plugins().row_data(0).unwrap().plugin_id,
+        "example-manual"
+    );
     screen.shot("add-1-choose");
     screen.press(Key::Return);
     assert_eq!(data.get_step(), AccountsStep::Fill);
@@ -1171,7 +1191,7 @@ fn views_flows(
     screen.click(LogicalPosition::new(1095.0, 95.0));
     assert_eq!(accounts.get_step(), AccountsStep::Choose);
 
-    // 保持选择页打开，写库通知应立即更新可添加的额度插件。
+    // 仅额度插件不可从行内停用；已打开的添加账户列表仍保留该选项。
     let plugins = screen.window.global::<PluginsData>();
     screen.pump_until("读取额度插件", || !plugins.get_loading());
     let available = |id: &str| {
@@ -1187,9 +1207,7 @@ fn views_flows(
         .unwrap()
         .id;
     plugins.invoke_enable_toggled(id.clone(), false);
-    screen.pump_until("停用后移除选项", || !available(&id));
-    plugins.invoke_enable_toggled(id.clone(), true);
-    screen.pump_until("启用后恢复选项", || available(&id));
+    assert!(available(&id));
     assert_eq!(accounts.get_step(), AccountsStep::Choose);
 
     // —— 打开指定账户的编辑 ——
@@ -1355,6 +1373,28 @@ fn views_flows(
     alerts.invoke_remove_requested(0);
     assert!(settings.get().alerts.balance_below.is_empty());
     assert_eq!(alerts.get_balances().row_count(), 0);
+
+    // 真实语言回调持有设置模块的可变借用，视图通知必须等回调结束。
+    settings
+        .update(|s| s.general.language = "lang-en".into())
+        .unwrap();
+    let views = Rc::new(views);
+    let weak = Rc::downgrade(&views);
+    let applied = RefCell::new(settings.get().general.language);
+    settings.on_change(move |s| {
+        if *applied.borrow() != s.general.language {
+            *applied.borrow_mut() = s.general.language.clone();
+            app::i18n::apply_language(s.general.language.as_str());
+            weak.upgrade().unwrap().language_changed();
+        }
+    });
+    let appearance = screen
+        .window
+        .global::<app::bridge::main_window::ui::AppearanceData>();
+    appearance.invoke_language_selected(0);
+    slint::platform::update_timers_and_animations();
+    assert!(settings.get().general.language.is_builtin());
+    assert_eq!(appearance.get_language_index(), 0);
 
     views.window_hidden();
     drop(views);

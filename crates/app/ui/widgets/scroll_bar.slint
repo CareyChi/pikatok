@@ -43,6 +43,7 @@ export component ScrollBar inherits Rectangle {
 
     private property <bool> initialized: false;
     private property <bool> vis_target: false;
+    private property <bool> frozen: false;
 
     // 底条水平展开进度（0 收至右缘，1 铺满 bar_width），右缘始终固定在 root.width
     private property <bool> track_moving: false;
@@ -153,6 +154,7 @@ export component ScrollBar inherits Rectangle {
     }
 
     function freeze() {
+        root.frozen = true;
         let cp = root.track_p;
         let cy = root.current_thumb_y();
         let ch = root.thumb_h;
@@ -172,7 +174,10 @@ export component ScrollBar inherits Rectangle {
         root.y_tracks_offset = false;
     }
 
-    function apply_target(allow_size_anim: bool) {
+    function apply_target() {
+        // 解冻后即使目标与上次相同，也要让被冻结的中间形态走完。
+        let thaw = root.frozen;
+        root.frozen = false;
         let needed = root.raw_needed;
         let dur = Theme.motion_scrollbar;
         let delay = Theme.motion_scrollbar_delay;
@@ -184,7 +189,7 @@ export component ScrollBar inherits Rectangle {
         }
 
         if !needed {
-            if !root.vis_target {
+            if !root.vis_target && (!thaw || (root.track_p == 0.0 && root.thumb_h == 0px)) {
                 // 已在消失或已隐藏：保持开始消失那一刻的滑块形状，不随输入再变
                 root.record_inputs();
                 return;
@@ -228,7 +233,7 @@ export component ScrollBar inherits Rectangle {
             return;
         }
 
-        if !root.vis_target {
+        if !root.vis_target || (thaw && root.track_p < 1.0) {
             // 出现（或从消失中途反向恢复）：底条从右向左展开（右缘固定），
             // 从完全隐藏出现时进行到一半（80ms）滑块从上沿向下延伸至目标长度。
             let cp = root.track_p;
@@ -276,7 +281,7 @@ export component ScrollBar inherits Rectangle {
         let size_changed = root.content_height != root.last_content_h
             || root.visible_height != root.last_visible_h
             || root.height != root.last_height;
-        if size_changed && allow_size_anim {
+        if size_changed || thaw {
             let cy = root.current_thumb_y();
             let ch = root.thumb_h;
             let target_h = root.raw_thumb_h;
@@ -328,11 +333,12 @@ export component ScrollBar inherits Rectangle {
             root.snap_to_target();
             return;
         }
-        root.apply_target(true);
+        root.apply_target();
     }
 
     init => {
         root.snap_to_target();
+        root.frozen = root.hold;
         root.initialized = true;
     }
 
@@ -353,8 +359,8 @@ export component ScrollBar inherits Rectangle {
         }
         if root.hold {
             root.freeze();
-        } else {
-            root.apply_target(true);
+        } else if root.frozen {
+            root.apply_target();
         }
     }
     changed watch_reduce => {

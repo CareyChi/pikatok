@@ -12,7 +12,7 @@ use store::{
     query_overview, query_usage_groups,
 };
 
-use super::format::GroupExpandTarget;
+use super::{format::GroupExpandTarget, metadata_cache::MetadataSlot};
 use crate::bridge::main_window::{plugin_meta::PluginMetas, range_model::RangeSnapshot};
 use crate::{
     pricing_sync::{
@@ -70,15 +70,25 @@ impl super::format::ModelNames for EffectivePricing {
     }
 }
 
+pub(super) type SharedMetadata = (Arc<EffectivePricing>, Arc<PluginMetas>);
+
 #[derive(Clone, Copy)]
 pub struct LedgerSource<'a> {
     pub db_path: &'a Path,
     pub data_dir: &'a Path,
     pub peak_pricing: bool,
+    pub(super) metadata_slot: &'a MetadataSlot<SharedMetadata>,
 }
 
 impl LedgerSource<'_> {
-    fn metadata(&self) -> Result<(EffectivePricing, PluginMetas), UsageError> {
+    fn metadata(&self) -> Result<SharedMetadata, UsageError> {
+        self.metadata_slot.get_or_load(|| {
+            let (prices, plugins) = self.read_metadata()?;
+            Ok((Arc::new(prices), Arc::new(plugins)))
+        })
+    }
+
+    fn read_metadata(&self) -> Result<(EffectivePricing, PluginMetas), UsageError> {
         let source = load_builtin(self.data_dir);
         let (plugins, _) = load_plugin_registry(
             self.db_path,
@@ -150,8 +160,8 @@ pub struct GroupsLoadResult {
     pub groups: Vec<UsageGroup>,
     pub unpriced_total: u64,
     pub hidden_columns: (bool, bool),
-    pub plugin_metas: PluginMetas,
-    pub pricing: EffectivePricing,
+    pub plugin_metas: Arc<PluginMetas>,
+    pub pricing: Arc<EffectivePricing>,
 }
 
 /// 单个客户端才收窄列；整型比较保留恰好 5% 的列。
@@ -260,8 +270,8 @@ pub struct RequestsLoadResult {
     pub page: LedgerPage,
     pub unpriced_total: u64,
     pub hidden_columns: (bool, bool),
-    pub plugin_metas: PluginMetas,
-    pub pricing: EffectivePricing,
+    pub plugin_metas: Arc<PluginMetas>,
+    pub pricing: Arc<EffectivePricing>,
 }
 
 /// 构造“请求”维度的 `store::LedgerFilter`：只按范围、客户端与状态筛选，不限模型与项目。

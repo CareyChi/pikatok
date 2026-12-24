@@ -1253,6 +1253,67 @@ quota = [{ id = "primary", used_percent = { path = "/used" } }]
     }
 
     #[test]
+    fn old_quota_switch_yields_to_approval_for_existing_accounts() {
+        let dir = TestDir::new();
+        let secrets = MemorySecrets::default();
+        let db = store::open(dir.db()).unwrap();
+        db.execute(
+            "INSERT INTO plugins (id,enabled,extra_roots) VALUES ('example-manual',0,'[]')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let mut rows = crate::usage::read_plugin_rows(&dir.db()).unwrap();
+        let host = HostInfo {
+            api_version: 1,
+            version: env!("CARGO_PKG_VERSION").parse().unwrap(),
+            other_ids: Vec::new(),
+        };
+        let user_dir = dir.0.join("plugins");
+        let path = user_dir.join("example-manual");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("plugin.toml"), MANUAL).unwrap();
+        let pending = load_plugins(&[], &user_dir, &host, &rows).unwrap();
+        assert_eq!(pending[0].status, PluginStatus::NeedsApproval);
+        let fixture = Fixture::new(&dir, pending, &secrets);
+        let id = fixture.save_account(None);
+        let requests = fixture.requests.clone();
+        fixture.shutdown();
+        assert!(requests.try_recv().is_err());
+
+        // 用已有账户重启服务，覆盖启动调度和手动刷新。
+        for (digest, expected) in [
+            (None, PluginStatus::NeedsApproval),
+            (Some("old-access".into()), PluginStatus::NeedsReapproval),
+        ] {
+            rows[0].approved_digest = digest;
+            let pending = load_plugins(&[], &user_dir, &host, &rows).unwrap();
+            assert_eq!(pending[0].status, expected);
+            let fixture = Fixture::new(&dir, pending, &secrets);
+            fixture.service.control.refresh(id).unwrap();
+            fixture.barrier();
+            let requests = fixture.requests.clone();
+            fixture.shutdown();
+            assert!(requests.try_recv().is_err(), "{expected:?}");
+        }
+
+        let builtin = [BuiltinPlugin {
+            directory: "example-manual",
+            manifest: MANUAL,
+        }];
+        let available = load_plugins(&builtin, &dir.0.join("empty"), &host, &rows).unwrap();
+        let fixture = Fixture::new(&dir, available, &secrets);
+        assert_eq!(fixture.started.recv_timeout(WAIT).unwrap(), id);
+        assert_eq!(
+            fixture.requests.recv_timeout(WAIT).unwrap(),
+            "Bearer fictional-key"
+        );
+        assert_eq!(fixture.quota_changed(), id);
+        fixture.shutdown();
+        assert!(!crate::usage::read_plugin_rows(&dir.db()).unwrap()[0].enabled);
+    }
+
+    #[test]
     fn manual_account_is_queried_stored_and_alerted_once() {
         let dir = TestDir::new();
         let secrets = MemorySecrets::default();

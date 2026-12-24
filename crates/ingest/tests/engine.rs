@@ -568,6 +568,10 @@ prompt={path="/text"}
         "DROP TABLE quota_group_visibility;
          ALTER TABLE quota_snapshots DROP COLUMN window_group;
          DROP TABLE prompt_backfill_v12;
+         DROP TRIGGER model_hours_insert;
+         DROP TRIGGER model_hours_delete;
+         DROP TRIGGER model_hours_update;
+         DROP TABLE model_hours;
          PRAGMA user_version=11;",
     )
     .unwrap();

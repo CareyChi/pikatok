@@ -1,9 +1,9 @@
-//! 日汇总不含服务商，账本模型维度从各请求的原始身份聚合，不能从原名反推来源。
+//! 账本模型以插件、可空服务商和原始模型名区分。整小时取 model_hours，仅两端部分小时读请求。
 
 use super::{
-    Connection, CurrencyTotals, LedgerFilter, LedgerStatusFilter, SqlValue, StoreError, TimeZone,
-    Timestamp, UsageGroup, UsageGroupKey, UsageRange, UsageTotals, append_ledger_filters,
-    params_from_iter, push_param, read_tokens,
+    Connection, CurrencyTotals, LedgerStatusFilter, SqlValue, StoreError, TimeZone, Timestamp,
+    UsageGroup, UsageGroupKey, UsageRange, UsageTotals, hour_ranges, params_from_iter, push_param,
+    read_tokens,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -13,8 +13,60 @@ pub struct ModelIdentity {
     pub model: String,
 }
 
-/// 按时间或插件+时间索引只读范围内 N 条请求，只向上层返回 D 个完整身份（D ≤ N）。
-/// 金额以原币种分开累计，最近时间在同次聚合读取，不逐组回表。
+/// 两类来源提供相同的列；先合并不相交的时间片，再由各调用方按所需粒度聚合。
+pub(crate) fn model_usage_rows(
+    start: i64,
+    end: i64,
+    plugin: Option<&str>,
+    status: LedgerStatusFilter,
+) -> (String, Vec<SqlValue>) {
+    let [full, left, right] = hour_ranges(start, end);
+    let mut values = Vec::new();
+    let plugin = plugin.map(|p| push_param(&mut values, SqlValue::Text(p.into())));
+    let where_clause = |values: &mut Vec<SqlValue>, key, range: std::ops::Range<i64>, unpriced| {
+        let a = push_param(values, range.start.into());
+        let b = push_param(values, range.end.into());
+        let mut cond = format!("{key} >= {a} AND {key} < {b}");
+        if let Some(p) = &plugin {
+            cond.push_str(&format!(" AND plugin_id = {p}"));
+        }
+        if status == LedgerStatusFilter::Unpriced {
+            cond.push_str(unpriced);
+        }
+        cond
+    };
+    let mut parts = Vec::new();
+    if !full.is_empty() {
+        let cond = where_clause(&mut values, "bucket", full, " AND unpriced = 1");
+        parts.push(format!(
+            "SELECT plugin_id, CASE WHEN provider_known THEN provider END, model, effort, unpriced,
+                    currency, requests, input, cache_read, cache_write_5m, cache_write_1h, output,
+                    reasoning, cost, last_ts, timed_output, timed_duration_ms FROM model_hours WHERE {cond}"
+        ));
+    }
+    for edge in [left, right].into_iter().filter(|r| !r.is_empty()) {
+        let cond = where_clause(&mut values, "ts", edge, " AND status <> 0");
+        parts.push(format!(
+            "SELECT plugin_id, provider, model, ifnull(effort,''), status <> 0, ifnull(currency,''),
+                    1, input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, ifnull(cost,0), ts,
+                    CASE WHEN duration_ms > 0 THEN output ELSE 0 END,
+                    CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END FROM usage_events WHERE {cond}"
+        ));
+    }
+    if parts.is_empty() {
+        parts.push("SELECT NULL,NULL,'','',0,'',0,0,0,0,0,0,0,0,0,0,0 WHERE 0".into());
+        values.clear();
+    }
+    (
+        format!(
+            "WITH model_rows(plugin_id,provider,model,effort,unpriced,currency,requests,input,
+                 cache_read,cache_write_5m,cache_write_1h,output,reasoning,cost,last_ts,timed_output,
+                 timed_duration_ms) AS ({})", parts.join(" UNION ALL ")
+        ),
+        values,
+    )
+}
+
 pub(super) fn query_model_groups(
     db: &Connection,
     range: UsageRange,
@@ -26,21 +78,15 @@ pub(super) fn query_model_groups(
     if start == end {
         return Ok(Vec::new());
     }
-    let filter = LedgerFilter {
-        start: Some(start),
-        end: Some(end),
-        plugin_id: plugin.map(str::to_owned),
-        status,
-        ..Default::default()
-    };
-    let (mut conditions, mut values) = (Vec::new(), Vec::new());
-    append_ledger_filters(&filter, &mut conditions, &mut values);
-    let sql = format!("SELECT u.plugin_id,u.provider,u.model,COUNT(*),
-            SUM(u.input),SUM(u.cache_read),SUM(u.cache_write_5m),SUM(u.cache_write_1h),SUM(u.output),SUM(u.reasoning),
-            SUM(CASE WHEN u.currency='USD' THEN u.cost ELSE 0 END),SUM(CASE WHEN u.currency='CNY' THEN u.cost ELSE 0 END),
-            SUM(u.status<>0),MAX(u.ts),
-            SUM(CASE WHEN u.duration_ms>0 THEN u.output ELSE 0 END),SUM(CASE WHEN u.duration_ms>0 THEN u.duration_ms ELSE 0 END)
-        FROM usage_events u WHERE {} GROUP BY u.plugin_id,u.provider,u.model",conditions.join(" AND "));
+    let (source, values) =
+        model_usage_rows(start.as_millisecond(), end.as_millisecond(), plugin, status);
+    let sql = format!(
+        "{source} SELECT plugin_id,provider,model,SUM(requests),
+            SUM(input),SUM(cache_read),SUM(cache_write_5m),SUM(cache_write_1h),SUM(output),SUM(reasoning),
+            SUM(CASE WHEN currency='USD' THEN cost ELSE 0 END),SUM(CASE WHEN currency='CNY' THEN cost ELSE 0 END),
+            SUM(CASE WHEN unpriced THEN requests ELSE 0 END),MAX(last_ts),SUM(timed_output),SUM(timed_duration_ms)
+         FROM model_rows GROUP BY plugin_id,provider,model"
+    );
     let mut statement = db.prepare_cached(&sql)?;
     let mut rows = statement.query(params_from_iter(values))?;
     let mut out = Vec::new();

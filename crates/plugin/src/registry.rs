@@ -274,12 +274,7 @@ fn prepare_plugin(
         dedup: digest(&dedup)?,
         previous_session_context,
     };
-    plugin.status = status(
-        plugin.source,
-        row,
-        &digests.access,
-        manifest.detect.is_some(),
-    );
+    plugin.status = status(plugin.source, row, &digests.access, &manifest);
     plugin.manifest = Some(manifest);
     plugin.access = Some(access);
     plugin.digests = Some(digests);
@@ -290,7 +285,7 @@ fn status(
     source: PluginSource,
     row: Option<&PluginStateRow>,
     access: &str,
-    detection: bool,
+    manifest: &Manifest,
 ) -> PluginStatus {
     if source == PluginSource::User {
         match row.and_then(|row| row.approved_digest.as_deref()) {
@@ -299,7 +294,10 @@ fn status(
             Some(_) => {}
         }
     }
-    if row.map_or(detection, |row| !row.enabled) {
+    if manifest.quota.is_some() && manifest.stream.is_empty() {
+        return PluginStatus::Enabled;
+    }
+    if row.map_or(manifest.detect.is_some(), |row| !row.enabled) {
         PluginStatus::Disabled
     } else {
         PluginStatus::Enabled

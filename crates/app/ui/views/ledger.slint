@@ -148,6 +148,8 @@ export global LedgerData {
     in-out property <bool> loading: false;
     in-out property <bool> has_snapshot: false;
     in-out property <bool> revealing: false;
+    // 本轮逐行更新结束后的行数，不含仍在退场的旧行。
+    in-out property <int> wave-final-rows;
     in-out property <length> list_height;
     in-out property <bool> loading_more: false;
     in-out property <bool> has_more: false;
@@ -2200,17 +2202,18 @@ export component LedgerView inherits Rectangle {
                         background: Theme.charge;
                     }
                     // 自绘滚动条：旧表阶段在右缘淡出，详情阶段在侧栏右缘淡入，避免横穿正文区。
-                    // 内容高度按当前行数与行高计算，并在加载或行切换过渡期保持原形态，避免闪烁。
+                    // 等结果时冻结；首行更新就使用最终高度，不跟踪占位行或退场行。
                     ScrollBar {
                         x: (root.old-fade > 0 ? parent.width : root.side) - self.width;
                         y: Theme.zero;
                         height: parent.height;
                         opacity: root.old-fade > 0 ? root.old-fade : root.new-fade;
                         visible: self.opacity > 0;
-                        content_height: LedgerData.error_text != "" ? 0px : LedgerData.requests.length * root.row-size;
+                        content_height: LedgerData.error_text != "" ? 0px
+                            : (LedgerData.revealing ? LedgerData.wave-final-rows : LedgerData.requests.length) * root.row-size;
                         visible_height: i-list.visible-height;
                         offset: max(0px, -i-list.content-y);
-                        hold: LedgerData.loading || LedgerData.revealing;
+                        hold: LedgerData.loading;
                         scroll_to(offset) => {
                             root.release_restore();
                             if root.reading || root.reveal > 0 || root.collapse_range <= 0px {

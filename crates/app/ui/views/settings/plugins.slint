@@ -765,6 +765,25 @@ component PluginSummary inherits Rectangle {
     }
 }
 
+component PluginSwitch inherits Toggle {
+    in property <PluginRow> info;
+    in property <bool> passive;
+    checked: root.info.enabled;
+    enabled: !root.passive && root.info.group != PluginGroup.failed;
+    accessible-label: root.info.name;
+    property <bool> on: root.info.enabled;
+    changed on => { root.checked = root.on; }
+    property <string> plugin_id: root.info.id;
+    changed plugin_id => { root.settle(); }
+    // 授权/关闭询问可暂不接受切换，下一次绑定更新时回到真实状态。
+    property <int> resync;
+    changed resync => { root.checked = root.info.enabled; }
+    toggled => {
+        PluginsData.enable_toggled(root.info.id, self.checked);
+        root.resync += 1;
+    }
+}
+
 component PluginHeader inherits HorizontalLayout {
     in property <int> slot;
     in property <length> slot_x;
@@ -775,22 +794,6 @@ component PluginHeader inherits HorizontalLayout {
     in property <PluginRow> info;
     in property <bool> show_tags: true;
     in property <int> list_id: 0;
-    property <bool> on: root.info.enabled;
-
-    // 开关点击时自行改写 checked，之后以数据为准
-    changed on => {
-        i-toggle.checked = self.on;
-    }
-    // 点击后核对一次：变更未被接受时开关滑回数据值
-    property <int> resync;
-    changed resync => {
-        i-toggle.checked = root.info.enabled;
-    }
-    property <string> plugin_id: root.info.id;
-    changed plugin_id => {
-        i-toggle.settle();
-    }
-
     in property <length> row_height: Theme.row_height_list;
     height: root.row_height;
     padding-left: Theme.space_4;
@@ -813,16 +816,22 @@ component PluginHeader inherits HorizontalLayout {
         }
     }
 
-    VerticalLayout {
+    if root.list_id == 0: VerticalLayout {
         alignment: center;
-        i-toggle := Toggle {
-            checked: root.info.enabled;
-            enabled: !root.passive && root.info.group != PluginGroup.failed;
-            accessible-label: root.info.name;
-            toggled => {
-                PluginsData.enable_toggled(root.info.id, self.checked);
-                root.resync += 1;
-            }
+        PluginSwitch {
+            info: root.info;
+            passive: root.passive;
+        }
+    }
+
+    if root.list_id == 1: VerticalLayout {
+        width: max(96px, self.preferred-width);
+        alignment: center;
+        if root.info.pending: Button {
+            text: @tr("授权");
+            accessible-label: self.text + " " + root.info.name;
+            enabled: !root.passive;
+            clicked => { PluginsData.enable_toggled(root.info.id, true); }
         }
     }
 }
@@ -867,6 +876,7 @@ export component PluginDragPreview inherits Rectangle {
         row_height: parent.height;
         info: PluginsData.drag_row;
         show_tags: PluginsData.drag_show_tags;
+        list_id: PluginsData.drag_list;
         passive: true;
     }
 }

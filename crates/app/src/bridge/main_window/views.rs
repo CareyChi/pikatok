@@ -6,7 +6,7 @@
 //! 视图模块在全局对象上注册的回调只持有自身的 `Weak`。
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     path::PathBuf,
     rc::{Rc, Weak},
     time::Duration,
@@ -93,7 +93,7 @@ pub trait ViewModule {
     fn refresh_snapshot(&mut self, _signal: Option<&ChangeSignal>) {}
     /// 其他视图跳转到本视图；随后切换页面并调用 `activate`。
     fn navigate(&mut self, _target: &Navigation) {}
-    /// 界面语言变化；重新推送由 Rust 拼装的文字。
+    /// 界面语言变化；在所有页面（含隐藏页）重新推送文字之前使本模块的翻译缓存失效。
     fn language_changed(&mut self) {}
 }
 
@@ -218,8 +218,12 @@ impl ViewContext {
 
     /// 界面语言变化：通知全部视图模块重新推送由 Rust 拼装的文字。
     pub fn language_changed(&self) {
+        language_changed_later(self.shell.clone());
+    }
+
+    pub(super) fn invalidate_ledger_metadata(&self) {
         if let Some(shell) = self.shell.upgrade() {
-            shell.language_changed();
+            shell.invalidate_ledger_metadata();
         }
     }
 }
@@ -287,11 +291,21 @@ impl Dispatcher {
         self.each_on(Some(target.view().0), |module| module.navigate(target));
     }
 
-    /// 界面语言变化：可见页面重新读取（`activate` 应整体读取）；隐藏页面在下次显示时读取。
+    /// 先通知所有页面使翻译缓存失效，再重新读取可见页面。隐藏页面在下次显示时读取。
     fn language_changed(&self) {
+        for (_, module) in &self.modules {
+            module.borrow_mut().language_changed();
+        }
         let page = self.page;
-        self.each_on(page, |module| module.deactivate());
-        self.each_on(page, |module| module.activate());
+        if page == Some(Page::Overview) {
+            self.each_on(page, |module| {
+                module.pause_overview();
+                module.resume_overview();
+            });
+        } else {
+            self.each_on(page, |module| module.deactivate());
+            self.each_on(page, |module| module.activate());
+        }
     }
 }
 
@@ -310,6 +324,7 @@ struct Shell {
     range: Rc<Cell<RangeSnapshot>>,
     chart_refresh: RefCell<Option<ChartListener>>,
     plugin_listeners: RefCell<Vec<PluginListener>>,
+    invalidate_metadata: OnceCell<Box<dyn Fn()>>,
 }
 
 impl Shell {
@@ -390,18 +405,19 @@ impl Shell {
         }
     }
 
+    fn invalidate_ledger_metadata(&self) {
+        self.invalidate_metadata.get().expect("账本已装配")();
+    }
+
     fn language_changed(&self) {
-        if self.dispatcher.borrow().page == Some(Page::Overview) {
+        let overview = self.dispatcher.borrow().page == Some(Page::Overview);
+        if overview {
             self.begin_refresh(self.range.get().selection);
-            self.dispatcher
-                .borrow()
-                .each_on(Some(Page::Overview), |module| {
-                    module.pause_overview();
-                    module.resume_overview();
-                });
+        }
+        self.dispatcher.borrow().language_changed();
+        if overview {
             self.refresh_header();
         } else {
-            self.dispatcher.borrow().language_changed();
             self.reload_client_bar();
         }
     }
@@ -473,6 +489,15 @@ impl Shell {
         }
         page == Some(Page::Overview)
     }
+}
+
+// 设置订阅者同步执行，此时发起切换的模块仍持有可变借用。
+fn language_changed_later(shell: Weak<Shell>) {
+    slint::Timer::single_shot(Duration::ZERO, move || {
+        if let Some(shell) = shell.upgrade() {
+            shell.language_changed();
+        }
+    });
 }
 
 fn select_plugin_later(shell: Weak<Shell>, plugin: Option<String>) {
@@ -561,6 +586,7 @@ impl MainViews {
             range: Rc::clone(&range),
             chart_refresh: RefCell::default(),
             plugin_listeners: RefCell::default(),
+            invalidate_metadata: OnceCell::new(),
         });
         let context = ViewContext {
             window: window.as_weak(),
@@ -578,9 +604,14 @@ impl MainViews {
         let accounts = AccountSettings::attach(window, &context);
         let alerts = AlertSettings::attach(window, context.clone());
         let profiles = ProfileSettings::attach(window, &context);
+        let ledger = Ledger::attach(window, context.clone());
+        shell
+            .invalidate_metadata
+            .get_or_init(|| Box::new(ledger.borrow().metadata_marker()));
+        bridge.on_refresh(ledger.borrow().metadata_invalidator());
         shell.dispatcher.borrow_mut().modules = vec![
             (Page::Overview, Overview::attach(window, context.clone())),
-            (Page::Overview, Ledger::attach(window, context.clone())),
+            (Page::Overview, ledger),
             (Page::Pricing, pricing.clone()),
             (Page::Settings, plugins.clone()),
             (Page::Settings, accounts.clone()),
@@ -715,7 +746,12 @@ impl MainViews {
 
     /// 界面语言变化：通知全部视图模块重新推送由 Rust 拼装的文字。
     pub fn language_changed(&self) {
-        self.shell.language_changed();
+        language_changed_later(Rc::downgrade(&self.shell));
+    }
+
+    /// 只标脏，下一次账本查询重读价格与插件信息。
+    pub fn invalidate_ledger_metadata(&self) {
+        self.shell.invalidate_ledger_metadata();
     }
 
     /// 客户端按钮当前选中的软件；`None` 为“全部”。
@@ -794,6 +830,64 @@ mod tests {
         fn navigate(&mut self, _target: &Navigation) {
             self.record("navigate");
         }
+        fn language_changed(&mut self) {
+            self.record("language");
+        }
+    }
+
+    #[test]
+    fn language_change_notifies_hidden_pages_before_any_visible_reload() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let module = |name| -> Rc<RefCell<dyn ViewModule>> {
+            Rc::new(RefCell::new(Recorder {
+                name,
+                log: Rc::clone(&log),
+            }))
+        };
+        let mut dispatcher = Dispatcher {
+            modules: vec![
+                (Page::Overview, module("overview")),
+                (Page::Overview, module("ledger")),
+                (Page::Settings, module("general")),
+            ],
+            page: Some(Page::Settings),
+        };
+        let take = || log.borrow_mut().drain(..).collect::<Vec<_>>();
+        dispatcher.language_changed();
+        assert_eq!(
+            take(),
+            [
+                "overview language",
+                "ledger language",
+                "general language",
+                "general deactivate",
+                "general activate",
+            ]
+        );
+
+        dispatcher.show(Some(Page::Overview));
+        let _ = take();
+        dispatcher.language_changed();
+        assert_eq!(
+            take(),
+            [
+                "overview language",
+                "ledger language",
+                "general language",
+                "overview deactivate",
+                "overview activate",
+                "ledger deactivate",
+                "ledger activate",
+            ]
+        );
+
+        dispatcher.show(None);
+        let _ = take();
+        dispatcher.language_changed();
+        assert_eq!(
+            take(),
+            ["overview language", "ledger language", "general language"]
+        );
     }
 
     #[test]

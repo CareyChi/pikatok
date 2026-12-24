@@ -245,6 +245,24 @@ fn status_honors_approval_and_enabled_flag() {
 }
 
 #[test]
+fn quota_only_status_uses_approval_not_the_saved_switch() {
+    let dir = Temp::new();
+    let builtins = [builtin("example-cloud", QUOTA)];
+    let mut state = row(&dir.load(&builtins, &[])[0], false);
+    let status =
+        |state: &PluginStateRow| dir.load(&builtins, std::slice::from_ref(state))[0].status;
+    assert_eq!(status(&state), PluginStatus::Enabled);
+    dir.write("example-cloud", QUOTA);
+    assert_eq!(status(&state), PluginStatus::Enabled);
+    state.approved_digest = None;
+    assert_eq!(status(&state), PluginStatus::NeedsApproval);
+    state.enabled = true;
+    assert_eq!(status(&state), PluginStatus::NeedsApproval);
+    state.approved_digest = Some("old-access".into());
+    assert_eq!(status(&state), PluginStatus::NeedsReapproval);
+}
+
+#[test]
 fn effort_context_changes_replay_usage_but_keep_vanished_requests() {
     let dir = Temp::new();
     let orig = dir.load(&[builtin("example-agent", USAGE)], &[]);

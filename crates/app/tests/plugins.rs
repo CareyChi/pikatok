@@ -903,12 +903,16 @@ code = "fr"
         data.invoke_enable_toggled("quota-a".into(), true);
         assert!(data.get_consent_open());
         assert_eq!(data.get_consent().id, "quota-a");
+        data.invoke_consent_declined();
+        committed(&harness, &empty_writer, &view, "quota-a");
+        assert!(data.get_quota_rows().row_data(0).unwrap().pending);
+        data.invoke_enable_toggled("quota-a".into(), true);
+        assert_eq!(data.get_consent().id, "quota-a");
         data.invoke_consent_accepted();
         committed(&harness, &empty_writer, &view, "quota-a");
         assert!(data.get_quota_rows().row_data(0).unwrap().enabled);
         data.invoke_enable_toggled("quota-a".into(), false);
-        committed(&harness, &empty_writer, &view, "quota-a");
-        assert!(!data.get_quota_rows().row_data(0).unwrap().enabled);
+        assert!(data.get_quota_rows().row_data(0).unwrap().enabled);
     }
     empty_writer.join().unwrap();
 

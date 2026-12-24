@@ -771,6 +771,7 @@ impl GeneralSettings {
                 i18n::set_plugins(plugins.clone());
                 self.languages = plugins;
                 i18n::apply_language(self.context.settings.get().general.language.as_str());
+                self.context.invalidate_ledger_metadata();
                 self.show_languages(window);
             }
             Reply::Hosts(hosts) => {

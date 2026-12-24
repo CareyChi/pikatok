@@ -2713,10 +2713,14 @@ fn run_ui<C: 'static>(
                 .borrow_mut()
                 .set_source_control(sources.control.clone());
         }
+        let weak = Rc::downgrade(&views);
         views
             .pricing()
             .borrow_mut()
             .set_reprice_trigger(Box::new(move || {
+                if let Some(views) = weak.upgrade() {
+                    views.invalidate_ledger_metadata();
+                }
                 if let Err(error) = control.request_reprice() {
                     eprintln!("请求价格重算失败：{error}");
                     let _ = events.send(PricingEvent::Finished(Err(error.to_string())));
@@ -2725,12 +2729,16 @@ fn run_ui<C: 'static>(
             }));
         let control = usage.control.clone();
         let pricing_control = pricing.control.clone();
+        let weak = Rc::downgrade(&views);
         // `Saved` 只表示写请求已发出，重新加载由写线程的 `PluginChanged` 确认触发（见事件循环中的 `plugin_confirmations`）。
         views
             .plugin_settings()
             .borrow_mut()
             .on_changed(move |change| {
                 if matches!(change, PluginsChanged::Reload) {
+                    if let Some(views) = weak.upgrade() {
+                        views.invalidate_ledger_metadata();
+                    }
                     refresh_icons();
                     if let Err(error) = control.reload_plugins() {
                         eprintln!("请求重新加载插件失败：{error}");

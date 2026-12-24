@@ -6,6 +6,7 @@
 //! 范围、软件、维度或状态变化时整表重读，滚动与延伸位置保持；数据变更时原地刷新，保留展开组、抽屉与滚动位置。
 
 pub mod format;
+mod metadata_cache;
 pub mod query;
 mod session;
 
@@ -133,8 +134,10 @@ pub struct Ledger {
     selected_request_id: Option<i64>,
 
     // 元信息与价格表
-    plugin_metas: PluginMetas,
-    pricing: Option<EffectivePricing>,
+    plugin_metas: Arc<PluginMetas>,
+    pricing: Option<Arc<EffectivePricing>>,
+    metadata_cache: metadata_cache::MetadataCache<query::SharedMetadata>,
+    peak_pricing: bool,
 
     // Slint 扁平化列表模型句柄
     request_model: Rc<VecModel<LedgerRequestItem>>,
@@ -174,7 +177,8 @@ impl Ledger {
         let data = window.global::<LedgerData>();
         data.set_requests(ModelRc::from(request_model.clone()));
         let settings = Rc::clone(&context.settings);
-        let money = money_conversion(&settings.get().money);
+        let current = settings.get();
+        let money = money_conversion(&current.money);
 
         let ledger = Rc::new(RefCell::new(Self {
             context,
@@ -194,8 +198,10 @@ impl Ledger {
             scan_refresh: false,
             requests_by_id: HashMap::new(),
             selected_request_id: None,
-            plugin_metas: PluginMetas::default(),
+            plugin_metas: Arc::default(),
             pricing: None,
+            metadata_cache: Default::default(),
+            peak_pricing: current.pricing.peak_pricing,
             request_model,
             switching: false,
             wave_timers: RefCell::new(Vec::new()),
@@ -212,13 +218,39 @@ impl Ledger {
         let weak = Rc::downgrade(&ledger);
         settings.on_change(move |settings| {
             if let Some(ledger) = weak.upgrade() {
-                ledger
-                    .borrow_mut()
-                    .refresh_money(money_conversion(&settings.money));
+                let mut ledger = ledger.borrow_mut();
+                ledger.refresh_money(money_conversion(&settings.money));
+                if ledger.peak_pricing != settings.pricing.peak_pricing {
+                    ledger.peak_pricing = settings.pricing.peak_pricing;
+                    ledger.metadata_cache.invalidation().mark();
+                    if ledger.active {
+                        ledger.refresh();
+                    }
+                }
             }
         });
 
         ledger
+    }
+
+    pub(super) fn metadata_marker(&self) -> impl Fn() + Send + use<> {
+        let invalidation = self.metadata_cache.invalidation();
+        move || invalidation.mark()
+    }
+
+    /// 在页面筛选/隐藏分流前接收写线程通知，只标脏，不读取数据库或插件文件。
+    pub(super) fn metadata_invalidator(&self) -> impl FnMut(&ChangeSignal) + Send + use<> {
+        let mark = self.metadata_marker();
+        move |signal| {
+            if matches!(
+                signal,
+                ChangeSignal::PluginChanged { .. }
+                    | ChangeSignal::PricerApplied
+                    | ChangeSignal::Repriced
+            ) {
+                mark();
+            }
+        }
     }
 
     fn wire_callbacks(window: &MainWindow, ledger: &Rc<RefCell<Self>>) {
@@ -401,7 +433,8 @@ impl Ledger {
         let generation = self.generation;
         let db_path = self.context.env.db_path.clone();
         let data_dir = self.context.env.data_dir.clone();
-        let peak_pricing = self.context.settings.get().pricing.peak_pricing;
+        let peak_pricing = self.peak_pricing;
+        let metadata_slot = self.metadata_cache.for_load();
         let selection = self.context.range_snapshot();
         let tz = self.tz.clone();
         let plugin_id = self.context.plugin();
@@ -424,6 +457,7 @@ impl Ledger {
                             db_path: &db_path,
                             data_dir: &data_dir,
                             peak_pricing,
+                            metadata_slot: &metadata_slot,
                         },
                         dimension,
                         selection,
@@ -610,7 +644,8 @@ impl Ledger {
         self.request_list.loading = true;
         let db_path = self.context.env.db_path.clone();
         let data_dir = self.context.env.data_dir.clone();
-        let peak_pricing = self.context.settings.get().pricing.peak_pricing;
+        let peak_pricing = self.peak_pricing;
+        let metadata_slot = self.metadata_cache.for_load();
         let selection = self.context.range_snapshot();
         let tz = self.tz.clone();
         let plugin_id = self.context.plugin();
@@ -627,6 +662,7 @@ impl Ledger {
                         db_path: &db_path,
                         data_dir: &data_dir,
                         peak_pricing,
+                        metadata_slot: &metadata_slot,
                     },
                     selection,
                     &tz,
@@ -798,7 +834,7 @@ impl Ledger {
         self.groups = merge_and_sort_groups(
             self.dimension,
             loaded.groups,
-            &loaded.pricing,
+            loaded.pricing.as_ref(),
             display_currency,
             rates,
         );
@@ -1231,6 +1267,7 @@ impl Ledger {
             .borrow_mut()
             .retain(|_, timer| timer.running());
         let final_len = rows.len();
+        data.set_wave_final_rows(final_len as i32);
         let last_slot = model.row_count().max(final_len).min(end);
         let mut batches = std::collections::BTreeMap::<u64, Vec<(usize, LedgerRequestItem)>>::new();
         let placeholder = || LedgerRequestItem {
@@ -1590,6 +1627,11 @@ impl Ledger {
 }
 
 impl ViewModule for Ledger {
+    fn language_changed(&mut self) {
+        // 插件清单的显示名在构建 PluginMeta 时翻译；即使页面隐藏也须使旧快照失效。
+        self.metadata_cache.invalidation().mark();
+    }
+
     fn pause_overview(&mut self) {
         // 概览的 Slint 子树会卸载；总位移要与新组件 init 回写的实时偏移分开保存。
         if let Some(window) = self.context.window.upgrade() {

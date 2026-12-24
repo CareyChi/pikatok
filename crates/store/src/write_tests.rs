@@ -27,6 +27,7 @@ fn memory_db() -> Connection {
     db.execute_batch(MIGRATIONS[8]).unwrap();
     db.execute_batch(MIGRATIONS[9]).unwrap();
     db.execute_batch(MIGRATIONS[10]).unwrap();
+    db.execute_batch(MIGRATIONS[15]).unwrap();
     db.pragma_update(None, "foreign_keys", true).unwrap();
     db
 }
@@ -1616,6 +1617,27 @@ fn ranked_reverse_file_arrival_matches_serial_ignore_replace_and_max() {
     }
 }
 
+fn compare_model_hours_with_events(db: &Connection) {
+    let diff: i64 = db
+        .query_row(
+            "WITH expected AS (
+           SELECT (ts - ((ts % 3600000 + 3600000) % 3600000)),plugin_id,provider IS NOT NULL,
+                  coalesce(provider,''),model,coalesce(effort,''),status<>0,coalesce(currency,''),
+                  count(*),sum(input),sum(cache_read),sum(cache_write_5m),sum(cache_write_1h),
+                  sum(output),sum(reasoning),sum(coalesce(cost,0)),max(ts),
+                  sum(CASE WHEN duration_ms>0 THEN output ELSE 0 END),
+                  sum(CASE WHEN duration_ms>0 THEN duration_ms ELSE 0 END)
+           FROM usage_events GROUP BY 1,2,3,4,5,6,7,8
+         ), lost AS (SELECT * FROM expected EXCEPT SELECT * FROM model_hours),
+            extra AS (SELECT * FROM model_hours EXCEPT SELECT * FROM expected)
+         SELECT (SELECT count(*) FROM lost) + (SELECT count(*) FROM extra)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(diff, 0);
+}
+
 fn compare_session_hours_with_events(db: &Connection) {
     let expected: Vec<_> = db
         .prepare(
@@ -1728,6 +1750,7 @@ fn timing_fields_round_trip_obey_duplicate_policies_and_keep_rollups_consistent(
     .unwrap();
     compare_with_events(&db, &tz);
     compare_session_hours_with_events(&db);
+    compare_model_hours_with_events(&db);
 
     let page = crate::query_ledger_page(&db, &crate::LedgerFilter::default(), None, 10).unwrap();
     assert_eq!(page.rows.len(), 3);
@@ -1754,6 +1777,7 @@ fn timing_fields_round_trip_obey_duplicate_policies_and_keep_rollups_consistent(
     .unwrap();
     compare_with_events(&db, &tz);
     compare_session_hours_with_events(&db);
+    compare_model_hours_with_events(&db);
 
     let mut r1_replaced = r1.clone();
     r1_replaced.ts = "2026-01-03T05:00:00Z".parse().unwrap();
@@ -1775,6 +1799,7 @@ fn timing_fields_round_trip_obey_duplicate_policies_and_keep_rollups_consistent(
     .unwrap();
     compare_with_events(&db, &tz);
     compare_session_hours_with_events(&db);
+    compare_model_hours_with_events(&db);
 
     let merged_row: (Option<String>, i64, Option<i64>, Option<i64>) = db
         .query_row(
@@ -1795,6 +1820,7 @@ fn timing_fields_round_trip_obey_duplicate_policies_and_keep_rollups_consistent(
     .unwrap();
     compare_with_events(&db, &tz);
     compare_session_hours_with_events(&db);
+    compare_model_hours_with_events(&db);
 
     // 4. 清除一个插件（reset_file）后保持一致
     reset_file(
@@ -1807,11 +1833,13 @@ fn timing_fields_round_trip_obey_duplicate_policies_and_keep_rollups_consistent(
     .unwrap();
     compare_with_events(&db, &tz);
     compare_session_hours_with_events(&db);
+    compare_model_hours_with_events(&db);
 
     // 5. purge 删除早于 2026-01-03 的记录后保持一致
     crate::write::purge(&mut db, date(2026, 1, 3), &tz).unwrap();
     compare_with_events(&db, &tz);
     compare_session_hours_with_events(&db);
+    compare_model_hours_with_events(&db);
 
     // 6. 重建后保持一致
     let mut r4 = record(4, 15, 0);
@@ -1830,4 +1858,5 @@ fn timing_fields_round_trip_obey_duplicate_policies_and_keep_rollups_consistent(
     rebuild_rollup(&mut db, None, &tz).unwrap();
     compare_with_events(&db, &tz);
     compare_session_hours_with_events(&db);
+    compare_model_hours_with_events(&db);
 }

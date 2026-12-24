@@ -18,6 +18,7 @@ use crate::{OverviewReport, OverviewUnpriced, StoreError};
 #[path = "ledger_model_groups.rs"]
 mod ledger_model_groups;
 pub use ledger_model_groups::ModelIdentity;
+pub(crate) use ledger_model_groups::model_usage_rows;
 
 const ZERO_TOKENS: TokenCounts = TokenCounts {
     input: 0,
@@ -735,7 +736,7 @@ fn overview_with_unpriced(
 /// `tz` 须为日汇总所用时区。时间范围、插件与状态的含义同账本明细：把 [`UsageRange::bounds`]
 /// 连同分组键填入 [`LedgerFilter`] 即得各组的请求。
 ///
-/// 模型维度保留服务商，直接聚合所选范围的请求；其他维度的计数与金额读取路径见 [`UsageRange`]；最近请求时间按组在 `usage_events` 上沿分组键与
+/// 模型维度保留服务商，完整小时读 model_hours，首尾不足一小时读明细；其他维度的计数与金额读取路径见 [`UsageRange`]；最近请求时间按组在 `usage_events` 上沿分组键与
 /// 时间倒序取第一条。两步在同一个读事务内。
 pub fn query_usage_groups(
     connection: &Connection,
@@ -870,6 +871,18 @@ pub fn query_usage_groups(
         .collect()
 }
 
+/// 完整 UTC 小时、左边缘、右边缘；三个半开区间不相交。无完整小时只读一次明细。
+fn hour_ranges(start: i64, end: i64) -> [std::ops::Range<i64>; 3] {
+    const HOUR: i64 = 3_600_000;
+    let lo = start + (HOUR - start.rem_euclid(HOUR)) % HOUR;
+    let hi = end - end.rem_euclid(HOUR);
+    if lo < hi {
+        [lo..hi, start..lo, hi..end]
+    } else {
+        [0..0, start..end, 0..0]
+    }
+}
+
 /// 完整 UTC 小时走汇总，最多两个小时边界读原表；半开区间、空会话与未计价口径一致。
 pub(crate) fn session_usage_rows(
     start: i64,
@@ -877,9 +890,7 @@ pub(crate) fn session_usage_rows(
     plugin: Option<&str>,
     status: LedgerStatusFilter,
 ) -> (String, Vec<SqlValue>) {
-    const HOUR: i64 = 3_600_000;
-    let lo = start + (HOUR - start.rem_euclid(HOUR)) % HOUR;
-    let hi = end - end.rem_euclid(HOUR);
+    let [full, left, right] = hour_ranges(start, end);
     let mut values = Vec::new();
     let plugin = plugin.map(|id| push_param(&mut values, SqlValue::Text(id.to_owned())));
     let extra = |priced: &str| {
@@ -893,19 +904,14 @@ pub(crate) fn session_usage_rows(
         condition
     };
     let mut branches = Vec::new();
-    if lo < hi {
-        let a = push_param(&mut values, lo.into());
-        let b = push_param(&mut values, hi.into());
+    if !full.is_empty() {
+        let a = push_param(&mut values, full.start.into());
+        let b = push_param(&mut values, full.end.into());
         branches.push(format!("SELECT CASE known WHEN 1 THEN plugin_id END, CASE known WHEN 1 THEN session END, model, unpriced, currency, requests, input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, cost, last_ts, timed_output, timed_duration_ms FROM session_hours WHERE bucket >= {a} AND bucket < {b}{}", extra(" AND unpriced = 1")));
     }
-    let edges = if lo < hi {
-        [(start, lo), (hi, end)]
-    } else {
-        [(start, end), (0, 0)]
-    };
-    for (a, b) in edges.into_iter().filter(|(a, b)| a < b) {
-        let a = push_param(&mut values, a.into());
-        let b = push_param(&mut values, b.into());
+    for edge in [left, right].into_iter().filter(|r| !r.is_empty()) {
+        let a = push_param(&mut values, edge.start.into());
+        let b = push_param(&mut values, edge.end.into());
         branches.push(format!("SELECT CASE WHEN session IS NOT NULL THEN plugin_id END, session, model, status <> 0, IFNULL(currency,''), 1, input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, IFNULL(cost,0), ts, CASE WHEN duration_ms > 0 THEN output ELSE 0 END, CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END FROM usage_events WHERE ts >= {a} AND ts < {b}{}", extra(" AND status <> 0")));
     }
     if branches.is_empty() {

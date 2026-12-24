@@ -683,6 +683,47 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
     assert_eq!(data.get_unpriced_count().as_str(), "1");
     shoot(&window, sw_win, shots, "ledger-groups-model");
 
+    // 价格覆盖变更后即使没有重算信号，也只在下次查询重读元信息。
+    let file = dir.path().join(pricing::OVERRIDES_FILE);
+    let original = fs::read_to_string(&file).unwrap();
+    views.window_hidden();
+    fs::write(
+        &file,
+        original.replace("Example Sonnet 4", "Example Revised"),
+    )
+    .unwrap();
+    views.invalidate_ledger_metadata();
+    assert_eq!(names(&data)[0], "Example Sonnet 4");
+    views.window_shown();
+    pump_until(
+        || names(&data).first().is_some_and(|s| s == "Example Revised"),
+        Duration::from_secs(5),
+    );
+    wait_rows(&data, 2);
+    assert_eq!(names(&data)[0], "Example Revised");
+
+    // 设置页读完语言插件也应标脏，不依赖用户切换语言。
+    fs::write(file, original).unwrap();
+    window.set_settings_open(true);
+    window.invoke_settings_toggled(true);
+    let appearance = window.global::<app::bridge::main_window::ui::AppearanceData>();
+    pump_until(
+        || appearance.get_language_options().row_count() > 1,
+        Duration::from_secs(10),
+    );
+    window.set_settings_open(false);
+    window.invoke_settings_toggled(false);
+    pump_until(
+        || {
+            names(&data)
+                .first()
+                .is_some_and(|s| s == "Example Sonnet 4")
+        },
+        Duration::from_secs(5),
+    );
+    wait_rows(&data, 2);
+    assert_eq!(names(&data)[0], "Example Sonnet 4");
+
     // 2. 展开：汇总行、200 条明细、加载行、下一个汇总行
     data.invoke_group_toggled(sonnet.group_key.clone());
     wait_rows(&data, 203);
@@ -1099,6 +1140,11 @@ fn capture_switch_frames(win: &MainWindow, sw: &Rc<MinimalSoftwareWindow>) {
         pump_until(|| !data.get_loading(), Duration::from_secs(5));
         assert!(data.get_revealing(), "已读取首批，视口其余数据等待下一拍");
         assert!(data.get_requests().row_data(0).unwrap().highlighted);
+        assert_eq!(
+            data.get_wave_final_rows(),
+            201,
+            "首行更新时已发布整页及加载行"
+        );
         assert_eq!(
             data.get_requests().row_data(1).unwrap().name_text.as_str(),
             before[1]

@@ -593,6 +593,10 @@ impl PluginSettings {
         let Some(entry) = self.entry(id) else {
             return;
         };
+        // 仅额度插件只允许从待授权状态打开既有授权对话框，不改写启停状态。
+        if quota_only(entry) && !(entry.pending() && wanted) {
+            return;
+        }
         // 关闭声明了用户级环境变量的插件：先询问是否同时清除（plugin-spec.md §3.5）。
         if !wanted && entry.status == PluginStatus::Enabled && !entry.clear_prompts.is_empty() {
             self.clear_prompt = Some(id.to_owned());

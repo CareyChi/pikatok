@@ -14,6 +14,8 @@
 - 迁移 14 仅建立账户额度组可见性，原有组按声明默认值显示；不对 v13 的快照作回填。
 - 迁移 15 建立分批重算进度表和同步期间的写入日志，并将重算枚举索引补足为四列。迁移可重复执行，不回填请求、不修改既有金额和日汇总。
 
+- 迁移 16 创建 `model_hours`，由现有请求一次回填；不修改明细、定价、插件启停值或授权摘要。
+
 ## 2. 数据表
 
 事件时间存 UTC Unix 毫秒（`INTEGER`）。价格组生效边界 `price_from` 单独用文本保存，见下表。金额存纳元（`INTEGER`），附币种。token 计数存 `INTEGER`。例外：额度来源返回的数值（`quota_snapshots` 的 `used`、`limit`、`amount`、`total` 与提醒阈值 `alerts_sent.threshold`）单位与精度由来源决定，存十进制字符串（`TEXT`）。插件 id、数据流 id 为插件清单中的字符串。
@@ -25,7 +27,7 @@
 | 列 | 类型 | 说明 |
 | --- | --- | --- |
 | `id` | TEXT PK | 插件 id |
-| `enabled` | INTEGER | 0 / 1；有安装声明的内置 agent 首次按检测结果，其余内置缺省 1；用户插件仍须批准 |
+| `enabled` | INTEGER | 0 / 1；有安装声明的内置 agent 首次按检测结果，其余内置缺省 1；用户插件仍须批准。仅额度插件不以此列决定可用性，保留旧值，不做启停迁移（[plugin-spec.md](plugin-spec.md) §2） |
 | `enabled_origin` | TEXT | auto 跟随安装；user 保留手动选择。迁移时原 0 → user、原 1 → auto |
 | `last_detected` | INTEGER NULL | 最近一次已确认的安装状态。命中立即确认，连续两个周期缺失才确认未安装；无法判定和首次缺失不落库。NULL 表示尚无确认或没有声明；0 → 1 时无论来源，均重新启用 |
 | `approved_digest` | TEXT NULL | 用户批准时的访问声明摘要；内置插件为空 |
@@ -103,6 +105,14 @@
 ### `session_hours`
 
 迁移 9 的 UTC 整小时会话摘要按小时、插件、会话、模型、计价状态与币种区分，保存请求数、各 token、费用、最近时间，以及有耗时的请求的输出 token 合计与耗时合计（迁移 10）；更新、删除或替换请求时与原始行在同一事务增减。会话查询合并范围内的完整小时，两端不满一小时的部分仍从原始行读取；分组的标题与独立会话信息一起解析。此表不保存对话、工具参数或程序日志。
+
+### `model_hours`
+
+迁移 16 的模型小时汇总为 `WITHOUT ROWID` 表。主键依次为 `bucket, plugin_id, provider_known, provider, model, effort, unpriced, currency`。`bucket` 是 UTC 整点的 Unix 毫秒，与 `session_hours` 一致；`provider_known` 记录 provider 是否非 NULL，使缺失与真实空串分开。provider、effort、currency 的 NULL 在键中写为空串；`unpriced` 取 `status <> 0`。
+
+每组保存请求数、input、cache_read、cache_write_5m、cache_write_1h、output、reasoning、整数费用（NULL 计零）、最近请求时间及有耗时请求的输出和耗时合计。插入、更新与删除明细时由触发器在同一事务维护；删除最近记录时通过索引重算该组最近时间。
+
+模型列表及其思考等级合并查询范围内的完整 UTC 小时；不满一小时的首尾仍取明细，跨时区及不足一小时的区间不重复计数。带项目、会话或模型身份的下钻仍查明细。计价和显示口径不变，不存会话正文。
 
 ### `session_info`
 

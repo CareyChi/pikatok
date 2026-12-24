@@ -25,6 +25,7 @@ slint::slint! {
         in property <length> visible_h: 100px;
         in property <length> bar_h: 100px;
         in property <bool> bar_hold: false;
+        in property <bool> mounted: true;
         in-out property <length> requested;
         in-out property <int> clicks;
         out property <length> side: table.side;
@@ -36,7 +37,7 @@ slint::slint! {
             visible: root.scene == 0;
             background: #265979;
             TouchArea { clicked => { root.clicks += 1; } }
-            ScrollBar {
+            if root.mounted: ScrollBar {
                 x: 10px;
                 y: 10px;
                 height: root.use_direct_heights ? root.bar_h : 100px;
@@ -258,6 +259,21 @@ fn run_motion_tests(rig: &Rig, w: &Probe, track: [u8; 3], thumb: [u8; 3]) {
     rig.sw
         .dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1.0 });
     rig.sw.set_size(LogicalSize::new(880., 480.));
+
+    // 条件创建时已在等待数据，内容到达后解除保持才显示。
+    w.set_mounted(false);
+    step(rig, 16);
+    w.set_bar_hold(true);
+    w.set_content_h(0.);
+    w.set_mounted(true);
+    step(rig, 16);
+    w.set_content_h(200.);
+    let held = measure_bar(&step(rig, 300), 1.0, 100., track, thumb);
+    assert_eq!(held.track_width, 0);
+    w.set_bar_hold(false);
+    let released = measure_bar(&step(rig, 300), 1.0, 100., track, thumb);
+    assert_eq!(released.track_width, 8);
+    assert!((released.thumb_len as i32 - 50).abs() <= 1);
 
     // 1. 多→少（仍需滚动）：滑块长度单调增长，160ms ease-out 到位
     w.set_bar_hold(false);
@@ -531,7 +547,7 @@ fn run_motion_tests(rig: &Rig, w: &Probe, track: [u8; 3], thumb: [u8; 3]) {
     assert_eq!(released.track_width, 0, "解除 hold 后应完成消失");
     assert_eq!(released.thumb_len, 0, "解除 hold 后滑块应完全消失");
 
-    // 模拟会话列表多→少切换：loading 与 revealing 期间存在 18 条过渡行，滑块不得闪成约 47%
+    // 模拟 50 行切到 1 行，界面还留着 18 条过渡行。滚动条只消费最终行数。
     w.set_scene(1);
     w.set_reading(true);
     w.global::<SessionData>().set_opened(true);
@@ -550,29 +566,58 @@ fn run_motion_tests(rig: &Rig, w: &Probe, track: [u8; 3], thumb: [u8; 3]) {
         "50 行应为短滑块: {initial_len}"
     );
 
-    // 进入加载与行切换过渡（模拟 ledger.rs 写入 18 条过渡行并置 revealing = true）
+    let thumb_len = |ms| measure_ledger_thumb(&step(rig, ms), edge, top, 480, track, thumb);
     data.set_loading(true);
-    let _ = step(rig, 48);
+    assert_eq!(thumb_len(48), initial_len, "新结果未到，保持已显示的形态");
     set_rows(18);
+    data.set_wave_final_rows(1);
     data.set_revealing(true);
     data.set_loading(false);
-    let during_wave = step(rig, 48);
-    let wave_len = measure_ledger_thumb(&during_wave, edge, top, 480, track, thumb);
-    assert_eq!(
-        wave_len, initial_len,
-        "过渡期间 hold 应保持原滑块长度，不得闪出过渡高度"
+    assert_eq!(thumb_len(0), initial_len, "首帧从当前形态出发，不跳变");
+    let wave_len = thumb_len(48);
+    assert!(
+        0 < wave_len && wave_len < initial_len,
+        "首行开始后滑块就应收缩，不等待退场行：{initial_len} → {wave_len}"
     );
 
-    // 过渡结束仅剩 1 行，解除 revealing 后应平滑消失
-    set_rows(1);
+    // 此时再次切换，最终仍不足一屏。等结果时保持半收缩状态，之后应接续至完全隐藏。
+    data.set_loading(true);
+    data.set_revealing(false);
+    assert_eq!(thumb_len(0), wave_len);
+    assert_eq!(thumb_len(240), wave_len);
+    data.set_wave_final_rows(2);
+    data.set_revealing(true);
+    data.set_loading(false);
+    assert_eq!(
+        thumb_len(0),
+        wave_len,
+        "重选后从冻结的可见形态开始，不跳回旧长度"
+    );
+    assert!(thumb_len(64) < wave_len);
+    assert_eq!(thumb_len(192), 0, "第二轮退场行尚在，也应完成隐藏");
+
+    set_rows(2);
     data.set_revealing(false);
     let hidden_ledger = step(rig, 280);
     assert_eq!(
         measure_ledger_thumb(&hidden_ledger, edge, top, 480, track, thumb),
         0,
-        "仅剩 1 行且过渡结束后滑块应完全消失"
+        "移除退场行时滑块不应再出现"
     );
     assert_ne!(rgb(&hidden_ledger, edge, 440), track);
+
+    // 反向的同目标中断：底条刚展开、滑块尚未伸出时，再选同为 50 行的结果。
+    data.set_wave_final_rows(50);
+    data.set_revealing(true);
+    assert_eq!(thumb_len(48), 0);
+    data.set_loading(true);
+    assert_eq!(thumb_len(240), 0);
+    data.set_loading(false);
+    assert_eq!(thumb_len(280), initial_len, "恢复出现动效不能永久停在半途");
+
+    w.global::<Theme>().set_reduce_motion(true);
+    data.set_wave_final_rows(1);
+    assert_eq!(thumb_len(0), 0, "减少动画时在首帧到位");
 }
 
 #[test]

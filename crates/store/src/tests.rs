@@ -7,6 +7,8 @@ use rusqlite::Connection;
 
 use crate::{StoreError, drop_secondary_indexes, ensure_indexes, migrate, open, open_read_only};
 
+#[path = "model_hours_tests.rs"]
+mod model_hours_tests;
 #[path = "multiplier_tests.rs"]
 mod multiplier_tests;
 #[path = "profile_tests.rs"]
@@ -68,6 +70,7 @@ fn new_database_has_current_schema_and_connection_settings() {
         "usage_events",
         "daily_rollup",
         "session_hours",
+        "model_hours",
         "session_info",
         "session_info_sources",
         "prompt_backfill_v12",
