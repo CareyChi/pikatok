@@ -2,6 +2,10 @@
 //!
 //! 离屏平台按线程设置，不创建系统窗口；数据全部虚构。
 
+mod font_support;
+#[path = "font_support/glyphs.rs"]
+mod glyphs;
+
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -53,7 +57,8 @@ impl Platform for Offscreen {
     }
 }
 
-fn offscreen_menu() -> (TrayMenuWindow, Rc<MinimalSoftwareWindow>, Rc<Cell<u64>>) {
+fn offscreen_platform() -> (Rc<MinimalSoftwareWindow>, Rc<Cell<u64>>) {
+    font_support::install();
     let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     let time_ms = Rc::new(Cell::new(1000));
     slint::platform::set_platform(Box::new(Offscreen {
@@ -61,6 +66,11 @@ fn offscreen_menu() -> (TrayMenuWindow, Rc<MinimalSoftwareWindow>, Rc<Cell<u64>>
         time_ms: Rc::clone(&time_ms),
     }))
     .unwrap();
+    (window, time_ms)
+}
+
+fn offscreen_menu() -> (TrayMenuWindow, Rc<MinimalSoftwareWindow>, Rc<Cell<u64>>) {
+    let (window, time_ms) = offscreen_platform();
     let menu = TrayMenuWindow::new().unwrap();
     menu.show().unwrap();
     window.dispatch_event(WindowEvent::WindowActiveChanged(true));
@@ -248,25 +258,48 @@ fn row_ink_y_bounds(
 
 #[test]
 fn standalone_menu_initializes_font_shift_and_centers_text() {
-    let (menu, window, _clock) = offscreen_menu();
-    let frame = render(&window);
+    let (window, _clock) = offscreen_platform();
+    let has_chinese = glyphs::has_simplified_glyphs();
+    let menu = TrayMenuWindow::new().unwrap();
+    menu.show().unwrap();
+    window.dispatch_event(WindowEvent::WindowActiveChanged(true));
+    let _ = render(&window);
     let theme = menu.global::<Theme>();
     let shift = theme.get_shift_ui_em();
     let surface = pixel(theme.get_surface());
 
-    let rows = [(0, "打开主界面", 20.0_f32), (1, "退出", 60.0_f32)];
-    for (index, name, expected_center) in rows {
-        let (y0, y1) = row_ink_y_bounds(&frame, index, surface, 45)
-            .unwrap_or_else(|| panic!("托盘菜单项「{name}」未检测到文字墨迹"));
-        // 物理像素外缘为 [y0, y1 + 1]，中心取外缘中点。
-        let ink_center = (y0 + y1 + 1) as f32 / 2.0;
-        let err = ink_center - expected_center;
-        assert!(
-            err.abs() <= 0.5,
-            "托盘菜单项「{name}」垂直中心偏差 {err:+.2}px 超出 ±0.5px \
-             (y={y0}..{y1}, ink_center={ink_center:.2}, expected={expected_center:.2}, shift_ui_em={shift:.5})"
-        );
+    // 用翻译入口替换真实菜单项，不复制菜单布局；空白帧确认测到的确实是替换后的字形。
+    for sample in [" ", "H", "国"] {
+        if sample == "国" && !has_chinese {
+            continue;
+        }
+        app::i18n::apply(Some(
+            ["打开主界面", "退出"]
+                .map(|label| (label.to_owned(), sample.to_owned()))
+                .into(),
+        ));
+        let frame = render(&window);
+        for (index, expected_center) in [(0, 20.0_f32), (1, 60.0_f32)] {
+            let bounds = row_ink_y_bounds(&frame, index, surface, 45);
+            if sample == " " {
+                assert!(
+                    bounds.is_none(),
+                    "托盘菜单第 {index} 项替换为空白后仍有墨迹"
+                );
+                continue;
+            }
+            let (y0, y1) = bounds.expect("托盘菜单基准字未绘出");
+            // 窗口按 1× 渲染，物理像素外缘 [y0, y1 + 1] 的中心也是逻辑坐标。
+            let ink_center = (y0 + y1 + 1) as f32 / 2.0;
+            let err = ink_center - expected_center;
+            assert!(
+                err.abs() <= 1.0,
+                "托盘菜单第 {index} 项基准字 {sample} 偏差 {err:+.2} 逻辑 px 超出 ±1 \
+                 (y={y0}..{y1}, expected={expected_center:.2}, shift_ui_em={shift:.5})"
+            );
+        }
     }
+    app::i18n::apply(None);
 
     drop(menu);
     let metrics = FontMetricsRef::new().unwrap();

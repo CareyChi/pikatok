@@ -153,6 +153,147 @@ fn index_count(connection: &Connection) -> (i64, i64) {
         .unwrap()
 }
 
+const MIB: u64 = 1024 * 1024;
+const WAL_LIMIT: u64 = 16 * MIB;
+
+fn wal_len(dir: &TestDir) -> u64 {
+    fs::metadata(dir.db().with_extension("db-wal"))
+        .unwrap()
+        .len()
+}
+
+fn wait_for_file_size(what: &str, mut size: impl FnMut() -> u64, matches: impl Fn(u64) -> bool) {
+    let start = std::time::Instant::now();
+    loop {
+        let bytes = size();
+        if matches(bytes) {
+            return;
+        }
+        assert!(start.elapsed() < WAIT, "{what}: still {bytes} bytes");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wal_fixture(dir: &TestDir) -> Connection {
+    let db = open(dir.db()).unwrap();
+    // 关闭提交时的自动检查点，单独观察写线程的空闲收缩。
+    db.execute_batch(
+        "PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE wal_sample (data BLOB NOT NULL);
+         CREATE TRIGGER grow_wal AFTER INSERT ON usage_events WHEN NEW.input = 1
+         BEGIN INSERT INTO wal_sample VALUES (zeroblob(17 * 1024 * 1024)); END;",
+    )
+    .unwrap();
+    db
+}
+
+fn usage_count(db: &Connection) -> u64 {
+    db.query_row("SELECT count(*) FROM usage_events", [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn ordinary_write_shrinks_large_wal_when_idle() {
+    let dir = TestDir::new();
+    let writer = spawn_writer(wal_fixture(&dir), fixed_price(1), TimeZone::UTC).unwrap();
+    expect(&writer, &ChangeSignal::RollupRebuilt);
+    writer
+        .sender
+        .send(usage(1, "2026-01-02T00:30:00Z", Ignore))
+        .unwrap();
+    expect(&writer, &usage_signal([2]));
+    assert!(wal_len(&dir) > WAL_LIMIT);
+    wait_for_file_size("idle WAL", || wal_len(&dir), |n| n <= WAL_LIMIT);
+    assert_eq!(usage_count(&open_read_only(dir.db()).unwrap()), 1);
+    writer.join().unwrap();
+}
+
+#[test]
+fn busy_reader_allows_more_writes_then_idle_retries_without_new_requests() {
+    let dir = TestDir::new();
+    let db = wal_fixture(&dir);
+    let main_len = || fs::metadata(dir.db()).unwrap().len();
+    assert!(main_len() < 2 * MIB);
+    db.execute(
+        "INSERT INTO wal_sample VALUES (zeroblob(2 * 1024 * 1024))",
+        [],
+    )
+    .unwrap();
+    let mut first = open_read_only(dir.db()).unwrap();
+    let first_snapshot = first.transaction().unwrap();
+    assert_eq!(usage_count(&first_snapshot), 0); // 实际读取才会固定 WAL 快照。
+
+    let writer = spawn_writer(db, fixed_price(1), TimeZone::UTC).unwrap();
+    expect(&writer, &ChangeSignal::RollupRebuilt);
+    writer
+        .sender
+        .send(usage(1, "2026-01-02T00:30:00Z", Ignore))
+        .unwrap();
+    expect(&writer, &usage_signal([2]));
+    assert!(wal_len(&dir) > WAL_LIMIT);
+    // 第一份快照包含 2 MiB 样本；只有检查点会把样本写入主库。
+    wait_for_file_size("first checkpoint", main_len, |n| n >= 2 * MIB);
+
+    let mut second = open_read_only(dir.db()).unwrap();
+    let second_snapshot = second.transaction().unwrap();
+    assert_eq!(usage_count(&second_snapshot), 1);
+    writer
+        .sender
+        .send(usage(2, "2026-01-03T00:30:00Z", Ignore))
+        .unwrap();
+    assert_eq!(
+        writer.signals.recv_timeout(Duration::from_secs(2)).unwrap(),
+        usage_signal([3])
+    );
+    assert_eq!(usage_count(&first_snapshot), 0);
+    first_snapshot.commit().unwrap();
+
+    // 第二份快照允许 17 MiB 样本被写回，但仍阻止 TRUNCATE。
+    // 写回发生后不再发请求，必须靠空闲重试完成收缩。
+    wait_for_file_size("second checkpoint", main_len, |n| n >= 17 * MIB);
+    assert!(wal_len(&dir) > WAL_LIMIT);
+    second_snapshot.commit().unwrap();
+    wait_for_file_size("released WAL", || wal_len(&dir), |n| n <= WAL_LIMIT);
+    assert_eq!(usage_count(&second), 2);
+    writer.join().unwrap();
+}
+
+#[test]
+fn opening_oversized_leftover_wal_shrinks_it_without_losing_commits() {
+    let dir = TestDir::new();
+    {
+        let db = wal_fixture(&dir);
+        // 模拟上次退出后遗留的 WAL，不需强行结束进程。
+        db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO wal_sample VALUES (zeroblob(17 * 1024 * 1024))",
+            [],
+        )
+        .unwrap();
+        db.close().unwrap();
+    }
+    assert!(wal_len(&dir) > WAL_LIMIT);
+    // 保持空闲连接，使 open 内部只读预检的关闭不会触发最后连接的隐式检查点。
+    let keeper = open_read_only(dir.db()).unwrap();
+    assert_eq!(usage_count(&keeper), 0);
+    assert!(wal_len(&dir) > WAL_LIMIT);
+    let db = open(dir.db()).unwrap();
+    assert!(wal_len(&dir) <= WAL_LIMIT);
+    let bytes: u64 = db
+        .query_row("SELECT length(data) FROM wal_sample", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(bytes, 17 * MIB);
+    assert_eq!(
+        db.pragma_query_value(None, "journal_size_limit", |row| row.get::<_, u64>(0))
+            .unwrap(),
+        WAL_LIMIT
+    );
+}
+
 #[test]
 fn index_requests_follow_usage_queue_order_and_are_idempotent() {
     let dir = TestDir::new();

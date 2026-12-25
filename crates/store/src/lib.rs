@@ -78,6 +78,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migration_16.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
+const WAL_SIZE_LIMIT: u64 = 16 * 1024 * 1024;
 
 /// 数据库连接、迁移与写入错误。
 #[derive(Debug, Error)]
@@ -135,8 +136,19 @@ pub fn open(path: impl AsRef<Path>) -> Result<Connection, StoreError> {
     connection.pragma_update(None, "journal_mode", "WAL")?;
     connection.pragma_update(None, "synchronous", "NORMAL")?;
     connection.pragma_update(None, "foreign_keys", "ON")?;
+    connection.pragma_update(None, "journal_size_limit", WAL_SIZE_LIMIT)?;
     ensure_indexes(&mut connection)?;
+    // 读取方占用时仍可打开；写线程进入空闲后会检查遗留的大日志。
+    truncate_wal_busy(&connection)?;
     Ok(connection)
+}
+
+/// 返回检查点的 busy 列；不让收缩占用正常写入的锁等待时间。
+fn truncate_wal_busy(connection: &Connection) -> Result<bool, StoreError> {
+    connection.busy_timeout(Duration::ZERO)?;
+    let busy = connection.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| row.get(0));
+    connection.busy_timeout(BUSY_TIMEOUT)?;
+    Ok(busy?)
 }
 
 /// 旧版批量维护接口。新导入不调用它；来源与非空标题索引始终保留。

@@ -1,5 +1,8 @@
 use std::{
     collections::BTreeSet,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -10,12 +13,12 @@ use model::{DuplicatePolicy, FileState, PluginPatch, Pricer, UsageRecord, WriteR
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::{
-    StoreError, UsageFile,
+    StoreError, UsageFile, WAL_SIZE_LIMIT,
     accounts::{delete_account, save_account},
     drop_secondary_indexes, ensure_indexes,
     profiles::{append_switch_log, delete_profile, save_profile},
     quota::{clear_alert, passive_quota, prune_snapshots, quota_result, set_alert},
-    rebuild_rollup, reprice_with_state, reset_file, restore_missing_indexes,
+    rebuild_rollup, reprice_with_state, reset_file, restore_missing_indexes, truncate_wal_busy,
     write::{
         RepriceProgress, UsageBatchItem, purge, reprice_scoped_with_state,
         write_usage_group_with_target,
@@ -166,13 +169,20 @@ pub fn spawn_writer(
             let _notice_guard = notice_guard;
             let mut original_pragmas = None;
             let mut streaming_pragmas: Option<BulkPragmas> = None;
+            let wal_path = database_wal_path(&connection)?;
+            // open 的检查点可能遇到读取方，启动时的索引或汇总重建也可能写大日志。
+            let mut check_wal = true;
             let mut next_request: Option<WriteRequest> = None;
             let mut transient_target = None;
             loop {
                 let first = match next_request.take() {
                     Some(req) => req,
                     None => {
-                        let checkpoint = if streaming_pragmas.is_some() {
+                        let checkpoint = if requests.is_empty()
+                            && notices.is_empty()
+                            && (streaming_pragmas.is_some()
+                                || (check_wal && wal_over_limit(wal_path.as_deref())?))
+                        {
                             crossbeam_channel::after(IDLE_CHECKPOINT_DELAY)
                         } else {
                             crossbeam_channel::never()
@@ -181,6 +191,7 @@ pub fn spawn_writer(
                             recv(notices) -> version => {
                                 let version = version.expect("写线程持有发送端");
                                 crate::write::set_update_notice(&connection, version.as_deref())?;
+                                check_wal = true;
                                 continue;
                             }
                             recv(requests) -> request => match request {
@@ -188,12 +199,15 @@ pub fn spawn_writer(
                                 Err(_) => break,
                             },
                             recv(checkpoint) -> _ => {
-                                finish_streaming_pragmas(&connection, &mut streaming_pragmas)?;
+                                restore_streaming_pragmas(&connection, &mut streaming_pragmas)?;
+                                check_wal = wal_over_limit(wal_path.as_deref())?
+                                    && truncate_wal_busy(&connection)?;
                                 continue;
                             }
                         }
                     }
                 };
+                check_wal = true;
 
                 if matches!(
                     first,
@@ -273,7 +287,7 @@ pub fn spawn_writer(
                 }
 
                 if matches!(first, WriteRequest::ImportFence(_)) {
-                    finish_streaming_pragmas(&connection, &mut streaming_pragmas)?;
+                    restore_streaming_pragmas(&connection, &mut streaming_pragmas)?;
                 }
                 if matches!(first, WriteRequest::DropIndexes)
                     && let Some(prev) = streaming_pragmas.take()
@@ -294,7 +308,7 @@ pub fn spawn_writer(
                     let _ = notifications.send(signal);
                 }
             }
-            finish_streaming_pragmas(&connection, &mut streaming_pragmas)?;
+            restore_streaming_pragmas(&connection, &mut streaming_pragmas)?;
             Ok(())
         })
         .map_err(StoreError::WriterSpawn)?;
@@ -340,15 +354,43 @@ fn push_usage_request(
     }
 }
 
-fn finish_streaming_pragmas(
+fn restore_streaming_pragmas(
     connection: &Connection,
     streaming_pragmas: &mut Option<BulkPragmas>,
 ) -> Result<(), StoreError> {
     if let Some(previous) = streaming_pragmas.take() {
         previous.apply(connection)?;
-        let _ = connection.pragma_update(None, "wal_checkpoint", "PASSIVE");
     }
     Ok(())
+}
+
+fn database_wal_path(connection: &Connection) -> Result<Option<PathBuf>, StoreError> {
+    let mut name = connection.query_row(
+        "SELECT file FROM pragma_database_list WHERE name = 'main'",
+        [],
+        |row| {
+            #[cfg(unix)]
+            if let rusqlite::types::ValueRef::Text(bytes) = row.get_ref(0)? {
+                use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+                return Ok(OsStr::from_bytes(bytes).to_owned());
+            }
+            row.get::<_, String>(0).map(OsString::from)
+        },
+    )?;
+    if name.is_empty() {
+        return Ok(None);
+    }
+    name.push("-wal");
+    Ok(Some(name.into()))
+}
+
+fn wal_over_limit(path: Option<&Path>) -> Result<bool, StoreError> {
+    let Some(path) = path else { return Ok(false) };
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.len() > WAL_SIZE_LIMIT),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn apply_request(

@@ -7,7 +7,8 @@
 - 版本记在 `PRAGMA user_version`。迁移按序号内嵌在 store crate，每个迁移在一个事务中执行。
 - 只有升级迁移，没有降级迁移。执行迁移前用 `VACUUM INTO` 把数据库备份到 `backups/pikatok-v<旧版本>.db`（WAL 模式下不直接复制文件），保留最近 3 份；回退依靠该备份。
 - 程序遇到高于自身的数据库版本时拒绝打开并提示，不尝试读写。
-- 连接参数：`journal_mode=WAL`、`synchronous=NORMAL`、`foreign_keys=ON`、`busy_timeout=5000`。
+- 连接参数：`journal_mode=WAL`、`synchronous=NORMAL`、`foreign_keys=ON`、`busy_timeout=5000`、`journal_size_limit=16777216`（16 MiB）。
+- 预写日志（`pikatok.db-wal`）写回主库后收缩：打开写连接并完成迁移后执行一次 `wal_checkpoint(TRUNCATE)`；写线程空闲 1 秒且该文件超过 16 MiB 时再执行一次。收缩不等待读取方：有读取方占用时放弃本次，下一次空闲再试。单个大事务进行期间该文件仍会临时增大。
 - 新增的表以新迁移加入，不修改已发布的迁移。
 - 迁移 12 在 `migration_12.sql` 中登记独立的会话短名回填待办 `prompt_backfill_v12`，并为待办保存失败尝试的文件标识、大小和修改时间。该回填不另设迁移。回填不重放账本；用量行、费用、请求数、日汇总、来源游标和插件摘要（`usage_digest`、`dedup_digest`）均逐项不变。
 
