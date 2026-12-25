@@ -290,11 +290,11 @@ fn check_range_box_frame(
     Ok(((left, right), crossed_gap))
 }
 
-/// 列表行悬停（docs/ui.md §2.3）：进入 200 ms、离开 400 ms。
+/// 列表行悬停（docs/ui.md §2.3）：进入 40 ms、离开 300 ms。
 fn verify_ledger_row_hover(rig: &Rig, win: &MainWindow, scale: f32) {
     let theme = win.global::<Theme>();
     let rest = color(theme.get_row_bg());
-    let hovered = color(theme.get_charge_off());
+    let hovered = color(theme.get_row_hover());
     let sample = || {
         let (w, _, rgb) = rig.draw((2, 426, 8, 26), scale);
         pixel(w, &rgb, scale, 4., 12.)
@@ -312,16 +312,16 @@ fn verify_ledger_row_hover(rig: &Rig, win: &MainWindow, scale: f32) {
 
     pointer(win, 100., 439.);
     rig.draw((40, 426, 40, 26), scale);
-    rig.advance(120);
+    rig.advance(20);
     let enter_mid = sample();
     assert!(
         distance(rest, enter_mid) > 0
             && distance(enter_mid, hovered) > 0
             && distance(rest, enter_mid) + distance(enter_mid, hovered) == distance(rest, hovered),
-        "悬停进入 120ms 时列表行底色应处于中间值：{rest:?} -> {enter_mid:?} -> {hovered:?}"
+        "悬停进入 20ms 时列表行底色应处于中间值：{rest:?} -> {enter_mid:?} -> {hovered:?}"
     );
     rig.advance(80);
-    assert_eq!(sample(), hovered, "悬停 200ms 后列表行底色应已到终值");
+    assert_eq!(sample(), hovered, "悬停 100ms 后列表行底色应已到终值");
 
     pointer(win, 100., 10.);
     rig.draw((40, 426, 40, 26), scale);
@@ -352,14 +352,14 @@ fn verify_hover_crossfade(rig: &Rig, win: &MainWindow, scale: f32) {
     let before = sample();
     assert_eq!(
         before[0],
-        color(win.global::<Theme>().get_charge_off()),
+        color(win.global::<Theme>().get_row_hover()),
         "指针所在行必须取悬停底色"
     );
     pointer(win, 320., 220.);
     rig.draw((490, 170, 30, 62), scale);
-    rig.advance(90);
+    rig.advance(20);
     let during = sample();
-    rig.advance(320);
+    rig.advance(420);
     let after = sample();
     assert_eq!(
         before[0], after[1],
@@ -648,7 +648,7 @@ fn production_motion_frames() {
             }
         }
         pointer(&win, 1138., 20.);
-        s.record("U64-hover", (1040, 0, 120, 40), [40, 80, 120, 160]);
+        s.record("U64-hover", (1040, 0, 120, 40), [10, 20, 30, 40]);
         win.window().dispatch_event(WindowEvent::PointerExited);
         win.set_active_view(MainView::Pricing);
         s.record("U65-navigation", (0, 0, 330, 40), [20, 70, 140, 215]);

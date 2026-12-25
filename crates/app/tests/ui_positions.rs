@@ -1796,7 +1796,8 @@ fn check_settings_pages(main: &MainWindow, scale: f32, sample: &str) {
     );
     hover_at(main.window(), 2.0, 2.0);
 
-    // 常驻时浅色行为 surface、深色行透明露出 bg；悬停时两种主题整行均为 charge_off。
+    // 常驻时浅色行为 surface、深色行透明露出 bg；悬停时整行为 row_hover。
+    let row_hover = to_rgb(theme.get_row_hover());
     let normal_row_bg = if theme.get_dark() { bg } else { surface };
     let (plugin_normal, f_plg_hover, plugin_row_box) = probe_hovered_row(
         main,
@@ -1804,7 +1805,7 @@ fn check_settings_pages(main: &MainWindow, scale: f32, sample: &str) {
         &["EXA", "示例插件"],
         600.0,
         500.0..700.0,
-        charge_off,
+        row_hover,
     );
     visible_content(
         &plugin_normal,
@@ -1822,7 +1823,7 @@ fn check_settings_pages(main: &MainWindow, scale: f32, sample: &str) {
         &format!("悬停-{sample}"),
         plugin_row_box,
         2.0,
-        charge_off,
+        row_hover,
     );
 
     // 滚动到账户分段并独立定位账户行悬停底矩形
@@ -1836,7 +1837,7 @@ fn check_settings_pages(main: &MainWindow, scale: f32, sample: &str) {
         &["ACC1", "账户一"],
         480.0,
         400.0..560.0,
-        charge_off,
+        row_hover,
     );
     visible_content(
         &f_acc,
@@ -1854,7 +1855,7 @@ fn check_settings_pages(main: &MainWindow, scale: f32, sample: &str) {
         &format!("悬停-{sample}"),
         acc_box,
         2.0,
-        charge_off,
+        row_hover,
     );
 
     main.set_settings_open(false);

@@ -716,7 +716,7 @@ fn check_account_hover_and_legacy_delete(window: &AccountsProbe, sw: &Rc<Minimal
     theme.set_mode(ThemeMode::Light);
     theme.set_reduce_motion(false);
     let surface = rgb(theme.get_surface());
-    let charge_off = rgb(theme.get_charge_off());
+    let row_hover = rgb(theme.get_row_hover());
 
     let accounts = window.global::<AccountsData>();
     accounts.set_load_state(AccountsLoadState::Ready);
@@ -743,39 +743,39 @@ fn check_account_hover_and_legacy_delete(window: &AccountsProbe, sw: &Rc<Minimal
     assert!(dist(pixel(&base, sx, row0_y as usize), surface) <= 2);
     assert!(dist(pixel(&base, sx, row1_y as usize), surface) <= 2);
 
-    // 悬停第 1 行并等到 200 ms 渐变到位
+    // 悬停第 1 行并等到 40 ms 渐变到位
     sw.dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(sx as f32, row0_y),
     });
     draw(sw);
     advance_time(240);
     let settled0 = draw(sw);
-    assert!(dist(pixel(&settled0, sx, row0_y as usize), charge_off) <= 2);
+    assert!(dist(pixel(&settled0, sx, row0_y as usize), row_hover) <= 2);
     assert!(dist(pixel(&settled0, sx, row1_y as usize), surface) <= 2);
 
-    // 移到第 2 行：100 ms 处两行均为中间值
+    // 移到第 2 行：20 ms 处两行均为中间值
     sw.dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(sx as f32, row1_y),
     });
     draw(sw);
-    advance_time(100);
+    advance_time(20);
     let mid = draw(sw);
     let p0_mid = pixel(&mid, sx, row0_y as usize);
     let p1_mid = pixel(&mid, sx, row1_y as usize);
     assert!(
-        dist(p0_mid, surface) > 2 && dist(p0_mid, charge_off) > 2,
-        "100ms 处第 1 行应为中间值：{p0_mid:?}"
+        dist(p0_mid, surface) > 2 && dist(p0_mid, row_hover) > 2,
+        "20ms 处第 1 行应为中间值：{p0_mid:?}"
     );
     assert!(
-        dist(p1_mid, surface) > 2 && dist(p1_mid, charge_off) > 2,
-        "100ms 处第 2 行应为中间值：{p1_mid:?}"
+        dist(p1_mid, surface) > 2 && dist(p1_mid, row_hover) > 2,
+        "20ms 处第 2 行应为中间值：{p1_mid:?}"
     );
 
-    // 再过 340 ms（共 440 ms）：第 1 行渐隐到位，第 2 行保持悬停
-    advance_time(340);
+    // 再过 420 ms（共 440 ms）：第 1 行渐隐到位，第 2 行保持悬停
+    advance_time(420);
     let settled1 = draw(sw);
     assert!(dist(pixel(&settled1, sx, row0_y as usize), surface) <= 2);
-    assert!(dist(pixel(&settled1, sx, row1_y as usize), charge_off) <= 2);
+    assert!(dist(pixel(&settled1, sx, row1_y as usize), row_hover) <= 2);
 
     // 移到第 2 行右侧开关上（can_delete 为假时开关靠最右）：行悬停程度不下降
     sw.dispatch_event(WindowEvent::PointerMoved {
@@ -785,7 +785,7 @@ fn check_account_hover_and_legacy_delete(window: &AccountsProbe, sw: &Rc<Minimal
     advance_time(240);
     let on_switch = draw(sw);
     assert!(
-        dist(pixel(&on_switch, sx, row1_y as usize), charge_off) <= 2,
+        dist(pixel(&on_switch, sx, row1_y as usize), row_hover) <= 2,
         "指针移到账户行内开关上时该行应保持悬停"
     );
     sw.dispatch_event(WindowEvent::PointerExited);

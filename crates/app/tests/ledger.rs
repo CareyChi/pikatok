@@ -3371,7 +3371,7 @@ fn verify_plugin_columns_and_right_close(sw: &Rc<MinimalSoftwareWindow>) {
     bridge.join().unwrap();
 }
 
-/// 思考等级悬停浮层（不按下指针）与相邻列表行悬停过渡（进入 200 ms / 离开 400 ms）。
+/// 思考等级悬停浮层（不按下指针）与相邻列表行悬停过渡（进入 40 ms / 离开 300 ms）。
 fn verify_effort_tip_and_row_hover_transitions(
     window: &probe::CollapseProbe,
     sw: &Rc<MinimalSoftwareWindow>,
@@ -3585,7 +3585,7 @@ fn verify_effort_tip_and_row_hover_transitions(
 
     // 2. 指针从一行移到相邻行，在中间时刻两行背景色都处于过渡值
     let row_bg = color_rgb(theme.get_row_bg());
-    let charge_off = color_rgb(theme.get_charge_off());
+    let row_hover = color_rgb(theme.get_row_hover());
     let dist = |a: [u8; 3], b: [u8; 3]| -> u32 {
         a.into_iter()
             .zip(b)
@@ -3594,8 +3594,8 @@ fn verify_effort_tip_and_row_hover_transitions(
     };
     let is_between = |px: [u8; 3]| {
         dist(px, row_bg) > 0
-            && dist(px, charge_off) > 0
-            && dist(px, row_bg) + dist(px, charge_off) == dist(row_bg, charge_off)
+            && dist(px, row_hover) > 0
+            && dist(px, row_bg) + dist(px, row_hover) == dist(row_bg, row_hover)
     };
     let sample_rows = |sw: &Rc<MinimalSoftwareWindow>| {
         let (width, _, pixels) = render_frame(sw);
@@ -3610,36 +3610,33 @@ fn verify_effort_tip_and_row_hover_transitions(
     });
     settle(sw);
     advance(now, 400);
-    assert_eq!(sample_rows(sw), (charge_off, row_bg));
+    assert_eq!(sample_rows(sw), (row_hover, row_bg));
 
     window.window().dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(500.0, row1_y),
     });
     settle(sw);
-    advance(now, 100);
+    advance(now, 20);
     let (mid0, mid1) = sample_rows(sw);
     assert!(
         is_between(mid0),
-        "离开行在 100ms 时应处于过渡值：{charge_off:?} -> {mid0:?} -> {row_bg:?}"
+        "离开行在 20ms 时应处于过渡值：{row_hover:?} -> {mid0:?} -> {row_bg:?}"
     );
     assert!(
         is_between(mid1),
-        "进入行在 100ms 时应处于过渡值：{row_bg:?} -> {mid1:?} -> {charge_off:?}"
+        "进入行在 20ms 时应处于过渡值：{row_bg:?} -> {mid1:?} -> {row_hover:?}"
     );
 
     advance(now, 140);
-    let (t240_0, t240_1) = sample_rows(sw);
-    assert_eq!(
-        t240_1, charge_off,
-        "进入行在 240ms 时应已到悬停终值（200ms）"
-    );
+    let (t160_0, t160_1) = sample_rows(sw);
+    assert_eq!(t160_1, row_hover, "进入行在 160ms 时应已到悬停终值（40ms）");
     assert!(
-        is_between(t240_0),
-        "离开行在 240ms 时仍应处于过渡值（400ms）：{t240_0:?}"
+        is_between(t160_0),
+        "离开行在 160ms 时仍应处于过渡值（300ms）：{t160_0:?}"
     );
 
-    advance(now, 200);
-    assert_eq!(sample_rows(sw), (row_bg, charge_off));
+    advance(now, 280);
+    assert_eq!(sample_rows(sw), (row_bg, row_hover));
 }
 
 /// 输出回到顶部按钮可见状态的浅色与深色离屏截图，并断言按钮文字已绘出。

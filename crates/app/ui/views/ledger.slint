@@ -552,11 +552,18 @@ component TableRow inherits Rectangle {
             duration: self.row_hovered ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
             easing: ease-out;
         }
+        // 选中行保持 charge_off，取消选中时与悬停程度一起渐变
+        private property <float> select_t: root.selected ? 1.0 : 0.0;
+        animate select_t {
+            duration: root.selected ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
+            easing: ease-out;
+        }
         y: -root.item.shift_rows * root.row_shift;
         width: parent.width;
         height: parent.height;
         opacity: root.presence * (root.item.new_row ? root.row_appear : 1);
-        background: Theme.charge_off.mix(root.sub_row ? Theme.row_bg_sub : Theme.row_bg, self.hover_t);
+        background: (root.sub_row ? Theme.charge_off : Theme.charge_off.mix(Theme.row_hover, self.select_t))
+            .mix(root.sub_row ? Theme.row_bg_sub : Theme.row_bg, self.hover_t);
 
         Rectangle {
             background: Theme.row_update;

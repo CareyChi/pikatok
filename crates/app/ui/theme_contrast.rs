@@ -498,8 +498,8 @@ fn 主题令牌_与设计文档一致() {
     // ui.md §2.3：动效时长
     theme.set_reduce_motion(false);
     assert_eq!(theme.get_motion_chart_swap(), 360);
-    assert_eq!(theme.get_motion_row_hover_in(), 200);
-    assert_eq!(theme.get_motion_row_hover_out(), 400);
+    assert_eq!(theme.get_motion_row_hover_in(), 40);
+    assert_eq!(theme.get_motion_row_hover_out(), 300);
     assert_eq!(theme.get_hold_row_update(), 50);
     // ui.md §2.3：拖拽放大倍率（不随减少动画变化）
     assert!((theme.get_drag_scale() - 1.14).abs() < 0.0001);

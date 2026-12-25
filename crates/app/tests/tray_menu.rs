@@ -199,7 +199,7 @@ fn hovered_item_blends_to_hover_surface_in_light_and_dark() {
         assert_eq!(item_pixel(&plain, 1), surface, "{dark}");
         hover(20.0);
         let start = frame(&window, &clock, 0);
-        let middle = frame(&window, &clock, 60);
+        let middle = frame(&window, &clock, 20);
         let hovered = frame(&window, &clock, 110);
         assert_eq!(item_pixel(&start, 0), surface, "{dark}");
         assert_ne!(item_pixel(&middle, 0), surface, "{dark}");
@@ -211,12 +211,12 @@ fn hovered_item_blends_to_hover_surface_in_light_and_dark() {
 
         hover(60.0);
         frame(&window, &clock, 0);
-        let middle = frame(&window, &clock, 90);
+        let middle = frame(&window, &clock, 20);
         for i in 0..2 {
             assert_ne!(item_pixel(&middle, i), surface, "{dark}");
             assert_ne!(item_pixel(&middle, i), expected_hover, "{dark}");
         }
-        let hovered_quit = frame(&window, &clock, 230);
+        let hovered_quit = frame(&window, &clock, 300);
         assert_eq!(item_pixel(&hovered_quit, 0), surface, "{dark}");
         assert_eq!(item_pixel(&hovered_quit, 1), expected_hover, "{dark}");
 

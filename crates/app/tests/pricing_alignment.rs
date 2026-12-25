@@ -3,7 +3,7 @@
 //! 在 1.0、1.25、1.5、2.0 四种缩放下验证：
 //! 1. 信息卡同一行各值（含 ui 与 mono 混排）及第二行标签基线/纵向位置差 ≤ 1 逻辑 px；
 //! 2. 价格表各列表头与数据行（多档位、有无排期、有无缓存价、窄窗口）对齐边差 ≤ 0.5 逻辑 px；
-//! 3. 左栏相邻模型行悬停切换 100 ms 处均为中间值、指针在行内文字上保持悬停、选中底不受悬停影响；
+//! 3. 左栏相邻模型行悬停切换 20 ms 处均为中间值、指针在行内文字上保持悬停、选中底不受悬停影响；
 //! 4. 浅色分层（工具行与表头 Theme.bg、内容面板 Theme.surface、Theme.bg 上非主按钮 Theme.surface）及深色外观不变。
 
 mod font_support;
@@ -1048,19 +1048,19 @@ fn model_row_adjacent_hover_crossfade() {
             "scale={scale} 第 1 行应保持 surface"
         );
 
-        // 移向相邻第 1 行，100 ms 处两行均应处于中间值（离开 400 ms、进入 200 ms）
+        // 移向相邻第 1 行，20 ms 处两行均应处于中间值（离开 300 ms、进入 40 ms）
         move_to(&probe, 130.0, row1_cy);
-        advance(100);
+        advance(20);
         let mid = draw();
         let r0_mid = mid.at_logical(scale, 245.0, row0_cy);
         let r1_mid = mid.at_logical(scale, 245.0, row1_cy);
         assert!(
             color_dist(r0_mid, surface) >= 2 && color_dist(r0_mid, hover_surface) >= 2,
-            "scale={scale:.2} 第 0 行 100 ms 应为中间值: {r0_mid:?} (surface={surface:?}, hover={hover_surface:?})"
+            "scale={scale:.2} 第 0 行 20 ms 应为中间值: {r0_mid:?} (surface={surface:?}, hover={hover_surface:?})"
         );
         assert!(
             color_dist(r1_mid, surface) >= 2 && color_dist(r1_mid, hover_surface) >= 2,
-            "scale={scale:.2} 第 1 行 100 ms 应为中间值: {r1_mid:?} (surface={surface:?}, hover={hover_surface:?})"
+            "scale={scale:.2} 第 1 行 20 ms 应为中间值: {r1_mid:?} (surface={surface:?}, hover={hover_surface:?})"
         );
 
         // 中途反向回到第 0 行：立即绘制不应跳回端点，随后稳定在目标色

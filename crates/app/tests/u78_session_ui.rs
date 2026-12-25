@@ -2496,23 +2496,23 @@ fn session_tool_row_hover_transitions_smoothly_and_crossfades() {
         assert_eq!(pixel_at(&idle, sample_x, row0_y), surface, "{mode:?}");
         assert_eq!(pixel_at(&idle, sample_x, row1_y), surface, "{mode:?}");
 
-        // 进入动画（200ms ease-out）的起点与中间帧。
+        // 进入动画（40ms ease-out）的起点与中间帧。
         move_to(sample_x, row0_y);
         let start = screen.draw();
         assert_eq!(pixel_at(&start, sample_x, row0_y), surface, "{mode:?}");
-        screen.advance(100);
+        screen.advance(20);
         let mid_in = screen.draw();
         let p0 = pixel_at(&mid_in, sample_x, row0_y);
-        assert_ne!(p0, surface, "{mode:?}: 进入 100ms 应已离开底色");
-        assert_ne!(p0, hover, "{mode:?}: 进入 100ms 不应直接跳到悬停色");
+        assert_ne!(p0, surface, "{mode:?}: 进入 20ms 应已离开底色");
+        assert_ne!(p0, hover, "{mode:?}: 进入 20ms 不应直接跳到悬停色");
         screen.advance(120);
         let settled = screen.draw();
         assert_eq!(pixel_at(&settled, sample_x, row0_y), hover, "{mode:?}");
         assert_eq!(pixel_at(&settled, sample_x, row1_y), surface, "{mode:?}");
 
-        // 相邻工具行之间交叉渐变：新行进入 200ms，旧行离开 400ms。
+        // 相邻工具行之间交叉渐变：新行进入 40ms，旧行离开 300ms。
         move_to(sample_x, row1_y);
-        screen.advance(100);
+        screen.advance(20);
         let cross = screen.draw();
         for (idx, y) in [row0_y, row1_y].into_iter().enumerate() {
             let p = pixel_at(&cross, sample_x, y);
@@ -2522,8 +2522,8 @@ fn session_tool_row_hover_transitions_smoothly_and_crossfades() {
         screen.advance(120);
         let after_enter = screen.draw();
         let leave_mid = pixel_at(&after_enter, sample_x, row0_y);
-        assert_ne!(leave_mid, surface, "{mode:?}: 离开 220ms 尚未结束");
-        assert_ne!(leave_mid, hover, "{mode:?}: 离开 220ms 应已开始淡出");
+        assert_ne!(leave_mid, surface, "{mode:?}: 离开 140ms 尚未结束");
+        assert_ne!(leave_mid, hover, "{mode:?}: 离开 140ms 应已开始淡出");
         assert_eq!(pixel_at(&after_enter, sample_x, row1_y), hover, "{mode:?}");
 
         // 离开途中改向回到原行：从当前程度接续，不跳回底色。

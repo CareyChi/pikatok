@@ -491,7 +491,7 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
         let low_text = rgb(theme.get_low_text());
         let hairline = rgb(theme.get_hairline());
         let text_dim = rgb(theme.get_text_dim());
-        let charge_off = rgb(theme.get_charge_off());
+        let row_hover = rgb(theme.get_row_hover());
 
         let notice_full = "A fictional special notice used to verify hover popup, fade in and out, and wrapping of over-wide text.";
         let mut r0 = sample_row("example-a", "Alpha", PluginGroup::Found, true);
@@ -638,11 +638,11 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
         let hover_x = tag0.0 - 12;
         let hover_sample = full_in[tag0.1 * lw as usize + hover_x];
         let surface_px = Rgb8Pixel::new(surface[0], surface[1], surface[2]);
-        if !(dist(hover_sample, charge_off) < dist(surface_px, charge_off) / 2
-            || near(hover_sample, charge_off, 16))
+        if !(dist(hover_sample, row_hover) < dist(surface_px, row_hover) / 2
+            || near(hover_sample, row_hover, 16))
         {
             failures.push(format!(
-                "悬停 NoticeTag 时行悬停底色不应消失：sample={hover_sample:?}, charge_off={charge_off:?}"
+                "悬停 NoticeTag 时行悬停底色不应消失：sample={hover_sample:?}, row_hover={row_hover:?}"
             ));
         }
         let tip_boxes = find_boxes(
@@ -1083,7 +1083,7 @@ fn check_plugin_row_hover_crossfade() {
         theme.set_mode(ThemeMode::Light);
         theme.set_reduce_motion(false);
         let surface = rgb(theme.get_surface());
-        let charge_off = rgb(theme.get_charge_off());
+        let row_hover = rgb(theme.get_row_hover());
 
         let r0 = sample_row("hover-a", "Alpha", PluginGroup::Found, false);
         let r1 = sample_row("hover-b", "Beta", PluginGroup::Found, false);
@@ -1102,41 +1102,41 @@ fn check_plugin_row_hover_crossfade() {
         assert!(near(px_at(&base, sx, y0), surface, 2));
         assert!(near(px_at(&base, sx, y1), surface, 2));
 
-        // 悬停第 1 行并等待渐显到位（200 ms）
+        // 悬停第 1 行并等待渐显到位（40 ms）
         move_to(&window, LogicalPosition::new(sx as f32, y0 as f32));
         render_pixels(lw as usize, lh as usize);
         advance(240);
         let settled0 = render_pixels(lw as usize, lh as usize);
-        assert!(near(px_at(&settled0, sx, y0), charge_off, 2));
+        assert!(near(px_at(&settled0, sx, y0), row_hover, 2));
         assert!(near(px_at(&settled0, sx, y1), surface, 2));
 
-        // 移到第 2 行：100 ms 处两行均处于中间值
+        // 移到第 2 行：20 ms 处两行均处于中间值
         move_to(&window, LogicalPosition::new(sx as f32, y1 as f32));
         render_pixels(lw as usize, lh as usize);
-        advance(100);
+        advance(20);
         let mid = render_pixels(lw as usize, lh as usize);
         let p0_mid = px_at(&mid, sx, y0);
         let p1_mid = px_at(&mid, sx, y1);
         assert!(
-            dist(p0_mid, surface) > 2 && dist(p0_mid, charge_off) > 2,
-            "100ms 处第 1 行应为中间值：{p0_mid:?}"
+            dist(p0_mid, surface) > 2 && dist(p0_mid, row_hover) > 2,
+            "20ms 处第 1 行应为中间值：{p0_mid:?}"
         );
         assert!(
-            dist(p1_mid, surface) > 2 && dist(p1_mid, charge_off) > 2,
-            "100ms 处第 2 行应为中间值：{p1_mid:?}"
+            dist(p1_mid, surface) > 2 && dist(p1_mid, row_hover) > 2,
+            "20ms 处第 2 行应为中间值：{p1_mid:?}"
         );
 
-        // 再过 120 ms（共 220 ms）：第 2 行到位，第 1 行仍在渐隐
+        // 再过 120 ms（共 140 ms）：第 2 行到位，第 1 行仍在渐隐
         advance(120);
         let after_in = render_pixels(lw as usize, lh as usize);
-        assert!(near(px_at(&after_in, sx, y1), charge_off, 2));
+        assert!(near(px_at(&after_in, sx, y1), row_hover, 2));
         assert!(dist(px_at(&after_in, sx, y0), surface) > 2);
 
-        // 再过 220 ms（共 440 ms）：第 1 行渐隐到位
-        advance(220);
+        // 再过 300 ms（共 440 ms）：第 1 行渐隐到位
+        advance(300);
         let after_out = render_pixels(lw as usize, lh as usize);
         assert!(near(px_at(&after_out, sx, y0), surface, 2));
-        assert!(near(px_at(&after_out, sx, y1), charge_off, 2));
+        assert!(near(px_at(&after_out, sx, y1), row_hover, 2));
 
         // 移到第 2 行右侧开关上：行悬停程度不下降
         move_to(&window, LogicalPosition::new(lw - 26.0, y1 as f32));
@@ -1144,7 +1144,7 @@ fn check_plugin_row_hover_crossfade() {
         advance(240);
         let on_switch = render_pixels(lw as usize, lh as usize);
         assert!(
-            near(px_at(&on_switch, sx, y1), charge_off, 2),
+            near(px_at(&on_switch, sx, y1), row_hover, 2),
             "指针移到行内开关上时该行应保持悬停：{:?}",
             px_at(&on_switch, sx, y1)
         );

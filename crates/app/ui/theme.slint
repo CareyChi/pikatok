@@ -232,6 +232,8 @@ export global Theme {
     out property <color> hover_fill: mix_c(LightTokens.hover_fill, DarkTokens.hover_fill, shade);
     // surface 底控件的悬停底色
     out property <color> hover_surface: mix_c(LightTokens.hover_surface, DarkTokens.hover_surface, shade);
+    // 列表行悬停底（ui.md §2.1）：浅色与读数行相同，深色为 charge_off
+    out property <color> row_hover: mix_c(LightTokens.hover_surface, DarkTokens.charge_off, shade);
     out property <color> cat_1: mix_c(LightTokens.cat_1, DarkTokens.cat_1, shade);
     out property <color> cat_2: mix_c(LightTokens.cat_2, DarkTokens.cat_2, shade);
     out property <color> cat_3: mix_c(LightTokens.cat_3, DarkTokens.cat_3, shade);
@@ -396,10 +398,10 @@ export global Theme {
 
     // U63: all interruptible UI transitions resolve to their endpoint under reduced motion.
     out property <duration> motion_hover: reduce_motion ? 0ms : 120ms;
-    out property <duration> motion_hover_in: reduce_motion ? 0ms : 160ms;
+    out property <duration> motion_hover_in: reduce_motion ? 0ms : 40ms;
     out property <duration> motion_hover_out: reduce_motion ? 0ms : 300ms;
-    out property <duration> motion_row_hover_in: reduce_motion ? 0ms : 200ms;
-    out property <duration> motion_row_hover_out: reduce_motion ? 0ms : 400ms;
+    out property <duration> motion_row_hover_in: reduce_motion ? 0ms : 40ms;
+    out property <duration> motion_row_hover_out: reduce_motion ? 0ms : 300ms;
     out property <duration> motion_slide: reduce_motion ? 0ms : 240ms;
     out property <duration> motion_chart: reduce_motion ? 0ms : 320ms;
     out property <duration> motion_chart_swap: reduce_motion ? 0ms : 360ms;
