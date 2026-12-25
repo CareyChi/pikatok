@@ -312,15 +312,22 @@ fn assert_vcenter(element: &str, state: &str, scale: f32, rect: Rect, bounds: Bo
     );
 }
 
-fn assert_hcenter(element: &str, state: &str, scale: f32, box_rect: Rect, bounds: Bounds) {
+fn assert_hcenter(
+    element: &str,
+    state: &str,
+    scale: f32,
+    box_rect: Rect,
+    bounds: Bounds,
+    limit: f32,
+) {
     let expected = (box_rect.x0 + box_rect.x1) / 2.0;
     let center = bounds.center_x_logical(scale);
     let err = center - expected;
     let left_pad = bounds.left_logical(scale) - box_rect.x0;
     let right_pad = box_rect.x1 - bounds.right_logical(scale);
-    if err.abs() > MAX_ERR_LOGICAL {
+    if err.abs() > limit {
         POSITION_FAULTS.with_borrow_mut(|faults| faults.push(format!(
-        "{element} [{state}] scale={scale:.2}: 水平中心偏差 {err:+.2}px 超出 ±{MAX_ERR_LOGICAL}px \
+        "{element} [{state}] scale={scale:.2}: 水平中心偏差 {err:+.2}px 超出 ±{limit}px \
          (center={center:.2}, expected={expected:.2}, 左留白={left_pad:.2}px, 右留白={right_pad:.2}px, \
          box={:.2}..{:.2})",
         box_rect.x0,
@@ -769,6 +776,7 @@ fn check_titlebar_and_nav(main: &MainWindow, scale: f32) {
         scale,
         title_box,
         title_group,
+        MAX_ERR_LOGICAL,
     );
     // 无障碍按钮给出真实宽度，避免以大面积普通底色的第一个像素冒充最后按钮的右边缘。
     let nav_buttons = actual_buttons(main, Rect::new(0.0, 0.0, 360.0, 40.0));
@@ -881,7 +889,9 @@ fn check_client_bar(main: &MainWindow, scale: f32) {
         // 客户端按钮图标上方多留 8 px（ui.md §4.1），水平居中于按钮宽，整体垂直居中于内容区（含 8 px 顶部留白后）
         let content_rect = Rect::new(rect.x0, rect.y0 + 8.0, rect.x1, rect.y1);
         let bounds = visible_content(&f_all, scale, name, state, content_rect, 4.0, bg);
-        assert_hcenter(name, state, scale, *rect, bounds);
+        // “全部”按钮（宽 114）文字水平居中允许偏差 1 px，其余元素仍为 0.5 px（ui.md §4.1）。
+        let limit = if id.is_empty() { 1.0 } else { MAX_ERR_LOGICAL };
+        assert_hcenter(name, state, scale, *rect, bounds, limit);
     }
 
     // 悬停 EXA
@@ -897,7 +907,14 @@ fn check_client_bar(main: &MainWindow, scale: f32) {
         4.0,
         hover,
     );
-    assert_hcenter("客户端按钮-EXA", "悬停", scale, buttons[1].2, bounds);
+    assert_hcenter(
+        "客户端按钮-EXA",
+        "悬停",
+        scale,
+        buttons[1].2,
+        bounds,
+        MAX_ERR_LOGICAL,
+    );
 
     // 选中 EXA
     clients.set_selected_plugin_id("ex-a".into());
@@ -913,7 +930,14 @@ fn check_client_bar(main: &MainWindow, scale: f32) {
         4.0,
         select_soft,
     );
-    assert_hcenter("客户端按钮-EXA", "选中", scale, buttons[1].2, bounds);
+    assert_hcenter(
+        "客户端按钮-EXA",
+        "选中",
+        scale,
+        buttons[1].2,
+        bounds,
+        MAX_ERR_LOGICAL,
+    );
 
     // 复位选中“全部”
     clients.set_selected_plugin_id("".into());

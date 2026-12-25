@@ -2258,6 +2258,12 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
         "标题字号应放大至 PresetChip 同级 (lg > sm): title_h={title_h}, slot_h={slot_h}"
     );
 
+    fn visible_rows(height: u32, mut has_ink: impl FnMut(u32) -> bool) -> Option<(u32, u32)> {
+        let mut rows = (0..height).filter(|&y| has_ink(y));
+        let top = rows.next()?;
+        Some((top, rows.next_back().unwrap_or(top)))
+    }
+
     // 标题行 1.0、1.25、1.5 与 2.0 缩放渲染；仅在设置截图目录环境变量时把标题行写成 PNG，不写仓库内文件。
     let shot_dir = std::env::var_os("PIKATOK_OVERVIEW_SHOTS")
         .or_else(|| std::env::var_os("PIKATOK_SCREENSHOT_DIR"))
@@ -2290,27 +2296,31 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
             }
         }
         assert_ne!(icon_x, u32::MAX);
-        let ink_y = |xs: std::ops::Range<u32>, ink: [u8; 3]| {
-            let mut bounds = (u32::MAX, 0);
-            for x in xs {
-                for y in 0..s(36) {
-                    if dist(pixel_at(&full, ps.width, x, y), ink) <= 48 {
-                        bounds = (bounds.0.min(y), bounds.1.max(y));
-                    }
-                }
-            }
-            (bounds.0 <= bounds.1).then(|| (bounds.0 + bounds.1 + 1) as f32 / (2.0 * scale))
-        };
-        const TITLE_INK: [u8; 3] = [0x6B, 0x67, 0x5F];
         let title_limit = icon_x.saturating_sub(s(3));
-        let text_y = ink_y(s(632)..title_limit, TITLE_INK).expect("应检测到额度标题墨迹");
-        let icon_y = ink_y(icon_x.saturating_sub(s(2))..icon_x + s(20), TEXT_MID)
-            .expect("未找到刷新图标墨迹");
+        let at = |x, y| pixel_at(&full, ps.width, x, y);
+        // 从标题与图标之间的空隙取同一行底色；保留抗锯齿笔画，而非只找接近纯前景色的实心像素。
+        let text_bounds = visible_rows(s(36), |y| {
+            let bg = at(title_limit - 1, y);
+            (s(632)..title_limit).any(|x| {
+                at(x, y)
+                    .into_iter()
+                    .zip(bg)
+                    .any(|(channel, background)| channel.abs_diff(background) >= 45)
+            })
+        })
+        .expect("应检测到额度标题墨迹");
+        let icon_bounds = visible_rows(s(36), |y| {
+            (icon_x.saturating_sub(s(2))..icon_x + s(20)).any(|x| dist(at(x, y), TEXT_MID) <= 48)
+        })
+        .expect("未找到刷新图标墨迹");
+        let center = |(top, bottom): (u32, u32)| (top + bottom + 1) as f32 / (2.0 * scale);
+        let text_y = center(text_bounds);
+        let icon_y = center(icon_bounds);
         // 标题行框中心由父块内边距、标题偏移（含 28px 按钮焦点环安全下限）和 lg 行高决定。
         let title_y = (14.0 + 2.0 - 12.0 - title_h / 2.0).max(slot_h - 4.0 - title_h);
         let line_y = 12.0 + title_y + title_h / 2.0;
         eprintln!(
-            "quota-title {label}: ink center title={text_y:?} icon={icon_y:.3} line={line_y:.3}"
+            "quota-title {label}: ink center title={text_y:?} icon={icon_y:.3} line={line_y:.3} rows title={text_bounds:?} icon={icon_bounds:?}"
         );
         assert!(
             (icon_y - line_y).abs() <= 1.0,
