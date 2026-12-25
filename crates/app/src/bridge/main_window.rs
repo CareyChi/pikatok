@@ -695,24 +695,6 @@ pub fn format_nano_money(nano: i128, currency: SettingsCurrency) -> String {
     format!("{sign}{symbol}{whole}.{frac:02}")
 }
 
-/// 为金额整数部分添加千分位。
-fn group_money(text: &str) -> String {
-    let start = text
-        .find(|c: char| c.is_ascii_digit())
-        .unwrap_or(text.len());
-    let end = text[start..].find('.').map_or(text.len(), |n| start + n);
-    let mut result = String::new();
-    result.push_str(&text[..start]);
-    for (index, ch) in text[start..end].chars().enumerate() {
-        if index > 0 && (end - start - index).is_multiple_of(3) {
-            result.push(',');
-        }
-        result.push(ch);
-    }
-    result.push_str(&text[end..]);
-    result
-}
-
 /// 按 ui.md §5 简写 token 总量（`1.2M`、`38.4K`）。
 pub fn format_tokens_short(tokens: u64) -> String {
     if tokens >= 1_000_000_000 {

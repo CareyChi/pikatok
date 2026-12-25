@@ -3,6 +3,7 @@
 //! 环境变量 `PIKATOK_SHOT_DIR`：把各状态的浅色、深色画面写入该目录。
 
 mod common;
+mod font_support;
 
 use std::{
     cell::Cell,
@@ -187,6 +188,7 @@ fn ensure_offscreen_platform() -> Rc<MinimalSoftwareWindow> {
         if let Some(win) = slot.0.borrow().as_ref() {
             return Rc::clone(win);
         }
+        font_support::install();
         let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         win.set_size(LogicalSize::new(1160.0, 640.0));
         let events = Arc::clone(offscreen_events());

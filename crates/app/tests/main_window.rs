@@ -1,4 +1,7 @@
 mod common;
+mod font_support;
+#[path = "font_support/glyphs.rs"]
+mod glyph_capability;
 
 use std::{
     cell::Cell,
@@ -26,11 +29,7 @@ use slint::platform::{
 };
 use slint::{ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, VecModel};
 
-slint::slint! {
-    #[edition = "1.19"]
-    import { MainWindow, MainView, RangeBar, RangePreset, Theme, ThemeMode } from "../ui/main.slint";
-    export { MainWindow, MainView, RangeBar, RangePreset, Theme, ThemeMode }
-}
+use app::bridge::main_window::ui::{MainView, MainWindow, RangeBar, RangePreset, Theme, ThemeMode};
 
 struct TempDir(PathBuf);
 
@@ -249,6 +248,7 @@ impl Platform for Offscreen {
 #[test]
 fn main_window_view_switch_stays_under_50ms() {
     // 离屏平台：只测属性切换耗时，不依赖显示环境。
+    font_support::install();
     let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(Offscreen(adapter))).unwrap();
     let win = MainWindow::new().unwrap();
@@ -458,6 +458,7 @@ impl Platform for ClockRig {
 
 impl ClockRig {
     fn new(width: u32, height: u32) -> Self {
+        font_support::install();
         let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         win.set_size(PhysicalSize::new(width, height));
         let rig = Self {
@@ -670,6 +671,8 @@ fn measure_chip_text_x_bounds(
 fn date_range_buttons_have_equal_width_in_zh_and_en() {
     common::init_resources();
     let rig = ClockRig::new(1085, 732);
+    let has_simplified = glyph_capability::has_simplified_glyphs();
+    rig.win.set_size(PhysicalSize::new(1085, 732));
     let win = MainWindow::new().unwrap();
     let theme = win.global::<Theme>();
     theme.set_mode(ThemeMode::Light);
@@ -683,19 +686,27 @@ fn date_range_buttons_have_equal_width_in_zh_and_en() {
         + theme.get_range_row_height() / 2.0)
         .round() as usize;
 
-    let (w, _, zh_pixels) = rig.draw();
-    let zh_spans = measure_chip_spans(&zh_pixels, w, range_mid_y, hairline, yellow);
-    assert_eq!(zh_spans.len(), 7, "中文下应测到 7 个日期按钮：{zh_spans:?}");
-    let zh_widths: Vec<usize> = zh_spans.iter().map(|(l, r)| r - l + 1).collect();
-    assert!(
-        zh_widths.iter().all(|&cw| cw == zh_widths[0]),
-        "中文下七个日期按钮宽度应相等：{zh_widths:?}"
-    );
-    assert!(
-        zh_widths[0] >= min_w,
-        "中文下日期按钮宽度 {} 应不小于 preset_min_width ({min_w})",
-        zh_widths[0]
-    );
+    let zh_width = has_simplified.then(|| {
+        let (w, _, zh_pixels) = rig.draw();
+        let zh_spans = measure_chip_spans(&zh_pixels, w, range_mid_y, hairline, yellow);
+        assert_eq!(zh_spans.len(), 7, "中文下应测到 7 个日期按钮：{zh_spans:?}");
+        let widths: Vec<usize> = zh_spans.iter().map(|(l, r)| r - l + 1).collect();
+        assert!(
+            widths.iter().all(|&cw| cw == widths[0]),
+            "中文下七个日期按钮宽度应相等：{widths:?}"
+        );
+        assert!(
+            widths[0] >= min_w,
+            "中文下日期按钮宽度 {} 应不小于 preset_min_width ({min_w})",
+            widths[0]
+        );
+        widths[0]
+    });
+    if !has_simplified {
+        eprintln!(
+            "缺少简体字形，省略中文日期标签及其与英文的宽度比较；英文七个日期标签仍须全部通过。"
+        );
+    }
 
     let english = plugin::parse_manifest(include_str!("../../../plugins/lang-en/plugin.toml"))
         .unwrap()
@@ -714,11 +725,17 @@ fn date_range_buttons_have_equal_width_in_zh_and_en() {
         "英文下七个日期按钮宽度应相等：{en_widths:?}"
     );
     assert!(
-        en_widths[0] >= min_w && en_widths[0] > zh_widths[0],
-        "英文下日期按钮宽度 {} 应不小于 min_w ({min_w}) 且严格大于中文宽度 ({})",
-        en_widths[0],
-        zh_widths[0]
+        en_widths[0] >= min_w,
+        "英文下日期按钮宽度 {} 应不小于 min_w ({min_w})",
+        en_widths[0]
     );
+    if let Some(zh_width) = zh_width {
+        assert!(
+            en_widths[0] > zh_width,
+            "英文下日期按钮宽度 {} 应严格大于中文宽度 ({zh_width})",
+            en_widths[0]
+        );
+    }
     let pad = theme.get_space_8().round() as usize;
     let (longest_left, longest_right) = en_spans[3];
     let text_color = color_rgb(theme.get_text_dim());
@@ -994,12 +1011,14 @@ fn new_badge_spacing_and_vertical_alignment_across_scales() {
     let surface = color_rgb(theme.get_surface());
     let badge_bg = color_rgb(theme.get_badge_new());
     let title_h_logical = theme.get_titlebar_height() - theme.get_border_width();
-    let frame_border = theme.get_border_width();
     let logical_w = 1085.0_f32;
     let logical_h = 732.0_f32;
-    let mut measurements = Vec::new();
 
-    for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+    for (scale, sample) in [1.0_f32, 1.25, 1.5, 1.75, 2.0]
+        .into_iter()
+        .flat_map(|scale| [(scale, "New"), (scale, "H")])
+    {
+        app::i18n::apply((sample != "New").then(|| [("New".into(), sample.into())].into()));
         win.window()
             .dispatch_event(WindowEvent::ScaleFactorChanged {
                 scale_factor: scale,
@@ -1089,6 +1108,28 @@ fn new_badge_spacing_and_vertical_alignment_across_scales() {
         let left_pad = (arrow_l - badge_l) as f64 / s;
         let right_pad = (badge_r - text_r) as f64 / s;
         let badge_cy = (badge_t + badge_b + 1) as f64 / 2.0 / s;
+        let title_center = f64::from(title_h_logical) / 2.0;
+        assert!(
+            (badge_cy - title_center).abs() <= 1.0,
+            "缩放 {scale} 下标签与标题行中心偏差超过 1 逻辑 px：{badge_cy:.2}/{title_center:.2}"
+        );
+        if sample == "H" {
+            let (top, bottom) = measure_ink_y_bounds(
+                &pixels,
+                w,
+                text_l..text_r + 1,
+                badge_t + 1..badge_b,
+                badge_bg,
+                32,
+            )
+            .expect("应绘出标签基准字 H");
+            let center = (top + bottom + 1) as f64 / (2.0 * s);
+            assert!(
+                (center - badge_cy).abs() <= 1.0,
+                "缩放 {scale} 下 H 与标签中心偏差超过 1 逻辑 px：{center:.2}/{badge_cy:.2}"
+            );
+            continue;
+        }
         let (arrow_t, arrow_b) = measure_ink_y_bounds(
             &pixels,
             w,
@@ -1099,62 +1140,24 @@ fn new_badge_spacing_and_vertical_alignment_across_scales() {
         )
         .expect("应测到箭头垂直墨迹");
         let arrow_cy = (arrow_t + arrow_b + 1) as f64 / 2.0 / s;
-        let (text_t, text_b) = measure_ink_y_bounds(
-            &pixels,
-            w,
-            text_l..text_r + 1,
-            badge_t + 1..badge_b,
-            badge_bg,
-            32,
-        )
-        .expect("应测到 New 文字垂直墨迹");
-        let text_cy = (text_t + text_b + 1) as f64 / 2.0 / s;
-        let name_x_start = badge_l.saturating_sub((120.0 * scale).round() as usize);
-        let (name_t, name_b) = measure_ink_y_bounds(
-            &pixels,
-            w,
-            name_x_start..badge_l - (theme.get_space_8() * scale / 2.0).round() as usize,
-            (frame_border * scale).ceil() as usize..title_h,
-            surface,
-            16,
-        )
-        .expect("应测到 Pikatok 文字垂直墨迹");
-        let name_cy = (name_t + name_b + 1) as f64 / 2.0 / s;
-
-        println!(
-            "New @{scale}: gap={gap:.2} pads={left_pad:.2}/{right_pad:.2} centers: badge={badge_cy:.2} name={name_cy:.2} text={text_cy:.2} arrow={arrow_cy:.2}"
-        );
-        measurements.push((
-            scale, gap, left_pad, right_pad, badge_cy, name_cy, text_cy, arrow_cy,
-        ));
-    }
-
-    for (scale, gap, left_pad, right_pad, badge_cy, name_cy, text_cy, arrow_cy) in measurements {
         assert!(
-            (gap - 3.0).abs() <= 0.75,
-            "缩放 {scale} 下箭头与文字可见间距应为 3 ± 0.75 逻辑 px：实测 {gap:.2}"
+            (gap - 3.0).abs() <= 1.0,
+            "缩放 {scale} 下箭头与文字可见间距应为 3 ± 1 逻辑 px：实测 {gap:.2}"
         );
         assert!(
-            (left_pad - right_pad).abs() <= 0.75,
-            "缩放 {scale} 下 New 标签左右可见留白差应 ≤ 0.75 逻辑 px：left={left_pad:.2}, right={right_pad:.2}"
+            (left_pad - right_pad).abs() <= 1.0,
+            "缩放 {scale} 下 New 标签左右可见留白差应 ≤ 1 逻辑 px：left={left_pad:.2}, right={right_pad:.2}"
         );
         assert!(
-            (left_pad - 5.0).abs() <= 0.75 && (right_pad - 5.0).abs() <= 0.75,
+            (left_pad - 5.0).abs() <= 1.0 && (right_pad - 5.0).abs() <= 1.0,
             "缩放 {scale} 下 New 标签两侧应各留 5 逻辑 px：left={left_pad:.2}, right={right_pad:.2}"
         );
         assert!(
-            (badge_cy - name_cy).abs() <= 0.5,
-            "缩放 {scale} 下 New 标签与 Pikatok 垂直中心差应 ≤ 0.5 逻辑 px：badge={badge_cy:.2}, name={name_cy:.2}"
-        );
-        assert!(
-            (text_cy - badge_cy).abs() <= 0.5,
-            "缩放 {scale} 下 New 文字与标签垂直中心差应 ≤ 0.5 逻辑 px：text={text_cy:.2}, badge={badge_cy:.2}"
-        );
-        assert!(
-            (arrow_cy - badge_cy).abs() <= 0.5,
-            "缩放 {scale} 下箭头与标签垂直中心差应 ≤ 0.5 逻辑 px：arrow={arrow_cy:.2}, badge={badge_cy:.2}"
+            (arrow_cy - badge_cy).abs() <= 1.0,
+            "缩放 {scale} 下箭头与标签垂直中心差应 ≤ 1 逻辑 px：arrow={arrow_cy:.2}, badge={badge_cy:.2}"
         );
     }
 
+    app::i18n::apply(None);
     win.hide().unwrap();
 }

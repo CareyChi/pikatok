@@ -17,7 +17,7 @@ use store::{ChangeSignal, CurrencyTotals, OverviewReport, StoreError};
 use thiserror::Error;
 
 use super::{
-    converted_nano, group_money,
+    converted_nano,
     ledger::format::plugin_color_index,
     money_conversion,
     overview::{LoadSlot, PollOutcome, sync_rows},
@@ -182,7 +182,7 @@ fn format_all_money(nano: i128, currency: SettingsCurrency) -> String {
     } else {
         decimal(tenths)
     };
-    group_money(&format!("{sign}{}{value}", currency.symbol()))
+    format!("{sign}{}{value}", currency.symbol())
 }
 
 /// 一位小数写成文本：末尾的 0 省略。
@@ -689,13 +689,14 @@ mod tests {
     #[test]
     fn all_button_formats_amounts_and_currency_segments() {
         for (nano, expected) in [
-            (10_000_000_000_000, "$10,000.0"),
-            (12_345_670_000_000, "$12,345.7"),
-            (999_999_900_000_000, "$999,999.9"),
+            (3_187_200_000_000, "$3187.2"),
+            (10_000_000_000_000, "$10000.0"),
+            (12_345_670_000_000, "$12345.7"),
+            (999_999_900_000_000, "$999999.9"),
             (1_234_567_890_000_000, "$1.2M"),
             (999_999_960_000_000, "$1M"),
             (-999_999_960_000_000, "-$1M"),
-            (1_234_500_000_000, "$1,234.5"),
+            (1_234_500_000_000, "$1234.5"),
             (40_000_000, "<$0.1"),
         ] {
             assert_eq!(format_all_money(nano, USD), expected);
@@ -706,7 +707,7 @@ mod tests {
         };
         assert_eq!(
             cost_text_for(USD, None, cost, 2, 0, true),
-            "$12,345.7 + ¥1,234.5"
+            "$12345.7 + ¥1234.5"
         );
         assert_eq!(cost_text_for(USD, None, cost, 2, 2, true), "—");
         assert_eq!(cost_text(USD, None, cost, 2, 0), "$12.3K + ¥1234.5");

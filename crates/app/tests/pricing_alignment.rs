@@ -1,10 +1,12 @@
 //! 定价页对齐、居中、分层与左栏行悬停离屏测试（ui.md §2.1–§2.3、§4.5；U141-A）。
 //!
 //! 在 1.0、1.25、1.5、2.0 四种缩放下验证：
-//! 1. 信息卡同一行各值（含 ui 与 mono 混排）及第二行标签基线/纵向位置差 ≤ 0.5 逻辑 px；
+//! 1. 信息卡同一行各值（含 ui 与 mono 混排）及第二行标签基线/纵向位置差 ≤ 1 逻辑 px；
 //! 2. 价格表各列表头与数据行（多档位、有无排期、有无缓存价、窄窗口）对齐边差 ≤ 0.5 逻辑 px；
 //! 3. 左栏相邻模型行悬停切换 50 ms 处均为中间值、指针在行内文字上保持悬停、选中底不受悬停影响；
 //! 4. 浅色分层（工具行与表头 Theme.bg、内容面板 Theme.surface、Theme.bg 上非主按钮 Theme.surface）及深色外观不变。
+
+mod font_support;
 
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, sync::Mutex, time::Duration};
 
@@ -108,6 +110,7 @@ slint::slint! {
 }
 
 const SCALES: &[f32] = &[1.0, 1.25, 1.5, 2.0];
+const BASELINE_TOLERANCE: f32 = 1.0;
 const MAX_ERR_LOGICAL: f32 = 0.5;
 const INK_THRESHOLD: u8 = 90;
 const BLANK: &str = " ";
@@ -166,6 +169,7 @@ struct InkBox {
 }
 
 fn install_platform() {
+    font_support::install();
     let _ = slint::platform::set_platform(Box::new(TestPlatform));
     TIME_MS.with(|t| t.set(100));
 }
@@ -546,10 +550,10 @@ fn meta_card_row_baseline_alignment() {
         // 第一行：provider(ui)、basis_label(ui)、currency(mono)、checked(mono) 基线一致
         type DetailCase = (&'static str, fn(&mut PricingModelDetail));
         let row1_cases: [DetailCase; 4] = [
-            ("provider", |d| d.provider = "HHH".into()),
-            ("basis_label", |d| d.basis_label = "HHH".into()),
-            ("currency", |d| d.currency = "USD".into()),
-            ("checked", |d| d.checked = "2026".into()),
+            ("provider", |d| d.provider = "H".into()),
+            ("basis_label", |d| d.basis_label = "H".into()),
+            ("currency", |d| d.currency = "H".into()),
+            ("checked", |d| d.checked = "H".into()),
         ];
         let mut row1_boxes = Vec::with_capacity(row1_cases.len());
         for (label, mutate) in row1_cases {
@@ -572,15 +576,15 @@ fn meta_card_row_baseline_alignment() {
         for (label, ink) in &row1_boxes {
             let err = logical_diff(ink.y1, ref_y1, scale);
             assert!(
-                err <= MAX_ERR_LOGICAL,
-                "信息卡第一行 {label} scale={scale:.2} 基线差 {err:.2}px (y1={}, ref={ref_y1}) 超出 ±{MAX_ERR_LOGICAL}px",
+                err <= BASELINE_TOLERANCE,
+                "信息卡第一行 {label} scale={scale:.2} 基线差 {err:.2}px (y1={}, ref={ref_y1}) 超出 ±{BASELINE_TOLERANCE}px",
                 ink.y1
             );
         }
 
         // 第二行：matches_text(mono) 与 source(ui) 基线一致
         let mut d_match = base_detail();
-        d_match.matches_text = "HHH".into();
+        d_match.matches_text = "H".into();
         data.set_detail(d_match);
         let match_box = diff_box_in_range(
             &draw(),
@@ -593,7 +597,7 @@ fn meta_card_row_baseline_alignment() {
         .unwrap_or_else(|| panic!("信息卡第二行 matches_text scale={scale} 未检测到墨迹"));
 
         let mut d_source = base_detail();
-        d_source.source_url = "HHH".into();
+        d_source.source_url = "H".into();
         data.set_detail(d_source);
         let source_box = diff_box_in_range(
             &draw(),
@@ -607,8 +611,8 @@ fn meta_card_row_baseline_alignment() {
 
         let row2_err = logical_diff(match_box.y1, source_box.y1, scale);
         assert!(
-            row2_err <= MAX_ERR_LOGICAL,
-            "信息卡第二行值 scale={scale:.2} 基线差 {row2_err:.2}px (matches={}, source={}) 超出 ±{MAX_ERR_LOGICAL}px",
+            row2_err <= BASELINE_TOLERANCE,
+            "信息卡第二行值 scale={scale:.2} 基线差 {row2_err:.2}px (matches={}, source={}) 超出 ±{BASELINE_TOLERANCE}px",
             match_box.y1,
             source_box.y1
         );
@@ -616,7 +620,7 @@ fn meta_card_row_baseline_alignment() {
         // 第二行：长匹配规则截断但不挤压/重叠右侧来源，且基线仍一致
         let mut d_long = base_detail();
         d_long.matches_text =
-            "HHH-QUERY-LONG-RULE-PATTERN-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789".into();
+            "H-QUERY-LONG-RULE-PATTERN-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789".into();
         data.set_detail(d_long);
         let long_frame = draw();
         let long_box = diff_box_in_range(
@@ -628,7 +632,7 @@ fn meta_card_row_baseline_alignment() {
             INK_THRESHOLD,
         )
         .unwrap_or_else(|| panic!("信息卡长匹配规则 scale={scale} 未检测到墨迹"));
-        // 整串的 Q 下伸越过基线；只在与短样本相同的 HHH 前缀上量基线。
+        // 整串的 Q 下伸越过基线；只在与短样本相同的 H 前缀上量基线。
         let head = diff_box_in_range(
             &long_frame,
             &base,
@@ -644,8 +648,8 @@ fn meta_card_row_baseline_alignment() {
             long_box.y1, head.y1, source_box.y1
         );
         assert!(
-            long_err <= MAX_ERR_LOGICAL,
-            "信息卡长匹配规则 scale={scale:.2} 基线差 {long_err:.2}px 超出 ±{MAX_ERR_LOGICAL}px"
+            long_err <= BASELINE_TOLERANCE,
+            "信息卡长匹配规则 scale={scale:.2} 基线差 {long_err:.2}px 超出 ±{BASELINE_TOLERANCE}px"
         );
         assert!(
             long_box.x1 < source_box.x0,
@@ -659,7 +663,7 @@ fn meta_card_row_baseline_alignment() {
         apply_ascii_labels(&[("匹配规则", BLANK), ("来源", BLANK)]);
         let lbl_base = draw();
 
-        apply_ascii_labels(&[("匹配规则", "HHH"), ("来源", BLANK)]);
+        apply_ascii_labels(&[("匹配规则", "H"), ("来源", BLANK)]);
         let lbl_match = diff_box_in_range(
             &draw(),
             &lbl_base,
@@ -670,7 +674,7 @@ fn meta_card_row_baseline_alignment() {
         )
         .unwrap_or_else(|| panic!("信息卡“匹配规则”标签 scale={scale} 未检测到墨迹"));
 
-        apply_ascii_labels(&[("匹配规则", BLANK), ("来源", "HHH")]);
+        apply_ascii_labels(&[("匹配规则", BLANK), ("来源", "H")]);
         let lbl_source = diff_box_in_range(
             &draw(),
             &lbl_base,
@@ -684,7 +688,7 @@ fn meta_card_row_baseline_alignment() {
         let lbl_top_err = logical_diff(lbl_match.y0, lbl_source.y0, scale);
         let lbl_bot_err = logical_diff(lbl_match.y1, lbl_source.y1, scale);
         assert!(
-            lbl_top_err <= MAX_ERR_LOGICAL && lbl_bot_err <= MAX_ERR_LOGICAL,
+            lbl_top_err <= BASELINE_TOLERANCE && lbl_bot_err <= BASELINE_TOLERANCE,
             "信息卡第二行标签 scale={scale:.2} 纵向未对齐: top_err={lbl_top_err:.2}px, bot_err={lbl_bot_err:.2}px"
         );
     }

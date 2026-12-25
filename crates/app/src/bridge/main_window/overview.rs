@@ -23,7 +23,7 @@ use thiserror::Error;
 
 use super::{
     accounts::AccountsTarget,
-    converted_nano, format_nano_money, group_money, money_conversion,
+    converted_nano, format_nano_money, money_conversion,
     overview_quota::{QuotaBlockRow, QuotaTier, QuotaWindow, quota_block},
     plugin_meta::read_plugin_metas,
     range_model::{RangeSelection, RangeSnapshot},
@@ -140,14 +140,14 @@ impl Exchange {
             if abs > 10_000_000_000_000 {
                 let tenths = (abs + 50_000_000) / 100_000_000;
                 let sign = if nano < 0 { "-" } else { "" };
-                group_money(&format!(
+                format!(
                     "{sign}{}{}.{:01}",
                     currency.symbol(),
                     tenths / 10,
                     tenths % 10
-                ))
+                )
             } else {
-                group_money(&format_nano_money(nano, currency))
+                format_nano_money(nano, currency)
             }
         };
         if let Some(nano) = converted_nano(cost, self.display, self.rates) {
@@ -750,12 +750,13 @@ mod tests {
             rates: None,
         };
         for (nano, expected) in [
-            (12_345_670_000_000, "$12,345.7"),
-            (1_234_567_890_000_000, "$1,234,567.9"),
-            (9_999_990_000_000, "$9,999.99"),
-            (10_000_000_000_000, "$10,000.00"),
+            (3_187_250_000_000, "$3187.25"),
+            (12_345_670_000_000, "$12345.7"),
+            (1_234_567_890_000_000, "$1234567.9"),
+            (9_999_990_000_000, "$9999.99"),
+            (10_000_000_000_000, "$10000.00"),
             (4_200_000, "$0.0042"),
-            (-10_000_050_000_000, "-$10,000.1"),
+            (-10_000_050_000_000, "-$10000.1"),
         ] {
             assert_eq!(
                 exchange.readout_cost(

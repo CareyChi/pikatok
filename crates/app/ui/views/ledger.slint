@@ -266,7 +266,6 @@ component SegmentButton {
             alignment: center;
 
             CenterText {
-                align-painted-row: true;
                 text: root.label;
                 color: Theme.text;
                 font-size: Theme.font_size_lg;
@@ -287,7 +286,6 @@ component SegmentButton {
         height: root.height;
         clip: true;
         if parent.width > Theme.zero : CenterText {
-            align-painted-row: true;
             x: -i-ink.x;
             width: root.width;
             height: root.height;
@@ -329,7 +327,6 @@ component SegmentButton {
 }
 
 component HeaderCell inherits CenterText {
-    enclose-cap: true;
     color: Theme.text_mid;
     font-size: Theme.font_size_xs;
     font-family: Theme.font_ui;
@@ -339,7 +336,6 @@ component HeaderCell inherits CenterText {
 
 // 表格单元格：缺省为右对齐等宽数字列（字段文字用 text_mid 色）；use-mono 为假时按界面字体渲染。
 component Cell {
-    in property <bool> enclose-cap: false;
     in property <string> text: "";
     in property <color> color: Theme.text_mid;
     in property <length> font-size: Theme.font_size_sm;
@@ -360,13 +356,13 @@ component Cell {
         text: root.text;
         color: root.color;
         font-size: root.font_size;
+        ref-size: root.font_size;
         font-weight: root.font_weight;
         horizontal-alignment: root.horizontal-alignment;
         overflow: root.overflow;
     }
 
     i-ui := CenterText {
-        enclose-cap: root.enclose-cap;
         visible: !root.use-mono;
         width: 100%;
         height: 100%;
@@ -393,7 +389,7 @@ component SpeedCell inherits Rectangle {
         width: max(Theme.zero, parent.width - (root.unit == "" ? Theme.zero : i-unit.width));
         height: self.preferred-height;
         text: root.value;
-        ref-size: root.unit == "" ? Theme.zero : Theme.font_size_sm;
+        ref-size: Theme.font_size_sm;
         color: root.unit == "" ? Theme.text_dim : Theme.text_mid;
         font-size: Theme.font_size_sm;
         horizontal-alignment: right;
@@ -622,6 +618,7 @@ component TableRow inherits Rectangle {
             width: root.cols.date_w + (root.side-text-w - root.cols.date_w) * root.sidebar-slide;
             height: root.row-content-h + (18px - root.row-content-h) * root.sidebar-drop;
             text: root.item.date_text;
+            ref-size: self.font-size;
             color: Theme.text_dim.mix(Theme.text_mid, root.reveal);
             font-size: Theme.font_size_sm + (Theme.font_size_xs - Theme.font_size_sm) * root.reveal;
             horizontal-alignment: left;
@@ -633,7 +630,6 @@ component TableRow inherits Rectangle {
             width: max(0px, root.cols.name_w + (root.side-text-w - root.cols.name_w) * root.sidebar-slide - root.model-icon-space);
             height: root.row-content-h + (22px - root.row-content-h) * root.sidebar-drop;
             text: root.item.name_text;
-            enclose-cap: root.reveal == 0;
             color: Theme.text.mix(Theme.text_mid, root.reveal);
             font-family: Theme.font_ui;
             font-weight: Theme.font_weight_strong;
@@ -655,6 +651,7 @@ component TableRow inherits Rectangle {
                 width: 88px;
                 height: parent.height;
                 text: root.display_effort_text;
+                ref-size: self.font-size;
                 color: root.display_effort_text == "—" ? Theme.text_dim : Theme.text_mid;
                 font-size: Theme.font_size_sm;
                 horizontal-alignment: center;
@@ -794,7 +791,6 @@ component TableRow inherits Rectangle {
             use-mono: !root.request_dim_row;
             font-weight: root.request_dim_row ? Theme.font_weight_strong : Theme.font_weight_regular;
             text: root.item.name_text;
-            enclose-cap: root.reveal == 0;
         }
         if root.cols.effort_o > 0 : Rectangle {
             x: root.cols.effort_x + root.slide_x;
@@ -915,7 +911,13 @@ component TableRow inherits Rectangle {
 
     if root.show-model-icon : LetterMark {
         x: root.cols.name_x + (root.summary ? 0px : root.slide_x);
-        y: (root.row-content-h - self.height) / 2;
+        // 模型行与同行文字共享基线；展开的明细名使用等宽字体的 x 字高。
+        private property <length> row-center: parent.absolute-position.y + root.row-content-h / 2;
+        private property <length> name-baseline: Theme.cap-baseline(self.row-center, Theme.cap_ui_em * Theme.font_size_sm, 1phx);
+        private property <length> x-height: (root.summary || root.request_dim_row ? Theme.x_ui_em : Theme.x_mono_em) * Theme.font_size_sm;
+        y: (root.row-dimension == LedgerDimension.model || root.row-dimension == LedgerDimension.request)
+            ? round((self.name-baseline - self.x-height / 2) / 1phx) * 1phx - parent.absolute-position.y - self.height / 2
+            : (root.row-content-h - self.height) / 2;
         size: root.model-icon-size;
         plugin-id: root.item.model_plugin_id;
         text: root.item.model_plugin_badge;

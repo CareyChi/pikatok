@@ -271,9 +271,11 @@ export global Theme {
     in-out property <float> base_ui_em: 0;
     in-out property <float> base_mono_em: 0;
     in-out property <float> cap_ui_em: 0;
-    // 字体可见中心对齐容器中心的归一化修正偏移（负值为上移），由 NumMetricsProbe 写入。
-    in-out property <float> shift_ui_em: 0;
-    in-out property <float> shift_mono_em: 0;
+    in-out property <float> cap_mono_em: 0;
+    in-out property <float> x_ui_em: 0;
+    in-out property <float> x_mono_em: 0;
+    out property <float> shift_ui_em: cap_ui_em / 2 - base_ui_em;
+    out property <float> shift_mono_em: cap_mono_em / 2 - base_mono_em;
 
     public pure function text-shift(size: length) -> length {
         return shift_ui_em * size;
@@ -281,25 +283,13 @@ export global Theme {
     public pure function mono-shift(size: length) -> length {
         return shift_mono_em * size;
     }
-    // 字形高度和基线都落在物理像素上。用取整后的大写高度求目标基线；
-    // 整像素行中心的奇数墨迹高度出现等距时，以未取整的实际字高选择更近的基线。
-    // 非整像素行中心的等距仍取上方，避免半像素行中心和字高分别向下舍入。
-    public pure function centered-ui-shift(size: length, center: length, pixel: length) -> length {
-        let exact_cap = cap_ui_em * size / pixel;
-        let cap = round(exact_cap);
-        let center_px = center / pixel;
-        // 仅吸收逻辑坐标换算设备像素的浮点误差，不改变实际半像素行中心。
-        let baseline = (abs(center_px - round(center_px)) < 0.0001
-            ? round(round(center_px) + exact_cap / 2)
-            : Math.ceil(center_px + cap / 2 - 0.5)) * pixel;
-        return cap_ui_em > 0 ? baseline - center - base_ui_em * size : text-shift(size);
-    }
 
-    // 表格窄行将实际字体（含字重）的大写高度向外扩到设备像素边缘，再选择最近基线；
-    // 平局取上方，避免两个舍入步骤叠加。普通控件的对齐规则不变。
-    public pure function enclosed-cap-shift(size: length, cap: length, center: length, pixel: length) -> length {
-        let baseline = Math.ceil(center / pixel + Math.ceil(cap / pixel) / 2 - 0.5) * pixel;
-        return baseline - center - base_ui_em * size;
+    // 行中心至基线为半个大写字高；绝对基线只取整一次。
+    public pure function cap-baseline(center: length, cap: length, pixel: length) -> length {
+        return round((center + cap / 2) / pixel) * pixel;
+    }
+    public pure function centered-ui-shift(size: length, center: length, pixel: length) -> length {
+        return cap-baseline(center, cap_ui_em * size, pixel) - center - base_ui_em * size;
     }
 
     out property <length> font_size_xs: 12px;

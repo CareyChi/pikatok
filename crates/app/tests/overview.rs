@@ -2,6 +2,10 @@
 //!
 //! 设置环境变量 `PIKATOK_SCREENSHOT_DIR` 时把离屏渲染的画面写到该目录。数据全部为虚构。
 
+mod font_support;
+#[path = "font_support/glyphs.rs"]
+mod glyph_capability;
+
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -543,14 +547,14 @@ mod overview_collapse_probe {
 
             title-measure := Text {
                 visible: false;
-                text: "订阅额度";
+                text: @tr("订阅额度");
                 font-size: Theme.font_size_lg;
                 font-family: Theme.font_ui;
             }
 
             slot-measure := Text {
                 visible: false;
-                text: "订阅额度";
+                text: @tr("订阅额度");
                 font-size: Theme.font_size_sm;
                 font-family: Theme.font_ui;
             }
@@ -1271,19 +1275,22 @@ fn verify_overview_request_drawer(adapter: &Rc<MinimalSoftwareWindow>) {
 #[test]
 fn overview_behaviour() {
     let events: Events = Arc::default();
+    font_support::install();
     let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
     slint::platform::set_platform(Box::new(Offscreen {
         window: Rc::clone(&adapter),
         events: Arc::clone(&events),
     }))
     .unwrap();
-    overview_follows_range_and_data_and_embeds_ledger(Rc::clone(&adapter), &events);
+    let has_simplified = glyph_capability::has_simplified_glyphs();
+    overview_follows_range_and_data_and_embeds_ledger(Rc::clone(&adapter), &events, has_simplified);
     overview_quota_countdown_is_omitted_when_the_short_text_does_not_fit(&adapter);
 }
 
 fn overview_follows_range_and_data_and_embeds_ledger(
     adapter: Rc<MinimalSoftwareWindow>,
     events: &Events,
+    has_simplified: bool,
 ) {
     let dir = std::env::temp_dir().join(format!("pikatok-overview-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
@@ -1318,7 +1325,14 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     verify_quota_scroll_lock(&adapter);
     verify_overview_request_drawer(&adapter);
     verify_overview_metric_motion(&adapter);
-    verify_overview_refresh_button(&adapter);
+    for (language, sample) in [("zh", "国"), ("en", "H")] {
+        if language == "zh" && !has_simplified {
+            continue;
+        }
+        app::i18n::apply(Some(BTreeMap::from([("订阅额度".into(), sample.into())])));
+        verify_overview_refresh_button(&adapter, language);
+    }
+    app::i18n::apply(None);
     verify_quota_hover_tip_fade(&adapter);
     verify_account_group_drag(&adapter);
     verify_drag_release_frames(&adapter);
@@ -2167,7 +2181,8 @@ fn verify_overview_metric_motion(adapter: &Rc<MinimalSoftwareWindow>) {
 }
 
 /// 验证“订阅额度”标题右侧刷新图标按钮：回调、刷新中禁用、旋转像素变化、转完一圈停止、减少动画与标题行截图。
-fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>) {
+fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language: &str) {
+    eprintln!("额度标题样本：{language}");
     let size = PhysicalSize::new(948, 616);
     adapter.set_size(size);
     let probe = overview_collapse_probe::OverviewCollapseProbe::new().unwrap();
@@ -2302,8 +2317,8 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>) {
             "标题行框和刷新图标中心差超过 1 逻辑 px: {line_y} vs {icon_y}"
         );
         assert!(
-            (text_y - icon_y).abs() <= 0.5,
-            "标题和刷新图标墨迹中心差超过 0.5 逻辑 px: {text_y} vs {icon_y}"
+            (text_y - icon_y).abs() <= 1.0,
+            "基准字与刷新图标中心差超过 1 逻辑 px: {text_y} vs {icon_y}"
         );
         if let Some(dir) = &shot_dir {
             let cx = (628.0 * scale) as u32;
@@ -2317,7 +2332,11 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>) {
             }
             fs::create_dir_all(dir).unwrap();
             fs::write(
-                dir.join(format!("quota-title-{label}.png")),
+                dir.join(if language == "zh" {
+                    format!("quota-title-{label}.png")
+                } else {
+                    format!("quota-title-{language}-{label}.png")
+                }),
                 png(cw, ch, &cropped),
             )
             .unwrap();

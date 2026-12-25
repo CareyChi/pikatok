@@ -31,9 +31,9 @@ export global ClientBarData {
     // 选中的插件标识；空串为“全部”。
     in-out property <string> selected_plugin_id: "";
 
-    // 按钮固定宽度与按钮间距（ui.md §4.1）：普通按钮宽 79，“全部”按钮宽 135，按钮之间不留空隙
+    // 按钮固定宽度与按钮间距（ui.md §4.1）：普通按钮宽 79，“全部”按钮宽 114，按钮之间不留空隙
     out property <length> button_width: 79px;
-    out property <length> all_button_width: 135px;
+    out property <length> all_button_width: 114px;
     out property <length> button_spacing: Theme.zero;
 
     // 拖拽交换：拖动中的按钮序号与落点序号，-1 表示没有；drag_moved 表示已浮起（长按或超过阈值）。
@@ -94,15 +94,15 @@ export global ClientBarData {
     }
 
     // 指针落在按钮行内的 x 处时，对应的落点按钮序号（就近取按钮中心）。
-    // x 是按钮行坐标，按钮行不留左边距；第 0 项宽 135，其余按钮宽 79。
+    // x 是按钮行坐标，按钮行不留左边距；第 0 项宽 114，其余按钮宽 79。
     pure public function drop_at(x: length) -> int {
-        // 第 0 项中心 67.5，第 1 项中心 174.5；两个中心的中点是 121，越过它就近第 1 项。
+        // 前两项宽度不同，用两者中心的中点作为分界。
         let first_center: length = ClientBarData.all_button_width * 0.5;
         let second_center: length = ClientBarData.all_button_width + ClientBarData.button_width * 0.5;
         if (x < (first_center + second_center) * 0.5) {
             return 0;
         }
-        // 其余按钮等宽，中心间距与步长相同：第 i 项中心 135 + 79*(i-1) + 39.5。
+        // 其余按钮等宽，中心间距与步长相同：从第 1 项中心起分段。
         let step: length = ClientBarData.button_width + ClientBarData.button_spacing;
         return 1 + max(0, Math.floor((x - second_center + step * 0.5) / step));
     }
@@ -118,15 +118,11 @@ component ClientFace {
     private property <length> title-size: Theme.font_size_lg * root.magnification;
     private property <length> amount-size: Theme.font_size_md * root.magnification;
     private property <length> center-y: (root.height + Theme.client_bar_pad_top * root.magnification) / 2;
-    // 按可见的图标或字高排两行，而非按两种字体带有升降部留白的行框排版。
-    private property <length> name-ink-height: root.item.plugin_id == ""
-        ? clamp(i-name.text-width / max(1, root.item.name.character-count), i-name.cap-height, root.title-size)
+    // 两行整体居中：文字取所属字体的大写高度，图标取画布高度。
+    private property <length> name-height: root.item.plugin_id == "" ? Theme.cap_ui_em * root.title-size
         : Theme.client_icon_size * root.magnification;
-    // 金额的普通数字止于基线，美元符的竖笔则延伸到字体的下降区；两行按实际字重的包络排。
-    private property <length> currency-tail: root.item.cost.replace-all("$", "") != root.item.cost ? i-amount.descent / 2 : 0px;
-    private property <length> amount-ink-height: i-amount.cap-height;
-    private property <length> name-center: root.center-y - (root.amount-ink-height + root.gap + root.currency-tail) / 2;
-    private property <length> amount-center: root.center-y + (root.name-ink-height + root.gap - root.currency-tail) / 2;
+    private property <length> name-center: root.center-y - (Theme.cap_mono_em * root.amount-size + root.gap) / 2;
+    private property <length> amount-center: root.center-y + (root.name-height + root.gap) / 2;
 
     if root.item.plugin_id != "" : LetterMark {
         x: (root.width - self.width) / 2;

@@ -23,34 +23,30 @@ export component NumMetricsProbe inherits Rectangle {
 
     private property <float> ui-em: (i-ui.font-metrics.ascent - abs(i-ui.font-metrics.descent)) / 2 / root.sample-size;
     private property <float> mono-em: (i-mono.font-metrics.ascent - abs(i-mono.font-metrics.descent)) / 2 / root.sample-size;
-    private property <float> ui-cap-em: i-ui.font-metrics.cap-height / root.sample-size;
-    private property <float> mono-cap-em: i-mono.font-metrics.cap-height / root.sample-size;
-    private property <float> ui-shift-em: root.ui-cap-em > 0 ? root.ui-cap-em / 2 - root.ui-em : 0;
-    private property <float> mono-shift-em: root.mono-cap-em > 0 ? root.mono-cap-em / 2 - root.mono-em : 0;
+    // 字体表未声明对应字高时，在采样处统一补齐比例。
+    pure function height-em(metric: length, fallback: float) -> float {
+        return metric > 0px ? metric / root.sample-size : fallback;
+    }
+    private property <float> ui-cap-em: root.height-em(i-ui.font-metrics.cap-height, 0.72);
+    private property <float> mono-cap-em: root.height-em(i-mono.font-metrics.cap-height, 0.72);
+    private property <float> ui-x-em: root.height-em(i-ui.font-metrics.x-height, 0.54);
+    private property <float> mono-x-em: root.height-em(i-mono.font-metrics.x-height, 0.54);
 
     function sync() {
         Theme.base_ui_em = root.ui-em;
         Theme.base_mono_em = root.mono-em;
         Theme.cap_ui_em = root.ui-cap-em;
-        Theme.shift_ui_em = root.ui-shift-em;
-        Theme.shift_mono_em = root.mono-shift-em;
+        Theme.cap_mono_em = root.mono-cap-em;
+        Theme.x_ui_em = root.ui-x-em;
+        Theme.x_mono_em = root.mono-x-em;
     }
-
-    init => {
-        root.sync();
-    }
-    changed ui-em => {
-        root.sync();
-    }
-    changed mono-em => {
-        root.sync();
-    }
-    changed ui-shift-em => {
-        root.sync();
-    }
-    changed mono-shift-em => {
-        root.sync();
-    }
+    init => { root.sync(); }
+    changed ui-em => { root.sync(); }
+    changed mono-em => { root.sync(); }
+    changed ui-cap-em => { root.sync(); }
+    changed mono-cap-em => { root.sync(); }
+    changed ui-x-em => { root.sync(); }
+    changed mono-x-em => { root.sync(); }
 }
 
 // 与界面字体文字同排显示的等宽数字，按基线偏移下移，外框高度仍按界面字体行高计算。
@@ -63,6 +59,7 @@ export component NumText {
     in property <TextOverflow> overflow: clip;
     // 同排界面文字的字号；独立数字不借用另一种字体的大写高度。
     in property <length> ref-size: 0px;
+    private property <length> row-center: self.absolute-position.y + self.height / 2;
     out property <length> text-width: i-text.preferred-width;
 
     preferred-width: i-text.preferred-width;
@@ -85,10 +82,8 @@ export component NumText {
 
     i-text := Text {
         x: 0px;
-        y: root.ref-size > 0px
-            ? Theme.base_ui_em * root.ref-size - Theme.base_mono_em * root.font-size
-                + Theme.centered-ui-shift(root.ref-size, root.absolute-position.y + root.height / 2, 1phx)
-            : Theme.mono-shift(root.font-size);
+        y: Theme.cap-baseline(root.row-center, root.ref-size > 0px ? Theme.cap_ui_em * root.ref-size
+            : Theme.cap_mono_em * root.font-size, 1phx) - root.row-center - Theme.base_mono_em * root.font-size;
         width: 100%;
         height: 100%;
         text: root.text;
