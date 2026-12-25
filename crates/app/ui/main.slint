@@ -87,6 +87,8 @@ component TitleNavButton {
     in property <bool> active: false;
     in property <length> selection-left;
     in property <length> selection-width;
+    // 文字居中区域的上沿；下沿固定在底部分隔线之上
+    in property <length> content-top;
     callback clicked();
 
     height: Theme.titlebar_height;
@@ -101,7 +103,7 @@ component TitleNavButton {
         root.clicked();
     }
 
-    private property <length> content-h: root.height - Theme.border_width;
+    private property <length> content-h: root.height - Theme.border_width - root.content-top;
     private property <float> hover-level: !root.active && i-touch.has-hover ? 1 : 0;
     animate hover-level { duration: !root.active && i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
 
@@ -113,7 +115,7 @@ component TitleNavButton {
     SelectionSlice { left: root.selection-left; span: root.selection-width; }
 
     HorizontalLayout {
-        y: Theme.zero;
+        y: root.content-top;
         padding-left: Theme.space_20;
         padding-right: Theme.space_20;
         height: root.content-h;
@@ -132,7 +134,7 @@ component TitleNavButton {
     Rectangle {
         clip: true;
         x: clamp(root.selection-left, Theme.zero, root.width);
-        y: Theme.zero;
+        y: root.content-top;
         width: SelectionGeometry.visible_width(root.selection-left, root.selection-width, root.width);
         height: root.content-h;
         CenterText {
@@ -330,6 +332,7 @@ component TitleIconButton {
     in property <string> label: "";
     in property <bool> active: false;
     in property <bool> danger: false;
+    in property <length> top-inset: Theme.zero;
     in property <length> bottom-inset: Theme.zero;
     callback clicked();
 
@@ -353,9 +356,10 @@ component TitleIconButton {
             : Theme.hover_surface.mix(Theme.transparent_color, root.fill-level);
     }
 
+    // 图标在使用处按按钮全高居中，这里只把整层平移到上下 inset 之间的中心
     Rectangle {
+        y: (root.top-inset - root.bottom-inset) / 2;
         width: 100%;
-        height: root.height - root.bottom-inset;
         @children
     }
 
@@ -917,7 +921,9 @@ export component MainWindow inherits Window {
                     height: Theme.titlebar_height;
                     background: Theme.surface;
 
-                    private property <length> titlebar-content-h: Theme.titlebar_height - Theme.border_width;
+                    // 文字与图标的居中区域：窗口上边框与底部分隔线之间；最大化时不画上边框（ui.md §2.2）
+                    private property <length> titlebar-content-y: root.is_maximized ? Theme.zero : Theme.border_width;
+                    private property <length> titlebar-content-h: Theme.titlebar_height - Theme.border_width - self.titlebar-content-y;
                     private property <length> title-min-x: i-nav.x + i-nav.width + Theme.space_8;
                     private property <length> title-max-right: i-right.x - Theme.space_8;
                     private property <length> title-max-w: max(Theme.zero, self.title-max-right - self.title-min-x);
@@ -987,6 +993,7 @@ export component MainWindow inherits Window {
                         alignment: start;
 
                         nav-overview := TitleNavButton {
+                            content-top: i-titlebar.titlebar-content-y;
                             selection-left: i-nav.indicator - self.x;
                             selection-width: i-nav.span;
                             label: @tr("概览");
@@ -1004,6 +1011,7 @@ export component MainWindow inherits Window {
                         }
 
                         nav-pricing := TitleNavButton {
+                            content-top: i-titlebar.titlebar-content-y;
                             selection-left: i-nav.indicator - self.x;
                             selection-width: i-nav.span;
                             label: @tr("定价");
@@ -1021,6 +1029,7 @@ export component MainWindow inherits Window {
                         }
 
                         nav-settings := TitleNavButton {
+                            content-top: i-titlebar.titlebar-content-y;
                             selection-left: i-nav.indicator - self.x;
                             selection-width: i-nav.span;
                             label: @tr("设置");
@@ -1035,7 +1044,7 @@ export component MainWindow inherits Window {
                     // 应用名与版本号/New 标签作为一个整体相对整窗水平居中（ui.md §4.1）
                     i-name := Text {
                         x: i-titlebar.title-group-x;
-                        y: Theme.text-shift(self.font-size);
+                        y: i-titlebar.titlebar-content-y + Theme.text-shift(self.font-size);
                         width: min(self.preferred-width, i-titlebar.title-max-w);
                         height: i-titlebar.titlebar-content-h;
                         text: "Pikatok";
@@ -1051,7 +1060,7 @@ export component MainWindow inherits Window {
                     // 版本号：名称右侧 8；检测到新版本时渐隐（ui.md §4.1、§2.3）
                     i-version := Text {
                         x: i-name.x + i-name.width + Theme.space_8;
-                        y: Theme.text-shift(self.font-size);
+                        y: i-titlebar.titlebar-content-y + Theme.text-shift(self.font-size);
                         // 放不下时截断，不压到右侧按钮组
                         width: min(self.preferred-width, max(Theme.zero, i-titlebar.title-max-right - self.x));
                         height: i-titlebar.titlebar-content-h;
@@ -1072,7 +1081,7 @@ export component MainWindow inherits Window {
                     // New 标签：与版本号同一位置渐显（ui.md §4.1）
                     i-badge := Rectangle {
                         x: i-name.x + i-name.width + Theme.space_8;
-                        y: (i-titlebar.titlebar-content-h - self.height) / 2;
+                        y: i-titlebar.titlebar-content-y + (i-titlebar.titlebar-content-h - self.height) / 2;
                         width: min(i-titlebar.badge-full-w, max(Theme.zero, i-titlebar.title-max-right - self.x));
                         height: max(Theme.icon_size, i-badge-text.preferred-height) + 1px * 2;
                         clip: true;
@@ -1181,6 +1190,7 @@ export component MainWindow inherits Window {
                         // 深浅色切换：位于最小化按钮左侧（ui.md §4.1）
                         TitleIconButton {
                             label: @tr("切换深浅色");
+                            top-inset: i-titlebar.titlebar-content-y;
                             bottom-inset: Theme.border_width;
                             clicked => {
                                 root.theme_toggle_requested();
@@ -1224,6 +1234,7 @@ export component MainWindow inherits Window {
 
                         TitleIconButton {
                             label: @tr("最小化");
+                            top-inset: i-titlebar.titlebar-content-y;
                             bottom-inset: Theme.border_width;
                             clicked => {
                                 root.minimize_requested();
@@ -1247,6 +1258,7 @@ export component MainWindow inherits Window {
 
                         TitleIconButton {
                             label: root.is_maximized ? @tr("还原") : @tr("最大化");
+                            top-inset: i-titlebar.titlebar-content-y;
                             bottom-inset: Theme.border_width;
                             clicked => {
                                 root.toggle_maximize_requested();
@@ -1273,6 +1285,7 @@ export component MainWindow inherits Window {
                         i-close-btn := TitleIconButton {
                             label: @tr("关闭");
                             danger: true;
+                            top-inset: i-titlebar.titlebar-content-y;
                             bottom-inset: Theme.border_width;
                             clicked => {
                                 root.close_requested();

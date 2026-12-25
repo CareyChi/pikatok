@@ -782,9 +782,11 @@ fn check_titlebar_and_nav(main: &MainWindow, scale: f32) {
     let nav_buttons = actual_buttons(main, Rect::new(0.0, 0.0, 360.0, 40.0));
     let nav_rects = ["概览", "定价", "设置"].map(|name| {
         let mut rect = unique_button(&nav_buttons, name);
+        rect.y0 += theme.get_border_width();
         rect.y1 -= theme.get_border_width();
         (name, rect)
     });
+    check_titlebar_vcenter(main, &normal, scale);
     // 两条竖线各自只在相邻真按钮之间查找。全宽扫会把相同颜色的窗口左边框当作分隔线。
     for slots in nav_rects.windows(2) {
         let (name, left) = slots[0];
@@ -1282,6 +1284,66 @@ fn check_quota_block(main: &MainWindow, scale: f32, sample: &str) {
     assert_vcenter("额度周期", sample, scale, row_box, marker);
 }
 
+/// 标题栏文字与图标在窗口上边框和底部分隔线之间居中，彼此中心一致。
+fn check_titlebar_vcenter(main: &MainWindow, frame: &Frame, scale: f32) {
+    let theme = Theme::get(main);
+    let border = theme.get_border_width();
+    let height = theme.get_titlebar_height();
+    let expected = height / 2.;
+    let mut centers: Vec<(String, f32)> = Vec::new();
+
+    let texts = actual_text(main);
+    for source in ["概览", "定价", "设置", "Pikatok", "0.1.0", "New"] {
+        let value = app::i18n::translate(source, &[]);
+        let before = centers.len();
+        centers.extend(
+            texts
+                .iter()
+                .filter(|t| t.value == value && t.rect.y0 < height / 2.)
+                .map(|t| {
+                    let center = t.baseline(&theme) - theme.get_cap_ui_em() * t.size / 2.;
+                    (value.clone(), center)
+                }),
+        );
+        assert!(centers.len() > before, "标题栏缺少文字 {value}");
+    }
+
+    let buttons = actual_buttons(main, Rect::new(0., 0., WIN_W as f32, height));
+    for name in ["切换深浅色", "最小化", "最大化", "关闭"] {
+        let button = unique_button(&buttons, name);
+        // 扫描区避开窗口边框与底部分隔线。
+        let scan = Rect::new(
+            button.x0 + 2.,
+            border + 1.,
+            button.x1 - 2.,
+            height - border - 1.,
+        );
+        let ink = visible_content(
+            frame,
+            scale,
+            name,
+            "图标",
+            scan,
+            0.,
+            to_rgb(theme.get_surface()),
+        );
+        centers.push((name.into(), ink.center_y_logical(scale)));
+    }
+
+    for (name, center) in &centers {
+        assert!(
+            (center - expected).abs() <= MAX_ERR_LOGICAL,
+            "标题栏 {name} @{scale} 中心 {center:.2} 偏离 {expected:.2}"
+        );
+    }
+    let low = centers.iter().map(|c| c.1).fold(f32::MAX, f32::min);
+    let high = centers.iter().map(|c| c.1).fold(f32::MIN, f32::max);
+    assert!(
+        high - low <= MAX_ERR_LOGICAL,
+        "标题栏中心彼此不齐 @{scale}：{centers:?}"
+    );
+}
+
 // 只遍历一次真实按钮树；用无障碍标签定位控件，文字墨迹仍从离屏帧独立测量。
 fn actual_buttons(main: &MainWindow, region: Rect) -> BTreeMap<String, Vec<Rect>> {
     accessible_rects(main, region, i_slint_core::items::AccessibleRole::Button)
@@ -1676,12 +1738,26 @@ fn check_settings_pages(main: &MainWindow, scale: f32, sample: &str) {
     let bg = to_rgb(theme.get_bg());
     let surface = to_rgb(theme.get_surface());
     let charge_off = to_rgb(theme.get_charge_off());
-    let hover = to_rgb(theme.get_hover_fill());
+    // 目录底色与内容区相同：浅色 surface、深色 bg；悬停色随底色取值。
+    let nav_bg = if theme.get_dark() { bg } else { surface };
+    let hover = to_rgb(if theme.get_dark() {
+        theme.get_hover_fill()
+    } else {
+        theme.get_hover_surface()
+    });
 
     main.set_settings_open(true);
     hover_at(main.window(), 2.0, 2.0);
     advance(300);
     let f = draw();
+    // 目录末项下方的空白处
+    let blank = (60. * scale) as usize;
+    let blank_y = (600. * scale) as usize;
+    assert!(
+        px_diff(f.at(blank, blank_y), nav_bg) <= 2,
+        "设置目录底色 @{scale}：{:?}，应为 {nav_bg:?}",
+        f.at(blank, blank_y)
+    );
 
     // 设置导航项：x=8..112，起始 y=88，每项高 28，间距 4
     let nav_names = [
@@ -1698,7 +1774,7 @@ fn check_settings_pages(main: &MainWindow, scale: f32, sample: &str) {
             if is_sel { "选中" } else { "普通" },
             r,
             1.0,
-            if is_sel { charge_off } else { bg },
+            if is_sel { charge_off } else { nav_bg },
         );
         if *name == "提醒" {
             assert_vcenter(name, "设置导航", scale, r, marker);

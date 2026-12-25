@@ -38,7 +38,8 @@ component AnchorItem {
         border-color: Theme.focus_ring;
         private property <float> hover_amount: !root.selected && i-touch.has-hover ? 1 : 0;
         animate hover_amount { duration: !root.selected && i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
-        background: Theme.hover_fill.with-alpha(self.hover_amount);
+        // 浅色目录底为 surface，悬停色按该底取值（ui.md §2.1）
+        background: Theme.hover_fill.mix(Theme.hover_surface, Theme.shade).with-alpha(self.hover_amount);
     }
 
     HorizontalLayout {
@@ -191,6 +192,7 @@ export component SettingsView inherits Rectangle {
     HorizontalLayout {
         i-nav := Rectangle {
             width: Theme.settings_nav_width;
+            background: Theme.bg.mix(Theme.surface, Theme.shade);
             private property <bool> nav_ready: false;
             private property <length> sel_y: Theme.space_8 + root.active_section * (Theme.control_height + Theme.space_4);
             private property <length> sel_h: Theme.control_height;

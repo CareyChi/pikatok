@@ -201,7 +201,7 @@ const GEOMETRY_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// 面板可见时读取扫描进度、更新倒计时与判定指针离开的间隔。
 const PANEL_TICK: Duration = Duration::from_millis(100);
 /// 电量面板渐显渐隐的时长与帧间隔（ui.md §2.3）。
-const PANEL_FADE_IN: Duration = Duration::from_millis(80);
+const PANEL_FADE_IN: Duration = Duration::from_millis(100);
 const PANEL_FADE_OUT: Duration = Duration::from_millis(160);
 const PANEL_FADE_FRAME: Duration = Duration::from_millis(16);
 #[cfg(target_os = "windows")]
@@ -4183,7 +4183,7 @@ mod tests {
 
     #[test]
     fn panel_fade_durations_and_reversal() {
-        assert_eq!(panel_fade_duration(true, false), Duration::from_millis(80));
+        assert_eq!(panel_fade_duration(true, false), Duration::from_millis(100));
         assert_eq!(
             panel_fade_duration(false, false),
             Duration::from_millis(160)
