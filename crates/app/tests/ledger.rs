@@ -3371,7 +3371,7 @@ fn verify_plugin_columns_and_right_close(sw: &Rc<MinimalSoftwareWindow>) {
     bridge.join().unwrap();
 }
 
-/// 思考等级悬停浮层（不按下指针）与相邻列表行悬停过渡（进入 100 ms / 离开 200 ms）。
+/// 思考等级悬停浮层（不按下指针）与相邻列表行悬停过渡（进入 200 ms / 离开 400 ms）。
 fn verify_effort_tip_and_row_hover_transitions(
     window: &probe::CollapseProbe,
     sw: &Rc<MinimalSoftwareWindow>,
@@ -3481,7 +3481,7 @@ fn verify_effort_tip_and_row_hover_transitions(
     window.window().dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(10.0, 10.0),
     });
-    advance(now, 250);
+    advance(now, 400);
     assert!(!has_tip_border(sw, origin + 12, origin + 52, tip0_top));
     assert!(!has_tip_border(sw, origin + 12, origin + 100, tip1_top));
     let base_border0 = sample_border_px(sw, origin + 20, tip0_top);
@@ -3609,36 +3609,36 @@ fn verify_effort_tip_and_row_hover_transitions(
         position: LogicalPosition::new(500.0, row0_y),
     });
     settle(sw);
-    advance(now, 250);
+    advance(now, 400);
     assert_eq!(sample_rows(sw), (charge_off, row_bg));
 
     window.window().dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(500.0, row1_y),
     });
     settle(sw);
-    advance(now, 50);
+    advance(now, 100);
     let (mid0, mid1) = sample_rows(sw);
     assert!(
         is_between(mid0),
-        "离开行在 50ms 时应处于过渡值：{charge_off:?} -> {mid0:?} -> {row_bg:?}"
+        "离开行在 100ms 时应处于过渡值：{charge_off:?} -> {mid0:?} -> {row_bg:?}"
     );
     assert!(
         is_between(mid1),
-        "进入行在 50ms 时应处于过渡值：{row_bg:?} -> {mid1:?} -> {charge_off:?}"
+        "进入行在 100ms 时应处于过渡值：{row_bg:?} -> {mid1:?} -> {charge_off:?}"
     );
 
-    advance(now, 70);
-    let (t120_0, t120_1) = sample_rows(sw);
+    advance(now, 140);
+    let (t240_0, t240_1) = sample_rows(sw);
     assert_eq!(
-        t120_1, charge_off,
-        "进入行在 120ms 时应已到悬停终值（100ms）"
+        t240_1, charge_off,
+        "进入行在 240ms 时应已到悬停终值（200ms）"
     );
     assert!(
-        is_between(t120_0),
-        "离开行在 120ms 时仍应处于过渡值（200ms）：{t120_0:?}"
+        is_between(t240_0),
+        "离开行在 240ms 时仍应处于过渡值（400ms）：{t240_0:?}"
     );
 
-    advance(now, 100);
+    advance(now, 200);
     assert_eq!(sample_rows(sw), (row_bg, charge_off));
 }
 

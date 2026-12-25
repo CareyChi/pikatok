@@ -290,7 +290,7 @@ fn check_range_box_frame(
     Ok(((left, right), crossed_gap))
 }
 
-/// 列表行悬停（docs/ui.md §2.3）：进入 100 ms、离开 200 ms。
+/// 列表行悬停（docs/ui.md §2.3）：进入 200 ms、离开 400 ms。
 fn verify_ledger_row_hover(rig: &Rig, win: &MainWindow, scale: f32) {
     let theme = win.global::<Theme>();
     let rest = color(theme.get_row_bg());
@@ -307,34 +307,34 @@ fn verify_ledger_row_hover(rig: &Rig, win: &MainWindow, scale: f32) {
     };
     pointer(win, 100., 10.);
     rig.draw((40, 426, 40, 26), scale);
-    rig.advance(250);
+    rig.advance(400);
     assert_eq!(sample(), rest, "静止列表行应为 row_bg 底色");
 
     pointer(win, 100., 439.);
     rig.draw((40, 426, 40, 26), scale);
-    rig.advance(60);
+    rig.advance(120);
     let enter_mid = sample();
     assert!(
         distance(rest, enter_mid) > 0
             && distance(enter_mid, hovered) > 0
             && distance(rest, enter_mid) + distance(enter_mid, hovered) == distance(rest, hovered),
-        "悬停进入 60ms 时列表行底色应处于中间值：{rest:?} -> {enter_mid:?} -> {hovered:?}"
+        "悬停进入 120ms 时列表行底色应处于中间值：{rest:?} -> {enter_mid:?} -> {hovered:?}"
     );
-    rig.advance(40);
-    assert_eq!(sample(), hovered, "悬停 100ms 后列表行底色应已到终值");
+    rig.advance(80);
+    assert_eq!(sample(), hovered, "悬停 200ms 后列表行底色应已到终值");
 
     pointer(win, 100., 10.);
     rig.draw((40, 426, 40, 26), scale);
-    rig.advance(100);
+    rig.advance(200);
     let mid = sample();
     assert!(
         distance(hovered, mid) > 0
             && distance(mid, rest) > 0
             && distance(hovered, mid) + distance(mid, rest) == distance(hovered, rest),
-        "移开 100ms 后应处于中间值：{hovered:?} -> {mid:?} -> {rest:?}"
+        "移开 200ms 后应处于中间值：{hovered:?} -> {mid:?} -> {rest:?}"
     );
-    rig.advance(100);
-    assert_eq!(sample(), rest, "移开 200ms 后列表行底色应回到原色");
+    rig.advance(200);
+    assert_eq!(sample(), rest, "移开 400ms 后列表行底色应回到原色");
 }
 fn color(c: slint::Color) -> [u8; 3] {
     [c.red(), c.green(), c.blue()]
@@ -348,7 +348,7 @@ fn verify_hover_crossfade(rig: &Rig, win: &MainWindow, scale: f32) {
     };
     pointer(win, 320., 178.);
     rig.draw((490, 170, 30, 62), scale);
-    rig.advance(160);
+    rig.advance(200);
     let before = sample();
     assert_eq!(
         before[0],
@@ -357,9 +357,9 @@ fn verify_hover_crossfade(rig: &Rig, win: &MainWindow, scale: f32) {
     );
     pointer(win, 320., 220.);
     rig.draw((490, 170, 30, 62), scale);
-    rig.advance(45);
+    rig.advance(90);
     let during = sample();
-    rig.advance(160);
+    rig.advance(320);
     let after = sample();
     assert_eq!(
         before[0], after[1],
@@ -405,7 +405,7 @@ fn verify_theme_transition(
     };
     let colors = |theme: &Theme<'_>| {
         [
-            ("窗口底色", color(theme.get_bg())),
+            ("标题栏底色", color(theme.get_surface())),
             ("表格行底色", color(theme.get_row_bg())),
             ("文字颜色", color(theme.get_text())),
             ("分隔线", color(theme.get_hairline())),
@@ -648,7 +648,7 @@ fn production_motion_frames() {
             }
         }
         pointer(&win, 1138., 20.);
-        s.record("U64-hover", (1040, 0, 120, 40), [15, 30, 45, 60]);
+        s.record("U64-hover", (1040, 0, 120, 40), [40, 80, 120, 160]);
         win.window().dispatch_event(WindowEvent::PointerExited);
         win.set_active_view(MainView::Pricing);
         s.record("U65-navigation", (0, 0, 330, 40), [20, 70, 140, 215]);

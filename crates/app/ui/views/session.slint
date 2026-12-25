@@ -148,7 +148,7 @@ component SmallButton inherits Rectangle {
     border-width: root.outlined ? Theme.border_width : Theme.zero;
     border-color: root.outlined ? Theme.hairline : Theme.transparent_color;
     private property <float> hover-amount: touch.has-hover ? 1 : 0;
-    animate hover-amount { duration: touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+    animate hover-amount { duration: touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
     private property <float> active-amount: root.active ? 1 : 0;
     animate active-amount { duration: Theme.motion_hover; easing: ease-out; }
     background: Theme.charge_off.mix(
@@ -255,7 +255,7 @@ component TranscriptRow inherits Rectangle {
                 user-content := VerticalLayout { spacing: Theme.space_4;
                 HorizontalLayout {
                     alignment: end;
-                    SmallButton { opacity: user-hover.has-hover ? 1 : 0; visible: self.opacity > 0; animate opacity { duration: user-hover.has-hover ? Theme.motion_hover_in : Theme.motion_hover; } label: @tr("复制"); activated => { SessionData.copy_item(root.entry.item); } }
+                    SmallButton { opacity: user-hover.has-hover ? 1 : 0; visible: self.opacity > 0; animate opacity { duration: user-hover.has-hover ? Theme.motion_hover_in : Theme.motion_hover_out; } label: @tr("复制"); activated => { SessionData.copy_item(root.entry.item); } }
                     NumText { text: root.entry.meta; color: Theme.text_dim; font-size: Theme.font_size_xs; ref-size: Theme.font_size_sm; height: Theme.control_height; horizontal-alignment: right; overflow: elide; }
                 }
                 bubble := Rectangle {
@@ -417,7 +417,7 @@ component DirectoryCard inherits Rectangle {
         }
         private property <float> hover-amount: !self.is-current && toc-touch.has-hover ? 1 : 0;
         animate hover-amount {
-            duration: !self.is-current && toc-touch.has-hover ? Theme.motion_row_hover_in : Theme.motion_hover;
+            duration: !self.is-current && toc-touch.has-hover ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
             easing: ease-out;
         }
         background: Theme.charge_off.mix(

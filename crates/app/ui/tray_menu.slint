@@ -23,7 +23,7 @@ component TrayMenuItem {
     }
 
     private property <float> hover_t: (i-touch.has-hover || i-touch.pressed || root.preview_hover) ? 1 : 0;
-    animate hover_t { duration: Theme.motion_hover; easing: ease-out; }
+    animate hover_t { duration: (i-touch.has-hover || i-touch.pressed || root.preview_hover) ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
 
     Rectangle {
         width: 100%;

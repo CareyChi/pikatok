@@ -1308,7 +1308,8 @@ fn check_titlebar_vcenter(main: &MainWindow, frame: &Frame, scale: f32) {
         assert!(centers.len() > before, "标题栏缺少文字 {value}");
     }
 
-    let buttons = actual_buttons(main, Rect::new(0., 0., WIN_W as f32, height));
+    // 只查右半部分：左侧页面按钮的标记字与“关闭”的译文相同。
+    let buttons = actual_buttons(main, Rect::new(WIN_W as f32 / 2., 0., WIN_W as f32, height));
     for name in ["切换深浅色", "最小化", "最大化", "关闭"] {
         let button = unique_button(&buttons, name);
         // 扫描区避开窗口边框与底部分隔线。

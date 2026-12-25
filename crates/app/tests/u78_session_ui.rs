@@ -2491,48 +2491,48 @@ fn session_tool_row_hover_transitions_smoothly_and_crossfades() {
         let hover = color_px(theme.get_hover_surface());
 
         w.window().dispatch_event(WindowEvent::PointerExited);
-        screen.advance(250);
+        screen.advance(450);
         let idle = screen.draw();
         assert_eq!(pixel_at(&idle, sample_x, row0_y), surface, "{mode:?}");
         assert_eq!(pixel_at(&idle, sample_x, row1_y), surface, "{mode:?}");
 
-        // 进入动画（100ms ease-out）的起点与中间帧。
+        // 进入动画（200ms ease-out）的起点与中间帧。
         move_to(sample_x, row0_y);
         let start = screen.draw();
         assert_eq!(pixel_at(&start, sample_x, row0_y), surface, "{mode:?}");
-        screen.advance(50);
+        screen.advance(100);
         let mid_in = screen.draw();
         let p0 = pixel_at(&mid_in, sample_x, row0_y);
-        assert_ne!(p0, surface, "{mode:?}: 进入 50ms 应已离开底色");
-        assert_ne!(p0, hover, "{mode:?}: 进入 50ms 不应直接跳到悬停色");
-        screen.advance(60);
+        assert_ne!(p0, surface, "{mode:?}: 进入 100ms 应已离开底色");
+        assert_ne!(p0, hover, "{mode:?}: 进入 100ms 不应直接跳到悬停色");
+        screen.advance(120);
         let settled = screen.draw();
         assert_eq!(pixel_at(&settled, sample_x, row0_y), hover, "{mode:?}");
         assert_eq!(pixel_at(&settled, sample_x, row1_y), surface, "{mode:?}");
 
-        // 相邻工具行之间交叉渐变：新行进入 100ms，旧行离开 200ms。
+        // 相邻工具行之间交叉渐变：新行进入 200ms，旧行离开 400ms。
         move_to(sample_x, row1_y);
-        screen.advance(50);
+        screen.advance(100);
         let cross = screen.draw();
         for (idx, y) in [row0_y, row1_y].into_iter().enumerate() {
             let p = pixel_at(&cross, sample_x, y);
             assert_ne!(p, surface, "{mode:?}: 交叉帧行 {idx} 不应等于底色");
             assert_ne!(p, hover, "{mode:?}: 交叉帧行 {idx} 不应等于悬停色");
         }
-        screen.advance(60);
+        screen.advance(120);
         let after_enter = screen.draw();
         let leave_mid = pixel_at(&after_enter, sample_x, row0_y);
-        assert_ne!(leave_mid, surface, "{mode:?}: 离开 110ms 尚未结束");
-        assert_ne!(leave_mid, hover, "{mode:?}: 离开 110ms 应已开始淡出");
+        assert_ne!(leave_mid, surface, "{mode:?}: 离开 220ms 尚未结束");
+        assert_ne!(leave_mid, hover, "{mode:?}: 离开 220ms 应已开始淡出");
         assert_eq!(pixel_at(&after_enter, sample_x, row1_y), hover, "{mode:?}");
 
         // 离开途中改向回到原行：从当前程度接续，不跳回底色。
         w.window().dispatch_event(WindowEvent::PointerExited);
-        screen.advance(60);
+        screen.advance(120);
         let leaving = screen.draw();
         let mid_leave = pixel_at(&leaving, sample_x, row1_y);
-        assert_ne!(mid_leave, surface, "{mode:?}: 离开 60ms 应在中间态");
-        assert_ne!(mid_leave, hover, "{mode:?}: 离开 60ms 应已开始淡出");
+        assert_ne!(mid_leave, surface, "{mode:?}: 离开 120ms 应在中间态");
+        assert_ne!(mid_leave, hover, "{mode:?}: 离开 120ms 应已开始淡出");
         move_to(sample_x, row1_y);
         let reversed = screen.draw();
         assert_eq!(
@@ -2540,7 +2540,7 @@ fn session_tool_row_hover_transitions_smoothly_and_crossfades() {
             mid_leave,
             "{mode:?}: 中途改向应从当前程度接续"
         );
-        screen.advance(120);
+        screen.advance(240);
         let reset = screen.draw();
         assert_eq!(pixel_at(&reset, sample_x, row1_y), hover, "{mode:?}");
         assert_eq!(pixel_at(&reset, sample_x, row0_y), surface, "{mode:?}");

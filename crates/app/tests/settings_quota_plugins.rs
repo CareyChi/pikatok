@@ -743,36 +743,36 @@ fn check_account_hover_and_legacy_delete(window: &AccountsProbe, sw: &Rc<Minimal
     assert!(dist(pixel(&base, sx, row0_y as usize), surface) <= 2);
     assert!(dist(pixel(&base, sx, row1_y as usize), surface) <= 2);
 
-    // 悬停第 1 行并等到 100 ms 渐变到位
+    // 悬停第 1 行并等到 200 ms 渐变到位
     sw.dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(sx as f32, row0_y),
     });
     draw(sw);
-    advance_time(120);
+    advance_time(240);
     let settled0 = draw(sw);
     assert!(dist(pixel(&settled0, sx, row0_y as usize), charge_off) <= 2);
     assert!(dist(pixel(&settled0, sx, row1_y as usize), surface) <= 2);
 
-    // 移到第 2 行：50 ms 处两行均为中间值
+    // 移到第 2 行：100 ms 处两行均为中间值
     sw.dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(sx as f32, row1_y),
     });
     draw(sw);
-    advance_time(50);
+    advance_time(100);
     let mid = draw(sw);
     let p0_mid = pixel(&mid, sx, row0_y as usize);
     let p1_mid = pixel(&mid, sx, row1_y as usize);
     assert!(
         dist(p0_mid, surface) > 2 && dist(p0_mid, charge_off) > 2,
-        "50ms 处第 1 行应为中间值：{p0_mid:?}"
+        "100ms 处第 1 行应为中间值：{p0_mid:?}"
     );
     assert!(
         dist(p1_mid, surface) > 2 && dist(p1_mid, charge_off) > 2,
-        "50ms 处第 2 行应为中间值：{p1_mid:?}"
+        "100ms 处第 2 行应为中间值：{p1_mid:?}"
     );
 
-    // 再过 170 ms（共 220 ms）：第 1 行渐隐到位，第 2 行保持悬停
-    advance_time(170);
+    // 再过 340 ms（共 440 ms）：第 1 行渐隐到位，第 2 行保持悬停
+    advance_time(340);
     let settled1 = draw(sw);
     assert!(dist(pixel(&settled1, sx, row0_y as usize), surface) <= 2);
     assert!(dist(pixel(&settled1, sx, row1_y as usize), charge_off) <= 2);
@@ -782,7 +782,7 @@ fn check_account_hover_and_legacy_delete(window: &AccountsProbe, sw: &Rc<Minimal
         position: LogicalPosition::new(882.0, row1_y),
     });
     draw(sw);
-    advance_time(120);
+    advance_time(240);
     let on_switch = draw(sw);
     assert!(
         dist(pixel(&on_switch, sx, row1_y as usize), charge_off) <= 2,

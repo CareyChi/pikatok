@@ -251,7 +251,7 @@ component ClientButton {
         : Theme.zero;
     private property <bool> lifted: ClientBarData.drag_moved && ClientBarData.drag_index == root.index && ClientBarData.drag-id == root.item.plugin_id;
     private property <float> hover-level: !root.selected && i-touch.has-hover ? 1 : 0;
-    animate hover-level { duration: !root.selected && i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+    animate hover-level { duration: !root.selected && i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
     animate shift { duration: root.shift-animated ? Theme.motion_reorder : Theme.motion_instant; easing: ease-out; }
     Rectangle {
         x: root.shift;

@@ -37,7 +37,7 @@ component AnchorItem {
         border-width: i-focus.has-focus && FocusPolicy.ring ? Theme.focus_ring_width : Theme.zero;
         border-color: Theme.focus_ring;
         private property <float> hover_amount: !root.selected && i-touch.has-hover ? 1 : 0;
-        animate hover_amount { duration: !root.selected && i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+        animate hover_amount { duration: !root.selected && i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
         // 浅色目录底为 surface，悬停色按该底取值（ui.md §2.1）
         background: Theme.hover_fill.mix(Theme.hover_surface, Theme.shade).with-alpha(self.hover_amount);
     }

@@ -105,7 +105,7 @@ component TitleNavButton {
 
     private property <length> content-h: root.height - Theme.border_width - root.content-top;
     private property <float> hover-level: !root.active && i-touch.has-hover ? 1 : 0;
-    animate hover-level { duration: !root.active && i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+    animate hover-level { duration: !root.active && i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
 
     // 选中时整块按钮底色为 charge（ui.md §4.1），不画底部亮条
     Rectangle {
@@ -195,7 +195,7 @@ component UpdateActionButton {
     accessible-label: root.text;
 
     private property <float> hover-level: i-touch.has-hover ? 1 : 0;
-    animate hover-level { duration: i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+    animate hover-level { duration: i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
 
     Rectangle {
         border-radius: Theme.radius_control;
@@ -265,7 +265,7 @@ component PresetChip {
     }
 
     private property <float> hover-level: i-touch.has-hover && !root.active ? 1 : 0;
-    animate hover-level { duration: i-touch.has-hover && !root.active ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+    animate hover-level { duration: i-touch.has-hover && !root.active ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
     private property <float> surface-level: root.active ? 1 : 0;
     animate surface-level { duration: Theme.motion_hover; easing: ease-out; }
     private property <float> active-level: root.active ? 1 : 0;
@@ -345,9 +345,9 @@ component TitleIconButton {
     out property <bool> hovered: i-touch.has-hover;
 
     private property <float> danger-level: self.danger && self.hovered ? 1 : 0;
-    animate danger-level { duration: self.danger && self.hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+    animate danger-level { duration: self.danger && self.hovered ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
     private property <float> fill-level: !self.danger && (self.active || self.hovered) ? 1 : 0;
-    animate fill-level { duration: !self.danger && self.hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+    animate fill-level { duration: !self.danger && self.hovered ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
     out property <color> danger-ink: self.danger-level < Theme.close_ink_threshold ? Theme.text : Theme.on_status;
 
     Rectangle {

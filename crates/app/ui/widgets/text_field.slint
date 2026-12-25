@@ -33,7 +33,7 @@ export component TextField {
     accessible-label: root.placeholder;
 
     private property <float> hover_t: root.enabled && root.hovered ? 1 : 0;
-    animate hover_t { duration: root.enabled && root.hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+    animate hover_t { duration: root.enabled && root.hovered ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
     private property <float> active_t: root.enabled && ((i-input.has-focus && FocusPolicy.ring) || root.preview_focus) ? 1 : 0;
     animate active_t { duration: Theme.motion_hover; easing: ease-out; }
     private property <color> border: !root.enabled ? Theme.hairline

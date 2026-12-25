@@ -381,7 +381,7 @@ export component ScrollBar inherits Rectangle {
 
         i-thumb-rect := Rectangle {
             private property <float> hover_t: i-thumb.has-hover ? 1.0 : 0.0;
-            animate hover_t { duration: i-thumb.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+            animate hover_t { duration: i-thumb.has-hover ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
             // 保持滑块右缘与轨道右缘对齐，轨道收缩/展开时由左缘裁切，不发生横向漂移
             x: i-track.width - root.width;
             y: root.thumb_y;

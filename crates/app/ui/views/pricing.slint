@@ -569,7 +569,7 @@ component LogToggle inherits Rectangle {
 
     private property <bool> lit: root.open || i-touch.has-hover;
     private property <float> lit_t: self.lit ? 1 : 0;
-    animate lit_t { duration: self.lit ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+    animate lit_t { duration: self.lit ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
 
     i-text := CenterText {
         x: (parent.width - self.width) / 2;

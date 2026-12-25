@@ -396,15 +396,16 @@ export global Theme {
 
     // U63: all interruptible UI transitions resolve to their endpoint under reduced motion.
     out property <duration> motion_hover: reduce_motion ? 0ms : 120ms;
-    out property <duration> motion_hover_in: reduce_motion ? 0ms : 60ms;
-    out property <duration> motion_row_hover_in: reduce_motion ? 0ms : 100ms;
-    out property <duration> motion_row_hover_out: reduce_motion ? 0ms : 200ms;
+    out property <duration> motion_hover_in: reduce_motion ? 0ms : 160ms;
+    out property <duration> motion_hover_out: reduce_motion ? 0ms : 300ms;
+    out property <duration> motion_row_hover_in: reduce_motion ? 0ms : 200ms;
+    out property <duration> motion_row_hover_out: reduce_motion ? 0ms : 400ms;
     out property <duration> motion_slide: reduce_motion ? 0ms : 240ms;
     out property <duration> motion_chart: reduce_motion ? 0ms : 320ms;
     out property <duration> motion_chart_swap: reduce_motion ? 0ms : 360ms;
     out property <duration> motion_bar_removed: reduce_motion ? 0ms : 100ms;
     out property <duration> motion_bar_exit: reduce_motion ? 0ms : 200ms;
-    out property <duration> motion_page: reduce_motion ? 0ms : 160ms;
+    out property <duration> motion_page: reduce_motion ? 0ms : 240ms;
     out property <duration> motion_reorder: reduce_motion ? 0ms : 200ms;
     out property <duration> hold_row_update: 50ms;
     out property <duration> row_update_step: 12ms;

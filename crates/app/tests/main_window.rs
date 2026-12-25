@@ -503,7 +503,7 @@ fn rgb_dist(a: [u8; 3], b: [u8; 3]) -> u32 {
 }
 
 #[test]
-fn page_switch_transition_fades_in_and_settles_at_160ms() {
+fn page_switch_transition_fades_in_and_settles_at_240ms() {
     let rig = ClockRig::new(1085, 732);
     let win = MainWindow::new().unwrap();
     let theme = win.global::<Theme>();
@@ -520,20 +520,20 @@ fn page_switch_transition_fades_in_and_settles_at_160ms() {
     win.set_settings_open(true);
     let _ = rig.draw();
 
-    // 80 ms 中间时刻：透明度应严格介于 0 与 1。
-    rig.advance(80);
+    // 120 ms 中间时刻：透明度应严格介于 0 与 1。
+    rig.advance(120);
     let (w, _, mid_pixels) = rig.draw();
     let mid = mid_pixels[60 * w as usize + 100];
     assert!(
         rgb_dist(mid, bg) > 0 && rgb_dist(mid, surface) > 0,
-        "80 ms 时内容区透明度应介于 0 与 1：bg={bg:?}, mid={mid:?}, surface={surface:?}"
+        "120 ms 时内容区透明度应介于 0 与 1：bg={bg:?}, mid={mid:?}, surface={surface:?}"
     );
 
-    // 再过 80 ms（共 160 ms）：应完全到位为 surface 色。
-    rig.advance(80);
+    // 再过 120 ms（共 240 ms）：应完全到位为 surface 色。
+    rig.advance(120);
     let (w, _, end_pixels) = rig.draw();
     let end = end_pixels[60 * w as usize + 100];
-    assert_eq!(end, surface, "160 ms 后内容区应完全不透明并到位");
+    assert_eq!(end, surface, "240 ms 后内容区应完全不透明并到位");
     win.hide().unwrap();
 }
 
@@ -551,16 +551,16 @@ fn page_switch_transition_interrupt_does_not_drop_opacity() {
     let _ = rig.draw();
     rig.advance(200);
 
-    // 切换到设置页并推进到过渡中段（40 ms）。
+    // 切换到设置页并推进到过渡中段（60 ms）。
     win.set_settings_open(true);
     let _ = rig.draw();
-    rig.advance(40);
+    rig.advance(60);
     let (w, _, mid_pixels) = rig.draw();
     let mid = mid_pixels[60 * w as usize + 100];
     let mid_dist = rgb_dist(mid, bg);
     assert!(
         mid_dist > 0 && rgb_dist(mid, surface) > 0,
-        "40 ms 时内容区透明度应介于 0 与 1：bg={bg:?}, mid={mid:?}, surface={surface:?}"
+        "60 ms 时内容区透明度应介于 0 与 1：bg={bg:?}, mid={mid:?}, surface={surface:?}"
     );
 
     // 过渡未结束时连续切换页面（不推进时钟）：不透明度不得回落到当前值以下。
@@ -575,11 +575,11 @@ fn page_switch_transition_interrupt_does_not_drop_opacity() {
         "过渡中再次切换后不透明度不得下降：mid={mid:?} (dist={mid_dist}), after={after:?} (dist={after_dist})"
     );
 
-    // 再过 160 ms 应完全到位为 surface 色。
-    rig.advance(160);
+    // 再过 240 ms 应完全到位为 surface 色。
+    rig.advance(240);
     let (w, _, end_pixels) = rig.draw();
     let end = end_pixels[60 * w as usize + 100];
-    assert_eq!(end, surface, "连续切换完成 160 ms 后内容区应完全到位");
+    assert_eq!(end, surface, "连续切换完成 240 ms 后内容区应完全到位");
     win.hide().unwrap();
 }
 
@@ -822,7 +822,7 @@ fn selected_date_range_button_hover_keeps_background() {
     win.window().dispatch_event(WindowEvent::PointerMoved {
         position: selected_pos,
     });
-    rig.advance(150);
+    rig.advance(200);
     let (_, _, hover_sel_pixels) = rig.draw();
     assert_eq!(
         sample_bg(&hover_sel_pixels, spans[0]),
@@ -837,7 +837,7 @@ fn selected_date_range_button_hover_keeps_background() {
     win.window().dispatch_event(WindowEvent::PointerMoved {
         position: unselected_pos,
     });
-    rig.advance(150);
+    rig.advance(200);
     let (_, _, hover_unsel_pixels) = rig.draw();
     assert_ne!(
         sample_bg(&hover_unsel_pixels, spans[2]),
@@ -858,7 +858,7 @@ fn selected_date_range_button_hover_keeps_background() {
     win.window().dispatch_event(WindowEvent::PointerMoved {
         position: custom_pos,
     });
-    rig.advance(150);
+    rig.advance(200);
     let (_, _, custom_hover_pixels) = rig.draw();
     assert_eq!(
         sample_bg(&custom_hover_pixels, spans[6]),

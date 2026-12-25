@@ -34,7 +34,7 @@ export component Toggle {
     private property <float> checked_t: root.checked ? 1 : 0;
     animate checked_t { duration: root.armed ? Theme.motion_popup : 0ms; easing: ease-in-out; }
     private property <float> hover_t: root.enabled && root.hovered ? 1 : 0;
-    animate hover_t { duration: root.enabled && root.hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+    animate hover_t { duration: root.enabled && root.hovered ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
 
     // 元素换到别的数据行时由使用方调用，避免把换行当作开关切换播放过渡
     public function settle() {

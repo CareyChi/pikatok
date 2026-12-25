@@ -116,7 +116,7 @@ export component DetailDrawer inherits Rectangle {
 
                     Rectangle {
                         private property <float> hover_t: i-close-touch.has-hover ? 1.0 : 0.0;
-                        animate hover_t { duration: i-close-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+                        animate hover_t { duration: i-close-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
                         width: Theme.control_height;
                         height: Theme.control_height;
                         cross-axis-self-alignment: center;

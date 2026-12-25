@@ -143,7 +143,7 @@ component CheckRow {
 
             Rectangle {
                 private property <float> hover-level: i-touch.has-hover ? 1 : 0;
-                animate hover-level { duration: i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+                animate hover-level { duration: i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
 
                 width: Theme.icon_size;
                 height: Theme.icon_size;
@@ -227,7 +227,7 @@ component DateTimeGroup {
 
         Pressable {
             private property <float> hover-level: self.hovered ? 1 : 0;
-            animate hover-level { duration: self.hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+            animate hover-level { duration: self.hovered ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
 
             height: Theme.control_height;
             enabled: root.enabled;
@@ -265,7 +265,7 @@ component DateTimeGroup {
 
         Rectangle {
             private property <float> active-level: (i-input.has-focus && FocusPolicy.ring) || i-time-touch.has-hover ? 1 : 0;
-            animate active-level { duration: i-time-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+            animate active-level { duration: i-time-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
 
             height: Theme.control_height;
             border-radius: Theme.radius_control;
@@ -345,7 +345,7 @@ component RangeChip inherits Rectangle {
     out property <length> text-width: i-label.preferred-width;
 
     private property <float> hover-level: root.hovered && !root.active ? 1 : 0;
-    animate hover-level { duration: root.hovered && !root.active ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+    animate hover-level { duration: root.hovered && !root.active ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
     private property <float> surface-level: root.active ? 1 : 0;
     animate surface-level { duration: Theme.motion_hover; easing: ease-out; }
     private property <float> open-level: root.open ? 1 : 0;
@@ -677,7 +677,7 @@ export component CustomRangeButton {
 
                                 Pressable {
                                     private property <float> hover-level: self.hovered ? 1 : 0;
-                                    animate hover-level { duration: self.hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+                                    animate hover-level { duration: self.hovered ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
 
                                     width: Theme.control_height;
                                     label: @tr("上个月");
@@ -707,7 +707,7 @@ export component CustomRangeButton {
 
                                 Pressable {
                                     private property <float> hover-level: self.hovered ? 1 : 0;
-                                    animate hover-level { duration: self.hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+                                    animate hover-level { duration: self.hovered ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
 
                                     width: Theme.control_height;
                                     label: @tr("下个月");
@@ -745,7 +745,7 @@ export component CustomRangeButton {
 
                                 for day[index] in DateRangeData.days : Pressable {
                                     private property <float> hover-level: self.hovered ? 1 : 0;
-                                    animate hover-level { duration: self.hovered ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+                                    animate hover-level { duration: self.hovered ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
                                     private property <float> selected-level: (day.is-start || day.is-end) ? 1 : 0;
                                     animate selected-level { duration: Theme.motion_hover; easing: ease-out; }
                                     private property <float> range-level: day.in-range ? 1 : 0;

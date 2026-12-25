@@ -86,7 +86,7 @@ export component MetricCell inherits Rectangle {
     // 未选中时悬停为 hover_fill 底（ui.md §4.2）；浅色面板底用 hover_surface，深色保持 hover_fill
     Rectangle {
         private property <float> hover: !root.selected && i-touch.has-hover ? 1 : 0;
-        animate hover { duration: !root.selected && i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+        animate hover { duration: !root.selected && i-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
         background: Theme.hover_fill.mix(Theme.hover_surface, Theme.shade).mix(Theme.transparent_color, self.hover);
     }
 

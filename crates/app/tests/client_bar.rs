@@ -549,7 +549,7 @@ fn client_bar_lists_plugins_and_filters_overview_and_ledger() {
             .flat_map(|y| frame[y * 1160 + 114..y * 1160 + 272].iter().copied())
             .collect::<Vec<_>>()
     };
-    // 切回概览后冻结时钟并推进至全部动画（页面过渡 160ms、选中切换 470ms、轨迹 200ms）结束，避免快机在动画中途截到基准图。
+    // 切回概览后冻结时钟并推进至全部动画（页面过渡 240ms、选中切换 470ms、轨迹 200ms）结束，避免快机在动画中途截到基准图。
     FROZEN_CLOCK.set(Some(Offscreen.duration_since_start()));
     render(&offscreen_adapter(), 1160, 720);
     tick(8);

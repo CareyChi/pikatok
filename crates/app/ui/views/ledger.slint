@@ -257,7 +257,7 @@ component SegmentButton {
 
     Rectangle {
         private property <float> hover_t: i-touch.has-hover && !root.active ? 1.0 : 0.0;
-        animate hover_t { duration: i-touch.has-hover && !root.active ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+        animate hover_t { duration: i-touch.has-hover && !root.active ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
         background: Theme.hover_fill.mix(Theme.hover_surface, Theme.shade).mix(Theme.transparent_color, self.hover_t);
 
         HorizontalLayout {
@@ -2295,7 +2295,7 @@ export component LedgerView inherits Rectangle {
     // 回到顶部时相反；绝对定位在工具行正中，画在工具行与表头之上
     i-back-top := Rectangle {
         private property <float> hover_t: i-top-touch.has-hover ? 1.0 : 0.0;
-        animate hover_t { duration: i-top-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover; easing: ease-out; }
+        animate hover_t { duration: i-top-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
         opacity: root.back_top_t * root.old-fade;
         visible: root.back_top_t > 0 && root.old-fade > 0;
         x: (parent.width - self.width) / 2;
