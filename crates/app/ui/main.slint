@@ -90,6 +90,7 @@ component TitleNavButton {
     callback clicked();
 
     height: Theme.titlebar_height;
+    width: i-nav-label.text-width + Theme.space_20 * 2;
     horizontal-stretch: 0;
     forward-focus: i-focus;
     accessible-role: button;
@@ -112,12 +113,13 @@ component TitleNavButton {
     SelectionSlice { left: root.selection-left; span: root.selection-width; }
 
     HorizontalLayout {
+        y: Theme.zero;
         padding-left: Theme.space_20;
         padding-right: Theme.space_20;
         height: root.content-h;
         alignment: center;
 
-        CenterText {
+        i-nav-label := CenterText {
             text: root.label;
             color: Theme.text;
             font-size: Theme.font_size_title;
@@ -130,6 +132,7 @@ component TitleNavButton {
     Rectangle {
         clip: true;
         x: clamp(root.selection-left, Theme.zero, root.width);
+        y: Theme.zero;
         width: SelectionGeometry.visible_width(root.selection-left, root.selection-width, root.width);
         height: root.content-h;
         CenterText {
@@ -278,19 +281,17 @@ component PresetChip {
             root.hover-level
         );
 
-        i-label := Text {
+        i-label := CenterText {
             x: Theme.space_8;
-            y: Theme.text-shift(self.font-size);
+            y: Theme.zero;
             width: max(Theme.zero, parent.width - Theme.space_8 * 2);
             height: parent.height;
             text: root.label;
             color: Theme.charge_ink.mix(Theme.text_dim, root.active-level);
             font-size: Theme.font_size_lg;
             font-family: Theme.font_ui;
-            wrap: no-wrap;
             overflow: elide;
             horizontal-alignment: center;
-            vertical-alignment: center;
         }
     }
 
@@ -547,11 +548,11 @@ component FilterHeader {
         x: root.width - self.width - Theme.space_16;
         y: Theme.client_bar_height;
         width: (root.peak-show-label ? i-peak-label.preferred-width + Theme.space_8 : Theme.zero) + i-peak-toggle.width;
-        height: Theme.range_row_height;
+        height: Theme.range_row_height - Theme.border_width;
 
-        i-peak-label := Text {
+        i-peak-label := CenterText {
             x: Theme.zero;
-            y: Theme.text-shift(self.font-size);
+            y: Theme.zero;
             width: root.peak-show-label ? self.preferred-width : Theme.zero;
             height: parent.height;
             visible: root.peak-show-label;
@@ -559,8 +560,6 @@ component FilterHeader {
             color: Theme.text_dim;
             font-size: Theme.font_size_lg;
             font-family: Theme.font_ui;
-            wrap: no-wrap;
-            vertical-alignment: center;
         }
 
         if root.peak-show-label : TouchArea {
@@ -922,20 +921,28 @@ export component MainWindow inherits Window {
                     private property <length> title-min-x: i-nav.x + i-nav.width + Theme.space_8;
                     private property <length> title-max-right: i-right.x - Theme.space_8;
                     private property <length> title-max-w: max(Theme.zero, self.title-max-right - self.title-min-x);
-                    // New 标签内部尺寸（按箭头墨迹定位，ui.md §4.1）：
-                    // 箭头路径 "M 8 13 L 8 3 M 3.5 7.5 L 8 3 L 12.5 7.5" 的 viewbox 为 16×16，
-                    // 水平墨迹中心线为 3.5–12.5（宽 9），两侧各含半个描边宽 Theme.icon_stroke / 2。
+                    // 斜向端点采用平头描边；半个描边在水平方向的投影是其 / √2。
                     private property <length> badge-pad-x: 5px;
                     private property <length> badge-arrow-gap: 3px;
-                    private property <length> badge-arrow-ink-left: Theme.icon_size * (3.5 / 16) - Theme.icon_stroke / 2;
-                    private property <length> badge-arrow-ink-w: Theme.icon_size * (9 / 16) + Theme.icon_stroke;
-                    private property <length> badge-full-w: self.badge-pad-x
-                        + self.badge-arrow-ink-w
-                        + self.badge-arrow-gap
-                        + i-badge-text.preferred-width
-                        + self.badge-pad-x;
+                    private property <length> badge-tip-overhang: Theme.icon_stroke / (2 * Math.sqrt(2));
+                    // Slint 的 Path 将 viewBox 放进扣除描边的区域，起点在半个描边处。
+                    private property <length> badge-arrow-grid: Theme.icon_size - Theme.icon_stroke;
+                    private property <length> badge-arrow-ink-left: Theme.icon_stroke / 2
+                        + self.badge-arrow-grid * (3.5 / 16) - self.badge-tip-overhang;
+                    private property <length> badge-arrow-ink-w: ceil((self.badge-arrow-grid * (9 / 16)
+                        + 2 * self.badge-tip-overhang) / 1phx) * 1phx;
+                    // New 的首字母在行框内有约一个像素的左侧留白；间距要从可见笔画起算。
+                    private property <length> badge-text-x: self.badge-pad-x + self.badge-arrow-ink-w
+                        + self.badge-arrow-gap - Theme.font_size_xs / 16;
+                    // advance 宽度末尾包含字面留白；按物理像素扣除末端一列，
+                    // 保持可见文字到标签外缘的留白与箭头侧相同。
+                    private property <length> badge-layout-w: self.badge-text-x
+                        + i-badge-text.preferred-width + self.badge-pad-x;
+                    private property <length> badge-full-w: self.badge-layout-w - 1phx;
+                    // 只收敛背景外缘，不改变整组定位所用的 advance，
+                    // 避免背景宽变化半个物理像素地移动文字和箭头的栅格相位。
                     private property <length> title-tail-target: root.update_has_new_version
-                        ? Theme.space_8 + self.badge-full-w
+                        ? Theme.space_8 + self.badge-layout-w
                         : (root.update_current_version != "" ? Theme.space_8 + i-version.preferred-width : Theme.zero);
                     private property <length> title-tail-w: self.title-tail-target;
                     animate title-tail-w {
@@ -1080,7 +1087,9 @@ export component MainWindow inherits Window {
                         // 上箭头图标：16 px 网格、1.5 px 描边，按墨迹定位在文字左侧
                         Path {
                             x: i-titlebar.badge-pad-x - i-titlebar.badge-arrow-ink-left;
-                            y: (parent.height - self.height) / 2;
+                            // 90° 斜向尖角在上方多出 √2 倍半个描边；直杆底部为平头。
+                            // 可见外缘中心因此上移其一半，按等量位移补正。
+                            y: (parent.height - self.height) / 2 + i-titlebar.badge-tip-overhang;
                             width: Theme.icon_size;
                             height: Theme.icon_size;
                             viewbox-x: 0;
@@ -1094,7 +1103,7 @@ export component MainWindow inherits Window {
                         }
 
                         i-badge-text := Text {
-                            x: i-titlebar.badge-pad-x + i-titlebar.badge-arrow-ink-w + i-titlebar.badge-arrow-gap;
+                            x: i-titlebar.badge-text-x;
                             y: Theme.text-shift(self.font-size);
                             width: self.preferred-width;
                             height: parent.height;

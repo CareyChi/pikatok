@@ -36,6 +36,7 @@ component DetailRow {
             text: root.value;
             color: root.dim ? Theme.text_dim : Theme.text;
             font-size: Theme.font_size_sm;
+            ref-size: Theme.font_size_sm;
             horizontal-alignment: right;
             overflow: elide;
         }
@@ -428,6 +429,7 @@ export component DetailDrawer inherits Rectangle {
                             NumText {
                                 horizontal-stretch: 1;
                                 text: line.tokens_text + " × " + line.unit_price_text;
+                                ref-size: Theme.font_size_xs;
                                 color: Theme.text;
                                 font-size: Theme.font_size_xs;
                                 horizontal-alignment: right;
@@ -438,6 +440,7 @@ export component DetailDrawer inherits Rectangle {
                                 width: 76px;
                                 horizontal-stretch: 0;
                                 text: line.amount_text;
+                                ref-size: Theme.font_size_xs;
                                 color: Theme.text;
                                 font-size: Theme.font_size_xs;
                                 horizontal-alignment: right;
@@ -463,6 +466,7 @@ export component DetailDrawer inherits Rectangle {
 
                         NumText {
                             text: LedgerData.detail.total_text;
+                            ref-size: Theme.font_size_sm;
                             color: Theme.text;
                             font-size: Theme.font_size_sm;
                             font-weight: Theme.font_weight_strong;

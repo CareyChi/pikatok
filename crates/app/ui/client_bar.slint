@@ -111,47 +111,60 @@ export global ClientBarData {
 component ClientFace {
     in property <ClientItem> item;
     in property <float> magnification: 1;
-    i-column := VerticalLayout {
-        padding: Theme.zero;
-        padding-top: Theme.client_bar_pad_top * root.magnification;
-        padding-left: Theme.space_4 * root.magnification;
-        padding-right: Theme.space_4 * root.magnification;
-        spacing: Theme.space_8 * root.magnification;
-        alignment: center;
+    width: 100%;
+    height: 100%;
+    private property <length> gap: Theme.space_8 * root.magnification;
+    private property <length> pad: Theme.space_4 * root.magnification;
+    private property <length> title-size: Theme.font_size_lg * root.magnification;
+    private property <length> amount-size: Theme.font_size_md * root.magnification;
+    private property <length> center-y: (root.height + Theme.client_bar_pad_top * root.magnification) / 2;
+    // 按可见的图标或字高排两行，而非按两种字体带有升降部留白的行框排版。
+    private property <length> name-ink-height: root.item.plugin_id == ""
+        ? clamp(i-name.text-width / max(1, root.item.name.character-count), i-name.cap-height, root.title-size)
+        : Theme.client_icon_size * root.magnification;
+    // 金额的普通数字止于基线，美元符的竖笔则延伸到字体的下降区；两行按实际字重的包络排。
+    private property <length> currency-tail: root.item.cost.replace-all("$", "") != root.item.cost ? i-amount.descent / 2 : 0px;
+    private property <length> amount-ink-height: i-amount.cap-height;
+    private property <length> name-center: root.center-y - (root.amount-ink-height + root.gap + root.currency-tail) / 2;
+    private property <length> amount-center: root.center-y + (root.name-ink-height + root.gap - root.currency-tail) / 2;
 
-        HorizontalLayout {
-            height: Theme.client_icon_size * root.magnification;
-            alignment: center;
-
-            if root.item.plugin_id != "" : LetterMark {
-                text: root.item.badge;
-                color: ClientBarData.cat_color(root.item.color_idx);
-                plugin-id: root.item.plugin_id;
-                size: Theme.client_icon_size * root.magnification;
-            }
-
-            if root.item.plugin_id == "" : CenterText {
-                text: root.item.name;
-                color: Theme.text;
-                font-size: Theme.font_size_lg * root.magnification;
-                font-family: Theme.font_ui;
-                font-weight: Theme.font_weight_strong;
-                horizontal-alignment: center;
-            }
-        }
-
-        CenterText {
-            text: root.item.cost;
-            color: Theme.text;
-            font-size: Theme.font_size_md * root.magnification;
-            font-family: Theme.font_mono;
-            font-weight: Theme.font_weight_strong;
-            horizontal-alignment: center;
-            // 多币种拼接后放不下时省略，不改变按钮宽度。
-            overflow: elide;
-        }
+    if root.item.plugin_id != "" : LetterMark {
+        x: (root.width - self.width) / 2;
+        y: root.name-center - self.height / 2;
+        text: root.item.badge;
+        color: ClientBarData.cat_color(root.item.color_idx);
+        plugin-id: root.item.plugin_id;
+        size: Theme.client_icon_size * root.magnification;
     }
 
+    i-name := CenterText {
+        visible: root.item.plugin_id == "";
+        x: root.pad;
+        y: root.name-center - self.height / 2;
+        width: root.width - 2 * root.pad;
+        height: self.preferred-height;
+        text: root.item.name;
+        color: Theme.text;
+        font-size: root.title-size;
+        font-family: Theme.font_ui;
+        font-weight: Theme.font_weight_strong;
+        horizontal-alignment: center;
+    }
+
+    i-amount := CenterText {
+        x: root.pad;
+        y: root.amount-center - self.height / 2;
+        width: root.width - 2 * root.pad;
+        height: self.preferred-height;
+        text: root.item.cost;
+        color: Theme.text;
+        font-size: root.amount-size;
+        font-family: Theme.font_mono;
+        font-weight: Theme.font_weight_strong;
+        horizontal-alignment: center;
+        // 多币种拼接后放不下时省略，不改变按钮宽度。
+        overflow: elide;
+    }
 }
 
 component ClientButton {

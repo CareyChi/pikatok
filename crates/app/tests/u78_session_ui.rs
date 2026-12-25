@@ -45,6 +45,7 @@ struct Screen {
     adapter: Rc<MinimalSoftwareWindow>,
     clock: Rc<Cell<u64>>,
     events: Events,
+    thread_local_only: bool,
     clipboard: Rc<std::cell::RefCell<String>>,
 }
 impl Platform for Screen {
@@ -55,7 +56,11 @@ impl Platform for Screen {
         Duration::from_millis(self.clock.get())
     }
     fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
-        Some(Box::new(Pump(self.events.clone())))
+        if self.thread_local_only {
+            None
+        } else {
+            Some(Box::new(Pump(self.events.clone())))
+        }
     }
     fn set_clipboard_text(&self, text: &str, clipboard: Clipboard) {
         if matches!(clipboard, Clipboard::DefaultClipboard) {
@@ -65,7 +70,11 @@ impl Platform for Screen {
 }
 impl Screen {
     fn new() -> Self {
+        Self::install(false)
+    }
+    fn install(thread_local_only: bool) -> Self {
         let screen = Self {
+            thread_local_only,
             adapter: MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer),
             clock: Rc::new(Cell::new(100)),
             events: Default::default(),
@@ -2427,7 +2436,8 @@ fn session_avatar_fills_its_slot_and_only_tints_monochrome_images(screen: &Scree
 
 #[test]
 fn session_tool_row_hover_transitions_smoothly_and_crossfades() {
-    let screen = Screen::new();
+    // 本用例仅同步驱动当前线程的 UI 和虚拟时钟；跨线程事件代理留给真实阅读器。
+    let screen = Screen::install(true);
     let w = MainWindow::new().unwrap();
     w.show().unwrap();
     screen.resize(&w, 1.0, 1200, 850);

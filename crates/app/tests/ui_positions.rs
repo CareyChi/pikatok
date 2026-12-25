@@ -40,7 +40,32 @@ mod tray_menu_ui {
         #[edition = "1.19"]
         import { Theme, ThemeMode } from "../ui/theme.slint";
         import { TrayMenuWindow } from "../ui/tray_menu.slint";
+        import { CenterText } from "../ui/widgets/center_text.slint";
+        import { NumMetricsProbe } from "../ui/widgets/num_text.slint";
         export { Theme, ThemeMode, TrayMenuWindow }
+
+        // 同一份字样在真实字体上按原位及上下各一个物理像素独立绘制；不从失败截图反推边界。
+        export component GlyphReference inherits Window {
+            width: 120px; height: 100px;
+            in property <string> sample;
+            in property <length> reference-top;
+            in property <length> reference-left: 8px;
+            in property <length> reference-width: 100px;
+            in property <bool> center-label;
+            in property <bool> enclose-cap;
+            in property <length> reference-height;
+            in property <length> text-size;
+            in property <int> text-weight: Theme.font_weight_regular;
+            in property <length> offset;
+            in property <color> ink: Theme.text;
+            in property <color> fill: Theme.bg;
+            background: root.fill;
+            NumMetricsProbe {}
+            Rectangle {
+                x: root.reference-left; y: root.reference-top + root.offset; width: root.reference-width; height: root.reference-height;
+                CenterText { enclose-cap: root.enclose-cap; horizontal-alignment: root.center-label ? center : left; text: root.sample; font-size: root.text-size; font-weight: root.text-weight; color: root.ink; }
+            }
+        }
     }
 }
 
@@ -313,9 +338,12 @@ fn check_vcenter(
     ))
 }
 
+// 保留每项严格误差，整套样本执行完再集中失败，避免第一处偏差掩盖其余状态。
+thread_local! { static POSITION_FAULTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
 fn assert_vcenter(element: &str, state: &str, scale: f32, box_rect: Rect, bounds: Bounds) {
     if let Err(msg) = check_vcenter(element, state, scale, box_rect, bounds) {
-        panic!("{msg}");
+        POSITION_FAULTS.with_borrow_mut(|faults| faults.push(msg));
     }
 }
 
@@ -325,14 +353,15 @@ fn assert_hcenter(element: &str, state: &str, scale: f32, box_rect: Rect, bounds
     let err = center - expected;
     let left_pad = bounds.left_logical(scale) - box_rect.x0;
     let right_pad = box_rect.x1 - bounds.right_logical(scale);
-    assert!(
-        err.abs() <= MAX_ERR_LOGICAL,
+    if err.abs() > MAX_ERR_LOGICAL {
+        POSITION_FAULTS.with_borrow_mut(|faults| faults.push(format!(
         "{element} [{state}] scale={scale:.2}: 水平中心偏差 {err:+.2}px 超出 ±{MAX_ERR_LOGICAL}px \
          (center={center:.2}, expected={expected:.2}, 左留白={left_pad:.2}px, 右留白={right_pad:.2}px, \
          box={:.2}..{:.2})",
         box_rect.x0,
         box_rect.x1,
-    );
+        )));
+    }
 }
 
 fn measure_vcenter(
@@ -509,7 +538,7 @@ fn seed_main_data(main: &MainWindow, use_ascii: bool) {
             ("ALL", "HHH01", "EXA", "ACC1", "5H", "2H 10M", "WK", "3D 4H")
         } else {
             (
-                "全部",
+                "国部",
                 "模型一",
                 "示例插件",
                 "账户一",
@@ -641,7 +670,8 @@ fn seed_main_data(main: &MainWindow, use_ascii: bool) {
     detail.plugin_name = plugin_name.into();
     detail.plugin_badge = "EA".into();
     detail.session_text = "S01".into();
-    detail.project_text = "P01".into();
+    // 保留英文工程名；中文样本另含一个上下撑满的字，以测试中英混合工程名。
+    detail.project_text = if use_ascii { "P01" } else { "国P01" }.into();
     detail.model_text = "M01".into();
     detail.price_model_text = "M01".into();
     detail.provider_text = "PROV".into();
@@ -764,50 +794,31 @@ fn check_titlebar_and_nav(main: &MainWindow, scale: f32) {
         title_group,
     );
 
-    // 定位左侧三个导航按钮（按竖向 hairline 分隔线划分）
-    let mut dividers = Vec::new();
-    let (px0, py0, px1, py1) = phys_range(&normal, scale, Rect::new(0.0, 2.0, 320.0, 37.0));
-    for x in px0..px1 {
-        let hits = (py0..py1)
-            .filter(|&y| px_diff(normal.at(x, y), hairline) <= 12)
-            .count();
-        if hits * 4 >= (py1 - py0) * 3 {
-            let lx = x as f32 / scale;
-            if dividers
-                .last()
-                .is_none_or(|prev: &f32| (lx - *prev).abs() > 2.0)
-            {
-                dividers.push(lx);
-            }
-        }
+    // 无障碍按钮给出真实宽度，避免以大面积普通底色的第一个像素冒充最后按钮的右边缘。
+    let nav_buttons = actual_buttons(main, Rect::new(0.0, 0.0, 360.0, 40.0));
+    let nav_rects = ["概览", "定价", "设置"].map(|name| {
+        let mut rect = unique_button(&nav_buttons, name);
+        rect.y1 -= theme.get_border_width();
+        (name, rect)
+    });
+    // 两条竖线各自只在相邻真按钮之间查找。全宽扫会把相同颜色的窗口左边框当作分隔线。
+    for slots in nav_rects.windows(2) {
+        let (name, left) = slots[0];
+        let right = slots[1].1;
+        assert!(
+            ((right.x0 - left.x1) - theme.get_border_width()).abs() <= MAX_ERR_LOGICAL,
+            "导航按钮 {name} 右侧应正好留出一条分隔线：{left:?}、{right:?}"
+        );
+        let (x0, y0, x1, y1) = phys_range(&normal, scale, Rect::new(left.x1, 3.0, right.x0, 36.0));
+        assert!(
+            (x0..x1).any(|x| (y0..y1)
+                .filter(|&y| px_diff(normal.at(x, y), hairline) <= 12)
+                .count()
+                * 4
+                >= (y1 - y0) * 3),
+            "导航按钮 {name} 右侧未绘制竖线：x={x0}..{x1}, {left:?}、{right:?}"
+        );
     }
-    assert!(
-        dividers.len() >= 2,
-        "标题栏导航应至少有两条分隔线，scale={scale:.2} 实际={dividers:?}"
-    );
-    let right_end = color_bounds(
-        &normal,
-        scale,
-        Rect::new(dividers[1] + 2.0, 1.0, 360.0, 38.0),
-        surface,
-        6,
-    )
-    .map(|b| b.left_logical(scale))
-    .unwrap_or(dividers[1] + 80.0);
-    let nav_rects = [
-        ("概览", Rect::new(0.0, 0.0, dividers[0], 39.0)),
-        ("定价", Rect::new(dividers[0] + 1.0, 0.0, dividers[1], 39.0)),
-        (
-            "设置",
-            Rect::new(
-                dividers[1] + 1.0,
-                0.0,
-                right_end.max(dividers[1] + 60.0),
-                39.0,
-            ),
-        ),
-    ];
-
     // 选中态（概览）
     measure_vcenter(
         &normal,
@@ -864,17 +875,18 @@ fn check_client_bar(main: &MainWindow, scale: f32) {
     let hover = to_rgb(theme.get_hover_surface());
     let clients = ClientBarData::get(main);
 
+    let bottom = theme.get_titlebar_height() + theme.get_client_bar_height();
     let buttons: &[(&str, &str, Rect)] = &[
-        ("客户端按钮-全部", "", Rect::new(0.0, 40.0, 135.0, 110.0)),
+        ("客户端按钮-全部", "", Rect::new(0.0, 40.0, 135.0, bottom)),
         (
             "客户端按钮-EXA",
             "ex-a",
-            Rect::new(135.0, 40.0, 214.0, 110.0),
+            Rect::new(135.0, 40.0, 214.0, bottom),
         ),
         (
             "客户端按钮-EXB",
             "ex-b",
-            Rect::new(214.0, 40.0, 293.0, 110.0),
+            Rect::new(214.0, 40.0, 293.0, bottom),
         ),
     ];
 
@@ -888,21 +900,21 @@ fn check_client_bar(main: &MainWindow, scale: f32) {
         let state = if id.is_empty() { "选中" } else { "普通" };
         // 客户端按钮图标上方多留 8 px（ui.md §4.1），水平居中于按钮宽，整体垂直居中于内容区（含 8 px 顶部留白后）
         let content_rect = Rect::new(rect.x0, rect.y0 + 8.0, rect.x1, rect.y1);
-        let bounds = measure_vcenter(&f_all, scale, name, state, content_rect, 2.0, bg);
+        let bounds = measure_vcenter(&f_all, scale, name, state, content_rect, 4.0, bg);
         assert_hcenter(name, state, scale, *rect, bounds);
     }
 
     // 悬停 EXA
     hover_at(main.window(), 174.0, 76.0);
     let f_hover = draw();
-    let content_rect = Rect::new(135.0, 48.0, 214.0, 110.0);
+    let content_rect = Rect::new(135.0, 48.0, 214.0, bottom);
     let bounds = measure_vcenter(
         &f_hover,
         scale,
         "客户端按钮-EXA",
         "悬停",
         content_rect,
-        2.0,
+        4.0,
         hover,
     );
     assert_hcenter("客户端按钮-EXA", "悬停", scale, buttons[1].2, bounds);
@@ -918,7 +930,7 @@ fn check_client_bar(main: &MainWindow, scale: f32) {
         "客户端按钮-EXA",
         "选中",
         content_rect,
-        2.0,
+        4.0,
         select_soft,
     );
     assert_hcenter("客户端按钮-EXA", "选中", scale, buttons[1].2, bounds);
@@ -939,23 +951,28 @@ fn check_range_row_and_peak_toggle(main: &MainWindow, scale: f32) {
     advance(300);
     let frame = draw();
 
-    // 时间范围行：y=112..154，按钮 y=121..145（高 24），左起 16，等宽 ≥ 76，间距 4
-    let chip_rect = |i: usize| {
-        let w = 76.0;
-        let x0 = 16.0 + i as f32 * (w + 4.0);
-        Rect::new(x0, 121.0, x0 + w, 145.0)
-    };
+    // 七个按钮宽度取决于翻译与本机字体；从真实按钮取得边界，独立检查行高、按钮高和墨迹。
     let names = [
         "今天",
-        "24小时",
-        "近7天",
-        "近30天",
+        "24 小时",
+        "近 7 天",
+        "近 30 天",
         "本月",
         "全部",
         "自定义",
     ];
+    let region = Rect::new(0.0, 112.0, WIN_W as f32, 154.0);
+    let rendered = actual_buttons(main, region);
+    let buttons = names.map(|name| unique_button(&rendered, name));
+    for r in &buttons {
+        assert!(
+            (r.y0 - 121.0).abs() <= MAX_ERR_LOGICAL && (r.y1 - 145.0).abs() <= MAX_ERR_LOGICAL,
+            "时间范围按钮应在 42px 行上下各留 9px：{r:?}"
+        );
+        assert!((r.x1 - r.x0 - (buttons[0].x1 - buttons[0].x0)).abs() <= MAX_ERR_LOGICAL);
+    }
     for (i, label) in names.iter().enumerate() {
-        let r = chip_rect(i);
+        let r = buttons[i];
         let state = if i == 2 { "选中" } else { "普通" };
         let chip_bg = if theme.get_dark() { bg } else { surface };
         measure_vcenter(
@@ -970,7 +987,7 @@ fn check_range_row_and_peak_toggle(main: &MainWindow, scale: f32) {
     }
 
     // 悬停第 0 个按钮（今天）
-    let r0 = chip_rect(0);
+    let r0 = buttons[0];
     hover_at(main.window(), (r0.x0 + r0.x1) / 2.0, (r0.y0 + r0.y1) / 2.0);
     let f_hover = draw();
     measure_vcenter(
@@ -1013,6 +1030,69 @@ fn check_range_row_and_peak_toggle(main: &MainWindow, scale: f32) {
     );
 }
 
+#[derive(Debug)]
+struct ActualText {
+    value: String,
+    rect: Rect,
+    align: i_slint_core::items::TextHorizontalAlignment,
+}
+
+fn actual_text(main: &MainWindow) -> Vec<ActualText> {
+    use i_slint_core::{
+        items::{ComplexText, ItemRc, SimpleText},
+        window::WindowInner,
+    };
+    let mut out = Vec::new();
+    let mut stack = vec![ItemRc::new_root(
+        WindowInner::from_pub(main.window()).component(),
+    )];
+    while let Some(item) = stack.pop() {
+        let mut child = item.first_child();
+        while let Some(next) = child {
+            child = next.next_sibling();
+            stack.push(next);
+        }
+        if !item.is_visible() {
+            continue;
+        }
+        let (value, align) = if let Some(t) = item.downcast::<ComplexText>() {
+            let t = t.as_pin_ref();
+            (t.text(), t.horizontal_alignment())
+        } else if let Some(t) = item.downcast::<SimpleText>() {
+            let t = t.as_pin_ref();
+            (t.text(), t.horizontal_alignment())
+        } else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        let size = item.geometry();
+        let pos = item.map_to_window(size.origin);
+        out.push(ActualText {
+            value: value.to_string(),
+            align,
+            rect: Rect::new(pos.x, pos.y, pos.x + size.width(), pos.y + size.height()),
+        });
+    }
+    out
+}
+
+fn find_actual<'a>(texts: &'a [ActualText], region: Rect, labels: &[&str]) -> &'a ActualText {
+    let mut matches = texts.iter().filter(|t| {
+        let cx = (t.rect.x0 + t.rect.x1) / 2.0;
+        let cy = (t.rect.y0 + t.rect.y1) / 2.0;
+        labels.contains(&t.value.as_str())
+            && (region.x0..region.x1).contains(&cx)
+            && (region.y0..region.y1).contains(&cy)
+    });
+    let first = matches
+        .next()
+        .unwrap_or_else(|| panic!("未找到可见文字 {labels:?} @ {region:?}"));
+    assert!(matches.next().is_none(), "多处命中 {labels:?} @ {region:?}");
+    first
+}
+
 fn check_readouts(main: &MainWindow, scale: f32) {
     let theme = Theme::get(main);
     let surface = to_rgb(theme.get_surface());
@@ -1027,6 +1107,7 @@ fn check_readouts(main: &MainWindow, scale: f32) {
     hover_at(main.window(), 2.0, 2.0);
     advance(300);
     let f = draw();
+    let texts = actual_text(main);
 
     // 概览 i-top：x=16, y=166, w=1053, left_w=(1053-16)*2/3=691.33
     let left_w = (1053.0 - 16.0) * 2.0 / 3.0;
@@ -1049,9 +1130,31 @@ fn check_readouts(main: &MainWindow, scale: f32) {
         let val_band = Rect::new(rect.x0 + 2.0, rect.y0 + 32.0, rect.x1 - 2.0, rect.y1 - 2.0);
         let val_ink = ink_bounds(&f, scale, val_band, bg, INK_THRESHOLD)
             .unwrap_or_else(|| panic!("读数格{i} [{state}] scale={scale:.2} 数值未检测到墨迹"));
+        // 真实墨迹因字形的左侧留白而不同；先验证两格均实际绘制，再比较承载这些字形的排版起点。
+        let labels = [
+            ["折算金额", "COST"],
+            ["Token 用量", "TOK"],
+            ["请求数", "REQ"],
+            ["缓存命中率", "HIT"],
+            ["输出占比", "OUT"],
+        ];
+        let values = ["$128", "1.2M", "340", "82.0%", "4.5%"];
+        let title = find_actual(&texts, title_band, &labels[i]);
+        let value = find_actual(&texts, val_band, &[values[i]]);
+        use i_slint_core::items::TextHorizontalAlignment::{Left, Start};
+        for (a, ink) in [(title, title_ink), (value, val_ink)] {
+            assert!(matches!(a.align, Left | Start), "{a:?} 未按起点对齐");
+            let cx = ink.center_x_logical(scale);
+            let cy = ink.center_y_logical(scale);
+            assert!(
+                (a.rect.x0..a.rect.x1).contains(&cx) && (a.rect.y0..a.rect.y1).contains(&cy),
+                "墨迹中心 ({cx},{cy}) 不在 {a:?}"
+            );
+        }
+        let shift = title.rect.x0 - value.rect.x0;
         assert!(
-            (title_ink.left_logical(scale) - val_ink.left_logical(scale)).abs() <= 1.5,
-            "读数格{i} [{state}] scale={scale:.2} 标题与数值左缘偏移过大: title={:.2}, value={:.2}",
+            shift.abs() <= MAX_ERR_LOGICAL,
+            "读数格{i} [{state}] scale={scale:.2} 标题与数值排版左缘差 {shift:+.2}px，墨迹左缘={:.2}/{:.2}",
             title_ink.left_logical(scale),
             val_ink.left_logical(scale)
         );
@@ -1083,12 +1186,31 @@ fn check_quota_block(main: &MainWindow, scale: f32, sample: &str) {
         .unwrap_or_else(|| panic!("额度块 5H 额度条 [{sample}] scale={scale:.2} 未检测到"));
     let wk_bar = color_bounds(&f, scale, bar_scan, tier_mid, 6)
         .unwrap_or_else(|| panic!("额度块周额度条 [{sample}] scale={scale:.2} 未检测到"));
-    let bar_top = five_h_bar.top_logical(scale);
+    // 用真实账户列表项的逻辑上缘确定 16px 标签行；分段条的首个着色像素随 DPI 取整，不能反推标签中心。
+    let accounts = accessible_rects(
+        main,
+        Rect::new(right_x, 150.0, 1069.0, 250.0),
+        i_slint_core::items::AccessibleRole::ListItem,
+    );
+    let rows: Vec<_> = accounts
+        .iter()
+        .filter(|(key, _)| key.contains("80%") && key.contains("60%"))
+        .flat_map(|(_, rows)| rows)
+        .collect();
+    let [row] = rows.as_slice() else {
+        panic!("没有唯一的合成双窗口账户行：{accounts:?}")
+    };
+    let label_height = theme.get_space_16();
+    let bar_top = row.y0 + label_height + theme.get_space_4();
+    assert!(
+        (bar_top - five_h_bar.top_logical(scale)).abs() <= 1.0 / scale,
+        "额度条实际着色上缘应与标签行下方间距对应：{row:?}、{five_h_bar:?}"
+    );
     let row_box = Rect::new(
         five_h_bar.left_logical(scale),
-        bar_top - 20.0,
-        wk_bar.left_logical(scale) - 16.0,
-        bar_top - 4.0,
+        row.y0,
+        wk_bar.left_logical(scale) - theme.get_space_16(),
+        row.y0 + label_height,
     );
     // 确认窗口行标签与倒计时相对独立标签行几何垂直居中
     let runs = ink_runs_x(&f, scale, row_box, surface, 6.0);
@@ -1114,15 +1236,156 @@ fn check_quota_block(main: &MainWindow, scale: f32, sample: &str) {
         INK_THRESHOLD,
     )
     .expect("倒计时墨迹");
+    eprintln!(
+        "额度 {sample} @{scale} 实际行顶/高={:.3}/{label_height}, cap-em={:.4}，字号={}，墨迹中心左右={:.3}/{:.3}",
+        row.y0,
+        theme.get_cap_ui_em(),
+        theme.get_font_size_sm(),
+        left_ink.center_y_logical(scale),
+        right_ink.center_y_logical(scale)
+    );
     assert_vcenter("额度块-5H标签", sample, scale, row_box, left_ink);
     assert_vcenter("额度块-5H倒计时", sample, scale, row_box, right_ink);
+}
+
+// 只遍历一次真实按钮树；用无障碍标签定位控件，文字墨迹仍从离屏帧独立测量。
+fn actual_buttons(main: &MainWindow, region: Rect) -> BTreeMap<String, Vec<Rect>> {
+    accessible_rects(main, region, i_slint_core::items::AccessibleRole::Button)
+}
+
+fn accessible_rects(
+    main: &MainWindow,
+    region: Rect,
+    role: i_slint_core::items::AccessibleRole,
+) -> BTreeMap<String, Vec<Rect>> {
+    use i_slint_core::{
+        accessibility::AccessibleStringProperty, items::ItemRc, window::WindowInner,
+    };
+    let mut stack = vec![ItemRc::new_root(
+        WindowInner::from_pub(main.window()).component(),
+    )];
+    let mut matches: BTreeMap<String, Vec<Rect>> = BTreeMap::new();
+    while let Some(item) = stack.pop() {
+        let mut child = item.first_child();
+        while let Some(next) = child {
+            child = next.next_sibling();
+            stack.push(next);
+        }
+        if item.accessible_role() != role || !item.is_visible() {
+            continue;
+        }
+        let Some(label) = item.accessible_string_property(AccessibleStringProperty::Label) else {
+            continue;
+        };
+        let size = item.geometry();
+        let pos = item.map_to_window(size.origin);
+        let r = Rect::new(pos.x, pos.y, pos.x + size.width(), pos.y + size.height());
+        if size.width() > 0.0
+            && size.height() > 0.0
+            && (region.x0..region.x1).contains(&((r.x0 + r.x1) / 2.0))
+            && (region.y0..region.y1).contains(&((r.y0 + r.y1) / 2.0))
+        {
+            matches.entry(label.to_string()).or_default().push(r);
+        }
+    }
+    matches
+}
+
+fn unique_button(buttons: &BTreeMap<String, Vec<Rect>>, name: &str) -> Rect {
+    let expected = app::i18n::translate(name, &[]);
+    match buttons.get(&expected).map(Vec::as_slice) {
+        Some([rect]) => *rect,
+        _ => panic!("未找到唯一可见按钮 {expected}，实际：{buttons:?}"),
+    }
+}
+
+// 翻译文字本身可以有明显下伸（例如 QUIT），因此同时保留两条独立测量：
+// 真按钮整词墨迹须复现独立参照的整词位置；无下伸的中性字样 HHH / 国须严格居中。
+// 参照的纵坐标只取按钮框的上下边，不读取实际文字的位置，移错一像素仍会失败。
+struct LabelSample<'a> {
+    name: &'a str,
+    text: &'a str,
+    rect: Rect,
+    fill: Rgb8Pixel,
+    ink: Color,
+    toolbar: bool,
+}
+
+fn check_label_placement(frame: &Frame, scale: f32, sample: &LabelSample<'_>) {
+    let LabelSample {
+        name,
+        text,
+        rect,
+        ink,
+        fill,
+        toolbar,
+    } = *sample;
+    let inset = if toolbar { 4. } else { 2. };
+    let area = Rect::new(
+        rect.x0 + inset,
+        rect.y0 + inset,
+        rect.x1 - inset,
+        rect.y1 - inset,
+    );
+    let actual = ink_bounds(frame, scale, area, fill, INK_THRESHOLD)
+        .unwrap_or_else(|| panic!("{name} {text} 未绘制真实文字"));
+    let old = current_adapter();
+    let probe = tray_menu_ui::GlyphReference::new().expect("建立独立字形参照");
+    set_window_size(probe.window(), scale, 120, 100);
+    let top = rect.y0.rem_euclid(8.) + 24.;
+    let height = rect.y1 - rect.y0;
+    let center = top + height / 2.;
+    let glyph_y = if toolbar {
+        (top * scale - 0.5).ceil() / scale
+    } else {
+        top
+    };
+    let glyph_h = if toolbar {
+        ((top + height) * scale - 0.5).ceil() / scale - glyph_y
+    } else {
+        height
+    };
+    let x = rect.x0.rem_euclid(8.) + if toolbar { 8. } else { 16. };
+    probe.set_text_size(16.);
+    probe.set_reference_left(x);
+    probe.set_reference_width(if toolbar { rect.x1 - rect.x0 } else { 96. });
+    probe.set_reference_top(glyph_y);
+    probe.set_reference_height(glyph_h);
+    probe.set_center_label(toolbar);
+    probe.set_ink(ink);
+    probe.set_fill(Color::from_rgb_u8(fill.r, fill.g, fill.b));
+    let reference = |value: &str| {
+        probe.set_sample(value.into());
+        ink_bounds(
+            &draw(),
+            scale,
+            Rect::new(0., top - 3., 120., top + height + 3.),
+            fill,
+            INK_THRESHOLD,
+        )
+        .expect("独立参照应存在完整墨迹")
+        .center_y_logical(scale)
+            - center
+    };
+    let word = reference(text);
+    let marker = if text.is_ascii() { "HHH" } else { "国" };
+    let neutral = reference(marker);
+    drop(probe);
+    ADAPTER.with(|slot| *slot.borrow_mut() = Some(old));
+    let observed = actual.center_y_logical(scale) - (rect.y0 + rect.y1) / 2.;
+    if (observed - word).abs() > MAX_ERR_LOGICAL || neutral.abs() > MAX_ERR_LOGICAL {
+        POSITION_FAULTS.with_borrow_mut(|faults| faults.push(format!("{name} {text} @{scale}: 实际整词 {observed:+.3}, 独立整词 {word:+.3}, 中性 {marker} {neutral:+.3}，两项要求均为 ±{MAX_ERR_LOGICAL}")));
+    }
 }
 
 fn check_ledger_toolbar_and_table(main: &MainWindow, scale: f32) {
     let theme = Theme::get(main);
     let bg = to_rgb(theme.get_bg());
-    let surface = to_rgb(theme.get_surface());
-    let group_bg = if theme.get_dark() { bg } else { surface };
+    let group_bg = if theme.get_dark() {
+        bg
+    } else {
+        to_rgb(theme.get_surface())
+    };
     let charge = to_rgb(theme.get_charge());
     let hairline = to_rgb(theme.get_hairline());
 
@@ -1132,115 +1395,101 @@ fn check_ledger_toolbar_and_table(main: &MainWindow, scale: f32) {
     // 定位概览上半区底边分隔线（y≈354）
     let lines = find_horizontal_hairlines(&f, scale, 40.0, 1040.0, 340.0, 380.0, hairline);
     assert!(!lines.is_empty(), "应定位到概览与表格工具行间的分隔线");
-    let toolbar_y = lines[0] + 1.0;
-    let toolbar_content_h = 43.0;
-    let group_y0 = toolbar_y + (toolbar_content_h - 28.0) / 2.0;
-    let group_rect = Rect::new(12.0, group_y0, 340.0, group_y0 + 28.0);
-    let runs = ink_runs_x(&f, scale, group_rect, group_bg, 10.0);
-    assert!(
-        runs.len() >= 4,
-        "表格工具行左侧维度组应检测到 4 段按钮文字，scale={scale:.2} 实际={runs:?}"
-    );
-    let dim_names = ["请求", "模型", "项目", "会话"];
-    for (i, (x0, x1)) in runs.iter().take(4).enumerate() {
-        let is_sel = i == 1; // LedgerDimension::Model
-        let r = Rect::new(*x0 - 4.0, group_y0, *x1 + 4.0, group_y0 + 28.0);
-        measure_vcenter(
+    let region = Rect::new(0.0, 345.0, WIN_W as f32, 400.0);
+    let mut controls = Vec::new();
+    let rendered = actual_buttons(main, region);
+    for (name, selected) in [
+        ("请求", false),
+        ("模型", true),
+        ("项目", false),
+        ("会话", false),
+        ("全部", true),
+        ("未计价", false),
+    ] {
+        let r = unique_button(&rendered, name);
+        // 按钮组在浅色用 surface、深色用 bg，本身与组外的工具行底色不同。
+        check_label_placement(
             &f,
             scale,
-            &format!("工具行-{}", dim_names[i]),
-            if is_sel { "选中" } else { "普通" },
-            r,
-            1.0,
-            if is_sel { charge } else { group_bg },
-        );
-    }
-
-    // 状态切换按钮组（右侧）
-    let status_rect = Rect::new(900.0, group_y0, 1073.0, group_y0 + 28.0);
-    let sruns = ink_runs_x(&f, scale, status_rect, group_bg, 10.0);
-    assert!(
-        sruns.len() >= 2,
-        "表格工具行右侧状态组应检测到 2 段按钮文字，scale={scale:.2} 实际={sruns:?}"
-    );
-    for (i, (x0, x1)) in sruns.iter().take(2).enumerate() {
-        let r = Rect::new(*x0 - 4.0, group_y0, *x1 + 4.0, group_y0 + 28.0);
-        measure_vcenter(
-            &f,
-            scale,
-            if i == 0 {
-                "工具行-全部"
-            } else {
-                "工具行-未计价"
+            &LabelSample {
+                name: &format!("工具行-{name}"),
+                text: &app::i18n::translate(name, &[]),
+                rect: r,
+                fill: if selected { charge } else { group_bg },
+                ink: if selected {
+                    theme.get_on_charge()
+                } else {
+                    theme.get_text()
+                },
+                toolbar: true,
             },
-            if i == 0 { "选中" } else { "普通" },
-            r,
-            1.0,
-            if i == 0 { charge } else { group_bg },
         );
+        controls.push(r);
     }
-
+    let group_y0 = controls[0].y0;
+    let toolbar_y = group_y0 - (43.0 - theme.get_control_height()) * 0.5;
+    // 取整的分隔线仅用来交叉确认所在工具行，不能反推包含小数的逻辑坐标。
+    assert!(
+        (lines[0] + theme.get_border_width() - toolbar_y).abs() <= 1.0,
+        "工具行与上方分隔线位置不符"
+    );
     // 表头（toolbar_y + 44，内容高 33，底边 1 px 分隔线）与首行（再下 34，内容高 33）
     let header_y0 = toolbar_y + 44.0;
     let header_box = Rect::new(0.0, header_y0, WIN_W as f32, header_y0 + 33.0);
     let row_y0 = header_y0 + 34.0;
     let row_box = Rect::new(0.0, row_y0, WIN_W as f32, row_y0 + 33.0);
 
-    let hruns = ink_runs_x(
-        &f,
-        scale,
-        Rect::new(28.0, header_box.y0 + 2.0, 1055.0, header_box.y1 - 2.0),
-        bg,
-        8.0,
-    );
-    let rruns = ink_runs_x(
-        &f,
-        scale,
-        Rect::new(28.0, row_box.y0 + 2.0, 1055.0, row_box.y1 - 2.0),
-        to_rgb(theme.get_row_bg()),
-        8.0,
-    );
-    assert!(
-        hruns.len() >= 9 && rruns.len() >= 9,
-        "表头与首行应至少有 9 列墨迹，scale={scale:.2} header={} row={}",
-        hruns.len(),
-        rruns.len()
-    );
-
-    for (idx, ((hx0, hx1), (rx0, rx1))) in hruns.iter().zip(rruns.iter()).take(9).enumerate() {
-        let hb = measure_vcenter(
-            &f,
-            scale,
-            &format!("账本表头列{idx}"),
-            "普通",
-            Rect::new(*hx0 - 2.0, header_box.y0, *hx1 + 2.0, header_box.y1),
-            0.0,
-            bg,
-        );
-        let rb = measure_vcenter(
-            &f,
-            scale,
-            &format!("账本首行列{idx}"),
-            "普通",
-            Rect::new(*rx0 - 2.0, row_box.y0, *rx1 + 2.0, row_box.y1),
-            0.0,
-            to_rgb(theme.get_row_bg()),
-        );
-        // 第 0、1 列左对齐，第 2 列（思考等级）居中，其余列右对齐
-        let (align_name, diff) = if idx <= 1 {
-            ("左缘", hb.left_logical(scale) - rb.left_logical(scale))
-        } else if idx == 2 {
-            (
-                "中心",
-                hb.center_x_logical(scale) - rb.center_x_logical(scale),
-            )
-        } else {
-            ("右缘", hb.right_logical(scale) - rb.right_logical(scale))
+    // 按真实表头/数据字段识别列，日期中的空格不会把一列拆成两列。
+    // 保留每格原有垂直墨迹检验；布局的左/中/右水平锚点不混入字形侧承。
+    use i_slint_core::items::TextHorizontalAlignment::{Center, Left, Right};
+    let texts = actual_text(main);
+    let specs: [([&str; 2], [&str; 2], _); 9] = [
+        (["日期", "DATE"], ["12-03 13:48", "12-03 13:48"], Left),
+        (["模型", "MOD"], ["HHH01", "模型一"], Left),
+        (["思考等级", "EFF"], ["HI", "HI"], Center),
+        (["实际消耗", "COST"], ["$12.34", "$12.34"], Right),
+        (["命中率", "HIT"], ["82.0%", "82.0%"], Right),
+        (["新增输入", "IN"], ["1200", "1200"], Right),
+        (["缓存输入", "CR"], ["5600", "5600"], Right),
+        (["写入缓存", "CW"], ["300", "300"], Right),
+        (["输出", "OUT"], ["420", "420"], Right),
+    ];
+    for (index, (labels, values, alignment)) in specs.iter().enumerate() {
+        let head = find_actual(&texts, header_box, labels);
+        let data = find_actual(&texts, row_box, values);
+        let edge = |item: &ActualText| {
+            assert_eq!(
+                item.align, *alignment,
+                "账本列{index}文字对齐属性错误: {item:?}"
+            );
+            match alignment {
+                Left => item.rect.x0,
+                Center => (item.rect.x0 + item.rect.x1) / 2.0,
+                Right => item.rect.x1,
+                _ => unreachable!(),
+            }
         };
+        let delta = edge(head) - edge(data);
         assert!(
-            diff.abs() <= MAX_ERR_LOGICAL,
-            "账本列{idx} scale={scale:.2}: 表头与数据{align_name}差 {diff:+.2}px 超出 ±{MAX_ERR_LOGICAL}px"
+            delta.abs() <= MAX_ERR_LOGICAL,
+            "账本列{index} scale={scale:.2}: 布局锚点差 {delta:+.2}px 超出 ±{MAX_ERR_LOGICAL}px，表头={head:?} 数据={data:?}"
         );
+        // 各自的真实行内容区域保持独立，不用实测文字框中心代替行中心。
+        for (item, band, fill) in [
+            (head, header_box, bg),
+            (data, row_box, to_rgb(theme.get_row_bg())),
+        ] {
+            let r = Rect::new(item.rect.x0, band.y0, item.rect.x1, band.y1);
+            measure_vcenter(
+                &f,
+                scale,
+                &format!("账本列{index} {}", item.value),
+                "普通",
+                r,
+                0.0,
+                fill,
+            );
+        }
     }
 }
 
@@ -1269,60 +1518,35 @@ fn check_request_drawer(main: &MainWindow, scale: f32, sample: &str) {
     let header_box = Rect::new(dx0, header_lines[0] - 35.0, dx1, header_lines[0]);
     measure_vcenter(&f, scale, "请求抽屉标题", sample, header_box, 2.0, surface);
 
-    // 抽屉字段行无独立固定高度或行间分隔线，这里校验同行标签与值的垂直中心一致。
-    let fields_area = Rect::new(dx0, 260.0, dx1, 520.0);
-    let mut y = fields_area.y0;
-    let mut checked = 0usize;
-    while y + 16.0 <= fields_area.y1 && checked < 6 {
-        let band = Rect::new(dx0, y, dx1, y + 18.0);
-        if let Some(ink) = ink_bounds(&f, scale, band, surface, INK_THRESHOLD) {
-            let row_y0 = ink.top_logical(scale);
-            let row_y1 = ink.bottom_logical(scale);
-            let runs = ink_runs_x(
-                &f,
-                scale,
-                Rect::new(dx0, row_y0 - 1.0, dx1, row_y1 + 1.0),
-                surface,
-                16.0,
-            );
-            if runs.len() >= 2 {
-                let lb = ink_bounds(
-                    &f,
-                    scale,
-                    Rect::new(runs[0].0, row_y0 - 2.0, runs[0].1, row_y1 + 2.0),
-                    surface,
-                    INK_THRESHOLD,
-                )
-                .unwrap();
-                let vb = ink_bounds(
-                    &f,
-                    scale,
-                    Rect::new(
-                        runs[runs.len() - 1].0,
-                        row_y0 - 2.0,
-                        runs[runs.len() - 1].1,
-                        row_y1 + 2.0,
-                    ),
-                    surface,
-                    INK_THRESHOLD,
-                )
-                .unwrap();
-                let diff = vb.center_y_logical(scale) - lb.center_y_logical(scale);
-                assert!(
-                    diff.abs() <= MAX_ERR_LOGICAL,
-                    "请求抽屉字段行{checked} [{sample}] scale={scale:.2}: 标签与值垂直中心差 {diff:+.2}px 超出 ±{MAX_ERR_LOGICAL}px"
-                );
-                checked += 1;
-            }
-            y = row_y1 + 6.0;
-        } else {
-            y += 4.0;
+    // 精确配对实际绘制的字段和值，各取完整字框；分段搜索会把某行截断再拼到下一行。
+    let texts = actual_text(main);
+    let detail = ledger.get_detail();
+    let left = Rect::new(dx0, header_box.y1 + 1.0, dx0 + 102.0, 520.0);
+    let right = Rect::new(left.x1, left.y0, dx1, left.y1);
+    let pairs = [
+        ("日期", detail.date_text),
+        ("客户端", detail.plugin_name),
+        ("会话", detail.session_text),
+        ("项目", detail.project_text),
+        ("模型", detail.model_text),
+        ("服务商", detail.provider_text),
+    ];
+    for (label, value) in &pairs {
+        let translated = app::i18n::translate(label, &[]);
+        let name = find_actual(&texts, left, &[&translated]);
+        let same_row = Rect::new(right.x0, name.rect.y0 - 2.0, right.x1, name.rect.y1 + 2.0);
+        let contents = find_actual(&texts, same_row, &[value.as_str()]);
+        let region = |r: Rect| Rect::new(r.x0.max(dx0), r.y0, r.x1.min(dx1), r.y1);
+        let label_ink = ink_bounds(&f, scale, region(name.rect), surface, INK_THRESHOLD)
+            .unwrap_or_else(|| panic!("{label} 字段无墨迹"));
+        let value_ink = ink_bounds(&f, scale, region(contents.rect), surface, INK_THRESHOLD)
+            .unwrap_or_else(|| panic!("{label} 的值无墨迹"));
+        let delta = value_ink.center_y_logical(scale) - label_ink.center_y_logical(scale);
+        if delta.abs() > MAX_ERR_LOGICAL {
+            POSITION_FAULTS.with_borrow_mut(|v|v.push(format!("请求抽屉字段 {label} [{sample}] scale={scale:.2}：标签与值墨迹中心差 {delta:+.2}px，标签={label_ink:?}、值={value_ink:?}")));
         }
     }
-    assert!(
-        checked >= 3,
-        "请求抽屉 [{sample}] 应至少检查 3 条字段行，实际={checked}"
-    );
+
     ledger.set_drawer_open(false);
     advance(300);
 }
@@ -1334,30 +1558,58 @@ fn check_session_toolbar(main: &MainWindow, scale: f32) {
     let session = SessionData::get(main);
     session.set_opened(true);
     session.set_filter(0);
+    session.set_all_expanded(false);
+    hover_at(main.window(), 2.0, 2.0);
     advance(500);
     let f = draw();
 
     let side = session.get_sidebar_width();
     let overlay_y = session.get_overlay_y();
-    // 会话工具行紧接摘要 header（高 44）和 1 px 分隔线之下，高 36
-    let tb_y0 = overlay_y + 45.0;
-    let tb_box = Rect::new(side + 16.0, tb_y0, WIN_W as f32 - 16.0, tb_y0 + 36.0);
-    let runs = ink_runs_x(&f, scale, tb_box, surface, 12.0);
-    assert!(
-        runs.len() >= 4,
-        "会话页工具行应至少检测到 4 段按钮文字，scale={scale:.2} 实际={runs:?}"
+    let tb_y0 =
+        overlay_y + theme.get_control_height() + theme.get_space_16() + theme.get_border_width();
+    let tb_box = Rect::new(
+        side + theme.get_space_16(),
+        tb_y0,
+        WIN_W as f32 - theme.get_space_16(),
+        tb_y0 + theme.get_control_height() + theme.get_space_8(),
     );
-    for (i, (x0, x1)) in runs.iter().take(4).enumerate() {
-        let state = if i == 0 { "选中" } else { "普通" };
-        let bg = if i == 0 { charge_off } else { surface };
+    let rendered = actual_buttons(main, tb_box);
+    for (name, selected) in [
+        ("全部", true),
+        ("对话", false),
+        ("改动", false),
+        ("展开全部过程", false),
+    ] {
+        let r = unique_button(&rendered, name);
         measure_vcenter(
             &f,
             scale,
-            &format!("会话工具行按钮{i}"),
-            state,
-            Rect::new(*x0 - 2.0, tb_box.y0 + 4.0, *x1 + 2.0, tb_box.y1 - 4.0),
-            0.0,
-            bg,
+            &format!("会话工具行-{name}"),
+            if selected { "选中" } else { "普通" },
+            r,
+            1.0,
+            if selected { charge_off } else { surface },
+        );
+    }
+    // 宽屏出现的图标按钮也检查。原按顺序取四段墨迹不能区分它和“全部”选中底。
+    if WIN_W as f32 - side >= theme.get_session_directory_min() {
+        let r = unique_button(&rendered, "对话目录");
+        measure_vcenter(
+            &f,
+            scale,
+            "会话工具行-对话目录",
+            if session.get_directory_open() {
+                "选中"
+            } else {
+                "普通"
+            },
+            r,
+            4.0,
+            if session.get_directory_open() {
+                charge_off
+            } else {
+                surface
+            },
         );
     }
 
@@ -1365,46 +1617,97 @@ fn check_session_toolbar(main: &MainWindow, scale: f32) {
     advance(500);
 }
 
-/// 在无字形与子控件的纯背景条带上悬停探测高 42 px 的列表行 Rectangle 边界。
-#[allow(clippy::too_many_arguments)]
+/// 利用虚构行名找到真实项目，再检查鼠标穿过的连续悬停底色带；不会把别行的同色像素拼成一个框。
 fn probe_hovered_row(
     main: &MainWindow,
     scale: f32,
-    element: &str,
+    labels: &[&str],
     probe_x: f32,
-    scan_x0: f32,
-    scan_x1: f32,
-    y_min: f32,
-    y_max: f32,
-    charge_off: Rgb8Pixel,
-) -> (Frame, Rect) {
-    let mut y = y_min + 12.0;
-    while y < y_max {
-        hover_at(main.window(), probe_x, y);
-        let f = draw();
-        if let Some(bounds) = color_bounds(
-            &f,
-            scale,
-            Rect::new(scan_x0, y_min - 16.0, scan_x1, y_max + 16.0),
-            charge_off,
-            4,
-        ) {
-            let row_h = bounds.bottom_logical(scale) - bounds.top_logical(scale);
-            if (row_h - 42.0).abs() <= 1.0 {
-                return (
-                    f,
-                    Rect::new(
-                        137.0,
-                        bounds.top_logical(scale),
-                        1069.0,
-                        bounds.bottom_logical(scale),
-                    ),
-                );
-            }
+    scan: std::ops::Range<f32>,
+    fill: Rgb8Pixel,
+) -> (Frame, Frame, Rect) {
+    let mut label_y = None;
+    for _ in 0..12 {
+        hover_at(main.window(), 2.0, 2.0);
+        advance(200);
+        let _ = draw();
+        if let Some(y) = actual_text(main)
+            .into_iter()
+            .filter(|t| {
+                labels.contains(&t.value.as_str())
+                    && (137.0..430.0).contains(&t.rect.x0)
+                    && t.rect.y0 >= 78.0
+                    && t.rect.y1 < WIN_H as f32 - 12.0
+            })
+            .map(|t| (t.rect.y0 + t.rect.y1) * 0.5)
+            .min_by(f32::total_cmp)
+        {
+            label_y = Some(y);
+            break;
         }
-        y += 16.0;
+        main.window()
+            .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+                position: slint::LogicalPosition::new(600.0, 350.0),
+                delta_x: 0.0,
+                delta_y: -180.0,
+            });
+        advance(450);
     }
-    panic!("{element} scale={scale:.2}: 未能在 y={y_min}..{y_max} 定位到高 42px 的悬停行边界");
+    let y = label_y.unwrap_or_else(|| panic!("设置列表未定位到可见行 {labels:?}"));
+    let normal = draw();
+    hover_at(main.window(), probe_x, y);
+    advance(200);
+    let hovered = draw();
+    let (lo, top, hi, end) = phys_range(
+        &hovered,
+        scale,
+        Rect::new(scan.start, y - 50.0, scan.end, y + 50.0),
+    );
+    let row = (y * scale).floor() as usize;
+    let painted = |py| {
+        (lo..hi)
+            .filter(|&px| {
+                px_diff(hovered.at(px, py), fill) <= 4
+                    && px_diff(normal.at(px, py), hovered.at(px, py)) > 4
+            })
+            .count()
+            * 2
+            > hi - lo
+    };
+    assert!(
+        painted(row),
+        "实际行 {labels:?} 的中心 {y:.2} 悬停未改变底色"
+    );
+    let mut t = row;
+    let mut b = row + 1;
+    while t > top && painted(t - 1) {
+        t -= 1;
+    }
+    while b < end && painted(b) {
+        b += 1;
+    }
+    let h = Theme::get(main).get_row_height_list();
+    assert!(
+        ((b - t) as f32 / scale - h).abs() <= 1.0,
+        "{labels:?} 实际悬停底高度不符：{t}..{b}，scale={scale}"
+    );
+    let across = Rect::new(
+        137.0,
+        (row as f32) / scale,
+        1069.0,
+        (row + 1) as f32 / scale,
+    );
+    let width = color_bounds(&hovered, scale, across, fill, 4).expect("实际行应呈悬停底色");
+    (
+        normal,
+        hovered,
+        Rect::new(
+            width.left_logical(scale),
+            t as f32 / scale,
+            width.right_logical(scale),
+            b as f32 / scale,
+        ),
+    )
 }
 
 fn check_settings_pages(main: &MainWindow, scale: f32, sample: &str) {
@@ -1453,19 +1756,16 @@ fn check_settings_pages(main: &MainWindow, scale: f32, sample: &str) {
     hover_at(main.window(), 2.0, 2.0);
 
     // PluginHeader 与 AutoAccount 的未悬停底色均为 Theme.surface，悬停底色均为 Theme.charge_off。
-    let (f_plg_hover, plugin_row_box) = probe_hovered_row(
+    let (plugin_normal, f_plg_hover, plugin_row_box) = probe_hovered_row(
         main,
         scale,
-        &format!("设置插件行 [{sample}]"),
+        &["EXA", "示例插件"],
         600.0,
-        500.0,
-        700.0,
-        130.0,
-        260.0,
+        500.0..700.0,
         charge_off,
     );
     measure_vcenter(
-        &f,
+        &plugin_normal,
         scale,
         "设置插件行",
         &format!("普通-{sample}"),
@@ -1488,16 +1788,12 @@ fn check_settings_pages(main: &MainWindow, scale: f32, sample: &str) {
     accounts.set_reveal_seq(accounts.get_reveal_seq() + 1);
     hover_at(main.window(), 2.0, 2.0);
     advance(300);
-    let f_acc = draw();
-    let (f_acc_hover, acc_box) = probe_hovered_row(
+    let (f_acc, f_acc_hover, acc_box) = probe_hovered_row(
         main,
         scale,
-        &format!("设置账户行 [{sample}]"),
+        &["ACC1", "账户一"],
         480.0,
-        400.0,
-        560.0,
-        120.0,
-        310.0,
+        400.0..560.0,
         charge_off,
     );
     measure_vcenter(
@@ -1541,14 +1837,19 @@ fn check_update_card_buttons(main: &MainWindow, scale: f32) {
     advance(300);
     let f = draw();
 
-    // 卡片居中：x=352.5..732.5, y=286..446；内边距 24，底部按钮高 28 -> y=394..422
-    let retry_box = color_bounds(&f, scale, Rect::new(560.0, 386.0, 720.0, 434.0), charge, 10)
-        .expect("更新卡片应找到重试主按钮底色");
-    let retry_rect = Rect::new(
-        retry_box.left_logical(scale),
-        retry_box.top_logical(scale),
-        retry_box.right_logical(scale),
-        retry_box.bottom_logical(scale),
+    let region = Rect::new(400.0, 380.0, 745.0, 440.0);
+    let controls = actual_buttons(main, region);
+    let retry_rect = unique_button(&controls, "重试");
+    let close_rect = unique_button(&controls, "关闭");
+    assert!(
+        (close_rect.y0 - retry_rect.y0).abs() <= MAX_ERR_LOGICAL
+            && (close_rect.y1 - retry_rect.y1).abs() <= MAX_ERR_LOGICAL
+    );
+    // 锁定真正按钮边界并独立确认主按钮底，文字只在圆角与边线以内测量。
+    let retry_fill = color_bounds(&f, scale, retry_rect, charge, 4).expect("重试主按钮应有底色");
+    assert!(
+        (retry_fill.center_y_logical(scale) - (retry_rect.y0 + retry_rect.y1) * 0.5).abs()
+            <= MAX_ERR_LOGICAL
     );
     measure_vcenter(
         &f,
@@ -1556,19 +1857,14 @@ fn check_update_card_buttons(main: &MainWindow, scale: f32) {
         "更新卡片-重试",
         "主按钮",
         retry_rect,
-        2.0,
+        4.0,
         charge,
     );
-
-    // 左侧“关闭”按钮与重试按钮同高
-    let close_scan = Rect::new(480.0, retry_rect.y0, retry_rect.x0 - 12.0, retry_rect.y1);
-    measure_vcenter(&f, scale, "更新卡片-关闭", "普通", close_scan, 2.0, surface);
-
-    // 悬停“关闭”
+    measure_vcenter(&f, scale, "更新卡片-关闭", "普通", close_rect, 4.0, surface);
     hover_at(
         main.window(),
-        (close_scan.x0 + close_scan.x1) / 2.0,
-        (close_scan.y0 + close_scan.y1) / 2.0,
+        (close_rect.x0 + close_rect.x1) * 0.5,
+        (close_rect.y0 + close_rect.y1) * 0.5,
     );
     let f_hover = draw();
     measure_vcenter(
@@ -1576,8 +1872,8 @@ fn check_update_card_buttons(main: &MainWindow, scale: f32) {
         scale,
         "更新卡片-关闭",
         "悬停",
-        close_scan,
-        2.0,
+        close_rect,
+        4.0,
         to_rgb(theme.get_hover_surface()),
     );
 
@@ -1611,14 +1907,17 @@ fn check_tray_menu(mode: tray_menu_ui::ThemeMode) {
             2.0,
             surface,
         );
-        measure_vcenter(
+        check_label_placement(
             &f,
             scale,
-            "托盘菜单-退出",
-            "普通",
-            Rect::new(0.0, 40.0, 160.0, 80.0),
-            2.0,
-            surface,
+            &LabelSample {
+                name: "托盘菜单-退出",
+                text: &app::i18n::translate("退出", &[]),
+                rect: Rect::new(0., 40., 160., 80.),
+                fill: surface,
+                ink: theme.get_text(),
+                toolbar: false,
+            },
         );
 
         menu.set_preview_open_hover(true);
@@ -1633,6 +1932,79 @@ fn check_tray_menu(mode: tray_menu_ui::ThemeMode) {
             2.0,
             hover,
         );
+    }
+}
+
+// 记录独立参照的真实三帧；原项目各按钮的原样本和严格容差仍由前面的全界面检查约束。
+fn measure_glyph_candidates() {
+    let probe = tray_menu_ui::GlyphReference::new().expect("创建离屏字形参照");
+    let theme = probe.global::<tray_menu_ui::Theme>();
+    for &scale in SCALES {
+        set_window_size(probe.window(), scale, 120, 100);
+        for (group, size, top, height, kind, samples) in [
+            ("表头", 12., 39., 33., 0, &["HHH", "DATE", "国"][..]),
+            (
+                "工具",
+                16.,
+                42.5,
+                28.,
+                1,
+                &["HHH", "REQ", "PRJ", "UNP", "国", "项目"][..],
+            ),
+            ("托盘", 16., 40., 40., 1, &["HHH", "OPEN", "QUIT", "国"][..]),
+            ("条目", 13., 33., 33., 0, &["HHH", "HHH01", "国"][..]),
+        ] {
+            let (fg, bg) = if kind == 0 {
+                (theme.get_text_mid(), theme.get_bg())
+            } else {
+                (theme.get_text(), theme.get_surface())
+            };
+            probe.set_text_size(size);
+            probe.set_enclose_cap(group == "表头" || group == "条目");
+            let t = if group == "工具" {
+                (top * scale - 0.5).ceil() / scale
+            } else {
+                top
+            };
+            let h = if group == "工具" {
+                ((top + height) * scale - 0.5).ceil() / scale - t
+            } else {
+                height
+            };
+            probe.set_reference_top(t);
+            probe.set_reference_height(h);
+            probe.set_ink(fg);
+            probe.set_fill(bg);
+            for &sample in samples {
+                probe.set_sample(sample.into());
+                let mut centers = [0.; 3];
+                for (i, step) in [-1., 0., 1.].into_iter().enumerate() {
+                    probe.set_offset(step / scale);
+                    let frame = draw();
+                    centers[i] = ink_bounds(
+                        &frame,
+                        scale,
+                        Rect::new(2., top - 3., 118., top + height + 3.),
+                        to_rgb(bg),
+                        INK_THRESHOLD,
+                    )
+                    .expect("独立参照须有真实墨迹")
+                    .center_y_logical(scale)
+                        - (top + height / 2.);
+                }
+                eprintln!(
+                    "物理步移 {group} {sample} @{scale}, 字号{size}, cap-em={:.4}: 上/原/下 {:+.3}/{:+.3}/{:+.3}",
+                    theme.get_cap_ui_em(),
+                    centers[0],
+                    centers[1],
+                    centers[2]
+                );
+                assert!(
+                    ((centers[2] - centers[0]) * scale - 2.).abs() < 0.01,
+                    "上下两步实测应相距两物理像素：{group}、{sample}、{centers:?}"
+                );
+            }
+        }
     }
 }
 
@@ -1678,13 +2050,50 @@ fn vcenter_uses_outer_edges_and_rejects_1px_shift() {
 #[test]
 fn ui_positions_all_surfaces() {
     install_platform();
+    let mut faults = Vec::new();
 
-    // 真实页面分别用内置中文和英文大写/数字样本验证，不静默跳过中文。
+    // 中文真实控件使用同长度的撑满字样，避免把单字构形重心当作整个控件的布局误差。
     for (sample, use_ascii) in [("中文", false), ("大写数字", true)] {
         if use_ascii {
             apply_ascii_labels();
         } else {
-            app::i18n::apply(None);
+            let samples = [
+                "打开主界面",
+                "退出",
+                "概览",
+                "定价",
+                "设置",
+                "峰谷计价",
+                "今天",
+                "24 小时",
+                "近 7 天",
+                "近 30 天",
+                "本月",
+                "自定义",
+                "外观",
+                "重试",
+                "关闭",
+            ];
+            app::i18n::apply(Some(
+                samples
+                    .into_iter()
+                    .map(|source| {
+                        let mut added = false;
+                        let sample = source
+                            .chars()
+                            .map(|c| {
+                                if !added && ('\u{4e00}'..='\u{9fff}').contains(&c) {
+                                    added = true;
+                                    '国'
+                                } else {
+                                    c
+                                }
+                            })
+                            .collect();
+                        (source.to_owned(), sample)
+                    })
+                    .collect(),
+            ));
         }
 
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
@@ -1697,16 +2106,41 @@ fn ui_positions_all_surfaces() {
             for &scale in SCALES {
                 set_window_size(main.window(), scale, WIN_W, WIN_H);
                 advance(200);
-                check_titlebar_and_nav(&main, scale);
-                check_client_bar(&main, scale);
-                check_range_row_and_peak_toggle(&main, scale);
-                check_readouts(&main, scale);
-                check_quota_block(&main, scale, sample);
-                check_ledger_toolbar_and_table(&main, scale);
-                check_request_drawer(&main, scale, sample);
-                check_session_toolbar(&main, scale);
-                check_settings_pages(&main, scale, sample);
-                check_update_card_buttons(&main, scale);
+                // 分组独立汇报失败；一处几何问题不遮住后续页面或另外三种缩放的证据。
+                macro_rules! check {
+                    ($work:expr) => {
+                        if let Err(reason) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| $work))
+                        {
+                            let message = reason
+                                .downcast_ref::<String>()
+                                .map(String::as_str)
+                                .or_else(|| reason.downcast_ref::<&str>().copied())
+                                .unwrap_or("未知错误");
+                            faults.push(format!(
+                                "{sample} {mode:?} {scale}× {}: {message}",
+                                stringify!($work)
+                            ));
+                            main.set_settings_open(false);
+                            main.set_update_card_mode(false);
+                            SessionData::get(&main).set_opened(false);
+                            LedgerData::get(&main).set_drawer_open(false);
+                            ClientBarData::get(&main).set_selected_plugin_id("".into());
+                            hover_at(main.window(), 2.0, 2.0);
+                            advance(550);
+                        }
+                    };
+                }
+                check!(check_titlebar_and_nav(&main, scale));
+                check!(check_client_bar(&main, scale));
+                check!(check_range_row_and_peak_toggle(&main, scale));
+                check!(check_readouts(&main, scale));
+                check!(check_quota_block(&main, scale, sample));
+                check!(check_ledger_toolbar_and_table(&main, scale));
+                check!(check_request_drawer(&main, scale, sample));
+                check!(check_session_toolbar(&main, scale));
+                check!(check_settings_pages(&main, scale, sample));
+                check!(check_update_card_buttons(&main, scale));
             }
             drop(main);
 
@@ -1715,9 +2149,21 @@ fn ui_positions_all_surfaces() {
                 ThemeMode::Dark => tray_menu_ui::ThemeMode::Dark,
                 ThemeMode::Auto => tray_menu_ui::ThemeMode::Auto,
             };
-            check_tray_menu(tray_mode);
+            if let Err(reason) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                check_tray_menu(tray_mode);
+            })) {
+                let reason = reason
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| reason.downcast_ref::<&str>().copied())
+                    .unwrap_or("托盘测量失败");
+                faults.push(format!("{sample} {mode:?} 托盘: {reason}"));
+            }
         }
     }
 
+    measure_glyph_candidates();
     app::i18n::apply(None);
+    POSITION_FAULTS.with_borrow_mut(|ink| faults.append(ink));
+    assert!(faults.is_empty(), "{}", faults.join("\n"));
 }

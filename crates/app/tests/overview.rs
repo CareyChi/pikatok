@@ -519,11 +519,14 @@ mod overview_collapse_probe {
         #[edition = "1.19"]
         import { Theme, ThemeMode } from "../ui/theme.slint";
         import { OverviewData, OverviewView } from "../ui/views/overview.slint";
+        import { NumMetricsProbe } from "../ui/widgets/num_text.slint";
         import { LedgerData, LedgerDetail, LedgerDimension, LedgerFormulaLine } from "../ui/views/ledger.slint";
         import { SessionData } from "../ui/views/session.slint";
         import { QuotaBlockTier, QuotaBlockTone, QuotaRowView, QuotaWindowView } from "../ui/widgets/quota_block.slint";
         export { Theme, ThemeMode, OverviewData, LedgerData, LedgerDetail, LedgerDimension, LedgerFormulaLine, SessionData, QuotaBlockTier, QuotaBlockTone, QuotaRowView, QuotaWindowView }
         export component OverviewCollapseProbe inherits Window {
+            // 真实主窗口会先测量字体，单独装配概览页时也要使用同一套度量。
+            NumMetricsProbe { }
             in-out property <int> chart-metric: 0;
             callback metric-selected(int);
             out property <length> collapsed: view.chart-collapsed;
@@ -2281,11 +2284,11 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>) {
                     }
                 }
             }
-            (bounds.0 <= bounds.1).then(|| (bounds.0 + bounds.1) as f32 / (2.0 * scale))
+            (bounds.0 <= bounds.1).then(|| (bounds.0 + bounds.1 + 1) as f32 / (2.0 * scale))
         };
         const TITLE_INK: [u8; 3] = [0x6B, 0x67, 0x5F];
         let title_limit = icon_x.saturating_sub(s(3));
-        let text_y = ink_y(s(632)..title_limit, TITLE_INK);
+        let text_y = ink_y(s(632)..title_limit, TITLE_INK).expect("应检测到额度标题墨迹");
         let icon_y = ink_y(icon_x.saturating_sub(s(2))..icon_x + s(20), TEXT_MID)
             .expect("未找到刷新图标墨迹");
         // 标题行框中心由父块内边距、标题偏移（含 28px 按钮焦点环安全下限）和 lg 行高决定。
@@ -2298,14 +2301,10 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>) {
             (icon_y - line_y).abs() <= 1.0,
             "标题行框和刷新图标中心差超过 1 逻辑 px: {line_y} vs {icon_y}"
         );
-        if let Some(text_y) = text_y {
-            assert!(
-                (text_y - icon_y).abs() <= 0.5001,
-                "标题和刷新图标墨迹中心差超过 0.5001 逻辑 px: {text_y} vs {icon_y}"
-            );
-        } else {
-            eprintln!("无中文字体，跳过墨迹核对");
-        }
+        assert!(
+            (text_y - icon_y).abs() <= 0.5,
+            "标题和刷新图标墨迹中心差超过 0.5 逻辑 px: {text_y} vs {icon_y}"
+        );
         if let Some(dir) = &shot_dir {
             let cx = (628.0 * scale) as u32;
             let cw = (304.0 * scale) as u32;

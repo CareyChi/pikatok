@@ -32,17 +32,17 @@ component CardButton {
             : Theme.hover_surface.mix(Theme.surface, self.hover_amount);
     }
 
-    i-label := Text {
+    i-label := CenterText {
         x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2 + Theme.text-shift(self.font-size);
+        y: Theme.zero;
         width: self.preferred-width;
-        height: self.preferred-height;
+        height: parent.height;
         text: root.text;
         color: root.primary ? Theme.on_charge : Theme.text;
         font-size: root.compact ? Theme.font_size_sm : Theme.font_size_lg;
         font-family: Theme.font_ui;
         font-weight: root.primary ? Theme.font_weight_strong : Theme.font_weight_regular;
-        wrap: no-wrap;
+        horizontal-alignment: center;
     }
 
     i-touch := TouchArea {

@@ -666,6 +666,8 @@ mod harness {
         export component ClientBarHarness inherits Window {
             in property <length> sim-window-width: root.width;
             in property <length> sim-window-height: 732px;
+            // 生产主窗也可将浮层放到按钮行之外；像素探针只测按钮行、不受浮层遮挡。
+            in property <bool> measure_row_only: false;
             width: 372px;
             height: 72px;
             background: Theme.surface;
@@ -675,6 +677,7 @@ mod harness {
                 x: 0px;
                 y: 0px;
                 width: root.width;
+                external-drag-overlay: root.measure_row_only;
                 window-width: root.sim-window-width;
                 window-height: root.sim-window-height;
             }
@@ -1953,7 +1956,9 @@ fn cancel_drag_slides_shifted_button_back_and_swap_snaps() {
             "拖出松手 200 ms 后应回到原位：rest={rest_beta}, end={end_beta}"
         );
 
-        // 1c. 按钮行变少导致松手取消：已让位的相邻按钮应平滑滑回原位
+        // 1c. 按钮行变少导致松手取消：已让位的相邻按钮应平滑滑回原位。
+        // 使用正式组件的外置浮层模式，只采集按钮行本身；不让浮层覆盖测量对象。
+        window.set_measure_row_only(true);
         press(&window, button_center(1.0));
         move_pointer(&window, button_center(3.0));
         advance(200);
@@ -1962,11 +1967,12 @@ fn cancel_drag_slides_shifted_button_back_and_swap_snaps() {
         render(&offscreen_adapter(), 372, 72);
         release(&window, button_center(3.0));
         let _ = render_pixels(&offscreen_adapter(), 372, 72);
-        // 40 ms 时回落的浮起层仍在右侧，尚未越过滑回中的 example-beta（60-80 ms 会从其上方掠过）。
+        // 与原断言相同，取取消后 40 ms。
         advance(40);
         let mid_frame = render_pixels(&offscreen_adapter(), 372, 72);
         let mid_beta = icon_center_x(&mid_frame, 372, 135..293, beta_color)
             .expect("行缩短取消回滑中途应找到 example-beta");
+        println!("行缩短回滑：起点 {shifted_expected}，40ms {mid_beta}，静止 {rest_beta}");
         assert!(
             mid_beta > shifted_expected + 8.0 && mid_beta < rest_beta - 4.0,
             "行变少取消后 40 ms 时相邻按钮应在回滑途中：shifted={shifted_expected}, mid={mid_beta}, rest={rest_beta}"
@@ -1979,6 +1985,8 @@ fn cancel_drag_slides_shifted_button_back_and_swap_snaps() {
             (end_beta - rest_beta).abs() <= 1.5,
             "行变少取消 200 ms 后应回到原位：rest={rest_beta}, end={end_beta}"
         );
+
+        window.set_measure_row_only(false);
 
         // 1d. 正常松手换位：相邻按钮瞬时落位，不向旧槽位回跳
         let swap_model = Rc::clone(&model);

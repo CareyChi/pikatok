@@ -35,7 +35,7 @@ slint::slint! {
 
 const WIDTH: u32 = 1160;
 const HEIGHT: u32 = 640;
-// 插件行开关：x 1095..1131，y 168..188
+// 插件行开关的真实点击点（落在开关内部）；渲染检测不依赖该点恰在中心。
 const TOGGLE: (f32, f32) = (1113.0, 178.0);
 
 #[derive(Clone)]
@@ -369,13 +369,33 @@ fn text_field_loses_focus_on_blank_click() {
 fn knob_left(frame: &[[u8; 3]]) -> Option<usize> {
     let (cx, cy) = (TOGGLE.0 as usize, TOGGLE.1 as usize);
     let pixel = |x, y| frame[y * WIDTH as usize + x];
-    let surface = pixel(cx - 48, cy);
-    let top = (cy - 24..cy).rev().find(|&y| pixel(cx, y) == surface)? + 1;
-    let bottom = (cy + 1..cy + 24).find(|&y| pixel(cx, y) == surface)?;
-    let y = (top + bottom) / 2;
-    let left = (cx - 48..cx).rev().find(|&x| pixel(x, y) == surface)? + 1;
-    let right = (cx + 1..cx + 48).find(|&x| pixel(x, y) == surface)?;
-    assert_eq!((right - left, bottom - top), (36, 20), "开关轨道尺寸");
+    // 取轨道正上方的行底色，以边框为种子追踪实际相连的轨道。
+    // 白色圆点即使形成同底色的孔，也不会割断外轮廓；相邻控件不属于该轮廓。
+    let surface = pixel(cx, cy - 12);
+    let top = (cy - 12..=cy).find(|&y| pixel(cx, y) != surface)?;
+    let mut pending = vec![(cx, top)];
+    let mut seen = std::collections::BTreeSet::new();
+    let (mut left, mut right, mut upper, mut bottom) = (cx, cx + 1, top, top + 1);
+    while let Some((x, y)) = pending.pop() {
+        if !(cx - 48..cx + 48).contains(&x)
+            || !(cy - 24..cy + 24).contains(&y)
+            || pixel(x, y) == surface
+            || !seen.insert((x, y))
+        {
+            continue;
+        }
+        left = left.min(x);
+        right = right.max(x + 1);
+        upper = upper.min(y);
+        bottom = bottom.max(y + 1);
+        pending.extend([(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]);
+    }
+    let y = (upper + bottom) / 2;
+    assert_eq!(
+        (right - left, bottom - upper),
+        (36, 20),
+        "开关轨道尺寸：x={left}..{right}, y={upper}..{bottom}"
+    );
     let inner = &frame[y * WIDTH as usize + left + 1..y * WIDTH as usize + right - 1];
     let track = *inner
         .iter()

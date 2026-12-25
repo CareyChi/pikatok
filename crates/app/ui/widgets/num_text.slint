@@ -31,6 +31,7 @@ export component NumMetricsProbe inherits Rectangle {
     function sync() {
         Theme.base_ui_em = root.ui-em;
         Theme.base_mono_em = root.mono-em;
+        Theme.cap_ui_em = root.ui-cap-em;
         Theme.shift_ui_em = root.ui-shift-em;
         Theme.shift_mono_em = root.mono-shift-em;
     }
@@ -60,8 +61,8 @@ export component NumText {
     in property <int> font-weight: Theme.font_weight_regular;
     in property <TextHorizontalAlignment> horizontal-alignment: left;
     in property <TextOverflow> overflow: clip;
-    // 同排界面文字的字号，默认等于当前数字字号。
-    in property <length> ref-size: root.font-size;
+    // 同排界面文字的字号；独立数字不借用另一种字体的大写高度。
+    in property <length> ref-size: 0px;
     out property <length> text-width: i-text.preferred-width;
 
     preferred-width: i-text.preferred-width;
@@ -84,7 +85,10 @@ export component NumText {
 
     i-text := Text {
         x: 0px;
-        y: Theme.base_ui_em * root.ref-size - Theme.base_mono_em * root.font-size + Theme.text-shift(root.ref-size);
+        y: root.ref-size > 0px
+            ? Theme.base_ui_em * root.ref-size - Theme.base_mono_em * root.font-size
+                + Theme.centered-ui-shift(root.ref-size, root.absolute-position.y + root.height / 2, 1phx)
+            : Theme.mono-shift(root.font-size);
         width: 100%;
         height: 100%;
         text: root.text;

@@ -8,6 +8,10 @@
 
 use std::{cell::Cell, collections::BTreeMap, rc::Rc, sync::Mutex, time::Duration};
 
+use i_slint_core::{
+    items::{ComplexText, ItemRc, SimpleText, TextHorizontalAlignment},
+    window::WindowInner,
+};
 use slint::{
     ComponentHandle, LogicalPosition, Model, ModelRc, PhysicalSize, Rgb8Pixel, SharedPixelBuffer,
     VecModel,
@@ -42,13 +46,64 @@ slint::slint! {
         Theme,
         ThemeMode,
     }
+
+    export struct CalibrationCell {
+        x_pos: length,
+        y_pos: length,
+        cell_width: length,
+        cell_height: length,
+        sample: string,
+        before: string,
+        header: bool,
+        dim: bool,
+        right_aligned: bool,
+    }
+
     export component AlignmentProbe inherits Window {
-        width: 1085px;
-        height: 732px;
+        // 允许软件窗口真正重排：固定 width 会把 820px 用例变成裁切 1085px 的帧。
+        preferred-width: 1085px;
+        min-width: 0px;
+        preferred-height: 732px;
+        out property <length> rendered-width: i-pricing.width;
+        in property <[CalibrationCell]> calibration_cells;
+        in property <bool> calibration_before: false;
         background: Theme.bg;
 
         NumMetricsProbe { }
-        PricingView { width: 100%; height: 100%; }
+        i-pricing := PricingView { width: 100%; height: 100%; }
+
+        // 独立绘制的同字体、字号、字重、字形、配色参照。不用生产 CenterText/NumText，
+        // 不以任何实测数据墨迹反推参照位置；所有数据参照的水平框均来自同列表头。
+        if root.calibration_cells.length > 0 : Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            background: Theme.surface;
+            for cal in root.calibration_cells : Rectangle {
+                x: cal.x_pos;
+                y: cal.y_pos;
+                width: cal.cell_width;
+                height: cal.cell_height;
+                background: cal.header ? Theme.surface.mix(Theme.bg, Theme.shade) : Theme.surface;
+
+                Text {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    text: root.calibration_before ? cal.before : cal.sample;
+                    color: cal.header || cal.dim ? Theme.text_dim : Theme.text;
+                    font-family: cal.header ? Theme.font_ui : Theme.font_mono;
+                    font-size: cal.header ? Theme.font_size_xs : Theme.font_size_sm;
+                    font-weight: Theme.font_weight_regular;
+                    horizontal-alignment: cal.right_aligned ? right : left;
+                    vertical-alignment: center;
+                    wrap: no-wrap;
+                    overflow: elide;
+                }
+            }
+        }
     }
 }
 
@@ -290,6 +345,182 @@ fn logical_diff(a: usize, b: usize, scale: f32) -> f32 {
     (a as f32 - b as f32).abs() / scale
 }
 
+#[derive(Clone, Copy)]
+struct TextBox {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl TextBox {
+    fn edge(self, direction: TextHorizontalAlignment) -> f32 {
+        if direction == TextHorizontalAlignment::Left {
+            self.x
+        } else {
+            self.x + self.w
+        }
+    }
+}
+
+/// 从实际绘制样本所在的文本项读取排版框。异字体、字号和字形的边缘留白不是列坐标。
+fn column_box(
+    probe: &AlignmentProbe,
+    sample: &str,
+    ink: InkBox,
+    scale: f32,
+    expected: TextHorizontalAlignment,
+) -> TextBox {
+    let cx = (ink.x0 + ink.x1 + 1) as f32 / (2.0 * scale);
+    let cy = (ink.y0 + ink.y1 + 1) as f32 / (2.0 * scale);
+    let root = ItemRc::new_root(WindowInner::from_pub(probe.window()).component());
+    let mut pending = vec![root];
+    while let Some(item) = pending.pop() {
+        let mut child = item.first_child();
+        while let Some(next) = child {
+            child = next.next_sibling();
+            pending.push(next);
+        }
+        let contents = if let Some(text) = item.downcast::<ComplexText>() {
+            let text = text.as_pin_ref();
+            Some((text.text(), text.horizontal_alignment()))
+        } else {
+            item.downcast::<SimpleText>().map(|text| {
+                let text = text.as_pin_ref();
+                (text.text(), text.horizontal_alignment())
+            })
+        };
+        let Some((value, alignment)) = contents else {
+            continue;
+        };
+        if value.as_str() != sample {
+            continue;
+        }
+        let rect = item.geometry();
+        let pos = item.map_to_window(rect.origin);
+        if (pos.x..pos.x + rect.width()).contains(&cx)
+            && (pos.y..pos.y + rect.height()).contains(&cy)
+        {
+            assert_eq!(alignment, expected, "{sample} 列文字对齐方向错误");
+            return TextBox {
+                x: pos.x,
+                y: pos.y,
+                w: rect.width(),
+                h: rect.height(),
+            };
+        }
+    }
+    panic!("未找到包含 {sample} 墨迹中心 ({cx:.2}, {cy:.2}) 的文本项");
+}
+
+struct MeasuredCell {
+    name: String,
+    actual: InkBox,
+    reference: CalibrationCell,
+}
+
+impl MeasuredCell {
+    fn new(
+        name: String,
+        (common, row): (TextBox, TextBox),
+        actual: InkBox,
+        header: bool,
+        dim: bool,
+        before: &str,
+        align: TextHorizontalAlignment,
+    ) -> Self {
+        Self {
+            name,
+            actual,
+            reference: CalibrationCell {
+                x_pos: common.x,
+                y_pos: row.y,
+                cell_width: common.w,
+                cell_height: row.h,
+                sample: if header { "HHH".into() } else { "888".into() },
+                before: before.into(),
+                header,
+                dim,
+                right_aligned: align == TextHorizontalAlignment::Right,
+            },
+        }
+    }
+}
+
+/// 比较真实墨迹到独立参照的偏差。参照以表头真实排版框为共同列锚点，直接由
+/// Text 渲染对应字体与字号；数据行仅复用自身 y/行高，不复用自身的 x、宽度或墨迹。
+/// 因而既不会把字体侧承当成列错位，也不会漏过数据列实际画错 1px 的情况。
+fn assert_calibrated_edges(
+    probe: &AlignmentProbe,
+    scale: f32,
+    config: &str,
+    cells: &[MeasuredCell],
+) {
+    probe.set_calibration_cells(ModelRc::new(VecModel::from(
+        cells
+            .iter()
+            .map(|cell| cell.reference.clone())
+            .collect::<Vec<_>>(),
+    )));
+    probe.set_calibration_before(true);
+    let before = draw();
+    probe.set_calibration_before(false);
+    let after = draw();
+    let mut header: Option<(usize, usize)> = None;
+    let mut max_err = 0.0f32;
+    for cell in cells {
+        let cal = &cell.reference;
+        let expected = diff_box_in_range(
+            &after,
+            &before,
+            scale,
+            (cal.x_pos, cal.y_pos),
+            (cal.x_pos + cal.cell_width, cal.y_pos + cal.cell_height),
+            INK_THRESHOLD,
+        )
+        .unwrap_or_else(|| {
+            panic!(
+                "{config} scale={scale} {} 同字形参照未检测到墨迹",
+                cell.name
+            )
+        });
+        let edge = |ink: InkBox| if cal.right_aligned { ink.x1 } else { ink.x0 };
+        let actual_edge = edge(cell.actual);
+        let reference_edge = edge(expected);
+        let error = logical_diff(actual_edge, reference_edge, scale);
+        max_err = max_err.max(error);
+        assert!(
+            error <= MAX_ERR_LOGICAL,
+            "{config} scale={scale:.2} {} 实际墨迹边 {actual_edge} 与独立同字形参照 {reference_edge} 差 {error:.2}px",
+            cell.name
+        );
+        if cal.header {
+            header = Some((actual_edge, reference_edge));
+        } else {
+            let (header_actual, header_reference) = header.expect("数据行必须有共同表头锚点");
+            let measured_delta = actual_edge as f32 - header_actual as f32;
+            let calibrated_side_bearing_delta = reference_edge as f32 - header_reference as f32;
+            let residual = (measured_delta - calibrated_side_bearing_delta).abs() / scale;
+            max_err = max_err.max(residual);
+            assert!(
+                residual <= MAX_ERR_LOGICAL,
+                "{config} scale={scale:.2} {} 扣除参照侧承后实际列边差 {residual:.2}px（实测差 {measured_delta:+.0}，独立参照差 {calibrated_side_bearing_delta:+.0} 物理px）",
+                cell.name
+            );
+            if cell.name == "列0-档位1" {
+                eprintln!(
+                    "{config} scale={scale:.2} HHH/888 实际墨迹差={measured_delta:+.0} 物理px，独立参照差={calibrated_side_bearing_delta:+.0} 物理px，扣除后差={residual:.2} 逻辑px"
+                );
+            }
+        }
+    }
+    eprintln!(
+        "{config} scale={scale:.2} 共 {} 个独立绘制参照，最大实际边差 {max_err:.2} 逻辑px",
+        cells.len()
+    );
+    probe.set_calibration_cells(ModelRc::default());
+}
+
 #[test]
 fn meta_card_row_baseline_alignment() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -349,7 +580,7 @@ fn meta_card_row_baseline_alignment() {
 
         // 第二行：matches_text(mono) 与 source(ui) 基线一致
         let mut d_match = base_detail();
-        d_match.matches_text = "RULE".into();
+        d_match.matches_text = "HHH".into();
         data.set_detail(d_match);
         let match_box = diff_box_in_range(
             &draw(),
@@ -385,10 +616,11 @@ fn meta_card_row_baseline_alignment() {
         // 第二行：长匹配规则截断但不挤压/重叠右侧来源，且基线仍一致
         let mut d_long = base_detail();
         d_long.matches_text =
-            "LONG-RULE-PATTERN-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789".into();
+            "HHH-QUERY-LONG-RULE-PATTERN-0123456789-ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789".into();
         data.set_detail(d_long);
+        let long_frame = draw();
         let long_box = diff_box_in_range(
-            &draw(),
+            &long_frame,
             &base,
             scale,
             (260.0, 52.0),
@@ -396,7 +628,21 @@ fn meta_card_row_baseline_alignment() {
             INK_THRESHOLD,
         )
         .unwrap_or_else(|| panic!("信息卡长匹配规则 scale={scale} 未检测到墨迹"));
-        let long_err = logical_diff(long_box.y1, source_box.y1, scale);
+        // 整串的 Q 下伸越过基线；只在与短样本相同的 HHH 前缀上量基线。
+        let head = diff_box_in_range(
+            &long_frame,
+            &base,
+            scale,
+            (260.0, 52.0),
+            ((match_box.x1 as f32 + 0.5) / scale, 260.0),
+            INK_THRESHOLD,
+        )
+        .expect("长匹配规则应显示开头的基线样本");
+        let long_err = logical_diff(head.y1, source_box.y1, scale);
+        eprintln!(
+            "信息卡 scale={scale:.2}：长串整体底={}，前缀底={}，来源基线样本底={}，基线差={long_err:.2} 逻辑 px",
+            long_box.y1, head.y1, source_box.y1
+        );
         assert!(
             long_err <= MAX_ERR_LOGICAL,
             "信息卡长匹配规则 scale={scale:.2} 基线差 {long_err:.2}px 超出 ±{MAX_ERR_LOGICAL}px"
@@ -499,6 +745,7 @@ fn price_table_column_alignment() {
 
     for &scale in SCALES {
         for &(name, width, has_sched, has_cache) in &configs {
+            let mut measured = Vec::new();
             set_size(probe.window(), scale, width, 732);
 
             let blank_overrides: Vec<(&str, &str)> = header_keys
@@ -521,6 +768,11 @@ fn price_table_column_alignment() {
             let bg_off = [BLANK; 5];
             set_group(&data, has_sched, BLANK, bg_t0, bg_t1, bg_off);
             let base = draw();
+            assert!(
+                (probe.get_rendered_width() - width as f32).abs() <= MAX_ERR_LOGICAL,
+                "{name} scale={scale} 实际定价页宽 {}，期望 {width}",
+                probe.get_rendered_width()
+            );
 
             // 列 0（“档位”，左对齐）：表头左缘与普通档位行左缘差 ≤ 0.5 逻辑 px
             let mut tier_hdr_overrides = blank_overrides.clone();
@@ -535,6 +787,18 @@ fn price_table_column_alignment() {
                 INK_THRESHOLD,
             )
             .unwrap_or_else(|| panic!("{name} scale={scale} 档位表头未检测到墨迹"));
+            let left = TextHorizontalAlignment::Left;
+            let h0_box = column_box(&probe, "HHH", h0, scale, left);
+            measured.push(MeasuredCell::new(
+                "档位-表头".into(),
+                (h0_box, h0_box),
+                h0,
+                true,
+                true,
+                BLANK,
+                left,
+            ));
+            let header_left = h0_box.edge(left);
 
             apply_ascii_labels(&blank_overrides);
             set_group(&data, has_sched, "888", bg_t0, bg_t1, bg_off);
@@ -548,12 +812,21 @@ fn price_table_column_alignment() {
             )
             .unwrap_or_else(|| panic!("{name} scale={scale} 档位数据未检测到墨迹"));
 
-            let left_err = logical_diff(h0.x0, d0.x0, scale);
+            let d0_box = column_box(&probe, "888", d0, scale, left);
+            measured.push(MeasuredCell::new(
+                "档位-普通行".into(),
+                (h0_box, d0_box),
+                d0,
+                false,
+                true,
+                BLANK,
+                left,
+            ));
+            let data_left = d0_box.edge(left);
+            let left_err = (header_left - data_left).abs();
             assert!(
                 left_err <= MAX_ERR_LOGICAL,
-                "{name} scale={scale:.2} 档位列左缘差 {left_err:.2}px (header={}, data={}) 超出 ±{MAX_ERR_LOGICAL}px",
-                h0.x0,
-                d0.x0
+                "{name} scale={scale:.2} 档位列左缘差 {left_err:.2}px (header={header_left}, data={data_left}) 超出 ±{MAX_ERR_LOGICAL}px"
             );
 
             // 7 个右对齐数值列：表头右缘与档位 1、档位 2 及空闲行右缘差 ≤ 0.5 逻辑 px
@@ -571,6 +844,18 @@ fn price_table_column_alignment() {
                     INK_THRESHOLD,
                 )
                 .unwrap_or_else(|| panic!("{name} scale={scale} 表头列 {col}({key}) 未检测到墨迹"));
+                let right = TextHorizontalAlignment::Right;
+                let h_box = column_box(&probe, "HHH", h, scale, right);
+                measured.push(MeasuredCell::new(
+                    format!("列{col}-表头"),
+                    (h_box, h_box),
+                    h,
+                    true,
+                    true,
+                    BLANK,
+                    right,
+                ));
+                let header_right = h_box.edge(right);
 
                 apply_ascii_labels(&blank_overrides);
                 let mut t0 = bg_t0;
@@ -587,12 +872,27 @@ fn price_table_column_alignment() {
                 .unwrap_or_else(|| {
                     panic!("{name} scale={scale} 档位1 列 {col}({key}) 未检测到墨迹")
                 });
-                let err1 = logical_diff(h.x1, d1.x1, scale);
+                let d1_box = column_box(&probe, "888", d1, scale, right);
+                measured.push(MeasuredCell::new(
+                    format!("列{col}-档位1"),
+                    (h_box, d1_box),
+                    d1,
+                    false,
+                    false,
+                    bg_t0[col],
+                    right,
+                ));
+                let tier1_right = d1_box.edge(right);
+                let err1 = (header_right - tier1_right).abs();
+                if col == 0 {
+                    eprintln!(
+                        "{name} scale={scale:.2}：首数值列墨迹右缘={}/{} 物理 px，排版右缘={header_right:.2}/{tier1_right:.2} 逻辑 px",
+                        h.x1, d1.x1
+                    );
+                }
                 assert!(
                     err1 <= MAX_ERR_LOGICAL,
-                    "{name} scale={scale:.2} 列 {col}({key}) 档位1右缘差 {err1:.2}px (header={}, data={}) 超出 ±{MAX_ERR_LOGICAL}px",
-                    h.x1,
-                    d1.x1
+                    "{name} scale={scale:.2} 列 {col}({key}) 档位1右缘差 {err1:.2}px (header={header_right}, data={tier1_right}) 超出 ±{MAX_ERR_LOGICAL}px"
                 );
 
                 let mut t1 = bg_t1;
@@ -609,12 +909,21 @@ fn price_table_column_alignment() {
                 .unwrap_or_else(|| {
                     panic!("{name} scale={scale} 档位2 列 {col}({key}) 未检测到墨迹")
                 });
-                let err2 = logical_diff(h.x1, d2.x1, scale);
+                let d2_box = column_box(&probe, "888", d2, scale, right);
+                measured.push(MeasuredCell::new(
+                    format!("列{col}-档位2"),
+                    (h_box, d2_box),
+                    d2,
+                    false,
+                    false,
+                    bg_t1[col],
+                    right,
+                ));
+                let tier2_right = d2_box.edge(right);
+                let err2 = (header_right - tier2_right).abs();
                 assert!(
                     err2 <= MAX_ERR_LOGICAL,
-                    "{name} scale={scale:.2} 列 {col}({key}) 档位2右缘差 {err2:.2}px (header={}, data={}) 超出 ±{MAX_ERR_LOGICAL}px",
-                    h.x1,
-                    d2.x1
+                    "{name} scale={scale:.2} 列 {col}({key}) 档位2右缘差 {err2:.2}px (header={header_right}, data={tier2_right}) 超出 ±{MAX_ERR_LOGICAL}px"
                 );
 
                 if has_sched && col >= 2 {
@@ -632,15 +941,25 @@ fn price_table_column_alignment() {
                     .unwrap_or_else(|| {
                         panic!("{name} scale={scale} 空闲行 列 {col}({key}) 未检测到墨迹")
                     });
-                    let err_off = logical_diff(h.x1, doff.x1, scale);
+                    let off_box = column_box(&probe, "888", doff, scale, right);
+                    measured.push(MeasuredCell::new(
+                        format!("列{col}-空闲行"),
+                        (h_box, off_box),
+                        doff,
+                        false,
+                        true,
+                        bg_off[col - 2],
+                        right,
+                    ));
+                    let off_right = off_box.edge(right);
+                    let err_off = (header_right - off_right).abs();
                     assert!(
                         err_off <= MAX_ERR_LOGICAL,
-                        "{name} scale={scale:.2} 列 {col}({key}) 空闲行右缘差 {err_off:.2}px (header={}, data={}) 超出 ±{MAX_ERR_LOGICAL}px",
-                        h.x1,
-                        doff.x1
+                        "{name} scale={scale:.2} 列 {col}({key}) 空闲行右缘差 {err_off:.2}px (header={header_right}, data={off_right}) 超出 ±{MAX_ERR_LOGICAL}px"
                     );
                 }
             }
+            assert_calibrated_edges(&probe, scale, name, &measured);
         }
     }
 }

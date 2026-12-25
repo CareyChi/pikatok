@@ -993,9 +993,11 @@ fn new_badge_spacing_and_vertical_alignment_across_scales() {
 
     let surface = color_rgb(theme.get_surface());
     let badge_bg = color_rgb(theme.get_badge_new());
-    let title_h_logical = theme.get_titlebar_height();
+    let title_h_logical = theme.get_titlebar_height() - theme.get_border_width();
+    let frame_border = theme.get_border_width();
     let logical_w = 1085.0_f32;
     let logical_h = 732.0_f32;
+    let mut measurements = Vec::new();
 
     for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
         win.window()
@@ -1052,15 +1054,22 @@ fn new_badge_spacing_and_vertical_alignment_across_scales() {
             .expect("应测到 New 标签精确下缘");
 
         // 在标签内部按列收集可见墨迹，最左连续段为箭头，其余为 "New"
+        // 白字和外侧 surface 同色；排除圆角覆盖区，只比较矩形平直区域中的前景墨迹。
+        let radius = (theme.get_radius_control() * scale).ceil() as usize;
+        let column_has_ink = |x: usize| {
+            (badge_t + 1..badge_b).any(|y| {
+                (x - badge_l >= radius && badge_r - x >= radius
+                    || y - badge_t >= radius && badge_b - y >= radius)
+                    && rgb_dist(px(x, y), badge_bg) > 32
+            })
+        };
         let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut x = badge_l + 1;
         while x < badge_r {
-            let has_ink = (badge_t + 1..badge_b).any(|y| rgb_dist(px(x, y), badge_bg) > 32);
+            let has_ink = column_has_ink(x);
             if has_ink {
                 let start = x;
-                while x + 1 < badge_r
-                    && (badge_t + 1..badge_b).any(|y| rgb_dist(px(x + 1, y), badge_bg) > 32)
-                {
+                while x + 1 < badge_r && column_has_ink(x + 1) {
                     x += 1;
                 }
                 runs.push((start, x));
@@ -1079,15 +1088,6 @@ fn new_badge_spacing_and_vertical_alignment_across_scales() {
         let gap = (text_l - arrow_r - 1) as f64 / s;
         let left_pad = (arrow_l - badge_l) as f64 / s;
         let right_pad = (badge_r - text_r) as f64 / s;
-        assert!(
-            (gap - 3.0).abs() <= 0.75,
-            "缩放 {scale} 下箭头与文字可见间距应为 3 ± 0.75 逻辑 px：实测 {gap:.2} (arrow_r={arrow_r}, text_l={text_l})"
-        );
-        assert!(
-            (left_pad - right_pad).abs() <= 0.75,
-            "缩放 {scale} 下 New 标签左右可见留白差应 ≤ 0.75 逻辑 px：left={left_pad:.2}, right={right_pad:.2}"
-        );
-
         let badge_cy = (badge_t + badge_b + 1) as f64 / 2.0 / s;
         let (arrow_t, arrow_b) = measure_ink_y_bounds(
             &pixels,
@@ -1113,14 +1113,35 @@ fn new_badge_spacing_and_vertical_alignment_across_scales() {
         let (name_t, name_b) = measure_ink_y_bounds(
             &pixels,
             w,
-            name_x_start..badge_l,
-            1..title_h - 1,
+            name_x_start..badge_l - (theme.get_space_8() * scale / 2.0).round() as usize,
+            (frame_border * scale).ceil() as usize..title_h,
             surface,
             16,
         )
         .expect("应测到 Pikatok 文字垂直墨迹");
         let name_cy = (name_t + name_b + 1) as f64 / 2.0 / s;
 
+        println!(
+            "New @{scale}: gap={gap:.2} pads={left_pad:.2}/{right_pad:.2} centers: badge={badge_cy:.2} name={name_cy:.2} text={text_cy:.2} arrow={arrow_cy:.2}"
+        );
+        measurements.push((
+            scale, gap, left_pad, right_pad, badge_cy, name_cy, text_cy, arrow_cy,
+        ));
+    }
+
+    for (scale, gap, left_pad, right_pad, badge_cy, name_cy, text_cy, arrow_cy) in measurements {
+        assert!(
+            (gap - 3.0).abs() <= 0.75,
+            "缩放 {scale} 下箭头与文字可见间距应为 3 ± 0.75 逻辑 px：实测 {gap:.2}"
+        );
+        assert!(
+            (left_pad - right_pad).abs() <= 0.75,
+            "缩放 {scale} 下 New 标签左右可见留白差应 ≤ 0.75 逻辑 px：left={left_pad:.2}, right={right_pad:.2}"
+        );
+        assert!(
+            (left_pad - 5.0).abs() <= 0.75 && (right_pad - 5.0).abs() <= 0.75,
+            "缩放 {scale} 下 New 标签两侧应各留 5 逻辑 px：left={left_pad:.2}, right={right_pad:.2}"
+        );
         assert!(
             (badge_cy - name_cy).abs() <= 0.5,
             "缩放 {scale} 下 New 标签与 Pikatok 垂直中心差应 ≤ 0.5 逻辑 px：badge={badge_cy:.2}, name={name_cy:.2}"

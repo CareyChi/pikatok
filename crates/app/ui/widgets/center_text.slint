@@ -10,6 +10,14 @@ export component CenterText {
     in property <TextHorizontalAlignment> horizontal-alignment: left;
     in property <TextOverflow> overflow: clip;
     out property <length> text-width: i-text.preferred-width;
+    // 紧凑表格的字形占据包含上下边缘抗锯齿的整物理像素包络。
+    in property <bool> enclose-cap: false;
+    // 叠在滑块底上的文字按物理行边界求中心；两等距边缘选上方，以免半像素再次向下舍入。
+    in property <bool> align-painted-row: false;
+    private property <length> row-center: self.absolute-position.y + self.height / 2;
+    private property <length> painted-center: (Math.ceil(self.absolute-position.y / 1phx - 0.5) + Math.ceil((self.absolute-position.y + self.height) / 1phx - 0.5)) * 1phx / 2;
+    out property <length> cap-height: i-text.font-metrics.cap-height;
+    out property <length> descent: abs(i-text.font-metrics.descent);
 
     preferred-width: i-text.preferred-width;
     preferred-height: i-text.preferred-height;
@@ -20,7 +28,11 @@ export component CenterText {
         x: 0px;
         y: root.font-family == Theme.font_mono
             ? Theme.mono-shift(root.font-size)
-            : Theme.text-shift(root.font-size);
+            : root.enclose-cap && root.cap-height > 0px
+                ? Theme.enclosed-cap-shift(root.font-size, root.cap-height, root.absolute-position.y + root.height / 2, 1phx)
+            : root.align-painted-row
+                ? Theme.centered-ui-shift(root.font-size, root.painted-center, 1phx) + root.painted-center - root.row-center
+                : Theme.centered-ui-shift(root.font-size, root.row-center, 1phx);
         width: 100%;
         height: 100%;
         text: root.text;

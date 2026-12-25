@@ -112,6 +112,7 @@ component QuotaColumn inherits Rectangle {
         spacing: Theme.space_4;
 
         i-label := CenterText {
+            height: parent.height;
             text: root.view.label;
             color: root.dimmed ? Theme.text_dim : Theme.text;
             font-size: Theme.font_size_sm;
@@ -123,6 +124,7 @@ component QuotaColumn inherits Rectangle {
         }
 
         i-countdown := CenterText {
+            height: parent.height;
             text: root.countdown-text;
             color: root.dimmed ? Theme.text_dim : Theme.text;
             font-size: Theme.font_size_sm;

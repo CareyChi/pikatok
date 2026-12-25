@@ -73,7 +73,7 @@ export component TextField {
             // 与组件的 text 双向绑定
             text <=> root.text;
             x: Theme.space_12;
-            y: Theme.text-shift(Theme.font_size_md);
+            y: Theme.centered-ui-shift(Theme.font_size_md, root.absolute-position.y + root.height / 2, 1phx);
             width: root.width - Theme.space_12 * 2;
             height: Theme.control_height;
             font-size: Theme.font_size_md;

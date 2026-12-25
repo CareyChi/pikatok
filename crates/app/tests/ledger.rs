@@ -2432,7 +2432,7 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
     advance(&mut now, 200);
     let button_state = |win: &probe::CollapseProbe, sw: &Rc<MinimalSoftwareWindow>| {
         let theme = win.global::<probe::Theme>();
-        let surface = color_rgb(theme.get_surface());
+        let toolbar_bg = color_rgb(theme.get_bg());
         let text = color_rgb(theme.get_text());
         let view_y = win.get_view_y().round() as usize;
         let toolbar_h = (theme.get_control_height() + theme.get_space_16()).round() as usize;
@@ -2447,7 +2447,7 @@ fn verify_scroll_collapse(sw: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) 
                 if rgb == text {
                     has_exact_text = true;
                 }
-                if rgb != surface {
+                if rgb != toolbar_bg {
                     has_visible_change = true;
                 }
             }

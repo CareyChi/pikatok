@@ -484,28 +484,26 @@ fn bundled_plugin_aliases_reprice_previously_unknown_history() {
             .recv_timeout(std::time::Duration::from_secs(4)),
         Ok(ChangeSignal::RollupRebuilt)
     ));
-    let mut expected = 0usize;
+    let mut pairs = vec![];
+    let mut ids = vec![];
     for &(id, text) in app::resources::builtin_plugins() {
-        let Some(prices) = plugin::parse_manifest(text).unwrap().plugin.prices_json else {
+        let Some(pricing) = plugin::parse_manifest(text).unwrap().pricing else {
             continue;
         };
         let mut records = vec![];
-        for m in parse_price_table(&prices).unwrap().models {
-            let alias = format!("{}-p", m.id);
-            if !m.matches.contains(&alias) {
-                continue;
-            }
-            for name in [&m.id, &alias] {
-                let mut row =
-                    synthetic_record(records.len() as u64 + 1, None, name, 1_000_000, 500_000);
+        for mapping in pricing.model_map {
+            let Some(alias) = mapping.name else { continue };
+            for name in [&alias, &mapping.model] {
+                let mut row = synthetic_record(records.len() as u64 + 1, None, name, 10_000, 5_000);
                 row.plugin_id = id.into();
                 row.ts = "2026-12-19T12:00:00Z".parse().unwrap();
-                row.tokens.cache_read = 100_000;
+                row.tokens.cache_read = 1_000;
                 records.push((row, DuplicatePolicy::Ignore));
             }
+            pairs.push((id, alias, mapping.model));
         }
         if !records.is_empty() {
-            // 已卸载且没有任何计价来源时导入的旧样本，新版本私价仍应补价。
+            // 在没有价格表时导入已卸载插件的历史，更新后仍应按其映射补价。
             writer
                 .sender
                 .send(WriteRequest::PluginRegistered {
@@ -517,7 +515,7 @@ fn bundled_plugin_aliases_reprice_previously_unknown_history() {
                 writer.signals.recv().unwrap(),
                 ChangeSignal::PluginChanged { .. }
             ));
-            expected += records.len();
+            ids.push(id.to_owned());
             let mut file = synthetic_file();
             file.plugin_id = id.into();
             writer
@@ -538,24 +536,52 @@ fn bundled_plugin_aliases_reprice_previously_unknown_history() {
             |r| r.get(0),
         )
         .unwrap();
-    assert!(expected >= 32);
-    assert_eq!(unknown, expected);
+    assert!(pairs.len() >= 32, "必须覆盖内置插件的显式别名");
+    assert_eq!(unknown, pairs.len() * 2);
+    // 启用后才装入该插件的 model_map；所有旧行此前都已写入而且确实未定价。
+    for id in &ids {
+        writer
+            .sender
+            .send(WriteRequest::PluginRegistered {
+                id: id.clone(),
+                installed: Some(true),
+            })
+            .unwrap();
+    }
+    wait_signals(&writer.signals, ids.len(), |s| {
+        matches!(s, ChangeSignal::PluginChanged { .. })
+    });
+
     let report =
         app::pricing_sync::sync_pricing(&dir.0, &db, &writer.sender, &writer.signals).unwrap();
     assert!(report.plugin_price_errors.is_empty());
-    let matched:usize=reader.query_row("SELECT count(*) FROM usage_events a JOIN usage_events b ON b.plugin_id=a.plugin_id AND b.model=a.model||'-p' WHERE a.cost=b.cost AND a.currency=b.currency AND a.cost>0",[],|r|r.get(0)).unwrap();
-    assert_eq!(matched * 2, expected);
-    // 已定价的两个采集插件先手动关闭，再确认卸载，即使重启也不移除它们的内嵌私价。
-    let ids = app::resources::builtin_plugins()
-        .iter()
-        .filter_map(|(id, text)| {
-            plugin::parse_manifest(text)
-                .unwrap()
-                .plugin
-                .prices_json
-                .map(|_| id.to_string())
-        })
-        .collect::<Vec<_>>();
+    let priced: usize = reader
+        .query_row(
+            "SELECT count(*) FROM usage_events WHERE cost > 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(priced, unknown, "所有历史样本都必须重新得到正金额");
+    for (id, alias, canonical) in &pairs {
+        let matched: bool = reader
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM usage_events a JOIN usage_events b
+             ON b.plugin_id=a.plugin_id AND b.model=?3
+             WHERE a.plugin_id=?1 AND a.model=?2 AND a.cost=b.cost
+             AND a.currency=b.currency AND a.cost>0)",
+                [*id, alias.as_str(), canonical.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(matched, "{id}: {alias} 的历史金额与币种应等于 {canonical}");
+    }
+    println!(
+        "{} 个插件、{} 个显式别名；补价前 {unknown} 条未知，补价后每对金额与币种均相同",
+        ids.len(),
+        pairs.len()
+    );
+    // 手动关闭、卸载和重启不应抹去历史快照。
     let total = || {
         reader
             .query_row("SELECT sum(cost) FROM usage_events", [], |r| {
@@ -565,13 +591,6 @@ fn bundled_plugin_aliases_reprice_previously_unknown_history() {
     };
     let by_total = total();
     for id in &ids {
-        writer
-            .sender
-            .send(WriteRequest::PluginRegistered {
-                id: id.clone(),
-                installed: Some(true),
-            })
-            .unwrap();
         writer
             .sender
             .send(WriteRequest::PluginState {
@@ -587,7 +606,7 @@ fn bundled_plugin_aliases_reprice_previously_unknown_history() {
             })
             .unwrap();
     }
-    wait_signals(&writer.signals, ids.len() * 2, |s| {
+    wait_signals(&writer.signals, ids.len(), |s| {
         matches!(s, ChangeSignal::PluginChanged { .. })
     });
     app::pricing_sync::sync_pricing(&dir.0, &db, &writer.sender, &writer.signals).unwrap();

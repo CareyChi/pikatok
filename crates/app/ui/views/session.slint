@@ -287,7 +287,7 @@ component TranscriptRow inherits Rectangle {
                 alignment: start;
                 Avatar { plugin-id: root.plugin-id; plugin-badge: root.plugin-badge; cross-axis-self-alignment: center; }
                 Ink { text: root.plugin-name == "" ? @tr("助手") : root.plugin-name; font-weight: Theme.font_weight_strong; horizontal-stretch: 0; }
-                NumText { text: root.entry.meta; color: Theme.text_dim; font-size: Theme.font_size_sm; horizontal-stretch: 0; horizontal-alignment: left; overflow: elide; }
+                NumText { text: root.entry.meta; color: Theme.text_dim; font-size: Theme.font_size_sm; ref-size: Theme.font_size_sm; horizontal-stretch: 0; horizontal-alignment: left; overflow: elide; }
             }
             if root.k == 2 || root.k == 3 || root.k == 4 : Rectangle {
                 private property <float> hover_t: tap.has-hover ? 1 : 0;
@@ -317,10 +317,10 @@ component TranscriptRow inherits Rectangle {
                         width: Theme.space_8; height: Theme.space_8; border-radius: self.width/2; cross-axis-self-alignment: center;
                         background: root.entry.failed ? Theme.low_text : root.entry.state == 1 ? Theme.text_dim : root.entry.state == 2 ? Theme.charge : Theme.ok;
                     }
-                    if root.k == 3 : NumText { text: root.entry.text; color: Theme.text; font-size: Theme.font_size_sm; horizontal-stretch: 1; overflow: elide; }
+                    if root.k == 3 : NumText { text: root.entry.text; color: Theme.text; font-size: Theme.font_size_sm; ref-size: Theme.font_size_sm; horizontal-stretch: 1; overflow: elide; }
                     if root.k != 3 : Ink { text: root.entry.text; horizontal-stretch: 1; }
                     if root.entry.meta != "" : Ink { text: root.entry.meta; color: Theme.text_dim; max-width: root.inner * 0.4; horizontal-stretch: 0; }
-                    if root.entry.extra != "" : NumText { text: root.entry.extra; color: root.entry.failed ? Theme.low_text : Theme.text_mid; font-size: Theme.font_size_sm; horizontal-stretch: 0; overflow: elide; }
+                    if root.entry.extra != "" : NumText { text: root.entry.extra; color: root.entry.failed ? Theme.low_text : Theme.text_mid; font-size: Theme.font_size_sm; ref-size: Theme.font_size_sm; horizontal-stretch: 0; overflow: elide; }
                     Ink { text: "›"; width: Theme.icon_size; transform-rotation: root.entry.expanded ? 90deg : 0deg; animate transform-rotation { duration: Theme.motion_popup; } }
                 }
                 tap := ReleaseTouchArea { mouse-cursor: pointer; clicked => { SessionData.activate_row(root.k, root.entry.turn, root.entry.item); } }
@@ -722,17 +722,17 @@ export component SessionPanel inherits Rectangle {
             HorizontalLayout {
                 horizontal-stretch: 0; spacing: Theme.space_8;
                 Ink { text: @tr("实际消耗"); color: Theme.text_dim; horizontal-stretch: 0; }
-                NumText { text: SessionData.cost; color: Theme.text; font-size: Theme.font_size_sm; font-weight: Theme.font_weight_strong; horizontal-stretch: 0; }
+                NumText { text: SessionData.cost; color: Theme.text; font-size: Theme.font_size_sm; ref-size: Theme.font_size_sm; font-weight: Theme.font_weight_strong; horizontal-stretch: 0; }
             }
             HorizontalLayout {
                 horizontal-stretch: 0; spacing: Theme.space_8;
                 Ink { text: @tr("Token"); color: Theme.text_dim; horizontal-stretch: 0; }
-                NumText { text: SessionData.tokens; color: Theme.text; font-size: Theme.font_size_sm; font-weight: Theme.font_weight_strong; horizontal-stretch: 0; }
+                NumText { text: SessionData.tokens; color: Theme.text; font-size: Theme.font_size_sm; ref-size: Theme.font_size_sm; font-weight: Theme.font_weight_strong; horizontal-stretch: 0; }
             }
             HorizontalLayout {
                 horizontal-stretch: 0; spacing: Theme.space_8;
                 Ink { text: @tr("命中率"); color: Theme.text_dim; horizontal-stretch: 0; }
-                NumText { text: SessionData.hit_rate; color: Theme.text; font-size: Theme.font_size_sm; font-weight: Theme.font_weight_strong; horizontal-stretch: 0; }
+                NumText { text: SessionData.hit_rate; color: Theme.text; font-size: Theme.font_size_sm; ref-size: Theme.font_size_sm; font-weight: Theme.font_weight_strong; horizontal-stretch: 0; }
             }
             HorizontalLayout {
                 horizontal-stretch: 0;

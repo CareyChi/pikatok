@@ -468,6 +468,16 @@ fn check_hover_tip_component_wraps_and_animates() {
     });
 }
 
+// 行的悬停淡出与提示框淡出时长不同。用同一帧同一扫描线的框外空白作对照。
+fn tip_edge_and_background(
+    pixels: &[Rgb8Pixel],
+    width: usize,
+    tip: (usize, usize, usize, usize),
+) -> (Rgb8Pixel, Rgb8Pixel) {
+    let row = tip.1 * width;
+    (pixels[row + (tip.0 + tip.2) / 2], pixels[row + tip.0 - 6])
+}
+
 fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
     install_platform();
     with_frozen_clock(|advance| {
@@ -665,17 +675,20 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
             }
             advance(60);
             let mid_out = render_pixels(lw as usize, lh as usize);
-            let mid_out_px = mid_out[tip_box.1 * lw as usize + (tip_box.0 + tip_box.2) / 2];
-            if dist(mid_out_px, surface) <= 5 {
+            let (mid_out_px, row_px) = tip_edge_and_background(&mid_out, lw as usize, tip_box);
+            if dist(mid_out_px, [row_px.r, row_px.g, row_px.b]) <= 5 {
                 failures.push(format!(
                     "60ms 渐隐途中提示框仍应保留在原位置：{mid_out_px:?}"
                 ));
             }
             advance(60);
             let after_out = render_pixels(lw as usize, lh as usize);
-            let after_out_px = after_out[tip_box.1 * lw as usize + (tip_box.0 + tip_box.2) / 2];
-            if !near(after_out_px, surface, 5) {
-                failures.push(format!("120ms 渐隐结束后提示框应消失：{after_out_px:?}"));
+            let (after_out_px, row_px) = tip_edge_and_background(&after_out, lw as usize, tip_box);
+            println!("120ms 提示框上边缘 {after_out_px:?}，同一行底色 {row_px:?}");
+            if after_out_px != row_px {
+                failures.push(format!(
+                    "120ms 渐隐结束后提示边框应还原到同一行底色：{after_out_px:?} / {row_px:?}"
+                ));
             }
         }
 
@@ -1017,17 +1030,17 @@ fn check_notice_tip_cleared_on_reload_and_reenter() {
         );
         advance(60);
         let mid_out = render_pixels(lw as usize, lh as usize);
-        let mid_out_px = mid_out[tip_box.1 * lw as usize + (tip_box.0 + tip_box.2) / 2];
+        let (mid_out_px, row_px) = tip_edge_and_background(&mid_out, lw as usize, tip_box);
         assert!(
-            dist(mid_out_px, surface) > 5,
+            dist(mid_out_px, [row_px.r, row_px.g, row_px.b]) > 5,
             "60ms 渐隐途中提示框应仍保留在原位置：{mid_out_px:?}"
         );
         advance(60);
         let after_out = render_pixels(lw as usize, lh as usize);
-        let after_out_px = after_out[tip_box.1 * lw as usize + (tip_box.0 + tip_box.2) / 2];
+        let (after_out_px, row_px) = tip_edge_and_background(&after_out, lw as usize, tip_box);
         assert!(
-            near(after_out_px, surface, 5),
-            "120ms 渐隐结束后提示框应消失：{after_out_px:?}"
+            after_out_px == row_px,
+            "120ms 渐隐结束后提示边框应还原到同一行底色：{after_out_px:?} / {row_px:?}"
         );
 
         // 2. 切离设置页并模拟残留 notice_tip，重新进入设置页时应清空且不显示旧提示

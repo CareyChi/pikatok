@@ -659,7 +659,7 @@ fn production_motion_frames() {
         let yellow = color(theme.get_charge());
         let hairline = color(theme.get_hairline());
         let bg = color(theme.get_bg());
-        let fill = color(theme.get_charge_off());
+        let fill = color(theme.get_select_soft());
         let range_y = (theme.get_titlebar_height() + theme.get_client_bar_height()).round() as u32;
         let range_crop = (0, range_y, 900, 44);
         let geom = RangeRowGeometry::from_theme(&theme, range_y, scale);
@@ -775,6 +775,7 @@ fn production_motion_frames() {
                 let mid = ((start.0 + target.0) * 0.5, (start.1 + target.1) * 0.5);
                 match time {
                     45 => {
+                        println!("{scale}× 45ms：强调条 {ends:?}，选中底可见高 {fill_height}");
                         assert!(
                             ends.0 > 0 && ends.1 as f32 > start.1,
                             "45ms 时强调条应已开始向右滑动：{ends:?}"
@@ -821,7 +822,13 @@ fn production_motion_frames() {
         );
         let (w, _, rgb) = rig.draw((0, 40, 425, 73), scale);
         assert_eq!(
-            pixel(w, &rgb, scale, 254., 3.),
+            pixel(
+                w,
+                &rgb,
+                scale,
+                clients.get_all_button_width() + 2.5 * clients.get_button_width(),
+                3.,
+            ),
             fill,
             "最终新项顶边以内必须已填满"
         );

@@ -193,7 +193,8 @@ fn diff_rows_in_range(
 }
 
 const BLANK: &str = " ";
-const SAMPLES: &[(&str, &str)] = &[("中文", "中文"), ("大写", "HHH"), ("数字", "0123")];
+// 用上下闭合的满框字作为中文基准，不把“文”等字的撇捺重心当成字体中心。
+const SAMPLES: &[(&str, &str)] = &[("中文", "国"), ("大写", "HHH"), ("数字", "0123")];
 const SCALES: &[f32] = &[1.0, 1.25, 1.5, 2.0];
 const MAX_CENTER_ERR_LOGICAL: f32 = 0.5;
 
@@ -215,6 +216,7 @@ fn widgets_vertical_centering() {
         (5, "NumText", 20.0, 28.0),
     ];
 
+    let mut failures = Vec::new();
     for &scale in SCALES {
         set_size(rig.window(), scale, 240, 120);
         for &(kind, name, top, height) in targets {
@@ -234,13 +236,13 @@ fn widgets_vertical_centering() {
                 println!(
                     "{name} [{label}] scale={scale:.2}: y={y0}..{y1}, ink_center={ink_center:.2}, expected={expected_center:.2}, err={err:+.2}px"
                 );
-                assert!(
-                    err.abs() <= MAX_CENTER_ERR_LOGICAL,
-                    "{name} [{label}] scale={scale:.2} 垂直中心偏差 {err:+.2} 逻辑 px 超出 ±{MAX_CENTER_ERR_LOGICAL}px"
-                );
+                if err.abs() > MAX_CENTER_ERR_LOGICAL {
+                    failures.push(format!("{name} [{label}] scale={scale:.2} 垂直中心偏差 {err:+.2} 逻辑 px 超出 ±{MAX_CENTER_ERR_LOGICAL}px"));
+                }
             }
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]
