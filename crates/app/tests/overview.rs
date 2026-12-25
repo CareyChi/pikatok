@@ -2512,7 +2512,7 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
     ])));
     let _ = render_rgb(adapter, size, true);
     let (_, row_rgb) = render_rgb(adapter, size, true);
-    const OK_COLOR: [u8; 3] = [0x1F, 0x8A, 0x55];
+    const OK_COLOR: [u8; 3] = [0x18, 0xA3, 0x5F];
     let mut bar_top = None;
     for y in 30..100_u32 {
         if (660..920_u32).any(|x| dist(pixel_at(&row_rgb, size.width, x, y), OK_COLOR) <= 12) {
