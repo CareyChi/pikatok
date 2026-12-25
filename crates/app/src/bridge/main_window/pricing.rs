@@ -743,6 +743,26 @@ fn save_model_change(
     merged.save_checked(path, current.as_deref()).map_err(error)
 }
 
+// 插件、日志模型名、总请求数、账本中未匹配模型的请求数。
+type ModelCounts = (String, String, u64, u64);
+
+fn model_counts(conn: &store::Connection) -> Result<Vec<ModelCounts>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT plugin_id, model, SUM(requests),
+                    SUM(CASE WHEN status = ?1 THEN requests ELSE 0 END)
+             FROM daily_rollup GROUP BY plugin_id, model ORDER BY plugin_id, model",
+        )
+        .map_err(|e| e.to_string())?;
+    let status = i64::from(::model::PricingStatus::UnpricedModel);
+    stmt.query_map([status], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+    })
+    .map_err(|e| e.to_string())?
+    .collect::<Result<Vec<_>, _>>()
+    .map_err(|e| e.to_string())
+}
+
 /// 在后台线程加载内置层、用户覆盖文件与未定价模型列表。
 fn load_pricing_snapshot(
     data_dir: &Path,
@@ -779,32 +799,20 @@ fn load_pricing_snapshot(
     if db_path.exists() {
         let conn = open_read_only(db_path).map_err(|e| e.to_string())?;
         // 两组共用每日汇总，按插件解析映射后再合并同名请求。
-        let mut stmt = conn
-            .prepare(
-                "SELECT plugin_id, model, SUM(requests)
-             FROM daily_rollup GROUP BY plugin_id, model ORDER BY plugin_id, model",
-            )
-            .map_err(|e| e.to_string())?;
-        counts = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
+        counts = model_counts(&conn)?;
     }
 
     let private_rows = std::collections::BTreeMap::new();
     let mut cached_sources = std::collections::BTreeMap::new();
     if db_path.exists() {
-        let plugins = crate::usage::load_plugin_registry(
+        // 整个注册表读取失败时，缺少的映射并不代表插件已停用。
+        // 保留上一次完整快照；单个插件价格无效仍由 apply_plugin_result 局部降级。
+        let (plugins, _) = crate::usage::load_plugin_registry(
             db_path,
             crate::resources::builtin_plugins(),
             &data_dir.join("plugins"),
         )
-        .map(|(plugins, _)| plugins)
-        .unwrap_or_else(|_| {
-            snapshot_errors.push(crate::tr!("读取插件定价失败"));
-            Vec::new()
-        });
+        .map_err(|_| crate::tr!("读取插件定价失败"))?;
         mapping.maps = crate::price_sources::model_maps(&plugins);
         let (official, third) =
             crate::price_sources::declared_sources(&plugins).unwrap_or_else(|error| {

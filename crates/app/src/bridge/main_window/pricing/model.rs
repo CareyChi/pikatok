@@ -262,15 +262,16 @@ impl MappingData {
     pub fn classify(
         &mut self,
         matcher: &pricing::PriceMatcher,
-        counts: Vec<(String, String, u64)>,
+        counts: Vec<super::ModelCounts>,
     ) -> Vec<UnpricedModelCount> {
         let mut unknown = HashMap::<String, u64>::new();
         let mut mapped = HashMap::<_, MappedRow>::new();
         let now = jiff::Timestamp::now();
-        for (plugin, name, count) in counts {
+        for (plugin, name, count, unpriced) in counts {
             let hit = matcher.resolve(&plugin, &name, now);
-            if hit.is_none() {
-                *unknown.entry(name.clone()).or_default() += count;
+            // 当前无法匹配且账本状态确为未匹配模型才列入；历史计价与其他状态不混入。
+            if hit.is_none() && unpriced > 0 {
+                *unknown.entry(name.clone()).or_default() += unpriced;
             }
             let missing = matcher.missing_target(&name);
             let (target, following) = match hit {

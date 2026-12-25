@@ -1430,7 +1430,11 @@ fn mapped_sorting_keyboard_and_exact_price_refresh() {
             ("unknown-vendor", 1),
         ]
         .into_iter()
-        .map(|(name, count)| ("plugin".to_string(), name.to_string(), count))
+        // 已有价格的请求也应计入估算与指定组；只有未定价组按账本状态过滤。
+        .map(|(name, count)| {
+            let unpriced = if name == "unknown-vendor" { count } else { 0 };
+            ("plugin".to_string(), name.to_string(), count, unpriced)
+        })
         .collect()
     };
     let matcher = loaded
@@ -1448,6 +1452,15 @@ fn mapped_sorting_keyboard_and_exact_price_refresh() {
         ["popular", "first", "second", "family-4.1-mini"]
     );
     assert_eq!(loaded.unpriced.len(), 1);
+    assert_eq!(
+        loaded
+            .mapping
+            .rows
+            .iter()
+            .map(|r| (r.requests, r.following))
+            .collect::<Vec<_>>(),
+        [(3, true), (2, true), (2, true), (9, false)]
+    );
     let mut state = PricingState::default();
     state.apply_loaded(loaded.clone(), today);
     state.select_unpriced_index(0);
@@ -1598,16 +1611,190 @@ fn missing_target_falls_back_to_plugin_map_or_unpriced() {
         .matcher(&loaded.effective, &loaded.overrides)
         .unwrap();
     assert!(matcher.missing_target("other"));
-    let unpriced = loaded.mapping.classify(
-        &matcher,
-        vec![
-            ("enabled".into(), "other".into(), 8),
-            ("disabled".into(), "other".into(), 2),
-        ],
-    );
+    let conn = store::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE daily_rollup(plugin_id TEXT, model TEXT, status INTEGER, requests INTEGER);
+         INSERT INTO daily_rollup VALUES
+            ('enabled', 'other', 1, 8),
+            ('disabled', 'other', 0, 9),
+            ('disabled', 'other', 1, 2),
+            ('disabled', 'other', 6, 4),
+            ('disabled', 'historical', 0, 301);",
+    )
+    .unwrap();
+    let counts = super::model_counts(&conn).unwrap();
+    assert_eq!(counts[1], ("disabled".into(), "other".into(), 15, 2));
+    let unpriced = loaded.mapping.classify(&matcher, counts);
     assert_eq!(unpriced.len(), 1);
+    assert_eq!(unpriced[0].model, "other");
     assert_eq!(unpriced[0].requests, 2);
     assert!(loaded.mapping.rows.is_empty());
+}
+
+#[test]
+fn snapshot_classifies_ledger_and_retains_mapping_after_registry_failure() {
+    use super::{BackgroundEvent, SnapshotReload, load_pricing_snapshot};
+    use pricing::{MatchKind, ModelLink, OverrideData};
+
+    crate::resources::init_from_repository();
+    let dir = crate::logging::tests::TempDir::new();
+    let db_path = dir.path().join("usage.db");
+    let data_dir = dir.path();
+    let plugin_dir = data_dir.join("plugins");
+    let plugin = plugin_dir.join("paper-observatory");
+    fs::create_dir_all(&plugin).unwrap();
+    let manifest = concat!(
+        include_str!("../../../../../ingest/tests/fixtures/synthetic/plugin.toml"),
+        "\n[[pricing.model_map]]\nname = 'paper-opaque-alias'\nmodel = 'example-mini'\n",
+    );
+    fs::write(plugin.join("plugin.toml"), manifest).unwrap();
+    OverrideData {
+        prices: sample_builtin_table(),
+        links: vec![ModelLink {
+            model: "paper-manual-follow".into(),
+            target: "example-mini".into(),
+        }],
+    }
+    .save_checked(&crate::pricing_sync::overrides_path(data_dir), None)
+    .unwrap();
+
+    let conn = store::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE daily_rollup(plugin_id TEXT, model TEXT, status INTEGER, requests INTEGER);
+         CREATE TABLE plugins(
+            id TEXT, enabled INTEGER, approved_digest TEXT, extra_roots TEXT,
+            usage_digest TEXT, dedup_digest TEXT, approved_access TEXT, last_detected INTEGER
+         );
+         INSERT INTO daily_rollup VALUES
+            ('paper-observatory', 'paper-opaque-alias', 0, 100),
+            ('paper-observatory', 'paper-opaque-alias', 1, 3),
+            ('isolated-plugin', 'paper-opaque-alias', 0, 21),
+            ('isolated-plugin', 'paper-opaque-alias', 1, 4),
+            ('isolated-plugin', 'paper-opaque-alias', 6, 12),
+            ('isolated-plugin', 'paper-retired-name', 0, 300),
+            ('isolated-plugin', 'paper-unknown-name', 1, 2),
+            ('isolated-plugin', 'paper-unknown-name', 1, 5),
+            ('paper-observatory', 'paper-manual-follow', 0, 19),
+            ('isolated-plugin', 'paper-manual-follow', 1, 1);",
+    )
+    .unwrap();
+
+    // 未授权的插件仍能解析出授权摘要；按真实授权流程给虚构插件启用映射。
+    let (plugins, _) = crate::usage::load_plugin_registry(
+        &db_path,
+        crate::resources::builtin_plugins(),
+        &plugin_dir,
+    )
+    .unwrap();
+    let access = &plugins
+        .iter()
+        .find(|p| p.id == "paper-observatory")
+        .unwrap()
+        .digests
+        .as_ref()
+        .unwrap()
+        .access;
+    conn.execute(
+        "INSERT INTO plugins(id, enabled, approved_digest, extra_roots)
+         VALUES ('paper-observatory', 1, ?1, '[]')",
+        [access],
+    )
+    .unwrap();
+
+    let mut errors = Vec::new();
+    let loaded = load_pricing_snapshot(data_dir, &db_path, &mut errors).unwrap();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        loaded.unpriced,
+        [
+            UnpricedModelCount {
+                model: "paper-unknown-name".into(),
+                requests: 7,
+            },
+            UnpricedModelCount {
+                model: "paper-opaque-alias".into(),
+                requests: 4,
+            },
+        ]
+    );
+    let matcher = &loaded.mapping.index.as_ref().unwrap().0;
+    let now = jiff::Timestamp::now();
+    let hit = matcher
+        .resolve("paper-observatory", "paper-opaque-alias", now)
+        .unwrap();
+    assert_eq!(hit.kind, MatchKind::Mapped);
+    assert_eq!(hit.model.id, "example-mini");
+    assert!(
+        matcher
+            .resolve("isolated-plugin", "paper-opaque-alias", now)
+            .is_none()
+    );
+    assert_eq!(loaded.mapping.rows.len(), 1);
+    let linked = &loaded.mapping.rows[0];
+    assert_eq!(linked.model, "paper-manual-follow");
+    assert_eq!(linked.target, "example-mini");
+    assert_eq!(linked.requests, 20);
+    assert!(linked.following);
+
+    let today = date(2026, 12, 26);
+    let mut state = PricingState::default();
+    state.apply_loaded(loaded.clone(), today);
+    state.select_unpriced_index(0);
+    let selection = state.selection.clone();
+    let mut reload = SnapshotReload::default();
+
+    // 汇总表可读而整个注册表不可读，旧映射不是一个合法的空映射。
+    conn.execute("UPDATE plugins SET extra_roots = '{'", [])
+        .unwrap();
+    let mut errors = Vec::new();
+    let result = load_pricing_snapshot(data_dir, &db_path, &mut errors).map(Box::new);
+    assert_eq!(
+        result.as_ref().unwrap_err(),
+        &crate::tr!("读取插件定价失败")
+    );
+    let seq = reload.begin_load(&mut state).unwrap();
+    reload
+        .apply_event(
+            &mut state,
+            BackgroundEvent::Loaded {
+                seq,
+                result,
+                errors,
+            },
+            today,
+        )
+        .unwrap();
+    assert_eq!(state.load_state, LoadState::Ready);
+    assert_eq!(state.selection, selection);
+    assert_eq!(state.effective, loaded.effective);
+    assert_eq!(state.unpriced, loaded.unpriced);
+    assert!(state.mapping.maps.contains_key("paper-observatory"));
+    assert_eq!(state.mapping.rows[0].requests, 20);
+    assert!(state.local_error.is_some());
+
+    // 合法停用不是读取失败：恢复正常状态表，下一次更新应采用新的有效映射。
+    conn.execute("UPDATE plugins SET extra_roots = '[]', enabled = 0", [])
+        .unwrap();
+    let mut errors = Vec::new();
+    let result = load_pricing_snapshot(data_dir, &db_path, &mut errors).map(Box::new);
+    assert!(result.is_ok());
+    let seq = reload.begin_load(&mut state).unwrap();
+    reload
+        .apply_event(
+            &mut state,
+            BackgroundEvent::Loaded {
+                seq,
+                result,
+                errors,
+            },
+            today,
+        )
+        .unwrap();
+    assert!(state.local_error.is_none());
+    assert!(!state.mapping.maps.contains_key("paper-observatory"));
+    assert_eq!(state.unpriced[0].model, "paper-opaque-alias");
+    assert_eq!(state.unpriced[0].requests, 7);
+    assert_eq!(state.mapping.rows[0].requests, 20);
 }
 
 #[test]
@@ -1836,8 +2023,8 @@ fn mapping_separates_plugin_targets_and_navigation_uses_request_time() {
     data.unpriced = data.mapping.classify(
         &matcher,
         vec![
-            ("p".into(), "raw-key".into(), 3),
-            ("q".into(), "raw-key".into(), 7),
+            ("p".into(), "raw-key".into(), 3, 0),
+            ("q".into(), "raw-key".into(), 7, 2),
         ],
     );
     assert!(data.unpriced.is_empty());
@@ -1944,8 +2131,8 @@ fn classify_follow_refresh(
     data.unpriced = data.mapping.classify(
         &matcher,
         vec![
-            ("p".into(), "raw-key".into(), 3),
-            ("p".into(), "unrelated-key".into(), 20),
+            ("p".into(), "raw-key".into(), 3, 0),
+            ("p".into(), "unrelated-key".into(), 20, 20),
         ],
     );
     data.mapping.index = Some(super::model::MatcherIndex(std::sync::Arc::new(matcher)));
