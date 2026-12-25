@@ -618,7 +618,7 @@ fn general_settings_sections() {
     assert!(price_refresh_select_area(&window, &adapter, &tasks).is_some());
     assert!(update_check_select_area(&window, &adapter, &tasks).is_some());
     assert!(tab_focus_toggle_area(&window, &adapter, &tasks).is_some());
-    // “显示”按钮位于 Tab 键切换焦点开关的下一行，左缘与开关对齐：按开关的像素位置点击
+    // “显示”按钮位于 Tab 键切换焦点开关的下两行，左缘与开关对齐：按开关的像素位置点击
     let (tab_left, tab_top, _, _) =
         tab_focus_toggle_area(&window, &adapter, &tasks).expect("解锁后应有 Tab 键切换焦点开关");
     let theme = window.global::<Theme>();
@@ -628,8 +628,7 @@ fn general_settings_sections() {
         &window,
         tab_left as f32 + theme.get_space_12(),
         tab_top as f32
-            + theme.get_control_height()
-            + theme.get_space_8()
+            + (theme.get_control_height() + theme.get_space_8()) * 2.0
             + theme.get_control_height() / 2.0,
     );
     assert_eq!(notice.get_show_serial(), shown_before + 1);
