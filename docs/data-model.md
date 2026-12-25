@@ -267,6 +267,7 @@ automatic = false           # Windows 正式版自动安装偏好；每日构建
 unlocked = false            # 开发者设置已解锁（ui.md §4.6）
 tab_focus = false           # Tab 键切换焦点
 simulate_update = false     # 模拟更新：把当前通道最新的发行版视为新版本
+tray_icon = "app"           # 托盘图标样式：app（应用图标）、battery（额度电池）
 
 [alerts]
 thresholds = [80, 95]       # 窗口已用百分比

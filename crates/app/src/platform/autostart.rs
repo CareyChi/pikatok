@@ -39,6 +39,9 @@ fn replace_exec(saved: &str, old: &[&str], new: &str) -> Option<String> {
     replaced.then_some(content)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) use native::{exe_str, quoted_exec};
+
 #[cfg(target_os = "windows")]
 mod native {
     use super::{AUTOSTART_ARG, rewrite_entry};
@@ -230,13 +233,13 @@ mod native {
         )
     }
 
-    fn exe_str(exe: &Path) -> io::Result<&str> {
+    pub(in crate::platform) fn exe_str(exe: &Path) -> io::Result<&str> {
         exe.to_str()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "启动路径必须为 UTF-8"))
     }
 
     /// Exec 中带引号的程序路径。
-    fn quoted_exec(exe: &str) -> String {
+    pub(in crate::platform) fn quoted_exec(exe: &str) -> String {
         let mut quoted = String::from("\"");
         // 先按 Exec 的引号规则转义，再按 Desktop Entry 的字符串规则转义。
         for ch in exe.chars() {

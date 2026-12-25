@@ -17,12 +17,15 @@ export global DeveloperData {
     // 更新检测频率的选项序号：0 为 5 分钟（缺省），1 为 10 分钟，2 为 30 分钟，3 为 60 分钟
     in-out property <int> update_check_index: 0;
     in-out property <bool> tab_focus;
+    // 托盘图标样式的选项序号：0 为应用图标（缺省），1 为额度电池
+    in-out property <int> tray_icon_index;
     in property <bool> save_failed;
 
     callback simulate_toggled(bool);
     callback price_refresh_selected(int);
     callback update_check_selected(int);
     callback tab_focus_toggled(bool);
+    callback tray_icon_selected(int);
 }
 
 export component DeveloperSection inherits VerticalLayout {
@@ -36,6 +39,8 @@ export component DeveloperSection inherits VerticalLayout {
     private property <[string]> price_intervals: [
         @tr("5 分钟"), @tr("10 分钟"), @tr("30 分钟"), @tr("60 分钟"),
     ];
+    // 选项顺序与 general.rs 中的取值表一致
+    private property <[string]> tray_icons: [@tr("应用图标"), @tr("额度电池")];
 
     SectionHeading {
         text: @tr("开发者");
@@ -119,6 +124,23 @@ export component DeveloperSection inherits VerticalLayout {
                 toggled => {
                     DeveloperData.tab_focus_toggled(self.checked);
                 }
+            }
+        }
+    }
+
+    FieldRow {
+        label: @tr("托盘图标样式");
+
+        Select {
+            width: 160px;
+            options: root.tray_icons;
+            selected_index <=> DeveloperData.tray_icon_index;
+            text: self.options[self.selected_index];
+            accessible-label: @tr("托盘图标样式");
+            activated(index) => {
+                DeveloperData.tray_icon_selected(index);
+                // 保存失败时宿主回退序号；Select 选中时改写过 text，须一并回退。
+                self.text = self.options[self.selected_index];
             }
         }
     }

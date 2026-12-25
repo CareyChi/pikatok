@@ -436,6 +436,18 @@ pub struct DeveloperSettings {
     pub unlocked: bool,
     pub simulate_update: bool,
     pub tab_focus: bool,
+    pub tray_icon: TrayIconStyle,
+}
+
+/// 托盘图标样式（ui.md §3.1）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrayIconStyle {
+    /// 固定的应用图标。
+    #[default]
+    App,
+    /// 按剩余额度绘制的电池。
+    Battery,
 }
 
 /// 软件更新通道。
@@ -1061,9 +1073,11 @@ mod tests {
         assert!(issue.is_none());
         assert!(!settings.developer.unlocked);
         assert!(!settings.developer.simulate_update);
+        assert_eq!(settings.developer.tray_icon, TrayIconStyle::App);
 
         settings.developer.unlocked = true;
         settings.developer.simulate_update = true;
+        settings.developer.tray_icon = TrayIconStyle::Battery;
         settings.save(&path).unwrap();
 
         let (reloaded, issue) = Settings::load(&path).unwrap();

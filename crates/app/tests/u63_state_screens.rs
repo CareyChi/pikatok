@@ -6,7 +6,7 @@ use app::{
         main_window::ui::{PanelWindow, Theme, ThemeMode},
         panel_quota::{Tone, tray_art},
     },
-    tray::build_icon_rgba,
+    tray::{TrayIconArt, build_icon_rgba},
 };
 use slint::{
     ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, Rgb8Pixel, SharedString, VecModel,
@@ -104,13 +104,14 @@ fn tray_and_menu(out: &Path, scale: f32, name: &'static str, dark: bool) {
     let bg = theme.get_bg();
     let bg = [bg.red(), bg.green(), bg.blue()];
     let size = (16. * scale).round() as u32;
-    for (tag, level) in [
-        ("normal", Some((620_000, Tone::Charge))),
-        ("ahead", Some((830_000, Tone::Ahead))),
-        ("low", Some((80_000, Tone::Low))),
-        ("no-account", None),
+    for (tag, art) in [
+        ("app", TrayIconArt::App),
+        ("normal", tray_art(&theme, Some((620_000, Tone::Charge)))),
+        ("ahead", tray_art(&theme, Some((830_000, Tone::Ahead)))),
+        ("low", tray_art(&theme, Some((80_000, Tone::Low)))),
+        ("no-account", tray_art(&theme, None)),
     ] {
-        let rgba = build_icon_rgba(tray_art(&theme, level), size);
+        let rgba = build_icon_rgba(art, size);
         let pixels = rgba.as_chunks::<4>().0.iter().flat_map(|p| {
             let a = u16::from(p[3]);
             std::array::from_fn::<_, 3, _>(|i| {

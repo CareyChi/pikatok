@@ -1,6 +1,6 @@
 //! 设置的币种、外观、启动、数据、关于、开发者分段的数据接入（ui.md §4.6）。
 //!
-//! 文件、注册表与数据库的读取以及启动项写入在一个后台线程按提交顺序执行；
+//! 文件、注册表与数据库的读取以及启动项、桌面快捷方式的写入在一个后台线程按提交顺序执行；
 //! 设置经 `SharedSettings` 写入，清理请求经写线程执行（dev-core.md K09）。
 
 use std::{
@@ -33,9 +33,10 @@ use super::{
 use crate::{
     bridge::SettingsResult,
     i18n::{self, BUILTIN_LANGUAGE, LanguagePlugin},
+    logging::Logger,
     platform, price_sources, rates,
     resources::builtin_plugins,
-    settings::{self, Currency, Language, Settings, UpdateChannel},
+    settings::{self, Currency, Language, Settings, TrayIconStyle, UpdateChannel},
     update_check,
     update_service::{UpdateControl, UpdateServiceError, UpdateStage, UpdateState},
     usage::read_plugin_rows,
@@ -55,6 +56,8 @@ const USAGE_REFRESH_CHOICES: [u64; 5] = [2, 5, 10, 30, 60];
 const PRICE_REFRESH_CHOICES: [u64; 4] = [5, 10, 30, 60];
 /// “更新检测频率”的选项顺序，与 developer.slint 中的选项一致：5（缺省）、10、30、60 分钟。
 const UPDATE_CHECK_CHOICES: [u64; 4] = [5, 10, 30, 60];
+/// “托盘图标样式”的选项顺序，与 developer.slint 中的选项一致：应用图标（缺省）、额度电池。
+const TRAY_ICON_CHOICES: [TrayIconStyle; 2] = [TrayIconStyle::App, TrayIconStyle::Battery];
 /// “额度查询”间隔的选项顺序，与 refresh.slint 中的选项一致：缺省（按插件建议）、1、5、15、30、60 分钟、仅手动。
 const QUOTA_REFRESH_CHOICES: [Option<u32>; 7] = [
     None,
@@ -223,6 +226,7 @@ enum Job {
     SettingsFile,
     Autostart,
     SetAutostart(bool),
+    Shortcut,
     Hosts,
     Languages,
     CheckPurge(Date),
@@ -236,6 +240,8 @@ enum Reply {
         enable: bool,
         written: bool,
     },
+    /// 桌面快捷方式是否创建成功。
+    Shortcut(bool),
     Hosts(Option<Vec<String>>),
     /// 已启用的语言插件；读取失败时为空，界面用内置中文。
     Languages(Vec<LanguagePlugin>),
@@ -417,6 +423,15 @@ impl GeneralSettings {
 
         let this = weak.clone();
         window
+            .global::<DeveloperData>()
+            .on_tray_icon_selected(move |index| {
+                with(&this, |module, window| {
+                    module.select_tray_icon(window, index);
+                });
+            });
+
+        let this = weak.clone();
+        window
             .global::<AppearanceData>()
             .on_language_selected(move |index| {
                 with(&this, |module, window| {
@@ -451,6 +466,8 @@ impl GeneralSettings {
                 });
             });
 
+        let this = weak.clone();
+        about.on_shortcut_requested(move || with(&this, Self::create_shortcut));
         let this = weak.clone();
         about.on_download_page_requested(move || with(&this, Self::open_release_page));
         let this = weak.clone();
@@ -558,6 +575,26 @@ impl GeneralSettings {
         }
     }
 
+    /// 写入托盘图标样式，电量面板经设置订阅立即重绘；保存失败时选项回退。
+    fn select_tray_icon(&mut self, window: &MainWindow, index: i32) {
+        let style = TRAY_ICON_CHOICES[index as usize];
+        let previous = self.context.settings.get().developer.tray_icon;
+        let failed = if self.file_broken {
+            true
+        } else {
+            self.save(|settings| settings.developer.tray_icon = style)
+        };
+        if failed {
+            window
+                .global::<DeveloperData>()
+                .set_tray_icon_index(tray_icon_index(previous));
+            self.file_save_failed = true;
+            show_file_save(window, true);
+        } else {
+            window.global::<DeveloperData>().set_save_failed(false);
+        }
+    }
+
     /// 写入额度查询间隔；缺省按插件建议，仅手动为 0。
     fn select_quota_refresh(&mut self, window: &MainWindow, index: i32) {
         let secs = quota_refresh_secs(index);
@@ -623,6 +660,12 @@ impl GeneralSettings {
         data.set_ready(false);
         data.set_save_failed(false);
         self.submit(Job::SetAutostart(enable));
+    }
+
+    /// “创建桌面快捷方式”：清空上次结果，在后台线程写入。
+    fn create_shortcut(&mut self, window: &MainWindow) {
+        window.global::<AboutData>().set_shortcut_state(0);
+        self.submit(Job::Shortcut);
     }
 
     fn open_data_dir(&mut self, window: &MainWindow) {
@@ -767,6 +810,11 @@ impl GeneralSettings {
                     data.set_save_failed(true);
                 }
             }
+            Reply::Shortcut(created) => {
+                window
+                    .global::<AboutData>()
+                    .set_shortcut_state(if created { 1 } else { 2 });
+            }
             Reply::Languages(plugins) => {
                 i18n::set_plugins(plugins.clone());
                 self.languages = plugins;
@@ -839,6 +887,7 @@ impl ViewModule for GeneralSettings {
         developer.set_price_refresh_index(price_refresh_index(settings.pricing.refresh_minutes));
         developer.set_update_check_index(update_check_index(settings.update.check_minutes));
         developer.set_tab_focus(settings.developer.tab_focus);
+        developer.set_tray_icon_index(tray_icon_index(settings.developer.tray_icon));
         developer.set_save_failed(self.file_save_failed);
 
         let storage = window.global::<StorageData>();
@@ -951,6 +1000,14 @@ fn update_check_index(minutes: u64) -> i32 {
 /// 选项序号对应的更新检测频率（分钟）。
 fn update_check_minutes(index: i32) -> u64 {
     UPDATE_CHECK_CHOICES[index as usize]
+}
+
+/// 托盘图标样式的选项序号；缺省为应用图标。
+fn tray_icon_index(style: TrayIconStyle) -> i32 {
+    TRAY_ICON_CHOICES
+        .iter()
+        .position(|choice| *choice == style)
+        .unwrap_or(0) as i32
 }
 
 /// 额度查询间隔的选项序号；缺省按插件建议。
@@ -1127,6 +1184,20 @@ fn run_job(job: &Job, data_dir: &Path, db_path: &Path) -> Reply {
                 enable,
                 written: result.is_ok(),
             }
+        }
+        Job::Shortcut => {
+            let result = platform::create_desktop_shortcut();
+            if let Err(error) = &result
+                && let Err(log_error) = Logger::init(data_dir).and_then(|logger| {
+                    logger.write_line(&format!(
+                        "创建桌面快捷方式失败：{}",
+                        error.to_string().replace(['\r', '\n'], " ")
+                    ))
+                })
+            {
+                eprintln!("写入应用日志失败：{log_error}");
+            }
+            Reply::Shortcut(result.is_ok())
         }
         Job::Hosts => Reply::Hosts(
             load_hosts(data_dir, db_path)

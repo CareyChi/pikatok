@@ -35,7 +35,9 @@ use crate::bridge::panel::{PanelState, format_count, load_panel_data, panel_erro
 use crate::platform::resolve_panel_position;
 use crate::platform::{PANEL_LOGICAL_WIDTH, PhysicalRect, PhysicalSize};
 use crate::rates::ExchangeRates;
-use crate::settings::{Currency as SettingsCurrency, Money as MoneySettings, QuotaOrder};
+use crate::settings::{
+    Currency as SettingsCurrency, Money as MoneySettings, QuotaOrder, TrayIconStyle,
+};
 use crate::tray::{TrayHandle, TrayIconArt};
 
 const FULL_PPM: u32 = 1_000_000;
@@ -467,7 +469,7 @@ fn number_text(amount: Decimal) -> String {
 /// 托盘图标档位与悬停提示（ui.md §3.1）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TraySummary {
-    /// 剩余最少的窗口；没有可用的窗口数据时为 `None`，托盘显示静态标志。
+    /// 剩余最少的窗口；没有可用的窗口数据时为 `None`，额度电池样式显示静态标志。
     pub level: Option<(u32, Tone)>,
     pub tooltip: String,
 }
@@ -638,6 +640,7 @@ struct UiState {
     today_cost: String,
     money: MoneySettings,
     order: QuotaOrder,
+    tray_icon: TrayIconStyle,
     anchor: Option<PhysicalRect>,
     shown: Option<Vec<GroupView>>,
     shown_tray: Option<(TrayIconArt, String)>,
@@ -677,8 +680,10 @@ impl UiState {
             return;
         };
         let summary = tray_summary(groups, &self.today_cost);
-        let theme = panel.global::<Theme>();
-        let art = tray_art(&theme, summary.level);
+        let art = match self.tray_icon {
+            TrayIconStyle::App => TrayIconArt::App,
+            TrayIconStyle::Battery => tray_art(&panel.global::<Theme>(), summary.level),
+        };
         let next = (art, summary.tooltip);
         if self.shown_tray.as_ref() == Some(&next) {
             return;
@@ -690,7 +695,7 @@ impl UiState {
     }
 }
 
-/// 按目标主题变量取托盘图标颜色，不随渐变产生中间帧。
+/// 额度电池样式的图标；按目标主题变量取颜色，不随渐变产生中间帧。
 pub fn tray_art(theme: &Theme<'_>, level: Option<(u32, Tone)>) -> TrayIconArt {
     let rgb = |color: slint::Color| [color.red(), color.green(), color.blue()];
     let frame = rgb(theme.get_final_text_dim());
@@ -864,6 +869,15 @@ impl QuotaUi {
         }
     }
 
+    /// 托盘图标样式：装配后以当前设置调用一次，此后随设置变化调用。
+    pub fn update_tray_icon(&self, style: TrayIconStyle) {
+        let mut state = self.0.borrow_mut();
+        if state.tray_icon != style {
+            state.tray_icon = style;
+            state.render();
+        }
+    }
+
     /// 展示币种或汇率变化。
     pub fn update_money(&self, money: &MoneySettings) {
         let mut state = self.0.borrow_mut();
@@ -896,6 +910,7 @@ pub fn attach<C>(
         today_cost: String::new(),
         money: config.money.clone(),
         order: QuotaOrder::default(),
+        tray_icon: TrayIconStyle::default(),
         anchor: None,
         shown: None,
         shown_tray: None,

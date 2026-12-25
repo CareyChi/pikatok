@@ -1,6 +1,7 @@
 fn main() {
     copy_builtin_data();
     println!("cargo:rerun-if-changed=assets/windows/pikatok.manifest");
+    println!("cargo:rerun-if-changed=assets/windows/pikatok.ico");
 
     let is_windows_msvc = std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("windows")
         && std::env::var("CARGO_CFG_TARGET_ENV").ok().as_deref() == Some("msvc");
@@ -14,7 +15,57 @@ fn main() {
             "cargo:rustc-link-arg-bin=pikatok=/MANIFESTINPUT:{}",
             manifest.display()
         );
+
+        // exe 图标：链接器直接接收 .res，不经 rc.exe。
+        let icon = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/windows/pikatok.ico"),
+        )
+        .expect("读取程序图标失败");
+        let resource = std::path::Path::new(&std::env::var_os("OUT_DIR").expect("缺少 OUT_DIR"))
+            .join("pikatok-icon.res");
+        std::fs::write(&resource, icon_resource(&icon)).expect("写入程序图标资源失败");
+        println!("cargo:rustc-link-arg-bin=pikatok={}", resource.display());
     }
+}
+
+/// 把 `.ico` 转为 `.res`：每个图像一条 RT_ICON，再一条 ID 为 1 的 RT_GROUP_ICON，语言 0。
+fn icon_resource(ico: &[u8]) -> Vec<u8> {
+    const RT_ICON: u16 = 3;
+    const RT_GROUP_ICON: u16 = 14;
+
+    /// 按序号类型与序号名称追加一条资源：32 字节资源头，数据按 4 字节对齐。
+    fn push(resources: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {
+        resources.extend((data.len() as u32).to_le_bytes());
+        resources.extend(32_u32.to_le_bytes());
+        for value in [0xffff, kind, 0xffff, id] {
+            resources.extend(value.to_le_bytes());
+        }
+        // 数据版本、内存标志、语言、版本与特征均为 0。
+        resources.extend([0; 16]);
+        resources.extend(data);
+        resources.resize(resources.len().next_multiple_of(4), 0);
+    }
+
+    let u16_at = |at: usize| u16::from_le_bytes([ico[at], ico[at + 1]]);
+    let u32_at = |at: usize| u32::from(u16_at(at)) | u32::from(u16_at(at + 2)) << 16;
+
+    let mut resources = Vec::new();
+    // .res 以一条全零的空资源开头。
+    push(&mut resources, 0, 0, &[]);
+    // 图标组的目录头与 .ico 相同；目录项的前 12 字节也相同，末尾的文件偏移换成资源序号。
+    let count = u16_at(4);
+    let mut group = ico[..6].to_vec();
+    for index in 0..count {
+        let entry = 6 + usize::from(index) * 16;
+        let length = u32_at(entry + 8) as usize;
+        let offset = u32_at(entry + 12) as usize;
+        let id = index + 1;
+        push(&mut resources, RT_ICON, id, &ico[offset..offset + length]);
+        group.extend(&ico[entry..entry + 12]);
+        group.extend(id.to_le_bytes());
+    }
+    push(&mut resources, RT_GROUP_ICON, 1, &group);
+    resources
 }
 
 /// 把内置插件清单与价格表复制到构建输出目录的 `data/builtin`，与发行包布局一致。

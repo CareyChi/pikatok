@@ -203,6 +203,7 @@ pikatok/
 | 密钥 | Secret Service；系统未提供时需要密钥的账户无法保存，界面显示“系统密钥服务不可用”，不改存明文 |
 | 通知 | freedesktop 通知服务 |
 | 开机启动 | `$XDG_CONFIG_HOME/autostart/pikatok.desktop` |
+| 桌面快捷方式 | 桌面目录（`xdg-user-dir DESKTOP`）下的 `pikatok.desktop`，带可执行权限 |
 | 文件监听 | inotify；监听数达到系统上限时在设置页显示该根目录“监听受限”，并提示上限参数名，不改用轮询 |
 | 运行依赖 | 以 C01 的依赖检查白名单为准，写入 README 的安装说明 |
 | 分发 | `tar.gz`：可执行文件、`data/builtin/`、`.desktop` 与图标；不做发行版软件包 |

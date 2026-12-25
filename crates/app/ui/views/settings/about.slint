@@ -138,7 +138,10 @@ export global AboutData {
     // 发行页地址；非空时显示“打开发行页”按钮
     in property <string> update_release_url;
     in property <bool> open_failed;
+    // 桌面快捷方式的创建结果：0 为空，1 已创建，2 创建失败
+    in property <int> shortcut_state;
 
+    callback shortcut_requested();
     callback check_requested();
     callback download_page_requested();
     callback automatic_toggled(bool);
@@ -165,6 +168,23 @@ export component AboutSection inherits VerticalLayout {
 
         FieldText {
             text: "MIT";
+        }
+    }
+
+    FieldRow {
+        label: @tr("快捷方式");
+
+        Button {
+            text: @tr("创建桌面快捷方式");
+            clicked => {
+                AboutData.shortcut_requested();
+            }
+        }
+
+        if AboutData.shortcut_state != 0 : FieldText {
+            text: AboutData.shortcut_state == 1 ? @tr("已创建") : @tr("创建失败");
+            color: Theme.text_dim;
+            font-size: Theme.font_size_sm;
         }
     }
 

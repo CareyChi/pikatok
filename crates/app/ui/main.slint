@@ -639,6 +639,9 @@ component UpdateContentLayer inherits Rectangle {
 
 export component MainWindow inherits Window {
     title: "pikatok";
+    // 窗口图标，由宿主写入一次
+    in property <image> app_icon;
+    icon: root.app_icon;
     no-frame: true;
     // 窗口内文字默认取 regular 字重（ui.md §2.2）
     default-font-weight: Theme.font_weight_regular;

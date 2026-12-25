@@ -1,7 +1,7 @@
 //! 托盘图标与右键菜单（ui.md §3.1、dev-ui.md U02、U10、U13、U37）。
 //!
 //! 菜单动作以回调暴露给装配层，本模块不直接绑定业务线程。
-//! 图标在运行时绘制；电量档位、颜色与提示文字由装配层给出。
+//! 默认图标是预先生成的应用图标；额度电池样式在运行时绘制。样式、电量档位、颜色与提示文字由装配层给出。
 //! Windows 的右键菜单自绘（`menu` 模块），Linux 的菜单由系统绘制。
 
 use std::ops::Range;
@@ -69,7 +69,9 @@ pub enum TrayError {
 /// 托盘图标内容；颜色由装配层按主题变量给出。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayIconArt {
-    /// 没有额度窗口数据时的静态标志（几何边框与内条，不含任何平台或服务商标志）。
+    /// 固定的应用图标。
+    App,
+    /// 额度电池样式没有额度窗口数据时的静态标志（几何边框与内条，不含任何平台或服务商标志）。
     Mark { frame: [u8; 3], accent: [u8; 3] },
     /// 带小圆角的矩形，内部按剩余比例从左填充。
     Battery {
@@ -79,11 +81,23 @@ pub enum TrayIconArt {
     },
 }
 
-/// 读到额度数据之前的静态标志。
-const INITIAL_ART: TrayIconArt = TrayIconArt::Mark {
-    frame: [0x1c, 0x1b, 0x19],
-    accent: [0xe8, 0xb4, 0x00],
-};
+/// 创建托盘时的图标。
+const INITIAL_ART: TrayIconArt = TrayIconArt::App;
+
+/// 托盘图标支持的像素尺寸，从小到大。
+const ICON_SIZES: [u32; 5] = [16, 20, 24, 28, 32];
+
+/// 预先生成的应用图标，逐行 RGBA8、非预乘。
+fn app_icon_rgba(size: u32) -> &'static [u8] {
+    match size {
+        16 => include_bytes!("../assets/icon/tray-16.rgba"),
+        20 => include_bytes!("../assets/icon/tray-20.rgba"),
+        24 => include_bytes!("../assets/icon/tray-24.rgba"),
+        28 => include_bytes!("../assets/icon/tray-28.rgba"),
+        32 => include_bytes!("../assets/icon/tray-32.rgba"),
+        _ => unreachable!("托盘图标只有 16/20/24/28/32 px"),
+    }
+}
 
 /// 主题渐变期间跟随窗口外边框的定时器是否应停止：进度等于目标端（深色 1、浅色 0）时停止。
 pub fn theme_frame_settled(shade: f32, dark: bool) -> bool {
@@ -91,7 +105,7 @@ pub fn theme_frame_settled(shade: f32, dark: bool) -> bool {
     shade == target
 }
 
-/// 绘制 `size`×`size` 的 RGBA 图标，支持 16/20/24/32 px。
+/// 给出 `size`×`size` 的 RGBA 图标，支持 16/20/24/28/32 px。
 pub fn build_icon_rgba(art: TrayIconArt, size: u32) -> Vec<u8> {
     let mut rgba = vec![0_u8; (size * size * 4) as usize];
     let mut paint = |x: Range<u32>, y: Range<u32>, [r, g, b]: [u8; 3]| {
@@ -103,6 +117,7 @@ pub fn build_icon_rgba(art: TrayIconArt, size: u32) -> Vec<u8> {
         }
     };
     match art {
+        TrayIconArt::App => return app_icon_rgba(size).to_vec(),
         TrayIconArt::Mark { frame, accent } => {
             let border = size / 8;
             paint(0..size, 0..border, frame);
@@ -179,7 +194,7 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
 
     use super::{
-        TrayAction, TrayError, TrayIconArt, TrayStartup, build_icon_rgba,
+        ICON_SIZES, TrayAction, TrayError, TrayIconArt, TrayStartup, build_icon_rgba,
         build_placeholder_icon_rgba,
     };
     use crate::platform::PhysicalRect;
@@ -188,7 +203,7 @@ mod imp {
     fn icon_size() -> u32 {
         // SAFETY: GetSystemMetrics 不接收指针参数。
         let metric = unsafe { GetSystemMetrics(SM_CXSMICON) };
-        [16, 20, 24, 32]
+        ICON_SIZES
             .into_iter()
             .find(|&size| size as i32 >= metric)
             .unwrap_or(32)
@@ -849,7 +864,9 @@ mod imp {
     use ksni::menu::{MenuItem, StandardItem};
     use ksni::{Icon, Tray};
 
-    use super::{INITIAL_ART, TrayAction, TrayError, TrayIconArt, TrayStartup, build_icon_rgba};
+    use super::{
+        ICON_SIZES, INITIAL_ART, TrayAction, TrayError, TrayIconArt, TrayStartup, build_icon_rgba,
+    };
     use crate::platform::PhysicalRect;
 
     pub struct TrayHandle {
@@ -906,7 +923,7 @@ mod imp {
         }
 
         fn icon_pixmap(&self) -> Vec<Icon> {
-            [16, 20, 24, 32]
+            ICON_SIZES
                 .into_iter()
                 .map(|size| {
                     let mut data = build_icon_rgba(self.art, size);
@@ -1101,14 +1118,17 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_icon_has_expected_rgba_layout() {
-        let rgba = build_placeholder_icon_rgba(16);
-        assert_eq!(rgba.len(), 16 * 16 * 4);
-        // 左上角边框像素
-        assert_eq!(&rgba[0..4], &[0x1c, 0x1b, 0x19, 0xff]);
-        // 中心填充像素（x=8, y=8）
-        let center = (8 * 16 + 8) * 4;
-        assert_eq!(&rgba[center..center + 4], &[0xe8, 0xb4, 0x00, 0xff]);
+    fn placeholder_icon_is_the_app_icon_at_every_size() {
+        for size in ICON_SIZES {
+            let rgba = build_placeholder_icon_rgba(size);
+            assert_eq!(rgba.len(), (size * size * 4) as usize, "{size}px");
+            let alpha = |x: u32, y: u32| rgba[((y * size + x) * 4 + 3) as usize];
+            for (x, y) in [(0, 0), (size - 1, 0), (0, size - 1), (size - 1, size - 1)] {
+                assert_eq!(alpha(x, y), 0, "{size}px 角 ({x}, {y})");
+            }
+            // 取中心偏左的像素：右上方是图标里饼图缺口的镂空。原图内部的 alpha 约 253。
+            assert!(alpha(size / 2 - 1, size / 2) >= 250, "{size}px 中心");
+        }
     }
 
     #[test]

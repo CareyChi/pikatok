@@ -974,6 +974,22 @@ fn should_show_main_window(launch: LaunchKind, tray_available: bool) -> bool {
     }
 }
 
+/// 首次运行：普通启动（非更新交接）且启动前数据目录中没有数据库。
+fn is_first_run(database_existed: bool, from_handoff: bool) -> bool {
+    !database_existed && !from_handoff
+}
+
+/// 主窗口图标：预先生成的 48 px 应用图标。
+fn window_icon() -> slint::Image {
+    const SIZE: u32 = 48;
+    let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+        include_bytes!("../assets/icon/window-48.rgba"),
+        SIZE,
+        SIZE,
+    );
+    slint::Image::from_rgba8(pixels)
+}
+
 /// 把系统主题写入主窗口并直接取目标值，不做渐变。
 fn settle_main_theme(main_window: &MainWindow) {
     let system = main_window
@@ -2016,6 +2032,8 @@ struct UiContext<'a, C> {
     /// 写线程意外退出时在界面线程收到通知。
     writer_closed: Receiver<()>,
     logger: Arc<Logger>,
+    /// 启动打开数据库之前，数据库文件是否已经存在。
+    database_existed: bool,
 }
 
 /// 界面语言变化：切换词条并让由 Rust 拼装文字的界面重新推送。
@@ -2595,11 +2613,13 @@ fn run_ui<C: 'static>(
         writer,
         writer_closed,
         logger,
+        database_existed,
     } = context;
     CREATING_PANEL.set(true);
     let panel = PanelWindow::new()?;
     CREATING_PANEL.set(false);
     let main_window = MainWindow::new()?;
+    main_window.set_app_icon(window_icon());
     app::bridge::main_window::attach_update_ui(&main_window, update);
     let reduce_motion = reduce_motion_enabled();
     let theme_mode = to_theme_mode(settings.general.theme);
@@ -3017,6 +3037,7 @@ fn run_ui<C: 'static>(
         };
         move |instance, from_handoff| -> Result<(), Box<dyn Error>> {
             let autostart_logger = Arc::clone(&logger);
+            let shortcut_logger = Arc::clone(&logger);
             #[cfg(windows)]
             if from_handoff {
                 app::platform::finish_handoff_initialization();
@@ -3066,12 +3087,14 @@ fn run_ui<C: 'static>(
 
             let quota_panel = panel_quota::attach(&panel, tray.clone(), bridge.as_ref(), config)?;
             quota_panel.update_order(settings.quota.order);
+            quota_panel.update_tray_icon(settings.developer.tray_icon);
             {
                 let quota_panel = quota_panel.clone();
                 let tray_theme = tray.clone();
                 shared_settings.on_change(move |settings| {
                     quota_panel.update_money(&settings.money);
                     quota_panel.update_order(settings.quota.order);
+                    quota_panel.update_tray_icon(settings.developer.tray_icon);
                     if let Some(tray) = &tray_theme {
                         tray.set_theme(settings.general.theme);
                         tray.set_tab_focus_enabled(settings.developer.tab_focus);
@@ -3098,6 +3121,21 @@ fn run_ui<C: 'static>(
                         eprintln!("触发自动检查更新失败：{error}");
                     }
                 });
+            }
+            // 首次运行创建一次桌面快捷方式，写入不占界面线程。
+            if is_first_run(database_existed, from_handoff) {
+                thread::Builder::new()
+                    .name("pikatok-shortcut".into())
+                    .spawn(move || {
+                        if let Err(error) = app::platform::create_desktop_shortcut()
+                            && let Err(log_error) = shortcut_logger.write_line(&format!(
+                                "创建桌面快捷方式失败：{}",
+                                error.to_string().replace(['\r', '\n'], " ")
+                            ))
+                        {
+                            eprintln!("写入应用日志失败：{log_error}");
+                        }
+                    })?;
             }
             Ok(())
         }
@@ -3577,6 +3615,8 @@ fn assemble(
 ) -> Result<(), Box<dyn Error>> {
     let db_path = data_dir.join("pikatok.db");
     let env = app::platform::root_environment()?;
+    // 打开数据库会建出文件，须在此之前记录。
+    let database_existed = db_path.try_exists()?;
     let db = store::open(&db_path)?;
     let installation_baseline = app::usage::initialize_installations(
         &db,
@@ -3792,6 +3832,7 @@ fn assemble(
                 writer: ui_sender.clone(),
                 writer_closed,
                 logger: Arc::clone(logger),
+                database_existed,
             },
             startup,
             &mut activation,
@@ -4137,6 +4178,13 @@ mod tests {
         // 托盘不可用
         assert!(should_show_main_window(LaunchKind::Manual, false));
         assert!(should_show_main_window(LaunchKind::Autostart, false));
+    }
+
+    #[test]
+    fn first_run_requires_a_missing_database_and_a_normal_start() {
+        assert!(is_first_run(false, false));
+        assert!(!is_first_run(true, false));
+        assert!(!is_first_run(false, true));
     }
 
     #[test]

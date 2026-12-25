@@ -287,6 +287,8 @@ pub fn resolve_panel_position(
 mod autostart;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod folder_picker;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod shortcut;
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use autostart::{
@@ -294,6 +296,8 @@ pub use autostart::{
 };
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 pub use folder_picker::pick_folder;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub use shortcut::create_desktop_shortcut;
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod notify;
