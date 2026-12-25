@@ -856,9 +856,17 @@ fn check_titlebar_and_nav(main: &MainWindow, scale: f32) {
 
 fn check_client_bar(main: &MainWindow, scale: f32) {
     let theme = Theme::get(main);
-    let surface = to_rgb(theme.get_surface());
+    let row_bg = to_rgb(if theme.get_dark() {
+        theme.get_bg()
+    } else {
+        theme.get_surface()
+    });
     let select_soft = to_rgb(theme.get_select_soft());
-    let hover = to_rgb(theme.get_hover_surface());
+    let hover = to_rgb(if theme.get_dark() {
+        theme.get_hover_fill()
+    } else {
+        theme.get_hover_surface()
+    });
     let clients = ClientBarData::get(main);
 
     let bottom = theme.get_titlebar_height() + theme.get_client_bar_height();
@@ -884,11 +892,17 @@ fn check_client_bar(main: &MainWindow, scale: f32) {
     advance(550);
     let f_all = draw();
     for (name, id, rect) in buttons {
-        let bg = if id.is_empty() { select_soft } else { surface };
+        let bg = if id.is_empty() { select_soft } else { row_bg };
+        assert_eq!(
+            f_all.at(
+                ((rect.x0 + 4.) * scale).round() as usize,
+                ((rect.y0 + 4.) * scale).round() as usize
+            ),
+            bg,
+            "{name} @{scale} 实际按钮底色"
+        );
         let state = if id.is_empty() { "选中" } else { "普通" };
-        // 客户端按钮图标上方多留 8 px（ui.md §4.1），水平居中于按钮宽，整体垂直居中于内容区（含 8 px 顶部留白后）
-        let content_rect = Rect::new(rect.x0, rect.y0 + 8.0, rect.x1, rect.y1);
-        let bounds = visible_content(&f_all, scale, name, state, content_rect, 4.0, bg);
+        let bounds = visible_content(&f_all, scale, name, state, *rect, 4.0, bg);
         // “全部”按钮（宽 114）文字水平居中允许偏差 1 px，其余元素仍为 0.5 px（ui.md §4.1）。
         let limit = if id.is_empty() { 1.0 } else { MAX_ERR_LOGICAL };
         assert_hcenter(name, state, scale, *rect, bounds, limit);
@@ -897,7 +911,15 @@ fn check_client_bar(main: &MainWindow, scale: f32) {
     // 悬停 EXA
     hover_at(main.window(), 153.0, 76.0);
     let f_hover = draw();
-    let content_rect = Rect::new(114.0, 48.0, 193.0, bottom);
+    let content_rect = buttons[1].2;
+    assert_eq!(
+        f_hover.at(
+            (118.0 * scale).round() as usize,
+            (44.0 * scale).round() as usize
+        ),
+        hover,
+        "实际客户端悬停底色"
+    );
     let bounds = visible_content(
         &f_hover,
         scale,
@@ -1697,7 +1719,8 @@ fn check_settings_pages(main: &MainWindow, scale: f32, sample: &str) {
     );
     hover_at(main.window(), 2.0, 2.0);
 
-    // PluginHeader 与 AutoAccount 的未悬停底色均为 Theme.surface，悬停底色均为 Theme.charge_off。
+    // 常驻时浅色行为 surface、深色行透明露出 bg；悬停时两种主题整行均为 charge_off。
+    let normal_row_bg = if theme.get_dark() { bg } else { surface };
     let (plugin_normal, f_plg_hover, plugin_row_box) = probe_hovered_row(
         main,
         scale,
@@ -1713,7 +1736,7 @@ fn check_settings_pages(main: &MainWindow, scale: f32, sample: &str) {
         &format!("普通-{sample}"),
         plugin_row_box,
         2.0,
-        surface,
+        normal_row_bg,
     );
     visible_content(
         &f_plg_hover,
@@ -1745,7 +1768,7 @@ fn check_settings_pages(main: &MainWindow, scale: f32, sample: &str) {
         &format!("普通-{sample}"),
         acc_box,
         2.0,
-        surface,
+        normal_row_bg,
     );
     visible_content(
         &f_acc_hover,
@@ -1922,6 +1945,13 @@ fn check_all_button_price_alignment(has_chinese: bool) {
                     color_idx: 0,
                     cost: "$84".into(),
                 },
+                ClientItem {
+                    plugin_id: "ex-b".into(),
+                    name: "EXB".into(),
+                    badge: "EB".into(),
+                    color_idx: 1,
+                    cost: "$44".into(),
+                },
             ]))));
             assert_eq!(clients.get_all_button_width(), 114.);
             assert_eq!(clients.get_button_width(), 79.);
@@ -1941,6 +1971,37 @@ fn check_all_button_price_alignment(has_chinese: bool) {
                     (0., 114., 114., 193.),
                     "{language} {mode:?} @{scale} 固定按钮宽度"
                 );
+                let texts = actual_text(&main);
+                let all_text = find_actual(&texts, all, &[if chinese { "全部" } else { "ALL" }]);
+                let all_center =
+                    all_text.baseline(&theme) - theme.get_cap_ui_em() * all_text.size / 2.;
+                let all_amount = find_actual(&texts, all, &["$128"]);
+                let baseline = all_amount.baseline(&theme);
+                for (label, amount, color) in [
+                    ("EXA $84", "$84", theme.get_cat_1()),
+                    ("EXB $44", "$44", theme.get_cat_2()),
+                ] {
+                    let button = unique_button(&buttons, label);
+                    let icon = color_bounds(&frame, scale, button, to_rgb(color), 0)
+                        .expect("离屏图标画布应可见");
+                    let icon_center = icon.center_y_logical(scale);
+                    let icon_top = icon.top_logical(scale);
+                    let amount_baseline = find_actual(&texts, button, &[amount]).baseline(&theme);
+                    let upper_pad = icon_top - top;
+                    let lower_pad = bottom - amount_baseline;
+                    assert!(
+                        (amount_baseline - baseline).abs() < 0.01,
+                        "{label} 与全部金额不同基线：{amount_baseline}/{baseline}"
+                    );
+                    assert!(
+                        (all_center - icon_center).abs() <= 1.,
+                        "全部文字中心 {all_center} 与 {label} 图标中心 {icon_center} 不齐"
+                    );
+                    assert!(
+                        (upper_pad - lower_pad).abs() <= 1.,
+                        "{label} 上下留白：{upper_pad}/{lower_pad}"
+                    );
+                }
                 let stripe = color_bounds(
                     &frame,
                     scale,
@@ -2022,7 +2083,7 @@ fn image_rects(main: &MainWindow, image: &slint::Image) -> Vec<Rect> {
     result
 }
 
-fn check_model_icon_x_height() {
+fn check_model_icon_row_center() {
     const TEST_SCALES: &[f32] = &[1.0, 1.25, 1.5, 1.75, 2.0];
     const NAME: &str = "gpt-6.3";
     const ICON_ID: &str = "model-ink-alignment";
@@ -2126,15 +2187,15 @@ fn check_model_icon_x_height() {
                     LedgerDimension::Project,
                     "项目汇总",
                     "PROJECT",
-                    vec![fixture("PROJECT", 0, -1, false)],
-                    vec![false],
+                    vec![fixture("PROJECT", 0, -1, true), fixture(NAME, 1, 2, false)],
+                    vec![false, true],
                 ),
                 (
                     LedgerDimension::Session,
                     "会话汇总",
                     "SESSION",
-                    vec![fixture("SESSION", 0, -1, false)],
-                    vec![false],
+                    vec![fixture("SESSION", 0, -1, true), fixture(NAME, 1, 2, false)],
+                    vec![false, true],
                 ),
             ] {
                 ledger.set_dimension(dimension);
@@ -2151,7 +2212,7 @@ fn check_model_icon_x_height() {
                     AccessibleRole::ListItem,
                 )
                 .into_iter()
-                .filter(|(label, _)| label.contains(sample))
+                .filter(|(label, _)| label.contains(sample) || label.contains(NAME))
                 .flat_map(|(_, boxes)| boxes)
                 .collect();
                 rows.sort_by(|a, b| a.y0.total_cmp(&b.y0));
@@ -2162,6 +2223,7 @@ fn check_model_icon_x_height() {
                 );
                 for (row, sub_row) in rows.into_iter().zip(sub_rows) {
                     let state = if sub_row { "展开明细" } else { "普通行" };
+                    let sample = if sub_row { NAME } else { sample };
                     let old_name = find_actual(&before, row, &[sample]);
                     let name = find_actual(&after, row, &[sample]);
                     assert_eq!(
@@ -2197,31 +2259,14 @@ fn check_model_icon_x_height() {
                     let image_rect = matches.next().expect("模型名左侧应有插件图标");
                     assert!(matches.next().is_none(), "同行模型名左侧应只有一个插件图标");
                     let icon_center = (image_rect.y0 + image_rect.y1) / 2.;
-                    let expected = if sample == NAME {
-                        let x_em = if sub_row {
-                            theme.get_x_mono_em()
-                        } else {
-                            theme.get_x_ui_em()
-                        };
-                        ((name.baseline(&theme) - x_em * name.size / 2.) * scale).round() / scale
-                    } else {
-                        // 项目/会话汇总名称不属于模型名，维持原行内容中心。
-                        (content.y0 + content.y1) / 2.
-                    };
-                    let delta = icon_center - expected;
+                    let expected = (content.y0 + content.y1) / 2.;
+                    let delta = (icon_center - expected) * scale;
                     eprintln!(
-                        "模型图标 {title} {state} {mode:?} @{scale}: 中心={icon_center:.3}, 目标={expected:.3}, 偏差={delta:+.3}px"
+                        "图标 {title} {state} {mode:?} @{scale}: 中心={icon_center:.3}, 行中心={expected:.3}, 偏差={delta:+.3}物理px"
                     );
-                    if sample == NAME {
-                        assert!(
-                            (icon_center * scale - (icon_center * scale).round()).abs() < 0.01,
-                            "模型图标中心未对齐物理像素"
-                        );
-                    }
-                    let tolerance = if sample == NAME { 1. } else { MAX_ERR_LOGICAL };
-                    if delta.abs() > tolerance {
+                    if delta.abs() > 1. {
                         POSITION_FAULTS.with_borrow_mut(|faults| faults.push(format!(
-                            "模型图标 {title} {state} {mode:?} @{scale} 图标几何中心偏差 {delta:+.3}px"
+                            "模型图标 {title} {state} {mode:?} @{scale} 图标几何中心偏差 {delta:+.3}物理px"
                         )));
                     }
                 }
@@ -2235,7 +2280,7 @@ fn ui_positions_all_surfaces() {
     install_platform();
     let has_chinese = glyphs::has_simplified_glyphs();
     check_all_button_price_alignment(has_chinese);
-    check_model_icon_x_height();
+    check_model_icon_row_center();
     POSITION_FAULTS.with_borrow_mut(|faults| {
         assert!(faults.is_empty(), "{}", faults.join("\n"));
     });

@@ -268,7 +268,7 @@ component ProfileItem inherits VerticalLayout {
             duration: self.row_hovered ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
             easing: ease-out;
         }
-        background: Theme.charge_off.mix(Theme.surface, self.hover_t);
+        background: Theme.charge_off.mix(Theme.surface, self.hover_t).with-alpha(max(1 - Theme.shade, self.hover_t));
 
         i-row-touch := TouchArea { }
 

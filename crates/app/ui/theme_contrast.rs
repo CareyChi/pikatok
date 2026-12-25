@@ -490,7 +490,6 @@ fn 主题令牌_与设计文档一致() {
     assert_eq!(theme.get_row_height_table(), 34.0);
     assert_eq!(theme.get_row_height_list(), 42.0);
     assert_eq!(theme.get_client_bar_height(), 72.0);
-    assert_eq!(theme.get_client_bar_pad_top(), 8.0);
     // ui.md §4.1：主窗口标题栏与时间范围行高；
     // 窗口默认与最小尺寸由 Rust 侧的 DEFAULT_WINDOW_* 常量给出，theme.slint 不再保留窗口尺寸令牌
     assert_eq!(theme.get_titlebar_height(), 40.0);

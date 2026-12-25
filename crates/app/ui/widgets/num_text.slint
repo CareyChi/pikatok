@@ -29,24 +29,18 @@ export component NumMetricsProbe inherits Rectangle {
     }
     private property <float> ui-cap-em: root.height-em(i-ui.font-metrics.cap-height, 0.72);
     private property <float> mono-cap-em: root.height-em(i-mono.font-metrics.cap-height, 0.72);
-    private property <float> ui-x-em: root.height-em(i-ui.font-metrics.x-height, 0.54);
-    private property <float> mono-x-em: root.height-em(i-mono.font-metrics.x-height, 0.54);
 
     function sync() {
         Theme.base_ui_em = root.ui-em;
         Theme.base_mono_em = root.mono-em;
         Theme.cap_ui_em = root.ui-cap-em;
         Theme.cap_mono_em = root.mono-cap-em;
-        Theme.x_ui_em = root.ui-x-em;
-        Theme.x_mono_em = root.mono-x-em;
     }
     init => { root.sync(); }
     changed ui-em => { root.sync(); }
     changed mono-em => { root.sync(); }
     changed ui-cap-em => { root.sync(); }
     changed mono-cap-em => { root.sync(); }
-    changed ui-x-em => { root.sync(); }
-    changed mono-x-em => { root.sync(); }
 }
 
 // 与界面字体文字同排显示的等宽数字，按基线偏移下移，外框高度仍按界面字体行高计算。

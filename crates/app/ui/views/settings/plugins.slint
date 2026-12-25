@@ -284,7 +284,7 @@ component AccessLine inherits Rectangle {
         duration: i-touch.has-hover ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
         easing: ease-out;
     }
-    background: Theme.charge_off.mix(Theme.surface, self.hover_t);
+    background: Theme.charge_off.mix(Theme.surface, self.hover_t).with-alpha(max(1 - Theme.shade, self.hover_t));
 
     i-touch := TouchArea { }
 
@@ -345,7 +345,7 @@ export component PluginAccessList inherits VerticalLayout {
             duration: i-htouch.has-hover ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
             easing: ease-out;
         }
-        background: Theme.charge_off.mix(Theme.surface, self.hover_t);
+        background: Theme.charge_off.mix(Theme.surface, self.hover_t).with-alpha(max(1 - Theme.shade, self.hover_t));
 
         i-htouch := TouchArea { }
 
@@ -381,7 +381,7 @@ export component PluginAccessList inherits VerticalLayout {
             duration: i-ctouch.has-hover ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
             easing: ease-out;
         }
-        background: Theme.charge_off.mix(Theme.surface, self.hover_t);
+        background: Theme.charge_off.mix(Theme.surface, self.hover_t).with-alpha(max(1 - Theme.shade, self.hover_t));
 
         i-ctouch := TouchArea { }
 
@@ -867,7 +867,7 @@ component PluginHeader inherits Rectangle {
         duration: self.row_hovered ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
         easing: ease-out;
     }
-    background: Theme.charge_off.mix(Theme.surface, self.hover_t);
+    background: Theme.charge_off.mix(Theme.surface, self.hover_t).with-alpha(max(1 - Theme.shade, self.hover_t));
 
     i-row-touch := TouchArea {
         enabled: !root.passive;
@@ -993,7 +993,7 @@ component RootList inherits VerticalLayout {
             duration: self.row_hovered ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
             easing: ease-out;
         }
-        background: Theme.charge_off.mix(Theme.surface, self.hover_t);
+        background: Theme.charge_off.mix(Theme.surface, self.hover_t).with-alpha(max(1 - Theme.shade, self.hover_t));
 
         i-rtouch := TouchArea { }
 
@@ -1147,7 +1147,7 @@ component StreamList inherits VerticalLayout {
             duration: self.row_hovered ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
             easing: ease-out;
         }
-        background: Theme.charge_off.mix(Theme.surface, self.hover_t);
+        background: Theme.charge_off.mix(Theme.surface, self.hover_t).with-alpha(max(1 - Theme.shade, self.hover_t));
 
         i-stouch := TouchArea { }
 
@@ -1224,7 +1224,7 @@ component PluginDetail inherits VerticalLayout {
                 duration: i-etouch.has-hover ? Theme.motion_row_hover_in : Theme.motion_row_hover_out;
                 easing: ease-out;
             }
-            background: Theme.charge_off.mix(Theme.surface, self.hover_t);
+            background: Theme.charge_off.mix(Theme.surface, self.hover_t).with-alpha(max(1 - Theme.shade, self.hover_t));
 
             i-etouch := TouchArea { }
 

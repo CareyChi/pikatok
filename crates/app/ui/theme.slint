@@ -40,14 +40,14 @@ export global LightTokens {
     out property <color> charge_ink: #7A5E00;
     out property <color> charge_off: #ECE8DF;
     out property <color> select_soft: #FFF5D6;
-    out property <color> quota_track: #DAD4C7;
+    out property <color> quota_track: #E3DED3;
     out property <color> toggle_knob: #FFFFFF;
     out property <color> toggle_knob_border: #B8B1A3;
-    out property <color> ahead: #CC6E0E;
-    out property <color> low: #CC2F2F;
-    out property <color> ok: #1F8A55;
+    out property <color> ahead: #DF760A;
+    out property <color> low: #D93A3A;
+    out property <color> ok: #18A35F;
     // 订阅额度条剩余 50%–75%（黄绿）
-    out property <color> tier_mid: #6F9A12;
+    out property <color> tier_mid: #70A30C;
     // 热力图四档：由浅到深
     out property <color> heat_1: #CDE7D6;
     out property <color> heat_2: #93CFAA;
@@ -272,8 +272,6 @@ export global Theme {
     in-out property <float> base_mono_em: 0;
     in-out property <float> cap_ui_em: 0;
     in-out property <float> cap_mono_em: 0;
-    in-out property <float> x_ui_em: 0;
-    in-out property <float> x_mono_em: 0;
     out property <float> shift_ui_em: cap_ui_em / 2 - base_ui_em;
     out property <float> shift_mono_em: cap_mono_em / 2 - base_mono_em;
 
@@ -364,9 +362,8 @@ export global Theme {
     out property <length> titlebar_height: 40px;
     out property <length> window_btn_width: 40px;
     out property <length> resize_border: 4px;
-    // 客户端按钮行：行高、图标上方额外留白与图标边长（ui.md §4.1）
+    // 客户端按钮行：行高与图标边长（ui.md §4.1）
     out property <length> client_bar_height: 72px;
-    out property <length> client_bar_pad_top: 8px;
     out property <length> client_icon_size: 28px;
     // 时间范围行高（ui.md §4.1）
     out property <length> range_row_height: 42px;

@@ -911,13 +911,7 @@ component TableRow inherits Rectangle {
 
     if root.show-model-icon : LetterMark {
         x: root.cols.name_x + (root.summary ? 0px : root.slide_x);
-        // 模型行与同行文字共享基线；展开的明细名使用等宽字体的 x 字高。
-        private property <length> row-center: parent.absolute-position.y + root.row-content-h / 2;
-        private property <length> name-baseline: Theme.cap-baseline(self.row-center, Theme.cap_ui_em * Theme.font_size_sm, 1phx);
-        private property <length> x-height: (root.summary || root.request_dim_row ? Theme.x_ui_em : Theme.x_mono_em) * Theme.font_size_sm;
-        y: (root.row-dimension == LedgerDimension.model || root.row-dimension == LedgerDimension.request)
-            ? round((self.name-baseline - self.x-height / 2) / 1phx) * 1phx - parent.absolute-position.y - self.height / 2
-            : (root.row-content-h - self.height) / 2;
+        y: (root.row-content-h - self.height) / 2;
         size: root.model-icon-size;
         plugin-id: root.item.model_plugin_id;
         text: root.item.model_plugin_badge;
