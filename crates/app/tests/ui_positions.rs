@@ -2387,6 +2387,7 @@ fn check_model_filter_icon_motion() {
             ((icon.y0 + icon.y1) / 2.).round() as usize,
         )
     };
+    // 有意让关闭减少动画与筛选变更同帧发生，动画仍应从已显示的“全部”端点开始。
     theme.set_reduce_motion(false);
     rows.set_row_data(0, item("m", "filter-b", true));
     let _ = draw();
@@ -2395,7 +2396,11 @@ fn check_model_filter_icon_motion() {
     let mid_frame = draw();
     let mid = name_x();
     let slot = theme.get_font_size_sm() + 2. + 6.;
-    assert!(all_x - slot < mid && mid < all_x);
+    assert!(
+        all_x - slot < mid && mid < all_x,
+        "图标应处于过渡中段: 全部={all_x}, 单插件={}, 中段={mid}, 半程={half}ms",
+        all_x - slot
+    );
     assert!(!image_rects(&main, &a).is_empty(), "旧首要插件应正在淡出");
     assert!(image_rects(&main, &b).is_empty(), "不能先闪现单插件的徽标");
     let background = mid_frame.at(

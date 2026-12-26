@@ -480,7 +480,12 @@ component TableRow inherits Rectangle {
     private property <float> model-icon-target: root.item.suppress_model_icon ? 0 : 1;
     private property <float> model-icon-motion: root.model-icon-target;
     animate model-icon-motion { duration: Theme.motion_reorder; easing: ease-in-out; }
-    private property <float> model-icon-progress: Theme.reduce_motion ? root.model-icon-target : root.model-icon-motion;
+    // 即使减少动画生效，也持续求值动画属性：Slint 的绑定惰性初始化，
+    // 不能让关闭减少动画与换行发生在同一帧时失去原来已经显示的端点。
+    private property <float> model-icon-motion-weight: Theme.reduce_motion ? 0 : 1;
+    private property <float> model-icon-progress:
+        root.model-icon-motion * root.model-icon-motion-weight
+        + root.model-icon-target * (1 - root.model-icon-motion-weight);
     private property <bool> model-icon-eligible: root.item.model_plugin_id != "" && root.reveal == 0
         && !root.loading_row && root.old-fade > 0;
     private property <length> model-icon-size: Theme.font_size_sm + 2px;
