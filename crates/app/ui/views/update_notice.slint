@@ -12,8 +12,8 @@ export component UpdateNotice inherits Rectangle {
     // 阶段：0 隐藏，1 进场，2 停留，3 离场（ui.md §4.9）
     private property <int> phase: 0;
     private property <duration> phase_started: Theme.motion_instant;
-    // 停留倒计时固定 5 秒，不受“减少动画”影响
-    private property <duration> hold_duration: 5000ms;
+    // 停留倒计时固定 2.5 秒，不受“减少动画”影响
+    private property <duration> hold_duration: 2500ms;
 
     // 初始值不触发显示：以首次绑定的序号为基线，只响应之后的序号变化
     private property <bool> armed: false;

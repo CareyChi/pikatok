@@ -184,7 +184,7 @@ fn update_notice_all() {
     assert!(!probe.get_notice_visible(), "初始值不应触发显示");
     assert_eq!(probe.get_notice_opacity(), 0.0);
 
-    // 2. show 后进场 160ms → 停留 5000ms → 离场 160ms
+    // 2. show 后进场 160ms → 停留 2500ms → 离场 160ms
     let start = rig.time.get();
     show(&probe, "0.1.12+dca7e50f");
     let _ = paint(&rig);
@@ -254,7 +254,7 @@ fn update_notice_all() {
 
     let mut spans = vec![full_span];
     for _ in 0..20 {
-        let frame = step(&rig, 250);
+        let frame = step(&rig, 125);
         spans.push(bar_span(&frame, WIDTH as usize, x, y, width, charge));
     }
     for pair in spans.windows(2) {
@@ -267,7 +267,7 @@ fn update_notice_all() {
         "停留中点细条应约为满宽一半: {mid_span} vs {full_span}"
     );
 
-    // 停留结束进入离场，反向移动并渐隐，5.32 秒后隐藏
+    // 停留结束进入离场，反向移动并渐隐，2.82 秒后隐藏
     assert!(probe.get_notice_visible(), "离场阶段开始时仍可见");
     assert!(probe.get_notice_opacity() >= 0.999, "离场起点应完全不透明");
     assert!(
@@ -289,9 +289,9 @@ fn update_notice_all() {
     );
 
     let _ = step(&rig, 80);
-    assert!(!probe.get_notice_visible(), "5.32 秒后应隐藏");
+    assert!(!probe.get_notice_visible(), "2.82 秒后应隐藏");
     assert_eq!(probe.get_notice_opacity(), 0.0);
-    assert_eq!(rig.time.get() - start, 5320, "总时长应为 160+5000+160");
+    assert_eq!(rig.time.get() - start, 2820, "总时长应为 160+2500+160");
 
     // 4. 停留中再次 show：不重播进场，细条恢复满宽并重新计时
     show(&probe, "0.1.12+dca7e50f");
@@ -337,14 +337,14 @@ fn update_notice_all() {
         "细条应恢复满宽: {reset_span}, expected={expected_reset}, before={before_restart}, width={width}"
     );
 
-    let _ = step(&rig, 3700);
+    let _ = step(&rig, 1850);
     assert!(probe.get_notice_visible(), "重新计时后不应按旧时刻隐藏");
     assert!(probe.get_notice_opacity() >= 0.999);
-    let _ = step(&rig, 1300);
-    assert!(probe.get_notice_visible(), "重新停留 5 秒后才进入离场");
+    let _ = step(&rig, 650);
+    assert!(probe.get_notice_visible(), "重新停留 2.5 秒后才进入离场");
     let _ = step(&rig, 160);
-    assert!(!probe.get_notice_visible(), "重新计时后 5.16 秒应隐藏");
-    assert_eq!(rig.time.get() - restart_at, 5160);
+    assert!(!probe.get_notice_visible(), "重新计时后 2.66 秒应隐藏");
+    assert_eq!(rig.time.get() - restart_at, 2660);
 
     // 5. dismiss 立即隐藏，不播离场
     show(&probe, "0.1.12+dca7e50f");
@@ -369,7 +369,7 @@ fn update_notice_all() {
     assert_eq!(probe.get_clicks(), 1, "气泡下方控件应照常收到点击");
     assert!(probe.get_notice_visible(), "气泡不应响应点击");
 
-    // 7. 减少动画：直接出现，倒计时仍停留 5 秒后直接消失
+    // 7. 减少动画：直接出现，倒计时仍停留 2.5 秒后直接消失
     dismiss(&probe);
     let _ = paint(&rig);
     assert!(!probe.get_notice_visible());
@@ -390,19 +390,19 @@ fn update_notice_all() {
     let y = probe.get_notice_y();
     let width = probe.get_notice_width();
     let full_span = bar_span(&frame, WIDTH as usize, x, y, width, charge);
-    let frame = step(&rig, 2500);
+    let frame = step(&rig, 1250);
     let mid_span = bar_span(&frame, WIDTH as usize, x, y, width, charge);
     assert!(probe.get_notice_visible());
     assert!(
         (mid_span as f32 - full_span as f32 / 2.0).abs() <= (full_span as f32 * 0.08).max(6.0),
         "减少动画时倒计时仍线性缩短: {mid_span} vs {full_span}"
     );
-    let _ = step(&rig, 2490);
-    assert!(probe.get_notice_visible(), "减少动画时仍停留约 5 秒");
+    let _ = step(&rig, 1240);
+    assert!(probe.get_notice_visible(), "减少动画时仍停留约 2.5 秒");
     let _ = step(&rig, 10);
-    assert!(!probe.get_notice_visible(), "减少动画时 5 秒后直接消失");
+    assert!(!probe.get_notice_visible(), "减少动画时 2.5 秒后直接消失");
     assert_eq!(probe.get_notice_opacity(), 0.0);
-    assert_eq!(rig.time.get() - reduce_start, 5000);
+    assert_eq!(rig.time.get() - reduce_start, 2500);
     probe.global::<Theme>().set_reduce_motion(false);
 
     // 8. 长版本号：宽度不超过窗口宽度减 48px，保持单行

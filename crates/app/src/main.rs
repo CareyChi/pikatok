@@ -2003,6 +2003,29 @@ impl ActivationThread {
     }
 }
 
+/// 托盘退出时先撤下可见窗口；停止事件循环后，窗口将无法再处理输入或重绘。
+fn prepare_tray_exit<R>(
+    main: Option<&MainWindow>,
+    panel: Option<&PanelWindow>,
+    popup: &Rc<RefCell<PanelPopup>>,
+    ctrl: &RefCell<MainWindowController<R>>,
+) where
+    R: Fn(RangeSnapshot, Option<&str>) -> Result<RangeSeries, StoreError>,
+{
+    if let Some(main) = main {
+        ctrl.borrow_mut().visible = false;
+        let _ = ctrl.borrow().cancel_show_fade(main, CancelFade::Discard);
+        dismiss_notice(main);
+        if let Err(error) = main.hide() {
+            eprintln!("退出时隐藏主窗口失败：{error}");
+        }
+    }
+    if let Some(panel) = panel {
+        hide_panel(panel, popup, Duration::ZERO);
+    }
+    ctrl.borrow_mut().flush_geometry();
+}
+
 fn request_quit() {
     if let Err(error) = slint::quit_event_loop() {
         eprintln!("退出界面循环失败：{error}");
@@ -3457,11 +3480,12 @@ fn run_ui<C: 'static>(
                 }
                 TrayAction::OpenMainWindow => open_main_tx(),
                 TrayAction::Quit => {
-                    let mut ctrl = ctrl_pump.borrow_mut();
-                    if let Some(main_win) = main_weak.upgrade() {
-                        let _ = ctrl.cancel_show_fade(&main_win, CancelFade::Discard);
-                    }
-                    ctrl.flush_geometry();
+                    prepare_tray_exit(
+                        main_weak.upgrade().as_ref(),
+                        panel_weak.upgrade().as_ref(),
+                        &popup,
+                        &ctrl_pump,
+                    );
                     request_quit();
                     return;
                 }
@@ -4586,11 +4610,11 @@ mod tests {
             software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
         };
 
-        struct Offscreen(Rc<MinimalSoftwareWindow>);
+        struct Offscreen;
 
         impl Platform for Offscreen {
             fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-                Ok(self.0.clone())
+                Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
             }
         }
 
@@ -4608,8 +4632,7 @@ mod tests {
         let db_path = dir.join("pikatok.db");
         drop(store::open(&db_path).unwrap());
 
-        let adapter = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        slint::platform::set_platform(Box::new(Offscreen(adapter))).unwrap();
+        slint::platform::set_platform(Box::new(Offscreen)).unwrap();
 
         let (writer_tx, _writer_rx) = unbounded();
         let WriteForwarder {
@@ -4684,6 +4707,15 @@ mod tests {
                 &main_ctrl,
                 settings.general.language,
             );
+            main_window.show().unwrap();
+            main_ctrl.borrow_mut().visible = true;
+            panel.show().unwrap();
+            popup.borrow_mut().visible = true;
+            assert!(main_window.window().is_visible() && panel.window().is_visible());
+            prepare_tray_exit(Some(&main_window), Some(&panel), &popup, &main_ctrl);
+            // 不推进事件循环，也不释放窗口引用；后台清理开始前两窗已经撤下。
+            assert!(!main_window.window().is_visible() && !panel.window().is_visible());
+            assert!(!main_ctrl.borrow().visible && !popup.borrow().visible);
             (panel.clone_strong(), main_window.clone_strong())
         };
 
