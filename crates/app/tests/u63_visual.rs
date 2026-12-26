@@ -820,30 +820,30 @@ fn production_motion_frames() {
                 }
             },
         );
+        // “全部”宽度随标题栏变化；从实际 L 槽中心拖到 N 槽中心。
+        let (all_w, btn_w) = (clients.get_all_button_width(), clients.get_button_width());
+        let (source_x, target_x) = (all_w + 0.5 * btn_w, all_w + 2.5 * btn_w);
         let (w, _, rgb) = rig.draw((0, 40, 425, 73), scale);
         assert_eq!(
-            pixel(
-                w,
-                &rgb,
-                scale,
-                clients.get_all_button_width() + 2.5 * clients.get_button_width(),
-                3.,
-            ),
+            pixel(w, &rgb, scale, target_x, 3.),
             fill,
             "最终新项顶边以内必须已填满"
         );
         assert_ne!(pixel(w, &rgb, scale, 4., 60.), fill, "旧项没有残留");
-        pointer(&win, 145., 76.);
-        press(&win, 145., 76., true);
-        pointer(&win, 336., 76.);
+        pointer(&win, source_x, 76.);
+        press(&win, source_x, 76., true);
+        assert_eq!(clients.get_drag_index(), 1, "应按中 L 按钮");
+        pointer(&win, target_x, 76.);
         rig.draw((0, 40, 425, 73), scale);
         if !clients.get_drag_moved() {
             failures
                 .borrow_mut()
                 .push(format!("{} 真实拖拽未到达阈值", s.suffix));
+        } else {
+            assert_eq!(clients.get_drop_index(), 3, "应拖到 N 按钮");
         }
         s.record("U69-insert", (0, 40, 425, 73), [16, 52, 108, 162]);
-        press(&win, 336., 76., false);
+        press(&win, target_x, 76., false);
         win.window().dispatch_event(WindowEvent::PointerExited);
         win.set_chart_metric(3);
         over.set_requests("361".into());
