@@ -20,6 +20,16 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 }
 impl SqliteStamp {
     pub(super) fn read(path: &Path) -> Option<Self> {
+        Self::read_inner(path, false)
+    }
+
+    // 完整快照须有读取前后可比较的版本；WAL 正好被检查点截成零字节时，
+    // 文件存在、长度及修改时间仍可区分后续写入，不把 1–31 字节的残缺头当成稳定。
+    pub(super) fn read_timing(path: &Path) -> Option<Self> {
+        Self::read_inner(path, true)
+    }
+
+    fn read_inner(path: &Path, allow_empty_wal: bool) -> Option<Self> {
         if sidecar(path, "-journal").try_exists().ok()? {
             return None;
         }
@@ -28,7 +38,9 @@ impl SqliteStamp {
                 let m = file.metadata().ok()?;
                 // 同长度覆写时用 WAL 头中的检查点序号和两段盐值区分代次。
                 let mut header = [0; 32];
-                file.read_exact(&mut header).ok()?;
+                if !allow_empty_wal || m.len() != 0 {
+                    file.read_exact(&mut header).ok()?;
+                }
                 Some((m.len(), m.modified().ok()?, header))
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,

@@ -354,6 +354,7 @@ component RangeChip inherits Rectangle {
     animate active-level { duration: Theme.motion_slide; easing: ease-in-out; }
     private property <color> rest-bg: Theme.transparent_color.mix(Theme.surface, Theme.shade);
     private property <color> hover-bg: Theme.hover_fill.mix(Theme.hover_surface, Theme.shade);
+    private property <color> selected-bg: Theme.surface.mix(Theme.select_soft, Theme.shade);
 
     border-top-left-radius: Theme.radius_control;
     border-top-right-radius: Theme.radius_control;
@@ -361,9 +362,9 @@ component RangeChip inherits Rectangle {
     border-bottom-right-radius: root.open ? Theme.zero : Theme.radius_control;
     border-width: Theme.border_width;
     border-color: Theme.text_dim.mix(Theme.hairline, max(self.open-level, self.hover-level));
-    background: Theme.surface.mix(
+    background: self.selected-bg.mix(Theme.surface, self.surface-level).mix(
         self.hover-bg.mix(
-            Theme.surface.mix(self.rest-bg, self.surface-level),
+            self.selected-bg.mix(self.rest-bg, self.surface-level),
             self.hover-level
         ),
         self.open-level

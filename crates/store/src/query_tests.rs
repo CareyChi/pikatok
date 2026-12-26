@@ -2350,6 +2350,8 @@ fn v12_only_backfills_prompt_preserving_ledger_pending_cursors_and_winners() {
         let dir = TestDir::new();
         let mut db = Connection::open(dir.db()).unwrap();
         crate::migrate(&mut db, &dir.db(), &crate::MIGRATIONS[..11]).unwrap();
+        // 现行写入器要求计时来源表；仅构造样本时临时补入，迁移前恢复旧结构。
+        db.execute_batch(crate::MIGRATIONS[16]).unwrap();
         let tz = TimeZone::UTC;
         rebuild_rollup(&mut db, None, &tz).unwrap();
         let when = "2026-12-07T01:00:00Z";
@@ -2411,6 +2413,7 @@ fn v12_only_backfills_prompt_preserving_ledger_pending_cursors_and_winners() {
             (before.requests, before.tokens.input),
             (6, winning_tokens + 48)
         );
+        db.execute_batch("DROP TABLE request_timing_sources; ALTER TABLE usage_events DROP COLUMN timing_filled_mask;").unwrap();
         drop(db);
         let mut db = open(dir.db()).unwrap();
         assert_eq!(old, snapshot(&db));
@@ -2762,6 +2765,8 @@ fn v10_migration_preserves_existing_usage_title_and_backfills_separate_metadata(
     let dir = TestDir::new();
     let mut db = Connection::open(dir.db()).unwrap();
     crate::migrate(&mut db, &dir.db(), &crate::MIGRATIONS[..10]).unwrap();
+    // 构造历史账目仍使用现行写入器；迁移前恢复实际旧结构。
+    db.execute_batch(crate::MIGRATIONS[16]).unwrap();
     let tz = TimeZone::UTC;
     rebuild_rollup(&mut db, None, &tz).unwrap();
     let ts = "2026-12-07T06:00:00Z";
@@ -2785,6 +2790,7 @@ fn v10_migration_preserves_existing_usage_title_and_backfills_separate_metadata(
         &tz,
     )
     .unwrap();
+    db.execute_batch("DROP TABLE request_timing_sources; ALTER TABLE usage_events DROP COLUMN timing_filled_mask;").unwrap();
     drop(db);
     let mut db = open(dir.db()).unwrap();
     let read = |db: &Connection| {

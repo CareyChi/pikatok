@@ -817,6 +817,11 @@ fn selected_date_range_button_hover_keeps_background() {
 
     // 悬停已选中的 PresetChip（今天）：底色不得变化。
     let selected_before = sample_bg(&before_pixels, spans[0]);
+    assert_eq!(
+        selected_before,
+        color_rgb(theme.get_select_soft()),
+        "浅色已选中的 PresetChip 应使用柔和强调色底"
+    );
     let selected_pos =
         LogicalPosition::new((spans[0].0 + spans[0].1) as f32 / 2.0, range_mid_y as f32);
     win.window().dispatch_event(WindowEvent::PointerMoved {
@@ -853,6 +858,11 @@ fn selected_date_range_button_hover_keeps_background() {
     rig.advance(250);
     let (_, _, custom_before_pixels) = rig.draw();
     let custom_before = sample_bg(&custom_before_pixels, spans[6]);
+    assert_eq!(
+        custom_before,
+        color_rgb(theme.get_select_soft()),
+        "浅色已选中的 CustomRangeButton 应使用柔和强调色底"
+    );
     let custom_pos =
         LogicalPosition::new((spans[6].0 + spans[6].1) as f32 / 2.0, range_mid_y as f32);
     win.window().dispatch_event(WindowEvent::PointerMoved {

@@ -14,7 +14,8 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{
         CallWindowProcW, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT,
         HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS, SetWindowLongPtrW,
-        WM_EXITSIZEMOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WVR_VALIDRECTS,
+        WM_EXITSIZEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_PAINT,
+        WVR_VALIDRECTS,
     },
 };
 
@@ -131,7 +132,14 @@ unsafe extern "system" fn resize_frame_proc(
     };
     // 原窗口过程可能重入。先取走本次绘制的回调，等它返回后再确认呈现。
     let first_paint = take_paint_callback(msg);
-    // SAFETY: 窗口消息及参数原样传递给原窗口过程。
+    // 更新卡片自绘边框。切换 DWM 策略 / 窗口区域时，不让经典非客户区抢画激活色。
+    // WM_NCACTIVATE 的 -1 仅禁止系统重画非客户区，激活/失焦消息仍交给原过程。
+    let lparam = match (RESIZE_LOCKED.get(), msg) {
+        (true, WM_NCPAINT) => return LRESULT(0),
+        (true, WM_NCACTIVATE) => LPARAM(-1),
+        _ => lparam,
+    };
+    // SAFETY: 除上述 Win32 约定的标志外，窗口消息及参数原样传递。
     let result = unsafe { CallWindowProcW(Some(original), hwnd, msg, wparam, lparam) };
     if let Some(waiter) = first_paint {
         let result = if waiter.skip_dwm_flush {
@@ -214,6 +222,9 @@ mod tests {
         if msg == WM_PAINT {
             ORIGINAL_PAINTS.set(ORIGINAL_PAINTS.get() + 1);
         }
+        if msg == WM_NCACTIVATE {
+            return LRESULT(lparam.0);
+        }
         if msg == WM_NCCALCSIZE && wparam.0 != 0 {
             // SAFETY: 测试传入有效且可写的 NCCALCSIZE_PARAMS。
             let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
@@ -253,6 +264,20 @@ mod tests {
             assert_eq!(
                 resize_frame_proc(HWND::default(), WM_NCCALCSIZE, WPARAM(1), ptr),
                 LRESULT(WVR_VALIDRECTS as isize)
+            );
+            lock_main_window_resize(true);
+            assert_eq!(
+                resize_frame_proc(HWND::default(), WM_NCPAINT, WPARAM(1), LPARAM(0)),
+                LRESULT(0)
+            );
+            assert_eq!(
+                resize_frame_proc(HWND::default(), WM_NCACTIVATE, WPARAM(1), LPARAM(0)),
+                LRESULT(-1)
+            );
+            lock_main_window_resize(false);
+            assert_eq!(
+                resize_frame_proc(HWND::default(), WM_NCPAINT, WPARAM(1), LPARAM(0)),
+                LRESULT(42)
             );
             assert_eq!(READY_CALLBACKS.get(), 0);
             assert_eq!(

@@ -7,7 +7,7 @@ use std::{
 };
 
 use jiff::Timestamp;
-use model::{DuplicatePolicy, QuotaWindow, SessionInfo, UsageRecord};
+use model::{DuplicatePolicy, QuotaWindow, RequestTiming, SessionInfo, UsageRecord};
 use plugin::{
     Condition, DeltaState, Each, EvalError, Expr, FileInfo, Position, Rule, Scope, Stream,
     eval_condition, eval_expr,
@@ -59,6 +59,7 @@ impl FileContext {
 pub struct Output {
     pub records: Vec<(UsageRecord, DuplicatePolicy)>,
     pub session_info: Vec<SessionInfo>,
+    pub request_timing: Vec<RequestTiming>,
     pub quota: Vec<(Vec<QuotaWindow>, Timestamp)>,
     pub bad_records: u64,
     pub last_error: Option<String>,
@@ -72,7 +73,10 @@ impl Output {
     }
 
     fn rule_error(&mut self, rule: &Rule, error: &Failure, failed: &mut bool) {
-        if rule.session_info.is_some() && rule.emit.is_none() && rule.quota.is_none() {
+        if (rule.session_info.is_some() || rule.request_timing.is_some())
+            && rule.emit.is_none()
+            && rule.quota.is_none()
+        {
             self.last_error = Some(error.to_string());
         } else {
             self.fail(error, failed);
@@ -98,6 +102,7 @@ impl StreamRunner {
                 && rule.when.is_none()
                 && rule.emit.is_none()
                 && rule.session_info.is_none()
+                && rule.request_timing.is_none()
                 && rule.quota.is_none()
                 && rule.each.is_none()
                 && vars.iter().all(|(key, expr)| {
@@ -124,7 +129,10 @@ impl StreamRunner {
             stream: stream.clone(),
             prefilter,
             prompt_vars: prompt_context_keys(stream),
-            metadata_only: stream.rule.iter().any(|r| r.session_info.is_some())
+            metadata_only: stream
+                .rule
+                .iter()
+                .any(|r| r.session_info.is_some() || r.request_timing.is_some())
                 && stream
                     .rule
                     .iter()
@@ -308,6 +316,12 @@ impl StreamRunner {
                     // 诊断指出声明中的字段，不记录字段值，也不将会话信息算作未识别用量。
                     out.last_error = Some(error.to_string());
                 }
+            }
+        }
+        if let Some(timing) = &rule.request_timing {
+            match fields.request_timing(timing, &self.plugin_id) {
+                Ok(value) => out.request_timing.push(value),
+                Err(error) => out.last_error = Some(error.to_string()),
             }
         }
     }

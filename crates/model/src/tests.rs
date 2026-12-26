@@ -15,6 +15,25 @@ enum TestError {
 }
 
 #[test]
+fn request_timing_requires_persistable_elapsed_and_ordered_first_token() {
+    let valid = |duration_ms, first_token_ms| {
+        RequestTiming {
+            plugin_id: "example".into(),
+            dedup: [0; 32],
+            duration_ms,
+            first_token_ms,
+        }
+        .is_valid()
+    };
+    assert!(valid(1, None));
+    assert!(valid(10, Some(0)));
+    assert!(valid(i64::MAX as u64, Some(i64::MAX as u64)));
+    assert!(!valid(0, None));
+    assert!(!valid(10, Some(11)));
+    assert!(!valid(i64::MAX as u64 + 1, None));
+}
+
+#[test]
 fn stored_values_round_trip() {
     let states = [
         PricingStatus::Priced,

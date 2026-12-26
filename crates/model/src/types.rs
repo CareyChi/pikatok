@@ -24,6 +24,23 @@ pub enum ServiceTier {
     Batch,
     Fast,
 }
+/// 独立来源对同一请求的计时观测，不产生新的用量记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestTiming {
+    pub plugin_id: String,
+    pub dedup: [u8; 32],
+    pub duration_ms: u64,
+    pub first_token_ms: Option<u64>,
+}
+
+impl RequestTiming {
+    pub fn is_valid(&self) -> bool {
+        self.duration_ms > 0
+            && i64::try_from(self.duration_ms).is_ok()
+            && self.first_token_ms.is_none_or(|ms| ms <= self.duration_ms)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageRecord {
     pub plugin_id: String,
@@ -275,6 +292,11 @@ pub struct RepricePlan {
 }
 
 pub enum WriteRequest {
+    /// 完整读取一个计时来源后原子替换其快照，不触碰原用量来源。
+    RequestTiming {
+        timings: Vec<RequestTiming>,
+        file: FileState,
+    },
     Usage {
         records: Vec<(UsageRecord, DuplicatePolicy)>,
         file: FileState,

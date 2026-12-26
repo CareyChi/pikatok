@@ -31,9 +31,9 @@ export global ClientBarData {
     // 选中的插件标识；空串为“全部”。
     in-out property <string> selected_plugin_id: "";
 
-    // 按钮固定宽度与按钮间距（ui.md §4.1）：普通按钮宽 79，“全部”按钮宽 114，按钮之间不留空隙
+    // 普通按钮宽 79；主窗按标题栏“定价”的实际右缘给出“全部”宽度，按钮之间不留空隙。
     out property <length> button_width: 79px;
-    out property <length> all_button_width: 114px;
+    in-out property <length> all_button_width;
     out property <length> button_spacing: Theme.zero;
 
     // 拖拽交换：拖动中的按钮序号与落点序号，-1 表示没有；drag_moved 表示已浮起（长按或超过阈值）。
@@ -94,7 +94,7 @@ export global ClientBarData {
     }
 
     // 指针落在按钮行内的 x 处时，对应的落点按钮序号（就近取按钮中心）。
-    // x 是按钮行坐标，按钮行不留左边距；第 0 项宽 114，其余按钮宽 79。
+    // x 是按钮行坐标，按钮行不留左边距；第 0 项取主窗提供的宽度，其余按钮宽 79。
     pure public function drop_at(x: length) -> int {
         // 前两项宽度不同，用两者中心的中点作为分界。
         let first_center: length = ClientBarData.all_button_width * 0.5;

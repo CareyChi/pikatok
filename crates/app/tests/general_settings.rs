@@ -527,7 +527,7 @@ fn general_settings_sections() {
         expected_hosts.iter().cloned().collect::<Vec<_>>()
     );
     let about = window.global::<AboutData>();
-    assert_eq!(about.get_version(), "0.1.0");
+    assert_eq!(about.get_version(), env!("CARGO_PKG_VERSION"));
     assert_eq!(about.get_update_text(), "");
     assert!(!about.get_update_busy());
     assert!(!about.get_update_automatic());

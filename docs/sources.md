@@ -21,7 +21,7 @@
 | `pi` | Pi | jsonl | — | 已核实（2026-12-07，本机会话数据，客户端版本未记录） |
 | `oh-my-pi` | Oh My Pi | jsonl | — | 已核实（2026-12-08，官方仓库，无本机数据，仅样本验证） |
 | `mcode` | MCode | sqlite | — | 已核实（2026-12-07，本机数据，客户端版本未记录） |
-| `antigravity` | Antigravity（agy） | jsonl | 本机官方额度查询（§3.1） | 用量：2026-12-07，agy 1.5.25，仅 `antigravity-cli` 目录；额度：2026-12-21，agy 1.6.1 |
+| `antigravity` | Antigravity（agy） | jsonl + SQLite（独立计时） | 本机官方额度查询（§3.1） | 用量：2026-12-07，agy 1.5.25，仅 `antigravity-cli` 目录；额度：2026-12-21，agy 1.6.1 |
 | `kimi-code` | Kimi Code | jsonl | — | 已核实（2026-12-07，kimi-code 2.5.2） |
 | `zcode` | ZCode | sqlite | — | 已核实（2026-12-08，官方仓库，无本机数据，仅样本验证） |
 | `qoder-cn` | Qoder-CN CLI | jsonl | — | 已核实（2026-12-07，客户端 1.1.69–1.1.106） |
@@ -34,7 +34,7 @@
 
 ### 2.0 耗时与首字时间
 
-标准字段见 [plugin-spec.md](plugin-spec.md) §5。只取单次模型请求的数据；除 `zcode` 外均以本机日志抽样核对，日期 2026-12-19。每个开始时间只用于一次请求，没有对应开始记录的请求不提供耗时。计时规则写在各数据流全部原有规则之后，使原有规则的序号与 `delta` 基准不变。
+标准字段见 [plugin-spec.md](plugin-spec.md) §5。只取单次模型请求的数据；下表原有九个插件的计时除 `zcode` 外均于 2026-12-19 以本机日志抽样核对；新增来源按各自核实依据区分，不将源码核实当作实机验证。每个开始时间只用于一次请求，没有对应开始记录的请求不提供耗时。计时规则写在各数据流全部原有规则之后，使原有规则的序号与 `delta` 基准不变。
 
 | 插件 | `duration_ms` | `first_token_ms` | 核实 |
 | --- | --- | --- | --- |
@@ -46,7 +46,16 @@
 | `codex` | `token_usage_record` 与触发它的任务开始、用户消息或工具输出的时间差 | 无：只有整轮任务的数据 | `token_count` 写在对应的 `token_usage_record` 之后（抽样 112/112），其自身时间不用于计时；没有 `token_usage_record` 的旧日志不提供 |
 | `zcode` | `completed_at` 与 `started_at` 的时间差 | 无 | 本机没有该客户端的数据，仅用样本核对 |
 
-`opencode` 的消息起止时间包含工具执行，`mcode` 只有整轮时间，`antigravity`、`qoder-cn` 等没有可用数据，都不提供。
+2026-12-26 核对全部 17 个用量插件：以上九个已有计时；另四个可通过独立计时流补录，原用量解析及计费不变。其余四个未发现可验证的完整单次请求计时来源，不用近似值代替。
+
+| 新增插件 | 总耗时及首字时间 | 核实依据 |
+| --- | --- | --- |
+| `antigravity` | 独立 SQLite 元数据的首字等待与流式输出时长相加；首字单独记录 | 本机脱敏结构核对与关联，见 §2.8 |
+| `mcode` | `usage.request_duration_ms` 含首字等待；仅可唯一关联且 `decode_duration_ms` 合法、不超过总耗时时，用两者之差作首字 | [MiniMax Code 消息类型](https://github.com/MiniMax-AI/minimax-code/blob/83d6ef8/packages/agent-core/src/protocol/agent-message.ts#L128-L140)，官方源码核实，未实机验证新增字段 |
+| `opencode` | assistant 消息的 `time.streamed - time.created`，首字为 `time.firstToken - time.created`；不用含工具完成时间的 `time.completed` | [OpenCode 会话消息定义](https://github.com/anomalyco/opencode/blob/c75f361/packages/schema/src/session-message.ts#L245-L255)，官方源码核实，未实机验证新增字段 |
+| `oh-my-pi` | assistant 消息的 `duration`、`ttft`（毫秒） | [Oh My Pi 消息类型](https://github.com/can1357/oh-my-pi/blob/b5d5c07/packages/ai/src/types.ts#L1927-L1929)、[会话持久化](https://github.com/can1357/oh-my-pi/blob/b5d5c07/packages/coding-agent/src/session/session-manager.ts#L4500-L4511)，官方源码核实，未实机验证新增字段 |
+
+`gemini-cli`、`qoder-cn` 的已核实资料不足以关联同请求的开始时刻；`grok-build` 的 `turn_completed.modelUsage` 是按轮及模型汇总的用量；`deepseek-harness` 的内部请求起止事件不能证明写入可关联日志（其流片段起点不含首字等待）。这四个插件不补录推测时长，旧格式或缺少可验证字段的记录同样保持无计时。
 
 ### 2.1 `claude-code`
 
@@ -99,6 +108,8 @@
 - 去重：会话 id + 消息 id（`session_message.id`），`replace`（行先插入、流式结束时再更新）。
 - 核实记录（2026-12-07，v2.2.6）：`opencode.db` 为 WAL 模式，约 70 MB；`session_message` 1341 行，其中 `assistant` 1267 行。
 
+- 独立计时：同库 `session_message` 的 assistant 行，原请求以 `session_id + id` 关联。必须有单请求 token 数据与合法整数的创建/流式结束时间、结束晚于创建；首字时间位于两者之间才补。旧日志缺字段时不取 `completed` 替代；来源依据见 §2.0，新增计时字段未经本机实测。
+
 ### 2.5 `grok-build`
 
 - 状态：已核实（2026-12-08，官方仓库 xai-org/grok-build，客户端版本未核实，无本机数据，仅样本验证）。
@@ -137,6 +148,8 @@
 - 核实记录（2026-12-07）：`raw` 的键为 `input`、`output`、`cacheRead`、`cacheWrite`、`totalTokens`、`cost`，其中 `raw.input`、`raw.output` 与 `input_tokens`、`output_tokens` 逐行相等，`raw` 不含推理字段，`raw.cost` 与 `cost_usd` 为 0。`plugin run --usage` 只读运行，解析失败 0 条，前 50 条与独立脚本重算一致。
 - 待核实：`reasoning_tokens`、`cache_write_tokens`、`cost_usd` 本机全为 0，无法验证其含义。若出现 `reasoning_tokens` 大于 0 且 `output_tokens` 已含推理，则 `output = output_tokens + reasoning_tokens` 会重复计数，需非零样本确认。客户端自身统计未比对（无只读统计入口）。
 
+- 独立计时：`local_runtime_message_rows` 的 assistant 消息与 `local_runtime_token_usage` 在同一会话、非空同一轮次、相同输入/输出 token，且用量时刻与消息创建时刻相差不超过 5 秒的条件下建立候选；只有两侧互相唯一关联后，才按原用量 `id` 补录正整数的请求总耗时及合法的可选首字时间。同一候选关联有多个可能时不猜，来源依据见 §2.0，新增计时字段未经本机实测。
+
 ### 2.8 `antigravity`
 
 - 用量核实：2026-12-07，agy 1.5.25，仅 `antigravity-cli` 目录。额度的独立来源与版本见 §3.1，不从用量日志推算订阅余量。
@@ -149,7 +162,11 @@
 - 工作目录：转录顶层没有工作目录字段，不接入 `cwd`。
 - 模型名归一化：去掉末尾的思考强度后缀（`low`、`medium`、`high`、`xhigh`、`max`、`thinking`），与价格表对齐；后缀不在末尾时保留原名。例如 `gemini-4-hydrogen-high`、`gemini-4-hydrogen-low` 归一化为 `gemini-4-hydrogen`。`gemini-4-hydrogen-tiered-high` 归一化为 `gemini-4-hydrogen-tiered`：`tiered` 不是强度后缀，定价端在精确和前缀匹配失败后可按去发布标签的原厂规则匹配。归一化后 `claude-sonnet-5-5`、`claude-opus-5-5`、`gemini-4-argon`、`gemini-4-carbon`、`gemini-4-hydrogen`、`gemini-4-neon`、`gemini-3.8-flash` 与价格表一致。
 - 核实记录（2026-12-08，只读运行）：`plugin run` 解析失败 0 条；token 合计与独立脚本对全部带 token 行的求和一致。汇总模式下未计价的为 `gemini-4-hydrogen-tiered` 与 `unknown`（`CHECKPOINT`），其余已计价。
-- 待核实：`output_tokens` 是否含推理（本机无推理字段）；`antigravity/brain`、`antigravity-ide/brain` 的数据来源需样本；没有 transcript 的会话数据可能在 `conversations/*.db` 中，表结构未知。
+- 待核实：`output_tokens` 是否含推理（本机无推理字段）；`antigravity/brain`、`antigravity-ide/brain` 的数据来源需样本；没有 transcript 的会话不因发现独立计时库而新增用量。
+
+- 独立请求计时（2026-12-26，只读脱敏核实）：`{home}/.gemini/antigravity-cli/conversations/*.db`。每个库的文件名去扩展名与原 `brain/<会话 id>` 关联；`steps.step_type = 15` 对应已完成的模型步骤，`steps.idx` 对应 transcript 的 `step_index`。读取三份库与对应 transcript 的样本中，54 条已完成模型请求均成功按会话与步骤关联（54/54）；另一组 12 份 transcript 的 217 条记录没有可用单次请求时长。
+- `steps.metadata` 的 Protobuf 字段路径 `20.3` 引用本库 `gen_metadata.idx`：字段 20 必须存在，合法缺省的内层字段 3 按 0，畸形值不采用。字段 `20.4` 的 `source_session` 只允许合法缺失、空值或等于当前库的 `:file_stem`，不跨会话取值。读取 `gen_metadata.data` 中 `1.11` 与 `1.12` 两个 Duration（秒和纳秒），分别表示首字等待、其后的流式输出时长。总时长为两者纳秒之和（防溢出，正值取 `max(1,total_ns/1000000)` 的整数毫秒），首字时间为前者整毫秒；速率仍按输出 token 除以总耗时。
+- 计时流使用 [plugin-spec.md](plugin-spec.md) §5.3，以原用量的会话与步骤作为去重键；只补已有请求计时，不新增或重读原 JSONL 用量，不改金额及 token。仅取明确关联的数值与比较结果，不保存文本或原始 BLOB。使用新能力的内置清单声明 `api_version = 1`、`min_app = "0.1.1"`。
 
 ### 2.9 `kimi-code`
 
@@ -264,6 +281,8 @@
 - 模型：`message/model`，服务商 `message/provider`。`compaction`、`branch_summary` 取同文件此前最近的 `model_change`（`modelId`、`provider`），没有则记为解析失败。
 - 时间：`timestamp`（rfc3339）。去重：条目 `id`，`ignore`。
 - 待核实：`model_usage` 与 `compaction`、`branch_summary` 的用量是否双计（官方代码称两者都会写入，插件以排除 `purpose` 规避，需样本核对）；`toolResult.usage` 是否同时写入 `model_usage`；OpenAI 路径的 `input` 是否包含缓存；分叉复制后条目 `id` 是否保留；`model_change` 的字段名沿用 pi，压缩条目是否自带模型未核实。
+
+- 独立计时：普通根下未压缩会话 JSONL 的同一 assistant 消息，有正 token 用量及有效 `message.duration` 时按原记录 `id` 补录总耗时，可选 `message.ttft` 为首字；不凭相邻消息估算。来源依据见 §2.0，新增计时字段未经本机实测。
 
 ### 2.17 `raccoon-work`
 

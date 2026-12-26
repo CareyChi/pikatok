@@ -291,6 +291,7 @@ struct Shared {
     channel: RwLock<UpdateChannel>,
     listeners: Mutex<Vec<ChangeListener>>,
     handoff_ready: Mutex<Option<HandoffReadyListener>>,
+    before_restart: OnceLock<Box<dyn Fn() + Send + Sync>>,
     cancel: AtomicBool,
     update_queued: AtomicBool,
     silent_update: AtomicBool,
@@ -489,6 +490,11 @@ impl UpdateControl {
         geometry: WindowSettings,
     ) -> Result<(), UpdateServiceError> {
         self.queue_update(Some(geometry))
+    }
+
+    /// 前台更新完成替换后、发出重启状态前的界面呈现回调。
+    pub fn set_before_restart(&self, callback: impl Fn() + Send + Sync + 'static) {
+        let _ = self.shared.before_restart.set(Box::new(callback));
     }
 
     // 仅 Windows 界面注册。门闩必须在每次调用时取得当前界面状态。
@@ -923,6 +929,7 @@ fn spawn_with_interval<O: UpdateOps>(
         channel: RwLock::new(config.settings.channel_for(&config.current_version)),
         listeners: Mutex::new(Vec::new()),
         handoff_ready: Mutex::new(None),
+        before_restart: OnceLock::new(),
         cancel: AtomicBool::new(false),
         update_queued: AtomicBool::new(false),
         silent_update: AtomicBool::new(false),
@@ -1205,6 +1212,12 @@ fn run_update<O: UpdateOps>(
             version: version.clone(),
             progress,
         });
+        // 下载完整落盘后即进入更新阶段；校验、解压、替换都不是重新启动。
+        if progress.total > 0 && progress.downloaded == progress.total {
+            shared.set_state(UpdateState::Installing {
+                version: version.clone(),
+            });
+        }
     };
 
     let package_dir = match ops.download(&available, &staging_dir, &mut on_progress, &shared.cancel)
@@ -1287,6 +1300,12 @@ fn run_update<O: UpdateOps>(
         }
     };
 
+    // 文件已经替换完成。不阻塞安装工作，只等前台卡片呈现真实更新阶段。
+    if restore.is_none()
+        && let Some(before_restart) = shared.before_restart.get()
+    {
+        before_restart();
+    }
     shared.set_state(UpdateState::Restarting {
         version: version.clone(),
     });
@@ -2364,6 +2383,39 @@ mod tests {
     }
 
     #[test]
+    fn foreground_presentation_waits_after_replacement_before_restarting() {
+        let temp = TempDir::new();
+        let mut ops = FakeOps::new();
+        ops.check_fn =
+            Box::new(|_, _, _, _, _| Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))));
+        let installed = Arc::new(AtomicBool::new(false));
+        let marked = Arc::clone(&installed);
+        ops.install_fn = Box::new(move |_, _, _| {
+            marked.store(true, Ordering::SeqCst);
+            Ok(42)
+        });
+        let handle = spawn_with_ops(test_config(&temp), ops).unwrap();
+        let states = attach_recorder(&handle);
+        let (present_tx, present_rx) = unbounded();
+        let (shown_tx, shown_rx) = unbounded();
+        handle.control().set_before_restart(move || {
+            assert!(installed.load(Ordering::SeqCst));
+            present_tx.send(()).unwrap();
+            shown_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        });
+        handle.check_now(UpdateChannel::Release).unwrap();
+        collect_until(&states, |state| matches!(state, UpdateState::Available(_)));
+        handle.start_update().unwrap();
+        present_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(handle.state(), UpdateState::Installing { .. }));
+        shown_tx.send(()).unwrap();
+        collect_until(&states, |state| {
+            matches!(state, UpdateState::Restarting { .. })
+        });
+        handle.stop().unwrap();
+    }
+
+    #[test]
     fn restart_stage_precedes_ready_and_repeated_update_is_ignored() {
         let temp = TempDir::new();
         let mut ops = FakeOps::new();
@@ -2573,7 +2625,13 @@ mod tests {
             ops.check_fn = Box::new(|_, _, _, _, _| {
                 Ok(UpdateCheckOutcome::Available(sample_available("0.2.0")))
             });
-            ops.download_fn = Box::new(|_, _, _, _| Err(DownloadError::ChecksumMismatch));
+            ops.download_fn = Box::new(|_, _, progress, _| {
+                progress(Progress {
+                    downloaded: 1000,
+                    total: 1000,
+                });
+                Err(DownloadError::ChecksumMismatch)
+            });
             let handle = spawn_with_ops(test_config(&temp), ops).unwrap();
             let rx = attach_recorder(&handle);
 
@@ -2588,6 +2646,16 @@ mod tests {
                     message
                 }) if message == "更新包校验失败"
             ));
+            assert!(
+                states
+                    .iter()
+                    .any(|s| matches!(s, UpdateState::Installing { .. }))
+            );
+            assert!(
+                !states
+                    .iter()
+                    .any(|s| matches!(s, UpdateState::Restarting { .. }))
+            );
             assert!(handle.available().is_some());
             handle.stop().unwrap();
         }

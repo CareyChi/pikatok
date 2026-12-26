@@ -1337,6 +1337,9 @@ struct Recording {
 }
 
 impl UsageSink for Recording {
+    fn timing_batch(&mut self, timings: Vec<model::RequestTiming>, file: FileState) {
+        self.inner.timing_batch(timings, file);
+    }
     fn batch_with_session_info(
         &mut self,
         records: Vec<(UsageRecord, DuplicatePolicy)>,

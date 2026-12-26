@@ -33,7 +33,7 @@ export global QuotaBarMetrics {
 component QuotaSegment inherits Rectangle {
     // 0..1 的点亮比例
     in property <float> fill: 0;
-    in property <color> fill-color: Theme.ok;
+    in property <color> fill-color: Theme.quota_ok;
     // 是否是整条的首段、末段：决定哪一端为圆角
     in property <bool> first: false;
     in property <bool> last: false;
@@ -71,7 +71,7 @@ component QuotaSegment inherits Rectangle {
 export component QuotaBar inherits Rectangle {
     // 4 个分块各自的点亮比例（0..1），由 Rust 按剩余比例算出
     in property <[float]> fills: [];
-    in property <color> bar-color: Theme.ok;
+    in property <color> bar-color: Theme.quota_ok;
 
     height: QuotaBarMetrics.bar-height;
 

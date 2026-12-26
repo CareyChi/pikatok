@@ -2,11 +2,12 @@ use std::{collections::HashSet, fmt};
 
 use jiff::Timestamp;
 use model::{
-    Currency, Decimal, Granularity, Money, QuotaWindow, SessionInfo, TokenCounts, Unit, UsageRecord,
+    Currency, Decimal, Granularity, Money, QuotaWindow, RequestTiming, SessionInfo, TokenCounts,
+    Unit, UsageRecord,
 };
 use plugin::{
-    DeltaState, Emit, EvalError, Expr, FieldType, Position, Scope, SessionInfoEmit, Stream,
-    StringExpr, Value, Window, eval_expr, eval_field,
+    DeltaState, Emit, EvalError, Expr, FieldType, Position, RequestTimingEmit, Scope,
+    SessionInfoEmit, Stream, StringExpr, Value, Window, eval_expr, eval_field,
 };
 use serde_json::Value as Json;
 
@@ -285,6 +286,35 @@ impl<'a, 'd> Fields<'a, 'd> {
             reported_cost,
             duration_ms: duration_ms?,
             first_token_ms: first_token_ms?,
+        })
+    }
+
+    pub(super) fn request_timing(
+        &mut self,
+        emit: &RequestTimingEmit,
+        plugin_id: &str,
+    ) -> Result<RequestTiming, Failure> {
+        let parts = self.dedup(Some(&emit.dedup))?;
+        let dedup = model::dedup_key(plugin_id, &parts)
+            .map_err(|_| Failure::new("request_timing.dedup", "Dedup"))?;
+        let duration_ms: u64 =
+            self.required("request_timing.duration_ms", Some(&emit.duration_ms))?;
+        let first_token_ms: Option<u64> = self.field(
+            "request_timing.first_token_ms",
+            emit.first_token_ms.as_ref(),
+            false,
+        )?;
+        if duration_ms == 0
+            || duration_ms > i64::MAX as u64
+            || first_token_ms.is_some_and(|first| first > duration_ms)
+        {
+            return Err(Failure::new("request_timing.duration_ms", "Range"));
+        }
+        Ok(RequestTiming {
+            plugin_id: plugin_id.into(),
+            dedup,
+            duration_ms,
+            first_token_ms,
         })
     }
 

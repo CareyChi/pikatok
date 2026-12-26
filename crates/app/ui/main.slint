@@ -273,13 +273,14 @@ component PresetChip {
 
     private property <color> rest-bg: Theme.transparent_color.mix(Theme.surface, Theme.shade);
     private property <color> hover-bg: Theme.hover_fill.mix(Theme.hover_surface, Theme.shade);
+    private property <color> selected-bg: Theme.surface.mix(Theme.select_soft, Theme.shade);
 
     Rectangle {
         border-radius: Theme.radius_control;
         border-width: Theme.border_width;
         border-color: Theme.text_dim.mix(Theme.hairline, root.hover-level);
         background: root.hover-bg.mix(
-            Theme.surface.mix(root.rest-bg, root.surface-level),
+            root.selected-bg.mix(root.rest-bg, root.surface-level),
             root.hover-level
         );
 
@@ -770,7 +771,11 @@ export component MainWindow inherits Window {
     function sync_color_scheme() {
         Palette.color-scheme = root.theme_dark ? ColorScheme.dark : ColorScheme.light;
     }
+    // 两行紧贴同一窗口左缘；读取导航按钮外框，不重复估算当前语言的文字宽度。
+    private property <length> pricing-right: nav-pricing.x + nav-pricing.width;
+    changed pricing-right => { ClientBarData.all_button_width = root.pricing-right; }
     init => {
+        ClientBarData.all_button_width = root.pricing-right;
         root.sync_color_scheme();
     }
     changed theme_dark => {

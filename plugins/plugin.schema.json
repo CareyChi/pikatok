@@ -1696,6 +1696,36 @@
         "url"
       ]
     },
+    "RequestTimingEmit": {
+      "type": "object",
+      "properties": {
+        "dedup": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Expr"
+          },
+          "minItems": 1
+        },
+        "duration_ms": {
+          "$ref": "#/$defs/Expr"
+        },
+        "first_token_ms": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "dedup",
+        "duration_ms"
+      ]
+    },
     "Root": {
       "type": "object",
       "properties": {
@@ -1820,6 +1850,16 @@
           "anyOf": [
             {
               "$ref": "#/$defs/Expr"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "request_timing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestTimingEmit"
             },
             {
               "type": "null"
@@ -2370,6 +2410,16 @@
             "type": "string"
           }
         },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StreamKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "query": {
           "type": [
             "string",
@@ -2412,6 +2462,12 @@
         "jsonl",
         "json",
         "sqlite"
+      ]
+    },
+    "StreamKind": {
+      "type": "string",
+      "enum": [
+        "request_timing"
       ]
     },
     "StringExpr": {

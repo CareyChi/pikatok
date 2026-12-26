@@ -3,6 +3,7 @@
 mod decompress;
 mod json_doc;
 mod jsonl;
+mod sqlite_proto;
 mod sqlite_reader;
 pub mod transcript;
 mod types;

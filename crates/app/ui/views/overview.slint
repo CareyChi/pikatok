@@ -60,6 +60,7 @@ export component OverviewView inherits Rectangle {
 
     // 供测试核对表格向上延伸覆盖上半区的状态与柱状图固定高度
     out property <length> chart-collapsed: i-ledger.collapsed;
+    out property <float> back-top-opacity: i-ledger.back-top-opacity;
     out property <length> chart-container-height: i-chart-wrap.height;
     // 供测试核对请求详情抽屉的位置、尺寸、显隐、滚动位置与分隔线基准
     out property <length> drawer-x: i-drawer.x;
@@ -69,6 +70,10 @@ export component OverviewView inherits Rectangle {
     out property <bool> drawer-visible: i-drawer.visible;
     out property <length> drawer-scroll-offset: i-drawer.scroll_offset;
     out property <length> quota-divider-x: i-top.x + i-divider.x;
+    out property <length> quota-content-x: i-top.x + i-quota.x;
+    out property <length> quota-content-y: i-top.absolute-position.y + i-quota.y - root.absolute-position.y;
+    out property <length> quota-content-width: i-quota.width;
+    out property <length> quota-content-height: i-quota.height;
 
     // 请求详情抽屉（ui.md §4.3）：只驱动位置，不做透明度渐变；
     // 打开与关闭共用一条 float 进度，动画中途反向时从当前位置折返。
@@ -158,7 +163,6 @@ export component OverviewView inherits Rectangle {
 
             i-top := Rectangle {
                 private property <length> left_w: max(Theme.zero, (self.width - Theme.space_16) * 2 / 3);
-                private property <length> right_x: self.left_w + Theme.space_16;
 
                 height: Theme.overview_readout_height + i-chart-wrap.height;
 
@@ -480,20 +484,21 @@ export component OverviewView inherits Rectangle {
                 }
 
                 // 右 1/3：订阅额度块（与左块等高，账户放不下时块内滚动）
-                // 不裁剪：滚动条轨道画在额度块右侧的留白里，会伸出本容器；
-                // 额度块自身的右缘仍在原处，容器宽度不变。
-                Rectangle {
-                    x: i-top.right_x;
-                    y: Theme.zero;
+                // 四边统一留白 16：左边从分隔线的右沿算起，右边沿用上半区的留白。
+                // 上下在原有 12 的区块留白内再补 4，不改变左块尺寸或抽屉锚点。
+                // 不裁剪：滚动条仍浮在右侧留白中，不占账户行的内容宽度。
+                i-quota := Rectangle {
+                    x: i-divider.x + i-divider.width + Theme.space_16;
+                    y: Theme.space_4;
                     width: max(Theme.zero, parent.width - self.x);
-                    height: parent.height;
+                    height: max(Theme.zero, parent.height - Theme.space_4 * 2);
 
                     VerticalLayout {
                         spacing: Theme.space_4;
 
-                        // 标题画在块外（见 i-title），此处按原 sm 字号留位，额度块的位置不变
+                        // 标题和刷新按钮占同一个安全行高，不伸入外部留白。
                         Rectangle {
-                            height: i-title-slot.preferred-height;
+                            height: Theme.control_height;
                         }
 
                         if OverviewData.quota_failed : Text {
@@ -523,23 +528,11 @@ export component OverviewView inherits Rectangle {
                     }
                 }
 
-                // 按原 sm 字号测量占位高度，使额度块与下方账户位置不随标题放大变化
-                i-title-slot := OverviewLabel {
-                    x: Theme.zero;
-                    y: Theme.zero;
-                    visible: false;
-                    text: @tr("订阅额度");
-                }
-
-                // 块标题：字号与时间范围按钮相同（ui.md §4.4）；增高部分向上占用留白，
-                // 下沿沿用原位，但为上方 28px 刷新按钮及其焦点环留足空间。
+                // 块标题：字号与时间范围按钮相同，与 28px 刷新按钮共享垂直中心。
                 i-title := OverviewLabel {
-                    x: i-top.right_x;
-                    y: max(
-                        Theme.control_height / 2 + Theme.focus_ring_width - Theme.space_12 - self.height / 2,
-                        i-title-slot.preferred-height - Theme.space_4 - self.height
-                    );
-                    width: min(self.preferred-width, max(Theme.zero, parent.width - self.x - Theme.space_8 - Theme.control_height));
+                    x: i-quota.x;
+                    y: i-quota.y + (Theme.control_height - self.height) / 2;
+                    width: min(self.preferred-width, max(Theme.zero, i-quota.width - Theme.space_4 - Theme.control_height));
                     height: self.preferred-height;
                     font-size: Theme.font_size_lg;
                     text: @tr("订阅额度");

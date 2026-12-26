@@ -5,12 +5,134 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Button } from "../widgets/button.slint";
 import { CenterText } from "../widgets/center_text.slint";
+import { HoverTiming, HoverTip, HoverTipText } from "../widgets/hover_tip.slint";
 import { EscTag } from "../widgets/esc_tag.slint";
 import { LetterMark } from "../widgets/letter_mark.slint";
 import { Tag, TagTone } from "../widgets/tag.slint";
 import { NumText } from "../widgets/num_text.slint";
 import { ScrollBar } from "../widgets/scroll_bar.slint";
 import { LedgerData, RightClose } from "ledger.slint";
+
+// 提示画在滚动视口之外；序号避免旧字段的离开事件收起新字段的提示。
+global DetailHover {
+    in-out property <int> generation;
+    in-out property <bool> shown;
+    in-out property <bool> waiting;
+    in-out property <string> text;
+    in-out property <length> left;
+    in-out property <length> top;
+    in-out property <length> bottom;
+
+    public function cancel() {
+        self.generation += 1;
+        self.shown = false;
+        self.waiting = false;
+    }
+}
+
+component DetailHoverTarget inherits ReleaseTouchArea {
+    in property <string> value;
+    in property <length> natural-width;
+    enabled: LedgerData.drawer_open && root.natural-width > root.width;
+    private property <bool> eligible: root.enabled && root.has-hover;
+    private property <int> ticket: -1;
+    private property <bool> waiting;
+    function arm() {
+        DetailHover.cancel();
+        root.ticket = DetailHover.generation;
+        DetailHover.waiting = true;
+        root.waiting = true;
+        i-delay.restart();
+    }
+    changed eligible => {
+        if root.eligible {
+            root.arm();
+        } else if root.ticket == DetailHover.generation {
+            DetailHover.cancel();
+        }
+    }
+    changed value => { if root.eligible { root.arm(); } }
+    moved => {
+        if root.eligible && root.ticket != DetailHover.generation { root.arm(); }
+    }
+    i-delay := Timer {
+        interval: HoverTiming.delay;
+        running: root.waiting && root.eligible && root.ticket == DetailHover.generation;
+        triggered => {
+            root.waiting = false;
+            DetailHover.waiting = false;
+            DetailHover.text = root.value;
+            DetailHover.left = root.absolute-position.x;
+            DetailHover.top = root.absolute-position.y;
+            DetailHover.bottom = root.absolute-position.y + root.height;
+            DetailHover.shown = true;
+        }
+    }
+}
+
+// 文字控件和命中区是同一容器的兄弟元素；布局尺寸仍由原文字控件决定。
+component DetailText inherits Rectangle {
+    in property <string> text: "";
+    in property <color> text-color: Theme.text;
+    in property <length> font-size: Theme.font_size_md;
+    in property <int> font-weight: Theme.font_weight_regular;
+    in property <string> font-family: Theme.font_ui;
+    in property <TextHorizontalAlignment> horizontal-alignment: left;
+
+    preferred-width: i-value.preferred-width;
+    preferred-height: i-value.preferred-height;
+    min-width: i-value.min-width;
+    min-height: i-value.min-height;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+
+    i-value := CenterText {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: root.text-color;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        font-family: root.font-family;
+        horizontal-alignment: root.horizontal-alignment;
+        overflow: elide;
+    }
+    DetailHoverTarget { value: root.text; natural-width: i-value.text-width; }
+}
+
+component DetailNumber inherits Rectangle {
+    in property <string> text: "";
+    in property <string> tip-text: root.text;
+    in property <color> text-color: Theme.text;
+    in property <length> font-size: Theme.font_size_sm;
+    in property <int> font-weight: Theme.font_weight_regular;
+    in property <TextHorizontalAlignment> horizontal-alignment: left;
+    in property <length> ref-size: 0px;
+
+    preferred-width: i-value.preferred-width;
+    preferred-height: i-value.preferred-height;
+    min-width: i-value.min-width;
+    min-height: i-value.min-height;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+
+    i-value := NumText {
+        x: 0px;
+        y: 0px;
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: root.text-color;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        horizontal-alignment: root.horizontal-alignment;
+        ref-size: root.ref-size;
+        overflow: elide;
+    }
+    DetailHoverTarget { value: root.tip-text; natural-width: i-value.text-width; }
+}
 
 component DetailRow {
     in property <string> label: "";
@@ -31,24 +153,22 @@ component DetailRow {
             font-family: Theme.font_ui;
         }
 
-        if root.mono : NumText {
+        if root.mono : DetailNumber {
             horizontal-stretch: 1;
             text: root.value;
-            color: root.dim ? Theme.text_dim : Theme.text;
+            text-color: root.dim ? Theme.text_dim : Theme.text;
             font-size: Theme.font_size_sm;
             ref-size: Theme.font_size_sm;
             horizontal-alignment: right;
-            overflow: elide;
         }
 
-        if !root.mono : CenterText {
+        if !root.mono : DetailText {
             horizontal-stretch: 1;
             text: root.value;
-            color: root.dim ? Theme.text_dim : Theme.text;
+            text-color: root.dim ? Theme.text_dim : Theme.text;
             font-size: Theme.font_size_sm;
             font-family: Theme.font_ui;
             horizontal-alignment: right;
-            overflow: elide;
         }
     }
 }
@@ -56,12 +176,19 @@ component DetailRow {
 export component DetailDrawer inherits Rectangle {
     background: Theme.surface;
 
+    out property <string> visible-tip: i-tip.shown ? DetailHover.text : "";
+
     // 供测试核对内容滚动位置
     out property <length> scroll_offset: max(Theme.zero, -i-drawer-scroll.content-y);
 
     // 抽屉为常驻实例：打开新请求或收起后再打开时回到顶部；同一请求刷新或滑出动画期间不重置
     private property <int> current_request_id: LedgerData.selected_request_id;
+    private property <bool> drawer-open: LedgerData.drawer_open;
+    changed drawer-open => { DetailHover.cancel(); }
+    changed visible => { if !root.visible { DetailHover.cancel(); } }
+    changed scroll_offset => { DetailHover.cancel(); }
     changed current_request_id => {
+        DetailHover.cancel();
         if root.current_request_id >= 0 {
             i-drawer-scroll.content-y = Theme.zero;
         }
@@ -209,15 +336,14 @@ export component DetailDrawer inherits Rectangle {
                             spacing: Theme.space_8;
                             alignment: start;
 
-                            CenterText {
+                            DetailText {
                                 horizontal-stretch: 0;
                                 min-width: 0px;
                                 text: LedgerData.detail.plugin_name;
-                                color: Theme.text;
+                                text-color: Theme.text;
                                 font-size: Theme.font_size_md;
                                 font-family: Theme.font_ui;
                                 font-weight: Theme.font_weight_strong;
-                                overflow: elide;
                             }
 
                             if LedgerData.detail.tier_badge != "" : Rectangle {
@@ -234,11 +360,10 @@ export component DetailDrawer inherits Rectangle {
                             }
                         }
 
-                        NumText {
+                        DetailNumber {
                             text: LedgerData.detail.date_text;
-                            color: Theme.text_dim;
+                            text-color: Theme.text_dim;
                             font-size: Theme.font_size_xs;
-                            overflow: elide;
                         }
                     }
                 }
@@ -288,12 +413,12 @@ export component DetailDrawer inherits Rectangle {
                             alignment: end;
                             spacing: Theme.zero;
 
-                            NumText {
+                            DetailNumber {
                                 text: LedgerData.detail.speed_text;
-                                color: LedgerData.detail.speed_unit == "" ? Theme.text_dim : Theme.text;
+                                text-color: LedgerData.detail.speed_unit == "" ? Theme.text_dim : Theme.text;
                                 font-size: Theme.font_size_sm;
                                 ref-size: Theme.font_size_sm;
-                                overflow: elide;
+                                tip-text: LedgerData.detail.speed_text + (LedgerData.detail.speed_unit == "" ? "" : " " + LedgerData.detail.speed_unit);
                             }
 
                             if LedgerData.detail.speed_unit != "" : NumText {
@@ -342,21 +467,19 @@ export component DetailDrawer inherits Rectangle {
                                 font-family: Theme.font_ui;
                             }
 
-                            if LedgerData.detail.is_priced : NumText {
+                            if LedgerData.detail.is_priced : DetailNumber {
                                 text: LedgerData.detail.total_text;
-                                color: Theme.text;
+                                text-color: Theme.text;
                                 font-size: Theme.font_size_md;
                                 font-weight: Theme.font_weight_strong;
-                                overflow: elide;
                             }
 
-                            if !LedgerData.detail.is_priced : CenterText {
+                            if !LedgerData.detail.is_priced : DetailText {
                                 text: LedgerData.detail.status_phrase;
-                                color: Theme.low_text;
+                                text-color: Theme.low_text;
                                 font-size: Theme.font_size_md;
                                 font-family: Theme.font_ui;
                                 font-weight: Theme.font_weight_strong;
-                                overflow: elide;
                             }
                         }
 
@@ -376,12 +499,11 @@ export component DetailDrawer inherits Rectangle {
                                 font-family: Theme.font_ui;
                             }
 
-                            NumText {
+                            DetailNumber {
                                 text: LedgerData.detail.reported_cost_text;
-                                color: Theme.text;
+                                text-color: Theme.text;
                                 font-size: Theme.font_size_md;
                                 font-weight: Theme.font_weight_strong;
-                                overflow: elide;
                             }
                         }
                     }
@@ -426,14 +548,13 @@ export component DetailDrawer inherits Rectangle {
                                 font-family: Theme.font_ui;
                             }
 
-                            NumText {
+                            DetailNumber {
                                 horizontal-stretch: 1;
                                 text: line.tokens_text + " × " + line.unit_price_text;
                                 ref-size: Theme.font_size_xs;
-                                color: Theme.text;
+                                text-color: Theme.text;
                                 font-size: Theme.font_size_xs;
                                 horizontal-alignment: right;
-                                overflow: elide;
                             }
 
                             NumText {
@@ -543,6 +664,20 @@ export component DetailDrawer inherits Rectangle {
         scroll_to(offset) => {
             i-drawer-scroll.content-y = -offset;
         }
+    }
+
+    // 浮层不参与命中；位置以抽屉自身为边界，长路径和不带空格的模型名也按字符换行。
+    i-tip := HoverTip {
+        shown: root.drawer-open && DetailHover.shown;
+        reset-before-show: DetailHover.waiting;
+        tip_max_width: max(0px, root.width - Theme.space_8 * 2);
+        x: clamp(DetailHover.left - root.absolute-position.x, 0px, max(0px, root.width - self.width));
+        y: DetailHover.bottom - root.absolute-position.y + Theme.space_4 + self.height <= root.height
+            ? DetailHover.bottom - root.absolute-position.y + Theme.space_4
+            : max(0px, DetailHover.top - root.absolute-position.y - self.height - Theme.space_4);
+        tip-max-height: root.height;
+        clip: true;
+        HoverTipText { text: DetailHover.text; }
     }
 
     RightClose {

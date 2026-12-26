@@ -52,8 +52,13 @@ mod probe {
         #[edition = "1.19"]
         import { LedgerColumns, LedgerData, LedgerDimension, LedgerRequestItem, LedgerView } from "../ui/views/ledger.slint";
         import { SessionData } from "../ui/views/session.slint";
+        import { DetailDrawer } from "../ui/views/request_drawer.slint";
         import { Theme, ThemeMode } from "../ui/theme.slint";
         export { LedgerColumns, LedgerData, LedgerDimension, LedgerRequestItem, SessionData, Theme, ThemeMode }
+        export component DrawerProbe inherits Window {
+            out property <string> visible-tip: drawer.visible-tip;
+            drawer := DetailDrawer {}
+        }
         export component CollapseProbe inherits Window {
             in property <float> reveal: 0;
             out property <length> collapsed: view.collapsed;
@@ -597,6 +602,8 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
         .or_else(|| std::env::var_os("PIKATOK_SHOT_DIR").map(PathBuf::from));
     println!("[ledger] start: ledger_view_end_to_end_and_offscreen_screenshots");
     verify_summary_and_details(&sw_win, shots.as_deref());
+    verify_drawer_elided_hover(&sw_win);
+    reset_offscreen_state(&sw_win);
     verify_request_price_navigation();
     verify_request_dimension(&sw_win, shots.as_deref());
     verify_load_more_failure_preserves_rows();
@@ -630,6 +637,44 @@ fn ledger_view_end_to_end_and_offscreen_screenshots() {
     println!("[ledger] start: verify_columns_alignment_transitions_and_sidebar");
     reset_offscreen_state(&sw_win);
     verify_columns_alignment_transitions_and_sidebar(&sw_win);
+}
+
+/// 在实际抽屉客户端名上发送指针事件，覆盖等待、原文、请求切换及未省略的短值。
+fn verify_drawer_elided_hover(sw: &Rc<MinimalSoftwareWindow>) {
+    reset_offscreen_state(sw);
+    let window = probe::DrawerProbe::new().unwrap();
+    let data = window.global::<probe::LedgerData>();
+    let mut detail = data.get_detail();
+    let full_name = "example-client-".repeat(18);
+    detail.plugin_name = full_name.as_str().into();
+    data.set_detail(detail.clone());
+    data.set_selected_request_id(1);
+    data.set_drawer_open(true);
+    window.show().unwrap();
+    sw.set_size(LogicalSize::new(360.0, 460.0));
+    settle(sw);
+    let mut now = render_time();
+    let hover = |x, y| {
+        window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(x, y),
+        });
+    };
+    hover(48.0, 55.0);
+    advance_ledger_probe(sw, &mut now, 70);
+    assert!(window.get_visible_tip().is_empty());
+    advance_ledger_probe(sw, &mut now, 60);
+    assert_eq!(window.get_visible_tip().as_str(), full_name);
+
+    data.set_selected_request_id(2);
+    detail.plugin_name = "短".into();
+    data.set_detail(detail);
+    hover(2.0, 2.0);
+    advance_ledger_probe(sw, &mut now, 8);
+    hover(48.0, 55.0);
+    advance_ledger_probe(sw, &mut now, 160);
+    assert!(window.get_visible_tip().is_empty(), "未省略的短值没有提示");
+    window.hide().unwrap();
+    unfreeze_render_clock();
 }
 
 fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&Path>) {
@@ -3476,8 +3521,7 @@ fn verify_effort_tip_and_row_hover_transitions(
     };
     let origin = effort_origin_x.round() as usize;
 
-    // 1. 只发送 PointerMoved（不按下）到多档单元格即渐显浮层（120ms），移开渐隐（120ms）并保留文字，
-    //    直接移到另一行显示新行内容。
+    // 1. 悬停稳定 100ms 后用 120ms 渐显，移开渐隐并保留文字。换行必须重新等待与渐显。
     window.window().dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(10.0, 10.0),
     });
@@ -3490,10 +3534,10 @@ fn verify_effort_tip_and_row_hover_transitions(
     window.window().dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(effort_center_x, row0_y),
     });
-    advance(now, 160);
+    advance(now, 250);
     assert!(
         has_tip_border(sw, origin + 12, origin + 52, tip0_top),
-        "仅 PointerMoved 到第 0 行思考等级单元格并等待 160ms 后应完整显示浮层"
+        "仅移动指针并等待悬停延时与淡入结束后应完整显示浮层"
     );
     // 文字像素取与浮层底色差异明显的点（不依赖字体笔画能否达到纯文字色）
     let tip0_text_coords: Vec<(usize, usize, [u8; 3])> = {
@@ -3542,7 +3586,7 @@ fn verify_effort_tip_and_row_hover_transitions(
     window.window().dispatch_event(WindowEvent::PointerMoved {
         position: LogicalPosition::new(effort_center_x, row0_y),
     });
-    advance(now, 40);
+    advance(now, 140);
     let fade_in_border = sample_border_px(sw, origin + 20, tip0_top);
     assert!(
         is_between_rgb(fade_in_border, base_border0, tip_border),
@@ -3564,10 +3608,28 @@ fn verify_effort_tip_and_row_hover_transitions(
         !has_tip_border(sw, origin + 12, origin + 52, tip0_top),
         "直接移到第 1 行后旧行浮层应消失"
     );
-    assert!(
-        has_tip_border(sw, origin + 12, origin + 100, tip1_top),
-        "直接移到第 1 行单元格后应显示新行（更宽）浮层"
+    let base_border1 = sample_border_px(sw, origin + 20, tip1_top);
+    advance(now, 80);
+    assert_eq!(
+        sample_border_px(sw, origin + 20, tip1_top),
+        base_border1,
+        "换行后不足等待时间，新提示不得抢先出现"
     );
+    // 同一格内继续移动不重新计时。
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(effort_center_x + 1.0, row1_y),
+    });
+    advance(now, 60);
+    assert!(
+        is_between_rgb(
+            sample_border_px(sw, origin + 20, tip1_top),
+            base_border1,
+            tip_border,
+        ),
+        "第二行也应从透明开始淡入"
+    );
+    advance(now, 120);
+    assert!(has_tip_border(sw, origin + 12, origin + 100, tip1_top));
 
     // 项目维度不显示思考等级列，即使行数据带 effort_tip 也不出现浮层
     data.set_dimension(probe::LedgerDimension::Project);

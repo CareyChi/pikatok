@@ -65,11 +65,11 @@ component WindowRow {
     in property <bool> dimmed;
 
     private property <length> bar_width: 116px;
-    // 填充色按 Rust 给的档位取（ui.md §4.4）：ok、tier-mid、ahead、low
-    private property <color> tier_color: root.entry.tier == QuotaBlockTier.ok ? Theme.ok
+    // 填充色按 Rust 给的档位取（ui.md §4.4）：quota-ok、tier-mid、quota-ahead、quota-low
+    private property <color> tier_color: root.entry.tier == QuotaBlockTier.ok ? Theme.quota_ok
         : root.entry.tier == QuotaBlockTier.mid ? Theme.tier_mid
-        : root.entry.tier == QuotaBlockTier.ahead ? Theme.ahead
-        : Theme.low;
+        : root.entry.tier == QuotaBlockTier.ahead ? Theme.quota_ahead
+        : Theme.quota_low;
     // 回满时间已过的窗口与出错的账户整条用 text-dim
     private property <color> bar_color: root.dimmed || root.entry.tone == QuotaTone.dim
         ? Theme.text_dim

@@ -57,6 +57,7 @@ pub fn read_sqlite(
         Err(error) => return Err(error.into()),
     };
     conn.pragma_update(None, "temp_store", "MEMORY")?;
+    crate::sqlite_proto::register(&conn)?;
     let mut stmt = match prepare_query(&conn, query) {
         Ok(stmt) => stmt,
         Err(error) => {
@@ -78,7 +79,12 @@ pub fn read_sqlite(
         .collect();
 
     let cursor = bind_cursor(prev_cursor)?;
-    let mut rows = stmt.query(&[(":cursor", &cursor)])?;
+    let stem = path.file_stem().and_then(|name| name.to_str());
+    let mut params: Vec<(&str, &dyn rusqlite::ToSql)> = vec![(":cursor", &cursor)];
+    if stmt.parameter_index(":file_stem")?.is_some() {
+        params.push((":file_stem", &stem));
+    }
+    let mut rows = stmt.query(params.as_slice())?;
     loop {
         let row = match rows.next() {
             Ok(Some(row)) => row,

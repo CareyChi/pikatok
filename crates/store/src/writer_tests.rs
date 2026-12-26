@@ -1624,3 +1624,59 @@ fn update_notice_survives_restart_until_removed() {
     writer.join().unwrap();
     assert_eq!(read(), None);
 }
+
+#[test]
+fn request_timing_writer_signals_real_changes_without_repricing() {
+    let dir = TestDir::new();
+    let writer = spawn_writer(open(dir.db()).unwrap(), fixed_price(3), TimeZone::UTC).unwrap();
+    expect(&writer, &ChangeSignal::RollupRebuilt);
+    writer
+        .sender
+        .send(usage(1, "2026-01-02T00:30:00Z", Ignore))
+        .unwrap();
+    expect(&writer, &usage_signal([2]));
+    writer
+        .sender
+        .send(WriteRequest::SetPricer(fixed_price(99)))
+        .unwrap();
+    expect(&writer, &ChangeSignal::PricerApplied);
+    let mut source = file();
+    source.stream_id = "independent-timing".into();
+    source.path.set_file_name("timing.sqlite");
+    let sample = model::RequestTiming {
+        plugin_id: "example".into(),
+        dedup: record(1, "2026-01-02T00:30:00Z").dedup,
+        duration_ms: 1000,
+        first_token_ms: Some(100),
+    };
+    for _ in 0..2 {
+        writer
+            .sender
+            .send(WriteRequest::RequestTiming {
+                timings: vec![sample.clone()],
+                file: source.clone(),
+            })
+            .unwrap();
+    }
+    expect(&writer, &usage_signal([2]));
+    let (done, finished) = std::sync::mpsc::channel();
+    writer.sender.send(WriteRequest::ImportFence(done)).unwrap();
+    finished.recv_timeout(WAIT).unwrap();
+    assert!(writer.signals.try_recv().is_err());
+    let reader = open_read_only(dir.db()).unwrap();
+    assert_eq!(
+        reader
+            .query_row(
+                "SELECT cost,duration_ms,first_token_ms FROM usage_events",
+                [],
+                |row| Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, u64>(2)?
+                ))
+            )
+            .unwrap(),
+        (3, 1000, 100)
+    );
+    writer.join().unwrap();
+}

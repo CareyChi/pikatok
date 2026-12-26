@@ -19,5 +19,5 @@ INSERT INTO local_runtime_token_usage (id, session_id, agent_name, framework_typ
 
 UPDATE local_runtime_sessions SET updated_at_ms=1767607200000;
 UPDATE local_runtime_sessions SET parent_session_id='00000000-0000-4000-8000-000000000001' WHERE session_id='00000000-0000-4000-8000-000000000002';
-INSERT INTO local_runtime_message_rows VALUES (1,'00000000-0000-4000-8000-000000000002','user',1767607200001,'{"msg_content": "<system-reminder>fixture generated reminder</system-reminder>"}');
-INSERT INTO local_runtime_message_rows VALUES (2,'00000000-0000-4000-8000-000000000002','user',1767607200002,'{"msg_content": "  Look\n at this 🍊 orchard   tree"}');
+INSERT INTO local_runtime_message_rows (id, session_id, role, created_at_ms, data_json) VALUES (1,'00000000-0000-4000-8000-000000000002','user',1767607200001,'{"msg_content": "<system-reminder>fixture generated reminder</system-reminder>"}');
+INSERT INTO local_runtime_message_rows (id, session_id, role, created_at_ms, data_json) VALUES (2,'00000000-0000-4000-8000-000000000002','user',1767607200002,'{"msg_content": "  Look\n at this 🍊 orchard   tree"}');

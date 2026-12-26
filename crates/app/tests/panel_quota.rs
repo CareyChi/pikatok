@@ -737,7 +737,7 @@ fn rgb_dist(pixel: slint::Rgb8Pixel, color: slint::Color) -> f32 {
 fn quota_bar_has_no_tick_graphic_below_it() {
     let (panel, software) = offscreen_panel();
     panel.global::<Theme>().set_mode(ThemeMode::Light);
-    let ok = panel.global::<Theme>().get_ok();
+    let ok = panel.global::<Theme>().get_quota_ok();
     let surface = panel.global::<Theme>().get_surface();
     let is_ok =
         |pixel: slint::Rgb8Pixel| (pixel.r, pixel.g, pixel.b) == (ok.red(), ok.green(), ok.blue());

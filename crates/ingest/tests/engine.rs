@@ -572,6 +572,8 @@ prompt={path="/text"}
          DROP TRIGGER model_hours_delete;
          DROP TRIGGER model_hours_update;
          DROP TABLE model_hours;
+         DROP TABLE request_timing_sources;
+         ALTER TABLE usage_events DROP COLUMN timing_filled_mask;
          PRAGMA user_version=11;",
     )
     .unwrap();
@@ -1101,6 +1103,429 @@ fn sqlite_cursor_advances_and_failing_query_is_marked_inapplicable() {
     let state = failed.batches()[0].1;
     assert!(state.inapplicable && state.last_error.is_some());
     assert!(failed.batches()[0].0.is_empty());
+}
+
+#[derive(Default)]
+struct TimingRecorder {
+    normal: Recorder,
+    timing: Vec<(Vec<model::RequestTiming>, FileState)>,
+}
+impl UsageSink for TimingRecorder {
+    fn batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, state: FileState) {
+        self.normal.batch(records, state);
+    }
+    fn timing_batch(&mut self, records: Vec<model::RequestTiming>, state: FileState) {
+        self.timing.push((records, state));
+    }
+    fn reset_file(&mut self, plugin_id: &str, stream_id: &str, path: &Path) {
+        self.normal.reset_file(plugin_id, stream_id, path);
+    }
+    fn reread_done(&mut self, plugin_id: &str, usage: &str, dedup: &str) {
+        self.normal.reread_done(plugin_id, usage, dedup);
+    }
+    fn passive_quota(&mut self, plugin_id: &str, reports: Vec<(Vec<QuotaWindow>, Timestamp)>) {
+        self.normal.passive_quota(plugin_id, reports);
+    }
+}
+
+#[test]
+fn request_timing_snapshot_is_independent_and_replaces_earlier_steps() {
+    let dir = TestDir::new();
+    fs::create_dir(dir.path("usage")).unwrap();
+    fs::create_dir(dir.path("timing")).unwrap();
+    let db = dir.path("timing/fictional-session.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE events(id INTEGER PRIMARY KEY, duration INTEGER);
+         INSERT INTO events VALUES (2, 1200);",
+    )
+    .unwrap();
+    let roots = r#"path="{home}/usage"
+[[root]]
+id="timing"
+path="{home}/timing""#;
+    let streams = format!(
+        r#"{SQLITE}
+[[stream]]
+id = "timing"
+kind = "request_timing"
+roots = ["timing"]
+globs = ["*.db"]
+format = "sqlite"
+query = "SELECT 0 AS watermark, id, duration FROM events WHERE :cursor=0 AND :file_stem='fictional-session' ORDER BY id"
+cursor = "watermark"
+[[stream.rule]]
+[stream.rule.request_timing]
+dedup = [{{file="stem"}}, {{path="/id"}}]
+duration_ms = {{path="/duration"}}
+"#
+    );
+    let mut usage = UsageEngine::new(
+        &plugins_with_root(&streams, roots),
+        &env(&dir),
+        &Default::default(),
+        vec![],
+        file_key,
+    )
+    .unwrap();
+    let mut first = TimingRecorder::default();
+    assert_eq!(usage.scan_all(&mut first).unwrap().files_read, 1);
+    assert!(first.normal.0.is_empty());
+    assert_eq!(first.timing.len(), 1);
+    let (records, state) = &first.timing[0];
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].duration_ms, 1200);
+    assert_eq!(
+        records[0].dedup,
+        model::dedup_key(
+            "fictional",
+            &[
+                Some(serde_json::json!("fictional-session")),
+                Some(serde_json::json!(2)),
+            ]
+        )
+        .unwrap()
+    );
+    assert!(state.context.contains_key("request_timing_digest"));
+
+    conn.execute_batch(
+        "UPDATE events SET duration=1800 WHERE id=2; INSERT INTO events VALUES(1,600)",
+    )
+    .unwrap();
+    let mut changed = TimingRecorder::default();
+    usage
+        .on_fs_events(std::slice::from_ref(&db), &mut changed)
+        .unwrap();
+    assert_eq!(changed.timing.len(), 1);
+    assert_eq!(
+        changed.timing[0]
+            .0
+            .iter()
+            .map(|t| t.duration_ms)
+            .collect::<Vec<_>>(),
+        [600, 1800]
+    );
+    assert!(changed.normal.0.is_empty());
+
+    // 查询不适用不能误送空快照；恢复后合法空结果才能撤去旧时长。
+    conn.execute_batch("ALTER TABLE events RENAME TO other")
+        .unwrap();
+    let mut invalid = TimingRecorder::default();
+    usage
+        .on_fs_events(std::slice::from_ref(&db), &mut invalid)
+        .unwrap();
+    assert!(invalid.timing.is_empty());
+    conn.execute_batch("ALTER TABLE other RENAME TO events; DELETE FROM events")
+        .unwrap();
+    let mut empty = TimingRecorder::default();
+    usage
+        .on_fs_events(std::slice::from_ref(&db), &mut empty)
+        .unwrap();
+    assert_eq!(empty.timing.len(), 1);
+    assert!(empty.timing[0].0.is_empty());
+}
+
+#[test]
+fn jsonl_timing_waits_for_complete_snapshot_without_touching_usage_cursor() {
+    let dir = TestDir::new();
+    let path = dir.path("same.jsonl");
+    let row = |id: u64, duration: u64| {
+        format!(
+            "{{\"kind\":\"sample\",\"id\":\"r{id}\",\"t\":1700000000,\"in\":7,\"total\":{id},\"duration\":{duration}}}\n"
+        )
+    };
+    let streams = format!(
+        r#"{JSONL}
+[[stream]]
+id="timing"
+kind="request_timing"
+globs=["*.jsonl"]
+format="jsonl"
+[[stream.rule]]
+when=[{{path="/duration",exists=true}}]
+[stream.rule.request_timing]
+dedup=[{{path="/id"}}]
+duration_ms={{path="/duration"}}
+"#
+    );
+    fs::write(&path, row(1, 500)).unwrap();
+    let mut engine = engine(&dir, &streams, vec![]);
+    let mut first = TimingRecorder::default();
+    engine.scan_all(&mut first).unwrap();
+    assert_eq!(first.normal.batches()[0].0.len(), 1);
+    assert_eq!(first.timing.len(), 1);
+    assert_eq!(
+        first.normal.batches()[0].0[0].0.dedup,
+        first.timing[0].0[0].dedup
+    );
+    assert_ne!(
+        first.normal.batches()[0].1.stream_id,
+        first.timing[0].1.stream_id
+    );
+
+    // 更新途中仅普通用量可以继续接受已完成行，计时必须等尾行完成。
+    let second = row(2, 900);
+    append(&path, second.trim_end_matches('\n'));
+    let mut partial = TimingRecorder::default();
+    engine
+        .on_fs_events(std::slice::from_ref(&path), &mut partial)
+        .unwrap();
+    assert!(partial.timing.is_empty());
+    append(&path, "\n");
+    let mut complete = TimingRecorder::default();
+    engine
+        .on_fs_events(std::slice::from_ref(&path), &mut complete)
+        .unwrap();
+    assert_eq!(complete.normal.batches()[0].0.len(), 1);
+    assert_eq!(complete.timing.len(), 1);
+    assert_eq!(
+        complete.timing[0]
+            .0
+            .iter()
+            .map(|t| t.duration_ms)
+            .collect::<Vec<_>>(),
+        [500, 900]
+    );
+
+    append(&path, "{broken}\n");
+    let mut bad = TimingRecorder::default();
+    engine
+        .on_fs_events(std::slice::from_ref(&path), &mut bad)
+        .unwrap();
+    assert!(bad.timing.is_empty());
+}
+
+#[test]
+fn timing_same_size_and_mtime_replacement_rechecks_physical_identity() {
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    fn identity(path: &Path) -> io::Result<String> {
+        fs::metadata(path)?;
+        Ok(GENERATION.load(Ordering::Relaxed).to_string())
+    }
+    let dir = TestDir::new();
+    let path = dir.path("source.jsonl");
+    let timing = r#"
+[[stream]]
+id="timing"
+kind="request_timing"
+globs=["*.jsonl"]
+format="jsonl"
+[[stream.rule]]
+[stream.rule.request_timing]
+dedup=[{path="/id"}]
+duration_ms={path="/duration"}
+"#;
+    fs::write(&path, "{\"id\":1,\"duration\":1000}\n").unwrap();
+    let mut runtime = UsageEngine::new(
+        &plugins(timing),
+        &env(&dir),
+        &Default::default(),
+        vec![],
+        identity,
+    )
+    .unwrap();
+    let mut first = TimingRecorder::default();
+    runtime.scan_all(&mut first).unwrap();
+    assert_eq!(first.timing[0].0[0].duration_ms, 1000);
+    let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::rename(&path, dir.path("source.old")).unwrap();
+    fs::write(&path, "{\"id\":1,\"duration\":1500}\n").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+    // 同时模拟平台文件标识变化，避免对测试机 inode/文件索引号的具体分配规律作假设。
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+    let mut second = TimingRecorder::default();
+    runtime.scan_all(&mut second).unwrap();
+    assert_eq!(second.timing.len(), 1);
+    assert_eq!(second.timing[0].0[0].duration_ms, 1500);
+    assert_ne!(first.timing[0].1.file_key, second.timing[0].1.file_key);
+}
+
+#[test]
+fn retired_timing_source_is_withdrawn_but_disappeared_log_is_not() {
+    let dir = TestDir::new();
+    let path = dir.path("source.jsonl");
+    let timing = r#"
+[[stream]]
+id="timing"
+kind="request_timing"
+globs=["*.jsonl"]
+format="jsonl"
+[[stream.rule]]
+when=[{path="/duration",exists=true}]
+[stream.rule.request_timing]
+dedup=[{path="/id"}]
+duration_ms={path="/duration"}
+"#;
+    let old = format!("{JSONL}{timing}");
+    fs::write(&path, "{\"kind\":\"sample\",\"id\":\"r1\",\"t\":1700000000,\"in\":5,\"total\":1,\"duration\":1000}\n").unwrap();
+    let mut runtime = engine(&dir, &old, vec![]);
+    let mut first = TimingRecorder::default();
+    runtime.scan_all(&mut first).unwrap();
+    let mut states = first.normal.states();
+    states.push(first.timing[0].1.clone());
+    let resets = |sink: &TimingRecorder| {
+        sink.normal
+            .0
+            .iter()
+            .filter(|e| matches!(e, Event::Reset(_)))
+            .count()
+    };
+
+    let mut removed = TimingRecorder::default();
+    engine(&dir, JSONL, states.clone())
+        .scan_all(&mut removed)
+        .unwrap();
+    assert_eq!(resets(&removed), 1);
+    assert!(removed.timing.is_empty());
+
+    let renamed = old.replace("id=\"timing\"", "id=\"timing-v2\"").replace(
+        "duration_ms={path=\"/duration\"}",
+        "duration_ms={const=1500}",
+    );
+    let mut replacement = TimingRecorder::default();
+    engine(&dir, &renamed, states.clone())
+        .scan_all(&mut replacement)
+        .unwrap();
+    assert_eq!(resets(&replacement), 1);
+    assert_eq!(replacement.timing[0].0[0].duration_ms, 1500);
+    assert_eq!(replacement.timing[0].1.stream_id, "timing-v2");
+
+    let narrowed = old.replace("globs=[\"*.jsonl\"]", "globs=[\"new.jsonl\"]");
+    let mut scope_changed = TimingRecorder::default();
+    engine(&dir, &narrowed, states.clone())
+        .scan_all(&mut scope_changed)
+        .unwrap();
+    assert_eq!(resets(&scope_changed), 1);
+    assert!(scope_changed.timing.is_empty());
+
+    fs::remove_file(&path).unwrap();
+    let mut disappeared = TimingRecorder::default();
+    engine(&dir, &old, states)
+        .scan_all(&mut disappeared)
+        .unwrap();
+    assert_eq!(resets(&disappeared), 0);
+    assert!(disappeared.timing.is_empty());
+}
+
+#[test]
+fn antigravity_fictional_generation_metadata_matches_timing_manifest() {
+    const MANIFEST: &str = include_str!("../../../plugins/antigravity/plugin.toml");
+    const INITIAL: &str =
+        include_str!("../../../plugins/antigravity/fixtures/request_timing/session.sql");
+    const LATE: &str =
+        include_str!("../../../plugins/antigravity/fixtures/request_timing/session-late.sql");
+    const EXPECTED: &str =
+        include_str!("../../../plugins/antigravity/fixtures/request_timing/expected.json");
+    let dir = TestDir::new();
+    let path = dir.path(".gemini/antigravity-cli/conversations/fixture-river.db");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(INITIAL).unwrap();
+    let mut loaded = load_plugins(
+        &[BuiltinPlugin {
+            directory: "antigravity",
+            manifest: MANIFEST,
+        }],
+        &dir.path("empty-plugins"),
+        &HostInfo {
+            api_version: 1,
+            version: "1.0.0".parse().unwrap(),
+            other_ids: vec![],
+        },
+        &[],
+    )
+    .unwrap();
+    plugin::enable_explicit_builtins(&mut loaded, &[]);
+    assert_eq!(
+        loaded[0].status,
+        PluginStatus::Enabled,
+        "{:?}",
+        loaded[0].errors
+    );
+    let mut engine =
+        UsageEngine::new(&loaded, &env(&dir), &Default::default(), vec![], file_key).unwrap();
+    let expected: serde_json::Value = serde_json::from_str(EXPECTED).unwrap();
+    let compare = |state: &TimingRecorder, stage: &str| {
+        assert!(state.normal.0.is_empty());
+        assert_eq!(state.timing.len(), 1);
+        let records = &state.timing[0].0;
+        let rows = expected[stage].as_array().unwrap();
+        assert_eq!(records.len(), rows.len());
+        for (record, row) in records.iter().zip(rows) {
+            let dedup = model::dedup_key(
+                "antigravity",
+                &[
+                    Some(serde_json::json!("fixture-river")),
+                    Some(row[0].clone()),
+                ],
+            )
+            .unwrap();
+            assert_eq!(record.dedup, dedup);
+            assert_eq!(record.duration_ms, row[1].as_u64().unwrap());
+            assert_eq!(record.first_token_ms, row[2].as_u64());
+        }
+    };
+    let mut initial = TimingRecorder::default();
+    engine.scan_all(&mut initial).unwrap();
+    compare(&initial, "initial");
+    conn.execute_batch(LATE).unwrap();
+    let mut late = TimingRecorder::default();
+    engine
+        .on_fs_events(std::slice::from_ref(&path), &mut late)
+        .unwrap();
+    compare(&late, "after_late");
+}
+
+#[test]
+fn sqlite_usage_and_timing_can_share_physical_source() {
+    let dir = TestDir::new();
+    let path = dir.path("shared.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE events(id INTEGER PRIMARY KEY,total INTEGER);
+         INSERT INTO events VALUES(1,1234);",
+    )
+    .unwrap();
+    let streams = format!(
+        r#"{SQLITE}
+[[stream]]
+id="timing"
+kind="request_timing"
+globs=["*.db"]
+format="sqlite"
+query="SELECT 0 AS watermark,id,total FROM events WHERE :cursor=0 ORDER BY id"
+cursor="watermark"
+[[stream.rule]]
+[stream.rule.request_timing]
+dedup=[{{path="/id"}}]
+duration_ms={{path="/total"}}
+"#
+    );
+    let mut runtime = engine(&dir, &streams, vec![]);
+    let mut output = TimingRecorder::default();
+    runtime.scan_all(&mut output).unwrap();
+    let batch = output.normal.batches()[0];
+    assert_eq!(batch.0.len(), 1);
+    assert_eq!(output.timing.len(), 1);
+    assert_eq!(output.timing[0].0.len(), 1);
+    assert_eq!(batch.0[0].0.dedup, output.timing[0].0[0].dedup);
+    assert_eq!(batch.1.path, output.timing[0].1.path);
+    assert_ne!(batch.1.stream_id, output.timing[0].1.stream_id);
+    assert_eq!(batch.1.cursor, Some(1.into()));
+    assert_eq!(output.timing[0].1.cursor, Some(0.into()));
+    let mut reread = TimingRecorder::default();
+    runtime
+        .prepare_reread("fictional", false, &mut reread)
+        .unwrap();
+    assert_eq!(reread.normal.0.len(), 1);
+    assert!(matches!(reread.normal.0[0], Event::Reset(_)));
+    assert!(reread.timing.is_empty());
 }
 
 #[test]

@@ -357,6 +357,155 @@ fn timing_fields_and_display_only_context_chains_preserve_dedup_digest() {
     assert!(actions_set[0].drop_vanished);
 }
 
+const TIMING_STREAM: &str = r#"
+[[root]]
+id = "timers"
+path = "{home}/example/timing"
+
+[[stream]]
+id = "observations"
+kind = "request_timing"
+roots = ["timers"]
+globs = ["*.db"]
+format = "sqlite"
+query = "SELECT idx, request, elapsed FROM observation WHERE idx > :cursor ORDER BY idx"
+cursor = "idx"
+
+[[stream.rule]]
+request_timing.dedup = [{path = "/request"}]
+request_timing.duration_ms = {path = "/elapsed"}
+"#;
+
+#[test]
+fn timing_source_changes_require_access_but_not_usage_replay() {
+    let dir = Temp::new();
+    let load = |text: &str| {
+        let mut plugins = dir.load(&[builtin("example-agent", text)], &[]);
+        let plugin = plugins.remove(0);
+        assert!(plugin.errors.is_empty(), "{:?}", plugin.errors);
+        plugin
+    };
+    let original = load(USAGE);
+    let text = format!("{USAGE}{TIMING_STREAM}");
+    let changed = load(&text);
+    let old = original.digests.as_ref().unwrap();
+    let next = changed.digests.as_ref().unwrap();
+    assert!(old.request_timing.is_empty());
+    assert_eq!(next.request_timing.len(), 1);
+    assert_ne!(next.access, old.access);
+    assert_eq!(next.usage, old.usage);
+    assert_eq!(next.dedup, old.dedup);
+    assert!(compare_digests(std::slice::from_ref(&changed), &[row(&original, true)]).is_empty());
+
+    for (from, to, needs_approval) in [
+        ("FROM observation WHERE", "FROM measurements WHERE", true),
+        ("{home}/example/timing", "{home}/example/logs", true),
+        ("path = \"/elapsed\"", "path = \"/duration\"", false),
+    ] {
+        let revised = text.replace(from, to);
+        let plugin = load(&revised);
+        let revised_digests = plugin.digests.as_ref().unwrap();
+        assert_ne!(
+            next.request_timing["observations"],
+            revised_digests.request_timing["observations"]
+        );
+        assert_eq!(next.usage, revised_digests.usage);
+        assert_eq!(next.dedup, revised_digests.dedup);
+        assert_eq!(next.access != revised_digests.access, needs_approval);
+    }
+    dir.write("example-agent", &text);
+    let plugins = dir.load(&[], &[row(&original, true)]);
+    assert_eq!(plugins[0].status, PluginStatus::NeedsReapproval);
+}
+
+#[test]
+fn shared_timing_streams_preserve_usage_and_sign_only_their_actual_roots() {
+    let dir = Temp::new();
+    let load = |text: &str| {
+        let mut plugins = dir.load(&[builtin("example-agent", text)], &[]);
+        let plugin = plugins.remove(0);
+        assert!(plugin.errors.is_empty(), "{:?}", plugin.errors);
+        plugin.digests.unwrap()
+    };
+    let text = format!("{USAGE}{TIMING_STREAM}");
+    let shared = r#"
+[[stream]]
+id = "shared"
+kind = "request_timing"
+format = "jsonl"
+globs = ["sessions/**/*.jsonl"]
+
+[[stream.rule]]
+request_timing.dedup = [{path = "/request"}]
+request_timing.duration_ms = {path = "/elapsed"}
+"#;
+    let text = format!("{text}{shared}");
+    let previous = load(USAGE);
+    let current = load(&text);
+    assert_eq!(previous.usage, current.usage);
+    assert_eq!(previous.dedup, current.dedup);
+    assert_ne!(previous.access, current.access);
+    assert_eq!(current.request_timing.len(), 2);
+
+    let special_root = load(&text.replace("{home}/example/timing", "{home}/example/metrics"));
+    assert_eq!(current.usage, special_root.usage);
+    assert_eq!(
+        current.request_timing["shared"],
+        special_root.request_timing["shared"]
+    );
+    assert_ne!(
+        current.request_timing["observations"],
+        special_root.request_timing["observations"]
+    );
+    let normal_root = load(&text.replace("{home}/.example-agent", "{home}/example"));
+    assert_ne!(
+        current.request_timing["shared"],
+        normal_root.request_timing["shared"]
+    );
+    assert_eq!(
+        current.request_timing["observations"],
+        normal_root.request_timing["observations"]
+    );
+
+    for setting in [
+        "compression = \"zstd\"",
+        "query = \"SELECT :cursor\"",
+        "cursor = \"idx\"",
+        "json_columns = [\"payload\"]",
+    ] {
+        let invalid = text.replace("id = \"shared\"", &format!("id = \"shared\"\n{setting}"));
+        assert_eq!(
+            dir.load(&[builtin("example-agent", &invalid)], &[])[0].status,
+            PluginStatus::LoadFailed
+        );
+    }
+}
+
+#[test]
+fn timing_only_streams_reject_invalid_roots_or_ordinary_emissions() {
+    let dir = Temp::new();
+    let text = format!("{USAGE}{TIMING_STREAM}");
+    for invalid in [
+        text.replace("format = \"sqlite\"", "format = \"jsonl\""),
+        text.replace("roots = [\"timers\"]", "roots = []"),
+        text.replace(
+            "id = \"sessions\"",
+            "id = \"sessions\"\nroots = [\"timers\"]",
+        ),
+        text.replace("kind = \"request_timing\"", ""),
+        text.replace(
+            "request_timing.dedup = [{path = \"/request\"}]",
+            "request_timing.dedup = []",
+        ),
+        format!("{text}\non_duplicate = \"ignore\""),
+        format!("{text}\nsession_info.session = {{path=\"/request\"}}"),
+        format!("{text}\nemit.model = {{path=\"/model\"}}"),
+    ] {
+        let loaded = dir.load(&[builtin("example-agent", &invalid)], &[]);
+        assert_eq!(loaded[0].status, PluginStatus::LoadFailed, "{invalid}");
+    }
+}
+
 #[test]
 fn effort_indirect_chain_matches_head_dedup_digest() {
     let dir = Temp::new();

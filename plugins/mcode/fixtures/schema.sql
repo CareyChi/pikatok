@@ -27,6 +27,7 @@ CREATE TABLE local_runtime_sessions (
 CREATE TABLE local_runtime_message_rows (
   id INTEGER PRIMARY KEY,
   session_id TEXT NOT NULL,
+  turn_id TEXT,
   role TEXT NOT NULL,
   created_at_ms INTEGER NOT NULL,
   data_json TEXT NOT NULL

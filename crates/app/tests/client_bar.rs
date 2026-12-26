@@ -545,8 +545,10 @@ fn client_bar_lists_plugins_and_filters_overview_and_ledger() {
     };
     let button_image = || {
         let frame = render_pixels(&offscreen_adapter(), 1160, 720);
+        let left = client_bar.get_all_button_width().round() as usize;
+        let right = left + 2 * client_bar.get_button_width().round() as usize;
         (42..109)
-            .flat_map(|y| frame[y * 1160 + 114..y * 1160 + 272].iter().copied())
+            .flat_map(|y| frame[y * 1160 + left..y * 1160 + right].iter().copied())
             .collect::<Vec<_>>()
     };
     // 切回概览后冻结时钟并推进至全部动画（页面过渡 240ms、选中切换 470ms、轨迹 200ms）结束，避免快机在动画中途截到基准图。
@@ -654,7 +656,7 @@ fn client_bar_lists_plugins_and_filters_overview_and_ledger() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
-/// 客户端按钮行的离屏夹具：窗口里只放按钮行，按钮位置固定（ui.md §4.1）。
+/// 单组件夹具不渲染标题栏，用固定 114 px 模拟外部传入的定价右缘，独立检验拖拽等交互。
 /// 夹具最多 4 个按钮（“全部”加 3 个软件），行宽 114 + 79*3 = 351 正好等于窗口宽度；
 /// 按钮更多时窗口要按 114 + 79*(n-1) 加宽。
 mod harness {
@@ -671,6 +673,7 @@ mod harness {
             in property <length> sim-window-height: 732px;
             // 生产主窗也可将浮层放到按钮行之外；像素探针只测按钮行、不受浮层遮挡。
             in property <bool> measure_row_only: false;
+            init => { ClientBarData.all_button_width = 114px; }
             width: 351px;
             height: 72px;
             background: Theme.surface;
@@ -690,6 +693,7 @@ mod harness {
         export component ClientTipHarness inherits Window {
             in property <length> sim-window-width: root.width;
             in property <length> sim-window-height: 732px;
+            init => { ClientBarData.all_button_width = 114px; }
             width: 351px;
             height: 120px;
             background: Theme.surface;
@@ -1622,7 +1626,9 @@ fn main_window_drag_border_crosses_titlebar(window: &MainWindow) {
         frame();
         advance(500);
         let rest = frame();
-        let pos = LogicalPosition::new(153.5, 76.);
+        let plugin_x = bar.get_all_button_width();
+        let plugin_w = bar.get_button_width();
+        let pos = LogicalPosition::new(plugin_x + plugin_w / 2., 76.);
         press(window, pos);
         frame();
         assert_eq!(bar.get_drag_index(), 1);
@@ -1638,7 +1644,7 @@ fn main_window_drag_border_crosses_titlebar(window: &MainWindow) {
         // The long horizontal top and bottom strokes must both be painted OUTSIDE the row.
         // Avoid the rounded edges, other titlebar controls and the overlay tooltip.
         let changed_stroke = |y: usize| {
-            (114..193)
+            (plugin_x.round() as usize..(plugin_x + plugin_w).round() as usize)
                 .filter(|x| {
                     let i = y * width + x;
                     let p = lifted[i];

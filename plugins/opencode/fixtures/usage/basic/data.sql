@@ -13,7 +13,7 @@ INSERT INTO session_message (id, session_id, type, seq, time_created, time_updat
    '{"text":"placeholder","time":{"created":1767571202000}}'),
   -- 完整记录：缓存读写与推理都非零。
   ('msg_basic_a01', 'ses_basic_a', 'assistant', 4, 1767571255000, 1767571261000,
-   '{"agent":"build","model":{"id":"example-model-a","providerID":"example-provider","variant":"high"},"content":[{"type":"text","text":"placeholder","time":{"created":1767571255000,"completed":1767571259000}}],"cost":0,"finish":"stop","rawFinish":"stop","tokens":{"input":1000,"output":300,"reasoning":120,"cache":{"read":4000,"write":50}},"time":{"created":1767571255000,"streamed":1767571259000,"completed":1767571260000}}'),
+   '{"agent":"build","model":{"id":"example-model-a","providerID":"example-provider","variant":"high"},"content":[{"type":"text","text":"placeholder","time":{"created":1767571255000,"completed":1767571259000}}],"cost":0,"finish":"stop","rawFinish":"stop","tokens":{"input":1000,"output":300,"reasoning":120,"cache":{"read":4000,"write":50}},"time":{"created":1767571255000,"firstToken":1767571255250,"streamed":1767571259000,"completed":1767571260000}}'),
   -- 推理与缓存都为 0。
   ('msg_basic_a02', 'ses_basic_a', 'assistant', 5, 1767571315000, 1767571321000,
    '{"agent":"build","model":{"id":"example-model-a","providerID":"example-provider","variant":"high"},"content":[{"type":"text","text":"placeholder","time":{"created":1767571315000,"completed":1767571319000}}],"cost":0,"finish":"tool-calls","rawFinish":"tool_calls","tokens":{"input":2000,"output":500,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1767571315000,"streamed":1767571319000,"completed":1767571320000}}'),

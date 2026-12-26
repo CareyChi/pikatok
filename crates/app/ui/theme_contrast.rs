@@ -115,6 +115,9 @@ fn read_tokens(theme: &Theme) -> Tokens {
         ("low", rgb(theme.get_low())),
         ("ok", rgb(theme.get_ok())),
         ("tier_mid", rgb(theme.get_tier_mid())),
+        ("quota_ok", rgb(theme.get_quota_ok())),
+        ("quota_ahead", rgb(theme.get_quota_ahead())),
+        ("quota_low", rgb(theme.get_quota_low())),
         ("heat_1", rgb(theme.get_heat_1())),
         ("heat_2", rgb(theme.get_heat_2())),
         ("heat_3", rgb(theme.get_heat_3())),
@@ -210,7 +213,7 @@ fn 额度条四档_浅色对面板背景不低于三比一() {
     let theme = Theme::get(&binding);
     theme.set_mode(ThemeMode::Light);
     let tokens = read_tokens(&theme);
-    for name in ["ok", "tier_mid", "ahead", "low"] {
+    for name in ["quota_ok", "tier_mid", "quota_ahead", "quota_low"] {
         let ratio = contrast::contrast_ratio(token(&tokens, name), token(&tokens, "surface"));
         assert!(
             ratio >= contrast::GRAPHIC_MINIMUM,
@@ -310,7 +313,7 @@ fn 主题令牌_与设计文档一致() {
     );
     assert_eq!(
         theme.get_chart_bar(),
-        slint::Color::from_argb_u8(0xFF, 0xED, 0xBF, 0x52)
+        slint::Color::from_argb_u8(0xFF, 0xEF, 0xC1, 0x54)
     );
     assert_eq!(
         theme.get_row_bg(),
@@ -362,7 +365,7 @@ fn 主题令牌_与设计文档一致() {
     );
     assert_eq!(
         theme.get_tier_mid(),
-        slint::Color::from_argb_u8(0xFF, 0x70, 0xA3, 0x0C)
+        slint::Color::from_argb_u8(0xFF, 0x73, 0xA3, 0x10)
     );
     assert_eq!(
         theme.get_ahead(),
@@ -371,6 +374,18 @@ fn 主题令牌_与设计文档一致() {
     assert_eq!(
         theme.get_low(),
         slint::Color::from_argb_u8(0xFF, 0xD9, 0x3A, 0x3A)
+    );
+    assert_eq!(
+        theme.get_quota_ok(),
+        slint::Color::from_argb_u8(0xFF, 0x1D, 0xA7, 0x65)
+    );
+    assert_eq!(
+        theme.get_quota_ahead(),
+        slint::Color::from_argb_u8(0xFF, 0xE1, 0x78, 0x0E)
+    );
+    assert_eq!(
+        theme.get_quota_low(),
+        slint::Color::from_argb_u8(0xFF, 0xDF, 0x41, 0x41)
     );
     // ui.md §2.1：深色列
     theme.set_mode(ThemeMode::Dark);
@@ -454,6 +469,9 @@ fn 主题令牌_与设计文档一致() {
         theme.get_tier_mid(),
         slint::Color::from_argb_u8(0xFF, 0x9C, 0xC7, 0x42)
     );
+    assert_eq!(theme.get_quota_ok(), theme.get_ok());
+    assert_eq!(theme.get_quota_ahead(), theme.get_ahead());
+    assert_eq!(theme.get_quota_low(), theme.get_low());
     assert_eq!(
         theme.get_ahead(),
         slint::Color::from_argb_u8(0xFF, 0xF0, 0x94, 0x33)
@@ -538,7 +556,7 @@ fn 主题令牌_新增颜色与设计文档一致() {
     );
     assert_eq!(
         theme.get_tier_mid(),
-        slint::Color::from_argb_u8(0xFF, 0x70, 0xA3, 0x0C)
+        slint::Color::from_argb_u8(0xFF, 0x73, 0xA3, 0x10)
     );
     assert_eq!(
         theme.get_heat_1(),

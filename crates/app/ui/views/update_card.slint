@@ -97,7 +97,7 @@ export component UpdateCard inherits Rectangle {
     private property <float> effective_progress: root.is_downloading ? clamp(root.progress, 0.0, 1.0) : 1.0;
 
     private property <string> target_title: root.stage == 1 ? @tr("正在下载：{}", root.version)
-        : root.stage == 2 ? @tr("正在安装：{}", root.version)
+        : root.stage == 2 ? @tr("正在更新：{}", root.version)
         : root.stage == 3 ? @tr("正在重启：{}", root.version)
         : root.stage == 4 ? @tr("下载失败")
         : root.stage == 5 ? @tr("安装失败")
@@ -105,44 +105,23 @@ export component UpdateCard inherits Rectangle {
         : "";
 
     private property <string> display_title: "";
-    private property <string> pending_title: "";
-    private property <int> prev_stage: 0;
     private property <bool> title_visible: true;
-    private property <bool> waiting_install_delay: false;
     private property <bool> fading_title_out: false;
 
     function sync_title() {
-        if root.target_title == root.display_title {
-            root.waiting_install_delay = false;
-            root.fading_title_out = false;
-            root.title_visible = true;
-            root.prev_stage = root.stage;
-            return;
-        }
-        if Theme.reduce_motion || root.display_title == "" || root.target_title == "" {
-            root.waiting_install_delay = false;
+        // 更新阶段立即呈现；切换到重启时才淡出，快速替换也不会覆盖尚未呈现的更新标题。
+        if root.is_restarting && !Theme.reduce_motion && root.display_title != "" && root.target_title != root.display_title {
+            root.title_visible = false;
+            root.fading_title_out = true;
+        } else {
             root.fading_title_out = false;
             root.display_title = root.target_title;
             root.title_visible = true;
-            root.prev_stage = root.stage;
-            return;
         }
-        root.pending_title = root.target_title;
-        // 下载完成切安装前等待 160 ms，再 140 ms 淡出、180 ms 淡入（ui.md §4.9）
-        if root.prev_stage == 1 && root.stage == 2 {
-            root.waiting_install_delay = true;
-            root.fading_title_out = false;
-        } else {
-            root.waiting_install_delay = false;
-            root.title_visible = false;
-            root.fading_title_out = true;
-        }
-        root.prev_stage = root.stage;
     }
 
     init => {
         root.display_title = root.target_title;
-        root.prev_stage = root.stage;
     }
 
     changed target_title => {
@@ -152,24 +131,13 @@ export component UpdateCard inherits Rectangle {
     background: Theme.transparent_color;
     clip: true;
 
-    // 下载完成切安装前的 160 ms 停留（ui.md §4.9）
-    Timer {
-        interval: 160ms;
-        running: root.waiting_install_delay;
-        triggered => {
-            root.waiting_install_delay = false;
-            root.title_visible = false;
-            root.fading_title_out = true;
-        }
-    }
-
     // 标题淡出 140 ms 后替换文字并淡入 180 ms（ui.md §4.9）
     Timer {
         interval: 140ms;
         running: root.fading_title_out;
         triggered => {
             root.fading_title_out = false;
-            root.display_title = root.pending_title;
+            root.display_title = root.target_title;
             root.title_visible = true;
         }
     }
@@ -269,7 +237,7 @@ export component UpdateCard inherits Rectangle {
             }
 
             if !root.is_downloading : CenterText {
-                text: root.is_installing ? @tr("安装中")
+                text: root.is_installing ? @tr("更新中")
                     : root.is_restarting ? @tr("重启中")
                     : "";
                 color: Theme.text_dim;

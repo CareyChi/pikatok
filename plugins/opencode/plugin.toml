@@ -1,7 +1,7 @@
 #:schema ../plugin.schema.json
 [plugin]
 api_version = 1
-min_app = "0.1.0"
+min_app = "0.1.1"
 id = "opencode"
 name = "OpenCode"
 badge = "OC"
@@ -214,3 +214,34 @@ required_models = ["gemini-helium", "claude-sonnet-5-5"]
 [[pricing.source.model_rewrites]]
 pattern = "[^a-z0-9._-]+"
 replacement = "-"
+
+# streamed 是响应体结束的时刻。completed 还会等待工具，不能用于计算模型速率。
+[[stream]]
+id = "assistant-timing"
+kind = "request_timing"
+globs = [".", "opencode.db"]
+format = "sqlite"
+query = """
+SELECT session_id, id, mark, streamed - started AS duration_ms,
+       CASE WHEN typeof(first) = 'integer' AND first BETWEEN started AND streamed
+            THEN first - started END AS first_token_ms
+FROM (
+  SELECT session_id, id, time_updated AS mark,
+         json_extract(data, '$.time.created') AS started,
+         json_extract(data, '$.time.firstToken') AS first,
+         json_extract(data, '$.time.streamed') AS streamed
+  FROM session_message
+  WHERE type = 'assistant' AND time_updated >= :cursor AND json_valid(data)
+        AND json_type(data, '$.tokens') = 'object'
+)
+WHERE typeof(started) = 'integer' AND typeof(streamed) = 'integer'
+      AND started >= 0 AND streamed > started
+ORDER BY mark, id
+"""
+cursor = "mark"
+
+[[stream.rule]]
+[stream.rule.request_timing]
+dedup = [{ path = "/session_id" }, { path = "/id" }]
+duration_ms = { path = "/duration_ms" }
+first_token_ms = { path = "/first_token_ms" }

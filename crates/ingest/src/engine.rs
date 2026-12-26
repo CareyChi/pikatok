@@ -13,10 +13,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use jiff::Timestamp;
-use model::{DuplicatePolicy, FileState, QuotaWindow, SessionInfo, UsageRecord};
+use model::{DuplicatePolicy, FileState, QuotaWindow, RequestTiming, SessionInfo, UsageRecord};
 use plugin::{
     Compression, Environment, FileInfo, LoadedPlugin, PluginStatus, ResolvedRoot, Stream,
-    StreamFormat, UserRoot,
+    StreamFormat, StreamKind, UserRoot,
 };
 use serde_json::Map;
 
@@ -62,6 +62,8 @@ pub trait UsageSink {
     }
     /// 一批记录与读到该处的文件状态，在同一事务提交。
     fn batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState);
+    /// 完整、稳定的独立计时文件快照；不产生用量记录。
+    fn timing_batch(&mut self, _timings: Vec<RequestTiming>, _file: FileState) {}
     fn reset_file(&mut self, plugin_id: &str, stream_id: &str, path: &Path);
     fn reread_done(&mut self, plugin_id: &str, usage_digest: &str, dedup_digest: &str);
     /// 一个提交批次内的被动额度按读取顺序一次交出，在同一事务落库；批内没有额度时不调用。
@@ -98,6 +100,7 @@ struct StreamEntry {
     stream: Stream,
     runner: StreamRunner,
     prefilter: Option<Prefilter>,
+    timing_digest: Option<String>,
 }
 
 type StateKey = (String, String, PathBuf);
@@ -115,6 +118,7 @@ pub struct UsageEngine {
     workers: usize,
     mixed: HashSet<String>,
     sqlite_stamps: HashMap<StateKey, Box<SqliteStamp>>,
+    timing_cleanup_pending: bool,
     progress: Arc<ScanProgress>,
     cancel: Arc<AtomicBool>,
 }
@@ -158,6 +162,11 @@ impl UsageEngine {
                         stream: stream.clone(),
                         prefilter: runner.prefilter(),
                         runner,
+                        timing_digest: plugin
+                            .digests
+                            .as_ref()
+                            .and_then(|digests| digests.request_timing.get(&stream.id))
+                            .cloned(),
                     },
                 );
             }
@@ -186,6 +195,7 @@ impl UsageEngine {
             streams,
             mixed,
             sqlite_stamps: Default::default(),
+            timing_cleanup_pending: true,
             digests,
             states,
             file_key,
@@ -353,7 +363,28 @@ impl UsageEngine {
             return Err(IngestError::Manifest(format!("插件 {plugin_id} 未启用")));
         }
         // 阶段一：先发出全部清除，再读取；同一记录出现在多个文件时，旧值不会参与新读取的合并。
-        let mut owned: Vec<&StateKey> = self.states.keys().filter(|k| k.0 == plugin_id).collect();
+        // 用量规则重读不撤回独立计时快照。它有自己的签名与文件版本，
+        // 即使本轮客户端数据库被锁，成功补录的旧观测也应保留。
+        let timing_keys: HashSet<_> = self
+            .states
+            .iter()
+            .filter(|(key, state)| {
+                key.0 == plugin_id
+                    && (state.context.contains_key("request_timing_digest")
+                        || self
+                            .streams
+                            .get(&(key.0.clone(), key.1.clone()))
+                            .is_some_and(|entry| {
+                                entry.stream.kind == Some(StreamKind::RequestTiming)
+                            }))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut owned: Vec<&StateKey> = self
+            .states
+            .keys()
+            .filter(|key| key.0 == plugin_id && !timing_keys.contains(*key))
+            .collect();
         owned.sort();
         let mut physical_roots = Vec::new();
         if !drop_vanished && !owned.is_empty() {
@@ -371,8 +402,10 @@ impl UsageEngine {
                 sink.reset_file(plugin, stream, path);
             }
         }
-        self.states.retain(|key, _| key.0 != plugin_id);
-        self.sqlite_stamps.retain(|key, _| key.0 != plugin_id);
+        self.states
+            .retain(|key, _| key.0 != plugin_id || timing_keys.contains(key));
+        self.sqlite_stamps
+            .retain(|key, _| key.0 != plugin_id || timing_keys.contains(key));
         if self.is_cancelled() {
             return Err(IngestError::Cancelled);
         }
@@ -439,6 +472,9 @@ impl UsageEngine {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
+        if entry.stream.kind == Some(StreamKind::RequestTiming) {
+            return Ok(Some((key, HashMap::new())));
+        }
         let compressed = is_compressed(&file.path, entry.stream.compression.as_ref());
         let mut sink = HistoricalPrompts::default();
         let mut run = Run::new(
@@ -474,6 +510,12 @@ impl UsageEngine {
         sink: &mut dyn UsageSink,
         track: bool,
     ) -> Result<ScanReport, IngestError> {
+        // 清单在引擎生命周期内不变；全量扫描会重新确认根的状态，普通文件事件
+        // 只需在尚未检查过的启动阶段检查一次，避免每条事件遍历所有历史文件。
+        if track || self.timing_cleanup_pending {
+            self.withdraw_retired_timing_sources(sink)?;
+            self.timing_cleanup_pending = false;
+        }
         let progress = Arc::clone(&self.progress);
         if track {
             progress
@@ -655,6 +697,18 @@ impl UsageEngine {
                         }
                     }
                     Piece::Quota(reports) => sink.passive_quota(&file.plugin_id, reports),
+                    Piece::Timing(timings, state) => {
+                        let state = *state;
+                        self.states.insert(
+                            (
+                                state.plugin_id.clone(),
+                                state.stream_id.clone(),
+                                state.path.clone(),
+                            ),
+                            state.clone(),
+                        );
+                        sink.timing_batch(timings, state);
+                    }
                     Piece::Done(result) => {
                         complete = true;
                         match result {
@@ -720,6 +774,46 @@ impl UsageEngine {
         }
         Ok(report)
     }
+
+    fn withdraw_retired_timing_sources(
+        &mut self,
+        sink: &mut dyn UsageSink,
+    ) -> Result<(), IngestError> {
+        if self.is_cancelled() {
+            return Err(IngestError::Cancelled);
+        }
+        let mut retired: Vec<_> = self
+            .states
+            .iter()
+            .filter(|(key, state)| {
+                // 禁用、失效或未授权的插件不能撤回历史计时。
+                if !state.context.contains_key("request_timing_digest")
+                    || !self.digests.contains_key(&key.0)
+                {
+                    return false;
+                }
+                match self.streams.get(&(key.0.clone(), key.1.clone())) {
+                    None => true,
+                    Some(entry) if entry.stream.kind != Some(StreamKind::RequestTiming) => true,
+                    Some(entry) => {
+                        !same_timing_digest(Some(state), entry)
+                            && self.discovery.timing_scope_excludes(&key.0, &key.1, &key.2)
+                    }
+                }
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        retired.sort();
+        for key in retired {
+            if self.is_cancelled() {
+                return Err(IngestError::Cancelled);
+            }
+            sink.reset_file(&key.0, &key.1, &key.2);
+            self.states.remove(&key);
+            self.sqlite_stamps.remove(&key);
+        }
+        Ok(())
+    }
 }
 
 const LARGE_FILE: u64 = 8 * 1024 * 1024;
@@ -775,6 +869,7 @@ enum Piece {
         Box<FileState>,
     ),
     Quota(Reports),
+    Timing(Vec<RequestTiming>, Box<FileState>),
     Done(Result<ReadOutcome, IngestError>),
 }
 struct FilePipe(Sender<Piece>);
@@ -787,6 +882,7 @@ trait BatchSink {
         file: FileState,
     );
     fn passive_quota(&mut self, reports: Reports);
+    fn timing_batch(&mut self, _timings: Vec<RequestTiming>, _file: FileState) {}
 }
 impl BatchSink for FilePipe {
     fn batch(
@@ -801,6 +897,9 @@ impl BatchSink for FilePipe {
     }
     fn passive_quota(&mut self, reports: Reports) {
         let _ = self.0.send(Piece::Quota(reports));
+    }
+    fn timing_batch(&mut self, timings: Vec<RequestTiming>, file: FileState) {
+        let _ = self.0.send(Piece::Timing(timings, Box::new(file)));
     }
 }
 #[derive(Default)]
@@ -846,6 +945,7 @@ impl Reader<'_> {
             return Ok(ReadOutcome::Skipped);
         };
         let format = &entry.stream.format;
+        let request_timing = entry.stream.kind == Some(StreamKind::RequestTiming);
         let compressed = is_compressed(&file.path, entry.stream.compression.as_ref());
         let sqlite = matches!(format, StreamFormat::Sqlite);
         // SQLite 普通元数据不反映 WAL 事务；周期扫描同时比较主库与 WAL。
@@ -857,30 +957,79 @@ impl Reader<'_> {
                 file.path.clone(),
             )
         });
-        let stamp = sqlite.then(|| SqliteStamp::read(&file.path)).flatten();
+        let stamp = sqlite
+            .then(|| {
+                if request_timing {
+                    SqliteStamp::read_timing(&file.path)
+                } else {
+                    SqliteStamp::read(&file.path)
+                }
+            })
+            .flatten();
         let stable_db = self.progress.is_some()
             && prev.is_some()
+            && (!request_timing || same_timing_digest(prev, entry))
             && db_key
                 .as_ref()
                 .zip(stamp.as_ref())
                 .is_some_and(|(k, s)| self.sqlite_stamps.get(k).map(Box::as_ref) == Some(s));
         let unchanged = !sqlite
             && prev.is_some_and(|p| {
-                p.size == file.size && p.mtime.as_millisecond() == file.mtime.as_millisecond()
+                p.size == file.size
+                    && if request_timing {
+                        p.mtime == file.mtime && same_timing_digest(prev, entry)
+                    } else {
+                        p.mtime.as_millisecond() == file.mtime.as_millisecond()
+                    }
             });
-        if unchanged || stable_db {
+        // 计时快路径也必须核实物理文件身份；同路径替换可以保留大小与精确修改时间。
+        // 原用量的快路径保持不变。
+        let timing_key = if request_timing {
+            match (self.file_key)(&file.path) {
+                Ok(key) => Some(key),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(ReadOutcome::Skipped);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
+        if (unchanged || stable_db)
+            && (!request_timing
+                || prev.is_some_and(|state| timing_key.as_ref() == Some(&state.file_key)))
+        {
             if let Some(progress) = progress {
                 progress.bytes_done.fetch_add(file.size, Ordering::Relaxed);
             }
             return Ok(ReadOutcome::Skipped);
         }
-        let key = match (self.file_key)(&file.path) {
-            Ok(key) => key,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(ReadOutcome::Skipped);
+        let key = if let Some(key) = timing_key {
+            key
+        } else {
+            match (self.file_key)(&file.path) {
+                Ok(key) => key,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Ok(ReadOutcome::Skipped);
+                }
+                Err(error) => return Err(error.into()),
             }
-            Err(error) => return Err(error.into()),
         };
+        if request_timing {
+            let result = match format {
+                StreamFormat::Sqlite => self.read_timing_snapshot(file, entry, &key, stamp, sink),
+                StreamFormat::Jsonl if !compressed => {
+                    self.read_timing_jsonl(file, entry, &key, sink)
+                }
+                _ => Err(IngestError::Manifest(
+                    "计时数据流仅支持 SQLite 和未压缩 JSONL".into(),
+                )),
+            };
+            if let Some(progress) = progress {
+                progress.bytes_done.fetch_add(file.size, Ordering::Relaxed);
+            }
+            return result;
+        }
         // jsonl 是否从头重读由打开文件时的实际大小决定（read_jsonl_inner 在处理首条记录前通知重置）。
         let resume = match format {
             StreamFormat::Jsonl => prev.filter(|p| !compressed && p.file_key == key),
@@ -914,6 +1063,172 @@ impl Reader<'_> {
             ReadOutcome::Read
         })
     }
+
+    /// 计时补充记录没有单调新增保证：较早的步骤也可能迟到或改写，
+    /// 因此每次变化完整读取。锁住、失败、中断或 DB 仍在变化时不推进游标，
+    /// 也不把上一份成功数据误清空。
+    fn read_timing_snapshot(
+        &self,
+        file: &DiscoveredFile,
+        entry: &StreamEntry,
+        key: &str,
+        before: Option<SqliteStamp>,
+        sink: &mut dyn BatchSink,
+    ) -> Result<ReadOutcome, IngestError> {
+        let stream = &entry.stream;
+        let signature = entry
+            .timing_digest
+            .as_ref()
+            .ok_or_else(|| IngestError::Manifest("计时数据流缺少摘要".into()))?;
+        let query = stream
+            .query
+            .as_deref()
+            .ok_or_else(|| IngestError::Manifest("sqlite 数据流缺少 query".into()))?;
+        let cursor = stream
+            .cursor
+            .as_deref()
+            .ok_or_else(|| IngestError::Manifest("sqlite 数据流缺少 cursor".into()))?;
+        let mut output = Output::default();
+        let mut context = FileContext::default();
+        let result = read_sqlite(
+            &file.path,
+            query,
+            cursor,
+            stream.json_columns.as_deref().unwrap_or(&[]),
+            None,
+            &mut |item| {
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Err(IngestError::Cancelled);
+                }
+                entry.runner.process(
+                    &item,
+                    FileInfo {
+                        path: &file.path,
+                        relative: &file.relative,
+                    },
+                    &mut context,
+                    &mut output,
+                );
+                Ok(())
+            },
+        )?;
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(IngestError::Cancelled);
+        }
+        if !matches!(result.status, ReadStatus::Done) {
+            return Ok(ReadOutcome::Database(None));
+        }
+        if result.bad_lines != 0 || output.last_error.is_some() || result.last_error.is_some() {
+            return Ok(ReadOutcome::Database(None));
+        }
+        let Some(stable) =
+            before.filter(|old| SqliteStamp::read_timing(&file.path).as_ref() == Some(old))
+        else {
+            return Ok(ReadOutcome::Database(None));
+        };
+        if (self.file_key)(&file.path)? != key {
+            return Ok(ReadOutcome::Database(None));
+        }
+        commit_timing_snapshot(sink, file, key, signature, output.request_timing, result);
+        Ok(ReadOutcome::Database(Some(Box::new(stable))))
+    }
+
+    fn read_timing_jsonl(
+        &self,
+        file: &DiscoveredFile,
+        entry: &StreamEntry,
+        key: &str,
+        sink: &mut dyn BatchSink,
+    ) -> Result<ReadOutcome, IngestError> {
+        let signature = entry
+            .timing_digest
+            .as_ref()
+            .ok_or_else(|| IngestError::Manifest("计时数据流缺少摘要".into()))?;
+        let before = fs::metadata(&file.path)?;
+        let mut output = Output::default();
+        let mut context = FileContext::default();
+        let result = read_jsonl_inner(
+            &file.path,
+            false,
+            None,
+            key,
+            Some(self.cancel),
+            None,
+            &|_| true,
+            &mut |event| {
+                if let JsonlEvent::Item(item) = event {
+                    entry.runner.process(
+                        &item,
+                        FileInfo {
+                            path: &file.path,
+                            relative: &file.relative,
+                        },
+                        &mut context,
+                        &mut output,
+                    );
+                }
+                Ok(())
+            },
+        )?;
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(IngestError::Cancelled);
+        }
+        let after = fs::metadata(&file.path)?;
+        // JSONL 只产出换行结束的行。未写完的尾行、坏行、规则错误或版本变化都不撤回上一份快照。
+        if !matches!(result.status, ReadStatus::Done)
+            || result.bad_lines != 0
+            || result.last_error.is_some()
+            || output.last_error.is_some()
+            || result.offset != result.size
+            || result.size != before.len()
+            || before.len() != after.len()
+            || before.modified()? != after.modified()?
+            || (self.file_key)(&file.path)? != key
+        {
+            return Ok(ReadOutcome::Read);
+        }
+        commit_timing_snapshot(sink, file, key, signature, output.request_timing, result);
+        Ok(ReadOutcome::Read)
+    }
+}
+
+fn same_timing_digest(prev: Option<&FileState>, entry: &StreamEntry) -> bool {
+    prev.and_then(|p| p.context.get("request_timing_digest"))
+        .and_then(serde_json::Value::as_str)
+        == entry.timing_digest.as_deref()
+}
+
+fn commit_timing_snapshot(
+    sink: &mut dyn BatchSink,
+    file: &DiscoveredFile,
+    key: &str,
+    signature: &str,
+    timings: Vec<RequestTiming>,
+    result: crate::ReadResult,
+) {
+    let mut context = Map::new();
+    context.insert(
+        "request_timing_digest".into(),
+        serde_json::Value::String(signature.into()),
+    );
+    sink.timing_batch(
+        timings,
+        FileState {
+            plugin_id: file.plugin_id.clone(),
+            stream_id: file.stream_id.clone(),
+            path: file.path.clone(),
+            file_key: key.into(),
+            size: result.size,
+            mtime: result.mtime,
+            offset: result.offset,
+            cursor: result.cursor,
+            context,
+            bad_records: 0,
+            last_error: None,
+            inapplicable: false,
+            read_at: Timestamp::now(),
+        },
+    );
 }
 
 fn existing_target(path: &Path) -> Result<Option<PathBuf>, IngestError> {

@@ -28,6 +28,7 @@ fn memory_db() -> Connection {
     db.execute_batch(MIGRATIONS[9]).unwrap();
     db.execute_batch(MIGRATIONS[10]).unwrap();
     db.execute_batch(MIGRATIONS[15]).unwrap();
+    db.execute_batch(MIGRATIONS[16]).unwrap();
     db.pragma_update(None, "foreign_keys", true).unwrap();
     db
 }
@@ -1859,4 +1860,379 @@ fn timing_fields_round_trip_obey_duplicate_policies_and_keep_rollups_consistent(
     compare_with_events(&db, &tz);
     compare_session_hours_with_events(&db);
     compare_model_hours_with_events(&db);
+}
+
+fn timing_sample(
+    record: &UsageRecord,
+    duration_ms: u64,
+    first_token_ms: Option<u64>,
+) -> model::RequestTiming {
+    model::RequestTiming {
+        plugin_id: record.plugin_id.clone(),
+        dedup: record.dedup,
+        duration_ms,
+        first_token_ms,
+    }
+}
+
+fn stored_timing(db: &Connection, record: &UsageRecord) -> (Option<u64>, Option<u64>, i64) {
+    db.query_row(
+        "SELECT duration_ms, first_token_ms, timing_filled_mask FROM usage_events
+         WHERE plugin_id=?1 AND dedup=?2",
+        rusqlite::params![record.plugin_id, record.dedup],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
+fn timing_file(name: &str) -> FileState {
+    let mut state = file(name);
+    state.stream_id = "timing-source".into();
+    state
+}
+
+#[test]
+fn request_timing_snapshot_matches_both_orders_and_preserves_usage_price() {
+    use crate::request_timing::write_snapshot;
+
+    let mut db = memory_db();
+    let tz = TimeZone::UTC;
+    rebuild_rollup(&mut db, None, &tz).unwrap();
+    let usage = file("usage.jsonl");
+    let source = timing_file("timing.sqlite");
+
+    let mut first = record(1, 10, 3);
+    first.tokens.output = 40;
+    first.session = Some("session".into());
+    // 原生首字缺总耗时时，保留原生首字，不用新来源的首字替换。
+    first.first_token_ms = Some(250);
+    let mut later = record(2, 20, 4);
+    later.tokens.output = 60;
+    later.session = first.session.clone();
+    write_usage(
+        &mut db,
+        &[(first.clone(), Ignore)],
+        UsageFile::State(&usage),
+        &fixed_price(10),
+        &tz,
+    )
+    .unwrap();
+    let snapshot = [
+        timing_sample(&first, 2000, Some(300)),
+        timing_sample(&later, 3000, Some(400)),
+    ];
+    let (days, _) = write_snapshot(&mut db, &snapshot, &source, &tz).unwrap();
+    assert_eq!(days, BTreeSet::from([date(2026, 1, 2)]));
+    assert_eq!(stored_timing(&db, &first), (Some(2000), Some(250), 1));
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM usage_events", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    write_usage(
+        &mut db,
+        &[(later.clone(), Ignore)],
+        UsageFile::State(&usage),
+        &fixed_price(20),
+        &tz,
+    )
+    .unwrap();
+    assert_eq!(stored_timing(&db, &later), (Some(3000), Some(400), 3));
+    assert_eq!(
+        db.query_row(
+            "SELECT SUM(cost), SUM(input), SUM(cache_read), SUM(output), COUNT(*),
+                    COUNT(*) FILTER (WHERE price_model='example-price' AND price_from='2025-01-01' AND tier=0 AND status=0 AND currency='USD')
+             FROM usage_events",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
+                      row.get::<_, i64>(3)?, row.get::<_, i64>(4)?, row.get::<_, i64>(5)?)),
+        )
+        .unwrap(),
+        (30, 30, 7, 100, 2, 2)
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT SUM(timed_output),SUM(timed_duration_ms) FROM daily_rollup",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        )
+        .unwrap(),
+        (100, 5000)
+    );
+    compare_with_events(&db, &tz);
+    compare_session_hours_with_events(&db);
+    compare_model_hours_with_events(&db);
+
+    // 同一完整快照重读不会重复计数，也不产生刷新。
+    let repeated = write_snapshot(&mut db, &snapshot, &source, &tz).unwrap();
+    assert_eq!(repeated, (BTreeSet::new(), false));
+
+    // 晚到新耗时替换补录字段，但不会覆盖原生首字。
+    let updated = [
+        timing_sample(&first, 1000, Some(100)),
+        timing_sample(&later, 1500, Some(200)),
+    ];
+    write_snapshot(&mut db, &updated, &source, &tz).unwrap();
+    assert_eq!(stored_timing(&db, &first), (Some(1000), Some(250), 1));
+    assert_eq!(stored_timing(&db, &later), (Some(1500), Some(200), 3));
+    compare_with_events(&db, &tz);
+    compare_session_hours_with_events(&db);
+    compare_model_hours_with_events(&db);
+
+    // 已存在的原生耗时后续由真实用量更新时优先。
+    later.duration_ms = Some(700);
+    later.first_token_ms = Some(100);
+    write_usage(
+        &mut db,
+        &[(later.clone(), Replace)],
+        UsageFile::State(&usage),
+        &fixed_price(20),
+        &tz,
+    )
+    .unwrap();
+    assert_eq!(stored_timing(&db, &later), (Some(700), Some(100), 0));
+
+    // 明确删除计时来源仅撤补录字段；自然消失不会触发 reset_file。
+    let affected = reset_file(
+        &mut db,
+        &source.plugin_id,
+        &source.stream_id,
+        &source.path,
+        &tz,
+    )
+    .unwrap();
+    assert_eq!(affected, BTreeSet::from([date(2026, 1, 2)]));
+    assert_eq!(stored_timing(&db, &first), (None, Some(250), 0));
+    assert_eq!(stored_timing(&db, &later), (Some(700), Some(100), 0));
+    compare_with_events(&db, &tz);
+    compare_session_hours_with_events(&db);
+    compare_model_hours_with_events(&db);
+}
+
+#[test]
+fn request_timing_conflict_invalid_scope_and_purge_never_fabricate_usage() {
+    use crate::request_timing::write_snapshot;
+
+    let mut db = memory_db();
+    let tz = TimeZone::UTC;
+    rebuild_rollup(&mut db, None, &tz).unwrap();
+    let state = file("usage.jsonl");
+    let a = timing_file("a.sqlite");
+    let b = timing_file("b.sqlite");
+    let mut other = record(2, 20, 0);
+    let first = record(1, 10, 0);
+    other.plugin_id = "other".into();
+    other.dedup = first.dedup;
+    let mut other_state = file("other.jsonl");
+    other_state.plugin_id = other.plugin_id.clone();
+    write_usage(
+        &mut db,
+        &[(first.clone(), Ignore)],
+        UsageFile::State(&state),
+        &fixed_price(10),
+        &tz,
+    )
+    .unwrap();
+    write_usage(
+        &mut db,
+        &[(other.clone(), Ignore)],
+        UsageFile::State(&other_state),
+        &fixed_price(10),
+        &tz,
+    )
+    .unwrap();
+    let sample = timing_sample(&first, 1000, Some(50));
+    let conflict = timing_sample(&first, 2000, Some(50));
+    write_snapshot(&mut db, std::slice::from_ref(&sample), &a, &tz).unwrap();
+    assert_eq!(stored_timing(&db, &first), (Some(1000), Some(50), 3));
+    assert_eq!(stored_timing(&db, &other), (None, None, 0));
+    write_snapshot(&mut db, std::slice::from_ref(&conflict), &b, &tz).unwrap();
+    assert_eq!(stored_timing(&db, &first), (None, None, 0));
+    write_snapshot(&mut db, std::slice::from_ref(&sample), &b, &tz).unwrap();
+    assert_eq!(stored_timing(&db, &first), (Some(1000), Some(50), 3));
+    // 同源重复但不同值也不可借另一来源掩盖。
+    write_snapshot(&mut db, &[sample.clone(), conflict], &b, &tz).unwrap();
+    assert_eq!(stored_timing(&db, &first), (None, None, 0));
+    write_snapshot(&mut db, &[], &b, &tz).unwrap();
+    assert_eq!(stored_timing(&db, &first), (Some(1000), Some(50), 3));
+    assert!(matches!(
+        write_snapshot(&mut db, &[timing_sample(&other, 1000, None)], &a, &tz),
+        Err(StoreError::FileScopeMismatch)
+    ));
+    assert_eq!(stored_timing(&db, &first), (Some(1000), Some(50), 3));
+    write_snapshot(
+        &mut db,
+        &[
+            timing_sample(&first, 0, None),
+            timing_sample(&first, 1000, Some(1001)),
+            timing_sample(&first, u64::MAX, None),
+        ],
+        &a,
+        &tz,
+    )
+    .unwrap();
+    assert_eq!(stored_timing(&db, &first), (None, None, 0));
+
+    write_snapshot(&mut db, std::slice::from_ref(&sample), &a, &tz).unwrap();
+    compare_with_events(&db, &tz);
+    compare_session_hours_with_events(&db);
+    compare_model_hours_with_events(&db);
+    crate::write::purge(&mut db, date(2026, 1, 3), &tz).unwrap();
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM request_timing_sources", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    write_snapshot(&mut db, &[sample], &a, &tz).unwrap();
+    let stats = write_usage(
+        &mut db,
+        &[(first, Ignore)],
+        UsageFile::State(&state),
+        &fixed_price(10),
+        &tz,
+    )
+    .unwrap();
+    assert_eq!(stats.purged, 1);
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM usage_events", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    compare_with_events(&db, &tz);
+    compare_session_hours_with_events(&db);
+    compare_model_hours_with_events(&db);
+}
+
+/// V16 既有时长和首字作为原生字段保留；不会被独立来源覆盖。
+#[test]
+fn request_timing_v17_migration_preserves_native_and_aggregate_semantics() {
+    use crate::request_timing::write_snapshot;
+    let mut db = Connection::open_in_memory().unwrap();
+    for migration in &MIGRATIONS[..16] {
+        db.execute_batch(migration).unwrap();
+    }
+    let tz = TimeZone::UTC;
+    let first = record(1, 10, 0);
+    let mut aggregate = record(2, 20, 0);
+    aggregate.granularity = Granularity::Aggregate;
+    db.execute_batch(
+        "INSERT INTO files(id,plugin_id,stream_id,path,file_key,size,mtime,offset,bad_records,inapplicable,read_at)
+         VALUES(1,'example','example-stream','fixture','key',0,0,0,0,0,0)",
+    ).unwrap();
+    db.execute(
+        "INSERT INTO usage_events(plugin_id,file_id,dedup,ts,model,subagent,granularity,input,
+          cache_read,cache_write_5m,cache_write_1h,output,reasoning,status,currency,cost,duration_ms,first_token_ms)
+         VALUES('example',1,?1,?2,'native-model',0,0,10,0,0,0,1,0,0,'USD',123,900,100)",
+        rusqlite::params![first.dedup, first.ts.as_millisecond()],
+    ).unwrap();
+    rebuild_rollup(&mut db, None, &tz).unwrap();
+    db.execute_batch(MIGRATIONS[16]).unwrap();
+    assert_eq!(stored_timing(&db, &first), (Some(900), Some(100), 0));
+    let mut partial = record(3, 30, 0);
+    partial.first_token_ms = Some(700);
+    let state = file("usage.jsonl");
+    write_usage(
+        &mut db,
+        &[(aggregate.clone(), Ignore), (partial.clone(), Ignore)],
+        UsageFile::State(&state),
+        &fixed_price(10),
+        &tz,
+    )
+    .unwrap();
+    write_snapshot(
+        &mut db,
+        &[
+            timing_sample(&first, 800, Some(30)),
+            timing_sample(&aggregate, 800, Some(30)),
+            timing_sample(&partial, 600, Some(30)),
+        ],
+        &timing_file("source.sqlite"),
+        &tz,
+    )
+    .unwrap();
+    assert_eq!(stored_timing(&db, &first), (Some(900), Some(100), 0));
+    assert_eq!(stored_timing(&db, &aggregate), (None, None, 0));
+    assert_eq!(stored_timing(&db, &partial), (None, Some(700), 0));
+    compare_with_events(&db, &tz);
+    compare_session_hours_with_events(&db);
+    compare_model_hours_with_events(&db);
+}
+
+#[test]
+fn request_timing_fills_only_missing_first_token_for_equal_native_duration() {
+    use crate::request_timing::write_snapshot;
+    let tz = TimeZone::UTC;
+    for timing_first in [false, true] {
+        let mut db = memory_db();
+        rebuild_rollup(&mut db, None, &tz).unwrap();
+        let usage = file("usage.jsonl");
+        let source = timing_file("timing.sqlite");
+        let mut request = record(1, 50, 0);
+        request.duration_ms = Some(1000);
+        let timing = timing_sample(&request, 1000, Some(0));
+        if timing_first {
+            write_snapshot(&mut db, std::slice::from_ref(&timing), &source, &tz).unwrap();
+        }
+        write_usage(
+            &mut db,
+            &[(request.clone(), Ignore)],
+            UsageFile::State(&usage),
+            &fixed_price(123),
+            &tz,
+        )
+        .unwrap();
+        if !timing_first {
+            assert_eq!(stored_timing(&db, &request), (Some(1000), None, 0));
+            write_snapshot(&mut db, std::slice::from_ref(&timing), &source, &tz).unwrap();
+        }
+        assert_eq!(stored_timing(&db, &request), (Some(1000), Some(0), 2));
+
+        // 原生总耗时和来源总耗时不相同，不能仅借用首字。
+        write_snapshot(
+            &mut db,
+            &[timing_sample(&request, 1001, Some(100))],
+            &source,
+            &tz,
+        )
+        .unwrap();
+        assert_eq!(stored_timing(&db, &request), (Some(1000), None, 0));
+
+        write_snapshot(
+            &mut db,
+            &[timing_sample(&request, 1000, Some(100))],
+            &source,
+            &tz,
+        )
+        .unwrap();
+        assert_eq!(stored_timing(&db, &request), (Some(1000), Some(100), 2));
+        // 清除独立计时来源只撤独立首字，原生时长与速率统计仍保留。
+        reset_file(
+            &mut db,
+            &source.plugin_id,
+            &source.stream_id,
+            &source.path,
+            &tz,
+        )
+        .unwrap();
+        assert_eq!(stored_timing(&db, &request), (Some(1000), None, 0));
+        assert_eq!(
+            db.query_row(
+                "SELECT SUM(cost),SUM(timed_output),SUM(timed_duration_ms) FROM daily_rollup",
+                [],
+                |row| Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?
+                ))
+            )
+            .unwrap(),
+            (123, 1, 1000)
+        );
+        compare_with_events(&db, &tz);
+        compare_session_hours_with_events(&db);
+        compare_model_hours_with_events(&db);
+    }
 }

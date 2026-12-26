@@ -738,6 +738,11 @@ jobs:
           ref: ${{ github.sha }}
           persist-credentials: false
 
+      - name: 安装 Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
       - name: 查找草稿
         id: find
         env:
@@ -854,6 +859,7 @@ jobs:
             echo "- 渠道：pikatok ($channel)"
             echo "- 运行：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           } > "$notes"
+          node .github/scripts/ci-version.cjs --verify-publish
           draft_state=$(gh api -X PATCH "repos/$GH_REPO/releases/$RELEASE_ID" \
             -F draft=false \
             -F prerelease="$prerelease" \

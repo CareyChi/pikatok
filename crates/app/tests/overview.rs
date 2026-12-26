@@ -534,6 +534,7 @@ mod overview_collapse_probe {
             in-out property <int> chart-metric: 0;
             callback metric-selected(int);
             out property <length> collapsed: view.chart-collapsed;
+            out property <float> back-top-opacity: view.back-top-opacity;
             out property <length> chart-height: view.chart-container-height;
             out property <length> drawer-x: view.drawer-x;
             out property <length> drawer-y: view.drawer-y;
@@ -542,6 +543,10 @@ mod overview_collapse_probe {
             out property <bool> drawer-visible: view.drawer-visible;
             out property <length> drawer-scroll-offset: view.drawer-scroll-offset;
             out property <length> quota-divider-x: view.quota-divider-x;
+            out property <length> quota-content-x: view.quota-content-x;
+            out property <length> quota-content-y: view.quota-content-y;
+            out property <length> quota-content-width: view.quota-content-width;
+            out property <length> quota-content-height: view.quota-content-height;
             out property <length> quota-title-line-height: title-measure.preferred-height;
             out property <length> quota-title-slot-height: slot-measure.preferred-height;
 
@@ -1188,22 +1193,53 @@ fn verify_overview_request_drawer(adapter: &Rc<MinimalSoftwareWindow>) {
     ])));
     settle();
     set_clock(3800);
+    // 普通表格未延伸时，打开较靠后的会话会在阅读器侧栏产生滚动偏移。
+    // 即使该偏移非零，收回全过程及动画结束后也不应闪现回顶按钮。
+    probe.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(400.0, 360.0),
+        delta_x: 0.0,
+        delta_y: 10_000.0,
+    });
+    settle();
+    set_clock(4000);
+    settle();
+    assert_eq!(probe.get_collapsed(), 0.0);
+    assert_eq!(ledger.get_list_offset(), 0.0);
+    session.set_selected_index(25);
+    session.set_opened(true);
+    settle();
+    set_clock(4500);
+    settle();
+    assert!(ledger.get_list_offset() > 0.0, "侧栏必须实际产生滚动偏移");
+    session.set_opened(false);
+    settle();
+    for t in (4510..=5000).step_by(10) {
+        set_clock(t);
+        settle();
+        assert_eq!(probe.get_back_top_opacity(), 0.0, "收回时闪现回顶按钮：{t}");
+    }
+    assert_eq!(probe.get_collapsed(), 0.0);
+    assert_eq!(ledger.get_list_offset(), 0.0);
+    set_clock(5100);
     probe.window().dispatch_event(WindowEvent::PointerScrolled {
         position: LogicalPosition::new(400.0, 360.0),
         delta_x: 0.0,
         delta_y: -300.0,
     });
     settle();
-    set_clock(4000);
+    set_clock(5300);
     settle();
     let reader_collapsed = probe.get_collapsed();
     assert!(reader_collapsed > 0.0);
     assert!(ledger.get_list_offset() > 0.0);
+    set_clock(5500);
+    settle();
+    assert_eq!(probe.get_back_top_opacity(), 1.0);
 
     // 打开会话阅读器，期间把列表缩短到完全放得下：只夹取表内偏移，不收回延伸。
     session.set_opened(true);
     settle();
-    set_clock(4700);
+    set_clock(6000);
     settle();
     ledger.set_requests(slint::ModelRc::new(slint::VecModel::from(vec![
         Default::default();
@@ -1212,10 +1248,14 @@ fn verify_overview_request_drawer(adapter: &Rc<MinimalSoftwareWindow>) {
     settle();
     session.set_opened(false);
     settle();
-    set_clock(5400);
+    set_clock(6250);
+    settle();
+    assert!(probe.get_back_top_opacity() > 0.0);
+    set_clock(6700);
     settle();
     assert_eq!(probe.get_collapsed(), reader_collapsed);
     assert_eq!(ledger.get_list_offset(), 0.0);
+    assert_eq!(probe.get_back_top_opacity(), 1.0);
 
     // 再次打开：滚到底部、打开后不缩短列表，关闭后仍在底部附近不被误夹取
     ledger.set_requests(slint::ModelRc::new(slint::VecModel::from(vec![
@@ -1223,25 +1263,25 @@ fn verify_overview_request_drawer(adapter: &Rc<MinimalSoftwareWindow>) {
         40
     ])));
     settle();
-    set_clock(5500);
+    set_clock(6800);
     probe.window().dispatch_event(WindowEvent::PointerScrolled {
         position: LogicalPosition::new(400.0, 360.0),
         delta_x: 0.0,
         delta_y: -10_000.0,
     });
     settle();
-    set_clock(5800);
+    set_clock(7100);
     settle();
     let bottom_collapsed = probe.get_collapsed();
     let bottom_offset = ledger.get_list_offset();
     assert!(bottom_offset > 0.0);
     session.set_opened(true);
     settle();
-    set_clock(6500);
+    set_clock(7800);
     settle();
     session.set_opened(false);
     settle();
-    set_clock(7200);
+    set_clock(8500);
     settle();
     assert_eq!(probe.get_collapsed(), bottom_collapsed);
     assert_eq!(ledger.get_list_offset(), bottom_offset);
@@ -1249,7 +1289,7 @@ fn verify_overview_request_drawer(adapter: &Rc<MinimalSoftwareWindow>) {
     // 打开期间列表只缩短一部分：关闭后夹到新上限，再滚一格不跳动
     session.set_opened(true);
     settle();
-    set_clock(7900);
+    set_clock(9200);
     settle();
     ledger.set_requests(slint::ModelRc::new(slint::VecModel::from(vec![
         Default::default();
@@ -1258,7 +1298,7 @@ fn verify_overview_request_drawer(adapter: &Rc<MinimalSoftwareWindow>) {
     settle();
     session.set_opened(false);
     settle();
-    set_clock(8600);
+    set_clock(9900);
     settle();
     let clamped_total = probe.get_collapsed() + ledger.get_list_offset();
     assert!(
@@ -1272,7 +1312,7 @@ fn verify_overview_request_drawer(adapter: &Rc<MinimalSoftwareWindow>) {
         delta_y: -60.0,
     });
     settle();
-    set_clock(8800);
+    set_clock(10100);
     settle();
     assert_eq!(
         probe.get_collapsed() + ledger.get_list_offset(),
@@ -2237,7 +2277,7 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
     let mut max_x = 0_u32;
     let mut min_y = u32::MAX;
     let mut max_y = 0_u32;
-    for y in 0..36_u32 {
+    for y in 0..44_u32 {
         for x in 632..940_u32 {
             if dist(pixel_at(&base_rgb, size.width, x, y), TEXT_MID) <= 24 {
                 min_x = min_x.min(x);
@@ -2302,7 +2342,7 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
         let s = |x: u32| (x as f32 * scale).round() as u32;
         let mut icon_x = u32::MAX;
         for x in s(632)..s(940) {
-            if (0..s(36)).any(|y| dist(pixel_at(&full, ps.width, x, y), TEXT_MID) <= 24) {
+            if (0..s(44)).any(|y| dist(pixel_at(&full, ps.width, x, y), TEXT_MID) <= 24) {
                 icon_x = x;
                 break;
             }
@@ -2311,7 +2351,7 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
         let title_limit = icon_x.saturating_sub(s(3));
         let at = |x, y| pixel_at(&full, ps.width, x, y);
         // 从标题与图标之间的空隙取同一行底色；保留抗锯齿笔画，而非只找接近纯前景色的实心像素。
-        let text_bounds = visible_rows(s(36), |y| {
+        let text_bounds = visible_rows(s(44), |y| {
             let bg = at(title_limit - 1, y);
             (s(632)..title_limit).any(|x| {
                 at(x, y)
@@ -2321,16 +2361,15 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
             })
         })
         .expect("应检测到额度标题墨迹");
-        let icon_bounds = visible_rows(s(36), |y| {
+        let icon_bounds = visible_rows(s(44), |y| {
             (icon_x.saturating_sub(s(2))..icon_x + s(20)).any(|x| dist(at(x, y), TEXT_MID) <= 48)
         })
         .expect("未找到刷新图标墨迹");
         let center = |(top, bottom): (u32, u32)| (top + bottom + 1) as f32 / (2.0 * scale);
         let text_y = center(text_bounds);
         let icon_y = center(icon_bounds);
-        // 标题行框中心由父块内边距、标题偏移（含 28px 按钮焦点环安全下限）和 lg 行高决定。
-        let title_y = (14.0 + 2.0 - 12.0 - title_h / 2.0).max(slot_h - 4.0 - title_h);
-        let line_y = 12.0 + title_y + title_h / 2.0;
+        // 标题与刷新按钮共享 28px 的安全行高，标题字号变化不重排账户。
+        let line_y = 16.0 + 14.0;
         eprintln!(
             "quota-title {label}: ink center title={text_y:?} icon={icon_y:.3} line={line_y:.3} rows title={text_bounds:?} icon={icon_bounds:?}"
         );
@@ -2345,7 +2384,7 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
         if let Some(dir) = &shot_dir {
             let cx = (628.0 * scale) as u32;
             let cw = (304.0 * scale) as u32;
-            let ch = (36.0 * scale) as u32;
+            let ch = (44.0 * scale) as u32;
             let mut cropped = Vec::with_capacity((cw * ch * 3) as usize);
             for y in 0..ch {
                 for x in cx..(cx + cw) {
@@ -2494,7 +2533,7 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
     assert_eq!(crop(&rm_later_rgb), rm_icon, "减少动画刷新期间不应旋转");
     overview.set_quota_refreshing(false);
 
-    // 放大标题后，首个账户行的位置应保持与原 sm 占位一致（不随标题变大下移）。
+    // 四边统一留白 16，固定 28px 标题行，下方账户的位置不随字体变化。
     overview.set_quota_loaded(true);
     overview.set_has_accounts(true);
     overview.set_quota_rows(slint::ModelRc::new(slint::VecModel::from(vec![
@@ -2524,19 +2563,51 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
     ])));
     let _ = render_rgb(adapter, size, true);
     let (_, row_rgb) = render_rgb(adapter, size, true);
-    const OK_COLOR: [u8; 3] = [0x18, 0xA3, 0x5F];
+    let ok = probe
+        .global::<overview_collapse_probe::Theme>()
+        .get_quota_ok();
+    let ok_color = [ok.red(), ok.green(), ok.blue()];
     let mut bar_top = None;
     for y in 30..100_u32 {
-        if (660..920_u32).any(|x| dist(pixel_at(&row_rgb, size.width, x, y), OK_COLOR) <= 12) {
+        if (660..920_u32).any(|x| dist(pixel_at(&row_rgb, size.width, x, y), ok_color) <= 12) {
             bar_top = Some(y);
             break;
         }
     }
     let bar_top = bar_top.expect("应渲染出首个账户行的额度条");
-    let expected_bar_top = 12.0 + slot_h + 4.0 + 20.0;
+    let expected_bar_top = 16.0 + 28.0 + 4.0 + 20.0;
     assert!(
         (bar_top as f32 - expected_bar_top).abs() <= 1.0,
-        "首个账户行额度条顶部应保持在原 sm 占位位置: expected={expected_bar_top:.2}, actual={bar_top}"
+        "首个账户行额度条顶部应位于固定标题行下方: expected={expected_bar_top:.2}, actual={bar_top}"
+    );
+
+    let assert_padding = || {
+        let x = probe.get_quota_content_x();
+        let y = probe.get_quota_content_y();
+        let width = probe.get_quota_content_width();
+        let height = probe.get_quota_content_height();
+        assert!((x - probe.get_quota_divider_x() - 1.0 - 16.0).abs() <= 0.01);
+        assert!((size.width as f32 - x - width - 16.0).abs() <= 0.01);
+        assert_eq!(y, 16.0);
+        assert_eq!(200.0 - y - height, 16.0);
+        (x, y, width, height)
+    };
+    let normal_geometry = assert_padding();
+    let row = overview.get_quota_rows().row_data(0).unwrap();
+    overview.set_quota_rows(slint::ModelRc::new(slint::VecModel::from(
+        (0..20)
+            .map(|index| overview_collapse_probe::QuotaRowView {
+                account_id: index,
+                ..row.clone()
+            })
+            .collect::<Vec<_>>(),
+    )));
+    let _ = render_rgb(adapter, size, true);
+    let _ = render_rgb(adapter, size, true);
+    assert_eq!(
+        assert_padding(),
+        normal_geometry,
+        "出现滚动条不得挤压额度内容"
     );
 
     probe.hide().unwrap();

@@ -17,6 +17,7 @@ use rusqlite::{
 use crate::{
     StoreError,
     pricing_state::replace_pricing_state,
+    request_timing::{Timing, remove_source},
     rollup::{
         CONTRIBUTION_COLUMNS, Contribution, RollupAppender, check_zone, day_search_bounds,
         rebuild_days,
@@ -153,7 +154,7 @@ pub(crate) fn write_usage_group_with_target(
     let purge_before = read_purge_before(&tx)?;
 
     let mut find = tx.prepare_cached(&format!(
-        "SELECT {CONTRIBUTION_COLUMNS}, file_id FROM usage_events WHERE plugin_id = ?1 AND dedup = ?2",
+        "SELECT {CONTRIBUTION_COLUMNS}, file_id, timing_filled_mask FROM usage_events WHERE plugin_id = ?1 AND dedup = ?2",
     ))?;
     let mut select_project = None;
     let mut insert_project = None;
@@ -186,6 +187,11 @@ pub(crate) fn write_usage_group_with_target(
         };
         let info_changed =
             crate::session_names::write_infos(&tx, file_id, &plugin_id, batch.infos)?;
+        let has_timing_sources: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM request_timing_sources WHERE plugin_id=?1)",
+            [&plugin_id],
+            |row| row.get(0),
+        )?;
         let mut stats = WriteStats::default();
         // 先在同文件同批次内按 dedup 预合并同策略重复记录，省去大量流式增量造成的反复 SQLite UPDATE 与触发器开销。
         let mut coalesced: Vec<(Cow<'_, UsageRecord>, DuplicatePolicy)> =
@@ -237,9 +243,13 @@ pub(crate) fn write_usage_group_with_target(
         }
         for (mut record, policy) in coalesced {
             let mut rows = find.query(params![record.plugin_id, record.dedup])?;
-            let (old, orig_file) = match rows.next()? {
-                Some(row) => (Some(Contribution::read(row, 0)?), row.get::<_, i64>(15)?),
-                None => (None, file_id),
+            let (old, orig_file, old_mask) = match rows.next()? {
+                Some(row) => (
+                    Some(Contribution::read(row, 0)?),
+                    row.get::<_, i64>(15)?,
+                    row.get::<_, i64>(16)?,
+                ),
+                None => (None, file_id, 0),
             };
             drop(rows);
             let mut save_file = file_id;
@@ -266,6 +276,10 @@ pub(crate) fn write_usage_group_with_target(
                             read_for_reprice(rows.next()?.ok_or(StoreError::InconsistentRollup)?)?;
                         // 元数据归规范次序最后一条；下面再合并库内累计的最大 token。
                         winner.tokens = record.tokens.clone();
+                        let native =
+                            Timing::native(winner.duration_ms, winner.first_token_ms, old_mask);
+                        winner.duration_ms = native.duration;
+                        winner.first_token_ms = native.first;
                         record = Cow::Owned(winner);
                         save_file = orig_file;
                     }
@@ -301,6 +315,12 @@ pub(crate) fn write_usage_group_with_target(
                 None
             };
             let price = checked_price(pricer, &record)?;
+            let timing = Timing::native(record.duration_ms, record.first_token_ms, 0);
+            let timing = if has_timing_sources && record.granularity == Granularity::Request {
+                timing.supplement(&tx, &record.plugin_id, &record.dedup)?
+            } else {
+                timing
+            };
             let saved = if old.is_none() {
                 save_record(
                     batch_statement(&tx, &mut insert_rec, INSERT_RECORD_SQL)?,
@@ -308,6 +328,7 @@ pub(crate) fn write_usage_group_with_target(
                     save_file,
                     project,
                     &price,
+                    timing,
                 )?
             } else {
                 save_record(
@@ -316,6 +337,7 @@ pub(crate) fn write_usage_group_with_target(
                     save_file,
                     project,
                     &price,
+                    timing,
                 )?
             };
             if let Some(old) = old {
@@ -354,7 +376,7 @@ pub(crate) fn write_usage_group_with_target(
                 currency: price.cost.map(|money| currency_name(money.currency).into()),
                 tokens: record.tokens.clone(),
                 cost: price.cost.map(|money| money.nano),
-                duration_ms: record.duration_ms,
+                duration_ms: timing.duration,
             };
             let day = item.day(tz);
             rollup.add(&item, day)?;
@@ -389,7 +411,7 @@ fn file_path(path: &Path) -> Result<&str, StoreError> {
 }
 
 /// 在事务内写入或更新文件状态，并返回 `(file_id, status_changed)`。
-fn upsert_file_with_status(
+pub(crate) fn upsert_file_with_status(
     tx: &Transaction<'_>,
     state: &FileState,
 ) -> Result<(i64, bool), StoreError> {
@@ -517,16 +539,16 @@ fn checked_price(pricer: &Pricer, record: &UsageRecord) -> Result<Priced, StoreE
 const INSERT_RECORD_SQL: &str = "INSERT INTO usage_events
            (plugin_id, file_id, dedup, ts, model, provider, service_tier, session, project_id,
             subagent, granularity, input, cache_read, cache_write_5m, cache_write_1h, output,
-            reasoning, reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title, effort, duration_ms, first_token_ms)
+            reasoning, reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title, effort, duration_ms, first_token_ms, timing_filled_mask)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)";
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)";
 
 const SAVE_RECORD_SQL: &str = "INSERT INTO usage_events
            (plugin_id, file_id, dedup, ts, model, provider, service_tier, session, project_id,
             subagent, granularity, input, cache_read, cache_write_5m, cache_write_1h, output,
-            reasoning, reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title, effort, duration_ms, first_token_ms)
+            reasoning, reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title, effort, duration_ms, first_token_ms, timing_filled_mask)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)
+                 ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30)
          ON CONFLICT(plugin_id, dedup) DO UPDATE SET
            file_id = excluded.file_id, ts = excluded.ts, model = excluded.model,
            provider = excluded.provider, service_tier = excluded.service_tier, session = excluded.session,
@@ -537,16 +559,17 @@ const SAVE_RECORD_SQL: &str = "INSERT INTO usage_events
            status = excluded.status, price_model = excluded.price_model, price_from = excluded.price_from,
            tier = excluded.tier, currency = excluded.currency, cost = excluded.cost,
            session_title = excluded.session_title, effort = excluded.effort,
-           duration_ms = excluded.duration_ms, first_token_ms = excluded.first_token_ms
+           duration_ms = excluded.duration_ms, first_token_ms = excluded.first_token_ms,
+           timing_filled_mask = excluded.timing_filled_mask
          WHERE (file_id, ts, model, provider, service_tier, session, project_id, subagent, granularity,
                 input, cache_read, cache_write_5m, cache_write_1h, output, reasoning,
-                reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title, effort, duration_ms, first_token_ms)
+                reported_cost, reported_currency, status, price_model, price_from, tier, currency, cost, session_title, effort, duration_ms, first_token_ms, timing_filled_mask)
            IS NOT (excluded.file_id, excluded.ts, excluded.model, excluded.provider,
                 excluded.service_tier, excluded.session, excluded.project_id, excluded.subagent,
                 excluded.granularity, excluded.input, excluded.cache_read, excluded.cache_write_5m,
                 excluded.cache_write_1h, excluded.output, excluded.reasoning, excluded.reported_cost,
                 excluded.reported_currency, excluded.status, excluded.price_model,
-                excluded.price_from, excluded.tier, excluded.currency, excluded.cost, excluded.session_title, excluded.effort, excluded.duration_ms, excluded.first_token_ms)";
+                excluded.price_from, excluded.tier, excluded.currency, excluded.cost, excluded.session_title, excluded.effort, excluded.duration_ms, excluded.first_token_ms, excluded.timing_filled_mask)";
 
 /// 返回是否插入或改动了行。
 fn save_record(
@@ -555,6 +578,7 @@ fn save_record(
     file_id: i64,
     project: Option<i64>,
     price: &Priced,
+    timing: Timing,
 ) -> Result<bool, StoreError> {
     let tokens = &record.tokens;
     let granularity = match record.granularity {
@@ -591,8 +615,9 @@ fn save_record(
         price.cost.map(|money| money.nano),
         record.session_title,
         record.effort,
-        record.duration_ms,
-        record.first_token_ms,
+        timing.duration,
+        timing.first,
+        timing.mask,
     ])?;
     Ok(changed > 0)
 }
@@ -631,6 +656,7 @@ pub fn reset_file(
         }
         tx.execute("DELETE FROM usage_events WHERE file_id = ?1", [id])?;
         crate::session_names::reset_file_infos(&tx, id)?;
+        remove_source(&tx, id, plugin_id, tz, &mut affected)?;
         tx.execute("DELETE FROM files WHERE id = ?1", [id])?;
     }
     tx.commit()?;
@@ -666,8 +692,13 @@ pub(crate) fn purge(
         }
     }
     {
+        let mut delete_timing = tx.prepare(
+            "DELETE FROM request_timing_sources WHERE (plugin_id, dedup) =
+             (SELECT plugin_id, dedup FROM usage_events WHERE id = ?1)",
+        )?;
         let mut delete = tx.prepare("DELETE FROM usage_events WHERE id = ?1")?;
         for id in expired {
+            delete_timing.execute([id])?;
             delete.execute([id])?;
         }
     }

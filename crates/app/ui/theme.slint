@@ -46,8 +46,11 @@ export global LightTokens {
     out property <color> ahead: #DF760A;
     out property <color> low: #D93A3A;
     out property <color> ok: #18A35F;
-    // 订阅额度条剩余 50%–75%（黄绿）
-    out property <color> tier_mid: #70A30C;
+    // 订阅额度条四档填充色，浅色下略亮于通用状态色
+    out property <color> quota_ok: #1DA765;
+    out property <color> tier_mid: #73A310;
+    out property <color> quota_ahead: #E1780E;
+    out property <color> quota_low: #DF4141;
     // 热力图四档：由浅到深
     out property <color> heat_1: #CDE7D6;
     out property <color> heat_2: #93CFAA;
@@ -63,7 +66,7 @@ export global LightTokens {
     // 窗口外缘边框
     out property <color> window_border: #D3CEC3;
     // 概览柱状图的柱色
-    out property <color> chart_bar: #EDBF52;
+    out property <color> chart_bar: #EFC154;
     // 已有行内容变化时的提示底色
     out property <color> row_update: #FFFAEE;
     // 透明底控件的悬停底色
@@ -214,6 +217,9 @@ export global Theme {
     out property <color> ok: mix_c(LightTokens.ok, DarkTokens.ok, shade);
     // 订阅额度条剩余 50%–75%（黄绿）
     out property <color> tier_mid: mix_c(LightTokens.tier_mid, DarkTokens.tier_mid, shade);
+    out property <color> quota_ok: mix_c(LightTokens.quota_ok, DarkTokens.ok, shade);
+    out property <color> quota_ahead: mix_c(LightTokens.quota_ahead, DarkTokens.ahead, shade);
+    out property <color> quota_low: mix_c(LightTokens.quota_low, DarkTokens.low, shade);
     // 热力图四档：由浅到深
     out property <color> heat_1: mix_c(LightTokens.heat_1, DarkTokens.heat_1, shade);
     out property <color> heat_2: mix_c(LightTokens.heat_2, DarkTokens.heat_2, shade);

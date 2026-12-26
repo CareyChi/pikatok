@@ -236,10 +236,12 @@ fn download_to_file(
                     });
                 }
                 file.write_all(&buf[..n])?;
-                progress(Progress {
-                    downloaded,
-                    total: expected_size,
-                });
+                if downloaded < expected_size {
+                    progress(Progress {
+                        downloaded,
+                        total: expected_size,
+                    });
+                }
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err) => return Err(map_read_error(&err)),
@@ -254,6 +256,11 @@ fn download_to_file(
         });
     }
 
+    // 满格表示下载确已结束，而不只是最后一块字节刚到。
+    progress(Progress {
+        downloaded,
+        total: expected_size,
+    });
     Ok(())
 }
 

@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
-use plugin::{Environment, LoadedPlugin, PluginStatus, ResolvedRoot, Root, StreamFormat, UserRoot};
+use plugin::{
+    Environment, LoadedPlugin, PluginStatus, ResolvedRoot, Root, StreamFormat, StreamKind, UserRoot,
+};
 
 use crate::IngestError;
 
@@ -42,6 +44,8 @@ struct Matcher {
     exclude: GlobSet,
     directories: GlobSet,
     roots: Option<Vec<String>>,
+    timing_roots: Vec<String>,
+    request_timing: bool,
     sqlite: bool,
 }
 
@@ -52,6 +56,7 @@ struct Source {
     user_roots: Vec<UserRoot>,
     roots: Vec<ResolvedRoot>,
     missing: Vec<ResolvedRoot>,
+    roots_resolved: bool,
     streams: Vec<Matcher>,
 }
 
@@ -122,6 +127,13 @@ impl Discovery {
             let Some(manifest) = &plugin.manifest else {
                 continue;
             };
+            let timing_roots: Vec<_> = manifest
+                .root
+                .iter()
+                .filter_map(|root| root.id.as_ref())
+                .filter(|id| manifest.is_timing_root(id))
+                .cloned()
+                .collect();
             let streams = manifest
                 .stream
                 .iter()
@@ -132,29 +144,34 @@ impl Discovery {
                         exclude: glob_set(stream.exclude.as_deref().unwrap_or(&[]))?,
                         directories: directory_globs(&stream.globs)?,
                         roots: stream.roots.clone(),
+                        timing_roots: timing_roots.clone(),
+                        request_timing: stream.kind == Some(StreamKind::RequestTiming),
                         sqlite: matches!(stream.format, StreamFormat::Sqlite),
                     })
                 })
                 .collect::<Result<Vec<_>, IngestError>>()?;
             let user_roots = user_roots.get(&plugin.id).cloned().unwrap_or_default();
-            let (roots, missing) = match plugin::resolve_roots(&manifest.root, &user_roots, env) {
-                Ok(resolved) => {
-                    for err in resolved.errors {
-                        errors.push(plugin_root_error(&plugin.id, &err));
+            let (roots, missing, roots_resolved) =
+                match plugin::resolve_roots(&manifest.root, &user_roots, env) {
+                    Ok(resolved) => {
+                        let complete = resolved.errors.is_empty();
+                        for err in resolved.errors {
+                            errors.push(plugin_root_error(&plugin.id, &err));
+                        }
+                        (resolved.roots, resolved.missing, complete)
                     }
-                    (resolved.roots, resolved.missing)
-                }
-                Err(err) => {
-                    errors.push(plugin_root_error(&plugin.id, &err));
-                    (Vec::new(), Vec::new())
-                }
-            };
+                    Err(err) => {
+                        errors.push(plugin_root_error(&plugin.id, &err));
+                        (Vec::new(), Vec::new(), false)
+                    }
+                };
             sources.push(Source {
                 id: plugin.id.clone(),
                 declarations: manifest.root.clone(),
                 user_roots,
                 roots,
                 missing,
+                roots_resolved,
                 streams,
             });
         }
@@ -433,6 +450,7 @@ impl Discovery {
         for source in sources.iter_mut() {
             match plugin::resolve_roots(&source.declarations, &source.user_roots, &self.env) {
                 Ok(resolved) => {
+                    source.roots_resolved = resolved.errors.is_empty();
                     for err in resolved.errors {
                         errors.push(plugin_root_error(&source.id, &err));
                     }
@@ -440,6 +458,7 @@ impl Discovery {
                     source.missing = resolved.missing;
                 }
                 Err(err) => {
+                    source.roots_resolved = false;
                     errors.push(plugin_root_error(&source.id, &err));
                     source.roots.clear();
                     source.missing.clear();
@@ -447,6 +466,74 @@ impl Discovery {
             }
         }
         Ok(())
+    }
+
+    /// 规则确有变化时，只有旧物理文件仍在、所有适用根均成功解析且当前规则
+    /// 肯定不再覆盖该文件，才能撤回旧计时来源；日志自然消失或根解析失败时保留历史。
+    pub(crate) fn timing_scope_excludes(
+        &self,
+        plugin_id: &str,
+        stream_id: &str,
+        path: &Path,
+    ) -> bool {
+        let inner = self.inner.read().expect("根目录锁被破坏");
+        let Some(source) = inner.sources.iter().find(|s| s.id == plugin_id) else {
+            return false;
+        };
+        let Some(stream) = source
+            .streams
+            .iter()
+            .find(|s| s.id == stream_id && s.request_timing)
+        else {
+            return false;
+        };
+        if !source.roots_resolved || !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+            return false;
+        }
+        let expected = source
+            .declarations
+            .iter()
+            .filter(|r| root_id_applies(stream, r.id.as_deref()))
+            .count()
+            + source
+                .user_roots
+                .iter()
+                .filter(|r| root_id_applies(stream, r.id.as_deref()))
+                .count();
+        let current: Vec<_> = source
+            .roots
+            .iter()
+            .filter(|r| root_applies(stream, r))
+            .collect();
+        // 不存在、环境变量未展开、独占候选被过滤等情况不能证明已取消覆盖。
+        if current.len() != expected || source.missing.iter().any(|r| root_applies(stream, r)) {
+            return false;
+        }
+        let Ok(physical) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        for root in current {
+            let Ok(base) = std::fs::canonicalize(&root.path) else {
+                return false;
+            };
+            if root.file {
+                if physical == base && applies(stream, root, Path::new(".")) {
+                    return false;
+                }
+            } else {
+                // 同时保留原始和规范相对路径可能匹配的情况，避免别名或大小写差异误撤回。
+                if path
+                    .strip_prefix(&root.path)
+                    .is_ok_and(|rel| applies(stream, root, rel))
+                    || physical
+                        .strip_prefix(&base)
+                        .is_ok_and(|rel| applies(stream, root, rel))
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// 和 list_files 一样保留候选的原始路径形式；规范路径仅用于检查越界。
@@ -476,10 +563,18 @@ impl Discovery {
 }
 
 fn root_applies(stream: &Matcher, root: &ResolvedRoot) -> bool {
+    root_id_applies(stream, root.id.as_deref())
+}
+
+fn root_id_applies(stream: &Matcher, id: Option<&str>) -> bool {
+    let timing_root = id.is_some_and(|id| stream.timing_roots.iter().any(|item| item == id));
+    if timing_root != (stream.request_timing && stream.roots.is_some()) {
+        return false;
+    }
     stream
         .roots
         .as_ref()
-        .is_none_or(|ids| root.id.as_ref().is_some_and(|id| ids.contains(id)))
+        .is_none_or(|ids| id.is_some_and(|id| ids.iter().any(|item| item == id)))
 }
 
 fn applies(stream: &Matcher, root: &ResolvedRoot, relative: &Path) -> bool {

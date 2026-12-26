@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { TARGETS, readTomlString, highestStable, planRelease, buildVersion, assetVersion, assetNames } = require('./ci-version.cjs');
+const { TARGETS, readTomlString, highestStable, planRelease, verifyPublish, buildVersion, assetVersion, assetNames } = require('./ci-version.cjs');
 
 const SHA = '0123456789abcdef0123456789abcdef01234567';
 const release = (tag_name, options = {}) => ({ tag_name, draft: false, prerelease: false, published_at: '2026-01-01T00:00:00Z', ...options });
@@ -41,27 +41,48 @@ test('最近正式版：忽略草稿、预发布、未发布与非项目标签�
   assert.equal(highestStable([]), undefined);
 });
 
-test('正式版：版本必须高于已发布的正式版，发布版本即 Cargo 版本', () => {
-  assert.equal(planRelease('stable', '0.1.0', undefined, SHA), '0.1.0');
-  assert.equal(planRelease('stable', '0.2.0', '0.1.9', SHA), '0.2.0');
-  assert.throws(() => planRelease('stable', '0.1.9', '0.1.9', SHA), /必须高于/);
-  assert.throws(() => planRelease('stable', '0.1.8', '0.1.9', SHA), /必须高于/);
+test('正式版：Cargo 版本必须恰好等于下一正式版本', () => {
+  assert.equal(planRelease('stable', '0.1.1', undefined, SHA), '0.1.1');
+  assert.equal(planRelease('stable', '0.1.10', '0.1.9', SHA), '0.1.10');
+  assert.throws(() => planRelease('stable', '0.1.0', undefined, SHA), /必须等于下一正式版本 0\.1\.1/);
+  assert.throws(() => planRelease('stable', '0.1.2', undefined, SHA), /必须等于/);
+  assert.throws(() => planRelease('stable', '0.1.9', '0.1.9', SHA), /必须等于/);
+  assert.throws(() => planRelease('stable', '0.2.0', '0.1.9', SHA), /必须等于/);
 });
 
-test('开发版：下一个补丁号加提交前 8 位；Cargo 版本更高时取 Cargo 版本', () => {
+test('开发版和 PR：公开正式版的下一补丁号加提交前 8 位，不受 Cargo 版本影响', () => {
   assert.equal(planRelease('dev', '0.1.0', undefined, SHA), '0.1.1+01234567');
+  assert.equal(planRelease('dev', '0.1.1', undefined, SHA), '0.1.1+01234567');
   assert.equal(planRelease('dev', '0.1.0', '0.1.0', SHA), '0.1.1+01234567');
-  assert.equal(planRelease('dev', '0.1.1', '0.1.0', SHA), '0.1.1+01234567');
-  assert.equal(planRelease('dev', '0.2.0', '0.1.0', SHA), '0.2.0+01234567');
-  assert.equal(planRelease('pull_request', '0.1.0', undefined, SHA), '0.1.1+01234567');
+  assert.equal(planRelease('dev', '0.2.0', '0.1.0', SHA), '0.1.1+01234567');
+  assert.equal(planRelease('pull_request', '0.1.1', undefined, SHA), '0.1.1+01234567');
+  assert.equal(planRelease('pull_request', '0.1.1', '0.1.1', SHA), '0.1.2+01234567');
+});
+
+test('发布复核：草稿、开发版不推进，正式公开后拒绝过期草稿', () => {
+  const unpublished = [
+    release('v0.1.1+01234567', { prerelease: true }),
+    release('v0.1.1', { draft: true }),
+    release('v0.1.9', { published_at: null }),
+  ];
+  assert.doesNotThrow(() => verifyPublish('dev', '0.1.1', unpublished, SHA, 'v0.1.1+01234567'));
+  assert.doesNotThrow(() => verifyPublish('stable', '0.1.1', unpublished, SHA, 'v0.1.1'));
+  const published = [...unpublished, release('v0.1.1')];
+  assert.throws(() => verifyPublish('dev', '0.1.1', published, SHA, 'v0.1.1+01234567'), /草稿标签.*0\.1\.2/);
+  assert.throws(() => verifyPublish('stable', '0.1.1', published, SHA, 'v0.1.1'), /必须等于下一正式版本 0\.1\.2/);
+  assert.doesNotThrow(() => verifyPublish('dev', '0.1.1', published, SHA, 'v0.1.2+01234567'));
+  assert.doesNotThrow(() => verifyPublish('stable', '0.1.2', published, SHA, 'v0.1.2'));
+  assert.throws(() => verifyPublish('dev', '0.1.1', published, SHA, 'v0.1.2+aaaaaaaa'), /草稿标签/);
 });
 
 test('构建版本：仅开发版发布返回与标签一致的完整版本，正式版与不发布为空', () => {
-  const devRelease = planRelease('dev', '0.1.0', undefined, SHA);
+  const devRelease = planRelease('dev', '0.1.1', undefined, SHA);
+  const stableRelease = planRelease('stable', '0.1.1', undefined, SHA);
   assert.equal(devRelease, '0.1.1+01234567');
   assert.equal(buildVersion('dev', true, devRelease), '0.1.1+01234567');
   assert.equal(buildVersion('dev', false, devRelease), '');
-  assert.equal(buildVersion('stable', true, '0.2.0'), '');
+  assert.equal(devRelease.split('+')[0], stableRelease);
+  assert.equal(buildVersion('stable', true, stableRelease), '');
   assert.equal(buildVersion('pull_request', false, devRelease), '');
 });
 

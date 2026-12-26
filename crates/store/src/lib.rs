@@ -8,6 +8,7 @@ mod profiles;
 mod query;
 mod quota;
 mod quota_history;
+mod request_timing;
 mod rollup;
 mod session_models;
 mod session_names;
@@ -76,6 +77,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migration_14.sql"),
     include_str!("migration_15.sql"),
     include_str!("migration_16.sql"),
+    include_str!("migration_17.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 const WAL_SIZE_LIMIT: u64 = 16 * 1024 * 1024;

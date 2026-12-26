@@ -205,7 +205,7 @@ const PANEL_FADE_IN: Duration = Duration::from_millis(100);
 const PANEL_FADE_OUT: Duration = Duration::from_millis(160);
 const PANEL_FADE_FRAME: Duration = Duration::from_millis(16);
 #[cfg(target_os = "windows")]
-const MAIN_WINDOW_FADE: Duration = Duration::from_millis(160);
+const MAIN_WINDOW_FADE: Duration = Duration::from_millis(200);
 /// 主窗口淡入定时器间隔；托盘面板仍使用 `PANEL_FADE_FRAME`。
 #[cfg(target_os = "windows")]
 const MAIN_WINDOW_FADE_FRAME: Duration = Duration::from_millis(8);
@@ -672,12 +672,11 @@ fn fade_step_value(from: f32, to: f32, progress: f32) -> (f32, bool) {
     (from + (to - from) * clamped, clamped >= 1.0)
 }
 
-/// 主窗口淡入缓出三次曲线（`1 - (1 - t)^3`）；返回 `(不透明度, 是否已结束)`。
+/// 整窗透明度平滑起步、平滑收尾；返回 `(不透明度, 是否已结束)`。
 #[cfg(any(target_os = "windows", test))]
 fn main_fade_step_value(progress: f32) -> (f32, bool) {
     let t = progress.clamp(0.0, 1.0);
-    let inv = 1.0 - t;
-    (1.0 - inv * inv * inv, t >= 1.0)
+    (t * t * (3.0 - 2.0 * t), t >= 1.0)
 }
 
 fn fade_progress(started: Instant, duration: Duration) -> f32 {
@@ -4256,15 +4255,16 @@ mod tests {
     }
 
     #[test]
-    fn main_fade_curve_matches_ease_out_cubic_and_is_monotonic() {
+    fn main_fade_starts_and_finishes_gently_and_is_monotonic() {
         assert_eq!(main_fade_step_value(-0.2), (0.0, false));
         assert_eq!(main_fade_step_value(0.0), (0.0, false));
-        let (quarter, finished) = main_fade_step_value(0.25);
-        assert!(!finished);
-        assert!(
-            quarter >= 0.57,
-            "t=0.25 期望不透明度 >= 0.57，实际 {quarter}"
-        );
+        // 前、后四分之一各承担不到两成的透明度变化，中段才有明显推进。
+        let (quarter, _) = main_fade_step_value(0.25);
+        let (middle, _) = main_fade_step_value(0.5);
+        let (three_quarters, _) = main_fade_step_value(0.75);
+        assert!((0.1..0.2).contains(&quarter));
+        assert!((0.49..0.51).contains(&middle));
+        assert!((0.8..0.9).contains(&three_quarters));
         assert_eq!(main_fade_step_value(1.0), (1.0, true));
         assert_eq!(main_fade_step_value(1.4), (1.0, true));
 

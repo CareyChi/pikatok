@@ -326,12 +326,12 @@ pub fn set_window_chrome(
     invalidate_applied_frame(hwnd.0 as isize);
     if enabled {
         SUPPRESSED_HWND.store(0, Ordering::SeqCst);
+        // 先指定主题边框与圆角，再让合成器接管，不暴露默认激活色。
+        let frame = apply_window_frame(window, border);
         set_attribute(hwnd, DWMWA_NCRENDERING_POLICY, &DWMNCRP_USEWINDOWSTYLE)
             .map_err(io::Error::other)?;
-        apply_window_frame(window, border)?;
+        frame?;
     } else {
-        set_attribute(hwnd, DWMWA_NCRENDERING_POLICY, &DWMNCRP_DISABLED)
-            .map_err(io::Error::other)?;
         // Windows 10 没有边框色与圆角属性，设置返回 E_INVALIDARG 时忽略。
         match set_attribute(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE) {
             Err(error) if error.code() == E_INVALIDARG => {}
@@ -341,6 +341,8 @@ pub fn set_window_chrome(
             Err(error) if error.code() == E_INVALIDARG => {}
             result => result.map_err(io::Error::other)?,
         }
+        set_attribute(hwnd, DWMWA_NCRENDERING_POLICY, &DWMNCRP_DISABLED)
+            .map_err(io::Error::other)?;
         SUPPRESSED_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
     }
     Ok(())

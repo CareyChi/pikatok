@@ -2,6 +2,10 @@
 // 调用方在消失期间须保留原内容与位置，避免淡出时变空或跳动。
 import { Theme } from "../theme.slint";
 
+export global HoverTiming {
+    out property <duration> delay: 100ms;
+}
+
 export component HoverTipText {
     in property <string> text: "";
     in property <color> color: Theme.text;
@@ -39,10 +43,13 @@ export component HoverTipText {
 
 export component HoverTip inherits Rectangle {
     in property <bool> shown: false;
+    // 新目标等待期间先归零，不把上一项的淡出画在新位置。普通移出仍渐隐。
+    in property <bool> reset-before-show: false;
+    in property <length> tip-max-height: i-content.preferred-height;
     in property <length> tip_max_width;
 
     width: min(root.tip_max_width, i-content.preferred-width);
-    height: i-content.preferred-height;
+    height: min(root.tip-max-height, i-content.preferred-height);
     background: Theme.surface;
     border-radius: Theme.radius_control;
     border-width: Theme.border_width;
@@ -50,7 +57,7 @@ export component HoverTip inherits Rectangle {
     opacity: root.shown ? 1 : 0;
     visible: self.opacity > 0;
     animate opacity {
-        duration: Theme.motion_tip;
+        duration: root.reset-before-show && !root.shown ? Theme.motion_instant : Theme.motion_tip;
         easing: ease-out;
     }
 

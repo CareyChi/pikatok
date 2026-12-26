@@ -272,6 +272,10 @@ struct CardAnimator {
     #[cfg(windows)]
     handoff_restored: Option<Box<dyn FnOnce()>>,
     timer: slint::Timer,
+    #[cfg(windows)]
+    installing_visible_at: Option<Instant>,
+    #[cfg(windows)]
+    before_restart: Option<crossbeam_channel::Sender<()>>,
 }
 
 thread_local! {
@@ -408,7 +412,159 @@ impl WindowShape {
     }
 }
 
-fn animate_shape(window: &MainWindow, start: WindowShape, end: WindowShape, restoring: bool) {
+// 工作区与 Win32 窗口外框均使用桌面物理坐标，左侧、上方副屏的坐标可以是负数。
+#[cfg(any(windows, test))]
+fn inside_work_area(
+    rect: platform::PhysicalRect,
+    work: platform::PhysicalRect,
+) -> platform::PhysicalRect {
+    let width = rect.width.min(work.width);
+    let height = rect.height.min(work.height);
+    platform::PhysicalRect {
+        x: rect.x.clamp(work.x, work.right() - width),
+        y: rect.y.clamp(work.y, work.bottom() - height),
+        width,
+        height,
+    }
+}
+
+#[cfg(windows)]
+fn expansion_work_area(window: &MainWindow) -> Option<platform::PhysicalRect> {
+    use slint::winit_030::{WinitWindowAccessor, winit::dpi};
+    window
+        .window()
+        .with_winit_window(|native| {
+            if native.is_maximized() {
+                return None;
+            }
+            let client = native.inner_position().ok()?;
+            let inner = native.inner_size();
+            let work = platform::windows::query_monitor_work_area(platform::PhysicalRect {
+                x: client.x,
+                y: client.y,
+                width: inner.width as i32,
+                height: inner.height as i32,
+            })?;
+            let outer = native.outer_size();
+            if outer.width > work.width as u32 || outer.height > work.height as u32 {
+                // 保留窗口边框所占的物理像素。只有原尺寸放不下时才缩小客户区。
+                let available = dpi::PhysicalSize::new(
+                    (work.width as u32)
+                        .saturating_sub(outer.width.saturating_sub(inner.width))
+                        .max(1),
+                    (work.height as u32)
+                        .saturating_sub(outer.height.saturating_sub(inner.height))
+                        .max(1),
+                );
+                let logical = super::work_area_logical_size(
+                    available.width as i32,
+                    available.height as i32,
+                    native.scale_factor() as f32,
+                );
+                let min = effective_min_window_size(logical);
+                window.set_window_min_width(min.width as f32);
+                window.set_window_min_height(min.height as f32);
+                native.set_min_inner_size(Some(dpi::LogicalSize::new(min.width, min.height)));
+                let _ = native.request_inner_size(dpi::PhysicalSize::new(
+                    inner.width.min(available.width),
+                    inner.height.min(available.height),
+                ));
+            }
+            Some(work)
+        })
+        .flatten()
+}
+
+#[cfg(not(windows))]
+fn expansion_work_area(_window: &MainWindow) -> Option<platform::PhysicalRect> {
+    None
+}
+
+fn keep_expansion_visible(
+    window: &MainWindow,
+    shape: WindowShape,
+    work: Option<platform::PhysicalRect>,
+    final_frame: bool,
+) {
+    #[cfg(windows)]
+    if let Some(work) = work {
+        use slint::winit_030::{WinitWindowAccessor, winit::dpi};
+        window.window().with_winit_window(|native| {
+            let Ok(outer) = native.outer_position() else {
+                return;
+            };
+            let rect = if final_frame {
+                let size = native.outer_size();
+                platform::PhysicalRect {
+                    x: outer.x,
+                    y: outer.y,
+                    width: size.width as i32,
+                    height: size.height as i32,
+                }
+            } else {
+                let Ok(client) = native.inner_position() else {
+                    return;
+                };
+                let scale = native.scale_factor() as f32;
+                let px = |v: f32| (v * scale).round() as i32;
+                platform::PhysicalRect {
+                    x: client.x + px(shape.x),
+                    y: client.y + px(shape.y),
+                    width: px(shape.x + shape.width) - px(shape.x),
+                    height: px(shape.y + shape.height) - px(shape.y),
+                }
+            };
+            let fit = inside_work_area(rect, work);
+            if fit.x != rect.x || fit.y != rect.y {
+                native.set_outer_position(dpi::PhysicalPosition::new(
+                    outer.x + (fit.x - rect.x),
+                    outer.y + (fit.y - rect.y),
+                ));
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = (window, shape, work, final_frame);
+}
+
+// 更新卡片在进入后半段才开始淡入。记录真正开始显示更新标题的时刻，
+// 即使后台瞬间完成替换，也先让用户看到一次更新状态。
+#[cfg(windows)]
+fn installing_card_visible(window: &MainWindow) {
+    if !window.get_update_card_visible()
+        || window.get_update_stage() != UpdateCardStage::Installing.to_slint_code()
+    {
+        return;
+    }
+    let (sender, visible_at) = CARD_ANIMATOR.with_borrow_mut(|state| {
+        let at = *state.installing_visible_at.get_or_insert_with(Instant::now);
+        (state.before_restart.take(), at)
+    });
+    if let Some(sender) = sender {
+        let minimum = Duration::from_millis(if window.global::<Theme>().get_reduce_motion() {
+            160
+        } else {
+            // 卡片淡入 180 ms，再留 160 ms 的阅读时间。
+            340
+        });
+        let remaining = minimum.saturating_sub(visible_at.elapsed());
+        if remaining.is_zero() {
+            let _ = sender.send(());
+        } else {
+            slint::Timer::single_shot(remaining, move || {
+                let _ = sender.send(());
+            });
+        }
+    }
+}
+
+fn animate_shape(
+    window: &MainWindow,
+    start: WindowShape,
+    end: WindowShape,
+    restoring: bool,
+    work: Option<platform::PhysicalRect>,
+) {
     let weak = window.as_weak();
     let started = Instant::now();
     CARD_ANIMATOR.with_borrow(|state| {
@@ -422,11 +578,15 @@ fn animate_shape(window: &MainWindow, start: WindowShape, end: WindowShape, rest
                 };
                 let elapsed = started.elapsed();
                 let t = (elapsed.as_secs_f32() / SHAPE_DURATION.as_secs_f32()).min(1.0);
-                if let Err(error) = start.interpolate(end, t).apply(&window) {
+                let shape = start.interpolate(end, t);
+                keep_expansion_visible(&window, shape, work, t == 1.0);
+                if let Err(error) = shape.apply(&window) {
                     eprintln!("设置更新窗口裁剪区域失败：{error}");
                 }
                 if !restoring && t >= 0.5 && !window.get_update_card_visible() {
                     window.set_update_card_visible(true);
+                    #[cfg(windows)]
+                    installing_card_visible(&window);
                 }
                 if t == 1.0 {
                     CARD_ANIMATOR.with_borrow(|state| state.timer.stop());
@@ -469,20 +629,28 @@ fn enter_card(window: &MainWindow) {
         }
         window.set_update_card_visible(true);
     } else {
-        animate_shape(window, full, card, false);
+        animate_shape(window, full, card, false, None);
     }
 }
 
 fn finish_restore(window: &MainWindow) {
     let handoff = CARD_ANIMATOR.with_borrow_mut(|state| {
         state.restoring = false;
+        #[cfg(windows)]
+        {
+            state.installing_visible_at = None;
+            state.before_restart = None;
+        }
         std::mem::take(&mut state.handoff)
     });
     if handoff {
         window.set_update_in_progress(false);
         window.set_update_has_new_version(false);
     }
-    window.set_update_shape_active(false);
+    // 仍由卡片持有边框时先卸下裁剪，避免清除窗口区域时触发默认激活边框。
+    if let Err(error) = platform::clear_window_region(window.window()) {
+        eprintln!("清除更新窗口裁剪区域失败：{error}");
+    }
     if let Err(error) = platform::set_window_chrome(
         window.window(),
         true,
@@ -490,15 +658,19 @@ fn finish_restore(window: &MainWindow) {
     ) {
         eprintln!("恢复更新窗口系统边框失败：{error}");
     }
-    if let Err(error) = platform::clear_window_region(window.window()) {
-        eprintln!("清除更新窗口裁剪区域失败：{error}");
-    }
+    window.set_update_shape_active(false);
     if let Err(error) = platform::disable_window_transitions(window.window(), false) {
         eprintln!("恢复更新窗口过渡动画失败：{error}");
     }
     platform::lock_main_window_resize(false);
     window.set_update_stage(UpdateCardStage::None.to_slint_code());
     window.set_update_card_mode(false);
+    // 卡片模式下原生 Moved/Resized 事件不保存几何，展开完再同步最终外框。
+    GEOMETRY_SOURCE.with_borrow(|source| {
+        if let Some(capture) = source {
+            capture(window);
+        }
+    });
     window.invoke_focus_shortcuts();
     #[cfg(windows)]
     if let Some(restored) = CARD_ANIMATOR.with_borrow_mut(|state| state.handoff_restored.take()) {
@@ -522,9 +694,11 @@ fn restore_content(window: &MainWindow) {
         return;
     }
 
+    let work = expansion_work_area(window);
     window.set_update_card_visible(false);
     window.set_update_content_fading(false);
     if window.global::<Theme>().get_reduce_motion() {
+        keep_expansion_visible(window, WindowShape::full(window), work, true);
         finish_restore(window);
     } else {
         animate_shape(
@@ -532,6 +706,7 @@ fn restore_content(window: &MainWindow) {
             WindowShape::current(window),
             WindowShape::full(window),
             true,
+            work,
         );
     }
 }
@@ -734,6 +909,30 @@ pub fn attach(window: &MainWindow, update: &UpdateHandle) {
         });
     }
 
+    #[cfg(windows)]
+    {
+        let weak = Mutex::new(window.as_weak());
+        control.set_before_restart(move || {
+            let (ready, shown) = crossbeam_channel::bounded(1);
+            let weak = weak
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            if slint::invoke_from_event_loop(move || {
+                if let Some(window) = weak.upgrade() {
+                    CARD_ANIMATOR.with_borrow_mut(|state| state.before_restart = Some(ready));
+                    installing_card_visible(&window);
+                }
+            })
+            .is_ok()
+                && shown.recv_timeout(Duration::from_secs(2)).is_err()
+            {
+                // 界面已关闭、事件循环卡住或窗口不可呈现时，不让可视停留阻断更新交接。
+                eprintln!("更新卡片未及时确认呈现，继续重启");
+            }
+        });
+    }
+
     let weak = window.as_weak();
     let throttle = Mutex::new(ProgressThrottle::new());
     update.on_change(Box::new(move |state| {
@@ -764,6 +963,8 @@ pub fn attach(window: &MainWindow, update: &UpdateHandle) {
                     if data.stage.is_active() {
                         enter_card(&window);
                     }
+                    #[cfg(windows)]
+                    installing_card_visible(&window);
                 }
             }
         });
@@ -777,6 +978,41 @@ mod tests {
         settings::UpdateChannel,
         update_check::{UpdateAsset, download::Progress},
     };
+
+    #[test]
+    fn expanded_frame_stays_on_the_card_monitor_without_covering_the_taskbar() {
+        use platform::PhysicalRect;
+        let work = PhysicalRect {
+            x: -1920,
+            y: -880,
+            width: 1920,
+            height: 840,
+        };
+        for (x, y, expected) in [
+            (-2260, -1190, (-1920, -880)),
+            (-700, -570, (-1085, -772)),
+            (-1800, -820, (-1800, -820)),
+        ] {
+            let fit = inside_work_area(
+                PhysicalRect {
+                    x,
+                    y,
+                    width: 1085,
+                    height: 732,
+                },
+                work,
+            );
+            assert_eq!((fit.x, fit.y), expected);
+            assert_eq!((fit.width, fit.height), (1085, 732));
+        }
+        let oversized = PhysicalRect {
+            x: -2100,
+            y: -1030,
+            width: 2304,
+            height: 1464,
+        };
+        assert_eq!(inside_work_area(oversized, work), work);
+    }
 
     fn available(version: &str) -> UpdateAvailable {
         UpdateAvailable {

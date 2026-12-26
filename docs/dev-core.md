@@ -182,6 +182,7 @@ pub enum WriteRequest {                // 写线程的输入，覆盖全部写�
     // 用量
     Usage { records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState },  // 同一事务
     UsageRanked { records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState }, // 首扫按稳定来源次序判定跨文件重复项
+    RequestTiming { timings: Vec<RequestTiming>, file: FileState },        // 完整稳定的独立计时来源，事务替换与补录
     ImportFence(Sender<()>),           // 前序写请求全部提交后回执，随后才撤下导入提示
     ResetFile { plugin_id: String, stream_id: String, path: PathBuf },        // 删除该文件的请求、回减汇总、删除文件状态（I06）
     RebuildRollup,                                                           // 系统时区变化后重建日汇总（K04）
@@ -214,6 +215,8 @@ pub enum WriteRequest {                // 写线程的输入，覆盖全部写�
 
 十进制值一律用 `Decimal`；金额用 `Money`。上述类型（含额度与配置切换才用到的）都在 K02 中定义，后续任务不新增或修改变体与字段；需要时停下报告。
 
+独立计时记录 `RequestTiming` 仅含 `plugin_id: String`、`dedup: [u8; 32]`、`duration_ms: u64`（1 至 `i64::MAX`）、`first_token_ms: Option<u64>`（0 至总耗时）。写入按 [data-model.md](data-model.md) §2 的独立来源表与补录位掩码裁决，保持所有非计时用量与计费字段不变。
+
 ### 2.2 任务
 
 | 编号 | 任务 | 内容 | 验收 | 状态 |
@@ -241,6 +244,7 @@ pub enum WriteRequest {                // 写线程的输入，覆盖全部写�
 | K21 | 模型小时汇总与范围查询 | [data-model.md](data-model.md) §2：迁移 16 回填并由明细触发器维护，完整小时查汇总，边缘和其他下钻条件查明细 | 合成库对照、查询计划及 13 万条 release 中位数 ≤50 ms；测量元数据读取后决定是否缓存 | ✔ 完成 |
 | K22 | 数据目录不用标志文件 | [architecture.md](architecture.md) §5：缺省为程序旁 `data/`，仅该处无库而系统目录有库时沿用系统目录；打包与产物核对去掉 `portable.flag`；D236 | 单测：两处各自有无数据库的四种组合、无环境变量 | ✔ 完成 |
 | K23 | 预写日志收缩 | [data-model.md](data-model.md) §1：大小上限、打开时与写线程空闲时收缩，不等待读取方 | 单测：大事务后空闲收缩到上限内；读取方占用时不阻塞写入，释放后收缩；打开遗留大日志的库后收缩 | ✔ 完成 |
+| K24 | 独立请求计时存储 | [data-model.md](data-model.md) §1、§2；迁移 17、完整来源快照与计时补录，保持计费不变 | 先后到达、缺值、来源冲突与撤销、原生优先、失败保留、汇总一致及非计时数据逐项不变 | 进行中 |
 
 ## 3. 插件框架（plugin crate）
 
@@ -259,7 +263,7 @@ impl Plugin {
     pub fn manifest(&self) -> &Manifest;
     pub fn access(&self) -> AccessDeclaration;     // 路径与主机清单
     pub fn access_digest(&self) -> String;
-    pub fn usage_digest(&self) -> String;          // 用量部分（[[root]]、[[stream]]）的摘要
+    pub fn usage_digest(&self) -> String;          // 用量摘要（排除独立计时流及其专属根）
     pub fn dedup_digest(&self) -> String;          // 决定去重键取值的部分的摘要（data-model.md §2 plugins 表）
     pub fn reread_needed(&self, usage_digest: Option<&str>, dedup_digest: Option<&str>) -> Option<bool>;
                                                    // 入参为 plugins 表旧值；None 不需重读，Some(drop_vanished)
@@ -288,6 +292,8 @@ pub fn eval(expr: &Expr, scope: &Scope) -> Result<Value, EvalError>;
 | E16 | 按客户端配置定位日志 | 根候选读取 JSON/TOML、展开用户主目录、按声明基准处理相对值；Windows 读取已保存变量，每次扫描刷新根与监听 | 合成数据验证改目录后发现与监听新文件、保留根外历史，旧清单摘要不变 | ✔ 完成 |
 | E17 | 仅额度插件免启停 | [plugin-spec.md](plugin-spec.md) §2：只按 quota 与 stream 能力分类，保留原启停值，授权摘要仍是用户插件可用的条件 | 注册状态矩阵、账户查询计划及未授权不发请求 | ✔ 完成 |
 | E18 | 内部名称映射 | [plugin-spec.md](plugin-spec.md) §10.6 `[[pricing.model_map]]` 的类型、校验、结构描述；`qoder-cn`、`box-agent`、`raccoon-work` 的内嵌价格改为映射，去掉 WorkBuddy、CodeBuddy 对 `model` 的改写；D233 | 单测：校验失败用例、按时刻换指、捕获组；内置插件样本 | ✔ 完成 |
+| E19 | 独立请求计时清单 | [plugin-spec.md](plugin-spec.md) §4.1–§4.3、§5.3、§11；缺省普通根与显式计时专属根、SQLite/未压缩 JSONL 格式及输出校验、摘要与 schema | 旧清单兼容、普通/计时隔离、摘要不触发用量重读、授权与结构校验 | 进行中 |
+| E20 | 内置插件独立计时覆盖 | [sources.md](sources.md) §2.0、§2.8；核对全部 17 个用量插件，AGY、MCode、OpenCode、Oh My Pi 新增独立计时流；其他四个未证实单请求时长者不填 | 虚构样本核对精确/唯一关联、计时缺失与冲突，原用量规则、去重摘要及非计时账本不变 | 进行中 |
 
 ## 4. 用量引擎（ingest crate）
 
@@ -413,6 +419,7 @@ impl Watcher { pub fn start(discovery: &Discovery, tx: crossbeam_channel::Sender
 | I07 | 内置插件样本测试 | 遍历 `plugins/*` 运行用量样本（含分步增量用例），比对原始输出与按去重策略合并后的最终记录（[plugin-spec.md](plugin-spec.md) §9.1） | 测试通过 | ✔ 完成 |
 | I08 | 首次与增量扫描 | 限量并发读取、字节预筛和目录剪枝，稳定合并到单写线程；保留索引并向概览发送节流进度 | 两次本机隔离扫描、串行逐条比对，以及会话分组/首批数据显示延迟 | 进行中 |
 | I09 | 会话信息采集 | [plugin-spec.md](plugin-spec.md) §5.2；共用文件扫描、游标和事务；读时截断提示词 | 多格式、跨文件顺序、跳过注入、增量和旧库补名；已消失日志的历史不变 | ✔ 完成 |
+| I10 | 独立请求计时扫描 | [plugin-spec.md](plugin-spec.md) §4.2、§5.3；SQLite 受限 Protobuf 辅助函数及 SQLite/未压缩 JSONL 稳定全快照，与用量先后无关 | 合成 SQLite/JSONL、非法 Protobuf、缺字段、锁/变更/半行、独立重读、同文件不同流及数据不泄漏 | 进行中 |
 
 ## 5. 计价（pricing crate）
 
@@ -642,15 +649,15 @@ pub enum QuotaOutcome {
 | 作业顺序 | 检测 → 版本检查；之后“检查”与“草稿 → 构建（四个目标）”并行；两者全部成功才发布 → 清理旧开发版；检查、构建或发布失败时删除本次草稿 |
 | 缓存 | 缓存 Cargo 下载与 `target`；检查作业中只有界面测试读写缓存，另两份只恢复同一缓存，不保存。工作流设 `CARGO_INCREMENTAL=0`，检查作业另设 `CARGO_PROFILE_DEV_DEBUG=0`；改动影响编译产物的环境变量时同时更换缓存键前缀 |
 | 检查 | 四个原生 runner（`windows-2025`、`windows-11-arm`、`ubuntu-22.04`、`ubuntu-22.04-arm`）各分三份并发。静态检查：`cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings` 与 app 以外各 crate 的测试（`--workspace --exclude app`），Linux x64 还运行 `cargo fmt --all --check`；账本测试运行 app 的单元测试（`--lib --bins`）、文档测试（`--doc`）及 `ledger`、`usage`、`builtin_plugin_samples`、`builtin_plugins`、`pricing_sync`、`pricing_service`、`session_reader`、`user_env`、`bridge_usage`。界面测试运行 app 其余集成测试，包括显式声明的 `ui_theme_contrast`。两组从 `cargo metadata` 读取 app 的集成测试目标，按同一份名单划分，逐项传入 `--test`，新增目标默认归界面组。检查与构建的各作业独立声明、用 YAML 锚点共用步骤，不用 matrix，使 GitHub 的运行图直接列出每一项。Linux 先安装工作流中列出的开发包，账本与界面测试另装 `fonts-noto-cjk`，供含中文样本的界面测试使用 |
-| 构建 | 四个目标原生构建 `cargo build --release --locked -p app --bin pikatok`，不打包 `pikatok-report`。开发版构建步骤设置环境变量 `PIKATOK_BUILD_VERSION`（与开发版标签去掉 `v` 后完全一致，即 `X.Y.Z+<提交前 8 位>`，其中 `X.Y.Z` 是发版计划确定的基准版本，可能高于 Cargo 版本），应用据此得到当前版本号，更新检查才能判断每日构建是否已是最新；正式版构建不设，版本号取 Cargo 版本。Windows：静态 C 运行时，dumpbin 检查不依赖 VC++ 运行库。Linux：`readelf` 检查动态依赖只在工作流定义的白名单内（Ubuntu 22.04 构建，glibc ≥ 2.35） |
-| 版本来源 | 根 `Cargo.toml` 的 `[workspace.package] version`（X.Y.Z），全部成员版本一致；app 的包名 `app`、bin `pikatok`；`rust-toolchain.toml` 与工作流中的工具链版本一致 |
-| 正式版 | 标签 `vX.Y.Z`，标题 `Pikatok X.Y.Z`，设为最新版；版本须高于已发布的最高正式版 |
-| 开发版 | 标签 `v<版本>+<提交前 8 位>`，预发布；版本取最高正式版的下一个补丁号（Cargo 版本更高时取 Cargo 版本） |
+| 构建 | 四个目标原生构建 `cargo build --release --locked -p app --bin pikatok`，不打包 `pikatok-report`。实际发布的开发版构建步骤设置环境变量 `PIKATOK_BUILD_VERSION`（与计划标签去掉 `v` 后完全一致，即 `X.Y.Z+<提交前 8 位>`），应用据此得到当前版本号；正式版与不发布的验证构建不设，程序版本号取经校验的 Cargo 版本。Windows：静态 C 运行时，dumpbin 检查不依赖 VC++ 运行库。Linux：`readelf` 检查动态依赖只在工作流定义的白名单内（Ubuntu 22.04 构建，glibc ≥ 2.35） |
+| 版本来源 | 以最新已公开的正式版为基准（非草稿、非预发布、具有发布时间且标签为纯三段 `vX.Y.Z`），取其下一个补丁号；没有正式版时按初始基准 `0.1.0` 计算，首发为 `v0.1.1`。根 `Cargo.toml` 的 `[workspace.package] version` 必须是 X.Y.Z，全部成员版本一致；app 的包名 `app`、bin `pikatok`；`rust-toolchain.toml` 与工作流中的工具链版本一致 |
+| 正式版 | 取同一基准的开发版去掉 `+<提交前 8 位>`，标签 `vX.Y.Z`，标题 `Pikatok X.Y.Z`，设为最新版；Cargo 版本必须严格等于下一补丁号，不能跳号；产物及程序版本与标签一致。只有正式版公开发布后，下一开发版的基准版本才推进 |
+| 开发版 | 标签 `v<下一补丁版本>+<提交前 8 位>`，预发布；不以 Cargo 版本覆盖发版计划，也不因开发版、草稿或拉取请求构建推进补丁号。拉取请求按同一规则计算计划版本，仅检查与构建打包，不创建发布 |
 | 产物 | `pikatok-<版本>-windows-<x64\|arm64>.zip`（`pikatok.exe`、`data/builtin/`）；`pikatok-<版本>-linux-<x64\|arm64>.tar.gz`（`pikatok`、`data/builtin/`、`pikatok.desktop`、`pikatok.png`）；`SHA256SUMS`。开发版文件名中 `+` 写作 `-` |
 | 清理 | 无正式版时保留最新 5 个开发版；有正式版时保留 1 个回退版与正式版之后最新 4 个 |
 | 权限 | 只用内置 `github.token`，无额外机密 |
 
-- 发布流程先建草稿、上传并核对产物，再公开。
+- 发布流程先建草稿、上传并核对产物；在发布串行组中、公开之前重新查询已发布正式版并核对当前计划的版本基准。基准已推进、计划已过期或查询失败时，不公开该发行版；由现有清理作业删除本次仍为草稿的发行版。
 - 未要求发版时不改版本号、不手动触发正式版。
 
 ### 9.3 任务
@@ -658,12 +665,12 @@ pub enum QuotaOutcome {
 | 编号 | 任务 | 内容 | 验收 | 状态 |
 | --- | --- | --- | --- | --- |
 | C01 | CI | §9.2 的工作流与脚本（已从 Pikalot-Monitor 适配，脚本测试与 actionlint 本机通过）；Linux 依赖白名单在 X01 定出渲染后端后核定 | 推送后 CI 在 `main` 通过；首个含 `Cargo.toml` 的推送产出四个目标的开发版 | ✔ 完成 |
-| C02 | 首个正式版 | §9.1 图标与版本信息；README 的安装说明与 Linux 运行依赖；按 §9.2 产出首个正式版 | Windows x64 包在未装 VC++ 运行库的系统上解压即可运行；Linux 包通过 CI 的依赖检查，README 注明 Linux 包未经实机验证 | 未开始 |
+| C02 | 首个正式版 | §9.1 图标与版本信息；README 的安装说明与 Linux 运行依赖；按 §9.2 产出首个正式版 `v0.1.1` | Windows x64 包在未装 VC++ 运行库的系统上解压即可运行；Linux 包通过 CI 的依赖检查，README 注明 Linux 包未经实机验证 | 进行中 |
 | C03 | 版本检查 | 设置中手动检查 GitHub 最新 Release 并显示结果；自动检查见 C11，下载与安装见 C09 | 手动 | 进行中 |
 | C04 | 性能测量 | 启动、内存、导入、查询的测量方法与记录，数据用 C07 生成 | 产出 [requirements.md](requirements.md) §4.1 的一行记录 | 进行中 |
 | C07 | 合成数据 | 自行定义一个虚构的 `jsonl` 格式及其插件清单（按 [plugin-spec.md](plugin-spec.md) 编写，放在 `crates/ingest/tests/fixtures/synthetic/`），生成可指定规模的该格式日志；向数据库填充指定条数的合成请求（分布于多个插件、模型、项目、档位与计价状态） | 生成 1 GB 日志与百万条请求各一次，供 I06、K07 验收 | ✔ 完成 |
 | C08 | 发行目录布局 | 内置插件与价格表移出可执行文件，改为程序目录下的外部文件，价格数据合为单一 `prices.json`（[architecture.md](architecture.md) §4）；构建脚本复制到构建输出目录；§9.2 的打包与产物核对同步；性能测量脚本复制整个布局 | `cargo test --workspace`；本机构建的程序目录含 `data/builtin/` 且启动后插件与价格可用；推送后 CI 通过，产物内容与 §9.2 一致 | 进行中 |
-| C09 | 软件更新 | [ui.md](ui.md) §4.9 的检查、版本比较、下载与校验、安装与回滚、新进程交接（Windows）；设置 `[update]`（[data-model.md](data-model.md) §3）；检查与下载的出站主机进入主机列表；Linux 只检查并打开发行页 | 单测：版本比较、摘要与大小校验、安装与回滚（临时目录，不碰程序自身）；手动：用本机构建与模拟发行页走一遍 | 未开始 |
+| C09 | 软件更新 | [ui.md](ui.md) §4.9 的检查、版本比较、下载与校验、安装与回滚、新进程交接（Windows）；设置 `[update]`（[data-model.md](data-model.md) §3）；检查与下载的出站主机进入主机列表；Linux 只检查并打开发行页 | 单测：版本比较、摘要与大小校验、完整下载结束才满格、更新与重启阶段顺序、安装与回滚（临时目录，不碰程序自身）；手动：用本机构建与模拟发行页走一遍 | 进行中 |
 | C10 | 模拟更新 | [ui.md](ui.md) §4.6 开发者：设置 `[developer]`（[data-model.md](data-model.md) §3）；`simulate_update` 开启时版本检查把当前通道的最佳候选视为新版本，下载、校验、安装与交接流程不变 | 单测：开启时同版本与更低版本的发行版判为可更新，关闭时行为不变；手动：开启后走完一次真实更新 | 未开始 |
 | C11 | 周期检查更新 | 启动、按设置的更新检测频率（默认 5 分钟，可选 5、10、30、60 分钟）及切换通道均检查，不受自动安装开关控制 | 开关关闭也检查、忙时跳过不补查、失败保留已有新版状态 | 进行中 |
 | C12 | 闲置自动安装与交接清理 | Windows 记录软件最近活动和前台状态，按通道、闲置阈值及互斥条件调度；成功后清理临时区、失败回滚 | 用独立临时构建检查三个非前台状态、回前台、失败抑制、恢复与损坏备份边界 | 进行中 |

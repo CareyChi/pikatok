@@ -225,6 +225,7 @@ pub struct UserEnvVar {
 #[serde(deny_unknown_fields)]
 pub struct Stream {
     pub id: String,
+    pub kind: Option<StreamKind>,
     pub globs: Vec<String>,
     pub exclude: Option<Vec<String>>,
     pub roots: Option<Vec<String>>,
@@ -240,6 +241,24 @@ pub struct Stream {
     pub json_columns: Option<Vec<String>>,
     pub rule: Vec<Rule>,
 }
+impl Manifest {
+    /// 显式用于计时旁路的根不属于普通流的默认根集合。
+    pub fn is_timing_root(&self, id: &str) -> bool {
+        self.stream.iter().any(|s| {
+            s.kind == Some(StreamKind::RequestTiming)
+                && s.roots
+                    .as_ref()
+                    .is_some_and(|roots| roots.iter().any(|r| r == id))
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamKind {
+    RequestTiming,
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamFormat {
@@ -301,6 +320,7 @@ pub struct Rule {
     pub set: Option<BTreeMap<String, Expr>>,
     pub each: Option<Each>,
     pub emit: Option<Emit>,
+    pub request_timing: Option<RequestTimingEmit>,
     pub session_info: Option<SessionInfoEmit>,
     pub quota: Option<Vec<Window>>,
     pub quota_time: Option<Expr>,
@@ -316,6 +336,15 @@ pub struct Each {
     #[serde(rename = "where")]
     pub r#where: Option<Vec<Condition>>,
 }
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RequestTimingEmit {
+    #[schemars(length(min = 1))]
+    pub dedup: Vec<Expr>,
+    pub duration_ms: Expr,
+    pub first_token_ms: Option<Expr>,
+}
+
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SessionInfoEmit {

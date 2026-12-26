@@ -14,8 +14,8 @@ use ingest::{
 };
 use jiff::Timestamp;
 use model::{
-    DuplicatePolicy, ExtraRoot, FileState, PluginPatch, QuotaWindow, SessionInfo, UsageRecord,
-    WriteRequest,
+    DuplicatePolicy, ExtraRoot, FileState, PluginPatch, QuotaWindow, RequestTiming, SessionInfo,
+    UsageRecord, WriteRequest,
 };
 use plugin::{
     BuiltinPlugin, Environment, HostInfo, LoadedPlugin, PluginSource, PluginStateRow, PluginStatus,
@@ -135,6 +135,10 @@ impl UsageSink for WriterSink {
     fn batch(&mut self, records: Vec<(UsageRecord, DuplicatePolicy)>, file: FileState) {
         self.wait_for_queue();
         self.request(WriteRequest::Usage { records, file });
+    }
+    fn timing_batch(&mut self, timings: Vec<RequestTiming>, file: FileState) {
+        self.wait_for_queue();
+        self.request(WriteRequest::RequestTiming { timings, file });
     }
 
     fn reset_file(&mut self, plugin_id: &str, stream_id: &str, path: &Path) {

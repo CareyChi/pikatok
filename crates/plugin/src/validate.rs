@@ -1007,8 +1007,42 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
                 }
             }
         }
+        let timing = stream.kind == Some(StreamKind::RequestTiming);
+        if timing {
+            if !matches!(stream.format, StreamFormat::Sqlite | StreamFormat::Jsonl)
+                || stream.roots.as_ref().is_some_and(Vec::is_empty)
+            {
+                v.error(
+                    Rule::StreamFormat,
+                    &p,
+                    "独立请求计时须使用 SQLite 或 JSONL；若指定专属根则不能为空",
+                );
+            }
+            if matches!(stream.format, StreamFormat::Jsonl)
+                && (stream.query.is_some()
+                    || stream.cursor.is_some()
+                    || stream.json_columns.is_some()
+                    || stream.compression.is_some())
+            {
+                v.error(
+                    Rule::StreamFormat,
+                    &p,
+                    "JSONL 请求计时流不能声明 SQLite 查询、游标、JSON 列或压缩",
+                );
+            }
+            if !stream.rule.iter().any(|rule| rule.request_timing.is_some()) {
+                v.error(Rule::Emit, &p, "独立请求计时流须声明计时映射");
+            }
+        }
         if let Some(roots) = &stream.roots {
             for (j, id) in roots.iter().enumerate() {
+                if !timing && manifest.is_timing_root(id) {
+                    v.error(
+                        Rule::Reference,
+                        &format!("{p}.roots[{j}]"),
+                        "普通流不能读取计时专属根",
+                    );
+                }
                 if !manifest.root.iter().any(|r| r.id.as_ref() == Some(id)) {
                     v.error(
                         Rule::Reference,
@@ -1080,6 +1114,37 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
                 v.each(each, &format!("{p}.each"), false);
             }
             let each = rule.each.is_some();
+            if timing
+                && (rule.emit.is_some()
+                    || rule.session_info.is_some()
+                    || rule.quota.is_some()
+                    || rule.quota_time.is_some()
+                    || rule.on_duplicate.is_some())
+            {
+                v.error(
+                    Rule::Emit,
+                    &p,
+                    "计时流不能产出用量、会话或额度，也不能设置重复策略",
+                );
+            }
+            if let Some(mapping) = &rule.request_timing {
+                let p = format!("{p}.request_timing");
+                if !timing {
+                    v.error(Rule::Emit, &p, "普通数据流不能产出独立请求计时");
+                }
+                if mapping.dedup.is_empty() {
+                    v.error(Rule::Emit, &format!("{p}.dedup"), "去重键不能为空");
+                }
+                for (k, e) in mapping.dedup.iter().enumerate() {
+                    v.expr(e, &format!("{p}.dedup[{k}]"), each);
+                }
+                v.expr(&mapping.duration_ms, &format!("{p}.duration_ms"), each);
+                v.opt_expr(
+                    &mapping.first_token_ms,
+                    &format!("{p}.first_token_ms"),
+                    each,
+                );
+            }
             if let Some(emit) = &rule.emit {
                 let p = format!("{p}.emit");
                 for (name, expr) in [
@@ -1176,8 +1241,8 @@ pub fn validate(manifest: &Manifest, host: &HostInfo) -> Vec<Violation> {
     for (i, rule) in manifest.transcript.iter().enumerate() {
         let p = format!("transcript[{i}]");
         let stream = manifest.stream.iter().find(|s| s.id == rule.stream);
-        if stream.is_none() {
-            v.error(Rule::Reference, &p, "会话来源须引用已有数据流");
+        if stream.is_none_or(|s| s.kind == Some(StreamKind::RequestTiming)) {
+            v.error(Rule::Reference, &p, "会话来源须引用已有普通数据流");
         }
         if let Some(query) = &rule.query
             && (!stream.is_some_and(|s| matches!(s.format, StreamFormat::Sqlite))

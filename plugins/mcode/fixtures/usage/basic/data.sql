@@ -16,3 +16,10 @@ INSERT INTO local_runtime_token_usage (id, session_id, agent_name, framework_typ
   (5, '00000000-0000-4000-8000-000000000002', 'worker', 'pi-agent', 'turn-example-004', 'example-vendor/example-model-b', 1767571560000, 0, 25, 0, 1000, 0, NULL, '{"input":0,"output":25,"cacheRead":1000,"cacheWrite":0,"totalTokens":1025,"cost":{"total":0}}'),
   -- 另一代理，无推理与缓存。
   (6, '00000000-0000-4000-8000-000000000003', 'bunny', 'pi-agent', 'turn-example-005', 'example-vendor/example-model-a', 1767571620000, 300, 60, 0, 0, 0, 0, '{"input":300,"output":60,"cacheRead":0,"cacheWrite":0,"totalTokens":360,"cost":{"total":0}}');
+-- 单请求的消息侧计时；第一项匹配，第二项同时存在两条候选（含一条无计时），不能猜。
+INSERT INTO local_runtime_message_rows (id, session_id, turn_id, role, created_at_ms, data_json) VALUES
+  (81,'00000000-0000-4000-8000-000000000001','turn-example-001','assistant',1767571260120,'{"usage":{"input_tokens":1000,"output_tokens":300,"request_duration_ms":1600,"decode_duration_ms":1200}}'),
+  (82,'00000000-0000-4000-8000-000000000001','turn-example-001','assistant',1767571320550,'{"usage":{"input_tokens":2000,"output_tokens":500,"request_duration_ms":700}}'),
+  (83,'00000000-0000-4000-8000-000000000001','turn-example-001','assistant',1767571320560,'{"usage":{"input_tokens":2000,"output_tokens":500}}'),
+  (84,'00000000-0000-4000-8000-000000000002','turn-example-002','assistant',1767571390000,'{"usage":{"input_tokens":10,"output_tokens":40,"request_duration_ms":200}}'),
+  (85,'00000000-0000-4000-8000-000000000001','turn-example-003','assistant',1767571500500,'{"usage":{"input_tokens":800,"output_tokens":180,"request_duration_ms":450,"decode_duration_ms":500}}');

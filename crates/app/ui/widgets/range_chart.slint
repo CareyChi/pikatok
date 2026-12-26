@@ -6,6 +6,7 @@
 import { FocusPolicy } from "focus_policy.slint";
 import { Theme } from "../theme.slint";
 import { CenterText } from "center_text.slint";
+import { HoverTiming } from "hover_tip.slint";
 import { HeatmapData } from "heatmap.slint";
 import { NumText } from "num_text.slint";
 
@@ -592,7 +593,7 @@ export component RangeChart inherits Rectangle {
     }
 
     i-tip-timer := Timer {
-        interval: 100ms;
+        interval: HoverTiming.delay;
         running: !root.switching && root.hover-index >= 0 && !root.tip-shown;
         triggered => {
             root.tip-shown = true;

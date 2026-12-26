@@ -872,19 +872,20 @@ fn check_client_bar(main: &MainWindow, scale: f32) {
     let clients = ClientBarData::get(main);
 
     let bottom = theme.get_titlebar_height() + theme.get_client_bar_height();
-    assert_eq!(clients.get_all_button_width(), 114.0);
-    assert_eq!(clients.get_button_width(), 79.0);
+    let all_w = clients.get_all_button_width();
+    let plugin_w = clients.get_button_width();
+    assert_eq!(plugin_w, 79.0);
     let buttons: &[(&str, &str, Rect)] = &[
-        ("客户端按钮-全部", "", Rect::new(0.0, 40.0, 114.0, bottom)),
+        ("客户端按钮-全部", "", Rect::new(0.0, 40.0, all_w, bottom)),
         (
             "客户端按钮-EXA",
             "ex-a",
-            Rect::new(114.0, 40.0, 193.0, bottom),
+            Rect::new(all_w, 40.0, all_w + plugin_w, bottom),
         ),
         (
             "客户端按钮-EXB",
             "ex-b",
-            Rect::new(193.0, 40.0, 272.0, bottom),
+            Rect::new(all_w + plugin_w, 40.0, all_w + 2.0 * plugin_w, bottom),
         ),
     ];
 
@@ -905,18 +906,18 @@ fn check_client_bar(main: &MainWindow, scale: f32) {
         );
         let state = if id.is_empty() { "选中" } else { "普通" };
         let bounds = visible_content(&f_all, scale, name, state, *rect, 4.0, bg);
-        // “全部”按钮（宽 114）文字水平居中允许偏差 1 px，其余元素仍为 0.5 px（ui.md §4.1）。
+        // “全部”按钮文字水平居中允许偏差 1 px，其余元素仍为 0.5 px（ui.md §4.1）。
         let limit = if id.is_empty() { 1.0 } else { MAX_ERR_LOGICAL };
         assert_hcenter(name, state, scale, *rect, bounds, limit);
     }
 
     // 悬停 EXA
-    hover_at(main.window(), 153.0, 76.0);
+    hover_at(main.window(), all_w + plugin_w / 2.0, 76.0);
     let f_hover = draw();
     let content_rect = buttons[1].2;
     assert_eq!(
         f_hover.at(
-            (118.0 * scale).round() as usize,
+            ((all_w + 4.0) * scale).round() as usize,
             (44.0 * scale).round() as usize
         ),
         hover,
@@ -1231,7 +1232,7 @@ fn check_readouts(main: &MainWindow, scale: f32) {
 fn check_quota_block(main: &MainWindow, scale: f32, sample: &str) {
     let theme = Theme::get(main);
     let surface = to_rgb(theme.get_surface());
-    let ok = to_rgb(theme.get_ok());
+    let ok = to_rgb(theme.get_quota_ok());
     let tier_mid = to_rgb(theme.get_tier_mid());
     let f = draw();
 
@@ -1989,11 +1990,11 @@ fn check_tray_menu(mode: tray_menu_ui::ThemeMode) {
     }
 }
 
-// 固定114px的“全部”右缘与中文“定价”真实墨迹的水平中心对齐。
+// “全部”布局与可见强调条的右缘均应对齐当前语言的“定价”按钮右缘。
 fn check_all_button_price_alignment(has_chinese: bool) {
     for (language, chinese) in [("中文", true), ("ASCII", false)] {
         if chinese && !has_chinese {
-            eprintln!("未绘出简体字：省去中文定价墨迹中心对齐；ASCII固定宽度仍检验");
+            eprintln!("未绘出简体字：省去中文样本，仍检验 ASCII 实际按钮边缘");
             continue;
         }
         if chinese {
@@ -2031,7 +2032,6 @@ fn check_all_button_price_alignment(has_chinese: bool) {
                     cost: "$44".into(),
                 },
             ]))));
-            assert_eq!(clients.get_all_button_width(), 114.);
             assert_eq!(clients.get_button_width(), 79.);
 
             for &scale in &[1., 1.25, 1.5, 1.75, 2.] {
@@ -2044,10 +2044,12 @@ fn check_all_button_price_alignment(has_chinese: bool) {
                 let buttons = actual_buttons(&main, Rect::new(0., top, WIN_W as f32, bottom));
                 let all = unique_button(&buttons, if chinese { "全部 $128" } else { "ALL $128" });
                 let plugin = unique_button(&buttons, "EXA $84");
+                let nav = actual_buttons(&main, Rect::new(0., 0., 360., top));
+                let edge = unique_button(&nav, "定价").x1;
                 assert_eq!(
                     (all.x0, all.x1, plugin.x0, plugin.x1),
-                    (0., 114., 114., 193.),
-                    "{language} {mode:?} @{scale} 固定按钮宽度"
+                    (0., edge, edge, edge + 79.),
+                    "{language} {mode:?} @{scale} 全部右缘对齐定价右缘，软件按钮宽度固定"
                 );
                 let texts = actual_text(&main);
                 let all_text = find_actual(&texts, all, &[if chinese { "全部" } else { "ALL" }]);
@@ -2083,39 +2085,20 @@ fn check_all_button_price_alignment(has_chinese: bool) {
                 let stripe = color_bounds(
                     &frame,
                     scale,
-                    Rect::new(0., bottom - theme.get_selected_bar_width(), 193., bottom),
+                    Rect::new(
+                        0.,
+                        bottom - theme.get_selected_bar_width(),
+                        plugin.x1,
+                        bottom,
+                    ),
                     to_rgb(theme.get_charge()),
                     8,
                 )
                 .expect("选中全部的底部强调条须真实绘出");
                 assert!(
-                    (stripe.right_logical(scale) - all.x1).abs() <= 0.5,
-                    "{language} {mode:?} @{scale} 强调条应覆盖固定114px按钮：{stripe:?}"
+                    (stripe.right_logical(scale) - edge).abs() <= 0.5,
+                    "{language} {mode:?} @{scale} 强调条右缘应对齐定价按钮右缘：{stripe:?}"
                 );
-
-                if chinese {
-                    let nav = actual_buttons(&main, Rect::new(0., 0., 360., top));
-                    let label = unique_button(&nav, "定价");
-                    let price_ink = ink_bounds(
-                        &frame,
-                        scale,
-                        Rect::new(label.x0 + 1., label.y0 + 1., label.x1 - 1., label.y1 - 1.),
-                        to_rgb(theme.get_surface()),
-                        INK_THRESHOLD,
-                    )
-                    .expect("真正的中文定价二字必须有墨迹");
-                    let price_center = price_ink.center_x_logical(scale);
-                    let actual_edge = stripe.right_logical(scale);
-                    let err = actual_edge - price_center;
-                    eprintln!(
-                        "全部/定价 {mode:?} @{scale}: 真实全部右缘={actual_edge:.3}, 定价可见墨迹={price_ink:?}, 中心={price_center:.3}, 差={err:+.3}px"
-                    );
-                    if err.abs() > 1. {
-                        POSITION_FAULTS.with_borrow_mut(|faults| faults.push(format!(
-                            "全部/定价 {mode:?} @{scale} 实际右缘与定价文字中心差 {err:+.3}px 超过1px"
-                        )));
-                    }
-                }
             }
         }
     }

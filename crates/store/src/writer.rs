@@ -407,6 +407,16 @@ fn apply_request(
         | WriteRequest::UsageRanked { .. } => {
             unreachable!("用量写请求已在主循环批量处理")
         }
+        WriteRequest::RequestTiming { timings, file } => {
+            let (days, status_changed) =
+                crate::request_timing::write_snapshot(connection, &timings, &file, tz)?;
+            return Ok(
+                (!days.is_empty() || status_changed).then_some(ChangeSignal::Usage {
+                    plugin_id: file.plugin_id,
+                    days,
+                }),
+            );
+        }
         WriteRequest::BackfillPrompts {
             file_id,
             file_key,

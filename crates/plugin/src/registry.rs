@@ -53,6 +53,8 @@ pub struct PluginDigests {
     pub access: String,
     pub usage: String,
     pub dedup: String,
+    /// 按独立计时流标识记录读取签名，不触发普通用量重读。
+    pub request_timing: BTreeMap<String, String>,
     /// 老清单中既有上下文后来只供标题使用时，仍识别其原有去重摘要。
     previous_session_context: Vec<String>,
 }
@@ -258,11 +260,12 @@ fn prepare_plugin(
     // E01 类型只支持反序列化。用同一份已校验清单的 TOML 树提取摘要字段。
     let raw: Table = text.parse().map_err(ManifestError::from)?;
     let access = access_declaration(&raw);
-    let dedup = dedup_declaration(&raw, SessionContext::WithSet);
+    let (usage, request_timing) = split_usage_declaration(&raw, &manifest)?;
+    let dedup = dedup_declaration(&usage, SessionContext::WithSet);
     let mut previous_session_context = Vec::new();
-    if tables(&raw, "stream").any(|s| tables(s, "rule").any(|r| r.contains_key("session_info"))) {
+    if tables(&usage, "stream").any(|s| tables(s, "rule").any(|r| r.contains_key("session_info"))) {
         for old in [SessionContext::Retain, SessionContext::OutputOnly] {
-            let prior = dedup_declaration(&raw, old);
+            let prior = dedup_declaration(&usage, old);
             if prior != dedup {
                 previous_session_context.push(digest(&prior)?);
             }
@@ -270,7 +273,8 @@ fn prepare_plugin(
     }
     let digests = PluginDigests {
         access: digest(&access)?,
-        usage: digest(&select(&raw, &["root", "stream"]))?,
+        usage: digest(&usage)?,
+        request_timing,
         dedup: digest(&dedup)?,
         previous_session_context,
     };
@@ -348,6 +352,60 @@ fn tables<'a>(table: &'a Table, key: &str) -> impl Iterator<Item = &'a Table> {
         .filter_map(Value::as_table)
 }
 
+fn is_timing_stream(stream: &Table) -> bool {
+    stream.get("kind").and_then(Value::as_str) == Some("request_timing")
+}
+
+fn split_usage_declaration(
+    raw: &Table,
+    manifest: &Manifest,
+) -> Result<(Table, BTreeMap<String, String>), toml::ser::Error> {
+    let mut usage = select(raw, &["root", "stream"]);
+    let mut signatures = BTreeMap::new();
+    for stream in tables(raw, "stream").filter(|s| is_timing_stream(s)) {
+        let ids = stream.get("roots").and_then(Value::as_array);
+        let roots = tables(raw, "root")
+            .filter(|root| match ids {
+                Some(ids) => root.get("id").is_some_and(|id| ids.contains(id)),
+                None => !root
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| manifest.is_timing_root(id)),
+            })
+            .cloned()
+            .map(Value::Table)
+            .collect();
+        let signature = Table::from_iter([
+            ("root".into(), Value::Array(roots)),
+            ("stream".into(), Value::Table(stream.clone())),
+        ]);
+        signatures.insert(
+            stream["id"].as_str().expect("已验证流标识").to_owned(),
+            digest(&signature)?,
+        );
+    }
+    if !signatures.is_empty() {
+        for key in ["root", "stream"] {
+            if let Some(Value::Array(items)) = usage.get_mut(key) {
+                items.retain(|value| {
+                    let t = value.as_table().expect("已验证清单声明");
+                    if key == "stream" {
+                        !is_timing_stream(t)
+                    } else {
+                        !t.get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| manifest.is_timing_root(id))
+                    }
+                });
+                if items.is_empty() {
+                    usage.remove(key);
+                }
+            }
+        }
+    }
+    Ok((usage, signatures))
+}
+
 fn access_declaration(raw: &Table) -> Table {
     let mut access = select(raw, &["root", "credential"]);
     if let Some(Value::Table(detect)) = raw.get("detect") {
@@ -361,6 +419,10 @@ fn access_declaration(raw: &Table) -> Table {
     }
     let streams = tables(raw, "stream").map(|stream| {
         let mut fields = select(stream, &["id", "globs", "exclude", "roots"]);
+        // 计时查询的范围也必须获批，旧清单的授权摘要保持原样。
+        if is_timing_stream(stream) {
+            fields.extend(select(stream, &["kind", "query"]));
+        }
         for key in ["globs", "exclude", "roots"] {
             if let Some(Value::Array(values)) = fields.get_mut(key) {
                 normalize_strings(values, false);

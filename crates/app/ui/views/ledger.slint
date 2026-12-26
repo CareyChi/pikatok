@@ -8,7 +8,7 @@ import { CenterText } from "../widgets/center_text.slint";
 import { SelectionSlice } from "../widgets/selection_slice.slint";
 import { LetterMark } from "../widgets/letter_mark.slint";
 import { Button } from "../widgets/button.slint";
-import { HoverTip, HoverTipText } from "../widgets/hover_tip.slint";
+import { HoverTiming, HoverTip, HoverTipText } from "../widgets/hover_tip.slint";
 import { NumText } from "../widgets/num_text.slint";
 import { ScrollBar } from "../widgets/scroll_bar.slint";
 
@@ -481,13 +481,14 @@ component TableRow inherits Rectangle {
     callback pointer_activated();
     // 返回 true 表示滚轮已由表格处理
     callback wheel(length) -> bool;
-    callback show_effort_tip(int, string, length, length, length);
+    callback show_effort_tip(int, bool, string, length, length, length);
     callback hide_effort_tip(int);
 
     function sync_effort_tip() {
         if root.effort_tip_on {
             root.show_effort_tip(
                 root.slot,
+                root.model-tip-on,
                 root.effort_tip_value,
                 root.effort_tip_abs_x,
                 root.absolute-position.y,
@@ -1173,14 +1174,17 @@ export component LedgerView inherits Rectangle {
     }
     // 表格内容的滚动偏移
     out property <length> scroll_offset: max(0px, -i-list.content-y);
-    // 延伸收回与列表滚动同时在 160 ms 到顶，任意一者非零时按钮保持显示。
-    private property <bool> show_back_to_top: root.collapsed > Theme.zero
-        || root.scroll_offset > Theme.zero;
+    // 概览中的普通表格使用独立的虚拟滚动位置 p（包含延伸量与表内偏移）。
+    // 会话展开、收起时 i-list.content-y 暂时跟随侧栏行高与选中行，不是普通表格的滚动位置。
+    // 使用原有回顶轨迹，延伸收回与列表滚动仍同时在 160 ms 到顶。
+    private property <bool> show_back_to_top: (root.collapse_range > Theme.zero
+        ? root.displayed_scroll_pos : root.scroll_offset) > Theme.zero;
     private property <float> back_top_t: root.show_back_to_top ? 1.0 : 0.0;
     animate back_top_t {
         duration: Theme.motion_popup;
         easing: ease-out;
     }
+    out property <float> back-top-opacity: i-back-top.opacity;
 
     background: Theme.surface;
     clip: true;
@@ -1613,6 +1617,8 @@ export component LedgerView inherits Rectangle {
     out property <LedgerColumns> columns: root.layout-columns(root.cur_col_effort, root.cur_col_input_o, root.cur_col_cw_left_o, root.cur_col_cw_right, root.cur_col_slot_left, root.cur_col_name_m, root.cur_col_name_p, root.cur_col_name_s);
     // 模型汇总行“思考等级”悬停提示（消失期间保留原内容与位置，供淡出使用）
     private property <bool> effort_tip_shown: false;
+    private property <bool> effort_tip_waiting: false;
+    private property <bool> effort_tip_model: false;
     private property <int> effort_tip_slot: -1;
     private property <string> effort_tip_text: "";
     private property <length> effort_tip_x: Theme.zero;
@@ -1624,8 +1630,17 @@ export component LedgerView inherits Rectangle {
     changed show_effort => { root.clear_effort_tip(); }
     changed list_count => { root.effort_tip_resync_pending = true; }
     function clear_effort_tip() {
+        root.effort_tip_waiting = false;
         root.effort_tip_shown = false;
         root.effort_tip_slot = -1;
+    }
+    i-effort-tip-delay := Timer {
+        interval: HoverTiming.delay;
+        running: root.effort_tip_waiting;
+        triggered => {
+            root.effort_tip_waiting = false;
+            root.effort_tip_shown = true;
+        }
     }
     i-effort-tip-timer := Timer {
         interval: Theme.motion_next_tick;
@@ -2187,13 +2202,18 @@ export component LedgerView inherits Rectangle {
                             row_shift: root.insert_shift;
                             row_appear: root.insert_appear;
                             row_tint: root.insert_tint;
-                            show_effort_tip(slot, text, x, top, bottom) => {
+                            show_effort_tip(slot, model, text, x, top, bottom) => {
+                                if root.effort_tip_slot != slot || root.effort_tip_model != model || root.effort_tip_text != text {
+                                    root.effort_tip_shown = false;
+                                    root.effort_tip_waiting = true;
+                                    i-effort-tip-delay.restart();
+                                }
+                                root.effort_tip_model = model;
                                 root.effort_tip_slot = slot;
                                 root.effort_tip_text = text;
                                 root.effort_tip_x = x;
                                 root.effort_tip_top = top;
                                 root.effort_tip_bottom = bottom;
-                                root.effort_tip_shown = text != "";
                             }
                             hide_effort_tip(slot) => {
                                 if root.effort_tip_slot == slot {
@@ -2419,6 +2439,7 @@ export component LedgerView inherits Rectangle {
     // —— 模型汇总行“思考等级”悬停提示浮层 ——
     HoverTip {
         shown: root.effort_tip_shown && root.effort_tip_text != "" && root.old-fade > 0 && !LedgerData.drawer_open;
+        reset-before-show: root.effort_tip_waiting;
         tip_max_width: max(Theme.zero, root.width - Theme.space_16);
         x: clamp(root.effort_tip_x - root.absolute-position.x, Theme.zero, max(Theme.zero, root.width - self.width));
         y: root.effort_tip_bottom - root.absolute-position.y + Theme.space_4 + self.height <= root.height

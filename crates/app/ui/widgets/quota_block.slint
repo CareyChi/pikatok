@@ -81,11 +81,11 @@ component QuotaColumn inherits Rectangle {
     // 出错账户整组变灰
     in property <bool> dimmed;
 
-    // 填充色按 Rust 给的档位取（ui.md §4.4）：ok、tier-mid、ahead、low
-    private property <color> tier: root.view.tier == QuotaBlockTier.ok ? Theme.ok
+    // 填充色按 Rust 给的档位取（ui.md §4.4）：quota-ok、tier-mid、quota-ahead、quota-low
+    private property <color> tier: root.view.tier == QuotaBlockTier.ok ? Theme.quota_ok
         : root.view.tier == QuotaBlockTier.mid ? Theme.tier_mid
-        : root.view.tier == QuotaBlockTier.ahead ? Theme.ahead
-        : Theme.low;
+        : root.view.tier == QuotaBlockTier.ahead ? Theme.quota_ahead
+        : Theme.quota_low;
     // 回满时间已过的窗口与出错的账户整条用 text-dim
     private property <color> bar-color: root.dimmed || root.view.tone == QuotaBlockTone.dim
         ? Theme.text_dim
@@ -329,8 +329,8 @@ component QuotaScroller inherits Rectangle {
             i-content := VerticalLayout {
                 x: Theme.zero;
                 y: -root.scroll_offset;
-                // 内容宽度恒为可视宽度减 4 px：内容右缘与滚动条移到块外之前一致，可滚动与不可滚动时相同
-                width: i-viewport.width - Theme.space_4;
+                // 滚动条已经位于块外，内容直接填满四周已留白的视口，不再重复预留右侧 4 px。
+                width: i-viewport.width;
                 spacing: Theme.space_8;
 
                 for row[ri] in root.rows : AccountDragSlot {
