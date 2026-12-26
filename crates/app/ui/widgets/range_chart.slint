@@ -167,7 +167,8 @@ export component RangeChart inherits Rectangle {
     private property <length> week-w: i-week-probe.preferred-width;
     private property <length> month-h: i-month-probe.preferred-height;
     private property <length> grid-x: root.week-w + Theme.space_4;
-    private property <length> grid-y: root.month-h + Theme.space_4;
+    // 字体测量和父布局会留下半物理像素；统一吸附网格原点，避免各行在光栅化时向不同方向取整。
+    private property <length> grid-y: round((root.absolute-position.y + root.month-h + Theme.space_4) / 1phx) * 1phx - root.absolute-position.y;
     private property <length> grid-w: max(Theme.zero, root.width - root.grid-x);
     private property <length> grid-h: max(Theme.zero, root.height - root.grid-y);
     // 行列共用的间距，取整到物理像素

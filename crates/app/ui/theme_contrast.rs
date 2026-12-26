@@ -318,7 +318,7 @@ fn 主题令牌_与设计文档一致() {
     );
     assert_eq!(
         theme.get_row_bg_sub(),
-        slint::Color::from_argb_u8(0xFF, 0xF7, 0xF6, 0xF3)
+        slint::Color::from_argb_u8(0xFF, 0xF9, 0xF8, 0xF6)
     );
     assert_eq!(
         theme.get_row_update(),
@@ -384,19 +384,19 @@ fn 主题令牌_与设计文档一致() {
     );
     assert_eq!(
         theme.get_bg(),
-        slint::Color::from_argb_u8(0xFF, 0x13, 0x14, 0x17)
+        slint::Color::from_argb_u8(0xFF, 0x14, 0x14, 0x16)
     );
     assert_eq!(
         theme.get_surface(),
-        slint::Color::from_argb_u8(0xFF, 0x1C, 0x1D, 0x20)
+        slint::Color::from_argb_u8(0xFF, 0x1D, 0x1D, 0x1F)
     );
     assert_eq!(
         theme.get_row_bg(),
-        slint::Color::from_argb_u8(0xFF, 0x13, 0x14, 0x17)
+        slint::Color::from_argb_u8(0xFF, 0x14, 0x14, 0x16)
     );
     assert_eq!(
         theme.get_row_bg_sub(),
-        slint::Color::from_argb_u8(0xFF, 0x1C, 0x1D, 0x20)
+        slint::Color::from_argb_u8(0xFF, 0x1D, 0x1D, 0x1F)
     );
     assert_eq!(
         theme.get_row_update(),
@@ -440,7 +440,7 @@ fn 主题令牌_与设计文档一致() {
     );
     assert_eq!(
         theme.get_toggle_knob(),
-        slint::Color::from_argb_u8(0xFF, 0x13, 0x14, 0x17)
+        slint::Color::from_argb_u8(0xFF, 0x14, 0x14, 0x16)
     );
     assert_eq!(
         theme.get_toggle_knob_border(),
@@ -499,7 +499,9 @@ fn 主题令牌_与设计文档一致() {
     theme.set_reduce_motion(false);
     assert_eq!(theme.get_motion_chart_swap(), 360);
     assert_eq!(theme.get_motion_row_hover_in(), 40);
-    assert_eq!(theme.get_motion_row_hover_out(), 300);
+    assert_eq!(theme.get_motion_hover_in(), 40);
+    assert_eq!(theme.get_motion_hover_out(), 200);
+    assert_eq!(theme.get_motion_row_hover_out(), 200);
     assert_eq!(theme.get_hold_row_update(), 50);
     // ui.md §2.3：拖拽放大倍率（不随减少动画变化）
     assert!((theme.get_drag_scale() - 1.14).abs() < 0.0001);
@@ -513,6 +515,7 @@ fn 主题令牌_与设计文档一致() {
     theme.set_reduce_motion(true);
     assert_eq!(theme.get_motion_chart_swap(), 0);
     assert_eq!(theme.get_motion_row_hover_in(), 0);
+    assert_eq!(theme.get_motion_hover_out(), 0);
     assert_eq!(theme.get_motion_row_hover_out(), 0);
     assert_eq!(theme.get_motion_popup(), 0);
     assert_eq!(theme.get_popup_leave(), 80);
@@ -635,19 +638,19 @@ fn 主题渐变_未启用时切换立即到位() {
     assert_eq!(theme.get_shade(), 0.0);
     assert_eq!(
         theme.get_bg(),
-        slint::Color::from_argb_u8(0xFF, 0xF7, 0xF6, 0xF3)
+        slint::Color::from_argb_u8(0xFF, 0xF9, 0xF8, 0xF6)
     );
     theme.set_mode(ThemeMode::Dark);
     assert_eq!(theme.get_shade(), 1.0);
     assert_eq!(
         theme.get_bg(),
-        slint::Color::from_argb_u8(0xFF, 0x13, 0x14, 0x17)
+        slint::Color::from_argb_u8(0xFF, 0x14, 0x14, 0x16)
     );
     theme.set_mode(ThemeMode::Light);
     assert_eq!(theme.get_shade(), 0.0);
     assert_eq!(
         theme.get_bg(),
-        slint::Color::from_argb_u8(0xFF, 0xF7, 0xF6, 0xF3)
+        slint::Color::from_argb_u8(0xFF, 0xF9, 0xF8, 0xF6)
     );
 }
 
@@ -778,6 +781,6 @@ fn 主题渐变_减少动画时立即到位() {
     assert_eq!(theme.get_shade(), 1.0);
     assert_eq!(
         theme.get_bg(),
-        slint::Color::from_argb_u8(0xFF, 0x13, 0x14, 0x17)
+        slint::Color::from_argb_u8(0xFF, 0x14, 0x14, 0x16)
     );
 }

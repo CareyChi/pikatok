@@ -678,11 +678,8 @@ export component OverviewView inherits Rectangle {
             }
         }
 
-        // 上半区与表格之间的细分隔线
-        Rectangle {
-            height: Theme.border_width;
-            background: Theme.hairline;
-        }
+        // 保留分隔线的布局高度，实际绘制随下方的明细工具行移动。
+        Rectangle { height: Theme.border_width; }
 
         // —— 下半区：整宽汇总与明细表（ui.md §4.3）——
         anchor := Rectangle { vertical-stretch: 1; }
@@ -699,6 +696,14 @@ export component OverviewView inherits Rectangle {
         reveal: root.reveal;
         collapse_range: anchor.y;
         collapsible: true;
+    }
+    // 贴住覆盖面的上缘，而不是上半区原来的底部。完全延伸时自然裁掉，
+    // 与固定日期栏自身的下边线交接，不在接缝画两条线。
+    Rectangle {
+        y: i-ledger.y - Theme.border_width;
+        width: root.width;
+        height: Theme.border_width;
+        background: Theme.hairline;
     }
     // 请求详情抽屉（ui.md §4.3）：位于概览区最上层，上缘贴日期按钮行下沿，
     // 下缘到窗口底部，左缘与订阅额度左侧分隔线对齐，不随表格延伸变化。

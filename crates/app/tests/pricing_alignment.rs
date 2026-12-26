@@ -1065,7 +1065,7 @@ fn model_row_adjacent_hover_crossfade() {
             "scale={scale} 第 1 行应保持 surface"
         );
 
-        // 移向相邻第 1 行，20 ms 处两行均应处于中间值（离开 300 ms、进入 40 ms）
+        // 移向相邻第 1 行，20 ms 处两行均应处于中间值（离开 200 ms、进入 40 ms）
         move_to(&probe, 130.0, row1_cy);
         advance(20);
         let mid = draw();

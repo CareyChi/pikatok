@@ -2510,7 +2510,7 @@ fn session_tool_row_hover_transitions_smoothly_and_crossfades() {
         assert_eq!(pixel_at(&settled, sample_x, row0_y), hover, "{mode:?}");
         assert_eq!(pixel_at(&settled, sample_x, row1_y), surface, "{mode:?}");
 
-        // 相邻工具行之间交叉渐变：新行进入 40ms，旧行离开 300ms。
+        // 相邻工具行之间交叉渐变：新行进入 40ms，旧行离开 200ms。
         move_to(sample_x, row1_y);
         screen.advance(20);
         let cross = screen.draw();

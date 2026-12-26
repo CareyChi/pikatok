@@ -3371,7 +3371,7 @@ fn verify_plugin_columns_and_right_close(sw: &Rc<MinimalSoftwareWindow>) {
     bridge.join().unwrap();
 }
 
-/// 思考等级悬停浮层（不按下指针）与相邻列表行悬停过渡（进入 40 ms / 离开 300 ms）。
+/// 思考等级悬停浮层（不按下指针）与相邻列表行悬停过渡（进入 40 ms / 离开 200 ms）。
 fn verify_effort_tip_and_row_hover_transitions(
     window: &probe::CollapseProbe,
     sw: &Rc<MinimalSoftwareWindow>,
@@ -3627,15 +3627,15 @@ fn verify_effort_tip_and_row_hover_transitions(
         "进入行在 20ms 时应处于过渡值：{row_bg:?} -> {mid1:?} -> {row_hover:?}"
     );
 
-    advance(now, 140);
-    let (t160_0, t160_1) = sample_rows(sw);
-    assert_eq!(t160_1, row_hover, "进入行在 160ms 时应已到悬停终值（40ms）");
+    advance(now, 80);
+    let (leave_mid, enter_end) = sample_rows(sw);
+    assert_eq!(enter_end, row_hover, "进入行在 100ms 时应已到悬停终值");
     assert!(
-        is_between(t160_0),
-        "离开行在 160ms 时仍应处于过渡值（300ms）：{t160_0:?}"
+        is_between(leave_mid),
+        "离开行在 100ms 时仍应处于过渡值：{leave_mid:?}"
     );
 
-    advance(now, 280);
+    advance(now, 100);
     assert_eq!(sample_rows(sw), (row_bg, row_hover));
 }
 
@@ -4400,6 +4400,36 @@ fn verify_resume_overview_position(sw: &Rc<MinimalSoftwareWindow>) {
     advance(&mut now, 500, true);
     assert_eq!(data.get_list_collapsed(), 0.0, "g2. 返回后收起量应为 0");
     assert_eq!(data.get_list_offset(), 0.0, "g2. 返回后表内偏移应为 0");
+
+    // Esc 先关闭抽屉，不动列表；再按一次才像回顶按钮一样回滚与收回延伸。
+    scroll_down(&mut now, -300.0);
+    let before = (data.get_list_collapsed(), data.get_list_offset());
+    assert!(before.0 > 0.0 && before.1 > 0.0);
+    let escape = || {
+        let text: slint::SharedString = slint::platform::Key::Escape.into();
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+        window
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text });
+        settle(sw);
+    };
+    data.set_drawer_open(true);
+    window.invoke_focus_shortcuts();
+    escape();
+    assert!(!data.get_drawer_open() && !data.get_back_topping());
+    assert_eq!((data.get_list_collapsed(), data.get_list_offset()), before);
+    escape();
+    advance(&mut now, 80, true);
+    assert!(data.get_back_topping() && data.get_list_collapsed() < before.0);
+    advance(&mut now, 100, true);
+    assert_eq!(
+        (data.get_list_collapsed(), data.get_list_offset()),
+        (0.0, 0.0)
+    );
+    escape();
+    assert!(!data.get_back_topping());
 
     // h. 离开概览后改筛选：保留可容纳的位置，缩短到一行时只夹取表内偏移。
     theme.set_reduce_motion(true);

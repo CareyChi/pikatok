@@ -273,9 +273,9 @@ fn toggle_knob_colors_light_and_dark() {
         b: 0xA3,
     };
     let dark_on = Rgb8Pixel {
-        r: 0x13,
+        r: 0x14,
         g: 0x14,
-        b: 0x17,
+        b: 0x16,
     };
     let dark_dim = Rgb8Pixel {
         r: 0x94,
@@ -305,7 +305,7 @@ fn toggle_knob_colors_light_and_dark() {
         );
     }
 
-    // 深色：保持原有圆点颜色（开启为 #131417，关闭与不可用为 #9498A1）。
+    // 深色：开启圆点沿用底色 #141416，关闭与不可用为 #9498A1。
     theme.set_mode(ThemeMode::Dark);
     for (state, enabled, checked, knob_cx, expected) in [
         ("关", true, false, 28.0, dark_dim),
@@ -318,7 +318,7 @@ fn toggle_knob_colors_light_and_dark() {
         assert_eq!(
             px_at(&frame, knob_cx, 30.0),
             expected,
-            "深色开关[{state}]圆点颜色应与原色一致"
+            "深色开关[{state}]圆点颜色应与对应状态一致"
         );
     }
 }

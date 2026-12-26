@@ -657,8 +657,19 @@ fn verify_overview_chart_collapse(adapter: &Rc<MinimalSoftwareWindow>) {
     let upper_y = session.get_section_y();
     let upper_h = session.get_section_height();
     let rest_overlay_y = session.get_overlay_y();
+    let assert_top_edge = |y: f32| {
+        let (_, rgb) = render_rgb(adapter, size, true);
+        let line = probe
+            .global::<overview_collapse_probe::Theme>()
+            .get_hairline();
+        let expected = [line.red(), line.green(), line.blue()];
+        for x in [4, size.width / 2, size.width - 5] {
+            assert_eq!(pixel_at(&rgb, size.width, x, y as u32 - 1), expected);
+        }
+    };
     assert_eq!(upper_h, 176.0);
     assert_eq!(rest_overlay_y, 201.0);
+    assert_top_edge(rest_overlay_y);
     assert_eq!(
         (probe.get_collapsed(), probe.get_chart_height()),
         (0.0, 104.0)
@@ -678,6 +689,7 @@ fn verify_overview_chart_collapse(adapter: &Rc<MinimalSoftwareWindow>) {
     assert_eq!(session.get_section_y(), upper_y);
     assert_eq!(session.get_section_height(), upper_h);
     assert_eq!(session.get_overlay_y(), rest_overlay_y - 60.0);
+    assert_top_edge(session.get_overlay_y());
 
     assert_eq!(wheel(-200.0), (rest_overlay_y, 104.0));
     assert_eq!(session.get_section_y(), upper_y);

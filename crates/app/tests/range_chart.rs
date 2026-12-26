@@ -470,13 +470,15 @@ mod range_chart_probe {
         export component RangeChartProbe inherits Window {
             in property <[RangeBar]> bars: [];
             in property <length> chart_width: 600px;
+            in property <length> chart_top: 0px;
             out property <string> hovered-date: chart.hovered-date;
             width: root.chart_width;
             height: 200px;
             chart := RangeChart {
                 bars: root.bars;
+                y: root.chart_top;
                 width: 100%;
-                height: 100%;
+                height: root.height - root.chart_top;
             }
         }
     }
@@ -602,6 +604,31 @@ fn verify_three_widths_rendering(
             cell_widths.windows(2).all(|pair| pair[0] < pair[1]),
             "窗口变宽时格宽应严格增大: {cell_widths:?}"
         );
+        // 模拟概览约 100 逻辑像素高的图表和半物理像素父原点，逐道数七行之间的空白。
+        for scale in [1.25, 1.75] {
+            probe
+                .window()
+                .dispatch_event(WindowEvent::ScaleFactorChanged {
+                    scale_factor: scale,
+                });
+            let size = PhysicalSize::new((1200.0 * scale) as u32, (200.0 * scale) as u32);
+            adapter.set_size(size);
+            probe.set_chart_top(100.0 + 0.5 / scale);
+            let pixels = render_pixels(&adapter, size);
+            let empty = color_rgb(theme.get_charge_off());
+            let w = size.width as usize;
+            // 中段的格子全部无数据：沿这段扫描避开文字、圆角以及列间空白。
+            let rows = runs(pixels.chunks_exact(w).map(|row| {
+                row[w / 4..w / 2]
+                    .iter()
+                    .any(|p| [p.red, p.green, p.blue] == empty)
+            }));
+            let gap = (theme.get_space_4() * scale / 2.0).round() as usize;
+            assert_eq!(rows.len(), 7, "{scale}× 下应绘制七行");
+            for pair in rows.windows(2) {
+                assert_eq!(pair[1].0 - pair[0].1 - 1, gap, "{scale}× 行间距不均");
+            }
+        }
     })
     .join()
     .unwrap();

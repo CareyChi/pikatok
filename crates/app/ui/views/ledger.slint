@@ -177,6 +177,8 @@ export global LedgerData {
     in-out property <bool> returning-to-page: false;
     // 回到顶部按钮触发的滚动动画是否进行中，由 LedgerView 读写
     in-out property <bool> back_topping: false;
+    // 快捷键由主窗口在其他 Esc 目标之后转发；与筛选重置分开，后者应保持延伸量。
+    in-out property <int> back-top-request: 0;
     // 切换客户端、时间范围、维度或状态筛选时递增；表格直接回顶且延伸量保持不变
     in-out property <int> reset_scroll_seq: 0;
     public function clear-resume() {
@@ -1331,6 +1333,12 @@ export component LedgerView inherits Rectangle {
     }
 
     private property <int> reset_scroll_seq: LedgerData.reset_scroll_seq;
+    private property <int> back-top-request: LedgerData.back-top-request;
+    changed back-top-request => {
+        if root.collapsed > Theme.zero && !root.back_top_collapsing {
+            root.scroll_to_top();
+        }
+    }
     changed reset_scroll_seq => {
         root.reset_scroll_to_top();
     }
@@ -2312,7 +2320,7 @@ export component LedgerView inherits Rectangle {
         background: Theme.hover_surface.mix(Theme.surface, self.hover_t);
         forward-focus: i-top-focus;
         accessible-role: button;
-        accessible-label: @tr("回到顶部");
+        accessible-label: i-top-label.text;
         accessible-action-default => {
             if root.back_top_t > 0 && !root.reading && root.reveal == 0 {
                 root.scroll_to_top();
@@ -2343,7 +2351,7 @@ export component LedgerView inherits Rectangle {
             }
 
             i-top-label := CenterText {
-                text: @tr("回到顶部");
+                text: @tr("回到顶部 (ESC)");
                 color: Theme.text;
                 font-size: Theme.font_size_lg;
                 font-family: Theme.font_ui;

@@ -857,6 +857,11 @@ export component MainWindow inherits Window {
                 if root.active_view == MainView.pricing && PricingData.handle_escape() {
                     return accept;
                 }
+                if root.active_view == MainView.overview && LedgerData.list_collapsed > Theme.zero
+                    && SessionData.progress == 0 {
+                    LedgerData.back-top-request += 1;
+                    return accept;
+                }
                 return reject;
             }
             // 指针释放非输入控件后，本层持有焦点。仅将此时的阅读器切换键交回会话，

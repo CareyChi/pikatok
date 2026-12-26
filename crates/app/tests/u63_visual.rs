@@ -290,7 +290,7 @@ fn check_range_box_frame(
     Ok(((left, right), crossed_gap))
 }
 
-/// 列表行悬停（docs/ui.md §2.3）：进入 40 ms、离开 300 ms。
+/// 列表行悬停（docs/ui.md §2.3）：进入 40 ms、离开 200 ms。
 fn verify_ledger_row_hover(rig: &Rig, win: &MainWindow, scale: f32) {
     let theme = win.global::<Theme>();
     let rest = color(theme.get_row_bg());
@@ -325,16 +325,16 @@ fn verify_ledger_row_hover(rig: &Rig, win: &MainWindow, scale: f32) {
 
     pointer(win, 100., 10.);
     rig.draw((40, 426, 40, 26), scale);
-    rig.advance(200);
+    rig.advance(100);
     let mid = sample();
     assert!(
         distance(hovered, mid) > 0
             && distance(mid, rest) > 0
             && distance(hovered, mid) + distance(mid, rest) == distance(hovered, rest),
-        "移开 200ms 后应处于中间值：{hovered:?} -> {mid:?} -> {rest:?}"
+        "移开 100ms 后应处于中间值：{hovered:?} -> {mid:?} -> {rest:?}"
     );
-    rig.advance(200);
-    assert_eq!(sample(), rest, "移开 400ms 后列表行底色应回到原色");
+    rig.advance(100);
+    assert_eq!(sample(), rest, "移开 200ms 后列表行底色应回到原色");
 }
 fn color(c: slint::Color) -> [u8; 3] {
     [c.red(), c.green(), c.blue()]

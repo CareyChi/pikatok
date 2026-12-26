@@ -26,10 +26,10 @@ export enum ThemeMode {
 
 // —— 浅色令牌（ui.md §2.1 浅色列）——
 export global LightTokens {
-    out property <color> bg: #F7F6F3;
+    out property <color> bg: #F9F8F6;
     out property <color> surface: #FFFFFF;
     out property <color> row_bg: #FFFFFF;
-    out property <color> row_bg_sub: #F7F6F3;
+    out property <color> row_bg_sub: #F9F8F6;
     out property <color> hairline: #E6E3DC;
     out property <color> text: #1C1B19;
     out property <color> text_mid: #4F4B44;
@@ -83,10 +83,10 @@ export global LightTokens {
 
 // —— 深色令牌（ui.md §2.1 深色列）——
 export global DarkTokens {
-    out property <color> bg: #131417;
-    out property <color> surface: #1C1D20;
-    out property <color> row_bg: #131417;
-    out property <color> row_bg_sub: #1C1D20;
+    out property <color> bg: #141416;
+    out property <color> surface: #1D1D1F;
+    out property <color> row_bg: #141416;
+    out property <color> row_bg_sub: #1D1D1F;
     out property <color> hairline: #302E2B;
     out property <color> text: #EDEEF0;
     out property <color> text_mid: #BFC2C8;
@@ -98,8 +98,8 @@ export global DarkTokens {
     out property <color> charge_off: #2B2C2F;
     out property <color> select_soft: #2B2C2F;
     out property <color> quota_track: #2B2C2F;
-    // 深色下沿用原开关开启态圆点颜色（DarkTokens.bg / on_charge）
-    out property <color> toggle_knob: #131417;
+    // 深色下开关开启态圆点与底色相同（DarkTokens.bg / on_charge）
+    out property <color> toggle_knob: #141416;
     out property <color> toggle_knob_border: transparent;
     out property <color> ahead: #F09433;
     out property <color> low: #EE5757;
@@ -399,9 +399,9 @@ export global Theme {
     // U63: all interruptible UI transitions resolve to their endpoint under reduced motion.
     out property <duration> motion_hover: reduce_motion ? 0ms : 120ms;
     out property <duration> motion_hover_in: reduce_motion ? 0ms : 40ms;
-    out property <duration> motion_hover_out: reduce_motion ? 0ms : 300ms;
+    out property <duration> motion_hover_out: reduce_motion ? 0ms : 200ms;
     out property <duration> motion_row_hover_in: reduce_motion ? 0ms : 40ms;
-    out property <duration> motion_row_hover_out: reduce_motion ? 0ms : 300ms;
+    out property <duration> motion_row_hover_out: reduce_motion ? 0ms : 200ms;
     out property <duration> motion_slide: reduce_motion ? 0ms : 240ms;
     out property <duration> motion_chart: reduce_motion ? 0ms : 320ms;
     out property <duration> motion_chart_swap: reduce_motion ? 0ms : 360ms;

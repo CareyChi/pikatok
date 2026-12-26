@@ -204,6 +204,53 @@ fn normalized_lookup_shares_gateway_prices_without_expanding_wildcards() {
 }
 
 #[test]
+fn qualified_floating_alias_keeps_the_bare_price_when_catalog_forms_collide() {
+    use pricing::{MatchKind, ModelMap};
+
+    let priced = |id, rules| {
+        parse_price_table(&document(&[model(id, rules).replace(
+            r#""prices": []"#,
+            r#""prices": [{"from":"2025-01-01","input":"1","output":"2"}]"#,
+        )]))
+        .unwrap()
+    };
+    let official = priced("prism-v4.1-flash-1214", r#""prism-v4.1-flash""#);
+    // 合并时目录层的 id 去掉命名空间，成为和原厂浮动别名同名的隐式 id。
+    let catalog = priced("catalog/prism-v4.1-flash", r#""catalog/prism-v4.1-flash""#);
+    let table = merge_price_layers(&[&official, &catalog]).unwrap();
+    let mut matcher = PriceMatcher::new(Arc::new(table));
+    matcher
+        .add_maps(
+            "mapped",
+            &[ModelMap {
+                name: Some("gateway/prism-v4.1-flash".into()),
+                pattern: None,
+                model: "catalog/prism-v4.1-flash".into(),
+                from: None,
+            }],
+        )
+        .unwrap();
+    let resolve = |plugin, name| matcher.resolve(plugin, name, jiff::Timestamp::MIN);
+    let bare = resolve("", "prism-v4.1-flash").unwrap();
+    assert_eq!(bare.model.id, "prism-v4.1-flash-1214");
+    for raw in ["gateway/prism-v4.1-flash", "other/gateway/PRISM-V4.1-FLASH"] {
+        let hit = resolve("", raw).unwrap();
+        assert_eq!(hit.model.id, bare.model.id);
+        assert_eq!(hit.kind, MatchKind::Normalized);
+        assert!(!hit.is_estimated());
+    }
+    // 完整的命名空间规则、显式插件映射仍优先。近似拼写有歧义或跨档时不猜。
+    let qualified = resolve("", "catalog/prism-v4.1-flash").unwrap();
+    assert_eq!(qualified.kind, MatchKind::Exact);
+    assert_eq!(qualified.model.id, "prism-v4.1-flash");
+    let mapped = resolve("mapped", "gateway/prism-v4.1-flash").unwrap();
+    assert_eq!(mapped.kind, MatchKind::Mapped);
+    assert_eq!(mapped.model.id, qualified.model.id);
+    assert!(resolve("", "gateway/prism-v4_1-flash").is_none());
+    assert!(resolve("", "gateway/prism-v4.1-pro").is_none());
+}
+
+#[test]
 fn user_price_overrides_do_not_introduce_normalized_matches() {
     let baseline =
         parse_price_table(&document(&[model("official", r#""public-v2.1-1214""#)])).unwrap();
@@ -229,6 +276,8 @@ fn user_price_overrides_do_not_introduce_normalized_matches() {
     );
     assert!(matcher.find(None, "other/private_v2-1").is_none());
     assert!(matcher.find(None, "other/private_alias_v2-1").is_none());
+    assert!(matcher.find(None, "other/private-alias-v2.1").is_none());
+    assert!(matcher.find(None, "other/private-test-a").is_none());
 }
 
 #[test]

@@ -11,6 +11,12 @@ use crate::{PriceModel, PriceTable};
 
 type MatchIndex = (usize, usize);
 
+#[derive(Clone, Copy)]
+struct ExactRule {
+    index: MatchIndex,
+    allow_namespace: bool,
+}
+
 // 三种格式显式分开，不将版本号、非法月日或部分日期当作发布日期。
 static DATE_SUFFIX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"-([0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{4})\z").unwrap());
@@ -108,7 +114,7 @@ pub struct PriceMatcher {
     links: HashMap<String, Option<usize>>,
     parsed: crate::model_name::Index,
     table: Arc<PriceTable>,
-    exact: HashMap<String, MatchIndex>,
+    exact: HashMap<String, ExactRule>,
     prefixes: Vec<(String, MatchIndex)>,
     separated: HashMap<String, Option<MatchIndex>>,
     dated: HashMap<String, MatchIndex>,
@@ -142,9 +148,9 @@ impl PriceMatcher {
                 if let Some(prefix) = key.strip_suffix('*') {
                     prefixes.push((prefix.to_owned(), index));
                 } else {
-                    if eligible.contains(&key)
-                        || (rule_index == model.matches.len() && !eligible.is_empty())
-                    {
+                    let allow_namespace = eligible.contains(&key)
+                        || (rule_index == model.matches.len() && !eligible.is_empty());
+                    if allow_namespace {
                         let tail = key.rsplit('/').next().unwrap();
                         separated
                             .entry(tail.replace(['.', '_', ' '], "-"))
@@ -171,10 +177,14 @@ impl PriceMatcher {
                                 .or_insert((index, rank));
                         }
                     }
+                    let rule = ExactRule {
+                        index,
+                        allow_namespace,
+                    };
                     if rule_index == model.matches.len() {
-                        exact.entry(key).or_insert(index);
+                        exact.entry(key).or_insert(rule);
                     } else {
-                        exact.insert(key, index);
+                        exact.insert(key, rule);
                     }
                 }
             }
@@ -309,6 +319,19 @@ impl PriceMatcher {
             return None;
         }
         let tail = key.rsplit('/').next()?;
+        // 仅多了命名空间时，采用裸名明确命中的可信 ID / 别名。先折叠分隔符
+        // 会把另一条目的近似拼写也引进来，甚至让已知别名变成歧义。不要扩展通配规则。
+        if tail != key
+            && let Some(rule) = self.exact.get(tail).filter(|rule| rule.allow_namespace)
+        {
+            let (model, rule) = self.entry(rule.index);
+            return Some(ModelMatch {
+                model,
+                rule,
+                kind: MatchKind::Normalized,
+                estimated: false,
+            });
+        }
         let separated = tail.replace(['.', '_', ' '], "-");
         let form = normalized(key).0;
         let index = if let Some(index) = self.separated.get(&separated) {
@@ -386,7 +409,7 @@ impl PriceMatcher {
     fn find_form(&self, value: &str) -> Option<(&PriceModel, &str)> {
         self.exact
             .get(value)
-            .copied()
+            .map(|rule| rule.index)
             .or_else(|| {
                 self.prefixes
                     .iter()
