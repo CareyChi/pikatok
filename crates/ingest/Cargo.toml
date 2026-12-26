@@ -12,7 +12,7 @@ model = { path = "../model" }
 notify = "9"
 plugin = { path = "../plugin" }
 regex = "1"
-rusqlite = { version = "0.32", features = ["bundled", "functions"] }
+rusqlite = { version = "0.32", features = ["bundled", "functions", "hooks"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"

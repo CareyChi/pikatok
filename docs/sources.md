@@ -31,6 +31,7 @@
 | `deepseek-harness` | DeepSeek Harness | jsonl（含 zstd） | — | 已核实（2026-12-07，客户端版本未核实） |
 | `raccoon-work` | 商汤小浣熊 | jsonl | — | 已核实（2026-12-10，Windows 客户端 1.3.0） |
 | `box-agent` | Box-Agent | jsonl | — | 已核实（2026-12-10，Windows CLI，版本未核实） |
+| `command-code` | Command Code（CLI 与桌面共用） | jsonl、json（会话元数据） | — | 已核实（2026-12-26，Windows 本机字段结构，独立导入待 CI） |
 
 ### 2.0 耗时与首字时间
 
@@ -55,7 +56,7 @@
 | `opencode` | assistant 消息的 `time.streamed - time.created`，首字为 `time.firstToken - time.created`；不用含工具完成时间的 `time.completed` | [OpenCode 会话消息定义](https://github.com/anomalyco/opencode/blob/c75f361/packages/schema/src/session-message.ts#L245-L255)，官方源码核实，未实机验证新增字段 |
 | `oh-my-pi` | assistant 消息的 `duration`、`ttft`（毫秒） | [Oh My Pi 消息类型](https://github.com/can1357/oh-my-pi/blob/b5d5c07/packages/ai/src/types.ts#L1927-L1929)、[会话持久化](https://github.com/can1357/oh-my-pi/blob/b5d5c07/packages/coding-agent/src/session/session-manager.ts#L4500-L4511)，官方源码核实，未实机验证新增字段 |
 
-`gemini-cli`、`qoder-cn` 的已核实资料不足以关联同请求的开始时刻；`grok-build` 的 `turn_completed.modelUsage` 是按轮及模型汇总的用量；`deepseek-harness` 的内部请求起止事件不能证明写入可关联日志（其流片段起点不含首字等待）。这四个插件不补录推测时长，旧格式或缺少可验证字段的记录同样保持无计时。
+`gemini-cli`、`qoder-cn` 的已核实资料不足以关联同请求的开始时刻；`grok-build` 的 `turn_completed.modelUsage` 是按轮及模型汇总的用量；`deepseek-harness` 的内部请求起止事件不能证明写入可关联日志（其流片段起点不含首字等待）。这四个插件不补录推测时长，旧格式或缺少可验证字段的记录同样保持无计时。后续新增的 `command-code` 未核实单请求计时字段，也不估算速率。
 
 ### 2.1 `claude-code`
 
@@ -323,6 +324,7 @@
 | `deepseek-harness` | `type = "session/title"` 的 `data.title`，不取 `session/title-llm-request` | `user/message` 的 `data.content`；父标识取会话头的 `parentSession`。明文、zstd 使用相同记录结构。 |
 | `raccoon-work` | 不用 `session.start` 的固定 `data.title` | 只取 `turn.input` 的 `data.content`、`data.prompt` 或 `data.title` 作为提示词短名。 |
 | `box-agent` | 不用 `llm.request` 的固定 `data.title` | 真实 `turn.input.data.content` 提供短名。 |
+| `command-code` | JSONL `session_info.name`、独立会话元数据名称 | 真实用户角色且 `message.meta.source=user` 的文本块提供短名；父关系取 `parentSessionId`，不读桌面索引。核实日期 2026-12-26。 |
 | `claude-code` | `ai-title.aiTitle`、`custom-title.customTitle`；不用 `agent-name`、`last-prompt`、`slug` | 首条 `user.message.content` 字符串或文本块；忽略工具返回与注入提醒。 |
 | `pi` | `type = "session_info"` 的 `name`；不用 `compaction.summary` | `type = "message"` 且 `message.role = "user"` 的首条真实输入。 |
 | `opencode` | `session_v2.title`，不取 `slug` | `session_message` 中用户消息的 `data.text`；父标识取 `session_v2.parent_id`。 |
@@ -344,6 +346,7 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | Antigravity | USER_INPUT、PLANNER_RESPONSE 及其 tool_calls、GENERIC；无调用 id 的工具按轮内顺序配对 |
 | CodeBuddy、WorkBuddy | message、reasoning、function_call、function_call_result；主文件优先于 subagents |
 | Kimi Code、DeepSeek Harness | 前者 agent.message.appended 中的完整消息；后者 user/message、assistant/message、tool/call、tool/result，不从上下文重放或请求快照重复取消息 |
+| Command Code | 项目会话 JSONL 中的真实用户消息、助手文本及工具调用和结果；桌面索引不再重复读取同一会话。 |
 | MCode、OpenCode | 分别从 local_runtime_message_rows 与 session_message 按 session_id 绑定参数，按记录序号稳定读取；只读，不把相邻会话放进结果 |
 | Gemini CLI | 本机**未实机核实**。参考[官方 ChatRecordingTypes](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/services/chatRecordingTypes.ts)；按 user/gemini、content、thoughts 与 toolCalls 映射，JSONL 与旧版 messages 数组都有虚构样本。按[官方记录读取器](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/services/chatRecordingService.ts)的语义处理同标识替换、内容/工具结果补丁、批量删除、重排和撤回，并支持初始与新版消息数组快照，其他元数据不展示 |
 
@@ -361,7 +364,23 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | `qoder-cn` | 文件内 `runtime-config` 的 `/reasoningEffort` |
 | `antigravity` | 取原始模型名末尾的最后一个强度词（`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`thinking`），该客户端固定附加，只拆一个；`minimal`、`max`、`thinking` 未在本机日志中见到。没有强度词时不拆 |
 
-其他插件不填强度。`box-agent`、`raccoon-work` 的会话标识取顶层 `/session_id`。记录内没有会话标识的 `antigravity`、`kimi-code` 从声明路径中的会话目录名取得标识，不取项目目录或请求 ID。
+后续新增的 `command-code` 直接取助手记录顶层 `/effort`（存在时）。其他插件不填强度。`box-agent`、`raccoon-work` 的会话标识取顶层 `/session_id`。记录内没有会话标识的 `antigravity`、`kimi-code` 从声明路径中的会话目录名取得标识，不取项目目录或请求 ID。
+
+### 2.21 `command-code`
+
+- 2026-12-26 本机 Windows 结构核实：桌面线程索引中 41/41 个 transcript 标识对应 CLI 的项目 JSONL 会话；桌面与 CLI 对这些会话共用记录，接入一个插件，不重复计量索引。
+- 安装标志：PATH 的 `commandcode` 与 Windows 卸载登记 Command Code。数据根按 `HOME`、`USERPROFILE` 和系统用户主目录解析 `.commandcode/projects`，保留所有实际存在的候选，由本体去重相同物理根；按项目目录查找 UUID 命名的 `.jsonl` 及其 `.meta.json`，不扫描装有其他软件的盘符。
+- JSONL `type=message`、`message.role=assistant` 且具有真正用量时才计入，模型、强度、请求完成时刻分别为顶层 `model`、`effort`、`timestamp`。会话头提供会话标识与工作目录；会话标题、父会话从同一日志及经过验证的元数据按 §5.2 取值。
+- `usage.inputTokens` 是含缓存读写的总输入，扣去 `cacheReadTokens` 与 `cacheWriteTokens` 为未缓存输入；长时缓存写入为总写入的子集；`usage.outputTokens` 映射输出。缺失的可选缓存字段沿用标准用量口径。使用稳定的 `message.meta.messageId` 合并 fork/clone 的历史副本，旧格式回退为真实 entry id 和原始时间；不将整会话或工具汇总重复计入。
+- 日志的 `costUsd` 是客户端估算，部分精度超出现有单位，不冒充实扣金额；价格按本体全局规则计算。没有可靠的请求时长及首字字段，不给出猜测速率。无账户额度接入，G39/P14 保留独立。
+- 全部入库测试样本为虚构；仅核对实际来源结构，未运行本机导入或真正账户测试。
+
+### 2.22 豆包工作桌面及 CLI（调查结论，不适配）
+
+- 桌面 2.42.5 的本机日志根位于 `{local_data}/DoubaoWork/User Data/<profile>/.doubaowork/agent_mode/workspace/.sessions/<session>/agents/<agent>/system/trajectory.jsonl`；CLI 2.42.1 独立位于 `{local_data}/doubao_cli`，其中 `agent_mode/*/workspace/.sessions/*/agents/*/system/trajectory.jsonl` 同样是角色及工具轨迹。两套目录不同，不据此推断账户计量独立。
+- 桌面的 IndexedDB `context_window_usage` 存在系统提示、消息、工具、技能等占用及窗口容量字段，但未找到逐请求实际输入、输出、缓存及可靠计费字段。CLI 的 `usedTokens` 同样表示上下文占用，不是实际用量；问答导出不含可靠计量。
+- 社区实现 [token-monitor 的来源调查](https://github.com/Javis603/token-monitor/issues/586)、[loongsuite-pilot 的 Windows/macOS 实测](https://github.com/alibaba/loongsuite-pilot/blob/main/docs/doubao-work.md)、[token-watcher 的估算规则](https://github.com/luwill/token-watcher/blob/main/src/collectors/doubao.js) 也说明上下文占用不能直接作为逐请求账本；[CLI 日志结构调查](https://github.com/deepcoldy/botmux/blob/master/docs/doubao.en.md) 与 [ACP 集成调查](https://github.com/BytePioneer-AI/codex-host/blob/main/docs/harnesses/doubao/doubao-harness-integration.md) 未提供真实用量出口。账户额度是否可查与本地逐请求计量是不同问题。
+- 用户于 2026-12-26 决定不适配豆包，不发布空插件，不把上下文占用伪作 token 消耗。本次结构调查不能代表其他版本不存在真实用量。没有读取或迁移凭据。
 
 ## 3. 额度插件
 
@@ -499,6 +518,7 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | `ollama-cloud` | [直链](https://raw.githubusercontent.com/ollama/ollama/main/docs/favicon.svg) | 128 px、透明底 | 单色 | 官方羊驼矢量改纯黑渲染 | 2026-12-22 |
 | `opencode` | [直链](https://opencode.ai/apple-touch-icon-v3.png) | 128 px、透明底 | 单色 | 按官方图标几何重绘方框，去黑底，内块用 42% alpha | 2026-12-22 |
 | `openrouter` | [直链](https://openrouter.ai/favicon/glyph.png) | 128 px、透明底 | 单色 | 黑色圆角底板按亮度抠除，白色图形转纯黑 | 2026-12-22 |
+| `command-code` | 未有合规图标素材 | 字母标 CC | — | 采用既有字母标回退，不仿造品牌图标 | 2026-12-26 |
 | `pi` | [直链](https://pi.dev/favicon.svg) | 128 px、透明底 | 单色 | 官方矢量纯黑渲染 | 2026-12-22 |
 | `qoder-cn` | [直链](https://qoder.com/favIcon.svg) | 128 px、透明底 | 单色 | 去浅灰底板，图形矢量纯黑渲染 | 2026-12-22 |
 | `raccoon-work` | [直链](https://sta-volc.xiaohuanxiong.com/raccoon-website/prod/mime-v1/favicon.svg) | 128 px、透明底 | 单色 | 只渲染藏青路径并改纯黑，白色部分镂空 | 2026-12-22 |
@@ -544,6 +564,7 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | `box-agent` | 无自家公开按量价 | 多供应商 CLI；原有嵌入价仅对本插件补充，不推广成其他来源的正式价 |
 | `newapi`、`sub2api` | 无统一公开按量价 | 自建网关；各运营实例独立配渠道/倍率，不能认定任一网站报价适用于所有部署 |
 | `pi`、`oh-my-pi` | 无自家公开按量价 | 通用自带密钥客户端，不运营一个覆盖所有支持模型的统一售价 |
+| `command-code` | 未核实可独立作为公开按量价的来源 | 客户端内部费用估算不作实扣价格，使用既有价格表匹配真实模型 ID |
 | `lang-en` | 不适用 | 界面语言包，不承载用量或价格 |
 
 内置通用官方来源另有 [BytePlus ModelArk](https://docs.byteplus.com/en/docs/modelark/model-pricing?redirect=1)。没有对应的内置客户端插件，不冒用别家清单。报价来自内嵌 JSON 中的 Markdown，限定 ByteDance、文本 Standard、128K/256K；不视其他厂商为 BytePlus 原厂。原官网按量来源、后备映射和抓取规则由声明数据控制，不按用户账户或设备来选。

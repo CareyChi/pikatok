@@ -3301,6 +3301,14 @@ fn verify_plugin_columns_and_right_close(sw: &Rc<MinimalSoftwareWindow>) {
         position: LogicalPosition::new(1.0, 1.0),
     });
     let assert_aligned = |tag: &str, hidden: (bool, bool)| {
+        let plugin = client_bar.get_selected_plugin_id();
+        for row in data.get_requests().iter().filter(|row| row.row_kind == 1) {
+            assert!(!row.model_plugin_id.is_empty(), "{tag}：退场不能清空行身份");
+            assert_eq!(row.suppress_model_icon, !plugin.is_empty(), "{tag}");
+            if !plugin.is_empty() {
+                assert_eq!(row.model_plugin_id, plugin, "{tag}");
+            }
+        }
         assert_eq!(
             (data.get_hide_input(), data.get_hide_cache_write()),
             hidden,

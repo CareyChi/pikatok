@@ -187,6 +187,94 @@ impl Discovery {
         std::mem::take(&mut inner.errors)
     }
 
+    /// 安装标志之外的新用量活动探测。复用正常发现的根解析、glob 和排除规则，
+    /// 只返回有限范围内的候选文件；超限或失败不构成安装/卸载证据。
+    pub(crate) fn usage_probe_files(
+        &self,
+        usage_streams: &[&str],
+        deadline: std::time::Instant,
+    ) -> Vec<DiscoveredFile> {
+        const ENTRY_LIMIT: usize = 4096;
+        let inner = self.inner.read().expect("根目录锁被破坏");
+        let mut files = Vec::new();
+        let mut remaining = ENTRY_LIMIT;
+        for source in &inner.sources {
+            let is_usage = |matcher: &Matcher| usage_streams.contains(&matcher.id.as_str());
+            for root in &source.roots {
+                if remaining == 0 || std::time::Instant::now() >= deadline {
+                    return files;
+                }
+                if !source
+                    .streams
+                    .iter()
+                    .any(|s| is_usage(s) && root_applies(s, root))
+                {
+                    continue;
+                }
+                let Ok(canonical) = std::fs::canonicalize(&root.path) else {
+                    continue;
+                };
+                if root.file {
+                    remaining -= 1;
+                    let _ = add_file(
+                        &mut files,
+                        source,
+                        root,
+                        &canonical,
+                        &root.path,
+                        Path::new("."),
+                        None,
+                    );
+                    continue;
+                }
+                let mut stack = vec![canonical.clone()];
+                while let Some(dir) = stack.pop() {
+                    let Ok(entries) = std::fs::read_dir(dir) else {
+                        continue;
+                    };
+                    for entry in entries {
+                        if remaining == 0 || std::time::Instant::now() >= deadline {
+                            return files;
+                        }
+                        remaining -= 1;
+                        let Ok(entry) = entry else { continue };
+                        let Ok(ty) = entry.file_type() else { continue };
+                        let path = entry.path();
+                        let Ok(relative) = path.strip_prefix(&canonical) else {
+                            continue;
+                        };
+                        if ty.is_dir() && !ty.is_symlink() {
+                            if source.streams.iter().any(|s| {
+                                is_usage(s)
+                                    && root_applies(s, root)
+                                    && s.directories.is_match(relative)
+                            }) && std::fs::canonicalize(&path).is_ok_and(|actual| actual == path)
+                            {
+                                stack.push(path.clone());
+                            }
+                        } else if (ty.is_file() || ty.is_symlink())
+                            && source
+                                .streams
+                                .iter()
+                                .any(|s| is_usage(s) && applies(s, root, relative))
+                        {
+                            let _ = add_file(
+                                &mut files,
+                                source,
+                                root,
+                                &canonical,
+                                &root.path.join(relative),
+                                relative,
+                                Some(&entry),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        files
+    }
+
     pub fn list_files(&self) -> Result<Vec<DiscoveredFile>, IngestError> {
         self.list_files_inner(None, None)
     }

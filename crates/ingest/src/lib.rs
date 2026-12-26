@@ -7,6 +7,8 @@ mod sqlite_proto;
 mod sqlite_reader;
 pub mod transcript;
 mod types;
+mod usage_probe;
+pub use usage_probe::{UsageProbeCache, has_recent_usage};
 
 pub use decompress::{
     MAX_COMPRESSED_JSONL_BYTES, MAX_JSON_DOC_BYTES, read_decompressed, read_decompressed_limited,

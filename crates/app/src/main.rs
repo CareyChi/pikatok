@@ -122,7 +122,8 @@ fn forward_writes(writer: Sender<model::WriteRequest>) -> io::Result<WriteForwar
                             } else {
                                 PluginWrite::Other
                             }),
-                            model::WriteRequest::PluginRegistered { .. } => {
+                            model::WriteRequest::PluginRegistered { .. }
+                            | model::WriteRequest::PluginUsageDiscovered { .. } => {
                                 Some(PluginWrite::Detection)
                             }
                             _ => None,

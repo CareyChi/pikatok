@@ -1,0 +1,6 @@
+{"type":"session","version":3,"id":"10000000-0000-4000-8000-000000000001","timestamp":"2026-01-01T00:00:00Z","cwd":"/synthetic/orchard"}
+{"type":"message","timestamp":"2026-01-01T00:00:01Z","id":"fixture-1","message":{"role":"user","meta":{"source":"tool","isMeta":false},"content":[{"type":"text","text":"synthetic tool text"}]}}
+{"type":"message","timestamp":"2026-01-01T00:00:02Z","id":"fixture-2","message":{"role":"user","meta":{"source":"user","isMeta":true},"content":[{"type":"text","text":"hidden synthetic text"}]}}
+{"type":"message","timestamp":"2026-01-01T00:00:03Z","id":"fixture-3","message":{"role":"user","meta":{"source":"user","isMeta":false},"content":[{"type":"text","text":"  Inspect  the orange  grove  "}]}}
+{"type":"message","timestamp":"2026-01-01T00:00:04Z","id":"fixture-4","message":{"role":"user","meta":{"source":"user","isMeta":false},"content":[{"type":"text","text":"later input"}]}}
+{"type":"session_info","name":"Synthetic orange grove","timestamp":"2026-01-01T00:00:05Z"}

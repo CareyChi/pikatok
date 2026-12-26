@@ -21,6 +21,27 @@ pub fn read_sqlite(
     prev_cursor: Option<&serde_json::Value>,
     visit: &mut dyn FnMut(Item<'_>) -> Result<(), IngestError>,
 ) -> Result<ReadResult, IngestError> {
+    read_sqlite_until(
+        path,
+        query,
+        cursor_column,
+        json_columns,
+        prev_cursor,
+        None,
+        visit,
+    )
+}
+
+/// 仅短时用量活动探测使用截止时间；正常导入仍使用原语义。
+pub(crate) fn read_sqlite_until(
+    path: &Path,
+    query: &str,
+    cursor_column: &str,
+    json_columns: &[String],
+    prev_cursor: Option<&serde_json::Value>,
+    deadline: Option<std::time::Instant>,
+    visit: &mut dyn FnMut(Item<'_>) -> Result<(), IngestError>,
+) -> Result<ReadResult, IngestError> {
     let mut result = ReadResult {
         status: ReadStatus::Done,
         reset: false,
@@ -56,6 +77,9 @@ pub fn read_sqlite(
         }
         Err(error) => return Err(error.into()),
     };
+    if let Some(deadline) = deadline {
+        conn.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
+    }
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     crate::sqlite_proto::register(&conn)?;
     let mut stmt = match prepare_query(&conn, query) {

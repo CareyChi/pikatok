@@ -342,6 +342,10 @@ pub enum WriteRequest {
         id: String,
         installed: Option<bool>,
     },
+    /// 已核实本次运行中的新用量活动，仅启用自动管理且停用的内置插件。
+    PluginUsageDiscovered {
+        id: String,
+    },
     PluginState {
         id: String,
         patch: PluginPatch,

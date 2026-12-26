@@ -294,6 +294,7 @@ pub fn eval(expr: &Expr, scope: &Scope) -> Result<Value, EvalError>;
 | E18 | 内部名称映射 | [plugin-spec.md](plugin-spec.md) §10.6 `[[pricing.model_map]]` 的类型、校验、结构描述；`qoder-cn`、`box-agent`、`raccoon-work` 的内嵌价格改为映射，去掉 WorkBuddy、CodeBuddy 对 `model` 的改写；D233 | 单测：校验失败用例、按时刻换指、捕获组；内置插件样本 | ✔ 完成 |
 | E19 | 独立请求计时清单 | [plugin-spec.md](plugin-spec.md) §4.1–§4.3、§5.3、§11；缺省普通根与显式计时专属根、SQLite/未压缩 JSONL 格式及输出校验、摘要与 schema | 旧清单兼容、普通/计时隔离、摘要不触发用量重读、授权与结构校验 | 进行中 |
 | E20 | 内置插件独立计时覆盖 | [sources.md](sources.md) §2.0、§2.8；核对全部 17 个用量插件，AGY、MCode、OpenCode、Oh My Pi 新增独立计时流；其他四个未证实单请求时长者不填 | 虚构样本核对精确/唯一关联、计时缺失与冲突，原用量规则、去重摘要及非计时账本不变 | 进行中 |
+| E21 | 无安装标志的新用量发现 | [plugin-spec.md](plugin-spec.md) §3.1.1、[data-model.md](data-model.md)；D261 | 已授权内置自动停用 agent，在声明根里有限探测新有效用量才启用；旧日志、无效格式、手动关闭、未授权和卸载残留不触发；探测不导入用量，正常扫描与检测保持原行为；完整负命中的签名缓存有界、到期及变更失效，失败和部分结果不缓存 | 进行中 |
 
 ## 4. 用量引擎（ingest crate）
 
@@ -581,6 +582,7 @@ pub enum QuotaOutcome {
 | G43 | `claude-code`、`codebuddy`、`workbuddy`、`qoder-cn`、`pi`、`deepseek-harness`、`opencode`、`mcode` | 从用量记录提取既有 `session_title`（K12）；独立名称及父关系见 G44 | ✔ 完成 |
 | G44 | 有本机结构依据的内置用量插件 | 按 [sources.md](sources.md) §2.19 声明可核实的真实标题、首条用户提示词及父会话；同步访问声明与虚构样本，无可靠字段不猜 | ✔ 完成 |
 | G45 | 会话强度与定价来源 | [sources.md](sources.md) §2、§5；核实逐轮 effort 的声明与样本，逐插件登记公开定价源或缺少声明的原因 | 来源回放与虚构样本相符，不推测会话级强度、不收录网页原文 | 进行中 |
+| G46 | `command-code` | 桌面与 CLI 共用日志的用量、会话名和按需会话内容；[sources.md](sources.md) §2.21，D262；不包含 G39 额度；虚构样本、内置插件和语言检查交 CI，本机仅结构核实 | 进行中 |
 | G35 | `zhipu-balance` | 余额 | 未开始 |
 | G36 | `zenmux` | 订阅窗口 | ✔ 完成 |
 | G37 | `opencode-go` | 用量窗口 | 未开始 |

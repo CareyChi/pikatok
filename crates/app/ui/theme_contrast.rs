@@ -365,7 +365,7 @@ fn 主题令牌_与设计文档一致() {
     );
     assert_eq!(
         theme.get_tier_mid(),
-        slint::Color::from_argb_u8(0xFF, 0x73, 0xA3, 0x10)
+        slint::Color::from_argb_u8(0xFF, 0x7F, 0xA0, 0x39)
     );
     assert_eq!(
         theme.get_ahead(),
@@ -377,15 +377,15 @@ fn 主题令牌_与设计文档一致() {
     );
     assert_eq!(
         theme.get_quota_ok(),
-        slint::Color::from_argb_u8(0xFF, 0x1D, 0xA7, 0x65)
+        slint::Color::from_argb_u8(0xFF, 0x3B, 0xA7, 0x74)
     );
     assert_eq!(
         theme.get_quota_ahead(),
-        slint::Color::from_argb_u8(0xFF, 0xE1, 0x78, 0x0E)
+        slint::Color::from_argb_u8(0xFF, 0xEA, 0x73, 0x2E)
     );
     assert_eq!(
         theme.get_quota_low(),
-        slint::Color::from_argb_u8(0xFF, 0xDF, 0x41, 0x41)
+        slint::Color::from_argb_u8(0xFF, 0xEE, 0x5A, 0x5A)
     );
     // ui.md §2.1：深色列
     theme.set_mode(ThemeMode::Dark);
@@ -556,7 +556,7 @@ fn 主题令牌_新增颜色与设计文档一致() {
     );
     assert_eq!(
         theme.get_tier_mid(),
-        slint::Color::from_argb_u8(0xFF, 0x73, 0xA3, 0x10)
+        slint::Color::from_argb_u8(0xFF, 0x7F, 0xA0, 0x39)
     );
     assert_eq!(
         theme.get_heat_1(),

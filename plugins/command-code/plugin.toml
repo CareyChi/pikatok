@@ -1,0 +1,138 @@
+#:schema ../plugin.schema.json
+[plugin]
+api_version = 1
+min_app = "0.1.0"
+id = "command-code"
+name = "Command Code"
+badge = "CC"
+version = "1.0.0"
+kind = "agent"
+notes = "CLI 与桌面端共用项目会话记录；不重复采集桌面索引。费用按宿主价格表计算，无请求计时时不显示速率。"
+
+[detect]
+commands = ["commandcode"]
+windows_apps = ["Command Code", "Command Code *"]
+
+# CLI 从 HOME、USERPROFILE、OS home 依次取首个值；桌面端独立使用 OS home。
+# 两类客户端可以同时存在，故保留所有存在的候选；宿主合并相同目录。
+[[root]]
+path = "{env:HOME}/.commandcode/projects"
+
+[[root]]
+path = "{env:USERPROFILE}/.commandcode/projects"
+
+[[root]]
+path = "{home}/.commandcode/projects"
+
+[[stream]]
+id = "sessions"
+globs = ["*/????????-????-????-????-????????????.jsonl"]
+format = "jsonl"
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "session" }]
+set = { session = { path = "/id" }, cwd = { path = "/cwd" } }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "session_info" }, { path = "/name", matches = '\S' }]
+set = { title = { path = "/name" } }
+[stream.rule.session_info]
+session = { ctx = "session" }
+title = { path = "/name" }
+time = { path = "/timestamp", time = "rfc3339" }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "message" }, { path = "/message/role", eq = "user" }, { path = "/message/meta/source", eq = "user" }, { path = "/message/meta/isMeta", ne = true }, { path = "/message/content/0", exists = true }]
+[stream.rule.session_info]
+session = { ctx = "session" }
+prompt = { find = { path = "/message/content" }, where = [{ path = "/type", eq = "text" }, { path = "/text", matches = '\S' }, { not = { path = "/text", matches = '(?i)^\s*(?:</?(?:environment_context|environment_details|system[-_]reminder|system-instruction|command-(?:name|message|args)|local-command-[\w-]+|tool(?:_result|_response)|ide_(?:opened_file|selection|open_info)|attached_files|file_contents|user_info|workspace_context|turn_aborted|agent-instructions|instructions|subagent_notification|skill|skills_instructions|permissions instructions|app-context|open_files|environment|runtime_context)\b|#\s*AGENTS\.md\s+instructions\b|\[Request interrupted by user\b|This session is being continued from a previous conversation\b|This is the .*environment context\b)' } }], value = "/text" }
+time = { path = "/timestamp", time = "rfc3339" }
+
+# fork / clone 会原样复制历史消息；不同文件中同一个 messageId 只能收费一次。
+# 老记录缺少 messageId 或为无效空白时，组合非空短 entry id 和原始写入时间，而不是单用 32 位 id。
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "message" }, { path = "/message/role", eq = "assistant" },
+  { path = "/usage/inputTokens", ge = 0 }, { path = "/usage/outputTokens", ge = 0 },
+]
+emit.dedup = [{ first = [{ regex = { path = "/message/meta/messageId" }, pattern = '\A\S+\z' }, { concat = [{ const = "entry:" }, { regex = { path = "/id" }, pattern = '\A\S+\z' }, { const = ":" }, { path = "/timestamp" }] }] }]
+emit.timestamp = { path = "/timestamp", time = "rfc3339" }
+emit.model = { path = "/model" }
+emit.effort = { path = "/effort" }
+emit.session = { ctx = "session" }
+emit.session_title = { ctx = "title" }
+emit.cwd = { ctx = "cwd" }
+# inputTokens 含读写缓存；写入量包含 1h 子集。5m = max(total-1h,0)，1h = total-5m。
+set = { write_short = { max = [{ const = 0 }, { sub = [{ path = "/usage/cacheWriteTokens", default = 0 }, { path = "/usage/cacheWriteTokens1h", default = 0 }] }] } }
+emit.input = { max = [{ const = 0 }, { sub = [{ path = "/usage/inputTokens" }, { sum = [{ path = "/usage/cacheReadTokens", default = 0 }, { path = "/usage/cacheWriteTokens", default = 0 }] }] }] }
+emit.cache_read = { path = "/usage/cacheReadTokens" }
+emit.cache_write_5m = { ctx = "write_short" }
+emit.cache_write_1h = { sub = [{ path = "/usage/cacheWriteTokens", default = 0 }, { ctx = "write_short" }] }
+emit.output = { path = "/usage/outputTokens" }
+
+# 可选的原生元数据文件。它可能只有 model / traceIds；只有标题/父关系才有输出。
+# 不读桌面 SQLite、提示历史、checkpoint、凭据、分享文件或其它项目文件。
+[[stream]]
+id = "metadata"
+globs = ["*/????????-????-????-????-????????????.meta.json"]
+format = "json"
+records = ""
+
+[[stream.rule]]
+when = [{ any = [{ path = "/title", matches = '\S' }, { path = "/parentSessionId", matches = '\S' }] }]
+[stream.rule.session_info]
+session = { regex = { file = "stem" }, pattern = '^([^.]+)\.meta$', group = 1 }
+title = { path = "/title" }
+parent = { path = "/parentSessionId" }
+
+# 正文仅在用户打开该会话时由宿主按需投影，不读取签名或序列化图片。
+[[transcript]]
+stream = "sessions"
+kind = "user"
+when = [{ path = "/type", eq = "message" }, { path = "/message/role", eq = "user" }, { path = "/message/meta/source", ne = "tool" }]
+each = { path = "/message/content", where = [{ path = "/type", eq = "text" }] }
+text = { item = "/text" }
+time = { path = "/timestamp" }
+injected = { path = "/message/meta/isMeta" }
+
+[[transcript]]
+stream = "sessions"
+kind = "assistant"
+when = [{ path = "/type", eq = "message" }, { path = "/message/role", eq = "assistant" }]
+each = { path = "/message/content", where = [{ path = "/type", eq = "text" }] }
+text = { item = "/text" }
+time = { path = "/timestamp" }
+model = { path = "/model" }
+effort = { path = "/effort" }
+
+[[transcript]]
+stream = "sessions"
+kind = "thinking"
+when = [{ path = "/type", eq = "message" }, { path = "/message/role", eq = "assistant" }]
+each = { path = "/message/content", where = [{ path = "/type", eq = "thinking" }] }
+text = { item = "/thinking" }
+time = { path = "/timestamp" }
+model = { path = "/model" }
+effort = { path = "/effort" }
+
+[[transcript]]
+stream = "sessions"
+kind = "tool_call"
+when = [{ path = "/type", eq = "message" }, { path = "/message/role", eq = "assistant" }]
+each = { path = "/message/content", where = [{ path = "/type", eq = "tool_use" }] }
+tool_id = { item = "/id" }
+tool_name = { item = "/name" }
+tool_args = { item = "/input" }
+time = { path = "/timestamp" }
+model = { path = "/model" }
+effort = { path = "/effort" }
+
+[[transcript]]
+stream = "sessions"
+kind = "tool_result"
+when = [{ path = "/type", eq = "message" }, { path = "/message/role", eq = "user" }]
+each = { path = "/message/content", where = [{ path = "/type", eq = "tool_result" }] }
+tool_id = { item = "/tool_use_id" }
+text = { item = "/content" }
+failed = { item = "/is_error" }
+time = { path = "/timestamp" }

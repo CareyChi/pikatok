@@ -30,7 +30,7 @@
 | --- | --- | --- |
 | `id` | TEXT PK | 插件 id |
 | `enabled` | INTEGER | 0 / 1；有安装声明的内置 agent 首次按检测结果，其余内置缺省 1；用户插件仍须批准。仅额度插件不以此列决定可用性，保留旧值，不做启停迁移（[plugin-spec.md](plugin-spec.md) §2） |
-| `enabled_origin` | TEXT | auto 跟随安装；user 保留手动选择。迁移时原 0 → user、原 1 → auto |
+| `enabled_origin` | TEXT | auto 跟随安装，或由运行期间可核实的新用量活动自动启用；user 保留手动选择。迁移时原 0 → user、原 1 → auto |
 | `last_detected` | INTEGER NULL | 最近一次已确认的安装状态。命中立即确认，连续两个周期缺失才确认未安装；无法判定和首次缺失不落库。NULL 表示尚无确认或没有声明；0 → 1 时无论来源，均重新启用 |
 | `approved_digest` | TEXT NULL | 用户批准时的访问声明摘要；内置插件为空 |
 | `approved_access` | TEXT NULL | 用户批准时的访问声明内容（JSON：读取路径、访问主机、`url` 输入及缺省值），只用于授权对话框标出新增项；内置插件为空 |

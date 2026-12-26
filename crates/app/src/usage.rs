@@ -515,6 +515,7 @@ fn run(
         Some(installations::Monitor::start(
             config.env.clone(),
             config.sender.clone(),
+            config.db_path.clone(),
             &plugins,
             &rows,
             baseline,
@@ -597,12 +598,18 @@ fn run(
         select_biased! {
             recv(commands) -> message => match message {
                 Ok(Command::Pause) if !paused => {
+                    if let Some(monitor) = &monitor {
+                        monitor.set_usage_paused(true);
+                    }
                     if let Some(watcher) = &watcher {
                         watcher.pause();
                     }
                     paused = true;
                 }
                 Ok(Command::Resume) if paused => {
+                    if let Some(monitor) = &monitor {
+                        monitor.set_usage_paused(false);
+                    }
                     for _ in events.try_iter() {}
                     if let Some(watcher) = &watcher {
                         watcher.resume();

@@ -1057,6 +1057,7 @@ impl Ledger {
         LedgerRequestItem {
             hit_rate_text: hit_rate(&group.totals.tokens).into(),
             layout_locked: false,
+            suppress_model_icon: false,
             layout_dimension: to_ui_dimension(self.dimension),
             model_plugin_badge: self.plugin_metas.get(&top_plugin).badge.into(),
             model_plugin_id: top_plugin.into(),
@@ -1108,6 +1109,7 @@ impl Ledger {
         LedgerRequestItem {
             hit_rate_text: hit_rate(&row.tokens).into(),
             layout_locked: false,
+            suppress_model_icon: false,
             layout_dimension: to_ui_dimension(self.dimension),
             model_plugin_id: row.plugin_id.clone().into(),
             model_plugin_badge: self.plugin_metas.get(&row.plugin_id).badge.into(),
@@ -1219,9 +1221,8 @@ impl Ledger {
                 .get_selected_plugin_id()
                 .is_empty();
             for row in &mut flat {
-                if single_plugin {
-                    row.model_plugin_id = SharedString::new();
-                }
+                // Keep the current row's real icon available while its slot fades out.
+                row.suppress_model_icon = single_plugin;
                 row.layout_locked = true;
                 row.layout_dimension = to_ui_dimension(self.dimension);
             }

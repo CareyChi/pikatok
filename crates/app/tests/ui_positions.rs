@@ -2336,12 +2336,107 @@ fn check_model_icon_row_center() {
     }
 }
 
+// Change one existing model slot, as the production row-update wave does. Sampling the
+// moving label and the rendered icon catches a disappearing Image underneath a still-animated gap.
+fn check_model_filter_icon_motion() {
+    use slint::Model as _;
+
+    let main = MainWindow::new().expect("模型图标切换探针");
+    let theme = Theme::get(&main);
+    theme.set_mode(ThemeMode::Light);
+    theme.set_reduce_motion(true);
+    seed_main_data(&main, true);
+    set_window_size(main.window(), 1., WIN_W, WIN_H);
+
+    let solid = |r, g, b| {
+        let mut pixels = SharedPixelBuffer::<Rgb8Pixel>::new(4, 4);
+        pixels.make_mut_slice().fill(Rgb8Pixel { r, g, b });
+        slint::Image::from_rgb8(pixels)
+    };
+    let (a, b) = (solid(23, 191, 237), solid(201, 22, 111));
+    PluginIcons::get(&main).on_icon({
+        let (a, b) = (a.clone(), b.clone());
+        move |id| match id.as_str() {
+            "filter-a" => a.clone(),
+            "filter-b" => b.clone(),
+            _ => slint::Image::default(),
+        }
+    });
+    let item = |key: &str, id: &str, single: bool| LedgerRequestItem {
+        name_text: "motion-model-123".into(),
+        group_key: key.into(),
+        model_plugin_id: id.into(),
+        suppress_model_icon: single,
+        ..Default::default()
+    };
+    let rows = Rc::new(VecModel::from(vec![item("m", "filter-a", false)]));
+    LedgerData::get(&main).set_requests(ModelRc::from(Rc::clone(&rows)));
+    let name_x = || {
+        let region = Rect::new(0., 345., WIN_W as f32, WIN_H as f32);
+        find_actual(&actual_text(&main), region, &["motion-model-123"])
+            .rect
+            .x0
+    };
+    advance(350);
+    let full = draw();
+    let all_x = name_x();
+    let icon = image_rects(&main, &a)[0];
+    let sample = |frame: &Frame| {
+        frame.at(
+            (icon.x0 + 2.).round() as usize,
+            ((icon.y0 + icon.y1) / 2.).round() as usize,
+        )
+    };
+    theme.set_reduce_motion(false);
+    rows.set_row_data(0, item("m", "filter-b", true));
+    let _ = draw();
+    let half = theme.get_motion_reorder() as u64 / 2;
+    advance(half);
+    let mid_frame = draw();
+    let mid = name_x();
+    let slot = theme.get_font_size_sm() + 2. + 6.;
+    assert!(all_x - slot < mid && mid < all_x);
+    assert!(!image_rects(&main, &a).is_empty(), "旧首要插件应正在淡出");
+    assert!(image_rects(&main, &b).is_empty(), "不能先闪现单插件的徽标");
+    let background = mid_frame.at(
+        (icon.x0 + 2.).round() as usize,
+        (icon.y0 - 2.).round() as usize,
+    );
+    let mid_pixel = sample(&mid_frame);
+    assert_ne!(mid_pixel, sample(&full), "退场应包含透明度变化");
+    assert_ne!(mid_pixel, background, "不能瞬隐图标后只移动空占位");
+
+    rows.set_row_data(0, item("m", "filter-a", false));
+    let _ = draw();
+    assert!((name_x() - mid).abs() < 1., "中途反向不能跳到两端");
+    advance(half);
+    let _ = draw();
+    assert!(name_x() > mid && name_x() < all_x);
+    theme.set_reduce_motion(true);
+    rows.set_row_data(0, item("m", "filter-b", true));
+    let _ = draw();
+    assert!((name_x() - (all_x - slot)).abs() < 0.1);
+    assert!(image_rects(&main, &a).is_empty() && image_rects(&main, &b).is_empty());
+    rows.set_row_data(0, item("m", "filter-a", false));
+    let _ = draw();
+    assert!((name_x() - all_x).abs() < 0.1);
+
+    // If the virtual slot switches identities on the same filter change, don't ghost A on B's row.
+    theme.set_reduce_motion(false);
+    rows.set_row_data(0, item("another-model", "filter-b", true));
+    let _ = draw();
+    advance(half);
+    let _ = draw();
+    assert!(image_rects(&main, &a).is_empty() && image_rects(&main, &b).is_empty());
+}
+
 #[test]
 fn ui_positions_all_surfaces() {
     install_platform();
     let has_chinese = glyphs::has_simplified_glyphs();
     check_all_button_price_alignment(has_chinese);
     check_model_icon_row_center();
+    check_model_filter_icon_motion();
     POSITION_FAULTS.with_borrow_mut(|faults| {
         assert!(faults.is_empty(), "{}", faults.join("\n"));
     });

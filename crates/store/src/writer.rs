@@ -479,6 +479,12 @@ fn apply_request(
             register_plugin(connection, &id, installed)?;
             Ok(ChangeSignal::PluginChanged { id })
         }
+        WriteRequest::PluginUsageDiscovered { id } => {
+            // 不改变安装标志；即使探测后用户关了插件也不覆盖其选择。
+            enable_plugin_from_usage(connection, &id)?;
+            // 与前置转发器的 Detection 确认保持一一对应，no-op 也发信号。
+            Ok(ChangeSignal::PluginChanged { id })
+        }
         WriteRequest::PluginState { id, patch } => {
             patch_plugin(connection, &id, &patch)?;
             Ok(ChangeSignal::PluginChanged { id })
@@ -629,6 +635,16 @@ pub fn register_plugin(
            last_detected = ?2
          WHERE ?2 IS NOT NULL AND last_detected IS NOT ?2",
         params![id, installed],
+    )?;
+    Ok(())
+}
+
+fn enable_plugin_from_usage(connection: &Connection, id: &str) -> Result<(), StoreError> {
+    connection.execute(
+        "UPDATE plugins SET enabled=1
+         WHERE id=?1 AND enabled=0 AND enabled_origin='auto'
+           AND approved_digest IS NULL AND last_detected=0",
+        [id],
     )?;
     Ok(())
 }

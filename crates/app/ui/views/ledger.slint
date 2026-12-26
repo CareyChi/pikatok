@@ -29,6 +29,7 @@ export enum LedgerStatusFilter {
 export struct LedgerRequestItem {
     layout_locked: bool,
     layout_dimension: LedgerDimension,
+    suppress_model_icon: bool,
     model_plugin_id: string,
     model_plugin_badge: string,
     model_plugins: string,
@@ -433,10 +434,12 @@ component TableRow inherits Rectangle {
     private property <string> display_effort_text: root.effort_raw != "" ? root.effort_raw
         : (!root.show_effort && root.cols.effort_o > 0 && root.kept_row_key == root.row_key ? root.kept_effort_text : "");
     init => {
+        self.remember-visible-icon();
         self.kept_row_key = root.row_key;
         self.kept_effort_text = root.effort_raw;
     }
     changed row_key => {
+        self.remember-visible-icon();
         self.kept_row_key = root.row_key;
         self.kept_effort_text = root.effort_raw;
     }
@@ -454,11 +457,35 @@ component TableRow inherits Rectangle {
             self.kept_effort_text = "";
         }
     }
-    private property <bool> show-model-icon: root.item.model_plugin_id != "" && root.reveal == 0
+    // 身份/徽标始终属于当前行；筛选意图随该行的刷新波次更新，不随全局按钮抢跑。
+    // 同一个模型的首要插件可能随筛选改变：退场只画之前真实可见的徽标，不闪出筛选后的插件。
+    private property <string> visible-icon-id: root.item.suppress_model_icon ? "" : root.item.model_plugin_id;
+    private property <string> visible-icon-badge: root.item.suppress_model_icon ? "" : root.item.model_plugin_badge;
+    private property <string> kept-icon-key;
+    private property <string> kept-icon-id;
+    private property <string> kept-icon-badge;
+    function remember-visible-icon() {
+        if !root.item.suppress_model_icon || root.kept-icon-key != root.row_key {
+            self.kept-icon-key = root.row_key;
+            self.kept-icon-id = root.visible-icon-id;
+            self.kept-icon-badge = root.visible-icon-badge;
+        }
+    }
+    changed visible-icon-id => { self.remember-visible-icon(); }
+    changed visible-icon-badge => { self.remember-visible-icon(); }
+    private property <string> drawing-icon-id: root.item.suppress_model_icon
+        ? (root.kept-icon-key == root.row_key ? root.kept-icon-id : "") : root.visible-icon-id;
+    private property <string> drawing-icon-badge: root.item.suppress_model_icon
+        ? root.kept-icon-badge : root.visible-icon-badge;
+    private property <float> model-icon-target: root.item.suppress_model_icon ? 0 : 1;
+    private property <float> model-icon-motion: root.model-icon-target;
+    animate model-icon-motion { duration: Theme.motion_reorder; easing: ease-in-out; }
+    private property <float> model-icon-progress: Theme.reduce_motion ? root.model-icon-target : root.model-icon-motion;
+    private property <bool> model-icon-eligible: root.item.model_plugin_id != "" && root.reveal == 0
         && !root.loading_row && root.old-fade > 0;
     private property <length> model-icon-size: Theme.font_size_sm + 2px;
-    private property <length> model-icon-space: root.show-model-icon ? root.model-icon-size + 6px : 0px;
-    private property <bool> model-tip-on: root.show-model-icon && root.item.model_plugins != ""
+    private property <length> model-icon-space: root.model-icon-eligible ? (root.model-icon-size + 6px) * root.model-icon-progress : 0px;
+    private property <bool> model-tip-on: root.model-icon-eligible && !root.item.suppress_model_icon && root.item.model_plugins != ""
         && i-touch.has-hover && i-touch.mouse-x >= root.cols.name_x
         && i-touch.mouse-x < root.cols.name_x + root.cols.name_w;
     private property <bool> effort_tip_on: root.model-tip-on || root.effort-only-tip;
@@ -919,13 +946,19 @@ component TableRow inherits Rectangle {
         font-family: Theme.font_ui;
     }
 
-    if root.show-model-icon : LetterMark {
+    if root.model-icon-space > 0px && root.drawing-icon-id != "" : Rectangle {
         x: root.cols.name_x + (root.summary ? 0px : root.slide_x);
-        y: (root.row-content-h - self.height) / 2;
-        size: root.model-icon-size;
-        plugin-id: root.item.model_plugin_id;
-        text: root.item.model_plugin_badge;
-        opacity: root.old-fade;
+        width: root.model-icon-space;
+        height: root.row-content-h;
+        clip: true;
+        LetterMark {
+            x: (root.model-icon-progress - 1) * root.model-icon-size;
+            y: (parent.height - self.height) / 2;
+            size: root.model-icon-size;
+            plugin-id: root.drawing-icon-id;
+            text: root.drawing-icon-badge;
+            opacity: root.model-icon-progress * root.old-fade;
+        }
     }
 
     if root.old-fade > 0 : Rectangle {

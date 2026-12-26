@@ -1,0 +1,2 @@
+{"type":"session","version":3,"id":"10000000-0000-4000-8000-000000000001","timestamp":"2026-01-01T00:00:00Z","cwd":"/synthetic/orchard"}
+{"type":"message","id":"noid","parentId":null,"timestamp":"2026-01-01T00:00:05Z","model":"fixture-model","message":{"role":"assistant","content":[{"type":"text","text":"Synthetic reply."}],"meta":{"source":"model","messageId":"excluded-sidecar"}},"usage":{"inputTokens":9999,"outputTokens":9999}}
