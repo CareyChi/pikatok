@@ -778,21 +778,104 @@ fn price_table_column_alignment() {
                 probe.get_rendered_width()
             );
 
+            // 先按列、再按行绘制。两次差分的交集唯一确定单元格，不按预期位置裁切墨迹。
+            // 数值列沿用 0..7 的下标，最后一列下标留给左侧“档位”。
+            const TIER: usize = 7;
+            let stride = base.size.width as usize;
+            let mut columns = vec![None; base.pixels.as_slice().len()];
+            let visit_ink = |visit: &mut dyn FnMut(usize, usize)| {
+                let frame = draw();
+                assert_eq!(frame.size, base.size, "两帧尺寸应相同");
+                for y in (52.0 * scale).floor() as usize..base.size.height as usize {
+                    for x in (260.0 * scale).floor() as usize..stride {
+                        if px_diff(frame.at(x, y), base.at(x, y)) >= INK_THRESHOLD {
+                            visit(x, y);
+                        }
+                    }
+                }
+            };
+            for (col, &key) in header_keys.iter().chain(["档位"].iter()).enumerate() {
+                let mut labels = blank_overrides.clone();
+                labels.push((key, "HHH"));
+                apply_ascii_labels(&labels);
+                let mut t0 = bg_t0;
+                let mut t1 = bg_t1;
+                let mut off = bg_off;
+                let tier = if col == TIER {
+                    "888"
+                } else {
+                    t0[col] = "888";
+                    t1[col] = "888";
+                    if has_sched && col >= 2 {
+                        off[col - 2] = "888";
+                    }
+                    BLANK
+                };
+                set_group(&data, has_sched, tier, t0, t1, off);
+                visit_ink(&mut |x, y| {
+                    assert!(
+                        columns[y * stride + x].replace(col as u8).is_none(),
+                        "{name} scale={scale} 列 {key} 在 ({x}, {y}) 与其他列墨迹重叠"
+                    );
+                });
+            }
+
+            let mut measure_row = |row: &str, sample: &str, cols: std::ops::Range<usize>| {
+                let mut boxes: [Option<InkBox>; 8] = [None; 8];
+                visit_ink(&mut |x, y| {
+                    let col = columns[y * stride + x].take().unwrap_or_else(|| {
+                        panic!("{name} scale={scale} {row} ({x}, {y}) 无对应列或与其他行重叠")
+                    }) as usize;
+                    assert!(cols.contains(&col), "{name} {row} 意外出现列 {col}");
+                    let ink = boxes[col].get_or_insert(InkBox {
+                        x0: x,
+                        y0: y,
+                        x1: x,
+                        y1: y,
+                    });
+                    ink.x0 = ink.x0.min(x);
+                    ink.y0 = ink.y0.min(y);
+                    ink.x1 = ink.x1.max(x);
+                    ink.y1 = ink.y1.max(y);
+                });
+                cols.map(|col| {
+                    let ink = boxes[col].unwrap_or_else(|| {
+                        panic!("{name} scale={scale} {row} 列 {col} 未检测到墨迹")
+                    });
+                    let align = if col == TIER {
+                        TextHorizontalAlignment::Left
+                    } else {
+                        TextHorizontalAlignment::Right
+                    };
+                    (ink, column_box(&probe, sample, ink, scale, align))
+                })
+                .collect::<Vec<_>>()
+            };
+
+            let labels = blank_overrides
+                .iter()
+                .map(|&(key, _)| (key, "HHH"))
+                .collect::<Vec<_>>();
+            apply_ascii_labels(&labels);
+            set_group(&data, has_sched, BLANK, bg_t0, bg_t1, bg_off);
+            let headers = measure_row("表头", "HHH", 0..8);
+            apply_ascii_labels(&blank_overrides);
+            set_group(&data, has_sched, "888", ["888"; 7], bg_t1, bg_off);
+            let first = measure_row("档位1", "888", 0..8);
+            set_group(&data, has_sched, BLANK, bg_t0, ["888"; 7], bg_off);
+            let second = measure_row("档位2", "888", 0..7);
+            let idle = has_sched.then(|| {
+                set_group(&data, has_sched, BLANK, bg_t0, bg_t1, ["888"; 5]);
+                measure_row("空闲行", "888", 2..7)
+            });
+            assert!(
+                columns.iter().all(Option::is_none),
+                "{name} scale={scale} 有列墨迹未匹配到行"
+            );
+
             // 列 0（“档位”，左对齐）：表头左缘与普通档位行左缘差 ≤ 0.5 逻辑 px
-            let mut tier_hdr_overrides = blank_overrides.clone();
-            tier_hdr_overrides.push(("档位", "HHH"));
-            apply_ascii_labels(&tier_hdr_overrides);
-            let h0 = diff_box_in_range(
-                &draw(),
-                &base,
-                scale,
-                (260.0, 52.0),
-                (width as f32, 732.0),
-                INK_THRESHOLD,
-            )
-            .unwrap_or_else(|| panic!("{name} scale={scale} 档位表头未检测到墨迹"));
+            let (h0, h0_box) = headers[TIER];
             let left = TextHorizontalAlignment::Left;
-            let h0_box = column_box(&probe, "HHH", h0, scale, left);
             measured.push(MeasuredCell::new(
                 "档位-表头".into(),
                 (h0_box, h0_box),
@@ -804,19 +887,7 @@ fn price_table_column_alignment() {
             ));
             let header_left = h0_box.edge(left);
 
-            apply_ascii_labels(&blank_overrides);
-            set_group(&data, has_sched, "888", bg_t0, bg_t1, bg_off);
-            let d0 = diff_box_in_range(
-                &draw(),
-                &base,
-                scale,
-                (260.0, 52.0),
-                (width as f32, 732.0),
-                INK_THRESHOLD,
-            )
-            .unwrap_or_else(|| panic!("{name} scale={scale} 档位数据未检测到墨迹"));
-
-            let d0_box = column_box(&probe, "888", d0, scale, left);
+            let (d0, d0_box) = first[TIER];
             measured.push(MeasuredCell::new(
                 "档位-普通行".into(),
                 (h0_box, d0_box),
@@ -835,21 +906,8 @@ fn price_table_column_alignment() {
 
             // 7 个右对齐数值列：表头右缘与档位 1、档位 2 及空闲行右缘差 ≤ 0.5 逻辑 px
             for (col, &key) in header_keys.iter().enumerate() {
-                let mut hdr_overrides = blank_overrides.clone();
-                hdr_overrides.push((key, "HHH"));
-                apply_ascii_labels(&hdr_overrides);
-                set_group(&data, has_sched, BLANK, bg_t0, bg_t1, bg_off);
-                let h = diff_box_in_range(
-                    &draw(),
-                    &base,
-                    scale,
-                    (260.0, 52.0),
-                    (width as f32, 732.0),
-                    INK_THRESHOLD,
-                )
-                .unwrap_or_else(|| panic!("{name} scale={scale} 表头列 {col}({key}) 未检测到墨迹"));
+                let (h, h_box) = headers[col];
                 let right = TextHorizontalAlignment::Right;
-                let h_box = column_box(&probe, "HHH", h, scale, right);
                 measured.push(MeasuredCell::new(
                     format!("列{col}-表头"),
                     (h_box, h_box),
@@ -861,22 +919,7 @@ fn price_table_column_alignment() {
                 ));
                 let header_right = h_box.edge(right);
 
-                apply_ascii_labels(&blank_overrides);
-                let mut t0 = bg_t0;
-                t0[col] = "888";
-                set_group(&data, has_sched, BLANK, t0, bg_t1, bg_off);
-                let d1 = diff_box_in_range(
-                    &draw(),
-                    &base,
-                    scale,
-                    (260.0, 52.0),
-                    (width as f32, 732.0),
-                    INK_THRESHOLD,
-                )
-                .unwrap_or_else(|| {
-                    panic!("{name} scale={scale} 档位1 列 {col}({key}) 未检测到墨迹")
-                });
-                let d1_box = column_box(&probe, "888", d1, scale, right);
+                let (d1, d1_box) = first[col];
                 measured.push(MeasuredCell::new(
                     format!("列{col}-档位1"),
                     (h_box, d1_box),
@@ -899,21 +942,7 @@ fn price_table_column_alignment() {
                     "{name} scale={scale:.2} 列 {col}({key}) 档位1右缘差 {err1:.2}px (header={header_right}, data={tier1_right}) 超出 ±{MAX_ERR_LOGICAL}px"
                 );
 
-                let mut t1 = bg_t1;
-                t1[col] = "888";
-                set_group(&data, has_sched, BLANK, bg_t0, t1, bg_off);
-                let d2 = diff_box_in_range(
-                    &draw(),
-                    &base,
-                    scale,
-                    (260.0, 52.0),
-                    (width as f32, 732.0),
-                    INK_THRESHOLD,
-                )
-                .unwrap_or_else(|| {
-                    panic!("{name} scale={scale} 档位2 列 {col}({key}) 未检测到墨迹")
-                });
-                let d2_box = column_box(&probe, "888", d2, scale, right);
+                let (d2, d2_box) = second[col];
                 measured.push(MeasuredCell::new(
                     format!("列{col}-档位2"),
                     (h_box, d2_box),
@@ -930,22 +959,10 @@ fn price_table_column_alignment() {
                     "{name} scale={scale:.2} 列 {col}({key}) 档位2右缘差 {err2:.2}px (header={header_right}, data={tier2_right}) 超出 ±{MAX_ERR_LOGICAL}px"
                 );
 
-                if has_sched && col >= 2 {
-                    let mut off = bg_off;
-                    off[col - 2] = "888";
-                    set_group(&data, has_sched, BLANK, bg_t0, bg_t1, off);
-                    let doff = diff_box_in_range(
-                        &draw(),
-                        &base,
-                        scale,
-                        (260.0, 52.0),
-                        (width as f32, 732.0),
-                        INK_THRESHOLD,
-                    )
-                    .unwrap_or_else(|| {
-                        panic!("{name} scale={scale} 空闲行 列 {col}({key}) 未检测到墨迹")
-                    });
-                    let off_box = column_box(&probe, "888", doff, scale, right);
+                if let Some(idle) = &idle
+                    && col >= 2
+                {
+                    let (doff, off_box) = idle[col - 2];
                     measured.push(MeasuredCell::new(
                         format!("列{col}-空闲行"),
                         (h_box, off_box),

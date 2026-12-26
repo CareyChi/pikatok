@@ -239,23 +239,37 @@ jobs:
           set -euo pipefail
           cargo test --locked --workspace --exclude app --no-fail-fast
 
-      - name: 账本与单元测试
-        if: ${{ !cancelled() && steps.rust.outcome == 'success' && env.PART == 'ledger' }}
+      - name: 运行 app 分组测试
+        if: ${{ !cancelled() && steps.rust.outcome == 'success' && env.PART != 'lint' }}
         run: |
           set -euo pipefail
-          cargo test --locked -p app --lib --bins --test ledger --no-fail-fast
+          targets=$(cargo metadata --no-deps --locked --format-version 1 | node -e '
+            const ledger = new Set([
+              "ledger", "usage", "builtin_plugin_samples", "builtin_plugins",
+              "pricing_sync", "pricing_service", "session_reader", "user_env", "bridge_usage"
+            ]);
+            const metadata = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+            const app = metadata.packages.find(pkg => pkg.name === "app");
+            for (const { kind, name } of app.targets) {
+              if (kind.includes("test") && ledger.has(name) === (process.env.PART === "ledger")) {
+                process.stdout.write(name + "\n");
+              }
+            }
+          ')
+          args=()
+          if [[ "$PART" == ledger ]]; then
+            args+=(--lib --bins)
+          fi
+          while IFS= read -r target; do
+            args+=(--test "$target")
+          done <<< "$targets"
+          cargo test --locked -p app --no-fail-fast "${args[@]}"
 
       - name: 文档测试
         if: ${{ !cancelled() && steps.rust.outcome == 'success' && env.PART == 'ledger' }}
         run: |
           set -euo pipefail
           cargo test --locked -p app --doc
-
-      - name: 界面测试
-        if: ${{ !cancelled() && steps.rust.outcome == 'success' && env.PART == 'ui' }}
-        run: |
-          set -euo pipefail
-          cargo test --locked -p app --test '*' --no-fail-fast -- --skip ledger_view_end_to_end_and_offscreen_screenshots
 
   check-windows-x64-ledger:
     name: 检查（Windows x64，账本测试）

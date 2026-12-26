@@ -1650,11 +1650,11 @@ fn probe_hovered_row(
     scan: std::ops::Range<f32>,
     fill: Rgb8Pixel,
 ) -> (Frame, Frame, Rect) {
-    let mut label_y = None;
+    let mut located = None;
     for _ in 0..12 {
         hover_at(main.window(), 2.0, 2.0);
         advance(200);
-        let _ = draw();
+        let normal = draw();
         if let Some(y) = actual_text(main)
             .into_iter()
             .filter(|t| {
@@ -1666,7 +1666,8 @@ fn probe_hovered_row(
             .map(|t| (t.rect.y0 + t.rect.y1) * 0.5)
             .min_by(f32::total_cmp)
         {
-            label_y = Some(y);
+            // 读取文字几何不改变界面，保留定位成功这一帧作为悬停前的对照。
+            located = Some((y, normal));
             break;
         }
         main.window()
@@ -1677,8 +1678,7 @@ fn probe_hovered_row(
             });
         advance(450);
     }
-    let y = label_y.unwrap_or_else(|| panic!("设置列表未定位到可见行 {labels:?}"));
-    let normal = draw();
+    let (y, normal) = located.unwrap_or_else(|| panic!("设置列表未定位到可见行 {labels:?}"));
     hover_at(main.window(), probe_x, y);
     advance(200);
     let hovered = draw();
@@ -1691,8 +1691,8 @@ fn probe_hovered_row(
     let painted = |py| {
         (lo..hi)
             .filter(|&px| {
-                px_diff(hovered.at(px, py), fill) <= 4
-                    && px_diff(normal.at(px, py), hovered.at(px, py)) > 4
+                let pixel = hovered.at(px, py);
+                px_diff(pixel, fill) <= 4 && px_diff(normal.at(px, py), pixel) > 4
             })
             .count()
             * 2
