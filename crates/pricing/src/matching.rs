@@ -385,14 +385,14 @@ impl PriceMatcher {
                 .rsplit_once(['-', '.', '_', ' '])
                 .filter(|(_, suffix)| *suffix == last)
                 .map_or(base, |(name, _)| name);
-            let mut hit = self.lookup(original, false)?;
-            if hit.estimated {
-                return None;
+            if let Some(mut hit) = self.lookup(original, false)
+                && !hit.estimated
+            {
+                hit.kind = MatchKind::Parsed;
+                return Some(hit);
             }
-            hit.kind = MatchKind::Parsed;
-            return Some(hit);
         }
-        let (i, estimated) = self.parsed.lookup(&form, &self.table)?;
+        let (i, estimated) = self.parsed.lookup(tail, &self.table)?;
         let model = &self.table.models[i];
         Some(ModelMatch {
             model,

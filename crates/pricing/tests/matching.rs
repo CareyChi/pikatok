@@ -122,13 +122,22 @@ fn normalized_queries_share_the_billable_model_and_original_rule() {
 }
 
 #[test]
-fn fallback_preserves_versions_variants_and_rejects_invalid_dates() {
-    let input = document(&[model("published", r#""Example-V4-1-Flash""#)]);
+fn fallback_preserves_versions_variants_and_estimates_invalid_dates() {
+    let input = document(&[
+        model("published", r#""Example-V4-1-Flash""#),
+        model("v25", r#""example-v2-5-flash""#),
+    ]);
     let matcher = PriceMatcher::new(Arc::new(parse_price_table(&input).unwrap()));
     for raw in [
         "example-v4-flash",
         "example-v4.2-flash",
         "example-v4.1-flash-eco",
+        "sn-example-v4.1-flash",
+        "sub2-example-5-flash",
+        "example-v4.1-flash-20250229",
+        "example-v4.1-flash-2026-04-31",
+        "example-v4.1-flash-0000",
+        "example-v4.1-flash-1331",
     ] {
         assert!(
             matcher
@@ -138,15 +147,12 @@ fn fallback_preserves_versions_variants_and_rejects_invalid_dates() {
         );
     }
     for raw in [
-        "sn-example-v4.1-flash",
+        "unknown-flash",
+        "sn-example-v4.1-pro",
         "example-v4.1-flash-fast",
         "example-v4.1-flash-lite",
         "example-v4.1-flash-mini",
         "example-v4.1-flash-vision",
-        "example-v4.1-flash-20250229",
-        "example-v4.1-flash-2026-04-31",
-        "example-v4.1-flash-0000",
-        "example-v4.1-flash-1331",
         "unknown",
         "nested/unknown-free",
     ] {
@@ -155,6 +161,7 @@ fn fallback_preserves_versions_variants_and_rejects_invalid_dates() {
     for raw in ["example-v4.1-flash-0229", "example-v4.1-flash-2024-02-29"] {
         assert_eq!(matcher.find(None, raw).unwrap().0.id, "published");
     }
+    assert_eq!(matcher.find(None, "2.5-flash-example").unwrap().0.id, "v25");
 }
 
 #[test]
@@ -449,7 +456,6 @@ fn parsed_names_keep_tiers_and_prefer_exact_updates() {
     }
     for (name, id) in [
         ("hy4.1-flash", "hy4-flash"),
-        ("hy4-flashother", "hy4-flash"),
         ("ds-v4.1-flash-eco", "deepseek-v4.1-flash"),
     ] {
         let hit = matcher.resolve("", name, at).unwrap();
@@ -466,6 +472,7 @@ fn parsed_names_keep_tiers_and_prefer_exact_updates() {
     }
     for name in [
         "gpt-x-mini",
+        "hy4-flashother",
         "my-local-llama",
         "123",
         "free-preview",
@@ -744,4 +751,148 @@ fn exact_only_tier_prevents_stripping_without_creating_new_matches() {
     let hit = matcher.resolve("", "other-5-max", at).unwrap();
     assert_eq!(hit.model.id, "other-5");
     assert!(!hit.is_estimated());
+}
+
+#[test]
+fn discrete_evidence_matching_handles_noise_order_dates_and_guards() {
+    let models: Vec<String> = [
+        "alpha-v4.1-flash-1214",
+        "alpha-v4.1-flash-1017",
+        "alpha-v4-pro",
+        "beta-k3.1-pro",
+        "gamma-5.5",
+        "delta-sonnet-4-5",
+        "epsilon-4.6",
+        "o3",
+        "zeta-3.8-max",
+    ]
+    .into_iter()
+    .map(|id| model(id, &format!("\"{id}\"")))
+    .collect();
+    let matcher = PriceMatcher::new(Arc::new(parse_price_table(&document(&models)).unwrap()));
+    let at = jiff::Timestamp::MIN;
+
+    for (raw, expected_id, expected_estimated) in [
+        ("nq-alpha-flash-41-p", "alpha-v4.1-flash-1214", true),
+        ("nq3-alpha-flash-41-p", "alpha-v4.1-flash-1214", true),
+        ("p-41-flash-alpha-nq3", "alpha-v4.1-flash-1214", true),
+        ("myalphaflash41", "alpha-v4.1-flash-1214", true),
+        ("alpha_flash_nq3_v41", "alpha-v4.1-flash-1214", true),
+        ("v2-zeta3.8-max", "zeta-3.8-max", true),
+        ("xx-gamma55-high-p", "gamma-5.5", true),
+        ("nq-sonnet-4.5", "delta-sonnet-4-5", true),
+        ("sonnet-4.5", "delta-sonnet-4-5", false),
+        ("4.5-sonnet-delta", "delta-sonnet-4-5", false),
+        ("beta-delta-sonnet-4-5", "delta-sonnet-4-5", true),
+        ("sn-alpha-v4-1-flash-1017-p", "alpha-v4.1-flash-1017", true),
+        ("nq-o3-p", "o3", true),
+        ("nq-20481-alpha-flash-41", "alpha-v4.1-flash-1214", true),
+        ("alpha-v4.1-flash-128000", "alpha-v4.1-flash-1214", true),
+    ] {
+        let hit = matcher
+            .resolve("", raw, at)
+            .unwrap_or_else(|| panic!("expected hit for {raw}"));
+        assert_eq!(hit.model.id, expected_id, "{raw}");
+        assert_eq!(hit.is_estimated(), expected_estimated, "{raw}");
+    }
+
+    for raw in [
+        "nq-alpha-ultra-41",
+        "beta-k3.1-flashx",
+        "flash2-beta-k3-1-pro",
+        "team-pro",
+        "gw-41",
+        "auto",
+        "my-custom-model-2",
+        "o",
+        "epsilon-4.6v",
+        "nq-epsilon-4.6v-p",
+        "alpha-max",
+        "nq-deltasonnet4520251399",
+        "delta-sonnet-128000",
+    ] {
+        assert!(matcher.resolve("", raw, at).is_none(), "{raw}");
+    }
+}
+
+#[test]
+fn builtin_noisy_names_keep_same_price_and_high_hit_rate() {
+    let table = Arc::new(parse_price_table(include_str!("../data/prices.json")).unwrap());
+    let matcher = PriceMatcher::new(table.clone());
+    let at = jiff::Timestamp::MIN;
+
+    let mut total = 0usize;
+    let mut hits = 0usize;
+    let mut wrong = Vec::new();
+    let mut misses = Vec::new();
+
+    for model in &table.models {
+        for raw in std::iter::once(&model.id).chain(&model.matches) {
+            if raw.ends_with('*') {
+                continue;
+            }
+            let n = raw.rsplit('/').next().unwrap().to_ascii_lowercase();
+            if n.is_empty()
+                || !n.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+                })
+            {
+                continue;
+            }
+            let bytes = n.as_bytes();
+            let mut compact_dot = String::with_capacity(n.len());
+            for (i, &b) in bytes.iter().enumerate() {
+                if b == b'.'
+                    && i > 0
+                    && i + 1 < bytes.len()
+                    && bytes[i - 1].is_ascii_digit()
+                    && bytes[i + 1].is_ascii_digit()
+                {
+                    continue;
+                }
+                compact_dot.push(b as char);
+            }
+            let variants = [
+                format!("nq-{n}-p"),
+                format!("nq3-{n}"),
+                format!("{n}-gw7"),
+                format!("nq_{}", n.replace('-', "_")),
+                format!("nq-{}-gw", n.replace('.', "-")),
+                format!("nq3-{compact_dot}-p"),
+                format!("hub-gw3-{n}"),
+                format!("nq-{n}-128000"),
+            ];
+            for variant in variants {
+                total += 1;
+                match matcher.resolve("", &variant, at) {
+                    Some(hit) => {
+                        hits += 1;
+                        if hit.model.groups != model.groups {
+                            wrong.push(format!(
+                                "{variant}: expected {} got {}",
+                                model.id, hit.model.id
+                            ));
+                        }
+                    }
+                    None => misses.push(format!("{variant} (from {})", model.id)),
+                }
+            }
+        }
+    }
+
+    assert!(
+        wrong.is_empty(),
+        "price mismatches ({}): {:?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(10)]
+    );
+    assert!(
+        hits * 100 >= total * 95,
+        "hit rate below 95%: {hits}/{total}; first misses: {:?}",
+        &misses[..misses.len().min(10)]
+    );
+
+    for raw in ["claude-plus", "claude-max", "deepseek-plus"] {
+        assert!(matcher.resolve("", raw, at).is_none(), "{raw}");
+    }
 }

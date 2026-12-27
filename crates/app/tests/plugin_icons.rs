@@ -189,6 +189,7 @@ fn builtin_plugin_icons_are_128_transparent_and_match_monochrome_flags() {
     let monochrome = [
         "box-agent",
         "codex",
+        "command-code",
         "deepseek-harness",
         "grok-build",
         "kimi-code",

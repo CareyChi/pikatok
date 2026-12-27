@@ -167,7 +167,7 @@ pub(super) fn win32_handle(window: &slint::Window) -> io::Result<*mut std::ffi::
         .ok_or_else(|| io::Error::other("原生窗口尚未创建"))?
 }
 
-/// 整个窗口（含系统画的边框）的不透明度，用于电量面板渐显渐隐与主窗口淡入（ui.md §2.3）。
+/// 设置分层窗口不透明度：电量面板渐变；主窗口用全不透明的分层表面作为合成源（ui.md §2.3）。
 ///
 /// 显示窗口时扩展样式会被重写，须在 `show` 之后调用。
 #[cfg(target_os = "windows")]
@@ -220,7 +220,7 @@ pub fn clear_window_alpha(window: &slint::Window) -> io::Result<()> {
     Ok(())
 }
 
-/// 通过 DWM 遮蔽或解除遮蔽窗口，用于在自绘淡入首帧画完前避免闪烁。
+/// 通过 DWM 遮蔽或解除遮蔽窗口；合成动画期间真实主窗继续绘制但不直接显示。
 #[cfg(target_os = "windows")]
 pub fn set_window_cloaked(window: &slint::Window, cloaked: bool) -> io::Result<()> {
     use windows::Win32::{Foundation::HWND, Graphics::Dwm::DWMWA_CLOAK};
@@ -292,7 +292,7 @@ pub fn set_window_topmost(window: &slint::Window, topmost: bool) -> io::Result<(
 }
 
 #[cfg(target_os = "windows")]
-fn set_attribute<T>(
+pub(super) fn set_attribute<T>(
     hwnd: windows::Win32::Foundation::HWND,
     attribute: windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE,
     value: &T,

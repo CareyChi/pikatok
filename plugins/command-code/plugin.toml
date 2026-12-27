@@ -5,6 +5,8 @@ min_app = "0.1.0"
 id = "command-code"
 name = "Command Code"
 badge = "CC"
+icon = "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"
+icon_monochrome = true
 version = "1.0.0"
 kind = "agent"
 notes = "CLI 与桌面端共用项目会话记录；不重复采集桌面索引。费用按宿主价格表计算，无请求计时时不显示速率。"
@@ -136,3 +138,42 @@ tool_id = { item = "/tool_use_id" }
 text = { item = "/content" }
 failed = { item = "/is_error" }
 time = { path = "/timestamp" }
+
+[[pricing.source]]
+id = "command-code-models"
+url = "https://commandcode.ai/docs/resources/pricing-limits"
+provider = "command-code"
+first_party = false
+format = "json"
+rows = "/rows"
+unit = "per_million"
+payload = '(?s)(?P<payload>\{\\"rows\\":\[.*?\]\}\]\})'
+exclude = { "/deal/discountPercent" = ".*" }
+fields = { model = "/id" }
+model_rewrites = [{ pattern = "^qwen-([0-9])", replacement = "qwen$1" }]
+required_models = ["claude-opus-5-6", "gpt-6.3-astra"]
+schedule = { id = "command-code-utc", utc_offset_minutes = 0, source_url = "https://commandcode.ai/docs/resources/pricing-limits", checked = "2026-12-28", peak = [{ days = [1, 2, 3, 4, 5], start = "01:00", end = "04:00" }, { days = [1, 2, 3, 4, 5], start = "06:00", end = "10:00" }] }
+
+[[pricing.source.series]]
+exclude = { "/tiers/0/context" = ".*", "/timeOfDay/windows" = ".*" }
+fields = { input = "/tiers/0/rates/input", output = "/tiers/0/rates/output", cache_read = "/tiers/0/rates/cacheRead", cache_write_5m = "/tiers/0/rates/cacheWrite" }
+
+[[pricing.source.series]]
+filters = { "/tiers/0/context" = "^≤ [0-9]+K$" }
+fields = { prompt_max = "/tiers/0/context", input = "/tiers/0/rates/input", output = "/tiers/0/rates/output", cache_read = "/tiers/0/rates/cacheRead", cache_write_5m = "/tiers/0/rates/cacheWrite" }
+
+[[pricing.source.series]]
+filters = { "/tiers/1/context" = "^≤ [0-9]+K$" }
+fields = { prompt_max = "/tiers/1/context", input = "/tiers/1/rates/input", output = "/tiers/1/rates/output", cache_read = "/tiers/1/rates/cacheRead", cache_write_5m = "/tiers/1/rates/cacheWrite" }
+
+[[pricing.source.series]]
+filters = { "/tiers/1/context" = "^> [0-9]+K$" }
+fields = { input = "/tiers/1/rates/input", output = "/tiers/1/rates/output", cache_read = "/tiers/1/rates/cacheRead", cache_write_5m = "/tiers/1/rates/cacheWrite" }
+
+[[pricing.source.series]]
+filters = { "/tiers/2/context" = "^> [0-9]+K$" }
+fields = { input = "/tiers/2/rates/input", output = "/tiers/2/rates/output", cache_read = "/tiers/2/rates/cacheRead", cache_write_5m = "/tiers/2/rates/cacheWrite" }
+
+[[pricing.source.series]]
+filters = { "/timeOfDay/windows" = "^01–04 & 06–10 UTC, Mon–Fri$" }
+fields = { input = "/timeOfDay/peak/input", output = "/timeOfDay/peak/output", cache_read = "/timeOfDay/peak/cacheRead", off_peak_input = "/tiers/0/rates/input", off_peak_output = "/tiers/0/rates/output", off_peak_cache_read = "/tiers/0/rates/cacheRead" }

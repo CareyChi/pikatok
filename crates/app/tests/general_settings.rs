@@ -8,7 +8,7 @@
 mod common;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -624,17 +624,20 @@ fn general_settings_sections() {
     let theme = window.global::<Theme>();
     let notice = window.global::<UpdateNoticeData>();
     let shown_before = notice.get_show_serial();
-    click(
-        &window,
-        tab_left as f32 + theme.get_space_12(),
-        tab_top as f32
-            + (theme.get_control_height() + theme.get_space_8()) * 2.0
-            + theme.get_control_height() / 2.0,
-    );
+    let button_x = tab_left as f32 + theme.get_space_12();
+    let row_step = theme.get_control_height() + theme.get_space_8();
+    let notice_y = tab_top as f32 + row_step * 2.0 + theme.get_control_height() / 2.0;
+    click(&window, button_x, notice_y);
     assert_eq!(notice.get_show_serial(), shown_before + 1);
     assert_eq!(notice.get_version(), about.get_version());
     // 气泡停留 5 秒后会自行收起；这里立即收起，免得它的倒计时细条干扰后续的像素比对
     notice.set_dismiss_serial(notice.get_dismiss_serial() + 1);
+    // 在提示按钮下一行点击；只有 Windows 提供重放入口，测试不创建实际动画窗口。
+    let replays = Rc::new(Cell::new(0));
+    let count = Rc::clone(&replays);
+    developer.on_replay_show_animation(move || count.set(count.get() + 1));
+    click(&window, button_x, notice_y + row_step);
+    assert_eq!(replays.get(), i32::from(cfg!(windows)));
     let (left, top, right, bottom) =
         usage_select_area(&window, &adapter, &tasks).expect("解锁后应有手动刷新间隔");
     let theme = window.global::<Theme>();

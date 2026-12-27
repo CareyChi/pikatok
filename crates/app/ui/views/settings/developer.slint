@@ -20,8 +20,10 @@ export global DeveloperData {
     // 托盘图标样式的选项序号：0 为应用图标（缺省），1 为额度电池
     in-out property <int> tray_icon_index;
     in property <bool> save_failed;
+    in property <bool> show_animation_supported;
 
     callback simulate_toggled(bool);
+    callback replay_show_animation();
     callback price_refresh_selected(int);
     callback update_check_selected(int);
     callback tab_focus_toggled(bool);
@@ -159,6 +161,16 @@ export component DeveloperSection inherits VerticalLayout {
                 UpdateNoticeData.version = AboutData.version;
                 UpdateNoticeData.show_serial += 1;
             }
+        }
+    }
+
+    if DeveloperData.show_animation_supported : FieldRow {
+        label: @tr("主窗口出现动画");
+
+        Button {
+            text: @tr("重放");
+            accessible-label: @tr("主窗口出现动画");
+            clicked => { DeveloperData.replay_show_animation(); }
         }
     }
 

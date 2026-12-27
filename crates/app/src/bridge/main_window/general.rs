@@ -330,6 +330,9 @@ impl GeneralSettings {
         let about = window.global::<AboutData>();
         about.set_version(crate::update_service::current_version().into());
         project_about_settings(window, &context.settings.get());
+        window
+            .global::<DeveloperData>()
+            .set_show_animation_supported(cfg!(windows));
         let storage = window.global::<StorageData>();
         let data_dir = &context.env.data_dir;
         storage.set_data_dir(data_dir.display().to_string().into());

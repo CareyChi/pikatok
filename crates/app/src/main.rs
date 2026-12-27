@@ -205,12 +205,7 @@ const PANEL_TICK: Duration = Duration::from_millis(100);
 const PANEL_FADE_IN: Duration = Duration::from_millis(100);
 const PANEL_FADE_OUT: Duration = Duration::from_millis(160);
 const PANEL_FADE_FRAME: Duration = Duration::from_millis(16);
-#[cfg(target_os = "windows")]
-const MAIN_WINDOW_FADE: Duration = Duration::from_millis(200);
-/// 主窗口淡入定时器间隔；托盘面板仍使用 `PANEL_FADE_FRAME`。
-#[cfg(target_os = "windows")]
-const MAIN_WINDOW_FADE_FRAME: Duration = Duration::from_millis(8);
-/// 主窗口淡入等待首帧通知的上限，超时后直接解除遮蔽开始淡入。
+/// 主窗口遮蔽后等待首帧的上限。
 #[cfg(target_os = "windows")]
 const MAIN_WINDOW_FIRST_PAINT_TIMEOUT: Duration = Duration::from_millis(300);
 
@@ -673,13 +668,6 @@ fn fade_step_value(from: f32, to: f32, progress: f32) -> (f32, bool) {
     (from + (to - from) * clamped, clamped >= 1.0)
 }
 
-/// 整窗透明度平滑起步、平滑收尾；返回 `(不透明度, 是否已结束)`。
-#[cfg(any(target_os = "windows", test))]
-fn main_fade_step_value(progress: f32) -> (f32, bool) {
-    let t = progress.clamp(0.0, 1.0);
-    (t * t * (3.0 - 2.0 * t), t >= 1.0)
-}
-
 fn fade_progress(started: Instant, duration: Duration) -> f32 {
     started.elapsed().as_secs_f32() / duration.as_secs_f32()
 }
@@ -1026,28 +1014,28 @@ fn show_main_window_at_startup(
 type AsyncSeriesResult = (u64, Result<RangeSeries, StoreError>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MainShowFadeInput {
+struct MainShowInput {
     is_windows: bool,
     has_native_window: bool,
     reduce_motion: bool,
     already_visible: bool,
     minimized: bool,
     update_card_mode: bool,
-    fade_in_progress: bool,
+    animation_in_progress: bool,
 }
 
-/// 判断本次显示主窗口是否播放自绘淡入（Windows 上原生窗口已存在且从隐藏变为可见）。
-fn should_fade_main_window_show(input: MainShowFadeInput) -> bool {
+/// 判断本次显示主窗口是否播放出现动画（Windows 上原生窗口已存在且从隐藏变为可见）。
+fn should_animate_main_show(input: MainShowInput) -> bool {
     input.is_windows
         && input.has_native_window
         && !input.reduce_motion
         && !input.already_visible
         && !input.minimized
         && !input.update_card_mode
-        && !input.fade_in_progress
+        && !input.animation_in_progress
 }
 
-/// 主窗口淡入期间对 `views.window_shown()` 的待执行状态机。
+/// 主窗口过渡期间对 `views.window_shown()` 的待执行状态机。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct PendingWindowShown {
     pending: bool,
@@ -1055,12 +1043,12 @@ struct PendingWindowShown {
 
 impl PendingWindowShown {
     /// 开始一次显示。返回 `true` 表示调用方应立即执行 `views.window_shown()`。
-    fn on_show(&mut self, will_fade: bool, fade_in_progress: bool) -> bool {
-        if will_fade {
+    fn on_show(&mut self, will_animate: bool, animation_in_progress: bool) -> bool {
+        if will_animate {
             self.pending = true;
             false
-        } else if fade_in_progress {
-            // 淡入途中再次显示：保留待执行状态，等淡入结束执行一次，不重复。
+        } else if animation_in_progress {
+            // 过渡途中再次显示：保留待执行状态，等过渡结束执行一次，不重复。
             false
         } else {
             self.pending = false;
@@ -1068,123 +1056,160 @@ impl PendingWindowShown {
         }
     }
 
-    /// 淡入正常结束（含超时兜底后的淡入结束）。返回 `true` 表示应执行 `views.window_shown()`。
+    /// 过渡正常结束（含超时兜底后的过渡结束）。返回 `true` 表示应执行 `views.window_shown()`。
     #[cfg(any(target_os = "windows", test))]
-    fn on_fade_finished(&mut self) -> bool {
+    fn on_finished(&mut self) -> bool {
         std::mem::replace(&mut self.pending, false)
     }
 
-    /// 淡入途中被隐藏或退出：取消待执行状态，不执行。
+    /// 过渡途中被隐藏或退出：取消待执行状态，不执行。
     #[cfg(any(target_os = "windows", test))]
     fn on_hide_or_quit(&mut self) {
         self.pending = false;
     }
-
-    /// 淡入因最小化、更新卡片模式或出错被中断：返回 `true` 表示应补执行一次 `views.window_shown()`。
-    #[cfg(any(target_os = "windows", test))]
-    fn on_interrupt(&mut self) -> bool {
-        std::mem::replace(&mut self.pending, false)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CancelFade {
-    /// 隐藏或退出：取消待执行的 `views.window_shown()`。
+enum FinishShow {
+    /// 修复前次残留状态，不隐藏当前窗口，也不通知。
+    #[cfg(windows)]
     Discard,
-    /// 最小化或淡入出错：解除淡入并补执行一次 `views.window_shown()`。
+    /// 用户隐藏或退出：先隐藏真实窗口，不向屏幕呈现主窗口的交接帧。
+    Hide,
+    /// 最小化或过渡出错：解除过渡并补执行一次 `views.window_shown()`。
     Flush,
 }
 
 #[cfg(target_os = "windows")]
-struct DeferredPostFade {
+struct DeferredAfterShow {
     panel: slint::Weak<PanelWindow>,
     views: Weak<MainViews>,
 }
 
-#[cfg(target_os = "windows")]
-#[derive(Default)]
-struct MainWindowFade {
-    /// 以下状态只在 `Cell` 上读写，确保 `WM_PAINT` 回调内直接解除遮蔽与启动定时器不借用任何 `RefCell`。
+#[cfg(windows)]
+struct MainShow<V> {
     generation: Cell<u64>,
     active: Cell<bool>,
     awaiting_paint: Cell<bool>,
     cloaked: Cell<bool>,
     layered: Cell<bool>,
-    /// “减少动画”下的首次显示：仍等首帧画完，之后不渐变、直接到位。
+    revealing: Cell<bool>,
     instant: Cell<bool>,
     pending_shown: Cell<PendingWindowShown>,
-    /// 仅在 `show()`、淡入结束与取消时读写，不在 `WM_PAINT` 回调内访问。
-    deferred: RefCell<Option<DeferredPostFade>>,
-    /// 首帧超时（`SingleShot`）与淡入推进（`Repeated`）使用独立定时器：
-    /// Slint 在 `SingleShot` 回调返回后会销毁该 timer，复用同一 timer 会丢失刚启动的淡入。
+    deferred: RefCell<Option<DeferredAfterShow>>,
+    visual: RefCell<Option<V>>,
+    geometry: Cell<Option<ShowGeometry>>,
+    // Slint 会在 SingleShot 的回调返回时销毁该计时器，首帧超时、渐显开始与渐显步进各用独立计时器。
     first_paint_timer: slint::Timer,
-    fade_timer: slint::Timer,
+    finish_timer: slint::Timer,
+    reveal_timer: slint::Timer,
 }
 
-#[cfg(target_os = "windows")]
-trait FadeOps {
-    fn is_alive(&self) -> bool;
-    fn now(&self) -> Duration;
-    fn set_alpha(&self, alpha: u8) -> io::Result<()>;
-    fn clear_alpha(&self) -> io::Result<()>;
-    fn set_cloaked(&self, cloaked: bool) -> io::Result<()>;
-    fn apply_post_fade(&self, deferred: DeferredPostFade);
+#[cfg(windows)]
+impl<V> Default for MainShow<V> {
+    fn default() -> Self {
+        Self {
+            generation: Cell::default(),
+            active: Cell::default(),
+            awaiting_paint: Cell::default(),
+            cloaked: Cell::default(),
+            layered: Cell::default(),
+            revealing: Cell::default(),
+            instant: Cell::default(),
+            pending_shown: Cell::default(),
+            deferred: RefCell::default(),
+            visual: RefCell::default(),
+            geometry: Cell::default(),
+            first_paint_timer: slint::Timer::default(),
+            finish_timer: slint::Timer::default(),
+            reveal_timer: slint::Timer::default(),
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, PartialEq)]
+struct ShowGeometry {
+    position: Option<winit::dpi::PhysicalPosition<i32>>,
+    size: winit::dpi::PhysicalSize<u32>,
+    scale: f64,
+}
+
+#[cfg(windows)]
+fn show_geometry(window: &MainWindow) -> Option<ShowGeometry> {
+    window.window().with_winit_window(|w| ShowGeometry {
+        position: w.outer_position().ok(),
+        size: w.inner_size(),
+        scale: w.scale_factor(),
+    })
+}
+
+#[cfg(windows)]
+trait ShowOps: 'static {
+    type Visual: 'static;
+    fn now(&self) -> Instant;
+    fn start_visual(&self) -> io::Result<Self::Visual>;
+    fn set_source_alpha(&self, alpha: u8) -> io::Result<()>;
+    fn hide_source(&self) -> io::Result<()>;
+    fn uncloak(&self) -> io::Result<()>;
+    fn flush(&self) -> io::Result<()>;
+    fn clear_layered(&self) -> io::Result<()>;
+    fn apply_after_show(&self, deferred: DeferredAfterShow);
     fn on_window_shown(&self, views: Option<Weak<MainViews>>);
 }
 
-#[cfg(target_os = "windows")]
-struct RealFadeOps {
-    main_window: slint::Weak<MainWindow>,
-    origin: Instant,
-}
+#[cfg(windows)]
+struct RealShowOps(slint::Weak<MainWindow>);
 
-#[cfg(target_os = "windows")]
-impl RealFadeOps {
-    fn new(main_window: slint::Weak<MainWindow>) -> Self {
-        Self {
-            main_window,
-            origin: Instant::now(),
+#[cfg(windows)]
+impl ShowOps for RealShowOps {
+    type Visual = app::platform::show_animation::ShowAnimation;
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn start_visual(&self) -> io::Result<Self::Visual> {
+        let main = self
+            .0
+            .upgrade()
+            .ok_or_else(|| io::Error::other("主窗口已释放"))?;
+        let maximized = main
+            .window()
+            .with_winit_window(|w| w.is_maximized())
+            .unwrap_or(false);
+        Self::Visual::start(main.window(), main.get_compositor_frame() && !maximized)
+    }
+    fn set_source_alpha(&self, alpha: u8) -> io::Result<()> {
+        match self.0.upgrade() {
+            Some(main) => app::platform::set_window_alpha(main.window(), alpha),
+            None => Ok(()),
         }
     }
-}
-
-#[cfg(target_os = "windows")]
-impl FadeOps for RealFadeOps {
-    fn is_alive(&self) -> bool {
-        self.main_window.upgrade().is_some()
-    }
-
-    fn now(&self) -> Duration {
-        self.origin.elapsed()
-    }
-
-    fn set_alpha(&self, alpha: u8) -> io::Result<()> {
-        let Some(main_window) = self.main_window.upgrade() else {
-            return Ok(());
-        };
-        app::platform::set_window_alpha(main_window.window(), alpha)
-    }
-
-    fn clear_alpha(&self) -> io::Result<()> {
-        let Some(main_window) = self.main_window.upgrade() else {
-            return Ok(());
-        };
-        app::platform::clear_window_alpha(main_window.window())
-    }
-
-    fn set_cloaked(&self, cloaked: bool) -> io::Result<()> {
-        let Some(main_window) = self.main_window.upgrade() else {
-            return Ok(());
-        };
-        app::platform::set_window_cloaked(main_window.window(), cloaked)
-    }
-
-    fn apply_post_fade(&self, deferred: DeferredPostFade) {
-        if let Some(main_window) = self.main_window.upgrade() {
-            apply_deferred_post_fade(&main_window, &deferred);
+    fn hide_source(&self) -> io::Result<()> {
+        match self.0.upgrade() {
+            Some(main) => main.hide().map_err(|e| io::Error::other(e.to_string())),
+            None => Ok(()),
         }
     }
-
+    fn uncloak(&self) -> io::Result<()> {
+        match self.0.upgrade() {
+            Some(main) => app::platform::set_window_cloaked(main.window(), false),
+            None => Ok(()),
+        }
+    }
+    fn flush(&self) -> io::Result<()> {
+        app::platform::show_animation::flush_compositor()
+    }
+    fn clear_layered(&self) -> io::Result<()> {
+        match self.0.upgrade() {
+            Some(main) => app::platform::clear_window_alpha(main.window()),
+            None => Ok(()),
+        }
+    }
+    fn apply_after_show(&self, deferred: DeferredAfterShow) {
+        if let Some(main) = self.0.upgrade() {
+            apply_deferred_after_show(&main, &deferred);
+        }
+    }
     fn on_window_shown(&self, views: Option<Weak<MainViews>>) {
         if let Some(views) = views.and_then(|v| v.upgrade()) {
             views.window_shown();
@@ -1193,7 +1218,7 @@ impl FadeOps for RealFadeOps {
 }
 
 #[cfg(target_os = "windows")]
-fn apply_deferred_post_fade(main_window: &MainWindow, deferred: &DeferredPostFade) {
+fn apply_deferred_after_show(main_window: &MainWindow, deferred: &DeferredAfterShow) {
     if let Some(panel) = deferred.panel.upgrade() {
         set_reduce_motion(&panel.global::<Theme>(), reduce_motion_enabled());
         if let Some(theme) = main_window.window().with_winit_window(|w| w.theme()) {
@@ -1203,147 +1228,205 @@ fn apply_deferred_post_fade(main_window: &MainWindow, deferred: &DeferredPostFad
     }
 }
 
-#[cfg(target_os = "windows")]
-fn stop_main_window_fade_timers(fade: &MainWindowFade) {
-    fade.first_paint_timer.stop();
-    fade.fade_timer.stop();
-}
-
-#[cfg(target_os = "windows")]
-fn cancel_main_window_fade(
-    fade: &Rc<MainWindowFade>,
-    ops: &Rc<dyn FadeOps>,
-    reason: CancelFade,
+#[cfg(windows)]
+fn finish_main_show<O: ShowOps>(
+    show: &MainShow<O::Visual>,
+    ops: &O,
+    reason: FinishShow,
 ) -> (bool, Option<Weak<MainViews>>) {
-    stop_main_window_fade_timers(fade);
-    fade.generation.set(fade.generation.get().wrapping_add(1));
-    fade.active.set(false);
-    fade.awaiting_paint.set(false);
-    let deferred = fade.deferred.borrow_mut().take();
-    let mut pending = fade.pending_shown.get();
+    show.first_paint_timer.stop();
+    show.finish_timer.stop();
+    show.reveal_timer.stop();
+    show.active.set(false);
+    show.awaiting_paint.set(false);
+    let revealing = show.revealing.replace(false);
+    show.geometry.set(None);
+    show.generation.set(show.generation.get().wrapping_add(1));
+    let deferred = show.deferred.borrow_mut().take();
+    let mut pending = show.pending_shown.get();
     let run_shown = match reason {
-        CancelFade::Discard => {
+        FinishShow::Discard | FinishShow::Hide => {
             pending.on_hide_or_quit();
             false
         }
-        CancelFade::Flush => pending.on_interrupt(),
+        FinishShow::Flush => pending.on_finished(),
     };
-    fade.pending_shown.set(pending);
-    if fade.layered.get() {
-        match ops.clear_alpha() {
-            Ok(()) => fade.layered.set(false),
+    show.pending_shown.set(pending);
+    let visual = show.visual.borrow_mut().take();
+    // 隐藏时若仍遮蔽则保持遮蔽到它离开桌面后才恢复样式。同步窗口消息不能重新武装本次动画。
+    if reason == FinishShow::Hide
+        && let Err(error) = ops.hide_source()
+    {
+        eprintln!("隐藏主窗口失败：{error}");
+    }
+    if reason == FinishShow::Flush
+        && revealing
+        && let Err(error) = ops.set_source_alpha(255)
+    {
+        eprintln!("恢复主窗口不透明度失败：{error}");
+    }
+    if show.cloaked.get() {
+        match ops.uncloak() {
+            Ok(()) => {
+                show.cloaked.set(false);
+                if reason == FinishShow::Flush
+                    && let Err(error) = ops.flush()
+                {
+                    eprintln!("等待主窗口合成失败：{error}");
+                }
+            }
+            Err(error) => eprintln!("解除主窗口遮蔽失败：{error}"),
+        }
+    } else if reason == FinishShow::Flush
+        && revealing
+        && let Err(error) = ops.flush()
+    {
+        eprintln!("等待主窗口合成失败：{error}");
+    }
+    // 正常交接已确保真实窗口不透明、解除遮蔽并跨过一次合成；隐藏与丢弃不等待 DWM 呈现。两条路径都先撤辅助层再清分层样式。
+    drop(visual);
+    if show.layered.get() {
+        match ops.clear_layered() {
+            Ok(()) => show.layered.set(false),
             Err(error) => eprintln!("清除主窗口分层样式失败：{error}"),
         }
     }
-    if fade.cloaked.get() {
-        match ops.set_cloaked(false) {
-            Ok(()) => fade.cloaked.set(false),
-            Err(error) => eprintln!("解除主窗口遮蔽失败：{error}"),
-        }
-    }
-    let views = if reason == CancelFade::Flush {
-        deferred.map(|d| {
+    let views = deferred.and_then(|d| {
+        if reason == FinishShow::Flush {
             let views = d.views.clone();
-            ops.apply_post_fade(d);
-            views
-        })
-    } else {
-        None
-    };
+            ops.apply_after_show(d);
+            Some(views)
+        } else {
+            None
+        }
+    });
     (run_shown, views)
 }
 
-#[cfg(target_os = "windows")]
-fn main_fade_step(
-    fade: &Rc<MainWindowFade>,
-    ops: &Rc<dyn FadeOps>,
+#[cfg(windows)]
+fn complete_main_show<O: ShowOps>(show: &MainShow<O::Visual>, ops: &O) {
+    let (notify, views) = finish_main_show(show, ops, FinishShow::Flush);
+    if notify {
+        ops.on_window_shown(views);
+    }
+}
+
+#[cfg(windows)]
+fn begin_main_show<O: ShowOps>(show: &Rc<MainShow<O::Visual>>, ops: &Rc<O>, generation: u64) {
+    if !show.active.get()
+        || show.generation.get() != generation
+        || !show.awaiting_paint.replace(false)
+    {
+        return;
+    }
+    show.first_paint_timer.stop();
+    if show.instant.get() {
+        complete_main_show(show, ops.as_ref());
+        return;
+    }
+    match ops.start_visual() {
+        Ok(visual) => {
+            // 创建原生窗口会同步分派消息，中途取消的这次显示不得重新武装计时器。
+            if show.generation.get() != generation {
+                return;
+            }
+            *show.visual.borrow_mut() = Some(visual);
+            let weak = Rc::downgrade(show);
+            let ops = Rc::clone(ops);
+            show.finish_timer.start(
+                slint::TimerMode::SingleShot,
+                app::platform::show_animation::REVEAL_DELAY,
+                move || {
+                    let Some(show) = weak.upgrade() else {
+                        return;
+                    };
+                    if show.generation.get() != generation {
+                        return;
+                    }
+                    show.revealing.set(true);
+                    if let Err(error) = ops.set_source_alpha(0) {
+                        eprintln!("设置主窗口渐显起始不透明度失败：{error}");
+                        if show.generation.get() == generation {
+                            complete_main_show(&show, ops.as_ref());
+                        }
+                        return;
+                    }
+                    if show.generation.get() != generation {
+                        return;
+                    }
+                    match ops.uncloak() {
+                        Ok(()) => {
+                            if show.generation.get() != generation {
+                                return;
+                            }
+                            show.cloaked.set(false);
+                        }
+                        Err(error) => {
+                            eprintln!("解除主窗口遮蔽失败：{error}");
+                            if show.generation.get() == generation {
+                                complete_main_show(&show, ops.as_ref());
+                            }
+                            return;
+                        }
+                    }
+                    let step_weak = Rc::downgrade(&show);
+                    let step_ops = Rc::clone(&ops);
+                    let started = ops.now();
+                    show.reveal_timer.start(
+                        slint::TimerMode::Repeated,
+                        PANEL_FADE_FRAME,
+                        move || {
+                            let Some(show) = step_weak.upgrade() else {
+                                return;
+                            };
+                            if show.generation.get() != generation {
+                                return;
+                            }
+                            let progress = step_ops
+                                .now()
+                                .saturating_duration_since(started)
+                                .as_secs_f32()
+                                / app::platform::show_animation::REVEAL_DURATION.as_secs_f32();
+                            let (opacity, finished) = fade_step_value(0.0, 1.0, progress);
+                            if finished {
+                                complete_main_show(&show, step_ops.as_ref());
+                                return;
+                            }
+                            let alpha = (opacity * 255.0).round() as u8;
+                            if let Err(error) = step_ops.set_source_alpha(alpha) {
+                                eprintln!("设置主窗口渐显不透明度失败：{error}");
+                                if show.generation.get() == generation {
+                                    complete_main_show(&show, step_ops.as_ref());
+                                }
+                            }
+                        },
+                    );
+                },
+            );
+        }
+        Err(error) => {
+            eprintln!("建立主窗口出现动画失败：{error}");
+            if show.generation.get() == generation {
+                complete_main_show(show, ops.as_ref());
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn schedule_first_paint_timeout<O: ShowOps>(
+    show: &Rc<MainShow<O::Visual>>,
+    ops: &Rc<O>,
     generation: u64,
-    opacity: f32,
-    finished: bool,
 ) {
-    let active = fade.active.get() && fade.generation.get() == generation;
-    if !active {
-        stop_main_window_fade_timers(fade);
-        return;
-    }
-    if let Err(error) = ops.set_alpha((opacity * 255.0).round() as u8) {
-        eprintln!("设置主窗口不透明度失败：{error}");
-        let (run_shown, views) = cancel_main_window_fade(fade, ops, CancelFade::Flush);
-        if run_shown {
-            ops.on_window_shown(views);
-        }
-        return;
-    }
-    if finished {
-        stop_main_window_fade_timers(fade);
-        fade.active.set(false);
-        if fade.layered.get() {
-            match ops.clear_alpha() {
-                Ok(()) => fade.layered.set(false),
-                Err(error) => eprintln!("清除主窗口分层样式失败：{error}"),
-            }
-        }
-        let deferred = fade.deferred.borrow_mut().take();
-        let mut pending = fade.pending_shown.get();
-        let run_shown = pending.on_fade_finished();
-        fade.pending_shown.set(pending);
-        let views = deferred.map(|d| {
-            let views = d.views.clone();
-            ops.apply_post_fade(d);
-            views
-        });
-        if run_shown {
-            ops.on_window_shown(views);
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn begin_main_window_fade(fade: &Rc<MainWindowFade>, ops: &Rc<dyn FadeOps>, generation: u64) {
-    if !fade.active.get() || !fade.awaiting_paint.get() || fade.generation.get() != generation {
-        return;
-    }
-    stop_main_window_fade_timers(fade);
-    fade.awaiting_paint.set(false);
-    if fade.cloaked.get() {
-        match ops.set_cloaked(false) {
-            Ok(()) => fade.cloaked.set(false),
-            Err(error) => eprintln!("解除主窗口遮蔽失败：{error}"),
-        }
-    }
-    let fade_weak = Rc::downgrade(fade);
-    let step_ops = Rc::clone(ops);
-    let started = ops.now();
-    let instant = fade.instant.get();
-    fade.fade_timer.start(
-        slint::TimerMode::Repeated,
-        MAIN_WINDOW_FADE_FRAME,
-        move || {
-            if step_ops.is_alive()
-                && let Some(fade) = fade_weak.upgrade()
-            {
-                let progress = step_ops.now().saturating_sub(started).as_secs_f32()
-                    / MAIN_WINDOW_FADE.as_secs_f32();
-                let (opacity, finished) =
-                    main_fade_step_value(if instant { 1.0 } else { progress });
-                main_fade_step(&fade, &step_ops, generation, opacity, finished);
-            }
-        },
-    );
-}
-
-#[cfg(target_os = "windows")]
-fn schedule_first_paint_timeout(fade: &Rc<MainWindowFade>, ops: &Rc<dyn FadeOps>, generation: u64) {
-    let timeout_fade = Rc::downgrade(fade);
-    let timeout_ops = Rc::clone(ops);
-    fade.first_paint_timer.start(
+    let weak = Rc::downgrade(show);
+    let ops = Rc::clone(ops);
+    show.first_paint_timer.start(
         slint::TimerMode::SingleShot,
         MAIN_WINDOW_FIRST_PAINT_TIMEOUT,
         move || {
-            if timeout_ops.is_alive()
-                && let Some(fade) = timeout_fade.upgrade()
-            {
-                begin_main_window_fade(&fade, &timeout_ops, generation);
+            if let Some(show) = weak.upgrade() {
+                begin_main_show(&show, &ops, generation);
             }
         },
     );
@@ -1365,7 +1448,7 @@ struct MainWindowController<R> {
     /// 本进程是否经 `show` 显示过主窗口；首次显示须遮蔽到首帧画完。
     shown_before: bool,
     #[cfg(target_os = "windows")]
-    show_fade: Rc<MainWindowFade>,
+    show_animation: Rc<MainShow<app::platform::show_animation::ShowAnimation>>,
     async_tx: Sender<AsyncSeriesResult>,
     async_rx: Receiver<AsyncSeriesResult>,
 }
@@ -1469,7 +1552,7 @@ where
             visible: false,
             shown_before: false,
             #[cfg(target_os = "windows")]
-            show_fade: Rc::new(MainWindowFade::default()),
+            show_animation: Rc::new(MainShow::default()),
             async_tx,
             async_rx,
         }
@@ -1672,16 +1755,21 @@ where
             .with_winit_window(|w| w.is_minimized().unwrap_or(false))
             .unwrap_or(false);
         #[cfg(target_os = "windows")]
-        let fade_in_progress = self.show_fade.active.get();
+        let animation_in_progress = self.show_animation.active.get();
         #[cfg(not(target_os = "windows"))]
-        let fade_in_progress = false;
-        let fade_in_progress = if fade_in_progress && (minimized || card_mode) {
-            let _ = self.cancel_show_fade(main_window, CancelFade::Discard);
-            false
-        } else {
-            fade_in_progress
-        };
-        let should_fade = should_fade_main_window_show(MainShowFadeInput {
+        let animation_in_progress = false;
+        #[cfg(windows)]
+        if animation_in_progress {
+            if minimized || card_mode {
+                // 本次非动画显示将通知视图，不能在此再通知一次。
+                self.cancel_show_animation(main_window, FinishShow::Flush);
+            } else {
+                main_window.window().with_winit_window(|w| w.focus_window());
+                return false;
+            }
+        }
+        let animation_in_progress = animation_in_progress && !minimized && !card_mode;
+        let should_animate = should_animate_main_show(MainShowInput {
             is_windows: cfg!(target_os = "windows"),
             has_native_window,
             // 首次显示即使“减少动画”也要遮蔽到首帧画完，避免露出系统底色。
@@ -1689,22 +1777,22 @@ where
             already_visible: self.visible || main_window.window().is_visible(),
             minimized,
             update_card_mode: card_mode,
-            fade_in_progress,
+            animation_in_progress,
         });
         #[cfg(target_os = "windows")]
-        let mut should_fade = should_fade;
+        let mut should_animate = should_animate;
         #[cfg(target_os = "windows")]
-        let mut cloaked = self.show_fade.cloaked.get();
+        let mut cloaked = self.show_animation.cloaked.get();
         #[cfg(target_os = "windows")]
-        if should_fade && !cloaked {
+        if should_animate && !cloaked {
             match app::platform::set_window_cloaked(main_window.window(), true) {
                 Ok(()) => {
                     cloaked = true;
-                    self.show_fade.cloaked.set(true);
+                    self.show_animation.cloaked.set(true);
                 }
                 Err(error) => {
                     eprintln!("遮蔽主窗口失败：{error}");
-                    should_fade = false;
+                    should_animate = false;
                 }
             }
         }
@@ -1712,50 +1800,12 @@ where
             #[cfg(target_os = "windows")]
             if cloaked {
                 match app::platform::set_window_cloaked(main_window.window(), false) {
-                    Ok(()) => self.show_fade.cloaked.set(false),
+                    Ok(()) => self.show_animation.cloaked.set(false),
                     Err(uncloak_error) => eprintln!("解除主窗口遮蔽失败：{uncloak_error}"),
                 }
             }
             eprintln!("显示主窗口失败：{error}");
             return false;
-        }
-        #[cfg(target_os = "windows")]
-        let mut layered = self.show_fade.layered.get();
-        #[cfg(target_os = "windows")]
-        if should_fade {
-            // 扩展样式在 show 时会被重写，alpha 须在此后设置。
-            match app::platform::set_window_alpha(main_window.window(), 0) {
-                Ok(()) => {
-                    layered = true;
-                    self.show_fade.layered.set(true);
-                }
-                Err(error) => {
-                    eprintln!("设置主窗口不透明度失败：{error}");
-                    match app::platform::clear_window_alpha(main_window.window()) {
-                        Ok(()) => {
-                            layered = false;
-                            self.show_fade.layered.set(false);
-                        }
-                        Err(clear_error) => {
-                            layered = true;
-                            self.show_fade.layered.set(true);
-                            eprintln!("清除主窗口分层样式失败：{clear_error}");
-                        }
-                    }
-                    if cloaked {
-                        match app::platform::set_window_cloaked(main_window.window(), false) {
-                            Ok(()) => {
-                                cloaked = false;
-                                self.show_fade.cloaked.set(false);
-                            }
-                            Err(uncloak_error) => {
-                                eprintln!("解除主窗口遮蔽失败：{uncloak_error}");
-                            }
-                        }
-                    }
-                    should_fade = false;
-                }
-            }
         }
 
         if !card_mode {
@@ -1774,11 +1824,49 @@ where
         if let Some(t) = theme {
             apply_winit_theme_to_main(main_window, t);
         }
+        #[cfg(target_os = "windows")]
+        let mut layered = self.show_animation.layered.get();
+        #[cfg(target_os = "windows")]
+        if should_animate {
+            // winit 调整最大化等窗口状态时会重写 GWL_EXSTYLE，因此必须在状态调整之后再设置分层不透明；真实窗口仍由 DWM 遮蔽。
+            match app::platform::set_window_alpha(main_window.window(), 255) {
+                Ok(()) => {
+                    layered = true;
+                    self.show_animation.layered.set(true);
+                }
+                Err(error) => {
+                    eprintln!("设置主窗口不透明度失败：{error}");
+                    match app::platform::clear_window_alpha(main_window.window()) {
+                        Ok(()) => {
+                            layered = false;
+                            self.show_animation.layered.set(false);
+                        }
+                        Err(clear_error) => {
+                            layered = true;
+                            self.show_animation.layered.set(true);
+                            eprintln!("清除主窗口分层样式失败：{clear_error}");
+                        }
+                    }
+                    if cloaked {
+                        match app::platform::set_window_cloaked(main_window.window(), false) {
+                            Ok(()) => {
+                                cloaked = false;
+                                self.show_animation.cloaked.set(false);
+                            }
+                            Err(uncloak_error) => {
+                                eprintln!("解除主窗口遮蔽失败：{uncloak_error}");
+                            }
+                        }
+                    }
+                    should_animate = false;
+                }
+            }
+        }
         if first_native {
             main_window.global::<Theme>().invoke_enable_theme_motion();
         }
-        if should_fade {
-            // 首帧前仅确保主窗口自身边框与缩放过程；面板主题与帧渐变定时器移到淡入结束后。
+        if should_animate {
+            // 首帧先设置主窗口边框与缩放处理；面板和页面刷新延至出现动画收尾。
             apply_main_frame(main_window);
         } else {
             set_reduce_motion(&panel.global::<Theme>(), reduce_motion);
@@ -1796,33 +1884,33 @@ where
 
         #[cfg(target_os = "windows")]
         {
-            let mut pending = self.show_fade.pending_shown.get();
-            let run_shown_now = pending.on_show(should_fade, fade_in_progress);
-            self.show_fade.pending_shown.set(pending);
-            if should_fade {
-                let generation = self.show_fade.generation.get().wrapping_add(1);
-                self.show_fade.generation.set(generation);
-                self.show_fade.active.set(true);
-                self.show_fade.awaiting_paint.set(true);
-                self.show_fade.cloaked.set(cloaked);
-                self.show_fade.layered.set(layered);
-                self.show_fade.instant.set(reduce_motion);
-                *self.show_fade.deferred.borrow_mut() = Some(DeferredPostFade {
+            let mut pending = self.show_animation.pending_shown.get();
+            let run_shown_now = pending.on_show(should_animate, animation_in_progress);
+            self.show_animation.pending_shown.set(pending);
+            if should_animate {
+                let generation = self.show_animation.generation.get().wrapping_add(1);
+                self.show_animation.generation.set(generation);
+                self.show_animation.active.set(true);
+                self.show_animation.awaiting_paint.set(true);
+                self.show_animation.cloaked.set(cloaked);
+                self.show_animation.layered.set(layered);
+                self.show_animation.revealing.set(false);
+                self.show_animation.instant.set(reduce_motion);
+                self.show_animation.geometry.set(show_geometry(main_window));
+                *self.show_animation.deferred.borrow_mut() = Some(DeferredAfterShow {
                     panel: panel.as_weak(),
                     views: Rc::downgrade(views),
                 });
-                let ops: Rc<dyn FadeOps> = Rc::new(RealFadeOps::new(main_window.as_weak()));
-                schedule_first_paint_timeout(&self.show_fade, &ops, generation);
+                let ops = Rc::new(RealShowOps(main_window.as_weak()));
+                schedule_first_paint_timeout(&self.show_animation, &ops, generation);
                 let paint_ops = Rc::clone(&ops);
-                let fade_weak = Rc::downgrade(&self.show_fade);
+                let weak = Rc::downgrade(&self.show_animation);
                 app::platform::on_first_handoff_paint(move |paint| {
                     if let Err(error) = paint {
                         eprintln!("等待主窗口首帧呈现失败：{error}");
                     }
-                    if paint_ops.is_alive()
-                        && let Some(fade) = fade_weak.upgrade()
-                    {
-                        begin_main_window_fade(&fade, &paint_ops, generation);
+                    if let Some(show) = weak.upgrade() {
+                        begin_main_show(&show, &paint_ops, generation);
                     }
                 });
                 let requested = main_window
@@ -1831,54 +1919,51 @@ where
                     .is_some();
                 if !requested {
                     let (run_shown, _) =
-                        cancel_main_window_fade(&self.show_fade, &ops, CancelFade::Flush);
+                        finish_main_show(&self.show_animation, ops.as_ref(), FinishShow::Flush);
                     return run_shown;
                 }
-            } else if !fade_in_progress {
-                if self.show_fade.layered.get() {
-                    match app::platform::clear_window_alpha(main_window.window()) {
-                        Ok(()) => self.show_fade.layered.set(false),
-                        Err(error) => eprintln!("清除主窗口分层样式失败：{error}"),
-                    }
-                }
-                if self.show_fade.cloaked.get() {
-                    match app::platform::set_window_cloaked(main_window.window(), false) {
-                        Ok(()) => self.show_fade.cloaked.set(false),
-                        Err(error) => eprintln!("解除主窗口遮蔽失败：{error}"),
-                    }
-                }
+            } else if self.show_animation.layered.get() || self.show_animation.cloaked.get() {
+                self.cancel_show_animation(main_window, FinishShow::Discard);
             }
             run_shown_now
         }
         #[cfg(not(target_os = "windows"))]
         {
             let mut pending = PendingWindowShown::default();
-            pending.on_show(should_fade, fade_in_progress)
+            pending.on_show(should_animate, animation_in_progress)
         }
     }
 
-    fn cancel_show_fade(
+    fn cancel_show_animation(
         &self,
         #[cfg_attr(not(target_os = "windows"), allow(unused))] main_window: &MainWindow,
-        #[cfg_attr(not(target_os = "windows"), allow(unused))] reason: CancelFade,
+        #[cfg_attr(not(target_os = "windows"), allow(unused))] reason: FinishShow,
     ) -> bool {
         #[cfg(target_os = "windows")]
         {
-            let ops: Rc<dyn FadeOps> = Rc::new(RealFadeOps::new(main_window.as_weak()));
-            cancel_main_window_fade(&self.show_fade, &ops, reason).0
+            finish_main_show(
+                &self.show_animation,
+                &RealShowOps(main_window.as_weak()),
+                reason,
+            )
+            .0
         }
         #[cfg(not(target_os = "windows"))]
         {
+            if reason == FinishShow::Hide
+                && let Err(error) = main_window.hide()
+            {
+                eprintln!("隐藏主窗口失败：{error}");
+            }
             false
         }
     }
 
     fn hide(&mut self, main_window: &MainWindow) {
-        let _ = self.cancel_show_fade(main_window, CancelFade::Discard);
         self.flush_geometry();
         self.visible = false;
         dismiss_notice(main_window);
-        let _ = main_window.hide();
+        self.cancel_show_animation(main_window, FinishShow::Hide);
     }
 }
 
@@ -2015,11 +2100,8 @@ fn prepare_tray_exit<R>(
 {
     if let Some(main) = main {
         ctrl.borrow_mut().visible = false;
-        let _ = ctrl.borrow().cancel_show_fade(main, CancelFade::Discard);
         dismiss_notice(main);
-        if let Err(error) = main.hide() {
-            eprintln!("退出时隐藏主窗口失败：{error}");
-        }
+        ctrl.borrow().cancel_show_animation(main, FinishShow::Hide);
     }
     if let Some(panel) = panel {
         hide_panel(panel, popup, Duration::ZERO);
@@ -2227,7 +2309,9 @@ fn register_window_callbacks<R>(
             if let Some(m) = main_weak.upgrade() {
                 if let Some(views) = views.upgrade() {
                     if let Some(ctrl) = ctrl.upgrade() {
-                        let run_shown = ctrl.borrow_mut().cancel_show_fade(&m, CancelFade::Flush);
+                        let run_shown = ctrl
+                            .borrow_mut()
+                            .cancel_show_animation(&m, FinishShow::Flush);
                         if run_shown {
                             views.window_shown();
                         }
@@ -2297,6 +2381,8 @@ fn register_window_callbacks<R>(
     {
         let panel_weak = panel.as_weak();
         let main_weak = main_window.as_weak();
+        #[cfg(windows)]
+        let show = Rc::downgrade(&main_ctrl.borrow().show_animation);
         let ctrl = Rc::downgrade(main_ctrl);
         let views = Rc::downgrade(views);
         main_window
@@ -2304,6 +2390,17 @@ fn register_window_callbacks<R>(
             .on_winit_window_event(move |_win, event| {
                 #[cfg(windows)]
                 {
+                    if matches!(
+                        event,
+                        winit::event::WindowEvent::Resized(_)
+                            | winit::event::WindowEvent::Moved(_)
+                            | winit::event::WindowEvent::ScaleFactorChanged { .. }
+                    ) && let (Some(show), Some(main)) = (show.upgrade(), main_weak.upgrade())
+                        && show.active.get()
+                        && show.geometry.get() != show_geometry(&main)
+                    {
+                        complete_main_show(&show, &RealShowOps(main_weak.clone()));
+                    }
                     note_window_activity(event);
                     if let winit::event::WindowEvent::Focused(focused) = event {
                         MAIN_WINDOW_FOCUSED.set(*focused);
@@ -2342,8 +2439,9 @@ fn register_window_callbacks<R>(
                             }
                             if let Some(views) = views.upgrade() {
                                 if collapsed {
-                                    let run_shown =
-                                        ctrl.borrow_mut().cancel_show_fade(&m, CancelFade::Flush);
+                                    let run_shown = ctrl
+                                        .borrow_mut()
+                                        .cancel_show_animation(&m, FinishShow::Flush);
                                     if run_shown {
                                         views.window_shown();
                                     }
@@ -2910,6 +3008,34 @@ fn run_ui<C: 'static>(
             }
         }
     };
+
+    #[cfg(windows)]
+    {
+        let replay = open_main_tx.clone();
+        let main = main_window.as_weak();
+        let ctrl = Rc::downgrade(&main_ctrl);
+        let views = Rc::downgrade(&views);
+        main_window
+            .global::<app::bridge::main_window::ui::DeveloperData>()
+            .on_replay_show_animation(move || {
+                if let (Some(main), Some(ctrl), Some(views)) =
+                    (main.upgrade(), ctrl.upgrade(), views.upgrade())
+                {
+                    ctrl.borrow_mut().hide(&main);
+                    views.window_hidden();
+                    slint::Timer::single_shot(Duration::from_millis(400), replay.clone());
+                }
+            });
+        let main = main_window.as_weak();
+        let show = Rc::downgrade(&main_ctrl.borrow().show_animation);
+        app::platform::on_main_resize_locked(move || {
+            if let Some(show) = show.upgrade()
+                && show.active.get()
+            {
+                complete_main_show(&show, &RealShowOps(main.clone()));
+            }
+        });
+    }
 
     #[cfg(windows)]
     let auto_timer = {
@@ -3562,9 +3688,14 @@ fn run_ui<C: 'static>(
         }
     }
     result?;
-    let _ = main_ctrl
-        .borrow_mut()
-        .cancel_show_fade(&main_window, CancelFade::Discard);
+    #[cfg(windows)]
+    {
+        let ctrl = main_ctrl.borrow();
+        let show = &ctrl.show_animation;
+        if show.active.get() || show.cloaked.get() || show.layered.get() {
+            ctrl.cancel_show_animation(&main_window, FinishShow::Hide);
+        }
+    }
     main_ctrl.borrow_mut().flush_geometry();
     Ok(())
 }
@@ -4212,43 +4343,43 @@ mod tests {
     }
 
     #[test]
-    fn main_window_fade_decision_covers_all_skip_conditions() {
-        let base = MainShowFadeInput {
+    fn main_show_decision_covers_all_skip_conditions() {
+        let base = MainShowInput {
             is_windows: true,
             has_native_window: true,
             reduce_motion: false,
             already_visible: false,
             minimized: false,
             update_card_mode: false,
-            fade_in_progress: false,
+            animation_in_progress: false,
         };
-        assert!(should_fade_main_window_show(base));
-        assert!(!should_fade_main_window_show(MainShowFadeInput {
+        assert!(should_animate_main_show(base));
+        assert!(!should_animate_main_show(MainShowInput {
             is_windows: false,
             ..base
         }));
-        assert!(!should_fade_main_window_show(MainShowFadeInput {
+        assert!(!should_animate_main_show(MainShowInput {
             has_native_window: false,
             ..base
         }));
-        assert!(!should_fade_main_window_show(MainShowFadeInput {
+        assert!(!should_animate_main_show(MainShowInput {
             reduce_motion: true,
             ..base
         }));
-        assert!(!should_fade_main_window_show(MainShowFadeInput {
+        assert!(!should_animate_main_show(MainShowInput {
             already_visible: true,
             ..base
         }));
-        assert!(!should_fade_main_window_show(MainShowFadeInput {
+        assert!(!should_animate_main_show(MainShowInput {
             minimized: true,
             ..base
         }));
-        assert!(!should_fade_main_window_show(MainShowFadeInput {
+        assert!(!should_animate_main_show(MainShowInput {
             update_card_mode: true,
             ..base
         }));
-        assert!(!should_fade_main_window_show(MainShowFadeInput {
-            fade_in_progress: true,
+        assert!(!should_animate_main_show(MainShowInput {
+            animation_in_progress: true,
             ..base
         }));
     }
@@ -4280,327 +4411,352 @@ mod tests {
     }
 
     #[test]
-    fn main_fade_starts_and_finishes_gently_and_is_monotonic() {
-        assert_eq!(main_fade_step_value(-0.2), (0.0, false));
-        assert_eq!(main_fade_step_value(0.0), (0.0, false));
-        // 前、后四分之一各承担不到两成的透明度变化，中段才有明显推进。
-        let (quarter, _) = main_fade_step_value(0.25);
-        let (middle, _) = main_fade_step_value(0.5);
-        let (three_quarters, _) = main_fade_step_value(0.75);
-        assert!((0.1..0.2).contains(&quarter));
-        assert!((0.49..0.51).contains(&middle));
-        assert!((0.8..0.9).contains(&three_quarters));
-        assert_eq!(main_fade_step_value(1.0), (1.0, true));
-        assert_eq!(main_fade_step_value(1.4), (1.0, true));
-
-        let mut prev = 0.0;
-        for step in 1..=20 {
-            let t = step as f32 / 20.0;
-            let (value, done) = main_fade_step_value(t);
-            assert!(value > prev, "曲线在 t={t} 未严格递增：{value} <= {prev}");
-            assert_eq!(done, step == 20);
-            prev = value;
-        }
-    }
-
-    #[test]
-    fn pending_window_shown_handles_finish_hide_repeat_timeout_and_non_fade() {
-        // 正常淡入结束执行一次，重复回调不重复执行
+    fn pending_window_shown_handles_finish_hide_repeat_timeout_and_direct_show() {
+        // 正常过渡结束执行一次，重复回调不重复执行
         let mut state = PendingWindowShown::default();
         assert!(!state.on_show(true, false));
-        assert!(state.on_fade_finished());
-        assert!(!state.on_fade_finished());
+        assert!(state.on_finished());
+        assert!(!state.on_finished());
 
-        // 淡入途中隐藏取消待执行调用
+        // 过渡途中隐藏取消待执行调用
         assert!(!state.on_show(true, false));
         state.on_hide_or_quit();
-        assert!(!state.on_fade_finished());
+        assert!(!state.on_finished());
 
-        // 淡入途中再次显示不重复执行
+        // 过渡途中再次显示不重复执行
         assert!(!state.on_show(true, false));
         assert!(!state.on_show(false, true));
-        assert!(state.on_fade_finished());
-        assert!(!state.on_fade_finished());
+        assert!(state.on_finished());
+        assert!(!state.on_finished());
 
-        // 超时兜底仍走淡入结束，执行一次
+        // 超时兜底仍走过渡结束，执行一次
         assert!(!state.on_show(true, false));
-        assert!(state.on_fade_finished());
-        assert!(!state.on_fade_finished());
+        assert!(state.on_finished());
+        assert!(!state.on_finished());
 
-        // 非淡入路径立即执行
+        // 非过渡路径立即执行
         assert!(state.on_show(false, false));
-        assert!(!state.on_fade_finished());
+        assert!(!state.on_finished());
 
         // 最小化/错误中断补执行一次，不重复
         assert!(!state.on_show(true, false));
-        assert!(state.on_interrupt());
-        assert!(!state.on_interrupt());
-        assert!(!state.on_fade_finished());
+        assert!(state.on_finished());
+        assert!(!state.on_finished());
     }
 
-    #[cfg(target_os = "windows")]
-    mod fade_timer_tests {
+    #[cfg(windows)]
+    mod show_timer_tests {
         use super::*;
         use slint::platform::{Platform, PlatformError, WindowAdapter};
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        enum FadeEvent {
-            SetAlpha(u8),
-            ClearAlpha,
-            SetCloaked(bool),
-            ApplyPostFade,
+        enum Event {
+            Start,
+            Alpha(u8),
+            Hide,
+            Uncloak,
+            Flush,
+            DropVisual,
+            ClearLayered,
+            ApplyAfterShow,
             WindowShown,
         }
-
-        struct MockClockPlatform {
-            now: Rc<Cell<Duration>>,
-        }
-
-        impl Platform for MockClockPlatform {
+        struct MockClock(Rc<Cell<Duration>>);
+        impl Platform for MockClock {
             fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-                Err(PlatformError::Other("淡入定时器测试不创建窗口".into()))
+                Err(PlatformError::Other("定时器测试不创建窗口".into()))
             }
-
             fn duration_since_start(&self) -> Duration {
-                self.now.get()
+                self.0.get()
             }
         }
-
-        struct FakeFadeOps {
+        struct FakeVisual(Rc<RefCell<Vec<Event>>>);
+        impl Drop for FakeVisual {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push(Event::DropVisual);
+            }
+        }
+        struct FakeOps {
+            origin: Instant,
             now: Rc<Cell<Duration>>,
-            events: RefCell<Vec<FadeEvent>>,
-            fail_uncloak: Cell<bool>,
-            fail_clear_alpha: Cell<bool>,
+            events: Rc<RefCell<Vec<Event>>>,
+            fail_start: Cell<bool>,
+            fail_alpha: Cell<bool>,
+            fail_cleanup: Cell<bool>,
         }
-
-        impl FakeFadeOps {
-            fn new(now: Rc<Cell<Duration>>) -> Self {
-                Self {
-                    now,
-                    events: RefCell::new(Vec::new()),
-                    fail_uncloak: Cell::new(false),
-                    fail_clear_alpha: Cell::new(false),
+        impl ShowOps for FakeOps {
+            type Visual = FakeVisual;
+            fn now(&self) -> Instant {
+                self.origin + self.now.get()
+            }
+            fn start_visual(&self) -> io::Result<FakeVisual> {
+                self.events.borrow_mut().push(Event::Start);
+                if self.fail_start.get() {
+                    Err(io::Error::other("模拟合成建立失败"))
+                } else {
+                    Ok(FakeVisual(self.events.clone()))
                 }
             }
-
-            fn take_events(&self) -> Vec<FadeEvent> {
-                std::mem::take(&mut *self.events.borrow_mut())
-            }
-        }
-
-        impl FadeOps for FakeFadeOps {
-            fn is_alive(&self) -> bool {
-                true
-            }
-
-            fn now(&self) -> Duration {
-                self.now.get()
-            }
-
-            fn set_alpha(&self, alpha: u8) -> io::Result<()> {
-                self.events.borrow_mut().push(FadeEvent::SetAlpha(alpha));
-                Ok(())
-            }
-
-            fn clear_alpha(&self) -> io::Result<()> {
-                self.events.borrow_mut().push(FadeEvent::ClearAlpha);
-                if self.fail_clear_alpha.get() {
-                    return Err(io::Error::other("模拟清除分层样式失败"));
+            fn set_source_alpha(&self, alpha: u8) -> io::Result<()> {
+                self.events.borrow_mut().push(Event::Alpha(alpha));
+                if self.fail_alpha.get() {
+                    Err(io::Error::other("模拟设置不透明度失败"))
+                } else {
+                    Ok(())
                 }
+            }
+            fn hide_source(&self) -> io::Result<()> {
+                self.events.borrow_mut().push(Event::Hide);
                 Ok(())
             }
-
-            fn set_cloaked(&self, cloaked: bool) -> io::Result<()> {
-                self.events
-                    .borrow_mut()
-                    .push(FadeEvent::SetCloaked(cloaked));
-                if !cloaked && self.fail_uncloak.get() {
-                    return Err(io::Error::other("模拟解除遮蔽失败"));
+            fn uncloak(&self) -> io::Result<()> {
+                self.events.borrow_mut().push(Event::Uncloak);
+                if self.fail_cleanup.get() {
+                    Err(io::Error::other("模拟解除遮蔽失败"))
+                } else {
+                    Ok(())
                 }
+            }
+            fn flush(&self) -> io::Result<()> {
+                self.events.borrow_mut().push(Event::Flush);
                 Ok(())
             }
-
-            fn apply_post_fade(&self, _deferred: DeferredPostFade) {
-                self.events.borrow_mut().push(FadeEvent::ApplyPostFade);
+            fn clear_layered(&self) -> io::Result<()> {
+                self.events.borrow_mut().push(Event::ClearLayered);
+                if self.fail_cleanup.get() {
+                    Err(io::Error::other("模拟清除分层失败"))
+                } else {
+                    Ok(())
+                }
             }
-
+            fn apply_after_show(&self, _deferred: DeferredAfterShow) {
+                self.events.borrow_mut().push(Event::ApplyAfterShow);
+            }
             fn on_window_shown(&self, _views: Option<Weak<MainViews>>) {
-                self.events.borrow_mut().push(FadeEvent::WindowShown);
+                self.events.borrow_mut().push(Event::WindowShown);
             }
         }
-
-        #[test]
-        fn first_paint_timeout_drives_fade_clears_layered_and_calls_window_shown_once() {
-            let now = Rc::new(Cell::new(Duration::ZERO));
-            slint::platform::set_platform(Box::new(MockClockPlatform {
-                now: Rc::clone(&now),
-            }))
-            .unwrap();
-
-            let fade = Rc::new(MainWindowFade::default());
-            let fake = Rc::new(FakeFadeOps::new(Rc::clone(&now)));
-            let ops: Rc<dyn FadeOps> = fake.clone();
-
-            let mut pending = PendingWindowShown::default();
-            assert!(!pending.on_show(true, false));
-            fade.pending_shown.set(pending);
-            fade.generation.set(1);
-            fade.active.set(true);
-            fade.awaiting_paint.set(true);
-            fade.cloaked.set(true);
-            fade.layered.set(true);
-            schedule_first_paint_timeout(&fade, &ops, 1);
-
-            now.set(MAIN_WINDOW_FIRST_PAINT_TIMEOUT - Duration::from_millis(1));
-            slint::platform::update_timers_and_animations();
-            assert!(fake.events.borrow().is_empty());
-            assert!(fade.awaiting_paint.get());
-            assert!(fade.cloaked.get());
-
-            now.set(MAIN_WINDOW_FIRST_PAINT_TIMEOUT);
-            slint::platform::update_timers_and_animations();
-            assert!(!fade.awaiting_paint.get());
-            assert!(!fade.cloaked.get());
-            assert!(fade.active.get());
-            assert!(fade.layered.get());
-            assert_eq!(fake.take_events(), vec![FadeEvent::SetCloaked(false)]);
-
-            let mut all_events = Vec::new();
-            for step in 1..=25 {
-                now.set(MAIN_WINDOW_FIRST_PAINT_TIMEOUT + MAIN_WINDOW_FADE_FRAME * step);
+        struct Fixture {
+            now: Rc<Cell<Duration>>,
+            show: Rc<MainShow<FakeVisual>>,
+            ops: Rc<FakeOps>,
+        }
+        impl Fixture {
+            fn new() -> Self {
+                let now = Rc::new(Cell::new(Duration::ZERO));
+                slint::platform::set_platform(Box::new(MockClock(Rc::clone(&now)))).unwrap();
+                let show = Rc::new(MainShow::default());
+                show.pending_shown.set(PendingWindowShown { pending: true });
+                show.generation.set(1);
+                show.active.set(true);
+                show.awaiting_paint.set(true);
+                show.cloaked.set(true);
+                show.layered.set(true);
+                *show.deferred.borrow_mut() = Some(DeferredAfterShow {
+                    panel: slint::Weak::default(),
+                    views: Weak::new(),
+                });
+                let ops = Rc::new(FakeOps {
+                    origin: Instant::now(),
+                    now: Rc::clone(&now),
+                    events: Rc::default(),
+                    fail_start: Cell::new(false),
+                    fail_alpha: Cell::new(false),
+                    fail_cleanup: Cell::new(false),
+                });
+                schedule_first_paint_timeout(&show, &ops, 1);
+                Self { now, show, ops }
+            }
+            fn advance_to(&self, ms: u64) {
+                self.now.set(Duration::from_millis(ms));
                 slint::platform::update_timers_and_animations();
-                all_events.extend(fake.take_events());
             }
-
-            let alphas: Vec<u8> = all_events
-                .iter()
-                .filter_map(|e| match *e {
-                    FadeEvent::SetAlpha(alpha) => Some(alpha),
-                    _ => None,
-                })
-                .collect();
-            assert!(
-                alphas.len() >= 2,
-                "超时触发后的淡入定时器应持续推进多帧，实际：{alphas:?}"
-            );
-            assert_eq!(alphas.last().copied(), Some(255));
-            assert_eq!(
-                all_events
-                    .iter()
-                    .filter(|e| **e == FadeEvent::ClearAlpha)
-                    .count(),
-                1
-            );
-            assert_eq!(
-                all_events
-                    .iter()
-                    .filter(|e| **e == FadeEvent::WindowShown)
-                    .count(),
-                1
-            );
-            assert!(!fade.active.get());
-            assert!(!fade.layered.get());
-            assert!(!fade.cloaked.get());
-
-            now.set(MAIN_WINDOW_FIRST_PAINT_TIMEOUT + Duration::from_millis(500));
-            slint::platform::update_timers_and_animations();
-            assert!(fake.take_events().is_empty());
+            fn expect(&self, events: &[Event]) {
+                assert_eq!(
+                    self.ops.events.borrow_mut().drain(..).collect::<Vec<_>>(),
+                    events
+                );
+            }
         }
-
         #[test]
-        fn first_paint_stops_timeout_and_cancel_stops_both_timers() {
-            let now = Rc::new(Cell::new(Duration::ZERO));
-            slint::platform::set_platform(Box::new(MockClockPlatform {
-                now: Rc::clone(&now),
-            }))
-            .unwrap();
-
-            let fade = Rc::new(MainWindowFade::default());
-            let fake = Rc::new(FakeFadeOps::new(Rc::clone(&now)));
-            let ops: Rc<dyn FadeOps> = fake.clone();
-
-            let mut pending = PendingWindowShown::default();
-            assert!(!pending.on_show(true, false));
-            fade.pending_shown.set(pending);
-            fade.generation.set(1);
-            fade.active.set(true);
-            fade.awaiting_paint.set(true);
-            fade.cloaked.set(true);
-            fade.layered.set(true);
-            schedule_first_paint_timeout(&fade, &ops, 1);
-
-            now.set(Duration::from_millis(40));
-            begin_main_window_fade(&fade, &ops, 1);
-            assert!(!fade.awaiting_paint.get());
-            assert!(!fade.cloaked.get());
-            assert_eq!(fake.take_events(), vec![FadeEvent::SetCloaked(false)]);
-
-            now.set(Duration::from_millis(56));
-            slint::platform::update_timers_and_animations();
-            let first_events = fake.take_events();
+        fn first_paint_timeout_starts_compositor_then_hands_off_once() {
+            use Event::*;
+            let f = Fixture::new();
+            f.advance_to(299);
+            f.expect(&[]);
+            f.advance_to(300);
+            f.expect(&[Start]);
+            assert!(f.show.cloaked.get() && !f.show.revealing.get());
+            f.advance_to(459);
+            f.expect(&[]);
+            f.advance_to(460);
+            f.expect(&[Alpha(0), Uncloak]);
+            assert!(!f.show.cloaked.get() && f.show.revealing.get());
+            f.advance_to(510);
+            f.expect(&[Alpha(128)]);
+            f.advance_to(560);
+            f.expect(&[
+                Alpha(255),
+                Flush,
+                DropVisual,
+                ClearLayered,
+                ApplyAfterShow,
+                WindowShown,
+            ]);
             assert!(
-                first_events
-                    .iter()
-                    .any(|e| matches!(e, FadeEvent::SetAlpha(_))),
-                "首帧触发淡入后应收到 SetAlpha，实际：{first_events:?}"
+                !f.show.active.get()
+                    && !f.show.cloaked.get()
+                    && !f.show.layered.get()
+                    && !f.show.revealing.get()
             );
-
-            let (run_shown, _) = cancel_main_window_fade(&fade, &ops, CancelFade::Discard);
-            assert!(!run_shown);
-            assert!(!fade.active.get());
-            assert!(!fade.layered.get());
-            assert_eq!(fake.take_events(), vec![FadeEvent::ClearAlpha]);
-
-            now.set(Duration::from_millis(500));
-            slint::platform::update_timers_and_animations();
-            assert!(fake.take_events().is_empty());
+            begin_main_show(&f.show, &f.ops, 1);
+            f.advance_to(860);
+            f.expect(&[]);
         }
-
         #[test]
-        fn failed_uncloak_and_clear_alpha_keep_flags_so_next_cancel_retries() {
-            let now = Rc::new(Cell::new(Duration::ZERO));
-            slint::platform::set_platform(Box::new(MockClockPlatform {
-                now: Rc::clone(&now),
-            }))
-            .unwrap();
-
-            let fade = Rc::new(MainWindowFade::default());
-            let fake = Rc::new(FakeFadeOps::new(Rc::clone(&now)));
-            let ops: Rc<dyn FadeOps> = fake.clone();
-
-            let mut pending = PendingWindowShown::default();
-            assert!(!pending.on_show(true, false));
-            fade.pending_shown.set(pending);
-            fade.generation.set(1);
-            fade.active.set(true);
-            fade.cloaked.set(true);
-            fade.layered.set(true);
-            fake.fail_uncloak.set(true);
-            fake.fail_clear_alpha.set(true);
-
-            let (run_shown, _) = cancel_main_window_fade(&fade, &ops, CancelFade::Flush);
-            assert!(run_shown);
-            assert!(!fade.active.get());
-            assert!(fade.cloaked.get());
-            assert!(fade.layered.get());
-            assert_eq!(
-                fake.take_events(),
-                vec![FadeEvent::ClearAlpha, FadeEvent::SetCloaked(false)]
+        fn first_paint_stops_timeout_and_hide_cancels_finish() {
+            use Event::*;
+            let f = Fixture::new();
+            f.advance_to(200);
+            begin_main_show(&f.show, &f.ops, 1);
+            f.expect(&[Start]);
+            f.advance_to(300);
+            f.expect(&[]);
+            assert!(!finish_main_show(&f.show, f.ops.as_ref(), FinishShow::Hide).0);
+            f.expect(&[Hide, Uncloak, DropVisual, ClearLayered]);
+            f.advance_to(560);
+            f.expect(&[]);
+        }
+        #[test]
+        fn hide_during_reveal_stops_timer_without_flushing() {
+            use Event::*;
+            let f = Fixture::new();
+            begin_main_show(&f.show, &f.ops, 1);
+            f.expect(&[Start]);
+            f.advance_to(160);
+            f.expect(&[Alpha(0), Uncloak]);
+            f.advance_to(210);
+            f.expect(&[Alpha(128)]);
+            assert!(!finish_main_show(&f.show, f.ops.as_ref(), FinishShow::Hide).0);
+            f.expect(&[Hide, DropVisual, ClearLayered]);
+            assert!(!f.show.active.get() && !f.show.revealing.get() && !f.show.layered.get());
+            f.advance_to(400);
+            f.expect(&[]);
+        }
+        #[test]
+        fn flush_during_reveal_restores_alpha_and_flushes_before_drop() {
+            use Event::*;
+            let f = Fixture::new();
+            begin_main_show(&f.show, &f.ops, 1);
+            f.expect(&[Start]);
+            f.advance_to(160);
+            f.expect(&[Alpha(0), Uncloak]);
+            f.advance_to(210);
+            f.expect(&[Alpha(128)]);
+            complete_main_show(&f.show, f.ops.as_ref());
+            f.expect(&[
+                Alpha(255),
+                Flush,
+                DropVisual,
+                ClearLayered,
+                ApplyAfterShow,
+                WindowShown,
+            ]);
+            assert!(
+                !f.show.active.get()
+                    && !f.show.revealing.get()
+                    && !f.show.cloaked.get()
+                    && !f.show.layered.get()
             );
-
-            fake.fail_uncloak.set(false);
-            fake.fail_clear_alpha.set(false);
-            let (run_shown, _) = cancel_main_window_fade(&fade, &ops, CancelFade::Discard);
-            assert!(!run_shown);
-            assert!(!fade.cloaked.get());
-            assert!(!fade.layered.get());
-            assert_eq!(
-                fake.take_events(),
-                vec![FadeEvent::ClearAlpha, FadeEvent::SetCloaked(false)]
+            f.advance_to(400);
+            f.expect(&[]);
+        }
+        #[test]
+        fn alpha_failure_at_reveal_start_completes_immediately() {
+            use Event::*;
+            let f = Fixture::new();
+            f.ops.fail_alpha.set(true);
+            begin_main_show(&f.show, &f.ops, 1);
+            f.expect(&[Start]);
+            f.advance_to(160);
+            f.expect(&[
+                Alpha(0),
+                Alpha(255),
+                Uncloak,
+                Flush,
+                DropVisual,
+                ClearLayered,
+                ApplyAfterShow,
+                WindowShown,
+            ]);
+            assert!(
+                !f.show.active.get()
+                    && !f.show.revealing.get()
+                    && !f.show.cloaked.get()
+                    && !f.show.layered.get()
             );
-
-            let _ = cancel_main_window_fade(&fade, &ops, CancelFade::Discard);
-            assert!(fake.take_events().is_empty());
+            f.advance_to(400);
+            f.expect(&[]);
+        }
+        #[test]
+        fn alpha_failure_during_reveal_step_completes_immediately() {
+            use Event::*;
+            let f = Fixture::new();
+            begin_main_show(&f.show, &f.ops, 1);
+            f.expect(&[Start]);
+            f.advance_to(160);
+            f.expect(&[Alpha(0), Uncloak]);
+            f.ops.fail_alpha.set(true);
+            f.advance_to(210);
+            f.expect(&[
+                Alpha(128),
+                Alpha(255),
+                Flush,
+                DropVisual,
+                ClearLayered,
+                ApplyAfterShow,
+                WindowShown,
+            ]);
+            assert!(
+                !f.show.active.get()
+                    && !f.show.revealing.get()
+                    && !f.show.cloaked.get()
+                    && !f.show.layered.get()
+            );
+            f.advance_to(400);
+            f.expect(&[]);
+        }
+        #[test]
+        fn compositor_failure_shows_immediately_without_replaying() {
+            use Event::*;
+            let f = Fixture::new();
+            f.ops.fail_start.set(true);
+            begin_main_show(&f.show, &f.ops, 1);
+            f.expect(&[
+                Start,
+                Uncloak,
+                Flush,
+                ClearLayered,
+                ApplyAfterShow,
+                WindowShown,
+            ]);
+            assert!(!f.show.active.get() && !f.show.cloaked.get());
+            f.advance_to(600);
+            f.expect(&[]);
+        }
+        #[test]
+        fn failed_cleanup_is_retried_without_notifying_twice() {
+            use Event::*;
+            let f = Fixture::new();
+            f.ops.fail_cleanup.set(true);
+            complete_main_show(&f.show, f.ops.as_ref());
+            f.expect(&[Uncloak, ClearLayered, ApplyAfterShow, WindowShown]);
+            assert!(f.show.cloaked.get() && f.show.layered.get());
+            f.ops.fail_cleanup.set(false);
+            assert!(!finish_main_show(&f.show, f.ops.as_ref(), FinishShow::Discard).0);
+            f.expect(&[Uncloak, ClearLayered]);
+            f.advance_to(600);
+            f.expect(&[]);
         }
     }
 

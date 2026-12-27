@@ -31,6 +31,8 @@ export global LightTokens {
     out property <color> row_bg: #FFFFFF;
     out property <color> row_bg_sub: #F9F8F6;
     out property <color> hairline: #E6E3DC;
+    out property <color> client_arrow_border: #A8A398;
+    out property <color> client_arrow_shadow: #000000;
     out property <color> text: #1C1B19;
     out property <color> text_mid: #4F4B44;
     out property <color> text_dim: #6B675F;
@@ -93,6 +95,8 @@ export global DarkTokens {
     out property <color> row_bg: #141416;
     out property <color> row_bg_sub: #1D1D1F;
     out property <color> hairline: #302E2B;
+    out property <color> client_arrow_border: #6B6862;
+    out property <color> client_arrow_shadow: #FFFFFF;
     out property <color> text: #EDEEF0;
     out property <color> text_mid: #BFC2C8;
     out property <color> text_dim: #9498A1;
@@ -204,6 +208,8 @@ export global Theme {
     out property <color> row_bg: mix_c(LightTokens.row_bg, DarkTokens.row_bg, shade);
     out property <color> row_bg_sub: mix_c(LightTokens.row_bg_sub, DarkTokens.row_bg_sub, shade);
     out property <color> hairline: mix_c(LightTokens.hairline, DarkTokens.hairline, shade);
+    out property <color> client_arrow_border: mix_c(LightTokens.client_arrow_border, DarkTokens.client_arrow_border, shade);
+    out property <color> client_arrow_shadow: mix_c(LightTokens.client_arrow_shadow, DarkTokens.client_arrow_shadow, shade);
     out property <color> text: mix_c(LightTokens.text, DarkTokens.text, shade);
     out property <color> text_mid: mix_c(LightTokens.text_mid, DarkTokens.text_mid, shade);
     out property <color> text_dim: mix_c(LightTokens.text_dim, DarkTokens.text_dim, shade);
@@ -379,6 +385,11 @@ export global Theme {
     // 客户端按钮行：行高与图标边长（ui.md §4.1）
     out property <length> client_bar_height: 72px;
     out property <length> client_icon_size: 28px;
+    out property <length> client_arrow_diameter: 32px;
+    out property <length> client_arrow_stroke: 2px;
+    out property <float> client_arrow_opacity: 0.80;
+    out property <[float]> client_arrow_ring_opacities: [0.24, 0.16, 0.09, 0.04];
+    out property <length> client_arrow_shadow_extent: border_width * client_arrow_ring_opacities.length;
     // 时间范围行高（ui.md §4.1）
     out property <length> range_row_height: 42px;
     out property <length> table_pad_right: 36px;

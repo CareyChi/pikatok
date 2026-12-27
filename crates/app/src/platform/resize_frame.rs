@@ -5,6 +5,7 @@ use std::io;
 #[cfg(target_os = "windows")]
 use std::{
     cell::{Cell, RefCell},
+    rc::Rc,
     sync::atomic::{AtomicIsize, Ordering},
 };
 #[cfg(target_os = "windows")]
@@ -34,15 +35,27 @@ struct PaintWaiter {
 #[cfg(target_os = "windows")]
 thread_local! {
     static RESIZE_LOCKED: Cell<bool> = const { Cell::new(false) };
+    static LOCK_ENTERED: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
     static MOVE_FINISHED: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
     static FIRST_PAINT: RefCell<Option<PaintWaiter>> = const { RefCell::new(None) };
 }
 
 pub fn lock_main_window_resize(locked: bool) {
     #[cfg(target_os = "windows")]
-    RESIZE_LOCKED.set(locked);
+    if !RESIZE_LOCKED.replace(locked) && locked {
+        // 先释放借用；收尾时的窗口消息可能重入。
+        let callback = LOCK_ENTERED.with_borrow(Clone::clone);
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
     #[cfg(target_os = "linux")]
     let _ = locked;
+}
+
+#[cfg(target_os = "windows")]
+pub fn on_main_resize_locked(callback: impl Fn() + 'static) {
+    LOCK_ENTERED.set(Some(Rc::new(callback)));
 }
 
 #[cfg(target_os = "windows")]
@@ -52,7 +65,7 @@ pub fn on_update_window_move_finished(callback: impl Fn() + 'static) {
 
 /// 窗口显示并置顶后，等待下一次原生绘制完成。
 ///
-/// 登记时若窗口处于主窗口淡入遮蔽状态，首帧 `WM_PAINT` 返回后直接回调而跳过 `DwmFlush`；
+/// 登记时若主窗口正遮蔽等待合成，首帧 `WM_PAINT` 返回后直接回调而跳过 `DwmFlush`；
 /// 更新卡片交接未遮蔽窗口，仍保留 `DwmFlush` 与原时序。
 #[cfg(target_os = "windows")]
 pub fn on_first_handoff_paint(callback: impl FnOnce(io::Result<()>) + 'static) {

@@ -293,8 +293,8 @@
 - token：`/data/usage/prompt_tokens` 包含 `cached_tokens`，输入扣除缓存命中，缓存命中与 `/data/usage/completion_tokens` 单独记录。缺省缓存命中字段的响应按 0 记录缓存命中。
 - 模型：本机 `~/.office-raccoon/agent/config/model-profiles.json` 的 `profiles[*].raccoonThinkingModels` 列出 11 个模型 ID。8 个配置档的模型 ID 集合相同；模型项提供思考等级配置。Box-Agent 实测的 `sn-deepseek-v4-1-flash-1017`、`sn-minimax-m4` 均在此表中。
 - 计价：`box-agent` 和 `raccoon-work` 采用相同的公开 API 等价价，不是客户端积分或实际账单。Qwen4-Max 取 [OpenRouter 的 Alibaba Cloud Int. 标价](https://openrouter.ai/qwen/qwen4-max/)，MiniMax-M4 取 [MiniMax API 价](https://www.minimax.io/blog/m4)，GLM-5.3 与 GLM-5.3-Flash 取 [Z.ai API 价](https://docs.z.ai/guides/overview/pricing)，Kimi K3.1 Pro 取 [Moonshot API 价](https://platform.kimi.ai/)。这些没有生效日依据的报价按约定从 2025-01-01 起，不把核对日当成调价日。
-- 原 ID 与末尾 `-p` 均可匹配。`sn-deepseek-v4-1-flash-1017`、`…-1214` 自 2026-09-10 起按 [DeepSeek 官方](https://api-docs.deepseek.com/quick_start/pricing/) 两档及节假日选择单价，不用谷价代表全天；SenseNova 6.9 Flash 采用[商汤官方美元定价](https://www.sensetime.com/en/news/sensenova-6-9-flash-20261216-1725)，见 [price-notes.md](price-notes.md)。
-- `sn-sensenova-6-8-flash`、`sn-sensenova-6-8-flash-lite` 和三个 `raccoon-*` ID 暂无已核实的公开美元单价。[商汤官方模型列表](https://token.sensetime.com/docs/guides/account/model-list)
+- 通过通用映射规则去掉前缀 `sn-` 与可选后缀 `-p` 后按标准名称匹配（新型号无需逐条登记）。`sn-deepseek-v4-1-flash-1017`、`…-1214` 自 2026-09-10 起按 [DeepSeek 官方](https://api-docs.deepseek.com/quick_start/pricing/) 两档及节假日选择单价，不用谷价代表全天；SenseNova 6.9 Flash 采用[商汤官方美元定价](https://www.sensetime.com/en/news/sensenova-6-9-flash-20261216-1725)，见 [price-notes.md](price-notes.md)。
+- `sn-sensenova-6-8-flash` 没有已核实的公开美元单价，去壳后按同系列同档位的 `sensenova-6.9-flash` 估算并标明“估算”；`sn-sensenova-6-8-flash-lite` 与三个 `raccoon-*` ID 没有已核实的单价，为未定价。[商汤官方模型列表](https://token.sensetime.com/docs/guides/account/model-list)
 
 ### 2.18 `box-agent`
 
@@ -302,7 +302,7 @@
 - 根目录依次为 `BOX_AGENT_SESSION_TRACE_DIR`、`{env:BOX_AGENT_HOME}/log/sessions`、`{home}/.box-agent/log/sessions`，匹配 `*.jsonl`。依据（2026-12-24）：本机 Box-Agent 1.0.7 的 `session_trace.py`、`user_paths.py`；实现核实，变量覆盖未实测。格式为 `box-agent-session-trace/v1`；本机核实 CLI 的 `cli-*.jsonl`，ACP 的同格式 trace 由官方说明记录。
 - 记录：`/event` 为 `llm.response`，从 `/data/model` 和 `/data/provider` 取模型与服务商。时间取 `/timestamp`（rfc3339），按 `/llm_call_id` 去重。
 - token：`/data/usage/prompt_tokens` 包含 `cached_tokens`，输入扣除缓存命中，缓存命中与 `/data/usage/completion_tokens` 单独记录。缺省缓存命中字段的响应按 0 记录缓存命中。Box-Agent 可连接不同模型服务，等价费按实际模型与服务商匹配。
-- 计价：清单内嵌 §2.17 的同一组 USD/CNY 等价价，含 1214、6.9 Flash 及八组 -p 精确别名。
+- 计价：清单使用与 §2.17 相同的 `sn-` / `-p` 通用去壳映射规则，按全局价格表计价。
 
 #### 客户端安装证据（2026-12-19）
 
@@ -518,7 +518,7 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | `ollama-cloud` | [直链](https://raw.githubusercontent.com/ollama/ollama/main/docs/favicon.svg) | 128 px、透明底 | 单色 | 官方羊驼矢量改纯黑渲染 | 2026-12-22 |
 | `opencode` | [直链](https://opencode.ai/apple-touch-icon-v3.png) | 128 px、透明底 | 单色 | 按官方图标几何重绘方框，去黑底，内块用 42% alpha | 2026-12-22 |
 | `openrouter` | [直链](https://openrouter.ai/favicon/glyph.png) | 128 px、透明底 | 单色 | 黑色圆角底板按亮度抠除，白色图形转纯黑 | 2026-12-22 |
-| `command-code` | 未有合规图标素材 | 字母标 CC | — | 采用既有字母标回退，不仿造品牌图标 | 2026-12-26 |
+| `command-code` | [直链](https://raw.githubusercontent.com/CommandCodeAI/command-code/main/.github/commandcode/symbols/symbol.svg) | 128 px、透明底 | 单色 | 去除黑色底板与白色外框，取标志图形转为纯黑，裁切后铺满 | 2026-12-27 |
 | `pi` | [直链](https://pi.dev/favicon.svg) | 128 px、透明底 | 单色 | 官方矢量纯黑渲染 | 2026-12-22 |
 | `qoder-cn` | [直链](https://qoder.com/favIcon.svg) | 128 px、透明底 | 单色 | 去浅灰底板，图形矢量纯黑渲染 | 2026-12-22 |
 | `raccoon-work` | [直链](https://sta-volc.xiaohuanxiong.com/raccoon-website/prod/mime-v1/favicon.svg) | 128 px、透明底 | 单色 | 只渲染藏青路径并改纯黑，白色部分镂空 | 2026-12-22 |
@@ -564,7 +564,7 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | `box-agent` | 无自家公开按量价 | 多供应商 CLI；原有嵌入价仅对本插件补充，不推广成其他来源的正式价 |
 | `newapi`、`sub2api` | 无统一公开按量价 | 自建网关；各运营实例独立配渠道/倍率，不能认定任一网站报价适用于所有部署 |
 | `pi`、`oh-my-pi` | 无自家公开按量价 | 通用自带密钥客户端，不运营一个覆盖所有支持模型的统一售价 |
-| `command-code` | 未核实可独立作为公开按量价的来源 | 客户端内部费用估算不作实扣价格，使用既有价格表匹配真实模型 ID |
+| `command-code` | 网关，[Command Code Pricing](https://commandcode.ai/docs/resources/pricing-limits) | 取文档页内嵌的公开模型价格表（2026-12-28 核对），含分档与峰谷；属转售平台报价，仅在没有官方价和固定第三方来源报价时采用；限时折扣与免费条目不采用 |
 | `lang-en` | 不适用 | 界面语言包，不承载用量或价格 |
 
 内置通用官方来源另有 [BytePlus ModelArk](https://docs.byteplus.com/en/docs/modelark/model-pricing?redirect=1)。没有对应的内置客户端插件，不冒用别家清单。报价来自内嵌 JSON 中的 Markdown，限定 ByteDance、文本 Standard、128K/256K；不视其他厂商为 BytePlus 原厂。原官网按量来源、后备映射和抓取规则由声明数据控制，不按用户账户或设备来选。

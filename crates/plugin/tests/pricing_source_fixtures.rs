@@ -40,22 +40,40 @@ fn embedded_flash_aliases_start_at_the_official_cutover() {
         let table =
             pricing::parse_price_table(include_str!("../../pricing/data/prices.json")).unwrap();
         let mut matcher = pricing::PriceMatcher::new(std::sync::Arc::new(table.clone()));
-        matcher
-            .add_maps(&manifest.plugin.id, &manifest.pricing.unwrap().model_map)
-            .unwrap();
-        for (name, input, output, read) in [
-            ("sn-deepseek-v4-1-flash-1017", 300000, 1200000, 6000),
-            ("sn-deepseek-v4-1-flash-1214", 300000, 1200000, 6000),
-            ("sn-sensenova-6-9-flash", 150000, 600000, 15000),
-            ("sn-minimax-m4", 800000, 3100000, 50000),
-            ("sn-glm-5-3", 1400000, 4400000, 260000),
-            ("sn-glm-5-3-flash", 150000, 500000, 30000),
+        let maps = manifest.pricing.unwrap().model_map;
+        matcher.add_maps(&manifest.plugin.id, &maps).unwrap();
+        for (name, expected_id, input, output, read) in [
+            (
+                "sn-deepseek-v4-1-flash-1017",
+                "deepseek-v4.1-flash-1017",
+                300000,
+                1200000,
+                6000,
+            ),
+            (
+                "sn-deepseek-v4-1-flash-1214",
+                "deepseek-v4.1-flash-1214",
+                300000,
+                1200000,
+                6000,
+            ),
+            (
+                "sn-sensenova-6-9-flash",
+                "sensenova-6.9-flash",
+                150000,
+                600000,
+                15000,
+            ),
+            ("sn-minimax-m4", "MiniMax-M4", 800000, 3100000, 50000),
+            ("sn-glm-5-3", "glm-5.3", 1400000, 4400000, 260000),
+            ("sn-glm-5-3-flash", "glm-5.3-flash", 150000, 500000, 30000),
         ] {
             for alias in [name.to_owned(), format!("{name}-p")] {
                 let hit = matcher
                     .resolve(&manifest.plugin.id, &alias, cutover)
                     .unwrap();
                 assert_eq!(hit.kind, pricing::MatchKind::Mapped);
+                assert_eq!(hit.model.id, expected_id, "{alias}");
                 assert_quote(&table.models, &hit.model.id, input, output, Some(read));
                 if name.contains("deepseek") {
                     assert_eq!(hit.model.groups[0].from.timestamp(), cutover);
@@ -69,6 +87,43 @@ fn embedded_flash_aliases_start_at_the_official_cutover() {
                     );
                 }
             }
+        }
+        for (name, expected_id) in [
+            ("sn-qwen4-max", "qwen4-max"),
+            ("sn-kimi-k3-1-pro", "kimi-k3.1-pro"),
+        ] {
+            for alias in [name.to_owned(), format!("{name}-p")] {
+                let hit = matcher
+                    .resolve(&manifest.plugin.id, &alias, cutover)
+                    .unwrap();
+                assert_eq!(hit.kind, pricing::MatchKind::Mapped);
+                assert_eq!(hit.model.id, expected_id, "{alias}");
+                assert!(!hit.is_estimated(), "{alias}");
+            }
+        }
+        let estimated = matcher
+            .resolve(&manifest.plugin.id, "sn-sensenova-6-8-flash", cutover)
+            .unwrap();
+        assert_eq!(estimated.model.id, "sensenova-6.9-flash");
+        assert!(estimated.is_estimated());
+        assert!(
+            matcher
+                .resolve(&manifest.plugin.id, "sn-sensenova-6-8-flash-lite", cutover)
+                .is_none()
+        );
+        let kimi_table = pricing::parse_price_table(
+            r#"{"models":[{"id":"kimi-k3.2-flash","name":"Kimi K3.2 Flash","match":["kimi-k3.2-flash"],"provider":"moonshot","currency":"USD","basis":"prompt_total","source_url":"https://example.com/pricing","checked":"2026-12-28","prices":[{"from":"2025-01-01","input":"0.15","output":"0.60"}]}]}"#,
+        )
+        .unwrap();
+        let mut kimi_matcher = pricing::PriceMatcher::new(std::sync::Arc::new(kimi_table));
+        kimi_matcher.add_maps(&manifest.plugin.id, &maps).unwrap();
+        for alias in ["sn-kimi-k3-2-flash-p", "sn-kimi-k3-2-flash"] {
+            let hit = kimi_matcher
+                .resolve(&manifest.plugin.id, alias, cutover)
+                .unwrap();
+            assert_eq!(hit.model.id, "kimi-k3.2-flash", "{alias}");
+            assert_eq!(hit.kind, pricing::MatchKind::Mapped);
+            assert!(!hit.is_estimated(), "{alias}");
         }
     }
 }
@@ -1032,4 +1087,153 @@ fn qoder_global_prices_match_named_models_and_cutovers() {
         Some("cn"),
         &[("09:00", "12:00"), ("14:00", "18:00")],
     );
+}
+
+#[test]
+fn command_code_extracts_tiers_schedule_rewrites_and_excludes_deals() {
+    let payload = r#"{"rows":[
+        {"id":"claude-opus-5-6","tiers":[{"label":"Standard","rates":{"input":10,"output":30,"cacheRead":1,"cacheWrite":12.5}}]},
+        {"id":"gpt-6.3-astra","tiers":[{"label":"Standard","context":"≤ 272K","rates":{"input":2,"output":8,"cacheRead":0.2},"listRates":"$33:props:rows:1:tiers:0:listRates"},{"label":"Long","context":"> 272K","rates":{"input":4,"output":16,"cacheRead":0.4}}]},
+        {"id":"demo-three-tier","tiers":[{"label":"Short","context":"≤ 128K","rates":{"input":1,"output":3,"cacheRead":0.1}},{"label":"Medium","context":"≤ 256K","rates":{"input":2,"output":6,"cacheRead":0.2}},{"label":"Long","context":"> 256K","rates":{"input":4,"output":12,"cacheRead":0.4}}]},
+        {"id":"demo-peak-model","tiers":[{"label":"Off-peak","rates":{"input":0.5,"output":1.5,"cacheRead":0.05}}],"timeOfDay":{"windows":"01–04 & 06–10 UTC, Mon–Fri","peak":{"input":1,"output":3,"cacheRead":0.1}}},
+        {"id":"demo-deal-model","deal":{"discountPercent":50},"tiers":[{"label":"Promo","rates":{"input":0.1,"output":0.2}}]},
+        {"id":"qwen-3.8-max","tiers":[{"label":"Standard","rates":{"input":1.2,"output":4.8,"cacheRead":0.12}}]}
+    ]}"#;
+    let escaped = payload
+        .lines()
+        .map(str::trim)
+        .collect::<String>()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let body = format!(r#"self.__next_f.push([1,"33:[\"$\",\"$L1\",null,{escaped}]\n"])"#);
+    let models = prices!("command-code", &body);
+    assert_eq!(models.len(), 5);
+    assert!(models.iter().all(|m| !m.id.contains("deal")));
+
+    assert_quote(
+        &models,
+        "command-code/claude-opus-5-6",
+        10_000_000,
+        30_000_000,
+        Some(1_000_000),
+    );
+    assert_eq!(
+        quote(&models, "command-code/claude-opus-5-6").groups[0].tiers[0].cache_write_5m,
+        Some(12_500_000)
+    );
+
+    let two_tier = &quote(&models, "command-code/gpt-6.3-astra").groups[0].tiers;
+    assert_eq!(two_tier.len(), 2);
+    assert_eq!(two_tier[0].prompt_max, Some(272_000));
+    assert_eq!(two_tier[0].input, Some(2_000_000));
+    assert_eq!(two_tier[1].prompt_max, None);
+    assert_eq!(two_tier[1].input, Some(4_000_000));
+
+    let three_tier = &quote(&models, "command-code/demo-three-tier").groups[0].tiers;
+    assert_eq!(three_tier.len(), 3);
+    assert_eq!(three_tier[0].prompt_max, Some(128_000));
+    assert_eq!(three_tier[0].input, Some(1_000_000));
+    assert_eq!(three_tier[1].prompt_max, Some(256_000));
+    assert_eq!(three_tier[1].input, Some(2_000_000));
+    assert_eq!(three_tier[2].prompt_max, None);
+    assert_eq!(three_tier[2].input, Some(4_000_000));
+
+    assert_quote(
+        &models,
+        "command-code/demo-peak-model",
+        1_000_000,
+        3_000_000,
+        Some(100_000),
+    );
+    assert_off_quote(
+        &models,
+        "command-code/demo-peak-model",
+        [500_000, 1_500_000, 50_000],
+        0,
+        None,
+        &[("01:00", "04:00"), ("06:00", "10:00")],
+    );
+
+    assert_quote(
+        &models,
+        "command-code/qwen3.8-max",
+        1_200_000,
+        4_800_000,
+        Some(120_000),
+    );
+
+    let matcher = pricing::PriceMatcher::new(std::sync::Arc::new(pricing::PriceTable { models }));
+    let usage = |model: &str, ts: &str, input: u64| model::UsageRecord {
+        plugin_id: "command-code".into(),
+        stream_id: "sessions".into(),
+        dedup: [0; 32],
+        dedup_parts: Vec::new(),
+        ts: ts.parse().unwrap(),
+        model: model.into(),
+        effort: None,
+        provider: None,
+        service_tier: model::ServiceTier::Standard,
+        session: None,
+        session_title: None,
+        cwd: None,
+        subagent: false,
+        granularity: model::Granularity::Request,
+        tokens: model::TokenCounts {
+            input,
+            cache_read: 0,
+            cache_write_5m: 0,
+            cache_write_1h: 0,
+            output: 0,
+            reasoning: 0,
+        },
+        reported_cost: None,
+        duration_ms: None,
+        first_token_ms: None,
+    };
+
+    let low = pricing::calculate(
+        &usage(
+            "command-code/gpt-6.3-astra",
+            "2026-12-28T05:00:00Z",
+            272_000,
+        ),
+        &matcher,
+    )
+    .unwrap();
+    assert_eq!(low.tier, 0);
+    assert_eq!(low.cost.nano, 544_000_000);
+
+    let high = pricing::calculate(
+        &usage(
+            "command-code/gpt-6.3-astra",
+            "2026-12-28T05:00:00Z",
+            272_001,
+        ),
+        &matcher,
+    )
+    .unwrap();
+    assert_eq!(high.tier, 1);
+    assert_eq!(high.cost.nano, 1_088_004_000);
+
+    let peak = pricing::calculate(
+        &usage(
+            "command-code/demo-peak-model",
+            "2026-12-28T02:00:00Z",
+            1_000_000,
+        ),
+        &matcher,
+    )
+    .unwrap();
+    assert_eq!(peak.cost.nano, 1_000_000_000);
+
+    let off_peak = pricing::calculate(
+        &usage(
+            "command-code/demo-peak-model",
+            "2026-12-28T05:00:00Z",
+            1_000_000,
+        ),
+        &matcher,
+    )
+    .unwrap();
+    assert_eq!(off_peak.cost.nano, 500_000_000);
 }
