@@ -484,6 +484,16 @@ fn bundled_plugin_aliases_reprice_previously_unknown_history() {
             .recv_timeout(std::time::Duration::from_secs(4)),
         Ok(ChangeSignal::RollupRebuilt)
     ));
+    const PATTERN_SAMPLES: &[(&str, &str)] = &[
+        ("minimax-m4", "MiniMax-M4"),
+        ("glm-5-3", "glm-5.3"),
+        ("glm-5-3-flash", "glm-5.3-flash"),
+        ("deepseek-v4-1-flash-1017", "deepseek-v4.1-flash-1017"),
+        ("deepseek-v4-1-flash-1214", "deepseek-v4.1-flash-1214"),
+        ("sensenova-6-9-flash", "sensenova-6.9-flash"),
+        ("qwen4-max", "qwen4-max"),
+        ("kimi-k3-1-pro", "kimi-k3.1-pro"),
+    ];
     let mut pairs = vec![];
     let mut ids = vec![];
     for &(id, text) in app::resources::builtin_plugins() {
@@ -492,15 +502,32 @@ fn bundled_plugin_aliases_reprice_previously_unknown_history() {
         };
         let mut records = vec![];
         for mapping in pricing.model_map {
-            let Some(alias) = mapping.name else { continue };
-            for name in [&alias, &mapping.model] {
-                let mut row = synthetic_record(records.len() as u64 + 1, None, name, 10_000, 5_000);
-                row.plugin_id = id.into();
-                row.ts = "2026-12-19T12:00:00Z".parse().unwrap();
-                row.tokens.cache_read = 1_000;
-                records.push((row, DuplicatePolicy::Ignore));
+            let entries: Vec<(String, String)> = if let Some(alias) = mapping.name {
+                vec![(alias, mapping.model)]
+            } else if mapping.pattern.as_deref() == Some("^sn-(.+?)(?:-p)?$") {
+                PATTERN_SAMPLES
+                    .iter()
+                    .flat_map(|&(stem, canonical)| {
+                        [
+                            (format!("sn-{stem}"), canonical.to_owned()),
+                            (format!("sn-{stem}-p"), canonical.to_owned()),
+                        ]
+                    })
+                    .collect()
+            } else {
+                continue;
+            };
+            for (alias, canonical) in entries {
+                for name in [&alias, &canonical] {
+                    let mut row =
+                        synthetic_record(records.len() as u64 + 1, None, name, 10_000, 5_000);
+                    row.plugin_id = id.into();
+                    row.ts = "2026-12-19T12:00:00Z".parse().unwrap();
+                    row.tokens.cache_read = 1_000;
+                    records.push((row, DuplicatePolicy::Ignore));
+                }
+                pairs.push((id, alias, canonical));
             }
-            pairs.push((id, alias, mapping.model));
         }
         if !records.is_empty() {
             // 在没有价格表时导入已卸载插件的历史，更新后仍应按其映射补价。
