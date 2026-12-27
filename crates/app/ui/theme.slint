@@ -34,6 +34,8 @@ export global LightTokens {
     out property <color> text: #1C1B19;
     out property <color> text_mid: #4F4B44;
     out property <color> text_dim: #6B675F;
+    out property <color> date_idle_text: #646159;
+    out property <color> date_idle_border: #DCD9D1;
     out property <color> charge: #FFC91F;
     out property <color> charge_hover: #FFD650;
     out property <color> charge_border: #E5B31A;
@@ -94,6 +96,8 @@ export global DarkTokens {
     out property <color> text: #EDEEF0;
     out property <color> text_mid: #BFC2C8;
     out property <color> text_dim: #9498A1;
+    out property <color> date_idle_text: #9DA1AA;
+    out property <color> date_idle_border: #3B3936;
     out property <color> charge: #FFD23F;
     out property <color> charge_hover: #FFDE6E;
     out property <color> charge_border: #FFE38C;
@@ -203,6 +207,8 @@ export global Theme {
     out property <color> text: mix_c(LightTokens.text, DarkTokens.text, shade);
     out property <color> text_mid: mix_c(LightTokens.text_mid, DarkTokens.text_mid, shade);
     out property <color> text_dim: mix_c(LightTokens.text_dim, DarkTokens.text_dim, shade);
+    out property <color> date_idle_text: mix_c(LightTokens.date_idle_text, DarkTokens.date_idle_text, shade);
+    out property <color> date_idle_border: mix_c(LightTokens.date_idle_border, DarkTokens.date_idle_border, shade);
     out property <color> charge: mix_c(LightTokens.charge, DarkTokens.charge, shade);
     out property <color> charge_hover: mix_c(LightTokens.charge_hover, DarkTokens.charge_hover, shade);
     out property <color> charge_border: mix_c(LightTokens.charge_border, DarkTokens.charge_border, shade);

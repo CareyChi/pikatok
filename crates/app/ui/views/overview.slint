@@ -69,6 +69,7 @@ export component OverviewView inherits Rectangle {
     out property <length> drawer-height: i-drawer.height;
     out property <bool> drawer-visible: i-drawer.visible;
     out property <length> drawer-scroll-offset: i-drawer.scroll_offset;
+    out property <length> cost-heading-center-y: metric0.absolute-position.y - root.absolute-position.y + metric0.title-center-y;
     out property <length> quota-divider-x: i-top.x + i-divider.x;
     out property <length> quota-content-x: i-top.x + i-quota.x;
     out property <length> quota-content-y: i-top.absolute-position.y + i-quota.y - root.absolute-position.y;
@@ -484,14 +485,13 @@ export component OverviewView inherits Rectangle {
                 }
 
                 // 右 1/3：订阅额度块（与左块等高，账户放不下时块内滚动）
-                // 四边统一留白 16：左边从分隔线的右沿算起，右边沿用上半区的留白。
-                // 上下在原有 12 的区块留白内再补 4，不改变左块尺寸或抽屉锚点。
+                // 整块以读数标题的实际行中心定位；距分隔线 12，右侧和底部留白仍为 16。
                 // 不裁剪：滚动条仍浮在右侧留白中，不占账户行的内容宽度。
                 i-quota := Rectangle {
-                    x: i-divider.x + i-divider.width + Theme.space_16;
-                    y: Theme.space_4;
+                    x: i-divider.x + i-divider.width + Theme.space_12;
+                    y: metric0.title-center-y - Theme.control_height / 2;
                     width: max(Theme.zero, parent.width - self.x);
-                    height: max(Theme.zero, parent.height - Theme.space_4 * 2);
+                    height: max(Theme.zero, parent.height - self.y - Theme.space_4);
 
                     VerticalLayout {
                         spacing: Theme.space_4;

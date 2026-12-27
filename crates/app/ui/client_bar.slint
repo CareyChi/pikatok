@@ -1,5 +1,5 @@
 // 客户端按钮行（ui.md §4.1）：最左为“全部”，其后各软件插件；每个按钮图标在上、金额在下，
-// 整体是一个按钮。超出一行时横向滚动。
+// 整体是一个按钮。“全部”固定，只有其右侧的插件区横向滚动。
 // 数据与回调放在 ClientBarData，由 src/bridge/main_window/client_bar.rs 接入。
 import { FocusPolicy } from "widgets/focus_policy.slint";
 import { Theme } from "theme.slint";
@@ -169,6 +169,8 @@ component ClientButton {
     // “全部”固定在最左，不可拖动。
     in property <bool> draggable: true;
 
+    // 包含固定列的逻辑槽位：与拖动浮层、落点和复位动画使用同一坐标系。
+    in property <length> slot-left;
     in property <length> scroll-x;
     in property <length> window-width;
     in property <length> window-height;
@@ -198,7 +200,7 @@ component ClientButton {
 
     // 拖动有效范围：横坐标在窗口内、纵坐标在 0 到窗口内高度 40%（含标题栏）；松手也独立使用事件当下的坐标。
     function locate-drop(mx: length, my: length) {
-        let content-x = root.x + mx;
+        let content-x = root.slot-left + mx;
         let win-x = root.row-abs-x + root.scroll-x + content-x;
         let win-y = root.row-abs-y + my;
         ClientBarData.pointer-win-x = win-x;
@@ -210,7 +212,8 @@ component ClientButton {
             ClientBarData.drag-inside = inside;
         }
         let target = ClientBarData.drop_at(content-x);
-        let next-drop = inside && target > 0 && target < ClientBarData.items.length ? target : -1;
+        let next-drop = inside && win-x >= root.row-abs-x + ClientBarData.all_button_width
+            && target > 0 && target < ClientBarData.items.length ? target : -1;
         if ClientBarData.drop_index != next-drop {
             ClientBarData.drop_index = next-drop;
         }
@@ -272,13 +275,13 @@ component ClientButton {
                 ClientBarData.drag-cancelled = false;
                 ClientBarData.drag-id = root.draggable ? root.item.plugin_id : "";
                 ClientBarData.drag_index = root.draggable ? root.index : -1;
-                ClientBarData.pointer-win-x = root.row-abs-x + root.scroll-x + root.x + self.mouse-x;
+                ClientBarData.pointer-win-x = root.row-abs-x + root.scroll-x + root.slot-left + self.mouse-x;
                 ClientBarData.pointer-win-y = root.row-abs-y + self.mouse-y;
                 ClientBarData.drag-inside = true;
                 ClientBarData.grab-x = self.mouse-x;
-                ClientBarData.drag-x = root.x + self.mouse-x;
+                ClientBarData.drag-x = root.slot-left + self.mouse-x;
                 if !(ClientBarData.return-index == root.index && ClientBarData.return-id == root.item.plugin_id) {
-                    ClientBarData.live-x = root.x;
+                    ClientBarData.live-x = root.slot-left;
                 }
                 ClientBarData.drop_index = -1;
                 ClientBarData.drag_moved = false;
@@ -390,6 +393,54 @@ export component ClientDragOverlay inherits Rectangle {
     }
 }
 
+// 位于插件区上角的圆形滚动按钮，不占用布局宽度。
+component ClientScrollArrow inherits Rectangle {
+    in property <bool> backward;
+    callback activated();
+    width: Theme.space_20;
+    height: self.width;
+    border-radius: self.width / 2;
+    border-width: Theme.border_width;
+    border-color: Theme.hairline;
+    background: area.has-hover ? Theme.hover_surface : Theme.surface;
+    accessible-role: button;
+    accessible-label: root.backward ? @tr("向左滚动插件") : @tr("向右滚动插件");
+    accessible-action-default => { root.activated(); }
+    forward-focus: focus;
+    Path {
+        width: min(Theme.icon_size, parent.width);
+        height: self.width;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        fill: Theme.transparent_color;
+        stroke: Theme.text;
+        stroke-width: Theme.icon_stroke;
+        commands: root.backward ? "M 10 3.5 L 5.5 8 L 10 12.5" : "M 6 3.5 L 10.5 8 L 6 12.5";
+    }
+    area := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(event) => { if event.kind == PointerEventKind.down { FocusPolicy.release(); } }
+        clicked => { root.activated(); }
+    }
+    focus := FocusScope {
+        width: 0px;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.activated();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    if focus.has-focus && FocusPolicy.ring : Rectangle {
+        border-radius: root.border-radius;
+        border-width: Theme.focus_ring_width;
+        border-color: Theme.focus_ring;
+    }
+}
+
 export component ClientBar {
     in property <bool> external-drag-overlay;
     in property <length> window-width: root.width;
@@ -470,6 +521,13 @@ export component ClientBar {
     private property <length> sel-from-x: Theme.zero;
     private property <length> sel-from-w: ClientBarData.all_button_width;
     private property <float> sel-from-fill: 1;
+    // “全部”不随滚动、插件随滚动；连同槽位一起插值固定部分的权重，
+    // 让两区在任何横滚位置都裁剪同一条连续的屏幕强调条。
+    private property <float> sel-from-pinned: 1;
+    private property <float> pinned-share: !root.sel-moving || Theme.reduce_motion || root.sel-total-ms <= 0
+        ? (root.sel-target == 0 ? 1 : 0)
+        : root.sel-from-pinned + ((root.sel-target == 0 ? 1 : 0) - root.sel-from-pinned) * root.sel-eased;
+    private property <length> screen-line-x: root.line-x + (1 - root.pinned-share) * i-flick.content-x;
     private property <bool> sel-moving: false;
     private property <duration> sel-started;
     private property <duration> sel-total: Theme.motion_bar_slide + Theme.motion_edge_in;
@@ -514,16 +572,19 @@ export component ClientBar {
             let cur-x = root.line-x;
             let cur-w = root.line-width;
             let cur-fill = root.sel-fill;
+            let cur-pin = root.pinned-share;
             root.sel-from-x = cur-x;
             root.sel-from-w = cur-w;
             root.sel-from-fill = cur-fill;
+            root.sel-from-pinned = cur-pin;
             root.sel-target = index;
             root.sel-started = animation-tick();
             root.sel-moving = true;
         }
     }
     function reveal(index: int) {
-        let left = root.slot-x(index);
+        if index <= 0 { return; }
+        let left = root.slot-x(index) - ClientBarData.all_button_width;
         let right = left + root.slot-w(index);
         let visible = i-flick.content-x + left < Theme.zero ? -left
             : i-flick.content-x + right > i-flick.width ? i-flick.width - right : i-flick.content-x;
@@ -566,7 +627,8 @@ export component ClientBar {
             }
             if inside {
                 let target = ClientBarData.drop_at(ClientBarData.drag-x);
-                let next-drop = target > 0 && target < ClientBarData.items.length ? target : -1;
+                let next-drop = ClientBarData.pointer-win-x >= root.absolute-position.x + ClientBarData.all_button_width
+                    && target > 0 && target < ClientBarData.items.length ? target : -1;
                 if ClientBarData.drop_index != next-drop {
                     ClientBarData.drop_index = next-drop;
                 }
@@ -921,11 +983,21 @@ export component ClientBar {
         }
     }
 
-    private property <length> pointer-x: ClientBarData.drag-x + i-flick.content-x;
+    private property <int> plugin-count: max(0, ClientBarData.items.length - 1);
+    private property <length> scroll-limit: max(Theme.zero, i-flick.content-width - i-flick.width);
+    changed scroll-limit => { i-flick.content-x = clamp(i-flick.content-x, -root.scroll-limit, Theme.zero); }
+    out property <bool> can-scroll-left: i-flick.width > Theme.zero && i-flick.content-x <= -1phx;
+    out property <bool> can-scroll-right: i-flick.width > Theme.zero && root.scroll-limit + i-flick.content-x >= 1phx;
+    function page(direction: int) {
+        let step = max(1, Math.floor(i-flick.width / ClientBarData.button_width) - 1) * ClientBarData.button_width;
+        i-flick.content-x = clamp(i-flick.content-x + direction * step, -root.scroll-limit, Theme.zero);
+    }
+    private property <length> pointer-x: ClientBarData.drag-x + i-flick.content-x - ClientBarData.all_button_width;
     private property <int> scroll-direction: pointer-x < Theme.zero || pointer-x >= i-flick.width ? 0
         : pointer-x < Theme.space_20 ? 1 : pointer-x > i-flick.width - Theme.space_20 ? -1 : 0;
     Timer {
-        running: root.drag-valid && ClientBarData.drag_moved && ClientBarData.drag-inside && root.scroll-direction != 0;
+        running: root.drag-valid && ClientBarData.drag_moved && ClientBarData.drag-inside
+            && ((root.scroll-direction > 0 && root.can-scroll-left) || (root.scroll-direction < 0 && root.can-scroll-right));
         interval: Theme.drag_scroll_tick;
         triggered => {
             let next = clamp(i-flick.content-x + root.scroll-direction * Theme.space_8, min(Theme.zero, i-flick.width - i-flick.content-width), Theme.zero);
@@ -941,92 +1013,136 @@ export component ClientBar {
         }
     }
 
-    // 只能横向滚动的列表不消费纵向滚轮，在外层换算成横向滚动
+    // 纵向滚轮换算为横滚；固定按钮或箭头上的横向触控板事件也交给同一视口。
     TouchArea {
         scroll-event(event) => {
-            if (i-flick.content-width <= i-flick.width || event.delta-y == 0) {
-                return reject;
-            }
-            i-flick.content-x = clamp(i-flick.content-x + event.delta-y, i-flick.width - i-flick.content-width, Theme.zero);
+            let delta = abs(event.delta-x) > abs(event.delta-y) ? event.delta-x : event.delta-y;
+            if root.scroll-limit <= Theme.zero || delta == Theme.zero { return reject; }
+            i-flick.content-x = clamp(i-flick.content-x + delta, -root.scroll-limit, Theme.zero);
             return accept;
         }
 
-        i-flick := Flickable {
-            mouse-drag-pan-enabled: false;
-            content-width: max(i-row.preferred-width, self.width);
-
+        // 固定区与滚动区各自裁剪同一条选中动画，强调条可平滑跨越分界。
+        if ClientBarData.items.length > 0 : Rectangle {
+            x: Theme.zero;
+            width: min(root.width, ClientBarData.all_button_width);
+            height: Theme.client_bar_height;
+            clip: true;
             Rectangle {
-                x: root.line-x;
-                width: root.line-width;
-                height: round(Theme.client_bar_height * root.sel-fill / 1phx) * 1phx;
+                visible: root.pinned-share > 0;
+                x: root.screen-line-x;
                 y: Theme.client_bar_height - self.height;
+                width: root.line-width;
+                height: root.fill-height;
                 background: Theme.select_soft;
             }
-            i-row := HorizontalLayout {
-                padding-left: Theme.zero;
-                padding-right: Theme.zero;
-                spacing: Theme.zero;
-                alignment: start;
-
-                for item[index] in ClientBarData.items : ClientButton {
-                    item: item;
-                    index: index;
-                    selected: item.plugin_id == ClientBarData.selected_plugin_id;
-                    // “全部”固定在最左，不可拖动
-                    draggable: index > 0;
-                    scroll-x: i-flick.content-x;
-                    window-width: root.window-width;
-                    window-height: root.window-height;
-                    row-abs-x: root.absolute-position.x;
-                    row-abs-y: root.absolute-position.y;
-                    init => { if self.selected { root.pick(index); } }
-                    changed selected => { if self.selected { root.pick(index); } }
-                    private property <string> tip-item-id: item.plugin_id;
-                    changed tip-item-id => {
-                        if (self.hovered && item.plugin_id != "") {
-                            root.hover-index = index;
-                            root.hover-id = item.plugin_id;
-                        } else if (self.hovered && root.hover-index == index) {
-                            root.hover-index = -1;
-                            root.hover-id = "";
-                        }
-                    }
-                    changed hovered => {
-                        // “全部”的名称已写在按钮上
-                        if (self.hovered && item.plugin_id != "") {
-                            root.hover-index = index;
-                            root.hover-id = item.plugin_id;
-                        } else if (root.hover-id == item.plugin_id) {
-                            root.hover-index = -1;
-                            root.hover-id = "";
-                        }
-                    }
-                    focused => {
-                        root.reveal(index);
-                    }
-                }
+            ClientButton {
+                x: Theme.zero;
+                item: ClientBarData.items[0];
+                index: 0;
+                slot-left: Theme.zero;
+                draggable: false;
+                selected: self.item.plugin_id == ClientBarData.selected_plugin_id;
+                window-width: root.window-width;
+                window-height: root.window-height;
+                row-abs-x: root.absolute-position.x;
+                row-abs-y: root.absolute-position.y;
+                init => { if self.selected { root.pick(0); } }
+                changed selected => { if self.selected { root.pick(0); } }
             }
             Rectangle {
-                x: root.line-x;
+                visible: root.pinned-share > 0;
+                x: root.screen-line-x;
+                y: root.stroke-y;
                 width: root.line-width;
                 height: Theme.selected_stroke(1phx);
-                y: round((root.absolute-position.y + Theme.client_bar_height) / 1phx) * 1phx - root.absolute-position.y - self.height;
                 background: Theme.charge;
             }
+        }
+        i-flick := Flickable {
+            x: min(root.width, ClientBarData.all_button_width);
+            width: max(Theme.zero, root.width - self.x);
+            height: Theme.client_bar_height;
+            mouse-drag-pan-enabled: false;
+            content-width: max(self.width, root.plugin-count * ClientBarData.button_width);
 
+            Rectangle {
+                x: root.screen-line-x - i-flick.content-x - ClientBarData.all_button_width;
+                y: Theme.client_bar_height - self.height;
+                width: root.line-width;
+                height: root.fill-height;
+                background: Theme.select_soft;
+            }
+            for slot in root.plugin-count : ClientButton {
+                x: slot * ClientBarData.button_width;
+                index: slot + 1;
+                slot-left: root.slot-x(self.index);
+                item: ClientBarData.items[self.index];
+                selected: self.item.plugin_id == ClientBarData.selected_plugin_id;
+                scroll-x: i-flick.content-x;
+                window-width: root.window-width;
+                window-height: root.window-height;
+                row-abs-x: root.absolute-position.x;
+                row-abs-y: root.absolute-position.y;
+                init => { if self.selected { root.pick(self.index); } }
+                changed selected => { if self.selected { root.pick(self.index); } }
+                private property <string> tip-item-id: self.item.plugin_id;
+                changed tip-item-id => {
+                    if self.hovered && self.tip-item-id != "" {
+                        root.hover-index = self.index;
+                        root.hover-id = self.tip-item-id;
+                    } else if self.hovered && root.hover-index == self.index {
+                        root.hover-index = -1;
+                        root.hover-id = "";
+                    }
+                }
+                changed hovered => {
+                    if self.hovered && self.tip-item-id != "" {
+                        root.hover-index = self.index;
+                        root.hover-id = self.tip-item-id;
+                    } else if root.hover-id == self.tip-item-id {
+                        root.hover-index = -1;
+                        root.hover-id = "";
+                    }
+                }
+                focused => { root.reveal(self.index); }
+            }
+            Rectangle {
+                x: root.screen-line-x - i-flick.content-x - ClientBarData.all_button_width;
+                y: root.stroke-y;
+                width: root.line-width;
+                height: Theme.selected_stroke(1phx);
+                background: Theme.charge;
+            }
             for path in ClientBarData.motion-items : Rectangle {
                 private property <float> magnification: path.start-scale + (1 - path.start-scale) * root.travel;
-                x: ClientBarData.all_button_width + (path.from + (path.to - path.from) * root.travel) * ClientBarData.button_width - (self.width - ClientBarData.button_width) / 2;
+                x: (path.from + (path.to - path.from) * root.travel) * ClientBarData.button_width - (self.width - ClientBarData.button_width) / 2;
                 width: ClientBarData.button_width * self.magnification;
                 height: Theme.client_bar_height;
                 opacity: path.start-alpha + (path.end-alpha - path.start-alpha) * root.travel;
                 background: path.start-scale > 1 && root.travel < 1 ? Theme.surface : Theme.transparent_color;
                 ClientFace { item: path.item; magnification: parent.magnification; }
             }
-
+        }
+        // 叠在插件区上角，既不遮住按钮中部的图标/金额，也不因显隐改变布局宽度。
+        if root.can-scroll-left : ClientScrollArrow {
+            backward: true;
+            x: i-flick.x;
+            y: Theme.zero;
+            width: min(Theme.space_20, i-flick.width / 2);
+            activated => { root.page(1); }
+        }
+        if root.can-scroll-right : ClientScrollArrow {
+            x: root.width - self.width;
+            y: Theme.zero;
+            width: min(Theme.space_20, i-flick.width / 2);
+            activated => { root.page(-1); }
         }
     }
 
+    private property <length> fill-height: round(Theme.client_bar_height * root.sel-fill / 1phx) * 1phx;
+    private property <length> stroke-y: round((root.absolute-position.y + Theme.client_bar_height) / 1phx) * 1phx
+        - root.absolute-position.y - Theme.selected_stroke(1phx);
     private property <length> lift-x: root.absolute-position.x + i-flick.content-x + root.overlay-base-x;
     private property <length> lift-y: root.absolute-position.y;
     changed lift-x => { ClientBarData.lift-x = root.lift-x; }

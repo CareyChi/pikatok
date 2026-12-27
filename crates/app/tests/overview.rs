@@ -542,6 +542,7 @@ mod overview_collapse_probe {
             out property <length> drawer-height: view.drawer-height;
             out property <bool> drawer-visible: view.drawer-visible;
             out property <length> drawer-scroll-offset: view.drawer-scroll-offset;
+            out property <length> cost-heading-center-y: view.cost-heading-center-y;
             out property <length> quota-divider-x: view.quota-divider-x;
             out property <length> quota-content-x: view.quota-content-x;
             out property <length> quota-content-y: view.quota-content-y;
@@ -2368,8 +2369,8 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
         let center = |(top, bottom): (u32, u32)| (top + bottom + 1) as f32 / (2.0 * scale);
         let text_y = center(text_bounds);
         let icon_y = center(icon_bounds);
-        // 标题与刷新按钮共享 28px 的安全行高，标题字号变化不重排账户。
-        let line_y = 16.0 + 14.0;
+        // 用左侧真实读数标题的行中心作独立参照，而非额度容器自身的位置。
+        let line_y = probe.get_cost_heading_center_y();
         eprintln!(
             "quota-title {label}: ink center title={text_y:?} icon={icon_y:.3} line={line_y:.3} rows title={text_bounds:?} icon={icon_bounds:?}"
         );
@@ -2533,7 +2534,7 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
     assert_eq!(crop(&rm_later_rgb), rm_icon, "减少动画刷新期间不应旋转");
     overview.set_quota_refreshing(false);
 
-    // 四边统一留白 16，固定 28px 标题行，下方账户的位置不随字体变化。
+    // 额度整体随读数标题对齐；刷新按钮与首个账户之间的间距不变。
     overview.set_quota_loaded(true);
     overview.set_has_accounts(true);
     overview.set_quota_rows(slint::ModelRc::new(slint::VecModel::from(vec![
@@ -2575,7 +2576,7 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
         }
     }
     let bar_top = bar_top.expect("应渲染出首个账户行的额度条");
-    let expected_bar_top = 16.0 + 28.0 + 4.0 + 20.0;
+    let expected_bar_top = probe.get_cost_heading_center_y() + 14.0 + 4.0 + 20.0;
     assert!(
         (bar_top as f32 - expected_bar_top).abs() <= 1.0,
         "首个账户行额度条顶部应位于固定标题行下方: expected={expected_bar_top:.2}, actual={bar_top}"
@@ -2586,10 +2587,10 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
         let y = probe.get_quota_content_y();
         let width = probe.get_quota_content_width();
         let height = probe.get_quota_content_height();
-        assert!((x - probe.get_quota_divider_x() - 1.0 - 16.0).abs() <= 0.01);
+        assert!((x - probe.get_quota_divider_x() - 1.0 - 12.0).abs() <= 0.01);
         assert!((size.width as f32 - x - width - 16.0).abs() <= 0.01);
-        assert_eq!(y, 16.0);
-        assert_eq!(200.0 - y - height, 16.0);
+        assert!((y + 14.0 - probe.get_cost_heading_center_y()).abs() <= 0.01);
+        assert!((200.0 - y - height - 16.0).abs() <= 0.01);
         (x, y, width, height)
     };
     let normal_geometry = assert_padding();

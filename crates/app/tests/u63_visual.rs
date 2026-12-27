@@ -657,7 +657,7 @@ fn production_motion_frames() {
         rig.advance(1000);
         let theme = win.global::<Theme>();
         let yellow = color(theme.get_charge());
-        let hairline = color(theme.get_hairline());
+        let hairline = color(theme.get_date_idle_border());
         let bg = color(theme.get_bg());
         let fill = color(theme.get_select_soft());
         let range_y = (theme.get_titlebar_height() + theme.get_client_bar_height()).round() as u32;

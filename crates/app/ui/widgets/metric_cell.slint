@@ -1,5 +1,5 @@
-// 概览读数单元（ui.md §4.2 第 1 条「读数行」）：标题在格顶向下 6，大字读数位置固定，
-// 不随数字长度移动；只有数字放不下本格宽度时才缩小数字字号（下限 md），缩小时标题不动。
+// 概览读数单元（ui.md §4.2）：标题行顶距 6；数值基线镜像标题的字高上缘，保持上下留白一致。
+// 数字放不下本格宽度时才缩小字号（下限 md），标题和数值下缘不动。
 // 整个单元可点击，未选中时悬停为 hover_fill 底；选中底与单元之间的细分隔线由调用方画，
 // 左侧 charge 竖条由调用方按时刻采样传入高度比例 edge（0..1）并在此绘制，无独立 animate。
 // 颜色、字号、间距只引用 Theme。
@@ -20,6 +20,8 @@ export component MetricCell inherits Rectangle {
     in property <float> edge: 0;
     in property <length> label-size: Theme.font_size_lg;
     out property <length> title-natural: i-label-probe.preferred-width;
+    // 标题行中心，不含 Text 自身的字体基线修正；相邻内容可用此线对齐。
+    out property <length> title-center-y: root.label-y + i-label-probe.preferred-height / 2;
 
     callback clicked();
 
@@ -46,8 +48,9 @@ export component MetricCell inherits Rectangle {
     // 标题一行 + 间距 + 数字一行
     private property <length> content_height: i-label-probe.preferred-height + Theme.space_8
         + i-value-fit.preferred-height;
-    // 数字的位置固定，不随数字长度移动
-    private property <length> value-y: root.label-y + i-label-probe.preferred-height + Theme.space_8;
+    // 用字体度量对齐，不按具体字符串测墨迹；币种、单位和数字保持在同一基线。
+    private property <length> title-top: root.title-center-y - Theme.cap_ui_em * root.label-size / 2;
+    private property <length> value-center: root.height - root.title-top - Theme.cap_mono_em * root.value_size / 2;
 
     // 调用方按 min-height 定高，与现有读数单元一致
     min-height: root.content_height;
@@ -117,7 +120,7 @@ export component MetricCell inherits Rectangle {
 
     Text {
         x: root.lead;
-        y: root.value-y + Theme.mono-shift(root.value_size);
+        y: root.value-center - self.height / 2 + Theme.mono-shift(root.value_size);
         width: root.value_space;
         height: i-value-fit.preferred-height;
         text: root.value;

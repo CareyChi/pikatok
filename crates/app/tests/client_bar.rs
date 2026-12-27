@@ -673,6 +673,7 @@ mod harness {
             in property <length> sim-window-height: 732px;
             // 生产主窗也可将浮层放到按钮行之外；像素探针只测按钮行、不受浮层遮挡。
             in property <bool> measure_row_only: false;
+            in property <length> bar-width: root.width;
             init => { ClientBarData.all_button_width = 114px; }
             width: 351px;
             height: 72px;
@@ -682,12 +683,14 @@ mod harness {
             bar := ClientBar {
                 x: 0px;
                 y: 0px;
-                width: root.width;
+                width: root.bar-width;
                 external-drag-overlay: root.measure_row_only;
                 window-width: root.sim-window-width;
                 window-height: root.sim-window-height;
             }
             out property <length> viewport-width: bar.width;
+            out property <bool> can-scroll-left: bar.can-scroll-left;
+            out property <bool> can-scroll-right: bar.can-scroll-right;
         }
 
         export component ClientTipHarness inherits Window {
@@ -807,6 +810,130 @@ fn release_button(
 /// 在窗口坐标处抬起左键。
 fn release(window: &impl ComponentHandle, position: LogicalPosition) {
     release_button(window, position, PointerEventButton::Left);
+}
+
+/// 检查真正的点击命中、两个箭头的独立边界、固定列不可排序，以及插件减少后的夹紧。
+fn pinned_all_and_directional_arrows() {
+    let win = client_bar_window();
+    let data = win.global::<harness::ClientBarData>();
+    let model = Rc::new(VecModel::from(client_items(&[
+        "aa", "bb", "cc", "dd", "ee", "ff", "gg", "hh",
+    ])));
+    set_items(&data, &model);
+    let selected = Rc::new(RefCell::new(Vec::new()));
+    let seen = selected.clone();
+    let weak = win.as_weak();
+    data.on_plugin_selected(move |id| {
+        seen.borrow_mut().push(id.to_string());
+        weak.unwrap()
+            .global::<harness::ClientBarData>()
+            .set_selected_plugin_id(id);
+    });
+    let swaps = Rc::new(std::cell::Cell::new(0));
+    let seen = swaps.clone();
+    data.on_order_swapped(move |_, _| seen.set(seen.get() + 1));
+    let draw = || {
+        render(&offscreen_adapter(), 351, 72);
+    };
+    let click = |pos| {
+        press(&win, pos);
+        release(&win, pos);
+        draw();
+    };
+    let arrows = || (win.get_can_scroll_left(), win.get_can_scroll_right());
+    let back = LogicalPosition::new(124., 10.);
+    let next = LogicalPosition::new(341., 10.);
+
+    assert_eq!(arrows(), (false, true));
+    click(next);
+    assert_eq!(arrows(), (true, true));
+    assert!(selected.borrow().is_empty(), "翻动不改变筛选");
+    click(button_center(1.));
+    click(button_center(0.));
+    click(button_center(1.));
+    assert_eq!(
+        selected.borrow().as_slice(),
+        ["cc", "", "cc"],
+        "固定的全部不能令插件区跳回起点"
+    );
+
+    // 横滚后，固定列下方的虚拟插件槽位不是拖放目标。
+    press(&win, button_center(1.));
+    move_pointer(&win, button_center(0.));
+    assert!(data.get_drag_moved());
+    assert_eq!(data.get_drop_index(), -1);
+    release(&win, button_center(0.));
+    assert_eq!(swaps.get(), 0);
+
+    click(back);
+    assert_eq!(arrows(), (false, true));
+    click(next);
+    click(next);
+    click(next);
+    assert_eq!(arrows(), (true, false));
+    click(button_center(3.));
+    assert_eq!(selected.borrow().last().unwrap(), "hh");
+    click(button_center(0.));
+    assert_eq!(arrows(), (true, false));
+
+    // 同一模型放宽到内容完全容纳后归零，再缩窄应回到只有右箭头的起点。
+    win.set_bar_width(800.);
+    draw();
+    assert_eq!(arrows(), (false, false));
+    win.set_bar_width(351.);
+    draw();
+    assert_eq!(arrows(), (false, true));
+
+    // 单个插件和完全空的列表不应展示箭头或保留越界偏移。
+    let short = Rc::new(VecModel::from(client_items(&["only"])));
+    set_items(&data, &short);
+    assert_eq!(arrows(), (false, false));
+    click(button_center(1.));
+    assert_eq!(selected.borrow().last().unwrap(), "only");
+    set_items(&data, &Rc::new(VecModel::from(Vec::new())));
+    assert_eq!(arrows(), (false, false));
+}
+
+/// 偏移非零时，从固定列跨到可见的首个插件（以及返回）共用连续的屏幕坐标。
+fn scrolled_selection_crosses_the_pinned_seam() {
+    with_frozen_clock(|advance| {
+        let win = client_bar_window();
+        let data = win.global::<harness::ClientBarData>();
+        let theme = win.global::<harness::Theme>();
+        theme.set_mode(harness::ThemeMode::Light);
+        let charge = to_rgb(theme.get_charge());
+        let model = Rc::new(VecModel::from(client_items(&[
+            "aa", "bb", "cc", "dd", "ee", "ff", "gg", "hh",
+        ])));
+        set_items(&data, &model);
+        win.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: button_center(0.),
+            delta_x: 0.,
+            delta_y: -1000.,
+        });
+        render(&offscreen_adapter(), 351, 72);
+        assert!(win.get_can_scroll_left() && !win.get_can_scroll_right());
+        for target in ["ff", ""] {
+            data.set_selected_plugin_id(target.into());
+            render(&offscreen_adapter(), 351, 72);
+            advance(165);
+            let frame = render_pixels(&offscreen_adapter(), 351, 72);
+            let (left, right) =
+                color_span_in_row(&frame, 351, 71, charge).expect("过渡中不可丢失强调条");
+            assert!(
+                left.abs_diff(57) <= 1 && right.abs_diff(153) <= 1,
+                "{target}: {left}..={right}"
+            );
+            assert!(
+                frame[71 * 351 + left..=71 * 351 + right]
+                    .iter()
+                    .all(|p| *p == charge),
+                "固定区边界处不可断开"
+            );
+            advance(335);
+            render(&offscreen_adapter(), 351, 72);
+        }
+    });
 }
 
 fn small_pointer_movement_is_still_a_click() {
@@ -2155,7 +2282,7 @@ fn removing_tail_button_during_press_cancels_drag_and_stops_timers() {
         press(&window, LogicalPosition::new(311.5, 36.0));
         render(&offscreen_adapter(), 351, 72);
         assert_eq!(client_bar.get_drag_index(), 5, "应按住末项 ee");
-        move_pointer(&window, LogicalPosition::new(4.0, 36.0));
+        move_pointer(&window, LogicalPosition::new(118.0, 36.0));
         render(&offscreen_adapter(), 351, 72);
         assert!(client_bar.get_drag_moved());
         many.remove(5);
@@ -2504,6 +2631,8 @@ fn client_bar_row_behaviour() {
     long_press_lifts_without_moving_and_release_does_not_click();
     quick_click_does_not_lift();
     lifted_overlay_border_and_content_stay_centered_together();
+    pinned_all_and_directional_arrows();
+    scrolled_selection_crosses_the_pinned_seam();
     small_pointer_movement_is_still_a_click();
     drag_is_cancelled_when_the_row_shrinks_before_release();
     drop_outside_visible_viewport_never_writes_order();

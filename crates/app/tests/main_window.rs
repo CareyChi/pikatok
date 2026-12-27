@@ -678,7 +678,7 @@ fn date_range_buttons_have_equal_width_in_zh_and_en() {
     theme.set_mode(ThemeMode::Light);
     win.show().unwrap();
 
-    let hairline = color_rgb(theme.get_hairline());
+    let hairline = color_rgb(theme.get_date_idle_border());
     let yellow = color_rgb(theme.get_charge());
     let min_w = theme.get_preset_min_width().round() as usize;
     let range_mid_y = (theme.get_titlebar_height()
@@ -738,7 +738,7 @@ fn date_range_buttons_have_equal_width_in_zh_and_en() {
     }
     let pad = theme.get_space_8().round() as usize;
     let (longest_left, longest_right) = en_spans[3];
-    let text_color = color_rgb(theme.get_text_dim());
+    let text_color = color_rgb(theme.get_date_idle_text());
     let (ink_left, ink_right) = measure_chip_text_x_bounds(
         &en_pixels,
         w,
@@ -800,7 +800,7 @@ fn selected_date_range_button_hover_keeps_background() {
     win.set_active_preset(RangePreset::Today);
     win.show().unwrap();
 
-    let hairline = color_rgb(theme.get_hairline());
+    let hairline = color_rgb(theme.get_date_idle_border());
     let yellow = color_rgb(theme.get_charge());
     let range_mid_y = (theme.get_titlebar_height()
         + theme.get_client_bar_height()

@@ -1210,6 +1210,14 @@ fn check_readouts(main: &MainWindow, scale: f32) {
                 "墨迹中心 ({cx},{cy}) 不在 {a:?}"
             );
         }
+        // 比较实绘 Text 的排版边缘：标题的字高上缘和数值基线离所在格上下边缘等距。
+        // 不按字符串中的 CJK、币种或百分号自身的笔画高度改变布局。
+        let top_gap = title.baseline(&theme) - title.size * theme.get_cap_ui_em() - rect.y0;
+        let bottom_gap = rect.y1 - value.baseline(&theme);
+        assert!(
+            (top_gap - bottom_gap).abs() <= MAX_ERR_LOGICAL,
+            "读数格{i} [{state}] scale={scale:.2} 标题上边距 {top_gap:.2} 与数值下边距 {bottom_gap:.2} 不等"
+        );
         let shift = title.rect.x0 - value.rect.x0;
         assert!(
             shift.abs() <= MAX_ERR_LOGICAL,
