@@ -560,6 +560,8 @@ fn client_bar_lists_plugins_and_filters_overview_and_ledger() {
     render(&offscreen_adapter(), 1160, 720);
     tick(8);
     assert_eq!(client_bar.get_motion_items().row_count(), 0);
+    let single_rows = client_bar.get_items().iter().collect::<Vec<_>>();
+    assert_eq!(client_bar.get_selected_plugin_id(), "");
     let single = button_image();
     unfreeze();
     state(b, true);
@@ -630,10 +632,20 @@ fn client_bar_lists_plugins_and_filters_overview_and_ledger() {
     // 同样推进至全部可能残留的动画结束再截最终帧，确保与基准图逐像素可比。
     render(&offscreen_adapter(), 1160, 720);
     tick(480);
+    assert_eq!(
+        client_bar.get_items().iter().collect::<Vec<_>>(),
+        single_rows
+    );
+    assert_eq!(client_bar.get_selected_plugin_id(), "");
     let after = button_image();
     assert!(
         after == single,
-        "最终颜色和槽位应与只启用第一个客户端时逐像素相同"
+        "最终颜色和槽位应与只启用第一个客户端时逐像素相同；首个差异（区域内序号、原色、终色）：{:?}",
+        single
+            .iter()
+            .zip(&after)
+            .enumerate()
+            .find(|(_, (a, b))| a != b)
     );
     unfreeze();
     assert!(
@@ -892,6 +904,29 @@ fn pinned_all_and_directional_arrows() {
     assert_eq!(selected.borrow().last().unwrap(), "only");
     set_items(&data, &Rc::new(VecModel::from(Vec::new())));
     assert_eq!(arrows(), (false, false));
+}
+
+// 与宿主一样先删尾槽、再替换第一格内容；“全部”没有重新选中事件也不能丢强调条。
+fn shrinking_plugin_model_keeps_all_selected() {
+    with_frozen_clock(|advance| {
+        let win = client_bar_window();
+        let data = win.global::<harness::ClientBarData>();
+        let theme = win.global::<harness::Theme>();
+        theme.set_mode(harness::ThemeMode::Light);
+        let model = Rc::new(VecModel::from(client_items(&["beta", "alpha"])));
+        set_items(&data, &model);
+        let alpha = model.row_data(2).unwrap();
+        let indicator = || {
+            let frame = render_pixels(&offscreen_adapter(), 351, 72);
+            color_span_in_row(&frame, 351, 71, to_rgb(theme.get_charge()))
+        };
+        assert_eq!(indicator(), Some((0, 113)));
+        model.remove(2);
+        model.set_row_data(1, alpha);
+        let _ = indicator();
+        advance(500);
+        assert_eq!(indicator(), Some((0, 113)));
+    });
 }
 
 /// 偏移非零时，从固定列跨到可见的首个插件（以及返回）共用连续的屏幕坐标。
@@ -2632,6 +2667,7 @@ fn client_bar_row_behaviour() {
     quick_click_does_not_lift();
     lifted_overlay_border_and_content_stay_centered_together();
     pinned_all_and_directional_arrows();
+    shrinking_plugin_model_keeps_all_selected();
     scrolled_selection_crosses_the_pinned_seam();
     small_pointer_movement_is_still_a_click();
     drag_is_cancelled_when_the_row_shrinks_before_release();

@@ -1042,7 +1042,7 @@ export component ClientBar {
                 index: 0;
                 slot-left: Theme.zero;
                 draggable: false;
-                selected: self.item.plugin_id == ClientBarData.selected_plugin_id;
+                selected: ClientBarData.selected_plugin_id == "";
                 window-width: root.window-width;
                 window-height: root.window-height;
                 row-abs-x: root.absolute-position.x;
@@ -1078,7 +1078,8 @@ export component ClientBar {
                 index: slot + 1;
                 slot-left: root.slot-x(self.index);
                 item: ClientBarData.items[self.index];
-                selected: self.item.plugin_id == ClientBarData.selected_plugin_id;
+                // 缩短模型时，待移除的槽位可能先读到默认空项。只有固定按钮能代表“全部”。
+                selected: self.item.plugin_id != "" && self.item.plugin_id == ClientBarData.selected_plugin_id;
                 scroll-x: i-flick.content-x;
                 window-width: root.window-width;
                 window-height: root.window-height;
