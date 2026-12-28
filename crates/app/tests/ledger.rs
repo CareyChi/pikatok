@@ -3696,13 +3696,16 @@ fn verify_effort_tip_and_row_hover_transitions(
     data.set_dimension(probe::LedgerDimension::Session);
     advance(now, 400);
     let source_x = window.get_columns().name_x;
+    let mut rows: Vec<_> = data.get_requests().iter().collect();
+    rows[0].model_plugin_id = "example-alpha".into();
+    rows[0].model_plugins = "Example Alpha".into();
+    rows[0].model_plugin_badge = "EA".into();
+    rows[0].suppress_model_icon = false;
+    data.set_requests(ModelRc::new(VecModel::from(rows)));
     for single in [false, true] {
-        let mut rows: Vec<_> = data.get_requests().iter().collect();
-        rows[0].model_plugin_id = "example-alpha".into();
-        rows[0].model_plugins = "Example Alpha".into();
-        rows[0].model_plugin_badge = "EA".into();
-        rows[0].suppress_model_icon = single;
-        data.set_requests(ModelRc::new(VecModel::from(rows)));
+        let mut row = data.get_requests().row_data(0).unwrap();
+        row.suppress_model_icon = single;
+        data.get_requests().set_row_data(0, row);
         window.window().dispatch_event(WindowEvent::PointerMoved {
             position: LogicalPosition::new(source_x + 4.0, row0_y),
         });

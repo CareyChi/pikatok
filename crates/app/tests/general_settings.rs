@@ -220,6 +220,24 @@ fn settled(tasks: &Receiver<Task>, adapter: &MinimalSoftwareWindow) -> (u32, u32
     render(adapter)
 }
 
+/// 反复取画面，直到连续两帧像素完全相同才返回该帧；最多取 10 次。
+fn stable(tasks: &Receiver<Task>, adapter: &MinimalSoftwareWindow) -> (u32, u32, Vec<Rgb>) {
+    let mut previous = settled(tasks, adapter);
+    for _ in 1..10 {
+        let frame = settled(tasks, adapter);
+        if frame
+            .2
+            .iter()
+            .map(|p| p.0)
+            .eq(previous.2.iter().map(|p| p.0))
+        {
+            return frame;
+        }
+        previous = frame;
+    }
+    panic!("画面未稳定");
+}
+
 /// 两帧之间不同像素的外接矩形：左、上、右、下（均含）。
 fn changed_box(
     before: &(u32, u32, Vec<Rgb>),
@@ -241,6 +259,17 @@ fn changed_box(
                 }
             })
         })
+}
+
+/// 只保留时间筛选行所在的像素行（`top` 起、高 `height`，全宽）；测试窗口缩放为 1。
+fn range_row(frame: &(u32, u32, Vec<Rgb>), top: f32, height: f32) -> (u32, u32, Vec<Rgb>) {
+    let (top, bottom) = (top.round() as usize, (top + height).round() as usize);
+    let width = frame.0 as usize;
+    (
+        frame.0,
+        (bottom - top) as u32,
+        frame.2[top * width..bottom * width].to_vec(),
+    )
 }
 
 /// 切换手动刷新间隔的取值，返回画面中随之变化的区域；控件不存在时为 `None`。
@@ -703,19 +732,24 @@ fn general_settings_sections() {
 
     // —— 概览页峰谷开关：最小宽度与常用宽度下不与“自定义”重叠且右对齐 ——
     set_settings_open(&window, false);
+    let theme = window.global::<Theme>();
+    let (top, height) = (
+        theme.get_titlebar_height() + theme.get_client_bar_height(),
+        theme.get_range_row_height(),
+    );
     for width in [window.get_window_min_width(), 1280.0] {
         adapter.set_size(LogicalSize::new(width, 732.0));
         window.set_active_preset(RangePreset::Today);
-        let preset_before = settled(&tasks, &adapter);
+        let preset_before = range_row(&stable(&tasks, &adapter), top, height);
         window.set_active_preset(RangePreset::Custom);
-        let preset_after = settled(&tasks, &adapter);
+        let preset_after = range_row(&stable(&tasks, &adapter), top, height);
         let custom_box =
             changed_box(&preset_before, &preset_after).expect("切换自定义范围应有像素变化");
 
         window.set_peak_pricing(true);
-        let peak_before = settled(&tasks, &adapter);
+        let peak_before = range_row(&stable(&tasks, &adapter), top, height);
         window.set_peak_pricing(false);
-        let peak_after = settled(&tasks, &adapter);
+        let peak_after = range_row(&stable(&tasks, &adapter), top, height);
         let peak_box = changed_box(&peak_before, &peak_after).expect("切换峰谷计价应有像素变化");
 
         assert!(

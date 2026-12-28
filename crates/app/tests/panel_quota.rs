@@ -819,18 +819,28 @@ fn quota_bar_has_no_tick_graphic_below_it() {
                         .any(|y| rgb_dist(buffer[y * width + x], surface) > 16.0)
                 })
                 .expect("百分比列应显示 0%");
-            let mut common = 0;
-            let mut total = 0;
-            for y in ys.clone() {
-                for x in suffix..x1 {
-                    let i = y * width + x;
-                    let in_short = rgb_dist(buffer[i], surface) > 16.0;
-                    let in_full = rgb_dist(full[i], surface) > 16.0;
-                    common += usize::from(in_short && in_full);
-                    total += usize::from(in_short || in_full);
+            // Linux 字体右对齐后字形可能横向相差 1 个设备像素，故对 full 取偏移 -1、0、1。
+            let counts = [-1_isize, 0, 1].map(|dx| {
+                let mut common = 0;
+                let mut total = 0;
+                for y in ys.clone() {
+                    for x in suffix..x1 {
+                        let i = y * width + x;
+                        let j = y * width + x.wrapping_add_signed(dx);
+                        let in_short = rgb_dist(buffer[i], surface) > 16.0;
+                        let in_full = rgb_dist(full[j], surface) > 16.0;
+                        common += usize::from(in_short && in_full);
+                        total += usize::from(in_short || in_full);
+                    }
                 }
-            }
-            assert!(common * 10 >= total * 9, "100% 不应截断 0% 后缀");
+                (dx, common, total)
+            });
+            assert!(
+                counts
+                    .iter()
+                    .any(|&(_, common, total)| common * 10 >= total * 9),
+                "100% 不应截断 0% 后缀，(偏移, common, total) 依次为 {counts:?}"
+            );
             let prefix = (x0..suffix)
                 .find(|&x| {
                     ys.clone()

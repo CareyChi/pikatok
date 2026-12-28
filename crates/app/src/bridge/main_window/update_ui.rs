@@ -288,21 +288,22 @@ thread_local! {
 /// Slint 拖动回调以及原生拖动消息均检查此门闩；实际后台状态优先于异步呈现。
 pub fn window_drag_allowed(window: &MainWindow) -> bool {
     let stage = window.get_update_stage();
-    if window.get_update_card_mode()
+    let locked = window.get_update_card_mode()
         && (stage == UpdateCardStage::Installing.to_slint_code()
-            || stage == UpdateCardStage::Restarting.to_slint_code())
-    {
-        return false;
-    }
+            || stage == UpdateCardStage::Restarting.to_slint_code());
     #[cfg(windows)]
-    if !MOVE_CONTROL.with_borrow(|control| {
-        control
-            .as_ref()
-            .is_none_or(UpdateControl::allows_window_drag)
-    }) {
-        return false;
+    {
+        !locked
+            && MOVE_CONTROL.with_borrow(|control| {
+                control
+                    .as_ref()
+                    .is_none_or(UpdateControl::allows_window_drag)
+            })
     }
-    true
+    #[cfg(not(windows))]
+    {
+        !locked
+    }
 }
 
 pub fn set_geometry_source(

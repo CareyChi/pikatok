@@ -138,6 +138,7 @@ fn requests_during_reprice_are_combined_and_stop_waits_for_completion() {
 fn writer_failure_is_reported_and_service_stops() {
     common::init_resources();
     let dir = TestDir::new();
+    drop(store::open(dir.0.join("pikatok.db")).unwrap());
     let (writer, writes) = unbounded();
     drop(writes);
     let (_signals, confirmations) = unbounded();
