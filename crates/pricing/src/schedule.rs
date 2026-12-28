@@ -135,7 +135,16 @@ fn check_windows(
 }
 impl Schedule {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.id.is_empty() || self.source_url.is_empty() || self.checked.parse::<Date>().is_err()
+        self.validate_with_source(true)
+    }
+
+    pub(crate) fn validate_with_source(
+        &self,
+        require_source_url: bool,
+    ) -> Result<(), &'static str> {
+        if self.id.is_empty()
+            || (require_source_url && self.source_url.is_empty())
+            || self.checked.parse::<Date>().is_err()
         {
             return Err("时段表 id、来源或核对日期无效");
         }

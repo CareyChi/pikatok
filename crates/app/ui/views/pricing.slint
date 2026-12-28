@@ -5,6 +5,7 @@
 import { FocusPolicy } from "../widgets/focus_policy.slint";
 import { Theme } from "../theme.slint";
 import { Button } from "../widgets/button.slint";
+import { Toggle } from "../widgets/toggle.slint";
 import { TextField } from "../widgets/text_field.slint";
 import { Select } from "../widgets/select.slint";
 import { Tag, TagTone } from "../widgets/tag.slint";
@@ -128,11 +129,21 @@ export struct PricingEditTier {
     error_text: string,
 }
 
+export struct PricingPeakWindow {
+    days: [bool],
+    start: string,
+    end: string,
+}
+
 export struct PricingEditGroup {
     from_date: string,
     service_tier_index: int,
     service_tier_text: string,
     has_schedule: bool,
+    schedule_offset: string,
+    schedule_holidays: bool,
+    peak_windows: [PricingPeakWindow],
+    schedule_error: string,
     error_text: string,
     tiers: [PricingEditTier],
 }
@@ -191,7 +202,8 @@ export global PricingData {
     in-out property <int> edit_basis_index: 0;
     in-out property <string> edit_basis_text: "";
     in-out property <[string]> basis_options: ["prompt_total", "input_only"];
-    in-out property <[string]> service_tier_options: ["standard", "priority", "flex", "batch", "fast"];
+    in-out property <[string]> service_tier_options: ["标准", "快速"];
+    in property <[string]> weekday_labels: ["一", "二", "三", "四", "五", "六", "日"];
     in-out property <string> edit_matches: "";
     in-out property <string> edit_source_url: "";
     in-out property <string> edit_checked: "";
@@ -200,7 +212,6 @@ export global PricingData {
     in-out property <string> edit_id_error: "";
     in-out property <string> edit_provider_error: "";
     in-out property <string> edit_matches_error: "";
-    in-out property <string> edit_source_url_error: "";
     in-out property <string> edit_checked_error: "";
     in-out property <string> edit_groups_error: "";
     in-out property <[PricingEditGroup]> edit_groups: [];
@@ -251,6 +262,13 @@ export global PricingData {
     callback edit_remove_group(int);
     callback edit_group_from_changed(int, string);
     callback edit_group_service_tier_changed(int, int);
+    callback edit_group_schedule_toggled(int, bool);
+    callback edit_schedule_offset_changed(int, string);
+    callback edit_schedule_holidays_changed(int, bool);
+    callback edit_add_peak_window(int);
+    callback edit_remove_peak_window(int, int);
+    callback edit_peak_day_toggled(int, int, int);
+    callback edit_peak_time_changed(int, int, int, string);
     callback edit_add_tier(int);
     callback edit_remove_tier(int, int);
     callback edit_tier_field_changed(int, int, int, string);
@@ -538,6 +556,96 @@ component FieldError {
         font-family: Theme.font_ui;
         horizontal-alignment: left;
         wrap: word-wrap;
+    }
+}
+
+component PeakDayChip {
+    in property <string> label: "";
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled();
+
+    width: max(32px, i-label.text-width + Theme.space_8);
+    height: Theme.control_height;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    forward-focus: i-focus;
+    accessible-role: checkbox;
+    accessible-enabled: root.enabled;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => {
+        if root.enabled {
+            root.toggled();
+        }
+    }
+
+    private property <float> hover_t: root.enabled && i-touch.has-hover && !root.checked ? 1 : 0;
+    animate hover_t { duration: root.enabled && i-touch.has-hover && !root.checked ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
+    private property <float> checked_t: root.checked ? 1 : 0;
+    animate checked_t { duration: Theme.motion_hover; easing: ease-out; }
+
+    Rectangle {
+        border-radius: Theme.radius_control;
+        border-width: Theme.border_width;
+        border-color: !root.enabled
+            ? (root.checked ? Theme.charge_border : Theme.hairline)
+            : Theme.charge_border.mix(Theme.text_dim.mix(Theme.hairline, root.hover_t), root.checked_t);
+        background: !root.enabled
+            ? Theme.disabled_surface
+            : Theme.charge.mix(Theme.hover_surface.mix(Theme.surface, root.hover_t), root.checked_t);
+
+        i-label := CenterText {
+            x: Theme.space_4;
+            y: Theme.zero;
+            width: max(Theme.zero, parent.width - Theme.space_4 * 2);
+            height: parent.height;
+            text: root.label;
+            color: !root.enabled
+                ? Theme.disabled_text
+                : Theme.on_charge.mix(Theme.text, root.checked_t);
+            font-size: Theme.font_size_sm;
+            font-family: Theme.font_ui;
+            horizontal-alignment: center;
+        }
+    }
+
+    i-touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                FocusPolicy.release();
+            }
+        }
+        clicked => {
+            root.toggled();
+        }
+    }
+
+    i-focus := FocusScope {
+        x: Theme.zero;
+        width: Theme.zero;
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.toggled();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    if i-focus.has-focus && FocusPolicy.ring && root.enabled : Rectangle {
+        x: -Theme.focus_ring_width;
+        y: -Theme.focus_ring_width;
+        width: parent.width + Theme.focus_ring_width * 2;
+        height: parent.height + Theme.focus_ring_width * 2;
+        border-radius: Theme.radius_control + Theme.focus_ring_width;
+        border-width: Theme.focus_ring_width;
+        border-color: Theme.focus_ring;
+        background: Theme.transparent_color;
     }
 }
 
@@ -1323,7 +1431,6 @@ component PricingEditor {
                                     PricingData.edit_source_url_changed(val);
                                 }
                             }
-                            FieldError { text: PricingData.edit_source_url_error; }
                         }
                     }
                 }
@@ -1405,6 +1512,28 @@ component PricingEditor {
                                         }
                                     }
                                 }
+
+                                VerticalLayout {
+                                    spacing: Theme.space_4;
+                                    alignment: start;
+                                    horizontal-stretch: 1;
+                                    FieldLabel { text: @tr("峰谷计价"); }
+                                    HorizontalLayout {
+                                        height: Theme.control_height;
+                                        alignment: start;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Toggle {
+                                                checked: group.has_schedule;
+                                                enabled: !PricingData.saving;
+                                                accessible-label: @tr("峰谷计价");
+                                                toggled => {
+                                                    PricingData.edit_group_schedule_toggled(gidx, self.checked);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
 
                             VerticalLayout {
@@ -1421,6 +1550,149 @@ component PricingEditor {
                         }
 
                         FieldError { text: group.error_text; }
+
+                        if group.has_schedule : Rectangle {
+                            background: Theme.bg;
+                            border-radius: Theme.radius_control;
+                            border-width: Theme.border_width;
+                            border-color: group.schedule_error != "" ? Theme.low : Theme.hairline;
+
+                            VerticalLayout {
+                                padding: Theme.space_8;
+                                spacing: Theme.space_8;
+
+                                HorizontalLayout {
+                                    spacing: Theme.space_12;
+
+                                    VerticalLayout {
+                                        spacing: Theme.space_4;
+                                        alignment: start;
+                                        width: 140px;
+                                        horizontal-stretch: 0;
+                                        FieldLabel { text: @tr("时区（UTC）"); }
+                                        TextField {
+                                            width: 140px;
+                                            horizontal-stretch: 0;
+                                            text: group.schedule_offset;
+                                            placeholder: "+08:00";
+                                            enabled: !PricingData.saving;
+                                            edited(val) => {
+                                                PricingData.edit_schedule_offset_changed(gidx, val);
+                                            }
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        spacing: Theme.space_4;
+                                        alignment: start;
+                                        horizontal-stretch: 1;
+                                        FieldLabel { text: @tr("中国法定节假日按空闲计"); }
+                                        HorizontalLayout {
+                                            height: Theme.control_height;
+                                            alignment: start;
+                                            VerticalLayout {
+                                                alignment: center;
+                                                Toggle {
+                                                    checked: group.schedule_holidays;
+                                                    enabled: !PricingData.saving;
+                                                    accessible-label: @tr("中国法定节假日按空闲计");
+                                                    toggled => {
+                                                        PricingData.edit_schedule_holidays_changed(gidx, self.checked);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                FieldLabel { text: @tr("高峰时段"); }
+
+                                for win[widx] in group.peak_windows : HorizontalLayout {
+                                    spacing: Theme.space_12;
+                                    alignment: space-between;
+
+                                    HorizontalLayout {
+                                        spacing: Theme.space_12;
+                                        alignment: start;
+                                        horizontal-stretch: 0;
+
+                                        HorizontalLayout {
+                                            spacing: Theme.space_4;
+                                            alignment: start;
+                                            horizontal-stretch: 0;
+
+                                            for day_label[didx] in PricingData.weekday_labels : PeakDayChip {
+                                                label: day_label;
+                                                checked: win.days[didx];
+                                                enabled: !PricingData.saving;
+                                                toggled => {
+                                                    PricingData.edit_peak_day_toggled(gidx, widx, didx);
+                                                }
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: Theme.space_4;
+                                            alignment: start;
+                                            horizontal-stretch: 0;
+
+                                            TextField {
+                                                width: 84px;
+                                                horizontal-stretch: 0;
+                                                text: win.start;
+                                                placeholder: "09:00";
+                                                enabled: !PricingData.saving;
+                                                edited(val) => {
+                                                    PricingData.edit_peak_time_changed(gidx, widx, 0, val);
+                                                }
+                                            }
+
+                                            CenterText {
+                                                height: Theme.control_height;
+                                                horizontal-stretch: 0;
+                                                text: "–";
+                                                color: Theme.text_dim;
+                                                font-size: Theme.font_size_md;
+                                                font-family: Theme.font_ui;
+                                            }
+
+                                            TextField {
+                                                width: 84px;
+                                                horizontal-stretch: 0;
+                                                text: win.end;
+                                                placeholder: "18:00";
+                                                enabled: !PricingData.saving;
+                                                edited(val) => {
+                                                    PricingData.edit_peak_time_changed(gidx, widx, 1, val);
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Button {
+                                        text: @tr("删除");
+                                        danger: true;
+                                        enabled: !PricingData.saving && group.peak_windows.length > 1;
+                                        clicked => {
+                                            PricingData.edit_remove_peak_window(gidx, widx);
+                                        }
+                                    }
+                                }
+
+                                HorizontalLayout {
+                                    alignment: start;
+                                    Button {
+                                        text: @tr("添加时段");
+                                        enabled: !PricingData.saving;
+                                        clicked => {
+                                            PricingData.edit_add_peak_window(gidx);
+                                        }
+                                    }
+                                }
+
+                                FieldError { text: group.schedule_error; }
+                            }
+                        }
 
                         // 档位编辑行
                         for tier[tidx] in group.tiers : Rectangle {
@@ -3294,7 +3566,9 @@ export component PricingView inherits Rectangle {
                                                 }
                                                 MetaCell {
                                                     label: @tr("来源");
-                                                    value: PricingData.detail.provenance + " · " + PricingData.detail.source_url;
+                                                    value: PricingData.detail.source_url == ""
+                                                        ? PricingData.detail.provenance
+                                                        : PricingData.detail.provenance + " · " + PricingData.detail.source_url;
                                                 }
                                             }
                                         }

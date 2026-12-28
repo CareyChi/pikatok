@@ -16,18 +16,18 @@ use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use store::{ChangeSignal, open_read_only};
 
 use self::model::{
-    ALL_SERVICE_TIERS, EditGroupDraft, EditTierDraft, LoadState, LoadedPricingData, ModelOrigin,
-    PendingNavigation, PricingState, RepriceStatus, STEP_CHART_HEIGHT, STEP_CHART_WIDTH, Selection,
-    basis_label, build_step_chart, currency_code, edit_price_fields, format_micro_price,
-    format_schedule_summary, format_thousands, service_tier_from_index, service_tier_index,
-    service_tier_label,
+    EDIT_SERVICE_TIERS, EditGroupDraft, EditPeakWindow, EditScheduleDraft, EditTierDraft,
+    LoadState, LoadedPricingData, ModelOrigin, PendingNavigation, PricingState, RepriceStatus,
+    STEP_CHART_HEIGHT, STEP_CHART_WIDTH, Selection, basis_label, build_step_chart, currency_code,
+    edit_price_fields, format_micro_price, format_schedule_summary, format_thousands,
+    redundant_priority_froms, service_tier_from_index, service_tier_index, service_tier_label,
 };
 use super::{
     ui::{
         MainWindow, PriceSourceRow, PricingAxisLabel, PricingData, PricingEditGroup,
         PricingEditTier, PricingFollowOption, PricingGroupCard, PricingLoadState,
         PricingMappedItem, PricingModelDetail, PricingModelItem, PricingModelSource,
-        PricingRepriceState, PricingTierRow, PricingUnpricedItem,
+        PricingPeakWindow, PricingRepriceState, PricingTierRow, PricingUnpricedItem,
     },
     views::{Navigation, ViewContext, ViewModule},
 };
@@ -256,32 +256,6 @@ impl Pricing {
     /// 前端编辑器的结构化草稿；仅在编辑期间存在。
     pub fn edit_groups(&self) -> Option<&[EditGroupDraft]> {
         self.state.editor.as_ref().map(|e| e.groups.as_slice())
-    }
-
-    /// 显式切换时段；取消时段一并取消空闲价，启用时只建立空字段（不是零价）。
-    pub fn set_edit_schedule(
-        &mut self,
-        index: usize,
-        schedule: Option<pricing::Schedule>,
-    ) -> Result<(), &'static str> {
-        if let Some(schedule) = &schedule {
-            schedule.validate()?;
-        }
-        let group = self
-            .state
-            .editor
-            .as_mut()
-            .and_then(|e| e.groups.get_mut(index))
-            .ok_or("未找到编辑中的价格组")?;
-        group.schedule = schedule.map(std::sync::Arc::new);
-        for tier in &mut group.tiers {
-            if group.schedule.is_some() {
-                tier.off_peak.get_or_insert_with(Default::default);
-            } else {
-                tier.off_peak = None;
-            }
-        }
-        Ok(())
     }
 
     /// 单价以百万分之一货币单位表示，None 为空字段。保存时统一核验与高峰字段一致。
@@ -617,6 +591,13 @@ impl Pricing {
 }
 
 impl ViewModule for Pricing {
+    fn language_changed(&mut self) {
+        if let Some(window) = self.context.window.upgrade() {
+            sync_options(&window);
+        }
+        self.sync_all(true);
+    }
+
     fn deactivate(&mut self) {
         self.active = false;
     }
@@ -1261,7 +1242,6 @@ fn bind_callbacks(window: &MainWindow, weak: Weak<RefCell<Pricing>>) {
                 if let Some(editor) = m.state.editor.as_mut() {
                     editor.source_url = val.to_string();
                 }
-                m.state.editor_errors.source_url.clear();
             }
         });
     }
@@ -1289,6 +1269,7 @@ fn bind_callbacks(window: &MainWindow, weak: Weak<RefCell<Pricing>>) {
                         schedule: None,
                         from: today_date().to_string(),
                         service_tier: ::model::ServiceTier::Standard,
+                        fast_auto: false,
                         tiers: vec![EditTierDraft::default()],
                     });
                 }
@@ -1348,7 +1329,262 @@ fn bind_callbacks(window: &MainWindow, weak: Weak<RefCell<Pricing>>) {
                     .as_mut()
                     .and_then(|e| e.groups.get_mut(gidx as usize))
                 {
-                    group.service_tier = service_tier_from_index(tidx);
+                    match service_tier_from_index(tidx) {
+                        ::model::ServiceTier::Fast => {
+                            if !matches!(
+                                group.service_tier,
+                                ::model::ServiceTier::Priority | ::model::ServiceTier::Fast
+                            ) {
+                                group.service_tier = ::model::ServiceTier::Fast;
+                                group.fast_auto = true;
+                            }
+                        }
+                        other => {
+                            group.service_tier = other;
+                            group.fast_auto = false;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let weak = weak.clone();
+        data.on_edit_group_schedule_toggled(move |gidx, enabled| {
+            if let Some(module) = weak.upgrade()
+                && gidx >= 0
+            {
+                let gidx = gidx as usize;
+                let update = {
+                    let mut m = module.borrow_mut();
+                    let changed = if let Some(group) =
+                        m.state.editor.as_mut().and_then(|e| e.groups.get_mut(gidx))
+                    {
+                        if enabled {
+                            if group.schedule.is_none() {
+                                group.schedule = Some(EditScheduleDraft::default_new());
+                            }
+                            for tier in &mut group.tiers {
+                                tier.off_peak.get_or_insert_with(Default::default);
+                            }
+                        } else {
+                            group.schedule = None;
+                            for tier in &mut group.tiers {
+                                tier.off_peak = None;
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    if changed {
+                        clear_group_errors(&mut m.state.editor_errors, gidx);
+                        m.context
+                            .window
+                            .upgrade()
+                            .zip(build_edit_group(&m.state, gidx))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((window, row)) = update {
+                    let groups = window.global::<PricingData>().get_edit_groups();
+                    if gidx < groups.row_count() {
+                        groups.set_row_data(gidx, row);
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let weak = weak.clone();
+        data.on_edit_schedule_offset_changed(move |gidx, val| {
+            if let Some(module) = weak.upgrade()
+                && gidx >= 0
+            {
+                let mut m = module.borrow_mut();
+                if let Some(sched) = m
+                    .state
+                    .editor
+                    .as_mut()
+                    .and_then(|e| e.groups.get_mut(gidx as usize))
+                    .and_then(|g| g.schedule.as_mut())
+                {
+                    sched.offset = val.to_string();
+                }
+            }
+        });
+    }
+
+    {
+        let weak = weak.clone();
+        data.on_edit_schedule_holidays_changed(move |gidx, holidays| {
+            if let Some(module) = weak.upgrade()
+                && gidx >= 0
+            {
+                let mut m = module.borrow_mut();
+                if let Some(sched) = m
+                    .state
+                    .editor
+                    .as_mut()
+                    .and_then(|e| e.groups.get_mut(gidx as usize))
+                    .and_then(|g| g.schedule.as_mut())
+                {
+                    sched.holidays = holidays;
+                }
+            }
+        });
+    }
+
+    {
+        let weak = weak.clone();
+        data.on_edit_add_peak_window(move |gidx| {
+            if let Some(module) = weak.upgrade()
+                && gidx >= 0
+            {
+                let gidx = gidx as usize;
+                let update = {
+                    let mut m = module.borrow_mut();
+                    let changed = if let Some(sched) = m
+                        .state
+                        .editor
+                        .as_mut()
+                        .and_then(|e| e.groups.get_mut(gidx))
+                        .and_then(|g| g.schedule.as_mut())
+                    {
+                        sched.windows.push(EditPeakWindow::default_workday());
+                        true
+                    } else {
+                        false
+                    };
+                    if changed {
+                        clear_group_errors(&mut m.state.editor_errors, gidx);
+                        m.context
+                            .window
+                            .upgrade()
+                            .zip(build_edit_group(&m.state, gidx))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((window, row)) = update {
+                    let groups = window.global::<PricingData>().get_edit_groups();
+                    if gidx < groups.row_count() {
+                        groups.set_row_data(gidx, row);
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let weak = weak.clone();
+        data.on_edit_remove_peak_window(move |gidx, widx| {
+            if let Some(module) = weak.upgrade()
+                && gidx >= 0
+                && widx >= 0
+            {
+                let gidx = gidx as usize;
+                let widx = widx as usize;
+                let update = {
+                    let mut m = module.borrow_mut();
+                    let changed = if let Some(sched) = m
+                        .state
+                        .editor
+                        .as_mut()
+                        .and_then(|e| e.groups.get_mut(gidx))
+                        .and_then(|g| g.schedule.as_mut())
+                        && sched.windows.len() > 1
+                        && widx < sched.windows.len()
+                    {
+                        sched.windows.remove(widx);
+                        true
+                    } else {
+                        false
+                    };
+                    if changed {
+                        clear_group_errors(&mut m.state.editor_errors, gidx);
+                        m.context
+                            .window
+                            .upgrade()
+                            .zip(build_edit_group(&m.state, gidx))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((window, row)) = update {
+                    let groups = window.global::<PricingData>().get_edit_groups();
+                    if gidx < groups.row_count() {
+                        groups.set_row_data(gidx, row);
+                    }
+                }
+            }
+        });
+    }
+
+    {
+        let weak = weak.clone();
+        data.on_edit_peak_day_toggled(move |gidx, widx, day| {
+            if let Some(module) = weak.upgrade()
+                && gidx >= 0
+                && widx >= 0
+                && (0..7).contains(&day)
+            {
+                let gidx = gidx as usize;
+                let widx = widx as usize;
+                let day = day as usize;
+                let update = {
+                    let mut m = module.borrow_mut();
+                    let next = m
+                        .state
+                        .editor
+                        .as_mut()
+                        .and_then(|e| e.groups.get_mut(gidx))
+                        .and_then(|g| g.schedule.as_mut())
+                        .and_then(|s| s.windows.get_mut(widx))
+                        .map(|window| {
+                            window.days[day] = !window.days[day];
+                            window.days[day]
+                        });
+                    next.and_then(|checked| m.context.window.upgrade().map(|win| (win, checked)))
+                };
+                if let Some((window, checked)) = update
+                    && let Some(group) = window
+                        .global::<PricingData>()
+                        .get_edit_groups()
+                        .row_data(gidx)
+                    && let Some(peak) = group.peak_windows.row_data(widx)
+                    && day < peak.days.row_count()
+                {
+                    peak.days.set_row_data(day, checked);
+                }
+            }
+        });
+    }
+
+    {
+        let weak = weak.clone();
+        data.on_edit_peak_time_changed(move |gidx, widx, endpoint, val| {
+            if let Some(module) = weak.upgrade()
+                && gidx >= 0
+                && widx >= 0
+            {
+                let mut m = module.borrow_mut();
+                if let Some(window) = m
+                    .state
+                    .editor
+                    .as_mut()
+                    .and_then(|e| e.groups.get_mut(gidx as usize))
+                    .and_then(|g| g.schedule.as_mut())
+                    .and_then(|s| s.windows.get_mut(widx as usize))
+                {
+                    match endpoint {
+                        0 => window.start = val.to_string(),
+                        1 => window.end = val.to_string(),
+                        _ => {}
+                    }
                 }
             }
         });
@@ -1465,11 +1701,20 @@ fn sync_options(window: &MainWindow) {
         SharedString::from(basis_label(pricing::Basis::PromptTotal)),
         SharedString::from(basis_label(pricing::Basis::InputOnly)),
     ])));
-    let tier_opts: Vec<SharedString> = ALL_SERVICE_TIERS
+    let tier_opts: Vec<SharedString> = EDIT_SERVICE_TIERS
         .iter()
         .map(|&tier| SharedString::from(service_tier_label(tier)))
         .collect();
     data.set_service_tier_options(ModelRc::new(VecModel::from(tier_opts)));
+    data.set_weekday_labels(ModelRc::new(VecModel::from(vec![
+        SharedString::from(crate::tr!("一")),
+        SharedString::from(crate::tr!("二")),
+        SharedString::from(crate::tr!("三")),
+        SharedString::from(crate::tr!("四")),
+        SharedString::from(crate::tr!("五")),
+        SharedString::from(crate::tr!("六")),
+        SharedString::from(crate::tr!("日")),
+    ])));
 }
 
 // 先移除消失的键，避免删除一行时把后续所有行当作移动。重复键按出现次序配对。
@@ -1754,7 +1999,12 @@ pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor:
             PricingModelItem {
                 follow_target,
                 follow_missing,
-                metadata: format!("{label} · {} · {checked}", model.source_url).into(),
+                metadata: if model.source_url.is_empty() {
+                    format!("{label} · {checked}")
+                } else {
+                    format!("{label} · {} · {checked}", model.source_url)
+                }
+                .into(),
                 provenance: label.into(),
                 id: id.into(),
                 name: model.name.as_str().into(),
@@ -1838,66 +2088,112 @@ pub(crate) fn sync_ui(window: &MainWindow, state: &PricingState, rebuild_editor:
         data.set_edit_id_error(state.editor_errors.id.as_str().into());
         data.set_edit_provider_error(state.editor_errors.provider.as_str().into());
         data.set_edit_matches_error(state.editor_errors.matches.as_str().into());
-        data.set_edit_source_url_error(state.editor_errors.source_url.as_str().into());
         data.set_edit_checked_error(state.editor_errors.checked.as_str().into());
         data.set_edit_groups_error(state.editor_errors.groups_error.as_str().into());
 
-        let groups: Vec<PricingEditGroup> = editor
-            .groups
-            .iter()
-            .enumerate()
-            .map(|(gidx, group)| {
-                let group_err = state
-                    .editor_errors
-                    .group_errors
-                    .get(gidx)
-                    .map(String::as_str)
-                    .unwrap_or_default();
-                let tiers: Vec<PricingEditTier> = group
-                    .tiers
-                    .iter()
-                    .enumerate()
-                    .map(|(tidx, tier)| {
-                        let tier_err = state
-                            .editor_errors
-                            .tier_errors
-                            .get(gidx)
-                            .and_then(|v| v.get(tidx))
-                            .map(String::as_str)
-                            .unwrap_or_default();
-                        PricingEditTier {
-                            prompt_max: tier.prompt_max.as_str().into(),
-                            output_max: tier.output_max.as_str().into(),
-                            input_price: tier.input.as_str().into(),
-                            output_price: tier.output.as_str().into(),
-                            cache_read_price: tier.cache_read.as_str().into(),
-                            cache_write_5m_price: tier.cache_write_5m.as_str().into(),
-                            cache_write_1h_price: tier.cache_write_1h.as_str().into(),
-                            off_peak_prices: ModelRc::new(VecModel::from(
-                                tier.off_peak
-                                    .iter()
-                                    .flatten()
-                                    .map(|value| SharedString::from(value.as_str()))
-                                    .collect::<Vec<_>>(),
-                            )),
-                            error_text: tier_err.into(),
-                        }
-                    })
-                    .collect();
-                PricingEditGroup {
-                    from_date: group.from.as_str().into(),
-                    service_tier_index: service_tier_index(group.service_tier),
-                    service_tier_text: service_tier_label(group.service_tier).into(),
-                    has_schedule: group.schedule.is_some(),
-                    error_text: group_err.into(),
-                    tiers: ModelRc::new(VecModel::from(tiers)),
-                }
-            })
+        let groups: Vec<PricingEditGroup> = (0..editor.groups.len())
+            .filter_map(|gidx| build_edit_group(state, gidx))
             .collect();
         data.set_edit_groups(ModelRc::new(VecModel::from(groups)));
     }
 
     sync_reprice(&data, &state.reprice);
+}
+
+fn clear_group_errors(errors: &mut self::model::EditValidationErrors, gidx: usize) {
+    if let Some(err) = errors.schedule_errors.get_mut(gidx) {
+        err.clear();
+    }
+    if let Some(err) = errors.group_errors.get_mut(gidx) {
+        err.clear();
+    }
+    if let Some(errs) = errors.tier_errors.get_mut(gidx) {
+        for err in errs {
+            err.clear();
+        }
+    }
+}
+
+fn build_edit_group(state: &PricingState, gidx: usize) -> Option<PricingEditGroup> {
+    let group = state.editor.as_ref()?.groups.get(gidx)?;
+    let group_err = state
+        .editor_errors
+        .group_errors
+        .get(gidx)
+        .map(String::as_str)
+        .unwrap_or_default();
+    let tiers: Vec<PricingEditTier> = group
+        .tiers
+        .iter()
+        .enumerate()
+        .map(|(tidx, tier)| {
+            let tier_err = state
+                .editor_errors
+                .tier_errors
+                .get(gidx)
+                .and_then(|v| v.get(tidx))
+                .map(String::as_str)
+                .unwrap_or_default();
+            PricingEditTier {
+                prompt_max: tier.prompt_max.as_str().into(),
+                output_max: tier.output_max.as_str().into(),
+                input_price: tier.input.as_str().into(),
+                output_price: tier.output.as_str().into(),
+                cache_read_price: tier.cache_read.as_str().into(),
+                cache_write_5m_price: tier.cache_write_5m.as_str().into(),
+                cache_write_1h_price: tier.cache_write_1h.as_str().into(),
+                off_peak_prices: ModelRc::new(VecModel::from(
+                    tier.off_peak
+                        .iter()
+                        .flatten()
+                        .map(|value| SharedString::from(value.as_str()))
+                        .collect::<Vec<_>>(),
+                )),
+                error_text: tier_err.into(),
+            }
+        })
+        .collect();
+    let schedule_err = state
+        .editor_errors
+        .schedule_errors
+        .get(gidx)
+        .map(String::as_str)
+        .unwrap_or_default();
+    let (schedule_offset, schedule_holidays, peak_windows) = match group.schedule.as_ref() {
+        Some(sched) => {
+            let windows: Vec<PricingPeakWindow> = sched
+                .windows
+                .iter()
+                .map(|w| PricingPeakWindow {
+                    days: ModelRc::new(VecModel::from(w.days.to_vec())),
+                    start: w.start.as_str().into(),
+                    end: w.end.as_str().into(),
+                })
+                .collect();
+            (
+                SharedString::from(sched.offset.as_str()),
+                sched.holidays,
+                ModelRc::new(VecModel::from(windows)),
+            )
+        }
+        None => (
+            SharedString::new(),
+            false,
+            ModelRc::new(VecModel::from(Vec::new())),
+        ),
+    };
+    Some(PricingEditGroup {
+        from_date: group.from.as_str().into(),
+        service_tier_index: service_tier_index(group.service_tier),
+        service_tier_text: service_tier_label(group.service_tier).into(),
+        has_schedule: group.schedule.is_some(),
+        schedule_offset,
+        schedule_holidays,
+        peak_windows,
+        schedule_error: schedule_err.into(),
+        error_text: group_err.into(),
+        tiers: ModelRc::new(VecModel::from(tiers)),
+    })
 }
 
 fn sync_reprice(data: &PricingData<'_>, status: &RepriceStatus) {
@@ -2011,9 +2307,14 @@ fn build_detail(
     let currency = model.currency;
     let unit_label = format!("{} / 1M", currency_code(currency));
 
+    let redundant_priority = redundant_priority_froms(&model.groups);
     let groups: Vec<PricingGroupCard> = model
         .groups
         .iter()
+        .filter(|group| {
+            !(group.service_tier == ::model::ServiceTier::Priority
+                && redundant_priority.contains(&group.from))
+        })
         .map(|group| {
             let chart =
                 build_step_chart(&group.tiers, currency, STEP_CHART_WIDTH, STEP_CHART_HEIGHT);

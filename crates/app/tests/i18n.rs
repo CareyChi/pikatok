@@ -126,14 +126,14 @@ fn pricing_and_settings_texts_go_through_the_catalog() {
             "Input price must not be negative".to_owned(),
         ),
     ])));
-    let (model, errors) = validate_draft(&draft, &effective);
+    let (model, errors) = validate_draft(&draft, &effective, &effective);
     assert!(model.is_none());
     assert_eq!(errors.id, "Model ID is required");
     // 内部错误码映射出的界面文字同样按当前语言查找
     assert_eq!(errors.tier_errors[0][0], "Input price must not be negative");
 
     i18n::apply(None);
-    let (_, errors) = validate_draft(&draft, &effective);
+    let (_, errors) = validate_draft(&draft, &effective, &effective);
     assert_eq!(errors.id, "模型 ID 不能为空");
     assert_eq!(errors.tier_errors[0][0], "输入单价不能为负");
 }

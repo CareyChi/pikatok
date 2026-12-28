@@ -11,14 +11,8 @@ use store::UnpricedModelCount;
 pub const STEP_CHART_WIDTH: f32 = 480.0;
 pub const STEP_CHART_HEIGHT: f32 = 112.0;
 
-/// 全部支持的服务层级（顺序与下拉选项一致）。
-pub const ALL_SERVICE_TIERS: [ServiceTier; 5] = [
-    ServiceTier::Standard,
-    ServiceTier::Priority,
-    ServiceTier::Flex,
-    ServiceTier::Batch,
-    ServiceTier::Fast,
-];
+/// 编辑表单提供的服务层级选项（顺序与下拉选项一致）。
+pub const EDIT_SERVICE_TIERS: [ServiceTier; 2] = [ServiceTier::Standard, ServiceTier::Fast];
 
 /// 模型来源分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,12 +112,83 @@ pub(super) fn edit_price_fields(prices: &pricing::UnitPrices) -> [String; 5] {
     .map(|value| value.map(format_micro_price_plain).unwrap_or_default())
 }
 
+/// 编辑表单中的单个高峰时段草稿。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditPeakWindow {
+    pub days: [bool; 7],
+    pub start: String,
+    pub end: String,
+}
+
+impl EditPeakWindow {
+    pub fn default_workday() -> Self {
+        Self {
+            days: [true, true, true, true, true, false, false],
+            start: "09:00".into(),
+            end: "18:00".into(),
+        }
+    }
+}
+
+/// 编辑表单中的峰谷时段草稿。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditScheduleDraft {
+    pub original: Option<std::sync::Arc<pricing::Schedule>>,
+    pub offset: String,
+    pub windows: Vec<EditPeakWindow>,
+    pub holidays: bool,
+}
+
+impl EditScheduleDraft {
+    pub fn default_new() -> Self {
+        Self {
+            original: None,
+            offset: "+08:00".into(),
+            windows: vec![EditPeakWindow::default_workday()],
+            holidays: false,
+        }
+    }
+
+    pub fn from_schedule(schedule: &std::sync::Arc<pricing::Schedule>) -> Self {
+        let windows = schedule
+            .peak
+            .iter()
+            .map(|w| {
+                let mut days = [false; 7];
+                for &day in &w.days {
+                    if (1..=7).contains(&day) {
+                        days[(day - 1) as usize] = true;
+                    }
+                }
+                EditPeakWindow {
+                    days,
+                    start: w.start.clone(),
+                    end: w.end.clone(),
+                }
+            })
+            .collect();
+        Self {
+            original: Some(std::sync::Arc::clone(schedule)),
+            offset: format_offset_hhmm(schedule.utc_offset_minutes),
+            windows,
+            holidays: schedule.holidays.is_some(),
+        }
+    }
+}
+
+fn format_offset_hhmm(offset_minutes: i16) -> String {
+    let sign = if offset_minutes < 0 { '-' } else { '+' };
+    let abs = offset_minutes.unsigned_abs();
+    format!("{sign}{:02}:{:02}", abs / 60, abs % 60)
+}
+
 /// 编辑表单中的单个价格组草稿。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditGroupDraft {
-    pub schedule: Option<std::sync::Arc<pricing::Schedule>>,
+    pub schedule: Option<EditScheduleDraft>,
     pub from: String,
     pub service_tier: ServiceTier,
+    pub fast_auto: bool,
     pub tiers: Vec<EditTierDraft>,
 }
 
@@ -149,10 +214,10 @@ pub struct EditValidationErrors {
     pub id: String,
     pub provider: String,
     pub matches: String,
-    pub source_url: String,
     pub checked: String,
     pub groups_error: String,
     pub group_errors: Vec<String>,
+    pub schedule_errors: Vec<String>,
     pub tier_errors: Vec<Vec<String>>,
 }
 
@@ -161,10 +226,10 @@ impl EditValidationErrors {
         !self.id.is_empty()
             || !self.provider.is_empty()
             || !self.matches.is_empty()
-            || !self.source_url.is_empty()
             || !self.checked.is_empty()
             || !self.groups_error.is_empty()
             || self.group_errors.iter().any(|e| !e.is_empty())
+            || self.schedule_errors.iter().any(|e| !e.is_empty())
             || self
                 .tier_errors
                 .iter()
@@ -825,7 +890,7 @@ impl PricingState {
             self.save_error = Some(error);
             return None;
         }
-        let (model, errors) = validate_draft(draft, &self.effective);
+        let (model, errors) = validate_draft(draft, &self.effective, &self.builtin);
         self.editor_errors = errors;
         let Some(model) = model else {
             self.save_error = None;
@@ -986,19 +1051,29 @@ impl EditDraft {
                 schedule: None,
                 from: today_str,
                 service_tier: ServiceTier::Standard,
+                fast_auto: false,
                 tiers: vec![EditTierDraft::default()],
             }],
         }
     }
 
     pub fn from_price_model(model: &PriceModel) -> Self {
+        let redundant = redundant_priority_froms(&model.groups);
         let groups = model
             .groups
             .iter()
+            .filter(|group| {
+                !(group.service_tier == ServiceTier::Priority && redundant.contains(&group.from))
+            })
             .map(|group| EditGroupDraft {
-                schedule: group.schedule.clone(),
+                schedule: group
+                    .schedule
+                    .as_ref()
+                    .map(EditScheduleDraft::from_schedule),
                 from: group.from.to_string(),
                 service_tier: group.service_tier,
+                fast_auto: group.service_tier == ServiceTier::Fast
+                    && redundant.contains(&group.from),
                 tiers: group
                     .tiers
                     .iter()
@@ -1063,13 +1138,119 @@ pub fn remove_override(overrides: &PriceTable, id: &str) -> PriceTable {
     PriceTable { models }
 }
 
+fn parse_offset_hhmm(text: &str) -> Option<i16> {
+    let trimmed = text.trim();
+    let [sign, h1, h2, b':', m1, m2] = *<&[u8; 6]>::try_from(trimmed.as_bytes()).ok()? else {
+        return None;
+    };
+    let mult: i16 = match sign {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    if ![h1, h2, m1, m2].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let hours = i16::from(h1 - b'0') * 10 + i16::from(h2 - b'0');
+    let mins = i16::from(m1 - b'0') * 10 + i16::from(m2 - b'0');
+    if hours > 23 || mins >= 60 {
+        return None;
+    }
+    let total = mult * (hours * 60 + mins);
+    (-1439..=1439).contains(&total).then_some(total)
+}
+
+fn parse_hm(text: &str, endpoint: bool) -> Option<u16> {
+    let trimmed = text.trim();
+    let [a, b, b':', c, d] = *<&[u8; 5]>::try_from(trimmed.as_bytes()).ok()? else {
+        return None;
+    };
+    if ![a, b, c, d].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let hour = u16::from(a - b'0') * 10 + u16::from(b - b'0');
+    let min = u16::from(c - b'0') * 10 + u16::from(d - b'0');
+    (hour < 24 && min < 60 || endpoint && hour == 24 && min == 0).then_some(hour * 60 + min)
+}
+
+fn schedule_matches_original(
+    orig: &pricing::Schedule,
+    offset: i16,
+    peak: &[pricing::PeakWindow],
+    holidays: Option<&str>,
+) -> bool {
+    if orig.utc_offset_minutes != offset
+        || orig.holidays.as_deref() != holidays
+        || orig.peak.len() != peak.len()
+    {
+        return false;
+    }
+    orig.peak.iter().zip(peak).all(|(a, b)| {
+        let mut a_days: Vec<u8> = a
+            .days
+            .iter()
+            .copied()
+            .filter(|d| (1..=7).contains(d))
+            .collect();
+        a_days.sort_unstable();
+        a_days.dedup();
+        a_days == b.days && a.start == b.start && a.end == b.end
+    })
+}
+
+/// 找出与同生效时刻 `Fast` 组时段与档位完全相同的 `Priority` 组对应的生效时刻。
+pub(super) fn redundant_priority_froms(groups: &[PriceGroup]) -> HashSet<PriceFrom> {
+    let fast_by_from: HashMap<PriceFrom, &PriceGroup> = groups
+        .iter()
+        .filter(|g| g.service_tier == ServiceTier::Fast)
+        .map(|g| (g.from, g))
+        .collect();
+    groups
+        .iter()
+        .filter(|g| {
+            g.service_tier == ServiceTier::Priority
+                && fast_by_from
+                    .get(&g.from)
+                    .is_some_and(|fast| fast.schedule == g.schedule && fast.tiers == g.tiers)
+        })
+        .map(|g| g.from)
+        .collect()
+}
+
+fn resolve_fast_tier(provider: &str, builtin: &PriceTable) -> &'static [ServiceTier] {
+    if provider.is_empty() {
+        return &[ServiceTier::Priority, ServiceTier::Fast];
+    }
+    let mut has_priority = false;
+    let mut has_fast = false;
+    for model in &builtin.models {
+        if !model.provider.eq_ignore_ascii_case(provider) {
+            continue;
+        }
+        for group in &model.groups {
+            match group.service_tier {
+                ServiceTier::Priority => has_priority = true,
+                ServiceTier::Fast => has_fast = true,
+                _ => {}
+            }
+        }
+    }
+    match (has_priority, has_fast) {
+        (true, false) => &[ServiceTier::Priority],
+        (false, true) => &[ServiceTier::Fast],
+        _ => &[ServiceTier::Priority, ServiceTier::Fast],
+    }
+}
+
 /// 逐字段校验编辑草稿（pricing.md §8.3）。
 pub fn validate_draft(
     draft: &EditDraft,
     effective: &PriceTable,
+    builtin: &PriceTable,
 ) -> (Option<PriceModel>, EditValidationErrors) {
     let mut errors = EditValidationErrors {
         group_errors: vec![String::new(); draft.groups.len()],
+        schedule_errors: vec![String::new(); draft.groups.len()],
         tier_errors: draft
             .groups
             .iter()
@@ -1123,9 +1304,6 @@ pub fn validate_draft(
     }
 
     let source_url = draft.source_url.trim().to_owned();
-    if source_url.is_empty() {
-        errors.source_url = crate::tr!("来源不能为空");
-    }
 
     let checked = match draft.checked.trim().parse::<Date>() {
         Ok(date) => Some(date),
@@ -1139,14 +1317,27 @@ pub fn validate_draft(
         errors.groups_error = crate::tr!("至少添加一个价格组");
     }
 
+    let fast_tiers = resolve_fast_tier(&provider, builtin);
     let mut seen_group_keys: HashSet<(PriceFrom, &'static str)> = HashSet::new();
     let mut parsed_groups: Vec<PriceGroup> = Vec::with_capacity(draft.groups.len());
 
     for (gidx, group) in draft.groups.iter().enumerate() {
         let mut group_errs: Vec<String> = Vec::new();
+        let resolved_tiers: &[ServiceTier] =
+            if group.service_tier == ServiceTier::Fast && group.fast_auto {
+                fast_tiers
+            } else {
+                std::slice::from_ref(&group.service_tier)
+            };
         let effective_from = match group.from.trim().parse::<PriceFrom>() {
             Ok(from) => {
-                if !seen_group_keys.insert((from, group.service_tier.as_str())) {
+                let mut duplicate = false;
+                for &tier in resolved_tiers {
+                    if !seen_group_keys.insert((from, tier.as_str())) {
+                        duplicate = true;
+                    }
+                }
+                if duplicate {
                     group_errs.push(crate::tr!("生效时刻与服务层级组合重复"));
                 }
                 Some(from)
@@ -1158,6 +1349,69 @@ pub fn validate_draft(
                 None
             }
         };
+
+        let mut parsed_schedule: Option<std::sync::Arc<pricing::Schedule>> = None;
+        if let Some(sched) = &group.schedule {
+            let mut sched_errs: Vec<String> = Vec::new();
+            let mut push_sched_err = |msg: String| {
+                if !sched_errs.contains(&msg) {
+                    sched_errs.push(msg);
+                }
+            };
+            let parsed_offset = parse_offset_hhmm(&sched.offset);
+            if parsed_offset.is_none() {
+                push_sched_err(crate::tr!("时区偏移须为 ±HH:MM"));
+            }
+            let mut parsed_windows: Vec<pricing::PeakWindow> =
+                Vec::with_capacity(sched.windows.len());
+            if sched.windows.is_empty() {
+                push_sched_err(crate::tr!("至少添加一个高峰时段"));
+            } else {
+                for w in &sched.windows {
+                    let days: Vec<u8> = (1..=7u8).filter(|&d| w.days[(d - 1) as usize]).collect();
+                    if days.is_empty() {
+                        push_sched_err(crate::tr!("每个时段至少选择一天"));
+                    }
+                    let start_trimmed = w.start.trim();
+                    let end_trimmed = w.end.trim();
+                    match (parse_hm(start_trimmed, false), parse_hm(end_trimmed, true)) {
+                        (Some(a), Some(b)) => {
+                            if a >= b {
+                                push_sched_err(crate::tr!("开始时间须早于结束时间"));
+                            } else if !days.is_empty() {
+                                parsed_windows.push(pricing::PeakWindow {
+                                    days,
+                                    start: start_trimmed.to_owned(),
+                                    end: end_trimmed.to_owned(),
+                                });
+                            }
+                        }
+                        _ => {
+                            push_sched_err(crate::tr!("时间须为 HH:MM"));
+                        }
+                    }
+                }
+            }
+            if !sched_errs.is_empty() {
+                errors.schedule_errors[gidx] = sched_errs.join("；");
+            } else if let Some(offset) = parsed_offset {
+                let holidays = sched.holidays.then(|| "cn".to_owned());
+                if let Some(orig) = sched.original.as_ref().filter(|orig| {
+                    schedule_matches_original(orig, offset, &parsed_windows, holidays.as_deref())
+                }) {
+                    parsed_schedule = Some(std::sync::Arc::clone(orig));
+                } else {
+                    parsed_schedule = Some(std::sync::Arc::new(pricing::Schedule {
+                        id: "user".into(),
+                        utc_offset_minutes: offset,
+                        peak: parsed_windows,
+                        holidays,
+                        source_url: source_url.clone(),
+                        checked: checked.map(|d| d.to_string()).unwrap_or_default(),
+                    }));
+                }
+            }
+        }
 
         if group.tiers.is_empty() {
             group_errs.push(crate::tr!("至少添加一个档位"));
@@ -1258,19 +1512,32 @@ pub fn validate_draft(
 
         if !group_errs.is_empty() {
             errors.group_errors[gidx] = group_errs.join("；");
-        } else if let Some(from) = effective_from {
+        } else if errors.schedule_errors[gidx].is_empty()
+            && let Some(from) = effective_from
+        {
             parsed_tiers.sort_by_key(|tier| {
                 (
                     tier.prompt_max.unwrap_or(u64::MAX),
                     tier.output_max.unwrap_or(u64::MAX),
                 )
             });
-            parsed_groups.push(PriceGroup {
-                schedule: group.schedule.clone(),
-                from,
-                service_tier: group.service_tier,
-                tiers: parsed_tiers,
-            });
+            for (idx, &service_tier) in resolved_tiers.iter().enumerate() {
+                let is_last = idx + 1 == resolved_tiers.len();
+                parsed_groups.push(PriceGroup {
+                    schedule: if is_last {
+                        parsed_schedule.take()
+                    } else {
+                        parsed_schedule.clone()
+                    },
+                    from,
+                    service_tier,
+                    tiers: if is_last {
+                        std::mem::take(&mut parsed_tiers)
+                    } else {
+                        parsed_tiers.clone()
+                    },
+                });
+            }
         }
     }
 
@@ -1473,25 +1740,25 @@ pub const fn currency_code(currency: Currency) -> &'static str {
 pub fn service_tier_label(tier: ServiceTier) -> String {
     match tier {
         ServiceTier::Standard => crate::tr!("标准"),
-        ServiceTier::Priority => crate::tr!("优先"),
+        ServiceTier::Priority | ServiceTier::Fast => crate::tr!("快速"),
         ServiceTier::Flex => crate::tr!("弹性"),
         ServiceTier::Batch => crate::tr!("批处理"),
-        ServiceTier::Fast => crate::tr!("快速"),
     }
 }
 
 pub fn service_tier_index(tier: ServiceTier) -> i32 {
-    ALL_SERVICE_TIERS
-        .iter()
-        .position(|&item| item == tier)
-        .unwrap_or(0) as i32
+    match tier {
+        ServiceTier::Standard => 0,
+        ServiceTier::Priority | ServiceTier::Fast => 1,
+        _ => -1,
+    }
 }
 
 pub fn service_tier_from_index(index: i32) -> ServiceTier {
-    ALL_SERVICE_TIERS
-        .get(index.max(0) as usize)
-        .copied()
-        .unwrap_or(ServiceTier::Standard)
+    match index {
+        1 => ServiceTier::Fast,
+        _ => ServiceTier::Standard,
+    }
 }
 
 fn weekday_label(day: u8) -> &'static str {

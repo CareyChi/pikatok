@@ -429,19 +429,19 @@ component ClientScrollArrow inherits Rectangle {
             border-color: Theme.client_arrow_border;
             background: area.has-hover ? Theme.hover_surface : Theme.surface;
             Path {
-                height: min(Theme.font_size_lg, parent.height);
+                height: min(Theme.client_arrow_glyph_height, parent.height);
                 width: self.height / 2;
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 // Slint 将中心线拟合到扣除描边后的范围；圆端与圆角各补半个线宽。
-                viewbox-width: 6;
-                viewbox-height: 14;
+                viewbox-width: 14;
+                viewbox-height: 34;
                 fill: Theme.transparent_color;
                 stroke: Theme.text;
                 stroke-width: Theme.client_arrow_stroke;
                 stroke-line-cap: LineCap.round;
                 stroke-line-join: LineJoin.round;
-                commands: root.backward ? "M 6 0 L 0 7 L 6 14" : "M 0 0 L 6 7 L 0 14";
+                commands: root.backward ? "M 14 0 L 0 17 L 14 34" : "M 0 0 L 14 17 L 0 34";
             }
             if focus.has-focus && FocusPolicy.ring : Rectangle {
                 border-radius: parent.border-radius;

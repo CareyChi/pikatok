@@ -853,9 +853,9 @@ fn pinned_all_and_directional_arrows() {
         draw();
     };
     let arrows = || (win.get_can_scroll_left(), win.get_can_scroll_right());
-    let back = LogicalPosition::new(130., 36.);
-    // 右侧外环贴齐 351 px 的视口边缘；圆面右端为 347 px。
-    let next = LogicalPosition::new(331., 36.);
+    let back = LogicalPosition::new(126., 36.);
+    // 右侧外环贴齐 351 px 的视口边缘；圆面右端为 349 px。
+    let next = LogicalPosition::new(337., 36.);
 
     assert_eq!(arrows(), (false, true));
     click(next);
@@ -898,7 +898,7 @@ fn pinned_all_and_directional_arrows() {
     assert_eq!(arrows(), (false, true));
 
     // 以真实命中区核对上下边缘：圆面外（含阴影）仍选中下方插件，圆面内只翻页。
-    let hits = [19.5, 20.5, 51.5, 52.5].map(|y| {
+    let hits = [23.5, 24.5, 47.5, 48.5].map(|y| {
         let before = selected.borrow().len();
         click(LogicalPosition::new(next.x, y));
         let hit = selected.borrow().len() == before;

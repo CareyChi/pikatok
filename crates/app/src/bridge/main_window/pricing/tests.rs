@@ -26,11 +26,12 @@ use store::UnpricedModelCount;
 use super::{
     Pricing, RepriceTrigger,
     model::{
-        EditDraft, EditGroupDraft, EditTierDraft, LoadState, LoadedPricingData, ModelOrigin,
-        PendingNavigation, PricingState, RepriceStatus, STEP_CHART_HEIGHT, STEP_CHART_WIDTH,
-        Selection, build_step_chart, format_micro_price, format_micro_price_plain,
-        format_thousands, format_threshold_label, parse_micro_price, parse_positive_u64,
-        validate_draft,
+        EDIT_SERVICE_TIERS, EditDraft, EditGroupDraft, EditPeakWindow, EditScheduleDraft,
+        EditTierDraft, LoadState, LoadedPricingData, ModelOrigin, PendingNavigation, PricingState,
+        RepriceStatus, STEP_CHART_HEIGHT, STEP_CHART_WIDTH, Selection, build_step_chart,
+        format_micro_price, format_micro_price_plain, format_thousands, format_threshold_label,
+        parse_micro_price, parse_positive_u64, service_tier_from_index, service_tier_index,
+        service_tier_label, validate_draft,
     },
     sync_options, sync_ui,
 };
@@ -280,6 +281,7 @@ fn draft_validation_reports_per_field_errors() {
             schedule: None,
             from: "not-a-date".into(),
             service_tier: ServiceTier::Standard,
+            fast_auto: false,
             tiers: vec![EditTierDraft {
                 prompt_max: "0".into(),
                 output_max: "-5".into(),
@@ -292,11 +294,10 @@ fn draft_validation_reports_per_field_errors() {
             }],
         }],
     };
-    let (model, errs) = validate_draft(&bad, &table);
+    let (model, errs) = validate_draft(&bad, &table, &table);
     assert!(model.is_none());
     assert!(!errs.id.is_empty());
     assert!(!errs.matches.is_empty());
-    assert!(!errs.source_url.is_empty());
     assert!(!errs.checked.is_empty());
     assert!(!errs.group_errors[0].is_empty());
     assert!(errs.tier_errors[0][0].contains("计档量上限"));
@@ -320,6 +321,7 @@ fn draft_validation_reports_per_field_errors() {
             schedule: None,
             from: "2026-12-01".into(),
             service_tier: ServiceTier::Standard,
+            fast_auto: false,
             tiers: vec![EditTierDraft {
                 prompt_max: "32000".into(),
                 output_max: "200".into(),
@@ -329,7 +331,7 @@ fn draft_validation_reports_per_field_errors() {
             }],
         }],
     };
-    let (model, errs) = validate_draft(&missing_unbounded, &table);
+    let (model, errs) = validate_draft(&missing_unbounded, &table, &table);
     assert!(model.is_none());
     assert!(errs.group_errors[0].contains("不设输出上限"));
 
@@ -348,6 +350,7 @@ fn draft_validation_reports_per_field_errors() {
             schedule: None,
             from: "2026-12-01".into(),
             service_tier: ServiceTier::Standard,
+            fast_auto: false,
             tiers: vec![EditTierDraft {
                 input: "1.00".into(),
                 output: "2.00".into(),
@@ -355,7 +358,7 @@ fn draft_validation_reports_per_field_errors() {
             }],
         }],
     };
-    let (model, errs) = validate_draft(&conflict, &table);
+    let (model, errs) = validate_draft(&conflict, &table, &table);
     assert!(model.is_none());
     assert!(errs.matches.contains("冲突"));
 
@@ -374,6 +377,7 @@ fn draft_validation_reports_per_field_errors() {
             schedule: None,
             from: "2026-12-01".into(),
             service_tier: ServiceTier::Standard,
+            fast_auto: false,
             tiers: vec![EditTierDraft {
                 prompt_max: "100000".into(),
                 input: "1.50".into(),
@@ -382,12 +386,22 @@ fn draft_validation_reports_per_field_errors() {
             }],
         }],
     };
-    let (model, errs) = validate_draft(&valid, &table);
+    let (model, errs) = validate_draft(&valid, &table, &table);
     assert!(!errs.has_any());
     let model = model.expect("合法草稿应生成模型");
     assert_eq!(model.id, "example-new");
     assert_eq!(model.name, "example-new", "新建条目的展示名称取 id");
     assert_eq!(model.groups[0].tiers[0].input, Some(1_500_000));
+
+    // 来源为空白时校验通过，保存为 ""
+    let mut no_source = valid;
+    no_source.id = "example-no-source".into();
+    no_source.matches = "example-no-source".into();
+    no_source.source_url = "   ".into();
+    let (model, errs) = validate_draft(&no_source, &table, &table);
+    assert!(!errs.has_any());
+    let model = model.expect("来源为空白的合法草稿应生成模型");
+    assert!(model.source_url.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -914,7 +928,7 @@ fn pricing_group_displays_local_minute_but_editor_preserves_the_absolute_instant
     let table = PriceTable {
         models: vec![model],
     };
-    let (edited, errors) = validate_draft(&draft, &table);
+    let (edited, errors) = validate_draft(&draft, &table, &table);
     assert!(!errors.has_any(), "{errors:?}");
     let edited = edited.unwrap();
     let zone = jiff::tz::TimeZone::get("Asia/Shanghai").unwrap();
@@ -941,14 +955,14 @@ fn pricing_group_displays_local_minute_but_editor_preserves_the_absolute_instant
     let mut reopened = EditDraft::from_price_model(&reloaded.models[0]);
     assert_eq!(reopened.groups[0].from, "2026-11-01");
     assert_eq!(reopened.groups[1].from, "2026-11-02T16:01:59.456Z");
-    let (resaved, errors) = validate_draft(&reopened, &table);
+    let (resaved, errors) = validate_draft(&reopened, &table, &table);
     assert!(!errors.has_any());
     assert_eq!(resaved.unwrap().groups, reloaded.models[0].groups);
 
     let mut duplicate = reopened.groups[1].clone();
     duplicate.from = "2026-11-03T00:01:59.456+08:00".into();
     reopened.groups.push(duplicate);
-    let (invalid, errors) = validate_draft(&reopened, &table);
+    let (invalid, errors) = validate_draft(&reopened, &table, &table);
     assert!(invalid.is_none());
     assert!(!errors.group_errors[2].is_empty());
 }
@@ -970,7 +984,7 @@ fn pricing_editor_preserves_schedule_and_off_peak_prices_on_round_trip() {
     let original = &table.models[0];
     let mut draft = EditDraft::from_price_model(original);
     draft.groups[0].tiers[0].input = "4".into();
-    let (modified, errors) = validate_draft(&draft, &table);
+    let (modified, errors) = validate_draft(&draft, &table, &table);
     assert!(!errors.has_any());
     let modified = modified.unwrap();
     let group = &modified.groups[0];
@@ -988,7 +1002,7 @@ fn pricing_editor_preserves_schedule_and_off_peak_prices_on_round_trip() {
     save_overrides(&path, &expected).unwrap();
     assert_eq!(load_overrides(&path).unwrap(), Some(expected));
     draft.groups[0].tiers[0].cache_read = "1".into();
-    assert!(validate_draft(&draft, &table).1.has_any());
+    assert!(validate_draft(&draft, &table, &table).1.has_any());
 }
 
 #[test]
@@ -1025,7 +1039,7 @@ fn pricing_editor_reads_and_saves_new_scheduled_tier_prices() {
         added.set_field(index, text.into());
     }
     draft.groups[1].tiers.push(added);
-    let (saved, errors) = validate_draft(&draft, &table);
+    let (saved, errors) = validate_draft(&draft, &table, &table);
     assert!(saved.is_none() && !errors.tier_errors[1][1].is_empty());
 
     // 空闲分项留空、负数和超过六位小数均不应被当作 0 或被悄悄忽略。
@@ -1038,12 +1052,12 @@ fn pricing_editor_reads_and_saves_new_scheduled_tier_prices() {
     ] {
         draft.groups[1].tiers[1].set_field(index, text.into());
     }
-    assert!(validate_draft(&draft, &table).1.has_any());
+    assert!(validate_draft(&draft, &table, &table).1.has_any());
     draft.groups[1].tiers[1].set_field(11, "-1".into());
-    assert!(validate_draft(&draft, &table).1.has_any());
+    assert!(validate_draft(&draft, &table, &table).1.has_any());
     draft.groups[1].tiers[1].set_field(11, "0.123456".into());
 
-    let (saved, errors) = validate_draft(&draft, &table);
+    let (saved, errors) = validate_draft(&draft, &table, &table);
     assert!(!errors.has_any(), "{errors:?}");
     let saved = saved.unwrap();
     assert_eq!(saved.groups[0], table.models[0].groups[0]);
@@ -1075,7 +1089,7 @@ fn pricing_editor_reads_and_saves_new_scheduled_tier_prices() {
     assert_eq!(reloaded, expected);
     let reopened = EditDraft::from_price_model(&reloaded.models[0]);
     assert_eq!(
-        validate_draft(&reopened, &table).0,
+        validate_draft(&reopened, &table, &table).0,
         Some(expected.models[0].clone())
     );
 
@@ -2296,4 +2310,421 @@ fn external_follow_change_preserves_picker_and_conflicts_with_frozen_source() {
             assert_eq!(fs::read_to_string(&path).unwrap(), latest);
         }
     }
+}
+
+#[test]
+fn new_draft_with_two_peak_windows_roundtrips_with_empty_source_url() {
+    let table = sample_builtin_table();
+    let mut draft = EditDraft::new_for_model("custom-peak", "example", date(2026, 12, 28));
+    draft.source_url = "  ".into();
+    draft.groups[0].schedule = Some(EditScheduleDraft {
+        original: None,
+        offset: " +08:00 ".into(),
+        windows: vec![
+            EditPeakWindow {
+                days: [true, true, true, true, true, false, false],
+                start: " 09:00 ".into(),
+                end: " 12:00 ".into(),
+            },
+            EditPeakWindow {
+                days: [true, false, true, false, true, false, false],
+                start: "14:00".into(),
+                end: "24:00".into(),
+            },
+        ],
+        holidays: true,
+    });
+    draft.groups[0].tiers[0].input = "4".into();
+    draft.groups[0].tiers[0].output = "8".into();
+    draft.groups[0].tiers[0].off_peak = Some([
+        "2".into(),
+        "4".into(),
+        String::new(),
+        String::new(),
+        String::new(),
+    ]);
+
+    let (model, errors) = validate_draft(&draft, &table, &table);
+    assert!(!errors.has_any(), "{errors:?}");
+    let model = model.expect("合法峰谷草稿应生成模型");
+    let sched = model.groups[0].schedule.as_ref().expect("应生成 Schedule");
+    assert_eq!(sched.id, "user");
+    assert_eq!(sched.utc_offset_minutes, 480);
+    assert_eq!(sched.holidays.as_deref(), Some("cn"));
+    assert!(sched.source_url.is_empty());
+    assert_eq!(sched.checked, "2026-12-28");
+    assert_eq!(
+        sched.peak,
+        vec![
+            pricing::PeakWindow {
+                days: vec![1, 2, 3, 4, 5],
+                start: "09:00".into(),
+                end: "12:00".into(),
+            },
+            pricing::PeakWindow {
+                days: vec![1, 3, 5],
+                start: "14:00".into(),
+                end: "24:00".into(),
+            },
+        ]
+    );
+
+    let dir = crate::logging::tests::TempDir::new();
+    let path = dir.path().join(pricing::OVERRIDES_FILE);
+    let expected = PriceTable {
+        models: vec![model],
+    };
+    save_overrides(&path, &expected).unwrap();
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains("\"source_url\""));
+    assert_eq!(load_overrides(&path).unwrap(), Some(expected));
+}
+
+#[test]
+fn unchanged_schedule_preserves_original_and_modified_schedule_creates_user_schedule() {
+    let table = pricing::parse_price_table(
+        r#"{
+        "schedules":[{"id":"office","utc_offset_minutes":-330,"peak":[
+          {"days":[1,3,5],"start":"09:00","end":"12:00"}
+        ],"holidays":"cn","source_url":"https://example.com/hours","checked":"2026-12-20"}],
+        "models":[{"id":"example","name":"Example","match":["example"],"provider":"example",
+          "currency":"USD","basis":"prompt_total","source_url":"https://example.com/prices",
+          "checked":"2026-12-20","prices":[{"from":"2026-12-20","input":"2","output":"3",
+          "off_peak":{"input":"1","output":"1.5"},"schedule":"office"}]}]
+    }"#,
+    )
+    .unwrap();
+    let original = &table.models[0];
+    let mut draft = EditDraft::from_price_model(original);
+    let sched_draft = draft.groups[0].schedule.as_ref().unwrap();
+    assert_eq!(sched_draft.offset, "-05:30");
+    assert!(sched_draft.holidays);
+
+    // 未改动时段时沿用原 Schedule（含 id 与 source_url）
+    let (unchanged, errors) = validate_draft(&draft, &table, &table);
+    assert!(!errors.has_any(), "{errors:?}");
+    let unchanged_sched = unchanged.unwrap().groups[0].schedule.clone().unwrap();
+    assert_eq!(
+        unchanged_sched,
+        original.groups[0].schedule.clone().unwrap()
+    );
+    assert_eq!(unchanged_sched.id, "office");
+    assert_eq!(unchanged_sched.source_url, "https://example.com/hours");
+
+    // 改动节假日后生成新 Schedule
+    draft.groups[0].schedule.as_mut().unwrap().holidays = false;
+    let (changed, errors) = validate_draft(&draft, &table, &table);
+    assert!(!errors.has_any(), "{errors:?}");
+    let changed_sched = changed.unwrap().groups[0].schedule.clone().unwrap();
+    assert_eq!(changed_sched.id, "user");
+    assert_eq!(changed_sched.utc_offset_minutes, -330);
+    assert!(changed_sched.holidays.is_none());
+    assert_eq!(changed_sched.source_url, "https://example.com/prices");
+    assert_eq!(changed_sched.checked, "2026-12-20");
+}
+
+#[test]
+fn invalid_schedule_inputs_report_schedule_errors() {
+    let table = sample_builtin_table();
+    let make_draft = |offset: &str, days: [bool; 7], start: &str, end: &str| {
+        let mut draft = EditDraft::new_for_model("bad-sched", "example", date(2026, 12, 28));
+        draft.groups[0].schedule = Some(EditScheduleDraft {
+            original: None,
+            offset: offset.into(),
+            windows: vec![EditPeakWindow {
+                days,
+                start: start.into(),
+                end: end.into(),
+            }],
+            holidays: false,
+        });
+        draft.groups[0].tiers[0].input = "2".into();
+        draft.groups[0].tiers[0].off_peak = Some([
+            "1".into(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ]);
+        draft
+    };
+
+    // 未选星期
+    let (model, errs) = validate_draft(
+        &make_draft("+08:00", [false; 7], "09:00", "18:00"),
+        &table,
+        &table,
+    );
+    assert!(model.is_none());
+    assert!(errs.has_any());
+    assert!(!errs.schedule_errors[0].is_empty());
+
+    // 开始不早于结束
+    let (model, errs) = validate_draft(
+        &make_draft(
+            "+08:00",
+            [true, false, false, false, false, false, false],
+            "18:00",
+            "18:00",
+        ),
+        &table,
+        &table,
+    );
+    assert!(model.is_none());
+    assert!(errs.has_any());
+    assert!(!errs.schedule_errors[0].is_empty());
+
+    // 偏移 "8" 非法
+    let (model, errs) = validate_draft(
+        &make_draft(
+            "8",
+            [true, false, false, false, false, false, false],
+            "09:00",
+            "18:00",
+        ),
+        &table,
+        &table,
+    );
+    assert!(model.is_none());
+    assert!(errs.has_any());
+    assert!(!errs.schedule_errors[0].is_empty());
+}
+
+#[test]
+fn fast_service_tier_resolves_by_builtin_provider_and_merges_identical_pair() {
+    use model::{Granularity, PricingStatus, TokenCounts, UsageRecord};
+    use slint::Model;
+
+    assert_eq!(
+        EDIT_SERVICE_TIERS,
+        [ServiceTier::Standard, ServiceTier::Fast]
+    );
+    assert_eq!(
+        service_tier_label(ServiceTier::Priority),
+        service_tier_label(ServiceTier::Fast)
+    );
+    assert_eq!(service_tier_index(ServiceTier::Standard), 0);
+    assert_eq!(service_tier_index(ServiceTier::Priority), 1);
+    assert_eq!(service_tier_index(ServiceTier::Fast), 1);
+    assert_eq!(service_tier_index(ServiceTier::Flex), -1);
+    assert_eq!(service_tier_index(ServiceTier::Batch), -1);
+    assert_eq!(service_tier_from_index(1), ServiceTier::Fast);
+    assert_eq!(service_tier_from_index(0), ServiceTier::Standard);
+    assert_eq!(service_tier_from_index(-1), ServiceTier::Standard);
+
+    let mut builtin = sample_builtin_table();
+    let priority_model = PriceModel {
+        id: "prio-model".into(),
+        name: "Prio Model".into(),
+        provider: "VendorPrio".into(),
+        currency: Currency::Usd,
+        basis: Basis::PromptTotal,
+        matches: vec!["prio-model".into()],
+        normalized_matches: Vec::new(),
+        source_url: "https://example.com/prio".into(),
+        checked: date(2026, 12, 28),
+        groups: vec![PriceGroup {
+            schedule: None,
+            from: date(2026, 12, 1).try_into().unwrap(),
+            service_tier: ServiceTier::Priority,
+            tiers: vec![PriceTier {
+                off_peak: None,
+                prompt_max: None,
+                output_max: None,
+                input: Some(2_000_000),
+                output: Some(4_000_000),
+                cache_read: None,
+                cache_write_5m: None,
+                cache_write_1h: None,
+            }],
+        }],
+    };
+    builtin.models.push(priority_model);
+
+    let make_fast_draft = |id: &str, provider: &str| {
+        let mut draft = EditDraft::new_for_model(id, provider, date(2026, 12, 28));
+        assert!(!draft.groups[0].fast_auto);
+        draft.groups[0].service_tier = ServiceTier::Fast;
+        draft.groups[0].fast_auto = true;
+        draft.groups[0].tiers[0].input = "2".into();
+        draft.groups[0].tiers[0].output = "4".into();
+        draft
+    };
+
+    // 1. 未知服务商新建“快速”价：保存得到 Priority 与 Fast 两组且价格相同，两种层级都能计价且金额一致
+    let (saved, errs) = validate_draft(
+        &make_fast_draft("relay-fast", "unknown-relay"),
+        &builtin,
+        &builtin,
+    );
+    assert!(!errs.has_any(), "{errs:?}");
+    let saved = saved.unwrap();
+    assert_eq!(saved.groups.len(), 2);
+    assert_eq!(saved.groups[0].service_tier, ServiceTier::Fast);
+    assert_eq!(saved.groups[1].service_tier, ServiceTier::Priority);
+    assert_eq!(saved.groups[0].from, saved.groups[1].from);
+    assert_eq!(saved.groups[0].schedule, saved.groups[1].schedule);
+    assert_eq!(saved.groups[0].tiers, saved.groups[1].tiers);
+
+    let detail = super::build_detail(&saved, ModelOrigin::Custom, &jiff::tz::TimeZone::UTC);
+    assert_eq!(detail.groups.row_count(), 1);
+
+    let matcher = pricing::PriceMatcher::new(std::sync::Arc::new(PriceTable {
+        models: vec![saved.clone()],
+    }));
+    let make_record = |service_tier: ServiceTier| UsageRecord {
+        plugin_id: "sample".into(),
+        stream_id: "main".into(),
+        dedup: [0; 32],
+        dedup_parts: Vec::new(),
+        ts: "2026-12-28T01:00:00Z".parse().unwrap(),
+        model: "relay-fast".into(),
+        effort: None,
+        provider: Some("unknown-relay".into()),
+        service_tier,
+        session: None,
+        session_title: None,
+        cwd: None,
+        subagent: false,
+        granularity: Granularity::Request,
+        tokens: TokenCounts {
+            input: 1_000,
+            cache_read: 0,
+            cache_write_5m: 0,
+            cache_write_1h: 0,
+            output: 500,
+            reasoning: 0,
+        },
+        reported_cost: None,
+        duration_ms: None,
+        first_token_ms: None,
+    };
+    let priced_fast = pricing::price(&make_record(ServiceTier::Fast), &matcher);
+    let priced_prio = pricing::price(&make_record(ServiceTier::Priority), &matcher);
+    assert_eq!(priced_fast.status, PricingStatus::Priced);
+    assert_eq!(priced_prio.status, PricingStatus::Priced);
+    assert!(priced_fast.cost.is_some());
+    assert_eq!(priced_fast.cost, priced_prio.cost);
+
+    // 2. 重新打开：表单合并为一组（fast_auto = true）；修改单价保存后两组同时更新；改“标准”保存后只剩 Standard
+    let mut effective_with_saved = builtin.clone();
+    effective_with_saved.models.push(saved.clone());
+
+    let mut reopened = EditDraft::from_price_model(&saved);
+    assert_eq!(reopened.groups.len(), 1);
+    assert_eq!(reopened.groups[0].service_tier, ServiceTier::Fast);
+    assert!(reopened.groups[0].fast_auto);
+
+    reopened.groups[0].tiers[0].input = "3.5".into();
+    let (updated, errs) = validate_draft(&reopened, &effective_with_saved, &builtin);
+    assert!(!errs.has_any(), "{errs:?}");
+    let updated = updated.unwrap();
+    assert_eq!(updated.groups.len(), 2);
+    assert_eq!(updated.groups[0].service_tier, ServiceTier::Fast);
+    assert_eq!(updated.groups[1].service_tier, ServiceTier::Priority);
+    assert_eq!(updated.groups[0].tiers[0].input, Some(3_500_000));
+    assert_eq!(updated.groups[1].tiers[0].input, Some(3_500_000));
+
+    reopened.groups[0].service_tier = ServiceTier::Standard;
+    reopened.groups[0].fast_auto = false;
+    let (std_only, errs) = validate_draft(&reopened, &effective_with_saved, &builtin);
+    assert!(!errs.has_any(), "{errs:?}");
+    let std_only = std_only.unwrap();
+    assert_eq!(std_only.groups.len(), 1);
+    assert_eq!(std_only.groups[0].service_tier, ServiceTier::Standard);
+
+    // 3. 同服务商在 builtin 中只有 Priority / 只有 Fast 时各写一组；用户覆盖不影响判断
+    let (saved_prio, errs) = validate_draft(
+        &make_fast_draft("new-prio", "vendorprio"),
+        &builtin,
+        &builtin,
+    );
+    assert!(!errs.has_any(), "{errs:?}");
+    let saved_prio = saved_prio.unwrap();
+    assert_eq!(saved_prio.groups.len(), 1);
+    assert_eq!(saved_prio.groups[0].service_tier, ServiceTier::Priority);
+
+    let (saved_fast, errs) =
+        validate_draft(&make_fast_draft("new-fast", "example"), &builtin, &builtin);
+    assert!(!errs.has_any(), "{errs:?}");
+    let saved_fast = saved_fast.unwrap();
+    assert_eq!(saved_fast.groups.len(), 1);
+    assert_eq!(saved_fast.groups[0].service_tier, ServiceTier::Fast);
+
+    // 在 effective（而非 builtin）中加入用户覆盖的 Priority 条目，不影响新模型判断
+    let mut effective_with_override = builtin.clone();
+    effective_with_override.models.push(PriceModel {
+        id: "override-only-vendor-model".into(),
+        name: "Override Only".into(),
+        provider: "override-vendor".into(),
+        currency: Currency::Usd,
+        basis: Basis::PromptTotal,
+        matches: vec!["override-only-vendor-model".into()],
+        normalized_matches: Vec::new(),
+        source_url: String::new(),
+        checked: date(2026, 12, 28),
+        groups: vec![PriceGroup {
+            schedule: None,
+            from: date(2026, 12, 1).try_into().unwrap(),
+            service_tier: ServiceTier::Priority,
+            tiers: vec![PriceTier {
+                off_peak: None,
+                prompt_max: None,
+                output_max: None,
+                input: Some(1_000_000),
+                output: Some(2_000_000),
+                cache_read: None,
+                cache_write_5m: None,
+                cache_write_1h: None,
+            }],
+        }],
+    });
+    let (saved_from_override_vendor, errs) = validate_draft(
+        &make_fast_draft("another-override-model", "override-vendor"),
+        &effective_with_override,
+        &builtin,
+    );
+    assert!(!errs.has_any(), "{errs:?}");
+    let saved_from_override_vendor = saved_from_override_vendor.unwrap();
+    assert_eq!(saved_from_override_vendor.groups.len(), 2);
+    assert_eq!(
+        saved_from_override_vendor.groups[0].service_tier,
+        ServiceTier::Fast
+    );
+    assert_eq!(
+        saved_from_override_vendor.groups[1].service_tier,
+        ServiceTier::Priority
+    );
+
+    // 重复判断：实际写入的每个层级都检查，重复时只报一次错误
+    let mut dup = make_fast_draft("dup-both", "unknown-relay");
+    let mut existing_prio = dup.groups[0].clone();
+    existing_prio.service_tier = ServiceTier::Priority;
+    existing_prio.fast_auto = false;
+    dup.groups.push(existing_prio);
+    let (invalid_dup, errs) = validate_draft(&dup, &builtin, &builtin);
+    assert!(invalid_dup.is_none());
+    assert_eq!(
+        errs.group_errors[1],
+        crate::tr!("生效时刻与服务层级组合重复")
+    );
+
+    // 4. 同一生效时刻的 Priority 与 Fast 价格不同时不合并，详情显示两张卡，原样保存
+    let mut distinct = saved;
+    distinct.id = "distinct-fast-prio".into();
+    distinct.matches = vec!["distinct-fast-prio".into()];
+    distinct.groups[1].tiers[0].input = Some(9_000_000);
+    let detail_distinct =
+        super::build_detail(&distinct, ModelOrigin::Custom, &jiff::tz::TimeZone::UTC);
+    assert_eq!(detail_distinct.groups.row_count(), 2);
+
+    let draft_distinct = EditDraft::from_price_model(&distinct);
+    assert_eq!(draft_distinct.groups.len(), 2);
+    assert!(!draft_distinct.groups[0].fast_auto);
+    assert!(!draft_distinct.groups[1].fast_auto);
+    assert_eq!(draft_distinct.groups[0].service_tier, ServiceTier::Fast);
+    assert_eq!(draft_distinct.groups[1].service_tier, ServiceTier::Priority);
+    let (resaved_distinct, errs) = validate_draft(&draft_distinct, &builtin, &builtin);
+    assert!(!errs.has_any(), "{errs:?}");
+    assert_eq!(resaved_distinct.unwrap().groups, distinct.groups);
 }

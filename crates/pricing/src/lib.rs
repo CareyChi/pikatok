@@ -137,9 +137,22 @@ pub struct PriceTier {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawSchedule {
+    id: String,
+    utc_offset_minutes: i16,
+    peak: Vec<PeakWindow>,
+    #[serde(default)]
+    holidays: Option<String>,
+    #[serde(default)]
+    source_url: Option<String>,
+    checked: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawTable {
     #[serde(default)]
-    schedules: Vec<Schedule>,
+    schedules: Vec<RawSchedule>,
     models: Vec<RawModel>,
 }
 
@@ -347,10 +360,26 @@ fn price_groups(
 
 /// 解析并校验完整价格表（pricing.md §8.2、§8.3）。
 pub fn parse_price_table(text: &str) -> Result<PriceTable, PriceError> {
+    parse_price_table_with_source(text, true)
+}
+
+pub(crate) fn parse_price_table_with_source(
+    text: &str,
+    require_source_url: bool,
+) -> Result<PriceTable, PriceError> {
     let raw: RawTable = serde_json::from_str(text).map_err(|source| PriceError::Json { source })?;
     let mut schedules = HashMap::new();
-    for s in raw.schedules {
-        s.validate().map_err(|e| invalid(&s.id, "schedule", e))?;
+    for raw_s in raw.schedules {
+        let s = Schedule {
+            id: raw_s.id,
+            utc_offset_minutes: raw_s.utc_offset_minutes,
+            peak: raw_s.peak,
+            holidays: raw_s.holidays,
+            source_url: raw_s.source_url.unwrap_or_default(),
+            checked: raw_s.checked,
+        };
+        s.validate_with_source(require_source_url)
+            .map_err(|e| invalid(&s.id, "schedule", e))?;
         let id = s.id.clone();
         if schedules.insert(id.clone(), Arc::new(s)).is_some() {
             return Err(invalid(&id, "schedule", "时段表 id 重复"));
@@ -403,17 +432,22 @@ pub fn parse_price_table(text: &str) -> Result<PriceTable, PriceError> {
             "input_only" => Basis::InputOnly,
             _ => return Err(invalid(&raw.id, "basis", &raw.basis)),
         };
-        let source_url = raw.source_url.ok_or_else(|| PriceError::MissingField {
-            id: raw.id.clone(),
-            field: "source_url",
-        })?;
+        let source_url = if require_source_url {
+            let url = raw.source_url.ok_or_else(|| PriceError::MissingField {
+                id: raw.id.clone(),
+                field: "source_url",
+            })?;
+            if url.is_empty() {
+                return Err(invalid(&raw.id, "source_url", &url));
+            }
+            url
+        } else {
+            raw.source_url.unwrap_or_default()
+        };
         let checked = raw.checked.ok_or_else(|| PriceError::MissingField {
             id: raw.id.clone(),
             field: "checked",
         })?;
-        if source_url.is_empty() {
-            return Err(invalid(&raw.id, "source_url", &source_url));
-        }
         let checked = date(&raw.id, "checked", &checked)?;
         let groups = price_groups(&raw.id, raw.prices, &schedules)?;
         let normalized_matches = crate::matching::trusted_normalized_rules(&raw.matches);

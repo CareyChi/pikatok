@@ -163,7 +163,7 @@ impl SourceCache {
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), SourceError> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let encode = |table: &PriceTable| {
-            RawValue::from_string(serialize_table(table)?).map_err(|_| SourceError::Cache)
+            RawValue::from_string(serialize_table(table, true)?).map_err(|_| SourceError::Cache)
         };
         let sources = self
             .sources

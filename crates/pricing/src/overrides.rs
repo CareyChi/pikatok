@@ -16,6 +16,7 @@ use serde::Serialize;
 
 use crate::{
     Basis, PriceError, PriceMatcher, PriceModel, PriceTable, model_digest, parse_price_table,
+    parse_price_table_with_source,
 };
 
 /// 用户覆盖文件名，位于应用数据目录根下。
@@ -71,7 +72,7 @@ impl RepricePlan {
     }
 }
 
-/// 解析用户覆盖 JSON 文本，校验规则与内置价格表一致。
+/// 解析用户覆盖 JSON 文本；除 `source_url` 允许省略外，校验规则与内置价格表一致。
 pub fn parse_overrides(text: &str) -> Result<PriceTable, PriceError> {
     OverrideData::parse(text).map(|data| data.prices)
 }
@@ -111,9 +112,21 @@ fn read_optional(path: &Path) -> Result<Option<String>, PriceError> {
 }
 
 #[derive(Serialize)]
+struct SerializedSchedule<'a> {
+    id: &'a str,
+    utc_offset_minutes: i16,
+    peak: &'a [crate::PeakWindow],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    holidays: Option<&'a str>,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    source_url: &'a str,
+    checked: &'a str,
+}
+
+#[derive(Serialize)]
 struct SerializedTable<'a> {
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    schedules: Vec<crate::Schedule>,
+    schedules: Vec<SerializedSchedule<'a>>,
     models: Vec<SerializedModel<'a>>,
 }
 
@@ -126,6 +139,7 @@ struct SerializedModel<'a> {
     provider: &'a str,
     currency: &'static str,
     basis: &'static str,
+    #[serde(skip_serializing_if = "str::is_empty")]
     source_url: &'a str,
     checked: String,
     prices: Vec<SerializedPrice>,
@@ -182,7 +196,10 @@ fn format_unit_price(
         .transpose()
 }
 
-pub(crate) fn serialize_table(table: &PriceTable) -> Result<String, PriceError> {
+pub(crate) fn serialize_table(
+    table: &PriceTable,
+    require_source_url: bool,
+) -> Result<String, PriceError> {
     let mut schedules: BTreeMap<String, crate::Schedule> = BTreeMap::new();
     let mut models = Vec::with_capacity(table.models.len());
     for model in &table.models {
@@ -274,13 +291,25 @@ pub(crate) fn serialize_table(table: &PriceTable) -> Result<String, PriceError> 
             prices,
         });
     }
+    let schedule_values: Vec<crate::Schedule> = schedules.into_values().collect();
+    let serialized_schedules: Vec<SerializedSchedule<'_>> = schedule_values
+        .iter()
+        .map(|s| SerializedSchedule {
+            id: &s.id,
+            utc_offset_minutes: s.utc_offset_minutes,
+            peak: &s.peak,
+            holidays: s.holidays.as_deref(),
+            source_url: &s.source_url,
+            checked: &s.checked,
+        })
+        .collect();
     let mut text = serde_json::to_string_pretty(&SerializedTable {
         models,
-        schedules: schedules.into_values().collect(),
+        schedules: serialized_schedules,
     })
     .map_err(|source| PriceError::Serialize { source })?;
     text.push('\n');
-    parse_overrides(&text)?;
+    parse_price_table_with_source(&text, require_source_url)?;
     Ok(text)
 }
 
@@ -296,7 +325,7 @@ pub fn save_overrides(path: impl AsRef<Path>, table: &PriceTable) -> Result<(), 
         }
         data.serialize()?
     } else {
-        serialize_table(table)?
+        serialize_table(table, false)?
     };
     write_atomic(path, &text, None)
 }
@@ -531,7 +560,7 @@ mod scheduled_roundtrip {
         let table = PriceTable {
             models: vec![input("alpha", "01:00"), input("beta", "06:00")],
         };
-        let result = parse_price_table(&serialize_table(&table).unwrap()).unwrap();
+        let result = parse_price_table(&serialize_table(&table, true).unwrap()).unwrap();
         for (old, new) in table.models.iter().zip(result.models) {
             assert_eq!(
                 crate::billing_model_digest(old),
@@ -539,6 +568,187 @@ mod scheduled_roundtrip {
             );
             assert_eq!(old.groups[0].tiers, new.groups[0].tiers);
         }
+    }
+
+    #[test]
+    fn override_without_source_url_roundtrips_but_strict_parse_rejects_it() {
+        let dir =
+            std::env::temp_dir().join(format!("pikatok-override-no-source-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(OVERRIDES_FILE);
+
+        let table = PriceTable {
+            models: vec![PriceModel {
+                id: "custom-no-source".into(),
+                name: "custom-no-source".into(),
+                provider: "example".into(),
+                currency: Currency::Usd,
+                basis: Basis::PromptTotal,
+                matches: vec!["custom-no-source".into()],
+                normalized_matches: Vec::new(),
+                source_url: String::new(),
+                checked: jiff::civil::date(2026, 12, 28),
+                groups: vec![crate::PriceGroup {
+                    schedule: None,
+                    from: jiff::civil::date(2026, 12, 1).try_into().unwrap(),
+                    service_tier: model::ServiceTier::Standard,
+                    tiers: vec![crate::PriceTier {
+                        off_peak: None,
+                        prompt_max: None,
+                        output_max: None,
+                        input: Some(1_000_000),
+                        output: Some(2_000_000),
+                        cache_read: None,
+                        cache_write_5m: None,
+                        cache_write_1h: None,
+                    }],
+                }],
+            }],
+        };
+
+        save_overrides(&path, &table).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("\"source_url\""));
+
+        let reloaded = load_overrides(&path).unwrap().unwrap();
+        assert_eq!(reloaded.models.len(), 1);
+        assert!(reloaded.models[0].source_url.is_empty());
+
+        let err = parse_price_table(&text).unwrap_err();
+        assert!(matches!(
+            err,
+            PriceError::MissingField {
+                ref id,
+                field: "source_url",
+            } if id == "custom-no-source"
+        ));
+
+        let strict_err = serialize_table(&table, true).unwrap_err();
+        assert!(matches!(
+            strict_err,
+            PriceError::MissingField {
+                ref id,
+                field: "source_url",
+            } if id == "custom-no-source"
+        ));
+        assert!(serialize_table(&table, false).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scheduled_override_without_source_url_roundtrips_and_prices() {
+        let dir = std::env::temp_dir().join(format!(
+            "pikatok-override-schedule-no-source-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(OVERRIDES_FILE);
+
+        let schedule = Arc::new(crate::Schedule {
+            id: "user".into(),
+            utc_offset_minutes: 480,
+            peak: vec![crate::PeakWindow {
+                days: vec![1, 2, 3, 4, 5],
+                start: "09:00".into(),
+                end: "18:00".into(),
+            }],
+            holidays: None,
+            source_url: String::new(),
+            checked: "2026-12-28".into(),
+        });
+        let table = PriceTable {
+            models: vec![PriceModel {
+                id: "custom-scheduled".into(),
+                name: "custom-scheduled".into(),
+                provider: "example".into(),
+                currency: Currency::Usd,
+                basis: Basis::PromptTotal,
+                matches: vec!["custom-scheduled".into()],
+                normalized_matches: Vec::new(),
+                source_url: String::new(),
+                checked: jiff::civil::date(2026, 12, 28),
+                groups: vec![crate::PriceGroup {
+                    schedule: Some(schedule),
+                    from: jiff::civil::date(2026, 12, 1).try_into().unwrap(),
+                    service_tier: model::ServiceTier::Standard,
+                    tiers: vec![crate::PriceTier {
+                        off_peak: Some(crate::UnitPrices {
+                            input: Some(500_000),
+                            output: Some(1_000_000),
+                            cache_read: None,
+                            cache_write_5m: None,
+                            cache_write_1h: None,
+                        }),
+                        prompt_max: None,
+                        output_max: None,
+                        input: Some(1_000_000),
+                        output: Some(2_000_000),
+                        cache_read: None,
+                        cache_write_5m: None,
+                        cache_write_1h: None,
+                    }],
+                }],
+            }],
+        };
+
+        save_overrides(&path, &table).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("\"source_url\""));
+
+        let reloaded = load_overrides(&path).unwrap().unwrap();
+        assert_eq!(reloaded, table);
+
+        // 严格解析仍拒绝缺少 source_url 的时段表
+        let err = parse_price_table(&text).unwrap_err();
+        assert!(matches!(
+            err,
+            PriceError::InvalidValue {
+                ref id,
+                field: "schedule",
+                ..
+            } if id == "user"
+        ));
+
+        // 合并后可正常参与峰谷计价（周一 10:00 UTC+8 为高峰，周一 20:00 UTC+8 为空闲）
+        let merged = merge_overrides(&PriceTable { models: vec![] }, &reloaded).unwrap();
+        let pricer = crate::make_pricer(Arc::new(merged));
+        let mut record = model::UsageRecord {
+            plugin_id: "example".into(),
+            stream_id: "s1".into(),
+            dedup: [0; 32],
+            dedup_parts: Vec::new(),
+            ts: "2026-12-28T02:00:00Z".parse().unwrap(),
+            model: "custom-scheduled".into(),
+            effort: None,
+            provider: Some("example".into()),
+            service_tier: model::ServiceTier::Standard,
+            session: None,
+            session_title: None,
+            cwd: None,
+            subagent: false,
+            granularity: model::Granularity::Request,
+            tokens: model::TokenCounts {
+                input: 1_000_000,
+                cache_read: 0,
+                cache_write_5m: 0,
+                cache_write_1h: 0,
+                output: 0,
+                reasoning: 0,
+            },
+            reported_cost: None,
+            duration_ms: None,
+            first_token_ms: None,
+        };
+        let peak_res = pricer(&record);
+        assert_eq!(peak_res.cost.map(|m| m.nano), Some(1_000_000_000));
+        record.ts = "2026-12-28T12:00:00Z".parse().unwrap();
+        let off_peak_res = pricer(&record);
+        assert_eq!(off_peak_res.cost.map(|m| m.nano), Some(500_000_000));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
@@ -585,8 +795,9 @@ impl OverrideData {
             .transpose()
             .map_err(|source| PriceError::Json { source })?
             .unwrap_or_default();
-        let prices = exact_only(parse_price_table(
+        let prices = exact_only(parse_price_table_with_source(
             &serde_json::to_string(&fields).map_err(|source| PriceError::Serialize { source })?,
+            false,
         )?);
         let data = Self { prices, links };
         data.validate()?;
@@ -595,7 +806,7 @@ impl OverrideData {
 
     pub fn serialize(&self) -> Result<String, PriceError> {
         self.validate()?;
-        let mut text = serialize_table(&self.prices)?;
+        let mut text = serialize_table(&self.prices, false)?;
         if !self.links.is_empty() {
             let links = serde_json::to_string_pretty(&self.links)
                 .map_err(|source| PriceError::Serialize { source })?;

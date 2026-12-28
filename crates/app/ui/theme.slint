@@ -385,10 +385,11 @@ export global Theme {
     // 客户端按钮行：行高与图标边长（ui.md §4.1）
     out property <length> client_bar_height: 72px;
     out property <length> client_icon_size: 28px;
-    out property <length> client_arrow_diameter: 32px;
-    out property <length> client_arrow_stroke: 2px;
+    out property <length> client_arrow_diameter: 24px;
+    out property <length> client_arrow_glyph_height: 10px;
+    out property <length> client_arrow_stroke: 1.5px;
     out property <float> client_arrow_opacity: 0.80;
-    out property <[float]> client_arrow_ring_opacities: [0.24, 0.16, 0.09, 0.04];
+    out property <[float]> client_arrow_ring_opacities: [0.08, 0.03];
     out property <length> client_arrow_shadow_extent: border_width * client_arrow_ring_opacities.length;
     // 时间范围行高（ui.md §4.1）
     out property <length> range_row_height: 42px;
