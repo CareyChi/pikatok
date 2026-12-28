@@ -3,8 +3,11 @@
 use jiff::{Timestamp, Zoned};
 use store::QuotaSnapshot;
 
-use crate::bridge::panel_quota::{AccountData, Tone, quota_groups, remaining_ppm, window_expired};
-use crate::settings::QuotaOrder;
+use crate::bridge::panel_quota::{
+    AccountData, Tone, amount_text, quota_groups, remaining_ppm, window_expired, window_label,
+};
+use crate::rates::ExchangeRates;
+use crate::settings::{Currency, QuotaOrder};
 
 /// 5 小时与每周两个通用窗口的时长（分钟）及其按时长生成的标签。
 /// 额度引擎只在清单未给标签时生成这种标签，带其他标签的是分模型等专用窗口。
@@ -37,15 +40,6 @@ pub enum QuotaTier {
     Low,
 }
 
-/// 刷新倒计时文案：完整文案与放不下时用的紧凑文案。
-#[derive(Debug, Clone, PartialEq)]
-pub struct Countdown {
-    /// 完整文案，如 `5d 2h 30min 后刷新`。
-    pub full: String,
-    /// 紧凑文案，如 `5d 2h 30min`。
-    pub short: String,
-}
-
 /// 一个窗口的额度数据。节奏刻度的口径与电量面板一致；额度条按剩余比例分四档。
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuotaWindow {
@@ -54,7 +48,7 @@ pub struct QuotaWindow {
     /// 剩余百分比，如 `62%`；只用于读屏。
     pub percent: String,
     /// 刷新倒计时；没有重置时间或已过期时为 `None`。
-    pub countdown: Option<Countdown>,
+    pub countdown: Option<String>,
     /// 4 个分块各自的点亮比例，左起点亮。
     pub fills: Vec<f32>,
     /// 额度条填充色的档位，按剩余比例分档。
@@ -75,6 +69,9 @@ pub struct QuotaBlockRow {
     pub badge: String,
     pub color_index: i32,
     pub name: String,
+    pub account_name: String,
+    /// 无窗口时的多币种余额、固定错误或空占位。
+    pub summary: String,
     /// 没有套餐信息时为空。
     pub plan: String,
     pub five_hour: Option<QuotaWindow>,
@@ -88,12 +85,17 @@ pub struct QuotaBlockRow {
 pub struct QuotaBlock {
     /// 是否有启用的额度账户（与电量面板同一口径）；没有时块内只放“添加账户”按钮。
     pub has_accounts: bool,
-    /// 有通用窗口的账户，顺序同电量面板；`has_accounts` 为真而本列表为空时显示 `—`。
+    /// 启用账户的可见分组，顺序同电量面板；`has_accounts` 为真而本列表为空时显示 `—`。
     pub rows: Vec<QuotaBlockRow>,
 }
 
 /// 由 `panel_quota::load_accounts` 读出的账户组装订阅额度块。
-pub fn quota_block(accounts: &[AccountData], now: &Zoned, order: QuotaOrder) -> QuotaBlock {
+pub fn quota_block(
+    accounts: &[AccountData],
+    now: &Zoned,
+    order: QuotaOrder,
+    money: Option<(Currency, Option<ExchangeRates>)>,
+) -> QuotaBlock {
     let at = now.timestamp();
     let rows = quota_groups(accounts, now, order)
         .into_iter()
@@ -102,14 +104,38 @@ pub fn quota_block(accounts: &[AccountData], now: &Zoned, order: QuotaOrder) -> 
                 .iter()
                 .find(|data| data.account.id == group.account_id)?;
             let key = group.window_group.as_deref();
-            let five_hour = bar(&data.snapshots, key, FIVE_HOUR, at).map(|selected| {
-                selected.build(crate::tr!("{}小时", FIVE_HOUR.0 / 60), FIVE_HOUR.0, at)
-            });
-            let weekly = bar(&data.snapshots, key, WEEKLY, at)
-                .map(|selected| selected.build(crate::tr!("周"), WEEKLY.0, at));
-            if five_hour.is_none() && weekly.is_none() {
-                return None;
+            let mut first = bar(&data.snapshots, key, FIVE_HOUR, at);
+            let mut second = bar(&data.snapshots, key, WEEKLY, at);
+            // 同一组只在没有通用窗口时才展示其他窗口。快照按报告顺序读取。
+            if first.is_none() && second.is_none() {
+                let mut other = data.snapshots.iter().filter_map(|snapshot| {
+                    (snapshot.group.as_deref() == key).then_some(Selected {
+                        used_ppm: snapshot.used_ppm?,
+                        snapshot,
+                    })
+                });
+                first = other.next();
+                second = other.next();
             }
+            let summary = if first.is_none() && second.is_none() {
+                let amounts: Vec<_> = data
+                    .snapshots
+                    .iter()
+                    .filter(|snapshot| snapshot.group.as_deref() == key)
+                    .filter_map(|snapshot| {
+                        Some(amount_text(snapshot.amount?, snapshot.unit, money))
+                    })
+                    .collect();
+                if !amounts.is_empty() {
+                    amounts.join(" · ")
+                } else if group.error.is_empty() {
+                    crate::bridge::panel::PANEL_EMPTY_VALUE.to_owned()
+                } else {
+                    group.error.clone()
+                }
+            } else {
+                String::new()
+            };
             Some(QuotaBlockRow {
                 account_id: group.account_id,
                 plugin_id: data.account.plugin_id.clone(),
@@ -117,9 +143,11 @@ pub fn quota_block(accounts: &[AccountData], now: &Zoned, order: QuotaOrder) -> 
                 badge: group.badge,
                 color_index: group.color_index,
                 name: group.name,
+                account_name: data.account.label.clone(),
+                summary,
                 plan: group.plan,
-                five_hour,
-                weekly,
+                five_hour: first.map(|selected| selected.build(at)),
+                weekly: second.map(|selected| selected.build(at)),
                 error: Some(group.error).filter(|error| !error.is_empty()),
             })
         })
@@ -166,12 +194,12 @@ fn bar<'a>(
 }
 
 impl Selected<'_> {
-    fn build(self, label: String, minutes: u32, now: Timestamp) -> QuotaWindow {
+    fn build(self, now: Timestamp) -> QuotaWindow {
         let remaining = remaining_ppm(self.used_ppm);
         let expired = window_expired(self.snapshot, now);
         // 节奏刻度的位置：窗口剩余时间比例，与电量面板同口径
-        let tick = match (self.snapshot.resets_at, expired) {
-            (Some(reset), false) => {
+        let tick = match (self.snapshot.resets_at, self.snapshot.window_minutes) {
+            (Some(reset), Some(minutes)) if !expired && minutes > 0 => {
                 let left = reset.duration_since(now).as_secs_f32();
                 Some((left / (minutes as f32 * 60.0)).clamp(0.0, 1.0))
             }
@@ -188,7 +216,7 @@ impl Selected<'_> {
             Tone::Charge
         };
         QuotaWindow {
-            label,
+            label: window_label(self.snapshot),
             // 百分比向下取整，不高报剩余量。
             percent: format!("{}%", remaining / 10_000),
             countdown: self
@@ -230,27 +258,17 @@ pub(crate) fn fills(remaining_ppm: u32) -> Vec<f32> {
 }
 
 /// 距 `reset`（晚于 `now`）的倒计时：分钟向上取整，省略为零的高位单位。
-/// 完整文案带“后刷新”，紧凑文案只留时长；两者都由 i18n 给出。
-fn countdown(reset: Timestamp, now: Timestamp) -> Countdown {
+fn countdown(reset: Timestamp, now: Timestamp) -> String {
     let left = reset.duration_since(now);
     let seconds = left.as_secs() + i64::from(left.subsec_nanos() > 0);
     let total = (seconds + 59) / 60;
     let (days, hours, minutes) = (total / 1_440, total / 60 % 24, total % 60);
     if days > 0 {
-        Countdown {
-            full: crate::tr!("{}d {}h {}min 后刷新", days, hours, minutes),
-            short: crate::tr!("{}d {}h {}min", days, hours, minutes),
-        }
+        crate::tr!("{}d {}h {}min", days, hours, minutes)
     } else if hours > 0 {
-        Countdown {
-            full: crate::tr!("{}h {}min 后刷新", hours, minutes),
-            short: crate::tr!("{}h {}min", hours, minutes),
-        }
+        crate::tr!("{}h {}min", hours, minutes)
     } else {
-        Countdown {
-            full: crate::tr!("{}min 后刷新", minutes),
-            short: crate::tr!("{}min", minutes),
-        }
+        crate::tr!("{}min", minutes)
     }
 }
 
@@ -344,10 +362,12 @@ mod tests {
             )],
             &now(),
             QuotaOrder::Remaining,
+            None,
         )
         .rows;
-        assert_eq!(rows.len(), 2);
-        for (row, (name, five, week)) in rows
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].five_hour.as_ref().unwrap().label, "专用周额度");
+        for (row, (name, five, week)) in rows[1..]
             .iter()
             .zip([("乙组", "80%", "30%"), ("甲组", "90%", "40%")])
         {
@@ -358,9 +378,9 @@ mod tests {
     }
 
     #[test]
-    fn only_general_windows_are_listed_in_panel_order() {
+    fn all_accounts_are_listed_in_panel_order_with_general_windows_preferred() {
         let accounts = [
-            // 只有分模型周窗口与其他时长的窗口：不出现。
+            // 无通用窗口：按报告顺序取专用窗口。
             account(
                 1,
                 vec![
@@ -380,11 +400,13 @@ mod tests {
             ),
         ];
 
-        let block = quota_block(&accounts, &now(), QuotaOrder::Remaining);
+        let block = quota_block(&accounts, &now(), QuotaOrder::Remaining, None);
         assert!(block.has_accounts);
         let names: Vec<_> = block.rows.iter().map(|row| row.name.as_str()).collect();
-        assert_eq!(names, ["示例账户 3", "示例账户 2"]);
-        let first = &block.rows[0];
+        assert_eq!(names, ["示例账户 1", "示例账户 3", "示例账户 2"]);
+        assert_eq!(block.rows[0].five_hour.as_ref().unwrap().label, "Example");
+        assert_eq!(block.rows[0].weekly.as_ref().unwrap().label, "1天");
+        let first = &block.rows[1];
         assert_eq!(first.plugin_id, "synthetic-plugin");
         assert_eq!(first.plan, "示例套餐");
         assert_eq!(first.error, None);
@@ -394,23 +416,104 @@ mod tests {
         let weekly = first.weekly.as_ref().unwrap();
         assert_eq!(weekly.label, "周");
         assert_eq!(weekly.percent, "70%");
-        assert_eq!(block.rows[1].five_hour, None);
-        assert_eq!(block.rows[1].weekly.as_ref().unwrap().label, "周");
-        assert_eq!(block.rows[1].weekly.as_ref().unwrap().percent, "90%");
+        assert_eq!(block.rows[2].five_hour, None);
+        assert_eq!(block.rows[2].weekly.as_ref().unwrap().label, "周");
+        assert_eq!(block.rows[2].weekly.as_ref().unwrap().percent, "90%");
 
-        let manual = quota_block(&accounts, &now(), QuotaOrder::Manual);
-        assert_eq!(manual.rows[0].name, "示例账户 2");
+        let manual = quota_block(&accounts, &now(), QuotaOrder::Manual, None);
+        assert_eq!(manual.rows[0].name, "示例账户 1");
     }
 
     #[test]
-    fn no_accounts_differs_from_no_general_windows() {
+    fn no_accounts_differs_from_an_empty_report() {
         assert_eq!(
-            quota_block(&[], &now(), QuotaOrder::Remaining),
+            quota_block(&[], &now(), QuotaOrder::Remaining, None),
             QuotaBlock::default()
         );
-        let block = quota_block(&[account(1, Vec::new())], &now(), QuotaOrder::Remaining);
+        let block = quota_block(
+            &[account(1, Vec::new())],
+            &now(),
+            QuotaOrder::Remaining,
+            None,
+        );
         assert!(block.has_accounts);
-        assert!(block.rows.is_empty());
+        assert_eq!(block.rows.len(), 1);
+        assert_eq!(block.rows[0].summary, "—");
+        assert_eq!(block.rows[0].account_name, "示例账户 1");
+    }
+
+    #[test]
+    fn balance_rows_keep_report_order_and_use_the_tray_currency_and_error_phrases() {
+        let balance = |id: &str, amount: &str, unit| QuotaSnapshot {
+            used_ppm: None,
+            amount: Some(amount.parse().unwrap()),
+            unit,
+            ..window(id, id, 0, 0)
+        };
+        let mut funded = account(
+            1,
+            vec![
+                balance("balance:z", "2.5", Unit::Money(model::Currency::Usd)),
+                balance("balance:a", "1", Unit::Money(model::Currency::Cny)),
+                balance("balance:b", "1234", Unit::Credits),
+            ],
+        );
+        funded.state.as_mut().unwrap().error_kind = Some(QuotaErrorKind::Network);
+        let mut failed = account(2, vec![]);
+        failed.state.as_mut().unwrap().error_kind = Some(QuotaErrorKind::CredentialMissing);
+        let mut pending = account(3, vec![]);
+        pending.state = None;
+        let mut hidden = account(4, vec![]);
+        hidden.all_groups_hidden = true;
+        let accounts = [funded, failed, pending, hidden];
+        let rows = quota_block(
+            &accounts,
+            &now(),
+            QuotaOrder::Manual,
+            Some((Currency::Usd, None)),
+        )
+        .rows;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].account_name, "示例账户 1");
+        assert_eq!(rows[0].summary, "$2.50 · ¥1.00 · 1,234 积分");
+        assert_eq!(rows[0].error.as_deref(), Some("网络错误"));
+        assert_eq!(rows[1].summary, "凭据缺失");
+        assert_eq!(rows[1].account_name, "示例账户 2");
+        assert_eq!(rows[2].summary, "—");
+        assert!(rows[2].error.is_none());
+    }
+
+    #[test]
+    fn first_two_special_windows_in_report_order_take_precedence_over_balance() {
+        let mut open = window("z", "总额度", 0, 150_000);
+        open.window_minutes = None;
+        let mut entry = account(
+            9,
+            vec![
+                open,
+                window("y", "示例模型", 5_000, 600_000),
+                window("a", "不展示", 900, 200_000),
+                QuotaSnapshot {
+                    used_ppm: None,
+                    amount: Some("3".parse().unwrap()),
+                    unit: Unit::Credits,
+                    ..window("balance:abc", "积分", 0, 0)
+                },
+            ],
+        );
+        entry.state.as_mut().unwrap().error_kind = Some(QuotaErrorKind::Network);
+        let row = quota_block(&[entry], &now(), QuotaOrder::Manual, None)
+            .rows
+            .remove(0);
+        assert!(row.summary.is_empty());
+        assert_eq!(row.error.as_deref(), Some("网络错误"));
+        let first = row.five_hour.unwrap();
+        assert_eq!(
+            (first.label.as_str(), first.percent.as_str(), first.tick),
+            ("总额度", "85%", None)
+        );
+        assert!(first.countdown.is_some());
+        assert_eq!(row.weekly.unwrap().label, "示例模型");
     }
 
     #[test]
@@ -424,7 +527,7 @@ mod tests {
             (1_200_000, "0%"),
         ] {
             let accounts = [account(1, vec![window("5h", "5h", 300, used)])];
-            let block = quota_block(&accounts, &now(), QuotaOrder::Remaining);
+            let block = quota_block(&accounts, &now(), QuotaOrder::Remaining, None);
             let window = block.rows[0].five_hour.as_ref().unwrap();
             assert_eq!(window.percent, percent, "{used}");
         }
@@ -434,7 +537,7 @@ mod tests {
     fn segments_light_up_from_the_left_with_a_partial_boundary_segment() {
         // 剩余 35%：第一段满、第二段四成，其余熄灭
         let accounts = [account(1, vec![window("5h", "5h", 300, 650_000)])];
-        let block = quota_block(&accounts, &now(), QuotaOrder::Remaining);
+        let block = quota_block(&accounts, &now(), QuotaOrder::Remaining, None);
         let fills = &block.rows[0].five_hour.as_ref().unwrap().fills;
         assert_eq!(fills.len(), 4);
         assert_eq!(&fills[..], &[1.0, 0.4, 0.0, 0.0]);
@@ -452,7 +555,7 @@ mod tests {
         ];
         for (used, expected) in cases {
             let accounts = [account(1, vec![window("5h", "5h", 300, used)])];
-            let block = quota_block(&accounts, &now(), QuotaOrder::Remaining);
+            let block = quota_block(&accounts, &now(), QuotaOrder::Remaining, None);
             let fills = &block.rows[0].five_hour.as_ref().unwrap().fills;
             assert_eq!(&fills[..], &expected[..], "{used}");
         }
@@ -467,7 +570,7 @@ mod tests {
             (950_000, Tone::Low),
         ] {
             let accounts = [account(1, vec![window("5h", "5h", 300, used)])];
-            let block = quota_block(&accounts, &now(), QuotaOrder::Remaining);
+            let block = quota_block(&accounts, &now(), QuotaOrder::Remaining, None);
             let mine = block.rows[0].five_hour.as_ref().unwrap();
             let panel = &quota_groups(&accounts, &now(), QuotaOrder::Remaining)[0].windows[0];
 
@@ -486,21 +589,15 @@ mod tests {
 
     #[test]
     fn countdown_omits_leading_zero_units_and_rounds_minutes_up() {
-        for (seconds, full, short) in [
-            (1, "1min 后刷新", "1min"),
-            (30 * 60, "30min 后刷新", "30min"),
-            (59 * 60 + 1, "1h 0min 后刷新", "1h 0min"),
-            (2 * 3_600 + 30 * 60, "2h 30min 后刷新", "2h 30min"),
-            (86_400, "1d 0h 0min 后刷新", "1d 0h 0min"),
-            (
-                5 * 86_400 + 2 * 3_600 + 29 * 60 + 1,
-                "5d 2h 30min 后刷新",
-                "5d 2h 30min",
-            ),
+        for (seconds, expected) in [
+            (1, "1min"),
+            (30 * 60, "30min"),
+            (59 * 60 + 1, "1h 0min"),
+            (2 * 3_600 + 30 * 60, "2h 30min"),
+            (86_400, "1d 0h 0min"),
+            (5 * 86_400 + 2 * 3_600 + 29 * 60 + 1, "5d 2h 30min"),
         ] {
-            let countdown = countdown(after(seconds), now().timestamp());
-            assert_eq!(countdown.full, full, "{seconds}");
-            assert_eq!(countdown.short, short, "{seconds}");
+            assert_eq!(countdown(after(seconds), now().timestamp()), expected);
         }
     }
 
@@ -523,7 +620,7 @@ mod tests {
             (1_200_000, QuotaTier::Low),
         ] {
             let accounts = [account(1, vec![window("5h", "5h", 300, used)])];
-            let block = quota_block(&accounts, &now(), QuotaOrder::Remaining);
+            let block = quota_block(&accounts, &now(), QuotaOrder::Remaining, None);
             let mine = block.rows[0].five_hour.as_ref().unwrap();
             assert_eq!(mine.tier, tier, "{used}");
         }
@@ -538,7 +635,7 @@ mod tests {
         let mut data = account(1, vec![expired, open_ended]);
         data.state.as_mut().unwrap().error_kind = Some(QuotaErrorKind::CredentialExpired);
 
-        let row = quota_block(&[data], &now(), QuotaOrder::Remaining)
+        let row = quota_block(&[data], &now(), QuotaOrder::Remaining, None)
             .rows
             .remove(0);
         let five_hour = row.five_hour.unwrap();
@@ -560,7 +657,7 @@ mod tests {
         let current = window("secondary", "7d", 10_080, 600_000);
         let accounts = [account(1, vec![old, current])];
 
-        let block = quota_block(&accounts, &now(), QuotaOrder::Remaining);
+        let block = quota_block(&accounts, &now(), QuotaOrder::Remaining, None);
         let weekly = block.rows[0].weekly.as_ref().unwrap();
         assert_eq!(weekly.label, "周");
         assert_eq!(weekly.percent, "40%");

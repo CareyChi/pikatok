@@ -204,6 +204,7 @@ export global PricingData {
     in-out property <[string]> basis_options: ["prompt_total", "input_only"];
     in-out property <[string]> service_tier_options: ["标准", "快速"];
     in property <[string]> weekday_labels: ["一", "二", "三", "四", "五", "六", "日"];
+    in property <bool> edit_match_custom: false;
     in-out property <string> edit_matches: "";
     in-out property <string> edit_source_url: "";
     in-out property <string> edit_checked: "";
@@ -255,6 +256,7 @@ export global PricingData {
     callback edit_provider_changed(string);
     callback edit_currency_changed(int);
     callback edit_basis_changed(int);
+    callback edit_match_custom_changed(bool);
     callback edit_matches_changed(string);
     callback edit_source_url_changed(string);
     callback edit_checked_changed(string);
@@ -1193,6 +1195,8 @@ component PriceGroupSection {
 }
 
 component PricingEditor {
+    private property <length> short_select_width: 140px;
+
     VerticalLayout {
         spacing: Theme.zero;
 
@@ -1356,13 +1360,14 @@ component PricingEditor {
                             VerticalLayout {
                                 spacing: Theme.space_4;
                                 alignment: start;
-                                width: 140px;
+                                width: root.short_select_width;
                                 horizontal-stretch: 0;
                                 FieldLabel { text: @tr("币种"); }
                                 Select {
-                                    width: 140px;
+                                    width: root.short_select_width;
                                     text: PricingData.edit_currency_text;
                                     options: PricingData.currency_options;
+                                    owner-key: "currency:\{PricingData.edit_id}";
                                     selected_index: PricingData.edit_currency_index;
                                     enabled: !PricingData.saving;
                                     activated(idx) => {
@@ -1381,6 +1386,7 @@ component PricingEditor {
                                     width: 180px;
                                     text: PricingData.edit_basis_text;
                                     options: PricingData.basis_options;
+                                    owner-key: "basis:\{PricingData.edit_id}";
                                     selected_index: PricingData.edit_basis_index;
                                     enabled: !PricingData.saving;
                                     activated(idx) => {
@@ -1409,12 +1415,30 @@ component PricingEditor {
                         VerticalLayout {
                             spacing: Theme.space_4;
                             FieldLabel { text: @tr("匹配规则"); }
-                            TextField {
-                                text: PricingData.edit_matches;
-                                placeholder: "model-name, model-name-*";
-                                enabled: !PricingData.saving;
-                                edited(val) => {
-                                    PricingData.edit_matches_changed(val);
+                            HorizontalLayout {
+                                spacing: Theme.space_12;
+                                Select {
+                                    width: root.short_select_width;
+                                    text: PricingData.edit_match_custom ? @tr("自定义") : @tr("默认");
+                                    options: [@tr("默认"), @tr("自定义")];
+                                    owner-key: "match:\{PricingData.edit_id}";
+                                    selected_index: PricingData.edit_match_custom ? 1 : 0;
+                                    enabled: !PricingData.saving;
+                                    activated(idx) => {
+                                        PricingData.edit_match_custom_changed(idx == 1);
+                                    }
+                                }
+                                if !PricingData.edit_match_custom : TextField {
+                                    enabled: false;
+                                    text: @tr("按品牌、系列、版本和规格自动识别");
+                                }
+                                if PricingData.edit_match_custom : TextField {
+                                    text <=> PricingData.edit_matches;
+                                    placeholder: "model-name, model-name-*";
+                                    enabled: !PricingData.saving;
+                                    edited(val) => {
+                                        PricingData.edit_matches_changed(val);
+                                    }
                                 }
                             }
                             FieldError { text: PricingData.edit_matches_error; }
@@ -1498,13 +1522,14 @@ component PricingEditor {
                                 VerticalLayout {
                                     spacing: Theme.space_4;
                                     alignment: start;
-                                    width: 140px;
+                                    width: root.short_select_width;
                                     horizontal-stretch: 0;
                                     FieldLabel { text: @tr("服务层级"); }
                                     Select {
-                                        width: 140px;
+                                        width: root.short_select_width;
                                         text: group.service_tier_text;
                                         options: PricingData.service_tier_options;
+                                        owner-key: "tier:\{PricingData.edit_id}:\{gidx}:\{group.from_date}:\{PricingData.edit_groups.length}";
                                         selected_index: group.service_tier_index;
                                         enabled: !PricingData.saving;
                                         activated(idx) => {

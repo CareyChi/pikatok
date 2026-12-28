@@ -482,7 +482,7 @@ fn apply_labels(ascii: bool, markers: bool) {
             ("刷新".into(), "REF".into()),
             ("配置".into(), "CFG".into()),
             ("币种".into(), "CUR".into()),
-            ("外观".into(), "APP".into()),
+            ("外观与语言".into(), "APP".into()),
             ("启动".into(), "RUN".into()),
             ("数据".into(), "DAT".into()),
             ("关于".into(), "ABT".into()),
@@ -599,6 +599,8 @@ fn seed_main_data(main: &MainWindow, use_ascii: bool) {
         badge: "AC".into(),
         plugin_id: "".into(),
         color_index: 0,
+        account_name: account_name.into(),
+        summary: Default::default(),
         hover_text: account_name.into(),
         error: "".into(),
         five_hour: QuotaWindowView {
@@ -606,7 +608,6 @@ fn seed_main_data(main: &MainWindow, use_ascii: bool) {
             label: five_label.into(),
             percent: "80%".into(),
             countdown: five_cd.into(),
-            countdown_short: "2H".into(),
             fills: ModelRc::from(Rc::new(VecModel::from(vec![1.0, 1.0, 1.0, 0.2]))),
             tier: QuotaBlockTier::Ok,
             tone: QuotaBlockTone::Charge,
@@ -617,7 +618,6 @@ fn seed_main_data(main: &MainWindow, use_ascii: bool) {
             label: wk_label.into(),
             percent: "60%".into(),
             countdown: wk_cd.into(),
-            countdown_short: "3D".into(),
             fills: ModelRc::from(Rc::new(VecModel::from(vec![1.0, 1.0, 0.4, 0.0]))),
             tier: QuotaBlockTier::Mid,
             tone: QuotaBlockTone::Charge,
@@ -718,6 +718,7 @@ fn seed_main_data(main: &MainWindow, use_ascii: bool) {
         group: PluginGroup::Found,
         group_head: true,
         notice: "".into(),
+        language: false,
         has_usage: true,
     }]))));
 
@@ -1771,7 +1772,16 @@ fn check_settings_pages(main: &MainWindow, scale: f32, sample: &str) {
 
     // 设置导航项：x=8..112，起始 y=88，每项高 28，间距 4
     let nav_names = [
-        "插件", "账户", "提醒", "刷新", "配置", "币种", "外观", "启动", "数据", "关于",
+        "插件",
+        "账户",
+        "提醒",
+        "刷新",
+        "配置",
+        "币种",
+        "外观与语言",
+        "启动",
+        "数据",
+        "关于",
     ];
     for (i, name) in nav_names.iter().enumerate() {
         let y0 = 88.0 + i as f32 * 32.0;

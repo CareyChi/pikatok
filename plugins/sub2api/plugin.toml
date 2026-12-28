@@ -47,7 +47,7 @@ currency = "USD"
 
 [[quota.report.window]]
 id = "quota"
-label = "密钥总额度"
+label = "总额度"
 optional = true
 used = { response = "usage", path = "/quota/used" }
 limit = { response = "usage", path = "/quota/limit" }

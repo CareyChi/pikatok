@@ -488,6 +488,9 @@ component TableRow inherits Rectangle {
         + root.model-icon-target * (1 - root.model-icon-motion-weight);
     private property <bool> model-icon-eligible: root.item.model_plugin_id != "" && root.reveal == 0
         && !root.loading_row && root.old-fade > 0;
+    // 会话标题、模型汇总与请求共用同一列起点，截断宽度扣除同一段动画占位。
+    private property <length> name-content-x: root.cols.name_x
+        + (root.summary ? (Theme.space_16 - root.cols.name_x) * root.sidebar-slide : root.slide_x);
     private property <length> model-icon-size: Theme.font_size_sm + 2px;
     private property <length> model-icon-space: root.model-icon-eligible ? (root.model-icon-size + 6px) * root.model-icon-progress : 0px;
     private property <bool> model-tip-on: root.model-icon-eligible && !root.item.suppress_model_icon && root.item.model_plugins != ""
@@ -667,7 +670,7 @@ component TableRow inherits Rectangle {
             overflow: elide;
         }
         CenterText {
-            x: root.cols.name_x + root.model-icon-space + (Theme.space_16 - root.cols.name_x) * root.sidebar-slide;
+            x: root.name-content-x + root.model-icon-space;
             y: 24px * root.sidebar-drop;
             width: max(0px, root.cols.name_w + (root.side-text-w - root.cols.name_w) * root.sidebar-slide - root.model-icon-space);
             height: root.row-content-h + (22px - root.row-content-h) * root.sidebar-drop;
@@ -824,7 +827,7 @@ component TableRow inherits Rectangle {
             text: root.item.date_text;
         }
         Cell {
-            x: root.cols.name_x + root.slide_x + root.model-icon-space;
+            x: root.name-content-x + root.model-icon-space;
             y: Theme.zero;
             width: max(0px, root.cols.name_w - root.model-icon-space);
             height: parent.height;
@@ -952,7 +955,7 @@ component TableRow inherits Rectangle {
     }
 
     if root.model-icon-space > 0px && root.drawing-icon-id != "" : Rectangle {
-        x: root.cols.name_x + (root.summary ? 0px : root.slide_x);
+        x: root.name-content-x;
         width: root.model-icon-space;
         height: root.row-content-h;
         clip: true;
@@ -2489,12 +2492,6 @@ export component LedgerView inherits Rectangle {
             font-size: Theme.font_size_xs;
             font-family: Theme.font_mono;
             wrap: no-wrap;
-        }
-    }
-
-    RightClose {
-        show => {
-            LedgerData.handle_escape();
         }
     }
 }

@@ -16,6 +16,7 @@ import { SectionHeading, FieldText, ErrorText } from "currency.slint";
 export enum PluginGroup {
     found,
     missing,
+    language,
     failed,
 }
 
@@ -42,6 +43,7 @@ export struct PluginRow {
     color_index: int,
     version: string,
     origin: PluginOrigin,
+    language: bool,
     usage: bool,
     quota: bool,
     enabled: bool,
@@ -513,6 +515,11 @@ component PluginSummary inherits Rectangle {
     in property <int> list_id: 0;
     callback clicked();
 
+    // 所有行按当前翻译保留相同的能力列宽，包括不显示标签的行。
+    private property <length> capability_width: max(64px, max(language-measure.preferred-width, usage-quota-measure.preferred-width));
+    language-measure := DimText { visible: false; text: @tr("语言包"); wrap: no-wrap; }
+    usage-quota-measure := DimText { visible: false; text: @tr("用量 · 额度"); wrap: no-wrap; }
+
     horizontal-stretch: 1;
     min-width: 0px;
     forward-focus: i-focus;
@@ -677,8 +684,9 @@ component PluginSummary inherits Rectangle {
 
         // 固定宽度使各行的能力与来源对齐；不显示能力标签时保留列宽
         if root.show_tags: DimText {
-            width: 64px;
-            text: root.info.usage && root.info.quota ? @tr("用量 · 额度")
+            width: root.capability_width;
+            text: root.info.language ? @tr("语言包")
+                : root.info.usage && root.info.quota ? @tr("用量 · 额度")
                 : root.info.usage ? @tr("用量")
                 : root.info.quota ? @tr("额度")
                 : "";
@@ -686,7 +694,7 @@ component PluginSummary inherits Rectangle {
             overflow: elide;
         }
         if !root.show_tags: Rectangle {
-            width: 64px;
+            width: root.capability_width;
         }
 
         VerticalLayout {
@@ -1063,7 +1071,9 @@ component RootList inherits VerticalLayout {
         Select {
             width: 200px;
             options: PluginsData.root_ids;
-            selected_index <=> PluginsData.root_id_index;
+            owner-key: PluginsData.expanded_id;
+            selected_index: PluginsData.root_id_index;
+            activated(index) => { PluginsData.root_id_index = index; }
             text: self.options[self.selected_index];
             accessible-label: @tr("根目录 id");
             init => {
@@ -1287,6 +1297,7 @@ export component PluginList inherits VerticalLayout {
             SubHeading {
                 text: item.group == PluginGroup.found ? @tr("已安装")
                     : item.group == PluginGroup.missing ? @tr("未安装")
+                    : item.group == PluginGroup.language ? @tr("语言包")
                     : @tr("加载失败");
                 color: item.group == PluginGroup.failed ? Theme.low_text : Theme.text_dim;
             }

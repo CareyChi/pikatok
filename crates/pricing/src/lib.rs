@@ -13,7 +13,7 @@ mod update;
 pub use builtin::builtin_price_table;
 pub use calc::{CalcError, CalculatedPrice, calculate};
 mod model_name;
-pub use matching::{MatchKind, ModelMap, ModelMatch, PriceMatcher};
+pub use matching::{MatchKind, ModelMap, ModelMatch, PriceMatcher, global_key as model_id_key};
 pub use overrides::{ModelLink, OverrideData};
 pub use overrides::{
     OVERRIDES_FILE, RepricePlan, RequestCombo, billing_table_digests, load_overrides,
@@ -107,6 +107,12 @@ pub struct PriceModel {
     pub provider: String,
     pub currency: Currency,
     pub basis: Basis,
+    /// 用户覆盖省略了 `match`；合并后的有效名称不写回覆盖文件。
+    pub default_match: bool,
+    /// 此生效条目来自用户覆盖（运行时属性，不写入价格 JSON）。
+    pub user_override: bool,
+    /// 可被用户显式规则覆盖的内嵌插件补充别名（运行时属性）。
+    pub supplemental_matches: Vec<String>,
     pub matches: Vec<String>,
     /// 允许归一匹配的非通配规则。
     pub normalized_matches: Vec<String>,
@@ -161,14 +167,21 @@ struct RawTable {
 struct RawModel {
     id: String,
     name: String,
-    #[serde(rename = "match")]
-    matches: Vec<String>,
+    #[serde(rename = "match", default, deserialize_with = "present_matches")]
+    matches: Option<Vec<String>>,
     provider: String,
     currency: String,
     basis: String,
     source_url: Option<String>,
     checked: Option<String>,
     prices: Vec<RawPrice>,
+}
+
+// 缺省与显式 null 不同：只有缺省表示默认。
+fn present_matches<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Vec<String>>, D::Error> {
+    Vec::<String>::deserialize(input).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -367,6 +380,19 @@ pub(crate) fn parse_price_table_with_source(
     text: &str,
     require_source_url: bool,
 ) -> Result<PriceTable, PriceError> {
+    parse_table(text, require_source_url, !require_source_url)
+}
+
+/// 用户安装的插件仍须提供显式匹配规则，不参与归一；来源网址保持可选。
+pub fn parse_private_plugin_prices(text: &str) -> Result<PriceTable, PriceError> {
+    parse_table(text, false, false)
+}
+
+fn parse_table(
+    text: &str,
+    require_source_url: bool,
+    allow_default_match: bool,
+) -> Result<PriceTable, PriceError> {
     let raw: RawTable = serde_json::from_str(text).map_err(|source| PriceError::Json { source })?;
     let mut schedules = HashMap::new();
     for raw_s in raw.schedules {
@@ -395,10 +421,19 @@ pub(crate) fn parse_price_table_with_source(
         if raw.name.is_empty() {
             return Err(invalid(&raw.id, "name", &raw.name));
         }
-        if raw.matches.is_empty() {
-            return Err(invalid(&raw.id, "match", "[]"));
-        }
-        for pattern in &raw.matches {
+        let default_match = raw.matches.is_none();
+        let matches = match raw.matches {
+            Some(rules) if rules.is_empty() => return Err(invalid(&raw.id, "match", "[]")),
+            Some(rules) => rules,
+            None if allow_default_match => Vec::new(),
+            None => {
+                return Err(PriceError::MissingField {
+                    id: raw.id,
+                    field: "match",
+                });
+            }
+        };
+        for pattern in &matches {
             if pattern.is_empty()
                 || pattern
                     .find('*')
@@ -450,14 +485,21 @@ pub(crate) fn parse_price_table_with_source(
         })?;
         let checked = date(&raw.id, "checked", &checked)?;
         let groups = price_groups(&raw.id, raw.prices, &schedules)?;
-        let normalized_matches = crate::matching::trusted_normalized_rules(&raw.matches);
+        let normalized_matches = if require_source_url {
+            crate::matching::trusted_normalized_rules(&matches)
+        } else {
+            Vec::new()
+        };
         models.push(PriceModel {
             id: raw.id,
             name: raw.name,
             provider: raw.provider,
             currency,
             basis,
-            matches: raw.matches,
+            default_match,
+            user_override: false,
+            supplemental_matches: Vec::new(),
+            matches,
             normalized_matches,
             source_url,
             checked,
@@ -507,6 +549,19 @@ pub fn model_digest(model: &PriceModel) -> [u8; 32] {
     hash.update((matches.len() as u64).to_be_bytes());
     for value in matches {
         hash_string(&mut hash, &value);
+    }
+    if model.default_match {
+        hash.update(b"default-match-v1");
+        let mut names: Vec<_> = model
+            .normalized_matches
+            .iter()
+            .map(|s| s.to_lowercase())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        for name in names {
+            hash_string(&mut hash, &name);
+        }
     }
     hash.update(billing_model_digest(model));
     hash.finalize().into()

@@ -202,6 +202,7 @@ pub struct EditDraft {
     pub provider: String,
     pub currency: Currency,
     pub basis: Basis,
+    pub match_custom: bool,
     pub matches: String,
     pub source_url: String,
     pub checked: String,
@@ -659,13 +660,18 @@ impl PricingState {
         }
     }
 
-    fn check_refreshed_edit(&self, source: &str, target: Option<&str>) -> Result<(), String> {
+    fn check_refreshed_edit(
+        &self,
+        source: &str,
+        target: Option<&str>,
+        kind: super::OverrideSlotKind,
+    ) -> Result<(), String> {
         if (self.editor.is_some() || self.picker.is_some())
             && self.mapping.original != self.baseline
         {
             let current = super::parse_snapshot(self.mapping.original.as_deref())
                 .map_err(|e| crate::tr!("保存价格覆盖失败：{}", e))?;
-            super::check_edit_conflict(self.baseline.as_deref(), &current, source, target)?;
+            super::check_edit_conflict(self.baseline.as_deref(), &current, source, target, kind)?;
         }
         Ok(())
     }
@@ -678,7 +684,7 @@ impl PricingState {
         if self.override_error.is_some() {
             return Err(crate::tr!("保存价格覆盖失败：请先修复损坏的覆盖文件"));
         }
-        self.check_refreshed_edit(name, target.as_deref())?;
+        self.check_refreshed_edit(name, target.as_deref(), super::OverrideSlotKind::Follow)?;
         let mut next = pricing::OverrideData {
             prices: self.overrides.clone(),
             links: self.mapping.links.clone(),
@@ -716,13 +722,21 @@ impl PricingState {
             .collect()
     }
 
+    pub(super) fn raw_override(&self, id: &str) -> Option<&PriceModel> {
+        let key = pricing::model_id_key(id);
+        self.overrides
+            .models
+            .iter()
+            .find(|m| pricing::model_id_key(&m.id) == key)
+    }
+
     /// 判断某个模型 id 的来源（内置 / 覆盖内置 / 自定义新增）。
     pub fn model_origin(&self, id: &str) -> ModelOrigin {
         if self.private_rows.contains_key(id) {
             return ModelOrigin::Plugin;
         }
         let in_builtin = self.builtin.models.iter().any(|m| m.id == id);
-        let in_override = self.overrides.models.iter().any(|m| m.id == id);
+        let in_override = self.raw_override(id).is_some();
         match (in_builtin, in_override) {
             (true, true) => ModelOrigin::Overridden,
             (true, false) => ModelOrigin::Builtin,
@@ -860,7 +874,14 @@ impl PricingState {
         }
         if let Some(model) = self.selected_model().cloned() {
             self.begin_edit();
-            self.editor = Some(EditDraft::from_price_model(&model));
+            let mut draft = EditDraft::from_price_model(&model);
+            if let Some(raw) = self.raw_override(&model.id) {
+                draft.id.clone_from(&raw.id);
+                draft.match_custom = !raw.default_match;
+            } else {
+                draft.match_custom = false;
+            }
+            self.editor = Some(draft);
             self.editor_errors = EditValidationErrors::default();
             self.save_error = None;
         }
@@ -886,11 +907,19 @@ impl PricingState {
             return None;
         }
         let draft = self.editor.as_ref()?;
-        if let Err(error) = self.check_refreshed_edit(draft.id.trim(), None) {
+        if let Err(error) =
+            self.check_refreshed_edit(draft.id.trim(), None, super::OverrideSlotKind::Price)
+        {
             self.save_error = Some(error);
             return None;
         }
-        let (model, errors) = validate_draft(draft, &self.effective, &self.builtin);
+        let (mut model, mut errors) = validate_draft(draft, &self.effective, &self.builtin);
+        // 同一规范价格槽不能静默覆盖已有用户记录。下层仅精确匹配的
+        // 模型不同：从未定价日志名新增时，允许显式建立该名称的默认覆盖。
+        if draft.is_new && self.raw_override(draft.id.trim()).is_some() {
+            errors.id = crate::tr!("模型 ID 已存在");
+            model = None;
+        }
         self.editor_errors = errors;
         let Some(model) = model else {
             self.save_error = None;
@@ -917,7 +946,7 @@ impl PricingState {
         if self.override_error.is_some() {
             return Err(crate::tr!("保存价格覆盖失败：请先修复损坏的覆盖文件"));
         }
-        if !self.overrides.models.iter().any(|m| m.id == id) {
+        if self.raw_override(id).is_none() {
             return Err(crate::tr!("保存价格覆盖失败：该模型没有用户覆盖"));
         }
         let next_overrides = remove_override(&self.overrides, id);
@@ -1044,6 +1073,7 @@ impl EditDraft {
             provider: provider.to_owned(),
             currency: Currency::Usd,
             basis: Basis::PromptTotal,
+            match_custom: false,
             matches: model_name.to_owned(),
             source_url: String::new(),
             checked: today_str.clone(),
@@ -1109,6 +1139,7 @@ impl EditDraft {
             provider: model.provider.clone(),
             currency: model.currency,
             basis: model.basis,
+            match_custom: !model.default_match,
             matches: model.matches.join(", "),
             source_url: model.source_url.clone(),
             checked: model.checked.to_string(),
@@ -1129,10 +1160,11 @@ pub fn upsert_override(overrides: &PriceTable, model: PriceModel) -> PriceTable 
 
 /// 从覆盖表中移除指定 `id` 的模型条目。
 pub fn remove_override(overrides: &PriceTable, id: &str) -> PriceTable {
+    let key = pricing::model_id_key(id);
     let models = overrides
         .models
         .iter()
-        .filter(|item| item.id != id)
+        .filter(|item| pricing::model_id_key(&item.id) != key)
         .cloned()
         .collect();
     PriceTable { models }
@@ -1268,24 +1300,35 @@ pub fn validate_draft(
 
     let provider = draft.provider.trim().to_owned();
 
-    let matches: Vec<String> = draft
-        .matches
-        .split([',', '\n'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect();
-
-    if matches.is_empty() {
-        errors.matches = crate::tr!("至少填写一条匹配规则");
+    let matches: Vec<String> = if draft.match_custom {
+        draft
+            .matches
+            .split([',', '\n'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
     } else {
+        Vec::new()
+    };
+
+    if draft.match_custom && matches.is_empty() {
+        errors.matches = crate::tr!("至少填写一条匹配规则");
+    } else if draft.match_custom {
         let mut other_patterns: HashMap<String, &str> = HashMap::new();
+        let key = pricing::model_id_key(&id);
         for model in &effective.models {
-            if !draft.is_new && model.id == id {
+            if model.default_match || (!draft.is_new && pricing::model_id_key(&model.id) == key) {
                 continue;
             }
             for pattern in &model.matches {
-                other_patterns.insert(pattern.to_lowercase(), model.id.as_str());
+                if !model
+                    .supplemental_matches
+                    .iter()
+                    .any(|rule| rule.eq_ignore_ascii_case(pattern))
+                {
+                    other_patterns.insert(pattern.to_lowercase(), model.id.as_str());
+                }
             }
         }
         for pattern in &matches {
@@ -1559,6 +1602,9 @@ pub fn validate_draft(
         currency: draft.currency,
         basis: draft.basis,
         matches,
+        default_match: !draft.match_custom,
+        user_override: false,
+        supplemental_matches: Vec::new(),
         normalized_matches: Vec::new(),
         source_url,
         checked: checked.expect("已校验日期合法"),

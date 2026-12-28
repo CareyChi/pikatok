@@ -452,6 +452,7 @@ component ExtraRow inherits VerticalLayout {
             Select {
                 width: 88px;
                 options: [@tr("文本"), "JSON"];
+                owner-key: "extra:\{ProfilesData.client_index}:\{root.index}:\{root.info.name}";
                 selected_index: root.info.json ? 1 : 0;
                 text: root.info.json ? "JSON" : @tr("文本");
                 accessible-label: @tr("额外项 {} 类型", root.index + 1);

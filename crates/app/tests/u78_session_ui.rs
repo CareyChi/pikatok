@@ -1017,10 +1017,24 @@ fn verify(screen: &Screen, scale: f32, mode: ThemeMode, wh: (u32, u32), out: Opt
     );
     key(&w, Key::Escape);
     assert_eq!(close_count.get(), 3, "点击正文文本框后 Esc 仍应关闭详情");
-    // 右键在正文文本框、侧栏按钮组、目录栏与关闭按钮上都与 Esc 同效，且不触发切换。
+    // 阅读器内外的右键均走 Esc；点击标题不会同时触发设置页的开发者手势。
+    let title_clicks = Rc::new(Cell::new(0));
+    w.on_title_right_clicked({
+        let clicks = title_clicks.clone();
+        move || clicks.set(clicks.get() + 1)
+    });
+    let theme = w.global::<Theme>();
+    let title = theme.get_titlebar_height();
+    let clients = theme.get_client_bar_height();
+    let center_x = wh.0 as f32 / 2.;
+
     steps.borrow_mut().clear();
     choice.set(None);
     for (index, (x, y)) in [
+        (center_x, title / 2.),
+        (48., title / 2.),
+        (48., title + clients / 2.),
+        (48., title + clients + theme.get_range_row_height() / 2.),
         (opened.side + 260., opened.overlay + 140.),
         (opened.group_x + 16., opened.group_y + 13.),
         (opened.group_x + 60., opened.overlay + 80.),
@@ -1034,6 +1048,7 @@ fn verify(screen: &Screen, scale: f32, mode: ThemeMode, wh: (u32, u32), out: Opt
         assert_eq!(close_count.get(), 4 + index, "右键 ({x}, {y}) 应关闭详情");
     }
     assert!(steps.borrow().is_empty() && choice.get().is_none());
+    assert_eq!(title_clicks.get(), 0);
     d.set_opened(false);
     screen.draw();
     screen.advance(360);
@@ -1133,6 +1148,14 @@ fn verify(screen: &Screen, scale: f32, mode: ThemeMode, wh: (u32, u32), out: Opt
         assert_eq!(choice.get(), Some(LedgerDimension::Request));
         app::i18n::apply(None);
     }
+    d.set_opened(false);
+    w.set_settings_open(true);
+    screen.draw();
+    for _ in 0..7 {
+        right_click(&w, center_x, title / 2.);
+    }
+    assert_eq!(title_clicks.get(), 7, "未打开详情时标题应收到每次右键");
+    assert_eq!(close_count.get(), count);
     w.hide().unwrap();
 }
 

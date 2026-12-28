@@ -1042,24 +1042,31 @@ impl Ledger {
             (group.timed_duration_ms > 0).then_some(group.timed_duration_ms),
         );
 
-        let mut plugins: Vec<_> = group.plugin_tokens.iter().collect();
-        plugins.sort_unstable_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-        let top_plugin = plugins
-            .first()
-            .map(|(id, _)| id.as_str())
-            .unwrap_or("")
-            .to_owned();
-        let names = plugins
-            .into_iter()
-            .map(|(id, _)| self.plugin_metas.get(id).name)
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let (top_plugin, names) = match &group.target {
+            GroupExpandTarget::Session(Some(plugin), _) => {
+                (plugin.as_str(), self.plugin_metas.get(plugin).name)
+            }
+            GroupExpandTarget::Models(_) => {
+                let mut plugins: Vec<_> = group.plugin_tokens.iter().collect();
+                plugins.sort_unstable_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+                let top = plugins.first().map_or("", |&(id, _)| id.as_str());
+                let names = plugins
+                    .into_iter()
+                    .map(|(id, _)| self.plugin_metas.get(id).name)
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                (top, names)
+            }
+            GroupExpandTarget::Session(None, _) | GroupExpandTarget::Project(_) => {
+                ("", String::new())
+            }
+        };
         LedgerRequestItem {
             hit_rate_text: hit_rate(&group.totals.tokens).into(),
             layout_locked: false,
             suppress_model_icon: false,
             layout_dimension: to_ui_dimension(self.dimension),
-            model_plugin_badge: self.plugin_metas.get(&top_plugin).badge.into(),
+            model_plugin_badge: self.plugin_metas.get(top_plugin).badge.into(),
             model_plugin_id: top_plugin.into(),
             model_plugins: names.into(),
             row_kind: 0,

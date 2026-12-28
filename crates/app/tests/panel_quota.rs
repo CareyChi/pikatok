@@ -184,8 +184,8 @@ fn windows_get_tone_tick_percent_and_reset_text() {
     assert_eq!(
         rows,
         [
-            ("1小时", "0%", Tone::Low, "0:30 后"),
-            ("5小时", "38%", Tone::Ahead, "2:14 后"),
+            ("1小时", "0%", Tone::Low, "30min"),
+            ("5小时", "38%", Tone::Ahead, "2h14min"),
             ("周", "71%", Tone::Charge, "周四"),
             ("30天", "90%", Tone::Charge, "12月27日"),
         ]
@@ -198,6 +198,38 @@ fn windows_get_tone_tick_percent_and_reset_text() {
     assert_eq!(group.windows[1].tier(), QuotaTier::Ahead);
     let tick = group.windows[1].tick.unwrap();
     assert!((tick - 134.0 / 300.0).abs() < 1e-4, "{tick}");
+}
+
+#[test]
+fn tray_reset_rounds_up_before_choosing_duration_or_calendar() {
+    for (millis, expected) in [
+        (1, "1min"),
+        (60_001, "2min"),
+        (59 * 60_000 + 1, "1h"),
+        (2 * 3_600_000, "2h"),
+        (2 * 3_600_000 + 32 * 60_000, "2h32min"),
+        (23 * 3_600_000 + 59 * 60_000, "23h59min"),
+        (23 * 3_600_000 + 59 * 60_000 + 1, "周二"),
+        (24 * 3_600_000, "周二"),
+    ] {
+        let mut row = window("5h", 500_000, 300, 0);
+        row.resets_at = Some(now().timestamp() + SignedDuration::from_millis(millis));
+        let groups = quota_groups(&[data(1, "示例", vec![row])], &now(), QuotaOrder::Remaining);
+        assert_eq!(groups[0].windows[0].reset, expected, "{millis} ms");
+    }
+
+    let midnight = date(2026, 12, 7)
+        .at(0, 0, 0, 0)
+        .to_zoned(TimeZone::UTC)
+        .unwrap();
+    let mut row = window("5h", 500_000, 300, 0);
+    row.resets_at = Some(midnight.timestamp() + SignedDuration::from_millis(86_399_999));
+    let groups = quota_groups(
+        &[data(1, "示例", vec![row])],
+        &midnight,
+        QuotaOrder::Remaining,
+    );
+    assert_eq!(groups[0].windows[0].reset, "24h");
 }
 
 #[test]
@@ -704,7 +736,7 @@ fn set_single_window(panel: &PanelWindow, ratio: f32) {
         tier: QuotaBlockTier::Ok,
         tone: QuotaTone::Charge,
         percent: format!("{}%", (ratio * 100.0).round() as u32).into(),
-        reset: "1:00 后".into(),
+        reset: "23h59min".into(),
         exhausted: false,
     };
     let group = QuotaGroup {
@@ -750,7 +782,7 @@ fn quota_bar_has_no_tick_graphic_below_it() {
     // 用 100% 满条定位四段条的左端与底边。
     set_single_window(&panel, 1.0);
     let full = render_panel_buffer_scaled(&software, SCALE);
-    let (bar_mid_y, bar_left, _) = (0..height)
+    let (bar_mid_y, bar_left, rendered_width) = (0..height)
         .filter_map(|y| {
             let row = &full[y * width..(y + 1) * width];
             let first = row.iter().position(|&pixel| is_ok(pixel))?;
@@ -759,6 +791,12 @@ fn quota_bar_has_no_tick_graphic_below_it() {
         })
         .max_by_key(|&(_, _, span)| span)
         .expect("未找到满格额度条");
+    // 左侧 16px 外距、28px 行缩进、54px 周期列和 8px 列间距。
+    assert!(bar_left.abs_diff(106 * SCALE) <= 1, "bar left={bar_left}");
+    assert!(
+        rendered_width.abs_diff(bar_width) <= 2,
+        "bar width={rendered_width}"
+    );
     let bar_bottom = (bar_mid_y..height)
         .take_while(|&y| is_ok(full[y * width + bar_left + 10 * SCALE]))
         .last()
@@ -768,6 +806,39 @@ fn quota_bar_has_no_tick_graphic_below_it() {
     for ratio in [0.00_f32, 0.25_f32, 0.50_f32, 0.56_f32, 0.75_f32, 1.00_f32] {
         set_single_window(&panel, ratio);
         let buffer = render_panel_buffer_scaled(&software, SCALE);
+
+        if ratio == 0.0 {
+            // 100% 的右两位必须保留同列右对齐的 0% 字形，左边还须有两位数；
+            // 若空间不足省略末尾，右两位的像素便不会相等。
+            let x0 = bar_left + bar_width + 8 * SCALE;
+            let x1 = width - (16 + 72 + 8) * SCALE;
+            let ys = bar_mid_y - 8 * SCALE..bar_mid_y + 8 * SCALE;
+            let suffix = (x0..x1)
+                .find(|&x| {
+                    ys.clone()
+                        .any(|y| rgb_dist(buffer[y * width + x], surface) > 16.0)
+                })
+                .expect("百分比列应显示 0%");
+            let mut common = 0;
+            let mut total = 0;
+            for y in ys.clone() {
+                for x in suffix..x1 {
+                    let i = y * width + x;
+                    let in_short = rgb_dist(buffer[i], surface) > 16.0;
+                    let in_full = rgb_dist(full[i], surface) > 16.0;
+                    common += usize::from(in_short && in_full);
+                    total += usize::from(in_short || in_full);
+                }
+            }
+            assert!(common * 10 >= total * 9, "100% 不应截断 0% 后缀");
+            let prefix = (x0..suffix)
+                .find(|&x| {
+                    ys.clone()
+                        .any(|y| rgb_dist(full[y * width + x], surface) > 16.0)
+                })
+                .expect("100% 应在 0% 之前显示前两位");
+            assert!(suffix - prefix > 10 * SCALE, "百分比列未留下两位数的宽度");
+        }
 
         let x_start = bar_left.saturating_sub(6 * SCALE);
         let x_end = (bar_left + bar_width + 6 * SCALE).min(width);

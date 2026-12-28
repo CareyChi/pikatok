@@ -548,6 +548,17 @@ fn apply_request(
             return Ok(quota_result(connection, account_id, result)?
                 .then_some(ChangeSignal::QuotaChanged { account_id }));
         }
+        WriteRequest::QuotaResultForAlert {
+            account_id,
+            report,
+            committed,
+        } => {
+            let (changed, report) =
+                crate::quota::apply_quota_result(connection, account_id, Ok(report))?;
+            // 普通无界通道；服务已停止时不等待接收方。
+            let _ = committed.send(report);
+            return Ok(changed.then_some(ChangeSignal::QuotaChanged { account_id }));
+        }
         WriteRequest::AccountSave(account) => {
             let id = save_account(connection, &account)?;
             Ok(ChangeSignal::AccountChanged { id })

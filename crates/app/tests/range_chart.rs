@@ -121,7 +121,7 @@ fn chart_metric_selection_switches_metric_property_and_bars() {
     assert_eq!(bars.row_data(0).unwrap().value_text, "28.0K");
     assert_eq!(window.get_chart_axis_max(), "28.0K");
 
-    // 百分比指标的纵坐标固定为 0、50%、100%
+    // 缓存命中率的纵坐标固定为 0、50%、100%
     assert!(apply_chart_metric(&window, &mut state, 3));
     assert_eq!(window.get_chart_metric(), 3);
     assert_eq!(window.get_chart_axis_half(), "50%");
@@ -259,7 +259,9 @@ fn monthly_aggregation_pools_ratio_numerator_and_denominator() {
         None,
     );
     assert_eq!(output.bars[0].value_text, "25%");
-    assert!((output.bars[0].ratio - 100.0 / 400.0).abs() < 1e-6);
+    assert_eq!(output.axis_max, "26%");
+    assert_eq!(output.axis_half, "13%");
+    assert!((output.bars[0].ratio - 25.0 / 26.0).abs() < 1e-6);
 }
 // 逐月推算固定 13 个月展示范围内的月初及其相对首列的周偏移。
 fn expected_heatmap_months(end: jiff::civil::Date) -> Vec<(i32, i32, String)> {

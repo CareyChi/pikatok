@@ -64,11 +64,6 @@ impl ChartMetric {
             _ => None,
         }
     }
-
-    /// 纵坐标是否固定为 0、50%、100%。
-    const fn is_share(self) -> bool {
-        matches!(self, Self::CacheHitRate | Self::OutputShare)
-    }
 }
 
 /// 单根柱的绘制数据。
@@ -183,11 +178,25 @@ pub fn build_hour_chart(
 }
 
 fn finish_chart(buckets: Vec<Bucket>, metric: ChartMetric, display: SettingsCurrency) -> ChartData {
-    let max_value = buckets
-        .iter()
-        .filter_map(|bucket| amount(&bucket.value))
-        .max()
-        .unwrap_or(0);
+    let max_value = match metric {
+        ChartMetric::OutputShare => buckets
+            .iter()
+            .filter_map(|bucket| match bucket.value {
+                DayValue::Share(part, whole) => {
+                    let steps = (u128::from(part) * 50).div_ceil(u128::from(whole));
+                    Some(2 * steps.clamp(1, 50) as i128)
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(2),
+        ChartMetric::CacheHitRate => 100,
+        _ => buckets
+            .iter()
+            .filter_map(|bucket| amount(&bucket.value))
+            .max()
+            .unwrap_or(0),
+    };
 
     let bars = buckets
         .into_iter()
@@ -201,10 +210,14 @@ fn finish_chart(buckets: Vec<Bucket>, metric: ChartMetric, display: SettingsCurr
         .collect();
 
     let axis = |value: i128| axis_text(value, metric, display);
-    let (axis_zero, axis_half, axis_max) = if metric.is_share() {
-        ("0".to_string(), "50%".to_string(), "100%".to_string())
-    } else {
-        (axis(0), axis((max_value + 1) / 2), axis(max_value))
+    let (axis_zero, axis_half, axis_max) = match metric {
+        ChartMetric::OutputShare => (
+            "0%".to_string(),
+            format!("{}%", max_value / 2),
+            format!("{max_value}%"),
+        ),
+        ChartMetric::CacheHitRate => ("0".to_string(), "50%".to_string(), "100%".to_string()),
+        _ => (axis(0), axis((max_value + 1) / 2), axis(max_value)),
     };
 
     ChartData {
@@ -941,7 +954,9 @@ fn ratio(value: &DayValue, max_value: i128) -> f32 {
         DayValue::Unknown => 0.0,
         DayValue::Money(nano) => share_of(*nano, max_value),
         DayValue::Count(count) => share_of(i128::from(*count), max_value),
-        DayValue::Share(part, whole) => (*part as f64 / *whole as f64) as f32,
+        DayValue::Share(part, whole) => {
+            share_of(i128::from(*part) * 100, i128::from(*whole) * max_value)
+        }
     }
 }
 
@@ -1488,7 +1503,7 @@ mod tests {
     }
 
     #[test]
-    fn share_metrics_keep_a_fixed_axis_and_have_no_value_without_a_denominator() {
+    fn cache_hit_axis_stays_fixed_and_share_metrics_need_a_denominator() {
         let series = vec![
             point(
                 date(2026, 12, 7),
@@ -1531,6 +1546,42 @@ mod tests {
         );
         assert_eq!(output.bars[0].value_text, "50%");
         assert_eq!(output.bars[1].value_text, "—");
+    }
+
+    #[test]
+    fn output_share_axis_rounds_visible_max_up_to_even_percent() {
+        for (output, midpoint, maximum, height) in [
+            (0, "1%", "2%", 0.0),
+            (110, "1%", "2%", 0.55),
+            (200, "1%", "2%", 1.0),
+            (201, "2%", "4%", 0.5025),
+            (750, "4%", "8%", 0.9375),
+            (10_000, "50%", "100%", 1.0),
+        ] {
+            let series = [
+                point(
+                    date(2026, 12, 7),
+                    1,
+                    0,
+                    tokens(10_000 - output, 0, 0, output),
+                    0,
+                    0,
+                ),
+                // 范围外的满柱不影响纵轴。
+                point(date(2026, 11, 30), 1, 0, tokens(0, 0, 0, 1), 0, 0),
+            ];
+            let chart = build_chart(
+                &series,
+                week(),
+                ChartMetric::OutputShare,
+                SettingsCurrency::Usd,
+                None,
+            );
+            assert_eq!(chart.axis_zero, "0%");
+            assert_eq!(chart.axis_half, midpoint);
+            assert_eq!(chart.axis_max, maximum);
+            assert!((chart.bars[0].ratio - height).abs() < 1e-6);
+        }
     }
 
     #[test]

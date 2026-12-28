@@ -189,9 +189,16 @@ export component SettingsView inherits Rectangle {
         PluginsData.notice_tip = "";
     }
 
+    appearance-label-measure := Text {
+        visible: false;
+        text: @tr("外观与语言");
+        font-family: Theme.font_ui;
+        font-size: Theme.font_size_md;
+    }
+
     HorizontalLayout {
         i-nav := Rectangle {
-            width: Theme.settings_nav_width;
+            width: max(Theme.settings_nav_width, appearance-label-measure.preferred-width + Theme.space_8 * 4);
             background: Theme.bg.mix(Theme.surface, Theme.shade);
             private property <bool> nav_ready: false;
             private property <length> sel_y: Theme.space_8 + root.active_section * (Theme.control_height + Theme.space_4);
@@ -272,7 +279,7 @@ export component SettingsView inherits Rectangle {
                     }
                 }
                 AnchorItem {
-                    label: @tr("外观");
+                    label: @tr("外观与语言");
                     selected: root.active_section == 6;
                     clicked => {
                         root.jump_to(i-appearance.y);

@@ -380,6 +380,12 @@ pub enum WriteRequest {
         account_id: i64,
         result: Result<QuotaReport, (QuotaErrorKind, String)>,
     },
+    /// 主动查询落库后才评估提醒；返回实际接受的观察项，而非迟到的原始报告。
+    QuotaResultForAlert {
+        account_id: i64,
+        report: QuotaReport,
+        committed: std::sync::mpsc::Sender<Option<QuotaReport>>,
+    },
     AccountSave(Account),
     AccountReorder {
         order: Vec<i64>,

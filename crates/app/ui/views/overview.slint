@@ -69,7 +69,6 @@ export component OverviewView inherits Rectangle {
     out property <length> drawer-height: i-drawer.height;
     out property <bool> drawer-visible: i-drawer.visible;
     out property <length> drawer-scroll-offset: i-drawer.scroll_offset;
-    out property <length> cost-heading-center-y: metric0.absolute-position.y - root.absolute-position.y + metric0.title-center-y;
     out property <length> quota-divider-x: i-top.x + i-divider.x;
     out property <length> quota-content-x: i-top.x + i-quota.x;
     out property <length> quota-content-y: i-top.absolute-position.y + i-quota.y - root.absolute-position.y;
@@ -485,11 +484,12 @@ export component OverviewView inherits Rectangle {
                 }
 
                 // 右 1/3：订阅额度块（与左块等高，账户放不下时块内滚动）
-                // 整块以读数标题的实际行中心定位；距分隔线 12，右侧和底部留白仍为 16。
+                // 上方行内边距已留 12；以 em 与大写字高的中值估算首行墨迹高度。
                 // 不裁剪：滚动条仍浮在右侧留白中，不占账户行的内容宽度。
                 i-quota := Rectangle {
                     x: i-divider.x + i-divider.width + Theme.space_12;
-                    y: metric0.title-center-y - Theme.control_height / 2;
+                    private property <length> title-ink-height: (i-title.font-size + Theme.cap_ui_em * i-title.font-size) / 2;
+                    y: (self.title-ink-height - Theme.control_height) / 2;
                     width: max(Theme.zero, parent.width - self.x);
                     height: max(Theme.zero, parent.height - self.y - Theme.space_4);
 

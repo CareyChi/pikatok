@@ -17,7 +17,59 @@ slint::slint! {
     import { SessionPanel, SessionData } from "../ui/views/session.slint";
     import { LedgerData } from "../ui/views/ledger.slint";
     import { FocusPolicy } from "../ui/widgets/focus_policy.slint";
-    export { MainWindow, PanelWindow, Theme, AboutData, AccountsData, AlertsData, PluginsData, SessionData, LedgerData, FocusPolicy }
+    import { Select, SelectPopupData, SelectPopupHost } from "../ui/widgets/select.slint";
+    export { MainWindow, PanelWindow, Theme, AboutData, AccountsData, AlertsData, PluginsData, SessionData, LedgerData, FocusPolicy, SelectPopupData }
+    export component SelectProbe inherits Window {
+        preferred-width: 1160px; preferred-height: 640px;
+        in property <[string]> rows;
+        in-out property <int> index: 19;
+        in-out property <int> page: 0;
+        in-out property <length> anchor-y: 350px;
+        in-out property <int> outside-clicks: 0;
+        in-out property <bool> open-second;
+        in-out property <bool> show-third;
+        in-out property <bool> suspended;
+        in-out property <string> row-id: "first";
+        in-out property <int> second-index: 1;
+        out property <bool> second-focused: second.focused;
+        out property <length> below-y: next-row.absolute-position.y;
+        out property <bool> mounted: portal.mounted;
+        out property <bool> field-focused: field.focused;
+        Rectangle { TouchArea { clicked => { root.outside-clicks += 1; } } }
+        // 仅允许绘制字段和后一行的父元素，浮层必须在父元素以外仍能滚动、点击。
+        Rectangle {
+            x: 48px; y: root.anchor-y; width: 160px; height: 52px; clip: true;
+            VerticalLayout {
+                spacing: 0px;
+                field := Select {
+                    owner-key: root.row-id;
+                    width: 160px;
+                    options: root.rows;
+                    selected_index: root.index;
+                    text: "field";
+                    activated(i) => { root.index = i; }
+                }
+                next-row := Rectangle { height: 24px; }
+            }
+        }
+        second := Select {
+            x: 320px; y: 88px; width: 160px;
+            options: root.rows; open <=> root.open-second;
+            selected_index: root.second-index;
+            text: self.options[self.selected_index];
+            activated(i) => { root.second-index = i; }
+        }
+        if root.show-third : Select {
+            x: 550px; y: 88px; width: 160px; options: root.rows;
+            selected_index: root.index;
+        }
+        portal := SelectPopupHost {
+            width: root.width; height: root.height;
+            page-key: root.page;
+            suspended: root.suspended;
+        }
+    }
+
     export component ReaderKeysProbe inherits Window {
         width: 1160px; height: 640px;
         forward-focus: keys;
@@ -94,7 +146,7 @@ impl Rig {
     }
 
     /// 按下与松手之间让事件循环走一轮，与真实指针一致；结束后指针离开窗口。
-    fn click(&self, window: &MainWindow, (x, y): (f32, f32)) {
+    fn click(&self, window: &impl ComponentHandle, (x, y): (f32, f32)) {
         let position = LogicalPosition::new(x, y);
         let button = PointerEventButton::Left;
         let target = window.window();
@@ -106,7 +158,7 @@ impl Rig {
         slint::platform::update_timers_and_animations();
     }
 
-    fn key(&self, window: &MainWindow, key: impl Into<slint::SharedString>) {
+    fn key(&self, window: &impl ComponentHandle, key: impl Into<slint::SharedString>) {
         let text = key.into();
         window
             .window()
@@ -202,7 +254,13 @@ fn clicks_leave_no_focus_and_escape_still_closes_settings() {
         rig.settle();
         rig.click(&window, (349.0, 130.0));
         rig.settle();
-        rig.click(&window, (349.0, 207.0));
+        rig.key(&window, Key::Escape);
+        assert!(window.get_settings_open(), "鼠标展开后 Esc 只能收起下拉");
+        assert!(!window.global::<SelectPopupData>().get_requested());
+        rig.click(&window, (349.0, 130.0));
+        rig.settle();
+        let popup = window.global::<SelectPopupData>();
+        rig.click(&window, (349.0, popup.get_panel_y() + 42.0 * 1.5));
         assert_eq!(selected.get(), 1, "应经下拉选中一项");
         assert_no_focus_frame(&rig, &window, "下拉");
         assert_escape_closes(&rig, &window, "下拉");
@@ -498,4 +556,267 @@ fn tab_focus_setting_updates_main_window_and_panel() {
     panel.set_tab_focus_enabled(enabled.developer.tab_focus);
     assert!(main.get_tab_focus_enabled());
     assert!(panel.get_tab_focus_enabled());
+}
+
+#[test]
+fn floating_select_flips_scrolls_and_never_moves_the_next_row() {
+    let rig = Rig::new();
+    let win = SelectProbe::new().unwrap();
+    win.set_rows(ModelRc::from(Rc::new(VecModel::from(
+        (0..32)
+            .map(|i| format!("item {i}").into())
+            .collect::<Vec<_>>(),
+    ))));
+    win.global::<Theme>().set_reduce_motion(true);
+    win.show().unwrap();
+    win.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    rig.settle();
+    let below = win.get_below_y();
+    // 软件渲染后的折线中点列：收起时笔尖向下，展开时向上，不能仅验证逻辑位。
+    let arrow_tip = |frame: &[[u8; 3]]| {
+        let bg = frame[364 * WIDTH as usize + 179];
+        let contrast = |y: usize| {
+            (187..189)
+                .map(|x| {
+                    frame[y * WIDTH as usize + x]
+                        .iter()
+                        .zip(bg)
+                        .map(|(&v, b)| i32::from(v.abs_diff(b)))
+                        .sum::<i32>()
+                })
+                .sum::<i32>()
+        };
+        (360..364).map(contrast).sum::<i32>() - (364..368).map(contrast).sum::<i32>()
+    };
+    assert!(arrow_tip(&rig.settle()) < 0);
+    let anchor = (100.0, 364.0);
+    rig.click(&win, anchor);
+    rig.settle();
+    let data = win.global::<SelectPopupData>();
+    let row = win.global::<Theme>().get_row_height_list();
+    assert!(win.get_mounted() && data.get_upwards());
+    assert!(arrow_tip(&rig.draw()) > 0);
+    assert_eq!(win.get_below_y(), below);
+    assert_eq!(data.get_panel_width(), 160.0);
+    assert!(data.get_panel_y() >= 0.0 && data.get_panel_height() < 32.0 * row);
+    let end = data.get_panel_y() + data.get_panel_height();
+    assert_eq!(end, data.get_field_y());
+    // 初始选择位于第 20 项，展开后应已滚入视口，而非总从第一个选项开始。
+    rig.click(&win, (100.0, end - row / 2.0));
+    rig.settle();
+    assert_eq!(data.get_choice_index(), 19);
+    assert!(!win.get_mounted() && win.get_field_focused());
+
+    // 在展开期间，异步布局变化移动触发字段，面板仍贴字段。
+    rig.click(&win, anchor);
+    rig.settle();
+    win.set_anchor_y(382.0);
+    rig.settle();
+    assert!(win.get_mounted() && data.get_upwards());
+    assert_eq!(data.get_panel_y() + data.get_panel_height(), 382.0);
+    assert_eq!(win.get_below_y(), below + 32.0);
+    win.set_anchor_y(350.0);
+    rig.settle();
+    rig.key(&win, Key::Escape);
+    rig.settle();
+    assert!(!win.get_mounted() && win.get_field_focused());
+
+    // 键盘打开后改用鼠标滚动，即使由窗口外层收起，也不留下键盘焦点框。
+    let focus = win.global::<FocusPolicy>();
+    focus.set_tab_enabled(true);
+    focus.set_by_pointer(false);
+    rig.key(&win, Key::Space);
+    rig.settle();
+    assert!(win.get_mounted() && focus.get_ring());
+    win.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(600.0, 100.0),
+        delta_x: 0.0,
+        delta_y: -100.0,
+    });
+    rig.settle();
+    assert!(!win.get_mounted() && win.get_field_focused() && !focus.get_ring());
+
+    rig.click(&win, anchor);
+    rig.settle();
+    let top = data.get_panel_y();
+    win.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(100.0, top + row),
+        delta_x: 0.0,
+        delta_y: 2000.0,
+    });
+    rig.settle();
+    rig.click(&win, (100.0, top + row / 2.0));
+    rig.settle();
+    assert_eq!(win.get_index(), 0, "裁剪父框外仍能滚动并选中第一项");
+
+    rig.click(&win, anchor);
+    rig.settle();
+    rig.click(&win, (600.0, 100.0));
+    rig.settle();
+    assert_eq!(win.get_outside_clicks(), 0, "首次外部点击不得落到下面");
+    assert!(!win.get_mounted());
+    rig.click(&win, (600.0, 100.0));
+    assert_eq!(win.get_outside_clicks(), 1);
+
+    rig.click(&win, anchor);
+    rig.settle();
+    win.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(false));
+    rig.settle();
+    assert!(!win.get_mounted(), "失焦后不应截住窗口输入");
+    win.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    rig.click(&win, anchor);
+    rig.settle();
+    win.set_page(1);
+    rig.settle();
+    assert!(!win.get_mounted());
+    win.global::<Theme>().set_reduce_motion(false);
+    rig.click(&win, anchor);
+    rig.settle();
+    rig.click(&win, anchor); // 开始关闭
+    rig.advance(60);
+    assert!(win.get_mounted() && !data.get_requested());
+    rig.click(&win, anchor); // 同一字段在收回中反向展开
+    rig.settle();
+    assert!(win.get_mounted() && data.get_requested());
+    win.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(600.0, 100.0),
+        delta_x: 0.0,
+        delta_y: -100.0,
+    });
+    rig.settle();
+    assert!(!win.get_mounted(), "外部滚轮只收起");
+    rig.click(&win, anchor);
+    rig.settle();
+    rig.screen.set_size(PhysicalSize::new(WIDTH, HEIGHT - 16));
+    rig.settle();
+    assert!(!win.get_mounted(), "原尺寸的浮层不能留在新窗口里");
+    assert_eq!(win.get_below_y(), below);
+}
+
+#[test]
+fn floating_select_tracks_its_live_field_and_current_options() {
+    use app::bridge::main_window::{select_field_lease, select_option_key};
+
+    let rig = Rig::new();
+    let win = SelectProbe::new().unwrap();
+    let popup = win.global::<SelectPopupData>();
+    popup.on_option_key(|rows| select_option_key(&rows));
+    let weak = win.as_weak();
+    popup.on_retain_field(move |id| {
+        let weak = weak.clone();
+        select_field_lease(id, move || {
+            if weak.upgrade().is_some() {
+                slint::Timer::single_shot(Duration::ZERO, move || {
+                    if let Some(window) = weak.upgrade() {
+                        let popup = window.global::<SelectPopupData>();
+                        if popup.get_ticket() == id {
+                            popup.invoke_dismiss();
+                        }
+                    }
+                });
+            }
+        })
+    });
+    let make_rows = || {
+        VecModel::from(
+            (0..32)
+                .map(|i| format!("row {i}").into())
+                .collect::<Vec<_>>(),
+        )
+    };
+    win.set_rows(ModelRc::new(make_rows()));
+    win.show().unwrap();
+    win.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    rig.settle();
+    let anchor = (100., 364.);
+    rig.click(&win, anchor);
+    rig.settle();
+    let same = Rc::new(make_rows());
+    win.set_rows(ModelRc::from(same.clone()));
+    rig.settle();
+    assert!(popup.get_requested(), "同内容的后台刷新不关列表");
+    same.set_row_data(7, "changed".into());
+    rig.settle();
+    assert!(!win.get_mounted(), "原模型的选项就地变更也应失效");
+
+    rig.click(&win, anchor);
+    rig.settle();
+    let old = win.get_index();
+    win.set_row_id("another".into());
+    popup.invoke_choose(3);
+    rig.settle();
+    assert!(!win.get_mounted());
+    assert_eq!(win.get_index(), old, "延迟选项不可写入复用同一位置的新行");
+
+    rig.click(&win, anchor);
+    rig.settle();
+    popup.invoke_choose(7);
+    popup.invoke_retract();
+    same.set_row_data(7, "replaced before dispatch".into());
+    rig.settle();
+    assert_eq!(win.get_index(), old, "收回时的新选项不能接收旧列表的点击");
+
+    rig.click(&win, anchor);
+    rig.settle();
+    rig.key(&win, Key::Escape);
+    rig.advance(30);
+    same.set_row_data(3, "new option".into());
+    rig.draw();
+    rig.click(&win, anchor);
+    rig.settle();
+    assert!(popup.get_requested());
+    assert_eq!(popup.get_rows().row_data(3).unwrap(), "new option");
+    rig.key(&win, Key::Escape);
+    rig.advance(30);
+    win.set_rows(ModelRc::default());
+    rig.draw();
+    rig.click(&win, anchor);
+    rig.settle();
+    assert!(!win.get_mounted(), "收回时清空，点击字段也不能复活旧列表");
+
+    win.set_rows(ModelRc::new(make_rows()));
+    rig.click(&win, anchor);
+    rig.settle();
+    let ticket_a = popup.get_ticket();
+    win.set_open_second(true);
+    rig.settle();
+    assert!(popup.get_requested() && popup.get_ticket() != ticket_a);
+    assert_eq!(popup.get_index(), 1);
+    rig.key(&win, Key::DownArrow);
+    rig.settle();
+    assert_eq!(win.get_second_index(), 2);
+    let pos = (
+        360.,
+        popup.get_panel_y() + 0.5 * win.global::<Theme>().get_row_height_list(),
+    );
+    rig.click(&win, pos);
+    rig.settle();
+    assert_eq!(win.get_second_index(), 0, "新弹层不应保留 A 的滚动偏移");
+    assert!(win.get_second_focused());
+    win.set_open_second(true);
+    rig.settle();
+    win.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(false));
+    rig.settle();
+    assert!(!win.get_mounted());
+    win.window()
+        .dispatch_event(WindowEvent::WindowActiveChanged(true));
+    win.set_open_second(true);
+    rig.settle();
+    win.set_suspended(true);
+    rig.settle();
+    assert!(!win.get_mounted(), "模态出现时立即交还输入");
+    win.set_suspended(false);
+    win.set_show_third(true);
+    rig.settle();
+    rig.click(&win, (600., 100.));
+    rig.settle();
+    assert!(popup.get_requested());
+    win.set_show_third(false);
+    rig.settle();
+    assert!(!win.get_mounted(), "销毁宿主字段时不应遗留阻挡窗口的浮层");
 }

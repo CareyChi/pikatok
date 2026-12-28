@@ -1852,6 +1852,12 @@ fn verify_session_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
         .iter()
         .find(|r| r.name_text == "未知会话")
         .unwrap();
+    assert!(!named.suppress_model_icon);
+    assert_eq!(named.model_plugin_id, "example-alpha");
+    assert_eq!(named.model_plugin_badge, "EA");
+    assert_eq!(named.model_plugins, "Example Alpha");
+    assert!(unknown.model_plugin_id.is_empty());
+    assert!(unknown.model_plugins.is_empty());
     data.invoke_group_toggled(named.group_key.clone());
     assert!(detail.get_opened());
     let transition = detail.get_transition();
@@ -3223,7 +3229,7 @@ fn ink_right_edges(
     edges
 }
 
-/// 切换软件引起列数变化后表头与各行逐列对齐；详情打开时在列表区右键关闭详情。
+/// 切换软件引起列数变化后表头与各行逐列对齐；主窗口各区右键关闭详情。
 fn verify_plugin_columns_and_right_close(sw: &Rc<MinimalSoftwareWindow>) {
     use app::bridge::main_window::ui::LedgerDimension as UiDimension;
 
@@ -3380,7 +3386,31 @@ fn verify_plugin_columns_and_right_close(sw: &Rc<MinimalSoftwareWindow>) {
         assert_eq!(data.get_selected_request_id(), -1, "{tag}：不应选中行");
     };
     let toolbar_y = list_top() - row_h - (theme.get_control_height() + theme.get_space_16()) / 2.0;
+    let title = theme.get_titlebar_height();
+    let clients = theme.get_client_bar_height();
+    let range = theme.get_range_row_height();
+    let readouts = title + clients + range + theme.get_space_12();
+    let chart = readouts + theme.get_overview_readout_height();
     let targets = [
+        ("标题栏", width / 2.0, title / 2.0),
+        ("页签", 48.0, title / 2.0),
+        ("插件排", 48.0, title + clients / 2.0),
+        ("时间筛选", 48.0, title + clients + range / 2.0),
+        (
+            "指标",
+            64.0,
+            readouts + theme.get_overview_readout_height() / 2.0,
+        ),
+        (
+            "图表",
+            64.0,
+            chart + theme.get_overview_chart_height() / 2.0,
+        ),
+        (
+            "额度区域",
+            width - 96.0,
+            readouts + theme.get_control_height(),
+        ),
         ("行", 120.0, row_y(1)),
         ("表头", 120.0, list_top() - row_h / 2.0),
         ("工具行", 480.0, toolbar_y),
@@ -3394,6 +3424,15 @@ fn verify_plugin_columns_and_right_close(sw: &Rc<MinimalSoftwareWindow>) {
         click(&mut now, x, y, PointerEventButton::Right);
         closed(tag);
     }
+    // 抽屉展开动画的起点，额度区尚未被抽屉盖住；同一右键也必须在窗口层生效。
+    data.set_drawer_open(true);
+    click(
+        &mut now,
+        width - 96.0,
+        readouts + theme.get_control_height(),
+        PointerEventButton::Right,
+    );
+    closed("抽屉进入前的额度区");
     // 详情未打开时右键无动作
     click(&mut now, 120.0, row_y(1), PointerEventButton::Right);
     closed("未打开");
@@ -3652,6 +3691,27 @@ fn verify_effort_tip_and_row_hover_transitions(
     );
     data.set_dimension(probe::LedgerDimension::Model);
     settle(sw);
+
+    // 同一会话行切换来源筛选：只有“全部”时，标题列会在相同悬停延时后显示插件名。
+    data.set_dimension(probe::LedgerDimension::Session);
+    advance(now, 400);
+    let source_x = window.get_columns().name_x;
+    for single in [false, true] {
+        let mut rows: Vec<_> = data.get_requests().iter().collect();
+        rows[0].model_plugin_id = "example-alpha".into();
+        rows[0].model_plugins = "Example Alpha".into();
+        rows[0].model_plugin_badge = "EA".into();
+        rows[0].suppress_model_icon = single;
+        data.set_requests(ModelRc::new(VecModel::from(rows)));
+        window.window().dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(source_x + 4.0, row0_y),
+        });
+        advance(now, 400);
+        let left = source_x.round() as usize;
+        assert_eq!(has_tip_border(sw, left + 12, left + 42, tip0_top), !single);
+    }
+    data.set_dimension(probe::LedgerDimension::Model);
+    advance(now, 400);
 
     // 2. 指针从一行移到相邻行，在中间时刻两行背景色都处于过渡值
     let row_bg = color_rgb(theme.get_row_bg());

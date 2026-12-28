@@ -166,12 +166,20 @@ impl UpdateState {
     }
 }
 
+/// 旧进程最后显示的交接阶段；未携带字段的旧版本已显示重启。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum HandoffCardStage {
+    Installing,
+    Restarting,
+}
+
 /// 新进程由更新交接启动时记录的信息，供更新卡片（U36）读取。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartupHandoff {
     pub restore: Option<RestartPresentation>,
     pub old_version: String,
     pub new_version: String,
+    pub card_stage: HandoffCardStage,
 }
 
 /// 静默重启沿用的窗口状态；未指定表示原有手动更新交接。
@@ -210,6 +218,7 @@ impl AutoUpdateSnapshot {
 }
 
 type AutoUpdateGate = Arc<dyn Fn(UpdateChannel) -> Option<AutoUpdateSnapshot> + Send + Sync>;
+type HandoffGeometrySource = Box<dyn Fn() -> Result<WindowSettings, String> + Send + Sync>;
 
 /// 更新服务调用错误。
 #[derive(Debug, thiserror::Error)]
@@ -291,11 +300,11 @@ struct Shared {
     channel: RwLock<UpdateChannel>,
     listeners: Mutex<Vec<ChangeListener>>,
     handoff_ready: Mutex<Option<HandoffReadyListener>>,
-    before_restart: OnceLock<Box<dyn Fn() + Send + Sync>>,
     cancel: AtomicBool,
     update_queued: AtomicBool,
     silent_update: AtomicBool,
     auto_gate: OnceLock<AutoUpdateGate>,
+    handoff_geometry_source: OnceLock<HandoffGeometrySource>,
     allow_self_update: bool,
     handoff: Option<StartupHandoff>,
 }
@@ -492,11 +501,6 @@ impl UpdateControl {
         self.queue_update(Some(geometry))
     }
 
-    /// 前台更新完成替换后、发出重启状态前的界面呈现回调。
-    pub fn set_before_restart(&self, callback: impl Fn() + Send + Sync + 'static) {
-        let _ = self.shared.before_restart.set(Box::new(callback));
-    }
-
     // 仅 Windows 界面注册。门闩必须在每次调用时取得当前界面状态。
     pub fn set_auto_gate(
         &self,
@@ -537,6 +541,23 @@ impl UpdateControl {
                 self.shared.update_queued.store(false, Ordering::SeqCst);
                 UpdateServiceError::Closed
             })
+    }
+
+    /// 下载时允许移动，安装和手动交接时锁住实际窗口。
+    pub fn allows_window_drag(&self) -> bool {
+        self.shared.silent_update.load(Ordering::Acquire)
+            || !matches!(
+                self.state(),
+                UpdateState::Installing { .. } | UpdateState::Restarting { .. }
+            )
+    }
+
+    /// 前台交接前在界面线程捕获冻结后的最终窗口几何。
+    pub fn set_handoff_geometry_source(
+        &self,
+        capture: impl Fn() -> Result<WindowSettings, String> + Send + Sync + 'static,
+    ) {
+        let _ = self.shared.handoff_geometry_source.set(Box::new(capture));
     }
 
     pub fn update_window_geometry(
@@ -645,7 +666,7 @@ enum RollbackStatus {
     NotMoved,
     /// 已回滚成功。
     RolledBack,
-    /// 回滚失败，须保留备份目录。
+    /// 回滚失败，须保留备份与尚未完成逆向移动的解压目录。
     #[cfg(any(windows, test))]
     RollbackFailed,
 }
@@ -929,11 +950,11 @@ fn spawn_with_interval<O: UpdateOps>(
         channel: RwLock::new(config.settings.channel_for(&config.current_version)),
         listeners: Mutex::new(Vec::new()),
         handoff_ready: Mutex::new(None),
-        before_restart: OnceLock::new(),
         cancel: AtomicBool::new(false),
         update_queued: AtomicBool::new(false),
         silent_update: AtomicBool::new(false),
         auto_gate: OnceLock::new(),
+        handoff_geometry_source: OnceLock::new(),
         allow_self_update: config.allow_self_update,
         handoff: config.handoff.clone(),
     });
@@ -1277,18 +1298,19 @@ fn run_update<O: UpdateOps>(
     let receipt = match ops.install(&package_dir, &config.install_dir, &backup_dir) {
         Ok(receipt) => receipt,
         Err(failure) => {
-            let _ = fs::remove_dir_all(&package_dir);
             let message = match failure.rollback {
                 RollbackStatus::NotMoved | RollbackStatus::RolledBack => {
+                    let _ = fs::remove_dir_all(&package_dir);
                     let _ = fs::remove_dir_all(&backup_dir);
                     failure.message
                 }
                 #[cfg(any(windows, test))]
                 RollbackStatus::RollbackFailed => {
                     format!(
-                        "{}；备份已保留在：{}",
+                        "{}；备份已保留在：{}；解压目录：{}",
                         failure.message,
-                        backup_dir.display()
+                        backup_dir.display(),
+                        package_dir.display()
                     )
                 }
             };
@@ -1300,24 +1322,33 @@ fn run_update<O: UpdateOps>(
         }
     };
 
-    // 文件已经替换完成。不阻塞安装工作，只等前台卡片呈现真实更新阶段。
-    if restore.is_none()
-        && let Some(before_restart) = shared.before_restart.get()
-    {
-        before_restart();
+    // 静默更新保留后台完成标记；前台旧窗口保持安装态，直到新窗口呈现并通知就绪。
+    if restore.is_some() {
+        shared.set_state(UpdateState::Restarting {
+            version: version.clone(),
+        });
     }
-    shared.set_state(UpdateState::Restarting {
-        version: version.clone(),
-    });
-    // 等待重启标题完成 140 ms 淡出与 180 ms 淡入，再保存几何并启动新进程。
-    if restore.is_none() {
-        thread::sleep(Duration::from_millis(320));
-    }
-    let _ = fs::remove_dir_all(&package_dir);
+    // 交接失败时回滚需要把新版文件逆向移回解压目录，不能提前移除。
     let presentation = restore.as_ref().map(|state| state.presentation);
-    let handoff = config
-        .settings_file
-        .save_handoff_geometry(restore.map(|state| state.geometry).or_else(latest_geometry))
+    let geometry = match restore {
+        Some(state) => Ok(Some(state.geometry)),
+        None => {
+            // 先消费下载期间的消息。实际界面存在时，冻结后重新取最终几何，
+            // 避免最后一次原生拖动尚未退出或其结束消息尚未送达。
+            let queued = latest_geometry();
+            match shared.handoff_geometry_source.get() {
+                Some(capture) => capture().map(Some),
+                None => Ok(queued),
+            }
+        }
+    };
+    let handoff = geometry
+        .and_then(|geometry| {
+            config
+                .settings_file
+                .save_handoff_geometry(geometry)
+                .map_err(|error| error.to_string())
+        })
         .map_err(|error| StepFailure {
             message: format!("保存更新窗口几何失败：{error}"),
             rollback: RollbackStatus::NotMoved,
@@ -1325,6 +1356,7 @@ fn run_update<O: UpdateOps>(
         .and_then(|()| ops.handoff(&receipt, &config.current_version, &version, presentation));
     match handoff {
         Ok(()) => {
+            let _ = fs::remove_dir_all(&package_dir);
             let listener = shared.handoff_ready.lock().unwrap().take();
             if let Some(listener) = listener {
                 listener();
@@ -1334,27 +1366,31 @@ fn run_update<O: UpdateOps>(
             config.settings_file.clear_handoff_geometry();
             let message = match failure.rollback {
                 RollbackStatus::RolledBack => {
+                    let _ = fs::remove_dir_all(&package_dir);
                     let _ = fs::remove_dir_all(&backup_dir);
                     failure.message
                 }
                 #[cfg(any(windows, test))]
                 RollbackStatus::RollbackFailed => {
                     format!(
-                        "{}；备份已保留在：{}",
+                        "{}；备份已保留在：{}；解压目录：{}",
                         failure.message,
-                        backup_dir.display()
+                        backup_dir.display(),
+                        package_dir.display()
                     )
                 }
                 RollbackStatus::NotMoved => match ops.rollback(&receipt) {
                     Ok(()) => {
+                        let _ = fs::remove_dir_all(&package_dir);
                         let _ = fs::remove_dir_all(&backup_dir);
                         failure.message
                     }
                     Err(rollback_err) => {
                         format!(
-                            "{}；回滚失败：{rollback_err}；备份已保留在：{}",
+                            "{}；回滚失败：{rollback_err}；备份已保留在：{}；解压目录：{}",
                             failure.message,
-                            backup_dir.display()
+                            backup_dir.display(),
+                            package_dir.display()
                         )
                     }
                 },
@@ -2367,6 +2403,8 @@ mod tests {
         });
         let handle = spawn_with_ops(test_config(&temp), ops).unwrap();
         let rx = attach_recorder(&handle);
+        let (ready_tx, ready_rx) = unbounded();
+        handle.on_handoff_ready(move || ready_tx.send(()).unwrap());
         handle.check_now(UpdateChannel::Release).unwrap();
         collect_until(&rx, |state| matches!(state, UpdateState::Available(_)));
 
@@ -2378,45 +2416,99 @@ mod tests {
         handle.control().update_window_geometry(moved).unwrap();
         handle.control().update_window_geometry(snapped).unwrap();
         installed_tx.send(()).unwrap();
-        collect_until(&rx, |state| matches!(state, UpdateState::Restarting { .. }));
+        ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(handle.state(), UpdateState::Installing { .. }));
         handle.stop().unwrap();
     }
 
     #[test]
-    fn foreground_presentation_waits_after_replacement_before_restarting() {
+    fn handoff_captures_final_geometry_after_dragging_is_locked() {
         let temp = TempDir::new();
+        let path = temp.path().join("settings.toml");
+        let expected = WindowSettings {
+            x: Some(-800),
+            y: Some(50),
+            width: Some(1200),
+            height: Some(800),
+            ..WindowSettings::default()
+        };
         let mut ops = FakeOps::new();
         ops.check_fn =
             Box::new(|_, _, _, _, _| Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))));
-        let installed = Arc::new(AtomicBool::new(false));
-        let marked = Arc::clone(&installed);
+        let final_geometry = expected.clone();
+        ops.handoff_fn = Box::new(move |_, _, _| {
+            let (settings, issue) = crate::settings::Settings::load(&path).unwrap();
+            assert!(issue.is_none());
+            assert_eq!(settings.window, final_geometry);
+            Ok(())
+        });
+        let (entered_tx, entered_rx) = unbounded();
+        let (release_tx, release_rx) = unbounded();
         ops.install_fn = Box::new(move |_, _, _| {
-            marked.store(true, Ordering::SeqCst);
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
             Ok(42)
         });
         let handle = spawn_with_ops(test_config(&temp), ops).unwrap();
         let states = attach_recorder(&handle);
-        let (present_tx, present_rx) = unbounded();
-        let (shown_tx, shown_rx) = unbounded();
-        handle.control().set_before_restart(move || {
-            assert!(installed.load(Ordering::SeqCst));
-            present_tx.send(()).unwrap();
-            shown_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let control = handle.control();
+        let captured = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&captured);
+        control.set_handoff_geometry_source(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(expected.clone())
         });
+        let (ready_tx, ready_rx) = unbounded();
+        handle.on_handoff_ready(move || ready_tx.send(()).unwrap());
         handle.check_now(UpdateChannel::Release).unwrap();
         collect_until(&states, |state| matches!(state, UpdateState::Available(_)));
-        handle.start_update().unwrap();
-        present_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(matches!(handle.state(), UpdateState::Installing { .. }));
-        shown_tx.send(()).unwrap();
-        collect_until(&states, |state| {
-            matches!(state, UpdateState::Restarting { .. })
-        });
+        assert!(control.allows_window_drag());
+        control
+            .start_update_with_geometry(WindowSettings::default())
+            .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!control.allows_window_drag());
+        // 即使旧几何消息迟到，冻结后的最终界面快照仍优先。
+        control
+            .update_window_geometry(WindowSettings::default())
+            .unwrap();
+        release_tx.send(()).unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(captured.load(Ordering::SeqCst), 1);
+        assert!(!control.allows_window_drag());
         handle.stop().unwrap();
     }
 
     #[test]
-    fn restart_stage_precedes_ready_and_repeated_update_is_ignored() {
+    fn full_download_stays_installing_while_replacement_is_pending() {
+        let temp = TempDir::new();
+        let mut ops = FakeOps::new();
+        ops.check_fn =
+            Box::new(|_, _, _, _, _| Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))));
+        let (entered_tx, entered_rx) = unbounded();
+        let (release_tx, release_rx) = unbounded();
+        ops.install_fn = Box::new(move |_, _, _| {
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            Ok(42)
+        });
+        let handle = spawn_with_ops(test_config(&temp), ops).unwrap();
+        let states = attach_recorder(&handle);
+        let (ready_tx, ready_rx) = unbounded();
+        handle.on_handoff_ready(move || ready_tx.send(()).unwrap());
+        handle.check_now(UpdateChannel::Release).unwrap();
+        collect_until(&states, |state| matches!(state, UpdateState::Available(_)));
+        handle.start_update().unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(handle.state(), UpdateState::Installing { .. }));
+        release_tx.send(()).unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(handle.state(), UpdateState::Installing { .. }));
+        handle.stop().unwrap();
+    }
+
+    #[test]
+    fn old_process_waits_in_installing_and_repeated_update_is_ignored() {
         let temp = TempDir::new();
         let mut ops = FakeOps::new();
         ops.check_fn =
@@ -2436,10 +2528,8 @@ mod tests {
         handle.check_now(UpdateChannel::Release).unwrap();
         collect_until(&states, |state| matches!(state, UpdateState::Available(_)));
         handle.start_update().unwrap();
-        collect_until(&states, |state| {
-            matches!(state, UpdateState::Restarting { .. })
-        });
         entered_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(handle.state(), UpdateState::Installing { .. }));
         assert!(matches!(
             ready_rx.try_recv(),
             Err(crossbeam_channel::TryRecvError::Empty)
@@ -2453,6 +2543,11 @@ mod tests {
         ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
         handle.stop().unwrap();
         assert!(entered_rx.is_empty());
+        assert!(
+            !states
+                .try_iter()
+                .any(|s| matches!(s, UpdateState::Restarting { .. }))
+        );
     }
 
     #[test]
@@ -2522,7 +2617,42 @@ mod tests {
     }
 
     #[test]
-    fn full_update_sequence_check_download_install_restart() {
+    fn failed_final_geometry_capture_rolls_back_before_launch() {
+        let temp = TempDir::new();
+        let mut ops = FakeOps::new();
+        ops.check_fn =
+            Box::new(|_, _, _, _, _| Ok(UpdateCheckOutcome::Available(sample_available("0.2.0"))));
+        ops.handoff_fn = Box::new(|_, _, _| panic!("未取得最终几何不能启动交接"));
+        let rollback_calls = Arc::clone(&ops.rollback_calls);
+        let config = test_config(&temp);
+        let package = config.temp_dir.join("staging").join("extracted");
+        let expected = package.clone();
+        ops.rollback_fn = Box::new(move |_| {
+            assert!(expected.exists(), "未完成逆向移动不能清理解压目录");
+            Ok(())
+        });
+        let handle = spawn_with_ops(config, ops).unwrap();
+        let rx = attach_recorder(&handle);
+        let control = handle.control();
+        control.set_handoff_geometry_source(|| Err("synthetic geometry timeout".into()));
+        handle.check_now(UpdateChannel::Release).unwrap();
+        collect_until(&rx, |state| matches!(state, UpdateState::Available(_)));
+
+        handle.start_update().unwrap();
+        let states = collect_until(&rx, |state| matches!(state, UpdateState::Failed { .. }));
+        assert!(matches!(
+            states.last(),
+            Some(UpdateState::Failed { stage: UpdateStage::Handoff, message })
+                if message.contains("synthetic geometry timeout")
+        ));
+        assert_eq!(rollback_calls.load(Ordering::SeqCst), 1);
+        assert!(!package.exists());
+        assert!(control.allows_window_drag());
+        handle.stop().unwrap();
+    }
+
+    #[test]
+    fn full_foreground_update_sequence_until_new_process_ready() {
         let temp = TempDir::new();
         let mut ops = FakeOps::new();
         let expected_available = sample_available("0.2.0");
@@ -2543,8 +2673,11 @@ mod tests {
             ]
         );
 
+        let (ready_tx, ready_rx) = unbounded();
+        handle.on_handoff_ready(move || ready_tx.send(()).unwrap());
         handle.start_update().unwrap();
-        let update_states = collect_until(&rx, |s| matches!(s, UpdateState::Restarting { .. }));
+        ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let update_states: Vec<_> = rx.try_iter().collect();
         assert_eq!(
             update_states,
             vec![
@@ -2572,13 +2705,10 @@ mod tests {
                 UpdateState::Installing {
                     version: "0.2.0".into(),
                 },
-                UpdateState::Restarting {
-                    version: "0.2.0".into(),
-                },
             ]
         );
 
-        // Restarting 状态下自动检查与手动检查均被忽略。
+        // 旧进程等待退出时仍忙，不允许手动或自动检查。
         handle
             .apply_settings(
                 UpdateSettings {
@@ -2720,7 +2850,7 @@ mod tests {
             assert!(
                 states
                     .iter()
-                    .any(|state| matches!(state, UpdateState::Restarting { .. }))
+                    .any(|state| matches!(state, UpdateState::Installing { .. }))
             );
             assert!(matches!(
                 states.last(),
@@ -2729,6 +2859,11 @@ mod tests {
                     message
                 }) if message == "写入交接文件失败"
             ));
+            assert!(
+                !states
+                    .iter()
+                    .any(|state| matches!(state, UpdateState::Restarting { .. }))
+            );
             assert_eq!(rollback_calls.load(Ordering::SeqCst), 1);
             handle.stop().unwrap();
         }
@@ -2891,9 +3026,143 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
-    fn rollback_failure_preserves_backup_and_cleans_package_dir() {
-        // 1. 安装阶段回滚失败：保留 backup_dir 且错误消息附路径，清理 package_dir。
+    fn real_service_handoff_failures_restore_installation_files() {
+        use crate::{resources::BUILTIN_DIR, update_check::apply};
+
+        // 依次覆盖真正的目录替换后的启动失败与命名事件就绪超时；
+        // 只注入下载文件和启动结果，不启动程序，不接触实际安装目录。
+        for timeout in [false, true] {
+            let temp = TempDir::new();
+            let mut config = test_config(&temp);
+            config.temp_dir = update_root_dir(&config.install_dir);
+            let builtin = config.install_dir.join(BUILTIN_DIR);
+            fs::create_dir_all(&builtin).unwrap();
+            fs::write(config.install_dir.join(apply::EXE_NAME), b"old-exe").unwrap();
+            fs::write(builtin.join("prices.json"), b"old-prices").unwrap();
+            fs::write(builtin.join("old-only"), b"old-resource").unwrap();
+            fs::write(config.install_dir.join("unrelated"), b"unchanged").unwrap();
+
+            let package = config.temp_dir.join("staging").join("extract-1-0");
+            let mut ops = FakeOps::new();
+            ops.check_fn = Box::new(|_, _, _, _, _| {
+                Ok(UpdateCheckOutcome::Available(sample_available("0.2.0")))
+            });
+            ops.download_fn = Box::new(|_, staging_dir, progress, _| {
+                let dir = staging_dir.join("extract-1-0");
+                fs::create_dir_all(dir.join(BUILTIN_DIR)).unwrap();
+                fs::write(dir.join(apply::EXE_NAME), b"new-exe").unwrap();
+                fs::write(dir.join(BUILTIN_DIR).join("prices.json"), b"new-prices").unwrap();
+                fs::write(dir.join(BUILTIN_DIR).join("new-only"), b"new-resource").unwrap();
+                progress(Progress {
+                    downloaded: 1000,
+                    total: 1000,
+                });
+                Ok(dir)
+            });
+            let receipt = Arc::new(Mutex::new(None));
+            let installed = Arc::clone(&receipt);
+            ops.install_fn = Box::new(move |package, install, backup| {
+                *installed.lock().unwrap() =
+                    Some(SystemUpdateOps.install(package, install, backup)?);
+                Ok(42)
+            });
+            let replaced = Arc::clone(&receipt);
+            let extracted = package.clone();
+            ops.handoff_fn = Box::new(move |_, old, new| {
+                assert!(extracted.exists(), "收到就绪信号前必须保留解压目录");
+                let installed = replaced.lock().unwrap();
+                let receipt = installed.as_ref().unwrap();
+                apply::handoff_and_launch_with(receipt, old, new, Duration::ZERO, |new_exe, _| {
+                    assert_eq!(fs::read(new_exe).unwrap(), b"new-exe");
+                    assert_eq!(
+                        fs::read(
+                            new_exe
+                                .parent()
+                                .unwrap()
+                                .join(BUILTIN_DIR)
+                                .join("prices.json")
+                        )
+                        .unwrap(),
+                        b"new-prices"
+                    );
+                    if timeout {
+                        Ok(None)
+                    } else {
+                        Err(io::Error::other("synthetic launch failure"))
+                    }
+                })
+                .map(|_| ())
+                .map_err(|error| StepFailure {
+                    rollback: map_rollback_status(error.rollback_status()),
+                    message: error.to_string(),
+                })
+            });
+            let rollback_calls = Arc::clone(&ops.rollback_calls);
+            ops.rollback_fn = Box::new(move |_| {
+                SystemUpdateOps.rollback(receipt.lock().unwrap().as_ref().unwrap())
+            });
+            let install_dir = config.install_dir.clone();
+            let update_root = config.temp_dir.clone();
+            let handle = spawn_with_ops(config, ops).unwrap();
+            let states = attach_recorder(&handle);
+            let (ready_tx, ready_rx) = unbounded();
+            handle.on_handoff_ready(move || ready_tx.send(()).unwrap());
+            handle.check_now(UpdateChannel::Release).unwrap();
+            collect_until(&states, |state| matches!(state, UpdateState::Available(_)));
+            handle.start_update().unwrap();
+            let states =
+                collect_until(&states, |state| matches!(state, UpdateState::Failed { .. }));
+            let expected_error = if timeout {
+                "等待新进程就绪超时"
+            } else {
+                "synthetic launch failure"
+            };
+            assert!(matches!(
+                states.last(),
+                Some(UpdateState::Failed { stage: UpdateStage::Handoff, message })
+                    if message.contains(expected_error) && !message.contains("回滚失败")
+            ));
+            assert!(handle.control().allows_window_drag());
+            assert_eq!(
+                rollback_calls.load(Ordering::SeqCst),
+                0,
+                "apply 层已完成回滚"
+            );
+            assert!(ready_rx.is_empty());
+            assert_eq!(
+                fs::read(install_dir.join(apply::EXE_NAME)).unwrap(),
+                b"old-exe"
+            );
+            assert_eq!(
+                fs::read(builtin.join("prices.json")).unwrap(),
+                b"old-prices"
+            );
+            assert_eq!(fs::read(builtin.join("old-only")).unwrap(), b"old-resource");
+            assert!(!builtin.join("new-only").exists());
+            assert_eq!(
+                fs::read(install_dir.join("unrelated")).unwrap(),
+                b"unchanged"
+            );
+            assert!(!package.exists(), "全部回滚完成后才清理解压目录");
+            assert!(
+                fs::read_dir(update_root).unwrap().all(|entry| {
+                    !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("backup-")
+                }),
+                "成功回滚后清理备份"
+            );
+            handle.stop().unwrap();
+        }
+    }
+
+    #[test]
+    fn rollback_failure_preserves_backup_and_package_dir() {
+        // 1. 安装阶段回滚失败：保留 backup_dir 与 package_dir 且错误消息附路径。
         {
             let temp = TempDir::new();
             let mut ops = FakeOps::new();
@@ -2923,7 +3192,7 @@ mod tests {
 
             let pkg_dir = captured_package.lock().unwrap().clone();
             let bak_dir = captured_backup.lock().unwrap().clone();
-            assert!(!pkg_dir.exists(), "暂存目录应被清理");
+            assert!(pkg_dir.exists(), "逆向移动未完成时必须保留暂存目录");
             assert!(bak_dir.exists(), "回滚失败时应保留备份目录");
             assert!(matches!(
                 states.last(),
@@ -2931,11 +3200,12 @@ mod tests {
                     stage: UpdateStage::Install,
                     message
                 }) if message.contains(&bak_dir.display().to_string())
+                    && message.contains(&pkg_dir.display().to_string())
             ));
             handle.stop().unwrap();
         }
 
-        // 2. 交接阶段调用 ops.rollback 失败：保留 backup_dir 且错误消息附路径，清理 package_dir。
+        // 2. 交接阶段调用 ops.rollback 失败：保留 backup_dir 与 package_dir 且错误消息附路径。
         {
             let temp = TempDir::new();
             let mut ops = FakeOps::new();
@@ -2969,14 +3239,16 @@ mod tests {
 
             let pkg_dir = captured_package.lock().unwrap().clone();
             let bak_dir = captured_backup.lock().unwrap().clone();
-            assert!(!pkg_dir.exists(), "暂存目录应被清理");
+            assert!(pkg_dir.exists(), "逆向移动未完成时必须保留暂存目录");
             assert!(bak_dir.exists(), "回滚失败时应保留备份目录");
             assert!(matches!(
                 states.last(),
                 Some(UpdateState::Failed {
                     stage: UpdateStage::Handoff,
                     message
-                }) if message.contains("移回失败") && message.contains(&bak_dir.display().to_string())
+                }) if message.contains("移回失败")
+                    && message.contains(&bak_dir.display().to_string())
+                    && message.contains(&pkg_dir.display().to_string())
             ));
             handle.stop().unwrap();
         }

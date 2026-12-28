@@ -2,7 +2,7 @@
   "windows": [
     {
       "id": "quota",
-      "label": "密钥总额度",
+      "label": "总额度",
       "used_ppm": 1000000,
       "used": "12.5",
       "limit": "12.5",

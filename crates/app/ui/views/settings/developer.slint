@@ -70,10 +70,11 @@ export component DeveloperSection inherits VerticalLayout {
         Select {
             width: 160px;
             options: root.usage_intervals;
-            selected_index <=> RefreshData.usage_index;
+            selected_index: RefreshData.usage_index;
             text: self.options[self.selected_index];
             accessible-label: @tr("手动刷新间隔");
             activated(index) => {
+                RefreshData.usage_index = index;
                 RefreshData.usage_selected(index);
             }
         }
@@ -89,10 +90,11 @@ export component DeveloperSection inherits VerticalLayout {
         Select {
             width: 160px;
             options: root.price_intervals;
-            selected_index <=> DeveloperData.price_refresh_index;
+            selected_index: DeveloperData.price_refresh_index;
             text: self.options[self.selected_index];
             accessible-label: @tr("定价自动获取间隔");
             activated(index) => {
+                DeveloperData.price_refresh_index = index;
                 DeveloperData.price_refresh_selected(index);
             }
         }
@@ -104,10 +106,11 @@ export component DeveloperSection inherits VerticalLayout {
         Select {
             width: 160px;
             options: root.price_intervals;
-            selected_index <=> DeveloperData.update_check_index;
+            selected_index: DeveloperData.update_check_index;
             text: self.options[self.selected_index];
             accessible-label: @tr("更新检测频率");
             activated(index) => {
+                DeveloperData.update_check_index = index;
                 DeveloperData.update_check_selected(index);
             }
         }
@@ -136,13 +139,12 @@ export component DeveloperSection inherits VerticalLayout {
         Select {
             width: 160px;
             options: root.tray_icons;
-            selected_index <=> DeveloperData.tray_icon_index;
+            selected_index: DeveloperData.tray_icon_index;
             text: self.options[self.selected_index];
             accessible-label: @tr("托盘图标样式");
             activated(index) => {
+                DeveloperData.tray_icon_index = index;
                 DeveloperData.tray_icon_selected(index);
-                // 保存失败时宿主回退序号；Select 选中时改写过 text，须一并回退。
-                self.text = self.options[self.selected_index];
             }
         }
     }

@@ -11,6 +11,24 @@ use crate::{PriceModel, PriceTable};
 
 type MatchIndex = (usize, usize);
 
+fn exact_priority(model: &PriceModel, listed: bool) -> u8 {
+    if model.user_override && !model.default_match && listed {
+        3
+    } else if model.default_match {
+        2
+    } else {
+        u8::from(listed)
+    }
+}
+
+pub(crate) fn normalized_priority(model: &PriceModel) -> u8 {
+    if model.user_override && !model.default_match {
+        2
+    } else {
+        u8::from(model.default_match)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ExactRule {
     index: MatchIndex,
@@ -70,7 +88,8 @@ pub(crate) fn normalized(lowercase: &str) -> (String, RuleDate) {
     (key, date)
 }
 
-pub(crate) fn global_key(name: &str) -> String {
+/// 各定价层合并同一模型 ID 的键。
+pub fn global_key(name: &str) -> String {
     name.rsplit('/')
         .next()
         .unwrap()
@@ -126,10 +145,30 @@ impl PriceMatcher {
     pub fn new(table: Arc<PriceTable>) -> Self {
         #[cfg(test)]
         CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
-        let mut exact = HashMap::new();
+        // 默认用户条目与下层同等级、同名时优先。独立保留原名精确索引：
+        // 带路径或标点的逐字规则仍优先于折叠后的近似拼写。
+        let mut user_names = HashMap::<String, u8>::new();
+        for model in table
+            .models
+            .iter()
+            .filter(|m| normalized_priority(m) > 0 && !m.normalized_matches.is_empty())
+        {
+            for name in model
+                .normalized_matches
+                .iter()
+                .chain(std::iter::once(&model.id))
+            {
+                let priority = normalized_priority(model);
+                user_names
+                    .entry(global_key(name))
+                    .and_modify(|old| *old = (*old).max(priority))
+                    .or_insert(priority);
+            }
+        }
+        let mut exact = HashMap::<String, ExactRule>::new();
         let mut prefixes = Vec::new();
         let mut separated: HashMap<String, Option<MatchIndex>> = HashMap::new();
-        let mut dated = HashMap::new();
+        let mut dated = HashMap::<String, (MatchIndex, bool)>::new();
         let mut fallback: HashMap<String, (MatchIndex, (bool, RuleDate))> = HashMap::new();
         for (model_index, model) in table.models.iter().enumerate() {
             let eligible: HashSet<_> = model
@@ -150,7 +189,11 @@ impl PriceMatcher {
                 } else {
                     let allow_namespace = eligible.contains(&key)
                         || (rule_index == model.matches.len() && !eligible.is_empty());
-                    if allow_namespace {
+                    if allow_namespace
+                        && user_names
+                            .get(&global_key(&key))
+                            .is_none_or(|rank| normalized_priority(model) >= *rank)
+                    {
                         let tail = key.rsplit('/').next().unwrap();
                         separated
                             .entry(tail.replace(['.', '_', ' '], "-"))
@@ -163,14 +206,22 @@ impl PriceMatcher {
                         let (form, date) = normalized(&key);
                         if !form.is_empty() {
                             let rank = fallback_rank(&key, &form, date);
-                            let slot = dated.entry(request_key(&key)).or_insert(index);
-                            if rank.0 {
-                                *slot = index;
-                            }
+                            dated
+                                .entry(request_key(&key))
+                                .and_modify(|(best, plain)| {
+                                    let prefer = (rank.0, normalized_priority(model));
+                                    let old = (*plain, normalized_priority(&table.models[best.0]));
+                                    if prefer > old || (prefer == old && rank.0) {
+                                        (*best, *plain) = (index, rank.0);
+                                    }
+                                })
+                                .or_insert((index, rank.0));
                             fallback
                                 .entry(form)
                                 .and_modify(|best| {
-                                    if rank > best.1 {
+                                    if (rank, normalized_priority(model))
+                                        > (best.1, normalized_priority(&table.models[best.0.0]))
+                                    {
                                         *best = (index, rank);
                                     }
                                 })
@@ -181,24 +232,37 @@ impl PriceMatcher {
                         index,
                         allow_namespace,
                     };
-                    if rule_index == model.matches.len() {
-                        exact.entry(key).or_insert(rule);
-                    } else {
-                        exact.insert(key, rule);
-                    }
+                    exact
+                        .entry(key)
+                        .and_modify(|previous| {
+                            let old = &table.models[previous.index.0];
+                            let prefer = exact_priority(model, rule_index < model.matches.len());
+                            let prior = exact_priority(old, previous.index.1 < old.matches.len());
+                            let replace = prefer > prior
+                                || (prefer == prior && rule_index < model.matches.len());
+                            if replace {
+                                *previous = rule;
+                            }
+                        })
+                        .or_insert(rule);
                 }
             }
         }
-        prefixes.sort_by_key(|(prefix, _)| Reverse(prefix.len()));
+        prefixes.sort_by_key(|(prefix, (model, _))| {
+            (
+                Reverse(prefix.len()),
+                Reverse(exact_priority(&table.models[*model], true)),
+            )
+        });
         Self {
             maps: HashMap::new(),
             links: HashMap::new(),
-            parsed: crate::model_name::Index::build(&table),
+            parsed: crate::model_name::Index::build(&table, &user_names),
             table,
             exact,
             prefixes,
             separated,
-            dated,
+            dated: dated.into_iter().map(|(k, (v, _))| (k, v)).collect(),
             normalized: fallback.into_iter().map(|(k, (v, _))| (k, v)).collect(),
         }
     }

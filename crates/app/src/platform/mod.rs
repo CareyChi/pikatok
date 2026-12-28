@@ -310,7 +310,8 @@ mod resize_frame;
 pub use resize_frame::{install_resize_frame, lock_main_window_resize};
 #[cfg(target_os = "windows")]
 pub use resize_frame::{
-    on_first_handoff_paint, on_main_resize_locked, on_update_window_move_finished,
+    on_first_handoff_paint, on_main_resize_locked, on_update_window_move_allowed,
+    on_update_window_move_finished,
 };
 
 #[cfg(target_os = "windows")]

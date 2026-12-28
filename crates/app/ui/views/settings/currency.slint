@@ -95,10 +95,11 @@ export component CurrencySection inherits VerticalLayout {
                 @tr("韩元"),
                 @tr("新加坡元"),
             ];
-            selected_index <=> CurrencyData.display_index;
+            selected_index: CurrencyData.display_index;
             text: self.options[self.selected_index];
             accessible-label: @tr("展示币种");
             activated(index) => {
+                CurrencyData.display_index = index;
                 CurrencyData.display_selected(index);
             }
         }

@@ -70,43 +70,46 @@ fn load_quota(db_path: &Path, data_dir: &Path) -> Result<Vec<AccountData>, LoadE
 }
 
 fn quota_window_view(window: Option<QuotaWindow>) -> QuotaWindowView {
-    window.map_or_else(QuotaWindowView::default, |window| {
-        let (countdown, countdown_short) = match &window.countdown {
-            Some(countdown) => (countdown.full.clone(), countdown.short.clone()),
-            None => (String::new(), String::new()),
-        };
-        QuotaWindowView {
-            present: true,
-            label: window.label.into(),
-            percent: window.percent.into(),
-            countdown: countdown.into(),
-            countdown_short: countdown_short.into(),
-            fills: ModelRc::new(VecModel::from(window.fills)),
-            tier: match window.tier {
-                QuotaTier::Ok => QuotaBlockTier::Ok,
-                QuotaTier::Mid => QuotaBlockTier::Mid,
-                QuotaTier::Ahead => QuotaBlockTier::Ahead,
-                QuotaTier::Low => QuotaBlockTier::Low,
-            },
-            tone: match window.tone {
-                Tone::Charge => QuotaBlockTone::Charge,
-                Tone::Ahead => QuotaBlockTone::Ahead,
-                Tone::Low => QuotaBlockTone::Low,
-                Tone::Stale => QuotaBlockTone::Dim,
-            },
-            // 小于 0 表示不画节奏刻度。
-            tick: window.tick.unwrap_or(-1.0),
-        }
+    window.map_or_else(QuotaWindowView::default, |window| QuotaWindowView {
+        present: true,
+        label: window.label.into(),
+        percent: window.percent.into(),
+        countdown: window.countdown.unwrap_or_default().into(),
+        fills: ModelRc::new(VecModel::from(window.fills)),
+        tier: match window.tier {
+            QuotaTier::Ok => QuotaBlockTier::Ok,
+            QuotaTier::Mid => QuotaBlockTier::Mid,
+            QuotaTier::Ahead => QuotaBlockTier::Ahead,
+            QuotaTier::Low => QuotaBlockTier::Low,
+        },
+        tone: match window.tone {
+            Tone::Charge => QuotaBlockTone::Charge,
+            Tone::Ahead => QuotaBlockTone::Ahead,
+            Tone::Low => QuotaBlockTone::Low,
+            Tone::Stale => QuotaBlockTone::Dim,
+        },
+        // 小于 0 表示不画节奏刻度。
+        tick: window.tick.unwrap_or(-1.0),
     })
 }
 
 fn quota_row_view(row: QuotaBlockRow) -> QuotaRowView {
     let error = row.error.unwrap_or_default();
-    let hover_text = [row.name.as_str(), row.plan.as_str(), error.as_str()]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
+    let group = if row.name == row.account_name {
+        ""
+    } else {
+        &row.name
+    };
+    let hover_text = [
+        row.account_name.as_str(),
+        group,
+        row.plan.as_str(),
+        error.as_str(),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect::<Vec<_>>()
+    .join(" · ");
     QuotaRowView {
         group_offset: 0,
         group_count: 1,
@@ -117,6 +120,8 @@ fn quota_row_view(row: QuotaBlockRow) -> QuotaRowView {
         color_index: row.color_index,
         hover_text: hover_text.into(),
         error: error.into(),
+        account_name: row.account_name.into(),
+        summary: row.summary.into(),
         five_hour: quota_window_view(row.five_hour),
         weekly: quota_window_view(row.weekly),
     }
@@ -627,7 +632,8 @@ impl Overview {
             return;
         };
         let order = self.context.settings.get().quota.order;
-        let block = quota_block(accounts, &Zoned::now(), order);
+        let money = money_conversion(&self.context.settings.get().money);
+        let block = quota_block(accounts, &Zoned::now(), order, Some(money));
         let data = window.global::<OverviewData>();
         data.set_has_accounts(block.has_accounts);
         let mut rows: Vec<_> = block.rows.into_iter().map(quota_row_view).collect();

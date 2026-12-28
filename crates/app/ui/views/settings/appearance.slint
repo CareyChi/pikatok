@@ -20,7 +20,7 @@ export component AppearanceSection inherits VerticalLayout {
     spacing: Theme.space_8;
 
     SectionHeading {
-        text: @tr("外观");
+        text: @tr("外观与语言");
     }
 
     FieldRow {
@@ -29,10 +29,11 @@ export component AppearanceSection inherits VerticalLayout {
         Select {
             width: 160px;
             options: [@tr("跟随系统"), @tr("浅色"), @tr("深色")];
-            selected_index <=> AppearanceData.theme_index;
+            selected_index: AppearanceData.theme_index;
             text: self.options[self.selected_index];
             accessible-label: @tr("主题");
             activated(index) => {
+                AppearanceData.theme_index = index;
                 AppearanceData.theme_selected(index);
             }
         }
@@ -48,10 +49,11 @@ export component AppearanceSection inherits VerticalLayout {
         Select {
             width: 160px;
             options: AppearanceData.language_options;
-            selected_index <=> AppearanceData.language_index;
+            selected_index: AppearanceData.language_index;
             text: self.options[self.selected_index];
             accessible-label: @tr("语言");
             activated(index) => {
+                AppearanceData.language_index = index;
                 AppearanceData.language_selected(index);
             }
         }

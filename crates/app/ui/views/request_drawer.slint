@@ -11,7 +11,7 @@ import { LetterMark } from "../widgets/letter_mark.slint";
 import { Tag, TagTone } from "../widgets/tag.slint";
 import { NumText } from "../widgets/num_text.slint";
 import { ScrollBar } from "../widgets/scroll_bar.slint";
-import { LedgerData, RightClose } from "ledger.slint";
+import { LedgerData } from "ledger.slint";
 
 // 提示画在滚动视口之外；序号避免旧字段的离开事件收起新字段的提示。
 global DetailHover {
@@ -678,11 +678,5 @@ export component DetailDrawer inherits Rectangle {
         tip-max-height: root.height;
         clip: true;
         HoverTipText { text: DetailHover.text; }
-    }
-
-    RightClose {
-        show => {
-            LedgerData.handle_escape();
-        }
     }
 }

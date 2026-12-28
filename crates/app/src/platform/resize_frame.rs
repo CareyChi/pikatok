@@ -13,10 +13,10 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
     Graphics::Dwm::DwmFlush,
     UI::WindowsAndMessaging::{
-        CallWindowProcW, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT,
-        HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS, SetWindowLongPtrW,
-        WM_EXITSIZEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_PAINT,
-        WVR_VALIDRECTS,
+        CallWindowProcW, GWLP_WNDPROC, GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT,
+        HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS, SC_MOVE,
+        SetWindowLongPtrW, WM_EXITSIZEMOVE, WM_MOVING, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
+        WM_NCPAINT, WM_PAINT, WM_SYSCOMMAND, WVR_VALIDRECTS,
     },
 };
 
@@ -37,6 +37,7 @@ thread_local! {
     static RESIZE_LOCKED: Cell<bool> = const { Cell::new(false) };
     static LOCK_ENTERED: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
     static MOVE_FINISHED: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    static MOVE_ALLOWED: RefCell<Option<Box<dyn Fn() -> bool>>> = const { RefCell::new(None) };
     static FIRST_PAINT: RefCell<Option<PaintWaiter>> = const { RefCell::new(None) };
 }
 
@@ -56,6 +57,11 @@ pub fn lock_main_window_resize(locked: bool) {
 #[cfg(target_os = "windows")]
 pub fn on_main_resize_locked(callback: impl Fn() + 'static) {
     LOCK_ENTERED.set(Some(Rc::new(callback)));
+}
+
+#[cfg(target_os = "windows")]
+pub fn on_update_window_move_allowed(callback: impl Fn() -> bool + 'static) {
+    MOVE_ALLOWED.set(Some(Box::new(callback)));
 }
 
 #[cfg(target_os = "windows")]
@@ -143,6 +149,21 @@ unsafe extern "system" fn resize_frame_proc(
             ORIGINAL_PROC.load(Ordering::SeqCst),
         )
     };
+    // 安装开始后拒绝新的系统移动命令，并冻结下载期间已经开始的原生拖动，
+    // 保证交接前捕获的最终矩形在旧窗口上不再改变。
+    if (msg == WM_SYSCOMMAND && wparam.0 & 0xfff0 == SC_MOVE as usize || msg == WM_MOVING)
+        && !MOVE_ALLOWED.with_borrow(|allowed| allowed.as_ref().is_none_or(|allowed| allowed()))
+    {
+        if msg == WM_SYSCOMMAND {
+            return LRESULT(0);
+        }
+        // SAFETY: WM_MOVING 的 lParam 指向系统提供的可写 RECT，返回 TRUE 使用修改后的矩形。
+        let rect = unsafe { &mut *(lparam.0 as *mut RECT) };
+        // SAFETY: hwnd 是当前窗口句柄，rect 是上述可写的系统矩形。
+        if unsafe { GetWindowRect(hwnd, rect) }.is_ok() {
+            return LRESULT(1);
+        }
+    }
     // 原窗口过程可能重入。先取走本次绘制的回调，等它返回后再确认呈现。
     let first_paint = take_paint_callback(msg);
     // 更新卡片自绘边框。切换 DWM 策略 / 窗口区域时，不让经典非客户区抢画激活色。
@@ -290,6 +311,22 @@ mod tests {
             lock_main_window_resize(false);
             assert_eq!(
                 resize_frame_proc(HWND::default(), WM_NCPAINT, WPARAM(1), LPARAM(0)),
+                LRESULT(42)
+            );
+            on_update_window_move_allowed(|| false);
+            let move_command = WPARAM(SC_MOVE as usize | 2);
+            assert_eq!(
+                resize_frame_proc(HWND::default(), WM_SYSCOMMAND, move_command, LPARAM(0)),
+                LRESULT(0)
+            );
+            let size_command = WPARAM(windows::Win32::UI::WindowsAndMessaging::SC_SIZE as usize);
+            assert_eq!(
+                resize_frame_proc(HWND::default(), WM_SYSCOMMAND, size_command, LPARAM(0)),
+                LRESULT(42)
+            );
+            on_update_window_move_allowed(|| true);
+            assert_eq!(
+                resize_frame_proc(HWND::default(), WM_SYSCOMMAND, move_command, LPARAM(0)),
                 LRESULT(42)
             );
             assert_eq!(READY_CALLBACKS.get(), 0);

@@ -142,24 +142,32 @@ fn click(window: &MainWindow, x: f32, y: f32) {
 }
 
 /// 用独立写线程写入账户数据；返回时全部请求已落库。
-fn write_accounts(db: &Path, requests: impl FnOnce(&Sender<WriteRequest>)) {
+fn write_accounts(
+    db: &Path,
+    signal_tx: &Sender<ChangeSignal>,
+    requests: impl FnOnce(&Sender<WriteRequest>),
+) {
     let pricer = pricing::make_pricer(Arc::new(app::resources::builtin_prices().clone()));
     let writer = store::spawn_writer(store::open(db).unwrap(), pricer, TimeZone::UTC).unwrap();
+    let signals = writer.signals.clone();
     requests(&writer.sender);
     writer.join().unwrap();
+    for signal in signals.try_iter() {
+        signal_tx.send(signal).unwrap();
+    }
 }
 
-fn save_account(writer: &Sender<WriteRequest>, label: &str, sort: i32) {
+fn save_account(writer: &Sender<WriteRequest>, id: i64, label: &str, sort: i32, enabled: bool) {
     writer
         .send(WriteRequest::AccountSave(Account {
-            id: 0,
+            id,
             plugin_id: "example-relay".into(),
             auto: false,
             label: label.into(),
             inputs: BTreeMap::new(),
             secret_refs: BTreeMap::new(),
             refresh_secs: None,
-            enabled: true,
+            enabled,
             sort,
         }))
         .unwrap();
@@ -542,7 +550,6 @@ mod overview_collapse_probe {
             out property <length> drawer-height: view.drawer-height;
             out property <bool> drawer-visible: view.drawer-visible;
             out property <length> drawer-scroll-offset: view.drawer-scroll-offset;
-            out property <length> cost-heading-center-y: view.cost-heading-center-y;
             out property <length> quota-divider-x: view.quota-divider-x;
             out property <length> quota-content-x: view.quota-content-x;
             out property <length> quota-content-y: view.quota-content-y;
@@ -818,8 +825,7 @@ fn verify_quota_scroll_lock(adapter: &Rc<MinimalSoftwareWindow>) {
             present,
             label: label.into(),
             percent: "60%".into(),
-            countdown: "2h 后刷新".into(),
-            countdown_short: "2h".into(),
+            countdown: "2h".into(),
             fills: slint::ModelRc::new(slint::VecModel::from(vec![1.0f32, 1.0, 0.4, 0.0])),
             tier: overview_collapse_probe::QuotaBlockTier::Mid,
             tone: overview_collapse_probe::QuotaBlockTone::Charge,
@@ -834,6 +840,8 @@ fn verify_quota_scroll_lock(adapter: &Rc<MinimalSoftwareWindow>) {
                 badge: "EX".into(),
                 plugin_id: "".into(),
                 color_index: (i % 6) as i32,
+                account_name: format!("示例账户 {i}").into(),
+                summary: Default::default(),
                 hover_text: format!("示例账户 {i}").into(),
                 error: "".into(),
                 five_hour: win(true, "5小时"),
@@ -1337,7 +1345,7 @@ fn overview_behaviour() {
     .unwrap();
     let has_simplified = glyph_capability::has_simplified_glyphs();
     overview_follows_range_and_data_and_embeds_ledger(Rc::clone(&adapter), &events, has_simplified);
-    overview_quota_countdown_is_omitted_when_the_short_text_does_not_fit(&adapter);
+    overview_quota_countdown_is_omitted_when_the_duration_does_not_fit(&adapter);
 }
 
 fn overview_follows_range_and_data_and_embeds_ledger(
@@ -1378,8 +1386,8 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     verify_quota_scroll_lock(&adapter);
     verify_overview_request_drawer(&adapter);
     verify_overview_metric_motion(&adapter);
-    for (language, sample) in [("zh", "国"), ("en", "H")] {
-        if language == "zh" && !has_simplified {
+    for (language, sample) in [("zh", "订阅额度"), ("zh-marker", "国"), ("en", "H")] {
+        if language.starts_with("zh") && !has_simplified {
             continue;
         }
         app::i18n::apply(Some(BTreeMap::from([("订阅额度".into(), sample.into())])));
@@ -1520,21 +1528,57 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     assert_eq!(data.get_quota_rows().row_count(), 0);
     screen.shoot(&window, "quota-no-account", 986, 616, 1.0);
 
-    // 只有专用窗口的账户不占行。
-    write_accounts(&db_path, |writer| {
-        save_account(writer, "示例按月账户", 0);
-        report(writer, 1, vec![quota_window("30d", 43_200, 10, 86_400)]);
+    // 先处理单独保存产生的事件；没有首份快照也必须立即出现。
+    write_accounts(&db_path, &signals_tx, |writer| {
+        save_account(writer, 0, "示例按月账户", 0, true);
     });
-    signals_tx
-        .send(ChangeSignal::AccountChanged { id: 1 })
-        .unwrap();
-    pump_until(events, || data.get_has_accounts());
-    assert_eq!(data.get_quota_rows().row_count(), 0);
+    pump_until(events, || data.get_quota_rows().row_count() == 1);
+    assert!(data.get_has_accounts());
+    let pending = data.get_quota_rows().row_data(0).unwrap();
+    assert_eq!(pending.account_name, "示例按月账户");
+    assert_eq!(pending.summary, "—");
+    assert!(!pending.five_hour.present && !pending.weekly.present);
     screen.shoot(&window, "quota-no-window", 986, 616, 1.0);
 
+    // 首次报告的 QuotaChanged 独立更新该行，不依赖账户保存或切页。
+    write_accounts(&db_path, &signals_tx, |writer| {
+        report(writer, 1, vec![quota_window("30d", 43_200, 10, 86_400)]);
+    });
+    pump_until(events, || {
+        data.get_quota_rows()
+            .row_data(0)
+            .is_some_and(|row| row.five_hour.label == "30天")
+    });
+    let monthly = data.get_quota_rows().row_data(0).unwrap();
+    assert!(monthly.summary.is_empty());
+    assert!(!monthly.weekly.present);
+    assert_eq!(monthly.five_hour.percent, "90%");
+
+    // 账户改名、停用、再启用时沿用相同的写线程通知。
+    write_accounts(&db_path, &signals_tx, |writer| {
+        save_account(writer, 1, "示例已改名月账户", 0, true);
+    });
+    pump_until(events, || {
+        data.get_quota_rows()
+            .row_data(0)
+            .is_some_and(|row| row.hover_text.starts_with("示例已改名月账户"))
+    });
+    write_accounts(&db_path, &signals_tx, |writer| {
+        save_account(writer, 1, "示例已改名月账户", 0, false);
+    });
+    pump_until(events, || data.get_quota_rows().row_count() == 0);
+    write_accounts(&db_path, &signals_tx, |writer| {
+        save_account(writer, 1, "示例已改名月账户", 0, true);
+    });
+    pump_until(events, || {
+        data.get_quota_rows().row_data(0).is_some_and(|row| {
+            row.account_name == "示例已改名月账户" && row.five_hour.label == "30天"
+        })
+    });
+
     // 正常账户与出错且过期的账户。
-    write_accounts(&db_path, |writer| {
-        save_account(writer, "示例订阅", 1);
+    write_accounts(&db_path, &signals_tx, |writer| {
+        save_account(writer, 0, "示例订阅", 1, true);
         report(
             writer,
             2,
@@ -1543,7 +1587,7 @@ fn overview_follows_range_and_data_and_embeds_ledger(
                 quota_window("7d", 10_080, 80, 3 * 86_400),
             ],
         );
-        save_account(writer, "示例出错账户", 2);
+        save_account(writer, 0, "示例出错账户", 2, true);
         report(writer, 3, vec![quota_window("5h", 300, 10, -3_600)]);
         writer
             .send(WriteRequest::QuotaResult {
@@ -1552,10 +1596,7 @@ fn overview_follows_range_and_data_and_embeds_ledger(
             })
             .unwrap();
     });
-    signals_tx
-        .send(ChangeSignal::QuotaChanged { account_id: 2 })
-        .unwrap();
-    pump_until(events, || data.get_quota_rows().row_count() == 2);
+    pump_until(events, || data.get_quota_rows().row_count() == 3);
     let quota_row = |name: &str| {
         data.get_quota_rows()
             .iter()
@@ -1569,9 +1610,7 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     assert!(five_hour.present);
     assert_eq!(five_hour.label, "5小时");
     assert_eq!(five_hour.percent, "62%");
-    assert_eq!(five_hour.countdown, "2h 30min 后刷新");
-    // 放不下时用的紧凑文案由 Rust 一并给出
-    assert_eq!(five_hour.countdown_short, "2h 30min");
+    assert_eq!(five_hour.countdown, "2h 30min");
     // 剩余 62% 高于时间剩余比例，与电量面板同口径为 charge。
     assert_eq!(five_hour.tone, QuotaBlockTone::Charge);
     // 额度条按剩余比例取档：62% 落在 50%–75% 档
@@ -1596,7 +1635,6 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     // 回满时间已过的窗口用电量格用 text-dim，且不写倒计时。
     assert_eq!(failed.five_hour.tone, QuotaBlockTone::Dim);
     assert_eq!(failed.five_hour.countdown, "");
-    assert_eq!(failed.five_hour.countdown_short, "");
     // 档位仍按剩余比例给出（剩余 90%），画不画由界面决定
     assert_eq!(failed.five_hour.tier, QuotaBlockTier::Ok);
     assert!(!failed.weekly.present);
@@ -1729,7 +1767,7 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     pump_until(events, || data.get_requests() == "—");
     assert_eq!(data.get_cost(), "—");
     assert_eq!(data.get_output_share(), "—");
-    assert_eq!(data.get_quota_rows().row_count(), 2);
+    assert_eq!(data.get_quota_rows().row_count(), 3);
     if screen.directory.is_some() {
         let mut c = chart.borrow_mut();
         c.select(empty_day);
@@ -1756,9 +1794,15 @@ fn overview_follows_range_and_data_and_embeds_ledger(
         c.apply_series(read_series(week, None).unwrap());
         sync_chart(&window, &c);
     }
-    write_accounts(&db_path, |writer| {
+    write_accounts(&db_path, &signals_tx, |writer| {
         for id in 4..10 {
-            save_account(writer, "示例超长账户名称用于验证滚动与截断显示", id);
+            save_account(
+                writer,
+                0,
+                "示例超长账户名称用于验证滚动与截断显示",
+                id,
+                true,
+            );
             report(
                 writer,
                 i64::from(id),
@@ -1769,14 +1813,17 @@ fn overview_follows_range_and_data_and_embeds_ledger(
             );
         }
     });
-    signals_tx
-        .send(ChangeSignal::AccountChanged { id: 4 })
-        .unwrap();
     pump_until(events, || {
-        data.get_quota_rows().row_count() == 8 && data.get_requests() == "8"
+        data.get_quota_rows().row_count() == 9 && data.get_requests() == "8"
     });
     screen.shoot(&window, "quota-many-986x616", 986, 616, 1.0);
     screen.shoot(&window, "quota-many-960x600", 960, 600, 1.0);
+
+    write_accounts(&db_path, &signals_tx, |writer| {
+        writer.send(WriteRequest::AccountDelete { id: 1 }).unwrap();
+    });
+    pump_until(events, || data.get_quota_rows().row_count() == 8);
+    assert!(!data.get_quota_rows().iter().any(|row| row.account_id == 1));
 
     if screen.directory.is_some() {
         let bar = window.global::<ClientBarData>();
@@ -1811,8 +1858,8 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     fs::remove_dir_all(&dir).unwrap();
 }
 
-/// 倒计时三档：整串、紧凑文案、整体省略（ui.md §4.4）。
-fn overview_quota_countdown_is_omitted_when_the_short_text_does_not_fit(
+/// 倒计时能放下时显示整串，否则整体省略（ui.md §4.4）。
+fn overview_quota_countdown_is_omitted_when_the_duration_does_not_fit(
     adapter: &Rc<MinimalSoftwareWindow>,
 ) {
     let probe = quota_countdown_probe::QuotaCountdownProbe::new().unwrap();
@@ -1834,19 +1881,17 @@ fn overview_quota_countdown_is_omitted_when_the_short_text_does_not_fit(
             .flat_map(|pixel| [pixel.red, pixel.green, pixel.blue])
             .collect()
     };
-    let window_view =
-        |present: bool, countdown: &str, short: &str| quota_countdown_probe::QuotaWindowView {
-            present,
-            label: "5小时".into(),
-            percent: "62%".into(),
-            countdown: countdown.into(),
-            countdown_short: short.into(),
-            fills: slint::ModelRc::new(slint::VecModel::from(vec![1.0f32, 1.0, 0.5, 0.0])),
-            tier: quota_countdown_probe::QuotaBlockTier::Mid,
-            tone: quota_countdown_probe::QuotaBlockTone::Charge,
-            tick: 0.5,
-        };
-    let row = |countdown: &str, short: &str| quota_countdown_probe::QuotaRowView {
+    let window_view = |present: bool, countdown: &str| quota_countdown_probe::QuotaWindowView {
+        present,
+        label: "5小时".into(),
+        percent: "62%".into(),
+        countdown: countdown.into(),
+        fills: slint::ModelRc::new(slint::VecModel::from(vec![1.0f32, 1.0, 0.5, 0.0])),
+        tier: quota_countdown_probe::QuotaBlockTier::Mid,
+        tone: quota_countdown_probe::QuotaBlockTone::Charge,
+        tick: 0.5,
+    };
+    let row = |countdown: &str| quota_countdown_probe::QuotaRowView {
         account_id: 1,
         group_offset: 0,
         group_count: 1,
@@ -1854,30 +1899,66 @@ fn overview_quota_countdown_is_omitted_when_the_short_text_does_not_fit(
         badge: "EX".into(),
         plugin_id: "".into(),
         color_index: 0,
+        account_name: "示例订阅".into(),
+        summary: Default::default(),
         hover_text: "示例订阅 · Example Pro".into(),
         error: "".into(),
-        five_hour: window_view(true, countdown, short),
-        weekly: window_view(false, "", ""),
+        five_hour: window_view(true, countdown),
+        weekly: window_view(false, ""),
     };
-    let rows = |countdown: &str, short: &str| {
-        slint::ModelRc::new(slint::VecModel::from(vec![row(countdown, short)]))
-    };
+    let rows = |countdown: &str| slint::ModelRc::new(slint::VecModel::from(vec![row(countdown)]));
 
-    // 窄块：紧凑文案也放不下，倒计时整体不显示，与没有倒计时时画面相同
+    // 窄块：时长放不下，倒计时整体不显示，与没有倒计时时画面相同
     probe.set_block_width(240.0);
-    probe.set_rows(rows("12d 3h 45min 后刷新", "12d 3h 45min"));
+    probe.set_rows(rows("12d 3h 45min"));
     let narrow = render();
-    probe.set_rows(rows("", ""));
+    probe.set_rows(rows(""));
     let narrow_without = render();
     assert_eq!(narrow, narrow_without, "放不下时倒计时应整体省略");
 
     // 宽块：倒计时仍显示（上一条不是因整块没画出来而通过）
     probe.set_block_width(600.0);
-    probe.set_rows(rows("12d 3h 45min 后刷新", "12d 3h 45min"));
+    probe.set_rows(rows("12d 3h 45min"));
     let wide = render();
-    probe.set_rows(rows("", ""));
+    probe.set_rows(rows(""));
     let wide_without = render();
     assert_ne!(wide, wide_without, "放得下时倒计时应显示");
+
+    // 无窗口行在同一块内独立绘制账户名及多币种余额；出错时应保留余额并变灰。
+    let summary_frame = |name: &str, summary: &str, error: &str| {
+        let row = quota_countdown_probe::QuotaRowView {
+            account_name: name.into(),
+            summary: summary.into(),
+            error: error.into(),
+            ..Default::default()
+        };
+        probe.set_rows(slint::ModelRc::new(slint::VecModel::from(vec![row])));
+        render()
+    };
+    let currencies = "$2.50 · EUR 1.00";
+    let funded = summary_frame("Example A", currencies, "");
+    assert_ne!(funded, summary_frame("", currencies, ""));
+    assert_ne!(funded, summary_frame("Example A", "$2.50", ""));
+    let stale = summary_frame("Example A", currencies, "Network error");
+    assert_ne!(funded, stale);
+    assert_ne!(stale, summary_frame("Example A", "", "Network error"));
+
+    // In the same narrow block, no account name (however long) may take ink away from a fitting amount.
+    probe.set_block_width(208.0);
+    let amount_only = summary_frame("", currencies, "");
+    let blank = summary_frame("", "", "");
+    let long_name = summary_frame("Example account ABCDEFGHIJKLMNOPQRSTUVWXYZ", currencies, "");
+    let mut amount_pixels = 0;
+    for y in 0..size.height {
+        for x in 40..208 {
+            let ink = pixel_at(&amount_only, size.width, x, y);
+            if ink != pixel_at(&blank, size.width, x, y) {
+                amount_pixels += 1;
+                assert_eq!(pixel_at(&long_name, size.width, x, y), ink);
+            }
+        }
+    }
+    assert!(amount_pixels > 20, "窄块中必须实际绘制余额文字");
 }
 
 struct FrozenClockGuard {
@@ -2369,15 +2450,17 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
         let center = |(top, bottom): (u32, u32)| (top + bottom + 1) as f32 / (2.0 * scale);
         let text_y = center(text_bounds);
         let icon_y = center(icon_bounds);
-        // 用左侧真实读数标题的行中心作独立参照，而非额度容器自身的位置。
-        let line_y = probe.get_cost_heading_center_y();
+        let left_gap = probe.get_quota_content_x() - probe.get_quota_divider_x() - 1.0;
+        let ink_top = text_bounds.0 as f32 / scale;
         eprintln!(
-            "quota-title {label}: ink center title={text_y:?} icon={icon_y:.3} line={line_y:.3} rows title={text_bounds:?} icon={icon_bounds:?}"
+            "quota-title {label}: top={ink_top:.3} left={left_gap:.3} center title={text_y:.3} icon={icon_y:.3}"
         );
-        assert!(
-            (icon_y - line_y).abs() <= 1.0,
-            "标题行框和刷新图标中心差超过 1 逻辑 px: {line_y} vs {icon_y}"
-        );
+        if language == "zh" {
+            assert!(
+                (ink_top - left_gap).abs() <= 1.0,
+                "首行汉字墨迹上边距与左边距不等: {ink_top} vs {left_gap}"
+            );
+        }
         assert!(
             (text_y - icon_y).abs() <= 1.0,
             "基准字与刷新图标中心差超过 1 逻辑 px: {text_y} vs {icon_y}"
@@ -2546,14 +2629,15 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
             badge: "EX".into(),
             plugin_id: "".into(),
             color_index: 0,
+            account_name: "示例账户".into(),
+            summary: Default::default(),
             hover_text: "示例账户".into(),
             error: "".into(),
             five_hour: overview_collapse_probe::QuotaWindowView {
                 present: true,
                 label: "5小时".into(),
                 percent: "100%".into(),
-                countdown: "2h 后刷新".into(),
-                countdown_short: "2h".into(),
+                countdown: "2h".into(),
                 fills: slint::ModelRc::new(slint::VecModel::from(vec![1.0_f32, 1.0, 1.0, 1.0])),
                 tier: overview_collapse_probe::QuotaBlockTier::Ok,
                 tone: overview_collapse_probe::QuotaBlockTone::Charge,
@@ -2576,7 +2660,7 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
         }
     }
     let bar_top = bar_top.expect("应渲染出首个账户行的额度条");
-    let expected_bar_top = probe.get_cost_heading_center_y() + 14.0 + 4.0 + 20.0;
+    let expected_bar_top = probe.get_quota_content_y() + 28.0 + 4.0 + 20.0;
     assert!(
         (bar_top as f32 - expected_bar_top).abs() <= 1.0,
         "首个账户行额度条顶部应位于固定标题行下方: expected={expected_bar_top:.2}, actual={bar_top}"
@@ -2589,7 +2673,10 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
         let height = probe.get_quota_content_height();
         assert!((x - probe.get_quota_divider_x() - 1.0 - 12.0).abs() <= 0.01);
         assert!((size.width as f32 - x - width - 16.0).abs() <= 0.01);
-        assert!((y + 14.0 - probe.get_cost_heading_center_y()).abs() <= 0.01);
+        assert!(
+            (0.0..12.0).contains(&y),
+            "标题行需为上方字形留白补偿行内高度"
+        );
         assert!((200.0 - y - height - 16.0).abs() <= 0.01);
         (x, y, width, height)
     };
@@ -2786,8 +2873,7 @@ fn verify_quota_hover_tip_fade(adapter: &Rc<MinimalSoftwareWindow>) {
         present: true,
         label: "5小时".into(),
         percent: "62%".into(),
-        countdown: "2h 后刷新".into(),
-        countdown_short: "2h".into(),
+        countdown: "2h".into(),
         fills: slint::ModelRc::new(slint::VecModel::from(vec![1.0f32, 1.0, 0.5, 0.0])),
         tier: quota_countdown_probe::QuotaBlockTier::Mid,
         tone: quota_countdown_probe::QuotaBlockTone::Charge,
@@ -2801,6 +2887,8 @@ fn verify_quota_hover_tip_fade(adapter: &Rc<MinimalSoftwareWindow>) {
         badge: "EX".into(),
         plugin_id: "".into(),
         color_index: 0,
+        account_name: "示例账户".into(),
+        summary: Default::default(),
         hover_text: "示例账户 · Example Pro".into(),
         error: "".into(),
         five_hour: window_view,
@@ -2886,6 +2974,39 @@ fn verify_quota_hover_tip_fade(adapter: &Rc<MinimalSoftwareWindow>) {
         "淡出期间应保留原文字并渐隐：full={full_tx}, mid={out_tx}, idle={idle_tx}"
     );
     assert_eq!(after_rgb, idle_rgb, "淡出结束后应恢复为空闲画面");
+
+    // 未查询的右侧占位符不弹提示；同一行的图标仍显示账户身份。
+    let unqueried = quota_countdown_probe::QuotaRowView {
+        account_id: 1,
+        group_count: 1,
+        badge: "EX".into(),
+        account_name: "Example".into(),
+        summary: "—".into(),
+        hover_text: "Example account".into(),
+        ..Default::default()
+    };
+    probe.set_rows(slint::ModelRc::new(slint::VecModel::from(vec![unqueried])));
+    let _ = render_rgb(adapter, size, true);
+    let (_, no_tip) = render_rgb(adapter, size, true);
+    probe.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(220.0, 14.0),
+    });
+    let _ = render_rgb(adapter, size, true);
+    clock.set_ms(650);
+    let (_, on_placeholder) = render_rgb(adapter, size, true);
+    assert_eq!(on_placeholder, no_tip, "未查询不应为破折号弹提示");
+    probe.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(12.0, 14.0),
+    });
+    let _ = render_rgb(adapter, size, true);
+    clock.set_ms(900);
+    let (_, on_badge) = render_rgb(adapter, size, true);
+    assert!(
+        (0..size.height)
+            .any(|y| pixel_at(&on_badge, size.width, 399, y)
+                != pixel_at(&no_tip, size.width, 399, y)),
+        "同一未查询账户的图标仍可弹出全宽身份提示"
+    );
 
     probe.hide().unwrap();
 }

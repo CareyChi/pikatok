@@ -98,14 +98,29 @@ pub fn load_layers_with_links(
     Option<pricing::OverrideData>,
     Option<PriceError>,
 ) {
-    let overrides = match pricing::OverrideData::load(overrides_path(data_dir)) {
+    resolve_overrides(
+        source,
+        pricing::OverrideData::load(overrides_path(data_dir)),
+    )
+}
+
+/// 所有入口都在下层完整后调用；界面可同时保留原始文件快照做并发校验。
+pub(crate) fn resolve_overrides(
+    lower: &PriceTable,
+    loaded: Result<Option<pricing::OverrideData>, PriceError>,
+) -> (
+    Arc<PriceTable>,
+    Option<pricing::OverrideData>,
+    Option<PriceError>,
+) {
+    let overrides = match loaded {
         Ok(Some(table)) => table,
-        Ok(None) => return (Arc::new(source.clone()), None, None),
-        Err(error) => return (Arc::new(source.clone()), None, Some(error)),
+        Ok(None) => return (Arc::new(lower.clone()), None, None),
+        Err(error) => return (Arc::new(lower.clone()), None, Some(error)),
     };
-    match merge_overrides(source, &overrides.prices) {
+    match merge_overrides(lower, &overrides.prices) {
         Ok(merged) => (Arc::new(merged), Some(overrides), None),
-        Err(error) => (Arc::new(source.clone()), None, Some(error)),
+        Err(error) => (Arc::new(lower.clone()), None, Some(error)),
     }
 }
 
@@ -140,12 +155,26 @@ pub fn plugin_price_owners<'a>(
 }
 
 pub fn append_plugin_prices(
-    source: &PriceTable,
-    overrides: Option<&PriceTable>,
+    source: &mut PriceTable,
     embedded: &PriceTable,
     id: &str,
     owners: &BTreeMap<String, String>,
-) -> Result<PriceTable, PriceError> {
+) -> Result<(), PriceError> {
+    // 已有内置/来源规则不允许后来内嵌插件改变其与用户规则的冲突语义。
+    let protected: BTreeSet<_> = source
+        .models
+        .iter()
+        .flat_map(|m| {
+            m.matches
+                .iter()
+                .filter(|rule| {
+                    !m.supplemental_matches
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(rule))
+                })
+                .map(|rule| rule.to_lowercase())
+        })
+        .collect();
     let (higher, lower) = source.models.iter().cloned().partition(|m| {
         owners
             .get(&m.source_url)
@@ -156,13 +185,21 @@ pub fn append_plugin_prices(
     for model in &mut embedded.models {
         model.id = model.id.rsplit('/').next().unwrap().to_lowercase();
     }
-    let mut merged = merge_price_layers(&[
+    let mut lower = merge_price_layers(&[
         &PriceTable { models: higher },
         &embedded,
         &PriceTable { models: lower },
     ])?;
-    apply_overrides(&mut merged, overrides)?;
-    Ok(merged)
+    for m in &mut lower.models {
+        m.supplemental_matches = m
+            .matches
+            .iter()
+            .filter(|rule| !protected.contains(&rule.to_lowercase()))
+            .cloned()
+            .collect();
+    }
+    *source = lower;
+    Ok(())
 }
 
 /// 插件价格只补缺，用户覆盖最后整条替换。
@@ -172,35 +209,38 @@ pub fn effective_plugin_price_table(
     embedded: &PriceTable,
     _priority: bool,
 ) -> Result<PriceTable, PriceError> {
-    append_plugin_prices(source, overrides, embedded, "", &BTreeMap::new())
+    let mut lower = source.clone();
+    append_plugin_prices(&mut lower, embedded, "", &BTreeMap::new())?;
+    match overrides {
+        Some(overrides) => merge_overrides(&lower, overrides),
+        None => Ok(lower),
+    }
 }
 
-fn apply_overrides(
-    merged: &mut PriceTable,
-    overrides: Option<&PriceTable>,
-) -> Result<(), PriceError> {
-    match overrides {
-        Some(overrides) => {
-            // 与已校验的全局重叠规则只能来自当前插件；用户价格继续优先。
-            let keep_ids: BTreeSet<_> = overrides.models.iter().map(|m| m.id.as_str()).collect();
-            let user_rules: BTreeSet<_> = overrides
-                .models
-                .iter()
-                .flat_map(|m| m.matches.iter().map(|rule| rule.to_lowercase()))
-                .collect();
-            merged.models.retain_mut(|m| {
-                if keep_ids.contains(m.id.as_str()) {
-                    return true;
-                }
-                m.matches
-                    .retain(|rule| !user_rules.contains(&rule.to_lowercase()));
-                !m.matches.is_empty()
-            });
-            *merged = merge_overrides(merged, overrides)?;
-            Ok(())
+/// 只合并已授权插件；单份内嵌表错误不改变其余可用下层。
+pub(crate) fn merge_plugin_layers(
+    mut lower: PriceTable,
+    plugins: &[plugin::LoadedPlugin],
+) -> (PriceTable, Vec<(String, PriceError)>) {
+    let mut ordered: Vec<_> = plugins.iter().filter(|p| p.authorized()).collect();
+    ordered.sort_by_key(|p| &p.id);
+    let owners = plugin_price_owners(ordered.iter().filter_map(|p| p.manifest.as_ref()));
+    let mut errors = Vec::new();
+    for plugin in ordered {
+        let Some(json) = plugin
+            .manifest
+            .as_ref()
+            .and_then(|m| m.plugin.prices_json.as_deref())
+        else {
+            continue;
+        };
+        if let Err(error) = parse_embedded_prices(&plugin.source, json)
+            .and_then(|embedded| append_plugin_prices(&mut lower, &embedded, &plugin.id, &owners))
+        {
+            errors.push((plugin.id.clone(), error));
         }
-        None => Ok(()),
     }
+    (lower, errors)
 }
 
 /// 上次成功的来源价格与随包离线快照。旧 Release 下载文件不参与运行时定价。
@@ -310,13 +350,16 @@ pub(crate) fn sync_price_sources(
     let valid = builtin.update_error.is_none();
     if !initial && !valid {
         // 运行中的计价器仍持有最后成功的价格，不用错误产生的回退表覆盖它。
-        let (table, override_error) = load_effective_table_with_builtin(data_dir, &builtin.table);
+        let (plugins, _) =
+            load_plugin_registry(db_path, builtin_plugins(), &data_dir.join("plugins"))?;
+        let (lower, plugin_price_errors) = merge_plugin_layers(builtin.table, &plugins);
+        let (table, _, override_error) = load_layers_with_links(data_dir, &lower);
         progress(0, 0);
         return Ok(PricingSyncReport {
             table,
             override_error,
             update_error: builtin.update_error,
-            plugin_price_errors: Vec::new(),
+            plugin_price_errors,
             repriced_groups: Vec::new(),
             batches: 0,
             other_signals: Vec::new(),
@@ -403,7 +446,7 @@ pub(crate) fn parse_embedded_prices(
 ) -> Result<PriceTable, PriceError> {
     match source {
         plugin::PluginSource::Builtin => parse_price_table(json),
-        plugin::PluginSource::User => pricing::parse_overrides(json),
+        plugin::PluginSource::User => pricing::parse_private_plugin_prices(json),
     }
 }
 
@@ -447,7 +490,6 @@ struct PreparedPricing {
     data: Option<pricing::OverrideData>,
     override_error: Option<PriceError>,
     plugin_price_errors: Vec<(String, PriceError)>,
-    registry: Result<(), UsageError>,
     policy: PricingPolicy,
     maps: BTreeMap<String, Vec<pricing::ModelMap>>,
     global: Arc<PriceMatcher>,
@@ -471,7 +513,6 @@ pub fn initial_pricer(data_dir: &Path, db_path: &Path) -> Result<model::Pricer, 
             reprice_history: false,
         },
     )?;
-    prepared.registry?;
     Ok(make_pricer_with_matcher(prepared.global, prepared.policy))
 }
 
@@ -480,9 +521,9 @@ fn prepare_pricing(
     db_path: &Path,
     sources: &PricingSources<'_>,
 ) -> Result<PreparedPricing, PricingSyncError> {
-    let (mut table, data, override_error) = load_layers_with_links(data_dir, sources.builtin);
-    let overrides = data.as_ref().map(|d| &d.prices);
-    let registry = load_plugin_registry(db_path, sources.manifests, &data_dir.join("plugins"));
+    // 读不到完整注册表时不猜测哪些下层规则已消失：尚未确定的新默认覆盖
+    // 不能参与计价；运行中也不能用这种不完整的表替换正在使用的计价器。
+    let (plugins, _) = load_plugin_registry(db_path, sources.manifests, &data_dir.join("plugins"))?;
     let peak_pricing = match sources.peak_pricing {
         Some(value) => value,
         None => {
@@ -494,43 +535,18 @@ fn prepare_pricing(
     };
     let policy = pricing_policy(
         peak_pricing,
-        registry
-            .as_ref()
-            .ok()
-            .into_iter()
-            .flat_map(|(plugins, _)| plugins.iter())
+        plugins
+            .iter()
             .filter(|plugin| plugin.authorized())
             .filter_map(|plugin| plugin.manifest.as_ref()),
     );
-    let mut plugin_price_errors = Vec::new();
-    if let Ok((plugins, _)) = &registry {
-        let mut ordered: Vec<_> = plugins.iter().filter(|p| p.authorized()).collect();
-        ordered.sort_by_key(|p| &p.id);
-        let owners = plugin_price_owners(ordered.iter().filter_map(|p| p.manifest.as_ref()));
-        for plugin in ordered {
-            let Some(json) = plugin
-                .manifest
-                .as_ref()
-                .and_then(|m| m.plugin.prices_json.as_deref())
-            else {
-                continue;
-            };
-            match parse_embedded_prices(&plugin.source, json).and_then(|embedded| {
-                append_plugin_prices(&table, overrides, &embedded, &plugin.id, &owners)
-            }) {
-                Ok(prices) => table = Arc::new(prices),
-                Err(error) => plugin_price_errors.push((plugin.id.clone(), error)),
-            }
-        }
-    }
+    let (lower, plugin_price_errors) = merge_plugin_layers(sources.builtin.clone(), &plugins);
+    let (table, data, override_error) = load_layers_with_links(data_dir, &lower);
     let mut global = PriceMatcher::new(Arc::clone(&table));
     if let Some(d) = &data {
         global = global.with_links(d).expect("validated links");
     }
-    let maps = registry
-        .as_ref()
-        .map(|(plugins, _)| crate::price_sources::model_maps(plugins))
-        .unwrap_or_default();
+    let maps = crate::price_sources::model_maps(&plugins);
     for (plugin, rules) in &maps {
         global.add_maps(plugin, rules).expect("validated model_map");
     }
@@ -540,7 +556,6 @@ fn prepare_pricing(
         data,
         override_error,
         plugin_price_errors,
-        registry: registry.map(|_| ()),
         policy,
         maps,
         global,
@@ -561,14 +576,13 @@ fn sync_pricing_with_manifests(
         data,
         override_error,
         plugin_price_errors,
-        registry,
         policy,
         maps,
         global,
     } = prepare_pricing(data_dir, db_path, &sources)?;
     let mut digests = PriceDigests::new(&table);
     let mut other_signals = Vec::new();
-    let managed = sources.reprice_history && registry.is_ok();
+    let managed = sources.reprice_history;
     // 指纹源于配置而不是当前账本：期间新发现的日志组合不改变目标。
     let target = if managed {
         let mut digest = Sha256::new();
@@ -579,6 +593,16 @@ fn sync_pricing_with_manifests(
             &maps,
             data.as_ref().map(|d| &d.links),
         ))?);
+        // 没有默认覆盖的旧目标指纹不变；模式切换会改变同等级匹配的优先级。
+        for m in table.models.iter().filter(|m| m.user_override) {
+            digest.update(if m.default_match {
+                b"default-match-v1".as_slice()
+            } else {
+                b"explicit-match-v1".as_slice()
+            });
+            digest.update((m.id.len() as u64).to_be_bytes());
+            digest.update(m.id.as_bytes());
+        }
         format!("{:x}", digest.finalize())
     } else {
         String::new()
@@ -600,8 +624,6 @@ fn sync_pricing_with_manifests(
         |signal| matches!(signal, ChangeSignal::PricerApplied),
         &mut other_signals,
     )?;
-    // 无法核验当前清单时，新写入只用全局价；不对已有金额执行重算。
-    registry?;
     if !sources.reprice_history {
         // 无法知道离线价是否低于丢失的现行价。新记录只接受用户覆盖或优先内置价；
         // 缓存恢复后再重算旧记录和这段时间的未计价记录。
@@ -895,6 +917,112 @@ fn wait_for_signal(
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+
+    #[test]
+    fn later_plugin_supplies_the_real_lower_rules_for_a_default_override() {
+        let raw = r#"{"models":[{"id":"acorn","name":"Acorn","provider":"fiction","currency":"USD",
+          "basis":"prompt_total","source_url":"https://example.com/prices","checked":"2026-01-01",
+          "prices":[{"from":"2026-01-01","input":"2","output":"3"}]}]}"#;
+        let overrides = pricing::parse_overrides(raw).unwrap();
+        let plugin = parse_price_table(&raw.replace(
+            r#""name":"Acorn""#,
+            r#""name":"Acorn","match":["acorn-beta"]"#,
+        ))
+        .unwrap();
+        let mut lower = PriceTable { models: vec![] };
+        let empty = lower.clone();
+        append_plugin_prices(&mut lower, &empty, "first", &BTreeMap::new()).unwrap();
+        assert!(lower.models.is_empty());
+        append_plugin_prices(&mut lower, &plugin, "next", &BTreeMap::new()).unwrap();
+        let next = merge_overrides(&lower, &overrides).unwrap();
+        assert!(!lower.models[0].default_match);
+        assert_eq!(next.models[0].matches, ["acorn-beta"]);
+        assert_eq!(next.models[0].normalized_matches, ["acorn-beta"]);
+        let matcher = PriceMatcher::new(Arc::new(next));
+        assert_eq!(
+            matcher.find(None, "gateway/ACORN_BETA").unwrap().0.id,
+            "acorn"
+        );
+    }
+
+    #[test]
+    fn startup_and_refresh_resolve_complete_plugin_layer_before_overrides_and_links() {
+        let dir = crate::logging::tests::TempDir::new();
+        let db = dir.path().join("usage.db");
+        let conn = store::open(&db).unwrap();
+        let empty = PriceTable { models: vec![] };
+        let row = |id: &str, aliases: &[&str], input: &str| serde_json::json!({"id":id,"name":id,"match":aliases,"provider":"fictional","currency":"USD","basis":"input_only","source_url":"https://example.com/prices","checked":"2026-01-01","prices":[{"from":"2026-01-01","input":input,"output":"2"}]});
+        let quoted = serde_json::json!({"models":[row("cedar", &["cedar-alias"],"1"), row("fir", &["shared","fir-only"],"1")]});
+        let manifest = format!(
+            "[plugin]\napi_version=1\nid='fixture'\nname='Fixture'\nversion='1.0.0'\nkind='agent'\nprices_json='''{quoted}'''\n"
+        );
+        let manifests = [("fixture", manifest.as_str())];
+        let mut cedar = row("cedar", &[], "9");
+        cedar.as_object_mut().unwrap().remove("match");
+        let data = pricing::OverrideData::parse(&serde_json::json!({"models":[cedar,row("custom",&["shared","cedar"],"4")],"links":[{"model":"follow-cedar","target":"cedar"}]}).to_string()).unwrap();
+        data.save_checked(&overrides_path(dir.path()), None)
+            .unwrap();
+        for initial in [true, false] {
+            let prepared = prepare_pricing(
+                dir.path(),
+                &db,
+                &PricingSources {
+                    builtin: &empty,
+                    manifests: &manifests,
+                    reprice_history: !initial,
+                    peak_pricing: Some(true),
+                },
+            )
+            .unwrap();
+            assert!(prepared.plugin_price_errors.is_empty());
+            assert!(prepared.override_error.is_none());
+            assert_eq!(prepared.data.as_ref(), Some(&data));
+            for (name, id, input) in [
+                ("cedar", "custom", 4_000_000),
+                ("cedar-alias", "cedar", 9_000_000),
+                ("follow-cedar", "cedar", 9_000_000),
+                ("shared", "custom", 4_000_000),
+                ("fir-only", "fir", 1_000_000),
+            ] {
+                let hit = prepared
+                    .global
+                    .resolve("fixture", name, jiff::Timestamp::MIN)
+                    .unwrap();
+                assert_eq!(hit.model.id, id);
+                assert_eq!(hit.model.groups[0].tiers[0].input, Some(input));
+            }
+        }
+
+        // 真实的注册表读取错误发生在成功快照之后。初始构造与后续刷新都不得
+        // 依据残缺下层推断默认覆盖，尤其不能向已有写线程发送任何换价请求。
+        conn.execute_batch("DROP TABLE plugins").unwrap();
+        for reprice_history in [false, true] {
+            let sources = PricingSources {
+                builtin: &empty,
+                manifests: &manifests,
+                reprice_history,
+                peak_pricing: Some(true),
+            };
+            assert!(matches!(
+                prepare_pricing(dir.path(), &db, &sources),
+                Err(PricingSyncError::Usage(_))
+            ));
+            let (writer, requests) = crossbeam_channel::unbounded();
+            let (changes, signals) = crossbeam_channel::unbounded();
+            drop(changes); // 错误路径绝不等待写线程确认；旧实现也能及时返回以暴露误发送。
+            let result = sync_pricing_with_manifests(
+                dir.path(),
+                &db,
+                sources,
+                &writer,
+                &signals,
+                32,
+                |_, _| panic!("读取注册表失败不能开始换价"),
+            );
+            assert!(matches!(result, Err(PricingSyncError::Usage(_))));
+            assert!(requests.is_empty(), "读取失败不能替换当前计价器");
+        }
+    }
 
     #[test]
     fn pricing_sync_policy_only_reprices_affected_combos_and_survives_restart() {

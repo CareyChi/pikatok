@@ -48,6 +48,15 @@ struct Row {
     raw_compact: String,
 }
 
+// Proof used only to resolve an otherwise ambiguous variant in favour of a
+// default user model. In particular, concatenated digits alone are not proof.
+#[derive(Clone, PartialEq, Eq)]
+struct VariantPreference {
+    signature: (String, Vec<String>, Vec<u32>),
+    rank: (bool, super::matching::RuleDate),
+    user: Option<usize>,
+}
+
 #[derive(Default)]
 pub(crate) struct Index {
     forms: HashMap<String, Option<usize>>,
@@ -403,11 +412,12 @@ impl Index {
         self.forms.get(&compact).copied()
     }
 
-    pub fn build(table: &crate::PriceTable) -> Self {
+    pub fn build(table: &crate::PriceTable, user_names: &HashMap<String, u8>) -> Self {
         let mut idx = Self::default();
         let mut families: HashSet<String> = HashSet::new();
         let mut terms: HashSet<String> = WORDS.tiers.iter().cloned().collect();
         let mut pending = Vec::new();
+        let mut variant_names = Vec::new();
         for (i, m) in table.models.iter().enumerate() {
             if m.normalized_matches.is_empty() {
                 // 仅精确匹配的正式 ID 也能证明同系列存在某档；不把它或其别名加入候选。
@@ -426,6 +436,15 @@ impl Index {
             }
             for name in std::iter::once(&m.id).chain(&m.normalized_matches) {
                 let lower = name.to_lowercase();
+                if user_names
+                    .get(&super::matching::global_key(&lower))
+                    .is_some_and(|rank| super::matching::normalized_priority(m) < *rank)
+                {
+                    continue;
+                }
+                if !user_names.is_empty() {
+                    variant_names.push((lower.clone(), i));
+                }
                 for form in forms(&lower) {
                     idx.forms
                         .entry(form)
@@ -456,6 +475,51 @@ impl Index {
                     let raw_compact = lower.replace('-', "");
                     pending.push((s, i, rank, raw_compact));
                 }
+            }
+        }
+        // A reversed or concatenated variant may collide even when the two
+        // spelling keys differ. Prefer a single default user model only if
+        // every candidate has the same parsed family, tiers, ordered version
+        // and date rank. Leave genuine ambiguity (including multiple user
+        // models) intact.
+        let mut preferences = HashMap::<String, Option<VariantPreference>>::new();
+        for (lower, i) in variant_names {
+            let variants = forms(&lower);
+            if !variants
+                .iter()
+                .any(|form| idx.forms.get(form) == Some(&None))
+            {
+                continue;
+            }
+            let (s, date) = super::matching::normalized(&lower);
+            let proof = parse_known(&s, &families, &terms).map(|signature| VariantPreference {
+                signature,
+                rank: super::matching::fallback_rank(&lower, &s, date),
+                user: table.models[i].user_override.then_some(i),
+            });
+            for form in variants {
+                if idx.forms.get(&form) != Some(&None) {
+                    continue;
+                }
+                preferences
+                    .entry(form)
+                    .and_modify(|previous| {
+                        if let (Some(old), Some(new)) = (&mut *previous, &proof)
+                            && old.signature == new.signature
+                            && old.rank == new.rank
+                            && (old.user.is_none() || new.user.is_none() || old.user == new.user)
+                        {
+                            old.user = old.user.or(new.user);
+                        } else {
+                            *previous = None;
+                        }
+                    })
+                    .or_insert_with(|| proof.clone());
+            }
+        }
+        for (form, proof) in preferences {
+            if let Some(user) = proof.and_then(|p| p.user) {
+                idx.forms.insert(form, Some(user));
             }
         }
         let mut seen: HashMap<(String, usize), usize> = HashMap::new();
@@ -1048,14 +1112,31 @@ impl Index {
         } else {
             hits
         };
-        let best = pool.into_iter().min_by_key(|row| {
-            let model = &table.models[row.model_idx];
-            (
-                !model.provider.eq_ignore_ascii_case(&family),
-                Reverse(row.rank),
-                &model.id,
-            )
-        })?;
+        let preferred: std::collections::BTreeSet<_> = pool
+            .iter()
+            .filter(|row| table.models[row.model_idx].user_override)
+            .map(|row| (row.tiers.as_slice(), row.version.as_slice(), row.rank))
+            .collect();
+        let best = pool
+            .iter()
+            .copied()
+            .filter(|row| {
+                table.models[row.model_idx].user_override
+                    || !preferred.contains(&(
+                        row.tiers.as_slice(),
+                        row.version.as_slice(),
+                        row.rank,
+                    ))
+            })
+            .min_by_key(|row| {
+                let model = &table.models[row.model_idx];
+                (
+                    !model.provider.eq_ignore_ascii_case(&family),
+                    Reverse(row.rank),
+                    !model.default_match,
+                    &model.id,
+                )
+            })?;
         Some((best.model_idx, estimated))
     }
 }

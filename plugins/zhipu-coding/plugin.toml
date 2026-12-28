@@ -70,7 +70,7 @@ resets_at = { item = "/nextResetTime", time = "unix_ms" }
 [[quota.report.window]]
 each = { response = "usage", path = "/data/limits", where = [{ path = "/type", eq = "TIME_LIMIT" }, { path = "/unit", eq = 5 }, { path = "/number", eq = 1 }] }
 id = { const = "mcp" }
-label = "MCP 月额度"
+label = "MCP"
 used_percent = { item = "/percentage" }
 resets_at = { item = "/nextResetTime", time = "unix_ms" }
 

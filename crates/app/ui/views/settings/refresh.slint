@@ -34,10 +34,11 @@ export component RefreshSection inherits VerticalLayout {
         Select {
             width: 160px;
             options: root.quota_intervals;
-            selected_index <=> RefreshData.quota_index;
+            selected_index: RefreshData.quota_index;
             text: self.options[self.selected_index];
             accessible-label: @tr("额度查询间隔");
             activated(index) => {
+                RefreshData.quota_index = index;
                 RefreshData.quota_selected(index);
             }
         }

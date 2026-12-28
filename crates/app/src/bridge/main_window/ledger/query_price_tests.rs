@@ -51,8 +51,9 @@ fn request_formula_matches_writer_for_periods_flat_and_global_prices() {
     let at_nine = "2026-08-17T09:00:00Z";
     let at_noon = "2026-08-17T12:00:00Z";
     for enabled in [true, false] {
-        let (snapshot, _) =
-            EffectivePricing::with_plugins(&global, Arc::clone(&global), None, &plugins, enabled);
+        let (lower, errors) = merge_plugin_layers((*global).clone(), &plugins);
+        assert!(errors.is_empty());
+        let (snapshot, _) = EffectivePricing::with_plugins(Arc::new(lower), &plugins, enabled);
         let writer = pricing::make_pricer_with_policy(
             Arc::clone(&global),
             BTreeMap::from([("own-table".into(), Arc::clone(&scoped))]),

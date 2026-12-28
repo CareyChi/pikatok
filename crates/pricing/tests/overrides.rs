@@ -531,6 +531,265 @@ fn checked_follow_changes_are_atomic_and_reject_chains_and_stale_writes() {
     assert_eq!(effective(), Some(("alpha".into(), Some(3_000_000))));
 }
 
+fn quoted(id: &str, aliases: Option<&[&str]>) -> serde_json::Value {
+    let mut row = serde_json::json!({
+        "id": id, "name": id, "provider": "sable", "currency": "USD",
+        "basis": "prompt_total", "checked": "2026-01-01",
+        "source_url": "https://example.com/prices",
+        "prices": [{"from": "2025-01-01", "input": "2", "output": "3"}],
+    });
+    if let Some(aliases) = aliases {
+        row["match"] = serde_json::json!(aliases);
+    }
+    row
+}
+
+#[test]
+fn missing_override_match_roundtrips_and_tracks_the_current_lower_layer() {
+    let file = serde_json::json!({"models": [quoted("sable", None)]}).to_string();
+    let data = pricing::OverrideData::parse(&file).unwrap();
+    let saved = data.serialize().unwrap();
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&saved).unwrap()["models"][0]
+            .get("match")
+            .is_none()
+    );
+    assert_eq!(pricing::OverrideData::parse(&saved).unwrap(), data);
+    assert!(parse_price_table(&file).is_err());
+    assert!(pricing::parse_private_plugin_prices(&file).is_err());
+    for bad in [serde_json::Value::Null, serde_json::json!([])] {
+        let mut model = quoted("sable", None);
+        model["match"] = bad;
+        assert!(parse_overrides(&serde_json::json!({"models":[model]}).to_string()).is_err());
+    }
+    for (name, other) in [
+        ("sable-4.1-pro", "sable-5-pro"),
+        ("sable-5-pro", "sable-4.1-pro"),
+    ] {
+        let lower =
+            serde_json::json!({"models":[quoted("sable", Some(&[name, "legacy-*"]))]}).to_string();
+        let table = parse_price_table(&lower).unwrap();
+        let merged = merge_overrides(&table, &data.prices).unwrap();
+        assert_eq!(merged.models[0].matches, table.models[0].matches);
+        assert_eq!(
+            merged.models[0].normalized_matches,
+            table.models[0].normalized_matches
+        );
+        assert!(!merged.models[0].matches.iter().any(|rule| rule == other));
+        let private = pricing::parse_private_plugin_prices(&lower).unwrap();
+        let merged = merge_overrides(&private, &data.prices).unwrap();
+        assert!(merged.models[0].normalized_matches.is_empty());
+        let matcher = PriceMatcher::new(Arc::new(merged));
+        assert_eq!(matcher.find(None, name).unwrap().0.id, "sable");
+        assert!(matcher.find(None, &format!("tenant/{name}")).is_none());
+    }
+}
+
+#[test]
+fn default_user_name_wins_equal_candidates_without_stealing_other_versions_or_tiers() {
+    let builtin = parse_price_table(
+        &serde_json::json!({"models":[
+            quoted("catalog-item", Some(&["sable-4.1-pro"])),
+            quoted("sable-4.2-pro", Some(&["sable-4.2-pro"])),
+            quoted("sable-4.1-mini", Some(&["sable-4.1-mini"])),
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let file = serde_json::json!({"models": [quoted("sable-4.1-pro", None)]}).to_string();
+    let data = parse_overrides(&file).unwrap();
+    let merged = merge_overrides(&builtin, &data).unwrap();
+    for table in [
+        merged.clone(),
+        PriceTable {
+            models: merged.models.into_iter().rev().collect(),
+        },
+    ] {
+        let matcher = PriceMatcher::new(Arc::new(table));
+        for name in [
+            "SABLE-4.1-PRO",
+            "tenant/vendor/sable_4_1_pro",
+            "sable-4.1-pro-20261201",
+            "my-sable-4.1-pro",
+        ] {
+            assert_eq!(
+                matcher.find(None, name).unwrap().0.id,
+                "sable-4.1-pro",
+                "{name}"
+            );
+        }
+        for (name, expected) in [
+            ("my-sable-4.2-pro", "sable-4.2-pro"),
+            ("tenant/sable_4_1_mini", "sable-4.1-mini"),
+            ("catalog-item", "catalog-item"),
+        ] {
+            assert_eq!(matcher.find(None, name).unwrap().0.id, expected, "{name}");
+        }
+        assert!(matcher.find(None, "sable-4.1-flash").is_none());
+    }
+    let legacy = serde_json::json!({"models":[quoted("sable-4.1-pro", Some(&["private-name"]))]})
+        .to_string();
+    let legacy = pricing::OverrideData::parse(&legacy).unwrap();
+    assert!(!legacy.prices.models[0].default_match);
+    assert_eq!(
+        pricing::OverrideData::parse(&legacy.serialize().unwrap()).unwrap(),
+        legacy
+    );
+    let legacy = merge_overrides(&PriceTable { models: vec![] }, &legacy.prices).unwrap();
+    let automatic = merge_overrides(&PriceTable { models: vec![] }, &data).unwrap();
+    let query = "tenant/sable_4_1_pro".to_owned();
+    let plan = plan_reprice(
+        &automatic,
+        &table_digests(&legacy),
+        &[RequestCombo {
+            provider: None,
+            model: query.clone(),
+            price_model: None,
+        }],
+    );
+    assert!(plan.state_changed);
+    assert_eq!(plan.groups, [(None, query)]);
+    let matcher = PriceMatcher::new(Arc::new(legacy));
+    assert!(matcher.find(None, "tenant/sable_4_1_pro").is_none());
+    assert!(matcher.find(None, "private-name").is_some());
+}
+
+#[test]
+fn default_user_variant_priority_does_not_erase_numeric_boundaries() {
+    for (lower_name, user_name, query) in [
+        ("sable-4.1-pro", "sable-pro-4.1", "pro-sable-4.1"),
+        ("sable4.1-pro", "sable-4.1-pro", "sable41pro"),
+    ] {
+        let builtin = parse_price_table(
+            &serde_json::json!({"models":[quoted("catalog-item", Some(&[lower_name]))]})
+                .to_string(),
+        )
+        .unwrap();
+        let data =
+            parse_overrides(&serde_json::json!({"models":[quoted(user_name,None)]}).to_string())
+                .unwrap();
+        let merged = merge_overrides(&builtin, &data).unwrap();
+        for table in [
+            merged.clone(),
+            PriceTable {
+                models: merged.models.into_iter().rev().collect(),
+            },
+        ] {
+            let matcher = PriceMatcher::new(Arc::new(table));
+            assert_eq!(
+                matcher.find(None, query).unwrap().0.id,
+                user_name,
+                "{query}"
+            );
+        }
+    }
+
+    let builtin = parse_price_table(
+        &serde_json::json!({"models":[quoted("sable-1-11",Some(&["sable-1-11"]))]}).to_string(),
+    )
+    .unwrap();
+    let data =
+        parse_overrides(&serde_json::json!({"models":[quoted("sable-11-1",None)]}).to_string())
+            .unwrap();
+    let merged = merge_overrides(&builtin, &data).unwrap();
+    for table in [
+        merged.clone(),
+        PriceTable {
+            models: merged.models.into_iter().rev().collect(),
+        },
+    ] {
+        let matcher = PriceMatcher::new(Arc::new(table));
+        assert!(matcher.find(None, "sable-111").is_none());
+        assert_eq!(
+            matcher.find(None, "tenant/sable_1_11").unwrap().0.id,
+            "sable-1-11"
+        );
+        assert_eq!(
+            matcher.find(None, "tenant/sable_11_1").unwrap().0.id,
+            "sable-11-1"
+        );
+    }
+}
+
+#[test]
+fn explicit_user_rules_outrank_implicit_default_names_without_order_dependence() {
+    let mut base = quoted(
+        "sable-4.1-pro",
+        Some(&["sable-other-alias", "sable-prefix-*"]),
+    );
+    base["provider"] = serde_json::json!("sable");
+    let lower = parse_price_table(&serde_json::json!({"models":[base]}).to_string()).unwrap();
+    let explicit = quoted("custom", Some(&["sable-4.1-pro", "sable-prefix-*"]));
+    let default = quoted("sable-4.1-pro", None);
+    let overrides = parse_overrides(
+        &serde_json::json!({"models":[explicit.clone(),default.clone()]}).to_string(),
+    )
+    .unwrap();
+    let merged = merge_overrides(&lower, &overrides).unwrap();
+    for table in [
+        merged.clone(),
+        PriceTable {
+            models: merged.models.into_iter().rev().collect(),
+        },
+    ] {
+        let matcher = PriceMatcher::new(Arc::new(table));
+        for (name, want) in [
+            ("sable-4.1-pro", "custom"),
+            ("sable-prefix-build", "custom"),
+            ("sable-other-alias", "sable-4.1-pro"),
+        ] {
+            assert_eq!(matcher.find(None, name).unwrap().0.id, want, "{name}");
+        }
+    }
+    let empty = PriceTable { models: vec![] };
+    let implicit = merge_overrides(&empty, &overrides).unwrap();
+    assert_eq!(
+        PriceMatcher::new(Arc::new(implicit))
+            .find(None, "sable-4.1-pro")
+            .unwrap()
+            .0
+            .id,
+        "custom"
+    );
+    let clash = quoted("another-custom", Some(&["sable-4.1-pro"]));
+    assert!(matches!(
+        parse_overrides(&serde_json::json!({"models":[explicit,clash]}).to_string()),
+        Err(PriceError::MatchConflict { .. })
+    ));
+}
+
+#[test]
+fn discrete_user_preference_precedes_provider_only_for_equal_candidates() {
+    let official = |id: &str| {
+        let mut row = quoted(id, Some(&[id]));
+        row["provider"] = serde_json::json!("sable");
+        row
+    };
+    let lower = parse_price_table(&serde_json::json!({"models":[official("sable-4.1-pro"),official("sable-4.2-pro"),official("sable-4.1-mini")]}).to_string()).unwrap();
+    for provider in ["", "reseller"] {
+        let mut user = quoted("sable-pro-4.1", None);
+        user["provider"] = serde_json::json!(provider);
+        let overrides = parse_overrides(&serde_json::json!({"models":[user]}).to_string()).unwrap();
+        let merged = merge_overrides(&lower, &overrides).unwrap();
+        for table in [
+            merged.clone(),
+            PriceTable {
+                models: merged.models.into_iter().rev().collect(),
+            },
+        ] {
+            let matcher = PriceMatcher::new(Arc::new(table));
+            for (name, want) in [
+                ("edge-sable-4.1-pro", "sable-pro-4.1"),
+                ("edge-sable-4.2-pro", "sable-4.2-pro"),
+                ("edge-sable-4.1-mini", "sable-4.1-mini"),
+                ("sable-4.1-pro", "sable-4.1-pro"),
+            ] {
+                assert_eq!(matcher.find(None, name).unwrap().0.id, want, "{name}");
+            }
+        }
+    }
+}
+
 #[test]
 fn stale_write_keeps_the_previous_override() {
     let dir = TempDir::new();

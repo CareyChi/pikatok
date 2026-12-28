@@ -644,13 +644,22 @@ fn general_settings_sections() {
     let x = (left + right) as f32 / 2.0;
     let y = (top + bottom) as f32 / 2.0;
     click(&window, x, y);
+    settled(&tasks, &adapter);
+    // 第三项（10 秒）位于浮层而非布局中；编辑器在屏底时浮层可以向上翻转。
+    let height = adapter
+        .size()
+        .to_logical(window.window().scale_factor())
+        .height;
+    let above = y - theme.get_control_height() / 2.0;
+    let below = height - y - theme.get_control_height() / 2.0;
+    let extent = 5.0 * theme.get_row_height_list();
+    let top = if below < extent && above > below {
+        (above - extent).max(0.0)
+    } else {
+        height - below
+    };
+    click(&window, x, top + theme.get_row_height_list() * 2.5);
     render(&adapter);
-    // 展开后点第三项（10 秒）
-    click(
-        &window,
-        x,
-        y + theme.get_control_height() / 2.0 + theme.get_row_height_list() * 2.5,
-    );
     assert_eq!(settings.get().general.usage_refresh_secs, 10);
     window.set_peak_pricing(false);
     window.invoke_peak_pricing_toggled(false);

@@ -496,6 +496,7 @@ fn accounts_and_alerts_sections() {
     }))
     .unwrap();
     let window = MainWindow::new().unwrap();
+    app::bridge::main_window::attach_select_ui(&window);
     window.set_tab_focus_enabled(true);
     window.show().unwrap();
     adapter.set_size(LogicalSize::new(1160.0, 640.0));
@@ -1025,12 +1026,14 @@ fn order_and_interval(
     });
     assert_eq!(stored(second), None);
 
-    // 下拉展开时行向下增高：Tab 到首个手动账户的间隔下拉后按回车
+    // Tab 到首个手动账户的间隔字段；列表浮在行上，不改变账户行的几何。
     screen.press(Key::Tab);
     data.invoke_cancel_requested();
     for _ in 0..4 {
         screen.press(Key::Tab);
     }
+    let motion = screen.window.global::<Theme>().get_reduce_motion();
+    screen.window.global::<Theme>().set_reduce_motion(true);
     screen.press(Key::Return);
     screen.shot("accounts-interval-open");
     screen.press(Key::Escape);
@@ -1039,7 +1042,27 @@ fn order_and_interval(
     // 指针点选展开的选项：单击“5 分钟”行（窗口坐标，与截图中的行位置一致），选中并收起，设置保持打开
     screen.press(Key::Return);
     let row = order().iter().position(|&id| id == second).unwrap();
-    let option_center = row_y(row) + 14.0 + 42.0 * 2.5; // 28px 控件后第 3 个选项。
+    let theme = screen.window.global::<Theme>();
+    let center = row_y(row);
+    let half = theme.get_control_height() / 2.0;
+    let above = center - half;
+    let h = screen
+        .adapter
+        .size()
+        .to_logical(screen.window.window().scale_factor())
+        .height;
+    let below = h - center - half;
+    let extent = 7.0 * theme.get_row_height_list();
+    let top = if below < extent && above > below {
+        (above - extent).max(0.0)
+    } else {
+        center + half
+    };
+    let option_center = top + theme.get_row_height_list() * 2.5;
+    let popup = screen
+        .window
+        .global::<app::bridge::main_window::ui::SelectPopupData>();
+    let field_x = popup.get_field_x() + popup.get_field_width() / 2.;
     screen.click(LogicalPosition::new(950.0, option_center));
     screen.pump_until("指针选择间隔", || {
         data.get_manual_rows()
@@ -1052,6 +1075,21 @@ fn order_and_interval(
     // 移回原顺序，后续步骤按“先保存的账户在前”进行
     move_row(second, first);
     assert_eq!(manual(), [first, second]);
+    for (id, expected) in [(first, 3), (second, 2)] {
+        let slot = order().iter().position(|&row| row == id).unwrap();
+        screen.click(LogicalPosition::new(field_x, row_y(slot)));
+        screen.pump_until("排序后间隔字段绑定到当前账户", || {
+            screen.render();
+            popup.get_requested()
+        });
+        assert_eq!(popup.get_index(), expected, "不可沿用另一行的间隔");
+        screen.press(Key::Escape);
+        screen.pump_until("账户字段已收起", || {
+            screen.render();
+            !popup.get_requested()
+        });
+    }
+    screen.window.global::<Theme>().set_reduce_motion(motion);
     data.invoke_order_selected(0);
     assert_eq!(data.get_order_index(), 0);
     assert_eq!(settings.get().quota.order, QuotaOrder::Remaining);

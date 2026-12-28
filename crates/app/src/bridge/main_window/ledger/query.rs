@@ -15,10 +15,7 @@ use store::{
 use super::{format::GroupExpandTarget, metadata_cache::MetadataSlot};
 use crate::bridge::main_window::{plugin_meta::PluginMetas, range_model::RangeSnapshot};
 use crate::{
-    pricing_sync::{
-        append_plugin_prices, load_builtin, load_layers_with_links, parse_embedded_prices,
-        pricing_policy,
-    },
+    pricing_sync::{load_builtin, load_layers_with_links, merge_plugin_layers, pricing_policy},
     resources::builtin_plugins,
     usage::{UsageError, load_plugin_registry},
 };
@@ -94,14 +91,10 @@ impl LedgerSource<'_> {
             builtin_plugins(),
             &self.data_dir.join("plugins"),
         )?;
-        let (table, overrides, _) = load_layers_with_links(self.data_dir, &source.table);
-        let (mut prices, metas) = EffectivePricing::with_plugins(
-            &source.table,
-            table,
-            overrides.as_ref().map(|d| &d.prices),
-            &plugins,
-            self.peak_pricing,
-        );
+        let (lower, _) = merge_plugin_layers(source.table, &plugins);
+        let (table, overrides, _) = load_layers_with_links(self.data_dir, &lower);
+        let (mut prices, metas) =
+            EffectivePricing::with_plugins(table, &plugins, self.peak_pricing);
         if let Some(data) = overrides {
             prices.global.matcher = prices
                 .global
@@ -115,36 +108,15 @@ impl LedgerSource<'_> {
 
 impl EffectivePricing {
     fn with_plugins(
-        _source: &PriceTable,
         table: Arc<PriceTable>,
-        overrides: Option<&PriceTable>,
         plugins: &[plugin::LoadedPlugin],
         peak_pricing: bool,
     ) -> (Self, PluginMetas) {
         let mut metas = PluginMetas::default();
         let scoped = BTreeMap::new();
-        let mut table = table;
-        let mut ordered: Vec<_> = plugins.iter().collect();
-        ordered.sort_by_key(|p| &p.id);
-        let owners = crate::pricing_sync::plugin_price_owners(
-            ordered
-                .iter()
-                .filter(|p| p.authorized())
-                .filter_map(|p| p.manifest.as_ref()),
-        );
-        for plugin in ordered {
-            let Some(manifest) = &plugin.manifest else {
-                continue;
-            };
-            metas.insert_manifest(&plugin.id, manifest);
-            if plugin.authorized()
-                && let Some(raw) = &manifest.plugin.prices_json
-                && let Ok(merged) =
-                    parse_embedded_prices(&plugin.source, raw).and_then(|embedded| {
-                        append_plugin_prices(&table, overrides, &embedded, &plugin.id, &owners)
-                    })
-            {
-                table = Arc::new(merged);
+        for plugin in plugins {
+            if let Some(manifest) = &plugin.manifest {
+                metas.insert_manifest(&plugin.id, manifest);
             }
         }
         let policy = pricing_policy(

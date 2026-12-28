@@ -884,6 +884,11 @@ fn failed_account_delete_restores_snapshots_and_account() {
         [id],
     )
     .unwrap();
+    db.execute(
+        "INSERT INTO app_state(key,value) VALUES (?1, '{}')",
+        [crate::quota::observation_key(id)],
+    )
+    .unwrap();
     db.execute_batch(
         "CREATE TRIGGER reject_account_delete AFTER DELETE ON quota_accounts
          BEGIN SELECT RAISE(ABORT, 'example delete failed'); END;",
@@ -915,6 +920,15 @@ fn failed_account_delete_restores_snapshots_and_account() {
         .unwrap()
     };
     assert_eq!(dependent_counts(&db), (1, 1, 1));
+    let observation_exists = |db: &Connection| -> bool {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM app_state WHERE key=?1)",
+            [crate::quota::observation_key(id)],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert!(observation_exists(&db));
     db.execute_batch("DROP TRIGGER reject_account_delete;")
         .unwrap();
     let writer = spawn_writer(db, fixed_price(1), TimeZone::UTC).unwrap();
@@ -927,6 +941,7 @@ fn failed_account_delete_restores_snapshots_and_account() {
     let reader = open_read_only(dir.db()).unwrap();
     assert!(query_accounts(&reader).unwrap().is_empty());
     assert_eq!(dependent_counts(&reader), (0, 0, 0));
+    assert!(!observation_exists(&reader));
 }
 
 #[test]
@@ -1236,12 +1251,12 @@ fn quota_snapshots_merge_and_prune_after_commit() {
     );
     let snapshots = query_quota_snapshots(&reader, account_id).unwrap();
     assert_eq!(snapshots.len(), 2);
-    assert_eq!(snapshots[0].item, "balance:wallet");
-    assert_eq!(snapshots[0].amount, Some("1.25".parse().unwrap()));
-    assert_eq!(snapshots[0].unit, model::Unit::Money(Currency::Usd));
-    assert_eq!(snapshots[1].used_ppm, Some(20));
-    assert_eq!(snapshots[0].group, None);
-    assert_eq!(snapshots[1].group.as_deref(), Some("示例窗口组"));
+    assert_eq!(snapshots[1].item, "balance:wallet");
+    assert_eq!(snapshots[1].amount, Some("1.25".parse().unwrap()));
+    assert_eq!(snapshots[1].unit, model::Unit::Money(Currency::Usd));
+    assert_eq!(snapshots[0].used_ppm, Some(20));
+    assert_eq!(snapshots[1].group, None);
+    assert_eq!(snapshots[0].group.as_deref(), Some("示例窗口组"));
 
     send(WriteRequest::QuotaResult {
         account_id,
@@ -1325,6 +1340,375 @@ fn quota_snapshots_merge_and_prune_after_commit() {
         query_quota_snapshots(&reader, account_id).unwrap(),
         snapshots
     );
+    writer.join().unwrap();
+}
+
+#[test]
+fn current_quota_items_keep_report_order_without_erasing_passive_windows_or_history() {
+    let dir = TestDir::new();
+    let mut db = open(dir.db()).unwrap();
+    db.execute_batch(
+        "INSERT INTO quota_accounts(id,plugin_id,auto,label,inputs,secret_refs,enabled,sort)
+        VALUES (1,'sample',1,'sample','{}','{}',1,0)",
+    )
+    .unwrap();
+    let window = |id: &str| model::QuotaWindow {
+        id: id.into(),
+        ..quota_window(10)
+    };
+    let report = |ids: &[&str], balance: bool, ms| model::QuotaReport {
+        windows: ids.iter().map(|id| window(id)).collect(),
+        balances: if balance {
+            vec![model::Balance {
+                id: "credits".into(),
+                label: None,
+                amount: "12".parse().unwrap(),
+                total: None,
+                unit: model::Unit::Credits,
+            }]
+        } else {
+            vec![]
+        },
+        plan: None,
+        fetched_at: Timestamp::from_millisecond(ms).unwrap(),
+    };
+    let items = |db: &Connection| {
+        crate::query_quota_snapshots(db, 1)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.item)
+            .collect::<Vec<_>>()
+    };
+    crate::quota::passive_quota(
+        &mut db,
+        "sample",
+        vec![(vec![window("z"), window("a")], Timestamp::UNIX_EPOCH)],
+    )
+    .unwrap();
+    assert!(crate::query_quota_state(&db, 1).unwrap().is_none());
+    assert_eq!(items(&db), ["z", "a"]);
+    crate::quota::quota_result(&mut db, 1, Ok(report(&["y", "b", "z"], true, 10))).unwrap();
+    assert_eq!(items(&db), ["y", "b", "z", "balance:credits", "a"]);
+    crate::quota::quota_result(&mut db, 1, Ok(report(&["b", "y"], false, 20))).unwrap();
+    assert_eq!(items(&db), ["b", "y", "z", "a"]);
+    crate::quota::quota_result(
+        &mut db,
+        1,
+        Err((model::QuotaErrorKind::Network, "test".into())),
+    )
+    .unwrap();
+    assert_eq!(items(&db), ["b", "y", "z", "a"]);
+    crate::quota::quota_result(&mut db, 1, Ok(report(&["y"], true, 5))).unwrap();
+    assert_eq!(items(&db), ["b", "y", "z", "a"]);
+    crate::quota::quota_result(&mut db, 1, Ok(report(&[], false, 30))).unwrap();
+    assert_eq!(items(&db), ["z", "a"]);
+    let history: i64 = db
+        .query_row(
+            "SELECT count(*) FROM quota_snapshots WHERE account_id = 1 AND item='balance:credits'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(history, 1);
+}
+
+#[test]
+fn quota_observation_rejects_late_updates_and_preserves_order_in_both_directions() {
+    let dir = TestDir::new();
+    let mut db = open(dir.db()).unwrap();
+    db.execute_batch(
+        "INSERT INTO quota_accounts(id,plugin_id,auto,label,inputs,secret_refs,enabled,sort)
+         VALUES (1,'sample',1,'sample','{}','{}',1,0)",
+    )
+    .unwrap();
+    let at = |ms| Timestamp::from_millisecond(ms).unwrap();
+    let window = |id: &str, used_ppm| model::QuotaWindow {
+        id: id.into(),
+        ..quota_window(used_ppm)
+    };
+    let passive = |db: &mut Connection, ms, ids: &[&str], used_ppm| {
+        crate::quota::passive_quota(
+            db,
+            "sample",
+            vec![(ids.iter().map(|id| window(id, used_ppm)).collect(), at(ms))],
+        )
+        .unwrap()
+    };
+    let active = |db: &mut Connection, ms, ids: &[&str], used_ppm| {
+        crate::quota::apply_quota_result(
+            db,
+            1,
+            Ok(model::QuotaReport {
+                plan: None,
+                windows: ids.iter().map(|id| window(id, used_ppm)).collect(),
+                balances: Vec::new(),
+                fetched_at: at(ms),
+            }),
+        )
+        .unwrap()
+    };
+    let current = |db: &Connection| {
+        crate::query_quota_snapshots(db, 1)
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.item, s.used_ppm.unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let expected = |ids: &[&str], used| {
+        ids.iter()
+            .map(|id| ((*id).to_owned(), used))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(passive(&mut db, 100, &["a", "b", "c"], 200_000), Some(1));
+    assert_eq!(passive(&mut db, 300, &["a", "b", "c"], 200_000), None);
+    assert_eq!(passive(&mut db, 200, &["a", "c"], 800_000), None);
+    assert_eq!(current(&db), expected(&["a", "b", "c"], 200_000));
+    // 被动的同值新观测拒绝旧主动值，提醒也不能使用这条旧记录。
+    let (_, report) = active(&mut db, 250, &["a"], 800_000);
+    assert!(report.unwrap().windows.is_empty());
+    assert_eq!(current(&db), expected(&["a", "b", "c"], 200_000));
+    // 新主动同值更新同一水位，拒绝随后到达的旧被动值。
+    let (_, report) = active(&mut db, 500, &["a"], 200_000);
+    assert_eq!(report.unwrap().windows[0].used_ppm, 200_000);
+    assert_eq!(passive(&mut db, 400, &["a"], 800_000), None);
+    assert_eq!(current(&db), expected(&["a", "b", "c"], 200_000));
+    assert_eq!(active(&mut db, 499, &[], 0), (false, None));
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM quota_snapshots", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 3);
+    drop(db);
+    let mut db = open(dir.db()).unwrap();
+    assert_eq!(passive(&mut db, 499, &["a"], 800_000), None);
+    // 新报告可只重排，不需要历史值变化。
+    assert_eq!(passive(&mut db, 600, &["c", "b"], 200_000), Some(1));
+    assert_eq!(current(&db), expected(&["a", "c", "b"], 200_000));
+}
+
+#[test]
+fn first_unchanged_passive_observation_initializes_v17_state() {
+    let dir = TestDir::new();
+    let mut db = open(dir.db()).unwrap();
+    db.execute_batch(
+        "INSERT INTO quota_accounts(id,plugin_id,auto,label,inputs,secret_refs,enabled,sort)
+         VALUES (1,'sample',1,'sample','{}','{}',1,0)",
+    )
+    .unwrap();
+    let window = quota_window(20);
+    // 先通过无状态的旧历史模拟同一份已读报告。
+    crate::quota::passive_quota(
+        &mut db,
+        "sample",
+        vec![(vec![window.clone()], Timestamp::UNIX_EPOCH)],
+    )
+    .unwrap();
+    db.execute("DELETE FROM app_state WHERE key='quota_observation:1'", [])
+        .unwrap();
+    assert_eq!(
+        crate::quota::passive_quota(
+            &mut db,
+            "sample",
+            vec![(vec![window], Timestamp::from_millisecond(300).unwrap())]
+        )
+        .unwrap(),
+        None
+    );
+    let json: String = db
+        .query_row(
+            "SELECT value FROM app_state WHERE key='quota_observation:1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let state: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(state["active_items"], serde_json::Value::Null);
+    assert_eq!(
+        state["observed_at"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap(),
+        300
+    );
+    assert_eq!(crate::query_quota_snapshots(&db, 1).unwrap().len(), 1);
+}
+
+#[test]
+fn older_passive_report_cannot_reorder_disjoint_known_items() {
+    let dir = TestDir::new();
+    let mut db = open(dir.db()).unwrap();
+    db.execute_batch(
+        "INSERT INTO quota_accounts(id,plugin_id,auto,label,inputs,secret_refs,enabled,sort)
+         VALUES (1,'sample',1,'sample','{}','{}',1,0)",
+    )
+    .unwrap();
+    let write = |db: &mut Connection, ms, ids: &[&str], used_ppm| {
+        crate::quota::passive_quota(
+            db,
+            "sample",
+            vec![(
+                ids.iter()
+                    .map(|id| model::QuotaWindow {
+                        id: (*id).to_owned(),
+                        ..quota_window(used_ppm)
+                    })
+                    .collect(),
+                Timestamp::from_millisecond(ms).unwrap(),
+            )],
+        )
+        .unwrap()
+    };
+    let current = |db: &Connection| {
+        crate::query_quota_snapshots(db, 1)
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.item, s.used_ppm.unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let expected = |values: &[(&str, u32)]| {
+        values
+            .iter()
+            .map(|(id, used)| ((*id).to_owned(), *used))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(write(&mut db, 100, &["a", "b", "c"], 10), Some(1));
+    assert_eq!(write(&mut db, 300, &["b", "d"], 20), Some(1));
+    // 模拟旧版观测键没有报告级时间，读取兼容并恢复可推导的水位。
+    db.execute(
+        "UPDATE app_state SET value=json_remove(value, '$.passive_order_at') WHERE key='quota_observation:1'",
+        [],
+    ).unwrap();
+    drop(db);
+    let mut db = open(dir.db()).unwrap();
+    assert_eq!(write(&mut db, 200, &["c", "a"], 30), Some(1));
+    assert_eq!(
+        current(&db),
+        expected(&[("a", 30), ("b", 20), ("d", 20), ("c", 30)])
+    );
+    // 旧报告中新项目只追加；同毫秒的有效报告依提交顺序允许重排。
+    assert_eq!(write(&mut db, 250, &["c", "e", "a"], 40), Some(1));
+    assert_eq!(
+        current(&db),
+        expected(&[("a", 40), ("b", 20), ("d", 20), ("c", 40), ("e", 40)])
+    );
+    assert_eq!(write(&mut db, 300, &["c", "a"], 40), Some(1));
+    assert_eq!(
+        current(&db),
+        expected(&[("c", 40), ("a", 40), ("b", 20), ("d", 20), ("e", 40)])
+    );
+}
+
+#[test]
+fn quota_observation_rejects_a_report_older_than_snapshots_written_after_downgrade() {
+    let dir = TestDir::new();
+    let mut db = open(dir.db()).unwrap();
+    db.execute_batch(
+        "INSERT INTO quota_accounts(id,plugin_id,auto,label,inputs,secret_refs,enabled,sort)
+         VALUES (1,'sample',1,'sample','{}','{}',1,0)",
+    )
+    .unwrap();
+    let at = |ms| Timestamp::from_millisecond(ms).unwrap();
+    let window = quota_window(100_000);
+    crate::quota::passive_quota(&mut db, "sample", vec![(vec![window.clone()], at(100))]).unwrap();
+    // 模拟旧版本写入变化后的值，不知道 app_state 中的观测键。
+    db.execute(
+        "INSERT INTO quota_snapshots(account_id,item,ts,used_ppm,unit)
+         VALUES (1,?1,300,200000,'percent')",
+        [&window.id],
+    )
+    .unwrap();
+    drop(db);
+    let mut db = open(dir.db()).unwrap();
+    let report = |ms, used_ppm| model::QuotaReport {
+        plan: None,
+        windows: vec![model::QuotaWindow {
+            used_ppm,
+            ..window.clone()
+        }],
+        balances: vec![],
+        fetched_at: at(ms),
+    };
+    let (_, alert) =
+        crate::quota::apply_quota_result(&mut db, 1, Ok(report(200, 900_000))).unwrap();
+    assert!(alert.unwrap().windows.is_empty());
+    assert_eq!(
+        crate::query_quota_snapshots(&db, 1).unwrap()[0].used_ppm,
+        Some(200_000)
+    );
+    // 新版再收到正常观测后恢复维护水位，旧被动报告不能覆盖它。
+    let (_, alert) =
+        crate::quota::apply_quota_result(&mut db, 1, Ok(report(500, 300_000))).unwrap();
+    assert_eq!(alert.unwrap().windows[0].used_ppm, 300_000);
+    assert_eq!(
+        crate::quota::passive_quota(
+            &mut db,
+            "sample",
+            vec![(report(400, 900_000).windows, at(400))]
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        crate::query_quota_snapshots(&db, 1).unwrap()[0].used_ppm,
+        Some(300_000)
+    );
+}
+
+#[test]
+fn quota_alert_receipt_is_committed_and_excludes_late_active_values() {
+    let dir = TestDir::new();
+    let mut db = open(dir.db()).unwrap();
+    let account_id = crate::accounts::save_account(
+        &mut db,
+        &Account {
+            auto: true,
+            ..account()
+        },
+    )
+    .unwrap();
+    let writer = spawn_writer(db, fixed_price(1), TimeZone::UTC).unwrap();
+    expect(&writer, &ChangeSignal::RollupRebuilt);
+    writer
+        .sender
+        .send(WriteRequest::PassiveQuota {
+            plugin_id: account().plugin_id,
+            reports: vec![(
+                vec![quota_window(100_000)],
+                Timestamp::from_millisecond(300).unwrap(),
+            )],
+        })
+        .unwrap();
+    expect(&writer, &ChangeSignal::QuotaChanged { account_id });
+    let (committed, receipt) = std::sync::mpsc::channel();
+    writer
+        .sender
+        .send(WriteRequest::QuotaResultForAlert {
+            account_id,
+            report: model::QuotaReport {
+                windows: vec![quota_window(900_000)],
+                balances: vec![],
+                plan: None,
+                fetched_at: Timestamp::from_millisecond(200).unwrap(),
+            },
+            committed,
+        })
+        .unwrap();
+    let report = receipt.recv_timeout(WAIT).unwrap().unwrap();
+    assert!(report.windows.is_empty());
+    let db = open_read_only(dir.db()).unwrap();
+    assert_eq!(
+        crate::query_quota_snapshots(&db, account_id).unwrap()[0].used_ppm,
+        Some(100_000)
+    );
+    assert_eq!(
+        crate::query_quota_state(&db, account_id)
+            .unwrap()
+            .unwrap()
+            .fetched_at,
+        Some(Timestamp::from_millisecond(200).unwrap())
+    );
+    expect(&writer, &ChangeSignal::QuotaChanged { account_id });
     writer.join().unwrap();
 }
 
@@ -1421,11 +1805,12 @@ fn quota_result_rolls_back_snapshots_when_state_write_fails() {
         ChangeSignal::RollupRebuilt
     );
     let signals = writer.signals.clone();
+    let (committed, receipt) = std::sync::mpsc::channel();
     writer
         .sender
-        .send(WriteRequest::QuotaResult {
+        .send(WriteRequest::QuotaResultForAlert {
             account_id,
-            result: Ok(model::QuotaReport {
+            report: model::QuotaReport {
                 plan: None,
                 windows: vec![model::QuotaWindow {
                     group: Some("示例窗口组".into()),
@@ -1433,15 +1818,28 @@ fn quota_result_rolls_back_snapshots_when_state_write_fails() {
                 }],
                 balances: Vec::new(),
                 fetched_at: Timestamp::UNIX_EPOCH,
-            }),
+            },
+            committed,
         })
         .unwrap();
+    assert_eq!(
+        receipt.recv_timeout(WAIT),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
     assert!(matches!(writer.join(), Err(StoreError::Sqlite(_))));
     assert_eq!(
         signals.try_recv(),
         Err(crossbeam_channel::TryRecvError::Disconnected)
     );
     let reader = open_read_only(dir.db()).unwrap();
+    let state_exists: bool = reader
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM app_state WHERE key = ?1)",
+            [crate::quota::observation_key(account_id)],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!state_exists);
     assert!(
         crate::query_quota_snapshots(&reader, account_id)
             .unwrap()

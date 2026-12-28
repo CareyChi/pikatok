@@ -389,7 +389,7 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | 插件 id | 内容 | 账户 | 状态 |
 | --- | --- | --- | --- |
 | `claude-code` | Claude 订阅窗口 | auto | 待核实（第三方实现为据，仅样本验证，不做真实查询） |
-| `codex` | ChatGPT 订阅窗口与额度点数（补充被动额度） | auto | 已核实（2026-12-07，官方客户端源码与真实账户查询；点数余额非空的情形未实测） |
+| `codex` | ChatGPT 订阅窗口（补充被动额度） | auto | 已核实（2026-12-07，官方客户端源码与真实账户查询） |
 | `antigravity` | 按模型组展示 5 小时、每周窗口 | auto | 已核实（2026-12-21，官方 CLI 1.6.1 的本机输出结构，见 §3.1） |
 | `gemini-cli` | Gemini Code Assist 配额 | auto | 已核实（2026-12-07，官方客户端源码；未经真实账户验证） |
 | `deepseek` | DeepSeek 余额 | manual | 已核实（2026-12-07，官方文档；未经真实账户验证） |
@@ -433,7 +433,7 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 
 - 凭据：根目录下 `auth.json` 的 `/tokens/access_token` 与 `/tokens/account_id`，两者缺一即报 `credential_missing`；不取刷新令牌。
 - 请求：`GET https://chatgpt.com/backend-api/wham/usage`，头 `Authorization: Bearer`、`chatgpt-account-id`。
-- 映射：`rate_limit/primary_window`、`secondary_window` 的 `used_percent`、`limit_window_seconds`（÷60 为分钟，非整分钟报 `bad_response`）、`reset_at`（Unix 秒）；`credits/balance` 为点数余额；`plan_type` 为套餐名。空的副窗口与余额省略。窗口 `id` 与被动额度一致（`primary`、`secondary`）。
+- 映射：`rate_limit/primary_window`、`secondary_window` 的 `used_percent`、`limit_window_seconds`（÷60 为分钟，非整分钟报 `bad_response`）、`reset_at`（Unix 秒）；`plan_type` 为套餐名。空的副窗口省略，不映射积分余额。窗口 `id` 与被动额度一致（`primary`、`secondary`）。
 - 非官方接口。依据为官方客户端源码固定提交 `7abbad4`（[请求](https://github.com/openai/codex/blob/7abbad450424bcafeb70af1a0f4664dda42b90c6/codex-rs/backend-client/src/client/rate_limit_resets.rs)、[映射](https://github.com/openai/codex/blob/7abbad450424bcafeb70af1a0f4664dda42b90c6/codex-rs/backend-client/src/client.rs)）。
 
 **`gemini-cli`**
@@ -461,7 +461,7 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 
 | 插件 | 请求 | 映射 |
 | --- | --- | --- |
-| `zhipu-coding` | `GET https://<站点>/api/monitor/usage/quota/limit`，站点 `open.bigmodel.cn`、`bigmodel.cn`、`api.z.ai`；`Authorization` 直接填套餐密钥，不加 `Bearer`。团队版：组织、项目为可选输入，填写时发送请求头 `bigmodel-organization`、`bigmodel-project`，填写组织时另带查询参数 `type=2`。依据 [接口说明](https://github.com/zai-org/ZCode/blob/main/docs/bigmodel-coding-plan-usage-quota.md)、[查询实现](https://github.com/zai-org/ZCode/blob/main/packages/services/src/usage-stats/providers/bigmodelUsageQuotaProvider.ts) | `data/limits[]` 按 `type`、`unit`、`number` 识别窗口（[展示实现](https://github.com/zai-org/ZCode/blob/main/packages/ui/src/lib/codingPlanQuotaPresentation.ts)）：`percentage` 为已用百分比，`nextResetTime`（unix_ms）可缺；`data/level` 为套餐名 |
+| `zhipu-coding` | `GET https://<站点>/api/monitor/usage/quota/limit`，站点 `open.bigmodel.cn`、`bigmodel.cn`、`api.z.ai`；`Authorization` 直接填套餐密钥，不加 `Bearer`。团队版：组织、项目为可选输入，填写时发送请求头 `bigmodel-organization`、`bigmodel-project`，填写组织时另带查询参数 `type=2`。依据 [接口说明](https://github.com/zai-org/ZCode/blob/main/docs/bigmodel-coding-plan-usage-quota.md)、[查询实现](https://github.com/zai-org/ZCode/blob/main/packages/services/src/usage-stats/providers/bigmodelUsageQuotaProvider.ts) | `data/limits[]` 按 `type`、`unit`、`number` 识别窗口；MCP 月窗口显示为“MCP”（[展示实现](https://github.com/zai-org/ZCode/blob/main/packages/ui/src/lib/codingPlanQuotaPresentation.ts)）：`percentage` 为已用百分比，`nextResetTime`（unix_ms）可缺；`data/level` 为套餐名 |
 | `kimi-coding` | `GET https://api.kimi.com/coding/v1/usages`，`Authorization: Bearer`。暂缓：[旧版 CLI](https://github.com/MoonshotAI/kimi-cli/blob/main/src/kimi_cli/ui/shell/usage.py) 与[新版 CLI](https://github.com/MoonshotAI/kimi-code/blob/main/packages/oauth/src/managed-usage.ts) 读取的字段不同，计数值与 `used_ratio` 可能矛盾（[问题记录](https://github.com/MoonshotAI/kimi-code/issues/3951)） | 未定 |
 | `minimax-coding` | `GET https://www.minimax.io/v1/token_plan/remains`，`Authorization: Bearer`（M Plan 密钥）（[官方说明](https://platform.minimax.io/docs/m-plan/faq.md)、[类型](https://github.com/MiniMax-AI/cli/blob/main/src/types/api.ts)、[换算](https://github.com/MiniMax-AI/cli/blob/main/src/utils/quota.ts)） | `model_remains[]` 每项两个窗口：`current_interval_remaining_percent`、`current_weekly_remaining_percent` 为剩余百分比（0–100），已用 = 100 − 剩余；缺失的窗口不产出；`status` 未映射 |
 | `zenmux` | `GET https://zenmux.ai/api/v1/management/subscription/detail`，`Authorization: Bearer`（Management 密钥）（[官方文档](https://zenmux.ai/docs/api/platform/subscription-detail.html)） | `data/quota_5_hour`、`data/quota_7_day`：`used_flows` 为已用，`max_flows` 为上限（单位未经官方确认，暂按 credits），`resets_at` 为 ISO 8601，为 null 时省略；已用超过上限按 100% 计；`max_flows` ≤ 0 报 `bad_response` |
@@ -475,7 +475,7 @@ Windows 上只读核对下表的字段结构；测试用虚构记录，不复制
 | 插件 | 输入 | 请求 | 映射 |
 | --- | --- | --- | --- |
 | `newapi` | 站点地址、访问令牌（`profile:read` 权限）、用户 id（可选，旧版实例需要）、额度单位（缺省 500000 = 1 美元） | `GET {{input.base_url}}/api/user/self`，头 `Authorization: Bearer`；填写用户 id 时另带 `New-Api-User` | 余额 = `data/quota ÷ 单位`，总额 = `(data/quota + data/used_quota) ÷ 单位`；200 且 `success = false` 时 `rejected` |
-| `sub2api` | 站点地址、API 密钥 | `GET {{input.base_url}}/v1/usage`，`Authorization: Bearer` | USD。按密钥限额时 `remaining`、`quota/limit`、`quota/used` 与 `rate_limits`；钱包模式 `balance`（可为负）；订阅模式 `remaining = -1` 表示不限，省略余额；200 且 `isValid = false` 时 `rejected` |
+| `sub2api` | 站点地址、API 密钥 | `GET {{input.base_url}}/v1/usage`，`Authorization: Bearer` | USD。按密钥限额时窗口显示为“总额度”，读取 `remaining`、`quota/limit`、`quota/used` 与 `rate_limits`；钱包模式 `balance`（可为负）；订阅模式 `remaining = -1` 表示不限，省略余额；200 且 `isValid = false` 时 `rejected` |
 | `relay-balance` | 站点地址、API 密钥 | `GET {{input.base_url}}/user/balance` | 暂缓：认证头格式、币种与换算没有官方来源 |
 
 `newapi` 依据服务端源码固定提交 `6e40d9a`（[路由](https://github.com/QuantumNous/new-api/blob/6e40d9a639ff048ac4e0ac6634b724a8c16215cb/router/api-router.go)、[访问令牌权限](https://github.com/QuantumNous/new-api/blob/6e40d9a639ff048ac4e0ac6634b724a8c16215cb/middleware/access_token_routes.go)、[响应](https://github.com/QuantumNous/new-api/blob/6e40d9a639ff048ac4e0ac6634b724a8c16215cb/controller/user.go)、[额度单位](https://github.com/QuantumNous/new-api/blob/6e40d9a639ff048ac4e0ac6634b724a8c16215cb/common/constants.go)）；该提交用访问令牌调用时不要求 `New-Api-User`。

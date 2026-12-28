@@ -245,4 +245,35 @@ fn update_card_progress_bar_uses_track_and_gradient_tokens() {
             .unwrap();
         }
     }
+
+    // 旧进程从下载转为安装，新进程直接以安装阶段创建卡片，两者画面必须相同。
+    let english = plugin::parse_manifest(include_str!("../../../plugins/lang-en/plugin.toml"))
+        .unwrap()
+        .language
+        .unwrap();
+    app::i18n::apply(Some(english.messages));
+    window.set_update_stage(2);
+    let installing = render(&adapter, size);
+    let bar_end = position_of(&installing, (0x5A, 0xAC, 0xF6), 2).expect("安装时应有满格进度条");
+    let width = size.width as usize;
+    assert!(bar_end % width > width * 4 / 5, "安装时进度条应填满");
+
+    window.set_update_card_mode(false);
+    drop(render(&adapter, size));
+    window.set_update_card_mode(true);
+    let first_frame = render(&adapter, size);
+    assert!(first_frame == installing, "接管首帧应仍是相同的安装卡片");
+
+    // 就绪后标题和副行均切换为重启文字，进度条本身保持满格。
+    window.set_update_stage(3);
+    let restarting = render(&adapter, size);
+    let row = bar_end / width * width * 3;
+    let next_row = row + width * 3;
+    assert!(installing[..row] != restarting[..row], "应切换重启标题");
+    assert!(
+        installing[next_row..] != restarting[next_row..],
+        "应切换重启副行"
+    );
+    assert_eq!(&installing[row..next_row], &restarting[row..next_row]);
+    app::i18n::apply(None);
 }

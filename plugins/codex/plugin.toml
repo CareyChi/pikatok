@@ -367,13 +367,6 @@ used_percent = { response = "usage", path = "/rate_limit/secondary_window/used_p
 window_minutes = { div = [{ response = "usage", path = "/rate_limit/secondary_window/limit_window_seconds" }, { const = 60 }], as = "int" }
 resets_at = { response = "usage", path = "/rate_limit/secondary_window/reset_at", time = "unix_s" }
 
-[[quota.report.balance]]
-id = "credits"
-optional = true
-unit = "credits"
-amount = { response = "usage", path = "/credits/balance" }
-
-
 # 会话详情投影：只在用户打开会话时读取，不进入统计扫描。
 [[transcript]]
 stream = "plain"

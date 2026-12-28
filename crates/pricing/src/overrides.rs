@@ -72,7 +72,7 @@ impl RepricePlan {
     }
 }
 
-/// 解析用户覆盖 JSON 文本；除 `source_url` 允许省略外，校验规则与内置价格表一致。
+/// 解析用户覆盖 JSON 文本；允许省略 `source_url` 与默认模式的 `match`。
 pub fn parse_overrides(text: &str) -> Result<PriceTable, PriceError> {
     OverrideData::parse(text).map(|data| data.prices)
 }
@@ -80,13 +80,6 @@ pub fn parse_overrides(text: &str) -> Result<PriceTable, PriceError> {
 /// 读取用户覆盖文件；文件不存在时返回 `Ok(None)`，解析失败保留错误位置。
 pub fn load_overrides(path: impl AsRef<Path>) -> Result<Option<PriceTable>, PriceError> {
     OverrideData::load(path).map(|data| data.map(|d| d.prices))
-}
-
-fn exact_only(mut table: PriceTable) -> PriceTable {
-    for model in &mut table.models {
-        model.normalized_matches.clear();
-    }
-    table
 }
 
 pub(crate) fn load_table_optional(
@@ -134,8 +127,8 @@ struct SerializedTable<'a> {
 struct SerializedModel<'a> {
     id: &'a str,
     name: &'a str,
-    #[serde(rename = "match")]
-    matches: &'a [String],
+    #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
+    matches: Option<&'a [String]>,
     provider: &'a str,
     currency: &'static str,
     basis: &'static str,
@@ -276,7 +269,7 @@ pub(crate) fn serialize_table(
         models.push(SerializedModel {
             id: &model.id,
             name: &model.name,
-            matches: &model.matches,
+            matches: (require_source_url || !model.default_match).then_some(&model.matches),
             provider: &model.provider,
             currency: match model.currency {
                 Currency::Usd => "USD",
@@ -386,6 +379,12 @@ pub fn merge_overrides(
         }
     }
 
+    let user_rules: HashSet<_> = overrides
+        .models
+        .iter()
+        .filter(|m| !m.default_match)
+        .flat_map(|m| m.matches.iter().map(|rule| rule.to_lowercase()))
+        .collect();
     let mut merged = Vec::with_capacity(builtin.models.len() + overrides.models.len());
     let mut seen_ids = HashSet::with_capacity(builtin.models.len() + overrides.models.len());
     let mut used_overrides = HashSet::with_capacity(overrides.models.len());
@@ -399,11 +398,26 @@ pub fn merge_overrides(
         if let Some(&replacement) = override_map.get(&crate::matching::global_key(&model.id)) {
             used_overrides.insert(replacement.id.as_str());
             let mut replacement = replacement.clone();
-            replacement.id.clone_from(&model.id);
-            // 只有原有可信规则保留
-            // 规范化资格；新别名仍只按用户填写的精确/前缀规则生效。
-            replacement.normalized_matches.clear();
-            {
+            replacement.user_override = true;
+            replacement.supplemental_matches.clear();
+            if replacement.default_match {
+                replacement.matches.clone_from(&model.matches);
+                // 忽略路径或分隔符才同 ID 时，原日志名自身仍能逐字命中；
+                // 不把它加进下层的可信规则，尤其不扩大私有插件的资格。
+                if replacement.id != model.id
+                    && !replacement
+                        .matches
+                        .iter()
+                        .any(|rule| rule.eq_ignore_ascii_case(&replacement.id))
+                {
+                    replacement.matches.push(replacement.id.clone());
+                }
+                replacement
+                    .normalized_matches
+                    .clone_from(&model.normalized_matches);
+            } else {
+                // 显式覆盖仅继承仍然保留的下层可信规则的归一资格。
+                replacement.normalized_matches.clear();
                 let remaining: HashSet<_> = replacement
                     .matches
                     .iter()
@@ -417,9 +431,31 @@ pub fn merge_overrides(
                         .cloned(),
                 );
             }
+            replacement.id.clone_from(&model.id);
             merged.push(replacement);
         } else {
-            merged.push(model.clone());
+            let mut model = model.clone();
+            let shadowed: HashSet<_> = model
+                .supplemental_matches
+                .iter()
+                .map(|rule| rule.to_lowercase())
+                .filter(|rule| user_rules.contains(rule))
+                .collect();
+            if !shadowed.is_empty() {
+                model
+                    .matches
+                    .retain(|rule| !shadowed.contains(&rule.to_lowercase()));
+                model
+                    .normalized_matches
+                    .retain(|rule| !shadowed.contains(&rule.to_lowercase()));
+                model
+                    .supplemental_matches
+                    .retain(|rule| !shadowed.contains(&rule.to_lowercase()));
+            }
+            // 只有被用户规则覆盖的插件报价不再参与匹配；原始下层未被改写。
+            if shadowed.is_empty() || !model.matches.is_empty() {
+                merged.push(model);
+            }
         }
     }
 
@@ -427,18 +463,34 @@ pub fn merge_overrides(
         if !used_overrides.contains(model.id.as_str()) {
             seen_ids.insert(model.id.as_str());
             let mut model = model.clone();
-            model.normalized_matches.clear();
+            model.user_override = true;
+            model.supplemental_matches.clear();
+            if model.default_match {
+                model.matches = vec![model.id.clone()];
+                model.normalized_matches.clone_from(&model.matches);
+            } else {
+                model.normalized_matches.clear();
+            }
             merged.push(model);
         }
     }
 
-    check_matches(&merged)?;
+    // 两条显式规则（或两个默认条目的同名规则）仍报错；显式与默认
+    // 的重叠交给匹配器按来源择优。
+    validate_matches(&merged, true)?;
     Ok(PriceTable { models: merged })
 }
 
 /// 检查每个模型的 `match` 规则非空、格式合法，且不同模型之间不冲突（不区分大小写）。
 pub(crate) fn check_matches(models: &[PriceModel]) -> Result<(), PriceError> {
-    let mut patterns: HashMap<String, String> = HashMap::new();
+    validate_matches(models, false)
+}
+
+fn validate_matches<'a>(
+    models: impl IntoIterator<Item = &'a PriceModel>,
+    layered: bool,
+) -> Result<(), PriceError> {
+    let mut patterns = HashMap::<(bool, String), String>::new();
     for model in models {
         if model.matches.is_empty() {
             return Err(PriceError::InvalidValue {
@@ -459,6 +511,8 @@ pub(crate) fn check_matches(models: &[PriceModel]) -> Result<(), PriceError> {
                 });
             }
             let key = pattern.to_lowercase();
+            // 默认规则来自下层或自身 ID，不是第二条显式声明；两层同名由匹配器择优。
+            let key = (layered && model.default_match, key);
             if let Some(other_id) = patterns.get(&key) {
                 if other_id != &model.id {
                     return Err(PriceError::MatchConflict {
@@ -586,6 +640,9 @@ mod scheduled_roundtrip {
                 currency: Currency::Usd,
                 basis: Basis::PromptTotal,
                 matches: vec!["custom-no-source".into()],
+                default_match: false,
+                user_override: false,
+                supplemental_matches: Vec::new(),
                 normalized_matches: Vec::new(),
                 source_url: String::new(),
                 checked: jiff::civil::date(2026, 12, 28),
@@ -667,6 +724,9 @@ mod scheduled_roundtrip {
                 currency: Currency::Usd,
                 basis: Basis::PromptTotal,
                 matches: vec!["custom-scheduled".into()],
+                default_match: false,
+                user_override: false,
+                supplemental_matches: Vec::new(),
                 normalized_matches: Vec::new(),
                 source_url: String::new(),
                 checked: jiff::civil::date(2026, 12, 28),
@@ -795,10 +855,10 @@ impl OverrideData {
             .transpose()
             .map_err(|source| PriceError::Json { source })?
             .unwrap_or_default();
-        let prices = exact_only(parse_price_table_with_source(
+        let prices = parse_price_table_with_source(
             &serde_json::to_string(&fields).map_err(|source| PriceError::Serialize { source })?,
             false,
-        )?);
+        )?;
         let data = Self { prices, links };
         data.validate()?;
         Ok(data)
@@ -857,8 +917,10 @@ impl OverrideData {
 
     pub fn set_price(&mut self, price: PriceModel) {
         self.unlink(&price.id);
-        let key = price.id.to_lowercase();
-        self.prices.models.retain(|m| m.id.to_lowercase() != key);
+        let key = crate::model_id_key(&price.id);
+        self.prices
+            .models
+            .retain(|m| crate::model_id_key(&m.id) != key);
         self.prices.models.push(price);
     }
 }

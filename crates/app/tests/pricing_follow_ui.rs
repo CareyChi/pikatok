@@ -27,9 +27,11 @@ slint::slint! {
     } from "../ui/views/pricing.slint";
     import { Theme, ThemeMode } from "../ui/theme.slint";
     import { FocusPolicy } from "../ui/widgets/focus_policy.slint";
+    import { SelectPopupData, SelectPopupHost } from "../ui/widgets/select.slint";
     import { NumMetricsProbe } from "../ui/widgets/num_text.slint";
     export {
         FocusPolicy,
+        SelectPopupData,
         PricingData,
         PricingFollowOption,
         PricingLoadState,
@@ -50,6 +52,7 @@ slint::slint! {
         changed seq => { keys.focus(); }
 
         NumMetricsProbe { }
+        SelectPopupHost { width: root.width; height: root.height; }
         keys := FocusScope {
             width: 100%;
             height: 100%;
@@ -307,6 +310,9 @@ fn diff_label(
 fn new_probe() -> FollowProbe {
     install_platform();
     let probe = FollowProbe::new().expect("创建 FollowProbe 失败");
+    probe
+        .global::<SelectPopupData>()
+        .on_option_key(|rows| app::bridge::main_window::select_option_key(&rows));
     let theme = probe.global::<Theme>();
     theme.set_mode(ThemeMode::Light);
     theme.set_reduce_motion(true);
@@ -1257,4 +1263,170 @@ fn follow_picker_scrolls_selected_index_into_view() {
     data.set_follow_query("opt".into());
     draw();
     assert!(row_visible(&data, 0, 0), "搜索筛选后应回到顶部并显示首行");
+}
+
+#[test]
+fn editor_currency_select_remains_clickable_below_the_form_card() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i18n = ResetI18n;
+    apply_ascii_labels(&[]);
+    let probe = new_probe();
+    let data = probe.global::<PricingData>();
+    data.set_editing(true);
+    data.set_currency_options(ModelRc::from(Rc::new(VecModel::from(
+        (0..40)
+            .map(|i| format!("unit-{i}").into())
+            .collect::<Vec<_>>(),
+    ))));
+    data.set_edit_currency_index(0);
+    data.set_edit_currency_text(BLANK.into());
+    draw();
+    let blank = draw();
+    data.set_edit_currency_text("CURRENCY".into());
+    let shown = draw();
+    let (x, y) = diff_box_in_range(
+        &blank,
+        &shown,
+        200,
+        0,
+        WIN_W as usize,
+        WIN_H as usize,
+        INK_THRESHOLD,
+    )
+    .expect("真实定价表单应有币种字段")
+    .center();
+    let picked = Rc::new(Cell::new(-1));
+    let observe = picked.clone();
+    data.on_edit_currency_changed(move |i| observe.set(i));
+    click_at(&probe, x, y);
+    advance(200);
+    let popup = probe.global::<SelectPopupData>();
+    assert!(popup.get_requested() && !popup.get_upwards());
+    let row = probe.global::<Theme>().get_row_height_list();
+    // 场景中下方空间更大。第六行在模型基本字段卡片之外，而非仅测试层级的数值。
+    let y = popup.get_panel_y() + 5.5 * row;
+    assert!(y < WIN_H as f32 && y < popup.get_panel_y() + popup.get_panel_height());
+    click_at(&probe, x, y);
+    advance(200);
+    assert_eq!(picked.get(), 5);
+    assert!(!popup.get_requested() && data.get_editing());
+}
+
+#[test]
+fn editor_match_select_toggles_input_without_losing_custom_draft() {
+    const AUTO: &str = "按品牌、系列、版本和规格自动识别";
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _i18n = ResetI18n;
+    apply_ascii_labels(&[]);
+    let probe = new_probe();
+    let data = probe.global::<PricingData>();
+    data.set_editing(true);
+    data.set_edit_matches("example-rule".into());
+    let weak = probe.as_weak();
+    data.on_edit_match_custom_changed(move |custom| {
+        weak.unwrap()
+            .global::<PricingData>()
+            .set_edit_match_custom(custom);
+    });
+    let edits = Rc::new(Cell::new(0));
+    let seen = edits.clone();
+    data.on_edit_matches_changed(move |_| seen.set(seen.get() + 1));
+    let (x, y) = diff_label("默认", "DEFAULT", 200, 0, WIN_W as usize, WIN_H as usize)
+        .expect("编辑器初始显示默认匹配模式")
+        .center();
+
+    apply_ascii_labels(&[(AUTO, BLANK)]);
+    let blank = draw();
+    apply_ascii_labels(&[(AUTO, "AUTO MATCH")]);
+    let shown = draw();
+    let (input_x, input_y) = diff_box_in_range(
+        &blank,
+        &shown,
+        x as usize + 30,
+        y as usize - 18,
+        WIN_W as usize,
+        y as usize + 18,
+        12,
+    )
+    .expect("同一行右侧禁用字段须显示自动识别说明")
+    .center();
+    let type_x = || {
+        click_at(&probe, input_x, input_y);
+        let key: SharedString = "x".into();
+        probe
+            .window()
+            .dispatch_event(WindowEvent::KeyPressed { text: key.clone() });
+        probe
+            .window()
+            .dispatch_event(WindowEvent::KeyReleased { text: key });
+        draw();
+    };
+    let choose = |index: i32| {
+        click_at(&probe, x, y);
+        advance(200);
+        let popup = probe.global::<SelectPopupData>();
+        assert!(popup.get_requested());
+        assert_eq!(popup.get_index(), i32::from(data.get_edit_match_custom()));
+        let row = probe.global::<Theme>().get_row_height_list();
+        click_at(&probe, x, popup.get_panel_y() + (index as f32 + 0.5) * row);
+        advance(200);
+        assert!(!popup.get_requested());
+        assert_eq!(data.get_edit_match_custom(), index == 1);
+    };
+    type_x();
+    assert_eq!(edits.get(), 0);
+    choose(1);
+    assert_eq!(data.get_edit_matches(), "example-rule");
+    type_x();
+    assert_eq!(edits.get(), 1);
+    let draft = data.get_edit_matches();
+    assert_eq!(draft.len(), "example-rule".len() + 1);
+    choose(0);
+    type_x();
+    assert_eq!(edits.get(), 1);
+    choose(1);
+    assert_eq!(data.get_edit_matches(), draft);
+    type_x();
+    assert_eq!(edits.get(), 2);
+    assert_eq!(data.get_edit_matches().len(), draft.len() + 1);
+
+    // 字段已经选过，切换消息目录时仍由调用方绑定翻译文本。
+    assert!(
+        diff_label(
+            "自定义",
+            "Custom",
+            x as usize - 45,
+            y as usize - 14,
+            x as usize + 75,
+            y as usize + 14
+        )
+        .is_some()
+    );
+    // 新建并不销毁右边的编辑器。模拟桥接写入新草稿，再从实际字段读回选项。
+    let weak = probe.as_weak();
+    data.on_start_new_model(move || {
+        let window = weak.unwrap();
+        let form = window.global::<PricingData>();
+        form.set_edit_is_new(true);
+        form.set_edit_match_custom(false);
+        form.set_edit_matches("".into());
+    });
+    let (nx, ny) = diff_label("新建", "New", 0, 0, 260, 52).unwrap().center();
+    click_at(&probe, nx, ny);
+    advance(200);
+    assert!(data.get_editing() && data.get_edit_is_new() && !data.get_edit_match_custom());
+    assert!(
+        diff_label(
+            "默认",
+            "Default",
+            x as usize - 45,
+            y as usize - 14,
+            x as usize + 75,
+            y as usize + 14
+        )
+        .is_some()
+    );
+    click_at(&probe, x, y);
+    advance(200);
+    assert_eq!(probe.global::<SelectPopupData>().get_index(), 0);
 }

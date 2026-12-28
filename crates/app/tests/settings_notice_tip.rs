@@ -235,6 +235,7 @@ fn sample_row(id: &str, name: &str, group: PluginGroup, head: bool) -> PluginRow
         group,
         group_head: head,
         notice: "".into(),
+        language: false,
         has_usage: false,
     }
 }

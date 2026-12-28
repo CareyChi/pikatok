@@ -106,8 +106,14 @@ pub(crate) fn save_account(
     Ok(id)
 }
 
-pub(crate) fn delete_account(connection: &Connection, id: i64) -> Result<(), StoreError> {
-    connection.execute("DELETE FROM quota_accounts WHERE id = ?1", [id])?;
+pub(crate) fn delete_account(connection: &mut Connection, id: i64) -> Result<(), StoreError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute("DELETE FROM quota_accounts WHERE id = ?1", [id])?;
+    transaction.execute(
+        "DELETE FROM app_state WHERE key = ?1",
+        [crate::quota::observation_key(id)],
+    )?;
+    transaction.commit()?;
     Ok(())
 }
 
@@ -121,6 +127,7 @@ mod tests {
         db.execute_batch(
             "PRAGMA foreign_keys=ON;
             CREATE TABLE quota_accounts(id INTEGER PRIMARY KEY, sort INTEGER);
+            CREATE TABLE app_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             INSERT INTO quota_accounts VALUES (1, 10), (2, 20);",
         )
         .unwrap();
@@ -149,7 +156,7 @@ mod tests {
             .unwrap(),
             2
         );
-        delete_account(&db, 1).unwrap();
+        delete_account(&mut db, 1).unwrap();
         assert!(query_quota_group_visibility(&db, 1).unwrap().is_empty());
         assert_eq!(
             query_quota_group_visibility(&db, 2).unwrap().get("extra"),

@@ -32,7 +32,7 @@ use plugin::{
     BuiltinPlugin, Environment, HostInfo, InputType, Manifest, PluginKind, PluginSource,
     PluginStatus, UserRoot, compare_digests, load_plugins, parse_manifest, validate,
 };
-use pricing::{PriceTable, PricingPolicy, make_pricer_with_matcher, parse_overrides};
+use pricing::{PriceTable, PricingPolicy, make_pricer_with_matcher, parse_private_plugin_prices};
 use quota::{FetchCtx, QuotaEngine, SecretError, SecretStore, SystemCredentialReader, UreqClient};
 use serde_json::{Map, Value, json};
 use store::spawn_writer;
@@ -329,7 +329,7 @@ fn plugin_price_table(manifest: &Manifest) -> Result<Option<Arc<PriceTable>>, St
         .prices_json
         .as_deref()
         .map(|text| {
-            parse_overrides(text)
+            parse_private_plugin_prices(text)
                 .map(Arc::new)
                 .map_err(|error| format!("plugin.prices_json：{error}"))
         })
@@ -456,7 +456,16 @@ fn summary(
             Ok((manifest, prices)) => {
                 let rules = pricing_policy(true, std::iter::once(&manifest));
                 policy.plugin_rules.extend(rules.plugin_rules);
-                owners.extend(app::pricing_sync::plugin_price_owners([&manifest]));
+                for (url, owner) in app::pricing_sync::plugin_price_owners([&manifest]) {
+                    owners
+                        .entry(url)
+                        .and_modify(|old: &mut String| {
+                            if owner < *old {
+                                old.clone_from(&owner);
+                            }
+                        })
+                        .or_insert(owner);
+                }
                 let id = manifest.plugin.id;
                 if let Some(pricing) = manifest.pricing {
                     maps.insert(id.clone(), pricing.model_map);
@@ -492,10 +501,6 @@ fn summary(
     }
     let empty = PriceTable { models: Vec::new() };
     let source = if trusted { &layer.table } else { &empty };
-    let (prices, overrides, override_error) = load_layers_with_links(&data.path, source);
-    if let Some(error) = override_error {
-        writeln!(err, "用户覆盖价格无效：{error}")?;
-    }
     let user_plugin_dir = data.path.join("plugins");
     let connection = store::open(&db)?;
     if args.data_dir.is_some() {
@@ -548,15 +553,13 @@ fn summary(
             return Ok(false);
         }
     }
-    let mut prices = prices;
+    let mut lower = source.clone();
     for (id, plugin_prices) in plugin_prices {
-        prices = Arc::new(app::pricing_sync::append_plugin_prices(
-            &prices,
-            overrides.as_ref().map(|d| &d.prices),
-            &plugin_prices,
-            &id,
-            &owners,
-        )?);
+        app::pricing_sync::append_plugin_prices(&mut lower, &plugin_prices, &id, &owners)?;
+    }
+    let (prices, overrides, override_error) = load_layers_with_links(&data.path, &lower);
+    if let Some(error) = override_error {
+        writeln!(err, "用户覆盖价格无效：{error}")?;
     }
     let mut matcher = pricing::PriceMatcher::new(prices);
     if let Some(data) = overrides {
@@ -2768,6 +2771,52 @@ quota = [
         // 16 500 000 纳元 = 0.0165 美元：r1 7 500 000 + r2 9 000 000。
         assert!(out.contains("金额：USD 0.016500000"), "{out}");
         assert!(out.contains("unpriced_model"), "{out}");
+    }
+
+    #[test]
+    fn report_applies_default_override_after_all_embedded_prices() {
+        let work = TempDir::new("pikatok-report-test-inherited").unwrap();
+        let plugin = work.path().join("fixture-plugin");
+        copy_manifest(&plugin);
+        let path = plugin.join(MANIFEST_FILE);
+        let manifest = fs::read_to_string(&path).unwrap();
+        let embedded = PRICES
+            .replace("paper-kite", "paper-owl")
+            .replace(r#""match": ["paper-owl"]"#, r#""match": ["paper-moon"]"#);
+        fs::write(
+            &path,
+            manifest.replacen(
+                "[plugin]",
+                &format!("[plugin]\nprices_json='''{embedded}'''"),
+                1,
+            ),
+        )
+        .unwrap();
+        let mut model: serde_json::Value = serde_json::from_str(&embedded).unwrap();
+        model["models"][0].as_object_mut().unwrap().remove("match");
+        model["models"][0]["prices"][0]["input"] = serde_json::json!("4.00");
+        let data = work.path().join("data");
+        pricing::OverrideData::parse(&model.to_string())
+            .unwrap()
+            .save_checked(&data.join(pricing::OVERRIDES_FILE), None)
+            .unwrap();
+        let logs = work.path().join("logs");
+        write_lines(&logs.join("synthetic.jsonl"), &LOG);
+        let (code, out, err) = cli(
+            &[
+                "--plugin",
+                plugin.to_str().unwrap(),
+                "--data-dir",
+                data.to_str().unwrap(),
+            ],
+            context(Some(&logs)),
+        );
+        assert_eq!(code, 0, "{out}{err}");
+        assert!(
+            out.contains("合计：请求 3 条，已计价 3 条，未计价 0 条"),
+            "{out}{err}"
+        );
+        assert!(out.contains("金额：USD 0.017140000"), "{out}{err}");
     }
 
     #[test]

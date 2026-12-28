@@ -325,7 +325,7 @@ pub(crate) fn window_expired(snapshot: &QuotaSnapshot, now: Timestamp) -> bool {
 }
 
 /// 引擎按时长生成的窗口名（`5h`、`7d`）换成界面写法；清单给出的名称按原文整串查找。
-fn window_label(snapshot: &QuotaSnapshot) -> String {
+pub(crate) fn window_label(snapshot: &QuotaSnapshot) -> String {
     let name = snapshot.label.as_deref().unwrap_or(&snapshot.item);
     match snapshot.window_minutes {
         Some(minutes) if minutes > 0 && name == format!("{}d", minutes / 1440) => {
@@ -387,13 +387,20 @@ fn clip(text: &str, limit: usize) -> String {
 
 /// 24 小时内显示倒计时，7 天内显示星期，更远显示日期。
 fn reset_text(reset: Timestamp, now: &Zoned) -> String {
-    let seconds = reset.duration_since(now.timestamp()).as_secs();
-    if seconds < 86_400 {
-        let minutes = (seconds.max(0) + 59) / 60;
-        let minutes = minutes.max(1);
-        return crate::tr!("{}:{} 后", minutes / 60, format!("{:02}", minutes % 60));
+    const MINUTE_NS: i128 = 60_000_000_000;
+    let nanos = reset.as_nanosecond() - now.timestamp().as_nanosecond();
+    let minutes = ((nanos + MINUTE_NS - 1) / MINUTE_NS).max(1);
+    if minutes < 24 * 60 {
+        return match (minutes / 60, minutes % 60) {
+            (0, m) => crate::tr!("{}min", m),
+            (h, 0) => crate::tr!("{}h", h),
+            (h, m) => crate::tr!("{}h{}min", h, m),
+        };
     }
     let date = reset.to_zoned(now.time_zone().clone()).date();
+    if minutes == 24 * 60 && date == now.date() {
+        return crate::tr!("{}h", 24);
+    }
     let days = now
         .date()
         .until((TimeUnit::Day, date))
@@ -413,7 +420,7 @@ fn reset_text(reset: Timestamp, now: &Zoned) -> String {
     }
 }
 
-fn amount_text(
+pub(crate) fn amount_text(
     amount: Decimal,
     unit: Unit,
     money: Option<(SettingsCurrency, Option<ExchangeRates>)>,

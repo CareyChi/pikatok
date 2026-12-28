@@ -401,7 +401,7 @@ mod tests {
         crate::resources::init_from_repository();
         let texts = source_texts();
         // .slint 的 @tr()
-        assert!(texts.contains("外观"), ".slint");
+        assert!(texts.contains("外观与语言"), ".slint");
         // Rust 侧的 tr!()
         assert!(texts.contains("简体中文"), "Rust");
         assert!(

@@ -85,7 +85,7 @@ component WindowRow {
         spacing: Theme.space_8;
 
         Cell {
-            width: 68px;
+            width: 54px;
             text: root.entry.label;
             color: Theme.text_dim;
         }
@@ -103,6 +103,7 @@ component WindowRow {
         }
 
         NumText {
+            min-width: self.text-width;
             horizontal-stretch: 1;
             text: root.entry.percent;
             color: root.dimmed || root.entry.tone == QuotaTone.dim ? Theme.text_dim : Theme.text;
@@ -113,7 +114,7 @@ component WindowRow {
         }
 
         Cell {
-            width: 56px;
+            width: 72px;
             text: root.entry.reset;
             color: root.dimmed ? Theme.text_dim : root.entry.exhausted ? Theme.low_text : Theme.text;
             font-weight: Theme.font_weight_strong;

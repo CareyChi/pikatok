@@ -234,6 +234,7 @@ fn sample_row(
         group,
         group_head: false,
         notice: "".into(),
+        language: false,
         has_usage: false,
     }
 }

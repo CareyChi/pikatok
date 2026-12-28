@@ -15,14 +15,18 @@ use slint::{ComponentHandle, LogicalSize, PhysicalPosition, WindowPosition, Wind
 use super::ui::{MainWindow, Theme};
 use super::{LogicalDimensions, WindowGeometry, effective_min_window_size};
 use crate::update_check::UpdateAvailable;
-use crate::update_service::{UpdateHandle, UpdateStage, UpdateState, current_version};
+#[cfg(windows)]
+use crate::update_service::UpdateControl;
+use crate::update_service::{
+    HandoffCardStage, UpdateHandle, UpdateStage, UpdateState, current_version,
+};
 use crate::{platform, settings::WindowSettings};
 
 const SHAPE_DURATION: Duration = Duration::from_millis(360);
 const SHAPE_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 /// 下载进度刷新间隔（ui.md §4.9：每 50 ms 刷新）。
 pub const PROGRESS_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const HANDOFF_CARD_DURATION: Duration = Duration::from_millis(600);
 
 /// 更新卡片所处阶段。
@@ -267,20 +271,38 @@ type GeometrySource = Box<dyn Fn(&MainWindow) -> WindowSettings>;
 struct CardAnimator {
     handoff: bool,
     restoring: bool,
-    #[cfg(windows)]
-    shown_at: Option<Instant>,
+    #[cfg(any(windows, test))]
+    expand_after: Option<Instant>,
     #[cfg(windows)]
     handoff_restored: Option<Box<dyn FnOnce()>>,
     timer: slint::Timer,
-    #[cfg(windows)]
-    installing_visible_at: Option<Instant>,
-    #[cfg(windows)]
-    before_restart: Option<crossbeam_channel::Sender<()>>,
 }
 
 thread_local! {
     static CARD_ANIMATOR: RefCell<CardAnimator> = RefCell::default();
     static GEOMETRY_SOURCE: RefCell<Option<GeometrySource>> = const { RefCell::new(None) };
+    #[cfg(windows)]
+    static MOVE_CONTROL: RefCell<Option<UpdateControl>> = const { RefCell::new(None) };
+}
+
+/// Slint 拖动回调以及原生拖动消息均检查此门闩；实际后台状态优先于异步呈现。
+pub fn window_drag_allowed(window: &MainWindow) -> bool {
+    let stage = window.get_update_stage();
+    if window.get_update_card_mode()
+        && (stage == UpdateCardStage::Installing.to_slint_code()
+            || stage == UpdateCardStage::Restarting.to_slint_code())
+    {
+        return false;
+    }
+    #[cfg(windows)]
+    if !MOVE_CONTROL.with_borrow(|control| {
+        control
+            .as_ref()
+            .is_none_or(UpdateControl::allows_window_drag)
+    }) {
+        return false;
+    }
+    true
 }
 
 pub fn set_geometry_source(
@@ -294,6 +316,33 @@ pub fn set_geometry_source(
     {
         let weak = window.as_weak();
         let control = update.control();
+        MOVE_CONTROL.set(Some(control.clone()));
+        let drag_window = weak.clone();
+        platform::on_update_window_move_allowed(move || {
+            drag_window
+                .upgrade()
+                .is_none_or(|window| window_drag_allowed(&window))
+        });
+
+        let handoff_window = Mutex::new(weak.clone());
+        control.set_handoff_geometry_source(move || {
+            let (reply, answer) = crossbeam_channel::bounded(1);
+            let weak = handoff_window
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            slint::invoke_from_event_loop(move || {
+                let geometry = weak.upgrade().map(|window| capture_geometry(&window));
+                let _ = reply.send(geometry);
+            })
+            .map_err(|error| error.to_string())?;
+            // 更新线程不占用设置文件锁等待 UI；超时不能拿旧几何继续交接。
+            answer
+                .recv_timeout(Duration::from_secs(30))
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "更新窗口已关闭".into())
+        });
+
         platform::on_update_window_move_finished(move || {
             let Some(window) = weak.upgrade() else {
                 return;
@@ -527,37 +576,6 @@ fn keep_expansion_visible(
     let _ = (window, shape, work, final_frame);
 }
 
-// 更新卡片在进入后半段才开始淡入。记录真正开始显示更新标题的时刻，
-// 即使后台瞬间完成替换，也先让用户看到一次更新状态。
-#[cfg(windows)]
-fn installing_card_visible(window: &MainWindow) {
-    if !window.get_update_card_visible()
-        || window.get_update_stage() != UpdateCardStage::Installing.to_slint_code()
-    {
-        return;
-    }
-    let (sender, visible_at) = CARD_ANIMATOR.with_borrow_mut(|state| {
-        let at = *state.installing_visible_at.get_or_insert_with(Instant::now);
-        (state.before_restart.take(), at)
-    });
-    if let Some(sender) = sender {
-        let minimum = Duration::from_millis(if window.global::<Theme>().get_reduce_motion() {
-            160
-        } else {
-            // 卡片淡入 180 ms，再留 160 ms 的阅读时间。
-            340
-        });
-        let remaining = minimum.saturating_sub(visible_at.elapsed());
-        if remaining.is_zero() {
-            let _ = sender.send(());
-        } else {
-            slint::Timer::single_shot(remaining, move || {
-                let _ = sender.send(());
-            });
-        }
-    }
-}
-
 fn animate_shape(
     window: &MainWindow,
     start: WindowShape,
@@ -585,8 +603,6 @@ fn animate_shape(
                 }
                 if !restoring && t >= 0.5 && !window.get_update_card_visible() {
                     window.set_update_card_visible(true);
-                    #[cfg(windows)]
-                    installing_card_visible(&window);
                 }
                 if t == 1.0 {
                     CARD_ANIMATOR.with_borrow(|state| state.timer.stop());
@@ -636,11 +652,6 @@ fn enter_card(window: &MainWindow) {
 fn finish_restore(window: &MainWindow) {
     let handoff = CARD_ANIMATOR.with_borrow_mut(|state| {
         state.restoring = false;
-        #[cfg(windows)]
-        {
-            state.installing_visible_at = None;
-            state.before_restart = None;
-        }
         std::mem::take(&mut state.handoff)
     });
     if handoff {
@@ -769,6 +780,7 @@ pub fn prepare_handoff(
     window: &MainWindow,
     settings: &WindowSettings,
     version: &str,
+    card_stage: HandoffCardStage,
 ) -> (WindowGeometry, LogicalDimensions) {
     let mut geometry = WindowGeometry::from_settings(settings);
     // 旧窗口可能已用较小工作区的最小尺寸，交接时保留其实际逻辑宽高。
@@ -801,15 +813,15 @@ pub fn prepare_handoff(
     window.set_update_card_visible(true);
     window.set_update_shape_active(true);
     WindowShape::full(window).card().update_properties(window);
-    apply(
-        window,
-        &titlebar_update(
-            &UpdateState::Restarting {
-                version: version.to_owned(),
-            },
-            None,
-        ),
-    );
+    let initial_state = match card_stage {
+        HandoffCardStage::Installing => UpdateState::Installing {
+            version: version.to_owned(),
+        },
+        HandoffCardStage::Restarting => UpdateState::Restarting {
+            version: version.to_owned(),
+        },
+    };
+    apply(window, &titlebar_update(&initial_state, None));
     (geometry, min_size)
 }
 
@@ -841,19 +853,22 @@ pub fn apply_handoff_region(window: &MainWindow) -> io::Result<()> {
     .apply(window)
 }
 
-#[cfg(windows)]
-pub fn mark_handoff_shown() {
-    CARD_ANIMATOR.with_borrow_mut(|state| state.shown_at = Some(Instant::now()));
+/// 安装卡片首帧已呈现且已通知旧进程就绪，此时才启动重启标题过渡与展示计时。
+#[cfg(any(windows, test))]
+pub fn show_handoff_restarting(window: &MainWindow) {
+    window.set_update_stage(UpdateCardStage::Restarting.to_slint_code());
+    CARD_ANIMATOR
+        .with_borrow_mut(|state| state.expand_after = Some(Instant::now() + HANDOFF_CARD_DURATION));
 }
 
-/// 卡片从首次显示起停留约 600 ms，且交接必须先完成。
+/// 重启阶段至少展示 600 ms，且交接必须先完成。
 #[cfg(windows)]
 pub fn finish_handoff(window: &MainWindow, restored: impl FnOnce() + 'static) {
-    let shown_at = CARD_ANIMATOR.with_borrow_mut(|state| {
+    let expand_after = CARD_ANIMATOR.with_borrow_mut(|state| {
         state.handoff_restored = Some(Box::new(restored));
-        state.shown_at.take().expect("交接窗口已显示")
+        state.expand_after.take().expect("交接窗口已切入重启阶段")
     });
-    let remaining = HANDOFF_CARD_DURATION.saturating_sub(shown_at.elapsed());
+    let remaining = expand_after.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         restore_content(window);
     } else {
@@ -909,30 +924,6 @@ pub fn attach(window: &MainWindow, update: &UpdateHandle) {
         });
     }
 
-    #[cfg(windows)]
-    {
-        let weak = Mutex::new(window.as_weak());
-        control.set_before_restart(move || {
-            let (ready, shown) = crossbeam_channel::bounded(1);
-            let weak = weak
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .clone();
-            if slint::invoke_from_event_loop(move || {
-                if let Some(window) = weak.upgrade() {
-                    CARD_ANIMATOR.with_borrow_mut(|state| state.before_restart = Some(ready));
-                    installing_card_visible(&window);
-                }
-            })
-            .is_ok()
-                && shown.recv_timeout(Duration::from_secs(2)).is_err()
-            {
-                // 界面已关闭、事件循环卡住或窗口不可呈现时，不让可视停留阻断更新交接。
-                eprintln!("更新卡片未及时确认呈现，继续重启");
-            }
-        });
-    }
-
     let weak = window.as_weak();
     let throttle = Mutex::new(ProgressThrottle::new());
     update.on_change(Box::new(move |state| {
@@ -963,8 +954,6 @@ pub fn attach(window: &MainWindow, update: &UpdateHandle) {
                     if data.stage.is_active() {
                         enter_card(&window);
                     }
-                    #[cfg(windows)]
-                    installing_card_visible(&window);
                 }
             }
         });
@@ -1290,7 +1279,8 @@ mod tests {
             maximized: true,
         };
 
-        let (geometry, _) = prepare_handoff(&window, &settings, "0.2.0");
+        let (geometry, _) =
+            prepare_handoff(&window, &settings, "0.2.0", HandoffCardStage::Installing);
         assert_eq!(geometry.to_settings(), settings);
         let expected_position = PhysicalPosition::new(-1200, 40);
         let expected_size = slint::PhysicalSize::new(1365, 720);
@@ -1307,8 +1297,25 @@ mod tests {
         );
         assert_eq!(
             window.get_update_stage(),
+            UpdateCardStage::Installing.to_slint_code()
+        );
+        assert!(window.get_update_in_progress());
+        assert_eq!(window.get_update_progress(), 1.0);
+        assert!(!window_drag_allowed(&window));
+        assert_eq!(window.get_update_new_version().as_str(), "0.2.0");
+        assert!(CARD_ANIMATOR.with_borrow(|state| state.expand_after.is_none()));
+
+        let ready = Instant::now();
+        show_handoff_restarting(&window);
+        let switched = Instant::now();
+        let hold = Duration::from_millis(600);
+        let deadline = CARD_ANIMATOR.with_borrow(|state| state.expand_after.unwrap());
+        assert!((ready + hold..=switched + hold).contains(&deadline));
+        assert_eq!(
+            window.get_update_stage(),
             UpdateCardStage::Restarting.to_slint_code()
         );
+        assert!(window.get_update_in_progress());
         assert_eq!(window.get_update_progress(), 1.0);
 
         window.global::<Theme>().set_reduce_motion(true);
@@ -1320,6 +1327,37 @@ mod tests {
         assert!(!window.get_update_card_visible());
         assert!(!window.get_update_content_fading());
         assert!(!window.get_update_shape_active());
+        assert!(window_drag_allowed(&window));
+
+        // 老版本已呈现重启首帧，不能在接管时倒退到安装阶段。
+        prepare_handoff(&window, &settings, "0.2.0", HandoffCardStage::Restarting);
+        assert_eq!(
+            window.get_update_stage(),
+            UpdateCardStage::Restarting.to_slint_code()
+        );
+        assert_eq!(window.get_update_progress(), 1.0);
+        assert!(!window_drag_allowed(&window));
+        show_handoff_restarting(&window);
+        assert_eq!(
+            window.get_update_stage(),
+            UpdateCardStage::Restarting.to_slint_code()
+        );
+        restore_content(&window);
+
+        // 普通下载以及失败恢复可拖；禁止安装、重启两个阶段。
+        window.set_update_card_mode(true);
+        for (stage, allowed) in [
+            (UpdateCardStage::Downloading, true),
+            (UpdateCardStage::Installing, false),
+            (UpdateCardStage::Restarting, false),
+            (UpdateCardStage::DownloadFailed, true),
+            (UpdateCardStage::InstallFailed, true),
+            (UpdateCardStage::HandoffFailed, true),
+        ] {
+            window.set_update_stage(stage.to_slint_code());
+            assert_eq!(window_drag_allowed(&window), allowed);
+        }
+        window.set_update_card_mode(false);
     }
 
     #[test]

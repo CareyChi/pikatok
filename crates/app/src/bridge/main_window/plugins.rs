@@ -1157,10 +1157,13 @@ fn quota_only(entry: &Entry) -> bool {
     entry.quota && !entry.usage && entry.status != PluginStatus::LoadFailed
 }
 
-/// 分组只由是否发现该客户端的数据决定，与是否启用无关（ui.md §4.6）。
+/// 失败优先，语言包独立成组；客户端按安装证据分组，与是否启用无关。
 fn group(entry: &Entry) -> PluginGroup {
     if entry.status == PluginStatus::LoadFailed {
         return PluginGroup::Failed;
+    }
+    if entry.language {
+        return PluginGroup::Language;
     }
     if quota_only(entry) {
         return PluginGroup::Found;
@@ -1179,7 +1182,8 @@ fn group_order(group: PluginGroup) -> u8 {
     match group {
         PluginGroup::Found => 0,
         PluginGroup::Missing => 1,
-        PluginGroup::Failed => 2,
+        PluginGroup::Language => 2,
+        PluginGroup::Failed => 3,
     }
 }
 
@@ -1196,6 +1200,7 @@ fn row(entry: &Entry, has_usage: bool) -> PluginRow {
         color_index: entry.color_index,
         version: entry.version.as_str().into(),
         origin: entry.origin,
+        language: entry.language,
         usage: entry.usage,
         quota: entry.quota,
         enabled: entry.status == PluginStatus::Enabled,

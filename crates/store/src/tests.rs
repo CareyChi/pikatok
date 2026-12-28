@@ -216,6 +216,73 @@ fn quota_v13_migration_preserves_existing_window_and_account() {
 }
 
 #[test]
+fn quota_observation_preserves_v17_and_removes_only_withdrawn_active_items() {
+    let dir = TestDir::new();
+    let mut db = Connection::open(dir.db()).unwrap();
+    migrate(&mut db, &dir.db(), &crate::MIGRATIONS[..17]).unwrap();
+    db.execute_batch(
+        "INSERT INTO quota_accounts(id,plugin_id,auto,label,inputs,secret_refs,enabled,sort)
+         VALUES(1,'sample',1,'legacy','{}','{}',1,0);
+         INSERT INTO quota_snapshots(account_id,item,ts,used_ppm,unit)
+         VALUES(1,'prior-window',100,1000,'percent');
+         INSERT INTO quota_snapshots(account_id,item,ts,amount,unit)
+         VALUES(1,'balance:legacy',100,'22','credits');
+         INSERT INTO quota_state(account_id, plan, fetched_at) VALUES(1, 'Sample', 100);",
+    )
+    .unwrap();
+    drop(db);
+    let mut db = open(dir.db()).unwrap();
+    assert_eq!(crate::MIGRATIONS.len(), 17);
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        17
+    );
+    let items = |db: &Connection| {
+        crate::query_quota_snapshots(db, 1)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.item)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(items(&db), ["balance:legacy", "prior-window"]);
+    assert_eq!(
+        crate::query_quota_state(&db, 1)
+            .unwrap()
+            .unwrap()
+            .plan
+            .as_deref(),
+        Some("Sample")
+    );
+    crate::quota::quota_result(
+        &mut db,
+        1,
+        Ok(model::QuotaReport {
+            fetched_at: jiff::Timestamp::from_millisecond(200).unwrap(),
+            plan: None,
+            windows: vec![],
+            balances: vec![],
+        }),
+    )
+    .unwrap();
+    assert_eq!(items(&db), ["prior-window"]);
+    drop(db);
+    let db = open(dir.db()).unwrap();
+    assert_eq!(items(&db), ["prior-window"]);
+    let json: String = db
+        .query_row(
+            "SELECT value FROM app_state WHERE key = 'quota_observation:1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let state: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(state["active_items"], serde_json::json!([]));
+    assert_eq!(state["passive_items"], serde_json::json!(["prior-window"]));
+    assert_eq!(state["observed_at"]["prior-window"], 100);
+}
+
+#[test]
 fn upgrades_from_v1_and_creates_pricing_state() {
     let dir = TestDir::new();
     let connection = Connection::open(dir.db()).unwrap();

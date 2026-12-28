@@ -255,6 +255,7 @@ component RowControls inherits HorizontalLayout {
 
     RowCell {
         i-interval := Select {
+            owner-key: "account:\{root.info.id}";
             width: 96px;
             options: root.intervals;
             selected_index: root.info.interval;
@@ -675,6 +676,7 @@ component FillStep inherits VerticalLayout {
         }
 
         if field.choices.length > 0 : Select {
+            owner-key: "field:\{AccountsData.form_plugin}:\{index}:\{field.label}";
             width: 280px;
             options: field.choices;
             selected_index: field.selected;

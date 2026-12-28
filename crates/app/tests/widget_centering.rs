@@ -7,9 +7,9 @@ mod glyphs;
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use slint::{
-    ComponentHandle, PhysicalSize, Rgb8Pixel, SharedPixelBuffer,
+    ComponentHandle, LogicalPosition, PhysicalSize, Rgb8Pixel, SharedPixelBuffer,
     platform::{
-        Platform, PlatformError, WindowAdapter, WindowEvent,
+        Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
         software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
     },
 };
@@ -21,12 +21,12 @@ slint::slint! {
     import { Button } from "../ui/widgets/button.slint";
     import { CenterText } from "../ui/widgets/center_text.slint";
     import { NumMetricsProbe, NumText } from "../ui/widgets/num_text.slint";
-    import { Select } from "../ui/widgets/select.slint";
+    import { Select, SelectPopupData, SelectPopupHost } from "../ui/widgets/select.slint";
     import { Tag } from "../ui/widgets/tag.slint";
     import { TextField } from "../ui/widgets/text_field.slint";
     import { Toggle } from "../ui/widgets/toggle.slint";
 
-    export { Theme, ThemeMode }
+    export { Theme, ThemeMode, SelectPopupData }
 
     export component CenteringRig inherits Window {
         width: 240px;
@@ -39,6 +39,7 @@ slint::slint! {
         in property <bool> toggle-enabled: true;
 
         NumMetricsProbe { }
+        SelectPopupHost { width: root.width; height: root.height; page-key: root.active-kind; }
 
         if root.active-kind == 0 : Button {
             x: 20px;
@@ -61,7 +62,6 @@ slint::slint! {
             text: root.sample;
             options: [root.sample];
             selected_index: -1;
-            open: true;
         }
 
         if root.active-kind == 3 : TextField {
@@ -206,6 +206,8 @@ fn widgets_vertical_centering() {
         eprintln!("未绘出简体字：省去各控件的中文样本「国」；英文 H 仍在四种缩放下逐项测量");
     }
     let rig = CenteringRig::new().expect("创建 CenteringRig 失败");
+    rig.global::<SelectPopupData>()
+        .on_option_key(|rows| app::bridge::main_window::select_option_key(&rows));
     let theme = rig.global::<Theme>();
     theme.set_mode(ThemeMode::Light);
     theme.set_reduce_motion(true);
@@ -226,6 +228,20 @@ fn widgets_vertical_centering() {
         for &(kind, name, top, height) in targets {
             rig.set_active_kind(kind);
             rig.set_sample(BLANK.into());
+            draw();
+            let reopen_select = || {
+                if kind != 2 || rig.global::<SelectPopupData>().get_requested() {
+                    return;
+                }
+                let position = LogicalPosition::new(60.0, 32.0);
+                let button = PointerEventButton::Left;
+                rig.window()
+                    .dispatch_event(WindowEvent::PointerPressed { position, button });
+                rig.window()
+                    .dispatch_event(WindowEvent::PointerReleased { position, button });
+                draw();
+            };
+            reopen_select();
             let base = draw();
 
             let expected_center = top + height / 2.0;
@@ -234,6 +250,10 @@ fn widgets_vertical_centering() {
                     continue;
                 }
                 rig.set_sample(text.into());
+                if kind == 2 {
+                    draw();
+                    reopen_select();
+                }
                 let frame = draw();
                 let (y0, y1) = diff_rows_in_range(&frame, &base, scale, top, top + height, 90)
                     .unwrap_or_else(|| panic!("{name} [{label}] scale={scale} 未检测到墨迹"));

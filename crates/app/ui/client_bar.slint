@@ -396,19 +396,24 @@ export component ClientDragOverlay inherits Rectangle {
 // 圆面为交互范围；外圈只绘制，不占布局或点击范围。
 component ClientScrollArrow inherits Rectangle {
     in property <bool> backward;
+    in property <bool> available;
+    private property <float> face-opacity: root.available ? Theme.client_arrow_opacity : 0;
+    animate face-opacity { duration: Theme.motion_scroll; easing: ease-in-out; }
     callback activated();
     width: Theme.client_arrow_diameter;
     height: self.width;
+    visible: root.available || root.face-opacity > 0;
     accessible-role: button;
     accessible-label: root.backward ? @tr("向左滚动插件") : @tr("向右滚动插件");
-    accessible-action-default => { root.activated(); }
+    accessible-enabled: root.available;
+    accessible-action-default => { if root.available { root.activated(); } }
     forward-focus: focus;
     Rectangle {
         x: -Theme.client_arrow_shadow_extent;
         y: self.x;
         width: root.width + 2 * Theme.client_arrow_shadow_extent;
         height: self.width;
-        opacity: Theme.client_arrow_opacity;
+        opacity: root.face-opacity;
         for alpha[index] in Theme.client_arrow_ring_opacities : Rectangle {
             x: Theme.client_arrow_shadow_extent - (index + 1) * Theme.border_width;
             y: self.x;
@@ -451,11 +456,13 @@ component ClientScrollArrow inherits Rectangle {
         }
     }
     area := TouchArea {
+        enabled: root.available;
         mouse-cursor: pointer;
         pointer-event(event) => { if event.kind == PointerEventKind.down { FocusPolicy.release(); } }
         clicked => { root.activated(); }
     }
     focus := FocusScope {
+        enabled: root.available;
         width: 0px;
         key-pressed(event) => {
             if event.text == Key.Space || event.text == Key.Return {
@@ -1014,9 +1021,9 @@ export component ClientBar {
     changed scroll-limit => { i-flick.content-x = clamp(i-flick.content-x, -root.scroll-limit, Theme.zero); }
     out property <bool> can-scroll-left: i-flick.width > Theme.zero && i-flick.content-x <= -1phx;
     out property <bool> can-scroll-right: i-flick.width > Theme.zero && root.scroll-limit + i-flick.content-x >= 1phx;
-    // 预留最右一道阴影的空间，不改变插件视口、滚动范围或翻页步长。
+    // 两端留白不占插件视口；狭窄时同时缩小圆面，避免相互覆盖。
     private property <length> arrow-size: min(Theme.client_arrow_diameter,
-        max(Theme.zero, i-flick.width - Theme.client_arrow_shadow_extent) / 2);
+        max(Theme.zero, i-flick.width - 2 * Theme.space_8) / 2);
     function page(direction: int) {
         let step = max(1, Math.floor(i-flick.width / ClientBarData.button_width) - 1) * ClientBarData.button_width;
         i-flick.content-x = clamp(i-flick.content-x + direction * step, -root.scroll-limit, Theme.zero);
@@ -1154,16 +1161,18 @@ export component ClientBar {
                 ClientFace { item: path.item; magnification: parent.magnification; }
             }
         }
-        // 与两个裁剪区域同级，左侧的外环可以覆盖固定区边缘。
-        if root.can-scroll-left : ClientScrollArrow {
+        // 保留方向按钮的动效状态，退场时只有绘制层短暂保留，输入直接交给插件。
+        ClientScrollArrow {
+            available: root.can-scroll-left && root.arrow-size > Theme.zero;
             backward: true;
-            x: i-flick.x;
+            x: i-flick.x + Theme.space_8;
             y: (root.height - self.height) / 2;
             width: root.arrow-size;
             activated => { root.page(1); }
         }
-        if root.can-scroll-right : ClientScrollArrow {
-            x: root.width - self.width - Theme.client_arrow_shadow_extent;
+        ClientScrollArrow {
+            available: root.can-scroll-right && root.arrow-size > Theme.zero;
+            x: root.width - self.width - Theme.space_8;
             y: (root.height - self.height) / 2;
             width: root.arrow-size;
             activated => { root.page(-1); }

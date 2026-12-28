@@ -1,13 +1,232 @@
-// 下拉：字段本体 + 内联展开的选项列表。选项行有悬停与选中态。
 import { FocusPolicy } from "focus_policy.slint";
 import { Theme } from "../theme.slint";
 import { CenterText } from "center_text.slint";
+
+// 唯一的承载层属于窗口；票号把选项交还给发起它的字段，
+// 即使切页时字段随表单销毁，也不会遗留一个截住鼠标的孤立弹层。
+export global SelectPopupData {
+    in-out property <int> ticket;
+    in-out property <bool> requested;
+    in-out property <bool> reversible;
+    in-out property <[string]> rows;
+    in-out property <int> index: -1;
+    in-out property <length> field-x;
+    in-out property <length> field-y;
+    in-out property <length> field-width;
+    in-out property <length> window-width;
+    in-out property <length> window-height;
+    in-out property <int> choice-serial;
+    in-out property <int> choice-owner;
+    in-out property <int> choice-index;
+    in-out property <string> displayed-options;
+    in-out property <string> choice-options;
+    // 宿主先关闭旧 Popup，再请新字段取得父窗口焦点，最后才弹出新 Popup。
+    in-out property <int> focus-request;
+    in-out property <int> focus-ready;
+    callback retain-field(int) -> [int];
+    retain-field(id) => { return [id]; }
+    pure callback option-key([string]) -> string;
+    out property <length> field-bottom: self.field-y + Theme.control_height;
+    out property <length> natural-height: self.rows.length * Theme.row_height_list;
+    private property <length> above: clamp(self.field-y, 0px, self.window-height);
+    private property <length> below: clamp(self.window-height - self.field-bottom, 0px, self.window-height);
+    out property <bool> upwards: self.natural-height > self.below && self.above > self.below;
+    out property <length> panel-height: min(self.natural-height, self.upwards ? self.above : self.below);
+    out property <length> panel-width: min(self.field-width, self.window-width);
+    out property <length> panel-x: clamp(self.field-x, 0px, self.window-width - self.panel-width);
+    out property <length> panel-y: clamp(self.upwards ? self.field-y - self.panel-height : self.field-bottom,
+        0px, self.window-height - self.panel-height);
+
+    // 失焦、换页、失效等会卸载或停用字段，不能让正在退场的旧字段重新打开。
+    public function dismiss() { self.reversible = false; self.requested = false; }
+    public function retract() { self.requested = false; }
+    public function choose(i: int) {
+        if !self.requested || i < 0 || i >= self.rows.length { return; }
+        self.index = i;
+        self.choice-owner = self.ticket;
+        self.choice-index = i;
+        self.choice-options = self.displayed-options;
+        self.choice-serial += 1;
+    }
+    public function step(delta: int) {
+        if self.rows.length > 0 {
+            self.choose(self.index < 0 ? (delta < 0 ? self.rows.length - 1 : 0)
+                : Math.mod(self.index + delta + self.rows.length, self.rows.length));
+        }
+    }
+}
+
+export component SelectPopupHost {
+    in property <int> page-key;
+    in property <bool> suspended;
+    out property <bool> mounted: popup.is-open;
+    private property <bool> requested: SelectPopupData.requested;
+    private property <bool> reversible: SelectPopupData.reversible;
+    private property <int> ticket: SelectPopupData.ticket;
+    private property <int> ready: SelectPopupData.focus-ready;
+    private property <int> mounted-ticket: -1;
+    private property <bool> instant: Theme.motion_popup == 0ms;
+    changed instant => {
+        if self.instant && self.mounted && !self.requested { popup.close(); }
+    }
+    function measure() {
+        if root.width != SelectPopupData.window-width || root.height != SelectPopupData.window-height {
+            SelectPopupData.dismiss();
+            SelectPopupData.window-width = root.width;
+            SelectPopupData.window-height = root.height;
+        }
+    }
+    init => { root.measure(); }
+    changed width => { root.measure(); }
+    changed height => { root.measure(); }
+    changed page-key => { SelectPopupData.dismiss(); }
+    changed suspended => { if root.suspended { SelectPopupData.dismiss(); } }
+    function synchronize() {
+        if root.suspended && root.requested { SelectPopupData.dismiss(); }
+        if popup.is-open && (root.mounted-ticket != root.ticket || !root.reversible
+            || (!root.requested && Theme.motion_popup == 0ms)) { popup.close(); }
+        if root.requested && !root.suspended && !popup.is-open {
+            if root.ready == root.ticket {
+                root.mounted-ticket = root.ticket;
+                popup.show();
+            } else { SelectPopupData.focus-request = root.ticket; }
+        }
+    }
+    changed requested => { root.synchronize(); }
+    changed ticket => { root.synchronize(); }
+    changed ready => { root.synchronize(); }
+    changed reversible => { root.synchronize(); }
+    Timer {
+        running: root.mounted && !root.requested && Theme.motion_popup > 0ms;
+        interval: Theme.motion_popup;
+        triggered => { if !root.requested { popup.close(); } }
+    }
+
+    // 逻辑原点固定在主窗口，遮罩接走外部的完整点按，不把松手送给下层。
+    popup := PopupWindow {
+        x: 0px; y: 0px;
+        width: root.width; height: root.height;
+        close-policy: PopupClosePolicy.no-auto-close;
+        private property <bool> began: false;
+        private property <float> reveal: SelectPopupData.requested && (self.began || Theme.reduce_motion) ? 1 : 0;
+        animate reveal { duration: Theme.motion_popup; easing: ease-out; }
+        init => { keys.focus(); list.reveal-current(); }
+        Timer {
+            interval: Theme.motion_next_tick;
+            running: !popup.began && !Theme.reduce_motion;
+            triggered => { popup.began = true; }
+        }
+        keys := FocusScope {
+            focus-on-click: false;
+            focus-lost(reason) => {
+                if reason == FocusReason.window-activation { SelectPopupData.dismiss(); }
+            }
+            capture-key-pressed(e) => {
+                if e.text == Key.Escape || e.text == Key.Space || e.text == Key.Return {
+                    SelectPopupData.retract();
+                    return accept;
+                }
+                if e.text == Key.DownArrow || e.text == Key.UpArrow {
+                    SelectPopupData.step(e.text == Key.DownArrow ? 1 : -1);
+                    list.reveal-current();
+                    return accept;
+                }
+                if e.text == Key.Tab || e.text == Key.Backtab {
+                    if !FocusPolicy.blocks_key(e.text) { SelectPopupData.dismiss(); }
+                    return accept;
+                }
+                return reject;
+            }
+            TouchArea {
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down { FocusPolicy.by_pointer = true; }
+                    if e.kind == PointerEventKind.up && e.button != PointerEventButton.left { SelectPopupData.dismiss(); }
+                }
+                clicked => {
+                    // 收回途中再次点击原字段，反向播放同一个过渡。
+                    if !SelectPopupData.requested && SelectPopupData.reversible && SelectPopupData.rows.length > 0
+                        && self.mouse-x >= SelectPopupData.field-x && self.mouse-x < SelectPopupData.field-x + SelectPopupData.field-width
+                        && self.mouse-y >= SelectPopupData.field-y && self.mouse-y < SelectPopupData.field-bottom {
+                        SelectPopupData.requested = true;
+                    } else { SelectPopupData.retract(); }
+                }
+                scroll-event(e) => { FocusPolicy.by_pointer = true; SelectPopupData.retract(); return accept; }
+            }
+
+            Rectangle {
+                x: SelectPopupData.panel-x;
+                y: SelectPopupData.panel-y + (SelectPopupData.upwards ? SelectPopupData.panel-height - self.height : 0px);
+                width: SelectPopupData.panel-width;
+                height: SelectPopupData.panel-height * popup.reveal;
+                opacity: popup.reveal;
+                clip: true;
+                border-radius: Theme.radius_control;
+                background: Theme.surface;
+
+                // 仅裁切外层；列表始终按最终尺寸排版，文字和行高不作缩放。
+                TouchArea {
+                    x: 0px;
+                    y: SelectPopupData.upwards ? parent.height - self.height : 0px;
+                    width: parent.width; height: SelectPopupData.panel-height;
+                    scroll-event(e) => { FocusPolicy.by_pointer = true; return accept; }
+                    list := Flickable {
+                        width: parent.width; height: parent.height;
+                        content-width: self.width;
+                        content-height: SelectPopupData.natural-height;
+                        flicked => { FocusPolicy.by_pointer = true; }
+                        changed height => { self.reveal-current(); }
+                        function reveal-current() {
+                            if SelectPopupData.index < 0 { self.content-y = 0px; return; }
+                            let top = SelectPopupData.index * Theme.row_height_list;
+                            let bottom = top + Theme.row_height_list;
+                            let offset = clamp(-self.content-y, min(top, bottom - self.height), top);
+                            self.content-y = -clamp(offset, 0px, max(0px, self.content-height - self.height));
+                        }
+
+                        for option[index] in SelectPopupData.rows : Rectangle {
+                            x: 0px; y: index * Theme.row_height_list;
+                            width: list.width; height: Theme.row_height_list;
+                            accessible-role: list-item;
+                            accessible-label: option;
+                            accessible-item-selectable: true;
+                            accessible-item-selected: index == SelectPopupData.index;
+                            accessible-action-default => { SelectPopupData.choose(index); SelectPopupData.retract(); }
+                            private property <float> hover-level: hit.has-hover ? 1 : 0;
+                            animate hover-level { duration: hit.has-hover ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
+                            private property <float> selected-level: index == SelectPopupData.index ? 1 : 0;
+                            animate selected-level { duration: Theme.motion_hover; easing: ease-out; }
+                            background: Theme.charge.mix(Theme.hover_surface.mix(Theme.transparent_color, self.hover-level), self.selected-level);
+
+                            CenterText {
+                                x: Theme.space_12; y: 0px;
+                                width: max(0px, parent.width - Theme.space_12 * 2); height: parent.height;
+                                text: option; color: index == SelectPopupData.index ? Theme.on_charge : Theme.text;
+                                font-size: Theme.font_size_md; font-family: Theme.font_ui;
+                                overflow: elide;
+                            }
+                            hit := TouchArea {
+                                pointer-event(e) => { if e.kind == PointerEventKind.down { FocusPolicy.by_pointer = true; } }
+                                clicked => { SelectPopupData.choose(index); SelectPopupData.retract(); }
+                            }
+                        }
+                    }
+                }
+                Rectangle {
+                    border-width: Theme.border_width; border-color: Theme.hairline;
+                    border-radius: Theme.radius_control;
+                }
+            }
+        }
+    }
+}
 
 export component Select {
     in-out property <string> text: "";
     in property <[string]> options: [];
     in-out property <int> selected_index: -1;
     in property <bool> enabled: true;
+    // 可原地复用的字段传入业务身份，不含当前选择或翻译后的显示文字。
+    in property <string> owner-key;
     in-out property <bool> open: false;
 
     // 预览用状态覆盖
@@ -21,7 +240,92 @@ export component Select {
     out property <bool> pressed: root.enabled && (i-touch.pressed || root.preview_pressed);
     out property <bool> focused: i-focus.has-focus || root.preview_focus;
 
-    height: Theme.control_height + (root.open ? root.options.length * Theme.row_height_list : 0px);
+    height: Theme.control_height;
+    private property <[int]> lease;
+    private property <int> ticket: root.lease.length > 0 ? root.lease[0] : -1;
+    private property <string> opened-owner;
+    private property <string> opened-options;
+    private property <string> option-signature: root.owns && SelectPopupData.reversible
+        ? SelectPopupData.option-key(root.options) : "";
+    private property <int> focus-request: SelectPopupData.focus-request;
+    changed focus-request => {
+        if root.owns && root.expanded && root.focus-request == root.ticket {
+            i-focus.focus();
+            SelectPopupData.focus-ready = root.ticket;
+        }
+    }
+    private property <bool> owns: root.ticket == SelectPopupData.ticket;
+    private property <bool> expanded: root.owns && SelectPopupData.requested;
+    private property <length> anchor-x: root.absolute-position.x;
+    private property <length> anchor-y: root.absolute-position.y;
+    function update-anchor() {
+        if root.owns && SelectPopupData.reversible {
+            SelectPopupData.field-x = root.anchor-x;
+            SelectPopupData.field-y = root.anchor-y;
+            SelectPopupData.field-width = root.width;
+        }
+    }
+    changed anchor-x => { root.update-anchor(); }
+    changed anchor-y => { root.update-anchor(); }
+    changed width => { root.update-anchor(); }
+    private property <int> selection: root.ticket == SelectPopupData.choice-owner ? SelectPopupData.choice-serial : 0;
+    changed selection => {
+        if self.selection != 0 && root.owns && SelectPopupData.reversible
+            && root.owner-key == root.opened-owner && root.option-signature == SelectPopupData.choice-options {
+            let i = SelectPopupData.choice-index;
+            if i >= 0 && i < root.options.length {
+                root.activated(i);
+            }
+        }
+    }
+    function show-list() {
+        if !root.enabled || root.options.length == 0 { root.open = false; return; }
+        if root.expanded { return; }
+        root.opened-owner = root.owner-key;
+        root.opened-options = SelectPopupData.option-key(root.options);
+        SelectPopupData.displayed-options = root.opened-options;
+        root.lease = SelectPopupData.retain-field(SelectPopupData.ticket + 1);
+        SelectPopupData.ticket = root.ticket;
+        SelectPopupData.field-x = root.anchor-x;
+        SelectPopupData.field-y = root.anchor-y;
+        SelectPopupData.field-width = root.width;
+        SelectPopupData.rows = root.options;
+        SelectPopupData.index = root.selected_index;
+        SelectPopupData.reversible = true;
+        SelectPopupData.requested = true;
+        root.open = true;
+    }
+    function toggle-list() {
+        if root.expanded { SelectPopupData.retract(); } else { root.show-list(); }
+    }
+    init => { if root.open { root.show-list(); } }
+    changed open => {
+        if root.open && !root.expanded { root.show-list(); }
+        else if !root.open && root.expanded { SelectPopupData.dismiss(); }
+    }
+    changed expanded => { root.open = root.expanded; }
+    changed enabled => { if !root.enabled && root.owns { SelectPopupData.dismiss(); } }
+    changed owner-key => {
+        if root.owns && root.owner-key != root.opened-owner { SelectPopupData.dismiss(); }
+    }
+    function synchronize-options() {
+        if root.owns && SelectPopupData.reversible {
+            SelectPopupData.rows = root.options;
+            SelectPopupData.index = root.selected_index;
+            if root.options.length == 0 || (root.expanded && root.option-signature != root.opened-options) {
+                SelectPopupData.dismiss();
+            } else {
+                root.opened-options = root.option-signature;
+                SelectPopupData.displayed-options = root.option-signature;
+            }
+        }
+    }
+    changed options => { root.synchronize-options(); }
+    changed option-signature => { root.synchronize-options(); }
+    changed selected_index => {
+        if root.owns && SelectPopupData.reversible { SelectPopupData.index = root.selected_index; }
+    }
+
     horizontal-stretch: 0;
     vertical-stretch: 0;
     forward-focus: i-focus;
@@ -29,16 +333,18 @@ export component Select {
     accessible-role: combobox;
     accessible-enabled: root.enabled;
     accessible-label: root.text;
+    accessible-expandable: true;
+    accessible-expanded: root.expanded;
+    accessible-action-default => { root.toggle-list(); }
 
     private property <float> hover_t: root.enabled && root.hovered ? 1 : 0;
     animate hover_t { duration: root.enabled && root.hovered ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
-    private property <float> active_t: root.enabled && ((i-focus.has-focus && FocusPolicy.ring) || root.preview_focus) ? 1 : 0;
+    private property <float> active_t: root.enabled && (((i-focus.has-focus || root.expanded) && FocusPolicy.ring) || root.preview_focus) ? 1 : 0;
     animate active_t { duration: Theme.motion_hover; easing: ease-out; }
     private property <color> border: !root.enabled ? Theme.hairline
         : Theme.focus_ring.mix(Theme.text_dim.mix(Theme.hairline, root.hover_t), root.active_t);
 
-    // 字段本体。位置写死：组件高度会随展开的列表变高，
-    // 不写 x/y 的定尺寸子元素会被放到组件的中部。
+    // 字段固定高度，箭头单独占位。
     i-bg := Rectangle {
         x: 0px;
         y: 0px;
@@ -53,115 +359,44 @@ export component Select {
     i-text := CenterText {
         x: Theme.space_12;
         y: 0px;
-        width: root.width - Theme.space_12 * 2;
+        width: max(0px, arrow.x - Theme.space_8 - self.x);
         height: Theme.control_height;
         text: root.text;
         color: root.enabled ? Theme.text : Theme.disabled_text;
         font-size: Theme.font_size_md;
         font-family: Theme.font_ui;
         overflow: elide;
-        max-width: root.width - Theme.space_12 * 2;
+        max-width: max(0px, arrow.x - Theme.space_8 - self.x);
     }
 
-    // 展开的选项列表
-    if root.open : Rectangle {
-        x: 0px;
-        y: Theme.control_height;
-        width: root.width;
-        height: root.options.length * Theme.row_height_list;
-        background: Theme.surface;
-        border-width: Theme.border_width;
-        border-color: Theme.hairline;
-        border-radius: Theme.radius_control;
-
-        for option[index] in root.options : Rectangle {
-            y: index * Theme.row_height_list;
-            width: parent.width;
-            height: Theme.row_height_list;
-            private property <float> hover_t: i-row-touch.has-hover ? 1 : 0;
-            animate hover_t { duration: i-row-touch.has-hover ? Theme.motion_hover_in : Theme.motion_hover_out; easing: ease-out; }
-            private property <float> selected_t: index == root.selected_index ? 1 : 0;
-            animate selected_t { duration: Theme.motion_hover; easing: ease-out; }
-            background: Theme.charge.mix(
-                Theme.hover_surface.mix(Theme.transparent_color, self.hover_t),
-                self.selected_t
-            );
-
-            i-row-touch := TouchArea {
-                pointer-event(event) => {
-                    if event.kind == PointerEventKind.down {
-                        FocusPolicy.release();
-                    }
-                }
-                enabled: root.enabled;
-                clicked => {
-                    root.selected_index = index;
-                    root.text = option;
-                    root.activated(index);
-                    root.open = false;
-                }
-            }
-
-            CenterText {
-                x: Theme.space_12;
-                y: 0px;
-                width: parent.width - Theme.space_12 * 2;
-                height: Theme.row_height_list;
-                text: option;
-                color: index == root.selected_index ? Theme.on_charge : Theme.text;
-                font-size: Theme.font_size_md;
-                font-family: Theme.font_ui;
-                overflow: elide;
-                max-width: parent.width - Theme.space_12 * 2;
-            }
-        }
+    arrow := Path {
+        x: root.width - Theme.space_12 - self.width; y: (root.height - self.height) / 2;
+        width: Theme.icon_size; height: Theme.icon_size;
+        viewbox-width: 16; viewbox-height: 16;
+        private property <float> flip: root.expanded ? 1 : 0;
+        animate flip { duration: Theme.motion_popup; easing: ease-out; }
+        MoveTo { x: 3.5; y: 6 + 4 * arrow.flip; }
+        LineTo { x: 8; y: 10.5 - 5 * arrow.flip; }
+        LineTo { x: 12.5; y: 6 + 4 * arrow.flip; }
+        fill: Theme.transparent_color;
+        stroke: root.enabled ? Theme.text_dim : Theme.disabled_text;
+        stroke-width: Theme.icon_stroke;
     }
 
-    // 只盖字段本体；展开的选项列表在其下方，由各行接收点击。
     i-touch := TouchArea {
-        pointer-event(event) => {
-            if event.kind == PointerEventKind.down {
-                FocusPolicy.release();
-            }
-        }
-        x: 0px;
-        y: 0px;
-        width: root.width;
-        height: Theme.control_height;
         enabled: root.enabled;
-        clicked => {
-            root.open = !root.open;
-        }
+        pointer-event(e) => { if e.kind == PointerEventKind.down { FocusPolicy.by_pointer = true; } }
+        clicked => { root.toggle-list(); }
     }
-
     i-focus := FocusScope {
-        x: 0px;
-        y: 0px;
-        width: 0px;
+        x: 0px; width: 0px;
         enabled: root.enabled;
-        key-pressed(event) => {
-            if (event.text == Key.Space || event.text == Key.Return) {
-                root.open = !root.open;
-                return accept;
-            }
-            if (event.text == Key.Escape && root.open) {
-                root.open = false;
-                return accept;
-            }
-            if (event.text == Key.DownArrow || event.text == Key.UpArrow) {
-                root.open = true;
-                if (root.options.length > 0) {
-                    // 在选项之间移动选中项
-                    if (event.text == Key.DownArrow) {
-                        root.selected_index = Math.mod(root.selected_index + 1, root.options.length);
-                    } else {
-                        root.selected_index = root.selected_index < 0
-                            ? root.options.length - 1
-                            : Math.mod(root.selected_index + root.options.length - 1, root.options.length);
-                    }
-                    root.text = root.options[root.selected_index];
-                    root.activated(root.selected_index);
-                }
+        key-pressed(e) => {
+            if e.text == Key.Space || e.text == Key.Return { root.toggle-list(); return accept; }
+            if e.text == Key.Escape && root.expanded { SelectPopupData.dismiss(); return accept; }
+            if e.text == Key.DownArrow || e.text == Key.UpArrow {
+                root.show-list();
+                if root.expanded { SelectPopupData.step(e.text == Key.DownArrow ? 1 : -1); }
                 return accept;
             }
             return reject;

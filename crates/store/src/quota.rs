@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use jiff::Timestamp;
 use model::{Balance, Currency, Decimal, QuotaErrorKind, QuotaReport, QuotaWindow, Unit};
@@ -59,16 +59,20 @@ pub fn query_quota_snapshots(
     account_id: i64,
 ) -> Result<Vec<QuotaSnapshot>, StoreError> {
     let mut statement = connection.prepare_cached(
-        "SELECT item, ts, label, used_ppm, used, \"limit\", unit, window_minutes,
+        "SELECT snapshot.item, ts, label, used_ppm, used, \"limit\", unit, window_minutes,
                 resets_at, amount, total, currency, window_group
          FROM quota_snapshots AS snapshot
-         WHERE account_id = ?1 AND id = (
+         LEFT JOIN app_state AS state ON state.key = ?2
+         LEFT JOIN json_each(json_extract(state.value, '$.active_items')) AS active ON active.value = snapshot.item
+         LEFT JOIN json_each(json_extract(state.value, '$.passive_items')) AS passive ON passive.value = snapshot.item
+         WHERE snapshot.account_id = ?1 AND snapshot.id = (
              SELECT latest.id FROM quota_snapshots AS latest
              WHERE latest.account_id = ?1 AND latest.item = snapshot.item
              ORDER BY latest.ts DESC, latest.id DESC LIMIT 1
-         ) ORDER BY item",
+         ) AND (json_extract(state.value, '$.active_items') IS NULL OR active.key IS NOT NULL OR passive.key IS NOT NULL)
+         ORDER BY active.key IS NULL, active.key, passive.key IS NULL, passive.key, snapshot.item",
     )?;
-    let mut rows = statement.query([account_id])?;
+    let mut rows = statement.query(params![account_id, observation_key(account_id)])?;
     let mut snapshots = Vec::new();
     while let Some(row) = rows.next()? {
         snapshots.push(QuotaSnapshot {
@@ -237,6 +241,121 @@ impl QuotaSnapshot {
     }
 }
 
+const OBSERVATION_PREFIX: &str = "quota_observation:";
+
+pub(crate) fn observation_key(account_id: i64) -> String {
+    format!("{OBSERVATION_PREFIX}{account_id}")
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Observation {
+    /// NULL 兼容尚未获得新主动报告的旧账户。
+    active_items: Option<Vec<String>>,
+    passive_items: Vec<String>,
+    /// 最后一次含有效项目的被动报告时间；与项目值的观测时间独立。
+    passive_order_at: Option<i64>,
+    observed_at: BTreeMap<String, i64>,
+}
+
+impl Observation {
+    fn parse(json: &str) -> Result<Self, StoreError> {
+        let value: serde_json::Value = serde_json::from_str(json)?;
+        let field = |name| value.get(name).cloned().unwrap_or(serde_json::Value::Null);
+        let mut state = Self {
+            active_items: serde_json::from_value(field("active_items"))?,
+            passive_items: serde_json::from_value(field("passive_items"))?,
+            passive_order_at: serde_json::from_value(field("passive_order_at"))?,
+            observed_at: serde_json::from_value(field("observed_at"))?,
+        };
+        if value.get("passive_order_at").is_none() {
+            state.passive_order_at = state
+                .passive_items
+                .iter()
+                .filter_map(|id| state.observed_at.get(id).copied())
+                .max();
+        }
+        Ok(state)
+    }
+
+    fn accept(
+        &mut self,
+        connection: &Connection,
+        account_id: i64,
+        item: &str,
+        at: Timestamp,
+    ) -> Result<bool, StoreError> {
+        let millis = at.as_millisecond();
+        if self
+            .observed_at
+            .get(item)
+            .is_some_and(|previous| *previous > millis)
+        {
+            return Ok(false);
+        }
+        // 回退到旧版期间写入的历史快照也可能比 JSON 中的水位更新。
+        // 只按账户、项目索引找末条，不重扫历史。
+        let latest: Option<i64> = connection
+            .prepare_cached(
+                "SELECT ts FROM quota_snapshots WHERE account_id = ?1 AND item = ?2
+             ORDER BY ts DESC, id DESC LIMIT 1",
+            )?
+            .query_row(params![account_id, item], |row| row.get(0))
+            .optional()?;
+        if latest.is_some_and(|previous| previous > millis) {
+            return Ok(false);
+        }
+        self.observed_at.insert(item.to_owned(), millis);
+        Ok(true)
+    }
+
+    fn save(&self, connection: &Connection, key: &str) -> Result<(), StoreError> {
+        let value = serde_json::json!({
+            "active_items": self.active_items,
+            "passive_items": self.passive_items,
+            "passive_order_at": self.passive_order_at,
+            "observed_at": self.observed_at,
+        });
+        connection.execute(
+            "INSERT INTO app_state(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, serde_json::to_string(&value)?],
+        )?;
+        Ok(())
+    }
+}
+
+/// 首份有效报告以前只推导旧账户已知的时间与被动窗口；以后直接读取状态。
+fn observation(connection: &Connection, account_id: i64) -> Result<Observation, StoreError> {
+    let json: Option<String> = connection
+        .query_row(
+            "SELECT value FROM app_state WHERE key = ?1",
+            [observation_key(account_id)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(json) = json {
+        return Observation::parse(&json);
+    }
+    let auto: bool = connection.query_row(
+        "SELECT auto FROM quota_accounts WHERE id = ?1",
+        [account_id],
+        |row| row.get(0),
+    )?;
+    let mut state = Observation::default();
+    for snapshot in query_quota_snapshots(connection, account_id)? {
+        state
+            .observed_at
+            .insert(snapshot.item.clone(), snapshot.at.as_millisecond());
+        if auto && snapshot.used_ppm.is_some() {
+            state.passive_order_at = state
+                .passive_order_at
+                .max(Some(snapshot.at.as_millisecond()));
+            state.passive_items.push(snapshot.item);
+        }
+    }
+    Ok(state)
+}
+
 pub(crate) fn passive_quota(
     connection: &mut Connection,
     plugin_id: &str,
@@ -255,10 +374,48 @@ pub(crate) fn passive_quota(
         return Ok(None);
     };
     let mut changed = false;
+    let mut accepted = false;
+    let mut state = observation(&tx, account_id)?;
+    let original = state.passive_items.clone();
     for (windows, at) in reports {
+        let mut ids = Vec::with_capacity(windows.len());
+        let millis = at.as_millisecond();
+        let mut late = state
+            .passive_order_at
+            .is_some_and(|previous| previous > millis);
         for window in windows {
+            if !state.accept(&tx, account_id, &window.id, at)? {
+                late = true;
+                continue;
+            }
+            accepted = true;
+            ids.push(window.id.clone());
             changed |= QuotaSnapshot::window(window, at).insert(&tx, account_id)?;
         }
+        // 同一毫秒的报告依提交顺序处理，与历史快照同一时刻的裁决一致。
+        if !ids.is_empty() {
+            state.passive_order_at = state.passive_order_at.max(Some(millis));
+        }
+        // 迟到报告不重排现有项目，但首次看到的有效项目可追加。
+        if late {
+            for id in ids {
+                if !state.passive_items.contains(&id) {
+                    state.passive_items.push(id);
+                }
+            }
+        } else if !ids.is_empty() {
+            let first = state
+                .passive_items
+                .iter()
+                .position(|id| ids.contains(id))
+                .unwrap_or(state.passive_items.len());
+            state.passive_items.retain(|id| !ids.contains(id));
+            state.passive_items.splice(first..first, ids);
+        }
+    }
+    if accepted {
+        changed |= state.passive_items != original;
+        state.save(&tx, &observation_key(account_id))?;
     }
     tx.commit()?;
     Ok(changed.then_some(account_id))
@@ -269,6 +426,15 @@ pub(crate) fn quota_result(
     account_id: i64,
     result: Result<QuotaReport, (QuotaErrorKind, String)>,
 ) -> Result<bool, StoreError> {
+    Ok(apply_quota_result(connection, account_id, result)?.0)
+}
+
+/// 返回写入已提交的、可用于提醒的有效主动报告；过时值不参与提醒。
+pub(crate) fn apply_quota_result(
+    connection: &mut Connection,
+    account_id: i64,
+    result: Result<QuotaReport, (QuotaErrorKind, String)>,
+) -> Result<(bool, Option<QuotaReport>), StoreError> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // 账户可能在查询进行期间被删除。
     let exists: bool = tx.query_row(
@@ -277,16 +443,40 @@ pub(crate) fn quota_result(
         |row| row.get(0),
     )?;
     if !exists {
-        return Ok(false);
+        return Ok((false, None));
     }
+    let mut alert_report = None;
     match result {
-        Ok(report) => {
-            for window in report.windows {
-                QuotaSnapshot::window(window, report.fetched_at).insert(&tx, account_id)?;
+        Ok(mut report) => {
+            if query_quota_state(&tx, account_id)?
+                .and_then(|state| state.fetched_at)
+                .is_some_and(|at| at > report.fetched_at)
+            {
+                return Ok((false, None));
             }
-            for balance in report.balances {
-                QuotaSnapshot::balance(balance, report.fetched_at).insert(&tx, account_id)?;
+            let mut state = observation(&tx, account_id)?;
+            let mut order = Vec::with_capacity(report.windows.len() + report.balances.len());
+            let mut accepted_windows = Vec::new();
+            let mut accepted_balances = Vec::new();
+            for window in std::mem::take(&mut report.windows) {
+                order.push(window.id.clone());
+                if state.accept(&tx, account_id, &window.id, report.fetched_at)? {
+                    QuotaSnapshot::window(window.clone(), report.fetched_at)
+                        .insert(&tx, account_id)?;
+                    accepted_windows.push(window);
+                }
             }
+            for balance in std::mem::take(&mut report.balances) {
+                let item = format!("balance:{}", balance.id);
+                if state.accept(&tx, account_id, &item, report.fetched_at)? {
+                    QuotaSnapshot::balance(balance.clone(), report.fetched_at)
+                        .insert(&tx, account_id)?;
+                    accepted_balances.push(balance);
+                }
+                order.push(item);
+            }
+            state.active_items = Some(order);
+            state.save(&tx, &observation_key(account_id))?;
             tx.execute(
                 "INSERT INTO quota_state (account_id, plan, fetched_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT(account_id) DO UPDATE SET plan = excluded.plan,
@@ -295,6 +485,9 @@ pub(crate) fn quota_result(
                  WHERE quota_state.fetched_at IS NULL OR quota_state.fetched_at <= excluded.fetched_at",
                 params![account_id, report.plan, report.fetched_at.as_millisecond()],
             )?;
+            report.windows = accepted_windows;
+            report.balances = accepted_balances;
+            alert_report = Some(report);
         }
         Err((kind, message)) => {
             tx.execute(
@@ -312,7 +505,7 @@ pub(crate) fn quota_result(
         }
     }
     tx.commit()?;
-    Ok(true)
+    Ok((true, alert_report))
 }
 
 /// 读取指定账户的全部提醒记录，返回项目、阈值原文和周期。
@@ -357,11 +550,45 @@ pub(crate) fn clear_alert(
 }
 
 pub(crate) fn prune_snapshots(
-    connection: &Connection,
+    connection: &mut Connection,
     before: Timestamp,
 ) -> Result<bool, StoreError> {
-    Ok(connection.execute(
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changed = tx.execute(
         "DELETE FROM quota_snapshots WHERE ts < ?1",
         [before.as_millisecond()],
-    )? != 0)
+    )? != 0;
+    if changed {
+        // 被动规则可能逐渐遇到不同的项目名；其顺序只保留到最后一条对应的历史快照到期。
+        let states: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT key, value FROM app_state WHERE key GLOB 'quota_observation:*'")?;
+            stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        for (key, json) in states {
+            let account_id: i64 = key[OBSERVATION_PREFIX.len()..]
+                .parse()
+                .map_err(|_| StoreError::InvalidStoredValue("quota_observation key"))?;
+            let mut state = Observation::parse(&json)?;
+            let items: HashSet<String> = {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT DISTINCT item FROM quota_snapshots WHERE account_id = ?1",
+                )?;
+                stmt.query_map([account_id], |row| row.get(0))?
+                    .collect::<Result<_, _>>()?
+            };
+            let original = state.passive_items.len();
+            state.passive_items.retain(|id| items.contains(id));
+            let count = state.observed_at.len();
+            state
+                .observed_at
+                .retain(|id, at| *at >= before.as_millisecond() || items.contains(id));
+            if state.passive_items.len() != original || state.observed_at.len() != count {
+                state.save(&tx, &key)?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(changed)
 }

@@ -27,7 +27,7 @@ use windows_sys::Win32::{
 
 use crate::{
     resources::BUILTIN_DIR,
-    update_service::{RestartPresentation, UPDATE_DIR_NAME},
+    update_service::{HandoffCardStage, RestartPresentation, UPDATE_DIR_NAME},
 };
 
 /// 安装目录中可执行文件名。
@@ -74,6 +74,15 @@ pub struct Handoff {
     pub ready_event: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore: Option<RestartPresentation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_stage: Option<HandoffCardStage>,
+}
+
+impl Handoff {
+    /// 旧版交接文件没有阶段字段，旧进程此前已进入重启态。
+    pub fn initial_card_stage(&self) -> HandoffCardStage {
+        self.card_stage.unwrap_or(HandoffCardStage::Restarting)
+    }
 }
 
 /// 安装或交接失败时的结构化回滚状态。
@@ -674,6 +683,11 @@ where
         backup_dir: receipt.backup_dir.clone(),
         ready_event,
         restore,
+        card_stage: Some(if restore.is_some() {
+            HandoffCardStage::Restarting
+        } else {
+            HandoffCardStage::Installing
+        }),
     };
     write_handoff(&handoff_path, &handoff, &receipt.install_dir)?;
 
@@ -1280,10 +1294,46 @@ mod tests {
             backup_dir: backup_dir.clone(),
             ready_event: format!("{READY_EVENT_PREFIX}4242-1"),
             restore: None,
+            card_stage: None,
         };
         write_handoff(&path, &original, &install_dir).unwrap();
         let loaded = read_handoff(&path, &install_dir).unwrap();
         assert_eq!(loaded, original);
+        assert_eq!(loaded.initial_card_stage(), HandoffCardStage::Restarting);
+        let legacy_json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(legacy_json.get("card_stage").is_none());
+
+        // 模拟旧版 Reader 的字段集：新版新增可选字段须被旧版忽略。
+        #[derive(Debug, PartialEq, Eq, Deserialize)]
+        struct LegacyHandoff {
+            old_version: String,
+            new_version: String,
+            old_pid: u32,
+            backup_dir: PathBuf,
+            ready_event: String,
+            #[serde(default)]
+            restore: Option<RestartPresentation>,
+        }
+        let modern = Handoff {
+            card_stage: Some(HandoffCardStage::Installing),
+            ..original.clone()
+        };
+        write_handoff(&path, &modern, &install_dir).unwrap();
+        let loaded = read_handoff(&path, &install_dir).unwrap();
+        assert_eq!(loaded.initial_card_stage(), HandoffCardStage::Installing);
+        assert_eq!(loaded, modern);
+        assert_eq!(
+            serde_json::from_slice::<LegacyHandoff>(&fs::read(&path).unwrap()).unwrap(),
+            LegacyHandoff {
+                old_version: original.old_version.clone(),
+                new_version: original.new_version.clone(),
+                old_pid: original.old_pid,
+                backup_dir: original.backup_dir.clone(),
+                ready_event: original.ready_event.clone(),
+                restore: original.restore,
+            }
+        );
 
         // 非法字段被拒：old_pid 为 0、相对路径、含 `..`、父目录不对、目录名不匹配、安装目录不对、事件前缀不对。
         let other_dir = dir.path().join("other");
@@ -1378,6 +1428,7 @@ mod tests {
         assert_eq!(handoff.old_version, "0.1.0");
         assert_eq!(handoff.new_version, "0.2.0");
         assert_eq!(handoff.backup_dir, f.backup_dir);
+        assert_eq!(handoff.card_stage, Some(HandoffCardStage::Installing));
 
         // 模拟旧进程已退出：使用一个不存在的 PID 触发立即清理备份目录。
         let exited = Handoff {

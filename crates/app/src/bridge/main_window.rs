@@ -34,6 +34,7 @@ use crate::{
     rates::{ExchangeRates, convert_nano_with, current_snapshot},
     settings::{Currency as SettingsCurrency, Money as MoneySettings, WindowSettings},
 };
+use slint::{ComponentHandle as _, Model, ModelExt, ModelRc, SharedString};
 
 use self::{
     range_chart::{ChartData, ChartMetric, HeatmapData},
@@ -45,6 +46,80 @@ pub const DEFAULT_WINDOW_WIDTH: u32 = 1085;
 pub const DEFAULT_WINDOW_HEIGHT: u32 = 732;
 pub const MIN_WINDOW_WIDTH: u32 = DEFAULT_WINDOW_WIDTH;
 pub const MIN_WINDOW_HEIGHT: u32 = DEFAULT_WINDOW_HEIGHT;
+
+/// 活动字段独占的票据；Slint 销毁条件块或重复行时一并释放，不轮询控件树。
+struct SelectFieldLease<F: FnOnce()> {
+    ticket: i32,
+    released: Option<F>,
+}
+
+impl<F: FnOnce() + 'static> Model for SelectFieldLease<F> {
+    type Data = i32;
+    fn row_count(&self) -> usize {
+        1
+    }
+    fn row_data(&self, row: usize) -> Option<i32> {
+        (row == 0).then_some(self.ticket)
+    }
+    fn model_tracker(&self) -> &dyn slint::ModelTracker {
+        &()
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl<F: FnOnce()> Drop for SelectFieldLease<F> {
+    fn drop(&mut self) {
+        if let Some(released) = self.released.take() {
+            released();
+        }
+    }
+}
+
+/// 字段销毁回调只收到票号，不持有窗口或控件的强引用。
+pub fn select_field_lease(ticket: i32, released: impl FnOnce() + 'static) -> ModelRc<i32> {
+    ModelRc::new(SelectFieldLease {
+        ticket,
+        released: Some(released),
+    })
+}
+
+/// 对实际选项内容建立依赖；更换相同内容的模型不等于换了来源。
+pub fn select_option_key(rows: &ModelRc<SharedString>) -> SharedString {
+    use std::fmt::Write as _;
+    let mut key = String::new();
+    rows.model_tracker().track_row_count_changes();
+    for i in 0..rows.row_count() {
+        if let Some(row) = rows.row_data_tracked(i) {
+            write!(&mut key, "{}:{}", row.len(), row).expect("写入字符串");
+        }
+    }
+    key.into()
+}
+
+/// 给主窗口唯一的选择浮层接入原生生命周期，避开 Slint 控件析构期间的重入。
+pub fn attach_select_ui(window: &ui::MainWindow) {
+    let popup = window.global::<ui::SelectPopupData>();
+    let weak = window.as_weak();
+    popup.on_option_key(|rows| select_option_key(&rows));
+    popup.on_retain_field(move |ticket| {
+        let weak = weak.clone();
+        select_field_lease(ticket, move || {
+            if weak.upgrade().is_none() {
+                return;
+            }
+            slint::Timer::single_shot(Duration::ZERO, move || {
+                if let Some(window) = weak.upgrade() {
+                    let popup = window.global::<ui::SelectPopupData>();
+                    if popup.get_ticket() == ticket {
+                        popup.invoke_dismiss();
+                    }
+                }
+            });
+        })
+    });
+}
 
 /// 逻辑像素尺寸（宽高均为正整数）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

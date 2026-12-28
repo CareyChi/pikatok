@@ -853,9 +853,8 @@ fn pinned_all_and_directional_arrows() {
         draw();
     };
     let arrows = || (win.get_can_scroll_left(), win.get_can_scroll_right());
-    let back = LogicalPosition::new(126., 36.);
-    // 右侧外环贴齐 351 px 的视口边缘；圆面右端为 349 px。
-    let next = LogicalPosition::new(337., 36.);
+    let back = LogicalPosition::new(134., 36.);
+    let next = LogicalPosition::new(331., 36.);
 
     assert_eq!(arrows(), (false, true));
     click(next);
@@ -909,6 +908,22 @@ fn pinned_all_and_directional_arrows() {
     });
     assert_eq!(hits, [false, true, true, false], "圆面在 72 px 行中居中");
 
+    // 横向中心线上，左圆面为 [122, 146)，右圆面为 [319, 343)；外环不拦截点击。
+    for (left, edges) in [
+        (false, [318.5, 319.5, 342.5, 343.5]),
+        (true, [121.5, 122.5, 145.5, 146.5]),
+    ] {
+        let hits = edges.map(|x| {
+            if left != win.get_can_scroll_left() {
+                click(if left { next } else { back });
+            }
+            let before = selected.borrow().len();
+            click(LogicalPosition::new(x, 36.));
+            selected.borrow().len() == before
+        });
+        assert_eq!(hits, [false, true, true, false]);
+    }
+
     // 单个插件和完全空的列表不应展示箭头或保留越界偏移。
     let short = Rc::new(VecModel::from(client_items(&["only"])));
     set_items(&data, &short);
@@ -917,6 +932,57 @@ fn pinned_all_and_directional_arrows() {
     assert_eq!(selected.borrow().last().unwrap(), "only");
     set_items(&data, &Rc::new(VecModel::from(Vec::new())));
     assert_eq!(arrows(), (false, false));
+}
+
+/// 在相同插件图案上读取圆面顶边，验证双向续接；退场的圆面仍可见但不再拦住选择。
+fn directional_arrow_fades_and_releases_input() {
+    with_frozen_clock(|advance| {
+        let win = client_bar_window();
+        let data = win.global::<harness::ClientBarData>();
+        let theme = win.global::<harness::Theme>();
+        theme.set_mode(harness::ThemeMode::Light);
+        assert!((theme.get_client_arrow_opacity() - 0.90).abs() < f32::EPSILON);
+        let model = Rc::new(VecModel::from(client_items(&["aa", "bb", "cc", "dd"])));
+        set_items(&data, &model);
+        let sample = || render_pixels(&offscreen_adapter(), 351, 72)[24 * 351 + 134].r;
+        let scroll = |delta_y| {
+            win.window().dispatch_event(WindowEvent::PointerScrolled {
+                position: button_center(0.),
+                delta_x: 0.,
+                delta_y,
+            });
+        };
+        advance(500);
+        let hidden = sample();
+        scroll(-79.);
+        assert_eq!(sample(), hidden, "开始进入时没有突然显形");
+        advance(60);
+        let entering = sample();
+        scroll(79.);
+        assert_eq!(sample(), entering, "中途反向须从当前透明度继续");
+        advance(60);
+        let leaving = sample();
+        assert!(entering < leaving && leaving < hidden, "退场保持中间帧");
+        scroll(-79.);
+        assert_eq!(sample(), leaving, "退场反向也不能跳变");
+        advance(500);
+        let shown = sample();
+        assert!(shown < entering, "进入也有中间帧");
+
+        let selected = Rc::new(RefCell::new(String::new()));
+        let seen = selected.clone();
+        data.on_plugin_selected(move |id| *seen.borrow_mut() = id.to_string());
+        scroll(79.);
+        assert_eq!(sample(), shown);
+        let pos = LogicalPosition::new(134., 36.);
+        press(&win, pos);
+        release(&win, pos);
+        assert_eq!(&*selected.borrow(), "aa", "退场首帧即由下层插件接收");
+        move_pointer(&win, button_center(0.));
+        let _ = sample();
+        advance(500);
+        assert_eq!(sample(), hidden, "完全退场后露出原背景");
+    });
 }
 
 // 与宿主一样先删尾槽、再替换第一格内容；“全部”没有重新选中事件也不能丢强调条。
@@ -2680,6 +2746,7 @@ fn client_bar_row_behaviour() {
     quick_click_does_not_lift();
     lifted_overlay_border_and_content_stay_centered_together();
     pinned_all_and_directional_arrows();
+    directional_arrow_fades_and_releases_input();
     shrinking_plugin_model_keeps_all_selected();
     scrolled_selection_crosses_the_pinned_seam();
     small_pointer_movement_is_still_a_click();

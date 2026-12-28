@@ -849,7 +849,10 @@ code = "fr"
         let usage = harness.row("example-agent").unwrap();
         assert!(usage.usage && !usage.quota);
         let language = harness.row("sample-language").unwrap();
-        assert!(!language.usage && !language.quota && language.group != PluginGroup::Failed);
+        assert!(language.language && !language.usage && !language.quota);
+        assert_eq!(language.group, PluginGroup::Language);
+        assert!(language.group_head);
+        assert!(!mixed.language && !usage.language);
         let ids = || {
             data.get_quota_rows()
                 .iter()
@@ -861,6 +864,8 @@ code = "fr"
             && row.group == PluginGroup::Found
             && harness.row(&row.id).is_none()));
         let before = split.get().plugins.order;
+        data.invoke_reorder_requested("sample-language".into(), "absent-agent".into());
+        assert_eq!(split.get().plugins.order, before);
         data.invoke_reorder_requested("quota-c".into(), "example-agent".into());
         assert_eq!(split.get().plugins.order, before);
         data.invoke_reorder_requested("quota-a".into(), "quota-c".into());
@@ -897,8 +902,27 @@ code = "fr"
             "broken-syntax",
             "[plugin]\napi_version = 1\nid = \n",
         );
+        write_user_plugin(
+            &empty_dir,
+            "invalid-locale",
+            r#"
+[plugin]
+api_version = 1
+id = "invalid-locale"
+name = "Invalid locale"
+version = "1.0.0"
+kind = "language"
+[language]
+code = "!"
+[language.messages]
+"示例" = "Example"
+"#,
+        );
         data.invoke_reload_requested();
         harness.pump_until(|| harness.row("broken-syntax").is_some());
+        let invalid_language = harness.row("invalid-locale").unwrap();
+        assert!(invalid_language.language);
+        assert_eq!(invalid_language.group, PluginGroup::Failed);
         assert_eq!(ids(), ["quota-a", "quota-c", "quota-b"]);
         data.invoke_enable_toggled("quota-a".into(), true);
         assert!(data.get_consent_open());

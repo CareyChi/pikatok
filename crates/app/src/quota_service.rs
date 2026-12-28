@@ -595,14 +595,26 @@ impl Worker {
                     (self.on_refreshing)(refreshing);
                 }
             }
-            QuotaOutcome::Finished { account_id, result } => {
-                let result = result.map_err(|error| (error.kind, error.message));
-                let report = result.as_ref().ok().cloned();
-                self.write(WriteRequest::QuotaResult { account_id, result })?;
-                if let Some(report) = report {
-                    self.alert(account_id, &report)?;
+            QuotaOutcome::Finished { account_id, result } => match result {
+                Ok(report) => {
+                    let (committed, receipt) = std::sync::mpsc::channel();
+                    self.write(WriteRequest::QuotaResultForAlert {
+                        account_id,
+                        report,
+                        committed,
+                    })?;
+                    if let Some(report) = receipt
+                        .recv()
+                        .map_err(|_| QuotaServiceError::WriterClosed)?
+                    {
+                        self.alert(account_id, &report)?;
+                    }
                 }
-            }
+                Err(error) => self.write(WriteRequest::QuotaResult {
+                    account_id,
+                    result: Err((error.kind, error.message)),
+                })?,
+            },
         }
         Ok(())
     }

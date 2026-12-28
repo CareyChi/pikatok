@@ -4,6 +4,7 @@
 // 客户端按钮行、时间范围行与范围柱状图、设置覆盖层与键盘快捷键。
 // 颜色与尺寸全部引用 Theme，不写字面量。
 import { FocusPolicy } from "widgets/focus_policy.slint";
+import { SelectPopupData, SelectPopupHost } from "widgets/select.slint";
 import { Palette } from "std-widgets.slint";
 import { AccountDragState } from "widgets/account_drag.slint";
 import { Theme, ThemeMode } from "theme.slint";
@@ -17,7 +18,7 @@ import { ClientBar, ClientBarData, ClientItem, ClientTip, ClientDragOverlay } fr
 import { OverviewData, OverviewView } from "views/overview.slint";
 import { UpdateNotice, UpdateNoticeData } from "views/update_notice.slint";
 import { SessionData } from "views/session.slint";
-import { LedgerData } from "views/ledger.slint";
+import { LedgerData, RightClose } from "views/ledger.slint";
 import { PricingData, PricingView, RepriceIndicator } from "views/pricing.slint";
 import { SettingsView } from "views/settings.slint";
 import { PluginsData } from "views/settings/plugins.slint";
@@ -28,12 +29,12 @@ import { StartupData } from "views/settings/startup.slint";
 import { StorageData } from "views/settings/data.slint";
 import { AboutData } from "views/settings/about.slint";
 import { DeveloperData } from "views/settings/developer.slint";
-import { AccountsData, AccountsLoadState } from "views/settings/accounts.slint";
+import { AccountsData, AccountsLoadState, AccountsStep } from "views/settings/accounts.slint";
 import { AlertsData } from "views/settings/alerts.slint";
 import { ProfilesData, ProfileSwitchDialog, ProfileSwitchPhase } from "views/settings/profiles.slint";
 import { UpdateCard } from "views/update_card.slint";
 
-export { UpdateNoticeData, FocusPolicy, Theme, ThemeMode, ClientItem, RangeBar, CustomRangeButton, DateRangeData, CalendarDayCell }
+export { UpdateNoticeData, SelectPopupData, FocusPolicy, Theme, ThemeMode, ClientItem, RangeBar, CustomRangeButton, DateRangeData, CalendarDayCell }
 
 // 各视图的数据全局对象：Rust 侧只能访问在此导出的全局对象
 export {
@@ -828,11 +829,31 @@ export component MainWindow inherits Window {
 
     NumMetricsProbe { }
 
+    // 控件可能随页面销毁，唯一的下拉承载层留在窗口，不挂在滚动区内。
+    SelectPopupHost {
+        x: 0px; y: 0px; width: root.width; height: root.height;
+        page-key: root.page-key;
+        suspended: root.update_card_mode || PluginsData.consent_open || PluginsData.clear_prompt_open
+            || ProfilesData.switch_phase != ProfileSwitchPhase.closed;
+        private property <bool> pricing-editor: PricingData.editing;
+        private property <bool> profile-form: ProfilesData.form_open;
+        private property <AccountsStep> account-step: AccountsData.step;
+        private property <AccountsLoadState> account-load-state: AccountsData.load_state;
+        changed account-load-state => { SelectPopupData.dismiss(); }
+        changed pricing-editor => { SelectPopupData.dismiss(); }
+        changed profile-form => { SelectPopupData.dismiss(); }
+        changed account-step => { SelectPopupData.dismiss(); }
+    }
+
     i-keys := FocusScope {
         width: 100%;
         height: 100%;
 
         capture-key-pressed(event) => {
+            if event.text == Key.Escape && SelectPopupData.requested {
+                SelectPopupData.dismiss();
+                return accept;
+            }
             return FocusPolicy.blocks_key(event.text) ? accept : reject;
         }
 
@@ -1730,6 +1751,15 @@ export component MainWindow inherits Window {
                         root.drag_resize(ResizeEdge.south_east);
                     }
                 }
+            }
+
+            // 详情右键命中整个主窗口；原生子弹窗仍在这一层之上。
+            if root.active_view == MainView.overview && !root.settings_open && !root.update_card_mode
+                && !PluginsData.consent_open && !PluginsData.clear_prompt_open
+                && ProfilesData.switch_phase == ProfileSwitchPhase.closed : RightClose {
+                width: 100%;
+                height: 100%;
+                show => { LedgerData.handle_escape(); }
             }
         }
     }

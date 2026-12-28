@@ -18,7 +18,7 @@
     },
     {
       "id": "mcp",
-      "label": "MCP 月额度",
+      "label": "MCP",
       "used_ppm": 70000,
       "unit": "percent"
     }

@@ -2283,7 +2283,9 @@ fn register_window_callbacks<R>(
     {
         let main_weak = main_window.as_weak();
         main_window.on_drag_window(move || {
-            if let Some(m) = main_weak.upgrade() {
+            if let Some(m) = main_weak.upgrade()
+                && update_ui::window_drag_allowed(&m)
+            {
                 m.window().with_winit_window(|w| {
                     let _ = w.drag_window();
                 });
@@ -2617,8 +2619,13 @@ fn notify_handoff_platform(result: io::Result<SingleInstance>) {
 }
 
 #[cfg(windows)]
-fn wait_for_handoff_platform(handoff: Handoff, install_dir: PathBuf) -> io::Result<()> {
+fn wait_for_handoff_platform(
+    handoff: Handoff,
+    install_dir: PathBuf,
+    on_ready: impl FnOnce(),
+) -> io::Result<()> {
     apply::signal_ready(&handoff).map_err(io::Error::other)?;
+    on_ready();
     thread::Builder::new()
         .name("pikatok-update-handoff".into())
         .spawn(move || {
@@ -2742,6 +2749,7 @@ fn run_ui<C: 'static>(
     let main_window = MainWindow::new()?;
     main_window.set_app_icon(window_icon());
     app::bridge::main_window::attach_update_ui(&main_window, update);
+    app::bridge::main_window::attach_select_ui(&main_window);
     let reduce_motion = reduce_motion_enabled();
     let theme_mode = to_theme_mode(settings.general.theme);
 
@@ -2792,8 +2800,12 @@ fn run_ui<C: 'static>(
     if let Some(handoff) = &handoff
         && handoff.restore.is_none()
     {
-        let (geometry, min_size) =
-            update_ui::prepare_handoff(&main_window, &settings.window, &handoff.new_version);
+        let (geometry, min_size) = update_ui::prepare_handoff(
+            &main_window,
+            &settings.window,
+            &handoff.new_version,
+            handoff.card_stage,
+        );
         let mut ctrl = main_ctrl.borrow_mut();
         ctrl.geometry = geometry;
         ctrl.current_min_size = min_size;
@@ -2982,6 +2994,9 @@ fn run_ui<C: 'static>(
                     window
                         .global::<app::bridge::main_window::ui::LedgerData>()
                         .invoke_refresh_money();
+                    window
+                        .global::<app::bridge::main_window::ui::OverviewData>()
+                        .invoke_quota_redraw();
                 }
             });
         }));
@@ -3374,7 +3389,7 @@ fn run_ui<C: 'static>(
                     let result = async {
                         restore_automatic_window(&main, &panel, presentation).await?;
                         ctrl.borrow_mut().visible = presentation != RestartPresentation::Hidden;
-                        wait_for_handoff_platform(handoff, install_dir)?;
+                        wait_for_handoff_platform(handoff, install_dir, || {})?;
                         Ok::<(), Box<dyn Error>>(())
                     }
                     .await;
@@ -3396,13 +3411,15 @@ fn run_ui<C: 'static>(
                         main.set_compositor_frame(apply_frame_now(main.window(), border));
                         update_ui::apply_handoff_region(&main)?;
                         main.show()?;
-                        update_ui::mark_handoff_shown();
                         app::platform::set_window_topmost(main.window(), true)?;
                         ctrl.borrow_mut().visible = true;
+                        let card = main.clone_strong();
                         app::platform::on_first_handoff_paint(move |paint| {
-                            if let Err(error) =
-                                paint.and_then(|()| wait_for_handoff_platform(handoff, install_dir))
-                            {
+                            if let Err(error) = paint.and_then(|()| {
+                                wait_for_handoff_platform(handoff, install_dir, || {
+                                    update_ui::show_handoff_restarting(&card);
+                                })
+                            }) {
                                 notify_handoff_platform(Err(error));
                             }
                         });
@@ -3795,6 +3812,7 @@ fn assemble(
             restore: handoff.restore,
             old_version: handoff.old_version.clone(),
             new_version: handoff.new_version.clone(),
+            card_stage: handoff.initial_card_stage(),
         }),
     };
     let writer = store::spawn_writer(

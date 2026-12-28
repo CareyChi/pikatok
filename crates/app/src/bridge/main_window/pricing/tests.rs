@@ -24,7 +24,7 @@ use slint::{
 use store::UnpricedModelCount;
 
 use super::{
-    Pricing, RepriceTrigger,
+    OverrideSlotKind, Pricing, RepriceTrigger,
     model::{
         EDIT_SERVICE_TIERS, EditDraft, EditGroupDraft, EditPeakWindow, EditScheduleDraft,
         EditTierDraft, LoadState, LoadedPricingData, ModelOrigin, PendingNavigation, PricingState,
@@ -49,6 +49,9 @@ fn sample_builtin_table() -> PriceTable {
                 currency: Currency::Usd,
                 basis: Basis::PromptTotal,
                 matches: vec!["example-pro".into(), "example-pro-2026*".into()],
+                default_match: false,
+                user_override: false,
+                supplemental_matches: Vec::new(),
                 normalized_matches: Vec::new(),
                 source_url: "https://example.com/pricing".into(),
                 checked: date(2026, 12, 7),
@@ -124,6 +127,9 @@ fn sample_builtin_table() -> PriceTable {
                 currency: Currency::Cny,
                 basis: Basis::InputOnly,
                 matches: vec!["example-mini".into()],
+                default_match: false,
+                user_override: false,
+                supplemental_matches: Vec::new(),
                 normalized_matches: Vec::new(),
                 source_url: "https://example.com/cn-pricing".into(),
                 checked: date(2026, 12, 7),
@@ -274,6 +280,7 @@ fn draft_validation_reports_per_field_errors() {
         provider: "example".into(),
         currency: Currency::Usd,
         basis: Basis::PromptTotal,
+        match_custom: true,
         matches: "bad*mid".into(),
         source_url: "   ".into(),
         checked: "2026/12/07".into(),
@@ -314,6 +321,7 @@ fn draft_validation_reports_per_field_errors() {
         provider: "example".into(),
         currency: Currency::Usd,
         basis: Basis::PromptTotal,
+        match_custom: true,
         matches: "example-custom".into(),
         source_url: "https://example.com/custom".into(),
         checked: "2026-12-07".into(),
@@ -343,6 +351,7 @@ fn draft_validation_reports_per_field_errors() {
         provider: "example".into(),
         currency: Currency::Usd,
         basis: Basis::PromptTotal,
+        match_custom: true,
         matches: "EXAMPLE-PRO".into(),
         source_url: "https://example.com/other".into(),
         checked: "2026-12-07".into(),
@@ -370,6 +379,7 @@ fn draft_validation_reports_per_field_errors() {
         provider: "example".into(),
         currency: Currency::Usd,
         basis: Basis::PromptTotal,
+        match_custom: true,
         matches: "example-new, example-new-*".into(),
         source_url: "https://example.com/new".into(),
         checked: "2026-12-07".into(),
@@ -444,6 +454,7 @@ fn state_machine_covers_navigation_override_restore_and_reprice() {
     assert_eq!(state.load_state, LoadState::Ready);
     let editor = state.editor.as_mut().expect("未定价跳转应自动打开新建表单");
     assert_eq!(editor.id, "example-unpriced-x");
+    assert!(!editor.match_custom);
     assert!(editor.provider.is_empty());
     editor.source_url = "https://example.com/unpriced-x".into();
     editor.groups[0].tiers[0].input = "2.50".into();
@@ -459,6 +470,12 @@ fn state_machine_covers_navigation_override_restore_and_reprice() {
     assert_eq!(reloaded.models.len(), 1);
     assert_eq!(reloaded.models[0].id, "example-unpriced-x");
     assert_eq!(reloaded.models[0].name, "example-unpriced-x");
+    assert!(reloaded.models[0].default_match);
+    assert!(
+        pricing::PriceMatcher::new(std::sync::Arc::new(effective.clone()))
+            .find(None, "example-unpriced-x")
+            .is_some()
+    );
     let _ = fs::remove_dir_all(&dir);
 
     state.commit_saved(overrides, effective, Some(saved_id));
@@ -503,6 +520,22 @@ fn state_machine_covers_navigation_override_restore_and_reprice() {
         .iter()
         .find(|model| model.id == "example-mini")
         .unwrap();
+    assert!(saved.default_match);
+    assert!(saved.matches.is_empty());
+    let persisted = pricing::OverrideData {
+        prices: overrides2.clone(),
+        links: vec![],
+    }
+    .serialize()
+    .unwrap();
+    let persisted: serde_json::Value = serde_json::from_str(&persisted).unwrap();
+    assert!(
+        persisted["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m.get("match").is_none())
+    );
     assert_eq!(saved.name, "Example Mini", "编辑保存保留原展示名称");
     state.commit_saved(overrides2, effective2, Some(id2));
     assert_eq!(state.model_origin("example-mini"), ModelOrigin::Overridden);
@@ -1403,9 +1436,24 @@ fn burst_queues_one_read_and_late_completion_cannot_replace_new_data() {
 fn invalid_plugin_reports_its_id_and_keeps_other_prices_visible() {
     let today = date(2026, 12, 22);
     let mut data = super::snapshot_race_tests::snapshot(100, today);
-    let invalid = crate::pricing_sync::parse_embedded_prices(&plugin::PluginSource::User, "{");
-    let mut errors = Vec::new();
-    super::apply_plugin_result(&mut data.effective, &mut errors, "broken", invalid);
+    let manifest = plugin::parse_manifest("[plugin]\napi_version=1\nid='broken'\nname='Broken'\nversion='1.0.0'\nkind='agent'\nprices_json='{'\n").unwrap();
+    let plugin = plugin::LoadedPlugin {
+        id: "broken".into(),
+        source: plugin::PluginSource::Builtin,
+        manifest_path: Default::default(),
+        status: plugin::PluginStatus::Enabled,
+        manifest: Some(manifest),
+        access: None,
+        digests: None,
+        extra_roots: vec![],
+        errors: vec![],
+    };
+    let (effective, errors) = crate::pricing_sync::merge_plugin_layers(data.effective, &[plugin]);
+    data.effective = effective;
+    let errors = errors
+        .into_iter()
+        .map(|(id, error)| format!("{id}：{error}"))
+        .collect();
     let mut state = PricingState::default();
     let mut reload = super::SnapshotReload::default();
     let event = super::BackgroundEvent::Loaded {
@@ -1830,7 +1878,15 @@ fn save_distinguishes_invalid_changes_from_disk_conflicts() {
     });
     let reason = bad_link.validate().unwrap_err();
     assert_eq!(
-        save_model_change(&path, Some(&raw), &bad_link, "loop").unwrap_err(),
+        save_model_change(
+            &path,
+            Some(&raw),
+            &bad_link,
+            "loop",
+            OverrideSlotKind::Follow,
+            &PriceTable { models: vec![] }
+        )
+        .unwrap_err(),
         crate::tr!("保存价格覆盖失败：{}", reason),
     );
     let mut bad_price = original.clone();
@@ -1839,7 +1895,15 @@ fn save_distinguishes_invalid_changes_from_disk_conflicts() {
     let cause =
         pricing::merge_overrides(&PriceTable { models: vec![] }, &bad_price.prices).unwrap_err();
     assert_eq!(
-        save_model_change(&path, Some(&raw), &bad_price, source).unwrap_err(),
+        save_model_change(
+            &path,
+            Some(&raw),
+            &bad_price,
+            source,
+            OverrideSlotKind::Price,
+            &PriceTable { models: vec![] }
+        )
+        .unwrap_err(),
         crate::tr!("保存价格覆盖失败：{}", cause),
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), raw);
@@ -1850,12 +1914,421 @@ fn save_distinguishes_invalid_changes_from_disk_conflicts() {
 }
 
 #[test]
+fn normalized_price_slots_reject_new_duplicates_and_detect_external_writes() {
+    use super::save_model_change;
+    use pricing::{ModelLink, OverrideData};
+
+    let dir = crate::logging::tests::TempDir::new();
+    let path = dir.path().join(pricing::OVERRIDES_FILE);
+    let lower = PriceTable { models: vec![] };
+    let empty = OverrideData {
+        prices: lower.clone(),
+        links: vec![],
+    };
+    let initial = empty.save_checked(&path, None).unwrap();
+
+    let mut price = sample_builtin_table().models.remove(1);
+    price.id = "foo-v1".into();
+    price.default_match = true;
+    price.matches.clear();
+    price.normalized_matches.clear();
+    let mut proposed = empty.clone();
+    proposed.set_price(price.clone());
+
+    // A different raw spelling names the very same replacement slot.
+    price.id = "tenant/foo_v1".into();
+    let mut external = empty.clone();
+    external.set_price(price);
+    let latest = external.save_checked(&path, Some(&initial)).unwrap();
+    let merged = pricing::merge_overrides(&lower, &external.prices).unwrap();
+    let new_draft = EditDraft::new_for_model("foo-v1", "example", date(2026, 12, 22));
+    let mut state = PricingState {
+        builtin: lower.clone(),
+        overrides: external.prices.clone(),
+        effective: merged,
+        editor: Some(new_draft),
+        ..Default::default()
+    };
+    assert!(state.prepare_save().is_none());
+    assert_eq!(state.editor_errors.id, crate::tr!("模型 ID 已存在"));
+    assert_eq!(
+        save_model_change(
+            &path,
+            Some(&initial),
+            &proposed,
+            "foo-v1",
+            OverrideSlotKind::Price,
+            &lower
+        )
+        .unwrap_err(),
+        crate::tr!("价格文件已被修改")
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), latest);
+
+    // A follow source is the exact raw name, not the normalized price slot.
+    let mut with_link = external.clone();
+    with_link
+        .set_link(ModelLink {
+            model: "foo-v1".into(),
+            target: "other".into(),
+        })
+        .unwrap();
+    let linked = save_model_change(
+        &path,
+        Some(&latest),
+        &with_link,
+        "foo-v1",
+        OverrideSlotKind::Follow,
+        &lower,
+    )
+    .unwrap();
+    let saved = OverrideData::load(&path).unwrap().unwrap();
+    assert_eq!(saved.prices, external.prices);
+    assert_eq!(saved.links, with_link.links);
+    let unlinked = save_model_change(
+        &path,
+        Some(&linked),
+        &external,
+        "foo-v1",
+        OverrideSlotKind::Follow,
+        &lower,
+    )
+    .unwrap();
+    assert_eq!(OverrideData::load(&path).unwrap().unwrap(), external);
+
+    // The price-removal path uses the same normalized key as insertion.
+    save_model_change(
+        &path,
+        Some(&unlinked),
+        &empty,
+        "foo-v1",
+        OverrideSlotKind::Price,
+        &lower,
+    )
+    .unwrap();
+    assert_eq!(OverrideData::load(&path).unwrap().unwrap(), empty);
+}
+
+#[test]
+fn follow_conflicts_with_canonical_target_price_but_not_other_raw_sources() {
+    use super::save_model_change;
+    use pricing::{ModelLink, OverrideData};
+    let dir = crate::logging::tests::TempDir::new();
+    let path = dir.path().join(pricing::OVERRIDES_FILE);
+    let mut target = sample_builtin_table().models.remove(1);
+    target.id = "foo-v1".into();
+    target.matches = vec!["foo-v1".into()];
+    let lower = PriceTable {
+        models: vec![target.clone()],
+    };
+    let original = OverrideData {
+        prices: PriceTable { models: vec![] },
+        links: vec![],
+    };
+    let initial = original.save_checked(&path, None).unwrap();
+    let mut proposed = original.clone();
+    proposed
+        .set_link(ModelLink {
+            model: "provider/raw_alias".into(),
+            target: "foo-v1".into(),
+        })
+        .unwrap();
+    target.id = "tenant/foo_v1".into();
+    target.default_match = true;
+    target.matches.clear();
+    target.groups[0].tiers[0].input = Some(9_000_000);
+    let mut external = original.clone();
+    external.set_price(target);
+    let latest = external.save_checked(&path, Some(&initial)).unwrap();
+    assert_eq!(
+        super::check_edit_conflict(
+            Some(&initial),
+            &external,
+            "provider/raw_alias",
+            Some("foo-v1"),
+            OverrideSlotKind::Follow
+        )
+        .unwrap_err(),
+        crate::tr!("价格文件已被修改")
+    );
+    assert_eq!(
+        save_model_change(
+            &path,
+            Some(&initial),
+            &proposed,
+            "provider/raw_alias",
+            OverrideSlotKind::Follow,
+            &lower
+        )
+        .unwrap_err(),
+        crate::tr!("价格文件已被修改")
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), latest);
+
+    // A distinct raw source can change without invalidating the proposed link.
+    let mut unrelated = external.clone();
+    unrelated
+        .set_link(ModelLink {
+            model: "other/raw-alias".into(),
+            target: "foo-v1".into(),
+        })
+        .unwrap();
+    unrelated.save_checked(&path, Some(&latest)).unwrap();
+    save_model_change(
+        &path,
+        Some(&latest),
+        &proposed,
+        "provider/raw_alias",
+        OverrideSlotKind::Follow,
+        &lower,
+    )
+    .unwrap();
+    let saved = OverrideData::load(path).unwrap().unwrap();
+    assert_eq!(saved.prices, external.prices);
+    assert_eq!(saved.links.len(), 2);
+}
+
+#[test]
+fn unpriced_alias_of_exact_only_lower_model_can_create_default_override() {
+    let today = date(2026, 12, 22);
+    let mut exact = sample_builtin_table().models.remove(1);
+    exact.id = "foo".into();
+    exact.matches = vec!["foo".into()];
+    exact.normalized_matches.clear();
+    let lower = PriceTable {
+        models: vec![exact],
+    };
+    let prior = pricing::PriceMatcher::new(std::sync::Arc::new(lower.clone()));
+    assert!(prior.find(None, "foo").is_some());
+    assert!(prior.find(None, "tenant/foo").is_none());
+
+    let mut state = PricingState {
+        builtin: lower.clone(),
+        effective: lower.clone(),
+        selection: Selection::Unpriced("tenant/foo".into()),
+        unpriced: vec![UnpricedModelCount {
+            model: "tenant/foo".into(),
+            requests: 1,
+        }],
+        ..Default::default()
+    };
+    state.start_add_selected_unpriced(today);
+    let editor = state.editor.as_mut().unwrap();
+    assert_eq!(editor.id, "tenant/foo");
+    assert!(!editor.match_custom);
+    editor.groups[0].tiers[0].input = "2".into();
+    editor.groups[0].tiers[0].output = "3".into();
+    let mut duplicate = editor.clone();
+    duplicate.id = "foo".into();
+    assert_eq!(
+        validate_draft(&duplicate, &lower, &lower).1.id,
+        crate::tr!("模型 ID 已存在")
+    );
+
+    let (overrides, effective, raw_id) = state.prepare_save().expect("未定价别名须能建立默认覆盖");
+    assert_eq!(raw_id, "tenant/foo");
+    assert!(overrides.models[0].default_match);
+    assert!(overrides.models[0].matches.is_empty());
+    assert_eq!(effective.models[0].id, "foo");
+    assert!(effective.models[0].normalized_matches.is_empty());
+    let matcher = pricing::PriceMatcher::new(std::sync::Arc::new(effective));
+    for name in ["foo", "tenant/foo"] {
+        assert_eq!(matcher.find(None, name).unwrap().0.id, "foo");
+    }
+    assert!(matcher.find(None, "other/foo").is_none());
+}
+
+#[test]
+fn saving_inherited_rules_validates_against_the_actual_lower_layer() {
+    use super::save_model_change;
+    use pricing::OverrideData;
+
+    let dir = crate::logging::tests::TempDir::new();
+    let path = dir.path().join(pricing::OVERRIDES_FILE);
+    let mut inherited = sample_builtin_table().models.remove(1);
+    inherited.id = "foo".into();
+    inherited.matches = vec!["bar".into()];
+    inherited.normalized_matches = inherited.matches.clone();
+    let lower = PriceTable {
+        models: vec![inherited.clone()],
+    };
+    let mut other = inherited.clone();
+    other.id = "other".into();
+    other.matches = vec!["foo".into()];
+    other.normalized_matches.clear();
+    let original = OverrideData {
+        prices: PriceTable {
+            models: vec![other],
+        },
+        links: vec![],
+    };
+    let initial = original.save_checked(&path, None).unwrap();
+
+    inherited.default_match = true;
+    inherited.matches.clear();
+    inherited.normalized_matches.clear();
+    let mut proposal = original.clone();
+    proposal.set_price(inherited);
+    // 默认新增 ID 与另一用户的显式规则同名时，显式规则始终获胜；
+    // 实际下层加载齐全后，默认覆盖还必须继承其真实别名。
+    let incomplete =
+        pricing::merge_overrides(&PriceTable { models: vec![] }, &proposal.prices).unwrap();
+    let matcher = pricing::PriceMatcher::new(std::sync::Arc::new(incomplete));
+    assert_eq!(matcher.find(None, "foo").unwrap().0.id, "other");
+    assert!(matcher.find(None, "bar").is_none());
+    let merged = pricing::merge_overrides(&lower, &proposal.prices).unwrap();
+    let matcher = pricing::PriceMatcher::new(std::sync::Arc::new(merged));
+    assert_eq!(matcher.find(None, "foo").unwrap().0.id, "other");
+    assert_eq!(matcher.find(None, "bar").unwrap().0.id, "foo");
+    save_model_change(
+        &path,
+        Some(&initial),
+        &proposal,
+        "foo",
+        OverrideSlotKind::Price,
+        &lower,
+    )
+    .unwrap();
+    let saved = OverrideData::load(&path).unwrap().unwrap();
+    assert_eq!(saved, proposal);
+}
+
+#[test]
+fn plugin_alias_priority_survives_loading_editing_restoration_and_following() {
+    use super::{load_pricing_snapshot, save_model_change};
+    use pricing::OverrideData;
+    crate::resources::init_from_repository();
+    let dir = crate::logging::tests::TempDir::new();
+    let db = dir.path().join("usage.db");
+    let plugin_dir = dir.path().join("plugins");
+    let folder = plugin_dir.join("synthetic-prices");
+    fs::create_dir_all(&folder).unwrap();
+    let model = |id: &str, aliases: &[&str]| {
+        serde_json::json!({
+            "id": id,"name":id,"provider":"fictional","match":aliases,"currency":"USD",
+            "basis":"input_only","checked":"2026-01-01","source_url":"https://example.com/prices",
+            "prices":[{"from":"2026-01-01","input":"1","output":"2"}]
+        })
+    };
+    let embedded = serde_json::json!({"models":[
+        model("synthetic-cedar", &["synthetic-cedar-alias"]),
+        model("synthetic-fir", &["synthetic-shared", "synthetic-fir-only"])
+    ]});
+    let manifest = format!(
+        "[plugin]\napi_version=1\nid='synthetic-prices'\nname='Synthetic Prices'\nversion='1.0.0'\nkind='agent'\nprices_json='''{embedded}'''\n"
+    );
+    fs::write(folder.join("plugin.toml"), manifest).unwrap();
+    let conn = store::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE daily_rollup(plugin_id TEXT, model TEXT, status INTEGER, requests INTEGER);
+        CREATE TABLE plugins(id TEXT, enabled INTEGER, approved_digest TEXT, extra_roots TEXT,
+        usage_digest TEXT, dedup_digest TEXT, approved_access TEXT, last_detected INTEGER);",
+    )
+    .unwrap();
+    let (plugins, _) =
+        crate::usage::load_plugin_registry(&db, crate::resources::builtin_plugins(), &plugin_dir)
+            .unwrap();
+    let access = &plugins
+        .iter()
+        .find(|p| p.id == "synthetic-prices")
+        .unwrap()
+        .digests
+        .as_ref()
+        .unwrap()
+        .access;
+    conn.execute("INSERT INTO plugins(id, enabled, approved_digest, extra_roots) VALUES ('synthetic-prices', 1, ?1, '[]')", [access]).unwrap();
+    let mut cedar = model("synthetic-cedar", &[]);
+    cedar.as_object_mut().unwrap().remove("match");
+    cedar["prices"][0]["input"] = serde_json::json!("9");
+    let data = OverrideData::parse(
+        &serde_json::json!({"models":[cedar,
+            model("synthetic-custom", &["synthetic-shared", "synthetic-cedar"])],
+            "links":[{"model":"synthetic-follow","target":"synthetic-cedar"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let path = dir.path().join(pricing::OVERRIDES_FILE);
+    let raw = data.save_checked(&path, None).unwrap();
+    let mut errors = Vec::new();
+    let load = |errors: &mut Vec<String>| load_pricing_snapshot(dir.path(), &db, errors).unwrap();
+    let loaded = load(&mut errors);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(loaded.override_error.is_none());
+    let matcher = &loaded.mapping.index.as_ref().unwrap().0;
+    for (name, id, input) in [
+        ("synthetic-cedar", "synthetic-custom", 1_000_000),
+        ("synthetic-cedar-alias", "synthetic-cedar", 9_000_000),
+        ("synthetic-follow", "synthetic-cedar", 9_000_000),
+        ("synthetic-shared", "synthetic-custom", 1_000_000),
+        ("synthetic-fir-only", "synthetic-fir", 1_000_000),
+    ] {
+        let hit = matcher.resolve("", name, jiff::Timestamp::MIN).unwrap();
+        assert_eq!(hit.model.id, id);
+        assert_eq!(hit.model.groups[0].tiers[0].input, Some(input));
+    }
+    let mut state = PricingState::default();
+    state.apply_loaded(loaded, date(2026, 12, 28));
+    state.selection = Selection::Model("synthetic-custom".into());
+    state.start_edit_selected();
+    state.editor.as_mut().unwrap().groups[0].tiers[0].input = "5".into();
+    let (prices, expected, id) = state.prepare_save().unwrap();
+    let proposal = OverrideData {
+        prices,
+        links: data.links.clone(),
+    };
+    let next = save_model_change(
+        &path,
+        Some(&raw),
+        &proposal,
+        &id,
+        OverrideSlotKind::Price,
+        &state.builtin,
+    )
+    .unwrap();
+    let loaded = load(&mut errors);
+    assert_eq!(loaded.overrides, proposal.prices);
+    assert_eq!(loaded.mapping.links, data.links);
+    assert_eq!(loaded.effective, expected);
+    state.apply_loaded(loaded, date(2026, 12, 28));
+    let (prices, expected) = state.prepare_remove_override("synthetic-custom").unwrap();
+    let proposal = OverrideData {
+        prices,
+        links: data.links.clone(),
+    };
+    save_model_change(
+        &path,
+        Some(&next),
+        &proposal,
+        "synthetic-custom",
+        OverrideSlotKind::Price,
+        &state.builtin,
+    )
+    .unwrap();
+    let restored = load(&mut errors);
+    assert_eq!(restored.effective, expected);
+    assert_eq!(
+        restored
+            .mapping
+            .index
+            .unwrap()
+            .0
+            .find(None, "synthetic-shared")
+            .unwrap()
+            .0
+            .id,
+        "synthetic-fir"
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn refreshed_draft_conflicts_only_with_its_own_disk_entry() {
     use super::{save_model_change, snapshot_race_tests::snapshot};
     use pricing::{ModelLink, OverrideData};
 
     let today = date(2026, 12, 22);
-    for same_model in [true, false] {
+    for (same_model, mode_change) in [(true, false), (true, true), (false, false)] {
         let dir = crate::logging::tests::TempDir::new();
         let path = dir.path().join(pricing::OVERRIDES_FILE);
         let mut data = snapshot(2_000_000, today);
@@ -1871,7 +2344,10 @@ fn refreshed_draft_conflicts_only_with_its_own_disk_entry() {
         state.editor.as_mut().unwrap().groups[0].tiers[0].input = "3".into();
 
         let mut external = original.clone();
-        if same_model {
+        if mode_change {
+            external.prices.models[0].default_match = true;
+            external.prices.models[0].matches.clear();
+        } else if same_model {
             external.prices.models[0].groups[0].tiers[0].output = Some(20_000_000);
         } else {
             external
@@ -1893,8 +2369,15 @@ fn refreshed_draft_conflicts_only_with_its_own_disk_entry() {
                 prices,
                 links: vec![],
             };
-            let error =
-                save_model_change(&path, state.baseline.as_deref(), &proposed, &id).unwrap_err();
+            let error = save_model_change(
+                &path,
+                state.baseline.as_deref(),
+                &proposed,
+                &id,
+                OverrideSlotKind::Price,
+                &state.builtin,
+            )
+            .unwrap_err();
             assert_eq!(error, "价格文件已被修改");
             assert_eq!(fs::read_to_string(&path).unwrap(), latest);
         }
@@ -1924,7 +2407,15 @@ fn refreshed_draft_conflicts_only_with_its_own_disk_entry() {
             })
             .unwrap();
         external.save_checked(&path, Some(&latest)).unwrap();
-        save_model_change(&path, state.baseline.as_deref(), &proposed, &id).unwrap();
+        save_model_change(
+            &path,
+            state.baseline.as_deref(),
+            &proposed,
+            &id,
+            OverrideSlotKind::Price,
+            &state.builtin,
+        )
+        .unwrap();
         let saved = OverrideData::load(path).unwrap().unwrap();
         assert_eq!(saved.links, external.links);
         assert_eq!(
@@ -2184,7 +2675,15 @@ fn saved_follow_target_change_reselects_same_source_when_new_snapshot_arrives() 
         .unwrap();
     let mut reload = SnapshotReload::default();
     assert!(reload.begin_save(&mut state));
-    let raw = save_model_change(&path, state.baseline.as_deref(), &proposal, "raw-key").unwrap();
+    let raw = save_model_change(
+        &path,
+        state.baseline.as_deref(),
+        &proposal,
+        "raw-key",
+        OverrideSlotKind::Follow,
+        &state.builtin,
+    )
+    .unwrap();
     let edit_seq = state.edit_seq;
     reload
         .apply_event(
@@ -2520,6 +3019,9 @@ fn fast_service_tier_resolves_by_builtin_provider_and_merges_identical_pair() {
         currency: Currency::Usd,
         basis: Basis::PromptTotal,
         matches: vec!["prio-model".into()],
+        default_match: false,
+        user_override: false,
+        supplemental_matches: Vec::new(),
         normalized_matches: Vec::new(),
         source_url: "https://example.com/prio".into(),
         checked: date(2026, 12, 28),
@@ -2660,6 +3162,9 @@ fn fast_service_tier_resolves_by_builtin_provider_and_merges_identical_pair() {
         currency: Currency::Usd,
         basis: Basis::PromptTotal,
         matches: vec!["override-only-vendor-model".into()],
+        default_match: false,
+        user_override: false,
+        supplemental_matches: Vec::new(),
         normalized_matches: Vec::new(),
         source_url: String::new(),
         checked: date(2026, 12, 28),
