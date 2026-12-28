@@ -791,7 +791,7 @@ fn quota_bar_has_no_tick_graphic_below_it() {
         })
         .max_by_key(|&(_, _, span)| span)
         .expect("未找到满格额度条");
-    // 左侧 16px 外距、28px 行缩进、54px 周期列和 8px 列间距。
+    // 左侧 16px 外距、28px 行缩进、58px 周期列和 4px 列间距。
     assert!(bar_left.abs_diff(106 * SCALE) <= 1, "bar left={bar_left}");
     assert!(
         rendered_width.abs_diff(bar_width) <= 2,
@@ -810,8 +810,8 @@ fn quota_bar_has_no_tick_graphic_below_it() {
         if ratio == 0.0 {
             // 100% 的右两位必须保留同列右对齐的 0% 字形，左边还须有两位数；
             // 若空间不足省略末尾，右两位的像素便不会相等。
-            let x0 = bar_left + bar_width + 8 * SCALE;
-            let x1 = width - (16 + 72 + 8) * SCALE;
+            let x0 = bar_left + bar_width + 4 * SCALE;
+            let x1 = width - (16 + 72 + 4) * SCALE;
             let ys = bar_mid_y - 8 * SCALE..bar_mid_y + 8 * SCALE;
             let suffix = (x0..x1)
                 .find(|&x| {
@@ -819,27 +819,20 @@ fn quota_bar_has_no_tick_graphic_below_it() {
                         .any(|y| rgb_dist(buffer[y * width + x], surface) > 16.0)
                 })
                 .expect("百分比列应显示 0%");
-            // Linux 字体右对齐后字形可能横向相差 1 个设备像素，故对 full 取偏移 -1、0、1。
-            let counts = [-1_isize, 0, 1].map(|dx| {
-                let mut common = 0;
-                let mut total = 0;
-                for y in ys.clone() {
-                    for x in suffix..x1 {
-                        let i = y * width + x;
-                        let j = y * width + x.wrapping_add_signed(dx);
-                        let in_short = rgb_dist(buffer[i], surface) > 16.0;
-                        let in_full = rgb_dist(full[j], surface) > 16.0;
-                        common += usize::from(in_short && in_full);
-                        total += usize::from(in_short || in_full);
-                    }
+            let mut common = 0;
+            let mut total = 0;
+            for y in ys.clone() {
+                for x in suffix..x1 {
+                    let i = y * width + x;
+                    let in_short = rgb_dist(buffer[i], surface) > 16.0;
+                    let in_full = rgb_dist(full[i], surface) > 16.0;
+                    common += usize::from(in_short && in_full);
+                    total += usize::from(in_short || in_full);
                 }
-                (dx, common, total)
-            });
+            }
             assert!(
-                counts
-                    .iter()
-                    .any(|&(_, common, total)| common * 10 >= total * 9),
-                "100% 不应截断 0% 后缀，(偏移, common, total) 依次为 {counts:?}"
+                common * 10 >= total * 9,
+                "100% 不应截断 0% 后缀，common={common}, total={total}"
             );
             let prefix = (x0..suffix)
                 .find(|&x| {
