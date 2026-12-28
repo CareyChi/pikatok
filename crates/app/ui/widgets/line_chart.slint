@@ -27,7 +27,7 @@ export component LineChart {
         viewbox-height: root.plot_height;
         commands: root.marker_path;
         fill: Theme.transparent_color;
-        stroke: Theme.text_dim;
+        stroke: Theme.outline_dim;
         stroke-width: Theme.border_width;
         stroke-dash-array: [3px, 3px];
     }
@@ -47,7 +47,7 @@ export component LineChart {
         x: root.marker_x * root.plot_width * 1px;
         y: 0;
         text: root.marker_label;
-        color: Theme.text_dim;
+        color: Theme.text_label;
         font-size: Theme.font_size_xs;
         font-family: Theme.font_ui;
         wrap: no-wrap;

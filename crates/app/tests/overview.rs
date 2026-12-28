@@ -552,6 +552,7 @@ mod overview_collapse_probe {
             out property <length> drawer-scroll-offset: view.drawer-scroll-offset;
             out property <length> quota-divider-x: view.quota-divider-x;
             out property <length> quota-content-x: view.quota-content-x;
+            out property <length> quota-refresh-x: view.quota-refresh-x;
             out property <length> quota-content-y: view.quota-content-y;
             out property <length> quota-content-width: view.quota-content-width;
             out property <length> quota-content-height: view.quota-content-height;
@@ -1632,7 +1633,7 @@ fn overview_follows_range_and_data_and_embeds_ledger(
     let failed = quota_row("示例出错账户");
     assert_eq!(failed.error, "网络错误");
     assert_eq!(failed.hover_text, "示例出错账户 · Example Pro · 网络错误");
-    // 回满时间已过的窗口用电量格用 text-dim，且不写倒计时。
+    // 回满时间已过的窗口电量格用 outline-dim，且不写倒计时。
     assert_eq!(failed.five_hour.tone, QuotaBlockTone::Dim);
     assert_eq!(failed.five_hour.countdown, "");
     // 档位仍按剩余比例给出（剩余 90%），画不画由界面决定
@@ -2347,8 +2348,8 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
     let _ = render_rgb(adapter, size, true);
     let (_, base_rgb) = render_rgb(adapter, size, true);
 
-    // 不依赖字体宽度定位刷新图标：标题为 text_dim，图标为 text_mid (#4F4B44)。
-    const TEXT_MID: [u8; 3] = [0x4F, 0x4B, 0x44];
+    // 在刷新按钮实际排版框内按描边取色，避免将相邻标题的抗锯齿当成图标。
+    const OUTLINE_MID: [u8; 3] = [0x4F, 0x4B, 0x44];
     const CHARGE: [u8; 3] = [0xFF, 0xC9, 0x1F];
     let dist = |a: [u8; 3], b: [u8; 3]| -> i32 {
         (a[0] as i32 - b[0] as i32).abs()
@@ -2359,9 +2360,10 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
     let mut max_x = 0_u32;
     let mut min_y = u32::MAX;
     let mut max_y = 0_u32;
+    let refresh_x = probe.get_quota_refresh_x().ceil() as u32;
     for y in 0..44_u32 {
-        for x in 632..940_u32 {
-            if dist(pixel_at(&base_rgb, size.width, x, y), TEXT_MID) <= 24 {
+        for x in refresh_x..refresh_x + 28 {
+            if dist(pixel_at(&base_rgb, size.width, x, y), OUTLINE_MID) <= 24 {
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
                 min_y = min_y.min(y);
@@ -2423,8 +2425,9 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
         // Locate the static icon and adjacent text by ink, not the 28 px button hit box.
         let s = |x: u32| (x as f32 * scale).round() as u32;
         let mut icon_x = u32::MAX;
-        for x in s(632)..s(940) {
-            if (0..s(44)).any(|y| dist(pixel_at(&full, ps.width, x, y), TEXT_MID) <= 24) {
+        let refresh_x = probe.get_quota_refresh_x();
+        for x in (refresh_x * scale).ceil() as u32..((refresh_x + 28.0) * scale).ceil() as u32 {
+            if (0..s(44)).any(|y| dist(pixel_at(&full, ps.width, x, y), OUTLINE_MID) <= 24) {
                 icon_x = x;
                 break;
             }
@@ -2444,7 +2447,7 @@ fn verify_overview_refresh_button(adapter: &Rc<MinimalSoftwareWindow>, language:
         })
         .expect("应检测到额度标题墨迹");
         let icon_bounds = visible_rows(s(44), |y| {
-            (icon_x.saturating_sub(s(2))..icon_x + s(20)).any(|x| dist(at(x, y), TEXT_MID) <= 48)
+            (icon_x.saturating_sub(s(2))..icon_x + s(20)).any(|x| dist(at(x, y), OUTLINE_MID) <= 48)
         })
         .expect("未找到刷新图标墨迹");
         let center = |(top, bottom): (u32, u32)| (top + bottom + 1) as f32 / (2.0 * scale);

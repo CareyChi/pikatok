@@ -99,6 +99,7 @@ fn read_tokens(theme: &Theme) -> Tokens {
         ("hairline", rgb(theme.get_hairline())),
         ("text", rgb(theme.get_text())),
         ("text_mid", rgb(theme.get_text_mid())),
+        ("text_label", rgb(theme.get_text_label())),
         ("text_dim", rgb(theme.get_text_dim())),
         ("charge", rgb(theme.get_charge())),
         ("charge_hover", rgb(theme.get_charge_hover())),
@@ -435,12 +436,26 @@ fn 主题令牌_与设计文档一致() {
     );
     assert_eq!(
         theme.get_text_mid(),
-        slint::Color::from_argb_u8(0xFF, 0xBF, 0xC2, 0xC8)
+        slint::Color::from_argb_u8(0xFF, 0xDA, 0xDC, 0xE1)
+    );
+    assert_eq!(
+        theme.get_text_label(),
+        slint::Color::from_argb_u8(0xFF, 0xCD, 0xD0, 0xD6)
     );
     assert_eq!(
         theme.get_text_dim(),
+        slint::Color::from_argb_u8(0xFF, 0xB4, 0xB8, 0xC0)
+    );
+    assert_eq!(
+        theme.get_outline_dim(),
         slint::Color::from_argb_u8(0xFF, 0x94, 0x98, 0xA1)
     );
+    assert_eq!(
+        theme.get_outline_mid(),
+        slint::Color::from_argb_u8(0xFF, 0xBF, 0xC2, 0xC8)
+    );
+    assert_eq!(theme.get_date_idle_text(), theme.get_text_mid());
+    assert_eq!(theme.get_disabled_text(), theme.get_outline_dim());
     assert_eq!(
         theme.get_charge_off(),
         slint::Color::from_argb_u8(0xFF, 0x2B, 0x2C, 0x2F)
@@ -552,8 +567,26 @@ fn 主题令牌_新增颜色与设计文档一致() {
     theme.set_mode(ThemeMode::Light);
     assert_eq!(
         theme.get_text_mid(),
+        slint::Color::from_argb_u8(0xFF, 0x37, 0x34, 0x2F)
+    );
+    assert_eq!(
+        theme.get_text_label(),
+        slint::Color::from_argb_u8(0xFF, 0x43, 0x3F, 0x39)
+    );
+    assert_eq!(
+        theme.get_text_dim(),
+        slint::Color::from_argb_u8(0xFF, 0x55, 0x51, 0x4A)
+    );
+    assert_eq!(
+        theme.get_outline_dim(),
+        slint::Color::from_argb_u8(0xFF, 0x6B, 0x67, 0x5F)
+    );
+    assert_eq!(
+        theme.get_outline_mid(),
         slint::Color::from_argb_u8(0xFF, 0x4F, 0x4B, 0x44)
     );
+    assert_eq!(theme.get_date_idle_text(), theme.get_text_mid());
+    assert_eq!(theme.get_disabled_text(), theme.get_outline_dim());
     assert_eq!(
         theme.get_tier_mid(),
         slint::Color::from_argb_u8(0xFF, 0x7F, 0xA0, 0x39)
@@ -683,7 +716,7 @@ fn 主题渐变_启用后中途过渡并精确到位() {
     let dark_surface = theme.get_surface();
     let dark_row_new = theme.get_row_new();
     let dark_charge = theme.get_charge();
-    let dark_text_dim = theme.get_text_dim();
+    let dark_outline_dim = theme.get_outline_dim();
     let dark_ahead = theme.get_ahead();
     let dark_low = theme.get_low();
 
@@ -700,7 +733,7 @@ fn 主题渐变_启用后中途过渡并精确到位() {
     // 切换首帧不闪到目标色，但托盘图标用的 final_* 直接取目标主题色。
     assert_eq!(theme.get_shade(), 0.0);
     assert_eq!(theme.get_bg(), light_bg);
-    assert_eq!(theme.get_final_text_dim(), dark_text_dim);
+    assert_eq!(theme.get_final_text_dim(), dark_outline_dim);
     assert_eq!(theme.get_final_charge(), dark_charge);
     assert_eq!(theme.get_final_ahead(), dark_ahead);
     assert_eq!(theme.get_final_low(), dark_low);

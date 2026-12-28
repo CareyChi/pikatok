@@ -72,7 +72,7 @@ component WindowRow {
         : Theme.quota_low;
     // 回满时间已过的窗口与出错的账户整条用 text-dim
     private property <color> bar_color: root.dimmed || root.entry.tone == QuotaTone.dim
-        ? Theme.text_dim
+        ? Theme.outline_dim
         : root.tier_color;
 
     height: 20px;
@@ -185,7 +185,7 @@ component Group inherits VerticalLayout {
                 text: root.group.badge;
                 plugin-id: root.group.plugin_id;
                 badge-plugin: root.group.badge_plugin;
-                color: root.dimmed ? Theme.text_dim
+                color: root.dimmed ? Theme.outline_dim
                     : root.group.color_index == 0 ? Theme.cat_1
                     : root.group.color_index == 1 ? Theme.cat_2
                     : root.group.color_index == 2 ? Theme.cat_3

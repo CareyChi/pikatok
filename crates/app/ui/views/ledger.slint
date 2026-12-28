@@ -330,7 +330,7 @@ component SegmentButton {
 }
 
 component HeaderCell inherits CenterText {
-    color: Theme.text_mid;
+    color: Theme.text_label;
     font-size: Theme.font_size_xs;
     font-family: Theme.font_ui;
     horizontal-alignment: right;
@@ -473,27 +473,35 @@ component TableRow inherits Rectangle {
     }
     changed visible-icon-id => { self.remember-visible-icon(); }
     changed visible-icon-badge => { self.remember-visible-icon(); }
-    private property <string> drawing-icon-id: root.item.suppress_model_icon
-        ? (root.kept-icon-key == root.row_key ? root.kept-icon-id : "") : root.visible-icon-id;
-    private property <string> drawing-icon-badge: root.item.suppress_model_icon
-        ? root.kept-icon-badge : root.visible-icon-badge;
+    private property <bool> session-summary: root.summary && root.row-dimension == LedgerDimension.session;
+    private property <float> sidebar-icon-progress: root.session-summary ? root.reveal : 0;
+    private property <bool> draw-kept-icon: root.item.suppress_model_icon && root.sidebar-icon-progress == 0;
+    private property <string> drawing-icon-id: root.draw-kept-icon
+        ? (root.kept-icon-key == root.row_key ? root.kept-icon-id : "") : root.item.model_plugin_id;
+    private property <string> drawing-icon-badge: root.draw-kept-icon
+        ? root.kept-icon-badge : root.item.model_plugin_badge;
     private property <float> model-icon-target: root.item.suppress_model_icon ? 0 : 1;
     private property <float> model-icon-motion: root.model-icon-target;
     animate model-icon-motion { duration: Theme.motion_reorder; easing: ease-in-out; }
     // 即使减少动画生效，也持续求值动画属性：Slint 的绑定惰性初始化，
     // 不能让关闭减少动画与换行发生在同一帧时失去原来已经显示的端点。
     private property <float> model-icon-motion-weight: Theme.reduce_motion ? 0 : 1;
-    private property <float> model-icon-progress:
+    private property <float> filter-icon-progress:
         root.model-icon-motion * root.model-icon-motion-weight
         + root.model-icon-target * (1 - root.model-icon-motion-weight);
-    private property <bool> model-icon-eligible: root.item.model_plugin_id != "" && root.reveal == 0
-        && !root.loading_row && root.old-fade > 0;
+    // 换键的虚拟行没有可退场的旧图标，只采用新行自己的侧栏进度。
+    private property <float> model-icon-progress: max(root.sidebar-icon-progress, root.filter-icon-progress
+        * (!root.item.suppress_model_icon || (root.kept-icon-key == root.row_key && root.kept-icon-id != "") ? 1 : 0));
+    private property <bool> model-icon-eligible: !root.loading_row && root.drawing-icon-id != "";
     // 会话标题、模型汇总与请求共用同一列起点，截断宽度扣除同一段动画占位。
     private property <length> name-content-x: root.cols.name_x
         + (root.summary ? (Theme.space_16 - root.cols.name_x) * root.sidebar-slide : root.slide_x);
+    private property <length> name-content-y: root.summary ? Theme.space_24 * root.sidebar-drop : Theme.zero;
+    private property <length> name-content-h: root.summary
+        ? root.row-content-h + (22px - root.row-content-h) * root.sidebar-drop : root.row-content-h;
     private property <length> model-icon-size: Theme.font_size_sm + 2px;
     private property <length> model-icon-space: root.model-icon-eligible ? (root.model-icon-size + 6px) * root.model-icon-progress : 0px;
-    private property <bool> model-tip-on: root.model-icon-eligible && !root.item.suppress_model_icon && root.item.model_plugins != ""
+    private property <bool> model-tip-on: root.reveal == 0 && root.model-icon-eligible && !root.item.suppress_model_icon && root.item.model_plugins != ""
         && i-touch.has-hover && i-touch.mouse-x >= root.cols.name_x
         && i-touch.mouse-x < root.cols.name_x + root.cols.name_w;
     private property <bool> effort_tip_on: root.model-tip-on || root.effort-only-tip;
@@ -648,7 +656,7 @@ component TableRow inherits Rectangle {
             visible: self.opacity > 0;
             viewbox-width: 16;
             viewbox-height: 16;
-            stroke: Theme.text_dim;
+            stroke: Theme.outline_dim;
             stroke-width: Theme.icon_stroke;
             fill: Theme.transparent_color;
             // 展开态是 V 形，收起态是“>”形
@@ -671,11 +679,11 @@ component TableRow inherits Rectangle {
         }
         CenterText {
             x: root.name-content-x + root.model-icon-space;
-            y: 24px * root.sidebar-drop;
+            y: root.name-content-y;
             width: max(0px, root.cols.name_w + (root.side-text-w - root.cols.name_w) * root.sidebar-slide - root.model-icon-space);
-            height: root.row-content-h + (22px - root.row-content-h) * root.sidebar-drop;
+            height: root.name-content-h;
             text: root.item.name_text;
-            color: Theme.text.mix(Theme.text_mid, root.reveal);
+            color: Theme.text;
             font-family: Theme.font_ui;
             font-weight: Theme.font_weight_strong;
             font-size: Theme.font_size_sm + (Theme.font_size_md - Theme.font_size_sm) * root.reveal;
@@ -832,7 +840,7 @@ component TableRow inherits Rectangle {
             width: max(0px, root.cols.name_w - root.model-icon-space);
             height: parent.height;
             horizontal-alignment: left;
-            color: Theme.text_mid;
+            color: Theme.text;
             use-mono: !root.request_dim_row;
             font-weight: root.request_dim_row ? Theme.font_weight_strong : Theme.font_weight_regular;
             text: root.item.name_text;
@@ -956,8 +964,9 @@ component TableRow inherits Rectangle {
 
     if root.model-icon-space > 0px && root.drawing-icon-id != "" : Rectangle {
         x: root.name-content-x;
+        y: root.name-content-y;
         width: root.model-icon-space;
-        height: root.row-content-h;
+        height: root.name-content-h;
         clip: true;
         LetterMark {
             x: (root.model-icon-progress - 1) * root.model-icon-size;
@@ -965,7 +974,7 @@ component TableRow inherits Rectangle {
             size: root.model-icon-size;
             plugin-id: root.drawing-icon-id;
             text: root.drawing-icon-badge;
-            opacity: root.model-icon-progress * root.old-fade;
+            opacity: root.model-icon-progress * (root.session-summary ? 1 : root.old-fade);
         }
     }
 
@@ -1878,7 +1887,9 @@ export component LedgerView inherits Rectangle {
             HorizontalLayout {
                 y: Theme.zero;
                 height: parent.height - Theme.border_width;
-                padding-left: Theme.space_12 + (Theme.space_16 - Theme.space_12) * root.reveal;
+                // 按钮组不拉伸；取内容固有宽度，不从本布局分配后的宽度反算 padding。
+                private property <length> side-margin: max(Theme.space_16, (Theme.session_side - dim-group.preferred-width) / 2);
+                padding-left: Theme.space_12 + (self.side-margin - Theme.space_12) * root.reveal;
                 padding-right: Theme.space_12;
                 padding-top: (Theme.space_16 - Theme.border_width) / 2;
                 padding-bottom: (Theme.space_16 - Theme.border_width) / 2;

@@ -34,9 +34,11 @@ export global LightTokens {
     out property <color> client_arrow_border: #A8A398;
     out property <color> client_arrow_shadow: #000000;
     out property <color> text: #1C1B19;
-    out property <color> text_mid: #4F4B44;
-    out property <color> text_dim: #6B675F;
-    out property <color> date_idle_text: #646159;
+    out property <color> text_mid: #37342F;
+    out property <color> text_label: #433F39;
+    out property <color> outline_mid: #4F4B44;
+    out property <color> text_dim: #55514A;
+    out property <color> outline_dim: #6B675F;
     out property <color> date_idle_border: #DCD9D1;
     out property <color> charge: #FFC91F;
     out property <color> charge_hover: #FFD650;
@@ -98,9 +100,11 @@ export global DarkTokens {
     out property <color> client_arrow_border: #6B6862;
     out property <color> client_arrow_shadow: #FFFFFF;
     out property <color> text: #EDEEF0;
-    out property <color> text_mid: #BFC2C8;
-    out property <color> text_dim: #9498A1;
-    out property <color> date_idle_text: #9DA1AA;
+    out property <color> text_mid: #DADCE1;
+    out property <color> text_label: #CDD0D6;
+    out property <color> outline_mid: #BFC2C8;
+    out property <color> text_dim: #B4B8C0;
+    out property <color> outline_dim: #9498A1;
     out property <color> date_idle_border: #3B3936;
     out property <color> charge: #FFD23F;
     out property <color> charge_hover: #FFDE6E;
@@ -213,7 +217,10 @@ export global Theme {
     out property <color> text: mix_c(LightTokens.text, DarkTokens.text, shade);
     out property <color> text_mid: mix_c(LightTokens.text_mid, DarkTokens.text_mid, shade);
     out property <color> text_dim: mix_c(LightTokens.text_dim, DarkTokens.text_dim, shade);
-    out property <color> date_idle_text: mix_c(LightTokens.date_idle_text, DarkTokens.date_idle_text, shade);
+    out property <color> text_label: mix_c(LightTokens.text_label, DarkTokens.text_label, shade);
+    out property <color> outline_dim: mix_c(LightTokens.outline_dim, DarkTokens.outline_dim, shade);
+    out property <color> outline_mid: mix_c(LightTokens.outline_mid, DarkTokens.outline_mid, shade);
+    out property <color> date_idle_text: text_mid;
     out property <color> date_idle_border: mix_c(LightTokens.date_idle_border, DarkTokens.date_idle_border, shade);
     out property <color> charge: mix_c(LightTokens.charge, DarkTokens.charge, shade);
     out property <color> charge_hover: mix_c(LightTokens.charge_hover, DarkTokens.charge_hover, shade);
@@ -260,7 +267,7 @@ export global Theme {
     out property <color> cat_6: mix_c(LightTokens.cat_6, DarkTokens.cat_6, shade);
 
     // —— 目标主题色（不参与渐变，供托盘图标绘制）——
-    out property <color> final_text_dim: dark ? DarkTokens.text_dim : LightTokens.text_dim;
+    out property <color> final_text_dim: dark ? DarkTokens.outline_dim : LightTokens.outline_dim;
     out property <color> final_charge: dark ? DarkTokens.charge : LightTokens.charge;
     out property <color> final_ahead: dark ? DarkTokens.ahead : LightTokens.ahead;
     out property <color> final_low: dark ? DarkTokens.low : LightTokens.low;
@@ -278,7 +285,7 @@ export global Theme {
     out property <color> focus_ring: text;
     // 禁用态
     out property <color> disabled_surface: charge_off;
-    out property <color> disabled_text: text_dim;
+    out property <color> disabled_text: outline_dim;
     // 透明色：需要画笔但不填充时的颜色（图表路径、选项行底色）
     out property <color> transparent_color: transparent;
 

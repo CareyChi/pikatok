@@ -491,7 +491,7 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
         let low = rgb(theme.get_low());
         let low_text = rgb(theme.get_low_text());
         let hairline = rgb(theme.get_hairline());
-        let text_dim = rgb(theme.get_text_dim());
+        let outline_dim = rgb(theme.get_outline_dim());
         let row_hover = rgb(theme.get_row_hover());
 
         let notice_full = "A fictional special notice used to verify hover popup, fade in and out, and wrapping of over-wide text.";
@@ -649,7 +649,7 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
         let tip_boxes = find_boxes(
             &full_in,
             (lw as usize, lh as usize),
-            text_dim,
+            outline_dim,
             surface,
             120..lw as usize,
             tag0.3..(tag0.3 + 120).min(lh as usize),
@@ -660,7 +660,7 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
         } else {
             let tip_box = tip_boxes[0];
             let mid_box_px = mid_in[tip_box.1 * lw as usize + (tip_box.0 + tip_box.2) / 2];
-            if !(dist(mid_box_px, text_dim) > 5 && dist(mid_box_px, surface) > 5) {
+            if !(dist(mid_box_px, outline_dim) > 5 && dist(mid_box_px, surface) > 5) {
                 failures.push(format!(
                     "60ms 渐显途中提示框边框应处于半透明：{mid_box_px:?}"
                 ));
@@ -849,7 +849,7 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
             let flipped = find_boxes(
                 &flip_frame,
                 (lw as usize, lh as usize),
-                text_dim,
+                outline_dim,
                 surface,
                 120..lw as usize,
                 100..bottom_tag.3,
@@ -966,7 +966,7 @@ fn check_notice_tip_cleared_on_reload_and_reenter() {
         theme.set_reduce_motion(false);
         let surface = rgb(theme.get_surface());
         let low = rgb(theme.get_low());
-        let text_dim = rgb(theme.get_text_dim());
+        let outline_dim = rgb(theme.get_outline_dim());
 
         let notice_full = "A special notice that must not linger after reloading or re-entering the settings page.";
         let mut r0 = sample_row("reload-a", "Alpha", PluginGroup::Found, true);
@@ -1010,7 +1010,7 @@ fn check_notice_tip_cleared_on_reload_and_reenter() {
         let tip_boxes = find_boxes(
             &full_in,
             (lw as usize, lh as usize),
-            text_dim,
+            outline_dim,
             surface,
             120..lw as usize,
             tag0.3..(tag0.3 + 120).min(lh as usize),
@@ -1062,7 +1062,7 @@ fn check_notice_tip_cleared_on_reload_and_reenter() {
         let reenter_tips = find_boxes(
             &reenter_frame,
             (lw as usize, lh as usize),
-            text_dim,
+            outline_dim,
             surface,
             120..lw as usize,
             tag0.3..(tag0.3 + 120).min(lh as usize),

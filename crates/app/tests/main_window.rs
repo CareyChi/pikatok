@@ -941,6 +941,48 @@ fn measure_title_ink_x_bounds(
     left.zip(right)
 }
 
+/// 从实际按钮边界取标题可用空间，不依赖导航译文长度或预估的按钮宽度。
+fn titlebar_gap(win: &MainWindow, title_h: f32) -> (f32, f32) {
+    use i_slint_core::{
+        accessibility::AccessibleStringProperty,
+        items::{AccessibleRole, ItemRc},
+        window::WindowInner,
+    };
+    let settings = app::i18n::translate("设置", &[]);
+    let toggle = app::i18n::translate("切换深浅色", &[]);
+    let mut left = None;
+    let mut right = None;
+    let mut stack = vec![ItemRc::new_root(
+        WindowInner::from_pub(win.window()).component(),
+    )];
+    while let Some(item) = stack.pop() {
+        let mut child = item.first_child();
+        while let Some(next) = child {
+            child = next.next_sibling();
+            stack.push(next);
+        }
+        if item.accessible_role() != AccessibleRole::Button || !item.is_visible() {
+            continue;
+        }
+        let rect = item.geometry();
+        let pos = item.map_to_window(rect.origin);
+        if !(0.0..title_h).contains(&(pos.y + rect.height() / 2.0)) {
+            continue;
+        }
+        if let Some(label) = item.accessible_string_property(AccessibleStringProperty::Label) {
+            if label.as_str() == settings {
+                left = Some(pos.x + rect.width());
+            } else if label.as_str() == toggle {
+                right = Some(pos.x);
+            }
+        }
+    }
+    (
+        left.expect("找不到设置按钮"),
+        right.expect("找不到主题按钮"),
+    )
+}
+
 #[test]
 fn title_group_is_horizontally_centered_in_normal_and_new_states() {
     common::init_resources();
@@ -950,36 +992,30 @@ fn title_group_is_horizontally_centered_in_normal_and_new_states() {
     theme.set_mode(ThemeMode::Light);
     theme.set_reduce_motion(true);
     win.set_update_current_version("0.1.1".into());
-    win.set_update_has_new_version(false);
+    win.set_update_new_version("0.1.2".into());
     win.show().unwrap();
 
     let surface = color_rgb(theme.get_surface());
-    let title_h = theme.get_titlebar_height().round() as usize;
-    let center = 1085.0 / 2.0;
-
-    // 普通态：Pikatok + 版本号整体水平居中
-    let (w, _, normal_pixels) = rig.draw();
-    let (normal_l, normal_r) =
-        measure_title_ink_x_bounds(&normal_pixels, w, 280..860, 1..title_h - 1, surface)
-            .expect("普通态标题栏应有可见墨迹");
-    let normal_center = (normal_l + normal_r + 1) as f64 / 2.0;
-    assert!(
-        (normal_center - center).abs() <= 0.5,
-        "普通态标题整体水平中心偏差过大：bounds=({normal_l}, {normal_r}), center={normal_center}, expected={center}"
-    );
-
-    // 带 New 态：Pikatok + New 标签整体水平居中
-    win.set_update_has_new_version(true);
-    win.set_update_new_version("0.1.2".into());
-    let (w, _, new_pixels) = rig.draw();
-    let (new_l, new_r) =
-        measure_title_ink_x_bounds(&new_pixels, w, 280..860, 1..title_h - 1, surface)
-            .expect("带 New 态标题栏应有可见墨迹");
-    let new_center = (new_l + new_r + 1) as f64 / 2.0;
-    assert!(
-        (new_center - center).abs() <= 0.5,
-        "带 New 态标题整体水平中心偏差过大：bounds=({new_l}, {new_r}), center={new_center}, expected={center}"
-    );
+    let title_h = theme.get_titlebar_height();
+    for (has_new, state) in [(false, "普通"), (true, "New")] {
+        win.set_update_has_new_version(has_new);
+        let (w, _, pixels) = rig.draw();
+        let (left, right) = titlebar_gap(&win, title_h);
+        let (l, r) = measure_title_ink_x_bounds(
+            &pixels,
+            w,
+            left.ceil() as usize..right.floor() as usize,
+            1..title_h.round() as usize - 1,
+            surface,
+        )
+        .expect("标题栏控件之间应有可见墨迹");
+        let left_gap = l as f64 - f64::from(left);
+        let right_gap = f64::from(right) - (r + 1) as f64;
+        assert!(
+            (left_gap - right_gap).abs() / 2.0 <= 0.5,
+            "{state}态标题未居中于两侧控件之间：左留白={left_gap}, 右留白={right_gap}"
+        );
+    }
 
     win.hide().unwrap();
 }

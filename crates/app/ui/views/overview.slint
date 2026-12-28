@@ -43,7 +43,7 @@ export global OverviewData {
 }
 
 component OverviewLabel inherits CenterText {
-    color: Theme.text_dim;
+    color: Theme.text_mid;
     font-size: Theme.font_size_sm;
     font-family: Theme.font_ui;
     overflow: elide;
@@ -70,6 +70,7 @@ export component OverviewView inherits Rectangle {
     out property <bool> drawer-visible: i-drawer.visible;
     out property <length> drawer-scroll-offset: i-drawer.scroll_offset;
     out property <length> quota-divider-x: i-top.x + i-divider.x;
+    out property <length> quota-refresh-x: i-top.x + i-refresh-btn.x;
     out property <length> quota-content-x: i-top.x + i-quota.x;
     out property <length> quota-content-y: i-top.absolute-position.y + i-quota.y - root.absolute-position.y;
     out property <length> quota-content-width: i-quota.width;
@@ -626,7 +627,7 @@ export component OverviewView inherits Rectangle {
                         fill: Theme.transparent_color;
                         stroke: parent.reduced && parent.refreshing
                             ? Theme.charge
-                            : Theme.text.mix(Theme.text_mid, parent.hover_t);
+                            : Theme.text.mix(Theme.outline_mid, parent.hover_t);
                         stroke-width: Theme.icon_stroke * (self.width / Theme.icon_size);
                         stroke-line-cap: LineCap.round;
                         stroke-line-join: LineJoin.round;

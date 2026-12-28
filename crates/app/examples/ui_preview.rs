@@ -520,6 +520,7 @@ fn read_tokens(theme: &Theme) -> Tokens {
         ("hairline", rgb(theme.get_hairline())),
         ("text", rgb(theme.get_text())),
         ("text_mid", rgb(theme.get_text_mid())),
+        ("text_label", rgb(theme.get_text_label())),
         ("text_dim", rgb(theme.get_text_dim())),
         ("charge", rgb(theme.get_charge())),
         ("charge_ink", rgb(theme.get_charge_ink())),

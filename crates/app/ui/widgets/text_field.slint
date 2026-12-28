@@ -37,7 +37,7 @@ export component TextField {
     private property <float> active_t: root.enabled && ((i-input.has-focus && FocusPolicy.ring) || root.preview_focus) ? 1 : 0;
     animate active_t { duration: Theme.motion_hover; easing: ease-out; }
     private property <color> border: !root.enabled ? Theme.hairline
-        : Theme.focus_ring.mix(Theme.text_dim.mix(Theme.hairline, root.hover_t), root.active_t);
+        : Theme.focus_ring.mix(Theme.outline_dim.mix(Theme.hairline, root.hover_t), root.active_t);
 
     i-bg := Rectangle {
         border-radius: Theme.radius_control;

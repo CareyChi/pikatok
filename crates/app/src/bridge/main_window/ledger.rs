@@ -84,6 +84,7 @@ enum BgResponse {
     },
     Groups {
         generation: u64,
+        plugin_id: Option<String>,
         result: Result<(GroupsLoadResult, Option<Vec<ModelEffort>>), UsageError>,
     },
     GroupDetails {
@@ -120,6 +121,8 @@ pub struct Ledger {
 
     // 汇总与当前展开组（同时只展开一组）
     groups: Vec<MergedUsageGroup>,
+    // 与当前汇总行同批返回的筛选；重排或重绘旧快照时不读取新的选择。
+    groups_plugin_id: Option<String>,
     // 模型维度思考等级汇总缓存；数据未变且筛选未变时不重复查询
     model_efforts: Option<(EffortCacheKey, format::EffortIndex)>,
     efforts_dirty: bool,
@@ -189,6 +192,7 @@ impl Ledger {
             dimension: LedgerDimension::Model,
             filter_status: StoreStatusFilter::All,
             groups: Vec::new(),
+            groups_plugin_id: None,
             model_efforts: None,
             efforts_dirty: true,
             session: session::Session::default(),
@@ -481,7 +485,11 @@ impl Ledger {
                     Ok((loaded, model_efforts))
                 })();
                 if let Ok(mut q) = queue.lock() {
-                    q.push_back(BgResponse::Groups { generation, result });
+                    q.push_back(BgResponse::Groups {
+                        generation,
+                        plugin_id,
+                        result,
+                    });
                 }
                 let _ = win_weak.upgrade_in_event_loop(|win| {
                     win.global::<LedgerData>().invoke_poll_results();
@@ -777,12 +785,18 @@ impl Ledger {
                 BgResponse::SessionMetadata { serial, result } => {
                     self.apply_session_metadata(serial, result);
                 }
-                BgResponse::Groups { generation, result } => {
+                BgResponse::Groups {
+                    generation,
+                    plugin_id,
+                    result,
+                } => {
                     if generation != self.generation || !self.active {
                         continue;
                     }
                     match result {
-                        Ok((loaded, model_efforts)) => self.apply_groups(loaded, model_efforts),
+                        Ok((loaded, model_efforts)) => {
+                            self.apply_groups(loaded, plugin_id, model_efforts);
+                        }
                         Err(_) => self.fail_initial(),
                     }
                 }
@@ -820,12 +834,22 @@ impl Ledger {
         }
     }
 
-    fn apply_groups(&mut self, loaded: GroupsLoadResult, model_efforts: Option<Vec<ModelEffort>>) {
+    fn apply_groups(
+        &mut self,
+        loaded: GroupsLoadResult,
+        plugin_id: Option<String>,
+        model_efforts: Option<Vec<ModelEffort>>,
+    ) {
         self.range = loaded.range;
+        self.groups_plugin_id = plugin_id;
         self.plugin_metas = loaded.plugin_metas;
         self.unpriced_total = loaded.unpriced_total;
         if let Some(efforts) = model_efforts {
-            let key = (loaded.range, self.context.plugin(), self.filter_status);
+            let key = (
+                loaded.range,
+                self.groups_plugin_id.clone(),
+                self.filter_status,
+            );
             self.model_efforts = Some((key, format::index_model_efforts(efforts)));
             self.efforts_dirty = false;
         }
@@ -1042,11 +1066,14 @@ impl Ledger {
             (group.timed_duration_ms > 0).then_some(group.timed_duration_ms),
         );
 
-        let (top_plugin, names) = match &group.target {
-            GroupExpandTarget::Session(Some(plugin), _) => {
+        let (top_plugin, names) = match (&group.target, self.groups_plugin_id.as_deref()) {
+            (GroupExpandTarget::Session(Some(plugin), _), _) => {
                 (plugin.as_str(), self.plugin_metas.get(plugin).name)
             }
-            GroupExpandTarget::Models(_) => {
+            (GroupExpandTarget::Models(_), Some(plugin)) => {
+                (plugin, self.plugin_metas.get(plugin).name)
+            }
+            (GroupExpandTarget::Models(_), None) => {
                 let mut plugins: Vec<_> = group.plugin_tokens.iter().collect();
                 plugins.sort_unstable_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
                 let top = plugins.first().map_or("", |&(id, _)| id.as_str());
@@ -1057,7 +1084,7 @@ impl Ledger {
                     .join(" · ");
                 (top, names)
             }
-            GroupExpandTarget::Session(None, _) | GroupExpandTarget::Project(_) => {
+            (GroupExpandTarget::Session(None, _) | GroupExpandTarget::Project(_), _) => {
                 ("", String::new())
             }
         };

@@ -25,7 +25,7 @@ export component Badge {
         : root.tone == BadgeTone.charge ? Theme.charge
         : root.tone == BadgeTone.low ? Theme.low_text
         : root.tone == BadgeTone.ok ? Theme.ok_text
-        : Theme.text_dim;
+        : Theme.outline_dim;
     private property <color> fg: !root.enabled ? Theme.disabled_text
         : root.tone == BadgeTone.charge ? Theme.on_charge
         : root.tone == BadgeTone.low ? Theme.on_status

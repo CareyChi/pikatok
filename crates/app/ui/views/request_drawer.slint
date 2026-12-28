@@ -148,7 +148,7 @@ component DetailRow {
             width: 80px;
             horizontal-stretch: 0;
             text: root.label;
-            color: Theme.text_dim;
+            color: Theme.text_label;
             font-size: Theme.font_size_sm;
             font-family: Theme.font_ui;
         }
@@ -362,7 +362,7 @@ export component DetailDrawer inherits Rectangle {
 
                         DetailNumber {
                             text: LedgerData.detail.date_text;
-                            text-color: Theme.text_dim;
+                            text-color: Theme.text_mid;
                             font-size: Theme.font_size_xs;
                         }
                     }
@@ -403,7 +403,7 @@ export component DetailDrawer inherits Rectangle {
                             width: 80px;
                             horizontal-stretch: 0;
                             text: @tr("速率");
-                            color: Theme.text_dim;
+                            color: Theme.text_label;
                             font-size: Theme.font_size_sm;
                             font-family: Theme.font_ui;
                         }
@@ -448,7 +448,7 @@ export component DetailDrawer inherits Rectangle {
 
                     CenterText {
                         text: @tr("费用对照");
-                        color: Theme.text_dim;
+                        color: Theme.text_mid;
                         font-size: Theme.font_size_xs;
                         font-family: Theme.font_ui;
                     }
@@ -462,7 +462,7 @@ export component DetailDrawer inherits Rectangle {
 
                             CenterText {
                                 text: @tr("算式结果");
-                                color: Theme.text_dim;
+                                color: Theme.text_label;
                                 font-size: Theme.font_size_xs;
                                 font-family: Theme.font_ui;
                             }
@@ -494,7 +494,7 @@ export component DetailDrawer inherits Rectangle {
 
                             CenterText {
                                 text: @tr("客户端自报");
-                                color: Theme.text_dim;
+                                color: Theme.text_label;
                                 font-size: Theme.font_size_xs;
                                 font-family: Theme.font_ui;
                             }
@@ -520,7 +520,7 @@ export component DetailDrawer inherits Rectangle {
 
                     CenterText {
                         text: @tr("费用算式");
-                        color: Theme.text_dim;
+                        color: Theme.text_mid;
                         font-size: Theme.font_size_xs;
                         font-family: Theme.font_ui;
                     }
@@ -543,7 +543,7 @@ export component DetailDrawer inherits Rectangle {
                                 width: 80px;
                                 horizontal-stretch: 0;
                                 text: line.label;
-                                color: Theme.text_dim;
+                                color: Theme.text_label;
                                 font-size: Theme.font_size_xs;
                                 font-family: Theme.font_ui;
                             }

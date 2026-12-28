@@ -87,9 +87,9 @@ component QuotaColumn inherits Rectangle {
         : root.view.tier == QuotaBlockTier.mid ? Theme.tier_mid
         : root.view.tier == QuotaBlockTier.ahead ? Theme.quota_ahead
         : Theme.quota_low;
-    // 回满时间已过的窗口与出错的账户整条用 text-dim
+    // 回满时间已过的窗口与出错的账户整条用 outline-dim
     private property <color> bar-color: root.dimmed || root.view.tone == QuotaBlockTone.dim
-        ? Theme.text_dim
+        ? Theme.outline_dim
         : root.tier;
 
     height: QuotaBlockMetrics.window-height;
@@ -115,7 +115,7 @@ component QuotaColumn inherits Rectangle {
             color: root.dimmed ? Theme.text_dim : Theme.text;
             font-size: Theme.font_size_sm;
             font-family: Theme.font_ui;
-            font-weight: Theme.font_weight_regular;
+            font-weight: Theme.font_weight_strong;
             overflow: elide;
             horizontal-stretch: 0;
             min-width: Theme.zero;
@@ -127,7 +127,7 @@ component QuotaColumn inherits Rectangle {
             color: root.dimmed ? Theme.text_dim : Theme.text;
             font-size: Theme.font_size_sm;
             font-family: Theme.font_ui;
-            font-weight: Theme.font_weight_regular;
+            font-weight: Theme.font_weight_strong;
             overflow: elide;
             horizontal-alignment: right;
             horizontal-stretch: 1;
@@ -144,7 +144,7 @@ component QuotaColumn inherits Rectangle {
         text: root.countdown;
         font-size: Theme.font_size_sm;
         font-family: Theme.font_ui;
-        font-weight: Theme.font_weight_regular;
+        font-weight: Theme.font_weight_strong;
         wrap: no-wrap;
     }
 
@@ -209,7 +209,7 @@ component QuotaGroup inherits Rectangle {
             text: root.entry.badge;
             plugin-id: root.entry.plugin-id;
             badge-plugin: root.entry.badge-plugin;
-            color: root.dimmed ? Theme.text_dim : root.category(root.entry.color-index);
+            color: root.dimmed ? Theme.outline_dim : root.category(root.entry.color-index);
         }
 
         Rectangle {

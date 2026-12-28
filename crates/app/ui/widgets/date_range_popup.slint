@@ -151,7 +151,7 @@ component CheckRow {
                 border-width: i-focus.has-focus && FocusPolicy.ring ? Theme.focus_ring_width : Theme.border_width;
                 border-color: i-focus.has-focus && FocusPolicy.ring ? Theme.focus_ring
                     : root.checked ? Theme.charge
-                    : Theme.text_dim.mix(Theme.hairline, self.hover-level);
+                    : Theme.outline_dim.mix(Theme.hairline, self.hover-level);
                 background: root.checked ? Theme.charge : Theme.surface;
 
                 if root.checked : LineIcon {
@@ -219,7 +219,7 @@ component DateTimeGroup {
 
         CenterText {
             text: root.title;
-            color: Theme.text_dim;
+            color: Theme.text_label;
             font-size: Theme.font_size_xs;
             font-family: Theme.font_ui;
             overflow: elide;
@@ -234,7 +234,7 @@ component DateTimeGroup {
             label: root.title + " " + root.date-text;
             border-radius: Theme.radius_control;
             border-width: Theme.border_width;
-            border-color: Theme.text_dim.mix(Theme.hairline, self.hover-level);
+            border-color: Theme.outline_dim.mix(Theme.hairline, self.hover-level);
             background: root.enabled ? Theme.surface : Theme.disabled_surface;
             activated => {
                 root.date-activated();
@@ -272,7 +272,7 @@ component DateTimeGroup {
             border-width: Theme.border_width;
             border-color: !root.enabled ? Theme.hairline
                 : !root.time-valid ? Theme.low
-                : Theme.text_dim.mix(Theme.hairline, self.active-level);
+                : Theme.outline_dim.mix(Theme.hairline, self.active-level);
             background: root.enabled ? Theme.surface : Theme.disabled_surface;
             clip: true;
 
@@ -293,7 +293,7 @@ component DateTimeGroup {
                         alignment: center;
 
                         LineIcon {
-                            stroke: root.enabled ? Theme.text_dim : Theme.disabled_text;
+                            stroke: root.enabled ? Theme.outline_dim : Theme.disabled_text;
                             commands: "M 8 2.5 A 5.5 5.5 0 1 0 8 13.5 A 5.5 5.5 0 1 0 8 2.5 M 8 5 L 8 8.2 L 10.5 9.5";
                         }
                     }
@@ -361,7 +361,7 @@ component RangeChip inherits Rectangle {
     border-bottom-left-radius: root.open ? Theme.zero : Theme.radius_control;
     border-bottom-right-radius: root.open ? Theme.zero : Theme.radius_control;
     border-width: Theme.border_width;
-    border-color: Theme.text_dim.mix(Theme.hairline.mix(Theme.date_idle_border, self.active-level), max(self.open-level, self.hover-level));
+    border-color: Theme.outline_dim.mix(Theme.hairline.mix(Theme.date_idle_border, self.active-level), max(self.open-level, self.hover-level));
     background: self.selected-bg.mix(Theme.surface, self.surface-level).mix(
         self.hover-bg.mix(
             self.selected-bg.mix(self.rest-bg, self.surface-level),
@@ -551,7 +551,7 @@ export component CustomRangeButton {
                 clip: true;
                 background: Theme.surface;
                 border-width: Theme.border_width;
-                border-color: root.active ? Theme.charge : Theme.text_dim;
+                border-color: root.active ? Theme.charge : Theme.outline_dim;
                 border-top-right-radius: Theme.radius_panel;
                 border-bottom-left-radius: Theme.radius_panel;
                 border-bottom-right-radius: Theme.radius_panel;
@@ -734,7 +734,7 @@ export component CustomRangeButton {
                                     width: Theme.control_height;
                                     height: parent.height;
                                     text: weekday;
-                                    color: Theme.text_dim;
+                                    color: Theme.text_label;
                                     font-size: Theme.font_size_xs;
                                     font-family: Theme.font_ui;
                                     horizontal-alignment: center;

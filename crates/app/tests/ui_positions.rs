@@ -760,25 +760,6 @@ fn check_titlebar_and_nav(main: &MainWindow, scale: f32) {
     hover_at(main.window(), 2.0, 2.0);
     let normal = draw();
 
-    // 标题栏内容区：底边 1 px hairline 以上（0..39）
-    let title_box = Rect::new(0.0, 0.0, WIN_W as f32, 39.0);
-    // 名称与版本组合的水平中心相对整窗宽度计算。
-    let title_group = ink_bounds(
-        &normal,
-        scale,
-        Rect::new(350.0, 1.0, 735.0, 38.0),
-        surface,
-        INK_THRESHOLD,
-    )
-    .expect("标题栏名称与版本应有墨迹");
-    assert_hcenter(
-        "标题栏名称与版本整体",
-        "普通",
-        scale,
-        title_box,
-        title_group,
-        MAX_ERR_LOGICAL,
-    );
     // 无障碍按钮给出真实宽度，避免以大面积普通底色的第一个像素冒充最后按钮的右边缘。
     let nav_buttons = actual_buttons(main, Rect::new(0.0, 0.0, 360.0, 40.0));
     let nav_rects = ["概览", "定价", "设置"].map(|name| {
@@ -787,6 +768,23 @@ fn check_titlebar_and_nav(main: &MainWindow, scale: f32) {
         rect.y1 -= theme.get_border_width();
         (name, rect)
     });
+    let right_buttons = actual_buttons(main, Rect::new(WIN_W as f32 / 2., 0., WIN_W as f32, 40.));
+    let gap = Rect::new(
+        nav_rects[2].1.x1,
+        1.0,
+        unique_button(&right_buttons, "切换深浅色").x0,
+        38.0,
+    );
+    let title_group = ink_bounds(&normal, scale, gap, surface, INK_THRESHOLD)
+        .expect("两侧控件之间应绘出标题与版本号");
+    assert_hcenter(
+        "标题栏名称与版本整体",
+        "普通",
+        scale,
+        gap,
+        title_group,
+        MAX_ERR_LOGICAL,
+    );
     check_titlebar_vcenter(main, &normal, scale);
     // 两条竖线各自只在相邻真按钮之间查找。全宽扫会把相同颜色的窗口左边框当作分隔线。
     for slots in nav_rects.windows(2) {

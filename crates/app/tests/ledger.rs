@@ -2919,6 +2919,15 @@ fn verify_reload_keeps_position(sw: &Rc<MinimalSoftwareWindow>) {
     reload(&mut now, "维度", partial, &mut || {
         data.invoke_dimension_changed(UiDimension::Model);
     });
+    let model_groups = data.get_requests();
+    assert!(model_groups.row_count() > 0);
+    for row in model_groups.iter() {
+        assert_eq!(row.row_kind, 0);
+        assert_eq!(row.model_plugin_id, "example-alpha");
+        assert_eq!(row.model_plugin_badge, "EX");
+        assert_eq!(row.model_plugins, "example-alpha");
+        assert!(row.suppress_model_icon);
+    }
     reload(&mut now, "维度切回", partial, &mut || {
         data.invoke_dimension_changed(UiDimension::Request);
     });
@@ -3521,7 +3530,7 @@ fn verify_effort_tip_and_row_hover_transitions(
     let row1_y = row1_top + row_h / 2.0;
     let tip0_top = (row1_top + theme.get_space_4()).round() as usize;
     let tip1_top = (row1_top + row_h + theme.get_space_4()).round() as usize;
-    let tip_border = color_rgb(theme.get_text_dim());
+    let tip_border = color_rgb(theme.get_outline_dim());
     let tip_surface = color_rgb(theme.get_surface());
     let dist_rgb = |a: [u8; 3], b: [u8; 3]| -> u32 {
         a.into_iter()

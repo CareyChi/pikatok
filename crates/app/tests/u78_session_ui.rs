@@ -353,6 +353,57 @@ impl Geometry {
     }
 }
 
+fn assert_sidebar_group_centered(window: &MainWindow, g: Geometry, sidebar_x: f32) {
+    use i_slint_core::{
+        accessibility::AccessibleStringProperty,
+        items::{AccessibleRole, ItemRc},
+        window::WindowInner,
+    };
+    // 使用真实末钮的可访问几何，不把选中填色的圆角/描边误当作按钮边界。
+    let last_label = app::i18n::translate("会话", &[]);
+    let mut stack = vec![ItemRc::new_root(
+        WindowInner::from_pub(window.window()).component(),
+    )];
+    while let Some(item) = stack.pop() {
+        let mut child = item.first_child();
+        while let Some(next) = child {
+            child = next.next_sibling();
+            stack.push(next);
+        }
+        if !item.is_visible()
+            || item.accessible_role() != AccessibleRole::Button
+            || item
+                .accessible_string_property(AccessibleStringProperty::Label)
+                .is_none_or(|value| value.as_str() != last_label)
+        {
+            continue;
+        }
+        let rect = item.geometry();
+        let pos = item.map_to_window(rect.origin);
+        if (pos.y - g.group_y).abs() > 1.1 || rect.width() == 0. {
+            continue;
+        }
+        let theme = window.global::<Theme>();
+        let left = g.group_x - sidebar_x;
+        let right = sidebar_x + g.side - (pos.x + rect.width());
+        let top = pos.y - g.overlay;
+        let bottom = theme.get_control_height() + theme.get_space_16()
+            - theme.get_border_width()
+            - top
+            - rect.height();
+        assert!(
+            left >= 0. && right >= 0. && (left - right).abs() <= 1.1,
+            "{last_label}：侧栏按钮组左右留白 {left}/{right}，{g:?}"
+        );
+        assert!(
+            top >= 0. && bottom >= 0. && (top - bottom).abs() <= 1.1,
+            "{last_label}：工具行上下留白 {top}/{bottom}，{g:?}"
+        );
+        return;
+    }
+    panic!("侧栏顶端没有找到可见的 {last_label} 按钮：{g:?}");
+}
+
 fn rows<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(v))
 }
@@ -550,6 +601,8 @@ fn verify(screen: &Screen, scale: f32, mode: ThemeMode, wh: (u32, u32), out: Opt
     screen.advance(1000);
     let baseline = screen.draw();
     let closed = Geometry::of(&w);
+    let sidebar_x = closed.group_x - w.global::<Theme>().get_space_12();
+    let text_x = sidebar_x + w.global::<Theme>().get_space_16();
     let tag = format!(
         "{}-{}-{}",
         if mode == ThemeMode::Dark {
@@ -614,7 +667,7 @@ fn verify(screen: &Screen, scale: f32, mode: ThemeMode, wh: (u32, u32), out: Opt
             );
             let side_bands = frame.ink_bands(
                 scale,
-                [g.group_x, g.overlay + 46., g.side - 12., g.overlay + 112.],
+                [text_x, g.overlay + 46., g.side - 12., g.overlay + 112.],
             );
             assert!(
                 side_bands <= 3,
@@ -625,7 +678,7 @@ fn verify(screen: &Screen, scale: f32, mode: ThemeMode, wh: (u32, u32), out: Opt
             // 后 60% 淡入中，侧栏旧单行已退出，不得与三行文字叠印。
             let side_bands = frame.ink_bands(
                 scale,
-                [g.group_x, g.overlay + 46., g.side - 12., g.overlay + 112.],
+                [text_x, g.overlay + 46., g.side - 12., g.overlay + 112.],
             );
             assert!(
                 side_bands <= 3,
@@ -669,11 +722,7 @@ fn verify(screen: &Screen, scale: f32, mode: ThemeMode, wh: (u32, u32), out: Opt
     if let Some(folder) = out {
         screen.draw().save(folder, &format!("final-{tag}"));
     }
-    assert!(
-        (opened.group_x - 16.).abs() <= 1.1,
-        "{tag}: 按钮组移到侧栏顶部后应与侧栏左留白(16)对齐，实际 {}",
-        opened.group_x
-    );
+    assert_sidebar_group_centered(&w, opened, sidebar_x);
     assert!(
         opened.progress >= 0.999
             && closed.overlay - opened.overlay > 80.
@@ -683,10 +732,8 @@ fn verify(screen: &Screen, scale: f32, mode: ThemeMode, wh: (u32, u32), out: Opt
     let final_pixels = screen.draw();
     for row in [0., 1.] {
         let top = opened.overlay + 44. + row * 70.;
-        let bands = final_pixels.ink_bands(
-            scale,
-            [opened.group_x + 4., top + 2., opened.side - 12., top + 68.],
-        );
+        let bands =
+            final_pixels.ink_bands(scale, [text_x + 4., top + 2., opened.side - 12., top + 68.]);
         assert!(
             bands >= 3,
             "{tag}: 侧栏第{row}项的日期/标题/模型应有三行实际墨迹，不是只有点击热区，测得 {bands} 行"
@@ -1134,13 +1181,14 @@ fn verify(screen: &Screen, scale: f32, mode: ThemeMode, wh: (u32, u32), out: Opt
         screen.advance(330);
         let frame = screen.draw();
         let en = Geometry::of(&w);
+        assert_sidebar_group_centered(&w, en, sidebar_x);
         let wider = Geometry {
             side: en.side + 80.,
             ..en
         };
         let (l, r) = frame.yellow_run(scale, wider, yellow).unwrap();
         assert!(
-            l as f32 > en.group_x + 35. && r as f32 <= en.group_x + en.side - 4.,
+            l as f32 > en.group_x + 35. && r as f32 <= sidebar_x + en.side,
             "英文按钮组越过会话侧栏：{en:?}，选中底 [{l},{r})"
         );
         choice.set(None);
@@ -1156,6 +1204,96 @@ fn verify(screen: &Screen, scale: f32, mode: ThemeMode, wh: (u32, u32), out: Opt
     }
     assert_eq!(title_clicks.get(), 7, "未打开详情时标题应收到每次右键");
     assert_eq!(close_count.get(), count);
+    w.hide().unwrap();
+}
+
+fn verify_sidebar_icons(screen: &Screen) {
+    let w = MainWindow::new().unwrap();
+    w.show().unwrap();
+    screen.resize(&w, 1., 1085, 678);
+    scene(&w);
+    let theme = w.global::<Theme>();
+    theme.set_reduce_motion(false);
+    let requests = w.global::<LedgerData>().get_requests();
+    let d = w.global::<SessionData>();
+    let icons = w.global::<app::bridge::main_window::ui::PluginIcons>();
+    for (single, id) in [(false, "fictional-all-row"), (true, "fictional-single-row")] {
+        let alternate = Rc::new(Cell::new(false));
+        let solid = |r, b| {
+            let mut image = SharedPixelBuffer::<Rgb8Pixel>::new(8, 8);
+            image.make_mut_slice().fill(Rgb8Pixel::new(r, 0, b));
+            slint::Image::from_rgb8(image)
+        };
+        icons.on_icon({
+            let alternate = alternate.clone();
+            let red = solid(255, 0);
+            let blue = solid(0, 255);
+            move |plugin| {
+                if plugin != id {
+                    slint::Image::default()
+                } else if alternate.get() {
+                    blue.clone()
+                } else {
+                    red.clone()
+                }
+            }
+        });
+        let mut row = requests.row_data(0).unwrap();
+        row.group_key = id.into();
+        row.model_plugin_id = id.into();
+        row.suppress_model_icon = single;
+        d.set_selected_key(row.group_key.clone());
+        requests.set_row_data(0, row);
+        icons.set_revision(icons.get_revision() + 1);
+        screen.draw();
+        screen.advance(400);
+
+        // 不依赖某个主题颜色：冻结时钟，只替换当前行插件的红/蓝实色图，
+        // 同一位置的反向通道差由图标实际透明度决定；错用上一虚拟行的图标不产生差值。
+        let opacity = || {
+            alternate.set(false);
+            icons.set_revision(icons.get_revision() + 1);
+            let red = screen.draw();
+            alternate.set(true);
+            icons.set_revision(icons.get_revision() + 1);
+            let blue = screen.draw();
+            let g = Geometry::of(&w);
+            let stride = red.size.width as usize;
+            let bottom = red.size.height as usize;
+            let red = red.pixels.as_slice();
+            let blue = blue.pixels.as_slice();
+            let mut peak = 0;
+            for y in (g.overlay as usize + 40)..(g.overlay as usize + 145).min(bottom) {
+                for x in 0..(g.side.ceil() as usize).min(stride) {
+                    let i = y * stride + x;
+                    peak = peak.max(
+                        red[i]
+                            .r
+                            .saturating_sub(blue[i].r)
+                            .min(blue[i].b.saturating_sub(red[i].b)),
+                    );
+                }
+            }
+            peak
+        };
+        let closed = if single { 0 } else { 255 };
+        assert_eq!(opacity(), closed, "{id}：普通明细状态");
+        for opening in [true, false] {
+            d.set_opened(opening);
+            screen.draw();
+            screen.advance(160);
+            let middle = opacity();
+            let progress = d.get_progress();
+            assert!(progress > 0. && progress < 1.);
+            if single {
+                assert!((1..255).contains(&middle), "{id}/{opening}：中途 {middle}");
+            } else {
+                assert_eq!(middle, 255, "{id}/{opening}：中途不能借旧列淡出");
+            }
+            screen.advance(240);
+            assert_eq!(opacity(), if opening { 255 } else { closed }, "{id} 终点");
+        }
+    }
     w.hide().unwrap();
 }
 
@@ -1181,6 +1319,7 @@ fn reader_moves_one_live_dimension_group_over_unchanged_overview() {
             break;
         }
     }
+    verify_sidebar_icons(&screen);
     session_avatar_fills_its_slot_and_only_tints_monochrome_images(&screen);
     verify_session_tooltip_and_widths(&screen);
     verify_session_lifecycle(&screen, false);

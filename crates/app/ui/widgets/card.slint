@@ -21,7 +21,7 @@ export component Card inherits Rectangle {
     background: root.enabled ? Theme.surface : Theme.disabled_surface;
     border-color: !root.enabled ? Theme.hairline
         : (i-focus.has-focus && FocusPolicy.ring) || root.preview_focus ? Theme.focus_ring
-        : root.hovered ? Theme.text_dim
+        : root.hovered ? Theme.outline_dim
         : Theme.hairline;
     vertical-stretch: 0;
     forward-focus: i-focus;

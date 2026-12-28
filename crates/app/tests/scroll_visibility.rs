@@ -634,7 +634,7 @@ fn overflow_controls_paint_input_and_geometry() {
     w.show().unwrap();
     let track = w.global::<Theme>().get_charge_off();
     let track = [track.red(), track.green(), track.blue()];
-    let thumb = w.global::<Theme>().get_text_dim();
+    let thumb = w.global::<Theme>().get_outline_dim();
     let thumb = [thumb.red(), thumb.green(), thumb.blue()];
 
     // 在同一点击点检验真实滑块把事件交还给底层；同时检查不足 1 物理像素的溢出。

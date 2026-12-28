@@ -253,7 +253,7 @@ component DimText inherits BodyText {
 }
 
 export component SubHeading inherits CenterText {
-    color: Theme.text_dim;
+    color: Theme.text_mid;
     font-size: Theme.font_size_sm;
     font-family: Theme.font_ui;
     font-weight: Theme.font_weight_strong;
@@ -295,6 +295,7 @@ component AccessLine inherits Rectangle {
 
         DimText {
             width: 72px;
+            color: Theme.text_label;
             text: root.label;
             wrap: no-wrap;
             overflow: elide;
@@ -594,7 +595,7 @@ component PluginSummary inherits Rectangle {
                 height: Theme.icon_size;
                 viewbox-width: 16;
                 viewbox-height: 16;
-                stroke: Theme.text_dim;
+                stroke: Theme.outline_dim;
                 stroke-width: Theme.icon_stroke;
                 fill: Theme.transparent_color;
                 commands: root.expanded ? "M 4 6 L 8 10 L 12 6" : "M 6 4 L 10 8 L 6 12";
@@ -1120,6 +1121,7 @@ component StreamList inherits VerticalLayout {
         spacing: Theme.space_8;
 
         DimText {
+            color: Theme.text_label;
             horizontal-stretch: 1;
             min-width: 64px;
             text: @tr("数据流");
@@ -1127,21 +1129,25 @@ component StreamList inherits VerticalLayout {
             overflow: elide;
         }
         DimText {
+            color: Theme.text_label;
             width: 64px;
             text: @tr("文件");
             horizontal-alignment: right;
         }
         DimText {
+            color: Theme.text_label;
             width: 88px;
             text: @tr("请求");
             horizontal-alignment: right;
         }
         DimText {
+            color: Theme.text_label;
             width: 64px;
             text: @tr("解析失败");
             horizontal-alignment: right;
         }
         DimText {
+            color: Theme.text_label;
             width: 136px;
             text: @tr("最近读取");
             horizontal-alignment: right;
@@ -1299,7 +1305,7 @@ export component PluginList inherits VerticalLayout {
                     : item.group == PluginGroup.missing ? @tr("未安装")
                     : item.group == PluginGroup.language ? @tr("语言包")
                     : @tr("加载失败");
-                color: item.group == PluginGroup.failed ? Theme.low_text : Theme.text_dim;
+                color: item.group == PluginGroup.failed ? Theme.low_text : Theme.text_mid;
             }
         }
         slot := Rectangle {

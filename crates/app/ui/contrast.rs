@@ -69,6 +69,18 @@ pub fn cases() -> Vec<ContrastCase> {
             minimum: TEXT_MINIMUM,
         },
         ContrastCase {
+            label: "标签文字".to_string(),
+            foreground: "text_label".to_string(),
+            background: "bg".to_string(),
+            minimum: TEXT_MINIMUM,
+        },
+        ContrastCase {
+            label: "标签文字".to_string(),
+            foreground: "text_label".to_string(),
+            background: "surface".to_string(),
+            minimum: TEXT_MINIMUM,
+        },
+        ContrastCase {
             label: "次要文字".to_string(),
             foreground: "text_dim".to_string(),
             background: "bg".to_string(),
@@ -154,7 +166,7 @@ pub fn cases() -> Vec<ContrastCase> {
         background: "charge_off".to_string(),
         minimum: TEXT_MINIMUM,
     });
-    for foreground in ["text", "text_mid", "text_dim"] {
+    for foreground in ["text", "text_mid", "text_label", "text_dim"] {
         cases.push(ContrastCase {
             label: "更新行".into(),
             foreground: foreground.into(),

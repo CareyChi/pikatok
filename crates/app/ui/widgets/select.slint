@@ -342,7 +342,7 @@ export component Select {
     private property <float> active_t: root.enabled && (((i-focus.has-focus || root.expanded) && FocusPolicy.ring) || root.preview_focus) ? 1 : 0;
     animate active_t { duration: Theme.motion_hover; easing: ease-out; }
     private property <color> border: !root.enabled ? Theme.hairline
-        : Theme.focus_ring.mix(Theme.text_dim.mix(Theme.hairline, root.hover_t), root.active_t);
+        : Theme.focus_ring.mix(Theme.outline_dim.mix(Theme.hairline, root.hover_t), root.active_t);
 
     // 字段固定高度，箭头单独占位。
     i-bg := Rectangle {
@@ -379,7 +379,7 @@ export component Select {
         LineTo { x: 8; y: 10.5 - 5 * arrow.flip; }
         LineTo { x: 12.5; y: 6 + 4 * arrow.flip; }
         fill: Theme.transparent_color;
-        stroke: root.enabled ? Theme.text_dim : Theme.disabled_text;
+        stroke: root.enabled ? Theme.outline_dim : Theme.disabled_text;
         stroke-width: Theme.icon_stroke;
     }
 

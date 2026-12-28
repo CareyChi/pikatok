@@ -54,7 +54,7 @@ component ChartTip inherits Rectangle {
         width: self.preferred-width;
         height: self.preferred-height;
         text: root.date;
-        color: Theme.text_dim;
+        color: Theme.text_mid;
         font-size: Theme.font_size_xs;
         font-family: Theme.font_ui;
     }
@@ -262,7 +262,7 @@ export component RangeChart inherits Rectangle {
             width: 100%;
             height: 100%;
             text: root.axis-max;
-            color: Theme.text_mid;
+            color: Theme.text_label;
             font-size: Theme.font_size_xs;
             horizontal-alignment: right;
         }
@@ -282,7 +282,7 @@ export component RangeChart inherits Rectangle {
             width: 100%;
             height: 100%;
             text: root.axis-half;
-            color: Theme.text_mid;
+            color: Theme.text_label;
             font-size: Theme.font_size_xs;
             horizontal-alignment: right;
         }
@@ -302,7 +302,7 @@ export component RangeChart inherits Rectangle {
             width: 100%;
             height: 100%;
             text: root.axis-zero;
-            color: Theme.text_mid;
+            color: Theme.text_label;
             font-size: Theme.font_size_xs;
             horizontal-alignment: right;
         }
@@ -381,7 +381,7 @@ export component RangeChart inherits Rectangle {
                 width: 100%;
                 height: 100%;
                 text: mark.label;
-                color: Theme.text_mid;
+                color: Theme.text_label;
                 font-size: Theme.font_size_xs;
                 horizontal-alignment: right;
             }
@@ -435,7 +435,7 @@ export component RangeChart inherits Rectangle {
             width: root.date-w;
             height: self.preferred-height;
             text: root.managed ? HeatmapData.dates[slot].label : root.bars[slot].day-label;
-            color: Theme.text_mid;
+            color: Theme.text_label;
             font-size: Theme.font_size_xs;
             font-family: Theme.font_ui;
             wrap: no-wrap;
@@ -474,7 +474,7 @@ export component RangeChart inherits Rectangle {
             width: self.preferred-width;
             height: root.month-h;
             text: month.label;
-            color: Theme.text_mid;
+            color: Theme.text_label;
             font-size: Theme.font_size_xs;
             font-family: Theme.font_ui;
         }
@@ -489,7 +489,7 @@ export component RangeChart inherits Rectangle {
         width: root.week-w;
         height: self.preferred-height;
         text: @tr("周一");
-        color: Theme.text_mid;
+        color: Theme.text_label;
         font-size: Theme.font_size_xs;
         font-family: Theme.font_ui;
         horizontal-alignment: right;
@@ -503,7 +503,7 @@ export component RangeChart inherits Rectangle {
         width: root.week-w;
         height: self.preferred-height;
         text: @tr("周三");
-        color: Theme.text_mid;
+        color: Theme.text_label;
         font-size: Theme.font_size_xs;
         font-family: Theme.font_ui;
         horizontal-alignment: right;
@@ -517,7 +517,7 @@ export component RangeChart inherits Rectangle {
         width: root.week-w;
         height: self.preferred-height;
         text: @tr("周五");
-        color: Theme.text_mid;
+        color: Theme.text_label;
         font-size: Theme.font_size_xs;
         font-family: Theme.font_ui;
         horizontal-alignment: right;

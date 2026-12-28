@@ -361,7 +361,7 @@ component ModelRow {
 
             if root.trailing_text != "" && root.trailing_mono : NumText {
                 text: root.trailing_text;
-                color: root.enabled ? Theme.text_dim : Theme.disabled_text;
+                color: root.enabled ? Theme.text_mid : Theme.disabled_text;
                 font-size: Theme.font_size_sm;
                 ref-size: Theme.font_size_md;
                 horizontal-alignment: right;
@@ -370,7 +370,7 @@ component ModelRow {
 
             if root.trailing_text != "" && !root.trailing_mono : CenterText {
                 text: root.trailing_text;
-                color: root.enabled ? Theme.text_dim : Theme.disabled_text;
+                color: root.enabled ? Theme.text_mid : Theme.disabled_text;
                 font-size: Theme.font_size_sm;
                 font-family: Theme.font_ui;
                 horizontal-alignment: right;
@@ -493,7 +493,7 @@ component MetaCell {
                 width: parent.width;
                 height: parent.height;
                 text: root.label;
-                color: Theme.text_dim;
+                color: Theme.text_label;
                 font-size: Theme.font_size_xs;
                 font-family: Theme.font_ui;
                 overflow: elide;
@@ -538,7 +538,7 @@ component FieldLabel {
     CenterText {
         width: 100%;
         text: root.text;
-        color: Theme.text_dim;
+        color: Theme.text_label;
         font-size: Theme.font_size_xs;
         font-family: Theme.font_ui;
         horizontal-alignment: left;
@@ -593,7 +593,7 @@ component PeakDayChip {
         border-width: Theme.border_width;
         border-color: !root.enabled
             ? (root.checked ? Theme.charge_border : Theme.hairline)
-            : Theme.charge_border.mix(Theme.text_dim.mix(Theme.hairline, root.hover_t), root.checked_t);
+            : Theme.charge_border.mix(Theme.outline_dim.mix(Theme.hairline, root.hover_t), root.checked_t);
         background: !root.enabled
             ? Theme.disabled_surface
             : Theme.charge.mix(Theme.hover_surface.mix(Theme.surface, root.hover_t), root.checked_t);
@@ -814,7 +814,7 @@ component PriceGroupSection {
 
                         CenterText {
                             text: root.group.chart_y_max;
-                            color: Theme.text_dim;
+                            color: Theme.text_label;
                             font-size: Theme.font_size_xs;
                             font-family: Theme.font_mono;
                             horizontal-alignment: right;
@@ -823,7 +823,7 @@ component PriceGroupSection {
 
                         CenterText {
                             text: root.group.chart_y_min;
-                            color: Theme.text_dim;
+                            color: Theme.text_label;
                             font-size: Theme.font_size_xs;
                             font-family: Theme.font_mono;
                             horizontal-alignment: right;
@@ -867,7 +867,7 @@ component PriceGroupSection {
                                 width: 56px;
                                 height: parent.height;
                                 text: lbl.text;
-                                color: Theme.text_dim;
+                                color: Theme.text_label;
                                 font-size: Theme.font_size_xs;
                                 font-family: Theme.font_mono;
                                 horizontal-alignment: center;
@@ -893,7 +893,7 @@ component PriceGroupSection {
                         width: root.table-tier-w;
                         height: root.table-header-body-h;
                         text: @tr("档位");
-                        color: Theme.text_dim;
+                        color: Theme.text_label;
                         font-size: Theme.font_size_xs;
                         font-family: Theme.font_ui;
                         horizontal-alignment: left;
@@ -905,7 +905,7 @@ component PriceGroupSection {
                         width: root.table-col-w;
                         height: root.table-header-body-h;
                         text: @tr("计档量上限");
-                        color: Theme.text_dim;
+                        color: Theme.text_label;
                         font-size: Theme.font_size_xs;
                         font-family: Theme.font_ui;
                         horizontal-alignment: right;
@@ -917,7 +917,7 @@ component PriceGroupSection {
                         width: root.table-col-w;
                         height: root.table-header-body-h;
                         text: @tr("输出上限");
-                        color: Theme.text_dim;
+                        color: Theme.text_label;
                         font-size: Theme.font_size_xs;
                         font-family: Theme.font_ui;
                         horizontal-alignment: right;
@@ -929,7 +929,7 @@ component PriceGroupSection {
                         width: root.table-col-w;
                         height: root.table-header-body-h;
                         text: @tr("输入");
-                        color: Theme.text_dim;
+                        color: Theme.text_label;
                         font-size: Theme.font_size_xs;
                         font-family: Theme.font_ui;
                         horizontal-alignment: right;
@@ -941,7 +941,7 @@ component PriceGroupSection {
                         width: root.table-col-w;
                         height: root.table-header-body-h;
                         text: @tr("输出");
-                        color: Theme.text_dim;
+                        color: Theme.text_label;
                         font-size: Theme.font_size_xs;
                         font-family: Theme.font_ui;
                         horizontal-alignment: right;
@@ -953,7 +953,7 @@ component PriceGroupSection {
                         width: root.table-col-w;
                         height: root.table-header-body-h;
                         text: @tr("缓存读");
-                        color: Theme.text_dim;
+                        color: Theme.text_label;
                         font-size: Theme.font_size_xs;
                         font-family: Theme.font_ui;
                         horizontal-alignment: right;
@@ -965,7 +965,7 @@ component PriceGroupSection {
                         width: root.table-col-w;
                         height: root.table-header-body-h;
                         text: @tr("缓存写 5m");
-                        color: Theme.text_dim;
+                        color: Theme.text_label;
                         font-size: Theme.font_size_xs;
                         font-family: Theme.font_ui;
                         horizontal-alignment: right;
@@ -977,7 +977,7 @@ component PriceGroupSection {
                         width: root.table-col-w;
                         height: root.table-header-body-h;
                         text: @tr("缓存写 1h");
-                        color: Theme.text_dim;
+                        color: Theme.text_label;
                         font-size: Theme.font_size_xs;
                         font-family: Theme.font_ui;
                         horizontal-alignment: right;
@@ -1013,7 +1013,7 @@ component PriceGroupSection {
                             width: root.table-tier-w;
                             height: parent.height;
                             text: tier.tier_label;
-                            color: Theme.text_dim;
+                            color: Theme.text_mid;
                             font-size: Theme.font_size_sm;
                             horizontal-alignment: left;
                         }
@@ -1024,7 +1024,7 @@ component PriceGroupSection {
                             width: root.table-sched-w;
                             height: parent.height;
                             text: @tr("高峰");
-                            color: Theme.text_dim;
+                            color: Theme.text_mid;
                             font-size: Theme.font_size_sm;
                             font-family: Theme.font_ui;
                             horizontal-alignment: left;
@@ -1048,7 +1048,7 @@ component PriceGroupSection {
                             width: root.table-col-w;
                             height: parent.height;
                             text: tier.output_max;
-                            color: Theme.text_dim;
+                            color: Theme.text_mid;
                             font-size: Theme.font_size_sm;
                             horizontal-alignment: right;
                             overflow: elide;
@@ -1120,7 +1120,7 @@ component PriceGroupSection {
                             width: root.table-sched-w;
                             height: parent.height;
                             text: @tr("空闲");
-                            color: Theme.text_dim;
+                            color: Theme.text_mid;
                             font-size: Theme.font_size_sm;
                             font-family: Theme.font_ui;
                             horizontal-alignment: left;
@@ -1133,7 +1133,7 @@ component PriceGroupSection {
                             width: root.table-col-w;
                             height: parent.height;
                             text: tier.off_peak_prices[0];
-                            color: Theme.text_dim;
+                            color: Theme.text_mid;
                             font-size: Theme.font_size_sm;
                             horizontal-alignment: right;
                             overflow: elide;
@@ -1144,7 +1144,7 @@ component PriceGroupSection {
                             width: root.table-col-w;
                             height: parent.height;
                             text: tier.off_peak_prices[1];
-                            color: Theme.text_dim;
+                            color: Theme.text_mid;
                             font-size: Theme.font_size_sm;
                             horizontal-alignment: right;
                             overflow: elide;
@@ -1155,7 +1155,7 @@ component PriceGroupSection {
                             width: root.table-col-w;
                             height: parent.height;
                             text: tier.off_peak_prices[2];
-                            color: Theme.text_dim;
+                            color: Theme.text_mid;
                             font-size: Theme.font_size_sm;
                             horizontal-alignment: right;
                             overflow: elide;
@@ -1166,7 +1166,7 @@ component PriceGroupSection {
                             width: root.table-col-w;
                             height: parent.height;
                             text: tier.off_peak_prices[3];
-                            color: Theme.text_dim;
+                            color: Theme.text_mid;
                             font-size: Theme.font_size_sm;
                             horizontal-alignment: right;
                             overflow: elide;
@@ -1177,7 +1177,7 @@ component PriceGroupSection {
                             width: root.table-col-w;
                             height: parent.height;
                             text: tier.off_peak_prices[4];
-                            color: Theme.text_dim;
+                            color: Theme.text_mid;
                             font-size: Theme.font_size_sm;
                             horizontal-alignment: right;
                             overflow: elide;
@@ -2759,7 +2759,7 @@ export component PricingView inherits Rectangle {
 
                                 CenterText {
                                     text: @tr("估算与指定");
-                                    color: Theme.text_dim;
+                                    color: Theme.text_mid;
                                     font-size: Theme.font_size_xs;
                                     font-family: Theme.font_ui;
                                     overflow: elide;
@@ -2804,7 +2804,7 @@ export component PricingView inherits Rectangle {
 
                             CenterText {
                                 text: @tr("价格表");
-                                color: Theme.text_dim;
+                                color: Theme.text_mid;
                                 font-size: Theme.font_size_xs;
                                 font-family: Theme.font_ui;
                             }

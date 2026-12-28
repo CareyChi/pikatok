@@ -57,7 +57,6 @@ slint::slint! {
         sample: string,
         before: string,
         header: bool,
-        dim: bool,
         right_aligned: bool,
     }
 
@@ -95,7 +94,7 @@ slint::slint! {
                     width: parent.width;
                     height: parent.height;
                     text: root.calibration_before ? cal.before : cal.sample;
-                    color: cal.header || cal.dim ? Theme.text_dim : Theme.text;
+                    color: cal.header ? Theme.text_label : Theme.text;
                     font-family: cal.header ? Theme.font_ui : Theme.font_mono;
                     font-size: cal.header ? Theme.font_size_xs : Theme.font_size_sm;
                     font-weight: Theme.font_weight_regular;
@@ -429,7 +428,6 @@ impl MeasuredCell {
         (common, row): (TextBox, TextBox),
         actual: InkBox,
         header: bool,
-        dim: bool,
         before: &str,
         align: TextHorizontalAlignment,
     ) -> Self {
@@ -444,7 +442,6 @@ impl MeasuredCell {
                 sample: if header { "HHH".into() } else { "888".into() },
                 before: before.into(),
                 header,
-                dim,
                 right_aligned: align == TextHorizontalAlignment::Right,
             },
         }
@@ -881,7 +878,6 @@ fn price_table_column_alignment() {
                 (h0_box, h0_box),
                 h0,
                 true,
-                true,
                 BLANK,
                 left,
             ));
@@ -893,7 +889,6 @@ fn price_table_column_alignment() {
                 (h0_box, d0_box),
                 d0,
                 false,
-                true,
                 BLANK,
                 left,
             ));
@@ -913,7 +908,6 @@ fn price_table_column_alignment() {
                     (h_box, h_box),
                     h,
                     true,
-                    true,
                     BLANK,
                     right,
                 ));
@@ -924,7 +918,6 @@ fn price_table_column_alignment() {
                     format!("列{col}-档位1"),
                     (h_box, d1_box),
                     d1,
-                    false,
                     false,
                     bg_t0[col],
                     right,
@@ -948,7 +941,6 @@ fn price_table_column_alignment() {
                     (h_box, d2_box),
                     d2,
                     false,
-                    false,
                     bg_t1[col],
                     right,
                 ));
@@ -968,7 +960,6 @@ fn price_table_column_alignment() {
                         (h_box, off_box),
                         doff,
                         false,
-                        true,
                         bg_off[col - 2],
                         right,
                     ));
