@@ -440,7 +440,10 @@ fn update_notice_all() {
     show_kind(&probe, "0.2.0", true);
     let _ = paint(&rig);
     assert_eq!(probe.get_notice_label(), "Automatic update to 0.2.0 failed");
-    let _ = step(&rig, 2820);
+    // 分段对齐各阶段终点：step 每次推进 8 ms，分段后进场、停留、离场分别在 160、2660、2820 ms 处采样
+    let _ = step(&rig, 160);
+    let _ = step(&rig, 2500);
+    let _ = step(&rig, 160);
     assert!(!probe.get_notice_visible());
     assert_eq!(finished.get(), 1, "失败气泡自然结束应触发 finished");
 
