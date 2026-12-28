@@ -3233,3 +3233,84 @@ fn fast_service_tier_resolves_by_builtin_provider_and_merges_identical_pair() {
     assert!(!errs.has_any(), "{errs:?}");
     assert_eq!(resaved_distinct.unwrap().groups, distinct.groups);
 }
+
+#[test]
+fn has_unsaved_edit_tracks_new_and_existing_drafts() {
+    use super::{BackgroundEvent, SnapshotReload};
+
+    let today = date(2026, 12, 28);
+    let builtin = sample_builtin_table();
+    let mut state = PricingState {
+        builtin: builtin.clone(),
+        effective: builtin.clone(),
+        selection: Selection::Model(builtin.models[0].id.clone()),
+        ..Default::default()
+    };
+    let mut reload = SnapshotReload::default();
+    assert!(!state.has_unsaved_edit());
+
+    // 新建：打开未改动不阻止；改动后阻止；改回原值不阻止；保存中阻止；取消后不阻止。
+    state.start_new_model(today);
+    assert!(!state.has_unsaved_edit());
+    state.editor.as_mut().unwrap().id = "new-model".into();
+    assert!(state.has_unsaved_edit());
+    state.editor.as_mut().unwrap().id.clear();
+    assert!(!state.has_unsaved_edit());
+    state.saving = true;
+    assert!(state.has_unsaved_edit());
+    state.saving = false;
+    state.cancel_edit();
+    assert!(!state.has_unsaved_edit());
+
+    // 新建：保存完成后不阻止。
+    state.start_new_model(today);
+    state.editor.as_mut().unwrap().id = "saved-model".into();
+    assert!(state.has_unsaved_edit());
+    assert!(reload.begin_save(&mut state));
+    assert!(state.has_unsaved_edit());
+    let edit_seq = state.edit_seq;
+    reload
+        .apply_event(
+            &mut state,
+            BackgroundEvent::Saved {
+                edit_seq,
+                result: Ok(Some("saved-model".into())),
+            },
+            today,
+        )
+        .unwrap();
+    assert!(!state.has_unsaved_edit());
+
+    // 编辑：打开未改动不阻止；改动价格组/档位后阻止；改回原值不阻止；取消或保存后不阻止。
+    state.selection = Selection::Model(builtin.models[0].id.clone());
+    state.start_edit_selected();
+    assert!(!state.has_unsaved_edit());
+    let original_input = state.editor.as_ref().unwrap().groups[0].tiers[0]
+        .input
+        .clone();
+    state.editor.as_mut().unwrap().groups[0].tiers[0].input = "99".into();
+    assert!(state.has_unsaved_edit());
+    state.editor.as_mut().unwrap().groups[0].tiers[0].input = original_input;
+    assert!(!state.has_unsaved_edit());
+    state.editor.as_mut().unwrap().provider = "other-provider".into();
+    assert!(state.has_unsaved_edit());
+    state.cancel_edit();
+    assert!(!state.has_unsaved_edit());
+
+    state.start_edit_selected();
+    state.editor.as_mut().unwrap().source_url = "https://example.com/pricing".into();
+    assert!(state.has_unsaved_edit());
+    assert!(reload.begin_save(&mut state));
+    let edit_seq = state.edit_seq;
+    reload
+        .apply_event(
+            &mut state,
+            BackgroundEvent::Saved {
+                edit_seq,
+                result: Ok(Some(builtin.models[0].id.clone())),
+            },
+            today,
+        )
+        .unwrap();
+    assert!(!state.has_unsaved_edit());
+}

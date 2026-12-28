@@ -18,6 +18,7 @@ use quota::{HttpClient, HttpRequest, HttpResponse, QuotaError, UreqClient};
 
 use crate::{
     bridge::SettingsFile,
+    logging::{Logger, log_update_opt},
     settings::{UpdateChannel, UpdateSettings, WindowSettings},
     update_check::{
         self, UpdateAvailable, UpdateCheckError, UpdateCheckOutcome,
@@ -197,27 +198,94 @@ pub enum RestartPage {
     Settings,
 }
 
+/// 最近一次静默自动更新失败的记录（仅存内存，供界面显示失败提示与原因）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoUpdateFailure {
+    pub version: String,
+    pub message: String,
+}
+
+/// 自动安装被阻止的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoUpdateBlock {
+    Disabled,
+    FailedThisRun,
+    Foreground,
+    IdleTooShort,
+    PanelOpen,
+    TrayMenuOpen,
+    HandoffBusy,
+    Importing,
+    AccountForm,
+    AccountConfirm,
+    ProfileForm,
+    ProfileConfirm,
+    ProfileSwitching,
+    PluginDialog,
+    PricingEditing,
+    Repricing,
+    Purging,
+}
+
+impl AutoUpdateBlock {
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Disabled => "自动更新未开启",
+            Self::FailedThisRun => "本次运行已失败过",
+            Self::Foreground => "主窗口在前台",
+            Self::IdleTooShort => "闲置时间不足",
+            Self::PanelOpen => "面板打开",
+            Self::TrayMenuOpen => "托盘菜单打开",
+            Self::HandoffBusy => "交接未完成",
+            Self::Importing => "导入中",
+            Self::AccountForm => "账户表单",
+            Self::AccountConfirm => "账户确认框",
+            Self::ProfileForm => "配置方案表单",
+            Self::ProfileConfirm => "配置方案确认框",
+            Self::ProfileSwitching => "配置切换",
+            Self::PluginDialog => "插件授权/清除确认/选择目录",
+            Self::PricingEditing => "定价编辑",
+            Self::Repricing => "重算",
+            Self::Purging => "清理",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct AutoUpdateSnapshot {
     pub presentation: RestartPresentation,
     pub geometry: WindowSettings,
     pub idle_for: Duration,
-    pub blocked: bool,
+    pub blocked: Option<AutoUpdateBlock>,
 }
 
 impl AutoUpdateSnapshot {
+    pub fn block_reason(&self) -> Option<AutoUpdateBlock> {
+        if let Some(reason) = self.blocked {
+            return Some(reason);
+        }
+        let required = if self.presentation == RestartPresentation::Hidden {
+            Duration::from_secs(120)
+        } else {
+            Duration::from_secs(600)
+        };
+        (self.idle_for < required).then_some(AutoUpdateBlock::IdleTooShort)
+    }
+
     pub fn eligible(&self) -> bool {
-        !self.blocked
-            && self.idle_for
-                >= if self.presentation == RestartPresentation::Hidden {
-                    Duration::from_secs(120)
-                } else {
-                    Duration::from_secs(600)
-                }
+        self.block_reason().is_none()
     }
 }
 
-type AutoUpdateGate = Arc<dyn Fn(UpdateChannel) -> Option<AutoUpdateSnapshot> + Send + Sync>;
+/// 自动更新门闩在界面线程采样后的返回结果。
+#[derive(Clone)]
+pub enum AutoUpdateGateOutcome {
+    Ready(AutoUpdateSnapshot),
+    Blocked(AutoUpdateBlock),
+    Unavailable,
+}
+
+type AutoUpdateGate = Arc<dyn Fn(UpdateChannel) -> AutoUpdateGateOutcome + Send + Sync>;
 type HandoffGeometrySource = Box<dyn Fn() -> Result<WindowSettings, String> + Send + Sync>;
 
 /// 更新服务调用错误。
@@ -259,6 +327,8 @@ pub struct UpdateServiceConfig {
     pub allow_self_update: bool,
     /// 本进程是否由更新交接启动。
     pub handoff: Option<StartupHandoff>,
+    /// 程序日志；测试可置 `None`。
+    pub logger: Option<Arc<Logger>>,
 }
 
 impl Default for UpdateServiceConfig {
@@ -276,6 +346,7 @@ impl Default for UpdateServiceConfig {
             simulate_update: false,
             allow_self_update: cfg!(windows),
             handoff: None,
+            logger: None,
         }
     }
 }
@@ -297,6 +368,7 @@ struct UpdateCandidate {
 struct Shared {
     state: RwLock<UpdateState>,
     available: RwLock<Availability>,
+    auto_failure: RwLock<Option<AutoUpdateFailure>>,
     channel: RwLock<UpdateChannel>,
     listeners: Mutex<Vec<ChangeListener>>,
     handoff_ready: Mutex<Option<HandoffReadyListener>>,
@@ -307,6 +379,7 @@ struct Shared {
     handoff_geometry_source: OnceLock<HandoffGeometrySource>,
     allow_self_update: bool,
     handoff: Option<StartupHandoff>,
+    logger: Option<Arc<Logger>>,
 }
 
 impl Shared {
@@ -375,22 +448,57 @@ impl Shared {
         }
     }
 
-    fn set_state(&self, next: UpdateState) {
+    fn auto_failure(&self) -> Option<AutoUpdateFailure> {
+        self.auto_failure
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn set_auto_failure(&self, failure: Option<AutoUpdateFailure>) -> bool {
+        let mut guard = self
+            .auto_failure
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard == failure {
+            return false;
+        }
+        *guard = failure;
+        true
+    }
+
+    fn clear_auto_failure_if_different(&self, version: &str) -> bool {
+        let mut guard = self
+            .auto_failure
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .as_ref()
+            .is_some_and(|failure| failure.version != version)
+        {
+            *guard = None;
+            return true;
+        }
+        false
+    }
+
+    fn set_state(&self, next: UpdateState) -> bool {
         let notify = {
             let mut guard = match self.state.write() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
             if *guard == next {
-                return;
+                return false;
             }
             *guard = next;
             guard.clone()
         };
         if self.silent_update.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         self.notify(&notify);
+        true
     }
 
     fn notify(&self, notify: &UpdateState) {
@@ -444,6 +552,16 @@ impl UpdateControl {
     /// 获取最近一次发现的可更新版本（失败时保留，供标题栏维持 New 标签与重试）。
     pub fn available(&self) -> Option<UpdateAvailable> {
         self.shared.available()
+    }
+
+    /// 获取最近一次静默自动更新失败记录。
+    pub fn auto_failure(&self) -> Option<AutoUpdateFailure> {
+        self.shared.auto_failure()
+    }
+
+    /// 获取更新服务关联的程序日志句柄。
+    pub fn logger(&self) -> Option<Arc<Logger>> {
+        self.shared.logger.clone()
     }
 
     /// 本进程是否由更新交接启动。
@@ -504,7 +622,7 @@ impl UpdateControl {
     // 仅 Windows 界面注册。门闩必须在每次调用时取得当前界面状态。
     pub fn set_auto_gate(
         &self,
-        gate: impl Fn(UpdateChannel) -> Option<AutoUpdateSnapshot> + Send + Sync + 'static,
+        gate: impl Fn(UpdateChannel) -> AutoUpdateGateOutcome + Send + Sync + 'static,
     ) {
         let _ = self.shared.auto_gate.set(Arc::new(gate));
     }
@@ -600,6 +718,11 @@ impl UpdateHandle {
     /// 获取最近一次发现的可更新版本。
     pub fn available(&self) -> Option<UpdateAvailable> {
         self.control.available()
+    }
+
+    /// 获取最近一次静默自动更新失败记录。
+    pub fn auto_failure(&self) -> Option<AutoUpdateFailure> {
+        self.control.auto_failure()
     }
 
     /// 本进程是否由更新交接启动。
@@ -947,6 +1070,7 @@ fn spawn_with_interval<O: UpdateOps>(
     let shared = Arc::new(Shared {
         state: RwLock::new(UpdateState::Idle),
         available: RwLock::new(Availability::default()),
+        auto_failure: RwLock::new(None),
         channel: RwLock::new(config.settings.channel_for(&config.current_version)),
         listeners: Mutex::new(Vec::new()),
         handoff_ready: Mutex::new(None),
@@ -957,6 +1081,7 @@ fn spawn_with_interval<O: UpdateOps>(
         handoff_geometry_source: OnceLock::new(),
         allow_self_update: config.allow_self_update,
         handoff: config.handoff.clone(),
+        logger: config.logger.clone(),
     });
     let worker_shared = Arc::clone(&shared);
     let thread = thread::Builder::new()
@@ -975,6 +1100,7 @@ fn spawn_with_interval<O: UpdateOps>(
             let mut rescheduled_during_flight = false;
             let mut deadline = Some(last_check_started + interval);
             let mut auto_failures = HashSet::new();
+            let mut last_auto_block: Option<AutoUpdateBlock> = None;
             loop {
                 let command = if let Some(command) = pending.pop_front() {
                     command
@@ -1016,16 +1142,40 @@ fn spawn_with_interval<O: UpdateOps>(
                         if (channel_changed || simulation_disabled)
                             && !worker_shared.state().is_updating()
                         {
+                            last_auto_block = None;
+                            let failure_changed = worker_shared.set_auto_failure(None);
                             worker_shared.invalidate_available();
                             if !worker_shared.state().is_busy() {
-                                worker_shared.set_state(UpdateState::Idle);
+                                let notified = worker_shared.set_state(UpdateState::Idle);
+                                if failure_changed
+                                    && !notified
+                                    && !worker_shared.silent_update.load(Ordering::Acquire)
+                                {
+                                    worker_shared.notify(&worker_shared.state());
+                                }
+                            } else if failure_changed
+                                && !worker_shared.silent_update.load(Ordering::Acquire)
+                            {
+                                worker_shared.notify(&worker_shared.state());
                             }
                         }
                     }
                     Command::PeriodicFinished(result) => {
                         if let Some((_, Some(owner))) = flight.take() {
                             let simulate = simulate_update && matches!(owner, CheckKind::Manual(_));
-                            apply_check_result(&worker_shared, &ops, owner, result.resolve(simulate));
+                            apply_check_result(
+                                &worker_shared,
+                                &ops,
+                                config.logger.as_deref(),
+                                owner,
+                                result.resolve(simulate),
+                            );
+                            if !worker_shared
+                                .available()
+                                .is_some_and(|item| item.asset.is_some())
+                            {
+                                last_auto_block = None;
+                            }
                             if rescheduled_during_flight {
                                 rescheduled_during_flight = false;
                             } else {
@@ -1071,7 +1221,19 @@ fn spawn_with_interval<O: UpdateOps>(
                             worker_shared.set_state(UpdateState::Checking);
                             last_check_started = Instant::now();
                             let result = ops.check(channel, &config.current_version, &config.os, &config.arch, simulate_update);
-                            apply_check_result(&worker_shared, &ops, kind, result);
+                            apply_check_result(
+                                &worker_shared,
+                                &ops,
+                                config.logger.as_deref(),
+                                kind,
+                                result,
+                            );
+                            if !worker_shared
+                                .available()
+                                .is_some_and(|item| item.asset.is_some())
+                            {
+                                last_auto_block = None;
+                            }
                             deadline = Some(Instant::now() + interval);
                         }
                     }
@@ -1086,6 +1248,8 @@ fn spawn_with_interval<O: UpdateOps>(
                         if let Some((_, owner)) = &mut flight {
                             *owner = None;
                         }
+                        last_auto_block = None;
+                        let _ = worker_shared.set_auto_failure(None);
                         run_update(&worker_shared, &ops, &config, settings.channel_for(&config.current_version), candidate.update, None, || {
                             // 下载与安装在此线程执行，交接前取走期间收到的最新几何。
                             for command in rx.try_iter() {
@@ -1104,24 +1268,59 @@ fn spawn_with_interval<O: UpdateOps>(
                     }
                     Command::TryAutomatic => {
                         if !config.allow_self_update || simulate_update
-                            || !settings.automatic_for(&config.current_version)
                             || worker_shared.state().is_busy()
                         {
                             continue;
                         }
                         let channel = settings.channel_for(&config.current_version);
-                        let Some(candidate) = worker_shared.candidate() else { continue };
-                        if candidate.update.channel != channel
-                            || auto_failures.contains(&candidate.update.version)
-                        {
+                        let Some(candidate) = worker_shared.candidate() else {
+                            last_auto_block = None;
+                            continue;
+                        };
+                        if candidate.update.channel != channel || candidate.update.asset.is_none() {
+                            last_auto_block = None;
+                            continue;
+                        }
+                        let record_block = |last: &mut Option<AutoUpdateBlock>,
+                                            reason: AutoUpdateBlock| {
+                            if *last != Some(reason) {
+                                *last = Some(reason);
+                                log_update_opt(
+                                    config.logger.as_deref(),
+                                    &format!(
+                                        "自动安装被阻止（{}）：{}",
+                                        candidate.update.version,
+                                        reason.reason()
+                                    ),
+                                );
+                            }
+                        };
+                        if !settings.automatic_for(&config.current_version) {
+                            record_block(&mut last_auto_block, AutoUpdateBlock::Disabled);
+                            continue;
+                        }
+                        if auto_failures.contains(&candidate.update.version) {
+                            record_block(&mut last_auto_block, AutoUpdateBlock::FailedThisRun);
                             continue;
                         }
                         let Some(gate) = worker_shared.auto_gate.get() else { continue };
-                        if !gate(channel).is_some_and(|snapshot| snapshot.eligible())
-                            || worker_shared.update_queued.swap(true, Ordering::SeqCst)
-                        {
+                        match gate(channel) {
+                            AutoUpdateGateOutcome::Unavailable => continue,
+                            AutoUpdateGateOutcome::Blocked(reason) => {
+                                record_block(&mut last_auto_block, reason);
+                                continue;
+                            }
+                            AutoUpdateGateOutcome::Ready(snapshot) => {
+                                if let Some(reason) = snapshot.block_reason() {
+                                    record_block(&mut last_auto_block, reason);
+                                    continue;
+                                }
+                            }
+                        }
+                        if worker_shared.update_queued.swap(true, Ordering::SeqCst) {
                             continue;
                         }
+                        last_auto_block = None;
                         if let Some((_, owner)) = &mut flight {
                             *owner = None;
                         }
@@ -1130,8 +1329,12 @@ fn spawn_with_interval<O: UpdateOps>(
                         let available = candidate.update;
                         run_update(&worker_shared, &ops, &config, channel, available.clone(), Some(gate.as_ref()), || None);
                         let result = worker_shared.state();
-                        if matches!(result, UpdateState::Failed { .. }) {
+                        if let UpdateState::Failed { message, .. } = &result {
                             auto_failures.insert(available.version.clone());
+                            worker_shared.set_auto_failure(Some(AutoUpdateFailure {
+                                version: available.version.clone(),
+                                message: message.clone(),
+                            }));
                         }
                         if !matches!(result, UpdateState::Restarting { .. }) {
                             worker_shared.set_state(UpdateState::Available(available));
@@ -1155,39 +1358,74 @@ fn spawn_with_interval<O: UpdateOps>(
     })
 }
 
+fn check_kind_label(kind: CheckKind) -> &'static str {
+    match kind {
+        CheckKind::Startup => "启动检查",
+        CheckKind::Manual(_) => "手动检查",
+        CheckKind::Periodic => "周期检查",
+    }
+}
+
 fn apply_check_result<O: UpdateOps>(
     shared: &Shared,
     ops: &O,
+    logger: Option<&Logger>,
     kind: CheckKind,
     result: Result<UpdateCheckOutcome, UpdateCheckError>,
 ) {
+    let label = check_kind_label(kind);
     match result {
         Ok(UpdateCheckOutcome::Available(available)) => {
+            log_update_opt(
+                logger,
+                &format!("{label}：发现新版本 {}", available.version),
+            );
+            let failure_changed = shared.clear_auto_failure_if_different(&available.version);
             shared.set_available(Some(available.clone()));
-            shared.set_state(UpdateState::Available(available));
+            let notified = shared.set_state(UpdateState::Available(available));
+            if failure_changed && !notified && !shared.silent_update.load(Ordering::Acquire) {
+                shared.notify(&shared.state());
+            }
         }
         Ok(UpdateCheckOutcome::UpToDate) => {
+            log_update_opt(logger, &format!("{label}：已是最新"));
+            let failure_changed = shared.set_auto_failure(None);
             shared.set_available(None);
-            shared.set_state(UpdateState::UpToDate {
+            let notified = shared.set_state(UpdateState::UpToDate {
                 checked_at: ops.now(),
                 no_release: false,
             });
+            if failure_changed && !notified && !shared.silent_update.load(Ordering::Acquire) {
+                shared.notify(&shared.state());
+            }
         }
         Ok(UpdateCheckOutcome::NoRelease) => {
+            log_update_opt(logger, &format!("{label}：暂无可用版本"));
+            let failure_changed = shared.set_auto_failure(None);
             shared.set_available(None);
-            shared.set_state(UpdateState::UpToDate {
+            let notified = shared.set_state(UpdateState::UpToDate {
                 checked_at: ops.now(),
                 no_release: true,
             });
+            if failure_changed && !notified && !shared.silent_update.load(Ordering::Acquire) {
+                shared.notify(&shared.state());
+            }
         }
-        Err(error) => match kind {
-            CheckKind::Manual(_) => shared.set_state(UpdateState::Failed {
-                stage: UpdateStage::Check,
-                message: error.to_string(),
-            }),
-            CheckKind::Startup => shared.set_state(UpdateState::Idle),
-            CheckKind::Periodic => {}
-        },
+        Err(error) => {
+            log_update_opt(logger, &format!("{label}失败：{error}"));
+            match kind {
+                CheckKind::Manual(_) => {
+                    shared.set_state(UpdateState::Failed {
+                        stage: UpdateStage::Check,
+                        message: error.to_string(),
+                    });
+                }
+                CheckKind::Startup => {
+                    shared.set_state(UpdateState::Idle);
+                }
+                CheckKind::Periodic => {}
+            }
+        }
     }
 }
 
@@ -1197,19 +1435,31 @@ fn run_update<O: UpdateOps>(
     config: &UpdateServiceConfig,
     current_channel: UpdateChannel,
     available: UpdateAvailable,
-    auto_gate: Option<&(dyn Fn(UpdateChannel) -> Option<AutoUpdateSnapshot> + Send + Sync)>,
+    auto_gate: Option<&(dyn Fn(UpdateChannel) -> AutoUpdateGateOutcome + Send + Sync)>,
     latest_geometry: impl FnOnce() -> Option<WindowSettings>,
 ) {
+    let mode = if auto_gate.is_some() {
+        "自动更新"
+    } else {
+        "手动更新"
+    };
+    let logger = config.logger.as_deref();
     if available.channel != current_channel {
+        let message = UpdateServiceError::ChannelMismatch.to_string();
+        log_update_opt(
+            logger,
+            &format!("{mode}失败（检查阶段，未修改旧版本）：{message}"),
+        );
         shared.set_state(UpdateState::Failed {
             stage: UpdateStage::Check,
-            message: UpdateServiceError::ChannelMismatch.to_string(),
+            message,
         });
         return;
     }
     shared.set_available(Some(available.clone()));
     let version = available.version.clone();
     let total = available.asset.as_ref().map_or(0, |asset| asset.size);
+    log_update_opt(logger, &format!("{mode}开始：{version}"));
 
     shared.set_state(UpdateState::Downloading {
         version: version.clone(),
@@ -1221,9 +1471,14 @@ fn run_update<O: UpdateOps>(
 
     #[cfg(windows)]
     if let Err(error) = update_check::apply::verify_update_paths(&config.temp_dir) {
+        let message = format!("暂存目录无效：{error}");
+        log_update_opt(
+            logger,
+            &format!("{mode}失败（下载阶段，未修改旧版本）：{message}"),
+        );
         shared.set_state(UpdateState::Failed {
             stage: UpdateStage::Download,
-            message: format!("暂存目录无效：{error}"),
+            message,
         });
         return;
     }
@@ -1243,22 +1498,32 @@ fn run_update<O: UpdateOps>(
 
     let package_dir = match ops.download(&available, &staging_dir, &mut on_progress, &shared.cancel)
     {
-        Ok(dir) => dir,
+        Ok(dir) => {
+            log_update_opt(logger, &format!("{mode}下载完成：{version}"));
+            dir
+        }
         Err(DownloadError::Cancelled) => {
+            log_update_opt(logger, &format!("{mode}已取消：{version}"));
             // ui.md §4.9：用户取消不提示，恢复到可用状态保留 New 标签。
             shared.set_state(UpdateState::Available(available));
             return;
         }
         Err(error) => {
+            let message = error.to_string();
+            log_update_opt(
+                logger,
+                &format!("{mode}失败（下载阶段，未修改旧版本）：{message}"),
+            );
             shared.set_state(UpdateState::Failed {
                 stage: UpdateStage::Download,
-                message: error.to_string(),
+                message,
             });
             return;
         }
     };
 
     if shared.cancel.load(Ordering::SeqCst) {
+        log_update_opt(logger, &format!("{mode}已取消：{version}"));
         let _ = fs::remove_dir_all(&package_dir);
         shared.set_state(UpdateState::Available(available));
         return;
@@ -1270,18 +1535,51 @@ fn run_update<O: UpdateOps>(
         .join(format!("backup-{}-{seq}", std::process::id()));
     if let Err(error) = fs::create_dir(&backup_dir) {
         let _ = fs::remove_dir_all(&package_dir);
+        let message = format!("创建备份目录失败：{error}");
+        log_update_opt(
+            logger,
+            &format!("{mode}失败（安装阶段，未修改旧版本）：{message}"),
+        );
         shared.set_state(UpdateState::Failed {
             stage: UpdateStage::Install,
-            message: format!("创建备份目录失败：{error}"),
+            message,
         });
         return;
     }
 
     // 下载后在作出任何替换之前重新取界面快照；前台或事务繁忙就放弃本次。
     let restore = match auto_gate {
-        Some(gate) => match gate(current_channel).filter(|snapshot| snapshot.eligible()) {
-            Some(snapshot) => Some(snapshot),
-            None => {
+        Some(gate) => match gate(current_channel) {
+            AutoUpdateGateOutcome::Ready(snapshot) => match snapshot.block_reason() {
+                None => Some(snapshot),
+                Some(reason) => {
+                    log_update_opt(
+                        logger,
+                        &format!("自动更新放弃（{version}）：{}", reason.reason()),
+                    );
+                    let _ = fs::remove_dir_all(&package_dir);
+                    let _ = fs::remove_dir(&backup_dir);
+                    remove_empty_update_dirs(&config.temp_dir);
+                    shared.set_state(UpdateState::Available(available));
+                    return;
+                }
+            },
+            AutoUpdateGateOutcome::Blocked(reason) => {
+                log_update_opt(
+                    logger,
+                    &format!("自动更新放弃（{version}）：{}", reason.reason()),
+                );
+                let _ = fs::remove_dir_all(&package_dir);
+                let _ = fs::remove_dir(&backup_dir);
+                remove_empty_update_dirs(&config.temp_dir);
+                shared.set_state(UpdateState::Available(available));
+                return;
+            }
+            AutoUpdateGateOutcome::Unavailable => {
+                log_update_opt(
+                    logger,
+                    &format!("自动更新放弃（{version}）：无法确认界面状态"),
+                );
                 let _ = fs::remove_dir_all(&package_dir);
                 let _ = fs::remove_dir(&backup_dir);
                 remove_empty_update_dirs(&config.temp_dir);
@@ -1294,26 +1592,37 @@ fn run_update<O: UpdateOps>(
     shared.set_state(UpdateState::Installing {
         version: version.clone(),
     });
+    log_update_opt(logger, &format!("{mode}开始安装：{version}"));
 
     let receipt = match ops.install(&package_dir, &config.install_dir, &backup_dir) {
         Ok(receipt) => receipt,
         Err(failure) => {
-            let message = match failure.rollback {
-                RollbackStatus::NotMoved | RollbackStatus::RolledBack => {
+            let (restored, message) = match failure.rollback {
+                RollbackStatus::NotMoved => {
                     let _ = fs::remove_dir_all(&package_dir);
                     let _ = fs::remove_dir_all(&backup_dir);
-                    failure.message
+                    ("未修改旧版本", failure.message)
+                }
+                RollbackStatus::RolledBack => {
+                    let _ = fs::remove_dir_all(&package_dir);
+                    let _ = fs::remove_dir_all(&backup_dir);
+                    ("已恢复旧版本", failure.message)
                 }
                 #[cfg(any(windows, test))]
-                RollbackStatus::RollbackFailed => {
+                RollbackStatus::RollbackFailed => (
+                    "恢复旧版本失败",
                     format!(
                         "{}；备份已保留在：{}；解压目录：{}",
                         failure.message,
                         backup_dir.display(),
                         package_dir.display()
-                    )
-                }
+                    ),
+                ),
             };
+            log_update_opt(
+                logger,
+                &format!("{mode}失败（安装阶段，{restored}）：{message}"),
+            );
             shared.set_state(UpdateState::Failed {
                 stage: UpdateStage::Install,
                 message,
@@ -1353,9 +1662,13 @@ fn run_update<O: UpdateOps>(
             message: format!("保存更新窗口几何失败：{error}"),
             rollback: RollbackStatus::NotMoved,
         })
-        .and_then(|()| ops.handoff(&receipt, &config.current_version, &version, presentation));
+        .and_then(|()| {
+            log_update_opt(logger, &format!("{mode}启动新进程：{version}"));
+            ops.handoff(&receipt, &config.current_version, &version, presentation)
+        });
     match handoff {
         Ok(()) => {
+            log_update_opt(logger, &format!("{mode}新进程已就绪：{version}"));
             let _ = fs::remove_dir_all(&package_dir);
             let listener = shared.handoff_ready.lock().unwrap().take();
             if let Some(listener) = listener {
@@ -1364,37 +1677,43 @@ fn run_update<O: UpdateOps>(
         }
         Err(failure) => {
             config.settings_file.clear_handoff_geometry();
-            let message = match failure.rollback {
+            let (restored, message) = match failure.rollback {
                 RollbackStatus::RolledBack => {
                     let _ = fs::remove_dir_all(&package_dir);
                     let _ = fs::remove_dir_all(&backup_dir);
-                    failure.message
+                    ("已恢复旧版本", failure.message)
                 }
                 #[cfg(any(windows, test))]
-                RollbackStatus::RollbackFailed => {
+                RollbackStatus::RollbackFailed => (
+                    "恢复旧版本失败",
                     format!(
                         "{}；备份已保留在：{}；解压目录：{}",
                         failure.message,
                         backup_dir.display(),
                         package_dir.display()
-                    )
-                }
+                    ),
+                ),
                 RollbackStatus::NotMoved => match ops.rollback(&receipt) {
                     Ok(()) => {
                         let _ = fs::remove_dir_all(&package_dir);
                         let _ = fs::remove_dir_all(&backup_dir);
-                        failure.message
+                        ("已恢复旧版本", failure.message)
                     }
-                    Err(rollback_err) => {
+                    Err(rollback_err) => (
+                        "恢复旧版本失败",
                         format!(
                             "{}；回滚失败：{rollback_err}；备份已保留在：{}；解压目录：{}",
                             failure.message,
                             backup_dir.display(),
                             package_dir.display()
-                        )
-                    }
+                        ),
+                    ),
                 },
             };
+            log_update_opt(
+                logger,
+                &format!("{mode}失败（交接阶段，{restored}）：{message}"),
+            );
             shared.set_state(UpdateState::Failed {
                 stage: UpdateStage::Handoff,
                 message,
@@ -1662,6 +1981,7 @@ mod tests {
             simulate_update: false,
             allow_self_update: true,
             handoff: None,
+            logger: None,
         }
     }
 
@@ -1831,12 +2151,15 @@ mod tests {
                 presentation,
                 geometry: WindowSettings::default(),
                 idle_for: Duration::from_secs(seconds - 1),
-                blocked: false,
+                blocked: None,
             };
+            assert_eq!(state.block_reason(), Some(AutoUpdateBlock::IdleTooShort));
             assert!(!state.eligible());
             state.idle_for += Duration::from_secs(1);
+            assert_eq!(state.block_reason(), None);
             assert!(state.eligible());
-            state.blocked = true;
+            state.blocked = Some(AutoUpdateBlock::AccountForm);
+            assert_eq!(state.block_reason(), Some(AutoUpdateBlock::AccountForm));
             assert!(!state.eligible());
         }
     }
@@ -1875,12 +2198,16 @@ mod tests {
         control.set_auto_gate(move |_| {
             let call = gates.fetch_add(1, Ordering::SeqCst);
             // 首轮下载结束时回到前台；第二轮满足闲置，实际安装失败。
-            (call != 1).then_some(AutoUpdateSnapshot {
-                presentation: RestartPresentation::Hidden,
-                geometry: WindowSettings::default(),
-                idle_for: Duration::from_secs(120),
-                blocked: false,
-            })
+            if call == 1 {
+                AutoUpdateGateOutcome::Blocked(AutoUpdateBlock::Foreground)
+            } else {
+                AutoUpdateGateOutcome::Ready(AutoUpdateSnapshot {
+                    presentation: RestartPresentation::Hidden,
+                    geometry: WindowSettings::default(),
+                    idle_for: Duration::from_secs(120),
+                    blocked: None,
+                })
+            }
         });
         handle.trigger_auto_check().unwrap();
         collect_until(&states, |state| matches!(state, UpdateState::Available(_)));
@@ -3329,5 +3656,290 @@ mod tests {
         ));
 
         handle.stop().unwrap();
+    }
+
+    fn read_today_log(data_dir: &Path) -> String {
+        let path = data_dir
+            .join("logs")
+            .join(format!("{}.log", jiff::Zoned::now().date()));
+        fs::read_to_string(path).unwrap_or_default()
+    }
+
+    #[test]
+    fn auto_failure_is_recorded_retained_cleared_and_not_set_on_abandonment() {
+        let temp = TempDir::new();
+        let mut config = test_config(&temp);
+        config.settings.automatic = true;
+        let v1 = sample_available("0.2.0");
+        let v2 = sample_available("0.3.0");
+        let (respond, outcomes) = unbounded();
+        let (downloaded, downloads) = unbounded();
+        let gate_phase = Arc::new(AtomicUsize::new(0));
+        let gate_phase_clone = Arc::clone(&gate_phase);
+        let mut ops = FakeOps::new();
+        ops.check_fn =
+            Box::new(move |_, _, _, _, _| outcomes.recv_timeout(Duration::from_secs(3)).unwrap());
+        ops.download_fn = Box::new(move |_, staging, _, _| {
+            let dir = staging.join("pkg");
+            fs::create_dir_all(&dir).unwrap();
+            downloaded.send(()).unwrap();
+            Ok(dir)
+        });
+        ops.install_fn = Box::new(|_, _, _| {
+            Err(StepFailure {
+                message: "写入安装目录失败".into(),
+                rollback: RollbackStatus::RolledBack,
+            })
+        });
+
+        let handle = spawn_with_ops(config, ops).unwrap();
+        let states = attach_recorder(&handle);
+        let control = handle.control();
+        let observed_failures = Arc::new(Mutex::new(Vec::new()));
+        let observed_clone = Arc::clone(&observed_failures);
+        let control_for_listener = control.clone();
+        control.on_change(Box::new(move |_| {
+            observed_clone
+                .lock()
+                .unwrap()
+                .push(control_for_listener.auto_failure());
+        }));
+        control.set_auto_gate(move |_| {
+            let step = gate_phase_clone.fetch_add(1, Ordering::SeqCst);
+            if step == 1 {
+                // 第一次下载完成后的二次校验被前台打断 -> 放弃，不算失败。
+                AutoUpdateGateOutcome::Blocked(AutoUpdateBlock::Foreground)
+            } else {
+                AutoUpdateGateOutcome::Ready(AutoUpdateSnapshot {
+                    presentation: RestartPresentation::Hidden,
+                    geometry: WindowSettings::default(),
+                    idle_for: Duration::from_secs(120),
+                    blocked: None,
+                })
+            }
+        });
+
+        // 1. 检查发现 v1
+        respond
+            .send(Ok(UpdateCheckOutcome::Available(v1.clone())))
+            .unwrap();
+        handle.trigger_auto_check().unwrap();
+        collect_until(&states, |s| matches!(s, UpdateState::Available(_)));
+        assert_eq!(control.auto_failure(), None);
+
+        // 2. 自动安装放弃：不算失败，不写入 auto_failure
+        control.try_automatic();
+        downloads.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            states.recv_timeout(Duration::from_secs(3)).unwrap(),
+            UpdateState::Available(v1.clone())
+        );
+        assert_eq!(control.auto_failure(), None);
+
+        // 3. 自动安装失败：回到 Available，先写 auto_failure 再通知
+        observed_failures.lock().unwrap().clear();
+        control.try_automatic();
+        downloads.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            states.recv_timeout(Duration::from_secs(3)).unwrap(),
+            UpdateState::Available(v1.clone())
+        );
+        let expected = Some(AutoUpdateFailure {
+            version: "0.2.0".into(),
+            message: "写入安装目录失败".into(),
+        });
+        assert_eq!(control.auto_failure(), expected);
+        assert_eq!(observed_failures.lock().unwrap().last(), Some(&expected));
+
+        // 4. 再次检查仍返回同一版本 -> 保留失败记录
+        respond
+            .send(Ok(UpdateCheckOutcome::Available(v1.clone())))
+            .unwrap();
+        handle.check_now(UpdateChannel::Release).unwrap();
+        collect_until(&states, |s| matches!(s, UpdateState::Available(_)));
+        assert_eq!(control.auto_failure(), expected);
+
+        // 5. 发现其他版本 -> 清除失败记录
+        respond
+            .send(Ok(UpdateCheckOutcome::Available(v2.clone())))
+            .unwrap();
+        handle.check_now(UpdateChannel::Release).unwrap();
+        collect_until(
+            &states,
+            |s| matches!(s, UpdateState::Available(a) if a.version == "0.3.0"),
+        );
+        assert_eq!(control.auto_failure(), None);
+
+        // 6. 再次触发 v2 自动更新失败，再验证 UpToDate 清除
+        control.try_automatic();
+        downloads.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            states.recv_timeout(Duration::from_secs(3)).unwrap(),
+            UpdateState::Available(v2.clone())
+        );
+        assert!(control.auto_failure().is_some());
+        respond.send(Ok(UpdateCheckOutcome::UpToDate)).unwrap();
+        handle.check_now(UpdateChannel::Release).unwrap();
+        collect_until(&states, |s| {
+            matches!(
+                s,
+                UpdateState::UpToDate {
+                    no_release: false,
+                    ..
+                }
+            )
+        });
+        assert_eq!(control.auto_failure(), None);
+
+        // 7. 发现新版本 v3 -> 自动失败 -> NoRelease 清除
+        let v3 = sample_available("0.4.0");
+        respond
+            .send(Ok(UpdateCheckOutcome::Available(v3.clone())))
+            .unwrap();
+        handle.check_now(UpdateChannel::Release).unwrap();
+        collect_until(
+            &states,
+            |s| matches!(s, UpdateState::Available(a) if a.version == "0.4.0"),
+        );
+        control.try_automatic();
+        downloads.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            states.recv_timeout(Duration::from_secs(3)).unwrap(),
+            UpdateState::Available(v3.clone())
+        );
+        assert!(control.auto_failure().is_some());
+        respond.send(Ok(UpdateCheckOutcome::NoRelease)).unwrap();
+        handle.check_now(UpdateChannel::Release).unwrap();
+        collect_until(&states, |s| {
+            matches!(
+                s,
+                UpdateState::UpToDate {
+                    no_release: true,
+                    ..
+                }
+            )
+        });
+        assert_eq!(control.auto_failure(), None);
+
+        // 8. 发现新版本 v4 -> 自动失败 -> 手动更新开始即清除
+        let v4 = sample_available("0.5.0");
+        respond
+            .send(Ok(UpdateCheckOutcome::Available(v4.clone())))
+            .unwrap();
+        handle.check_now(UpdateChannel::Release).unwrap();
+        collect_until(
+            &states,
+            |s| matches!(s, UpdateState::Available(a) if a.version == "0.5.0"),
+        );
+        control.try_automatic();
+        downloads.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            states.recv_timeout(Duration::from_secs(3)).unwrap(),
+            UpdateState::Available(v4)
+        );
+        assert!(control.auto_failure().is_some());
+        handle.start_update().unwrap();
+        collect_until(&states, |s| matches!(s, UpdateState::Failed { .. }));
+        assert_eq!(control.auto_failure(), None);
+
+        handle.stop().unwrap();
+    }
+
+    #[test]
+    fn update_log_deduplicates_block_reasons_and_records_lifecycle() {
+        let temp = TempDir::new();
+        let logger = Arc::new(Logger::init(temp.path()).unwrap());
+        let mut config = test_config(&temp);
+        config.settings.automatic = true;
+        config.logger = Some(Arc::clone(&logger));
+        let v1 = sample_available("0.2.0");
+        let (respond, outcomes) = unbounded();
+        let gate_state = Arc::new(Mutex::new(AutoUpdateGateOutcome::Blocked(
+            AutoUpdateBlock::Foreground,
+        )));
+        let gate_state_clone = Arc::clone(&gate_state);
+        let mut ops = FakeOps::new();
+        ops.check_fn =
+            Box::new(move |_, _, _, _, _| outcomes.recv_timeout(Duration::from_secs(3)).unwrap());
+        ops.install_fn = Box::new(|_, _, _| {
+            Err(StepFailure {
+                message: "模拟替换失败\n第二行详情".into(),
+                rollback: RollbackStatus::RolledBack,
+            })
+        });
+
+        let handle = spawn_with_ops(config, ops).unwrap();
+        let states = attach_recorder(&handle);
+        let control = handle.control();
+        control.set_auto_gate(move |_| gate_state_clone.lock().unwrap().clone());
+
+        respond
+            .send(Ok(UpdateCheckOutcome::Available(v1.clone())))
+            .unwrap();
+        handle.trigger_auto_check().unwrap();
+        collect_until(&states, |s| matches!(s, UpdateState::Available(_)));
+
+        // 相同原因连续触发多次只记一条。
+        for _ in 0..3 {
+            control.tx.send(Command::TryAutomatic).unwrap();
+        }
+        // 切换原因后记一条新原因。
+        *gate_state.lock().unwrap() = AutoUpdateGateOutcome::Ready(AutoUpdateSnapshot {
+            presentation: RestartPresentation::Hidden,
+            geometry: WindowSettings::default(),
+            idle_for: Duration::from_secs(120),
+            blocked: Some(AutoUpdateBlock::AccountForm),
+        });
+        control.tx.send(Command::TryAutomatic).unwrap();
+        control.tx.send(Command::TryAutomatic).unwrap();
+
+        // 变为最新后重置“上次原因”，再次发现新版本时同一原因可再次记录。
+        respond.send(Ok(UpdateCheckOutcome::UpToDate)).unwrap();
+        handle.check_now(UpdateChannel::Release).unwrap();
+        collect_until(&states, |s| matches!(s, UpdateState::UpToDate { .. }));
+        respond
+            .send(Ok(UpdateCheckOutcome::Available(v1.clone())))
+            .unwrap();
+        handle.check_now(UpdateChannel::Release).unwrap();
+        collect_until(&states, |s| matches!(s, UpdateState::Available(_)));
+        control.tx.send(Command::TryAutomatic).unwrap();
+
+        // 放行并触发安装失败，核对开始、下载完成、开始安装、失败阶段与已恢复旧版本。
+        *gate_state.lock().unwrap() = AutoUpdateGateOutcome::Ready(AutoUpdateSnapshot {
+            presentation: RestartPresentation::Hidden,
+            geometry: WindowSettings::default(),
+            idle_for: Duration::from_secs(120),
+            blocked: None,
+        });
+        control.tx.send(Command::TryAutomatic).unwrap();
+        collect_until(&states, |s| matches!(s, UpdateState::Available(_)));
+        // 同版本再次尝试应记录“本次运行已失败过”。
+        control.tx.send(Command::TryAutomatic).unwrap();
+        handle.stop().unwrap();
+
+        let log = read_today_log(temp.path());
+        assert_eq!(
+            log.matches("自动安装被阻止（0.2.0）：主窗口在前台").count(),
+            1,
+            "{log}"
+        );
+        assert_eq!(
+            log.matches("自动安装被阻止（0.2.0）：账户表单").count(),
+            2,
+            "{log}"
+        );
+        assert!(log.contains("启动检查：发现新版本 0.2.0"), "{log}");
+        assert!(log.contains("手动检查：已是最新"), "{log}");
+        assert!(log.contains("自动更新开始：0.2.0"), "{log}");
+        assert!(log.contains("自动更新下载完成：0.2.0"), "{log}");
+        assert!(log.contains("自动更新开始安装：0.2.0"), "{log}");
+        assert!(
+            log.contains("自动更新失败（安装阶段，已恢复旧版本）：模拟替换失败 第二行详情"),
+            "{log}"
+        );
+        assert!(
+            log.contains("自动安装被阻止（0.2.0）：本次运行已失败过"),
+            "{log}"
+        );
     }
 }

@@ -429,14 +429,50 @@ impl UpdateSettings {
     }
 }
 
+pub const DEFAULT_LOG_DAYS: u32 = 7;
+pub const DEFAULT_LOG_MAX_MB: u32 = 10;
+
 /// 开发者设置（data-model.md §3）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct DeveloperSettings {
     pub unlocked: bool,
     pub simulate_update: bool,
     pub tab_focus: bool,
     pub tray_icon: TrayIconStyle,
+    #[serde(deserialize_with = "log_days")]
+    pub log_days: u32,
+    #[serde(deserialize_with = "log_max_mb")]
+    pub log_max_mb: u32,
+}
+
+impl Default for DeveloperSettings {
+    fn default() -> Self {
+        Self {
+            unlocked: false,
+            simulate_update: false,
+            tab_focus: false,
+            tray_icon: TrayIconStyle::default(),
+            log_days: DEFAULT_LOG_DAYS,
+            log_max_mb: DEFAULT_LOG_MAX_MB,
+        }
+    }
+}
+
+fn log_days<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let days = u32::deserialize(deserializer)?;
+    if ![1, 3, 7, 14, 30].contains(&days) {
+        return Err(de::Error::custom("日志保留天数只能是 1、3、7、14、30 天"));
+    }
+    Ok(days)
+}
+
+fn log_max_mb<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u32, D::Error> {
+    let mb = u32::deserialize(deserializer)?;
+    if ![5, 10, 20, 50].contains(&mb) {
+        return Err(de::Error::custom("日志大小上限只能是 5、10、20、50 MB"));
+    }
+    Ok(mb)
 }
 
 /// 托盘图标样式（ui.md §3.1）。
@@ -1074,15 +1110,62 @@ mod tests {
         assert!(!settings.developer.unlocked);
         assert!(!settings.developer.simulate_update);
         assert_eq!(settings.developer.tray_icon, TrayIconStyle::App);
+        assert_eq!(settings.developer.log_days, DEFAULT_LOG_DAYS);
+        assert_eq!(settings.developer.log_max_mb, DEFAULT_LOG_MAX_MB);
 
         settings.developer.unlocked = true;
         settings.developer.simulate_update = true;
         settings.developer.tray_icon = TrayIconStyle::Battery;
+        settings.developer.log_days = 14;
+        settings.developer.log_max_mb = 20;
         settings.save(&path).unwrap();
 
         let (reloaded, issue) = Settings::load(&path).unwrap();
         assert!(issue.is_none());
         assert_eq!(reloaded.developer, settings.developer);
+    }
+
+    #[test]
+    fn log_limits_round_trip_and_reject_invalid_values() {
+        let dir = TempDir::new();
+        let path = dir.path().join("settings.toml");
+        let (mut settings, issue) = Settings::load(&path).unwrap();
+        assert!(issue.is_none());
+        assert_eq!(settings.developer.log_days, 7);
+        assert_eq!(settings.developer.log_max_mb, 10);
+
+        for days in [1, 3, 7, 14, 30] {
+            settings.developer.log_days = days;
+            settings.save(&path).unwrap();
+            assert_eq!(Settings::load(&path).unwrap().0.developer.log_days, days);
+        }
+        for max_mb in [5, 10, 20, 50] {
+            settings.developer.log_max_mb = max_mb;
+            settings.save(&path).unwrap();
+            assert_eq!(
+                Settings::load(&path).unwrap().0.developer.log_max_mb,
+                max_mb
+            );
+        }
+
+        for invalid in ["0", "2", "15", "-1", "\"7\""] {
+            let input = format!("[developer]\nlog_days = {invalid}\n");
+            fs::write(&path, &input).unwrap();
+            let (fallback, issue) = Settings::load(&path).unwrap();
+            assert_eq!(issue.unwrap().line, 2, "{input}");
+            assert_eq!(fallback, Settings::default());
+            assert!(settings.save(&path).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), input);
+        }
+        for invalid in ["0", "1", "15", "100", "-5", "\"10\""] {
+            let input = format!("[developer]\nlog_max_mb = {invalid}\n");
+            fs::write(&path, &input).unwrap();
+            let (fallback, issue) = Settings::load(&path).unwrap();
+            assert_eq!(issue.unwrap().line, 2, "{input}");
+            assert_eq!(fallback, Settings::default());
+            assert!(settings.save(&path).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), input);
+        }
     }
 
     #[test]

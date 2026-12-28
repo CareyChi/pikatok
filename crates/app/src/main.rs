@@ -39,7 +39,7 @@ use app::bridge::{
     plugin_icons::{self, PluginIconCache},
 };
 use app::data_dir::{Platform, resolve_data_dir};
-use app::logging::Logger;
+use app::logging::{Logger, log_update};
 use app::platform::{
     PanelHover, PhysicalRect, apply_window_frame, install_resize_frame, reduce_motion_enabled,
 };
@@ -64,7 +64,10 @@ use app::usage::{StartupReport, UsageConfig, UsageThread, load_usage_plugins};
 #[cfg(windows)]
 use app::{
     update_check::apply::{self, Handoff},
-    update_service::{AutoUpdateSnapshot, RestartPage, RestartPresentation, StartupHandoff},
+    update_service::{
+        AutoUpdateBlock, AutoUpdateGateOutcome, AutoUpdateSnapshot, RestartPage,
+        RestartPresentation, StartupHandoff,
+    },
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use ingest::IngestError;
@@ -212,6 +215,12 @@ const MAIN_WINDOW_FIRST_PAINT_TIMEOUT: Duration = Duration::from_millis(300);
 struct UpdateNotice {
     pending: Option<String>,
     writer: Sender<Option<String>>,
+    /// 待提示的静默更新失败版本号（仅存内存，不写 app_state）。
+    pending_failure: Option<String>,
+    /// 本次运行已提示过的失败版本号（每个版本只提示一次）。
+    notified_failures: std::collections::HashSet<String>,
+    /// 显示前复核失败记录是否仍在内存中。
+    read_failure: Option<Box<dyn Fn() -> Option<app::update_service::AutoUpdateFailure>>>,
     generation: u64,
     showing: bool,
 }
@@ -222,10 +231,85 @@ impl UpdateNotice {
             eprintln!("提交自动升级提示标记失败：{error}");
         }
     }
+
+    fn has_pending(&self) -> bool {
+        self.pending.is_some() || (!self.showing && self.pending_failure.is_some())
+    }
+
+    fn record_failure(&mut self, failure: Option<&app::update_service::AutoUpdateFailure>) -> bool {
+        match failure {
+            Some(failure) if !self.notified_failures.contains(&failure.version) => {
+                let changed = self.pending_failure.as_deref() != Some(failure.version.as_str());
+                self.pending_failure = Some(failure.version.clone());
+                changed
+            }
+            Some(_) => false,
+            None => {
+                self.pending_failure = None;
+                false
+            }
+        }
+    }
+
+    fn apply_step(
+        &mut self,
+        window: &app::update_service::NoticeWindow,
+        show: impl FnOnce(String, bool),
+    ) {
+        use app::update_service::NoticeAction;
+        match window.consume(&mut self.pending) {
+            NoticeAction::Show(version) => {
+                show(version, false);
+                self.showing = true;
+                self.save();
+                return;
+            }
+            NoticeAction::Delete => {
+                self.save();
+            }
+            NoticeAction::Wait => {}
+        }
+        if self.showing
+            || !window.visible
+            || window.minimized
+            || !window.focused
+            || !window.painted
+            || window.card_mode
+        {
+            return;
+        }
+        if let Some(read) = &self.read_failure {
+            let current = read();
+            if self.pending_failure.as_deref() != current.as_ref().map(|f| f.version.as_str()) {
+                self.pending_failure = None;
+            }
+        }
+        let Some(version) = self.pending_failure.take() else {
+            return;
+        };
+        if self.notified_failures.insert(version.clone()) {
+            show(version, true);
+            self.showing = true;
+        }
+    }
+}
+
+fn sync_auto_failure_notice(
+    main: &MainWindow,
+    failure: Option<&app::update_service::AutoUpdateFailure>,
+) {
+    let request = UPDATE_NOTICE.with_borrow_mut(|state| {
+        state
+            .as_mut()
+            .is_some_and(|state| state.record_failure(failure))
+    });
+    if request {
+        request_notice_frame(main);
+    }
 }
 
 fn request_notice_frame(main: &MainWindow) {
-    if UPDATE_NOTICE.with_borrow(|state| state.as_ref().is_some_and(|s| s.pending.is_some())) {
+    if UPDATE_NOTICE.with_borrow(|state| state.as_ref().is_some_and(UpdateNotice::has_pending)) {
         main.window().request_redraw();
     }
 }
@@ -243,14 +327,14 @@ fn dismiss_notice(main: &MainWindow) {
 
 // 与面板揭幕一致，等 RedrawRequested 返回、Slint 绘制后再检查前台状态。
 fn notice_after_paint(main: &slint::Weak<MainWindow>) {
-    use app::update_service::{NoticeAction, NoticeWindow};
+    use app::update_service::NoticeWindow;
     #[cfg(windows)]
     if UPDATE_HANDOFF_BUSY.get() {
         return;
     }
     let Some(generation) = UPDATE_NOTICE.with_borrow(|state| {
         let state = state.as_ref()?;
-        state.pending.as_ref().map(|_| state.generation)
+        state.has_pending().then_some(state.generation)
     }) else {
         return;
     };
@@ -272,17 +356,12 @@ fn notice_after_paint(main: &slint::Weak<MainWindow>) {
                 painted: generation == state.generation,
                 card_mode: main.get_update_card_mode(),
             };
-            match window.consume(&mut state.pending) {
-                NoticeAction::Wait => return,
-                NoticeAction::Delete => {}
-                NoticeAction::Show(version) => {
-                    let data = main.global::<app::bridge::main_window::ui::UpdateNoticeData>();
-                    data.set_version(version.into());
-                    data.set_show_serial(data.get_show_serial().wrapping_add(1));
-                    state.showing = true;
-                }
-            }
-            state.save();
+            state.apply_step(&window, |version, failed| {
+                let data = main.global::<app::bridge::main_window::ui::UpdateNoticeData>();
+                data.set_failed(failed);
+                data.set_version(version.into());
+                data.set_show_serial(data.get_show_serial().wrapping_add(1));
+            });
         });
     });
 }
@@ -312,7 +391,7 @@ thread_local! {
 }
 
 #[cfg(windows)]
-type AutoUpdatePolicy = Box<dyn Fn(app::settings::UpdateChannel) -> Option<AutoUpdateSnapshot>>;
+type AutoUpdatePolicy = Box<dyn Fn(app::settings::UpdateChannel) -> AutoUpdateGateOutcome>;
 
 #[cfg(windows)]
 fn note_activity() {
@@ -2686,9 +2765,9 @@ async fn restore_automatic_window(
 }
 
 #[cfg(windows)]
-fn automatic_update_blocked(window: &MainWindow) -> bool {
+fn automatic_update_blocked(window: &MainWindow, pricing_dirty: bool) -> Option<AutoUpdateBlock> {
     use app::bridge::main_window::ui::{
-        AccountsData, OverviewData, PluginsData, PricingData, PricingRepriceState,
+        AccountsData, AccountsStep, OverviewData, PluginsData, PricingData, PricingRepriceState,
         ProfileSwitchPhase, ProfilesData, StorageData, StoragePurgeState,
     };
     let accounts = window.global::<AccountsData>();
@@ -2696,24 +2775,39 @@ fn automatic_update_blocked(window: &MainWindow) -> bool {
     let plugins = window.global::<PluginsData>();
     let pricing = window.global::<PricingData>();
     let storage = window.global::<StorageData>();
-    UPDATE_HANDOFF_BUSY.get()
-        || window.global::<OverviewData>().get_importing()
-        || accounts.get_editing()
-        || accounts.get_confirm_id() != 0
-        || profiles.get_editing()
-        || profiles.get_confirm_id() != 0
-        || profiles.get_switching()
-        || profiles.get_switch_phase() != ProfileSwitchPhase::Closed
-        || plugins.get_consent_open()
+    if UPDATE_HANDOFF_BUSY.get() {
+        Some(AutoUpdateBlock::HandoffBusy)
+    } else if window.global::<OverviewData>().get_importing() {
+        Some(AutoUpdateBlock::Importing)
+    } else if accounts.get_step() != AccountsStep::Closed {
+        Some(AutoUpdateBlock::AccountForm)
+    } else if accounts.get_confirm_id() != 0 {
+        Some(AutoUpdateBlock::AccountConfirm)
+    } else if profiles.get_form_open() {
+        Some(AutoUpdateBlock::ProfileForm)
+    } else if profiles.get_confirm_id() != 0 {
+        Some(AutoUpdateBlock::ProfileConfirm)
+    } else if profiles.get_switching() || profiles.get_switch_phase() != ProfileSwitchPhase::Closed
+    {
+        Some(AutoUpdateBlock::ProfileSwitching)
+    } else if plugins.get_consent_open()
         || plugins.get_clear_prompt_open()
         || plugins.get_choosing_root_id()
         || plugins.get_picking()
-        || pricing.get_editing()
-        || pricing.get_reprice_state() == PricingRepriceState::Running
-        || matches!(
-            storage.get_purge_state(),
-            StoragePurgeState::Confirm | StoragePurgeState::Running
-        )
+    {
+        Some(AutoUpdateBlock::PluginDialog)
+    } else if pricing_dirty {
+        Some(AutoUpdateBlock::PricingEditing)
+    } else if pricing.get_reprice_state() == PricingRepriceState::Running {
+        Some(AutoUpdateBlock::Repricing)
+    } else if matches!(
+        storage.get_purge_state(),
+        StoragePurgeState::Confirm | StoragePurgeState::Running
+    ) {
+        Some(AutoUpdateBlock::Purging)
+    } else {
+        None
+    }
 }
 
 fn run_ui<C: 'static>(
@@ -2871,6 +2965,7 @@ fn run_ui<C: 'static>(
         &mut main_ctrl.borrow_mut().ruler,
     ));
     views.set_quota_control(quota.control.clone());
+    views.set_logger(Arc::clone(&logger));
     // Shell 分发同一快照之前，先把客户端筛选交给柱状图。
     {
         let ctrl = Rc::downgrade(&main_ctrl);
@@ -2982,6 +3077,42 @@ fn run_ui<C: 'static>(
         Rc::new(update.control()),
         &shared_settings,
     );
+    main_window
+        .global::<app::bridge::main_window::ui::UpdateNoticeData>()
+        .on_finished({
+            let weak = main_window.as_weak();
+            move || {
+                UPDATE_NOTICE.with_borrow_mut(|state| {
+                    if let Some(state) = state {
+                        state.showing = false;
+                    }
+                });
+                if let Some(main) = weak.upgrade() {
+                    request_notice_frame(&main);
+                }
+            }
+        });
+    {
+        let weak = main_window.as_weak();
+        let control = update.control();
+        UPDATE_NOTICE.with_borrow_mut(|state| {
+            if let Some(state) = state {
+                let reader = control.clone();
+                state.read_failure = Some(Box::new(move || reader.auto_failure()));
+            }
+        });
+        sync_auto_failure_notice(&main_window, control.auto_failure().as_ref());
+        let listener_control = control.clone();
+        control.on_change(Box::new(move |_| {
+            let weak = weak.clone();
+            let control = listener_control.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(main) = weak.upgrade() {
+                    sync_auto_failure_notice(&main, control.auto_failure().as_ref());
+                }
+            });
+        }));
+    }
     {
         let weak = main_window.as_weak();
         rates.on_change(Box::new(move || {
@@ -3060,55 +3191,91 @@ fn run_ui<C: 'static>(
         let weak = main_window.as_weak();
         let ctrl = Rc::downgrade(&main_ctrl);
         let popup = Rc::downgrade(&popup);
+        let pricing = Rc::downgrade(views.pricing());
         let settings = Rc::downgrade(&shared_settings);
         let version = app::update_service::current_version();
         AUTO_UPDATE_POLICY.set(Some(Box::new(move |channel| {
-            let window = weak.upgrade()?;
-            let ctrl = ctrl.upgrade()?;
-            let popup = popup.upgrade()?;
-            let settings = settings.upgrade()?.get();
+            let (Some(window), Some(ctrl), Some(popup), Some(pricing), Some(settings)) = (
+                weak.upgrade(),
+                ctrl.upgrade(),
+                popup.upgrade(),
+                pricing.upgrade(),
+                settings.upgrade(),
+            ) else {
+                return AutoUpdateGateOutcome::Unavailable;
+            };
+            let settings = settings.get();
             if settings.developer.simulate_update
-                || !settings.update.automatic_for(&version)
                 || settings.update.channel_for(&version) != channel
             {
-                return None;
+                return AutoUpdateGateOutcome::Unavailable;
             }
-            let ctrl = ctrl.try_borrow().ok()?;
+            if !settings.update.automatic_for(&version) {
+                return AutoUpdateGateOutcome::Blocked(AutoUpdateBlock::Disabled);
+            }
+            let Ok(ctrl) = ctrl.try_borrow() else {
+                return AutoUpdateGateOutcome::Unavailable;
+            };
             let presentation = if !ctrl.visible {
                 RestartPresentation::Hidden
             } else {
                 let page = automatic_page(&window);
-                let (minimized, focused) = window
+                let Some((minimized, focused)) = window
                     .window()
-                    .with_winit_window(|native| (native.is_minimized(), native.has_focus()))?;
+                    .with_winit_window(|native| (native.is_minimized(), native.has_focus()))
+                else {
+                    return AutoUpdateGateOutcome::Unavailable;
+                };
                 if minimized == Some(true) {
                     RestartPresentation::Minimized { page }
                 } else if !focused && !MAIN_WINDOW_FOCUSED.get() {
                     RestartPresentation::Unfocused { page }
                 } else {
-                    return None;
+                    return AutoUpdateGateOutcome::Blocked(AutoUpdateBlock::Foreground);
                 }
             };
+            let Ok(popup) = popup.try_borrow() else {
+                return AutoUpdateGateOutcome::Unavailable;
+            };
+            let Ok(pricing) = pricing.try_borrow() else {
+                return AutoUpdateGateOutcome::Unavailable;
+            };
+            let Some(last_activity) = LAST_UI_ACTIVITY.get() else {
+                return AutoUpdateGateOutcome::Unavailable;
+            };
+            let blocked = if popup.visible {
+                Some(AutoUpdateBlock::PanelOpen)
+            } else if app::tray::menu_is_open() {
+                Some(AutoUpdateBlock::TrayMenuOpen)
+            } else {
+                automatic_update_blocked(&window, pricing.has_unsaved_edit())
+            };
             let geometry = ctrl.geometry.to_settings();
-            Some(AutoUpdateSnapshot {
+            AutoUpdateGateOutcome::Ready(AutoUpdateSnapshot {
                 presentation,
                 geometry,
-                idle_for: LAST_UI_ACTIVITY.get()?.elapsed(),
-                blocked: popup.try_borrow().ok()?.visible
-                    || app::tray::menu_is_open()
-                    || automatic_update_blocked(&window),
+                idle_for: last_activity.elapsed(),
+                blocked,
             })
         })));
         let control = update.control();
         control.set_auto_gate(move |channel| {
             let (reply, answer) = crossbeam_channel::bounded(1);
-            slint::invoke_from_event_loop(move || {
-                let state = AUTO_UPDATE_POLICY
-                    .with_borrow(|policy| policy.as_ref().and_then(|p| p(channel)));
+            if slint::invoke_from_event_loop(move || {
+                let state = AUTO_UPDATE_POLICY.with_borrow(|policy| {
+                    policy
+                        .as_ref()
+                        .map_or(AutoUpdateGateOutcome::Unavailable, |p| p(channel))
+                });
                 let _ = reply.send(state);
             })
-            .ok()?;
-            answer.recv_timeout(Duration::from_secs(1)).ok().flatten()
+            .is_err()
+            {
+                return AutoUpdateGateOutcome::Unavailable;
+            }
+            answer
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap_or(AutoUpdateGateOutcome::Unavailable)
         });
         let timer = slint::Timer::default();
         timer.start(
@@ -3202,6 +3369,7 @@ fn run_ui<C: 'static>(
         move |instance, from_handoff| -> Result<(), Box<dyn Error>> {
             let autostart_logger = Arc::clone(&logger);
             let shortcut_logger = Arc::clone(&logger);
+            let check_logger = Arc::clone(&logger);
             #[cfg(windows)]
             if from_handoff {
                 app::platform::finish_handoff_initialization();
@@ -3282,7 +3450,7 @@ fn run_ui<C: 'static>(
             if !from_handoff {
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Err(error) = update.trigger_auto_check() {
-                        eprintln!("触发自动检查更新失败：{error}");
+                        log_update(&check_logger, &format!("触发自动检查更新失败：{error}"));
                     }
                 });
             }
@@ -3315,8 +3483,12 @@ fn run_ui<C: 'static>(
             let restore = handoff.restore;
             let notice_main = main_window.as_weak();
             let handoff_backup = handoff.clone();
+            let handoff_old_version = handoff.old_version.clone();
+            let handoff_new_version = handoff.new_version.clone();
             let backup_install_dir = install_dir.clone();
             let cleanup_logger = Arc::clone(&logger);
+            let handoff_logger = Arc::clone(&logger);
+            let async_handoff_logger = Arc::clone(&logger);
             let main = main_window.as_weak();
             let update = update.control();
             HANDOFF_PLATFORM_READY.set(Some(Box::new(move |instance| {
@@ -3325,42 +3497,49 @@ fn run_ui<C: 'static>(
                     thread::Builder::new()
                         .name("pikatok-update-cleanup".into())
                         .spawn(move || {
-                            let logged =
+                            if let Err(error) =
                                 apply::cleanup_backup(&handoff_backup, &backup_install_dir)
-                                    .err()
-                                    .map(|error| {
-                                        cleanup_logger.write_line(&format!(
-                                            "更新交接清理备份目录失败：{error}"
-                                        ))
-                                    })
-                                    .transpose();
+                            {
+                                log_update(
+                                    &cleanup_logger,
+                                    &format!("更新交接清理备份目录失败：{error}"),
+                                );
+                            }
                             if restore.is_some() {
+                                let trigger_logger = Arc::clone(&cleanup_logger);
                                 let _ = slint::invoke_from_event_loop(move || {
                                     UPDATE_HANDOFF_BUSY.set(false);
                                     if let Some(main) = notice_main.upgrade() {
                                         request_notice_frame(&main);
                                     }
-                                    if let Err(error) = logged {
-                                        eprintln!("记录自动更新清理错误失败：{error}");
-                                    }
                                     if let Err(error) = update.trigger_auto_check() {
-                                        eprintln!("触发启动检查更新失败：{error}");
+                                        log_update(
+                                            &trigger_logger,
+                                            &format!("触发启动检查更新失败：{error}"),
+                                        );
                                     }
                                 });
                                 return;
                             }
                             let _ = main.upgrade_in_event_loop(move |main| {
                                 UPDATE_HANDOFF_BUSY.set(false);
-                                let result = logged.and_then(|_| {
+                                if let Err(error) =
                                     app::platform::set_window_topmost(main.window(), false)
-                                });
-                                if let Err(error) = result {
+                                {
+                                    log_update(
+                                        &cleanup_logger,
+                                        &format!("新进程交接失败：{error}"),
+                                    );
                                     fail_handoff_startup(error);
                                     return;
                                 }
+                                let trigger_logger = Arc::clone(&cleanup_logger);
                                 update_ui::finish_handoff(&main, move || {
                                     if let Err(error) = update.trigger_auto_check() {
-                                        eprintln!("触发自动检查更新失败：{error}");
+                                        log_update(
+                                            &trigger_logger,
+                                            &format!("触发自动检查更新失败：{error}"),
+                                        );
                                     }
                                 });
                             });
@@ -3370,9 +3549,14 @@ fn run_ui<C: 'static>(
                 // 旧进程退出且平台初始化成功后才提交标记。
                 let version = app::update_service::handoff_notice(restore, result.is_ok());
                 if let Err(error) = result {
+                    log_update(&handoff_logger, &format!("新进程交接失败：{error}"));
                     fail_handoff_startup(error);
                     return;
                 }
+                log_update(
+                    &handoff_logger,
+                    &format!("新进程交接成功：{handoff_old_version} -> {handoff_new_version}"),
+                );
                 UPDATE_NOTICE.with_borrow_mut(|state| {
                     if let Some(state) = state {
                         state.pending = version;
@@ -3394,6 +3578,7 @@ fn run_ui<C: 'static>(
                     }
                     .await;
                     if let Err(error) = result {
+                        log_update(&async_handoff_logger, &format!("新进程交接失败：{error}"));
                         fail_handoff_startup(error);
                     }
                 })?;
@@ -3428,6 +3613,7 @@ fn run_ui<C: 'static>(
                     }
                     .await;
                     if let Err(error) = result {
+                        log_update(&async_handoff_logger, &format!("新进程交接失败：{error}"));
                         fail_handoff_startup(error);
                     }
                 })?;
@@ -3735,7 +3921,14 @@ fn run(startup: StartupMode) -> Result<(), Box<dyn Error>> {
     let data_dir = resolve_data_dir(&env, program_dir, platform)?;
     let settings_path = data_dir.join("settings.toml");
     let settings = Settings::load(&settings_path);
-    let logger = Arc::new(Logger::init(&data_dir)?);
+    let (log_days, log_max_mb) = match &settings {
+        Ok((loaded, _)) => (loaded.developer.log_days, loaded.developer.log_max_mb),
+        Err(_) => (
+            app::settings::DEFAULT_LOG_DAYS,
+            app::settings::DEFAULT_LOG_MAX_MB,
+        ),
+    };
+    let logger = Arc::new(Logger::init_with_limits(&data_dir, log_days, log_max_mb)?);
     let result = (|| {
         let (settings, issue) = settings?;
         if let Some(issue) = issue {
@@ -3745,8 +3938,11 @@ fn run(startup: StartupMode) -> Result<(), Box<dyn Error>> {
             ))?;
         }
         #[cfg(windows)]
-        if matches!(&startup, StartupMode::Handoff(_)) {
-            apply::verify_current_install(program_dir)?;
+        if matches!(&startup, StartupMode::Handoff(_))
+            && let Err(error) = apply::verify_current_install(program_dir)
+        {
+            log_update(&logger, &format!("新进程交接失败：{error}"));
+            return Err(error.into());
         }
         let builtin_dir = program_dir.join(resources::BUILTIN_DIR);
         resources::init(
@@ -3800,9 +3996,15 @@ fn assemble(
     let startup = match startup {
         StartupMode::Normal(instance) => UiStartup::Normal(instance),
         #[cfg(windows)]
-        StartupMode::Handoff(path) => UiStartup::Handoff {
-            handoff: apply::read_handoff(&path, program_dir)?,
-            install_dir: program_dir.to_path_buf(),
+        StartupMode::Handoff(path) => match apply::read_handoff(&path, program_dir) {
+            Ok(handoff) => UiStartup::Handoff {
+                handoff,
+                install_dir: program_dir.to_path_buf(),
+            },
+            Err(error) => {
+                log_update(logger, &format!("新进程交接失败：{error}"));
+                return Err(error.into());
+            }
         },
     };
     let handoff = match &startup {
@@ -3894,6 +4096,7 @@ fn assemble(
             settings: settings.update.clone(),
             simulate_update: settings.developer.simulate_update,
             handoff,
+            logger: Some(Arc::clone(logger)),
             ..UpdateServiceConfig::default()
         })?);
         update_handle.on_handoff_ready(|| {
@@ -3981,6 +4184,9 @@ fn assemble(
         UPDATE_NOTICE.set(Some(UpdateNotice {
             pending,
             writer: writer.update_notice.clone(),
+            pending_failure: None,
+            notified_failures: std::collections::HashSet::new(),
+            read_failure: None,
             generation: 0,
             showing: false,
         }));
@@ -4778,8 +4984,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn language_listener_does_not_block_shutdown_after_ui_drops() {
+    fn ensure_offscreen_platform() {
         use slint::platform::{
             Platform, PlatformError, WindowAdapter,
             software_renderer::{MinimalSoftwareWindow, RepaintBufferType},
@@ -4793,6 +4998,80 @@ mod tests {
             }
         }
 
+        let _ = slint::platform::set_platform(Box::new(Offscreen));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn automatic_update_blocked_uses_form_open_state_instead_of_editing() {
+        use app::bridge::main_window::ui::{AccountsData, AccountsStep, PricingData, ProfilesData};
+
+        ensure_offscreen_platform();
+        let window = MainWindow::new().unwrap();
+        let accounts = window.global::<AccountsData>();
+        let profiles = window.global::<ProfilesData>();
+        let pricing = window.global::<PricingData>();
+
+        assert_eq!(automatic_update_blocked(&window, false), None);
+
+        // 账户表单关闭后即使残留 editing=true 也不阻止；新增/编辑打开时均阻止。
+        accounts.set_editing(true);
+        accounts.set_step(AccountsStep::Closed);
+        assert_eq!(automatic_update_blocked(&window, false), None);
+
+        accounts.set_editing(false);
+        for step in [
+            AccountsStep::Choose,
+            AccountsStep::Fill,
+            AccountsStep::Preview,
+        ] {
+            accounts.set_step(step);
+            assert_eq!(
+                automatic_update_blocked(&window, false),
+                Some(AutoUpdateBlock::AccountForm)
+            );
+        }
+        accounts.set_editing(true);
+        accounts.set_step(AccountsStep::Fill);
+        assert_eq!(
+            automatic_update_blocked(&window, false),
+            Some(AutoUpdateBlock::AccountForm)
+        );
+        accounts.set_step(AccountsStep::Closed);
+        assert_eq!(automatic_update_blocked(&window, false), None);
+
+        // 配置方案表单关闭后即使残留 editing=true 也不阻止；新增/编辑打开时均阻止。
+        profiles.set_editing(true);
+        profiles.set_form_open(false);
+        assert_eq!(automatic_update_blocked(&window, false), None);
+
+        profiles.set_editing(false);
+        profiles.set_form_open(true);
+        assert_eq!(
+            automatic_update_blocked(&window, false),
+            Some(AutoUpdateBlock::ProfileForm)
+        );
+        profiles.set_editing(true);
+        assert_eq!(
+            automatic_update_blocked(&window, false),
+            Some(AutoUpdateBlock::ProfileForm)
+        );
+        profiles.set_form_open(false);
+        assert_eq!(automatic_update_blocked(&window, false), None);
+
+        // 定价编辑打开但无未保存改动时不阻止；有未保存改动时阻止。
+        pricing.set_editing(true);
+        assert_eq!(automatic_update_blocked(&window, false), None);
+        assert_eq!(
+            automatic_update_blocked(&window, true),
+            Some(AutoUpdateBlock::PricingEditing)
+        );
+        pricing.set_editing(false);
+        assert_eq!(automatic_update_blocked(&window, false), None);
+    }
+
+    #[test]
+    fn language_listener_does_not_block_shutdown_after_ui_drops() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         resources::init(
             &root.join("../../plugins"),
@@ -4807,7 +5086,7 @@ mod tests {
         let db_path = dir.join("pikatok.db");
         drop(store::open(&db_path).unwrap());
 
-        slint::platform::set_platform(Box::new(Offscreen)).unwrap();
+        ensure_offscreen_platform();
 
         let (writer_tx, _writer_rx) = unbounded();
         let WriteForwarder {
@@ -4909,6 +5188,95 @@ mod tests {
         let finished = done_rx.recv_timeout(Duration::from_secs(3));
         let _ = std::fs::remove_dir_all(&dir);
         finished.expect("界面释放后写转发线程与桥接线程应在超时前退出");
+    }
+
+    #[test]
+    fn auto_failure_notice_shows_once_respects_clear_and_waits_for_upgrade_notice() {
+        use app::update_service::{AutoUpdateFailure, NoticeWindow, current_version};
+        use std::sync::Arc;
+        use std::sync::Mutex;
+
+        let (writer, saved) = unbounded();
+        let live_failure = Arc::new(Mutex::new(None::<AutoUpdateFailure>));
+        let reader_state = Arc::clone(&live_failure);
+        let mut notice = UpdateNotice {
+            pending: None,
+            writer,
+            pending_failure: None,
+            notified_failures: std::collections::HashSet::new(),
+            read_failure: Some(Box::new(move || reader_state.lock().unwrap().clone())),
+            generation: 0,
+            showing: false,
+        };
+        let foreground = NoticeWindow {
+            visible: true,
+            minimized: false,
+            focused: true,
+            painted: true,
+            card_mode: false,
+        };
+        let background = NoticeWindow {
+            focused: false,
+            ..foreground
+        };
+        let card = NoticeWindow {
+            card_mode: true,
+            ..foreground
+        };
+
+        let failure_v1 = AutoUpdateFailure {
+            version: "99.0.0".into(),
+            message: "模拟失败".into(),
+        };
+        *live_failure.lock().unwrap() = Some(failure_v1.clone());
+        assert!(notice.record_failure(Some(&failure_v1)));
+        // 相同版本重复通知不再次置待提示
+        assert!(!notice.record_failure(Some(&failure_v1)));
+
+        // 非前台或更新卡片模式：只等待，不消费、不写入
+        let mut shown = Vec::new();
+        notice.apply_step(&background, |v, f| shown.push((v, f)));
+        notice.apply_step(&card, |v, f| shown.push((v, f)));
+        assert!(shown.is_empty());
+        assert_eq!(notice.pending_failure.as_deref(), Some("99.0.0"));
+
+        // 提示前失败记录已清除：不提示
+        *live_failure.lock().unwrap() = None;
+        notice.apply_step(&foreground, |v, f| shown.push((v, f)));
+        assert!(shown.is_empty());
+        assert_eq!(notice.pending_failure, None);
+
+        // 升级提示与失败提示同时待显示：先显示升级提示，结束后再显示失败提示
+        let current = current_version();
+        let failure_v2 = AutoUpdateFailure {
+            version: "99.0.1".into(),
+            message: "模拟失败 2".into(),
+        };
+        notice.pending = Some(current.clone());
+        *live_failure.lock().unwrap() = Some(failure_v2.clone());
+        assert!(notice.record_failure(Some(&failure_v2)));
+        notice.apply_step(&foreground, |v, f| shown.push((v, f)));
+        assert_eq!(shown, vec![(current, false)]);
+        assert_eq!(saved.try_recv().unwrap(), None);
+        assert!(notice.showing);
+        assert_eq!(notice.pending_failure.as_deref(), Some("99.0.1"));
+
+        // 升级提示显示中再次收到重绘：不提前显示失败提示
+        notice.apply_step(&foreground, |v, f| shown.push((v, f)));
+        assert_eq!(shown.len(), 1);
+
+        // 升级提示结束：显示失败提示，且不写入 app_state
+        notice.showing = false;
+        notice.apply_step(&foreground, |v, f| shown.push((v, f)));
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[1], ("99.0.1".into(), true));
+        assert!(saved.try_recv().is_err());
+
+        // 同一版本本次运行只提示一次
+        notice.showing = false;
+        assert!(!notice.record_failure(Some(&failure_v2)));
+        notice.apply_step(&foreground, |v, f| shown.push((v, f)));
+        assert_eq!(shown.len(), 2);
     }
 }
 

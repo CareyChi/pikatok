@@ -904,12 +904,18 @@ pub fn attach(window: &MainWindow, update: &UpdateHandle) {
                             control.start_update_with_geometry(capture_geometry(&window))
                         && !matches!(error, crate::update_service::UpdateServiceError::Busy)
                     {
-                        eprintln!("启动软件更新失败：{error}");
+                        crate::logging::log_update_opt(
+                            control.logger().as_deref(),
+                            &format!("启动软件更新失败：{error}"),
+                        );
                     }
                 }
                 UpdateClickAction::OpenReleasePage(url) => {
                     if let Err(error) = open_release_page(&url) {
-                        eprintln!("打开发行页失败：{error}");
+                        crate::logging::log_update_opt(
+                            control.logger().as_deref(),
+                            &format!("打开发行页失败：{error}"),
+                        );
                     }
                 }
                 UpdateClickAction::Ignore => {}

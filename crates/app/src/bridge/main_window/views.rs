@@ -9,6 +9,7 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     path::PathBuf,
     rc::{Rc, Weak},
+    sync::Arc,
     time::Duration,
 };
 
@@ -34,6 +35,7 @@ use super::{
 };
 use crate::{
     bridge::{Bridge, SettingsSaver},
+    logging::Logger,
     quota_service::QuotaControl,
     settings::{Settings, WindowSettings},
     usage::UsageControl,
@@ -83,6 +85,8 @@ pub trait ViewModule {
     fn plugin_changed(&mut self, _plugin: Option<&str>) {}
     /// 可见期间写线程发出变更信号。
     fn data_changed(&mut self, _signal: &ChangeSignal) {}
+    /// 历史用量清理完成，与当前页面和窗口是否隐藏无关。
+    fn purge_finished(&mut self) {}
     /// 主窗口被打开，与当前页面无关。
     fn window_shown(&mut self) {}
     /// 暂别概览与返回时不把时间推进当作用户切换筛选。
@@ -280,7 +284,16 @@ impl Dispatcher {
     }
 
     fn data_changed(&self, signal: &ChangeSignal) {
+        if matches!(signal, ChangeSignal::Purged { .. }) {
+            self.purge_finished();
+        }
         self.each_on(self.page, |module| module.data_changed(signal));
+    }
+
+    fn purge_finished(&self) {
+        for (_, module) in &self.modules {
+            module.borrow_mut().purge_finished();
+        }
     }
 
     fn window_shown(&self) {
@@ -401,6 +414,8 @@ impl Shell {
             self.reload_snapshot(Some(signal));
             if self.dispatcher.borrow().page != Some(Page::Overview) {
                 self.dispatcher.borrow().data_changed(signal);
+            } else if matches!(signal, ChangeSignal::Purged { .. }) {
+                self.dispatcher.borrow().purge_finished();
             }
         } else {
             self.dispatcher.borrow().data_changed(signal);
@@ -547,6 +562,7 @@ pub struct MainViews {
     accounts: Rc<RefCell<AccountSettings>>,
     alerts: Rc<RefCell<AlertSettings>>,
     profiles: Rc<RefCell<ProfileSettings>>,
+    general: Rc<RefCell<GeneralSettings>>,
 }
 
 impl MainViews {
@@ -607,6 +623,8 @@ impl MainViews {
         let alerts = AlertSettings::attach(window, context.clone());
         let profiles = ProfileSettings::attach(window, &context);
         let ledger = Ledger::attach(window, context.clone());
+        let general =
+            GeneralSettings::attach(window, context.clone(), bridge.settings_results.clone());
         shell
             .invalidate_metadata
             .get_or_init(|| Box::new(ledger.borrow().metadata_marker()));
@@ -619,10 +637,7 @@ impl MainViews {
             (Page::Settings, accounts.clone()),
             (Page::Settings, alerts.clone()),
             (Page::Settings, profiles.clone()),
-            (
-                Page::Settings,
-                GeneralSettings::attach(window, context, bridge.settings_results.clone()),
-            ),
+            (Page::Settings, general.clone()),
         ];
 
         let weak = Rc::downgrade(&shell);
@@ -661,7 +676,13 @@ impl MainViews {
             accounts,
             alerts,
             profiles,
+            general,
         }
+    }
+
+    /// 装配层注入程序日志句柄，供设置页在日志上限变更时调用 `Logger::set_limits`。
+    pub fn set_logger(&self, logger: Arc<Logger>) {
+        self.general.borrow_mut().set_logger(logger);
     }
 
     /// 配置模块，供装配层启动配置线程、接上托盘子菜单（`ProfileSettings::start`）。
@@ -826,6 +847,9 @@ mod tests {
         fn data_changed(&mut self, _signal: &ChangeSignal) {
             self.record("data");
         }
+        fn purge_finished(&mut self) {
+            self.record("purge_finished");
+        }
         fn window_shown(&mut self) {
             self.record("shown");
         }
@@ -972,5 +996,57 @@ mod tests {
                 "general shown"
             ]
         );
+    }
+
+    #[test]
+    fn purged_signal_reaches_purge_finished_regardless_of_page_or_visibility() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let module = |name| -> Rc<RefCell<dyn ViewModule>> {
+            Rc::new(RefCell::new(Recorder {
+                name,
+                log: Rc::clone(&log),
+            }))
+        };
+        let mut dispatcher = Dispatcher {
+            modules: vec![
+                (Page::Overview, module("overview")),
+                (Page::Pricing, module("pricing")),
+                (Page::Settings, module("general")),
+            ],
+            page: None,
+        };
+        let take = || log.borrow_mut().drain(..).collect::<Vec<_>>();
+        let purged = ChangeSignal::Purged {
+            days: std::collections::BTreeSet::new(),
+        };
+
+        // 窗口隐藏时也通知 purge_finished，但不触发 data_changed。
+        dispatcher.data_changed(&purged);
+        assert_eq!(
+            take(),
+            [
+                "overview purge_finished",
+                "pricing purge_finished",
+                "general purge_finished",
+            ]
+        );
+
+        // 位于定价页时，除当前页 data_changed 外，隐藏页仍收到 purge_finished。
+        dispatcher.show(Some(Page::Pricing));
+        let _ = take();
+        dispatcher.data_changed(&purged);
+        assert_eq!(
+            take(),
+            [
+                "overview purge_finished",
+                "pricing purge_finished",
+                "general purge_finished",
+                "pricing data",
+            ]
+        );
+
+        // 其他信号仍只投递给当前页。
+        dispatcher.data_changed(&ChangeSignal::Repriced);
+        assert_eq!(take(), ["pricing data"]);
     }
 }

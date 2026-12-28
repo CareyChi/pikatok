@@ -410,6 +410,7 @@ pub struct PricingState {
     pub search_query: String,
     pub selection: Selection,
     pub editor: Option<EditDraft>,
+    pub(super) editor_initial: Option<EditDraft>,
     pub editor_errors: EditValidationErrors,
     pub saving: bool,
     pub save_error: Option<String>,
@@ -438,6 +439,7 @@ impl Default for PricingState {
             search_query: String::new(),
             selection: Selection::None,
             editor: None,
+            editor_initial: None,
             editor_errors: EditValidationErrors::default(),
             saving: false,
             save_error: None,
@@ -536,7 +538,7 @@ impl PricingState {
         self.begin_edit();
         // 未定价模型：直接进入预填的新建表单
         self.selection = Selection::Unpriced(nav.model.clone());
-        self.editor = Some(EditDraft::new_for_model(&nav.model, "", today));
+        self.open_editor(EditDraft::new_for_model(&nav.model, "", today));
         self.editor_errors = EditValidationErrors::default();
     }
 
@@ -756,7 +758,7 @@ impl PricingState {
         {
             self.close_picker();
             self.selection = Selection::Unpriced(model);
-            self.editor = None;
+            self.clear_editor();
             self.editor_errors = EditValidationErrors::default();
             self.save_error = None;
         }
@@ -770,7 +772,7 @@ impl PricingState {
         if let Some(id) = self.filtered_models().get(index).map(|m| m.id.clone()) {
             self.close_picker();
             self.selection = Selection::Model(id);
-            self.editor = None;
+            self.clear_editor();
             self.editor_errors = EditValidationErrors::default();
             self.save_error = None;
         }
@@ -840,13 +842,31 @@ impl PricingState {
         }
     }
 
+    fn open_editor(&mut self, draft: EditDraft) {
+        self.editor_initial = Some(draft.clone());
+        self.editor = Some(draft);
+    }
+
+    pub(super) fn clear_editor(&mut self) {
+        self.editor = None;
+        self.editor_initial = None;
+    }
+
+    /// 编辑器是否有未保存的改动（含保存进行中且编辑器未关闭）。
+    pub fn has_unsaved_edit(&self) -> bool {
+        let Some(editor) = self.editor.as_ref() else {
+            return false;
+        };
+        self.saving || self.editor_initial.as_ref() != Some(editor)
+    }
+
     /// 打开新建模型表单。
     pub fn start_new_model(&mut self, today: Date) {
         if self.saving {
             return;
         }
         self.begin_edit();
-        self.editor = Some(EditDraft::new_for_model("", "", today));
+        self.open_editor(EditDraft::new_for_model("", "", today));
         self.editor_errors = EditValidationErrors::default();
         self.save_error = None;
     }
@@ -858,7 +878,7 @@ impl PricingState {
         }
         if let Selection::Unpriced(model) = self.selection.clone() {
             self.begin_edit();
-            self.editor = Some(EditDraft::new_for_model(&model, "", today));
+            self.open_editor(EditDraft::new_for_model(&model, "", today));
             self.editor_errors = EditValidationErrors::default();
             self.save_error = None;
         }
@@ -881,7 +901,7 @@ impl PricingState {
             } else {
                 draft.match_custom = false;
             }
-            self.editor = Some(draft);
+            self.open_editor(draft);
             self.editor_errors = EditValidationErrors::default();
             self.save_error = None;
         }
@@ -894,7 +914,7 @@ impl PricingState {
         }
         self.close_picker();
         self.baseline = None;
-        self.editor = None;
+        self.clear_editor();
         self.editor_errors = EditValidationErrors::default();
         self.save_error = None;
         self.ensure_valid_selection();
@@ -968,7 +988,7 @@ impl PricingState {
         self.override_error = None;
         self.saving = false;
         self.save_error = None;
-        self.editor = None;
+        self.clear_editor();
         self.editor_errors = EditValidationErrors::default();
         if let Some(id) = select_model_id {
             if self.effective.models.iter().any(|m| m.id == id) {

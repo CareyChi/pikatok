@@ -16,6 +16,10 @@ export global DeveloperData {
     in-out property <int> price_refresh_index: 2;
     // 更新检测频率的选项序号：0 为 5 分钟（缺省），1 为 10 分钟，2 为 30 分钟，3 为 60 分钟
     in-out property <int> update_check_index: 0;
+    // 日志保留天数的选项序号：0 为 1 天，1 为 3 天，2 为 7 天（缺省），3 为 14 天，4 为 30 天
+    in-out property <int> log_days_index: 2;
+    // 日志大小上限的选项序号：0 为 5 MB，1 为 10 MB（缺省），2 为 20 MB，3 为 50 MB
+    in-out property <int> log_max_mb_index: 1;
     in-out property <bool> tab_focus;
     // 托盘图标样式的选项序号：0 为应用图标（缺省），1 为额度电池
     in-out property <int> tray_icon_index;
@@ -26,6 +30,8 @@ export global DeveloperData {
     callback replay_show_animation();
     callback price_refresh_selected(int);
     callback update_check_selected(int);
+    callback log_days_selected(int);
+    callback log_max_mb_selected(int);
     callback tab_focus_toggled(bool);
     callback tray_icon_selected(int);
 }
@@ -40,6 +46,14 @@ export component DeveloperSection inherits VerticalLayout {
     // 选项顺序与 general.rs 中的取值表一致
     private property <[string]> price_intervals: [
         @tr("5 分钟"), @tr("10 分钟"), @tr("30 分钟"), @tr("60 分钟"),
+    ];
+    // 选项顺序与 general.rs 中的取值表一致
+    private property <[string]> log_days_options: [
+        @tr("1 天"), @tr("3 天"), @tr("7 天"), @tr("14 天"), @tr("30 天"),
+    ];
+    // 选项顺序与 general.rs 中的取值表一致
+    private property <[string]> log_max_mb_options: [
+        @tr("5 MB"), @tr("10 MB"), @tr("20 MB"), @tr("50 MB"),
     ];
     // 选项顺序与 general.rs 中的取值表一致
     private property <[string]> tray_icons: [@tr("应用图标"), @tr("额度电池")];
@@ -117,6 +131,38 @@ export component DeveloperSection inherits VerticalLayout {
     }
 
     FieldRow {
+        label: @tr("日志保留天数");
+
+        Select {
+            width: 160px;
+            options: root.log_days_options;
+            selected_index: DeveloperData.log_days_index;
+            text: self.options[self.selected_index];
+            accessible-label: @tr("日志保留天数");
+            activated(index) => {
+                DeveloperData.log_days_index = index;
+                DeveloperData.log_days_selected(index);
+            }
+        }
+    }
+
+    FieldRow {
+        label: @tr("日志大小上限");
+
+        Select {
+            width: 160px;
+            options: root.log_max_mb_options;
+            selected_index: DeveloperData.log_max_mb_index;
+            text: self.options[self.selected_index];
+            accessible-label: @tr("日志大小上限");
+            activated(index) => {
+                DeveloperData.log_max_mb_index = index;
+                DeveloperData.log_max_mb_selected(index);
+            }
+        }
+    }
+
+    FieldRow {
         label: @tr("Tab 键切换焦点");
 
         VerticalLayout {
@@ -160,6 +206,17 @@ export component DeveloperSection inherits VerticalLayout {
             text: @tr("显示");
             accessible-label: @tr("自动升级提示");
             clicked => {
+                UpdateNoticeData.failed = false;
+                UpdateNoticeData.version = AboutData.version;
+                UpdateNoticeData.show_serial += 1;
+            }
+        }
+
+        Button {
+            text: @tr("显示失败");
+            accessible-label: @tr("显示失败");
+            clicked => {
+                UpdateNoticeData.failed = true;
                 UpdateNoticeData.version = AboutData.version;
                 UpdateNoticeData.show_serial += 1;
             }

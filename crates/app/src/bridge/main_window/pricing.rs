@@ -183,7 +183,7 @@ impl SnapshotReload {
                         };
                         state.saving = false;
                         state.picker = None;
-                        state.editor = None;
+                        state.clear_editor();
                         state.editor_errors = Default::default();
                         state.baseline = None;
                         state.save_error = None;
@@ -256,6 +256,11 @@ impl Pricing {
     /// 前端编辑器的结构化草稿；仅在编辑期间存在。
     pub fn edit_groups(&self) -> Option<&[EditGroupDraft]> {
         self.state.editor.as_ref().map(|e| e.groups.as_slice())
+    }
+
+    /// 编辑器是否有未保存的改动（含保存进行中）。
+    pub fn has_unsaved_edit(&self) -> bool {
+        self.state.has_unsaved_edit()
     }
 
     /// 单价以百万分之一货币单位表示，None 为空字段。保存时统一核验与高峰字段一致。

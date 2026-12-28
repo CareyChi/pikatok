@@ -224,6 +224,7 @@ export component AboutSection inherits VerticalLayout {
 
     FieldRow {
         label: @tr("更新");
+        alignment: stretch;
 
         Button {
             text: @tr("检查版本更新");
@@ -240,10 +241,13 @@ export component AboutSection inherits VerticalLayout {
             }
         }
 
-        if AboutData.update_text != "" : FieldText {
+        FieldText {
+            horizontal-stretch: 1;
+            min-width: Theme.zero;
             text: AboutData.update_text;
             color: Theme.text_dim;
             font-size: Theme.font_size_sm;
+            overflow: elide;
         }
     }
 

@@ -22,7 +22,8 @@ use app::bridge::Bridge;
 use app::bridge::main_window::accounts::{AccountSettings, AccountsConfig, AccountsTarget};
 use app::bridge::main_window::ui::{
     AccountFieldError, AccountsData, AccountsListError, AccountsLoadState, AccountsStep,
-    AccountsTrialState, AlertsData, MainWindow, OverviewData, PluginsData, Theme, ThemeMode,
+    AccountsTrialState, AlertsData, MainView, MainWindow, OverviewData, PluginsData, Theme,
+    ThemeMode,
 };
 use app::bridge::main_window::views::{
     MainViews, Navigation, Page, SharedSettings, ViewEnv, ViewModule,
@@ -1307,6 +1308,28 @@ fn views_flows(
     assert_eq!(accounts.get_label_text(), "示例账户");
     screen.shot("navigate-edit");
     accounts.invoke_cancel_requested();
+    assert_eq!(accounts.get_step(), AccountsStep::Closed);
+
+    // 账户表单各关闭路径：新增/编辑切页、关闭设置、主窗口隐藏均回到 Closed。
+    accounts.invoke_add_requested();
+    assert_eq!(accounts.get_step(), AccountsStep::Choose);
+    assert!(accounts.get_editing());
+    screen.window.invoke_switch_view(MainView::Pricing);
+    assert_eq!(accounts.get_step(), AccountsStep::Closed);
+    screen.window.invoke_switch_view(MainView::Overview);
+
+    screen.set_settings_open(true);
+    accounts.invoke_add_requested();
+    assert_eq!(accounts.get_step(), AccountsStep::Choose);
+    screen.set_settings_open(false);
+    assert_eq!(accounts.get_step(), AccountsStep::Closed);
+
+    screen.set_settings_open(true);
+    accounts.invoke_add_requested();
+    assert_eq!(accounts.get_step(), AccountsStep::Choose);
+    views.window_hidden();
+    assert_eq!(accounts.get_step(), AccountsStep::Closed);
+    views.window_shown();
 
     // 概览只列有标准 5h/7d 窗口的账户（ui.md §4.4）。
     // 前半段的试查询使用自定义窗口，原先试查后保存的账户也已删除。

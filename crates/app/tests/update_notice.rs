@@ -29,6 +29,7 @@ slint::slint! {
         out property <length> notice_y: notice.y;
         out property <length> notice_width: notice.width;
         out property <length> notice_height: notice.height;
+        out property <string> notice_label: notice.accessible-label;
 
         // 气泡覆盖区域下方的控件：气泡显示时仍应收到点击
         TouchArea {
@@ -147,7 +148,12 @@ fn use_english() {
 }
 
 fn show(probe: &Probe, version: &str) {
+    show_kind(probe, version, false);
+}
+
+fn show_kind(probe: &Probe, version: &str, failed: bool) {
     let data = probe.global::<UpdateNoticeData>();
+    data.set_failed(failed);
     data.set_version(version.into());
     data.set_show_serial(data.get_show_serial() + 1);
 }
@@ -423,6 +429,84 @@ fn update_notice_all() {
     dismiss(&probe);
     let _ = paint(&rig);
     probe.global::<Theme>().set_reduce_motion(false);
+
+    // 9. 失败气泡与升级气泡文字互不串用，自然结束时触发 finished 回调
+    let finished = Rc::new(Cell::new(0));
+    let finished_count = Rc::clone(&finished);
+    probe
+        .global::<UpdateNoticeData>()
+        .on_finished(move || finished_count.set(finished_count.get() + 1));
+
+    show_kind(&probe, "0.2.0", true);
+    let _ = paint(&rig);
+    assert_eq!(probe.get_notice_label(), "Automatic update to 0.2.0 failed");
+    let _ = step(&rig, 2820);
+    assert!(!probe.get_notice_visible());
+    assert_eq!(finished.get(), 1, "失败气泡自然结束应触发 finished");
+
+    show_kind(&probe, "0.2.1", false);
+    let _ = paint(&rig);
+    assert_eq!(
+        probe.get_notice_label(),
+        "Automatically updated to version 0.2.1"
+    );
+    probe.global::<Theme>().set_reduce_motion(true);
+    dismiss(&probe);
+    let _ = paint(&rig);
+    show_kind(&probe, "0.2.2", true);
+    let _ = paint(&rig);
+    assert_eq!(probe.get_notice_label(), "Automatic update to 0.2.2 failed");
+    let _ = step(&rig, 2500);
+    assert!(!probe.get_notice_visible());
+    assert_eq!(finished.get(), 2, "减少动画自然结束也应触发 finished");
+
+    let long_fail_version = format!("0.2.3+abcdef12{}", "9".repeat(160));
+    show_kind(&probe, &long_fail_version, true);
+    let _ = paint(&rig);
+    assert!(
+        probe.get_notice_width() <= WIDTH - 48.0 + 0.5,
+        "超长失败版本号宽度应被限制: {}",
+        probe.get_notice_width()
+    );
+    assert!(
+        (probe.get_notice_height() - single_line_height).abs() <= 0.5,
+        "超长失败版本号应保持单行"
+    );
+    dismiss(&probe);
+    let _ = paint(&rig);
+    probe.global::<Theme>().set_reduce_motion(false);
+
+    // 10. 显示期间改写 UpdateNoticeData 不改变当前文字；再次触发 show 才更新
+    show_kind(&probe, "0.2.4", false);
+    let _ = paint(&rig);
+    assert_eq!(
+        probe.get_notice_label(),
+        "Automatically updated to version 0.2.4"
+    );
+    let data = probe.global::<UpdateNoticeData>();
+    data.set_failed(true);
+    data.set_version("9.9.9".into());
+    let _ = step(&rig, 500);
+    assert_eq!(
+        probe.get_notice_label(),
+        "Automatically updated to version 0.2.4",
+        "停留期间改写 UpdateNoticeData 不得改变当前文字"
+    );
+    show_kind(&probe, "0.2.5", true);
+    let _ = paint(&rig);
+    assert_eq!(probe.get_notice_label(), "Automatic update to 0.2.5 failed");
+    let _ = step(&rig, 2500);
+    data.set_failed(false);
+    data.set_version("8.8.8".into());
+    let _ = step(&rig, 80);
+    assert!(probe.get_notice_visible());
+    assert_eq!(
+        probe.get_notice_label(),
+        "Automatic update to 0.2.5 failed",
+        "离场期间改写 UpdateNoticeData 不得改变当前文字"
+    );
+    let _ = step(&rig, 80);
+    assert!(!probe.get_notice_visible());
 
     app::i18n::apply(None);
 }

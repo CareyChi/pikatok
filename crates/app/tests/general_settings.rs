@@ -21,14 +21,15 @@ use app::bridge::main_window::general::{
     UpdateCommands, attach_update_settings, refresh_rate_text,
 };
 use app::bridge::main_window::ui::{
-    AboutData, AppearanceData, CurrencyData, DeveloperData, MainWindow, RangePreset, RefreshData,
-    StartupData, StorageData, StoragePurgeState, Theme, ThemeMode, UpdateNoticeData,
+    AboutData, AppearanceData, CurrencyData, DeveloperData, MainView, MainWindow, ProfilesData,
+    RangePreset, RefreshData, StartupData, StorageData, StoragePurgeState, Theme, ThemeMode,
+    UpdateNoticeData,
 };
 use app::bridge::main_window::views::{MainViews, SharedSettings, ViewEnv};
 use app::bridge::main_window::{RangeRulerState, range_model::RangeSelection};
 use app::rates::{ExchangeRates, RatesSnapshot, format_rate_status, set_current_snapshot};
 use app::settings::{Currency, Settings, Theme as SettingsTheme, UpdateChannel};
-use app::update_service::{UpdateServiceError, UpdateState};
+use app::update_service::{AutoUpdateFailure, UpdateServiceError, UpdateState};
 use app::usage::{UsageConfig, spawn_usage};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use jiff::{Timestamp, civil::date, tz::TimeZone};
@@ -272,6 +273,55 @@ fn range_row(frame: &(u32, u32, Vec<Rgb>), top: f32, height: f32) -> (u32, u32, 
     )
 }
 
+fn button_box_at(
+    window: &MainWindow,
+    adapter: &MinimalSoftwareWindow,
+    tasks: &Receiver<Task>,
+    x: f32,
+    y: f32,
+) -> (u32, u32, u32, u32) {
+    window.window().dispatch_event(WindowEvent::PointerExited);
+    let before = settled(tasks, adapter);
+    window.window().dispatch_event(WindowEvent::PointerMoved {
+        position: LogicalPosition::new(x, y),
+    });
+    let after = settled(tasks, adapter);
+    window.window().dispatch_event(WindowEvent::PointerExited);
+    settled(tasks, adapter);
+    changed_box(&before, &after).expect("悬停按钮应有像素变化")
+}
+
+fn check_button_box(
+    window: &MainWindow,
+    adapter: &MinimalSoftwareWindow,
+    tasks: &Receiver<Task>,
+) -> (u32, u32, u32, u32) {
+    let about = window.global::<AboutData>();
+    let busy = about.get_update_busy();
+    let before = settled(tasks, adapter);
+    about.set_update_busy(!busy);
+    let after = settled(tasks, adapter);
+    about.set_update_busy(busy);
+    changed_box(&before, &after).expect("切换检查按钮禁用状态应有像素变化")
+}
+
+fn pixels_equal_in_box(
+    before: &(u32, u32, Vec<Rgb>),
+    after: &(u32, u32, Vec<Rgb>),
+    (left, top, right, bottom): (u32, u32, u32, u32),
+) -> bool {
+    let width = before.0;
+    for y in top..=bottom {
+        for x in left..=right {
+            let idx = (y * width + x) as usize;
+            if before.2[idx].0 != after.2[idx].0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// 切换手动刷新间隔的取值，返回画面中随之变化的区域；控件不存在时为 `None`。
 fn usage_select_area(
     window: &MainWindow,
@@ -314,6 +364,36 @@ fn update_check_select_area(
     developer.set_update_check_index((index + 1) % 4);
     let after = settled(tasks, adapter);
     developer.set_update_check_index(index);
+    changed_box(&before, &after)
+}
+
+/// 切换日志保留天数的取值，返回画面中随之变化的区域；控件不存在时为 `None`。
+fn log_days_select_area(
+    window: &MainWindow,
+    adapter: &MinimalSoftwareWindow,
+    tasks: &Receiver<Task>,
+) -> Option<(u32, u32, u32, u32)> {
+    let developer = window.global::<DeveloperData>();
+    let index = developer.get_log_days_index();
+    let before = settled(tasks, adapter);
+    developer.set_log_days_index((index + 1) % 5);
+    let after = settled(tasks, adapter);
+    developer.set_log_days_index(index);
+    changed_box(&before, &after)
+}
+
+/// 切换日志大小上限的取值，返回画面中随之变化的区域；控件不存在时为 `None`。
+fn log_max_mb_select_area(
+    window: &MainWindow,
+    adapter: &MinimalSoftwareWindow,
+    tasks: &Receiver<Task>,
+) -> Option<(u32, u32, u32, u32)> {
+    let developer = window.global::<DeveloperData>();
+    let index = developer.get_log_max_mb_index();
+    let before = settled(tasks, adapter);
+    developer.set_log_max_mb_index((index + 1) % 4);
+    let after = settled(tasks, adapter);
+    developer.set_log_max_mb_index(index);
     changed_box(&before, &after)
 }
 
@@ -480,6 +560,10 @@ fn general_settings_sections() {
     assert_eq!(settings.get().pricing.refresh_minutes, 30);
     assert_eq!(developer.get_update_check_index(), 0);
     assert_eq!(settings.get().update.check_minutes, 5);
+    assert_eq!(developer.get_log_days_index(), 2);
+    assert_eq!(settings.get().developer.log_days, 7);
+    assert_eq!(developer.get_log_max_mb_index(), 1);
+    assert_eq!(settings.get().developer.log_max_mb, 10);
     assert!(!developer.get_tab_focus());
     assert!(!settings.get().developer.tab_focus);
     assert!(!window.get_tab_focus_enabled());
@@ -639,6 +723,8 @@ fn general_settings_sections() {
     assert_eq!(usage_select_area(&window, &adapter, &tasks), None);
     assert_eq!(price_refresh_select_area(&window, &adapter, &tasks), None);
     assert_eq!(update_check_select_area(&window, &adapter, &tasks), None);
+    assert_eq!(log_days_select_area(&window, &adapter, &tasks), None);
+    assert_eq!(log_max_mb_select_area(&window, &adapter, &tasks), None);
     assert_eq!(tab_focus_toggle_area(&window, &adapter, &tasks), None);
     adapter.set_size(LogicalSize::new(1160.0, 640.0));
     developer.set_unlocked(true);
@@ -646,6 +732,8 @@ fn general_settings_sections() {
     scroll_to(&window, &adapter, 6);
     assert!(price_refresh_select_area(&window, &adapter, &tasks).is_some());
     assert!(update_check_select_area(&window, &adapter, &tasks).is_some());
+    assert!(log_days_select_area(&window, &adapter, &tasks).is_some());
+    assert!(log_max_mb_select_area(&window, &adapter, &tasks).is_some());
     assert!(tab_focus_toggle_area(&window, &adapter, &tasks).is_some());
     // “显示”按钮位于 Tab 键切换焦点开关的下两行，左缘与开关对齐：按开关的像素位置点击
     let (tab_left, tab_top, _, _) =
@@ -659,7 +747,23 @@ fn general_settings_sections() {
     click(&window, button_x, notice_y);
     assert_eq!(notice.get_show_serial(), shown_before + 1);
     assert_eq!(notice.get_version(), about.get_version());
-    // 气泡停留 5 秒后会自行收起；这里立即收起，免得它的倒计时细条干扰后续的像素比对
+    assert!(!notice.get_failed());
+    // 气泡停留后自行收起；这里立即收起，免得它的倒计时细条干扰后续的像素比对
+    notice.set_dismiss_serial(notice.get_dismiss_serial() + 1);
+    // 右侧“显示失败”按钮：先测得“显示”按钮实际包围盒，再按间距定位点击
+    let show_btn = button_box_at(&window, &adapter, &tasks, button_x, notice_y);
+    let fail_probe_x = show_btn.2 as f32 + theme.get_space_12() + theme.get_space_12();
+    let fail_btn = button_box_at(&window, &adapter, &tasks, fail_probe_x, notice_y);
+    let fail_button_x = (fail_btn.0 + fail_btn.2) as f32 / 2.0;
+    click(&window, fail_button_x, notice_y);
+    assert_eq!(notice.get_show_serial(), shown_before + 2);
+    assert_eq!(notice.get_version(), about.get_version());
+    assert!(notice.get_failed());
+    notice.set_dismiss_serial(notice.get_dismiss_serial() + 1);
+    // 再次点击“显示”须将 failed 重置为 false
+    click(&window, button_x, notice_y);
+    assert_eq!(notice.get_show_serial(), shown_before + 3);
+    assert!(!notice.get_failed());
     notice.set_dismiss_serial(notice.get_dismiss_serial() + 1);
     // 在提示按钮下一行点击；只有 Windows 提供重放入口，测试不创建实际动画窗口。
     let replays = Rc::new(Cell::new(0));
@@ -699,6 +803,23 @@ fn general_settings_sections() {
     developer.set_update_check_index(2);
     developer.invoke_update_check_selected(2);
     assert_eq!(settings.get().update.check_minutes, 30);
+    // 日志保留天数与大小上限：写入设置并在后台调用 Logger::set_limits
+    let logger = Arc::new(app::logging::Logger::init(&dir).unwrap());
+    let logs_dir = dir.join("logs");
+    let old_log = logs_dir.join("2020-01-01.log");
+    fs::write(&old_log, "old log line\n").unwrap();
+    views.set_logger(Arc::clone(&logger));
+    developer.set_log_days_index(1);
+    developer.invoke_log_days_selected(1);
+    assert_eq!(settings.get().developer.log_days, 3);
+    pump_until(&tasks, "修改日志保留天数触发后台清理", || {
+        !old_log.exists()
+    });
+    assert!(!developer.get_save_failed());
+    developer.set_log_max_mb_index(2);
+    developer.invoke_log_max_mb_selected(2);
+    assert_eq!(settings.get().developer.log_max_mb, 20);
+    assert!(!developer.get_save_failed());
     developer.set_tab_focus(true);
     developer.invoke_tab_focus_toggled(true);
     assert!(settings.get().developer.tab_focus);
@@ -712,6 +833,8 @@ fn general_settings_sections() {
                 && text.contains("peak_pricing = false")
                 && text.contains("refresh_minutes = 5")
                 && text.contains("check_minutes = 30")
+                && text.contains("log_days = 3")
+                && text.contains("log_max_mb = 20")
                 && text.contains("tab_focus = true")
         })
     });
@@ -720,6 +843,8 @@ fn general_settings_sections() {
     assert!(!reloaded.pricing.peak_pricing);
     assert_eq!(reloaded.pricing.refresh_minutes, 5);
     assert_eq!(reloaded.update.check_minutes, 30);
+    assert_eq!(reloaded.developer.log_days, 3);
+    assert_eq!(reloaded.developer.log_max_mb, 20);
     assert!(reloaded.developer.tab_focus);
     // 选回缺省：按插件建议，不再写该键
     refresh.invoke_quota_selected(0);
@@ -790,14 +915,19 @@ fn general_settings_sections() {
         );
     }
 
-    // —— 关于分段：检查更新按钮与通道切换触发 check_now ——
+    // —— 关于分段：检查更新按钮、通道切换触发 check_now，以及自动更新失败文字与省略 ——
+    type UpdateListener = Rc<RefCell<Option<Box<dyn Fn(UpdateState) + Send>>>>;
     struct FakeUpdateCommands {
         checks: Rc<RefCell<Vec<UpdateChannel>>>,
+        state: Rc<RefCell<UpdateState>>,
+        failure: Rc<RefCell<Option<AutoUpdateFailure>>>,
+        listener: UpdateListener,
+        logger: Option<Arc<app::logging::Logger>>,
     }
 
     impl UpdateCommands for FakeUpdateCommands {
         fn state(&self) -> UpdateState {
-            UpdateState::Idle
+            self.state.borrow().clone()
         }
 
         fn check_now(&self, channel: UpdateChannel) -> Result<(), UpdateServiceError> {
@@ -805,17 +935,173 @@ fn general_settings_sections() {
             Ok(())
         }
 
-        fn on_change(&self, _listener: Box<dyn Fn(UpdateState) + Send>) {}
+        fn on_change(&self, listener: Box<dyn Fn(UpdateState) + Send>) {
+            *self.listener.borrow_mut() = Some(listener);
+        }
+
+        fn logger(&self) -> Option<Arc<app::logging::Logger>> {
+            self.logger.clone()
+        }
+
+        fn auto_failure(&self) -> Option<AutoUpdateFailure> {
+            self.failure.borrow().clone()
+        }
     }
 
     let checks = Rc::new(RefCell::new(Vec::new()));
+    let available = app::update_check::UpdateAvailable {
+        version: "0.9.0".into(),
+        tag: "v0.9.0".into(),
+        channel: UpdateChannel::Release,
+        release_url: "https://example.com/releases/v0.9.0".into(),
+        asset: None,
+    };
+    let fake_state = Rc::new(RefCell::new(UpdateState::Idle));
+    let fake_failure = Rc::new(RefCell::new(None::<AutoUpdateFailure>));
+    let fake_listener: UpdateListener = Rc::new(RefCell::new(None));
+    let update_log_dir = dir.join("update-log-check");
+    fs::create_dir_all(&update_log_dir).unwrap();
+    let update_logger = Arc::new(app::logging::Logger::init(&update_log_dir).unwrap());
     attach_update_settings(
         &window,
         Rc::new(FakeUpdateCommands {
             checks: Rc::clone(&checks),
+            state: Rc::clone(&fake_state),
+            failure: Rc::clone(&fake_failure),
+            listener: Rc::clone(&fake_listener),
+            logger: Some(Arc::clone(&update_logger)),
         }),
         &settings,
     );
+    let emit_state = |state: UpdateState| {
+        *fake_state.borrow_mut() = state.clone();
+        if let Some(listener) = fake_listener.borrow().as_ref() {
+            listener(state);
+        }
+    };
+    // 结果文字为空时，“检查版本更新”按钮宽度与位置应与有文字时一致
+    scroll_to(&window, &adapter, 5);
+    let theme = window.global::<Theme>();
+    emit_state(UpdateState::Idle);
+    pump_until(&tasks, "空闲状态清空结果文字", || {
+        about.get_update_text().is_empty()
+    });
+    let idle_check_btn = check_button_box(&window, &adapter, &tasks);
+    emit_state(UpdateState::UpToDate {
+        checked_at: Timestamp::UNIX_EPOCH,
+        no_release: false,
+    });
+    pump_until(&tasks, "有结果文字状态", || {
+        about.get_update_text() == "已是最新版本"
+    });
+    let text_check_btn = check_button_box(&window, &adapter, &tasks);
+    assert_eq!(
+        idle_check_btn.2 - idle_check_btn.0,
+        text_check_btn.2 - text_check_btn.0,
+        "结果文字为空时按钮宽度应与有文字时一致"
+    );
+    assert_eq!(
+        idle_check_btn.0, text_check_btn.0,
+        "结果文字为空时按钮左边界应与有文字时一致"
+    );
+    // 同版本有失败记录：显示失败文字并折叠换行为单行
+    *fake_failure.borrow_mut() = Some(AutoUpdateFailure {
+        version: "0.9.0".into(),
+        message: "第一行\r\n  第二行".into(),
+    });
+    emit_state(UpdateState::Available(available.clone()));
+    pump_until(&tasks, "关于页自动更新失败文字", || {
+        about.get_update_text() == "自动更新至 0.9.0 失败：第一行 第二行"
+    });
+    // 极长原因下“检查版本更新”“打开发行页”按钮像素完全相同，文字不超单行且不越界
+    scroll_to(&window, &adapter, 5);
+    let check_btn = check_button_box(&window, &adapter, &tasks);
+    let release_probe_x = check_btn.2 as f32 + theme.get_space_12() + theme.get_space_12();
+    let release_probe_y = (check_btn.1 + check_btn.3) as f32 / 2.0;
+    let release_btn = button_box_at(&window, &adapter, &tasks, release_probe_x, release_probe_y);
+    let short_frame = settled(&tasks, &adapter);
+    let long_reason = "很长的失败原因".repeat(40);
+    *fake_failure.borrow_mut() = Some(AutoUpdateFailure {
+        version: "0.9.0".into(),
+        message: long_reason,
+    });
+    emit_state(UpdateState::Available(available.clone()));
+    pump_until(&tasks, "关于页超长失败原因", || {
+        about
+            .get_update_text()
+            .starts_with("自动更新至 0.9.0 失败：")
+            && about.get_update_text().len() > 200
+    });
+    let long_frame = settled(&tasks, &adapter);
+    assert!(
+        pixels_equal_in_box(&short_frame, &long_frame, check_btn),
+        "超长原因不得改变“检查版本更新”按钮像素: {check_btn:?}"
+    );
+    assert!(
+        pixels_equal_in_box(&short_frame, &long_frame, release_btn),
+        "超长原因不得改变“打开发行页”按钮像素: {release_btn:?}"
+    );
+    let diff = changed_box(&short_frame, &long_frame).expect("长原因应改变文字区域");
+    assert!(
+        diff.0 > release_btn.2,
+        "超长原因文字应位于“打开发行页”按钮右侧: diff={diff:?}, release_btn={release_btn:?}"
+    );
+    assert!(
+        (diff.3 - diff.1) as f32 <= theme.get_control_height(),
+        "超长原因文字高度不得超过一行控件高度: diff={diff:?}"
+    );
+    let content_right = long_frame.0 as f32 - theme.get_space_16();
+    assert!(
+        (diff.2 as f32) <= content_right,
+        "超长原因右边界不得超过内容区右内边距: diff={diff:?}, content_right={content_right}"
+    );
+    // 失败版本不同或清除：恢复“发现新版本”
+    *fake_failure.borrow_mut() = Some(AutoUpdateFailure {
+        version: "0.8.0".into(),
+        message: "其他版本失败".into(),
+    });
+    emit_state(UpdateState::Available(available));
+    pump_until(&tasks, "恢复发现新版本", || {
+        about.get_update_text() == "发现新版本 0.9.0"
+    });
+    // 已是最新版本
+    *fake_failure.borrow_mut() = None;
+    emit_state(UpdateState::UpToDate {
+        checked_at: Timestamp::UNIX_EPOCH,
+        no_release: false,
+    });
+    pump_until(&tasks, "恢复已是最新版本", || {
+        about.get_update_text() == "已是最新版本"
+    });
+    // 同一次手动检查失败：update_service 写一条日志，界面状态回调不重复写日志
+    app::logging::log_update(&update_logger, "手动检查失败：网络超时");
+    emit_state(UpdateState::Failed {
+        stage: app::update_service::UpdateStage::Check,
+        message: "网络超时".into(),
+    });
+    pump_until(&tasks, "检查更新失败文字", || {
+        about.get_update_text() == "检查更新失败"
+    });
+    let today_log = update_log_dir
+        .join("logs")
+        .join(format!("{}.log", jiff::Zoned::now().date()));
+    let log_content = fs::read_to_string(&today_log).unwrap();
+    let log_lines: Vec<_> = log_content.lines().collect();
+    assert_eq!(
+        log_lines.len(),
+        1,
+        "同一次手动检查失败只应写一条日志：{log_lines:?}"
+    );
+    assert!(
+        log_lines[0].contains("手动检查失败：网络超时"),
+        "{}",
+        log_lines[0]
+    );
+    emit_state(UpdateState::Idle);
+    pump_until(&tasks, "清空结果文字", || {
+        about.get_update_text().is_empty()
+    });
+
     about.invoke_check_requested();
     assert_eq!(*checks.borrow(), vec![UpdateChannel::Nightly]);
     about.set_update_channel_index(0);
@@ -916,18 +1202,57 @@ fn general_settings_sections() {
     });
     assert_eq!(requests(&db_path), 1);
 
-    // —— 清理期间离开设置，回来后核对结果 ——
+    // —— 清理期间离开设置，无需切回即结束 Running ——
     storage.set_purge_date("2022-01-01".into());
     storage.invoke_purge_requested();
     storage.invoke_purge_confirmed();
-    set_settings_open(&window, false);
-    pump_until(&tasks, "第二次清理", || requests(&db_path) == 0);
-    pump_for(&tasks, Duration::from_millis(300));
     assert_eq!(storage.get_purge_state(), StoragePurgeState::Running);
+    set_settings_open(&window, false);
+    pump_until(&tasks, "离页时清理完成", || {
+        requests(&db_path) == 0 && storage.get_purge_state() == StoragePurgeState::Done
+    });
     set_settings_open(&window, true);
-    pump_until(&tasks, "核对清理结果", || {
+    assert_eq!(storage.get_purge_state(), StoragePurgeState::Done);
+
+    // —— 清理期间隐藏主窗口，同样在完成时结束 Running ——
+    storage.set_purge_date("2023-01-01".into());
+    storage.invoke_purge_requested();
+    storage.invoke_purge_confirmed();
+    assert_eq!(storage.get_purge_state(), StoragePurgeState::Running);
+    views.window_hidden();
+    pump_until(&tasks, "隐藏窗口时清理完成", || {
         storage.get_purge_state() == StoragePurgeState::Done
     });
+    views.window_shown();
+    assert_eq!(storage.get_purge_state(), StoragePurgeState::Done);
+
+    // —— 配置方案表单：新增打开与取消、切页、关闭设置、隐藏主窗口后回到关闭 ——
+    let profiles = window.global::<ProfilesData>();
+    assert!(!profiles.get_form_open());
+    profiles.invoke_add_requested();
+    assert!(profiles.get_form_open());
+    assert!(!profiles.get_editing());
+    profiles.invoke_cancel_requested();
+    assert!(!profiles.get_form_open());
+
+    profiles.invoke_add_requested();
+    assert!(profiles.get_form_open());
+    window.invoke_switch_view(MainView::Pricing);
+    assert!(!profiles.get_form_open());
+    window.invoke_switch_view(MainView::Overview);
+
+    set_settings_open(&window, true);
+    profiles.invoke_add_requested();
+    assert!(profiles.get_form_open());
+    set_settings_open(&window, false);
+    assert!(!profiles.get_form_open());
+
+    set_settings_open(&window, true);
+    profiles.invoke_add_requested();
+    assert!(profiles.get_form_open());
+    views.window_hidden();
+    assert!(!profiles.get_form_open());
+    views.window_shown();
 
     // —— 启动项实机写入（仅按需）——
     if std::env::var_os("PIKATOK_AUTOSTART_VERIFY").is_some() {
@@ -962,8 +1287,76 @@ fn general_settings_sections() {
     window.invoke_peak_pricing_toggled(true);
     assert!(!window.get_peak_pricing());
     assert!(developer.get_save_failed());
+    // 设置文件损坏时修改日志选项：不删日志、下拉框恢复原值、内存值不变
+    let broken_old_log = logs_dir.join("2019-01-01.log");
+    fs::write(&broken_old_log, "keep me\n").unwrap();
+    let prev_days_index = developer.get_log_days_index();
+    let prev_days = settings.get().developer.log_days;
+    let prev_mb_index = developer.get_log_max_mb_index();
+    let prev_mb = settings.get().developer.log_max_mb;
+    developer.set_log_days_index(0);
+    developer.invoke_log_days_selected(0);
+    assert_eq!(developer.get_log_days_index(), prev_days_index);
+    assert_eq!(settings.get().developer.log_days, prev_days);
+    assert!(developer.get_save_failed());
+    developer.set_log_max_mb_index(0);
+    developer.invoke_log_max_mb_selected(0);
+    assert_eq!(developer.get_log_max_mb_index(), prev_mb_index);
+    assert_eq!(settings.get().developer.log_max_mb, prev_mb);
+    assert!(developer.get_save_failed());
+    pump_for(&tasks, Duration::from_millis(300));
+    assert!(
+        broken_old_log.exists(),
+        "设置文件损坏时改日志选项不得删除日志文件"
+    );
     pump_for(&tasks, Duration::from_millis(300));
     assert_eq!(fs::read_to_string(&settings_path).unwrap(), broken);
+
+    // —— 非默认 settings.toml 初始化两个日志下拉框 ——
+    let custom_dir = dir.join("custom-log-settings");
+    fs::create_dir_all(&custom_dir).unwrap();
+    let custom_settings_path = custom_dir.join("settings.toml");
+    fs::write(
+        &custom_settings_path,
+        "[developer]\nlog_days = 14\nlog_max_mb = 50\n",
+    )
+    .unwrap();
+    let (custom_loaded, custom_issue) = Settings::load(&custom_settings_path).unwrap();
+    assert!(custom_issue.is_none());
+    assert_eq!(custom_loaded.developer.log_days, 14);
+    assert_eq!(custom_loaded.developer.log_max_mb, 50);
+    let custom_window = MainWindow::new().unwrap();
+    let custom_bridge = Bridge::new(
+        (),
+        custom_settings_path.clone(),
+        None,
+        writer.signals.clone(),
+    )
+    .unwrap();
+    let custom_settings = SharedSettings::new(custom_loaded, custom_bridge.settings_saver());
+    let mut custom_ruler =
+        RangeRulerState::new(RangeSelection::Last7Days, &custom_settings.get().money);
+    let custom_views = MainViews::attach(
+        &custom_window,
+        &custom_bridge,
+        ViewEnv {
+            data_dir: custom_dir.clone(),
+            db_path: db_path.clone(),
+            writer: writer.sender.clone(),
+            usage: usage.control.clone(),
+        },
+        Rc::clone(&custom_settings),
+        &mut custom_ruler,
+    );
+    custom_window.set_settings_open(true);
+    custom_views.window_shown();
+    let custom_dev = custom_window.global::<DeveloperData>();
+    assert_eq!(custom_dev.get_log_days_index(), 3);
+    assert_eq!(custom_dev.get_log_max_mb_index(), 3);
+    custom_views.window_hidden();
+    drop(custom_views);
+    drop(custom_settings);
+    custom_bridge.join().unwrap();
 
     if let Some(out) = std::env::var_os("PIKATOK_SHOT_DIR") {
         screenshots(&PathBuf::from(out), &window, &adapter, &tasks);

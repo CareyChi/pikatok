@@ -12,6 +12,7 @@ use std::{
     path::Path,
     process::{Child, Command},
     rc::{Rc, Weak},
+    sync::Arc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -33,12 +34,14 @@ use super::{
 use crate::{
     bridge::SettingsResult,
     i18n::{self, BUILTIN_LANGUAGE, LanguagePlugin},
-    logging::Logger,
+    logging::{Logger, log_update_opt},
     platform, price_sources, rates,
     resources::builtin_plugins,
     settings::{self, Currency, Language, Settings, TrayIconStyle, UpdateChannel},
     update_check,
-    update_service::{UpdateControl, UpdateServiceError, UpdateStage, UpdateState},
+    update_service::{
+        AutoUpdateFailure, UpdateControl, UpdateServiceError, UpdateStage, UpdateState,
+    },
     usage::read_plugin_rows,
 };
 
@@ -56,6 +59,10 @@ const USAGE_REFRESH_CHOICES: [u64; 5] = [2, 5, 10, 30, 60];
 const PRICE_REFRESH_CHOICES: [u64; 4] = [5, 10, 30, 60];
 /// “更新检测频率”的选项顺序，与 developer.slint 中的选项一致：5（缺省）、10、30、60 分钟。
 const UPDATE_CHECK_CHOICES: [u64; 4] = [5, 10, 30, 60];
+/// “日志保留天数”的选项顺序，与 developer.slint 中的选项一致：1、3、7（缺省）、14、30 天。
+const LOG_DAYS_CHOICES: [u32; 5] = [1, 3, 7, 14, 30];
+/// “日志大小上限”的选项顺序，与 developer.slint 中的选项一致：5、10（缺省）、20、50 MB。
+const LOG_MAX_MB_CHOICES: [u32; 4] = [5, 10, 20, 50];
 /// “托盘图标样式”的选项顺序，与 developer.slint 中的选项一致：应用图标（缺省）、额度电池。
 const TRAY_ICON_CHOICES: [TrayIconStyle; 2] = [TrayIconStyle::App, TrayIconStyle::Battery];
 /// “额度查询”间隔的选项顺序，与 refresh.slint 中的选项一致：缺省（按插件建议）、1、5、15、30、60 分钟、仅手动。
@@ -74,6 +81,12 @@ pub trait UpdateCommands {
     fn state(&self) -> UpdateState;
     fn check_now(&self, channel: UpdateChannel) -> Result<(), UpdateServiceError>;
     fn on_change(&self, listener: Box<dyn Fn(UpdateState) + Send>);
+    fn logger(&self) -> Option<Arc<Logger>> {
+        None
+    }
+    fn auto_failure(&self) -> Option<AutoUpdateFailure> {
+        None
+    }
 }
 
 impl UpdateCommands for UpdateControl {
@@ -88,6 +101,19 @@ impl UpdateCommands for UpdateControl {
     fn on_change(&self, listener: Box<dyn Fn(UpdateState) + Send>) {
         Self::on_change(self, listener);
     }
+
+    fn logger(&self) -> Option<Arc<Logger>> {
+        Self::logger(self)
+    }
+
+    fn auto_failure(&self) -> Option<AutoUpdateFailure> {
+        Self::auto_failure(self)
+    }
+}
+
+thread_local! {
+    /// 界面线程持有的更新命令弱引用，供后台状态回调回到事件循环时读取最新自动更新失败记录。
+    static UPDATE_COMMANDS: RefCell<Option<Weak<dyn UpdateCommands>>> = const { RefCell::new(None) };
 }
 
 /// 把更新服务接到设置页的“关于”和“开发者”分段（ui.md §4.6）。
@@ -98,7 +124,9 @@ pub fn attach_update_settings(
     update: Rc<dyn UpdateCommands>,
     settings: &Rc<SharedSettings>,
 ) {
-    apply_update_state(window, &update.state());
+    UPDATE_COMMANDS.set(Some(Rc::downgrade(&update)));
+    let logger = update.logger();
+    apply_update_state(window, &update.state(), update.auto_failure().as_ref());
 
     let weak = window.as_weak();
     update.on_change(Box::new(move |state| {
@@ -106,13 +134,17 @@ pub fn attach_update_settings(
         // 状态回调在后台线程触发，属性写入须回到事件循环。
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(window) = weak.upgrade() {
-                apply_update_state(&window, &state);
+                let failure = UPDATE_COMMANDS
+                    .with_borrow(|slot| slot.as_ref().and_then(Weak::upgrade))
+                    .and_then(|commands| commands.auto_failure());
+                apply_update_state(&window, &state, failure.as_ref());
             }
         });
     }));
 
     let update_for_check = Rc::clone(&update);
     let check_settings = Rc::downgrade(settings);
+    let check_logger = logger.clone();
     window.global::<AboutData>().on_check_requested(move || {
         let Some(settings) = check_settings.upgrade() else {
             return;
@@ -122,12 +154,13 @@ pub fn attach_update_settings(
             .update
             .channel_for(&crate::update_service::current_version());
         if let Err(error) = update_for_check.check_now(channel) {
-            eprintln!("检查更新失败：{error}");
+            log_update_opt(check_logger.as_deref(), &format!("检查更新失败：{error}"));
         }
     });
 
     let update_for_simulation = Rc::clone(&update);
     let simulation_settings = Rc::downgrade(settings);
+    let sim_logger = logger.clone();
     window
         .global::<DeveloperData>()
         .on_simulate_toggled(move |enable| {
@@ -146,7 +179,7 @@ pub fn attach_update_settings(
                     .update
                     .channel_for(&crate::update_service::current_version()),
             ) {
-                eprintln!("检查更新失败：{error}");
+                log_update_opt(sim_logger.as_deref(), &format!("检查更新失败：{error}"));
             }
         });
 
@@ -163,7 +196,7 @@ pub fn attach_update_settings(
         if last_channel.replace(channel) != channel
             && let Err(error) = update.check_now(channel)
         {
-            eprintln!("检查更新失败：{error}");
+            log_update_opt(logger.as_deref(), &format!("检查更新失败：{error}"));
         }
     });
 }
@@ -176,8 +209,20 @@ pub fn refresh_rate_text(window: &MainWindow, settings: &SharedSettings) {
         .set_rate_text(rate_line(currency).into());
 }
 
+fn collapse_single_line(text: &str) -> String {
+    text.split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// 把更新服务状态映射为“关于”分段的结果文字与按钮状态（ui.md §4.6）。
-fn apply_update_state(window: &MainWindow, state: &UpdateState) {
+fn apply_update_state(
+    window: &MainWindow,
+    state: &UpdateState,
+    auto_failure: Option<&AutoUpdateFailure>,
+) {
     let data = window.global::<AboutData>();
     data.set_update_busy(state.is_busy());
     match state {
@@ -201,7 +246,15 @@ fn apply_update_state(window: &MainWindow, state: &UpdateState) {
             data.set_update_release_url("".into());
         }
         UpdateState::Available(available) => {
-            data.set_update_text(crate::tr!("发现新版本 {}", available.version).into());
+            let text = match auto_failure.filter(|f| f.version == available.version) {
+                Some(failure) => crate::tr!(
+                    "自动更新至 {} 失败：{}",
+                    available.version,
+                    collapse_single_line(&failure.message)
+                ),
+                None => crate::tr!("发现新版本 {}", available.version),
+            };
+            data.set_update_text(text.into());
             // 没有当前平台的更新包时不能应用内更新，改为打开发行页（ui.md §4.9）。
             data.set_update_release_url(if available.asset.is_some() {
                 "".into()
@@ -212,9 +265,8 @@ fn apply_update_state(window: &MainWindow, state: &UpdateState) {
         UpdateState::Downloading { .. }
         | UpdateState::Installing { .. }
         | UpdateState::Restarting { .. } => {}
-        UpdateState::Failed { stage, message } => {
+        UpdateState::Failed { stage, .. } => {
             if *stage == UpdateStage::Check {
-                eprintln!("检查更新失败：{message}");
                 data.set_update_text(crate::tr!("检查更新失败").into());
                 data.set_update_release_url("".into());
             }
@@ -230,6 +282,11 @@ enum Job {
     Hosts,
     Languages,
     CheckPurge(Date),
+    SetLogLimits {
+        logger: Arc<Logger>,
+        days: u32,
+        max_mb: u32,
+    },
 }
 
 enum Reply {
@@ -248,6 +305,8 @@ enum Reply {
     Purged(bool),
     /// 设置文件写盘结果，`true` 为写入失败。
     SettingsSaved(bool),
+    /// 日志限制后台应用完成。
+    LogLimitsApplied,
 }
 
 /// 读取线程；模块销毁时等它做完已提交的任务并退出，之后不再占用数据库。
@@ -314,9 +373,20 @@ pub struct GeneralSettings {
     /// 已启用的语言插件，顺序即语言选项的顺序（第 0 项为内置简体中文）。
     languages: Vec<LanguagePlugin>,
     developer_unlock_clicks: DeveloperUnlockClicks,
+    /// 程序日志句柄，供开发者分段修改保留天数与大小上限时立即清理。
+    logger: Option<Arc<Logger>>,
 }
 
 impl GeneralSettings {
+    /// 注入程序日志句柄。
+    pub fn set_logger(&mut self, logger: Arc<Logger>) {
+        self.logger = Some(logger);
+    }
+
+    /// 获取已注入的程序日志句柄。
+    pub fn logger(&self) -> Option<&Arc<Logger>> {
+        self.logger.as_ref()
+    }
     /// 在此注册 各分段全局对象 上的回调。`results` 为设置线程的保存结果。
     pub fn attach(
         window: &MainWindow,
@@ -362,6 +432,7 @@ impl GeneralSettings {
             file_save_failed: false,
             languages: Vec::new(),
             developer_unlock_clicks: DeveloperUnlockClicks::default(),
+            logger: None,
         }));
         let weak = Rc::downgrade(&module);
 
@@ -412,6 +483,24 @@ impl GeneralSettings {
             .on_update_check_selected(move |index| {
                 with(&this, |module, window| {
                     module.select_update_check(window, index);
+                });
+            });
+
+        let this = weak.clone();
+        window
+            .global::<DeveloperData>()
+            .on_log_days_selected(move |index| {
+                with(&this, |module, window| {
+                    module.select_log_days(window, index);
+                });
+            });
+
+        let this = weak.clone();
+        window
+            .global::<DeveloperData>()
+            .on_log_max_mb_selected(move |index| {
+                with(&this, |module, window| {
+                    module.select_log_max_mb(window, index);
                 });
             });
 
@@ -559,6 +648,72 @@ impl GeneralSettings {
         let minutes = update_check_minutes(index);
         let failed = self.save(|settings| settings.update.check_minutes = minutes);
         window.global::<DeveloperData>().set_save_failed(failed);
+    }
+
+    /// 写入日志保留天数，保存成功后在后台线程以当前两项设置调用 `Logger::set_limits`。
+    fn select_log_days(&mut self, window: &MainWindow, index: i32) {
+        let days = log_days_value(index);
+        let previous = self.context.settings.get().developer.log_days;
+        let failed = if self.file_broken {
+            true
+        } else {
+            self.save(|settings| settings.developer.log_days = days)
+        };
+        if failed {
+            if !self.file_broken {
+                let _ = self
+                    .context
+                    .settings
+                    .update(|settings| settings.developer.log_days = previous);
+            }
+            window
+                .global::<DeveloperData>()
+                .set_log_days_index(log_days_index(previous));
+            self.file_save_failed = true;
+            show_file_save(window, true);
+        } else {
+            window.global::<DeveloperData>().set_save_failed(false);
+            self.apply_log_limits_async();
+        }
+    }
+
+    /// 写入日志大小上限，保存成功后在后台线程以当前两项设置调用 `Logger::set_limits`。
+    fn select_log_max_mb(&mut self, window: &MainWindow, index: i32) {
+        let max_mb = log_max_mb_value(index);
+        let previous = self.context.settings.get().developer.log_max_mb;
+        let failed = if self.file_broken {
+            true
+        } else {
+            self.save(|settings| settings.developer.log_max_mb = max_mb)
+        };
+        if failed {
+            if !self.file_broken {
+                let _ = self
+                    .context
+                    .settings
+                    .update(|settings| settings.developer.log_max_mb = previous);
+            }
+            window
+                .global::<DeveloperData>()
+                .set_log_max_mb_index(log_max_mb_index(previous));
+            self.file_save_failed = true;
+            show_file_save(window, true);
+        } else {
+            window.global::<DeveloperData>().set_save_failed(false);
+            self.apply_log_limits_async();
+        }
+    }
+
+    fn apply_log_limits_async(&mut self) {
+        let Some(logger) = self.logger.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let current = self.context.settings.get().developer;
+        self.submit(Job::SetLogLimits {
+            logger,
+            days: current.log_days,
+            max_mb: current.log_max_mb,
+        });
     }
 
     /// 切换 Tab 键切换焦点；保存失败时开关滑回。
@@ -845,6 +1000,7 @@ impl GeneralSettings {
                 self.file_save_failed = failed;
                 show_file_save(window, failed);
             }
+            Reply::LogLimitsApplied => {}
         }
     }
 }
@@ -889,6 +1045,8 @@ impl ViewModule for GeneralSettings {
         developer.set_simulate_update(settings.developer.simulate_update);
         developer.set_price_refresh_index(price_refresh_index(settings.pricing.refresh_minutes));
         developer.set_update_check_index(update_check_index(settings.update.check_minutes));
+        developer.set_log_days_index(log_days_index(settings.developer.log_days));
+        developer.set_log_max_mb_index(log_max_mb_index(settings.developer.log_max_mb));
         developer.set_tab_focus(settings.developer.tab_focus);
         developer.set_tray_icon_index(tray_icon_index(settings.developer.tray_icon));
         developer.set_save_failed(self.file_save_failed);
@@ -920,6 +1078,13 @@ impl ViewModule for GeneralSettings {
         storage.set_date_invalid(false);
         if storage.get_purge_state() != StoragePurgeState::Running {
             storage.set_purge_state(StoragePurgeState::Idle);
+        }
+    }
+
+    fn purge_finished(&mut self) {
+        self.purge_before = None;
+        if let Some(window) = self.context.window.upgrade() {
+            finish_purge(&window);
         }
     }
 
@@ -1003,6 +1168,32 @@ fn update_check_index(minutes: u64) -> i32 {
 /// 选项序号对应的更新检测频率（分钟）。
 fn update_check_minutes(index: i32) -> u64 {
     UPDATE_CHECK_CHOICES[index as usize]
+}
+
+/// 日志保留天数的选项序号；缺省为 7 天。
+fn log_days_index(days: u32) -> i32 {
+    LOG_DAYS_CHOICES
+        .iter()
+        .position(|choice| *choice == days)
+        .unwrap_or(2) as i32
+}
+
+/// 选项序号对应的日志保留天数。
+fn log_days_value(index: i32) -> u32 {
+    LOG_DAYS_CHOICES[index as usize]
+}
+
+/// 日志大小上限的选项序号；缺省为 10 MB。
+fn log_max_mb_index(mb: u32) -> i32 {
+    LOG_MAX_MB_CHOICES
+        .iter()
+        .position(|choice| *choice == mb)
+        .unwrap_or(1) as i32
+}
+
+/// 选项序号对应的日志大小上限（MB）。
+fn log_max_mb_value(index: i32) -> u32 {
+    LOG_MAX_MB_CHOICES[index as usize]
 }
 
 /// 托盘图标样式的选项序号；缺省为应用图标。
@@ -1143,7 +1334,7 @@ fn spawn_worker(context: &ViewContext, replies: Sender<Reply>) -> Worker {
         .name("pikatok-general-settings".into())
         .spawn(move || {
             for job in queue {
-                let reply = run_job(&job, &data_dir, &db_path);
+                let reply = run_job(job, &data_dir, &db_path);
                 if replies.send(reply).is_err() {
                     break;
                 }
@@ -1162,8 +1353,8 @@ fn spawn_worker(context: &ViewContext, replies: Sender<Reply>) -> Worker {
     }
 }
 
-fn run_job(job: &Job, data_dir: &Path, db_path: &Path) -> Reply {
-    match *job {
+fn run_job(job: Job, data_dir: &Path, db_path: &Path) -> Reply {
+    match job {
         Job::SettingsFile => Reply::SettingsFile(
             Settings::load(&data_dir.join("settings.toml"))
                 .map(|(_, issue)| issue.map(|issue| (issue.line, issue.column)))
@@ -1217,6 +1408,22 @@ fn run_job(job: &Job, data_dir: &Path, db_path: &Path) -> Reply {
                 .map_err(|error| eprintln!("核对清理结果失败：{error}"))
                 .unwrap_or(false),
         ),
+        Job::SetLogLimits {
+            logger,
+            days,
+            max_mb,
+        } => {
+            if let Err(error) = logger.set_limits(days, max_mb) {
+                let line = format!(
+                    "日志清理失败：{}",
+                    error.to_string().replace(['\r', '\n'], " ")
+                );
+                if let Err(log_error) = logger.write_line(&line) {
+                    eprintln!("写入应用日志失败：{log_error}");
+                }
+            }
+            Reply::LogLimitsApplied
+        }
     }
 }
 
@@ -1530,6 +1737,22 @@ used_percent = { response = "usage", path = "/used" }
         for (index, minutes) in [5u64, 10, 30, 60].into_iter().enumerate() {
             assert_eq!(update_check_index(minutes), index as i32);
             assert_eq!(update_check_minutes(index as i32), minutes);
+        }
+
+        // 日志保留天数：1、3、7（缺省）、14、30 天
+        assert_eq!(log_days_index(7), 2);
+        assert_eq!(log_days_value(2), 7);
+        for (index, days) in [1u32, 3, 7, 14, 30].into_iter().enumerate() {
+            assert_eq!(log_days_index(days), index as i32);
+            assert_eq!(log_days_value(index as i32), days);
+        }
+
+        // 日志大小上限：5、10（缺省）、20、50 MB
+        assert_eq!(log_max_mb_index(10), 1);
+        assert_eq!(log_max_mb_value(1), 10);
+        for (index, mb) in [5u32, 10, 20, 50].into_iter().enumerate() {
+            assert_eq!(log_max_mb_index(mb), index as i32);
+            assert_eq!(log_max_mb_value(index as i32), mb);
         }
     }
 }

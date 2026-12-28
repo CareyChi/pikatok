@@ -3,7 +3,13 @@
 import { Theme } from "../theme.slint";
 import { Easing } from "../widgets/easing.slint";
 
-export global UpdateNoticeData { in-out property <string> version; in-out property <int> show_serial; in-out property <int> dismiss_serial; }
+export global UpdateNoticeData {
+    in-out property <string> version;
+    in-out property <bool> failed;
+    in-out property <int> show_serial;
+    in-out property <int> dismiss_serial;
+    callback finished();
+}
 
 export component UpdateNotice inherits Rectangle {
     // 窗口可用宽度减 48px，由 main.slint 按窗口宽度写入
@@ -22,8 +28,14 @@ export component UpdateNotice inherits Rectangle {
     private property <int> seen_show: 0;
     private property <int> seen_dismiss: 0;
 
+    // show_notice 触发时的快照：停留与离场期间不受全局对象后续写入影响
+    private property <string> shown_version;
+    private property <bool> shown_failed;
+
     function show_notice() {
         let now = animation-tick();
+        root.shown_version = UpdateNoticeData.version;
+        root.shown_failed = UpdateNoticeData.failed;
         if root.phase == 0 && Theme.motion_popup > Theme.motion_instant {
             root.phase = 1;
         } else {
@@ -75,6 +87,7 @@ export component UpdateNotice inherits Rectangle {
                     if Theme.motion_popup == Theme.motion_instant {
                         root.phase = 0;
                         root.phase_started = Theme.motion_instant;
+                        UpdateNoticeData.finished();
                     } else {
                         root.phase = 3;
                         root.phase_started = now;
@@ -84,6 +97,7 @@ export component UpdateNotice inherits Rectangle {
                 if Theme.motion_popup == Theme.motion_instant || elapsed >= Theme.motion_popup {
                     root.phase = 0;
                     root.phase_started = Theme.motion_instant;
+                    UpdateNoticeData.finished();
                 }
             }
         }
@@ -127,8 +141,12 @@ export component UpdateNotice inherits Rectangle {
     drop-shadow-spread: Theme.shadow_spread;
     clip: true;
 
+    private property <string> label_text: root.shown_failed
+        ? @tr("自动更新至 {} 失败", root.shown_version)
+        : @tr("已自动升级至 {} 版本", root.shown_version);
+
     accessible-role: text;
-    accessible-label: @tr("已自动升级至 {} 版本", UpdateNoticeData.version);
+    accessible-label: root.label_text;
 
     // 顶部内缘倒计时细条：左端固定，随气泡圆角裁切
     i-bar := Rectangle {
@@ -144,7 +162,7 @@ export component UpdateNotice inherits Rectangle {
         y: Theme.space_12 + Theme.text-shift(self.font-size);
         width: min(self.preferred-width, max(Theme.zero, root.notice_max_width - Theme.space_16 * 2));
         height: self.preferred-height;
-        text: @tr("已自动升级至 {} 版本", UpdateNoticeData.version);
+        text: root.label_text;
         color: Theme.text;
         font-size: Theme.font_size_md;
         font-family: Theme.font_ui;
