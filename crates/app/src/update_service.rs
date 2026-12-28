@@ -3854,6 +3854,7 @@ mod tests {
         config.logger = Some(Arc::clone(&logger));
         let v1 = sample_available("0.2.0");
         let (respond, outcomes) = unbounded();
+        let (gate_called, gate_calls) = unbounded();
         let gate_state = Arc::new(Mutex::new(AutoUpdateGateOutcome::Blocked(
             AutoUpdateBlock::Foreground,
         )));
@@ -3871,7 +3872,11 @@ mod tests {
         let handle = spawn_with_ops(config, ops).unwrap();
         let states = attach_recorder(&handle);
         let control = handle.control();
-        control.set_auto_gate(move |_| gate_state_clone.lock().unwrap().clone());
+        control.set_auto_gate(move |_| {
+            let outcome = gate_state_clone.lock().unwrap().clone();
+            gate_called.send(()).unwrap();
+            outcome
+        });
 
         respond
             .send(Ok(UpdateCheckOutcome::Available(v1.clone())))
@@ -3879,9 +3884,13 @@ mod tests {
         handle.trigger_auto_check().unwrap();
         collect_until(&states, |s| matches!(s, UpdateState::Available(_)));
 
+        // 门闩在工作线程中调用，改门闩状态或触发下一次检查前先接收此前的每次调用。
         // 相同原因连续触发多次只记一条。
         for _ in 0..3 {
             control.tx.send(Command::TryAutomatic).unwrap();
+        }
+        for _ in 0..3 {
+            gate_calls.recv_timeout(Duration::from_secs(3)).unwrap();
         }
         // 切换原因后记一条新原因。
         *gate_state.lock().unwrap() = AutoUpdateGateOutcome::Ready(AutoUpdateSnapshot {
@@ -3892,6 +3901,9 @@ mod tests {
         });
         control.tx.send(Command::TryAutomatic).unwrap();
         control.tx.send(Command::TryAutomatic).unwrap();
+        for _ in 0..2 {
+            gate_calls.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
 
         // 变为最新后重置“上次原因”，再次发现新版本时同一原因可再次记录。
         respond.send(Ok(UpdateCheckOutcome::UpToDate)).unwrap();
@@ -3903,6 +3915,7 @@ mod tests {
         handle.check_now(UpdateChannel::Release).unwrap();
         collect_until(&states, |s| matches!(s, UpdateState::Available(_)));
         control.tx.send(Command::TryAutomatic).unwrap();
+        gate_calls.recv_timeout(Duration::from_secs(3)).unwrap();
 
         // 放行并触发安装失败，核对开始、下载完成、开始安装、失败阶段与已恢复旧版本。
         *gate_state.lock().unwrap() = AutoUpdateGateOutcome::Ready(AutoUpdateSnapshot {

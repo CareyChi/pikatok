@@ -3298,7 +3298,7 @@ fn has_unsaved_edit_tracks_new_and_existing_drafts() {
     assert!(!state.has_unsaved_edit());
 
     state.start_edit_selected();
-    state.editor.as_mut().unwrap().source_url = "https://example.com/pricing".into();
+    state.editor.as_mut().unwrap().source_url = "https://example.com/pricing-updated".into();
     assert!(state.has_unsaved_edit());
     assert!(reload.begin_save(&mut state));
     let edit_seq = state.edit_seq;

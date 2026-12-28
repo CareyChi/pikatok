@@ -1312,7 +1312,12 @@ fn general_settings_sections() {
     pump_for(&tasks, Duration::from_millis(300));
     assert_eq!(fs::read_to_string(&settings_path).unwrap(), broken);
 
+    if let Some(out) = std::env::var_os("PIKATOK_SHOT_DIR") {
+        screenshots(&PathBuf::from(out), &window, &adapter, &tasks);
+    }
+
     // —— 非默认 settings.toml 初始化两个日志下拉框 ——
+    // 第二个窗口与主窗口共用离屏适配器，因此在截图之后创建
     let custom_dir = dir.join("custom-log-settings");
     fs::create_dir_all(&custom_dir).unwrap();
     let custom_settings_path = custom_dir.join("settings.toml");
@@ -1326,13 +1331,10 @@ fn general_settings_sections() {
     assert_eq!(custom_loaded.developer.log_days, 14);
     assert_eq!(custom_loaded.developer.log_max_mb, 50);
     let custom_window = MainWindow::new().unwrap();
-    let custom_bridge = Bridge::new(
-        (),
-        custom_settings_path.clone(),
-        None,
-        writer.signals.clone(),
-    )
-    .unwrap();
+    // 发送端随即释放，变更信号线程立即结束，且不与主 Bridge 抢信号
+    let (_, custom_signals) = unbounded();
+    let custom_bridge =
+        Bridge::new((), custom_settings_path.clone(), None, custom_signals).unwrap();
     let custom_settings = SharedSettings::new(custom_loaded, custom_bridge.settings_saver());
     let mut custom_ruler =
         RangeRulerState::new(RangeSelection::Last7Days, &custom_settings.get().money);
@@ -1357,10 +1359,6 @@ fn general_settings_sections() {
     drop(custom_views);
     drop(custom_settings);
     custom_bridge.join().unwrap();
-
-    if let Some(out) = std::env::var_os("PIKATOK_SHOT_DIR") {
-        screenshots(&PathBuf::from(out), &window, &adapter, &tasks);
-    }
 
     views.window_hidden();
     drop(views);
