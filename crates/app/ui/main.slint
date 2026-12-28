@@ -972,8 +972,8 @@ export component MainWindow inherits Window {
                     private property <length> badge-arrow-ink-w: ceil((self.badge-arrow-grid * (9 / 16)
                         + 2 * self.badge-tip-overhang) / 1phx) * 1phx;
                     // New 的首字母在行框内有约一个像素的左侧留白；间距要从可见笔画起算。
-                    private property <length> badge-text-x: self.badge-pad-x + self.badge-arrow-ink-w
-                        + self.badge-arrow-gap - Theme.font_size_xs / 16;
+                    private property <length> badge-text-x: round((self.badge-pad-x + self.badge-arrow-ink-w
+                        + self.badge-arrow-gap - Theme.font_size_xs / 16) / 1phx) * 1phx;
                     // advance 宽度末尾包含字面留白；按物理像素扣除末端一列，
                     // 保持可见文字到标签外缘的留白与箭头侧相同。
                     private property <length> badge-layout-w: self.badge-text-x
@@ -1114,7 +1114,8 @@ export component MainWindow inherits Window {
 
                     // New 标签：与版本号同一位置渐显（ui.md §4.1）
                     i-badge := Rectangle {
-                        x: i-name.x + i-name.width + Theme.space_8;
+                        // 标签与其中文字对齐物理像素，分数缩放下底色与文字不因各自取整而使左右留白不等。
+                        x: round((i-name.x + i-name.width + Theme.space_8) / 1phx) * 1phx;
                         y: i-titlebar.titlebar-content-y + (i-titlebar.titlebar-content-h - self.height) / 2;
                         width: min(i-titlebar.badge-full-w, max(Theme.zero, i-titlebar.title-max-right - self.x));
                         height: max(Theme.icon_size, i-badge-text.preferred-height) + 1px * 2;
