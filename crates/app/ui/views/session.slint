@@ -164,7 +164,7 @@ component SmallButton inherits Rectangle {
         x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
         width: Theme.icon_size; height: Theme.icon_size;
         viewbox-width: 16; viewbox-height: 16;
-        stroke: root.active ? Theme.charge_ink : Theme.text_mid;
+        stroke: root.active ? Theme.charge_ink : Theme.outline_mid;
         stroke-width: Theme.icon_stroke; fill: Theme.transparent_color;
         commands: "M 2 3 L 14 3 L 14 13 L 2 13 Z M 10 3 L 10 13 M 3.5 6 L 8 6 M 3.5 9 L 8 9";
     }

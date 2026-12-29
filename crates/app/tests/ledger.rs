@@ -7,7 +7,7 @@ mod font_support;
 
 use std::{
     cell::Cell,
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -428,33 +428,44 @@ fn write_records(db_path: &Path, data_dir: &Path, records: Vec<UsageRecord>) {
         .unwrap();
     let merged = pricing::merge_overrides(app::resources::builtin_prices(), &overrides).unwrap();
     let pricer = pricing::make_pricer(Arc::new(merged));
-    let file = FileState {
-        plugin_id: "example-alpha".into(),
-        stream_id: "main".into(),
-        path: data_dir.join("alpha.jsonl"),
-        file_key: "alpha-1".into(),
-        size: 1024,
-        mtime: base_ts(),
-        offset: 1024,
-        cursor: None,
-        context: Default::default(),
-        bad_records: 0,
-        last_error: None,
-        inapplicable: false,
-        read_at: base_ts(),
-    };
-    let records: Vec<_> = records
-        .into_iter()
-        .map(|record| (record, DuplicatePolicy::Ignore))
-        .collect();
-    store::write_usage(
-        &mut conn,
-        &records,
-        store::UsageFile::State(&file),
-        &pricer,
-        &tz,
-    )
-    .unwrap();
+    let mut files = BTreeMap::<_, Vec<_>>::new();
+    for record in records {
+        files
+            .entry((record.plugin_id.clone(), record.stream_id.clone()))
+            .or_default()
+            .push((record, DuplicatePolicy::Ignore));
+    }
+    for ((plugin_id, stream_id), batch) in files {
+        let name = plugin_id.strip_prefix("example-").unwrap_or(&plugin_id);
+        let stem = if stream_id == "main" {
+            name.to_owned()
+        } else {
+            format!("{name}-{stream_id}")
+        };
+        let file = FileState {
+            plugin_id,
+            stream_id,
+            path: data_dir.join(format!("{stem}.jsonl")),
+            file_key: format!("{stem}-1"),
+            size: 1024,
+            mtime: base_ts(),
+            offset: 1024,
+            cursor: None,
+            context: Default::default(),
+            bad_records: 0,
+            last_error: None,
+            inapplicable: false,
+            read_at: base_ts(),
+        };
+        store::write_usage(
+            &mut conn,
+            &batch,
+            store::UsageFile::State(&file),
+            &pricer,
+            &tz,
+        )
+        .unwrap();
+    }
 }
 
 /// 215 条请求：`Example Sonnet 4` 214 条（两个日志原名）、未定价模型 1 条。
@@ -1453,12 +1464,20 @@ fn verify_settings_during_wave(
         "金额重排不移动视口"
     );
     assert!(row(0).cost_text.starts_with('¥') && row(0).highlighted);
+    assert!(
+        row(0).icon_replacement,
+        "已替换的第一行改金额不能截断图标过渡"
+    );
     assert_eq!(row(1), second, "从当前第二行转向新金额，不能一次替换整表");
     assert_eq!(row(2), third);
     tick(29);
     assert_eq!(row(1), second);
     tick(31);
     assert!(row(1).cost_text.starts_with('¥') && row(1).highlighted);
+    assert!(
+        row(1).icon_replacement,
+        "已替换的第二行到达新金额那一拍仍须保留过渡"
+    );
     tick(40);
     settings
         .update(|s| s.money.display = SettingsCurrency::Usd)
@@ -1467,6 +1486,13 @@ fn verify_settings_during_wave(
     assert!(row(1).cost_text.starts_with('¥'));
     tick(53);
     assert!(row(1).cost_text.starts_with('$'));
+    assert_eq!(row(2), third, "尚未轮到第三行");
+    tick(65);
+    assert_eq!(row(2).row_kind, 1);
+    assert!(
+        row(2).icon_replacement,
+        "两次金额重建不能丢失第三行待执行的切换标记"
+    );
     // 旧批次在 170ms 左右到期（120ms 淡入 + 50ms 保持），不得熄灭后来才更新的同一个位置。
     tick(199);
     assert!(row(0).highlighted && row(1).highlighted);
@@ -1781,6 +1807,53 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     assert!(
         row(2).icon_replacement,
         "位置与图标未变化的行应保留 icon_replacement = true"
+    );
+
+    // 同一模型、同一可见槽位；两个贡献插件的 token 排名改变，不能当作排序搬入。
+    let keys = || {
+        data.get_requests()
+            .iter()
+            .map(|r| r.group_key)
+            .collect::<Vec<_>>()
+    };
+    let keys_before = keys();
+    let old_plugins = row(0).model_plugins;
+    let mut beta = record(602, 261, old_row1_name.as_str(), None, [1, 0, 0, 0]);
+    beta.plugin_id = "example-beta".into();
+    let mut leader = record(
+        603,
+        262,
+        old_row1_name.as_str(),
+        None,
+        [3_000_000_000, 0, 0, 0],
+    );
+    leader.plugin_id = beta.plugin_id.clone();
+    let refresh_beta = |entry| {
+        write_records(&db_path, dir.path(), vec![entry]);
+        signals_tx
+            .send(ChangeSignal::Usage {
+                plugin_id: "example-beta".into(),
+                days: BTreeSet::from([date(2026, 12, 7)]),
+            })
+            .unwrap();
+    };
+    refresh_beta(beta);
+    pump_until(
+        || row(0).model_plugins != old_plugins,
+        Duration::from_secs(5),
+    );
+    assert_eq!(keys(), keys_before);
+    assert_eq!(row(0).model_plugin_id.as_str(), "example-alpha");
+    assert!(!row(0).icon_replacement, "首位未变，不启动过渡");
+    refresh_beta(leader);
+    pump_until(
+        || row(0).model_plugin_id == "example-beta",
+        Duration::from_secs(5),
+    );
+    assert_eq!(keys(), keys_before, "切换首位贡献插件不移动模型行");
+    assert!(
+        row(0).icon_replacement,
+        "同一可见模型换来源须进入 200ms 交叉渐变"
     );
     RENDER_CLOCK.with(|v| v.set(Some((render_time(), Some(Instant::now())))));
 

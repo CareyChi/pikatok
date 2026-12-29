@@ -2668,6 +2668,24 @@ fn session_tool_row_hover_transitions_smoothly_and_crossfades() {
         assert_eq!(pixel_at(&idle, sample_x, row0_y), surface, "{mode:?}");
         assert_eq!(pixel_at(&idle, sample_x, row1_y), surface, "{mode:?}");
 
+        // 目录收起时图标仍需有墨迹，切换文字可读性不能改变其像素（包括抗锯齿边缘）。
+        let icon = [g.side + 22., g.overlay + 54., g.side + 38., g.overlay + 72.];
+        assert!(idle.ink_edges(1., icon) >= 8, "{mode:?}: 目录图标应可见");
+        assert!(w.get_enhanced_readability());
+        w.set_enhanced_readability(false);
+        let legacy = screen.draw();
+        let [l, t, r, b] = icon.map(|v| v.round() as usize);
+        let stride = idle.size.width as usize;
+        for y in t..b {
+            let row = (y * stride + l)..(y * stride + r);
+            assert_eq!(
+                &idle.pixels.as_slice()[row.clone()],
+                &legacy.pixels.as_slice()[row],
+                "{mode:?}: 目录图标不应随文字提亮"
+            );
+        }
+        w.set_enhanced_readability(true);
+
         // 进入动画（40ms ease-out）的起点与中间帧。
         move_to(sample_x, row0_y);
         let start = screen.draw();

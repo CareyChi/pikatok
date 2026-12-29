@@ -109,6 +109,33 @@ struct RequestList {
 
 type EffortCacheKey = (UsageRange, Option<String>, StoreStatusFilter);
 
+/// 只记录视口内尚未到期的替换；刷新可沿用同槽原目标的切换意图，不能转交给换序后的行。
+type PendingIconSlots = HashMap<usize, (f32, IconRowKey)>;
+#[derive(PartialEq)]
+struct IconRowKey(UiDimension, i32, SharedString, i32);
+
+fn icon_row_key(row: &LedgerRequestItem) -> IconRowKey {
+    IconRowKey(
+        row.layout_dimension,
+        row.row_kind,
+        row.group_key.clone(),
+        row.row_id,
+    )
+}
+
+fn displayed_icon(row: &LedgerRequestItem) -> Option<(&str, &str)> {
+    (!row.suppress_model_icon && !row.model_plugin_id.is_empty()).then_some((
+        row.model_plugin_id.as_str(),
+        row.model_plugin_badge.as_str(),
+    ))
+}
+
+fn same_row_icon_update(old: &LedgerRequestItem, row: &LedgerRequestItem) -> bool {
+    row.row_kind < 2
+        && icon_row_key(old) == icon_row_key(row)
+        && (old.icon_replacement || displayed_icon(old) != displayed_icon(row))
+}
+
 enum BgResponse {
     SessionMetadata {
         serial: u64,
@@ -179,6 +206,7 @@ pub struct Ledger {
 
     switching: bool,
     wave_timers: RefCell<Vec<slint::Timer>>,
+    pending_icon_slots: Rc<RefCell<PendingIconSlots>>,
     tint_holds: Rc<RefCell<HashMap<usize, slint::Timer>>>,
     money: (Currency, Option<ExchangeRates>),
 
@@ -242,6 +270,7 @@ impl Ledger {
             request_model,
             switching: false,
             wave_timers: RefCell::new(Vec::new()),
+            pending_icon_slots: Rc::default(),
             tint_holds: Rc::default(),
             money,
             bg_queue: Arc::new(Mutex::new(VecDeque::new())),
@@ -1305,7 +1334,7 @@ impl Ledger {
             self.scan_refresh,
             self.first_visible_row(),
         );
-        self.cancel_wave();
+        let pending = self.cancel_wave();
         if let Some(win) = self.context.window.upgrade() {
             let data = win.global::<LedgerData>();
             // Stamp the entire presentation with the generation's display rules before scheduling any row.
@@ -1319,14 +1348,14 @@ impl Ledger {
                 row.layout_locked = true;
                 row.layout_dimension = to_ui_dimension(self.dimension);
             }
-            let animate = (!importing || self.switching)
+            let animate = (!importing || self.switching || !pending.is_empty())
                 && (self.switching || format_changed || data.get_revealing())
                 && data.get_has_snapshot();
             data.set_revealing(false);
             if animate {
-                self.display_wave(&win, flat);
+                self.display_wave(&win, flat, &pending);
             } else {
-                sync_rows(&self.request_model, flat);
+                sync_rows(&self.request_model, flat, self.visible_slots(&win));
             }
         }
         if let Some(win) = self.context.window.upgrade() {
@@ -1344,24 +1373,27 @@ impl Ledger {
         }
     }
 
-    fn cancel_wave(&self) {
+    fn cancel_wave(&self) -> PendingIconSlots {
         self.wave_timers.borrow_mut().clear();
+        self.pending_icon_slots.take()
     }
 
     // 切换结果或金额格式改变时从屏上现存行出发，视口外立刻到位；
     // 只撤销尚未显示的批次，不截断已显示行的提示保持期。
-    fn display_wave(&self, win: &MainWindow, rows: Vec<LedgerRequestItem>) {
+    fn display_wave(
+        &self,
+        win: &MainWindow,
+        rows: Vec<LedgerRequestItem>,
+        pending: &PendingIconSlots,
+    ) {
         let data = win.global::<LedgerData>();
         let theme = win.global::<Theme>();
         let step = theme.get_row_update_step() as u64;
         let cap = theme.get_row_update_cap() as u64;
         let hold = (theme.get_motion_hover() + theme.get_hold_row_update()) as u64;
-        let row_height = Self::list_row_height(win);
-        let first = self.first_visible_row();
-        let end = ((data.get_list_offset().max(0.) + data.get_list_height()) / row_height).ceil()
-            as usize;
+        let visible = self.visible_slots(win);
+        let (first, end) = (visible.start, visible.end);
         let reduced = theme.get_reduce_motion();
-        let icon_wave = self.switching && !reduced;
         let viewport = data.get_list_offset();
         let model = &self.request_model;
         self.tint_holds
@@ -1417,9 +1449,24 @@ impl Ledger {
                 }
             } else {
                 row.highlighted = row.row_kind < 2;
-                row.icon_replacement = icon_wave
+                row.icon_replacement = !reduced
                     && row.row_kind < 2
-                    && current.as_ref().is_some_and(|old| old.row_kind < 2);
+                    && current.as_ref().is_some_and(|old| {
+                        old.row_kind < 2
+                            && (self.switching
+                                || pending.get(&index).map_or_else(
+                                    || same_row_icon_update(old, &row),
+                                    |(offset, key)| {
+                                        (viewport - offset).abs() < f32::EPSILON
+                                            && *key == icon_row_key(&row)
+                                    },
+                                ))
+                    });
+                if row.icon_replacement && delay > 0 {
+                    self.pending_icon_slots
+                        .borrow_mut()
+                        .insert(index, (viewport, icon_row_key(&row)));
+                }
             }
             batches.entry(delay).or_default().push((index, row));
         }
@@ -1441,6 +1488,7 @@ impl Ledger {
         data.set_revealing(finish_at > 0);
         for (delay, batch) in batches {
             let target = Rc::clone(model);
+            let pending_icons = Rc::clone(&self.pending_icon_slots);
             let holds = Rc::clone(&self.tint_holds);
             let weak = win.as_weak();
             let fire = move || {
@@ -1449,6 +1497,7 @@ impl Ledger {
                     (w.global::<LedgerData>().get_list_offset() - viewport).abs() < f32::EPSILON
                 });
                 for (index, row) in &batch {
+                    pending_icons.borrow_mut().remove(index);
                     // 同槽的新提示取代旧保持期；未改内容的行不触碰原定时器。
                     holds.remove(index);
                     let mut next = row.clone();
@@ -1493,6 +1542,14 @@ impl Ledger {
         let progress = win.global::<super::ui::SessionData>().get_progress();
         theme.get_row_height_table()
             + (theme.get_session_row() - theme.get_row_height_table()) * progress
+    }
+
+    fn visible_slots(&self, win: &MainWindow) -> std::ops::Range<usize> {
+        let data = win.global::<LedgerData>();
+        let end = ((data.get_list_offset().max(0.) + data.get_list_height())
+            / Self::list_row_height(win))
+        .ceil() as usize;
+        self.first_visible_row()..end
     }
 
     /// 刷新前视口首行在列表中的序号（滚动位置不在顶部时用于补偿）。
@@ -1953,20 +2010,20 @@ fn set_or_push(model: &VecModel<LedgerRequestItem>, index: usize, row: LedgerReq
 }
 
 /// 就地更新列表模型：不整体重置，保持表格滚动位置。
-fn sync_rows(model: &VecModel<LedgerRequestItem>, rows: Vec<LedgerRequestItem>) {
+fn sync_rows(
+    model: &VecModel<LedgerRequestItem>,
+    rows: Vec<LedgerRequestItem>,
+    visible: std::ops::Range<usize>,
+) {
     while model.row_count() > rows.len() {
         model.remove(model.row_count() - 1);
     }
     for (index, mut row) in rows.into_iter().enumerate() {
         match model.row_data(index) {
             Some(current) => {
-                // 同一位置仍是同一行且图标输入未变时沿用过渡标记，避免普通刷新打断图标过渡。
-                let same_icon_row = current.row_kind == row.row_kind
-                    && current.group_key == row.group_key
-                    && current.row_id == row.row_id
-                    && current.model_plugin_id == row.model_plugin_id
-                    && current.suppress_model_icon == row.suppress_model_icon;
-                row.icon_replacement = same_icon_row && current.icon_replacement;
+                // 同一可见行换贡献来源也渐变；滚动复用、排序换行和新增行直接到位。
+                row.icon_replacement =
+                    visible.contains(&index) && same_row_icon_update(&current, &row);
                 if current != row {
                     model.set_row_data(index, row);
                 }
