@@ -51,6 +51,7 @@ jobs:
   detect:
     name: 检测改动
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       mode: ${{ steps.detect.outputs.mode }}
       release: ${{ steps.select.outputs.release }}
@@ -111,6 +112,7 @@ jobs:
     needs: detect
     if: ${{ needs.detect.outputs.build == 'true' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     outputs:
       mode: ${{ needs.detect.outputs.mode }}
       release: ${{ needs.detect.outputs.release }}
@@ -149,6 +151,7 @@ jobs:
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: windows-2025
+    timeout-minutes: 60
     env:
       # 检查作业的 dev 编译不输出调试信息，使缓存留在仓库缓存上限之内
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -276,6 +279,7 @@ jobs:
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: windows-2025
+    timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       TARGET: windows-x64
@@ -287,6 +291,7 @@ jobs:
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: windows-2025
+    timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       TARGET: windows-x64
@@ -298,6 +303,7 @@ jobs:
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: windows-11-arm
+    timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       TARGET: windows-arm64
@@ -309,6 +315,7 @@ jobs:
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: windows-11-arm
+    timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       TARGET: windows-arm64
@@ -320,6 +327,7 @@ jobs:
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: windows-11-arm
+    timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       TARGET: windows-arm64
@@ -331,6 +339,7 @@ jobs:
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       TARGET: linux-x64
@@ -342,6 +351,7 @@ jobs:
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       TARGET: linux-x64
@@ -353,6 +363,7 @@ jobs:
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: ubuntu-22.04
+    timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       TARGET: linux-x64
@@ -364,6 +375,7 @@ jobs:
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: ubuntu-22.04-arm
+    timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       TARGET: linux-arm64
@@ -375,6 +387,7 @@ jobs:
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: ubuntu-22.04-arm
+    timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       TARGET: linux-arm64
@@ -386,6 +399,7 @@ jobs:
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.result == 'success' }}
     runs-on: ubuntu-22.04-arm
+    timeout-minutes: 60
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       TARGET: linux-arm64
@@ -397,6 +411,7 @@ jobs:
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.release == 'true' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     outputs:
@@ -447,6 +462,7 @@ jobs:
     needs: [prepare, draft]
     if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.prepare.outputs.release != 'true' || needs.draft.result == 'success') }}
     runs-on: windows-2025
+    timeout-minutes: 90
     permissions:
       contents: write
     env:
@@ -662,6 +678,7 @@ jobs:
     needs: [prepare, draft]
     if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.prepare.outputs.release != 'true' || needs.draft.result == 'success') }}
     runs-on: windows-11-arm
+    timeout-minutes: 90
     permissions:
       contents: write
     env:
@@ -676,6 +693,7 @@ jobs:
     needs: [prepare, draft]
     if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.prepare.outputs.release != 'true' || needs.draft.result == 'success') }}
     runs-on: ubuntu-22.04
+    timeout-minutes: 90
     permissions:
       contents: write
     env:
@@ -690,6 +708,7 @@ jobs:
     needs: [prepare, draft]
     if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.prepare.outputs.release != 'true' || needs.draft.result == 'success') }}
     runs-on: ubuntu-22.04-arm
+    timeout-minutes: 90
     permissions:
       contents: write
     env:
@@ -725,6 +744,7 @@ jobs:
       group: ci-prune-${{ github.repository }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     env:
@@ -880,6 +900,7 @@ jobs:
       group: ci-prune-${{ github.repository }}
       cancel-in-progress: false
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -910,6 +931,7 @@ jobs:
       - publish
     if: ${{ always() && needs.draft.result == 'success' && needs.publish.result != 'success' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
