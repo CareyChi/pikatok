@@ -35,19 +35,20 @@
 
 ### 2.0 耗时与首字时间
 
-标准字段见 [plugin-spec.md](plugin-spec.md) §5。只取单次模型请求的数据；下表原有九个插件的计时除 `zcode` 外均于 2026-12-19 以本机日志抽样核对；新增来源按各自核实依据区分，不将源码核实当作实机验证。每个开始时间只用于一次请求，没有对应开始记录的请求不提供耗时。计时规则写在各数据流全部原有规则之后，使原有规则的序号与 `delta` 基准不变。
+标准字段见 [plugin-spec.md](plugin-spec.md) §5。只取单次模型请求的数据；下表原有九个插件的计时除 `zcode` 外均于 2026-12-19 以本机日志抽样核对；新增来源按各自核实依据区分，不将源码核实当作实机验证。每个开始时间只用于一次请求，没有对应开始记录的请求不提供耗时。新增计时规则不得改变原用量规则的序号与 `delta` 基准。
 
 | 插件 | `duration_ms` | `first_token_ms` | 核实 |
 | --- | --- | --- | --- |
 | `codebuddy`、`workbuddy` | `rawUsage/model_calls/0/duration_ms` | 同一元素的 `time_to_first_token_ms` | 较新的日志才有，旧日志不提供 |
 | `box-agent`、`raccoon-work` | `data/timing/duration_ms` | `data/timing/first_content_ms` | 与用量同一条记录；少数记录没有首字键 |
 | `pi` | `message/durationMs`（assistant 消息） | 无 | 与用量同一条记录 |
-| `kimi-code` | 用量记录与前一条 `llm.request` 的时间差 | 无：首字数据写在用量之后的记录里 | 与客户端自记的首字加输出时长相差中位 30 ms |
-| `claude-code` | 用量记录与触发它的用户消息或工具结果的时间差 | 无 | 同一请求（`message.id`）写成多行，开始时间取首行时的值，结束取最后一行；行间插入的工具结果不影响该请求 |
+| `kimi-code` | 用量记录与前一条 `llm.request` 的时间差 | 后续同一调用 `step.end` 自记的 `/event/llmFirstTokenLatencyMs`（毫秒）；缺尾不补 | 与客户端自记的首字加输出时长相差中位 30 ms |
+| `claude-code` | 用量记录与触发它的用户消息或工具结果的时间差 | 推算：首块时间减请求发出时间，再减首块自身的生成时长；普通文字无此时长则留空 | 同一请求（`message.id`）写成多行，开始时间取首行时的值，结束取最后一行；行间插入的工具结果不影响该请求 |
 | `codex` | `token_usage_record` 与触发它的任务开始、用户消息或工具输出的时间差 | 无：只有整轮任务的数据 | `token_count` 写在对应的 `token_usage_record` 之后（抽样 112/112），其自身时间不用于计时；没有 `token_usage_record` 的旧日志不提供 |
+| `deepseek-harness` | `step/start` 到带用量的 `assistant/message` | 同一步骤开始到首个文本、思考或具名工具块的 `time0` | 重试等待计入；不能用流块自身时长代替首字等待 |
 | `zcode` | `completed_at` 与 `started_at` 的时间差 | 无 | 本机没有该客户端的数据，仅用样本核对 |
 
-2026-12-26 核对全部 17 个用量插件：以上九个已有计时；另四个可通过独立计时流补录，原用量解析及计费不变。其余四个未发现可验证的完整单次请求计时来源，不用近似值代替。
+2026-12-26 核对全部 17 个用量插件：当时九个已有计时；另四个可通过独立计时流补录，原用量解析及计费不变。其余四个未发现可验证的完整单次请求计时来源，不用近似值代替。
 
 | 新增插件 | 总耗时及首字时间 | 核实依据 |
 | --- | --- | --- |
@@ -56,7 +57,7 @@
 | `opencode` | assistant 消息的 `time.streamed - time.created`，首字为 `time.firstToken - time.created`；不用含工具完成时间的 `time.completed` | [OpenCode 会话消息定义](https://github.com/anomalyco/opencode/blob/c75f361/packages/schema/src/session-message.ts#L245-L255)，官方源码核实，未实机验证新增字段 |
 | `oh-my-pi` | assistant 消息的 `duration`、`ttft`（毫秒） | [Oh My Pi 消息类型](https://github.com/can1357/oh-my-pi/blob/b5d5c07/packages/ai/src/types.ts#L1927-L1929)、[会话持久化](https://github.com/can1357/oh-my-pi/blob/b5d5c07/packages/coding-agent/src/session/session-manager.ts#L4500-L4511)，官方源码核实，未实机验证新增字段 |
 
-`gemini-cli`、`qoder-cn` 的已核实资料不足以关联同请求的开始时刻；`grok-build` 的 `turn_completed.modelUsage` 是按轮及模型汇总的用量；`deepseek-harness` 的内部请求起止事件不能证明写入可关联日志（其流片段起点不含首字等待）。这四个插件不补录推测时长，旧格式或缺少可验证字段的记录同样保持无计时。后续新增的 `command-code` 未核实单请求计时字段，也不估算速率。
+`gemini-cli`、`qoder-cn` 的已核实资料不足以关联同请求的开始时刻；`grok-build` 的 `turn_completed.modelUsage` 是按轮及模型汇总的用量。这三个插件不补录推测时长，旧格式或缺少可验证字段的记录同样保持无计时。后续新增的 `command-code` 未核实单请求计时字段，也不估算速率。
 
 ### 2.1 `claude-code`
 
@@ -65,6 +66,7 @@
 - 记录：`/type` = `assistant`，`/message/id` 与 `/message/usage` 存在，`/message/model` ≠ `<synthetic>`。`<synthetic>` 记录没有 `/requestId` 且 token 全 0，必须由 `ne` 条件过滤，否则因去重键缺失计为解析失败。
 - 映射：时间 `/timestamp`（rfc3339，毫秒，UTC）；模型 `/message/model`；会话 `/sessionId`；工作目录 `/cwd`；子代理 `/isSidechain`（子代理文件均为 `true`）；服务层级先看 `/message/usage/speed`（`fast` 映射为 `fast`），否则取 `/message/usage/service_tier`（实测只见 `standard`）。
 - token（输入不含缓存）：`input` = `/message/usage/input_tokens`；`cache_read` = `cache_read_input_tokens`；`cache_write_1h` = `cache_creation/ephemeral_1h_input_tokens`；`cache_write_5m` = `cache_creation/ephemeral_5m_input_tokens`，没有细分时为 `cache_creation_input_tokens − 1h 部分`；`output` = `output_tokens`（含推理）；`reasoning` = `output_tokens_details/thinking_tokens`（可选，实测恒不大于 `output_tokens`）。
+- 首字是推算值（`first_token_estimated = true`）：以最新 `api-request.timestamp` 为起点，取 `apiBlockIndex = 0` 的 assistant 行，用其 `timestamp` 减去起点，再减有效的非负 `thinkingDurationMs`（缺失时取 `toolInputStreamMs`）。新请求先清空旧起点与推算值，每条首块先清空旧推算值；请求或首块时间戳畸形、缺值、无法求差均不沿用旧值。普通文字缺少首块时长时不填。首块带用量且原算法的总耗时已知时，即以该总耗时判断首字候选；负值或超过首块总耗时的候选置空，不因同一消息后续行总耗时变长而重新生效。有效候选由同一消息的后续行沿用，各用量行仍执行通用计时校验。不改变原总耗时算法、不丢用量；子代理日志同口径。此法可能配到相邻请求，不当作实测。
 - 不得使用：`usage/iterations` 数组，其元素与顶层用量相同，求和会重复计数。
 - 去重：`/message/id` + `/requestId`；实测同一消息拆成多行时各行用量完全相同；流式中途写出的行可能偏小，故 `on_duplicate = "max"`（对相同值与 `ignore` 结果一致）。
 - 备注：恢复与分叉会话会把旧记录复制进新文件，靠去重键合并。
@@ -174,7 +176,8 @@
 - 状态：已核实（2026-12-07，kimi-code 2.5.2，本机 8 个 `wire.jsonl`）。
 - 根目录：`KIMI_CODE_HOME`（独占）；否则 `{home}/.kimi-code`。环境变量取值未核实。
 - 文件：`sessions/*/*/agents/*/wire.jsonl`，会话 id 取会话目录名（`sessions/<工作目录>/<会话目录>`）。本机只有 `agents/main`；其他子代理目录无样本，未设 `subagent` 标志。
-- 记录：`/type` = `usage.record` 且 `/usageScope` = `turn`，每行即一次模型调用的用量。`context.append_loop_event` 中的 `step.end` 事件与之逐字段相同，但不带模型与时间，且缺少尾部中断的调用，不使用。`token_counting.measured` 与 `token_counting.turn_recorded` 带 `tokens`，为上下文估算，不计费，未接入。旧版 `agent.message.appended` 的 `message/meta` 中本机均无 `usage`，未接入。
+- 记录：`/type` = `usage.record` 且 `/usageScope` = `turn`，每行即一次模型调用的用量。`context.append_loop_event` 的 `step.end` 事件中的四项用量与配对的用量行相同，不作为第二份用量来源；中断的调用可能没有该事件。`token_counting.measured` 与 `token_counting.turn_recorded` 带 `tokens`，为上下文估算，不计费，未接入。旧版 `agent.message.appended` 的 `message/meta` 中本机均无 `usage`，未接入。
+- 独立计时流 `wire-timing` 读取同一文件，以会话与最近一条 turn 用量行的原文哈希关联后续 `step.end`，补录 `/event/llmFirstTokenLatencyMs` 的首字毫秒数。总耗时取从 `llm.request` 至这条用量行的时间差，不取到 `step.end` 的时间差。新请求及每次步骤结束清掉待配对哈希，不把中断请求配给下一次。
 - 字段：时间 `/time`（unix 毫秒）；token `/usage/inputOther`（不含缓存）、`/usage/inputCacheRead`、`/usage/output`；`/usage/inputCacheCreation` 映射到 `cache_write_5m`（本机全为 0，日志不区分时长，时长未核实）。
 - 模型：`usage.record` 的 `/model` 是用户在客户端配置中定义的别名，形如 `<别名>/<模型名>`，别名不入库。插件使用同文件中对应的 `llm.request` 行的 `/model`（上游模型名）。二者经 `/modelAlias` 对应：每条 `usage.record` 之前都有对应的 `llm.request`，本机全部对应。找不到时保留 `usage.record` 的别名（本机不出现）。`llm.request` 的 `/provider` 为协议类型（本机为 `openai`），不用于服务商字段。
 - 工作目录：`profile.bind` 行的 `/environmentDisclosure/cwd`，每个文件一条，早于该文件的第一条用量记录；增量续读时随上下文恢复。
@@ -267,6 +270,7 @@
 - 记录：`type` = `assistant/message`，且带 `data/usage` 的记录。无 `data/usage` 的记录（带模型）跳过。
 - token（互不重叠）：`data/usage/inputTokens`（不含缓存）、`outputTokens`、`cacheReadTokens`、`cacheWriteTokens`。`cacheReadTokens` 与 `cacheWriteTokens` 并非每条都有；`cacheWriteTokens` 出现的记录值全为 0。本机记录中没有推理 token 字段，未映射 `reasoning`。
 - 模型：`data/message/source/model`；服务商：`data/message/source/provider`。
+- 计时：同一步骤的 `step/start.time` 为起点，至用量行顶层 `time` 得总耗时；从 `/data/stream` 按原序找第一项类型为 `text-chunks`、`reasoning-chunks` 或存在 `name` 的块，其 `time0` 减起点得首字时间。无可用首块不猜，不从用户输入开始计时。
 - 去重：`data/message/id`，本机唯一，未见跨文件重复。
 - 时间：顶层 `time`（unix 毫秒）。
 - 核实记录（2026-12-07）：`totalTokens` = `inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens` 对全部带用量的记录成立。`plugin run` 解析失败 0 条，逐行比对与期望一致；合计与客户端 `data/usage/totalTokens` 之和一致。本机模型均未在价格表中，计为未定价。

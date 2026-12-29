@@ -2,7 +2,7 @@
 // 数据与回调放在 StartupData，由 src/bridge/main_window/general.rs 接入。
 import { Theme } from "../../theme.slint";
 import { Toggle } from "../../widgets/toggle.slint";
-import { SectionHeading, FieldRow, ErrorText } from "currency.slint";
+import { SubHeading, FieldRow, ErrorText } from "currency.slint";
 
 export global StartupData {
     in-out property <bool> autostart;
@@ -19,7 +19,7 @@ export global StartupData {
 export component StartupSection inherits VerticalLayout {
     spacing: Theme.space_8;
 
-    SectionHeading {
+    SubHeading {
         text: @tr("启动");
     }
 

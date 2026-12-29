@@ -231,6 +231,10 @@ mod imp {
             super::menu::set_tab_focus_enabled(enabled);
         }
 
+        pub fn set_enhanced_readability(&self, enabled: bool) {
+            super::menu::set_enhanced_readability(enabled);
+        }
+
         /// 更换图标。Windows 上指针悬停弹出电量面板，不显示系统悬停提示（ui.md §3.1）。
         pub fn set_status(&self, art: TrayIconArt, _tooltip: &str) -> Result<(), TrayError> {
             let size = icon_size();
@@ -369,6 +373,7 @@ mod menu {
         reveal_generation: Cell<u64>,
         theme: Cell<crate::settings::Theme>,
         tab_focus_enabled: Cell<bool>,
+        enhanced_readability: Cell<bool>,
         frame_timer: Option<slint::Timer>,
     }
 
@@ -381,6 +386,7 @@ mod menu {
                 reveal_generation: Cell::new(0),
                 theme: Cell::new(crate::settings::Theme::System),
                 tab_focus_enabled: Cell::new(false),
+                enhanced_readability: Cell::new(true),
                 frame_timer: None,
             })
         };
@@ -424,6 +430,13 @@ mod menu {
         MENU.with_borrow(|state| state.tab_focus_enabled.set(enabled));
         if let Some(menu) = current() {
             menu.set_tab_focus_enabled(enabled);
+        }
+    }
+
+    pub(super) fn set_enhanced_readability(enabled: bool) {
+        MENU.with_borrow(|state| state.enhanced_readability.set(enabled));
+        if let Some(menu) = current() {
+            menu.set_enhanced_readability(enabled);
         }
     }
 
@@ -507,6 +520,7 @@ mod menu {
             }
         };
         menu.set_tab_focus_enabled(MENU.with_borrow(|state| state.tab_focus_enabled.get()));
+        menu.set_enhanced_readability(MENU.with_borrow(|state| state.enhanced_readability.get()));
         let activated = Arc::clone(on_action);
         menu.on_activated(move |index| {
             // 选中一项后关闭，再把动作交给装配层。
@@ -746,6 +760,15 @@ mod menu {
         }
 
         #[test]
+        fn readability_preference_applies_before_creation_and_live() {
+            set_enhanced_readability(false);
+            let (menu, _receive) = right_click();
+            assert!(!menu.get_enhanced_readability());
+            set_enhanced_readability(true);
+            assert!(menu.get_enhanced_readability());
+        }
+
+        #[test]
         fn tab_preference_applies_before_creation_and_live() {
             set_tab_focus_enabled(true);
             let (menu, _receive) = right_click();
@@ -888,6 +911,8 @@ mod imp {
 
         /// 系统托盘菜单的键盘导航由桌面环境管理。
         pub fn set_tab_focus_enabled(&self, _enabled: bool) {}
+
+        pub fn set_enhanced_readability(&self, _enabled: bool) {}
 
         /// 更换图标与悬停提示。
         pub fn set_status(&self, art: TrayIconArt, tooltip: &str) -> Result<(), TrayError> {

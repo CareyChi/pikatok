@@ -41,7 +41,8 @@ pub(crate) fn model_usage_rows(
         parts.push(format!(
             "SELECT plugin_id, CASE WHEN provider_known THEN provider END, model, effort, unpriced,
                     currency, requests, input, cache_read, cache_write_5m, cache_write_1h, output,
-                    reasoning, cost, last_ts, timed_output, timed_duration_ms FROM model_hours WHERE {cond}"
+                    reasoning, cost, last_ts, timed_output, timed_duration_ms,
+                    timed_first_token_ms, first_token_requests FROM model_hours WHERE {cond}"
         ));
     }
     for edge in [left, right].into_iter().filter(|r| !r.is_empty()) {
@@ -50,18 +51,19 @@ pub(crate) fn model_usage_rows(
             "SELECT plugin_id, provider, model, ifnull(effort,''), status <> 0, ifnull(currency,''),
                     1, input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, ifnull(cost,0), ts,
                     CASE WHEN duration_ms > 0 THEN output ELSE 0 END,
-                    CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END FROM usage_events WHERE {cond}"
+                    CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END, ifnull(first_token_ms,0),
+                    first_token_ms IS NOT NULL FROM usage_events WHERE {cond}"
         ));
     }
     if parts.is_empty() {
-        parts.push("SELECT NULL,NULL,'','',0,'',0,0,0,0,0,0,0,0,0,0,0 WHERE 0".into());
+        parts.push("SELECT NULL,NULL,'','',0,'',0,0,0,0,0,0,0,0,0,0,0,0,0 WHERE 0".into());
         values.clear();
     }
     (
         format!(
             "WITH model_rows(plugin_id,provider,model,effort,unpriced,currency,requests,input,
                  cache_read,cache_write_5m,cache_write_1h,output,reasoning,cost,last_ts,timed_output,
-                 timed_duration_ms) AS ({})", parts.join(" UNION ALL ")
+                 timed_duration_ms,timed_first_token_ms,first_token_requests) AS ({})", parts.join(" UNION ALL ")
         ),
         values,
     )
@@ -84,7 +86,8 @@ pub(super) fn query_model_groups(
         "{source} SELECT plugin_id,provider,model,SUM(requests),
             SUM(input),SUM(cache_read),SUM(cache_write_5m),SUM(cache_write_1h),SUM(output),SUM(reasoning),
             SUM(CASE WHEN currency='USD' THEN cost ELSE 0 END),SUM(CASE WHEN currency='CNY' THEN cost ELSE 0 END),
-            SUM(CASE WHEN unpriced THEN requests ELSE 0 END),MAX(last_ts),SUM(timed_output),SUM(timed_duration_ms)
+            SUM(CASE WHEN unpriced THEN requests ELSE 0 END),MAX(last_ts),SUM(timed_output),SUM(timed_duration_ms),
+            SUM(timed_first_token_ms),SUM(first_token_requests)
          FROM model_rows GROUP BY plugin_id,provider,model"
     );
     let mut statement = db.prepare_cached(&sql)?;
@@ -114,6 +117,11 @@ pub(super) fn query_model_groups(
         }
         out.push(UsageGroup {
             plugin_tokens,
+            first_token: super::FirstTokenStats::single(
+                row.get(16)?,
+                row.get(17)?,
+                &identity.plugin_id,
+            ),
             key: UsageGroupKey::Model(identity),
             session_title: None,
             session_plugin: None,

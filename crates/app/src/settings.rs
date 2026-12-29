@@ -113,6 +113,7 @@ pub struct General {
     pub language: Language,
     pub theme: Theme,
     pub autostart: bool,
+    pub show_first_token: bool,
     /// 本机用量的定时重扫间隔（秒），取 2、5、10、30、60。
     #[serde(deserialize_with = "usage_refresh_secs")]
     pub usage_refresh_secs: u64,
@@ -124,6 +125,7 @@ impl Default for General {
             language: Language::default(),
             theme: Theme::default(),
             autostart: false,
+            show_first_token: false,
             usage_refresh_secs: 5,
         }
     }
@@ -439,6 +441,7 @@ pub struct DeveloperSettings {
     pub unlocked: bool,
     pub simulate_update: bool,
     pub tab_focus: bool,
+    pub enhanced_readability: bool,
     pub tray_icon: TrayIconStyle,
     #[serde(deserialize_with = "log_days")]
     pub log_days: u32,
@@ -452,6 +455,7 @@ impl Default for DeveloperSettings {
             unlocked: false,
             simulate_update: false,
             tab_focus: false,
+            enhanced_readability: true,
             tray_icon: TrayIconStyle::default(),
             log_days: DEFAULT_LOG_DAYS,
             log_max_mb: DEFAULT_LOG_MAX_MB,
@@ -864,6 +868,10 @@ mod tests {
         assert!(settings.pricing.peak_pricing);
         assert_eq!(settings.pricing.refresh_minutes, 30);
         assert!(!settings.developer.tab_focus);
+        assert!(settings.developer.enhanced_readability);
+        assert!(!settings.general.show_first_token);
+        settings.developer.enhanced_readability = false;
+        settings.general.show_first_token = true;
         settings.developer.tab_focus = true;
         settings.pricing.peak_pricing = false;
         for minutes in [5, 10, 30, 60] {

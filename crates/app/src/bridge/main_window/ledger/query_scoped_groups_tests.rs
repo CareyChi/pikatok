@@ -114,8 +114,11 @@ fn model_groups_ignore_price_aliases_and_preserve_drilldown_identity() {
     let GroupExpandTarget::Models(ids) = &first.target else {
         panic!("模型明细")
     };
-    let (label, tip) =
-        summarize_model_efforts(ids, &super::super::format::index_model_efforts(efforts));
+    let (label, tip, _) = summarize_model_efforts(
+        ids,
+        &super::super::format::index_model_efforts(efforts),
+        |_| false,
+    );
     assert_eq!(label, "low +2");
     assert!(tip.contains("high") && tip.contains("max") && !tip.contains("medium"));
     let target = GroupExpandTarget::Models(vec![

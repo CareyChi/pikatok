@@ -2,6 +2,9 @@
 //!
 //! 环境变量 `PIKATOK_SHOT_DIR`：把各状态的浅色、深色画面写入该目录。
 
+#[path = "common/settings_target.rs"]
+mod settings_target;
+
 mod common;
 
 use std::{
@@ -362,7 +365,7 @@ impl Screen {
         self.type_text(text);
     }
 
-    /// 单击左侧锚点目录：0 插件、1 账户、2 提醒。
+    /// 单击左侧锚点目录：0 常规、1 插件、2 账户。
     fn anchor(&self, index: u8) {
         self.render();
         let position = LogicalPosition::new(60.0, 80.0 + 8.0 + f32::from(index) * 32.0 + 14.0);
@@ -622,7 +625,7 @@ fn account_flows(
     screen.window.set_settings_open(true);
     module.borrow_mut().activate();
     assert_eq!(data.get_load_state(), AccountsLoadState::Loading);
-    screen.anchor(1);
+    screen.anchor(2);
     screen.shot("accounts-loading");
     screen.pump_until("首次读取", ready);
     assert_eq!(data.get_auto_rows().row_count(), 0);
@@ -734,10 +737,10 @@ fn account_flows(
     screen.pump_until("重读账户", || data.get_manual_rows().row_count() == 2);
     assert_eq!(data.get_auto_rows().row_count(), 1);
     assert!(data.get_manual_rows().row_data(1).unwrap().unencrypted);
-    screen.anchor(1);
+    screen.anchor(2);
     screen.shot("accounts-list");
     screen.adapter.set_size(LogicalSize::new(960.0, 520.0));
-    screen.anchor(1);
+    screen.anchor(2);
     screen.shot("accounts-list-min");
     screen.adapter.set_size(LogicalSize::new(1160.0, 640.0));
 
@@ -806,7 +809,7 @@ fn account_flows(
     screen.window.set_settings_open(true);
 
     // —— 删除确认：Esc 取消，键盘确认 ——
-    screen.anchor(1);
+    screen.anchor(2);
     data.invoke_delete_requested(id);
     screen.shot("delete-confirm");
     screen.press(Key::Escape);
@@ -868,7 +871,7 @@ fn account_flows(
     screen.pump_until("读取失败", || {
         data.get_load_state() == AccountsLoadState::Failed
     });
-    screen.anchor(1);
+    screen.anchor(2);
     screen.shot("accounts-read-failed");
     drop(module);
     screen.set_settings_open(false);
@@ -923,13 +926,13 @@ fn order_and_interval(
     let auto = data.get_auto_rows().row_data(0).unwrap().id;
     assert_eq!(order().len(), 3);
     assert!(order().contains(&auto));
-    screen.anchor(1);
+    screen.anchor(2);
     screen.shot("accounts-order-manual");
     screen.adapter.set_size(LogicalSize::new(960.0, 520.0));
-    screen.anchor(1);
+    screen.anchor(2);
     screen.shot("accounts-order-manual-min");
     screen.adapter.set_size(LogicalSize::new(1160.0, 640.0));
-    screen.anchor(1);
+    screen.anchor(2);
 
     // 账户锚点下首个账户的中心为 y=173，三条测试账户都没有展开的分组或下拉。
     let row_y = |index: usize| 173.0 + index as f32 * 42.0;
@@ -989,7 +992,7 @@ fn order_and_interval(
     screen.render();
     screen.set_settings_open(true);
     module.borrow_mut().activate();
-    screen.anchor(1);
+    screen.anchor(2);
     screen.pump_until("重开设置保留顺序", || {
         data.get_load_state() == AccountsLoadState::Ready && order() == [auto, second, first]
     });
@@ -1017,7 +1020,7 @@ fn order_and_interval(
         });
         assert_eq!(stored(id), secs);
     }
-    screen.anchor(1);
+    screen.anchor(2);
     screen.shot("accounts-order-intervals");
     data.invoke_interval_selected(second, 0);
     screen.pump_until("恢复默认间隔", || {
@@ -1238,7 +1241,7 @@ fn views_flows(
 
     // 同一个页面的“添加账户”实际按钮也打开表单（程序内指针）。
     accounts.invoke_cancel_requested();
-    screen.anchor(1);
+    screen.anchor(2);
     screen.click(LogicalPosition::new(1095.0, 95.0));
     assert_eq!(accounts.get_step(), AccountsStep::Choose);
 
@@ -1386,10 +1389,15 @@ fn views_flows(
     let alerts = screen.window.global::<AlertsData>();
     let balance = |index| alerts.get_balances().row_data(index).unwrap();
     assert_eq!(alerts.get_thresholds_text(), "80, 95");
-    screen.anchor(2);
+    screen.anchor(0);
     screen.shot("alerts");
+    let threshold = settings_target::center(
+        &screen.window,
+        i_slint_core::items::AccessibleRole::TextInput,
+        "窗口阈值",
+    );
     // 单击输入框一次即可编辑，回车保存
-    screen.click(LogicalPosition::new(349.0, 122.0));
+    screen.click(threshold);
     screen.replace_text("70");
     screen.press(Key::Return);
     assert_eq!(alerts.get_thresholds_text(), "70");
@@ -1397,7 +1405,7 @@ fn views_flows(
     // 单击框内左侧留白同样聚焦，Tab 移走焦点时保存
     assert!(screen.window.get_tab_focus_enabled());
     screen.press(Key::Tab);
-    screen.click(LogicalPosition::new(273.0, 122.0));
+    screen.click(LogicalPosition::new(threshold.x - 76., threshold.y));
     screen.replace_text("95, 80");
     screen.press(Key::Tab);
     assert_eq!(alerts.get_thresholds_text(), "80, 95");

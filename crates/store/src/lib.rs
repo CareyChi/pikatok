@@ -29,15 +29,15 @@ pub use profiles::{
     ProfileAttribution, query_latest_switch, query_profile_attribution, query_profiles,
 };
 pub use query::{
-    CurrencyTotals, DailySeriesPoint, DateRange, HourlySeriesPoint, LedgerCursor, LedgerFilter,
-    LedgerPage, LedgerRow, LedgerStatusFilter, ModelIdentity, OverviewSummary, PanelSummary,
-    PluginBreakdown, SessionCursor, SessionPage, SessionSummary, StreamStats, UnpricedModelCount,
-    UnpricedSummary, UsageDimension, UsageGroup, UsageGroupKey, UsageRange, UsageTotals,
-    local_date_range_bounds, query_daily_series, query_first_usage_day, query_hourly_series,
-    query_ledger_page, query_overview, query_overview_range_report, query_panel_summary,
-    query_rollup_plugin_ids, query_sessions_page, query_stream_stats, query_unpriced_models,
-    query_unpriced_summary, query_update_notice, query_usage_groups, query_usage_plugin_ids,
-    query_usage_totals,
+    CurrencyTotals, DailySeriesPoint, DateRange, FirstTokenStats, HourlySeriesPoint, LedgerCursor,
+    LedgerFilter, LedgerPage, LedgerRow, LedgerStatusFilter, ModelIdentity, OverviewSummary,
+    PanelSummary, PluginBreakdown, SessionCursor, SessionPage, SessionSummary, StreamStats,
+    UnpricedModelCount, UnpricedSummary, UsageDimension, UsageGroup, UsageGroupKey, UsageRange,
+    UsageTotals, local_date_range_bounds, query_daily_series, query_first_usage_day,
+    query_hourly_series, query_ledger_page, query_overview, query_overview_range_report,
+    query_panel_summary, query_rollup_plugin_ids, query_sessions_page, query_stream_stats,
+    query_unpriced_models, query_unpriced_summary, query_update_notice, query_usage_groups,
+    query_usage_plugin_ids, query_usage_totals,
 };
 pub use quota::{
     QuotaSnapshot, QuotaState, query_alert_sent, query_quota_snapshots, query_quota_state,
@@ -78,6 +78,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("migration_15.sql"),
     include_str!("migration_16.sql"),
     include_str!("migration_17.sql"),
+    include_str!("migration_18.sql"),
 ];
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 const WAL_SIZE_LIMIT: u64 = 16 * 1024 * 1024;
@@ -262,6 +263,9 @@ fn migrate(
     for (index, sql) in migrations.iter().enumerate().skip(version as usize) {
         let transaction = connection.transaction()?;
         transaction.execute_batch(sql)?;
+        if index + 1 == 18 {
+            rollup::backfill_first_token_days(&transaction)?;
+        }
         transaction.pragma_update(None, "user_version", (index + 1) as i64)?;
         transaction.commit()?;
     }
@@ -289,23 +293,20 @@ fn backup(connection: &Connection, path: &Path, version: i64) -> Result<(), Stor
         return Err(error.into());
     }
     fs::rename(&temp, &destination)?;
-    let mut backups = Vec::<(i64, PathBuf)>::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.file_name();
-        if let Some(version) = name
-            .to_str()
-            .and_then(|name| name.strip_prefix("pikatok-v"))
-            .and_then(|name| name.strip_suffix(".db"))
-            .and_then(|version| version.parse::<i64>().ok())
+        if entry.path() != destination
+            && name
+                .to_str()
+                .and_then(|name| name.strip_prefix("pikatok-v"))
+                .and_then(|name| name.strip_suffix(".db"))
+                .is_some_and(|version| {
+                    !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit())
+                })
         {
-            backups.push((version, entry.path()));
+            fs::remove_file(entry.path())?;
         }
-    }
-    backups.sort_unstable_by_key(|(version, _)| *version);
-    let remove_count = backups.len().saturating_sub(3);
-    for (_, path) in backups.into_iter().take(remove_count) {
-        fs::remove_file(path)?;
     }
     Ok(())
 }

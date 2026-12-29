@@ -29,6 +29,7 @@ fn memory_db() -> Connection {
     db.execute_batch(MIGRATIONS[10]).unwrap();
     db.execute_batch(MIGRATIONS[15]).unwrap();
     db.execute_batch(MIGRATIONS[16]).unwrap();
+    db.execute_batch(MIGRATIONS[17]).unwrap();
     db.pragma_update(None, "foreign_keys", true).unwrap();
     db
 }
@@ -105,7 +106,7 @@ fn fixed_price(cost: i64) -> Pricer {
 }
 
 type Key = (String, String, String, i64, i64, i64, String);
-type Totals = [i64; 10];
+type Totals = [i64; 12];
 
 fn compare_with_events(db: &Connection, tz: &TimeZone) {
     let mut expected = std::collections::BTreeMap::<Key, Totals>::new();
@@ -115,7 +116,8 @@ fn compare_with_events(db: &Connection, tz: &TimeZone) {
                 coalesce(currency, ''), input, cache_read, cache_write_5m, cache_write_1h,
                 output, reasoning, coalesce(cost, 0),
                 CASE WHEN duration_ms > 0 THEN output ELSE 0 END,
-                CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END
+                CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END,
+                ifnull(first_token_ms,0), first_token_ms IS NOT NULL
              FROM usage_events",
         )
         .unwrap();
@@ -144,7 +146,7 @@ fn compare_with_events(db: &Connection, tz: &TimeZone) {
         .prepare(
             "SELECT day, plugin_id, model, project_id, status, tier, currency, requests,
                 input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, cost,
-                timed_output, timed_duration_ms
+                timed_output, timed_duration_ms,timed_first_token_ms,first_token_requests
          FROM daily_rollup ORDER BY day, plugin_id, model, project_id, status, tier, currency",
         )
         .unwrap();
@@ -159,7 +161,7 @@ fn compare_with_events(db: &Connection, tz: &TimeZone) {
                 row.get(5)?,
                 row.get(6)?,
             );
-            let mut totals = [0; 10];
+            let mut totals = [0; 12];
             for (index, total) in totals.iter_mut().enumerate() {
                 *total = row.get(index + 7)?;
             }
@@ -1627,7 +1629,8 @@ fn compare_model_hours_with_events(db: &Connection) {
                   count(*),sum(input),sum(cache_read),sum(cache_write_5m),sum(cache_write_1h),
                   sum(output),sum(reasoning),sum(coalesce(cost,0)),max(ts),
                   sum(CASE WHEN duration_ms>0 THEN output ELSE 0 END),
-                  sum(CASE WHEN duration_ms>0 THEN duration_ms ELSE 0 END)
+                  sum(CASE WHEN duration_ms>0 THEN duration_ms ELSE 0 END),
+                  sum(ifnull(first_token_ms,0)),count(first_token_ms)
            FROM usage_events GROUP BY 1,2,3,4,5,6,7,8
          ), lost AS (SELECT * FROM expected EXCEPT SELECT * FROM model_hours),
             extra AS (SELECT * FROM model_hours EXCEPT SELECT * FROM expected)
@@ -1647,7 +1650,7 @@ fn compare_session_hours_with_events(db: &Connection) {
                     status <> 0, ifnull(currency, ''),
                     COUNT(*), SUM(output),
                     SUM(CASE WHEN duration_ms > 0 THEN output ELSE 0 END),
-                    SUM(CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END)
+                    SUM(CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END),SUM(ifnull(first_token_ms,0)),COUNT(first_token_ms)
              FROM usage_events
              GROUP BY 1, 2, 3, 4, 5, 6, 7
              ORDER BY 1, 2, 3, 4, 5, 6, 7",
@@ -1665,7 +1668,7 @@ fn compare_session_hours_with_events(db: &Connection) {
                 r.get::<_, i64>(7)?,
                 r.get::<_, i64>(8)?,
                 r.get::<_, i64>(9)?,
-                r.get::<_, i64>(10)?,
+                (r.get::<_, i64>(10)?,r.get::<_, i64>(11)?,r.get::<_, i64>(12)?),
             ))
         })
         .unwrap()
@@ -1674,7 +1677,7 @@ fn compare_session_hours_with_events(db: &Connection) {
     let actual: Vec<_> = db
         .prepare(
             "SELECT bucket, plugin_id, known, session, model, unpriced, currency,
-                    requests, output, timed_output, timed_duration_ms
+                    requests, output, timed_output, timed_duration_ms,timed_first_token_ms,first_token_requests
              FROM session_hours
              ORDER BY 1, 2, 3, 4, 5, 6, 7",
         )
@@ -1691,7 +1694,7 @@ fn compare_session_hours_with_events(db: &Connection) {
                 r.get::<_, i64>(7)?,
                 r.get::<_, i64>(8)?,
                 r.get::<_, i64>(9)?,
-                r.get::<_, i64>(10)?,
+                (r.get::<_, i64>(10)?,r.get::<_, i64>(11)?,r.get::<_, i64>(12)?),
             ))
         })
         .unwrap()
@@ -2128,8 +2131,9 @@ fn request_timing_v17_migration_preserves_native_and_aggregate_semantics() {
          VALUES('example',1,?1,?2,'native-model',0,0,10,0,0,0,1,0,0,'USD',123,900,100)",
         rusqlite::params![first.dedup, first.ts.as_millisecond()],
     ).unwrap();
-    rebuild_rollup(&mut db, None, &tz).unwrap();
     db.execute_batch(MIGRATIONS[16]).unwrap();
+    db.execute_batch(MIGRATIONS[17]).unwrap();
+    rebuild_rollup(&mut db, None, &tz).unwrap();
     assert_eq!(stored_timing(&db, &first), (Some(900), Some(100), 0));
     let mut partial = record(3, 30, 0);
     partial.first_token_ms = Some(700);

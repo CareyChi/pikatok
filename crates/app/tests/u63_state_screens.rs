@@ -374,13 +374,6 @@ fn settings(window: &app::bridge::main_window::ui::MainWindow, shot: &impl Fn(&s
         .set_data_dir(r"C:\Users\example\AppData\Roaming\pikatok".into());
     window.global::<DeveloperData>().set_unlocked(true);
     window.set_settings_open(true);
-    shot("settings-plugins-expanded");
-    p.set_expanded_id("example-invalid".into());
-    p.set_errors(rows(vec![PluginErrorRow {
-        line: 12,
-        reason: "无效字段".into(),
-    }]));
-    shot("settings-plugins-error");
     let click = |row| {
         let position = LogicalPosition::new(60., 102. + row as f32 * 32.);
         let button = PointerEventButton::Left;
@@ -392,15 +385,20 @@ fn settings(window: &app::bridge::main_window::ui::MainWindow, shot: &impl Fn(&s
             .dispatch_event(WindowEvent::PointerReleased { position, button });
         window.window().dispatch_event(WindowEvent::PointerExited);
     };
+    slint::platform::update_timers_and_animations();
+    click(1);
+    shot("settings-plugins-expanded");
+    p.set_expanded_id("example-invalid".into());
+    p.set_errors(rows(vec![PluginErrorRow {
+        line: 12,
+        reason: "无效字段".into(),
+    }]));
+    shot("settings-plugins-error");
     for (row, section) in [
+        "general",
         "plugins",
         "accounts",
-        "alerts",
-        "refresh",
         "profiles",
-        "currency",
-        "appearance",
-        "startup",
         "data",
         "about",
         "developer",

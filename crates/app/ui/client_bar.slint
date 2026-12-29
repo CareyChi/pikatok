@@ -31,9 +31,9 @@ export global ClientBarData {
     // 选中的插件标识；空串为“全部”。
     in-out property <string> selected_plugin_id: "";
 
-    // 普通按钮宽 79；主窗按标题栏“定价”的实际右缘给出“全部”宽度，按钮之间不留空隙。
+    // 普通按钮宽 79；“全部”取固定的中文导航基准宽度，按钮之间不留空隙。
     out property <length> button_width: 79px;
-    in-out property <length> all_button_width;
+    in-out property <length> all_button_width: Theme.client_all_button_width;
     out property <length> button_spacing: Theme.zero;
 
     // 拖拽交换：拖动中的按钮序号与落点序号，-1 表示没有；drag_moved 表示已浮起（长按或超过阈值）。
@@ -180,6 +180,7 @@ component ClientButton {
 
     // 键盘焦点落到本按钮上
     callback focused();
+    callback scrolled(length, length) -> bool;
 
     width: root.item.plugin_id == "" ? ClientBarData.all_button_width : ClientBarData.button_width;
     height: Theme.client_bar_height;
@@ -266,6 +267,9 @@ component ClientButton {
 
     i-touch := TouchArea {
         mouse-cursor: pointer;
+        scroll-event(event) => {
+            return root.scrolled(event.delta-x, event.delta-y) ? accept : reject;
+        }
         pointer-event(event) => {
             if event.kind == PointerEventKind.down {
                 FocusPolicy.release();
@@ -400,6 +404,7 @@ component ClientScrollArrow inherits Rectangle {
     private property <float> face-opacity: root.available ? Theme.client_arrow_opacity : 0;
     animate face-opacity { duration: Theme.motion_scroll; easing: ease-in-out; }
     callback activated();
+    callback scrolled(length, length) -> bool;
     width: Theme.client_arrow_diameter;
     height: self.width;
     visible: root.available || root.face-opacity > 0;
@@ -458,6 +463,9 @@ component ClientScrollArrow inherits Rectangle {
     area := TouchArea {
         enabled: root.available;
         mouse-cursor: pointer;
+        scroll-event(event) => {
+            return root.scrolled(event.delta-x, event.delta-y) ? accept : reject;
+        }
         pointer-event(event) => { if event.kind == PointerEventKind.down { FocusPolicy.release(); } }
         clicked => { root.activated(); }
     }
@@ -593,7 +601,7 @@ export component ClientBar {
         }
     }
     function pick(index: int) {
-        root.reveal(index);
+        root.reveal(index, !root.initialized);
         if !root.initialized || Theme.reduce_motion || root.sel-total-ms <= 0 {
             root.sel-target = index;
             root.sel-from-x = root.slot-x(index);
@@ -615,13 +623,20 @@ export component ClientBar {
             root.sel-moving = true;
         }
     }
-    function reveal(index: int) {
+    function reveal(index: int, instant: bool) {
         if index <= 0 { return; }
         let left = root.slot-x(index) - ClientBarData.all_button_width;
         let right = left + root.slot-w(index);
-        let visible = i-flick.content-x + left < Theme.zero ? -left
-            : i-flick.content-x + right > i-flick.width ? i-flick.width - right : i-flick.content-x;
-        i-flick.content-x = clamp(visible, min(Theme.zero, i-flick.width - i-flick.content-width), Theme.zero);
+        let base = root.scroll-target;
+        let visible = base + left < Theme.zero ? -left
+            : base + right > i-flick.width ? i-flick.width - right : base;
+        let clamped = clamp(visible, -root.scroll-limit, Theme.zero);
+        if clamped == root.scroll-target && (!instant || clamped == root.scroll-pos) { return; }
+        if instant {
+            root.jump-scroll(clamped);
+        } else {
+            root.set-scroll-animated(clamped, Theme.motion_reorder);
+        }
     }
 
     // 在按钮行级校验被按住的软件仍在原下标；行尾项被移除时其按钮实例已销毁，此处仍能立即取消并停止计时器。
@@ -787,6 +802,7 @@ export component ClientBar {
     }
     changed drag-lifted => {
         if root.drag-lifted {
+            root.jump-scroll(i-flick.content-x);
             if root.drag-returning && ClientBarData.return-id == ClientBarData.drag-id {
                 let resume-x = ClientBarData.live-x;
                 let resume-lift = root.live-lift;
@@ -1018,27 +1034,79 @@ export component ClientBar {
 
     private property <int> plugin-count: max(0, ClientBarData.items.length - 1);
     private property <length> scroll-limit: max(Theme.zero, i-flick.content-width - i-flick.width);
-    changed scroll-limit => { i-flick.content-x = clamp(i-flick.content-x, -root.scroll-limit, Theme.zero); }
+    private property <length> scroll-target: Theme.zero;
+    private property <length> scroll-pos: Theme.zero;
+    private property <length> last-applied-scroll: Theme.zero;
+    private property <duration> scroll-motion: Theme.motion_instant;
+    animate scroll-pos { duration: root.scroll-motion; easing: ease-out; }
+    function apply-scroll(pos: length) {
+        root.last-applied-scroll = pos;
+        if i-flick.content-x != pos {
+            i-flick.content-x = pos;
+        }
+    }
+    changed scroll-pos => { root.apply-scroll(root.scroll-pos); }
+    changed scroll-limit => {
+        let next = clamp(i-flick.content-x, -root.scroll-limit, Theme.zero);
+        let target = clamp(root.scroll-target, -root.scroll-limit, Theme.zero);
+        let motion = root.scroll-motion;
+        if next != i-flick.content-x
+            || root.scroll-pos != clamp(root.scroll-pos, -root.scroll-limit, Theme.zero)
+        {
+            root.jump-scroll(next);
+        }
+        if target != root.scroll-target {
+            root.set-scroll-animated(target, motion);
+        }
+    }
     out property <bool> can-scroll-left: i-flick.width > Theme.zero && i-flick.content-x <= -1phx;
     out property <bool> can-scroll-right: i-flick.width > Theme.zero && root.scroll-limit + i-flick.content-x >= 1phx;
     // 两端留白不占插件视口；狭窄时同时缩小圆面，避免相互覆盖。
     private property <length> arrow-size: min(Theme.client_arrow_diameter,
         max(Theme.zero, i-flick.width - 2 * Theme.space_8) / 2);
+    function set-scroll-animated(target: length, dur: duration) {
+        let clamped = clamp(target, -root.scroll-limit, Theme.zero);
+        root.scroll-target = clamped;
+        root.scroll-motion = Theme.reduce_motion ? Theme.motion_instant : dur;
+        root.scroll-pos = clamped;
+        if root.scroll-motion == Theme.motion_instant {
+            root.apply-scroll(clamped);
+        }
+    }
+    function jump-scroll(target: length) {
+        root.scroll-motion = Theme.motion_instant;
+        root.scroll-target = target;
+        root.scroll-pos = target;
+        root.apply-scroll(target);
+    }
+    function handle-scroll(dx: length, dy: length) -> bool {
+        let delta = abs(dx) > abs(dy) ? dx : dy;
+        if root.scroll-limit <= Theme.zero || delta == Theme.zero { return false; }
+        root.set-scroll-animated(root.scroll-target + delta, Theme.motion_scroll);
+        return true;
+    }
     function page(direction: int) {
         let step = max(1, Math.floor(i-flick.width / ClientBarData.button_width) - 1) * ClientBarData.button_width;
-        i-flick.content-x = clamp(i-flick.content-x + direction * step, -root.scroll-limit, Theme.zero);
+        root.set-scroll-animated(root.scroll-target + direction * step, Theme.motion_reorder);
     }
     private property <length> pointer-x: ClientBarData.drag-x + i-flick.content-x - ClientBarData.all_button_width;
     private property <int> scroll-direction: pointer-x < Theme.zero || pointer-x >= i-flick.width ? 0
         : pointer-x < Theme.space_20 ? 1 : pointer-x > i-flick.width - Theme.space_20 ? -1 : 0;
+    private property <bool> edge-scrolling: root.drag-valid && ClientBarData.drag_moved && ClientBarData.drag-inside
+        && ((root.scroll-direction > 0 && root.can-scroll-left) || (root.scroll-direction < 0 && root.can-scroll-right));
+    changed edge-scrolling => {
+        if root.edge-scrolling {
+            root.jump-scroll(i-flick.content-x);
+        }
+    }
     Timer {
-        running: root.drag-valid && ClientBarData.drag_moved && ClientBarData.drag-inside
-            && ((root.scroll-direction > 0 && root.can-scroll-left) || (root.scroll-direction < 0 && root.can-scroll-right));
+        running: root.edge-scrolling;
         interval: Theme.drag_scroll_tick;
         triggered => {
-            let next = clamp(i-flick.content-x + root.scroll-direction * Theme.space_8, min(Theme.zero, i-flick.width - i-flick.content-width), Theme.zero);
-            let delta = i-flick.content-x - next;
-            i-flick.content-x = next;
+            let current = i-flick.content-x;
+            let next = clamp(current + root.scroll-direction * Theme.space_8, -root.scroll-limit, Theme.zero);
+            let delta = current - next;
+            root.jump-scroll(next);
             ClientBarData.drag-x += delta;
             if ClientBarData.items.length > 1 {
                 let next-drop = clamp(ClientBarData.drop_at(ClientBarData.drag-x), 1, ClientBarData.items.length - 1);
@@ -1049,13 +1117,10 @@ export component ClientBar {
         }
     }
 
-    // 纵向滚轮换算为横滚；固定按钮或箭头上的横向触控板事件也交给同一视口。
+    // 纵向、横向滚轮与触控板均经同一滚动函数平滑追随目标，避免内建 Flickable 抢占横向滚轮。
     TouchArea {
         scroll-event(event) => {
-            let delta = abs(event.delta-x) > abs(event.delta-y) ? event.delta-x : event.delta-y;
-            if root.scroll-limit <= Theme.zero || delta == Theme.zero { return reject; }
-            i-flick.content-x = clamp(i-flick.content-x + delta, -root.scroll-limit, Theme.zero);
-            return accept;
+            return root.handle-scroll(event.delta-x, event.delta-y) ? accept : reject;
         }
 
         // 固定区与滚动区各自裁剪同一条选中动画，强调条可平滑跨越分界。
@@ -1085,6 +1150,7 @@ export component ClientBar {
                 row-abs-y: root.absolute-position.y;
                 init => { if self.selected { root.pick(0); } }
                 changed selected => { if self.selected { root.pick(0); } }
+                scrolled(dx, dy) => { return root.handle-scroll(dx, dy); }
             }
             Rectangle {
                 visible: root.pinned-share > 0;
@@ -1101,6 +1167,13 @@ export component ClientBar {
             height: Theme.client_bar_height;
             mouse-drag-pan-enabled: false;
             content-width: max(self.width, root.plugin-count * ClientBarData.button_width);
+            changed content-x => {
+                // 原生触摸平移和越界校正也会写 content-x；只在程序动画结束后接收它们。
+                // 延迟的 changed 读到上一帧写入的位置时，不得拿它覆盖下一帧的滚动目标。
+                if root.scroll-pos == root.scroll-target && self.content-x != root.last-applied-scroll {
+                    root.jump-scroll(clamp(self.content-x, -root.scroll-limit, Theme.zero));
+                }
+            }
 
             Rectangle {
                 x: root.screen-line-x - i-flick.content-x - ClientBarData.all_button_width;
@@ -1142,7 +1215,8 @@ export component ClientBar {
                         root.hover-id = "";
                     }
                 }
-                focused => { root.reveal(self.index); }
+                focused => { root.reveal(self.index, false); }
+                scrolled(dx, dy) => { return root.handle-scroll(dx, dy); }
             }
             Rectangle {
                 x: root.screen-line-x - i-flick.content-x - ClientBarData.all_button_width;
@@ -1169,6 +1243,7 @@ export component ClientBar {
             y: (root.height - self.height) / 2;
             width: root.arrow-size;
             activated => { root.page(1); }
+            scrolled(dx, dy) => { return root.handle-scroll(dx, dy); }
         }
         ClientScrollArrow {
             available: root.can-scroll-right && root.arrow-size > Theme.zero;
@@ -1176,6 +1251,7 @@ export component ClientBar {
             y: (root.height - self.height) / 2;
             width: root.arrow-size;
             activated => { root.page(-1); }
+            scrolled(dx, dy) => { return root.handle-scroll(dx, dy); }
         }
     }
 

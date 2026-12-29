@@ -5,6 +5,9 @@
 //! - `PIKATOK_AUTOSTART_VERIFY=1`：实机写入当前用户的启动项并在结束时移除，
 //!   启动项已存在时中止。
 
+#[path = "common/settings_target.rs"]
+mod settings_target;
+
 mod common;
 
 use std::{
@@ -21,9 +24,9 @@ use app::bridge::main_window::general::{
     UpdateCommands, attach_update_settings, refresh_rate_text,
 };
 use app::bridge::main_window::ui::{
-    AboutData, AppearanceData, CurrencyData, DeveloperData, MainView, MainWindow, ProfilesData,
-    RangePreset, RefreshData, StartupData, StorageData, StoragePurgeState, Theme, ThemeMode,
-    UpdateNoticeData,
+    AboutData, AppearanceData, CurrencyData, DeveloperData, LedgerData, MainView, MainWindow,
+    ProfilesData, RangePreset, RefreshData, StartupData, StorageData, StoragePurgeState, Theme,
+    ThemeMode, UpdateNoticeData,
 };
 use app::bridge::main_window::views::{MainViews, SharedSettings, ViewEnv};
 use app::bridge::main_window::{RangeRulerState, range_model::RangeSelection};
@@ -186,12 +189,10 @@ fn press(window: &MainWindow, key: Key) {
         .dispatch_event(WindowEvent::KeyReleased { text });
 }
 
-/// 单击左侧锚点目录：0 插件、1 币种、2 外观、3 启动、4 数据、5 关于。
-/// 插件与币种之间还有账户、提醒、刷新、配置四项锚点。
+/// 七项目录依次为常规、插件、账户、配置、数据、关于、开发者。
 fn scroll_to(window: &MainWindow, adapter: &MinimalSoftwareWindow, anchor: u8) {
     render(adapter);
-    let row = if anchor == 0 { 0 } else { anchor + 4 };
-    let position = LogicalPosition::new(60.0, 80.0 + 8.0 + f32::from(row) * 32.0 + 14.0);
+    let position = LogicalPosition::new(60.0, 80.0 + 8.0 + f32::from(anchor) * 32.0 + 14.0);
     let button = PointerEventButton::Left;
     window
         .window()
@@ -564,6 +565,12 @@ fn general_settings_sections() {
     assert_eq!(settings.get().developer.log_days, 7);
     assert_eq!(developer.get_log_max_mb_index(), 1);
     assert_eq!(settings.get().developer.log_max_mb, 10);
+    assert!(developer.get_enhanced_readability());
+    assert!(settings.get().developer.enhanced_readability);
+    assert!(window.get_enhanced_readability());
+    assert!(!appearance.get_show_first_token());
+    assert!(!settings.get().general.show_first_token);
+    assert!(!window.global::<LedgerData>().get_show_first_token());
     assert!(!developer.get_tab_focus());
     assert!(!settings.get().developer.tab_focus);
     assert!(!window.get_tab_focus_enabled());
@@ -735,7 +742,7 @@ fn general_settings_sections() {
     assert!(log_days_select_area(&window, &adapter, &tasks).is_some());
     assert!(log_max_mb_select_area(&window, &adapter, &tasks).is_some());
     assert!(tab_focus_toggle_area(&window, &adapter, &tasks).is_some());
-    // “显示”按钮位于 Tab 键切换焦点开关的下两行，左缘与开关对齐：按开关的像素位置点击
+    // “显示”按钮位于 Tab 键切换焦点开关的下三行，左缘与开关对齐：按开关的像素位置点击
     let (tab_left, tab_top, _, _) =
         tab_focus_toggle_area(&window, &adapter, &tasks).expect("解锁后应有 Tab 键切换焦点开关");
     let theme = window.global::<Theme>();
@@ -743,7 +750,7 @@ fn general_settings_sections() {
     let shown_before = notice.get_show_serial();
     let button_x = tab_left as f32 + theme.get_space_12();
     let row_step = theme.get_control_height() + theme.get_space_8();
-    let notice_y = tab_top as f32 + row_step * 2.0 + theme.get_control_height() / 2.0;
+    let notice_y = tab_top as f32 + row_step * 3.0 + theme.get_control_height() / 2.0;
     click(&window, button_x, notice_y);
     assert_eq!(notice.get_show_serial(), shown_before + 1);
     assert_eq!(notice.get_version(), about.get_version());
@@ -820,6 +827,20 @@ fn general_settings_sections() {
     developer.invoke_log_max_mb_selected(2);
     assert_eq!(settings.get().developer.log_max_mb, 20);
     assert!(!developer.get_save_failed());
+    developer.set_enhanced_readability(false);
+    developer.invoke_enhanced_readability_toggled(false);
+    assert!(!settings.get().developer.enhanced_readability);
+    assert!(!window.get_enhanced_readability());
+    scroll_to(&window, &adapter, 0);
+    settled(&tasks, &adapter);
+    let switch = settings_target::center(
+        &window,
+        i_slint_core::items::AccessibleRole::Switch,
+        "显示首字列",
+    );
+    click(&window, switch.x, switch.y);
+    assert!(settings.get().general.show_first_token);
+    assert!(window.global::<LedgerData>().get_show_first_token());
     developer.set_tab_focus(true);
     developer.invoke_tab_focus_toggled(true);
     assert!(settings.get().developer.tab_focus);
@@ -836,6 +857,8 @@ fn general_settings_sections() {
                 && text.contains("log_days = 3")
                 && text.contains("log_max_mb = 20")
                 && text.contains("tab_focus = true")
+                && text.contains("enhanced_readability = false")
+                && text.contains("show_first_token = true")
         })
     });
     let (reloaded, issue) = Settings::load(&settings_path).unwrap();
@@ -846,6 +869,8 @@ fn general_settings_sections() {
     assert_eq!(reloaded.developer.log_days, 3);
     assert_eq!(reloaded.developer.log_max_mb, 20);
     assert!(reloaded.developer.tab_focus);
+    assert!(!reloaded.developer.enhanced_readability);
+    assert!(reloaded.general.show_first_token);
     // 选回缺省：按插件建议，不再写该键
     refresh.invoke_quota_selected(0);
     assert_eq!(settings.get().quota.quota_refresh_secs, None);
@@ -854,6 +879,53 @@ fn general_settings_sections() {
     });
 
     developer.set_unlocked(false);
+
+    // —— 点击目录项后停在所点项（即使页面已到底），滚到底部后选中末段 ——
+    {
+        let charge = window.global::<Theme>().get_charge();
+        let target = [charge.red(), charge.green(), charge.blue()];
+        let bar_top = |(width, height, pixels): &(u32, u32, Vec<Rgb>)| {
+            (75..(*height).min(360)).find(|&y| {
+                (0..(*width).min(24)).any(|x| {
+                    let p = pixels[(y * width + x) as usize].0;
+                    p[0].abs_diff(target[0]) <= 12
+                        && p[1].abs_diff(target[1]) <= 12
+                        && p[2].abs_diff(target[2]) <= 12
+                })
+            })
+        };
+        scroll_to(&window, &adapter, 0);
+        let y0 = bar_top(&stable(&tasks, &adapter)).expect("目录选中条应可见");
+        scroll_to(&window, &adapter, 3);
+        let y3 = bar_top(&stable(&tasks, &adapter)).expect("点“配置”后目录选中条应可见");
+        assert!(
+            y3.abs_diff(y0 + 3 * 32) <= 2,
+            "点“配置”应选中第 3 项：y0={y0}, y3={y3}"
+        );
+        scroll_to(&window, &adapter, 4);
+        let y4 = bar_top(&stable(&tasks, &adapter)).expect("点“数据”后目录选中条应可见");
+        assert!(
+            y4.abs_diff(y0 + 4 * 32) <= 2,
+            "点“数据”应选中第 4 项：y0={y0}, y4={y4}"
+        );
+        let scroll_page = |delta_y: f32| {
+            window
+                .window()
+                .dispatch_event(WindowEvent::PointerScrolled {
+                    position: LogicalPosition::new(400.0, 320.0),
+                    delta_x: 0.0,
+                    delta_y,
+                });
+        };
+        scroll_page(120.0);
+        render(&adapter);
+        scroll_page(-10000.0);
+        let y_end = bar_top(&stable(&tasks, &adapter)).expect("滚到底部后目录选中条应可见");
+        assert!(
+            y_end.abs_diff(y0 + 5 * 32) <= 2,
+            "滚到底部应选中末段“关于”：y0={y0}, y_end={y_end}"
+        );
+    }
 
     // —— 概览页峰谷开关：最小宽度与常用宽度下不与“自定义”重叠且右对齐 ——
     set_settings_open(&window, false);
@@ -1287,6 +1359,18 @@ fn general_settings_sections() {
     window.invoke_peak_pricing_toggled(true);
     assert!(!window.get_peak_pricing());
     assert!(developer.get_save_failed());
+    developer.set_enhanced_readability(true);
+    developer.invoke_enhanced_readability_toggled(true);
+    assert!(!developer.get_enhanced_readability());
+    assert!(!settings.get().developer.enhanced_readability);
+    assert!(!window.get_enhanced_readability());
+    assert!(developer.get_save_failed());
+    appearance.set_show_first_token(false);
+    appearance.invoke_show_first_token_toggled(false);
+    assert!(appearance.get_show_first_token());
+    assert!(settings.get().general.show_first_token);
+    assert!(window.global::<LedgerData>().get_show_first_token());
+    assert!(appearance.get_save_failed());
     // 设置文件损坏时修改日志选项：不删日志、下拉框恢复原值、内存值不变
     let broken_old_log = logs_dir.join("2019-01-01.log");
     fs::write(&broken_old_log, "keep me\n").unwrap();
@@ -1406,13 +1490,7 @@ fn screenshots(
             scroll_to(window, adapter, anchor);
             write_png(&out.join(format!("{file}-{name}.png")), render(adapter));
         };
-        for (file, anchor) in [
-            ("currency", 1),
-            ("appearance", 2),
-            ("startup", 3),
-            ("data", 4),
-            ("about", 5),
-        ] {
+        for (file, anchor) in [("general", 0), ("data", 4), ("about", 5)] {
             shot(file, anchor);
         }
 
@@ -1481,7 +1559,7 @@ fn screenshots(
         storage.set_purge_failed(true);
         storage.set_hosts(ModelRc::default());
         storage.set_hosts_failed(true);
-        shot("errors", 1);
+        shot("errors", 0);
         shot("errors-data", 4);
 
         storage.set_open_failed(false);

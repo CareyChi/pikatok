@@ -2291,6 +2291,24 @@ fn timed_totals_match_direct_events_across_dimensions_partial_ranges_and_missing
                 (o + g.timed_output, d + g.timed_duration_ms)
             });
             assert_eq!(sum_timed, expected_s1, "{dim:?}");
+            let expected_first = if range == full_day {
+                (350, 3)
+            } else {
+                (100, 2)
+            };
+            let summed = groups.iter().fold((0, 0), |(ms, n), g| {
+                (
+                    ms + g.first_token.timed_first_token_ms,
+                    n + g.first_token.first_token_requests,
+                )
+            });
+            assert_eq!(summed, expected_first, "{dim:?}");
+            for g in &groups {
+                assert_eq!(
+                    g.first_token.plugin_ids.contains("plugin-alpha"),
+                    g.first_token.first_token_requests > 0
+                );
+            }
             for g in &groups {
                 match &g.key {
                     UsageGroupKey::Model(m) if m.model == "model-usd-t1" => {
@@ -2317,6 +2335,84 @@ fn timed_totals_match_direct_events_across_dimensions_partial_ranges_and_missing
         .collect();
     assert_eq!(by_session.get("s1"), Some(&(400, 5000)));
     assert_eq!(by_session.get("s2"), Some(&(0, 0)));
+}
+
+#[test]
+fn first_token_sources_exclude_unsampled_plugins_and_preserve_zero_and_effort() {
+    let dir = TestDir::new();
+    let mut db = open(dir.db()).unwrap();
+    let tz = TimeZone::UTC;
+    let ts = "2026-12-07T01:15:00Z";
+    for (plugin, samples) in [
+        ("exact", [Some(20), None]),
+        ("estimated", [Some(0), Some(60)]),
+        ("unsampled", [None, None]),
+    ] {
+        let file = file_state(plugin, "main", "log", 0, None, false, ts);
+        let rows: Vec<_> = samples
+            .iter()
+            .enumerate()
+            .map(|(i, sample)| {
+                let mut request = record(
+                    &i.to_string(),
+                    plugin,
+                    "main",
+                    ts,
+                    "model-usd-t0",
+                    None,
+                    Some("/example/shared"),
+                    1,
+                );
+                request.effort = Some(if i == 0 { "low" } else { "high" }.into());
+                request.first_token_ms = *sample;
+                (request, DuplicatePolicy::Ignore)
+            })
+            .collect();
+        write_usage(&mut db, &rows, UsageFile::State(&file), &test_pricer(), &tz).unwrap();
+    }
+    let range = DateRange {
+        start: date(2026, 12, 7),
+        end: date(2026, 12, 7),
+    };
+    for dim in [UsageDimension::Project, UsageDimension::Session] {
+        let groups =
+            query_usage_groups(&db, dim, range, &tz, None, LedgerStatusFilter::All).unwrap();
+        assert_eq!(groups.len(), 1);
+        let f = &groups[0].first_token;
+        assert_eq!((f.timed_first_token_ms, f.first_token_requests), (80, 3));
+        assert_eq!(
+            f.plugin_ids.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["estimated", "exact"]
+        );
+    }
+    let verify = |filter: &LedgerFilter| {
+        let rows = crate::query_model_efforts(&db, filter).unwrap();
+        assert_eq!(rows.len(), 6);
+        for row in rows {
+            let (ms, count) = match (row.identity.plugin_id.as_str(), row.effort.as_str()) {
+                ("estimated", "high") => (60, 1),
+                ("estimated", "low") => (0, 1),
+                ("exact", "low") => (20, 1),
+                _ => (0, 0),
+            };
+            assert_eq!(
+                (
+                    row.first_token.timed_first_token_ms,
+                    row.first_token.first_token_requests
+                ),
+                (ms, count)
+            );
+            assert_eq!(
+                row.first_token.plugin_ids.contains(&row.identity.plugin_id),
+                count > 0
+            );
+        }
+    };
+    verify(&LedgerFilter::default());
+    verify(&LedgerFilter {
+        model: Some("model-usd-t0".into()),
+        ..Default::default()
+    });
 }
 
 #[test]
@@ -2352,6 +2448,8 @@ fn v12_only_backfills_prompt_preserving_ledger_pending_cursors_and_winners() {
         crate::migrate(&mut db, &dir.db(), &crate::MIGRATIONS[..11]).unwrap();
         // 现行写入器要求计时来源表；仅构造样本时临时补入，迁移前恢复旧结构。
         db.execute_batch(crate::MIGRATIONS[16]).unwrap();
+        db.execute_batch("ALTER TABLE daily_rollup ADD COLUMN timed_first_token_ms INTEGER NOT NULL DEFAULT 0;
+                      ALTER TABLE daily_rollup ADD COLUMN first_token_requests INTEGER NOT NULL DEFAULT 0;").unwrap();
         let tz = TimeZone::UTC;
         rebuild_rollup(&mut db, None, &tz).unwrap();
         let when = "2026-12-07T01:00:00Z";
@@ -2413,7 +2511,9 @@ fn v12_only_backfills_prompt_preserving_ledger_pending_cursors_and_winners() {
             (before.requests, before.tokens.input),
             (6, winning_tokens + 48)
         );
-        db.execute_batch("DROP TABLE request_timing_sources; ALTER TABLE usage_events DROP COLUMN timing_filled_mask;").unwrap();
+        db.execute_batch("DROP TABLE request_timing_sources; ALTER TABLE usage_events DROP COLUMN timing_filled_mask;
+                          ALTER TABLE daily_rollup DROP COLUMN first_token_requests;
+                          ALTER TABLE daily_rollup DROP COLUMN timed_first_token_ms;").unwrap();
         drop(db);
         let mut db = open(dir.db()).unwrap();
         assert_eq!(old, snapshot(&db));
@@ -2767,6 +2867,8 @@ fn v10_migration_preserves_existing_usage_title_and_backfills_separate_metadata(
     crate::migrate(&mut db, &dir.db(), &crate::MIGRATIONS[..10]).unwrap();
     // 构造历史账目仍使用现行写入器；迁移前恢复实际旧结构。
     db.execute_batch(crate::MIGRATIONS[16]).unwrap();
+    db.execute_batch("ALTER TABLE daily_rollup ADD COLUMN timed_first_token_ms INTEGER NOT NULL DEFAULT 0;
+                      ALTER TABLE daily_rollup ADD COLUMN first_token_requests INTEGER NOT NULL DEFAULT 0;").unwrap();
     let tz = TimeZone::UTC;
     rebuild_rollup(&mut db, None, &tz).unwrap();
     let ts = "2026-12-07T06:00:00Z";
@@ -2790,7 +2892,9 @@ fn v10_migration_preserves_existing_usage_title_and_backfills_separate_metadata(
         &tz,
     )
     .unwrap();
-    db.execute_batch("DROP TABLE request_timing_sources; ALTER TABLE usage_events DROP COLUMN timing_filled_mask;").unwrap();
+    db.execute_batch("DROP TABLE request_timing_sources; ALTER TABLE usage_events DROP COLUMN timing_filled_mask;
+                          ALTER TABLE daily_rollup DROP COLUMN first_token_requests;
+                          ALTER TABLE daily_rollup DROP COLUMN timed_first_token_ms;").unwrap();
     drop(db);
     let mut db = open(dir.db()).unwrap();
     let read = |db: &Connection| {

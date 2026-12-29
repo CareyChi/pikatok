@@ -21,6 +21,7 @@ export global DeveloperData {
     // 日志大小上限的选项序号：0 为 5 MB，1 为 10 MB（缺省），2 为 20 MB，3 为 50 MB
     in-out property <int> log_max_mb_index: 1;
     in-out property <bool> tab_focus;
+    in-out property <bool> enhanced_readability: true;
     // 托盘图标样式的选项序号：0 为应用图标（缺省），1 为额度电池
     in-out property <int> tray_icon_index;
     in property <bool> save_failed;
@@ -33,6 +34,7 @@ export global DeveloperData {
     callback log_days_selected(int);
     callback log_max_mb_selected(int);
     callback tab_focus_toggled(bool);
+    callback enhanced_readability_toggled(bool);
     callback tray_icon_selected(int);
 }
 
@@ -174,6 +176,23 @@ export component DeveloperSection inherits VerticalLayout {
                 accessible-label: @tr("Tab 键切换焦点");
                 toggled => {
                     DeveloperData.tab_focus_toggled(self.checked);
+                }
+            }
+        }
+    }
+
+    FieldRow {
+        label: @tr("增强可读性");
+
+        VerticalLayout {
+            height: Theme.control_height;
+            alignment: center;
+
+            Toggle {
+                checked <=> DeveloperData.enhanced_readability;
+                accessible-label: @tr("增强可读性");
+                toggled => {
+                    DeveloperData.enhanced_readability_toggled(self.checked);
                 }
             }
         }

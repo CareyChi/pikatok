@@ -44,6 +44,7 @@ fn list_filters_only(filter: &LedgerFilter) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelEffort {
+    pub first_token: crate::FirstTokenStats,
     pub identity: ModelIdentity,
     pub effort: String,
     pub tokens: u64,
@@ -64,12 +65,14 @@ pub fn query_model_efforts(
             filter.plugin_id.as_deref(),
             filter.status,
         );
-        (format!("{source} SELECT plugin_id, provider, model, effort, SUM({TOKENS}) AS n, MAX(last_ts) AS last_ts
+        (format!("{source} SELECT plugin_id, provider, model, effort, SUM({TOKENS}) AS n, MAX(last_ts) AS last_ts,
+                   SUM(timed_first_token_ms), SUM(first_token_requests)
             FROM model_rows WHERE effort <> '' GROUP BY plugin_id, provider, model, effort
             ORDER BY plugin_id, provider, model, n DESC, last_ts DESC, effort"), values)
     } else {
         let (clause, values) = predicate(filter);
-        (format!("SELECT plugin_id, provider, model, effort, SUM({TOKENS}) AS n, MAX(ts) AS last_ts
+        (format!("SELECT plugin_id, provider, model, effort, SUM({TOKENS}) AS n, MAX(ts) AS last_ts,
+                   SUM(ifnull(first_token_ms,0)), COUNT(first_token_ms)
             FROM usage_events u {clause} AND effort <> ''
             GROUP BY plugin_id, provider, model, effort ORDER BY plugin_id, provider, model, n DESC, last_ts DESC, effort"), values)
     };
@@ -78,6 +81,11 @@ pub fn query_model_efforts(
     let mut result = Vec::new();
     while let Some(row) = rows.next()? {
         result.push(ModelEffort {
+            first_token: crate::FirstTokenStats::single(
+                row.get(6)?,
+                row.get(7)?,
+                &row.get::<_, String>(0)?,
+            ),
             identity: ModelIdentity {
                 plugin_id: row.get(0)?,
                 provider: row.get(1)?,

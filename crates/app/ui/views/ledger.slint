@@ -4,6 +4,7 @@ import { FocusPolicy, ReleaseTouchArea } from "../widgets/focus_policy.slint";
 import { SessionData, SessionPanel } from "session.slint";
 import { ListView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
+import { Easing } from "../widgets/easing.slint";
 import { CenterText } from "../widgets/center_text.slint";
 import { SelectionSlice } from "../widgets/selection_slice.slint";
 import { LetterMark } from "../widgets/letter_mark.slint";
@@ -29,6 +30,8 @@ export enum LedgerStatusFilter {
 export struct LedgerRequestItem {
     layout_locked: bool,
     layout_dimension: LedgerDimension,
+    // 已有可见槽位在查询切换波次中收到替换；分页、重排与视口外同步不标记。
+    icon_replacement: bool,
     suppress_model_icon: bool,
     model_plugin_id: string,
     model_plugin_badge: string,
@@ -42,6 +45,7 @@ export struct LedgerRequestItem {
     name_text: string,
     effort_text: string,
     effort_tip: string,
+    effort_timed_tip: string,
     cost_text: string,
     input_text: string,
     cache_read_text: string,
@@ -49,6 +53,8 @@ export struct LedgerRequestItem {
     output_text: string,
     speed_text: string,
     speed_unit: string,
+    first_token_value: string,
+    first_token_unit: string,
     unpriced: bool,
     // 扫描刷新插入的新行（ui.md §4.3）：渐显并带 row_new 底色
     new_row: bool,
@@ -87,6 +93,8 @@ export struct LedgerColumns {
     output_w: length,
     speed_x: length,
     speed_w: length,
+    first_token_x: length,
+    first_token_w: length,
 }
 
 export struct LedgerFormulaLine {
@@ -135,7 +143,16 @@ export struct LedgerDetail {
     reasoning_text: string,
 }
 
+export struct LedgerIconLayer {
+    id: string,
+    badge: string,
+    start: float,
+    end: float,
+}
+
 export global LedgerData {
+    pure callback retarget-icon([LedgerIconLayer], float, string, string) -> [LedgerIconLayer];
+    in property <bool> show_first_token;
     // 可选列（新增输入、写入缓存）的隐藏开关
     in property <bool> hide_input;
     in property <bool> hide_cache_write;
@@ -330,7 +347,7 @@ component SegmentButton {
 }
 
 component HeaderCell inherits CenterText {
-    color: Theme.text_label;
+    color: Theme.label_was_mid;
     font-size: Theme.font_size_xs;
     font-family: Theme.font_ui;
     horizontal-alignment: right;
@@ -434,12 +451,11 @@ component TableRow inherits Rectangle {
     private property <string> display_effort_text: root.effort_raw != "" ? root.effort_raw
         : (!root.show_effort && root.cols.effort_o > 0 && root.kept_row_key == root.row_key ? root.kept_effort_text : "");
     init => {
-        self.remember-visible-icon();
+        self.settle-icon();
         self.kept_row_key = root.row_key;
         self.kept_effort_text = root.effort_raw;
     }
     changed row_key => {
-        self.remember-visible-icon();
         self.kept_row_key = root.row_key;
         self.kept_effort_text = root.effort_raw;
     }
@@ -457,42 +473,55 @@ component TableRow inherits Rectangle {
             self.kept_effort_text = "";
         }
     }
-    // 身份/徽标始终属于当前行；筛选意图随该行的刷新波次更新，不随全局按钮抢跑。
-    // 同一个模型的首要插件可能随筛选改变：退场只画之前真实可见的徽标，不闪出筛选后的插件。
-    private property <string> visible-icon-id: root.item.suppress_model_icon ? "" : root.item.model_plugin_id;
-    private property <string> visible-icon-badge: root.item.suppress_model_icon ? "" : root.item.model_plugin_badge;
-    private property <string> kept-icon-key;
-    private property <string> kept-icon-id;
-    private property <string> kept-icon-badge;
-    function remember-visible-icon() {
-        if !root.item.suppress_model_icon || root.kept-icon-key != root.row_key {
-            self.kept-icon-key = root.row_key;
-            self.kept-icon-id = root.visible-icon-id;
-            self.kept-icon-badge = root.visible-icon-badge;
+    // 一次观察整份输入：组件被 ListView 移到其他槽、非切换更新和减少动画均直接重置。
+    private property <{ slot: int, replace: bool, id: string, badge: string, reduce: bool }> icon-input: {
+        slot: root.slot, replace: root.item.icon_replacement, reduce: Theme.reduce_motion,
+        id: root.item.suppress_model_icon ? "" : root.item.model_plugin_id,
+        badge: root.item.suppress_model_icon ? "" : root.item.model_plugin_badge,
+    };
+    private property <int> icon-slot: -1;
+    private property <string> target-icon;
+    private property <string> target-badge;
+    private property <[LedgerIconLayer]> icon-layers;
+    private property <float> icon-space-from;
+    private property <float> icon-space-to;
+    private property <duration> icon-started;
+    private property <bool> icon-moving;
+    private property <float> icon-phase: !root.icon-moving || Theme.motion_reorder == 0ms ? 1 :
+        Easing.curve_io(clamp((animation-tick() - root.icon-started) / Theme.motion_reorder, 0, 1));
+    private property <float> model-icon-progress: root.icon-space-from + (root.icon-space-to - root.icon-space-from) * root.icon-phase;
+    function settle-icon() {
+        root.icon-slot = root.icon-input.slot;
+        root.target-icon = root.icon-input.id;
+        root.target-badge = root.icon-input.badge;
+        root.icon-moving = false;
+        root.icon-space-to = root.target-icon == "" ? 0 : 1;
+        root.icon-space-from = root.icon-space-to;
+        root.icon-layers = root.target-icon == "" ? [] : [
+            { id: root.target-icon, badge: root.target-badge, start: 1, end: 1 }
+        ];
+    }
+    changed icon-input => {
+        if root.icon-slot != root.slot || !root.icon-input.replace || root.icon-input.reduce {
+            root.settle-icon();
+        } else if root.target-icon != root.icon-input.id || root.target-badge != root.icon-input.badge {
+            let space = root.model-icon-progress;
+            let layers = LedgerData.retarget-icon(root.icon-layers, root.icon-phase, root.icon-input.id, root.icon-input.badge);
+            root.icon-layers = layers;
+            root.target-icon = root.icon-input.id;
+            root.target-badge = root.icon-input.badge;
+            root.icon-space-from = space;
+            root.icon-space-to = root.target-icon == "" ? 0 : 1;
+            root.icon-started = animation-tick();
+            root.icon-moving = true;
         }
     }
-    changed visible-icon-id => { self.remember-visible-icon(); }
-    changed visible-icon-badge => { self.remember-visible-icon(); }
-    private property <bool> session-summary: root.summary && root.row-dimension == LedgerDimension.session;
-    private property <float> sidebar-icon-progress: root.session-summary ? root.reveal : 0;
-    private property <bool> draw-kept-icon: root.item.suppress_model_icon && root.sidebar-icon-progress == 0;
-    private property <string> drawing-icon-id: root.draw-kept-icon
-        ? (root.kept-icon-key == root.row_key ? root.kept-icon-id : "") : root.item.model_plugin_id;
-    private property <string> drawing-icon-badge: root.draw-kept-icon
-        ? root.kept-icon-badge : root.item.model_plugin_badge;
-    private property <float> model-icon-target: root.item.suppress_model_icon ? 0 : 1;
-    private property <float> model-icon-motion: root.model-icon-target;
-    animate model-icon-motion { duration: Theme.motion_reorder; easing: ease-in-out; }
-    // 即使减少动画生效，也持续求值动画属性：Slint 的绑定惰性初始化，
-    // 不能让关闭减少动画与换行发生在同一帧时失去原来已经显示的端点。
-    private property <float> model-icon-motion-weight: Theme.reduce_motion ? 0 : 1;
-    private property <float> filter-icon-progress:
-        root.model-icon-motion * root.model-icon-motion-weight
-        + root.model-icon-target * (1 - root.model-icon-motion-weight);
-    // 换键的虚拟行没有可退场的旧图标，只采用新行自己的侧栏进度。
-    private property <float> model-icon-progress: max(root.sidebar-icon-progress, root.filter-icon-progress
-        * (!root.item.suppress_model_icon || (root.kept-icon-key == root.row_key && root.kept-icon-id != "") ? 1 : 0));
-    private property <bool> model-icon-eligible: !root.loading_row && root.drawing-icon-id != "";
+    changed icon-phase => {
+        if root.icon-moving && root.icon-phase >= 1
+            && root.target-icon == root.icon-input.id && root.target-badge == root.icon-input.badge {
+            root.settle-icon();
+        }
+    }
     // 会话标题、模型汇总与请求共用同一列起点，截断宽度扣除同一段动画占位。
     private property <length> name-content-x: root.cols.name_x
         + (root.summary ? (Theme.space_16 - root.cols.name_x) * root.sidebar-slide : root.slide_x);
@@ -500,17 +529,18 @@ component TableRow inherits Rectangle {
     private property <length> name-content-h: root.summary
         ? root.row-content-h + (22px - root.row-content-h) * root.sidebar-drop : root.row-content-h;
     private property <length> model-icon-size: Theme.font_size_sm + 2px;
-    private property <length> model-icon-space: root.model-icon-eligible ? (root.model-icon-size + 6px) * root.model-icon-progress : 0px;
-    private property <bool> model-tip-on: root.reveal == 0 && root.model-icon-eligible && !root.item.suppress_model_icon && root.item.model_plugins != ""
+    private property <length> model-icon-space: (root.model-icon-size + 6px) * root.model-icon-progress;
+    private property <bool> model-tip-on: root.reveal == 0 && root.icon-input.id != "" && root.item.model_plugins != ""
         && i-touch.has-hover && i-touch.mouse-x >= root.cols.name_x
         && i-touch.mouse-x < root.cols.name_x + root.cols.name_w;
     private property <bool> effort_tip_on: root.model-tip-on || root.effort-only-tip;
+    private property <string> active-effort-tip: LedgerData.show_first_token ? root.item.effort_timed_tip : root.item.effort_tip;
     private property <bool> effort-only-tip:
-        root.show_effort && root.summary && root.item.effort_tip != ""
+        root.show_effort && root.summary && root.active-effort-tip != ""
         && i-touch.has-hover
         && i-touch.mouse-x >= root.cols.effort_x
         && i-touch.mouse-x < root.cols.effort_x + root.cols.effort_w;
-    private property <string> effort_tip_value: root.model-tip-on ? root.item.model_plugins : root.effort_tip_on ? root.item.effort_tip : "";
+    private property <string> effort_tip_value: root.model-tip-on ? root.item.model_plugins : root.effort_tip_on ? root.active-effort-tip : "";
     private property <length> effort_tip_abs_x: root.effort_tip_on ? root.absolute-position.x + (root.model-tip-on ? root.cols.name_x : root.cols.effort_x) : Theme.zero;
     private property <length> effort_tip_abs_top: root.effort_tip_on ? root.absolute-position.y : Theme.zero;
     private property <length> effort_tip_abs_bottom: root.effort_tip_on ? root.absolute-position.y + root.height : Theme.zero;
@@ -683,7 +713,7 @@ component TableRow inherits Rectangle {
             width: max(0px, root.cols.name_w + (root.side-text-w - root.cols.name_w) * root.sidebar-slide - root.model-icon-space);
             height: root.name-content-h;
             text: root.item.name_text;
-            color: Theme.text;
+            color: Theme.text.mix(Theme.text_was_mid, root.reveal);
             font-family: Theme.font_ui;
             font-weight: Theme.font_weight_strong;
             font-size: Theme.font_size_sm + (Theme.font_size_md - Theme.font_size_sm) * root.reveal;
@@ -817,6 +847,15 @@ component TableRow inherits Rectangle {
             value: root.item.speed_text;
             unit: root.item.speed_unit;
         }
+        if root.old-fade > 0 && LedgerData.show_first_token : SpeedCell {
+            x: root.cols.first_token_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.first_token_w;
+            height: root.row-content-h;
+            opacity: root.old-fade;
+            value: root.item.first_token_value;
+            unit: root.item.first_token_unit == "" ? "" : " " + root.item.first_token_unit;
+        }
     }
 
     if !root.loading_row && !root.summary && root.old-fade > 0 : Rectangle {
@@ -840,7 +879,7 @@ component TableRow inherits Rectangle {
             width: max(0px, root.cols.name_w - root.model-icon-space);
             height: parent.height;
             horizontal-alignment: left;
-            color: Theme.text;
+            color: Theme.text_was_mid;
             use-mono: !root.request_dim_row;
             font-weight: root.request_dim_row ? Theme.font_weight_strong : Theme.font_weight_regular;
             text: root.item.name_text;
@@ -952,6 +991,14 @@ component TableRow inherits Rectangle {
             value: root.item.speed_text;
             unit: root.item.speed_unit;
         }
+        if LedgerData.show_first_token : SpeedCell {
+            x: root.cols.first_token_x + root.slide_x;
+            y: Theme.zero;
+            width: root.cols.first_token_w;
+            height: parent.height;
+            value: root.item.first_token_value;
+            unit: root.item.first_token_unit == "" ? "" : " " + root.item.first_token_unit;
+        }
     }
     if root.loading_row && (LedgerData.loading_more || LedgerData.load_more_failed) : CenterText {
         x: Theme.space_12 + 16px + Theme.space_8;
@@ -962,19 +1009,19 @@ component TableRow inherits Rectangle {
         font-family: Theme.font_ui;
     }
 
-    if root.model-icon-space > 0px && root.drawing-icon-id != "" : Rectangle {
+    if root.model-icon-space > 0px : Rectangle {
         x: root.name-content-x;
         y: root.name-content-y;
         width: root.model-icon-space;
         height: root.name-content-h;
         clip: true;
-        LetterMark {
+        for layer in root.icon-layers: LetterMark {
             x: (root.model-icon-progress - 1) * root.model-icon-size;
             y: (parent.height - self.height) / 2;
             size: root.model-icon-size;
-            plugin-id: root.drawing-icon-id;
-            text: root.drawing-icon-badge;
-            opacity: root.model-icon-progress * (root.session-summary ? 1 : root.old-fade);
+            plugin-id: layer.id;
+            text: layer.badge;
+            opacity: (layer.start + (layer.end - layer.start) * root.icon-phase) * (root.summary ? 1 : root.old-fade);
         }
     }
 
@@ -1618,7 +1665,9 @@ export component LedgerView inherits Rectangle {
         + (88px + Theme.space_8) * effort
         + Theme.space_8 * (num_v_sum - 1.0)
         + Theme.table_pad_right;
-        let col_rem = root.width - col_base_fixed;
+        let first_token_w = LedgerData.show_first_token ? Theme.table_first_token_width : Theme.zero;
+        let first_token_span = LedgerData.show_first_token ? first_token_w + Theme.space_8 : Theme.zero;
+        let col_rem = root.width - col_base_fixed - first_token_span;
         let col_name_w = name_m * clamp(col_rem - 84px * num_v_sum, 120px, 180px)
         + name_p * clamp(col_rem - 84px * num_v_sum, 120px, 180px)
         + name_s * clamp(col_rem - 96px * num_v_sum, 180px, 360px);
@@ -1662,6 +1711,8 @@ export component LedgerView inherits Rectangle {
         output_w: col_num_w,
         speed_x: col_speed_x,
         speed_w: col_num_w,
+        first_token_x: col_speed_x + col_num_w + Theme.space_8,
+        first_token_w: first_token_w,
     };
     }
     out property <LedgerColumns> columns: root.layout-columns(root.cur_col_effort, root.cur_col_input_o, root.cur_col_cw_left_o, root.cur_col_cw_right, root.cur_col_slot_left, root.cur_col_name_m, root.cur_col_name_p, root.cur_col_name_s);
@@ -2218,6 +2269,13 @@ export component LedgerView inherits Rectangle {
                         width: root.columns.speed_w;
                         height: i-header.content-h;
                         text: @tr("速率");
+                    }
+                    if LedgerData.show_first_token : HeaderCell {
+                        x: root.columns.first_token_x;
+                        y: Theme.zero;
+                        width: root.columns.first_token_w;
+                        height: i-header.content-h;
+                        text: @tr("首字");
                     }
 
                     Rectangle {

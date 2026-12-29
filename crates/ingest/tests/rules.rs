@@ -991,7 +991,7 @@ first_token_ms = { first = [{ path = "/first_token_ms" }, { ctx = "ttft" }] }
     assert_eq!(out.records[1].0.duration_ms, Some(2500));
     assert_eq!(out.records[1].0.first_token_ms, Some(350));
 
-    // 3. 日志直接给出耗时字段时优先使用（first 短路）
+    // 3. 日志直接给出耗时字段时优先使用（first 短路）；不能以缓存的首字覆盖越界值。
     runner.process(
         &item(
             &json!({"kind": "usage", "id": 3, "ts": "2026-01-01T00:00:15.000Z", "duration_ms": 0, "first_token_ms": 120}),
@@ -1003,9 +1003,9 @@ first_token_ms = { first = [{ path = "/first_token_ms" }, { ctx = "ttft" }] }
     );
     assert_eq!(out.bad_records, 0);
     assert_eq!(out.records[2].0.duration_ms, Some(0));
-    assert_eq!(out.records[2].0.first_token_ms, Some(120));
+    assert_eq!(out.records[2].0.first_token_ms, None);
 
-    // 4. 负值报错
+    // 4. 负耗时只影响耗时本身，独立有效的首字、用量仍可使用。
     runner.process(
         &item(
             &json!({"kind": "usage", "id": 4, "ts": "2026-01-01T00:00:16.000Z", "duration_ms": -1}),
@@ -1015,11 +1015,34 @@ first_token_ms = { first = [{ path = "/first_token_ms" }, { ctx = "ttft" }] }
         &mut resumed_ctx,
         &mut out,
     );
-    assert_eq!(out.bad_records, 1);
-    assert_eq!(
-        out.last_error.as_deref(),
-        Some("Negative: emit.duration_ms")
-    );
+    assert_eq!(out.bad_records, 0);
+    assert_eq!(out.records[3].0.duration_ms, None);
+    assert_eq!(out.records[3].0.first_token_ms, Some(350));
+    assert_eq!(out.records[3].0.tokens.input, 10);
+    assert_eq!(out.records[3].0.tokens.output, 4);
+
+    for (first, expected) in [
+        (json!(-1), None),
+        (json!("invalid"), None),
+        (json!(u64::MAX), None),
+        (json!(0), Some(0)),
+        (json!(400), Some(400)),
+    ] {
+        runner.process(
+            &item(
+                &json!({"kind":"usage","id":5,"ts":"2026-01-01T00:00:16Z","duration_ms":400,"first_token_ms":first}),
+                None,
+            ),
+            file(),
+            &mut resumed_ctx,
+            &mut out,
+        );
+        let record = &out.records.last().unwrap().0;
+        assert_eq!(out.bad_records, 0);
+        assert_eq!(record.duration_ms, Some(400));
+        assert_eq!(record.first_token_ms, expected);
+        assert_eq!((record.tokens.input, record.tokens.output), (10, 4));
+    }
 }
 
 #[test]

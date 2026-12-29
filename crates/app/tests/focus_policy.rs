@@ -1,5 +1,8 @@
 //! 焦点口径与开关过渡：指针点按不留焦点与边框，Tab 遍历受开关控制，开关圆点单向滑动。
 
+#[path = "common/settings_target.rs"]
+mod settings_target;
+
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use app::settings::Settings;
@@ -88,7 +91,7 @@ slint::slint! {
 const WIDTH: u32 = 1160;
 const HEIGHT: u32 = 640;
 // 插件行开关的真实点击点（落在开关内部）；渲染检测不依赖该点恰在中心。
-const TOGGLE: (f32, f32) = (1113.0, 178.0);
+const TOGGLE: (f32, f32) = (1113.0, 162.0);
 
 #[derive(Clone)]
 struct Rig {
@@ -202,7 +205,13 @@ fn settings_window(
     });
     window.set_settings_open(true);
     rig.settle();
+    visit_plugins(rig, &window);
     (window, rows)
+}
+
+fn visit_plugins(rig: &Rig, window: &MainWindow) {
+    rig.click(window, (60., 134.));
+    rig.settle();
 }
 
 /// 点按后焦点已在根按键层：再显式把焦点交给根，画面不应有任何变化。
@@ -217,6 +226,7 @@ fn assert_escape_closes(rig: &Rig, window: &MainWindow, what: &str) {
     assert!(!window.get_settings_open(), "{what}点按后 Esc 应关闭设置");
     window.set_settings_open(true);
     rig.settle();
+    visit_plugins(rig, window);
 }
 
 #[test]
@@ -232,8 +242,8 @@ fn clicks_leave_no_focus_and_escape_still_closes_settings() {
         window.set_tab_focus_enabled(tab_enabled);
         for (what, position) in [
             ("开关", TOGGLE),
-            ("插件行", (600.0, 178.0)),
-            ("按钮", (1095.0, 111.0)),
+            ("插件行", (600.0, 162.0)),
+            ("按钮", (1095.0, 95.0)),
             ("左侧目录", (60.0, 102.0)),
         ] {
             rig.click(&window, position);
@@ -250,7 +260,7 @@ fn clicks_leave_no_focus_and_escape_still_closes_settings() {
         let selected = Rc::new(Cell::new(0));
         let hit = selected.clone();
         accounts.on_order_selected(move |_| hit.set(hit.get() + 1));
-        rig.click(&window, (60.0, 134.0));
+        rig.click(&window, (60.0, 166.0));
         rig.settle();
         rig.click(&window, (349.0, 130.0));
         rig.settle();
@@ -270,7 +280,7 @@ fn clicks_leave_no_focus_and_escape_still_closes_settings() {
         let channel = Rc::new(Cell::new(0));
         let hit = channel.clone();
         about.on_channel_selected(move |_| hit.set(hit.get() + 1));
-        rig.click(&window, (60.0, 390.0));
+        rig.click(&window, (60.0, 262.0));
         rig.settle();
         let mut segment = None;
         for y in (90..620).step_by(8) {
@@ -397,12 +407,17 @@ fn text_field_loses_focus_on_blank_click() {
     let rig = Rig::new();
     let (window, _rows) = settings_window(&rig, true, true);
     let alerts = window.global::<AlertsData>();
-    rig.click(&window, (60.0, 166.0));
+    rig.click(&window, (60.0, 102.0));
     rig.settle();
+    let field = settings_target::center(
+        &window,
+        i_slint_core::items::AccessibleRole::TextInput,
+        "窗口阈值",
+    );
     for tab_enabled in [false, true] {
         window.set_tab_focus_enabled(tab_enabled);
         alerts.set_thresholds_text("".into());
-        rig.click(&window, (349.0, 122.0));
+        rig.click(&window, (field.x, field.y));
         rig.settle();
         rig.key(&window, "7");
         assert_eq!(alerts.get_thresholds_text(), "7");
@@ -413,7 +428,7 @@ fn text_field_loses_focus_on_blank_click() {
             assert_eq!(alerts.get_thresholds_text(), "78");
         }
         let typed = alerts.get_thresholds_text();
-        rig.click(&window, (900.0, 122.0));
+        rig.click(&window, (900.0, field.y));
         rig.settle();
         rig.key(&window, "9");
         assert_eq!(alerts.get_thresholds_text(), typed);

@@ -100,6 +100,7 @@ fn read_tokens(theme: &Theme) -> Tokens {
         ("text", rgb(theme.get_text())),
         ("text_mid", rgb(theme.get_text_mid())),
         ("text_label", rgb(theme.get_text_label())),
+        ("date_idle_text", rgb(theme.get_date_idle_text())),
         ("text_dim", rgb(theme.get_text_dim())),
         ("charge", rgb(theme.get_charge())),
         ("charge_hover", rgb(theme.get_charge_hover())),
@@ -205,6 +206,58 @@ fn 对比度_深色令牌全部达标() {
             "{} 未通过：{:.2}:1 < {:.1}:1",
             report.label, report.ratio, report.minimum
         );
+    }
+}
+
+#[test]
+fn 增强可读性_切换时逐处恢复色阶与字重() {
+    let binding = probe();
+    let theme = Theme::get(&binding);
+    theme.set_reduce_motion(true);
+    for (mode, mid, dim, date) in [
+        (
+            ThemeMode::Light,
+            [79, 75, 68],
+            [107, 103, 95],
+            [100, 97, 89],
+        ),
+        (
+            ThemeMode::Dark,
+            [191, 194, 200],
+            [148, 152, 161],
+            [157, 161, 170],
+        ),
+    ] {
+        theme.set_mode(mode);
+        theme.set_enhanced_readability(false);
+        assert_eq!(rgb(theme.get_text_mid()), mid);
+        assert_eq!(rgb(theme.get_text_dim()), dim);
+        assert_eq!(rgb(theme.get_date_idle_text()), date);
+        assert_eq!(rgb(theme.get_label_was_mid()), mid);
+        assert_eq!(rgb(theme.get_text_was_mid()), mid);
+        assert_eq!(rgb(theme.get_label_was_dim()), dim);
+        assert_eq!(rgb(theme.get_mid_was_dim()), dim);
+        assert_eq!(theme.get_quota_text_weight(), 500);
+        theme.set_enhanced_readability(true);
+        assert_eq!(theme.get_label_was_mid(), theme.get_text_label());
+        assert_eq!(theme.get_label_was_dim(), theme.get_text_label());
+        assert_eq!(theme.get_mid_was_dim(), theme.get_text_mid());
+        assert_eq!(theme.get_text_was_mid(), theme.get_text());
+        assert_eq!(theme.get_quota_text_weight(), 700);
+        assert_eq!(rgb(theme.get_outline_mid()), mid);
+        assert_eq!(rgb(theme.get_outline_dim()), dim);
+        assert_eq!(rgb(theme.get_disabled_text()), dim);
+        let levels = [
+            theme.get_text(),
+            theme.get_text_mid(),
+            theme.get_text_label(),
+            theme.get_text_dim(),
+        ]
+        .map(|color| contrast::relative_luminance(rgb(color)));
+        assert!(levels.windows(2).all(|p| match mode {
+            ThemeMode::Dark => p[0] > p[1],
+            _ => p[0] < p[1],
+        }));
     }
 }
 
@@ -436,15 +489,15 @@ fn 主题令牌_与设计文档一致() {
     );
     assert_eq!(
         theme.get_text_mid(),
-        slint::Color::from_argb_u8(0xFF, 0xDA, 0xDC, 0xE1)
+        slint::Color::from_argb_u8(0xFF, 0xE4, 0xE6, 0xEA)
     );
     assert_eq!(
         theme.get_text_label(),
-        slint::Color::from_argb_u8(0xFF, 0xCD, 0xD0, 0xD6)
+        slint::Color::from_argb_u8(0xFF, 0xD8, 0xDA, 0xDF)
     );
     assert_eq!(
         theme.get_text_dim(),
-        slint::Color::from_argb_u8(0xFF, 0xB4, 0xB8, 0xC0)
+        slint::Color::from_argb_u8(0xFF, 0xC6, 0xC9, 0xCF)
     );
     assert_eq!(
         theme.get_outline_dim(),
@@ -567,15 +620,15 @@ fn 主题令牌_新增颜色与设计文档一致() {
     theme.set_mode(ThemeMode::Light);
     assert_eq!(
         theme.get_text_mid(),
-        slint::Color::from_argb_u8(0xFF, 0x37, 0x34, 0x2F)
+        slint::Color::from_argb_u8(0xFF, 0x2B, 0x29, 0x25)
     );
     assert_eq!(
         theme.get_text_label(),
-        slint::Color::from_argb_u8(0xFF, 0x43, 0x3F, 0x39)
+        slint::Color::from_argb_u8(0xFF, 0x38, 0x35, 0x2F)
     );
     assert_eq!(
         theme.get_text_dim(),
-        slint::Color::from_argb_u8(0xFF, 0x55, 0x51, 0x4A)
+        slint::Color::from_argb_u8(0xFF, 0x46, 0x42, 0x3C)
     );
     assert_eq!(
         theme.get_outline_dim(),

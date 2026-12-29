@@ -668,7 +668,7 @@ fn client_bar_lists_plugins_and_filters_overview_and_ledger() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
-/// 单组件夹具不渲染标题栏，用固定 114 px 模拟外部传入的定价右缘，独立检验拖拽等交互。
+/// 隔离拖拽等交互的窄固定区夹具（114 px）；主窗口各语言的真实固定宽度由 ui_positions 检验。
 /// 夹具最多 4 个按钮（“全部”加 3 个软件），行宽 114 + 79*3 = 351 正好等于窗口宽度；
 /// 按钮更多时窗口要按 114 + 79*(n-1) 加宽。
 mod harness {
@@ -826,112 +826,115 @@ fn release(window: &impl ComponentHandle, position: LogicalPosition) {
 
 /// 检查真正的点击命中、两个箭头的独立边界、固定列不可排序，以及插件减少后的夹紧。
 fn pinned_all_and_directional_arrows() {
-    let win = client_bar_window();
-    let data = win.global::<harness::ClientBarData>();
-    let model = Rc::new(VecModel::from(client_items(&[
-        "aa", "bb", "cc", "dd", "ee", "ff", "gg", "hh",
-    ])));
-    set_items(&data, &model);
-    let selected = Rc::new(RefCell::new(Vec::new()));
-    let seen = selected.clone();
-    let weak = win.as_weak();
-    data.on_plugin_selected(move |id| {
-        seen.borrow_mut().push(id.to_string());
-        weak.unwrap()
-            .global::<harness::ClientBarData>()
-            .set_selected_plugin_id(id);
-    });
-    let swaps = Rc::new(std::cell::Cell::new(0));
-    let seen = swaps.clone();
-    data.on_order_swapped(move |_, _| seen.set(seen.get() + 1));
-    let draw = || {
-        render(&offscreen_adapter(), 351, 72);
-    };
-    let click = |pos| {
-        press(&win, pos);
-        release(&win, pos);
-        draw();
-    };
-    let arrows = || (win.get_can_scroll_left(), win.get_can_scroll_right());
-    let back = LogicalPosition::new(134., 36.);
-    let next = LogicalPosition::new(331., 36.);
-
-    assert_eq!(arrows(), (false, true));
-    click(next);
-    assert_eq!(arrows(), (true, true));
-    assert!(selected.borrow().is_empty(), "翻动不改变筛选");
-    click(button_center(1.));
-    click(button_center(0.));
-    click(button_center(1.));
-    assert_eq!(
-        selected.borrow().as_slice(),
-        ["cc", "", "cc"],
-        "固定的全部不能令插件区跳回起点"
-    );
-
-    // 横滚后，固定列下方的虚拟插件槽位不是拖放目标。
-    press(&win, button_center(1.));
-    move_pointer(&win, button_center(0.));
-    assert!(data.get_drag_moved());
-    assert_eq!(data.get_drop_index(), -1);
-    release(&win, button_center(0.));
-    assert_eq!(swaps.get(), 0);
-
-    click(back);
-    assert_eq!(arrows(), (false, true));
-    click(next);
-    click(next);
-    click(next);
-    assert_eq!(arrows(), (true, false));
-    click(button_center(3.));
-    assert_eq!(selected.borrow().last().unwrap(), "hh");
-    click(button_center(0.));
-    assert_eq!(arrows(), (true, false));
-
-    // 同一模型放宽到内容完全容纳后归零，再缩窄应回到只有右箭头的起点。
-    win.set_bar_width(800.);
-    draw();
-    assert_eq!(arrows(), (false, false));
-    win.set_bar_width(351.);
-    draw();
-    assert_eq!(arrows(), (false, true));
-
-    // 以真实命中区核对上下边缘：圆面外（含阴影）仍选中下方插件，圆面内只翻页。
-    let hits = [23.5, 24.5, 47.5, 48.5].map(|y| {
-        let before = selected.borrow().len();
-        click(LogicalPosition::new(next.x, y));
-        let hit = selected.borrow().len() == before;
-        if win.get_can_scroll_left() {
-            click(back);
-        }
-        hit
-    });
-    assert_eq!(hits, [false, true, true, false], "圆面在 72 px 行中居中");
-
-    // 横向中心线上，左圆面为 [122, 146)，右圆面为 [319, 343)；外环不拦截点击。
-    for (left, edges) in [
-        (false, [318.5, 319.5, 342.5, 343.5]),
-        (true, [121.5, 122.5, 145.5, 146.5]),
-    ] {
-        let hits = edges.map(|x| {
-            if left != win.get_can_scroll_left() {
-                click(if left { next } else { back });
-            }
-            let before = selected.borrow().len();
-            click(LogicalPosition::new(x, 36.));
-            selected.borrow().len() == before
+    with_frozen_clock(|advance| {
+        let win = client_bar_window();
+        let data = win.global::<harness::ClientBarData>();
+        let model = Rc::new(VecModel::from(client_items(&[
+            "aa", "bb", "cc", "dd", "ee", "ff", "gg", "hh",
+        ])));
+        set_items(&data, &model);
+        let selected = Rc::new(RefCell::new(Vec::new()));
+        let seen = selected.clone();
+        let weak = win.as_weak();
+        data.on_plugin_selected(move |id| {
+            seen.borrow_mut().push(id.to_string());
+            weak.unwrap()
+                .global::<harness::ClientBarData>()
+                .set_selected_plugin_id(id);
         });
-        assert_eq!(hits, [false, true, true, false]);
-    }
+        let swaps = Rc::new(std::cell::Cell::new(0));
+        let seen = swaps.clone();
+        data.on_order_swapped(move |_, _| seen.set(seen.get() + 1));
+        let draw = || {
+            render(&offscreen_adapter(), 351, 72);
+        };
+        let click = |pos| {
+            press(&win, pos);
+            release(&win, pos);
+            advance(200);
+            draw();
+        };
+        let arrows = || (win.get_can_scroll_left(), win.get_can_scroll_right());
+        let back = LogicalPosition::new(134., 36.);
+        let next = LogicalPosition::new(331., 36.);
 
-    // 单个插件和完全空的列表不应展示箭头或保留越界偏移。
-    let short = Rc::new(VecModel::from(client_items(&["only"])));
-    set_items(&data, &short);
-    assert_eq!(arrows(), (false, false));
-    click(button_center(1.));
-    assert_eq!(selected.borrow().last().unwrap(), "only");
-    set_items(&data, &Rc::new(VecModel::from(Vec::new())));
-    assert_eq!(arrows(), (false, false));
+        assert_eq!(arrows(), (false, true));
+        click(next);
+        assert_eq!(arrows(), (true, true));
+        assert!(selected.borrow().is_empty(), "翻动不改变筛选");
+        click(button_center(1.));
+        click(button_center(0.));
+        click(button_center(1.));
+        assert_eq!(
+            selected.borrow().as_slice(),
+            ["cc", "", "cc"],
+            "固定的全部不能令插件区跳回起点"
+        );
+
+        // 横滚后，固定列下方的虚拟插件槽位不是拖放目标。
+        press(&win, button_center(1.));
+        move_pointer(&win, button_center(0.));
+        assert!(data.get_drag_moved());
+        assert_eq!(data.get_drop_index(), -1);
+        release(&win, button_center(0.));
+        assert_eq!(swaps.get(), 0);
+
+        click(back);
+        assert_eq!(arrows(), (false, true));
+        click(next);
+        click(next);
+        click(next);
+        assert_eq!(arrows(), (true, false));
+        click(button_center(3.));
+        assert_eq!(selected.borrow().last().unwrap(), "hh");
+        click(button_center(0.));
+        assert_eq!(arrows(), (true, false));
+
+        // 同一模型放宽到内容完全容纳后归零，再缩窄应回到只有右箭头的起点。
+        win.set_bar_width(800.);
+        draw();
+        assert_eq!(arrows(), (false, false));
+        win.set_bar_width(351.);
+        draw();
+        assert_eq!(arrows(), (false, true));
+
+        // 以真实命中区核对上下边缘：圆面外（含阴影）仍选中下方插件，圆面内只翻页。
+        let hits = [23.5, 24.5, 47.5, 48.5].map(|y| {
+            let before = selected.borrow().len();
+            click(LogicalPosition::new(next.x, y));
+            let hit = selected.borrow().len() == before;
+            if win.get_can_scroll_left() {
+                click(back);
+            }
+            hit
+        });
+        assert_eq!(hits, [false, true, true, false], "圆面在 72 px 行中居中");
+
+        // 横向中心线上，左圆面为 [122, 146)，右圆面为 [319, 343)；外环不拦截点击。
+        for (left, edges) in [
+            (false, [318.5, 319.5, 342.5, 343.5]),
+            (true, [121.5, 122.5, 145.5, 146.5]),
+        ] {
+            let hits = edges.map(|x| {
+                if left != win.get_can_scroll_left() {
+                    click(if left { next } else { back });
+                }
+                let before = selected.borrow().len();
+                click(LogicalPosition::new(x, 36.));
+                selected.borrow().len() == before
+            });
+            assert_eq!(hits, [false, true, true, false]);
+        }
+
+        // 单个插件和完全空的列表不应展示箭头或保留越界偏移。
+        let short = Rc::new(VecModel::from(client_items(&["only"])));
+        set_items(&data, &short);
+        assert_eq!(arrows(), (false, false));
+        click(button_center(1.));
+        assert_eq!(selected.borrow().last().unwrap(), "only");
+        set_items(&data, &Rc::new(VecModel::from(Vec::new())));
+        assert_eq!(arrows(), (false, false));
+    });
 }
 
 /// 在相同插件图案上读取圆面顶边，验证双向续接；退场的圆面仍可见但不再拦住选择。
@@ -952,28 +955,48 @@ fn directional_arrow_fades_and_releases_input() {
                 delta_y,
             });
         };
+        let advance_until = |cond: &dyn Fn() -> bool| {
+            for _ in 0..200 {
+                if cond() {
+                    return;
+                }
+                advance(1);
+                let _ = sample();
+            }
+            panic!("等待滚动跨越阈值超时");
+        };
         advance(500);
         let hidden = sample();
-        scroll(-79.);
+        // 使用 2 px 滚动：跨越 -1 phx 阈值时箭头开始进入，反向滚动也能在进入动画结束前触发退场。
+        scroll(-2.);
+        assert_eq!(sample(), hidden, "开始滚动时没有突然显形");
+        advance_until(&|| win.get_can_scroll_left());
         assert_eq!(sample(), hidden, "开始进入时没有突然显形");
-        advance(60);
+        advance(30);
         let entering = sample();
-        scroll(79.);
-        assert_eq!(sample(), entering, "中途反向须从当前透明度继续");
+        assert!(entering < hidden, "进入动画进行中");
+        scroll(2.);
+        assert_eq!(sample(), entering, "中途反向前不跳变");
+        advance_until(&|| !win.get_can_scroll_left());
+        let turn_out = sample();
+        assert!(turn_out <= entering, "进入尚未结束便转入退场");
         advance(60);
         let leaving = sample();
-        assert!(entering < leaving && leaving < hidden, "退场保持中间帧");
-        scroll(-79.);
+        assert!(turn_out < leaving && leaving < hidden, "退场保持中间帧");
+        scroll(-2.);
         assert_eq!(sample(), leaving, "退场反向也不能跳变");
-        advance(500);
+        advance(200);
+        advance(200);
         let shown = sample();
-        assert!(shown < entering, "进入也有中间帧");
+        assert!(shown < turn_out, "进入也有中间帧");
 
         let selected = Rc::new(RefCell::new(String::new()));
         let seen = selected.clone();
         data.on_plugin_selected(move |id| *seen.borrow_mut() = id.to_string());
-        scroll(79.);
+        scroll(2.);
         assert_eq!(sample(), shown);
+        advance_until(&|| !win.get_can_scroll_left());
+        assert_eq!(sample(), shown, "退场首帧保持完整不透明度");
         let pos = LogicalPosition::new(134., 36.);
         press(&win, pos);
         release(&win, pos);
@@ -1025,6 +1048,7 @@ fn scrolled_selection_crosses_the_pinned_seam() {
             delta_x: 0.,
             delta_y: -1000.,
         });
+        advance(120);
         render(&offscreen_adapter(), 351, 72);
         assert!(win.get_can_scroll_left() && !win.get_can_scroll_right());
         for target in ["ff", ""] {
@@ -1197,6 +1221,7 @@ fn drop_outside_visible_viewport_never_writes_order() {
                     delta_x: 0.,
                     delta_y: 1000.,
                 });
+                advance(120);
                 render(&offscreen_adapter(), 351, 72);
                 if scrolled {
                     win.window().dispatch_event(WindowEvent::PointerScrolled {
@@ -1204,6 +1229,7 @@ fn drop_outside_visible_viewport_never_writes_order() {
                         delta_x: 0.,
                         delta_y: -180.,
                     });
+                    advance(120);
                     render(&offscreen_adapter(), 351, 72);
                 }
                 let at = |x| LogicalPosition::new(x, 36.);
@@ -2390,6 +2416,7 @@ fn removing_tail_button_during_press_cancels_drag_and_stops_timers() {
                 delta_x: 0.0,
                 delta_y: -1000.0,
             });
+        advance(120);
         render(&offscreen_adapter(), 351, 72);
         // 5 个软件宽 114 + 79*5 = 509，视口宽 351，滚到底后 content-x = -158，
         // 末项 ee 在视口 [272, 351)，中心在 311.5。
@@ -2728,6 +2755,310 @@ fn client_tip_follows_drag_transitions_and_clears_on_remove() {
     });
 }
 
+/// 验证插件按钮排平滑滚动：滚轮/横向/箭头统一曲线、中途累加、连点箭头、减少动画、边界夹取、
+/// 拖动边缘取消残留动画、初始选中直达与选中半露按钮时强调条对齐。
+fn smooth_scroll_animation_and_interactions() {
+    with_frozen_clock(|advance| {
+        let win = client_bar_window();
+        let data = win.global::<harness::ClientBarData>();
+        let theme = win.global::<harness::Theme>();
+        theme.set_mode(harness::ThemeMode::Light);
+        let cat_cc = to_rgb(theme.get_cat_4());
+        let cat_ee = to_rgb(theme.get_cat_6());
+        let weak = win.as_weak();
+        data.on_plugin_selected(move |id| {
+            weak.unwrap()
+                .global::<harness::ClientBarData>()
+                .set_selected_plugin_id(id);
+        });
+        let model = Rc::new(VecModel::from(client_items(&[
+            "aa", "bb", "cc", "dd", "ee", "ff", "gg", "hh",
+        ])));
+        set_items(&data, &model);
+        let scroll_at = |position, delta_x, delta_y| {
+            win.window().dispatch_event(WindowEvent::PointerScrolled {
+                position,
+                delta_x,
+                delta_y,
+            });
+        };
+        let center_of = |color| {
+            let frame = render_pixels(&offscreen_adapter(), 351, 72);
+            icon_center_x(&frame, 351, 114..351, color)
+        };
+
+        // 1. 逐帧推进滚轮动画；中途视口轻微变窄，合法目标与剩余动画均不受影响。
+        assert_eq!(center_of(cat_cc), Some(311.5));
+        scroll_at(button_center(1.0), 0.0, -144.0);
+        assert_eq!(center_of(cat_cc), Some(311.5), "首帧不跳变");
+        let mut previous = 311.5;
+        for frame in 1..=7 {
+            advance(16);
+            let x = center_of(cat_cc).expect("滚动中途 cc 应可见");
+            assert!(
+                167.5 < x && x < previous,
+                "第 {frame} 帧必须继续前进且尚未到位：{previous} → {x}"
+            );
+            previous = x;
+            if frame == 3 {
+                win.set_bar_width(350.0);
+            }
+        }
+        advance(8);
+        let end_wheel = center_of(cat_cc).expect("120 ms 后 cc 应可见");
+        assert!(
+            (end_wheel - 167.5).abs() <= 0.5,
+            "120 ms 后应准确到达 -144：{end_wheel}"
+        );
+        win.set_bar_width(351.0);
+
+        // 2. 动画中途再次滚动：当前帧不回跳，新终点为两次位移之和。
+        scroll_at(button_center(1.0), 0.0, 144.0);
+        advance(120);
+        assert!((center_of(cat_cc).unwrap() - 311.5).abs() <= 0.5);
+        scroll_at(button_center(1.0), 0.0, -60.0);
+        advance(60);
+        let mid_first = center_of(cat_cc).expect("首次滚动中途 cc 应可见");
+        assert!(mid_first > 251.5 && mid_first < 311.5);
+        scroll_at(button_center(1.0), 0.0, -60.0);
+        assert_eq!(center_of(cat_cc), Some(mid_first), "再次滚动瞬间不得回跳");
+        advance(60);
+        let mid_second = center_of(cat_cc).expect("二次滚动中途 cc 应可见");
+        assert!(
+            mid_second > 191.5 && mid_second < mid_first,
+            "二次滚动应继续向左追向新目标：first={mid_first}, second={mid_second}"
+        );
+        advance(60);
+        let end_second = center_of(cat_cc).expect("二次滚动结束 cc 应可见");
+        assert!(
+            (end_second - 191.5).abs() <= 0.5,
+            "终点应为两次之和 -120：{end_second}"
+        );
+
+        // 3. 箭头上的滚轮也走同一 120 ms 曲线。
+        scroll_at(LogicalPosition::new(331.0, 36.0), 0.0, 60.0);
+        advance(60);
+        let mid_arrow_wheel = center_of(cat_cc).expect("箭头滚轮中途 cc 应可见");
+        assert!(mid_arrow_wheel > 191.5 && mid_arrow_wheel < 251.5);
+        advance(60);
+        assert!((center_of(cat_cc).unwrap() - 251.5).abs() <= 0.5);
+
+        // 4. 按钮上的横向滚轮走同一 120 ms 曲线（不被 Flickable 内建 180 ms 接管）。
+        scroll_at(button_center(1.0), 60.0, 0.0);
+        advance(120);
+        assert!((center_of(cat_cc).unwrap() - 311.5).abs() <= 0.5);
+        scroll_at(button_center(1.0), -60.0, 0.0);
+        advance(60);
+        let mid_h = center_of(cat_cc).expect("横向滚轮中途 cc 应可见");
+        assert!(mid_h > 251.5 && mid_h < 311.5);
+        advance(60);
+        assert!(
+            (center_of(cat_cc).unwrap() - 251.5).abs() <= 0.5,
+            "横向滚轮应在 120 ms 后到位"
+        );
+
+        // 5. 快速连点箭头累加目标（不丢步），时长 200 ms。
+        scroll_at(button_center(0.0), 0.0, 60.0);
+        advance(120);
+        assert!((center_of(cat_cc).unwrap() - 311.5).abs() <= 0.5);
+        let next = LogicalPosition::new(331.0, 36.0);
+        press(&win, next);
+        release(&win, next);
+        press(&win, next);
+        release(&win, next);
+        advance(100);
+        let mid_page = center_of(cat_ee).expect("连点箭头 100 ms 时 ee 应已进入视口");
+        assert!(mid_page > 153.5 && mid_page < 311.5);
+        advance(100);
+        assert!(
+            (center_of(cat_ee).unwrap() - 153.5).abs() <= 0.5,
+            "连点两次箭头应累加至 -316"
+        );
+
+        // 6. 减少动画时滚轮与箭头直接到位。
+        theme.set_reduce_motion(true);
+        scroll_at(button_center(0.0), 0.0, 196.0);
+        assert!(
+            (center_of(cat_cc).unwrap() - 191.5).abs() <= 0.5,
+            "减少动画下滚轮应直接到位"
+        );
+        press(&win, next);
+        release(&win, next);
+        assert!(
+            (center_of(cat_ee).unwrap() - 191.5).abs() <= 0.5,
+            "减少动画下箭头应直接到位"
+        );
+        theme.set_reduce_motion(false);
+
+        // 7. 边界夹取与箭头按显示位置显隐（尽头箭头不提前消失）。
+        let five = Rc::new(VecModel::from(client_items(&[
+            "aa", "bb", "cc", "dd", "ee",
+        ])));
+        set_items(&data, &five);
+        assert!(
+            (center_of(cat_ee).unwrap() - 311.5).abs() <= 0.5,
+            "可滚范围收缩后应直接夹取到新上限 -158"
+        );
+        assert!(!win.get_can_scroll_right());
+        scroll_at(button_center(0.0), 0.0, 1000.0);
+        advance(120);
+        assert_eq!(center_of(cat_cc), Some(311.5));
+        assert!(!win.get_can_scroll_left());
+        scroll_at(button_center(0.0), 0.0, 100.0);
+        advance(120);
+        assert_eq!(center_of(cat_cc), Some(311.5));
+        assert!(!win.get_can_scroll_left());
+        scroll_at(button_center(0.0), 0.0, -1000.0);
+        advance(60);
+        assert!(
+            win.get_can_scroll_right(),
+            "尚未到达尽头时右箭头不得提前消失"
+        );
+        advance(60);
+        assert!(!win.get_can_scroll_right());
+        assert!((center_of(cat_ee).unwrap() - 311.5).abs() <= 0.5);
+
+        // 列表缩短时仅目标越界：不中途停住，也不瞬间跳到新边界。
+        set_items(&data, &model);
+        scroll_at(button_center(0.0), 0.0, 1000.0);
+        advance(120);
+        scroll_at(button_center(1.0), 0.0, -300.0);
+        advance(16);
+        let before_shrink = center_of(cat_cc).unwrap();
+        set_items(&data, &five);
+        assert_eq!(center_of(cat_cc), Some(before_shrink));
+        advance(60);
+        let after_shrink = center_of(cat_cc).unwrap();
+        assert!(153.5 < after_shrink && after_shrink < before_shrink);
+        advance(60);
+        assert!(!win.get_can_scroll_right());
+        assert!((center_of(cat_ee).unwrap() - 311.5).abs() <= 0.5);
+
+        // 8. 拖动进入边缘滚动时立即停止残留滚轮动画，被拖按钮不跳位、离边后不继续漂移。
+        set_items(&data, &model);
+        scroll_at(button_center(0.0), 0.0, 1000.0);
+        advance(120);
+        assert_eq!(center_of(cat_cc), Some(311.5));
+        scroll_at(button_center(1.0), 0.0, -300.0);
+        advance(20);
+        press(&win, LogicalPosition::new(153.5, 36.0));
+        move_pointer(&win, LogicalPosition::new(346.0, 36.0));
+        assert!(data.get_drag_moved());
+        assert!(win.get_can_scroll_right());
+        let x_at_enter = data.get_drag_x();
+        advance(16);
+        assert!(
+            ((data.get_drag_x() - x_at_enter) - 8.0).abs() <= 0.01,
+            "边缘滚动首拍应只移动 8 px，不受残留动画影响"
+        );
+        move_pointer(&win, LogicalPosition::new(230.0, 36.0));
+        let x_stopped = data.get_drag_x();
+        advance(200);
+        move_pointer(&win, LogicalPosition::new(231.0, 36.0));
+        assert!(
+            ((data.get_drag_x() - x_stopped) - 1.0).abs() <= 0.01,
+            "离开边缘后残留滚轮动画不得继续移动视口"
+        );
+        release(&win, LogicalPosition::new(231.0, 36.0));
+
+        // 8b. 滚轮动画未结束时在按钮排中部起拖，指针不动时浮起按钮横坐标不变。
+        advance(200);
+        set_items(&data, &model);
+        scroll_at(button_center(0.0), 0.0, 1000.0);
+        advance(120);
+        assert_eq!(center_of(cat_cc), Some(311.5));
+        scroll_at(button_center(1.0), 0.0, -300.0);
+        advance(20);
+        press(&win, LogicalPosition::new(290.0, 36.0));
+        move_pointer(&win, LogicalPosition::new(298.0, 36.0));
+        assert!(data.get_drag_moved());
+        let cc_x = center_of(cat_cc).expect("起拖时 cc 应可见");
+        let lifted_x = data.get_lift_x();
+        advance(200);
+        assert!(
+            (data.get_lift_x() - lifted_x).abs() <= 0.01,
+            "指针不动时浮起按钮横坐标不得随残留滚动漂移：{lifted_x} → {}",
+            data.get_lift_x()
+        );
+        assert_eq!(center_of(cat_cc), Some(cc_x), "浮起后残留滚动必须已停止");
+        release(&win, LogicalPosition::new(298.0, 36.0));
+    });
+
+    // 9. 首次显示窗口且初始选中项在视口外时直接到位，不播放滚动。
+    with_frozen_clock(|_advance| {
+        let win = client_bar_window();
+        let data = win.global::<harness::ClientBarData>();
+        let theme = win.global::<harness::Theme>();
+        theme.set_mode(harness::ThemeMode::Light);
+        let cat_ee = to_rgb(theme.get_cat_6());
+        let charge = to_rgb(theme.get_charge());
+        data.set_selected_plugin_id("ee".into());
+        let five = Rc::new(VecModel::from(client_items(&[
+            "aa", "bb", "cc", "dd", "ee",
+        ])));
+        set_items(&data, &five);
+        let frame = render_pixels(&offscreen_adapter(), 351, 72);
+        assert!(
+            (icon_center_x(&frame, 351, 114..351, cat_ee).unwrap() - 311.5).abs() <= 0.5,
+            "首次显示应直接滚到初始选中项"
+        );
+        assert_eq!(color_span_in_row(&frame, 351, 71, charge), Some((272, 350)));
+        assert!(win.get_can_scroll_left() && !win.get_can_scroll_right());
+    });
+
+    // 10. 选中半露按钮后，滚动（200 ms）与强调条（330/470 ms）并行结束并准确对齐。
+    with_frozen_clock(|advance| {
+        let win = client_bar_window();
+        let data = win.global::<harness::ClientBarData>();
+        let theme = win.global::<harness::Theme>();
+        theme.set_mode(harness::ThemeMode::Light);
+        let cat_cc = to_rgb(theme.get_cat_4());
+        let charge = to_rgb(theme.get_charge());
+        let weak = win.as_weak();
+        data.on_plugin_selected(move |id| {
+            weak.unwrap()
+                .global::<harness::ClientBarData>()
+                .set_selected_plugin_id(id);
+        });
+        let five = Rc::new(VecModel::from(client_items(&[
+            "aa", "bb", "cc", "dd", "ee",
+        ])));
+        set_items(&data, &five);
+        win.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: button_center(1.0),
+            delta_x: 0.0,
+            delta_y: -55.0,
+        });
+        advance(120);
+        render(&offscreen_adapter(), 351, 72);
+        // dd 占据 [296, 375)，点击左侧露出的 [296, 319) 避开右箭头 [319, 343)。
+        press(&win, LogicalPosition::new(308.0, 36.0));
+        release(&win, LogicalPosition::new(308.0, 36.0));
+        advance(100);
+        let mid_frame = render_pixels(&offscreen_adapter(), 351, 72);
+        let mid_cc = icon_center_x(&mid_frame, 351, 114..351, cat_cc).expect("滚动中途 cc 应可见");
+        assert!(
+            mid_cc > 232.5 && mid_cc < 256.5,
+            "100 ms 时滚动应处于 -55 与 -79 之间：{mid_cc}"
+        );
+        assert!(
+            color_span_in_row(&mid_frame, 351, 71, charge).is_some(),
+            "并行动画期间强调条不可丢失"
+        );
+        advance(370);
+        let end_frame = render_pixels(&offscreen_adapter(), 351, 72);
+        assert!(
+            (icon_center_x(&end_frame, 351, 114..351, cat_cc).unwrap() - 232.5).abs() <= 0.5,
+            "滚动结束后应停在 -79"
+        );
+        assert_eq!(
+            color_span_in_row(&end_frame, 351, 71, charge),
+            Some((272, 350)),
+            "滚动与强调条结束后应准确对齐 dd"
+        );
+    });
+}
+
 /// 离屏平台整个进程只能安装一次，且界面窗口只能在安装平台的线程里创建，
 /// 因此这几项放在同一个测试里顺序执行。
 #[test]
@@ -2747,6 +3078,7 @@ fn client_bar_row_behaviour() {
     lifted_overlay_border_and_content_stay_centered_together();
     pinned_all_and_directional_arrows();
     directional_arrow_fades_and_releases_input();
+    smooth_scroll_animation_and_interactions();
     shrinking_plugin_model_keeps_all_selected();
     scrolled_selection_crosses_the_pinned_seam();
     small_pointer_movement_is_still_a_click();

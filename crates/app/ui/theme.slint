@@ -34,11 +34,12 @@ export global LightTokens {
     out property <color> client_arrow_border: #A8A398;
     out property <color> client_arrow_shadow: #000000;
     out property <color> text: #1C1B19;
-    out property <color> text_mid: #37342F;
-    out property <color> text_label: #433F39;
+    out property <color> text_mid: #2B2925;
+    out property <color> text_label: #38352F;
     out property <color> outline_mid: #4F4B44;
-    out property <color> text_dim: #55514A;
+    out property <color> text_dim: #46423C;
     out property <color> outline_dim: #6B675F;
+    out property <color> classic_date_idle_text: #646159;
     out property <color> date_idle_border: #DCD9D1;
     out property <color> charge: #FFC91F;
     out property <color> charge_hover: #FFD650;
@@ -100,11 +101,12 @@ export global DarkTokens {
     out property <color> client_arrow_border: #6B6862;
     out property <color> client_arrow_shadow: #FFFFFF;
     out property <color> text: #EDEEF0;
-    out property <color> text_mid: #DADCE1;
-    out property <color> text_label: #CDD0D6;
+    out property <color> text_mid: #E4E6EA;
+    out property <color> text_label: #D8DADF;
     out property <color> outline_mid: #BFC2C8;
-    out property <color> text_dim: #B4B8C0;
+    out property <color> text_dim: #C6C9CF;
     out property <color> outline_dim: #9498A1;
+    out property <color> classic_date_idle_text: #9DA1AA;
     out property <color> date_idle_border: #3B3936;
     out property <color> charge: #FFD23F;
     out property <color> charge_hover: #FFDE6E;
@@ -152,6 +154,7 @@ export global DarkTokens {
 
 // —— 主题：按模式解析出的令牌 ——
 export global Theme {
+    in-out property <bool> enhanced_readability: true;
     // 外观模式：浅色、深色、跟随系统
     in property <ThemeMode> mode: ThemeMode.auto;
     // 跟随系统时由宿主写入系统是否为深色：
@@ -215,12 +218,18 @@ export global Theme {
     out property <color> client_arrow_border: mix_c(LightTokens.client_arrow_border, DarkTokens.client_arrow_border, shade);
     out property <color> client_arrow_shadow: mix_c(LightTokens.client_arrow_shadow, DarkTokens.client_arrow_shadow, shade);
     out property <color> text: mix_c(LightTokens.text, DarkTokens.text, shade);
-    out property <color> text_mid: mix_c(LightTokens.text_mid, DarkTokens.text_mid, shade);
-    out property <color> text_dim: mix_c(LightTokens.text_dim, DarkTokens.text_dim, shade);
-    out property <color> text_label: mix_c(LightTokens.text_label, DarkTokens.text_label, shade);
+    out property <color> text_mid: enhanced_readability ? mix_c(LightTokens.text_mid, DarkTokens.text_mid, shade) : outline_mid;
+    out property <color> text_dim: enhanced_readability ? mix_c(LightTokens.text_dim, DarkTokens.text_dim, shade) : outline_dim;
+    out property <color> text_label: enhanced_readability ? mix_c(LightTokens.text_label, DarkTokens.text_label, shade) : text_dim;
     out property <color> outline_dim: mix_c(LightTokens.outline_dim, DarkTokens.outline_dim, shade);
     out property <color> outline_mid: mix_c(LightTokens.outline_mid, DarkTokens.outline_mid, shade);
-    out property <color> date_idle_text: text_mid;
+    out property <color> date_idle_text: enhanced_readability ? text_mid
+        : mix_c(LightTokens.classic_date_idle_text, DarkTokens.classic_date_idle_text, shade);
+    // 增强样式的用途与原档位分开，关闭时每处回到自己的档位。
+    out property <color> label_was_dim: enhanced_readability ? text_label : text_dim;
+    out property <color> mid_was_dim: enhanced_readability ? text_mid : text_dim;
+    out property <color> label_was_mid: enhanced_readability ? text_label : text_mid;
+    out property <color> text_was_mid: enhanced_readability ? text : text_mid;
     out property <color> date_idle_border: mix_c(LightTokens.date_idle_border, DarkTokens.date_idle_border, shade);
     out property <color> charge: mix_c(LightTokens.charge, DarkTokens.charge, shade);
     out property <color> charge_hover: mix_c(LightTokens.charge_hover, DarkTokens.charge_hover, shade);
@@ -329,8 +338,11 @@ export global Theme {
     // 组件只引用这两个变量，不写字重字面量。
     out property <int> font_weight_regular: 500;
     out property <int> font_weight_strong: 700;
+    out property <int> quota_text_weight: enhanced_readability ? font_weight_strong : font_weight_regular;
 
     // —— 间距：4 的倍数 ——
+    out property <length> drawer_row_gap: 6px;
+    out property <length> client_all_button_width: 153px;
     out property <length> space_4: 4px;
     out property <length> space_8: 8px;
     out property <length> space_12: 12px;
@@ -400,6 +412,7 @@ export global Theme {
     out property <length> client_arrow_shadow_extent: border_width * client_arrow_ring_opacities.length;
     // 时间范围行高（ui.md §4.1）
     out property <length> range_row_height: 42px;
+    out property <length> table_first_token_width: 88px;
     out property <length> table_pad_right: 36px;
     // 概览读数行与柱状图高度（ui.md §4.2）
     out property <length> overview_readout_height: 72px;

@@ -8,7 +8,8 @@ use jiff::{Timestamp, tz::TimeZone};
 use model::{Currency, Money, Priced, PricingStatus, ServiceTier, TokenCounts, UsageRecord};
 use pricing::{Basis, PriceGroup, PriceMatcher, PriceModel, PriceTable};
 use store::{
-    CurrencyTotals, LedgerRow, ModelEffort, ModelIdentity, UsageGroup, UsageGroupKey, UsageTotals,
+    CurrencyTotals, FirstTokenStats, LedgerRow, ModelEffort, ModelIdentity, UsageGroup,
+    UsageGroupKey, UsageTotals,
 };
 
 use crate::{
@@ -48,16 +49,49 @@ pub fn format_speed_value(rate: Option<f64>) -> (String, &'static str) {
 }
 
 /// 格式化首字时间（ui.md §4.3）：不足 1 秒写 `850 ms`，否则写 `1.8 s`（一位小数）；缺失写 `—`。
-pub fn format_first_token_ms(first_token_ms: Option<u64>) -> String {
-    let Some(ms) = first_token_ms else {
-        return NO_COST_TEXT.to_owned();
-    };
-    if ms < 1_000 {
-        format!("{ms} ms")
-    } else {
-        let tenths = (u128::from(ms) + 50) / 100;
-        format!("{}.{} s", tenths / 10, tenths % 10)
+pub fn format_first_token(sum_ms: u64, count: u64, estimated: bool) -> (String, &'static str) {
+    if count == 0 {
+        return (NO_COST_TEXT.to_owned(), "");
     }
+    // 直接对原始总和取整一次，不先舍入平均毫秒再舍入十分位秒。
+    let sum = u128::from(sum_ms);
+    let n = u128::from(count);
+    let ms = (sum + n / 2) / n;
+    let (value, unit) = if ms < 1_000 {
+        (ms.to_string(), "ms")
+    } else {
+        let tenths = (sum + 50 * n) / (100 * n);
+        (format!("{}.{}", tenths / 10, tenths % 10), "s")
+    };
+    let value = if estimated {
+        crate::tr!("约{}", value)
+    } else {
+        value
+    };
+    (value, unit)
+}
+
+pub fn first_token_parts(ms: Option<u64>, estimated: bool) -> (String, &'static str) {
+    format_first_token(ms.unwrap_or_default(), u64::from(ms.is_some()), estimated)
+}
+
+pub fn format_first_token_ms(ms: Option<u64>, estimated: bool) -> String {
+    let (value, unit) = first_token_parts(ms, estimated);
+    if unit.is_empty() {
+        value
+    } else {
+        format!("{value} {unit}")
+    }
+}
+
+fn merge_first_token(total: &mut FirstTokenStats, part: &FirstTokenStats) {
+    total.timed_first_token_ms = total
+        .timed_first_token_ms
+        .saturating_add(part.timed_first_token_ms);
+    total.first_token_requests = total
+        .first_token_requests
+        .saturating_add(part.first_token_requests);
+    total.plugin_ids.extend(part.plugin_ids.iter().cloned());
 }
 
 /// 强度表按来源身份建一次索引；渲染时只访问本展示组的各档。
@@ -74,52 +108,59 @@ pub fn index_model_efforts(efforts: Vec<ModelEffort>) -> EffortIndex {
     by_identity
 }
 
-/// 汇总同一模型 id 下所有来源的思考等级，返回 `(显示文本, 悬停提示)`。
+/// 汇总同一模型 id 下所有来源的思考等级，分别生成原提示与带首字平均值的提示。
 ///
 /// 按 token 总量降序、最近使用时间降序、强度名称升序排列。
-/// 没有记录时返回 `("—", "")`；只有一档时只返回该档名；多档时返回 `"<主档> +N"` 与全部档位提示。
+/// 没有记录时无提示；首字列关闭时保留原先的单档无提示、多档列 token 的行为。
 pub fn summarize_model_efforts(
     models: &[ModelIdentity],
     efforts: &EffortIndex,
-) -> (String, String) {
-    let mut totals: HashMap<&str, (u64, Timestamp)> = HashMap::new();
+    estimated: impl Fn(&str) -> bool,
+) -> (String, String, String) {
+    let mut totals: HashMap<&str, (u64, Timestamp, FirstTokenStats)> = HashMap::new();
     for entry in models.iter().filter_map(|id| efforts.get(id)).flatten() {
         if entry.effort.is_empty() {
             continue;
         }
-        totals
+        let (tokens, last_ts, first) = totals
             .entry(entry.effort.as_str())
-            .and_modify(|(tokens, last_ts)| {
-                *tokens = tokens.saturating_add(entry.tokens);
-                if entry.last_ts > *last_ts {
-                    *last_ts = entry.last_ts;
-                }
-            })
-            .or_insert((entry.tokens, entry.last_ts));
+            .or_insert_with(|| (0, entry.last_ts, FirstTokenStats::default()));
+        *tokens = tokens.saturating_add(entry.tokens);
+        *last_ts = (*last_ts).max(entry.last_ts);
+        merge_first_token(first, &entry.first_token);
     }
-    if totals.is_empty() {
-        return (NO_COST_TEXT.to_owned(), String::new());
-    }
-    let mut ranked: Vec<(&str, u64, Timestamp)> = totals
-        .into_iter()
-        .map(|(effort, (tokens, last_ts))| (effort, tokens, last_ts))
-        .collect();
-    ranked.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| a.0.cmp(b.0))
+    let mut ranked: Vec<_> = totals.into_iter().collect();
+    ranked.sort_by(|(a, (at, ats, _)), (b, (bt, bts, _))| {
+        bt.cmp(at).then_with(|| bts.cmp(ats)).then_with(|| a.cmp(b))
     });
-    let primary = ranked[0].0;
-    if ranked.len() == 1 {
-        return (primary.to_owned(), String::new());
+    let Some((primary, _)) = ranked.first() else {
+        return (NO_COST_TEXT.to_owned(), String::new(), String::new());
+    };
+    let text = if ranked.len() == 1 {
+        (*primary).to_owned()
+    } else {
+        format!("{primary} +{}", ranked.len() - 1)
+    };
+    let mut plain = Vec::new();
+    let mut timed = Vec::new();
+    for (effort, (tokens, _, first)) in &ranked {
+        let label = format!("{effort} · {}", format_token_count(*tokens));
+        let (value, unit) = format_first_token(
+            first.timed_first_token_ms,
+            first.first_token_requests,
+            first.plugin_ids.iter().any(|id| estimated(id)),
+        );
+        let duration = if unit.is_empty() {
+            value
+        } else {
+            format!("{value} {unit}")
+        };
+        timed.push(format!("{label} · {duration}"));
+        if ranked.len() > 1 {
+            plain.push(label);
+        }
     }
-    let text = format!("{primary} +{}", ranked.len() - 1);
-    let tip = ranked
-        .iter()
-        .map(|(effort, tokens, _)| format!("{effort} · {}", format_token_count(*tokens)))
-        .collect::<Vec<_>>()
-        .join("\n");
-    (text, tip)
+    (text, plain.join("\n"), timed.join("\n"))
 }
 
 /// 账本支持的维度（ui.md §4.3：模型、项目、会话、请求）。
@@ -169,6 +210,7 @@ pub struct MergedUsageGroup {
     pub last_ts: Timestamp,
     pub timed_output: u64,
     pub timed_duration_ms: u64,
+    pub first_token: FirstTokenStats,
 }
 
 /// 单行费用算式条目（对应 ui.md §4.3 算式区）。
@@ -481,6 +523,7 @@ pub fn merge_and_sort_groups(
                 if let Some(existing) = by_name.get_mut(&display_name) {
                     existing.estimated |= estimated;
                     accumulate_totals(&mut existing.totals, &group.totals);
+                    merge_first_token(&mut existing.first_token, &group.first_token);
                     for (plugin, tokens) in group.plugin_tokens {
                         *existing.plugin_tokens.entry(plugin).or_default() += tokens;
                     }
@@ -513,6 +556,7 @@ pub fn merge_and_sort_groups(
                             last_ts: group.last_ts,
                             timed_output: group.timed_output,
                             timed_duration_ms: group.timed_duration_ms,
+                            first_token: group.first_token,
                         },
                     );
                 }
@@ -568,6 +612,7 @@ pub fn merge_and_sort_groups(
                         last_ts: group.last_ts,
                         timed_output: group.timed_output,
                         timed_duration_ms: group.timed_duration_ms,
+                        first_token: group.first_token,
                     })
                 })
                 .collect()
@@ -591,6 +636,7 @@ pub fn merge_and_sort_groups(
                         *title_ts = Some(group.last_ts);
                     }
                     accumulate_totals(&mut existing.totals, &group.totals);
+                    merge_first_token(&mut existing.first_token, &group.first_token);
                     existing.unpriced_requests = existing
                         .unpriced_requests
                         .saturating_add(group.unpriced_requests);
@@ -627,6 +673,7 @@ pub fn merge_and_sort_groups(
                             last_ts: group.last_ts,
                             timed_output: group.timed_output,
                             timed_duration_ms: group.timed_duration_ms,
+                            first_token: group.first_token,
                         },
                         title_ts,
                     ),
@@ -1068,7 +1115,7 @@ fn format_tier_decision_line(
         if prev.prompt_max != curr.prompt_max {
             if let Some(prev_max) = prev.prompt_max {
                 return crate::tr!(
-                    "{} > {} → 第 {} 档",
+                    "{} > {} → 整单按第 {} 档计价",
                     format_u64_commas(basis_val),
                     format_u64_commas(prev_max),
                     tier_num
@@ -1076,7 +1123,7 @@ fn format_tier_decision_line(
             }
         } else if let Some(prev_out) = prev.output_max {
             return crate::tr!(
-                "输出 {} > {} → 第 {} 档",
+                "输出 {} > {} → 整单按第 {} 档计价",
                 format_u64_commas(tokens.output),
                 format_u64_commas(prev_out),
                 tier_num
@@ -1137,7 +1184,9 @@ mod tests {
     }
 
     fn summarize_model_efforts(ids: &[ModelIdentity], rows: &[ModelEffort]) -> (String, String) {
-        super::summarize_model_efforts(ids, &index_model_efforts(rows.to_vec()))
+        let (text, tip, _) =
+            super::summarize_model_efforts(ids, &index_model_efforts(rows.to_vec()), |_| false);
+        (text, tip)
     }
 
     fn zero_tokens() -> TokenCounts {
@@ -1348,6 +1397,7 @@ mod tests {
                 last_ts: ts1,
                 timed_output: 0,
                 timed_duration_ms: 0,
+                first_token: FirstTokenStats::default(),
             },
             UsageGroup {
                 plugin_tokens: BTreeMap::new(),
@@ -1374,6 +1424,7 @@ mod tests {
                 last_ts: ts2,
                 timed_output: 0,
                 timed_duration_ms: 0,
+                first_token: FirstTokenStats::default(),
             },
             // 较高消耗的独立模型：$3.00
             UsageGroup {
@@ -1394,6 +1445,7 @@ mod tests {
                 last_ts: ts1,
                 timed_output: 0,
                 timed_duration_ms: 0,
+                first_token: FirstTokenStats::default(),
             },
             // 全未计价模型：排在最后，即便时间最新
             UsageGroup {
@@ -1411,6 +1463,7 @@ mod tests {
                 last_ts: ts3,
                 timed_output: 0,
                 timed_duration_ms: 0,
+                first_token: FirstTokenStats::default(),
             },
         ];
 
@@ -1476,6 +1529,7 @@ mod tests {
             last_ts: ts.parse().unwrap(),
             timed_output: 0,
             timed_duration_ms: 0,
+            first_token: FirstTokenStats::default(),
         }
     }
 
@@ -1603,6 +1657,7 @@ mod tests {
             last_ts: last_ts.parse().unwrap(),
             timed_output: 0,
             timed_duration_ms: 0,
+            first_token: FirstTokenStats::default(),
         };
         let matcher = PriceMatcher::new(Arc::new(sample_table()));
 
@@ -1654,6 +1709,7 @@ mod tests {
             last_ts: last_ts.parse().unwrap(),
             timed_output: 0,
             timed_duration_ms: 0,
+            first_token: FirstTokenStats::default(),
         };
         let mut groups = vec![
             // $1.00：不能折算，键为 1.00 美元原值
@@ -1698,6 +1754,7 @@ mod tests {
             last_ts: "2026-12-07T12:00:00Z".parse().unwrap(),
             timed_output: 0,
             timed_duration_ms: 0,
+            first_token: FirstTokenStats::default(),
         };
         let mut groups = vec![
             // $2.00：折算为展示币种 USD 后仍是 $2.00
@@ -1867,7 +1924,7 @@ mod tests {
         let row = priced_example();
         let formula =
             build_formula_with_policy(&row, &table, &matcher, &pricing::PricingPolicy::default());
-        assert_eq!(formula.tier_line, "238,412 > 200,000 → 第 2 档");
+        assert_eq!(formula.tier_line, "238,412 > 200,000 → 整单按第 2 档计价");
         assert_eq!(formula.lines.len(), 4);
         assert_eq!(formula.total_text, "$0.244290");
         assert_eq!(format_detail_tier(&row), "第 2 档");
@@ -1881,6 +1938,7 @@ mod tests {
             effort: effort.into(),
             tokens,
             last_ts: ts(t),
+            first_token: FirstTokenStats::default(),
         };
         let models = vec![identity("m-a"), identity("m-b")];
 
@@ -1908,6 +1966,26 @@ mod tests {
                 "high +2".into(),
                 "high · 5,000\nmedium · 4,000\nlow · 1,000".into()
             )
+        );
+
+        let mut timed = merged.clone();
+        timed[1].first_token = FirstTokenStats {
+            timed_first_token_ms: 200,
+            first_token_requests: 1,
+            plugin_ids: ["estimated".into()].into(),
+        };
+        timed[2].first_token = FirstTokenStats {
+            timed_first_token_ms: 100,
+            first_token_requests: 2,
+            plugin_ids: ["direct".into()].into(),
+        };
+        let (_, _, tips) =
+            super::summarize_model_efforts(&models, &index_model_efforts(timed.to_vec()), |id| {
+                id == "estimated"
+            });
+        assert_eq!(
+            tips,
+            "high · 5,000 · 约100 ms\nmedium · 4,000 · —\nlow · 1,000 · —"
         );
 
         // 同量取最近使用，再同时间按名称升序
@@ -1948,12 +2026,15 @@ mod tests {
 
     #[test]
     fn first_token_format_handles_ms_seconds_and_missing() {
-        assert_eq!(format_first_token_ms(None), "—");
-        assert_eq!(format_first_token_ms(Some(0)), "0 ms");
-        assert_eq!(format_first_token_ms(Some(850)), "850 ms");
-        assert_eq!(format_first_token_ms(Some(999)), "999 ms");
-        assert_eq!(format_first_token_ms(Some(1_000)), "1.0 s");
-        assert_eq!(format_first_token_ms(Some(1_800)), "1.8 s");
-        assert_eq!(format_first_token_ms(Some(1_850)), "1.9 s");
+        assert_eq!(format_first_token_ms(None, true), "—");
+        assert_eq!(format_first_token_ms(Some(0), true), "约0 ms");
+        assert_eq!(format_first_token(2099, 2, false), ("1.0".into(), "s"));
+        assert_eq!(format_first_token_ms(None, false), "—");
+        assert_eq!(format_first_token_ms(Some(0), false), "0 ms");
+        assert_eq!(format_first_token_ms(Some(850), false), "850 ms");
+        assert_eq!(format_first_token_ms(Some(999), false), "999 ms");
+        assert_eq!(format_first_token_ms(Some(1_000), false), "1.0 s");
+        assert_eq!(format_first_token_ms(Some(1_800), false), "1.8 s");
+        assert_eq!(format_first_token_ms(Some(1_850), false), "1.9 s");
     }
 }

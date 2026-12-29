@@ -490,6 +490,80 @@ fn dedup_change_drops_records_of_vanished_files_but_other_changes_keep_them() {
     assert_eq!(number(&dir, "SELECT sum(requests) FROM daily_rollup"), 1);
 }
 
+#[test]
+fn timing_upgrade_backfills_existing_file_without_losing_vanished_usage() {
+    let dir = TestDir::new();
+    let old = default_manifest()
+        + "\ncache_read = { const = 9 }\ncache_write_5m = { const = 6 }\n\
+           cache_write_1h = { const = 2 }\nreasoning = { const = 1 }\n\
+           duration_ms = { const = 250 }\n";
+    append(&dir.log("kept.jsonl"), &request("r1", 31));
+    append(&dir.log("gone.jsonl"), &request("r2", 42));
+    round(&dir, &old);
+
+    let rows = || {
+        let db = open_read_only(dir.db()).unwrap();
+        let mut stmt = db.prepare(concat!(
+            "SELECT input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, cost ",
+            "FROM usage_events ORDER BY input"
+        )).unwrap();
+        stmt.query_map([], |r| {
+            Ok([
+                r.get::<_, i64>(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ])
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+    };
+    let checkpoints = || {
+        open_read_only(dir.db())
+            .unwrap()
+            .query_row(
+                "SELECT usage_digest, dedup_digest FROM plugins WHERE id='fictional'",
+                [],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .unwrap()
+    };
+    let before = rows();
+    assert_eq!(before, [[31, 9, 6, 2, 1, 1, 1], [42, 9, 6, 2, 1, 1, 1]]);
+    let prior = checkpoints();
+    assert_eq!(
+        number(&dir, "SELECT count(first_token_ms) FROM usage_events"),
+        0
+    );
+
+    fs::remove_file(dir.log("gone.jsonl")).unwrap();
+    let upgraded = old + "first_token_ms = { const = 40 }\n";
+    round(&dir, &upgraded);
+    let new = checkpoints();
+    assert_ne!(prior.0, new.0);
+    assert_eq!(prior.1, new.1);
+    assert_eq!(rows(), before);
+    assert_eq!(number(&dir, "SELECT sum(requests) FROM daily_rollup"), 2);
+    assert_eq!(
+        number(
+            &dir,
+            "SELECT count(*) FROM usage_events WHERE input=31 AND duration_ms=250 AND first_token_ms=40"
+        ),
+        1
+    );
+    assert_eq!(
+        number(
+            &dir,
+            "SELECT count(*) FROM usage_events WHERE input=42 AND duration_ms=250 AND first_token_ms IS NULL"
+        ),
+        1
+    );
+}
+
 /// 把写请求的种类转给测试，不经写线程。
 fn capture() -> (Sender<WriteRequest>, Receiver<&'static str>) {
     let (sender, requests) = unbounded();

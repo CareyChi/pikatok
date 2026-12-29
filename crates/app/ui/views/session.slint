@@ -439,7 +439,7 @@ component DirectoryCard inherits Rectangle {
                 Ink { text: root.entry.steps; color: root.entry.failed ? Theme.low_text : Theme.text_dim; horizontal-stretch: 0; }
                 if root.entry.failed : Ink { text: "●"; color: Theme.low_text; horizontal-stretch: 0; }
             }
-            Text { text: root.entry.answer; wrap: word-wrap; overflow: elide; max-lines: 2; font-family: Theme.font_ui; font-size: Theme.font_size_sm; color: Theme.text; }
+            Text { text: root.entry.answer; wrap: word-wrap; overflow: elide; max-lines: 2; font-family: Theme.font_ui; font-size: Theme.font_size_sm; color: Theme.text_was_mid; }
         }
     }
     // 入场只移动绘制层；点击始终命中目录项的固定行框，避免错峰期间出现空隙。
@@ -721,17 +721,17 @@ export component SessionPanel inherits Rectangle {
             }
             HorizontalLayout {
                 horizontal-stretch: 0; spacing: Theme.space_8;
-                Ink { text: @tr("实际消耗"); color: Theme.text_label; horizontal-stretch: 0; }
+                Ink { text: @tr("实际消耗"); color: Theme.label_was_dim; horizontal-stretch: 0; }
                 NumText { text: SessionData.cost; color: Theme.text; font-size: Theme.font_size_sm; ref-size: Theme.font_size_sm; font-weight: Theme.font_weight_strong; horizontal-stretch: 0; }
             }
             HorizontalLayout {
                 horizontal-stretch: 0; spacing: Theme.space_8;
-                Ink { text: @tr("Token"); color: Theme.text_label; horizontal-stretch: 0; }
+                Ink { text: @tr("Token"); color: Theme.label_was_dim; horizontal-stretch: 0; }
                 NumText { text: SessionData.tokens; color: Theme.text; font-size: Theme.font_size_sm; ref-size: Theme.font_size_sm; font-weight: Theme.font_weight_strong; horizontal-stretch: 0; }
             }
             HorizontalLayout {
                 horizontal-stretch: 0; spacing: Theme.space_8;
-                Ink { text: @tr("命中率"); color: Theme.text_label; horizontal-stretch: 0; }
+                Ink { text: @tr("命中率"); color: Theme.label_was_dim; horizontal-stretch: 0; }
                 NumText { text: SessionData.hit_rate; color: Theme.text; font-size: Theme.font_size_sm; ref-size: Theme.font_size_sm; font-weight: Theme.font_weight_strong; horizontal-stretch: 0; }
             }
             HorizontalLayout {

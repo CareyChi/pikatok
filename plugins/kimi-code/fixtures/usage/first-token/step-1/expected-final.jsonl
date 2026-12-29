@@ -1,0 +1,2 @@
+{"timestamp":"2026-01-01T00:00:00.700Z","model":"fixture-orbit","dedup":["fictional-ttft","e0232bdce6b62d3235dbbbb5879d70b74e9c8146e1f14ea8dbd658c454653417"],"session":"fictional-ttft","input":10,"output":3,"cache_read":4,"cache_write_5m":2,"duration_ms":700}
+{"timestamp":"2026-01-01T00:00:02.800Z","model":"fixture-orbit","dedup":["fictional-ttft","bb61399ba6801ad6eb70ae23f23d85119c4a6668860d32dbcd11ff4bc694d0d6"],"session":"fictional-ttft","input":11,"output":4,"cache_read":4,"cache_write_5m":2,"duration_ms":1800}

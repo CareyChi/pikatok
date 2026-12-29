@@ -1,0 +1,102 @@
+# dedup@07309f6: 75f57b06d76b6bc70ae5c5cc3b3dce9b68544831c434552beabe524173708904
+# 从 07309f6 的 plugin.toml 原样摘取全部 stream 及规则；不需要发布图标、定价或额度。
+[plugin]
+api_version = 1
+id = "kimi-code"
+name = "Fictional baseline"
+version = "1.0.0"
+kind = "agent"
+
+[[root]]
+path = "{home}/synthetic"
+
+[[stream]]
+id = "wire"
+globs = ["sessions/*/*/agents/*/wire.jsonl"]
+format = "jsonl"
+
+[[stream.rule]]
+set = { session = { regex = { file = "rel" }, pattern = "^sessions/[^/]+/([^/]+)/agents/", group = 1 } }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "profile.bind" }]
+set = { profile_effort = { path = "/thinkingEffort" }, request_effort = { path = "/thinkingEffort" } }
+
+# 工作目录在 profile.bind 行（每个文件一条，早于该文件的第一条用量记录）；增量续读时随上下文恢复。
+
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "profile.bind" },
+  { path = "/environmentDisclosure/cwd", exists = true },
+]
+set = { cwd = { path = "/environmentDisclosure/cwd" } }
+
+# 上游模型名在 llm.request 行（每次模型调用一条，先于同一次调用的 usage.record）。
+# 本机每条 usage.record 之前都有对应的 llm.request，且 llm.request 的 modelAlias 与 usage.record 的 model 相同（677/677）。
+# 文件内找不到 llm.request 时，模型保持 usage.record 中的别名。
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "llm.request" }]
+set = { upstream = { path = "/model" }, request_effort = { path = "/thinkingEffort" } }
+
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "usage.record" },
+  { path = "/usageScope", eq = "turn" },
+]
+
+[stream.rule.emit]
+duration_ms = { elapsed = [{ ctx = "request_started", time = "unix_ms" }, { path = "/time", time = "unix_ms" }], key = { raw_hash = true } }
+timestamp = { path = "/time", time = "unix_ms" }
+model = { first = [{ ctx = "upstream" }, { path = "/model" }] }
+effort = { first = [{ ctx = "request_effort" }, { ctx = "profile_effort" }] }
+dedup = [{ ctx = "session" }, { raw_hash = true }]
+input = { path = "/usage/inputOther" }
+output = { path = "/usage/output" }
+cache_read = { path = "/usage/inputCacheRead" }
+cache_write_5m = { path = "/usage/inputCacheCreation" }
+session = { ctx = "session" }
+cwd = { ctx = "cwd" }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "llm.request" }]
+set = { request_started = { path = "/time" } }
+
+
+# 会话详情投影：只在用户打开会话时读取，不进入统计扫描。
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "agent.message.appended" }, { path = "/message/message/role", eq = "user" }, { not = { path = "/message/meta/origin/kind", in = ["system", "system_injected", "environment"] } }, { path = "/message/message/content", matches = "\\S" }, { not = { path = "/message/message/content", matches = "(?i)^\\s*(?:</?(?:environment_context|environment_details|system[-_]reminder|system-instruction|command-(?:name|message|args)|local-command-[\\w-]+|tool(?:_result|_response)|ide_(?:opened_file|selection|open_info)|attached_files|file_contents|user_info|workspace_context|turn_aborted|agent-instructions|instructions|subagent_notification|skill|skills_instructions|permissions instructions|app-context|open_files|environment|runtime_context)\\b|#\\s*AGENTS\\.md\\s+instructions\\b|\\[Request interrupted by user\\b|This session is being continued from a previous conversation\\b|This is the .*environment context\\b)" } }]
+
+[stream.rule.session_info]
+session = { ctx = "session" }
+prompt = { path = "/message/message/content" }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "agent.message.appended" }, { path = "/message/message/role", eq = "user" }, { not = { path = "/message/meta/origin/kind", in = ["system", "system_injected", "environment"] } }, { path = "/message/message/content/0", exists = true }]
+
+[stream.rule.session_info]
+session = { ctx = "session" }
+prompt = { find = { path = "/message/message/content" }, where = [{ path = "/type", eq = "text" }, { path = "/text", matches = "\\S" }, { not = { path = "/text", matches = "(?i)^\\s*(?:</?(?:environment_context|environment_details|system[-_]reminder|system-instruction|command-(?:name|message|args)|local-command-[\\w-]+|tool(?:_result|_response)|ide_(?:opened_file|selection|open_info)|attached_files|file_contents|user_info|workspace_context|turn_aborted|agent-instructions|instructions|subagent_notification|skill|skills_instructions|permissions instructions|app-context|open_files|environment|runtime_context)\\b|#\\s*AGENTS\\.md\\s+instructions\\b|\\[Request interrupted by user\\b|This session is being continued from a previous conversation\\b|This is the .*environment context\\b)" } }], value = "/text" }
+
+[[stream]]
+id = "session-names"
+globs = ["sessions/*/*/state.json"]
+format = "json"
+records = ""
+
+[[stream.rule]]
+when = [{ path = "/isCustomTitle", eq = true }]
+
+[stream.rule.session_info]
+session = { regex = { file = "rel" }, pattern = "^sessions/[^/]+/([^/]+)/state\\.json$", group = 1 }
+title = { path = "/title" }
+time = { path = "/updatedAt", time = "unix_ms" }
+
+[[stream.rule]]
+when = [{ path = "/isCustomTitle", eq = false }, { path = "/title", matches = "\\S" }, { not = { path = "/title", matches = "(?i)^\\s*(?:</?(?:environment_context|environment_details|system[-_]reminder|system-instruction|command-(?:name|message|args)|local-command-[\\w-]+|tool(?:_result|_response)|ide_(?:opened_file|selection|open_info)|attached_files|file_contents|user_info|workspace_context|turn_aborted|agent-instructions|instructions|subagent_notification|skill|skills_instructions|permissions instructions|app-context|open_files|environment|runtime_context)\\b|#\\s*AGENTS\\.md\\s+instructions\\b|\\[Request interrupted by user\\b|This session is being continued from a previous conversation\\b|This is the .*environment context\\b)" } }]
+
+[stream.rule.session_info]
+session = { regex = { file = "rel" }, pattern = "^sessions/[^/]+/([^/]+)/state\\.json$", group = 1 }
+prompt = { path = "/title" }
+time = { path = "/updatedAt", time = "unix_ms" }

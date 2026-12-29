@@ -700,6 +700,8 @@ fn reprice_journal_migration_keeps_old_costs_and_rebuilds_exact_combo_index() {
     }
     // 现行写入器用于构造样本，测试旧计价迁移前恢复旧的账本结构。
     db.execute_batch(MIGRATIONS[16]).unwrap();
+    db.execute_batch("ALTER TABLE daily_rollup ADD COLUMN timed_first_token_ms INTEGER NOT NULL DEFAULT 0;
+                      ALTER TABLE daily_rollup ADD COLUMN first_token_requests INTEGER NOT NULL DEFAULT 0;").unwrap();
     let pricer: Pricer = Arc::new(|_| priced("archived", 0, 12345, Currency::Usd));
     write_usage(
         &mut db,
@@ -712,7 +714,9 @@ fn reprice_journal_migration_keeps_old_costs_and_rebuilds_exact_combo_index() {
         &TimeZone::UTC,
     )
     .unwrap();
-    db.execute_batch("DROP TABLE request_timing_sources; ALTER TABLE usage_events DROP COLUMN timing_filled_mask;").unwrap();
+    db.execute_batch("DROP TABLE request_timing_sources; ALTER TABLE usage_events DROP COLUMN timing_filled_mask;
+                          ALTER TABLE daily_rollup DROP COLUMN first_token_requests;
+                          ALTER TABLE daily_rollup DROP COLUMN timed_first_token_ms;").unwrap();
     let amount = |db: &Connection, table: &str| {
         db.query_row(&format!("SELECT sum(cost) FROM {table}"), [], |r| {
             r.get::<_, i64>(0)

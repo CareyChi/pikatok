@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use model::ExtraRoot;
 use plugin::{
     BuiltinPlugin, HostInfo, LoadedPlugin, PluginLoadError, PluginSource, PluginStateRow,
-    PluginStatus, ValidationRule, compare_digests, load_plugins,
+    PluginStatus, ValidationRule, compare_digests, first_token_estimated, load_plugins,
 };
 
 const BASE: &str =
@@ -74,6 +74,22 @@ fn row(plugin: &LoadedPlugin, enabled: bool) -> PluginStateRow {
         usage_digest: Some(digests.usage.clone()),
         dedup_digest: Some(digests.dedup.clone()),
     }
+}
+
+#[test]
+fn first_token_provenance_is_display_only_and_looked_up_by_id() {
+    let dir = Temp::new();
+    let id = "example-agent";
+    let original = dir.load(&[builtin(id, USAGE)], &[]);
+    let state = row(&original[0], true);
+    assert!(!first_token_estimated(&original, id));
+
+    let marked = USAGE.replace("[plugin]", "[plugin]\nfirst_token_estimated = true");
+    let updated = dir.load(&[builtin(id, &marked)], std::slice::from_ref(&state));
+    assert!(first_token_estimated(&updated, id));
+    assert!(!first_token_estimated(&updated, "missing"));
+    assert_eq!(updated[0].digests, original[0].digests);
+    assert!(compare_digests(&updated, &[state]).is_empty());
 }
 
 #[test]

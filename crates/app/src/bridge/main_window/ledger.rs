@@ -57,6 +57,38 @@ pub fn ledger_error_text() -> String {
     crate::tr!("读取失败")
 }
 
+/// 把在屏幕上仍有透明度的图层作为下次过渡的起点。短时间连续换三个插件也不丢旧层。
+pub fn bind_row_icon_motion(window: &MainWindow) {
+    use super::ui::LedgerIconLayer;
+
+    window
+        .global::<LedgerData>()
+        .on_retarget_icon(|old, phase, id, badge| {
+            let mut next: Vec<_> = old
+                .iter()
+                .filter_map(|mut layer| {
+                    layer.start += (layer.end - layer.start) * phase;
+                    layer.end = 0.;
+                    (layer.start > 0.).then_some(layer)
+                })
+                .collect();
+            if !id.is_empty() {
+                if let Some(layer) = next.iter_mut().find(|layer| layer.id == id) {
+                    layer.badge = badge;
+                    layer.end = 1.;
+                } else {
+                    next.push(LedgerIconLayer {
+                        id,
+                        badge,
+                        start: 0.,
+                        end: 1.,
+                    });
+                }
+            }
+            ModelRc::new(VecModel::from(next))
+        });
+}
+
 struct ExpandedGroup {
     key: String,
     target: GroupExpandTarget,
@@ -175,6 +207,7 @@ fn hit_rate(tokens: &model::TokenCounts) -> String {
 impl Ledger {
     /// 创建汇总与明细表模块并注册 `LedgerData` 与 `MainWindow` 上的回调。
     pub fn attach(window: &MainWindow, context: ViewContext) -> Rc<RefCell<Self>> {
+        bind_row_icon_motion(window);
         let request_model = Rc::new(VecModel::<LedgerRequestItem>::default());
 
         let data = window.global::<LedgerData>();
@@ -1051,19 +1084,33 @@ impl Ledger {
         let all_unpriced =
             group.totals.requests > 0 && group.unpriced_requests >= group.totals.requests;
 
-        let (effort_text, effort_tip) = match (&group.target, self.dimension) {
+        let (effort_text, effort_tip, effort_timed_tip) = match (&group.target, self.dimension) {
             (GroupExpandTarget::Models(models), LedgerDimension::Model) => {
                 self.model_efforts.as_ref().map_or_else(
-                    || (NO_COST_TEXT.to_owned(), String::new()),
-                    |(_, efforts)| summarize_model_efforts(models, efforts),
+                    || (NO_COST_TEXT.to_owned(), String::new(), String::new()),
+                    |(_, efforts)| {
+                        summarize_model_efforts(models, efforts, |id| {
+                            self.plugin_metas.first_token_estimated(id)
+                        })
+                    },
                 )
             }
-            _ => (String::new(), String::new()),
+            _ => (String::new(), String::new(), String::new()),
         };
 
         let (speed_text, speed_unit) = format_speed(
             group.timed_output,
             (group.timed_duration_ms > 0).then_some(group.timed_duration_ms),
+        );
+
+        let (first_token_value, first_token_unit) = format::format_first_token(
+            group.first_token.timed_first_token_ms,
+            group.first_token.first_token_requests,
+            group
+                .first_token
+                .plugin_ids
+                .iter()
+                .any(|id| self.plugin_metas.first_token_estimated(id)),
         );
 
         let (top_plugin, names) = match (&group.target, self.groups_plugin_id.as_deref()) {
@@ -1091,6 +1138,7 @@ impl Ledger {
         LedgerRequestItem {
             hit_rate_text: hit_rate(&group.totals.tokens).into(),
             layout_locked: false,
+            icon_replacement: false,
             suppress_model_icon: false,
             layout_dimension: to_ui_dimension(self.dimension),
             model_plugin_badge: self.plugin_metas.get(top_plugin).badge.into(),
@@ -1104,6 +1152,7 @@ impl Ledger {
             name_text: group.display_name.clone().into(),
             effort_text: effort_text.into(),
             effort_tip: effort_tip.into(),
+            effort_timed_tip: effort_timed_tip.into(),
             cost_text: format::marked_cost(cost_text, group.estimated).into(),
             input_text: format_token_count(group.totals.tokens.input).into(),
             cache_read_text: format_token_count(group.totals.tokens.cache_read).into(),
@@ -1111,6 +1160,8 @@ impl Ledger {
             output_text: format_token_count(group.totals.tokens.output).into(),
             speed_text: speed_text.into(),
             speed_unit: speed_unit.into(),
+            first_token_value: first_token_value.into(),
+            first_token_unit: first_token_unit.into(),
             unpriced: all_unpriced,
             new_row: false,
             shift_rows: 0,
@@ -1140,9 +1191,14 @@ impl Ledger {
 
         let (speed_text, speed_unit) = format_speed(row.tokens.output, row.duration_ms);
 
+        let (first_token_value, first_token_unit) = format::first_token_parts(
+            row.first_token_ms,
+            self.plugin_metas.first_token_estimated(&row.plugin_id),
+        );
         LedgerRequestItem {
             hit_rate_text: hit_rate(&row.tokens).into(),
             layout_locked: false,
+            icon_replacement: false,
             suppress_model_icon: false,
             layout_dimension: to_ui_dimension(self.dimension),
             model_plugin_id: row.plugin_id.clone().into(),
@@ -1156,6 +1212,7 @@ impl Ledger {
             name_text: row.model.clone().into(),
             effort_text: effort_text.into(),
             effort_tip: SharedString::new(),
+            effort_timed_tip: SharedString::new(),
             cost_text: format::marked_cost(
                 cost_text,
                 format::estimated_request(
@@ -1175,6 +1232,8 @@ impl Ledger {
             output_text: format_token_count(row.tokens.output).into(),
             speed_text: speed_text.into(),
             speed_unit: speed_unit.into(),
+            first_token_value: first_token_value.into(),
+            first_token_unit: first_token_unit.into(),
             unpriced,
             new_row: false,
             shift_rows: 0,
@@ -1302,6 +1361,8 @@ impl Ledger {
         let end = ((data.get_list_offset().max(0.) + data.get_list_height()) / row_height).ceil()
             as usize;
         let reduced = theme.get_reduce_motion();
+        let icon_wave = self.switching && !reduced;
+        let viewport = data.get_list_offset();
         let model = &self.request_model;
         self.tint_holds
             .borrow_mut()
@@ -1330,11 +1391,14 @@ impl Ledger {
             };
             if let Some(mut old) = current.clone() {
                 let lit = old.highlighted;
+                let marked = old.icon_replacement;
+                old.icon_replacement = false;
                 old.highlighted = false;
                 old.new_row = false;
                 old.shift_rows = 0;
                 if old == row {
                     row.highlighted = lit;
+                    row.icon_replacement = marked;
                     if current.as_ref() != Some(&row) {
                         model.set_row_data(index, row);
                     }
@@ -1353,6 +1417,9 @@ impl Ledger {
                 }
             } else {
                 row.highlighted = row.row_kind < 2;
+                row.icon_replacement = icon_wave
+                    && row.row_kind < 2
+                    && current.as_ref().is_some_and(|old| old.row_kind < 2);
             }
             batches.entry(delay).or_default().push((index, row));
         }
@@ -1375,12 +1442,18 @@ impl Ledger {
         for (delay, batch) in batches {
             let target = Rc::clone(model);
             let holds = Rc::clone(&self.tint_holds);
+            let weak = win.as_weak();
             let fire = move || {
                 let mut holds = holds.borrow_mut();
+                let same_viewport = weak.upgrade().is_some_and(|w| {
+                    (w.global::<LedgerData>().get_list_offset() - viewport).abs() < f32::EPSILON
+                });
                 for (index, row) in &batch {
                     // 同槽的新提示取代旧保持期；未改内容的行不触碰原定时器。
                     holds.remove(index);
-                    target.set_row_data(*index, row.clone());
+                    let mut next = row.clone();
+                    next.icon_replacement &= same_viewport;
+                    target.set_row_data(*index, next);
                     if row.highlighted {
                         let index = *index;
                         let target = Rc::clone(&target);
@@ -1477,7 +1550,10 @@ impl Ledger {
         };
 
         let (speed_text, speed_unit) = format_speed(row.tokens.output, row.duration_ms);
-        let first_token_text = format_first_token_ms(row.first_token_ms);
+        let first_token_text = format_first_token_ms(
+            row.first_token_ms,
+            self.plugin_metas.first_token_estimated(&row.plugin_id),
+        );
 
         let detail = LedgerDetail {
             date_text: date_text.into(),
@@ -1884,7 +1960,12 @@ fn sync_rows(model: &VecModel<LedgerRequestItem>, rows: Vec<LedgerRequestItem>) 
     for (index, row) in rows.into_iter().enumerate() {
         match model.row_data(index) {
             Some(current) if current == row => {}
-            Some(_) => model.set_row_data(index, row),
+            Some(mut current) => {
+                current.icon_replacement = false;
+                if current != row {
+                    model.set_row_data(index, row);
+                }
+            }
             None => model.push(row),
         }
     }

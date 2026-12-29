@@ -1243,6 +1243,11 @@
             "null"
           ]
         },
+        "first_token_estimated": {
+          "description": "首字时间是否由插件推算；仅用于展示，不逐条写入账本。",
+          "type": "boolean",
+          "default": false
+        },
         "homepage": {
           "type": [
             "string",

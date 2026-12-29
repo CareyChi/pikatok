@@ -476,6 +476,7 @@ fn apply_labels(ascii: bool, markers: bool) {
             ("首字时间".into(), "TTFT".into()),
             ("费用算式".into(), "CALC".into()),
             ("合计".into(), "SUM".into()),
+            ("常规".into(), "GEN".into()),
             ("插件".into(), "PLG".into()),
             ("账户".into(), "ACC".into()),
             ("提醒".into(), "ALR".into()),
@@ -511,7 +512,7 @@ fn apply_labels(ascii: bool, markers: bool) {
             "今天",
             "未计价",
             "对话",
-            "提醒",
+            "账户",
             "关闭",
             "打开主界面",
         ] {
@@ -1556,8 +1557,8 @@ fn check_request_drawer(main: &MainWindow, scale: f32, sample: &str) {
     let detail = ledger.get_detail();
     let left = Rect::new(dx0, header_box.y1 + 1.0, dx0 + 102.0, 520.0);
     let right = Rect::new(left.x1, left.y0, dx1, left.y1);
+    assert_eq!(theme.get_drawer_row_gap(), 6.0);
     let pairs = [
-        ("日期", detail.date_text),
         ("客户端", detail.plugin_name),
         ("会话", detail.session_text),
         ("项目", detail.project_text),
@@ -1769,18 +1770,7 @@ fn check_settings_pages(main: &MainWindow, scale: f32, sample: &str) {
     );
 
     // 设置导航项：x=8..112，起始 y=88，每项高 28，间距 4
-    let nav_names = [
-        "插件",
-        "账户",
-        "提醒",
-        "刷新",
-        "配置",
-        "币种",
-        "外观与语言",
-        "启动",
-        "数据",
-        "关于",
-    ];
+    let nav_names = ["常规", "插件", "账户", "配置", "数据", "关于"];
     for (i, name) in nav_names.iter().enumerate() {
         let y0 = 88.0 + i as f32 * 32.0;
         let r = Rect::new(8.0, y0, 112.0, y0 + 28.0);
@@ -1794,18 +1784,18 @@ fn check_settings_pages(main: &MainWindow, scale: f32, sample: &str) {
             1.0,
             if is_sel { charge_off } else { nav_bg },
         );
-        if *name == "提醒" {
+        if *name == "账户" {
             assert_vcenter(name, "设置导航", scale, r, marker);
         }
     }
-    // 悬停导航项 2（提醒）
+    // 悬停导航项 2（账户）
     let nav2 = Rect::new(8.0, 88.0 + 2.0 * 32.0, 112.0, 88.0 + 2.0 * 32.0 + 28.0);
     hover_at(main.window(), 40.0, nav2.y0 + 14.0);
     let f_nav_hover = draw();
     visible_content(
         &f_nav_hover,
         scale,
-        "设置导航-提醒",
+        "设置导航-账户",
         "悬停",
         nav2,
         1.0,
@@ -1816,6 +1806,13 @@ fn check_settings_pages(main: &MainWindow, scale: f32, sample: &str) {
     // 常驻时浅色行为 surface、深色行透明露出 bg；悬停时整行为 row_hover。
     let row_hover = to_rgb(theme.get_row_hover());
     let normal_row_bg = if theme.get_dark() { bg } else { surface };
+    let position = LogicalPosition::new(60., 134.);
+    let button = slint::platform::PointerEventButton::Left;
+    main.window()
+        .dispatch_event(WindowEvent::PointerPressed { position, button });
+    main.window()
+        .dispatch_event(WindowEvent::PointerReleased { position, button });
+    hover_at(main.window(), 2., 2.);
     let (plugin_normal, f_plg_hover, plugin_row_box) = probe_hovered_row(
         main,
         scale,
@@ -2060,12 +2057,20 @@ fn check_all_button_price_alignment(has_chinese: bool) {
                 let buttons = actual_buttons(&main, Rect::new(0., top, WIN_W as f32, bottom));
                 let all = unique_button(&buttons, if chinese { "全部 $128" } else { "ALL $128" });
                 let plugin = unique_button(&buttons, "EXA $84");
-                let nav = actual_buttons(&main, Rect::new(0., 0., 360., top));
-                let edge = unique_button(&nav, "定价").x1;
+                if chinese {
+                    let nav = actual_buttons(&main, Rect::new(0., 0., 360., top));
+                    let price = unique_button(&nav, "定价");
+                    assert!(
+                        ((price.x1 - all.x1) * scale).abs() <= 1.,
+                        "中文定价按钮右缘 {} 应与全部按钮右缘 {} 齐平",
+                        price.x1,
+                        all.x1
+                    );
+                }
                 assert_eq!(
                     (all.x0, all.x1, plugin.x0, plugin.x1),
-                    (0., edge, edge, edge + 79.),
-                    "{language} {mode:?} @{scale} 全部右缘对齐定价右缘，软件按钮宽度固定"
+                    (0., 153., 153., 232.),
+                    "{language} {mode:?} @{scale} 全部宽 153，首个软件按钮紧随其后且宽 79"
                 );
                 let texts = actual_text(&main);
                 let all_text = find_actual(&texts, all, &[if chinese { "全部" } else { "ALL" }]);
@@ -2112,8 +2117,8 @@ fn check_all_button_price_alignment(has_chinese: bool) {
                 )
                 .expect("选中全部的底部强调条须真实绘出");
                 assert!(
-                    (stripe.right_logical(scale) - edge).abs() <= 0.5,
-                    "{language} {mode:?} @{scale} 强调条右缘应对齐定价按钮右缘：{stripe:?}"
+                    (stripe.right_logical(scale) - all.x1).abs() <= 0.5,
+                    "{language} {mode:?} @{scale} 强调条右缘应对齐全部按钮右缘：{stripe:?}"
                 );
             }
         }
@@ -2358,6 +2363,7 @@ fn check_model_filter_icon_motion() {
     use slint::Model as _;
 
     let main = MainWindow::new().expect("模型图标切换探针");
+    app::bridge::main_window::ledger::bind_row_icon_motion(&main);
     let theme = Theme::get(&main);
     theme.set_mode(ThemeMode::Light);
     theme.set_reduce_motion(true);
@@ -2381,6 +2387,7 @@ fn check_model_filter_icon_motion() {
     let item = |key: &str, id: &str, single: bool| LedgerRequestItem {
         name_text: "motion-model-123".into(),
         group_key: key.into(),
+        icon_replacement: true,
         model_plugin_id: id.into(),
         suppress_model_icon: single,
         ..Default::default()
@@ -2442,13 +2449,93 @@ fn check_model_filter_icon_motion() {
     let _ = draw();
     assert!((name_x() - all_x).abs() < 0.1);
 
-    // If the virtual slot switches identities on the same filter change, don't ghost A on B's row.
+    // 同一槽的普通数据同步（分页、重新排序）不是切换波次。
     theme.set_reduce_motion(false);
-    rows.set_row_data(0, item("another-model", "filter-b", true));
+    let mut reused = item("another-model", "filter-b", true);
+    reused.icon_replacement = false;
+    rows.set_row_data(0, reused);
     let _ = draw();
     advance(half);
     let _ = draw();
     assert!(image_rects(&main, &a).is_empty() && image_rects(&main, &b).is_empty());
+
+    // 全套有向维度对；夹具每次都更换业务键。显示规则只看行数据。
+    use LedgerDimension::{Model as ByModel, Project, Request, Session};
+    let dims = [Request, ByModel, Project, Session];
+    let fixture = |dim: LedgerDimension, id: &str, wave: bool| LedgerRequestItem {
+        layout_dimension: dim,
+        layout_locked: true,
+        row_kind: i32::from(dim == Request),
+        icon_replacement: wave,
+        ..item(&format!("{dim:?}:key"), id, false)
+    };
+    for from in dims {
+        for to in dims.into_iter().filter(|&dim| dim != from) {
+            let old = if from == Project { "" } else { "filter-a" };
+            let new = if to == Project { "" } else { "filter-b" };
+            rows.set_row_data(0, fixture(from, old, false));
+            let start = draw();
+            let x0 = name_x();
+            rows.set_row_data(0, fixture(to, new, true));
+            let first = draw();
+            assert!((name_x() - x0).abs() < 0.1, "{from:?} → {to:?} 起点");
+            advance(half);
+            let middle = draw();
+            let xm = name_x();
+            advance(half);
+            let end = draw();
+            let x1 = name_x();
+            if old.is_empty() || new.is_empty() {
+                assert!(x0.min(x1) < xm && xm < x0.max(x1), "{from:?} → {to:?}");
+                assert!(((x1 - x0).abs() - slot).abs() < 0.1);
+            } else {
+                assert!((xm - x0).abs() < 0.1 && (x1 - x0).abs() < 0.1);
+            }
+            assert_eq!(sample(&first), sample(&start), "{from:?} → {to:?} 首帧");
+            assert_ne!(sample(&middle), sample(&start), "{from:?} → {to:?} 旧端");
+            assert_ne!(sample(&middle), sample(&end), "{from:?} → {to:?} 新端");
+        }
+    }
+
+    // 同一槽换插件中途改为单插件，再反向：接住刚显示的混合像素和占位。
+    rows.set_row_data(0, fixture(ByModel, "filter-a", false));
+    draw();
+    rows.set_row_data(0, fixture(Session, "filter-b", true));
+    draw();
+    advance(half);
+    let blend = sample(&draw());
+    assert!(!image_rects(&main, &a).is_empty() && !image_rects(&main, &b).is_empty());
+    rows.set_row_data(0, item("s", "filter-b", true));
+    assert_eq!(sample(&draw()), blend);
+    advance(half);
+    let halfway = name_x();
+    let before = sample(&draw());
+    rows.set_row_data(0, fixture(Request, "filter-a", true));
+    assert_eq!(sample(&draw()), before);
+    assert!((name_x() - halfway).abs() < 0.1);
+    advance(half * 2);
+    draw();
+    assert!((name_x() - all_x).abs() < 0.1);
+
+    // 让真实 ListView 从正在退场的首行滚到异色的屏外行；复用行立即到位。
+    for n in 1..80 {
+        let mut row = fixture(ByModel, "filter-b", true);
+        row.group_key = format!("scroll-{n}").into();
+        rows.push(row);
+    }
+    rows.set_row_data(0, fixture(Project, "", true));
+    draw();
+    advance(half);
+    main.window()
+        .dispatch_event(slint::platform::WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(icon.x0 + 5., icon.y0 + 5.),
+            delta_x: 0.,
+            delta_y: -4000.,
+        });
+    advance(64);
+    draw();
+    assert!(LedgerData::get(&main).get_list_offset() > 0.);
+    assert!(image_rects(&main, &a).is_empty() && !image_rects(&main, &b).is_empty());
 }
 
 #[test]

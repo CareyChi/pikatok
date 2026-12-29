@@ -220,6 +220,12 @@ fn release_at(window: &impl ComponentHandle, pos: LogicalPosition) {
         });
 }
 
+fn visit_plugins(window: &impl ComponentHandle) {
+    let nav = LogicalPosition::new(60., 54.);
+    press_at(window, nav);
+    release_at(window, nav);
+}
+
 fn sample_row(id: &str, name: &str, group: PluginGroup, head: bool) -> PluginRow {
     PluginRow {
         id: id.into(),
@@ -531,6 +537,8 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
         let (lw, lh) = (960.0f32, 600.0f32);
         window.window().set_size(LogicalSize::new(lw, lh));
         adapter().set_size(PhysicalSize::new(lw as u32, lh as u32));
+        render_pixels(lw as usize, lh as usize);
+        visit_plugins(&window);
         let base_frame = render_pixels(lw as usize, lh as usize);
 
         // 找到第一行与第三行（未安装）的 NoticeTag
@@ -819,14 +827,8 @@ fn check_settings_notice_tip_interaction_alignment_and_has_usage() {
             })
             .collect();
         data.set_rows(ModelRc::from(Rc::new(VecModel::from(flip_rows))));
-        // 先滚回顶部再检查底部行
-        window
-            .window()
-            .dispatch_event(WindowEvent::PointerScrolled {
-                position: LogicalPosition::new(300.0, 300.0),
-                delta_x: 0.0,
-                delta_y: 400.0,
-            });
+        // 直接回到插件锚点；页面顶部现在是常规。
+        visit_plugins(&window);
         let flip_base = render_pixels(lw as usize, lh as usize);
         let flip_boxes = find_boxes(
             &flip_base,
@@ -983,6 +985,8 @@ fn check_notice_tip_cleared_on_reload_and_reenter() {
         let (lw, lh) = (960.0f32, 600.0f32);
         window.window().set_size(LogicalSize::new(lw, lh));
         adapter().set_size(PhysicalSize::new(lw as u32, lh as u32));
+        render_pixels(lw as usize, lh as usize);
+        visit_plugins(&window);
         let base_frame = render_pixels(lw as usize, lh as usize);
 
         let notice_boxes = find_boxes(

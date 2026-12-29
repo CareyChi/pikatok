@@ -73,7 +73,9 @@ fn memory_db() -> Connection {
     db.execute_batch(MIGRATIONS[8]).unwrap();
     db.execute_batch(MIGRATIONS[9]).unwrap();
     db.execute_batch(MIGRATIONS[10]).unwrap();
+    db.execute_batch(MIGRATIONS[15]).unwrap();
     db.execute_batch(MIGRATIONS[16]).unwrap();
+    db.execute_batch(MIGRATIONS[17]).unwrap();
     db.pragma_update(None, "foreign_keys", true).unwrap();
     db
 }

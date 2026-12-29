@@ -2,6 +2,9 @@
 //!
 //! 截图写到 `PIKATOK_SHOTS` 指定的目录，未指定时写到系统临时目录。
 
+#[path = "common/settings_target.rs"]
+mod settings_target;
+
 mod common;
 
 use std::{
@@ -350,6 +353,12 @@ impl Harness {
         self.pump();
     }
 
+    fn visit_plugins(&self) {
+        self.render();
+        self.click(60., 134.);
+        self.render();
+    }
+
     fn render(&self) -> Vec<u8> {
         // 先渲染一帧使条件元素实例化并执行 `init` 与 `changed`。
         let size = self.screen.size();
@@ -520,7 +529,7 @@ fn check_drag_insert_and_page_pan(harness: &Harness) {
     harness
         .data()
         .on_expand_toggled(move |id| seen.borrow_mut().push(id.to_string()));
-    harness.render();
+    harness.visit_plugins();
     let window = harness.window.window();
     let button = PointerEventButton::Left;
     let at = |y| LogicalPosition::new(320., y);
@@ -540,11 +549,11 @@ fn check_drag_insert_and_page_pan(harness: &Harness) {
         });
         harness.pump_until(|| !harness.data().get_landing());
     };
-    harness.click(320., 178.);
+    harness.click(320., 162.);
     assert_eq!(clicks.borrow().as_slice(), ["demo-0"]);
-    drag(178., 264.);
+    drag(162., 248.);
     assert_eq!(harness.data().get_dragging_id(), "demo-0");
-    release(264.);
+    release(248.);
     assert_eq!(
         moves.borrow().as_slice(),
         [("demo-0".into(), "demo-2".into())]
@@ -552,15 +561,15 @@ fn check_drag_insert_and_page_pan(harness: &Harness) {
     assert_eq!(clicks.borrow().len(), 1);
     window.dispatch_event(WindowEvent::PointerMoved { position: at(590.) });
     harness.render();
-    harness.click(320., 178.);
+    harness.click(320., 162.);
     assert_eq!(clicks.borrow().as_slice(), ["demo-0", "demo-0"]);
 
-    drag(178., 264.);
+    drag(162., 248.);
     harness.key(Key::Escape);
-    release(264.);
+    release(248.);
     assert_eq!(moves.borrow().len(), 1);
-    drag(178., 264.);
-    let outside = LogicalPosition::new(15., 264.);
+    drag(162., 248.);
+    let outside = LogicalPosition::new(15., 248.);
     window.dispatch_event(WindowEvent::PointerMoved { position: outside });
     harness.render();
     window.dispatch_event(WindowEvent::PointerReleased {
@@ -576,7 +585,7 @@ fn check_drag_insert_and_page_pan(harness: &Harness) {
         delta_y: -160.,
     });
     harness.render();
-    harness.click(320., 178.);
+    harness.click(320., 162.);
     assert_ne!(clicks.borrow().last().map(String::as_str), Some("demo-0"));
 }
 
@@ -609,29 +618,29 @@ fn check_long_press_and_nav_slide(harness: &Harness) {
     harness
         .data()
         .on_expand_toggled(move |id| seen.borrow_mut().push(id.to_string()));
-    harness.render();
+    harness.visit_plugins();
 
     let window = harness.window.window();
     let button = PointerEventButton::Left;
     let at = |y| LogicalPosition::new(320., y);
 
     // 短按（未满 180 ms 且未移动）仍按点击展开行。
-    harness.click(320., 178.);
+    harness.click(320., 162.);
     assert_eq!(harness.data().get_dragging_id(), "");
     assert_eq!(clicks.borrow().as_slice(), ["demo-0"]);
     clicks.borrow_mut().clear();
 
     // 按住不动 180 ms 后浮起；松手不展开行、不改变顺序、落位后移除预览。
-    window.dispatch_event(WindowEvent::PointerMoved { position: at(178.) });
+    window.dispatch_event(WindowEvent::PointerMoved { position: at(162.) });
     window.dispatch_event(WindowEvent::PointerPressed {
-        position: at(178.),
+        position: at(162.),
         button,
     });
     harness.pump();
     assert_eq!(harness.data().get_dragging_id(), "");
     harness.pump_until(|| harness.data().get_dragging_id() == "demo-0");
     window.dispatch_event(WindowEvent::PointerReleased {
-        position: at(178.),
+        position: at(162.),
         button,
     });
     harness.pump();
@@ -643,17 +652,17 @@ fn check_long_press_and_nav_slide(harness: &Harness) {
     assert!(moves.borrow().is_empty());
 
     // 拖动落位后预览移除，且按目标位置回调重排。
-    window.dispatch_event(WindowEvent::PointerMoved { position: at(178.) });
+    window.dispatch_event(WindowEvent::PointerMoved { position: at(162.) });
     window.dispatch_event(WindowEvent::PointerPressed {
-        position: at(178.),
+        position: at(162.),
         button,
     });
-    window.dispatch_event(WindowEvent::PointerMoved { position: at(264.) });
+    window.dispatch_event(WindowEvent::PointerMoved { position: at(248.) });
     harness.render();
     assert_eq!(harness.data().get_dragging_id(), "demo-0");
     assert_eq!(harness.data().get_drop_target_id(), "demo-2");
     window.dispatch_event(WindowEvent::PointerReleased {
-        position: at(264.),
+        position: at(248.),
         button,
     });
     harness.pump();
@@ -667,7 +676,7 @@ fn check_long_press_and_nav_slide(harness: &Harness) {
     );
     assert!(clicks.borrow().is_empty());
 
-    // 左侧目录选中块：首次打开直接位于第 0 项，切换时中间时刻介于起点与终点之间。
+    // 左侧目录选中块：从当前插件项继续向下两项，中间时刻介于起点与终点之间。
     let render_once = || {
         harness.pump();
         let size = harness.screen.size();
@@ -1107,6 +1116,7 @@ code = "!"
         harness.row("sample-user").unwrap().origin,
         PluginOrigin::User
     );
+    harness.visit_plugins();
     harness.shot("list");
 
     // 清单的 notice 带到行数据；没有 notice 的插件为空
@@ -1169,14 +1179,36 @@ code = "!"
     );
 
     // 关闭开关不换组，条目留在原位；行就地更新，随后全程用键盘操作
-    harness.click(1113.0, 178.0);
+    use i_slint_core::{
+        accessibility::AccessibleStringProperty, item_tree::ParentItemTraversalMode,
+        items::AccessibleRole, window::WindowInner,
+    };
+    let switch = settings_target::center(&harness.window, AccessibleRole::Switch, "Example Agent");
+    harness.click(switch.x, switch.y);
     committed(&harness, &writer, &plugins, "example-agent");
     assert_eq!(group("example-agent"), PluginGroup::Found);
     harness.render();
-    // 点按不留焦点：Tab 经标题栏三个按钮、十个目录项、插件分段两个按钮与行首到开关
-    for _ in 0..17 {
+    // 按真实 Tab 顺序找到该行开关，常规组内可聚焦控件随环境、插件与提醒数变化。
+    let focused = (0..64).any(|_| {
         harness.key(Key::Tab);
-    }
+        let mut item = WindowInner::from_pub(harness.window.window())
+            .focus_item
+            .borrow()
+            .upgrade();
+        while let Some(node) = item {
+            if node.accessible_role() == AccessibleRole::Switch
+                && node
+                    .accessible_string_property(AccessibleStringProperty::Label)
+                    .as_deref()
+                    == Some("Example Agent")
+            {
+                return true;
+            }
+            item = node.parent_item(ParentItemTraversalMode::StopAtPopups);
+        }
+        false
+    });
+    assert!(focused, "Tab 应能抵达首个插件的开关");
     harness.key(" ");
     committed(&harness, &writer, &plugins, "example-agent");
     assert_eq!(group("example-agent"), PluginGroup::Found);

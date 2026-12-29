@@ -5,7 +5,7 @@
 ## 1. 迁移
 
 - 版本记在 `PRAGMA user_version`。迁移按序号内嵌在 store crate，每个迁移在一个事务中执行。
-- 只有升级迁移，没有降级迁移。执行迁移前用 `VACUUM INTO` 把数据库备份到 `backups/pikatok-v<旧版本>.db`（WAL 模式下不直接复制文件），保留最近 3 份；回退依靠该备份。
+- 只有升级迁移，没有降级迁移。执行迁移前用 `VACUUM INTO` 把数据库备份到 `backups/pikatok-v<旧版本>.db`（WAL 模式下不直接复制文件），只保留最近一次升级前的备份；回退依靠该备份。
 - 程序遇到高于自身的数据库版本时拒绝打开并提示，不尝试读写。
 - 连接参数：`journal_mode=WAL`、`synchronous=NORMAL`、`foreign_keys=ON`、`busy_timeout=5000`、`journal_size_limit=16777216`（16 MiB）。
 - 预写日志（`pikatok.db-wal`）写回主库后收缩：打开写连接并完成迁移后执行一次 `wal_checkpoint(TRUNCATE)`；写线程空闲 1 秒且该文件超过 16 MiB 时再执行一次。收缩不等待读取方：有读取方占用时放弃本次，下一次空闲再试。单个大事务进行期间该文件仍会临时增大。
@@ -17,7 +17,7 @@
 
 - 迁移 16 创建 `model_hours`，由现有请求一次回填；不修改明细、定价、插件启停值或授权摘要。
 - 迁移 17 增加 `request_timing_sources` 与 `usage_events.timing_filled_mask`；既有计时字段视为原生值，不重算或回填旧请求。独立计时补录随正常扫描进行，不改变既有用量与价格。
-- 当前数据库版本为 17。额度项目顺序与观测时间使用现有 `app_state`，不改变数据库结构或历史账本。旧版本能打开同一数据库，忽略不认识的键。
+- 迁移 18 为 `daily_rollup`、`session_hours` 与 `model_hours` 增加首字合计和计数，从 `usage_events.first_token_ms` 回填，使存量汇总与全量重建一致。仅补这两列，不改 token、金额或请求数。当前数据库版本为 18；额度项目顺序与观测时间仍使用 `app_state`。
 
 ## 2. 数据表
 
@@ -114,13 +114,13 @@
 
 ### `session_hours`
 
-迁移 9 的 UTC 整小时会话摘要按小时、插件、会话、模型、计价状态与币种区分，保存请求数、各 token、费用、最近时间，以及有耗时的请求的输出 token 合计与耗时合计（迁移 10）；更新、删除或替换请求时与原始行在同一事务增减。会话查询合并范围内的完整小时，两端不满一小时的部分仍从原始行读取；分组的标题与独立会话信息一起解析。此表不保存对话、工具参数或程序日志。
+迁移 9 的 UTC 整小时会话摘要按小时、插件、会话、模型、计价状态与币种区分，保存请求数、各 token、费用、最近时间、有耗时请求的输出 token 与耗时合计（迁移 10），以及首字合计与计数（迁移 18，同 `daily_rollup`）；更新、删除或替换请求时与原始行在同一事务增减。会话查询合并范围内的完整小时，两端不满一小时的部分仍从原始行读取；分组的标题与独立会话信息一起解析。此表不保存对话、工具参数或程序日志。
 
 ### `model_hours`
 
 迁移 16 的模型小时汇总为 `WITHOUT ROWID` 表。主键依次为 `bucket, plugin_id, provider_known, provider, model, effort, unpriced, currency`。`bucket` 是 UTC 整点的 Unix 毫秒，与 `session_hours` 一致；`provider_known` 记录 provider 是否非 NULL，使缺失与真实空串分开。provider、effort、currency 的 NULL 在键中写为空串；`unpriced` 取 `status <> 0`。
 
-每组保存请求数、input、cache_read、cache_write_5m、cache_write_1h、output、reasoning、整数费用（NULL 计零）、最近请求时间及有耗时请求的输出和耗时合计。插入、更新与删除明细时由触发器在同一事务维护；删除最近记录时通过索引重算该组最近时间。
+每组保存请求数、input、cache_read、cache_write_5m、cache_write_1h、output、reasoning、整数费用（NULL 计零）、最近请求时间、有耗时请求的输出和耗时合计，以及首字合计与计数（同 `daily_rollup`）。插入、更新与删除明细时由触发器在同一事务维护；删除最近记录时通过索引重算该组最近时间。
 
 模型列表及其思考等级合并查询范围内的完整 UTC 小时；不满一小时的首尾仍取明细，跨时区及不足一小时的区间不重复计数。带项目、会话或模型身份的下钻仍查明细。计价和显示口径不变，不存会话正文。
 
@@ -146,9 +146,10 @@
 | `requests` | INTEGER | 请求数 |
 | `input` … `reasoning` | INTEGER | 各 token 字段之和 |
 | `timed_output`、`timed_duration_ms` | INTEGER | 有耗时的请求的输出 token 合计与耗时合计（迁移 10），供计算平均速率 |
+| `timed_first_token_ms`、`first_token_requests` | INTEGER NOT NULL DEFAULT 0 | 有首字时间的请求的首字毫秒合计与请求数（迁移 18）；0 ms 计入分母，NULL 不计 |
 | `cost` | INTEGER | 金额之和 |
 
-主键为全部维度列。写线程在写入、替换、合并、重算请求的同一事务内增减；系统时区变化后按日期重建。
+主键为全部维度列。写线程在写入、替换、合并、重算请求的同一事务内增减；系统时区变化后按日期重建。模型（含思考等级）、项目与会话的平均首字时间均为所选范围内首字毫秒合计除以有首字的请求数，不平均各组的平均值；计数为零无值。只有实际计入的请求所属插件在推算来源集合中时，结果才标记为推算。独立计时补录与撤回同样增减相应汇总。
 
 ### `pricing_state`
 
@@ -249,6 +250,7 @@ language = "zh-CN"          # zh-CN（内置）或语言插件 id；所选插件
 theme = "system"            # system | light | dark
 usage_refresh_secs = 5      # 手动刷新间隔（本机用量，秒）：2 | 5 | 10 | 30 | 60
 autostart = false
+show_first_token = false    # 显示明细表首字列；不影响计时数据与抽屉
 
 [money]
 display = "USD"             # 展示币种（全体金额统一）：USD | CNY | EUR | JPY | GBP | HKD | TWD | KRW | SGD
@@ -281,6 +283,7 @@ automatic = false           # Windows 正式版自动安装偏好；每日构建
 [developer]
 unlocked = false            # 开发者设置已解锁（ui.md §4.6）
 tab_focus = false           # Tab 键切换焦点
+enhanced_readability = true # 增强可读性；关闭恢复原字色与字重
 simulate_update = false     # 模拟更新：把当前通道最新的发行版视为新版本
 tray_icon = "app"           # 托盘图标样式：app（应用图标）、battery（额度电池）
 log_days = 7                # 日志保留天数（含当天）：1 | 3 | 7 | 14 | 30

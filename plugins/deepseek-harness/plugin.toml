@@ -51,6 +51,10 @@ set = { selected_effort = { path = "/data/reasoningEffort" } }
 when = [{ path = "/type", eq = "request/header" }]
 set = { header_effort = { path = "/data/header/config/reasoningEffort" } }
 
+[[stream.rule]]
+when = [{ path = "/type", eq = "step/start" }]
+set = { step_started = { path = "/time" } }
+
 # 只有 data/usage 存在的助手消息是一次模型调用；输入不含缓存，缓存读写与输入互不重叠。
 [[stream.rule]]
 when = [
@@ -61,6 +65,11 @@ on_duplicate = "ignore"
 
 [stream.rule.emit]
 timestamp = { path = "/time", time = "unix_ms" }
+duration_ms = { elapsed = [{ ctx = "step_started", time = "unix_ms" }, { path = "/time", time = "unix_ms" }] }
+first_token_ms.elapsed = [
+  { ctx = "step_started", time = "unix_ms" },
+  { find = { path = "/data/stream" }, where = [{ any = [{ path = "/type", in = ["text-chunks", "reasoning-chunks"] }, { path = "/name", exists = true }] }], value = "/time0", time = "unix_ms" },
+]
 model = { path = "/data/message/source/model" }
 effort = { first = [{ ctx = "selected_effort" }, { ctx = "header_effort" }] }
 provider = { path = "/data/message/source/provider" }

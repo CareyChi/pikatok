@@ -96,6 +96,7 @@ export component TrayMenuWindow inherits Window {
     callback close_requested();
 
     in-out property <bool> tab_focus_enabled <=> FocusPolicy.tab_enabled;
+    in-out property <bool> enhanced_readability <=> Theme.enhanced_readability;
     private property <int> release-seq: FocusPolicy.release_seq;
     changed release-seq => { i-focus.focus(); }
     forward-focus: i-focus;

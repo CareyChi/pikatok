@@ -85,6 +85,15 @@ impl LoadedPlugin {
     }
 }
 
+/// 读取已校验清单的首字推算标记；未知插件和未声明标记的旧清单均返回 false。
+pub fn first_token_estimated(plugins: &[LoadedPlugin], plugin_id: &str) -> bool {
+    plugins
+        .iter()
+        .find(|plugin| plugin.id == plugin_id)
+        .and_then(|plugin| plugin.manifest.as_ref())
+        .is_some_and(|manifest| manifest.plugin.first_token_estimated)
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RegistryError {
     #[error("读取用户插件目录失败（{}）：{source}", path.display())]

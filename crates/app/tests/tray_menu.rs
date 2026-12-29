@@ -77,6 +77,52 @@ fn offscreen_menu() -> (TrayMenuWindow, Rc<MinimalSoftwareWindow>, Rc<Cell<u64>>
     (menu, window, time_ms)
 }
 
+#[test]
+fn readability_setting_switches_the_actual_text_palette_in_all_three_windows() {
+    use app::bridge::main_window::ui::{MainWindow, PanelWindow, Theme as AppTheme};
+
+    struct Windows;
+    impl Platform for Windows {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+    }
+    slint::platform::set_platform(Box::new(Windows)).unwrap();
+    let main = MainWindow::new().unwrap();
+    let panel = PanelWindow::new().unwrap();
+    let menu = TrayMenuWindow::new().unwrap();
+    let main_theme = main.global::<AppTheme>();
+    let panel_theme = panel.global::<AppTheme>();
+    let menu_theme = menu.global::<Theme>();
+    for enabled in [false, true] {
+        main.set_enhanced_readability(enabled);
+        panel.set_enhanced_readability(enabled);
+        menu.set_enhanced_readability(enabled);
+        for (actual, label, original) in [
+            (
+                main_theme.get_label_was_dim(),
+                main_theme.get_text_label(),
+                main_theme.get_outline_dim(),
+            ),
+            (
+                panel_theme.get_label_was_dim(),
+                panel_theme.get_text_label(),
+                panel_theme.get_outline_dim(),
+            ),
+            (
+                menu_theme.get_label_was_dim(),
+                menu_theme.get_text_label(),
+                menu_theme.get_outline_dim(),
+            ),
+        ] {
+            assert_eq!(actual, if enabled { label } else { original });
+            if enabled {
+                assert_ne!(actual, original);
+            }
+        }
+    }
+}
+
 fn press(window: &MinimalSoftwareWindow, key: impl Into<slint::SharedString>) {
     let text = key.into();
     window.dispatch_event(WindowEvent::KeyPressed { text: text.clone() });

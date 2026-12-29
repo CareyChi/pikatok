@@ -798,7 +798,10 @@ fn verify_summary_and_details(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<
     assert_eq!(detail.total_text.as_str(), "$0.244290");
     // 展示币种与价格表币种相同：不出现折合行（ui.md §4.3）
     assert_eq!(detail.converted_line.as_str(), "");
-    assert_eq!(detail.tier_line.as_str(), "238,412 > 200,000 → 第 2 档");
+    assert_eq!(
+        detail.tier_line.as_str(),
+        "238,412 > 200,000 → 整单按第 2 档计价"
+    );
     assert_eq!(data.get_formula_lines().row_count(), 4);
     shoot(&window, sw_win, shots, "ledger-drawer-priced");
 
@@ -1678,6 +1681,68 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     assert_loading_before_results(&data, old_count);
     wait_rows(&data, 3);
     assert_eq!(data.get_insert_seq(), insert_seq + 2);
+
+    // 8. 切换波次结束后 200 ms 内发生非切换刷新：未变化行保留 icon_replacement，变化行置为 false
+    data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Project);
+    wait_rows(&data, 4);
+    let wave_start = render_time();
+    let tick = |ms| {
+        RENDER_CLOCK.with(|v| v.set(Some((wave_start + Duration::from_millis(ms), None))));
+        slint::platform::update_timers_and_animations();
+    };
+    tick(0);
+    data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Model);
+    pump_until(|| !data.get_loading(), Duration::from_secs(5));
+    let mut elapsed = 0;
+    while data.get_revealing() && elapsed < 200 {
+        elapsed += 12;
+        tick(elapsed);
+    }
+    assert!(!data.get_revealing(), "切换波次应在 200 ms 内结束");
+    let row = |i| data.get_requests().row_data(i).unwrap();
+    assert!(
+        row(0).icon_replacement && row(1).icon_replacement && row(2).icon_replacement,
+        "切换波次结束后各行应标记 icon_replacement"
+    );
+    let old_row0_cost = row(0).cost_text;
+    write_records(
+        &db_path,
+        dir.path(),
+        vec![record(
+            600,
+            200,
+            "example-sonnet-4",
+            Some("/workspace/team-a/service-core"),
+            [100_000_000, 0, 0, 0],
+        )],
+    );
+    signals_tx
+        .send(ChangeSignal::Usage {
+            plugin_id: "example-alpha".into(),
+            days: BTreeSet::from([date(2026, 12, 7)]),
+        })
+        .unwrap();
+    pump_until(
+        || {
+            data.get_requests()
+                .row_data(0)
+                .is_some_and(|r| r.cost_text != old_row0_cost)
+        },
+        Duration::from_secs(5),
+    );
+    assert!(
+        !row(0).icon_replacement,
+        "内容变化的行应写入 icon_replacement = false"
+    );
+    assert!(
+        row(1).icon_replacement,
+        "内容未变化的行应保留 icon_replacement = true"
+    );
+    assert!(
+        row(2).icon_replacement,
+        "内容未变化的行应保留 icon_replacement = true"
+    );
+    RENDER_CLOCK.with(|v| v.set(Some((render_time(), Some(Instant::now())))));
 
     views.window_hidden();
     drop(views);
@@ -4629,6 +4694,13 @@ fn speed_and_first_token_column_and_drawer(sw: &Rc<MinimalSoftwareWindow>, shots
     store::rebuild_rollup(&mut conn, None, &TimeZone::system()).unwrap();
     drop(conn);
 
+    install_agent_plugins_with_rules(
+        &db_path,
+        dir.path(),
+        &["example-alpha"],
+        "first_token_estimated=true",
+    );
+    install_agent_plugins(&db_path, dir.path(), &["example-direct"]);
     let make = |id: u32,
                 offset: i64,
                 model: &str,
@@ -4642,6 +4714,9 @@ fn speed_and_first_token_column_and_drawer(sw: &Rc<MinimalSoftwareWindow>, shots
             Some("/workspace/speed-proj"),
             [1_000, 0, 0, output],
         );
+        if id == 2 {
+            r.plugin_id = "example-direct".into();
+        }
         r.duration_ms = duration_ms;
         r.first_token_ms = first_token_ms;
         r
@@ -4717,6 +4792,8 @@ fn speed_and_first_token_column_and_drawer(sw: &Rc<MinimalSoftwareWindow>, shots
         .expect("应有 example-sonnet-4 汇总行");
     assert_eq!(sonnet_row.speed_text.as_str(), "101");
     assert_eq!(sonnet_row.speed_unit.as_str(), "tok/s");
+    assert_eq!(sonnet_row.first_token_value.as_str(), "约1.3");
+    assert_eq!(sonnet_row.first_token_unit.as_str(), "s");
 
     let no_speed_row = model_rows
         .iter()
@@ -4724,6 +4801,31 @@ fn speed_and_first_token_column_and_drawer(sw: &Rc<MinimalSoftwareWindow>, shots
         .expect("应有 example-no-speed-model 汇总行");
     assert_eq!(no_speed_row.speed_text.as_str(), "—");
     assert_eq!(no_speed_row.speed_unit.as_str(), "");
+    assert_eq!(no_speed_row.first_token_value.as_str(), "—");
+    assert_eq!(no_speed_row.first_token_unit.as_str(), "");
+    assert!(!ledger_data.get_show_first_token());
+    ledger_data.set_show_first_token(true);
+    assert!(!ledger_data.get_loading());
+    assert_eq!(ledger_data.get_requests().row_count(), model_rows.len());
+
+    // 项目合并不同插件；会话按来源分开，不应把一个插件的推算标记扩散给另一组。
+    ledger_data.invoke_dimension_changed(UiDimension::Project);
+    wait_loaded(&window, &sw);
+    assert!(
+        ledger_data
+            .get_requests()
+            .iter()
+            .any(|r| r.row_kind == 0 && r.first_token_value == "约1.3")
+    );
+    ledger_data.invoke_dimension_changed(UiDimension::Session);
+    wait_loaded(&window, &sw);
+    let times: Vec<_> = ledger_data
+        .get_requests()
+        .iter()
+        .filter(|r| r.row_kind == 0)
+        .map(|r| r.first_token_value.to_string())
+        .collect();
+    assert!(times.iter().any(|v| v == "约850") && times.iter().any(|v| v == "1.8"));
 
     // 2. 请求维度：逐条显示速率与单位；缺耗时显示 "—"
     ledger_data.invoke_dimension_changed(UiDimension::Request);
@@ -4734,6 +4836,14 @@ fn speed_and_first_token_column_and_drawer(sw: &Rc<MinimalSoftwareWindow>, shots
         .filter(|r| r.row_kind == 1)
         .collect();
     assert_eq!(req_rows.len(), 4);
+    let first_tokens: Vec<_> = req_rows
+        .iter()
+        .map(|r| (r.first_token_value.as_str(), r.first_token_unit.as_str()))
+        .collect();
+    assert_eq!(
+        first_tokens,
+        [("约850", "ms"), ("1.8", "s"), ("—", ""), ("—", "")]
+    );
     assert_eq!(req_rows[0].speed_text.as_str(), "152");
     assert_eq!(req_rows[0].speed_unit.as_str(), "tok/s");
     assert_eq!(req_rows[1].speed_text.as_str(), "50");
@@ -4750,7 +4860,7 @@ fn speed_and_first_token_column_and_drawer(sw: &Rc<MinimalSoftwareWindow>, shots
     let detail = ledger_data.get_detail();
     assert_eq!(detail.speed_text.as_str(), "152");
     assert_eq!(detail.speed_unit.as_str(), "tok/s");
-    assert_eq!(detail.first_token_text.as_str(), "850 ms");
+    assert_eq!(detail.first_token_text.as_str(), "约850 ms");
     shoot(&window, &sw, shots, "ledger-speed-drawer");
 
     ledger_data.invoke_request_selected(req_rows[1].row_id);
@@ -4767,6 +4877,19 @@ fn speed_and_first_token_column_and_drawer(sw: &Rc<MinimalSoftwareWindow>, shots
     assert_eq!(detail.speed_unit.as_str(), "");
     assert_eq!(detail.first_token_text.as_str(), "—");
 
+    let en = plugin::parse_manifest(include_str!("../../../plugins/lang-en/plugin.toml"))
+        .unwrap()
+        .language
+        .unwrap();
+    app::i18n::apply(Some(en.messages));
+    ledger_data.invoke_request_selected(req_rows[0].row_id);
+    settle(&sw);
+    assert_eq!(
+        ledger_data.get_detail().first_token_text.as_str(),
+        "~850 ms"
+    );
+    assert_eq!(app::tr!("首字"), "TTFT");
+    app::i18n::apply(None);
     window.hide().unwrap();
 }
 
@@ -4987,6 +5110,9 @@ fn verify_columns_alignment_transitions_and_sidebar(sw: &Rc<MinimalSoftwareWindo
         if c.cw_right_w > 0.01 {
             ranges.push(("cw_right", c.cw_right_x, c.cw_right_w));
         }
+        if c.first_token_w > 0.01 {
+            ranges.push(("first_token", c.first_token_x, c.first_token_w));
+        }
         ranges.sort_by(|a, b| a.1.total_cmp(&b.1));
         for pair in ranges.windows(2) {
             let (n1, x1, w1) = pair[0];
@@ -4997,7 +5123,11 @@ fn verify_columns_alignment_transitions_and_sidebar(sw: &Rc<MinimalSoftwareWindo
                 x1 + w1
             );
         }
-        let speed_end = c.speed_x + c.speed_w;
+        let speed_end = if c.first_token_w > 0.01 {
+            c.first_token_x + c.first_token_w
+        } else {
+            c.speed_x + c.speed_w
+        };
         assert!(
             (speed_end - (win_w - theme.get_table_pad_right())).abs() <= 0.1,
             "{tag} width={win_w}: 速率右缘 {speed_end} 应等于 {}",
@@ -5034,6 +5164,19 @@ fn verify_columns_alignment_transitions_and_sidebar(sw: &Rc<MinimalSoftwareWindo
         assert!(c1085.cw_right_x + c1085.cw_right_w < c1085.output_x);
         assert!(c1085.output_x + c1085.output_w < c1085.speed_x);
         assert_no_overlap(&format!("{dim:?}"), &c1085, 1085.0);
+        assert_eq!(c1085.first_token_w, 0.0);
+        for width in [960.0, 1085.0] {
+            sw.set_size(LogicalSize::new(width, 640.0));
+            data.set_show_first_token(true);
+            settle(sw);
+            let with = window.get_columns();
+            assert_eq!(with.first_token_w, theme.get_table_first_token_width());
+            assert!(with.speed_x + with.speed_w < with.first_token_x);
+            assert_no_overlap("首字", &with, width);
+            data.set_show_first_token(false);
+            settle(sw);
+        }
+        assert_eq!(window.get_columns(), c1085);
 
         sw.set_size(LogicalSize::new(1800.0, 640.0));
         settle(sw);

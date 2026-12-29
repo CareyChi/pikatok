@@ -11,7 +11,7 @@ import { NumText } from "../../widgets/num_text.slint";
 import { Select } from "../../widgets/select.slint";
 import { Tag, TagTone } from "../../widgets/tag.slint";
 import { Toggle } from "../../widgets/toggle.slint";
-import { SectionHeading, FieldText, ErrorText } from "currency.slint";
+import { SubHeading, SectionHeading, FieldText, ErrorText } from "currency.slint";
 
 export enum PluginGroup {
     found,
@@ -252,14 +252,6 @@ component DimText inherits BodyText {
     color: Theme.text_dim;
 }
 
-export component SubHeading inherits CenterText {
-    color: Theme.text_mid;
-    font-size: Theme.font_size_sm;
-    font-family: Theme.font_ui;
-    font-weight: Theme.font_weight_strong;
-    overflow: elide;
-}
-
 component NumberText inherits NumText {
     color: Theme.text;
     font-size: Theme.font_size_sm;
@@ -295,7 +287,7 @@ component AccessLine inherits Rectangle {
 
         DimText {
             width: 72px;
-            color: Theme.text_label;
+            color: Theme.label_was_dim;
             text: root.label;
             wrap: no-wrap;
             overflow: elide;
@@ -1121,7 +1113,7 @@ component StreamList inherits VerticalLayout {
         spacing: Theme.space_8;
 
         DimText {
-            color: Theme.text_label;
+            color: Theme.label_was_dim;
             horizontal-stretch: 1;
             min-width: 64px;
             text: @tr("数据流");
@@ -1129,25 +1121,25 @@ component StreamList inherits VerticalLayout {
             overflow: elide;
         }
         DimText {
-            color: Theme.text_label;
+            color: Theme.label_was_dim;
             width: 64px;
             text: @tr("文件");
             horizontal-alignment: right;
         }
         DimText {
-            color: Theme.text_label;
+            color: Theme.label_was_dim;
             width: 88px;
             text: @tr("请求");
             horizontal-alignment: right;
         }
         DimText {
-            color: Theme.text_label;
+            color: Theme.label_was_dim;
             width: 64px;
             text: @tr("解析失败");
             horizontal-alignment: right;
         }
         DimText {
-            color: Theme.text_label;
+            color: Theme.label_was_dim;
             width: 136px;
             text: @tr("最近读取");
             horizontal-alignment: right;
@@ -1305,7 +1297,7 @@ export component PluginList inherits VerticalLayout {
                     : item.group == PluginGroup.missing ? @tr("未安装")
                     : item.group == PluginGroup.language ? @tr("语言包")
                     : @tr("加载失败");
-                color: item.group == PluginGroup.failed ? Theme.low_text : Theme.text_mid;
+                color: item.group == PluginGroup.failed ? Theme.low_text : Theme.mid_was_dim;
             }
         }
         slot := Rectangle {

@@ -26,7 +26,7 @@ use store::{ChangeSignal, DateRange};
 
 use super::{
     ui::{
-        AboutData, AlertsData, AppearanceData, CurrencyData, DeveloperData, MainWindow,
+        AboutData, AlertsData, AppearanceData, CurrencyData, DeveloperData, LedgerData, MainWindow,
         RefreshData, StartupData, StorageData, StoragePurgeState, Theme, ThemeMode,
     },
     views::{SharedSettings, ViewContext, ViewModule},
@@ -409,6 +409,10 @@ impl GeneralSettings {
         let initial = context.settings.get();
         window.set_peak_pricing(initial.pricing.peak_pricing);
         window.set_tab_focus_enabled(initial.developer.tab_focus);
+        window.set_enhanced_readability(initial.developer.enhanced_readability);
+        window
+            .global::<LedgerData>()
+            .set_show_first_token(initial.general.show_first_token);
 
         // 主题改动立即作用于主窗口，设置页的选项同步显示
         let weak_window = context.window.clone();
@@ -419,6 +423,10 @@ impl GeneralSettings {
                 project_about_settings(&window, settings);
                 window.set_peak_pricing(settings.pricing.peak_pricing);
                 window.set_tab_focus_enabled(settings.developer.tab_focus);
+                window.set_enhanced_readability(settings.developer.enhanced_readability);
+                window
+                    .global::<LedgerData>()
+                    .set_show_first_token(settings.general.show_first_token);
             }
         });
 
@@ -451,6 +459,24 @@ impl GeneralSettings {
             .global::<AppearanceData>()
             .on_theme_selected(move |index| {
                 with(&this, |module, window| module.select_theme(window, index));
+            });
+
+        let this = weak.clone();
+        window
+            .global::<AppearanceData>()
+            .on_show_first_token_toggled(move |enable| {
+                with(&this, |module, window| {
+                    module.toggle_show_first_token(window, enable);
+                });
+            });
+
+        let this = weak.clone();
+        window
+            .global::<DeveloperData>()
+            .on_enhanced_readability_toggled(move |enable| {
+                with(&this, |module, window| {
+                    module.toggle_enhanced_readability(window, enable);
+                });
             });
 
         let this = weak.clone();
@@ -714,6 +740,42 @@ impl GeneralSettings {
             days: current.log_days,
             max_mb: current.log_max_mb,
         });
+    }
+
+    fn toggle_enhanced_readability(&mut self, window: &MainWindow, enable: bool) {
+        let failed = if self.file_broken {
+            true
+        } else {
+            self.save(|settings| settings.developer.enhanced_readability = enable)
+        };
+        if failed {
+            window
+                .global::<DeveloperData>()
+                .set_enhanced_readability(!enable);
+            self.file_save_failed = true;
+            show_file_save(window, true);
+        } else {
+            window.set_enhanced_readability(enable);
+            window.global::<DeveloperData>().set_save_failed(false);
+        }
+    }
+
+    fn toggle_show_first_token(&mut self, window: &MainWindow, enable: bool) {
+        let failed = if self.file_broken {
+            true
+        } else {
+            self.save(|settings| settings.general.show_first_token = enable)
+        };
+        if failed {
+            window
+                .global::<AppearanceData>()
+                .set_show_first_token(!enable);
+            self.file_save_failed = true;
+            show_file_save(window, true);
+        } else {
+            window.global::<LedgerData>().set_show_first_token(enable);
+            window.global::<AppearanceData>().set_save_failed(false);
+        }
     }
 
     /// 切换 Tab 键切换焦点；保存失败时开关滑回。
@@ -1019,6 +1081,7 @@ impl ViewModule for GeneralSettings {
 
         let appearance = window.global::<AppearanceData>();
         show_theme_index(&window, settings.general.theme);
+        appearance.set_show_first_token(settings.general.show_first_token);
         appearance.set_save_failed(self.file_save_failed);
         self.show_languages(&window);
 
@@ -1048,6 +1111,7 @@ impl ViewModule for GeneralSettings {
         developer.set_log_days_index(log_days_index(settings.developer.log_days));
         developer.set_log_max_mb_index(log_max_mb_index(settings.developer.log_max_mb));
         developer.set_tab_focus(settings.developer.tab_focus);
+        developer.set_enhanced_readability(settings.developer.enhanced_readability);
         developer.set_tray_icon_index(tray_icon_index(settings.developer.tray_icon));
         developer.set_save_failed(self.file_save_failed);
 

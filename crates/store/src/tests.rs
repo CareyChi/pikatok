@@ -232,11 +232,10 @@ fn quota_observation_preserves_v17_and_removes_only_withdrawn_active_items() {
     .unwrap();
     drop(db);
     let mut db = open(dir.db()).unwrap();
-    assert_eq!(crate::MIGRATIONS.len(), 17);
     assert_eq!(
         db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
             .unwrap(),
-        17
+        crate::MIGRATIONS.len() as i64
     );
     let items = |db: &Connection| {
         crate::query_quota_snapshots(db, 1)
@@ -309,7 +308,7 @@ fn upgrades_from_v1_and_creates_pricing_state() {
 }
 
 #[test]
-fn upgrades_back_up_existing_data_and_keep_three_versions() {
+fn upgrades_back_up_existing_data_and_keep_one_version() {
     let dir = TestDir::new();
     let mut connection = Connection::open(dir.db()).unwrap();
     connection
@@ -324,12 +323,21 @@ fn upgrades_back_up_existing_data_and_keep_three_versions() {
         "CREATE TABLE three (id INTEGER);",
         "CREATE TABLE four (id INTEGER);",
     ];
-    for count in 1..=4 {
+    for count in 1..=3 {
         migrate(&mut connection, &dir.db(), &migrations[..count]).unwrap();
     }
     let backup_dir = dir.0.join("backups");
-    assert!(!backup_dir.join("pikatok-v0.db").exists());
-    for version in 1..=3 {
+    fs::write(backup_dir.join("pikatok-v0.db"), b"old").unwrap();
+    fs::write(backup_dir.join("pikatok-v1.db"), b"old").unwrap();
+    fs::write(backup_dir.join("pikatok-v99.db"), b"old newer version").unwrap();
+    fs::write(backup_dir.join("other.db"), b"unrelated").unwrap();
+    migrate(&mut connection, &dir.db(), &migrations[..4]).unwrap();
+    for version in 0..=2 {
+        assert!(!backup_dir.join(format!("pikatok-v{version}.db")).exists());
+    }
+    assert!(!backup_dir.join("pikatok-v99.db").exists());
+    assert_eq!(fs::read(backup_dir.join("other.db")).unwrap(), b"unrelated");
+    for version in 3..=3 {
         let backup = Connection::open(backup_dir.join(format!("pikatok-v{version}.db"))).unwrap();
         let saved_version: i64 = backup
             .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -340,7 +348,7 @@ fn upgrades_back_up_existing_data_and_keep_three_versions() {
         assert_eq!(saved_version, version);
         assert_eq!(value, "kept");
     }
-    assert_eq!(fs::read_dir(backup_dir).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(backup_dir).unwrap().count(), 2);
 }
 
 #[test]
@@ -853,4 +861,41 @@ fn upgrade_from_v9_adds_timing_columns_and_preserves_existing_rows() {
         )
         .unwrap();
     assert_eq!(usage_digest.as_deref(), Some("keep-usage"));
+}
+
+#[test]
+fn v18_backfills_only_first_token_samples_in_stored_local_days() {
+    let dir = TestDir::new();
+    let mut db = Connection::open(dir.db()).unwrap();
+    migrate(&mut db, &dir.db(), &crate::MIGRATIONS[..17]).unwrap();
+    db.execute_batch(
+        "INSERT INTO app_state(key,value) VALUES('rollup_tz','America/Los_Angeles');
+         INSERT INTO files(id,plugin_id,stream_id,path,file_key,size,mtime,offset,bad_records,inapplicable,read_at)
+           VALUES(1,'alpha','s','a','k',0,0,0,0,0,0);
+         INSERT INTO usage_events(plugin_id,file_id,dedup,ts,model,session,effort,subagent,granularity,
+          input,cache_read,cache_write_5m,cache_write_1h,output,reasoning,status,cost,currency,first_token_ms)
+           VALUES('alpha',1,x'01',-1,'m','s','low',0,0,1,0,0,0,1,0,0,12,'USD',0),
+                 ('alpha',1,x'02',0,'m','s','low',0,0,1,0,0,0,1,0,0,12,'USD',120),
+                 ('alpha',1,x'03',7,'m','s','high',0,0,1,0,0,0,1,0,0,12,'USD',NULL);
+         INSERT INTO daily_rollup(day,plugin_id,model,project_id,status,tier,currency,requests,
+             input,cache_read,cache_write_5m,cache_write_1h,output,reasoning,cost)
+           VALUES('1969-12-31','alpha','m',0,0,-1,'USD',3,3,0,0,0,3,0,36);",
+    ).unwrap();
+    migrate(&mut db, &dir.db(), crate::MIGRATIONS).unwrap();
+    let totals = |table: &str, db: &Connection| {
+        db.query_row(
+            &format!("SELECT SUM(timed_first_token_ms),SUM(first_token_requests),SUM(requests),SUM(cost) FROM {table}"),
+            [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?))
+        ).unwrap()
+    };
+    for table in ["daily_rollup", "model_hours", "session_hours"] {
+        assert_eq!(totals(table, &db), (120, 2, 3, 36));
+    }
+    let tz = jiff::tz::TimeZone::get("America/Los_Angeles").unwrap();
+    crate::rebuild_rollup(&mut db, None, &tz).unwrap();
+    assert_eq!(totals("daily_rollup", &db), (120, 2, 3, 36));
+    let day: String = db
+        .query_row("SELECT day FROM daily_rollup", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(day, "1969-12-31");
 }

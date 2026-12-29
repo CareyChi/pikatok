@@ -11,7 +11,7 @@ mod registry;
 pub use registry::{
     BuiltinPlugin, LoadedPlugin, PluginDigests, PluginLoadError, PluginSource, PluginStateRow,
     PluginStatus, RegistryError, RereadAction, compare_digests, enable_explicit_builtins,
-    load_plugins,
+    first_token_estimated, load_plugins,
 };
 mod roots;
 pub use roots::{
@@ -90,6 +90,9 @@ pub struct PluginInfo {
     /// 单色图标按主题文字色显示；未声明时保留图标原色。
     #[serde(default)]
     pub icon_monochrome: bool,
+    /// 首字时间是否由插件推算；仅用于展示，不逐条写入账本。
+    #[serde(default)]
+    pub first_token_estimated: bool,
     pub version: String,
     pub kind: PluginKind,
     pub homepage: Option<String>,

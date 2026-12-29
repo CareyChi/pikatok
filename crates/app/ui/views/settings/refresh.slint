@@ -2,7 +2,7 @@
 // 数据与回调放在 RefreshData，由 src/bridge/main_window/general.rs 接入。
 import { Theme } from "../../theme.slint";
 import { Select } from "../../widgets/select.slint";
-import { SectionHeading, FieldRow, ErrorText } from "currency.slint";
+import { SubHeading, FieldRow, ErrorText } from "currency.slint";
 
 export global RefreshData {
     // 手动刷新间隔（开发者分段）的选项序号：0 为 2 秒，1 为 5 秒（缺省），2 为 10 秒，3 为 30 秒，4 为 60 秒
@@ -24,7 +24,7 @@ export component RefreshSection inherits VerticalLayout {
         @tr("30 分钟"), @tr("60 分钟"), @tr("仅手动"),
     ];
 
-    SectionHeading {
+    SubHeading {
         text: @tr("刷新");
     }
 

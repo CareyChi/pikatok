@@ -563,7 +563,7 @@ component FilterHeader {
             height: parent.height;
             visible: root.peak-show-label;
             text: @tr("峰谷计价");
-            color: Theme.text_mid;
+            color: Theme.mid_was_dim;
             font-size: Theme.font_size_lg;
             font-family: Theme.font_ui;
         }
@@ -772,11 +772,7 @@ export component MainWindow inherits Window {
     function sync_color_scheme() {
         Palette.color-scheme = root.theme_dark ? ColorScheme.dark : ColorScheme.light;
     }
-    // 两行紧贴同一窗口左缘；读取导航按钮外框，不重复估算当前语言的文字宽度。
-    private property <length> pricing-right: nav-pricing.x + nav-pricing.width;
-    changed pricing-right => { ClientBarData.all_button_width = root.pricing-right; }
     init => {
-        ClientBarData.all_button_width = root.pricing-right;
         root.sync_color_scheme();
     }
     changed theme_dark => {
@@ -817,6 +813,7 @@ export component MainWindow inherits Window {
 
     // Tab 切换焦点开关（默认关闭）
     in-out property <bool> tab_focus_enabled <=> FocusPolicy.tab_enabled;
+    in-out property <bool> enhanced_readability <=> Theme.enhanced_readability;
 
     // 指针点按后焦点回到快捷键层；对话框打开时由对话框自己取回
     private property <int> release_seq: FocusPolicy.release_seq;

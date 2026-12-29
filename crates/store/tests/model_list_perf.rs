@@ -110,6 +110,7 @@ fn detail_reference(
             } else {
                 BTreeMap::from([(id.plugin_id.clone(), sum)])
             },
+            first_token: Default::default(),
             key: UsageGroupKey::Model(id),
             session_title: None,
             session_plugin: None,
@@ -139,6 +140,7 @@ fn detail_reference(
     let mut levels = Vec::new();
     while let Some(r) = rows.next()? {
         levels.push(ModelEffort {
+            first_token: Default::default(),
             identity: identity(r)?,
             effort: r.get(3)?,
             tokens: r.get(4)?,

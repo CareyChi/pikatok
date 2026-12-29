@@ -1,0 +1,7 @@
+{"type":"session","id":"fixture-stream"}
+{"type":"step/start","time":1767225601000}
+{"type":"assistant/message","time":1767225605000,"data":{"message":{"id":"fixture-1","source":{"model":"fixture-orbit"}},"stream":[{"type":"status","time0":1767225601005},{"type":"text-chunks","time0":1767225601250},{"type":"text-chunks","time0":1767225601340}],"usage":{"inputTokens":21,"outputTokens":6}}}
+{"type":"step/start","time":1767225610000}
+{"type":"assistant/message","time":1767225614000,"data":{"message":{"id":"fixture-2","source":{"model":"fixture-orbit"}},"stream":[{"type":"status","time0":1767225610005},{"type":"reasoning-chunks","time0":1767225611000},{"type":"text-chunks","time0":1767225611090}],"usage":{"inputTokens":22,"outputTokens":7}}}
+{"type":"step/start","time":1767225620000}
+{"type":"assistant/message","time":1767225628000,"data":{"message":{"id":"fixture-3","source":{"model":"fixture-orbit"}},"stream":[{"type":"status","time0":1767225620005},{"type":"tool","name":"example","time0":1767225622500},{"type":"text-chunks","time0":1767225622590}],"usage":{"inputTokens":23,"outputTokens":8}}}

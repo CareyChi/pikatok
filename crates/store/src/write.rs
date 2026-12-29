@@ -246,8 +246,8 @@ pub(crate) fn write_usage_group_with_target(
             let (old, orig_file, old_mask) = match rows.next()? {
                 Some(row) => (
                     Some(Contribution::read(row, 0)?),
-                    row.get::<_, i64>(15)?,
                     row.get::<_, i64>(16)?,
+                    row.get::<_, i64>(17)?,
                 ),
                 None => (None, file_id, 0),
             };
@@ -268,7 +268,7 @@ pub(crate) fn write_usage_group_with_target(
                     DuplicatePolicy::Replace => skip = original_later,
                     DuplicatePolicy::Max if original_later => {
                         let sql = format!(
-                            "SELECT {CONTRIBUTION_COLUMNS},usage_events.id,stream_id,dedup,provider,service_tier,session,projects.path,subagent,granularity,reported_cost,reported_currency,session_title,effort,first_token_ms FROM usage_events JOIN files ON files.id=file_id LEFT JOIN projects ON projects.id=project_id WHERE usage_events.plugin_id=?1 AND dedup=?2"
+                            "SELECT {CONTRIBUTION_COLUMNS},usage_events.id,stream_id,dedup,provider,service_tier,session,projects.path,subagent,granularity,reported_cost,reported_currency,session_title,effort FROM usage_events JOIN files ON files.id=file_id LEFT JOIN projects ON projects.id=project_id WHERE usage_events.plugin_id=?1 AND dedup=?2"
                         );
                         let mut stmt = tx.prepare_cached(&sql)?;
                         let mut rows = stmt.query(params![record.plugin_id, record.dedup])?;
@@ -377,6 +377,7 @@ pub(crate) fn write_usage_group_with_target(
                 tokens: record.tokens.clone(),
                 cost: price.cost.map(|money| money.nano),
                 duration_ms: timing.duration,
+                first_token_ms: timing.first,
             };
             let day = item.day(tz);
             rollup.add(&item, day)?;
@@ -909,7 +910,7 @@ fn reprice_events(
             .prepare_cached(&format!(
                 "SELECT {CONTRIBUTION_COLUMNS}, usage_events.id, stream_id, dedup, provider, service_tier,
                         session, projects.path, subagent, granularity, reported_cost, reported_currency,
-                        usage_events.session_title, usage_events.effort, usage_events.first_token_ms
+                        usage_events.session_title, usage_events.effort
                  FROM usage_events
                  JOIN files ON files.id = file_id
                  LEFT JOIN projects ON projects.id = project_id
@@ -947,12 +948,12 @@ fn reprice_events(
 
 fn read_for_reprice(row: &Row<'_>) -> Result<(i64, Contribution, UsageRecord), StoreError> {
     let item = Contribution::read(row, 0)?;
-    let granularity = match row.get::<_, i64>(23)? {
+    let granularity = match row.get::<_, i64>(24)? {
         0 => Granularity::Request,
         1 => Granularity::Aggregate,
         _ => return Err(StoreError::InvalidStoredValue("granularity")),
     };
-    let reported_cost = match (row.get(24)?, row.get::<_, Option<String>>(25)?.as_deref()) {
+    let reported_cost = match (row.get(25)?, row.get::<_, Option<String>>(26)?.as_deref()) {
         (None, None) => None,
         (Some(nano), Some("USD")) => Some(Money {
             nano,
@@ -970,26 +971,26 @@ fn read_for_reprice(row: &Row<'_>) -> Result<(i64, Contribution, UsageRecord), S
     };
     let record = UsageRecord {
         plugin_id: item.plugin_id.clone(),
-        stream_id: row.get(16)?,
-        dedup: row.get(17)?,
+        stream_id: row.get(17)?,
+        dedup: row.get(18)?,
         // 去重组成仅供样本与开发工具使用，数据库只保存摘要。
         dedup_parts: Vec::new(),
         ts: item.ts,
         model: item.model.clone(),
-        provider: row.get(18)?,
-        service_tier: row.get::<_, String>(19)?.parse()?,
-        session: row.get(20)?,
-        session_title: row.get(26)?,
-        effort: row.get(27)?,
-        cwd: row.get(21)?,
-        subagent: row.get(22)?,
+        provider: row.get(19)?,
+        service_tier: row.get::<_, String>(20)?.parse()?,
+        session: row.get(21)?,
+        session_title: row.get(27)?,
+        effort: row.get(28)?,
+        cwd: row.get(22)?,
+        subagent: row.get(23)?,
         granularity,
         tokens: item.tokens.clone(),
         reported_cost,
         duration_ms: item.duration_ms,
-        first_token_ms: row.get(28)?,
+        first_token_ms: item.first_token_ms,
     };
-    Ok((row.get(15)?, item, record))
+    Ok((row.get(16)?, item, record))
 }
 
 pub(crate) fn set_update_notice(

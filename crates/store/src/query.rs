@@ -38,7 +38,7 @@ pub struct DateRange {
 
 const ROLLUP_COLUMNS: &str = "day, plugin_id, model, project_id, status, tier, currency, requests, \
      input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, cost, \
-     timed_output, timed_duration_ms";
+     timed_output, timed_duration_ms, timed_first_token_ms, first_token_requests";
 
 /// 汇总类查询的时间范围，即半开区间 `[start, end)`：其中的整日读 `daily_rollup`，首尾不足
 /// 整日的部分按请求时间读 `usage_events`。[`DateRange`] 可直接转换为整日范围。
@@ -155,7 +155,8 @@ impl UsageRange {
                         IFNULL(currency, ''), 1, input, cache_read, cache_write_5m,
                         cache_write_1h, output, reasoning, IFNULL(cost, 0),
                         CASE WHEN duration_ms > 0 THEN output ELSE 0 END,
-                        CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END
+                        CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END,
+                        ifnull(first_token_ms,0), first_token_ms IS NOT NULL
                  FROM usage_events
                  WHERE ts >= {start} AND ts < {end}
                    AND ({plugin} IS NULL OR plugin_id = {plugin})"
@@ -324,6 +325,28 @@ pub enum UsageGroupKey {
     Session(Option<String>),
 }
 
+/// 只记录参与首字平均值的来源；缺失不是零，零毫秒本身是有效样本。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FirstTokenStats {
+    pub timed_first_token_ms: u64,
+    pub first_token_requests: u64,
+    pub plugin_ids: BTreeSet<String>,
+}
+
+impl FirstTokenStats {
+    pub(crate) fn single(ms: u64, count: u64, plugin: &str) -> Self {
+        Self {
+            timed_first_token_ms: ms,
+            first_token_requests: count,
+            plugin_ids: if count == 0 {
+                BTreeSet::new()
+            } else {
+                BTreeSet::from([plugin.to_owned()])
+            },
+        }
+    }
+}
+
 /// 用量汇总中的一组。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageGroup {
@@ -344,6 +367,7 @@ pub struct UsageGroup {
     pub timed_output: u64,
     /// 本组有耗时的请求的耗时毫秒合计；没有有耗时的请求时为 0。
     pub timed_duration_ms: u64,
+    pub first_token: FirstTokenStats,
 }
 
 /// 账本与会话列表的筛选条件。
@@ -428,6 +452,7 @@ pub struct SessionSummary {
     pub unpriced_requests: u64,
     pub timed_output: u64,
     pub timed_duration_ms: u64,
+    pub first_token: FirstTokenStats,
 }
 
 /// 会话分组分页结果。
@@ -775,14 +800,16 @@ pub fn query_usage_groups(
          SELECT {key_column}, {path_column}, (r.status <> 0), r.currency,
                 SUM(r.requests), SUM(r.input), SUM(r.cache_read), SUM(r.cache_write_5m),
                 SUM(r.cache_write_1h), SUM(r.output), SUM(r.reasoning), SUM(r.cost),
-                SUM(r.timed_output), SUM(r.timed_duration_ms)
+                SUM(r.timed_output), SUM(r.timed_duration_ms),
+                SUM(r.timed_first_token_ms), SUM(r.first_token_requests), r.plugin_id
          FROM usage_rows r
          LEFT JOIN projects p ON p.id = r.project_id
          {status_condition}
-         GROUP BY {key_column}, (r.status <> 0), r.currency"
+         GROUP BY {key_column}, (r.status <> 0), r.currency, r.plugin_id"
     ))?;
     let mut rows = statement.query(params_from_iter(values))?;
-    let mut groups: BTreeMap<UsageGroupKey, (UsageTotals, u64, u64, u64)> = BTreeMap::new();
+    let mut groups: BTreeMap<UsageGroupKey, (UsageTotals, u64, u64, u64, FirstTokenStats)> =
+        BTreeMap::new();
     while let Some(row) = rows.next()? {
         let key = match dimension {
             UsageDimension::Model => unreachable!("模型维度在上方已提前返回"),
@@ -804,7 +831,7 @@ pub fn query_usage_groups(
         let cost: i64 = row.get(11)?;
         let timed_output = non_negative_u64(row.get(12)?, "timed_output")?;
         let timed_duration_ms = non_negative_u64(row.get(13)?, "timed_duration_ms")?;
-        let (totals, unpriced_requests, group_timed_output, group_timed_duration_ms) =
+        let (totals, unpriced_requests, group_timed_output, group_timed_duration_ms, first) =
             groups.entry(key).or_default();
         totals.add_rollup_row(requests, &tokens, &currency, cost)?;
         *group_timed_output = group_timed_output
@@ -813,6 +840,19 @@ pub fn query_usage_groups(
         *group_timed_duration_ms = group_timed_duration_ms
             .checked_add(timed_duration_ms)
             .ok_or(ModelError::Overflow)?;
+        let ms = non_negative_u64(row.get(14)?, "timed_first_token_ms")?;
+        let count = non_negative_u64(row.get(15)?, "first_token_requests")?;
+        first.timed_first_token_ms = first
+            .timed_first_token_ms
+            .checked_add(ms)
+            .ok_or(ModelError::Overflow)?;
+        first.first_token_requests = first
+            .first_token_requests
+            .checked_add(count)
+            .ok_or(ModelError::Overflow)?;
+        if count != 0 {
+            first.plugin_ids.insert(row.get(16)?);
+        }
         if unpriced {
             // 不超过刚做过溢出检查的请求总数。
             *unpriced_requests += requests;
@@ -823,7 +863,7 @@ pub fn query_usage_groups(
     groups
         .into_iter()
         .map(
-            |(key, (totals, unpriced_requests, timed_output, timed_duration_ms))| {
+            |(key, (totals, unpriced_requests, timed_output, timed_duration_ms, first_token))| {
                 let mut filter = LedgerFilter {
                     start: Some(start),
                     end: Some(end),
@@ -865,6 +905,7 @@ pub fn query_usage_groups(
                     last_ts: Timestamp::from_millisecond(last_ts)?,
                     timed_output,
                     timed_duration_ms,
+                    first_token,
                 })
             },
         )
@@ -907,19 +948,19 @@ pub(crate) fn session_usage_rows(
     if !full.is_empty() {
         let a = push_param(&mut values, full.start.into());
         let b = push_param(&mut values, full.end.into());
-        branches.push(format!("SELECT CASE known WHEN 1 THEN plugin_id END, CASE known WHEN 1 THEN session END, model, unpriced, currency, requests, input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, cost, last_ts, timed_output, timed_duration_ms FROM session_hours WHERE bucket >= {a} AND bucket < {b}{}", extra(" AND unpriced = 1")));
+        branches.push(format!("SELECT CASE known WHEN 1 THEN plugin_id END, CASE known WHEN 1 THEN session END, model, unpriced, currency, requests, input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, cost, last_ts, timed_output, timed_duration_ms, timed_first_token_ms, first_token_requests, plugin_id FROM session_hours WHERE bucket >= {a} AND bucket < {b}{}", extra(" AND unpriced = 1")));
     }
     for edge in [left, right].into_iter().filter(|r| !r.is_empty()) {
         let a = push_param(&mut values, edge.start.into());
         let b = push_param(&mut values, edge.end.into());
-        branches.push(format!("SELECT CASE WHEN session IS NOT NULL THEN plugin_id END, session, model, status <> 0, IFNULL(currency,''), 1, input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, IFNULL(cost,0), ts, CASE WHEN duration_ms > 0 THEN output ELSE 0 END, CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END FROM usage_events WHERE ts >= {a} AND ts < {b}{}", extra(" AND status <> 0")));
+        branches.push(format!("SELECT CASE WHEN session IS NOT NULL THEN plugin_id END, session, model, status <> 0, IFNULL(currency,''), 1, input, cache_read, cache_write_5m, cache_write_1h, output, reasoning, IFNULL(cost,0), ts, CASE WHEN duration_ms > 0 THEN output ELSE 0 END, CASE WHEN duration_ms > 0 THEN duration_ms ELSE 0 END, ifnull(first_token_ms,0), first_token_ms IS NOT NULL, plugin_id FROM usage_events WHERE ts >= {a} AND ts < {b}{}", extra(" AND status <> 0")));
     }
     if branches.is_empty() {
-        branches.push("SELECT NULL,NULL,'',0,'',0,0,0,0,0,0,0,0,0,0,0 WHERE 0".into());
+        branches.push("SELECT NULL,NULL,'',0,'',0,0,0,0,0,0,0,0,0,0,0,0,0,NULL WHERE 0".into());
     }
     (
         format!(
-            "WITH RECURSIVE session_rows(plugin_id,session,model,unpriced,currency,requests,input,cache_read,cache_write_5m,cache_write_1h,output,reasoning,cost,last_ts,timed_output,timed_duration_ms) AS ({})",
+            "WITH RECURSIVE session_rows(plugin_id,session,model,unpriced,currency,requests,input,cache_read,cache_write_5m,cache_write_1h,output,reasoning,cost,last_ts,timed_output,timed_duration_ms,timed_first_token_ms,first_token_requests,source_plugin) AS ({})",
             branches.join(" UNION ALL ")
         ),
         values,
@@ -953,7 +994,9 @@ fn query_session_usage_groups(
                   SUM(CASE WHEN currency='CNY' THEN cost ELSE 0 END) cny,
                   SUM(CASE WHEN unpriced THEN requests ELSE 0 END) unp,MAX(last_ts) ts,
                   MAX(currency NOT IN ('','USD','CNY') OR (currency='' AND cost<>0)) bad,
-                  SUM(timed_output) timed,SUM(timed_duration_ms) duration
+                  SUM(timed_output) timed,SUM(timed_duration_ms) duration,
+                  SUM(timed_first_token_ms) first_ms,SUM(first_token_requests) first_n,
+                  json_group_array(DISTINCT source_plugin) FILTER (WHERE first_token_requests > 0) first_sources
            FROM session_rows GROUP BY plugin_id,session
          ), needed(plugin_id,session) AS (
            SELECT plugin_id,session FROM groups UNION
@@ -961,7 +1004,7 @@ fn query_session_usage_groups(
          )
          SELECT k.session,g.n,g.i,g.cr,g.cw5,g.cw1,g.o,g.r,g.usd,g.cny,g.unp,g.ts,g.bad,
                 {best_title},
-                g.timed,g.duration,k.plugin_id,i.prompt,i.parent
+                g.timed,g.duration,k.plugin_id,i.prompt,i.parent,g.first_ms,g.first_n,g.first_sources
          FROM needed k LEFT JOIN groups g ON g.plugin_id IS k.plugin_id AND g.session IS k.session
          {name_joins}
          ORDER BY k.session,k.plugin_id",
@@ -1003,6 +1046,11 @@ fn query_session_usage_groups(
             last_ts: Timestamp::from_millisecond(r.get(11)?)?,
             timed_output: non_negative_u64(r.get(14)?, "timed_output")?,
             timed_duration_ms: non_negative_u64(r.get(15)?, "timed_duration_ms")?,
+            first_token: FirstTokenStats {
+                timed_first_token_ms: r.get(19)?,
+                first_token_requests: r.get(20)?,
+                plugin_ids: serde_json::from_str(&r.get::<_, String>(21)?)?,
+            },
         });
     }
     for g in &mut groups {
@@ -1255,7 +1303,8 @@ pub fn query_sessions_page(
                 SUM(CASE WHEN u.tier >= 1 THEN 1 ELSE 0 END) AS high_tier_requests,
                 SUM(CASE WHEN u.status <> 0 THEN 1 ELSE 0 END) AS unpriced_requests,
                 SUM(CASE WHEN u.duration_ms > 0 THEN u.output ELSE 0 END) AS timed_output,
-                SUM(CASE WHEN u.duration_ms > 0 THEN u.duration_ms ELSE 0 END) AS timed_duration_ms
+                SUM(CASE WHEN u.duration_ms > 0 THEN u.duration_ms ELSE 0 END) AS timed_duration_ms,
+                SUM(ifnull(u.first_token_ms,0)) AS first_ms,COUNT(u.first_token_ms) AS first_n
          FROM usage_events u",
     );
     if !conditions.is_empty() {
@@ -1285,7 +1334,7 @@ pub fn query_sessions_page(
         "SELECT s.plugin_id, s.session, s.started_at, s.ended_at, s.project_id, p.path,
                 s.requests, s.input, s.cache_read, s.cache_write_5m, s.cache_write_1h,
                 s.output, s.reasoning, s.usd_nano, s.cny_nano, s.bad_currency,
-                s.high_tier_requests, s.unpriced_requests, s.timed_output, s.timed_duration_ms
+                s.high_tier_requests, s.unpriced_requests, s.timed_output, s.timed_duration_ms, s.first_ms, s.first_n
          FROM ({inner}) s
          LEFT JOIN projects p ON p.id = s.project_id"
     );
@@ -1718,6 +1767,7 @@ fn read_session_row(row: &Row<'_>) -> Result<SessionSummary, StoreError> {
         unpriced_requests: non_negative_u64(row.get(17)?, "unpriced_requests")?,
         timed_output: non_negative_u64(row.get(18)?, "timed_output")?,
         timed_duration_ms: non_negative_u64(row.get(19)?, "timed_duration_ms")?,
+        first_token: FirstTokenStats::single(row.get(20)?, row.get(21)?, &row.get::<_, String>(0)?),
     })
 }
 

@@ -1209,6 +1209,7 @@ fn verify(screen: &Screen, scale: f32, mode: ThemeMode, wh: (u32, u32), out: Opt
 
 fn verify_sidebar_icons(screen: &Screen) {
     let w = MainWindow::new().unwrap();
+    app::bridge::main_window::ledger::bind_row_icon_motion(&w);
     w.show().unwrap();
     screen.resize(&w, 1., 1085, 678);
     scene(&w);
@@ -1285,13 +1286,22 @@ fn verify_sidebar_icons(screen: &Screen) {
             let middle = opacity();
             let progress = d.get_progress();
             assert!(progress > 0. && progress < 1.);
-            if single {
-                assert!((1..255).contains(&middle), "{id}/{opening}：中途 {middle}");
-            } else {
-                assert_eq!(middle, 255, "{id}/{opening}：中途不能借旧列淡出");
-            }
+            assert_eq!(middle, closed, "{id}/{opening}：展开收起不改变图标");
             screen.advance(240);
-            assert_eq!(opacity(), if opening { 255 } else { closed }, "{id} 终点");
+            assert_eq!(opacity(), closed, "{id} 终点");
+            if opening {
+                for hidden in [!single, single] {
+                    let mut next = requests.row_data(0).unwrap();
+                    next.suppress_model_icon = hidden;
+                    next.icon_replacement = true;
+                    requests.set_row_data(0, next);
+                    screen.draw();
+                    screen.advance(100);
+                    assert!((1..255).contains(&opacity()), "{id} 侧栏筛选中段");
+                    screen.advance(100);
+                    assert_eq!(opacity(), if hidden { 0 } else { 255 });
+                }
+            }
         }
     }
     w.hide().unwrap();

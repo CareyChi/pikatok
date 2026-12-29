@@ -1,0 +1,100 @@
+# dedup@07309f6: 2627dd16356c2ba447f5c53fd950e73549f0bf1e7c2e8663f975c4078063cd91
+# 从 07309f6 的 plugin.toml 原样摘取全部 stream 及规则；不需要发布图标、定价或额度。
+[plugin]
+api_version = 1
+id = "claude-code"
+name = "Fictional baseline"
+version = "1.0.0"
+kind = "agent"
+
+[[root]]
+path = "{home}/synthetic"
+
+[[stream]]
+id = "sessions"
+globs = ["projects/**/*.jsonl"]
+format = "jsonl"
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "ai-title" }]
+set = { session_title = { path = "/aiTitle" } }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "custom-title" }]
+set = { session_title = { path = "/customTitle" } }
+
+# 一条助手消息会按内容块拆成多行，各行带相同的消息 id 与请求 id；用量取各行的最大值。
+# 合成记录（本地生成的错误提示，没有真实请求）的模型为 <synthetic>，token 全 0，须过滤。
+# usage/iterations 与顶层用量重复，不使用。
+
+[[stream.rule]]
+when = [
+  { path = "/type", eq = "assistant" },
+  { path = "/message/id", exists = true },
+  { path = "/message/usage", exists = true },
+  { path = "/message/model", ne = "<synthetic>" },
+]
+on_duplicate = "max"
+
+[stream.rule.emit]
+duration_ms = { elapsed = [{ ctx = "request_started", time = "rfc3339" }, { path = "/timestamp", time = "rfc3339" }], key = { path = "/message/id" } }
+timestamp = { path = "/timestamp", time = "rfc3339" }
+model = { path = "/message/model" }
+effort = { path = "/effort" }
+dedup = [{ path = "/message/id" }, { path = "/requestId" }]
+input = { path = "/message/usage/input_tokens" }
+output = { path = "/message/usage/output_tokens" }
+cache_read = { path = "/message/usage/cache_read_input_tokens" }
+cache_write_5m = { first = [
+  { path = "/message/usage/cache_creation/ephemeral_5m_input_tokens" },
+  { sub = [
+    { path = "/message/usage/cache_creation_input_tokens" },
+    { path = "/message/usage/cache_creation/ephemeral_1h_input_tokens", default = 0 },
+  ] },
+] }
+cache_write_1h = { path = "/message/usage/cache_creation/ephemeral_1h_input_tokens" }
+reasoning = { path = "/message/usage/output_tokens_details/thinking_tokens" }
+session = { path = "/sessionId" }
+session_title = { ctx = "session_title" }
+cwd = { path = "/cwd" }
+subagent = { path = "/isSidechain" }
+service_tier = { first = [
+  { map = { path = "/message/usage/speed" }, table = { fast = "fast" } },
+  { path = "/message/usage/service_tier" },
+] }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "user" }, { path = "/isMeta", ne = true }]
+set = { request_started = { path = "/timestamp" } }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "ai-title" }]
+
+[stream.rule.session_info]
+session = { path = "/sessionId" }
+title = { path = "/aiTitle" }
+time = { path = "/timestamp", time = "rfc3339" }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "custom-title" }]
+
+[stream.rule.session_info]
+session = { path = "/sessionId" }
+title = { path = "/customTitle" }
+time = { path = "/timestamp", time = "rfc3339" }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "user" }, { path = "/message/role", eq = "user" }, { path = "/isMeta", ne = true }, { path = "/isCompactSummary", ne = true }, { path = "/isApiErrorMessage", ne = true }, { path = "/toolUseResult", exists = false }, { path = "/message/content/0/type", ne = "tool_result" }, { path = "/message/content", matches = "\\S" }, { not = { path = "/message/content", matches = "(?i)^\\s*(?:</?(?:environment_context|environment_details|system[-_]reminder|system-instruction|command-(?:name|message|args)|local-command-[\\w-]+|tool(?:_result|_response)|ide_(?:opened_file|selection|open_info)|attached_files|file_contents|user_info|workspace_context|turn_aborted|agent-instructions|instructions|subagent_notification|skill|skills_instructions|permissions instructions|app-context|open_files|environment|runtime_context)\\b|#\\s*AGENTS\\.md\\s+instructions\\b|\\[Request interrupted by user\\b|This session is being continued from a previous conversation\\b|This is the .*environment context\\b)" } }]
+
+[stream.rule.session_info]
+session = { path = "/sessionId" }
+prompt = { path = "/message/content" }
+time = { path = "/timestamp", time = "rfc3339" }
+
+[[stream.rule]]
+when = [{ path = "/type", eq = "user" }, { path = "/message/role", eq = "user" }, { path = "/isMeta", ne = true }, { path = "/isCompactSummary", ne = true }, { path = "/isApiErrorMessage", ne = true }, { path = "/toolUseResult", exists = false }, { path = "/message/content/0/type", ne = "tool_result" }, { path = "/message/content/0", exists = true }]
+
+[stream.rule.session_info]
+session = { path = "/sessionId" }
+prompt = { find = { path = "/message/content" }, where = [{ path = "/type", eq = "text" }, { path = "/text", matches = "\\S" }, { not = { path = "/text", matches = "(?i)^\\s*(?:</?(?:environment_context|environment_details|system[-_]reminder|system-instruction|command-(?:name|message|args)|local-command-[\\w-]+|tool(?:_result|_response)|ide_(?:opened_file|selection|open_info)|attached_files|file_contents|user_info|workspace_context|turn_aborted|agent-instructions|instructions|subagent_notification|skill|skills_instructions|permissions instructions|app-context|open_files|environment|runtime_context)\\b|#\\s*AGENTS\\.md\\s+instructions\\b|\\[Request interrupted by user\\b|This session is being continued from a previous conversation\\b|This is the .*environment context\\b)" } }], value = "/text" }
+time = { path = "/timestamp", time = "rfc3339" }

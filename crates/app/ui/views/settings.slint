@@ -10,7 +10,7 @@ import { AccountsData, AccountsSection } from "settings/accounts.slint";
 import { AlertsSection } from "settings/alerts.slint";
 import { RefreshSection } from "settings/refresh.slint";
 import { ProfilesSection } from "settings/profiles.slint";
-import { CurrencySection } from "settings/currency.slint";
+import { CurrencySection, SectionHeading } from "settings/currency.slint";
 import { AppearanceSection } from "settings/appearance.slint";
 import { StartupSection } from "settings/startup.slint";
 import { StorageSection } from "settings/data.slint";
@@ -85,43 +85,35 @@ export component SettingsView inherits Rectangle {
     function scroll_to(top: length) {
         i-page.content-y = -max(Theme.zero, min(top, i-page.content-height - i-page.height));
     }
-    // 点锚点后不再跟随账户分段，并收起特别提示
-    function jump_to(top: length) {
+    private property <int> picked_section: -1;
+    private property <length> picked_content_y: Theme.zero;
+    // 点锚点后不再跟随账户分段，并收起特别提示；记下所点分段与跳转后的位置
+    function jump_to(section: int, top: length) {
         PluginsData.notice_tip = "";
         root.following_accounts = false;
         root.scroll_to(top);
+        root.picked_section = section;
+        root.picked_content_y = i-page.content-y;
     }
 
     // 滚动位置所在的分段：顶部不高于视口顶部的最后一个；滚到页面底部时取末段
     function section_at(top: length) -> int {
         if DeveloperData.unlocked && top >= i-developer.y {
-            return 10;
-        }
-        if top >= i-about.y {
-            return 9;
-        }
-        if top >= i-storage.y {
-            return 8;
-        }
-        if top >= i-startup.y {
-            return 7;
-        }
-        if top >= i-appearance.y {
             return 6;
         }
-        if top >= i-currency.y {
+        if top >= i-about.y {
             return 5;
         }
-        if top >= i-profiles.y {
+        if top >= i-storage.y {
             return 4;
         }
-        if top >= i-refresh.y {
+        if top >= i-profiles.y {
             return 3;
         }
-        if top >= i-alerts.y {
+        if top >= i-accounts.y {
             return 2;
         }
-        if top >= i-accounts.y {
+        if top >= i-plugins.y {
             return 1;
         }
         return 0;
@@ -132,20 +124,24 @@ export component SettingsView inherits Rectangle {
     private property <int> accounts_reveal: AccountsData.reveal_seq;
     private property <length> accounts_top: i-accounts.y;
     changed accounts_reveal => {
+        root.picked_section = -1;
         root.following_accounts = true;
         root.scroll_to(i-accounts.y);
     }
     changed accounts_top => {
         if root.following_accounts {
+            root.picked_section = -1;
             root.scroll_to(root.accounts_top);
         }
     }
 
     private property <length> scroll_top: -i-page.content-y;
-    private property <int> active_section: i-page.content-height > i-page.height
-        && i-page.content-y <= i-page.height - i-page.content-height
-        ? (DeveloperData.unlocked ? 10 : 9)
-        : root.section_at(root.scroll_top);
+    private property <int> active_section: root.picked_section >= 0 && i-page.content-y == root.picked_content_y
+        ? root.picked_section
+        : i-page.content-height > i-page.height
+            && i-page.content-y <= i-page.height - i-page.content-height
+            ? (DeveloperData.unlocked ? 6 : 5)
+            : root.section_at(root.scroll_top);
     // 滚动或切换分段后提示框不再对着原来的位置；滚动开始时取消未完成的按住计时与拖动
     changed active_section => {
         PluginsData.notice_tip = "";
@@ -189,16 +185,9 @@ export component SettingsView inherits Rectangle {
         PluginsData.notice_tip = "";
     }
 
-    appearance-label-measure := Text {
-        visible: false;
-        text: @tr("外观与语言");
-        font-family: Theme.font_ui;
-        font-size: Theme.font_size_md;
-    }
-
     HorizontalLayout {
         i-nav := Rectangle {
-            width: max(Theme.settings_nav_width, appearance-label-measure.preferred-width + Theme.space_8 * 4);
+            width: max(Theme.settings_nav_width, nav-items.preferred-width);
             background: Theme.bg.mix(Theme.surface, Theme.shade);
             private property <bool> nav_ready: false;
             private property <length> sel_y: Theme.space_8 + root.active_section * (Theme.control_height + Theme.space_4);
@@ -229,7 +218,7 @@ export component SettingsView inherits Rectangle {
                 }
             }
 
-            VerticalLayout {
+            nav-items := VerticalLayout {
                 width: parent.width;
                 height: parent.height;
                 padding: Theme.space_8;
@@ -237,80 +226,52 @@ export component SettingsView inherits Rectangle {
                 alignment: start;
 
                 AnchorItem {
-                    label: @tr("插件");
+                    label: @tr("常规");
                     selected: root.active_section == 0;
                     clicked => {
-                        root.jump_to(i-plugins.y);
+                        root.jump_to(0, i-general.y);
+                    }
+                }
+                AnchorItem {
+                    label: @tr("插件");
+                    selected: root.active_section == 1;
+                    clicked => {
+                        root.jump_to(1, i-plugins.y);
                     }
                 }
                 AnchorItem {
                     label: @tr("账户");
-                    selected: root.active_section == 1;
-                    clicked => {
-                        root.jump_to(i-accounts.y);
-                    }
-                }
-                AnchorItem {
-                    label: @tr("提醒");
                     selected: root.active_section == 2;
                     clicked => {
-                        root.jump_to(i-alerts.y);
-                    }
-                }
-                AnchorItem {
-                    label: @tr("刷新");
-                    selected: root.active_section == 3;
-                    clicked => {
-                        root.jump_to(i-refresh.y);
+                        root.jump_to(2, i-accounts.y);
                     }
                 }
                 AnchorItem {
                     label: @tr("配置");
-                    selected: root.active_section == 4;
+                    selected: root.active_section == 3;
                     clicked => {
-                        root.jump_to(i-profiles.y);
-                    }
-                }
-                AnchorItem {
-                    label: @tr("币种");
-                    selected: root.active_section == 5;
-                    clicked => {
-                        root.jump_to(i-currency.y);
-                    }
-                }
-                AnchorItem {
-                    label: @tr("外观与语言");
-                    selected: root.active_section == 6;
-                    clicked => {
-                        root.jump_to(i-appearance.y);
-                    }
-                }
-                AnchorItem {
-                    label: @tr("启动");
-                    selected: root.active_section == 7;
-                    clicked => {
-                        root.jump_to(i-startup.y);
+                        root.jump_to(3, i-profiles.y);
                     }
                 }
                 AnchorItem {
                     label: @tr("数据");
-                    selected: root.active_section == 8;
+                    selected: root.active_section == 4;
                     clicked => {
-                        root.jump_to(i-storage.y);
+                        root.jump_to(4, i-storage.y);
                     }
                 }
                 AnchorItem {
                     label: @tr("关于");
-                    selected: root.active_section == 9;
+                    selected: root.active_section == 5;
                     clicked => {
-                        root.jump_to(i-about.y);
+                        root.jump_to(5, i-about.y);
                     }
                 }
                 if DeveloperData.unlocked : AnchorItem {
                     label: @tr("开发者");
-                    selected: root.active_section == 10;
+                    selected: root.active_section == 6;
                     clicked => {
-                        root.jump_to(i-developer.y);
+                        root.jump_to(6, i-developer.y);
                     }
                 }
             }
@@ -333,8 +294,13 @@ export component SettingsView inherits Rectangle {
                 content-height: max(self.height, i-sections.preferred-height);
                 // 鼠标滚轮和触屏仍可滚动；鼠标左键从按下开始始终归列表控件。
                 mouse-drag-pan-enabled: false;
-                // 设置列表滚轮由 Flickable 拥有；内容坐标变化时使未提交的账户拖动失效。
-                changed content-y => { AccountDragState.cancel-scope(2); }
+                // 设置列表滚轮由 Flickable 拥有；内容坐标变化时使未提交的账户拖动失效，并恢复按位置判断目录高亮。
+                changed content-y => {
+                    AccountDragState.cancel-scope(2);
+                    if self.content-y != root.picked_content_y {
+                        root.picked_section = -1;
+                    }
+                }
                 flicked => {
                     root.following_accounts = false;
                 }
@@ -356,6 +322,15 @@ export component SettingsView inherits Rectangle {
                     spacing: Theme.space_24;
                     alignment: start;
 
+                    i-general := VerticalLayout {
+                        spacing: Theme.space_16;
+                        SectionHeading { text: @tr("常规"); }
+                        StartupSection { }
+                        CurrencySection { }
+                        AppearanceSection { }
+                        AlertsSection { }
+                        RefreshSection { }
+                    }
                     i-plugins := PluginsSection {
                         visible_top: i-page.absolute-position.y;
                         visible_bottom: i-page.absolute-position.y + i-page.height;
@@ -364,12 +339,7 @@ export component SettingsView inherits Rectangle {
                         visible_top: i-page.absolute-position.y;
                         visible_bottom: i-page.absolute-position.y + i-page.height;
                     }
-                    i-alerts := AlertsSection { }
-                    i-refresh := RefreshSection { }
                     i-profiles := ProfilesSection { }
-                    i-currency := CurrencySection { }
-                    i-appearance := AppearanceSection { }
-                    i-startup := StartupSection { }
                     i-storage := StorageSection { }
                     i-about := AboutSection { }
                     i-developer := VerticalLayout {

@@ -9,8 +9,8 @@ import { Select } from "../../widgets/select.slint";
 import { Tag, TagTone } from "../../widgets/tag.slint";
 import { TextField } from "../../widgets/text_field.slint";
 import { Toggle } from "../../widgets/toggle.slint";
-import { SectionHeading, FieldRow, FieldText, ErrorText } from "currency.slint";
-import { PluginsData, PluginList, SubHeading } from "plugins.slint";
+import { SubHeading, SectionHeading, FieldRow, FieldText, ErrorText } from "currency.slint";
+import { PluginsData, PluginList } from "plugins.slint";
 
 export enum AccountsLoadState {
     loading,
@@ -222,7 +222,7 @@ component RowName inherits HorizontalLayout {
         height: Theme.row_height_list;
         width: 96px;
         text: root.info.plugin;
-        color: Theme.text_mid;
+        color: Theme.mid_was_dim;
     }
 
     // 固定宽度使各行的插件名对齐

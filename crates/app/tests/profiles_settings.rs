@@ -195,10 +195,10 @@ impl Screen {
         self.render();
     }
 
-    /// 经锚点目录滚到配置分段（插件、账户、提醒之后的第四项）。
+    /// 经锚点目录滚到配置分段（常规、插件、账户之后的第四项）。
     fn show_profiles(&self) {
         self.render();
-        let position = LogicalPosition::new(260.0, 80.0 + 8.0 + 3.0 * 32.0 + 14.0);
+        let position = LogicalPosition::new(60.0, 80.0 + 8.0 + 3.0 * 32.0 + 14.0);
         let button = PointerEventButton::Left;
         let window = self.window.window();
         window.dispatch_event(WindowEvent::PointerPressed { position, button });

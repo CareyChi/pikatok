@@ -93,6 +93,12 @@ pub fn cases() -> Vec<ContrastCase> {
             minimum: TEXT_MINIMUM,
         },
         ContrastCase {
+            label: "未选中日期".to_string(),
+            foreground: "date_idle_text".to_string(),
+            background: "bg".to_string(),
+            minimum: TEXT_MINIMUM,
+        },
+        ContrastCase {
             label: "强调文字".to_string(),
             foreground: "charge_ink".to_string(),
             background: "bg".to_string(),

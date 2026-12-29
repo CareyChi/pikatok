@@ -446,6 +446,18 @@ fn num_baseline_alignment() {
         // 2) 请求抽屉费用算式行（HHH 与 12.34）
         set_drawer_data(&ledger, &formula);
         screen.advance(500);
+        // 改动等长时间戳只应影响头部的一行墨迹，不再有第二条日期字段。
+        let original = screen.draw();
+        let original_detail = ledger.get_detail();
+        let mut shifted_date = original_detail.clone();
+        shifted_date.date_text = "2088-08-18".into();
+        ledger.set_detail(shifted_date);
+        let date_ink = diff_rows(&original, &screen.draw(), 24).expect("头部应显示时间");
+        assert!(
+            (date_ink.y1 - date_ink.y0) as f32 <= theme.get_font_size_xs() * scale * 1.5,
+            "日期变化影响了多行：{date_ink:?}"
+        );
+        ledger.set_detail(original_detail);
         let mut capture_drawer = |ui: &str, num: &str| {
             formula.set_row_data(0, formula_line(ui, num));
             screen.advance(16);

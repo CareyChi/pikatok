@@ -2884,7 +2884,9 @@ fn run_ui<C: 'static>(
     let popup = Rc::new(RefCell::new(PanelPopup::default()));
     let shared_settings = SharedSettings::new(settings.clone(), bridge.settings_saver());
     main_window.set_tab_focus_enabled(settings.developer.tab_focus);
+    main_window.set_enhanced_readability(settings.developer.enhanced_readability);
     panel.set_tab_focus_enabled(settings.developer.tab_focus);
+    panel.set_enhanced_readability(settings.developer.enhanced_readability);
     let main_ctrl = Rc::new(RefCell::new(MainWindowController::new(
         db_path.to_path_buf(),
         range_series_reader_at(db_path)?,
@@ -3036,6 +3038,7 @@ fn run_ui<C: 'static>(
             if let Some(main) = main_weak.upgrade() {
                 main.global::<Theme>().set_mode(mode);
                 main.set_tab_focus_enabled(settings.developer.tab_focus);
+                main.set_enhanced_readability(settings.developer.enhanced_readability);
                 if let Some(ctrl) = main_ctrl.upgrade() {
                     let mut ctrl = ctrl.borrow_mut();
                     ctrl.ruler.update_money_settings(&settings.money);
@@ -3045,6 +3048,7 @@ fn run_ui<C: 'static>(
             if let Some(panel) = panel_weak.upgrade() {
                 panel.global::<Theme>().set_mode(mode);
                 panel.set_tab_focus_enabled(settings.developer.tab_focus);
+                panel.set_enhanced_readability(settings.developer.enhanced_readability);
                 if let Some(ctrl) = panel_ctrl.upgrade() {
                     ctrl.borrow_mut()
                         .state
@@ -3386,6 +3390,7 @@ fn run_ui<C: 'static>(
                 TrayStartup::Available(handle) => {
                     handle.set_theme(settings.general.theme);
                     handle.set_tab_focus_enabled(settings.developer.tab_focus);
+                    handle.set_enhanced_readability(settings.developer.enhanced_readability);
                     Some(Rc::new(handle))
                 }
                 TrayStartup::Unavailable => {
@@ -3430,6 +3435,7 @@ fn run_ui<C: 'static>(
                     if let Some(tray) = &tray_theme {
                         tray.set_theme(settings.general.theme);
                         tray.set_tab_focus_enabled(settings.developer.tab_focus);
+                        tray.set_enhanced_readability(settings.developer.enhanced_readability);
                     }
                 });
             }

@@ -148,7 +148,7 @@ component DetailRow {
             width: 80px;
             horizontal-stretch: 0;
             text: root.label;
-            color: Theme.text_label;
+            color: Theme.label_was_dim;
             font-size: Theme.font_size_sm;
             font-family: Theme.font_ui;
         }
@@ -362,7 +362,7 @@ export component DetailDrawer inherits Rectangle {
 
                         DetailNumber {
                             text: LedgerData.detail.date_text;
-                            text-color: Theme.text_mid;
+                            text-color: Theme.mid_was_dim;
                             font-size: Theme.font_size_xs;
                         }
                     }
@@ -373,11 +373,10 @@ export component DetailDrawer inherits Rectangle {
                     background: Theme.hairline;
                 }
 
-                // 基本信息（ui.md §4.3：日期、客户端、会话、项目、模型原名与价格表模型、服务商、服务层级、档位）
+                // 基本信息（ui.md §4.3：客户端、会话、项目、模型原名与价格表模型、服务商、服务层级、档位）
                 VerticalLayout {
-                    spacing: Theme.space_4;
+                    spacing: Theme.drawer_row_gap;
 
-                    DetailRow { label: @tr("日期"); value: LedgerData.detail.date_text; mono: true; }
                     DetailRow { label: @tr("客户端"); value: LedgerData.detail.plugin_name; }
                     DetailRow { label: @tr("会话"); value: LedgerData.detail.session_text; mono: true; }
                     DetailRow { label: @tr("项目"); value: LedgerData.detail.project_text; }
@@ -403,7 +402,7 @@ export component DetailDrawer inherits Rectangle {
                             width: 80px;
                             horizontal-stretch: 0;
                             text: @tr("速率");
-                            color: Theme.text_label;
+                            color: Theme.label_was_dim;
                             font-size: Theme.font_size_sm;
                             font-family: Theme.font_ui;
                         }
@@ -439,7 +438,7 @@ export component DetailDrawer inherits Rectangle {
 
                 // 客户端自报费用对照（存在时显示）
                 if LedgerData.detail.has_reported_cost : VerticalLayout {
-                    spacing: Theme.space_4;
+                    spacing: Theme.drawer_row_gap;
 
                     Rectangle {
                         height: Theme.border_width;
@@ -448,7 +447,7 @@ export component DetailDrawer inherits Rectangle {
 
                     CenterText {
                         text: @tr("费用对照");
-                        color: Theme.text_mid;
+                        color: Theme.mid_was_dim;
                         font-size: Theme.font_size_xs;
                         font-family: Theme.font_ui;
                     }
@@ -458,11 +457,11 @@ export component DetailDrawer inherits Rectangle {
 
                         VerticalLayout {
                             horizontal-stretch: 1;
-                            spacing: Theme.space_4;
+                            spacing: Theme.drawer_row_gap;
 
                             CenterText {
                                 text: @tr("算式结果");
-                                color: Theme.text_label;
+                                color: Theme.label_was_dim;
                                 font-size: Theme.font_size_xs;
                                 font-family: Theme.font_ui;
                             }
@@ -490,11 +489,11 @@ export component DetailDrawer inherits Rectangle {
 
                         VerticalLayout {
                             horizontal-stretch: 1;
-                            spacing: Theme.space_4;
+                            spacing: Theme.drawer_row_gap;
 
                             CenterText {
                                 text: @tr("客户端自报");
-                                color: Theme.text_label;
+                                color: Theme.label_was_dim;
                                 font-size: Theme.font_size_xs;
                                 font-family: Theme.font_ui;
                             }
@@ -516,11 +515,11 @@ export component DetailDrawer inherits Rectangle {
 
                 // 已计价：费用算式（ui.md §4.3）
                 if LedgerData.detail.is_priced : VerticalLayout {
-                    spacing: Theme.space_4;
+                    spacing: Theme.drawer_row_gap;
 
                     CenterText {
                         text: @tr("费用算式");
-                        color: Theme.text_mid;
+                        color: Theme.mid_was_dim;
                         font-size: Theme.font_size_xs;
                         font-family: Theme.font_ui;
                     }
@@ -534,16 +533,16 @@ export component DetailDrawer inherits Rectangle {
                     }
 
                     VerticalLayout {
-                        spacing: Theme.space_4;
+                        spacing: Theme.drawer_row_gap;
 
                         for line in LedgerData.formula_lines : HorizontalLayout {
-                            spacing: Theme.space_4;
+                            spacing: Theme.drawer_row_gap;
 
                             CenterText {
                                 width: 80px;
                                 horizontal-stretch: 0;
                                 text: line.label;
-                                color: Theme.text_label;
+                                color: Theme.label_was_dim;
                                 font-size: Theme.font_size_xs;
                                 font-family: Theme.font_ui;
                             }
@@ -629,7 +628,7 @@ export component DetailDrawer inherits Rectangle {
                     }
 
                     VerticalLayout {
-                        spacing: Theme.space_4;
+                        spacing: Theme.drawer_row_gap;
                         DetailRow { label: @tr("新增输入"); value: LedgerData.detail.input_text; mono: true; }
                         DetailRow { label: @tr("缓存输入"); value: LedgerData.detail.cache_read_text; mono: true; }
                         DetailRow { label: @tr("写入缓存 5m"); value: LedgerData.detail.cache_write_5m_text; mono: true; }

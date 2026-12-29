@@ -105,24 +105,22 @@ fn reconcile(
     tz: &TimeZone,
     days: &mut BTreeSet<Date>,
 ) -> Result<(), StoreError> {
-    let row: Option<(Contribution, Option<u64>, i64)> = {
+    let row: Option<(Contribution, i64)> = {
         let mut stmt = tx.prepare_cached(&format!(
-            "SELECT {CONTRIBUTION_COLUMNS}, first_token_ms, timing_filled_mask
+            "SELECT {CONTRIBUTION_COLUMNS}, timing_filled_mask
              FROM usage_events WHERE plugin_id=?1 AND dedup=?2 AND granularity=0",
         ))?;
         let mut rows = stmt.query(params![plugin_id, dedup])?;
         rows.next()?
-            .map(|row| {
-                Ok::<_, StoreError>((Contribution::read(row, 0)?, row.get(15)?, row.get(16)?))
-            })
+            .map(|row| Ok::<_, StoreError>((Contribution::read(row, 0)?, row.get(16)?)))
             .transpose()?
     };
-    let Some((mut item, old_first, old_mask)) = row else {
+    let Some((mut item, old_mask)) = row else {
         return Ok(());
     };
     let old = Timing {
         duration: item.duration_ms,
-        first: old_first,
+        first: item.first_token_ms,
         mask: old_mask,
     };
     let next =
@@ -137,12 +135,11 @@ fn reconcile(
     )?;
     let day = item.day(tz);
     // 小时统计由现有 UPDATE 触发器维护；日汇总同一事务按旧、新贡献调整。
-    if old.duration != next.duration {
+    if old.duration != next.duration || old.first != next.first {
         item.remove(tx, day)?;
         item.duration_ms = next.duration;
+        item.first_token_ms = next.first;
         item.add(tx, day)?;
-    }
-    if old.duration != next.duration || old.first != next.first {
         days.insert(day);
     }
     Ok(())

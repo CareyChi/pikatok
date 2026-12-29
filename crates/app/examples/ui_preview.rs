@@ -521,6 +521,7 @@ fn read_tokens(theme: &Theme) -> Tokens {
         ("text", rgb(theme.get_text())),
         ("text_mid", rgb(theme.get_text_mid())),
         ("text_label", rgb(theme.get_text_label())),
+        ("date_idle_text", rgb(theme.get_date_idle_text())),
         ("text_dim", rgb(theme.get_text_dim())),
         ("charge", rgb(theme.get_charge())),
         ("charge_ink", rgb(theme.get_charge_ink())),

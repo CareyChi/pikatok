@@ -13,6 +13,14 @@ export component SectionHeading inherits CenterText {
     overflow: elide;
 }
 
+export component SubHeading inherits CenterText {
+    color: Theme.mid_was_dim;
+    font-size: Theme.font_size_sm;
+    font-family: Theme.font_ui;
+    font-weight: Theme.font_weight_strong;
+    overflow: elide;
+}
+
 // 单行文字，与控件同高以便对齐
 export component FieldText inherits CenterText {
     height: Theme.control_height;
@@ -40,7 +48,7 @@ export component FieldRow inherits HorizontalLayout {
 
         FieldText {
             text: root.label;
-            color: Theme.text_label;
+            color: Theme.label_was_dim;
         }
     }
 
@@ -67,7 +75,7 @@ export global CurrencyData {
 export component CurrencySection inherits VerticalLayout {
     spacing: Theme.space_8;
 
-    SectionHeading {
+    SubHeading {
         text: @tr("币种");
     }
 
@@ -111,7 +119,7 @@ export component CurrencySection inherits VerticalLayout {
 
         FieldText {
             text: CurrencyData.rate_text;
-            color: Theme.text_mid;
+            color: Theme.mid_was_dim;
             font-size: Theme.font_size_sm;
         }
     }

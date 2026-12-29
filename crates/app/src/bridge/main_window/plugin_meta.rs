@@ -3,7 +3,10 @@
 //! 读取在调用方线程同步完成，每次调用重新加载内置与用户插件清单，不做缓存与监听。
 //! 清单加载失败，或数据中出现的插件标识没有可用清单时，名称为插件标识本身，字母标按同一规则由它生成。
 
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 
 use plugin::{BuiltinPlugin, HostInfo, Manifest, RegistryError, load_plugins};
 
@@ -86,6 +89,7 @@ impl PluginMeta {
 #[derive(Debug, Clone, Default)]
 pub struct PluginMetas {
     by_id: BTreeMap<String, PluginMeta>,
+    estimated_first_tokens: BTreeSet<String>,
     quota_groups: BTreeMap<String, Vec<plugin::QuotaGroup>>,
 }
 
@@ -101,11 +105,20 @@ impl PluginMetas {
     /// 从已经通过校验的同一份清单提取展示与额度分组信息，不重复读插件。
     pub(super) fn insert_manifest(&mut self, id: &str, manifest: &Manifest) {
         self.insert(id.to_owned(), PluginMeta::from_manifest(manifest));
+        if manifest.plugin.first_token_estimated {
+            self.estimated_first_tokens.insert(id.to_owned());
+        } else {
+            self.estimated_first_tokens.remove(id);
+        }
         if let Some(quota) = &manifest.quota
             && !quota.group.is_empty()
         {
             self.quota_groups.insert(id.to_owned(), quota.group.clone());
         }
+    }
+
+    pub(super) fn first_token_estimated(&self, id: &str) -> bool {
+        self.estimated_first_tokens.contains(id)
     }
 
     /// 取插件的显示名称与字母标。标识没有可用清单时，以标识本身作为名称。

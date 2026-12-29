@@ -63,7 +63,7 @@ pub struct UsageRecord {
     pub reported_cost: Option<Money>,
     /// 单次模型请求从发出到输出结束的毫秒数（含首字等待）；未提供时为空。
     pub duration_ms: Option<u64>,
-    /// 从发出到收到首个输出的毫秒数；未提供时为空。
+    /// 从发出到首个输出的毫秒数；可为推算值，来源由插件清单标记而非逐条存储。
     pub first_token_ms: Option<u64>,
 }
 /// 与用量同批写入；提示词进入此结构前已截短，不携带对话原文。

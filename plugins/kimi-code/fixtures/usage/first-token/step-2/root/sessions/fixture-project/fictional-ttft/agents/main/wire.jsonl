@@ -1,0 +1,8 @@
+{"type":"llm.request","model":"fixture-orbit","time":1767225600000}
+{"type":"usage.record","usageScope":"turn","time":1767225600700,"model":"fixture-orbit","usage":{"inputOther":10,"output":3,"inputCacheRead":4,"inputCacheCreation":2}}
+{"type":"llm.request","model":"fixture-orbit","time":1767225600900}
+{"type":"context.append_loop_event","event":{"type":"step.end","llmFirstTokenLatencyMs":200}}
+{"type":"llm.request","model":"fixture-orbit","time":1767225601000}
+{"type":"usage.record","usageScope":"turn","time":1767225602800,"model":"fixture-orbit","usage":{"inputOther":11,"output":4,"inputCacheRead":4,"inputCacheCreation":2}}
+{"type":"context.append_loop_event","event":{"type":"step.end","llmFirstTokenLatencyMs":450}}
+{"type":"context.append_loop_event","event":{"type":"step.end","llmFirstTokenLatencyMs":850}}

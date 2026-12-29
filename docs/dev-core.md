@@ -247,6 +247,7 @@ pub enum WriteRequest {                // 写线程的输入，覆盖全部写�
 | K24 | 独立请求计时存储 | [data-model.md](data-model.md) §1、§2；迁移 17、完整来源快照与计时补录，保持计费不变 | 先后到达、缺值、来源冲突与撤销、原生优先、失败保留、汇总一致及非计时数据逐项不变 | 进行中 |
 | K25 | 会话汇总来源 | [ui.md](ui.md) §4.3；批量传递已查询的会话插件身份，区别于模型按 token 聚合的来源 | 各会话来源独立，筛选不重复查询 | 进行中 |
 | K26 | 日志保留天数与大小上限 | [data-model.md](data-model.md) §3 `log_days`、`log_max_mb`；启动、设置改变、跨日与超出上限时清理 | 单测：各选项读写与无效值、按天数清理、按大小从最早删除、只剩当天时按行截断、改设置立即生效、不碰其他文件 | 进行中 |
+| K27 | 首字时间汇总与迁移备份 | [data-model.md](data-model.md) §1–§2：迁移 18 为日与两种小时汇总增加首字合计、计数；迁移备份只保留最近 1 份 | 历史回填、增删改、补录和重建一致；平均排除缺失值，推算仅标记实际参与的来源 | 进行中 |
 
 ## 3. 插件框架（plugin crate）
 
@@ -273,6 +274,7 @@ impl Plugin {
 }
 
 pub fn eval(expr: &Expr, scope: &Scope) -> Result<Value, EvalError>;
+pub fn first_token_estimated(plugins: &[LoadedPlugin], plugin_id: &str) -> bool; // 只查询已校验清单的展示标记
 ```
 
 | 编号 | 任务 | 内容 | 验收 | 状态 |
@@ -297,6 +299,7 @@ pub fn eval(expr: &Expr, scope: &Scope) -> Result<Value, EvalError>;
 | E19 | 独立请求计时清单 | [plugin-spec.md](plugin-spec.md) §4.1–§4.3、§5.3、§11；缺省普通根与显式计时专属根、SQLite/未压缩 JSONL 格式及输出校验、摘要与 schema | 旧清单兼容、普通/计时隔离、摘要不触发用量重读、授权与结构校验 | 进行中 |
 | E20 | 内置插件独立计时覆盖 | [sources.md](sources.md) §2.0、§2.8；核对全部 17 个用量插件，AGY、MCode、OpenCode、Oh My Pi 新增独立计时流；其他四个未证实单请求时长者不填 | 虚构样本核对精确/唯一关联、计时缺失与冲突，原用量规则、去重摘要及非计时账本不变 | 进行中 |
 | E21 | 无安装标志的新用量发现 | [plugin-spec.md](plugin-spec.md) §3.1.1、[data-model.md](data-model.md)；D261 | 已授权内置自动停用 agent，在声明根里有限探测新有效用量才启用；旧日志、无效格式、手动关闭、未授权和卸载残留不触发；探测不导入用量，正常扫描与检测保持原行为；完整负命中的签名缓存有界、到期及变更失效，失败和部分结果不缓存 | 进行中 |
+| E22 | 补三个插件的首字时间与推算标记 | [plugin-spec.md](plugin-spec.md) §3.1、§5、§11；[sources.md](sources.md) §2.0 | Kimi Code 独立计时、DeepSeek Harness 首块、Claude Code 推算；无效计时不影响用量，保留已消失来源的历史与费用 | 进行中 |
 
 ## 4. 用量引擎（ingest crate）
 

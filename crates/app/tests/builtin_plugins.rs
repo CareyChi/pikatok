@@ -9,7 +9,7 @@ use plugin::{BuiltinPlugin, HostInfo, PluginStatus, load_plugins};
 fn builtin_plugins_match_repository_and_load() {
     common::init_resources();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
-    let count = std::fs::read_dir(root)
+    let count = std::fs::read_dir(&root)
         .unwrap()
         .map(Result::unwrap)
         .filter(|entry| entry.path().is_dir() && entry.path().join("plugin.toml").is_file())
@@ -31,7 +31,31 @@ fn builtin_plugins_match_repository_and_load() {
     let absent = std::env::temp_dir().join(format!("pikatok-builtins-{}", std::process::id()));
     let loaded = load_plugins(&builtins, &absent, &host, &[]).unwrap();
     assert_eq!(loaded.len(), count);
+    // 固定值和基线用量流放在对应插件的 fixtures，不把平台名或字段写入宿主。
+    let mut frozen = 0;
     for plugin in loaded {
+        let old = root.join(&plugin.id).join("fixtures/dedup-07309f6.toml");
+        if old.try_exists().unwrap() {
+            let snapshot = std::fs::read_to_string(old).unwrap();
+            let expected = snapshot
+                .lines()
+                .next()
+                .unwrap()
+                .strip_prefix("# dedup@07309f6: ")
+                .unwrap();
+            let previous = [BuiltinPlugin {
+                directory: &plugin.id,
+                manifest: &snapshot,
+            }];
+            let previous = load_plugins(&previous, &absent, &host, &[]).unwrap();
+            for entry in [&previous[0], &plugin] {
+                let actual = entry.digests.as_ref().unwrap_or_else(|| {
+                    panic!("{}: {:?}", entry.id, entry.errors);
+                });
+                assert_eq!(actual.dedup, expected, "{}", entry.id);
+            }
+            frozen += 1;
+        }
         let manifest = plugin
             .manifest
             .as_ref()
@@ -48,6 +72,7 @@ fn builtin_plugins_match_repository_and_load() {
             plugin.id, plugin.errors
         );
     }
+    assert_eq!(frozen, 3);
 }
 
 #[test]

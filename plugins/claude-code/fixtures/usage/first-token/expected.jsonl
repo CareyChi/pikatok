@@ -1,0 +1,12 @@
+{"timestamp":"2026-01-01T00:00:01.300Z","dedup":["fixture-m0","fixture-r0"],"session":"fixture-first-token","model":"fixture-orbit","input":12,"output":4,"duration_ms":1300,"first_token_ms":300,"on_duplicate":"max"}
+{"timestamp":"2026-01-01T00:00:01.650Z","dedup":["fixture-m0","fixture-r0"],"session":"fixture-first-token","model":"fixture-orbit","input":12,"output":7,"duration_ms":1650,"first_token_ms":300,"on_duplicate":"max"}
+{"timestamp":"2026-01-01T00:00:11.300Z","dedup":["fixture-m1","fixture-r1"],"session":"fixture-first-token","model":"fixture-orbit","input":12,"output":4,"duration_ms":1300,"first_token_ms":1000,"on_duplicate":"max"}
+{"timestamp":"2026-01-01T00:00:21.300Z","dedup":["fixture-m2","fixture-r2"],"session":"fixture-first-token","model":"fixture-orbit","input":12,"output":4,"duration_ms":1300,"on_duplicate":"max"}
+{"timestamp":"2026-01-01T00:00:31.300Z","dedup":["fixture-m3","fixture-r3"],"session":"fixture-first-token","model":"fixture-orbit","input":12,"output":4,"duration_ms":1300,"on_duplicate":"max"}
+{"timestamp":"2026-01-01T00:00:41.300Z","dedup":["fixture-m4","fixture-r4"],"session":"fixture-first-token","model":"fixture-orbit","input":12,"output":4,"duration_ms":1300,"on_duplicate":"max"}
+{"timestamp":"2026-01-01T00:00:52.000Z","dedup":["fixture-m5","fixture-r5"],"session":"fixture-first-token","model":"fixture-orbit","input":12,"output":4,"duration_ms":1500,"on_duplicate":"max"}
+{"timestamp":"2026-01-01T00:00:53.000Z","dedup":["fixture-m5","fixture-r5"],"session":"fixture-first-token","model":"fixture-orbit","input":12,"output":7,"duration_ms":2500,"on_duplicate":"max"}
+{"timestamp":"2026-01-01T00:01:00.000Z","dedup":["fixture-m6","fixture-r6"],"session":"fixture-first-token","model":"fixture-orbit","input":12,"output":4,"duration_ms":6000,"on_duplicate":"max"}
+{"timestamp":"2026-01-01T00:01:02.300Z","dedup":["fixture-m7","fixture-r7"],"session":"fixture-first-token","model":"fixture-orbit","input":12,"output":4,"duration_ms":1300,"first_token_ms":300,"on_duplicate":"max"}
+{"timestamp":"2026-01-01T00:01:06.000Z","dedup":["fixture-m8","fixture-r8"],"session":"fixture-first-token","model":"fixture-orbit","input":12,"output":4,"duration_ms":3000,"on_duplicate":"max"}
+{"timestamp":"2026-01-01T00:01:10.000Z","dedup":["fixture-m9","fixture-r9"],"session":"fixture-first-token","model":"fixture-orbit","input":12,"output":4,"duration_ms":3000,"on_duplicate":"max"}
