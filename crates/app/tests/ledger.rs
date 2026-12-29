@@ -1682,7 +1682,7 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     wait_rows(&data, 3);
     assert_eq!(data.get_insert_seq(), insert_seq + 2);
 
-    // 8. 切换波次结束后 200 ms 内发生非切换刷新：未变化行保留 icon_replacement，变化行置为 false
+    // 8. 切换波次结束后 200 ms 内发生非切换刷新：同一行且图标未变时保留 icon_replacement，顺序变化时置为 false
     data.invoke_dimension_changed(app::bridge::main_window::ui::LedgerDimension::Project);
     wait_rows(&data, 4);
     let wave_start = render_time();
@@ -1705,6 +1705,8 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
         "切换波次结束后各行应标记 icon_replacement"
     );
     let old_row0_cost = row(0).cost_text;
+    let old_row0_name = row(0).name_text;
+    let old_row1_name = row(1).name_text;
     write_records(
         &db_path,
         dir.path(),
@@ -1731,8 +1733,8 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
         Duration::from_secs(5),
     );
     assert!(
-        !row(0).icon_replacement,
-        "内容变化的行应写入 icon_replacement = false"
+        row(0).icon_replacement,
+        "同一行金额变化但图标未变时应保留 icon_replacement = true"
     );
     assert!(
         row(1).icon_replacement,
@@ -1741,6 +1743,44 @@ fn verify_request_dimension(sw_win: &Rc<MinimalSoftwareWindow>, shots: Option<&P
     assert!(
         row(2).icon_replacement,
         "内容未变化的行应保留 icon_replacement = true"
+    );
+    write_records(
+        &db_path,
+        dir.path(),
+        vec![record(
+            601,
+            260,
+            "example-sonnet-4-very-long-model-identifier-for-elide-test",
+            Some("/workspace/team-b/service-core"),
+            [2_000_000_000, 0, 0, 0],
+        )],
+    );
+    signals_tx
+        .send(ChangeSignal::Usage {
+            plugin_id: "example-alpha".into(),
+            days: BTreeSet::from([date(2026, 12, 7)]),
+        })
+        .unwrap();
+    pump_until(
+        || {
+            data.get_requests()
+                .row_data(0)
+                .is_some_and(|r| r.name_text == old_row1_name)
+        },
+        Duration::from_secs(5),
+    );
+    assert_eq!(row(1).name_text, old_row0_name);
+    assert!(
+        !row(0).icon_replacement,
+        "顺序变化的行应写入 icon_replacement = false"
+    );
+    assert!(
+        !row(1).icon_replacement,
+        "顺序变化的行应写入 icon_replacement = false"
+    );
+    assert!(
+        row(2).icon_replacement,
+        "位置与图标未变化的行应保留 icon_replacement = true"
     );
     RENDER_CLOCK.with(|v| v.set(Some((render_time(), Some(Instant::now())))));
 

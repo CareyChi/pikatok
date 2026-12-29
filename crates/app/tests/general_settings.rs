@@ -799,7 +799,8 @@ fn general_settings_sections() {
         height - below
     };
     click(&window, x, top + theme.get_row_height_list() * 2.5);
-    render(&adapter);
+    // 等待下拉浮层的收回计时器结束，避免遮罩拦截随后的左侧目录点击。
+    settled(&tasks, &adapter);
     assert_eq!(settings.get().general.usage_refresh_secs, 10);
     window.set_peak_pricing(false);
     window.invoke_peak_pricing_toggled(false);
@@ -833,11 +834,29 @@ fn general_settings_sections() {
     assert!(!window.get_enhanced_readability());
     scroll_to(&window, &adapter, 0);
     settled(&tasks, &adapter);
-    let switch = settings_target::center(
-        &window,
-        i_slint_core::items::AccessibleRole::Switch,
-        "显示首字列",
-    );
+    let find_switch = |label: &str| {
+        let role = i_slint_core::items::AccessibleRole::Switch;
+        if let Some(pos) = settings_target::try_center(&window, role, label) {
+            return pos;
+        }
+        for delta_y in [-120.0_f32, 120.0_f32] {
+            for _ in 0..40 {
+                window
+                    .window()
+                    .dispatch_event(WindowEvent::PointerScrolled {
+                        position: LogicalPosition::new(400.0, 320.0),
+                        delta_x: 0.0,
+                        delta_y,
+                    });
+                render(&adapter);
+                if let Some(pos) = settings_target::try_center(&window, role, label) {
+                    return pos;
+                }
+            }
+        }
+        settings_target::center(&window, role, label)
+    };
+    let switch = find_switch("显示首字列");
     click(&window, switch.x, switch.y);
     assert!(settings.get().general.show_first_token);
     assert!(window.global::<LedgerData>().get_show_first_token());

@@ -713,7 +713,7 @@ fn builtin_discovery_follows_relocated_client_storage() {
         &home.join("plugins"),
         &plugin::HostInfo {
             api_version: 1,
-            version: "0.1.0".parse().unwrap(),
+            version: "0.1.1".parse().unwrap(),
             other_ids: vec![],
         },
         &[],

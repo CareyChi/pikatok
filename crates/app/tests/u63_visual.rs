@@ -1,9 +1,13 @@
 //! 主窗口的真实控件，虚构数据、软件渲染、可控单调时钟。
 //! 设置 PIKATOK_MOTION_SHOTS 保存 2 种主题与 3 种 DPI 的局部像素证据。
+#[path = "common/settings_target.rs"]
+mod settings_target;
+
 use app::bridge::main_window::ui::{
     ClientBarData, ClientItem, LedgerData, LedgerDimension, LedgerRequestItem, MainView,
     MainWindow, OverviewData, PluginRow, PluginsData, RangePreset, Theme, ThemeMode,
 };
+use i_slint_core::items::AccessibleRole;
 use slint::platform::{
     Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent,
     software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType},
@@ -341,13 +345,16 @@ fn color(c: slint::Color) -> [u8; 3] {
 }
 
 /// 对旧行的退出与新行的进入分别比较起点、中间、终点，不接受仅“画面有变化”。
-fn verify_hover_crossfade(rig: &Rig, win: &MainWindow, scale: f32) {
+fn verify_hover_crossfade(rig: &Rig, win: &MainWindow, scale: f32, first_y: f32, second_y: f32) {
+    let crop_y = (first_y - 10.).floor().max(0.) as u32;
+    let crop_bottom = (second_y + 10.).ceil() as u32;
+    let crop = (490, crop_y, 30, crop_bottom - crop_y);
     let sample = || {
-        let (w, _, rgb) = rig.draw((490, 170, 30, 62), scale);
-        [8., 50.].map(|y| pixel(w, &rgb, scale, 14., y))
+        let (w, _, rgb) = rig.draw(crop, scale);
+        [first_y - crop_y as f32, second_y - crop_y as f32].map(|y| pixel(w, &rgb, scale, 14., y))
     };
-    pointer(win, 320., 178.);
-    rig.draw((490, 170, 30, 62), scale);
+    pointer(win, 320., first_y);
+    rig.draw(crop, scale);
     rig.advance(200);
     let before = sample();
     assert_eq!(
@@ -355,8 +362,8 @@ fn verify_hover_crossfade(rig: &Rig, win: &MainWindow, scale: f32) {
         color(win.global::<Theme>().get_row_hover()),
         "指针所在行必须取悬停底色"
     );
-    pointer(win, 320., 220.);
-    rig.draw((490, 170, 30, 62), scale);
+    pointer(win, 320., second_y);
+    rig.draw(crop, scale);
     rig.advance(20);
     let during = sample();
     rig.advance(420);
@@ -873,13 +880,26 @@ fn production_motion_frames() {
         )));
         rig.draw((0, 0, 1, 1), scale);
         rig.advance(300);
-        verify_hover_crossfade(&rig, &win, scale);
-        pointer(&win, 320., 178.);
-        press(&win, 320., 178., true);
+        let plugins_anchor = settings_target::center(&win, AccessibleRole::Button, "插件");
+        pointer(&win, plugins_anchor.x, plugins_anchor.y);
+        press(&win, plugins_anchor.x, plugins_anchor.y, true);
+        press(&win, plugins_anchor.x, plugins_anchor.y, false);
+        win.window().dispatch_event(WindowEvent::PointerExited);
+        rig.draw((0, 0, 1, 1), scale);
+        rig.advance(300);
+        let row_l = settings_target::center(&win, AccessibleRole::Button, "Example L");
+        let row_m = settings_target::center(&win, AccessibleRole::Button, "Example M");
+        let row_n = settings_target::center(&win, AccessibleRole::Button, "Example N");
+        verify_hover_crossfade(&rig, &win, scale, row_l.y, row_m.y);
+        let drag_crop_y = (row_l.y - 25.).floor().max(0.) as u32;
+        let drag_crop_bottom = (row_n.y + 30.).ceil() as u32;
+        let drag_crop = (145, drag_crop_y, 440, drag_crop_bottom - drag_crop_y);
+        pointer(&win, 320., row_l.y);
+        press(&win, 320., row_l.y, true);
         // 先在原行越过拖动阈值，再经过相邻行进入目标行；记录实际命中而不是直接写状态。
-        for y in [187., 219., 264.] {
+        for y in [row_l.y + 9., row_m.y, row_n.y] {
             pointer(&win, 320., y);
-            rig.draw((145, 148, 440, 150), scale);
+            rig.draw(drag_crop, scale);
             rig.advance(8);
         }
         if plugins.get_dragging_id().as_str() != "L" || plugins.get_drop_target_id().as_str() != "N"
@@ -893,8 +913,8 @@ fn production_motion_frames() {
                 plugins.get_drag_y()
             ));
         }
-        s.record("U69-settings", (145, 148, 440, 150), [16, 52, 108, 162]);
-        press(&win, 320., 264., false);
+        s.record("U69-settings", drag_crop, [16, 52, 108, 162]);
+        press(&win, 320., row_n.y, false);
         rig.advance(220);
         if mode == ThemeMode::Light && (scale - 1.0).abs() < f32::EPSILON {
             verify_theme_transition(&rig, &win, scale, output.as_deref(), &s.suffix);

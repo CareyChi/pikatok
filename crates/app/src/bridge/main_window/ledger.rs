@@ -1957,11 +1957,16 @@ fn sync_rows(model: &VecModel<LedgerRequestItem>, rows: Vec<LedgerRequestItem>) 
     while model.row_count() > rows.len() {
         model.remove(model.row_count() - 1);
     }
-    for (index, row) in rows.into_iter().enumerate() {
+    for (index, mut row) in rows.into_iter().enumerate() {
         match model.row_data(index) {
-            Some(current) if current == row => {}
-            Some(mut current) => {
-                current.icon_replacement = false;
+            Some(current) => {
+                // 同一位置仍是同一行且图标输入未变时沿用过渡标记，避免普通刷新打断图标过渡。
+                let same_icon_row = current.row_kind == row.row_kind
+                    && current.group_key == row.group_key
+                    && current.row_id == row.row_id
+                    && current.model_plugin_id == row.model_plugin_id
+                    && current.suppress_model_icon == row.suppress_model_icon;
+                row.icon_replacement = same_icon_row && current.icon_replacement;
                 if current != row {
                     model.set_row_data(index, row);
                 }

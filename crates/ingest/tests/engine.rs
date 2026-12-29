@@ -563,9 +563,21 @@ prompt={path="/text"}
     );
     let db_path = dir.path("usage.db");
     let db = store::open(&db_path).unwrap();
-    // 仅在临时测试库撤销 12–14 的结构，使其确实符合版本 11。
+    // 仅在临时测试库撤销 12–18 的结构，使其确实符合版本 11。
     db.execute_batch(
-        "DROP TABLE quota_group_visibility;
+        "DROP TRIGGER session_hours_insert;
+         DROP TRIGGER session_hours_delete;
+         DROP TRIGGER session_hours_update;
+         ALTER TABLE session_hours DROP COLUMN timed_first_token_ms;
+         ALTER TABLE session_hours DROP COLUMN first_token_requests;
+         ALTER TABLE daily_rollup DROP COLUMN timed_first_token_ms;
+         ALTER TABLE daily_rollup DROP COLUMN first_token_requests;
+         DROP TABLE reprice_ingest;
+         DROP TABLE reprice_work;
+         DROP TABLE reprice_run;
+         DROP INDEX usage_events_provider_model_price;
+         CREATE INDEX usage_events_provider_model_price ON usage_events(provider, model, price_model);
+         DROP TABLE quota_group_visibility;
          ALTER TABLE quota_snapshots DROP COLUMN window_group;
          DROP TABLE prompt_backfill_v12;
          DROP TRIGGER model_hours_insert;
@@ -575,6 +587,14 @@ prompt={path="/text"}
          DROP TABLE request_timing_sources;
          ALTER TABLE usage_events DROP COLUMN timing_filled_mask;
          PRAGMA user_version=11;",
+    )
+    .unwrap();
+    db.execute_batch(
+        include_str!("../../store/src/migration_10.sql")
+            .split_once("CREATE TRIGGER session_hours_insert")
+            .map(|(_, triggers)| format!("CREATE TRIGGER session_hours_insert{triggers}"))
+            .unwrap()
+            .as_str(),
     )
     .unwrap();
     db.execute(

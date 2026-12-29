@@ -6,7 +6,11 @@ use i_slint_core::{
 };
 use slint::{ComponentHandle, LogicalPosition};
 
-pub fn center(window: &impl ComponentHandle, role: AccessibleRole, label: &str) -> LogicalPosition {
+pub fn try_center(
+    window: &impl ComponentHandle,
+    role: AccessibleRole,
+    label: &str,
+) -> Option<LogicalPosition> {
     let mut stack = vec![ItemRc::new_root(
         WindowInner::from_pub(window.window()).component(),
     )];
@@ -25,8 +29,15 @@ pub fn center(window: &impl ComponentHandle, role: AccessibleRole, label: &str) 
         {
             let size = item.geometry();
             let pos = item.map_to_window(size.origin);
-            return LogicalPosition::new(pos.x + size.width() / 2., pos.y + size.height() / 2.);
+            return Some(LogicalPosition::new(
+                pos.x + size.width() / 2.,
+                pos.y + size.height() / 2.,
+            ));
         }
     }
-    panic!("找不到控件：{label}")
+    None
+}
+
+pub fn center(window: &impl ComponentHandle, role: AccessibleRole, label: &str) -> LogicalPosition {
+    try_center(window, role, label).unwrap_or_else(|| panic!("找不到控件：{label}"))
 }
